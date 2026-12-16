@@ -1253,21 +1253,27 @@ function ConversationMessageActions({
   });
   overflowItems.push({
     icon: <Icon icon={Copy01Icon} size={14} />,
-    label: t(chatMessages.copyText),
-    onSelect: () => copyToClipboard("text", messagePlainText(rawMessage)),
-  });
-  overflowItems.push({
-    icon: <Icon icon={TextQuoteIcon} size={14} />,
-    label: t(chatMessages.copyAsQuote),
-    onSelect: () =>
-      copyToClipboard(
-        "quote",
-        messageQuoteText({
-          authorName,
-          createdAt: message.created_at,
-          message: rawMessage,
-        }),
-      ),
+    label: t(chatMessages.copyFormat),
+    children: [
+      {
+        icon: <Icon icon={Copy01Icon} size={14} />,
+        label: t(chatMessages.copyText),
+        onSelect: () => copyToClipboard("text", messagePlainText(rawMessage)),
+      },
+      {
+        icon: <Icon icon={TextQuoteIcon} size={14} />,
+        label: t(chatMessages.copyAsQuote),
+        onSelect: () =>
+          copyToClipboard(
+            "quote",
+            messageQuoteText({
+              authorName,
+              createdAt: message.created_at,
+              message: rawMessage,
+            }),
+          ),
+      },
+    ],
   });
   if (runtime) {
     overflowItems.push({

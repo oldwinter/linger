@@ -1,5 +1,5 @@
 import "@/app/room-chat-surface.css";
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
 
 import { useInterfaceMode } from "../interface-mode/workspace-context";
@@ -107,6 +107,7 @@ export function RoomChatImpl() {
             (!message.card || isProfileSetupCard(message)),
         ))),
   );
+  const [canStart, setCanStart] = useState(false);
   const focusedRouteKeyRef = useRef<string | null>(null);
   const markedRoomIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -191,6 +192,7 @@ export function RoomChatImpl() {
         ) : null}
         <div className={initialChat ? "hidden" : "contents"}>
           <RoomChatTimelineSection
+            canStart={canStart}
             actions={actions}
             data={data}
             showHelperIntro={simpleAgentChat && !anotherMe}
@@ -243,6 +245,7 @@ export function RoomChatImpl() {
           </Suspense>
         ) : null}
         <RoomChatComposerSection
+          onStarterAvailabilityChange={setCanStart}
           actions={actions}
           data={data}
           state={state}

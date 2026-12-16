@@ -269,8 +269,6 @@ export function CorrectionRuleCard({
     },
   });
 
-  if (hidden) return null;
-
   if (savedBanner) {
     return (
       <div
@@ -351,7 +349,8 @@ export function CorrectionRuleCard({
     );
   }
 
-  if (!suggestion) return null;
+  if (!suggestion || (hidden && !saveMutation.error && !saveMutation.isPending))
+    return null;
 
   const saveErrorMessage = saveMutation.error
     ? saveMutation.error instanceof TeamHubError &&

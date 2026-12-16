@@ -166,7 +166,7 @@ describe("trayTitle & trayToolTip", () => {
 });
 
 describe("trayMenu (Plan 2 Raycast layout)", () => {
-  it("groups live status, capture, desktop synergy, app & updates, flat logs, and quit", () => {
+  it("groups live status, capture, desktop synergy, app & updates, diagnostics, and quit", () => {
     const items = menu({
       status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
       preventSleep: true,
@@ -213,20 +213,15 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       "Open LingerX",
       "Quick Ask Linger",
       "New Note",
-      "Dynamic Island HUD",
       "Privacy & Network",
       "Air-Gapped Mode",
-      "Terminal Workspace",
-      "Pair Phone…",
       "Devices & Tools",
       "About LingerX",
       "Evolution Atlas",
       "Check for Updates…",
       "Settings…",
       "Onboarding Guide…",
-      "Show Logs",
-      "Copy Recent Logs",
-      "Save Diagnostics…",
+      "Logs & Diagnostics",
       "Quit LingerX",
     ]);
 
@@ -279,6 +274,15 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     // Devices & Tools submenu holds secondary toggles & interface mode radio pair.
     const devicesSub = findSubmenu(items, "Devices & Tools");
     expect(devicesSub).toBeDefined();
+    expect(devicesSub!.items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ action: "pair-phone", label: "Pair Phone…" }),
+        expect.objectContaining({
+          action: "open-terminal-workspace",
+          label: "Terminal Workspace",
+        }),
+      ]),
+    );
     expect(devicesSub!.items).toContainEqual({
       kind: "action",
       action: "toggle-prevent-sleep",
@@ -834,7 +838,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     });
   });
 
-  it("offers Dynamic Island HUD toggle at top level and Reset HUD inside Devices & Tools when visible or repositioned", () => {
+  it("offers Dynamic Island HUD toggle and Reset HUD inside Devices & Tools when visible or repositioned", () => {
     const hidden = menu({
       status: { tone: "online", label: "Online", running: 0 },
       preventSleep: false,
@@ -842,7 +846,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       hudIslandVisible: false,
       hudIslandCustomPosition: false,
     });
-    expect(hidden).toContainEqual({
+    expect(findSubmenu(hidden, "Devices & Tools")?.items).toContainEqual({
       kind: "action",
       action: "toggle-hud-island",
       label: "Dynamic Island HUD",
@@ -861,7 +865,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       hudIslandVisible: true,
       hudIslandCustomPosition: true,
     });
-    expect(visible).toContainEqual({
+    expect(findSubmenu(visible, "Devices & Tools")?.items).toContainEqual({
       kind: "action",
       action: "toggle-hud-island",
       label: "Dynamic Island HUD",

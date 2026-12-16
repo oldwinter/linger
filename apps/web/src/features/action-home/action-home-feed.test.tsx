@@ -423,6 +423,13 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
       await screen.findByTestId("action-home-card-decision:dec_email_1"),
     ).toBeInTheDocument();
     expect(
+      screen.queryByTestId("action-home-card-look_around:sug_1"),
+    ).toBeNull();
+    expect(
+      screen.getByTestId("action-home-card-connector:conn_gmail_1"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByTestId("action-home-expand-toggle"));
+    expect(
       screen.getByTestId("action-home-card-look_around:sug_1"),
     ).toBeInTheDocument();
     expect(
@@ -542,6 +549,7 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     harness.renderWithProviders(
       <>
         <SimpleHomeActionDesk tenantId="tenant_1" />
+        <BriefingActionHomeBar tenantId="tenant_1" />
         <LiveCenterActionHomeStrip tenantId="tenant_1" />
       </>,
     );
@@ -549,6 +557,9 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     expect(
       await screen.findByTestId("action-home-calm-empty"),
     ).toBeInTheDocument();
+    expect(
+      document.querySelector('[data-action-home-variant="home"]'),
+    ).toBeNull();
     expect(screen.getAllByText(/All clear for today/i).length).toBeGreaterThan(
       0,
     );
@@ -568,6 +579,7 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     const harness = createHarness([unknownSourceItem]);
     harness.renderWithProviders(<SimpleHomeActionDesk tenantId="tenant_1" />);
 
+    fireEvent.click(await screen.findByTestId("action-home-expand-toggle"));
     expect(
       await screen.findByTestId("action-home-card-future:cal_1"),
     ).toBeInTheDocument();

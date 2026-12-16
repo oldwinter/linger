@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { commonMessages } from "@/i18n/common.messages";
 import { Button } from "@/components/ui/button";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -25,7 +26,11 @@ export function MeetingRoutine({
   tenantId,
   roomName,
   agent,
+  suggest = true,
+  busy = false,
 }: {
+  suggest?: boolean;
+  busy?: boolean;
   accountId: string;
   roomId: string;
   tenantId: string;
@@ -39,6 +44,22 @@ export function MeetingRoutine({
   const key =
     "linger.meeting-routine.v1:" +
     [accountId, tenantId, roomId].map(encodeURIComponent).join(":");
+  const dismissKey = key + ":dismissed";
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return localStorage.getItem(dismissKey) === "1";
+    } catch {
+      return false;
+    }
+  });
+  function dismiss() {
+    setDismissed(true);
+    try {
+      localStorage.setItem(dismissKey, "1");
+    } catch {
+      // Keep the dismissal for this visit.
+    }
+  }
   const [editing, setEditing] = useState<{
     routine?: TeamHubScheduledRoutine;
   }>();
@@ -62,6 +83,7 @@ export function MeetingRoutine({
         when: cadenceLabel(routine.cadence, t),
       })
     : "";
+  if (!editing && (busy || (!routine && (!suggest || dismissed)))) return null;
   return (
     <div className="mb-1 flex min-w-0 items-center justify-end gap-2 text-xs text-app-muted">
       {routine && (
@@ -77,6 +99,11 @@ export function MeetingRoutine({
       >
         {t(routine ? m.manage : m.schedule)}
       </Button>
+      {!routine && (
+        <Button size="compact" tone="ghost" onClick={dismiss}>
+          {t(commonMessages.close)}
+        </Button>
+      )}
       {editing && (
         <RoutineDialog
           client={client}

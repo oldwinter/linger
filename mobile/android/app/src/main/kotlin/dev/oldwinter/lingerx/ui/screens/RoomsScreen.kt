@@ -419,7 +419,13 @@ fun RoomsScreen(
                 }
                 TownCompactIconButton(
                     iconRes = if (searchOpen) R.drawable.ic_town_close else R.drawable.ic_town_search,
-                    contentDescription = stringResource(R.string.rooms_search_a11y),
+                    contentDescription = stringResource(
+                        when {
+                            searchOpen -> R.string.mode_close_search
+                            simple -> R.string.rooms_search_a11y
+                            else -> R.string.mode_search_filter
+                        },
+                    ),
                     onClick = {
                         haptics?.tick()
                         searchOpen = !searchOpen
@@ -528,7 +534,7 @@ fun RoomsScreen(
                 MyHelpersQuickEntryRow(activeHelpersCount, archivedHelpersCount) { haptics?.tick(); onOpenHelpers() }
             }
             if (simple) SimpleActivityRow(modes.pending, scope, onOpenLiveApprovals)
-            if (!simple) {
+            if (!simple && (searchOpen || filter != RoomsFilter.ALL)) {
                 TownUnderlineTabs(
                     tabs = filterTabs,
                     selectedKey = filter.name,

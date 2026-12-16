@@ -142,10 +142,18 @@ describe("RoomSurface /btw Side Cabin coordination (#938, #1193)", () => {
       </QueryClientProvider>,
     );
 
+    fireEvent.click(
+      await screen.findByRole("button", { name: /More actions for/ }),
+    );
+    expect(
+      screen.queryByTestId("room-header-task-sidebar-toggle"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Open task sidebar" }),
+    );
     const taskToggle = await screen.findByTestId(
       "room-header-task-sidebar-toggle",
     );
-    fireEvent.click(taskToggle);
     expect(await screen.findByTestId("agent-task-sidebar-panel")).toBeVisible();
     expect(taskToggle).toHaveAttribute("aria-pressed", "true");
 

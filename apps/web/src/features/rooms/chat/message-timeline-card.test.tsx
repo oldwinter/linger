@@ -1175,6 +1175,11 @@ describe("Room Message timeline cards", () => {
     openMessageActions();
     fireEvent.click(
       screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyFormat),
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("menuitem", {
         name: translate(chatMessages.copyAsQuote),
       }),
     );
@@ -1203,6 +1208,11 @@ describe("Room Message timeline cards", () => {
     document.execCommand = vi.fn(() => false);
     renderTimeline(ordinaryAgentMessage());
     openMessageActions();
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyFormat),
+      }),
+    );
     fireEvent.click(
       screen.getByRole("menuitem", {
         name: translate(chatMessages.copyAsQuote),
@@ -4824,11 +4834,23 @@ describe("Room Message timeline cards", () => {
       screen.getAllByRole("menuitem").map((item) => item.textContent),
     ).toEqual([
       "Copy link",
-      translate(chatMessages.copyText),
-      translate(chatMessages.copyAsQuote),
+      translate(chatMessages.copyFormat),
       "Forward message",
       "Reply to thread",
     ]);
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyFormat),
+      }),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: translate(chatMessages.copyText) }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyAsQuote),
+      }),
+    ).toBeVisible();
   });
 
   it("keeps nested multi-Agent Runtime outputs in canonical Room order", () => {

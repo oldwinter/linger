@@ -1256,7 +1256,14 @@ function RoomShellContent({
                     SimpleNonChatBar on /settings/* to avoid stacking two return bars. */}
                   {settingsOpen ? null : <SimpleNonChatBar />}
                   <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
-                  <WrappedBanner />
+                  {location.pathname === `/t/${tenantId}/library` &&
+                    !needsYouCount &&
+                    !onConnectComputer &&
+                    !logout.error &&
+                    !actionCenterOpen &&
+                    !changingPage &&
+                    !searchOpen &&
+                    !rightPanelOpen && <WrappedBanner />}
                   {onConnectComputer ? (
                     <div
                       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"

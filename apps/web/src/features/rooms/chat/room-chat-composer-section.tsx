@@ -36,7 +36,7 @@ import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { BrandMark } from "@/components/ui/brand-mark";
-import { Icon } from "@/components/ui/icon";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { useOptionalTeachTask } from "@/features/teach-task/teach-task-context-value";
 import { teachTaskEntryMessages } from "@/features/teach-task/teach-task-entry.messages";
@@ -170,6 +170,7 @@ export function shouldWarnNoAgentMentionInThread(input: {
 
 interface RoomChatComposerSectionProps {
   initialChat?: boolean;
+  onStarterAvailabilityChange: (available: boolean) => void;
   actions: RoomChatTimelineActions;
   data: RoomChatData;
   state: RoomChatConversationState;
@@ -178,6 +179,7 @@ interface RoomChatComposerSectionProps {
 /** The Room's main composer, or the rejoin banner once the user has left. */
 export function RoomChatComposerSection({
   initialChat,
+  onStarterAvailabilityChange,
   actions,
   data,
   state,
@@ -185,8 +187,14 @@ export function RoomChatComposerSection({
   const t = useT();
   const mode = useInterfaceMode();
   const completed = mode?.completed;
-  const { onRequestRestoreHelper, openBtwCabin, reportMainRunSteerable } =
-    useRoomOutletContext();
+  const routinesEnabled = useCoreModuleEnabled("routines-proactive");
+  const [hasFiles, setHasFiles] = useState(false);
+  const {
+    onRequestRestoreHelper,
+    openBtwCabin,
+    reportMainRunSteerable,
+    status,
+  } = useRoomOutletContext();
   const {
     client,
     draftDocumentIssues,
@@ -813,6 +821,22 @@ export function RoomChatComposerSection({
   const hasSent =
     mode?.simple &&
     orderedMessages.some((message) => message.author.id === currentActorId);
+  const last = orderedMessages.at(-1);
+  const request = orderedMessages.at(-2);
+  // Only a delivered human turn followed by a normal reply can be reused.
+  // Cards, setup prompts, queued sends and failed attempts are not results.
+  const answered = Boolean(
+    directAgentPeer &&
+    last?.author.id === directAgentPeer.id &&
+    last.message_kind === "conversation" &&
+    !last.card &&
+    last.segments?.length &&
+    request &&
+    request.author.id === currentActorId &&
+    request.message_kind === "conversation" &&
+    !request.card &&
+    request.attachments?.length,
+  );
   const onboarding = useOptionalOnboardingLx();
   const registerOnboardingComposer = onboarding?.registerComposer;
   const recordOnboardingMilestone = onboarding?.recordMilestone;
@@ -833,6 +857,44 @@ export function RoomChatComposerSection({
       recordOnboardingMilestone("first_chat");
     }
   }, [hasSent, recordOnboardingMilestone]);
+  const pendingAirlockDecisions = Array.isArray(
+    airlockOverview?.pending_decisions,
+  )
+    ? airlockOverview.pending_decisions
+    : [];
+  const busy = Boolean(
+    status === "offline" ||
+    status === "reconnecting" ||
+    issue ||
+    directPeerState.runtimeStatusUnavailable ||
+    agentDirectory.isError ||
+    showShareableDocumentsError ||
+    pendingHighRiskSend ||
+    pendingAirlockDecisions.length ||
+    delivery.outboxError ||
+    mode?.busy ||
+    mode?.pending ||
+    liveDraftBody ||
+    hasFiles ||
+    directPeerState.directoryUnavailable ||
+    directPeerState.deleted ||
+    queuedMessages.visibleItems.length ||
+    agentWorking ||
+    backgroundTasks.length ||
+    dockVisible ||
+    state.conversation.pendingMessages.length ||
+    agentStreaming.runStatuses.some((run) => run.failure && !run.replied),
+  );
+  // The empty timeline and composer share the same safe moment for starting a task.
+  const canStart =
+    !busy &&
+    !room.channel &&
+    !room.archived_at &&
+    !room.direct_peer_archived &&
+    room.participation !== "left";
+  useEffect(() => {
+    onStarterAvailabilityChange(canStart);
+  }, [canStart, onStarterAvailabilityChange]);
   if (room.participation === "left") return null;
   if (room.channel) {
     return (
@@ -853,11 +915,10 @@ export function RoomChatComposerSection({
       </Suspense>
     );
   }
-  const pendingAirlockDecisions = Array.isArray(
-    airlockOverview?.pending_decisions,
-  )
-    ? airlockOverview.pending_decisions
-    : [];
+  const offerRoutine = routinesEnabled && answered && !busy;
+  const offerMode = Boolean(mode?.simple && (mode.reason || mode.invitation));
+  const allowOtherSuggestions =
+    !busy && !initialChat && !offerRoutine && orderedMessages.length > 0;
   return (
     <RoomComposerDock
       onRetry={() => void agentDirectory.refetch()}
@@ -949,93 +1010,74 @@ export function RoomChatComposerSection({
         </Suspense>
       ) : null}
       {mode?.renderCrewProactiveCard?.(
-        agentWorking ||
-          Boolean(
-            pendingHighRiskSend ||
-            pendingAirlockDecisions.length ||
-            delivery.outboxError ||
-            dockVisible,
-          ),
+        !allowOtherSuggestions ||
+          offerMode ||
+          last?.author.id === currentActorId,
       )}
-      {mode?.simple &&
-        (() => {
-          const simpleBusy =
-            agentWorking ||
-            Boolean(
-              liveDraftBody ||
-              pendingHighRiskSend ||
-              pendingAirlockDecisions.length ||
-              delivery.outboxError ||
-              backgroundTasks.length ||
-              dockVisible,
-            );
-          return (
-            <>
-              <mode.Invitation busy={simpleBusy} />
+      {mode?.simple && (
+        <>
+          <mode.Invitation busy={!allowOtherSuggestions} />
+          <Suspense fallback={null}>
+            <SimpleModeCheckupNotice
+              busy={
+                !allowOtherSuggestions ||
+                offerMode ||
+                Boolean(mode.renderCrewProactiveCard) ||
+                last?.author.id === currentActorId
+              }
+              tenantId={tenantId}
+            />
+          </Suspense>
+          {initialChat && (
+            <div className="mb-6 flex flex-col items-center gap-4">
+              <BrandMark decorative className="size-11 rounded-xl shadow-sm" />
+              <h2 className="text-center text-2xl font-medium tracking-tight">
+                {t(m.start)}
+              </h2>
+            </div>
+          )}
+          {issue &&
+            needsModel &&
+            directAgentRegistration?.created_by?.id === currentActorId && (
               <Suspense fallback={null}>
-                <SimpleModeCheckupNotice
-                  busy={simpleBusy}
+                <ModelSetup
+                  computerId={issue.computer_id}
+                  computer={issue.display_name}
                   tenantId={tenantId}
                 />
               </Suspense>
-              {initialChat && (
-                <div className="mb-6 flex flex-col items-center gap-4">
-                  <BrandMark
-                    decorative
-                    className="size-11 rounded-xl shadow-sm"
-                  />
-                  <h2 className="text-center text-2xl font-medium tracking-tight">
-                    {t(m.start)}
-                  </h2>
-                </div>
-              )}
-              {issue &&
-                needsModel &&
-                directAgentRegistration?.created_by?.id === currentActorId && (
-                  <Suspense fallback={null}>
-                    <ModelSetup
-                      computerId={issue.computer_id}
-                      computer={issue.display_name}
-                      tenantId={tenantId}
-                    />
-                  </Suspense>
-                )}
-            </>
-          );
-        })()}
-      {directAgentPeer && orderedMessages.length >= 2 && (
-        <div hidden={agentWorking}>
-          <Suspense fallback={null}>
-            <CorrectionRuleCard
-              currentActorId={currentActorId}
-              directAgent={directAgentRegistration}
-              hidden={
-                agentWorking ||
-                Boolean(
-                  pendingHighRiskSend ||
-                  pendingAirlockDecisions.length ||
-                  delivery.outboxError,
-                )
-              }
-              messages={orderedMessages}
-              roomId={roomId}
-              tenantId={tenantId}
-            />
-          </Suspense>
-        </div>
+            )}
+        </>
       )}
-      {directAgentPeer && hasSent && (
-        <div hidden={agentWorking}>
-          <Suspense fallback={null}>
-            <MeetingRoutine
-              accountId={draftScope.accountId}
-              roomId={roomId}
-              tenantId={tenantId}
-              roomName={directPeerName || room.name}
-              agent={directAgentPeer}
-            />
-          </Suspense>
-        </div>
+      {directAgentPeer && orderedMessages.length >= 2 && (
+        <Suspense fallback={null}>
+          <CorrectionRuleCard
+            currentActorId={currentActorId}
+            directAgent={directAgentRegistration}
+            hidden={
+              !allowOtherSuggestions ||
+              offerMode ||
+              last?.author.id !== currentActorId
+            }
+            messages={orderedMessages}
+            roomId={roomId}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      )}
+      {directAgentPeer && routinesEnabled && mode && (
+        <Suspense fallback={null}>
+          <MeetingRoutine
+            key={JSON.stringify([draftScope.accountId, tenantId, roomId])}
+            suggest={offerRoutine}
+            busy={busy}
+            accountId={draftScope.accountId}
+            roomId={roomId}
+            tenantId={tenantId}
+            roomName={directPeerName || room.name}
+            agent={directAgentPeer}
+          />
+        </Suspense>
       )}
       <MessageComposer
         admittableAgentIds={admittableAgentIds}
@@ -1095,26 +1137,12 @@ export function RoomChatComposerSection({
             </Suspense>
           ) : undefined
         }
-        commandHints={!mode?.simple}
+        onHasFilesChange={setHasFiles}
+        commandHints={!mode?.simple && !busy}
         slashCommands={slashCommands}
         slashSectionLabel={t(localJuryEntryMessages.slashSectionRoomActions)}
         toolbarAddon={
           <div className="flex items-center gap-1">
-            {teachTask ? (
-              <button
-                aria-label={t(teachTaskEntryMessages.actionLabel)}
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-border/80 bg-app-surface-soft px-2 text-[11px] font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-                data-testid="teach-task-composer-entry"
-                onClick={() => openTeachTaskFromComposer("composer_menu")}
-                title={t(teachTaskEntryMessages.actionLabel)}
-                type="button"
-              >
-                <Icon icon={MagicWand01Icon} size={13} />
-                <span className="hidden sm:inline">
-                  {t(teachTaskEntryMessages.actionLabel)}
-                </span>
-              </button>
-            ) : null}
             <Suspense fallback={null}>
               <ComposerPrivacyShield
                 agentWorking={agentWorking}
@@ -1217,7 +1245,13 @@ export function RoomChatComposerSection({
             className="mt-2 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-center text-xs text-app-muted"
             title={t(m.network)}
           >
-            {directAgentPeer ? <ReplyRhythmToggle /> : null}
+            {directAgentPeer &&
+            last?.author.id === directAgentPeer.id &&
+            !last.card &&
+            !busy &&
+            !offerRoutine ? (
+              <ReplyRhythmToggle />
+            ) : null}
             <span>
               {computerName
                 ? t(m.device, { computer: computerName })
@@ -1237,31 +1271,27 @@ export function RoomChatComposerSection({
                       : t(m.unknown)}
             </span>
           </div>
-          {initialChat &&
-            !hasSent &&
-            !liveDraftBody &&
-            !agentWorking &&
-            !needsModel && (
-              <>
-                <Suspense fallback={null}>
-                  <SimpleHomeActionDesk tenantId={tenantId} />
-                </Suspense>
-                <Suspense fallback={null}>
-                  <StarterCards
-                    grantedFolderLabel={
-                      onboarding?.desktopState?.grantedFolders[0]?.label
-                    }
-                    onFillPrompt={(prompt) => {
-                      if (prompt !== undefined) {
-                        interactions.composerRef.current?.replaceBody(prompt);
-                      }
-                      interactions.composerRef.current?.focus();
-                    }}
-                    variant="inline"
-                  />
-                </Suspense>
-              </>
-            )}
+          {initialChat && (
+            <Suspense fallback={null}>
+              <SimpleHomeActionDesk tenantId={tenantId} />
+            </Suspense>
+          )}
+          {initialChat && !busy && (
+            <Suspense fallback={null}>
+              <StarterCards
+                grantedFolderLabel={
+                  onboarding?.desktopState?.grantedFolders[0]?.label
+                }
+                onFillPrompt={(prompt) => {
+                  if (prompt !== undefined) {
+                    interactions.composerRef.current?.replaceBody(prompt);
+                  }
+                  interactions.composerRef.current?.focus();
+                }}
+                variant="inline"
+              />
+            </Suspense>
+          )}
         </>
       )}
       {localJuryEnabled && juryDialogState.open ? (

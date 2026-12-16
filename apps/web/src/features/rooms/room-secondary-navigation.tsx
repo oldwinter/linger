@@ -1482,30 +1482,22 @@ export function RoomSecondaryNavigation({
                   );
                 })()
               : null}
-            <NavSection
-              action={
-                <Link
-                  aria-label={t(roomListMessages.connectChannel)}
-                  className={navPlusButtonClass}
-                  onClick={onCloseMobile}
-                  title={t(roomListMessages.connectChannel)}
-                  to={`/t/${tenant.id}/settings/channels`}
-                >
-                  <Icon icon={PlusSignIcon} size={16} />
-                </Link>
-              }
-              title={t(roomListMessages.channels)}
-            >
-              {channelRooms.length === 0 ? (
-                <Link
-                  className="mx-1 flex min-h-8 items-center rounded-md px-2 py-1 text-xs text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onClick={onCloseMobile}
-                  to={`/t/${tenant.id}/settings/channels`}
-                >
-                  {t(roomListMessages.noChannelsConnected)}
-                </Link>
-              ) : (
-                channelRooms.map((room) => (
+            {channelRooms.length > 0 && (
+              <NavSection
+                action={
+                  <Link
+                    aria-label={t(roomListMessages.connectChannel)}
+                    className={navPlusButtonClass}
+                    onClick={onCloseMobile}
+                    title={t(roomListMessages.connectChannel)}
+                    to={`/t/${tenant.id}/settings/channels`}
+                  >
+                    <Icon icon={PlusSignIcon} size={16} />
+                  </Link>
+                }
+                title={t(roomListMessages.channels)}
+              >
+                {channelRooms.map((room) => (
                   <NavRow active={room.id === activeRoomId} key={room.id}>
                     <ChannelRoomLink
                       active={room.id === activeRoomId}
@@ -1527,9 +1519,9 @@ export function RoomSecondaryNavigation({
                       working={runningRooms.has(room.id)}
                     />
                   </NavRow>
-                ))
-              )}
-            </NavSection>
+                ))}
+              </NavSection>
+            )}
             <NavSection
               action={
                 <>

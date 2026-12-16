@@ -111,50 +111,52 @@ export function TerminalRailButton({
     : t(navigationMessages.terminal);
   return (
     <>
-      <button
-        aria-keyshortcuts="Control+`"
-        aria-label={triggerLabel}
-        aria-pressed={terminalOpen}
-        className={`${railButton} ${
-          terminalOpen ? "text-app-ink" : "text-app-muted"
-        }`}
-        data-active={terminalOpen || undefined}
-        data-rail-item="terminal"
-        onClick={() =>
-          pending
-            ? openTerminals({
-                computerId: pending.computer_id,
-                address: pending.address,
-              })
-            : openTerminals()
-        }
-        onFocus={prefetchTerminalChunks}
-        onPointerEnter={prefetchTerminalChunks}
-        title={
-          pending
-            ? t(navigationMessages.terminalWaiting)
-            : t(navigationMessages.terminalShortcut)
-        }
-        type="button"
-      >
-        <RoomRailGlyph icon={ComputerTerminal01Icon} />
-        <span className="primary-navigation-label truncate">
-          {t(navigationMessages.terminal)}
-        </span>
-        {pending ? (
-          <span
-            aria-hidden="true"
-            className={
-              expanded
-                ? "ml-auto mr-2.5 grid size-4 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-text)] text-[9px] font-bold leading-none text-background"
-                : "room-rail-badge pointer-events-none absolute top-1 right-1 grid size-3.5 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-text)] text-[9px] font-bold leading-none text-background"
-            }
-            data-testid="terminal-waiting-badge"
-          >
-            !
+      {(pending || terminalOpen) && (
+        <button
+          aria-keyshortcuts="Control+`"
+          aria-label={triggerLabel}
+          aria-pressed={terminalOpen}
+          className={`${railButton} ${
+            terminalOpen ? "text-app-ink" : "text-app-muted"
+          }`}
+          data-active={terminalOpen || undefined}
+          data-rail-item="terminal"
+          onClick={() =>
+            pending
+              ? openTerminals({
+                  computerId: pending.computer_id,
+                  address: pending.address,
+                })
+              : openTerminals()
+          }
+          onFocus={prefetchTerminalChunks}
+          onPointerEnter={prefetchTerminalChunks}
+          title={
+            pending
+              ? t(navigationMessages.terminalWaiting)
+              : t(navigationMessages.terminalShortcut)
+          }
+          type="button"
+        >
+          <RoomRailGlyph icon={ComputerTerminal01Icon} />
+          <span className="primary-navigation-label truncate">
+            {t(navigationMessages.terminal)}
           </span>
-        ) : null}
-      </button>
+          {pending ? (
+            <span
+              aria-hidden="true"
+              className={
+                expanded
+                  ? "ml-auto mr-2.5 grid size-4 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-text)] text-[9px] font-bold leading-none text-background"
+                  : "room-rail-badge pointer-events-none absolute top-1 right-1 grid size-3.5 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-text)] text-[9px] font-bold leading-none text-background"
+              }
+              data-testid="terminal-waiting-badge"
+            >
+              !
+            </span>
+          ) : null}
+        </button>
+      )}
       {hasOpened ? (
         <Suspense fallback={null}>
           <ProjectTerminalDialog

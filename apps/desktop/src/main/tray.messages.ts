@@ -124,6 +124,7 @@ export const trayMessages = defineMessages("tray", {
   pairPhone: "Pair Phone…",
   hudIsland: "Dynamic Island HUD",
   resetHudPosition: "Reset HUD to Top Center",
+  logsAndDiagnostics: "Logs & Diagnostics",
   showLogs: "Show Logs",
   copyRecentLogs: "Copy Recent Logs",
   logsCopiedTitle: "Recent logs copied",

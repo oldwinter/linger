@@ -33,6 +33,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +42,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -231,9 +234,11 @@ fun MoreScreen(
                         R.drawable.ic_town_live, stringResource(R.string.mode_live), { modes.tool(RootTab.LIVE) },
                         trailingText = modes.pending.takeIf { it > 0 }?.let { stringResource(R.string.mode_pending, it) },
                     )
-                    TownSheetActionRow(
-                        R.drawable.ic_town_work, stringResource(R.string.mode_work), { modes.tool(RootTab.WORK) },
-                    )
+                }
+                TownSheetActionRow(
+                    R.drawable.ic_town_work, stringResource(R.string.mode_work), { modes.tool(RootTab.WORK) },
+                )
+                if (modes.session.simple) {
                     TownSheetActionRow(
                         R.drawable.ic_town_library, stringResource(R.string.tab_library), { modes.tool(RootTab.LIBRARY) },
                     )
@@ -406,102 +411,109 @@ fun MoreScreen(
         }
 
         // Desktop & Developer Tools (Workspaces + Terminals)
-        SectionEyebrow(stringResource(R.string.workspace_more_section))
-        SettingsCard(verticalPadding = 4.dp, horizontalPadding = 4.dp) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 54.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button) {
-                        haptics?.tick()
-                        onOpenWorkspace()
-                    }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier.size(24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    TownIcon(
-                        resId = R.drawable.ic_town_folder,
-                        contentDescription = null,
-                        size = 18.dp,
-                        tint = colors.ink,
-                    )
-                }
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = stringResource(R.string.workspace_more_entry_title),
-                        style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
-                        color = colors.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = stringResource(R.string.workspace_more_entry_subtitle),
-                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                        color = colors.inkMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                TownIcon(
-                    resId = R.drawable.ic_town_chevron_right,
-                    contentDescription = null,
-                    size = 15.dp,
-                    tint = colors.inkSubtle,
-                )
+        var desktopToolsOpen by rememberSaveable { mutableStateOf(false) }
+        if (core.blockedTerminalCount == 0) {
+            SettingsDisclosure(stringResource(R.string.workspace_more_section), desktopToolsOpen) {
+                desktopToolsOpen = !desktopToolsOpen
             }
-            TownHairline(startInset = 44.dp)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 54.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button) {
-                        haptics?.tick()
-                        onOpenTerminals()
-                    }
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier.size(24.dp),
-                    contentAlignment = Alignment.Center,
+        }
+        if (desktopToolsOpen || core.blockedTerminalCount > 0) {
+            SettingsCard(verticalPadding = 4.dp, horizontalPadding = 4.dp) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button) {
+                            haptics?.tick()
+                            onOpenWorkspace()
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    Box(
+                        modifier = Modifier.size(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownIcon(
+                            resId = R.drawable.ic_town_folder,
+                            contentDescription = null,
+                            size = 18.dp,
+                            tint = colors.ink,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = stringResource(R.string.workspace_more_entry_title),
+                            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                            color = colors.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(R.string.workspace_more_entry_subtitle),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     TownIcon(
-                        resId = R.drawable.ic_town_terminal,
+                        resId = R.drawable.ic_town_chevron_right,
                         contentDescription = null,
-                        size = 18.dp,
-                        tint = colors.ink,
+                        size = 15.dp,
+                        tint = colors.inkSubtle,
                     )
                 }
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = stringResource(R.string.terminals_title),
-                        style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
-                        color = colors.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = stringResource(R.string.terminals_more_entry_subtitle),
-                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                        color = colors.inkMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                TownHairline(startInset = 44.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button) {
+                            haptics?.tick()
+                            onOpenTerminals()
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier.size(24.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownIcon(
+                            resId = R.drawable.ic_town_terminal,
+                            contentDescription = null,
+                            size = 18.dp,
+                            tint = colors.ink,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = stringResource(R.string.terminals_title),
+                            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                            color = colors.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(R.string.terminals_more_entry_subtitle),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TownIcon(
+                        resId = R.drawable.ic_town_chevron_right,
+                        contentDescription = null,
+                        size = 15.dp,
+                        tint = colors.inkSubtle,
                     )
                 }
-                TownIcon(
-                    resId = R.drawable.ic_town_chevron_right,
-                    contentDescription = null,
-                    size = 15.dp,
-                    tint = colors.inkSubtle,
-                )
             }
         }
 
@@ -687,7 +699,16 @@ fun MoreScreen(
                     R.string.sdepth_more_labs_title to R.string.sdepth_more_labs_sub,
                 ),
             )
-            entries.forEachIndexed { idx, (section, iconRes, textPair) ->
+            var workspaceOpen by rememberSaveable { mutableStateOf(false) }
+            val direct = setOf(SettingsDetailSection.PRIVACY_ROUTER, SettingsDetailSection.PROFILE)
+            val activeDetail = selectedDetailSection != null && selectedDetailSection !in direct
+            if (!activeDetail) {
+                SettingsDisclosure(stringResource(R.string.mode_workspace_options), workspaceOpen) {
+                    workspaceOpen = !workspaceOpen
+                }
+            }
+            entries.filter { workspaceOpen || activeDetail || it.first in direct }
+                .forEachIndexed { idx, (section, iconRes, textPair) ->
                 if (idx > 0) TownHairline(startInset = 44.dp)
                 val isSelected = selectedDetailSection == section
                 Row(
@@ -1277,6 +1298,28 @@ private fun DeviceRow(
                 onClick = onRevoke,
             )
         }
+    }
+}
+
+@Composable
+private fun SettingsDisclosure(label: String, expanded: Boolean, onToggle: () -> Unit) {
+    val state = stringResource(if (expanded) R.string.mode_expanded else R.string.mode_collapsed)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .semantics { stateDescription = state }
+            .clickable(role = Role.Button, onClick = onToggle)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, modifier = Modifier.weight(1f), style = TownTheme.typography.rowTitle, color = TownTheme.colors.ink)
+        TownIcon(
+            resId = if (expanded) R.drawable.ic_town_chevron_up else R.drawable.ic_town_chevron_down,
+            contentDescription = null,
+            size = 16.dp,
+            tint = TownTheme.colors.inkMuted,
+        )
     }
 }
 

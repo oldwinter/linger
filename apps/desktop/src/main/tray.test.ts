@@ -591,7 +591,7 @@ describe("TrayModule availability", () => {
       ).template;
     };
 
-    const toggleItem = lastTemplate().find(
+    const toggleItem = flattenElectronMenu(lastTemplate()).find(
       (item) => item.label === "Dynamic Island HUD",
     );
     expect(toggleItem?.checked).toBe(false);
@@ -602,8 +602,9 @@ describe("TrayModule availability", () => {
     toggleItem?.click?.(undefined as never, undefined, undefined as never);
     expect(toggle).toHaveBeenCalledOnce();
     expect(
-      lastTemplate().find((item) => item.label === "Dynamic Island HUD")
-        ?.checked,
+      flattenElectronMenu(lastTemplate()).find(
+        (item) => item.label === "Dynamic Island HUD",
+      )?.checked,
     ).toBe(true);
 
     hudCustomPos = true;
@@ -1189,7 +1190,9 @@ describe("TrayModule availability", () => {
     const clickCopy = async () => {
       const template = state.builtMenus.at(-1)!
         .template as MenuItemConstructorOptions[];
-      const item = template.find((i) => i.label === "Copy Recent Logs");
+      const item = flattenElectronMenu(template).find(
+        (i) => i.label === "Copy Recent Logs",
+      );
       expect(item).toBeDefined();
       item?.click?.(undefined as never, undefined, undefined as never);
       await Promise.resolve();

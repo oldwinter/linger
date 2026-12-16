@@ -13,6 +13,21 @@ import {
 } from "./primary-nav-registry";
 
 describe("primary navigation registry", () => {
+  // A stored v1 layout can be an explicit choice even when every route is pinned.
+  const expanded = {
+    ...DEFAULT_PRIMARY_NAV_PREFERENCES,
+    hiddenIds: ["briefing", "studio"],
+  } as const;
+  it("retains an explicitly saved full rail and arbitrary custom ordering", () => {
+    expect(normalizePrimaryNavPreferences(expanded)).toEqual(expanded);
+    const custom = {
+      ...expanded,
+      order: [...expanded.order].reverse(),
+      utilityIds: ["wiki"],
+      hiddenIds: ["routines", "pulse"],
+    };
+    expect(normalizePrimaryNavPreferences(custom)).toEqual(custom);
+  });
   it("defaults to Messages #1, Action Center #2 in primary, and secondary apps in More", () => {
     const resolved = resolvePrimaryNavZones(
       DEFAULT_PRIMARY_NAV_PREFERENCES,
@@ -22,14 +37,17 @@ describe("primary navigation registry", () => {
       "messages",
       "action-center",
       "library",
+    ]);
+    expect(resolved.utilityItems).toEqual([]);
+    expect(resolved.hiddenItems).toEqual([
       "pulse",
       "wiki",
       "dashboard",
       "routines",
       "connectors",
+      "briefing",
+      "studio",
     ]);
-    expect(resolved.utilityItems).toEqual([]);
-    expect(resolved.hiddenItems).toEqual(["briefing", "studio"]);
     expect(resolved.temporaryActiveItem).toBeNull();
     expect(
       isDefaultPrimaryNavPreferences(DEFAULT_PRIMARY_NAV_PREFERENCES),
@@ -57,11 +75,6 @@ describe("primary navigation registry", () => {
       "messages",
       "action-center",
       "library",
-      "pulse",
-      "wiki",
-      "dashboard",
-      "routines",
-      "connectors",
     ]);
     expect(legacyUntouched.utilityIds).toEqual([]);
 
@@ -89,7 +102,6 @@ describe("primary navigation registry", () => {
       "pulse",
       "wiki",
       "connectors",
-      "routines",
     ]);
     expect(customUser.utilityIds).toEqual(["action-center"]);
   });
@@ -129,13 +141,13 @@ describe("primary navigation registry", () => {
     expect(normalized.utilityIds).not.toContain("library");
     // Newly introduced items inherit their registry default placements.
     expect(getPrimaryNavPlacement(normalized, "action-center")).toBe("primary");
-    expect(getPrimaryNavPlacement(normalized, "pulse")).toBe("primary");
-    expect(getPrimaryNavPlacement(normalized, "routines")).toBe("primary");
-    expect(getPrimaryNavPlacement(normalized, "connectors")).toBe("primary");
+    expect(getPrimaryNavPlacement(normalized, "pulse")).toBe("hidden");
+    expect(getPrimaryNavPlacement(normalized, "routines")).toBe("hidden");
+    expect(getPrimaryNavPlacement(normalized, "connectors")).toBe("hidden");
     expect(normalized.hiddenIds).toContain("briefing");
     expect(normalized.hiddenIds).toContain("studio");
-    expect(normalized.hiddenIds).not.toContain("routines");
-    expect(normalized.hiddenIds).not.toContain("connectors");
+    expect(normalized.hiddenIds).toContain("routines");
+    expect(normalized.hiddenIds).toContain("connectors");
     expect(normalized.utilityIds).not.toContain("action-center");
   });
 
@@ -175,7 +187,7 @@ describe("primary navigation registry", () => {
     ]);
     expect(getPrimaryNavPlacement(fromLegacyDefault, "pulse")).toBe("primary");
     expect(getPrimaryNavPlacement(fromLegacyDefault, "routines")).toBe(
-      "primary",
+      "hidden",
     );
     expect(getPrimaryNavPlacement(fromLegacyDefault, "connectors")).toBe(
       "hidden",
@@ -245,7 +257,7 @@ describe("primary navigation registry", () => {
   });
 
   it("reorders items within and across zones", () => {
-    const swapped = reorderPrimaryNavItem(DEFAULT_PRIMARY_NAV_PREFERENCES, {
+    const swapped = reorderPrimaryNavItem(expanded, {
       sourceId: "dashboard",
       targetId: "library",
       position: "before",
@@ -287,11 +299,7 @@ describe("primary navigation registry", () => {
   });
 
   it("moves items by offset strictly within their current zone", () => {
-    const movedUp = movePrimaryNavItemByOffset(
-      DEFAULT_PRIMARY_NAV_PREFERENCES,
-      "dashboard",
-      -1,
-    );
+    const movedUp = movePrimaryNavItemByOffset(expanded, "dashboard", -1);
     expect(resolvePrimaryNavZones(movedUp, null).primaryItems).toEqual([
       "messages",
       "action-center",
@@ -304,13 +312,9 @@ describe("primary navigation registry", () => {
     ]);
 
     // Moving past zone edges is a no-op.
-    expect(
-      movePrimaryNavItemByOffset(
-        DEFAULT_PRIMARY_NAV_PREFERENCES,
-        "messages",
-        -1,
-      ),
-    ).toEqual(DEFAULT_PRIMARY_NAV_PREFERENCES);
+    expect(movePrimaryNavItemByOffset(expanded, "messages", -1)).toEqual(
+      expanded,
+    );
   });
 
   it("exposes a temporary active rail item when navigating to a hidden route", () => {

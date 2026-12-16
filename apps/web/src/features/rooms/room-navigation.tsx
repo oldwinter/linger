@@ -23,6 +23,7 @@ import {
   BookOpen01Icon,
   ChartRelationshipIcon,
   CrosshairIcon,
+  ComputerTerminal01Icon,
   KanbanIcon,
   LibrariesIcon,
   ListViewIcon,
@@ -53,6 +54,7 @@ import {
   writeSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
 import { workspaceSection } from "@/features/library/library-section";
+import { openTerminal } from "@/features/herdr-core/terminal-navigation";
 import { libraryMessages } from "@/features/library/library.messages";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
 import { useT } from "@/i18n/use-translation";
@@ -842,16 +844,25 @@ export function RoomNavigation({
   );
 
   const actionCenterInMore = navZones.hiddenItems.includes("action-center");
+  const terminalInMore =
+    coreModules.isEnabled("terminal-workspace") &&
+    !actionCenterSummary.activeTerminals.length;
   const moreMenuItems = useMemo<ActionMenuItem[]>(() => {
-    const items: ActionMenuItem[] = navZones.hiddenItems.map((id) => {
+    const items: ActionMenuItem[] = navZones.hiddenItems.map((id, index) => {
       const presentation = PRIMARY_NAV_PRESENTATION[id];
       const label = t(presentation.label);
+      // Group adjacent destinations without changing the saved order.
+      const previous = navZones.hiddenItems[index - 1];
+      const separatorBefore =
+        previous !== undefined &&
+        PRIMARY_NAV_PRESENTATION[previous].group !== presentation.group;
       if (id === "action-center") {
         const passiveDotTone =
           runningTasks.length > 0 ? "bg-app-success" : "bg-app-info";
         return {
           icon: <Icon icon={presentation.icon} size={16} />,
           label,
+          separatorBefore,
           onSelect: () => handleActionCenterRailClick(),
           trailing:
             actionCenterSummary.runningCount > 0 ? (
@@ -869,6 +880,7 @@ export function RoomNavigation({
       return {
         icon: <Icon icon={presentation.icon} size={16} />,
         label,
+        separatorBefore,
         onSelect: () => {
           if (id === "messages" && roomNavigationVisible) {
             if (actionCenterOpen) closeActionCenter();
@@ -890,6 +902,21 @@ export function RoomNavigation({
       };
     });
 
+    if (terminalInMore) {
+      items.push({
+        icon: <Icon icon={ComputerTerminal01Icon} size={16} />,
+        label: t(navigationMessages.terminal),
+        title: t(navigationMessages.terminalShortcut),
+        trailing: (
+          <kbd aria-hidden="true" className="text-xs text-app-muted">
+            Ctrl + `
+          </kbd>
+        ),
+        onSelect: () => openTerminal(),
+        separatorBefore:
+          items.length > 0 && navZones.hiddenItems.at(-1) !== "connectors",
+      });
+    }
     items.push({
       icon: <Icon icon={Settings01Icon} size={16} />,
       label: t(navigationMessages.customizeNavigation),
@@ -912,6 +939,7 @@ export function RoomNavigation({
     roomNavigationVisible,
     routeTargetFor,
     runningTasks.length,
+    terminalInMore,
     t,
   ]);
 

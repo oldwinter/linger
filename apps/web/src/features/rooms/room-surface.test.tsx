@@ -1966,10 +1966,16 @@ describe("RoomSurface command availability", () => {
     const runtime = surfaceRuntime();
     await renderRoomSurface("room-dm-codex", "", runtime);
 
+    fireEvent.click(
+      await screen.findByRole("button", { name: /More actions for/ }),
+    );
+    expect(
+      screen.queryByTestId("room-header-task-sidebar-toggle"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Open task sidebar" }),
+    );
     const toggle = await screen.findByTestId("room-header-task-sidebar-toggle");
-    expect(toggle).toHaveAttribute("aria-pressed", "false");
-
-    fireEvent.click(toggle);
     expect(await screen.findByTestId("agent-task-sidebar-panel")).toBeVisible();
     expect(toggle).toHaveAttribute("aria-pressed", "true");
     expect(

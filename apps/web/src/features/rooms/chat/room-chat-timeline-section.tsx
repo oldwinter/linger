@@ -66,6 +66,7 @@ const RoomActionReceiptCollector = lazy(async () => ({
 }));
 
 interface RoomChatTimelineSectionProps {
+  canStart: boolean;
   actions: RoomChatTimelineActions;
   data: RoomChatData;
   showHelperIntro: boolean;
@@ -74,6 +75,7 @@ interface RoomChatTimelineSectionProps {
 
 /** The scrolling Room timeline, including a linked Message outside it. */
 export function RoomChatTimelineSection({
+  canStart,
   actions,
   data,
   showHelperIntro,
@@ -370,7 +372,9 @@ export function RoomChatTimelineSection({
                 showHelperIntro ? actions.directAgentRegistration : undefined
               }
               members={emptyStateMembers}
-              onSelectStarterPrompt={onSelectStarterPrompt}
+              onSelectStarterPrompt={
+                canStart ? onSelectStarterPrompt : undefined
+              }
             />
           )
         }

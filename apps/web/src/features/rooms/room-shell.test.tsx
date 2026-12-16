@@ -1169,6 +1169,7 @@ describe("Room shell Tenant transition", () => {
     });
     expect(room).not.toBeInTheDocument();
     expect(screen.getByText("General section")).toBeVisible();
+    fireEvent.click(within(sidebar).getByRole("button", { name: "Devices" }));
     fireEvent.click(screen.getByRole("link", { name: "Computers" }));
     expect(
       screen.queryByRole("status", { name: /^Loading/ }),

@@ -15,10 +15,13 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
 import { applyTeamHubEventSignal } from "./event-sync";
+import { DEFAULT_PRIMARY_NAV_PREFERENCES } from "./primary-navigation/primary-nav-registry";
+import { writePrimaryNavPreferences } from "./primary-navigation/primary-nav-storage";
 import { RoomNavigation } from "./room-navigation";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 
-const DEFAULT_PRIMARY_NAV_LABELS = [
+const DEFAULT_PRIMARY_NAV_LABELS = ["Messages", "Library"];
+const EXPANDED_LABELS = [
   "Messages",
   "Library",
   "Pulse",
@@ -588,6 +591,10 @@ describe("Room navigation", () => {
   it("draws a Hugeicons glyph for every product rail destination", async () => {
     const fixture = await navigationFixture();
 
+    writePrimaryNavPreferences(undefined, {
+      ...DEFAULT_PRIMARY_NAV_PREFERENCES,
+      hiddenIds: ["briefing", "studio"],
+    });
     renderNavigation(
       fixture,
       new QueryClient(),
@@ -600,7 +607,7 @@ describe("Room navigation", () => {
         screen.getByRole("navigation", { name: "Primary navigation" }),
       ).getAllByRole("link"),
     ).toHaveLength(7);
-    for (const label of DEFAULT_PRIMARY_NAV_LABELS) {
+    for (const label of EXPANDED_LABELS) {
       const link = screen.getByRole("link", { name: label });
       expect(link).toHaveAttribute("title", label);
       expect(link.querySelector("svg.room-rail-glyph")).not.toBeNull();
@@ -609,6 +616,7 @@ describe("Room navigation", () => {
       screen.getByRole("navigation", { name: "Primary navigation" }),
     ).getByRole("button", { name: "More" });
     expect(moreTrigger.querySelector("svg.room-rail-glyph")).not.toBeNull();
+    window.localStorage.clear();
   });
 
   it("renders every primary rail glyph as a direct child of .room-rail-link so Terminal aligns with sibling stops", async () => {
@@ -616,6 +624,10 @@ describe("Room navigation", () => {
     const primaryNavTest = () =>
       screen.getByRole("navigation", { name: "Primary navigation" });
 
+    writePrimaryNavPreferences(undefined, {
+      ...DEFAULT_PRIMARY_NAV_PREFERENCES,
+      hiddenIds: ["briefing", "studio"],
+    });
     renderNavigation(
       fixture,
       new QueryClient(),
@@ -623,6 +635,7 @@ describe("Room navigation", () => {
       undefined,
     );
 
+    fireEvent.keyDown(window, { ctrlKey: true, key: "`", code: "Backquote" });
     const railLinks = primaryNavTest().querySelectorAll(
       ".primary-navigation-items .room-rail-link",
     );
@@ -644,6 +657,7 @@ describe("Room navigation", () => {
     });
     expect(terminalBtn).toHaveAttribute("data-rail-item", "terminal");
     expect(terminalBtn).toHaveClass("relative");
+    window.localStorage.clear();
     expect(
       Array.from(terminalBtn.children).some(
         (child) => child.tagName.toLowerCase() === "svg",
@@ -686,6 +700,9 @@ describe("Room navigation", () => {
       "href",
       `/t/${fixture.tenant.id}/library`,
     );
+    expect(screen.queryByRole("link", { name: "Wiki" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Wiki" }));
     expect(screen.getByRole("link", { name: "Wiki" })).toHaveAttribute(
       "href",
       `/t/${fixture.tenant.id}/library/wiki`,
@@ -798,9 +815,7 @@ describe("Room navigation", () => {
         ).not.toHaveAttribute("aria-current");
       }
       if (activeLabel === "Library") {
-        expect(screen.getByRole("link", { name: "Wiki" })).not.toHaveAttribute(
-          "aria-current",
-        );
+        expect(screen.queryByRole("link", { name: "Wiki" })).toBeNull();
       }
     },
   );
@@ -823,9 +838,7 @@ describe("Room navigation", () => {
         "aria-current",
         "page",
       );
-      expect(screen.getByRole("link", { name: "Wiki" })).not.toHaveAttribute(
-        "aria-current",
-      );
+      expect(screen.queryByRole("link", { name: "Wiki" })).toBeNull();
 
       const toggle = screen.getByTestId("secondary-sidebar-toggle");
       expect(toggle).toHaveAttribute("data-sidebar-module", "library");
@@ -847,6 +860,8 @@ describe("Room navigation", () => {
 
     renderNavigation(fixture, new QueryClient());
 
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Tasks" }));
     const dashboardLink = screen.getByRole("link", { name: "Tasks" });
     expect(dashboardLink).toHaveAttribute(
       "href",
@@ -1239,9 +1254,7 @@ describe("Room navigation", () => {
           within(primary).getByRole("link", { name: "Library" }),
         ).toHaveAttribute("aria-current", "page"),
       );
-      expect(
-        within(primary).getByRole("link", { name: "Wiki" }),
-      ).not.toHaveAttribute("aria-current", "page");
+      expect(within(primary).queryByRole("link", { name: "Wiki" })).toBeNull();
     },
   );
 
@@ -1266,14 +1279,17 @@ describe("Room navigation", () => {
     fireEvent.click(within(primary).getByRole("button", { name: "More" }));
     const moreMenu = screen.getByRole("menu", { name: "More" });
     expect(
+      within(moreMenu).getByRole("menuitem", { name: "Terminal" }),
+    ).toBeVisible();
+    expect(
       within(moreMenu).getByRole("menuitem", { name: "Bot FM & Briefing" }),
     ).toBeVisible();
     expect(
       within(moreMenu).getByRole("menuitem", { name: "Live Studio" }),
     ).toBeVisible();
     expect(
-      within(moreMenu).queryByRole("menuitem", { name: "Connectors" }),
-    ).toBeNull();
+      within(moreMenu).getByRole("menuitem", { name: "Connectors" }),
+    ).toBeVisible();
 
     // Navigating to a hidden route temporarily pins an active pill in the rail.
     fireEvent.click(
@@ -1292,14 +1308,16 @@ describe("Room navigation", () => {
     );
 
     // Context menu hides a non-core destination from Main into More.
-    fireEvent.contextMenu(within(primary).getByRole("link", { name: "Wiki" }));
+    fireEvent.contextMenu(
+      within(primary).getByRole("link", { name: "Library" }),
+    );
     const contextMenu = screen.getByRole("menu", {
-      name: "Wiki navigation actions",
+      name: "Library navigation actions",
     });
     fireEvent.click(
       within(contextMenu).getByRole("menuitem", { name: "Hide in More" }),
     );
-    expect(within(primary).queryByRole("link", { name: "Wiki" })).toBeNull();
+    expect(within(primary).queryByRole("link", { name: "Library" })).toBeNull();
 
     // Customizer dialog pins Live Studio to Main, moves Action Center into More,
     // keeps Messages locked visible, and resets back to default.
@@ -1359,16 +1377,7 @@ describe("Room navigation", () => {
       within(primary)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual([
-      "Messages",
-      "Library",
-      "Pulse",
-      "Wiki",
-      "Tasks",
-      "Automations",
-      "Connectors",
-      "Live Studio",
-    ]);
+    ).toEqual(["Messages", "Library", "Live Studio"]);
     window.localStorage.clear();
   });
 

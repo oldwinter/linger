@@ -1223,6 +1223,11 @@ function RoomHeader({
   const simple = isChatView && mode?.simple;
   const activity = useRoomActivity(tenantId, true);
   const { runningRoomIds } = activity;
+  const [taskShortcutRoom, setTaskShortcutRoom] = useState<string>();
+  const showTaskShortcut =
+    taskPanelOpen ||
+    runningRoomIds.includes(roomId) ||
+    taskShortcutRoom === roomId;
   const archiveRoom = useRoomArchive(tenantId, { showErrorToast: true });
   const t = useT();
   const isDirectRoom = room.kind === "direct";
@@ -1441,7 +1446,7 @@ function RoomHeader({
           compact ? "gap-1" : "gap-3",
         )}
       >
-        {!simple && showHeaderSideChatButton ? (
+        {!simple && !compact && showHeaderSideChatButton ? (
           <SideChatHeaderButton
             compact={compact}
             creating={creatingSideChat}
@@ -1498,30 +1503,34 @@ function RoomHeader({
               roomName={room.name}
               tenantId={tenantId}
             />
-            <Button
-              aria-label={t(
-                taskPanelOpen
-                  ? roomSurfaceMessages.hideTaskPanel
-                  : roomSurfaceMessages.showTaskPanel,
-              )}
-              aria-pressed={taskPanelOpen}
-              className={cn(
-                "!rounded-lg border-0",
-                taskPanelOpen ? "bg-accent text-foreground" : "text-app-muted",
-              )}
-              data-testid="room-header-task-sidebar-toggle"
-              data-voice-close={taskPanelOpen ? "true" : undefined}
-              onClick={onToggleTaskPanel}
-              size="compactIcon"
-              title={t(
-                taskPanelOpen
-                  ? roomSurfaceMessages.hideTaskPanel
-                  : roomSurfaceMessages.showTaskPanel,
-              )}
-              tone="ghost"
-            >
-              <Icon className="shrink-0" icon={CheckListIcon} size={16} />
-            </Button>
+            {showTaskShortcut && (
+              <Button
+                aria-label={t(
+                  taskPanelOpen
+                    ? roomSurfaceMessages.hideTaskPanel
+                    : roomSurfaceMessages.showTaskPanel,
+                )}
+                aria-pressed={taskPanelOpen}
+                className={cn(
+                  "!rounded-lg border-0",
+                  taskPanelOpen
+                    ? "bg-accent text-foreground"
+                    : "text-app-muted",
+                )}
+                data-testid="room-header-task-sidebar-toggle"
+                data-voice-close={taskPanelOpen ? "true" : undefined}
+                onClick={onToggleTaskPanel}
+                size="compactIcon"
+                title={t(
+                  taskPanelOpen
+                    ? roomSurfaceMessages.hideTaskPanel
+                    : roomSurfaceMessages.showTaskPanel,
+                )}
+                tone="ghost"
+              >
+                <Icon className="shrink-0" icon={CheckListIcon} size={16} />
+              </Button>
+            )}
           </>
         )}
         {!simple && !compact && canDeleteDeletedAgentRoom ? (
@@ -1558,6 +1567,15 @@ function RoomHeader({
         {simple ? <OnboardingLxChecklistPill /> : null}
         <RoomHeaderMenu
           actions={[
+            ...(compact && !simple && showHeaderSideChatButton
+              ? [
+                  {
+                    disabled: creatingSideChat,
+                    label: t(sideChatMessages.newSideChatAria),
+                    onSelect: onCreateSideChat,
+                  },
+                ]
+              : []),
             ...(simple || compact
               ? [
                   {
@@ -1569,6 +1587,17 @@ function RoomHeader({
                 ]
               : []),
             ...roomActions,
+            ...(!simple && !showTaskShortcut
+              ? [
+                  {
+                    label: t(roomSurfaceMessages.showTaskPanel),
+                    onSelect: () => {
+                      setTaskShortcutRoom(roomId);
+                      onToggleTaskPanel();
+                    },
+                  },
+                ]
+              : []),
             ...helperMenuActions.editActions,
             ...archivedSideChatsMenuAction,
             ...helperMenuActions.lifecycleActions,

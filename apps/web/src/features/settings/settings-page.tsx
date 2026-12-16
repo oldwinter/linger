@@ -1,5 +1,6 @@
 import {
   Activity01Icon,
+  ArrowRight01Icon,
   AiBrain01Icon,
   AiChipIcon,
   BeakerIcon,
@@ -29,6 +30,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type KeyboardEventHandler,
 } from "react";
 import { NavLink, Outlet, useLocation, useParams } from "react-router";
 
@@ -38,7 +40,7 @@ import {
   useSecondaryNavigationWidth,
   useSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
-import { useCoreModuleEnabled } from "@/features/core-modules";
+import { useCoreModuleEnabled, useCoreModules } from "@/features/core-modules";
 import {
   canViewEnterpriseConsole,
   enterpriseStatusQueryOptions,
@@ -50,6 +52,7 @@ import {
   SimpleSettingsReturnBar,
 } from "@/features/onboarding-lx/simple-settings-guard";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
+import { networkMessages } from "@/features/system-monitor/network-activity.messages";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -100,7 +103,14 @@ const ROUTES_WITH_OWN_MAIN = new Set([
 
 /** Settings is a page in the Space shell: its own grouped sections beside the rail. */
 export function SettingsLayout() {
-  const { hash, pathname } = useLocation();
+  const { hash, pathname, search, key } = useLocation();
+  const [filter, setFilter] = useState("");
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const filterRef = useRef<HTMLInputElement>(null);
+  const term = filter.trim().toLocaleLowerCase();
+  useEffect(() => {
+    setFilter("");
+  }, [key]);
   const tenantId = useParams().tenantId;
   const { client } = useTeamHubRuntime();
   const t = useT();
@@ -157,7 +167,7 @@ export function SettingsLayout() {
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [pathname, syncNavScrollFade]);
+  }, [pathname, search, term, syncNavScrollFade]);
 
   useEffect(() => {
     const nav = navRef.current;
@@ -174,7 +184,7 @@ export function SettingsLayout() {
       observer?.disconnect();
       window.removeEventListener("resize", syncNavScrollFade);
     };
-  }, [syncNavScrollFade]);
+  }, [syncNavScrollFade, expanded]);
 
   useEffect(() => {
     if (hasUnifiedToggle) return;
@@ -204,6 +214,7 @@ export function SettingsLayout() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasUnifiedToggle, pathname, setSidebarCollapsed, sidebarCollapsed]);
 
+  const { isJumpPlaceVisible } = useCoreModules();
   const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const phones = useQuery({
     ...pairedPhonesQueryOptions(client),
@@ -225,6 +236,9 @@ export function SettingsLayout() {
   >(null);
   const expertSettingsExpanded =
     expertSettingsPreference ?? onNonEssentialSegment;
+  useEffect(() => {
+    setExpertSettingsPreference(null);
+  }, [sectionSegment]);
   const showCompactSimpleNav = isSimpleMode && !expertSettingsExpanded;
 
   const enterpriseStatus = useQuery({
@@ -247,84 +261,12 @@ export function SettingsLayout() {
     readonly to: string;
   }
 
-  const accountWorkspaceItems: readonly SettingsNavItem[] = [
+  const common: SettingsNavItem[] = [
     {
       icon: <Icon icon={UserIcon} size={14} />,
       label: t(settingsMessages.general),
       to: "general",
     },
-    {
-      icon: <Icon icon={Idea01Icon} size={14} />,
-      label: t(settingsMessages.myRules),
-      to: "my-rules",
-    },
-    {
-      icon: <Icon icon={SparklesIcon} size={14} />,
-      label: t(settingsMessages.skills),
-      to: "skills",
-    },
-    {
-      icon: <Icon icon={KeyboardIcon} size={14} />,
-      label: t(settingsMessages.shortcuts),
-      to: "shortcuts",
-    },
-    {
-      icon: <Icon icon={DatabaseSync01Icon} size={14} />,
-      label: t(settingsMessages.dataMigration),
-      to: "data",
-    },
-    {
-      icon: <Icon icon={Clock01Icon} size={14} />,
-      label: t(settingsMessages.recovery),
-      to: "recovery",
-    },
-    {
-      icon: <Icon icon={Layers01Icon} size={14} />,
-      label: t(settingsMessages.modules),
-      to: "modules",
-    },
-    {
-      icon: <Icon icon={CloudIcon} size={14} />,
-      label: t(settingsMessages.companion),
-      to: "companion",
-    },
-    {
-      icon: <Icon icon={UserGroupIcon} size={14} />,
-      label: t(settingsMessages.trustNetwork),
-      to: "trust-network",
-    },
-    {
-      icon: <Icon icon={Building03Icon} size={14} />,
-      label: t(settingsMessages.teamBots),
-      to: "team-bots",
-    },
-  ];
-
-  const devicesItems: readonly SettingsNavItem[] = [
-    {
-      icon: <Icon icon={LaptopIcon} size={14} />,
-      label: t(settingsMessages.computers),
-      to: "computers",
-    },
-    {
-      count: phoneCount,
-      icon: <Icon icon={SmartPhone01Icon} size={14} />,
-      label: t(settingsMessages.phones),
-      to: "phones",
-    },
-    {
-      icon: <Icon icon={BubbleChatIcon} size={14} />,
-      label: t(settingsMessages.channels),
-      to: "channels",
-    },
-    {
-      icon: <Icon icon={Activity01Icon} size={14} />,
-      label: t(settingsMessages.system),
-      to: "system",
-    },
-  ];
-
-  const aiAndVoiceItems: readonly SettingsNavItem[] = [
     {
       icon: <Icon icon={AiChipIcon} size={14} />,
       label: t(settingsMessages.models),
@@ -332,14 +274,9 @@ export function SettingsLayout() {
       to: "models",
     },
     {
-      icon: <Icon icon={AiBrain01Icon} size={14} />,
-      label: t(settingsMessages.systemModels),
-      to: "system-models",
-    },
-    {
-      icon: <Icon icon={Mic01Icon} size={14} />,
-      label: t(settingsMessages.voice),
-      to: "voice",
+      icon: <Icon icon={Activity01Icon} size={14} />,
+      label: t(settingsMessages.system),
+      to: "system",
     },
     {
       icon: <Icon icon={Shield01Icon} size={14} />,
@@ -347,12 +284,124 @@ export function SettingsLayout() {
       to: "privacy-router",
     },
     {
-      icon: <Icon icon={BookOpen01Icon} size={14} />,
-      label: t(settingsMessages.knowledgeVaults),
-      to: "knowledge-vaults",
+      icon: <Icon icon={KeyboardIcon} size={14} />,
+      label: t(settingsMessages.shortcuts),
+      to: "shortcuts",
     },
   ];
-
+  const groups: { id: string; label: string; items: SettingsNavItem[] }[] = [
+    {
+      id: "workspace",
+      label: t(settingsMessages.groupAccountWorkspace),
+      items: [
+        {
+          icon: <Icon icon={Idea01Icon} size={14} />,
+          label: t(settingsMessages.myRules),
+          to: "my-rules",
+        },
+        {
+          icon: <Icon icon={SparklesIcon} size={14} />,
+          label: t(settingsMessages.skills),
+          to: "skills",
+        },
+        {
+          icon: <Icon icon={Building03Icon} size={14} />,
+          label: t(settingsMessages.teamBots),
+          to: "team-bots",
+        },
+      ],
+    },
+    {
+      id: "devices",
+      label: t(settingsMessages.groupDevices),
+      items: [
+        {
+          icon: <Icon icon={LaptopIcon} size={14} />,
+          label: t(settingsMessages.computers),
+          to: "computers",
+        },
+        {
+          count: phoneCount,
+          icon: <Icon icon={SmartPhone01Icon} size={14} />,
+          label: t(settingsMessages.phones),
+          to: "phones",
+        },
+        {
+          icon: <Icon icon={BubbleChatIcon} size={14} />,
+          label: t(settingsMessages.channels),
+          to: "channels",
+        },
+        {
+          icon: <Icon icon={CloudIcon} size={14} />,
+          label: t(settingsMessages.companion),
+          to: "companion",
+        },
+        {
+          icon: <Icon icon={UserGroupIcon} size={14} />,
+          label: t(settingsMessages.trustNetwork),
+          to: "trust-network",
+        },
+      ],
+    },
+    {
+      id: "ai",
+      label: t(settingsMessages.groupAiAndVoice),
+      items: [
+        {
+          icon: <Icon icon={AiBrain01Icon} size={14} />,
+          label: t(settingsMessages.systemModels),
+          to: "system-models",
+        },
+        {
+          icon: <Icon icon={Mic01Icon} size={14} />,
+          label: t(settingsMessages.voice),
+          to: "voice",
+        },
+        {
+          icon: <Icon icon={BookOpen01Icon} size={14} />,
+          label: t(settingsMessages.knowledgeVaults),
+          to: "knowledge-vaults",
+        },
+      ],
+    },
+    {
+      id: "data",
+      label: t(settingsMessages.groupData),
+      items: [
+        {
+          icon: <Icon icon={DatabaseSync01Icon} size={14} />,
+          label: t(settingsMessages.dataMigration),
+          to: "data",
+        },
+        {
+          icon: <Icon icon={Clock01Icon} size={14} />,
+          label: t(settingsMessages.recovery),
+          to: "recovery",
+        },
+      ],
+    },
+    {
+      id: "app",
+      label: t(settingsMessages.groupApp),
+      items: [
+        {
+          icon: <Icon icon={Layers01Icon} size={14} />,
+          label: t(settingsMessages.modules),
+          to: "modules",
+        },
+        {
+          icon: <Icon icon={BeakerIcon} size={14} />,
+          label: t(settingsMessages.labs),
+          to: "labs",
+        },
+        {
+          icon: <Icon icon={InformationCircleIcon} size={14} />,
+          label: t(settingsMessages.about),
+          to: "about",
+        },
+      ],
+    },
+  ];
   const enterpriseItems: readonly SettingsNavItem[] = showEnterpriseNav
     ? [
         {
@@ -363,40 +412,52 @@ export function SettingsLayout() {
       ]
     : [];
 
-  const footerItems: readonly SettingsNavItem[] = [
-    {
-      icon: <Icon icon={BeakerIcon} size={14} />,
-      label: t(settingsMessages.labs),
-      to: "labs",
-    },
-    {
-      icon: <Icon icon={InformationCircleIcon} size={14} />,
-      label: t(settingsMessages.about),
-      to: "about",
-    },
-  ];
-
-  const filterSimpleDuplicates = (items: readonly SettingsNavItem[]) =>
-    isSimpleMode
-      ? items.filter((item) => !SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to))
-      : items;
-
-  const visibleAccountWorkspaceItems = filterSimpleDuplicates(
-    accountWorkspaceItems,
-  );
-  const visibleDevicesItems = filterSimpleDuplicates(devicesItems);
-  const visibleAiAndVoiceItems = filterSimpleDuplicates(aiAndVoiceItems);
-  const visibleFooterItems = filterSimpleDuplicates(footerItems);
+  const visible = (item: SettingsNavItem) => isJumpPlaceVisible(item.to);
+  const items = [
+    ...common,
+    ...groups.flatMap((group) => group.items),
+    ...enterpriseItems,
+  ].filter(visible);
+  const additional = (item: SettingsNavItem) =>
+    visible(item) &&
+    !(isSimpleMode && SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS.has(item.to));
   const activeNonEssentialItem = onNonEssentialSegment
-    ? [
-        ...visibleAccountWorkspaceItems,
-        ...visibleDevicesItems,
-        ...visibleAiAndVoiceItems,
-        ...enterpriseItems,
-        ...visibleFooterItems,
-      ].find((item) => item.to === sectionSegment)
+    ? items.find((item) => item.to === sectionSegment)
     : undefined;
-
+  const results = term
+    ? [
+        ...items,
+        {
+          to: "system?tab=network",
+          label: t(networkMessages.title),
+          icon: <Icon icon={Activity01Icon} size={14} />,
+        },
+      ].filter((item) => item.label.toLocaleLowerCase().includes(term))
+    : [];
+  const onNavKeyDown: KeyboardEventHandler<HTMLElement> = (event) => {
+    if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+    if (term) {
+      event.preventDefault();
+      event.stopPropagation();
+      setFilter("");
+      filterRef.current?.focus();
+      return;
+    }
+    const trigger = event.currentTarget
+      .closest("[data-settings-group]")
+      ?.querySelector<HTMLButtonElement>(
+        "button[aria-expanded=true]:not([aria-disabled=true])",
+      );
+    if (trigger) {
+      event.preventDefault();
+      event.stopPropagation();
+      trigger.click();
+      trigger.focus();
+    }
+  };
+  const link = (item: SettingsNavItem) => (
+    <SettingsLink onKeyDown={onNavKeyDown} key={item.to} {...item} />
+  );
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <SimpleSettingsReturnBar tenantId={tenantId} />
@@ -415,136 +476,124 @@ export function SettingsLayout() {
               {t(settingsMessages.title)}
             </p>
           </div>
+          <input
+            ref={filterRef}
+            type="search"
+            value={filter}
+            aria-label={t(settingsMessages.search)}
+            placeholder={t(settingsMessages.search)}
+            onChange={(event) => setFilter(event.target.value)}
+            onKeyDown={(event) => {
+              if (
+                event.key === "Escape" &&
+                filter &&
+                !event.nativeEvent.isComposing
+              ) {
+                event.preventDefault();
+                event.stopPropagation();
+                setFilter("");
+              }
+            }}
+            className="h-9 w-24 shrink-0 rounded-lg border border-border bg-background px-2 text-sm text-app-ink focus-visible:ring-2 focus-visible:ring-ring md:mb-2 md:w-full"
+          />
           <nav
             aria-label={t(settingsMessages.sections)}
             className={cn(
-              "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-3.5 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:scroll-pb-6 md:pb-4",
+              "workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scroll-px-6 pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-1 md:overflow-x-visible md:overflow-y-auto md:scroll-px-0 md:scroll-pb-6 md:pb-4",
               NAV_SCROLL_FADE_CLASS[navScrollFade],
             )}
             data-scroll-fade={navScrollFade}
             onScroll={syncNavScrollFade}
             ref={navRef}
           >
-            {showCompactSimpleNav ? (
-              <>
-                <SimpleSettingsEssentialsNav
-                  expanded={false}
-                  onToggleExpanded={() => setExpertSettingsPreference(true)}
-                  phoneCount={phoneCount}
-                />
-                {activeNonEssentialItem ? (
-                  <div
-                    className="contents md:flex md:flex-col md:gap-0.5"
-                    data-testid="simple-settings-active-expert-item"
-                  >
-                    <SettingsLink
-                      count={activeNonEssentialItem.count}
-                      icon={activeNonEssentialItem.icon}
-                      label={activeNonEssentialItem.label}
-                      statusDot={activeNonEssentialItem.statusDot}
-                      to={activeNonEssentialItem.to}
-                    />
-                  </div>
-                ) : null}
-              </>
+            {term ? (
+              results.length ? (
+                results.map(link)
+              ) : (
+                <span role="status" className="p-2 text-sm text-app-muted">
+                  {t(settingsMessages.noResults)}
+                </span>
+              )
             ) : (
               <>
-                {isSimpleMode ? (
+                {isSimpleMode && (
                   <SimpleSettingsEssentialsNav
-                    expanded
-                    onToggleExpanded={() => setExpertSettingsPreference(false)}
+                    expanded={expertSettingsExpanded}
+                    onToggleExpanded={() =>
+                      setExpertSettingsPreference(!expertSettingsExpanded)
+                    }
                     phoneCount={phoneCount}
                   />
-                ) : null}
-                {visibleAccountWorkspaceItems.length > 0 ? (
-                  <div className="contents md:flex md:flex-col md:gap-0.5">
-                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-                      {t(settingsMessages.groupAccountWorkspace)}
+                )}
+                {showCompactSimpleNav ? (
+                  activeNonEssentialItem && (
+                    <div
+                      className="contents"
+                      data-testid="simple-settings-active-expert-item"
+                    >
+                      {link(activeNonEssentialItem)}
                     </div>
-                    {visibleAccountWorkspaceItems.map((item) => (
-                      <SettingsLink
-                        count={item.count}
-                        icon={item.icon}
-                        key={item.to}
-                        label={item.label}
-                        statusDot={item.statusDot}
-                        to={item.to}
-                      />
-                    ))}
-                  </div>
-                ) : null}
-
-                {visibleDevicesItems.length > 0 ? (
-                  <div className="contents md:flex md:flex-col md:gap-0.5">
-                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-                      {t(settingsMessages.groupDevices)}
+                  )
+                ) : (
+                  <>
+                    <div className="contents md:flex md:flex-col md:gap-0.5 md:border-b md:border-border md:pb-2">
+                      {common.filter(additional).map(link)}
                     </div>
-                    {visibleDevicesItems.map((item) => (
-                      <SettingsLink
-                        count={item.count}
-                        icon={item.icon}
-                        key={item.to}
-                        label={item.label}
-                        statusDot={item.statusDot}
-                        to={item.to}
-                      />
-                    ))}
-                  </div>
-                ) : null}
-
-                {visibleAiAndVoiceItems.length > 0 ? (
-                  <div className="contents md:flex md:flex-col md:gap-0.5">
-                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-                      {t(settingsMessages.groupAiAndVoice)}
-                    </div>
-                    {visibleAiAndVoiceItems.map((item) => (
-                      <SettingsLink
-                        count={item.count}
-                        icon={item.icon}
-                        key={item.to}
-                        label={item.label}
-                        statusDot={item.statusDot}
-                        to={item.to}
-                      />
-                    ))}
-                  </div>
-                ) : null}
-
-                {enterpriseItems.length > 0 ? (
-                  <div
-                    className="contents md:flex md:flex-col md:gap-0.5"
-                    data-settings-enterprise-group="true"
-                  >
-                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
-                      {t(settingsMessages.groupEnterprise)}
-                    </div>
-                    {enterpriseItems.map((item) => (
-                      <SettingsLink
-                        count={item.count}
-                        icon={item.icon}
-                        key={item.to}
-                        label={item.label}
-                        statusDot={item.statusDot}
-                        to={item.to}
-                      />
-                    ))}
-                  </div>
-                ) : null}
-
-                {visibleFooterItems.length > 0 ? (
-                  <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
-                    {visibleFooterItems.map((item) => (
-                      <SettingsLink
-                        count={item.count}
-                        icon={item.icon}
-                        key={item.to}
-                        label={item.label}
-                        statusDot={item.statusDot}
-                        to={item.to}
-                      />
-                    ))}
-                  </div>
-                ) : null}
+                    {groups.map((group) => {
+                      const children = group.items.filter(additional);
+                      if (!children.length) return null;
+                      const active = children.some(
+                        (item) => item.to === sectionSegment,
+                      );
+                      const open = active || expanded[group.id] === true;
+                      return (
+                        <div
+                          key={group.id}
+                          data-settings-group={group.id}
+                          className="contents md:flex md:flex-col md:gap-0.5"
+                        >
+                          <button
+                            type="button"
+                            onKeyDown={onNavKeyDown}
+                            aria-expanded={open}
+                            aria-disabled={active || undefined}
+                            className="flex min-h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-left text-[13px] font-medium text-app-muted hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring md:whitespace-normal"
+                            onClick={() => {
+                              if (!active)
+                                setExpanded((prev) => ({
+                                  ...prev,
+                                  [group.id]: !open,
+                                }));
+                            }}
+                          >
+                            <Icon
+                              icon={ArrowRight01Icon}
+                              size={14}
+                              className={cn("shrink-0", open && "rotate-90")}
+                            />
+                            {group.label}
+                          </button>
+                          {open && (
+                            <div className="contents md:flex md:flex-col md:gap-0.5 md:pl-3">
+                              {children.map(link)}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {enterpriseItems.length > 0 && (
+                      <div
+                        data-settings-enterprise-group="true"
+                        className="contents md:flex md:flex-col"
+                      >
+                        <div className="hidden px-2 text-xs text-app-muted md:block">
+                          {t(settingsMessages.groupEnterprise)}
+                        </div>
+                        {enterpriseItems.map(link)}
+                      </div>
+                    )}
+                  </>
+                )}
               </>
             )}
           </nav>
@@ -605,12 +654,14 @@ function SettingsSectionLoading({ computers }: { computers: boolean }) {
 }
 
 function SettingsLink({
+  onKeyDown,
   count,
   icon,
   label,
   statusDot,
   to,
 }: {
+  onKeyDown: KeyboardEventHandler<HTMLElement>;
   count?: number;
   icon: ReactNode;
   label: string;
@@ -619,6 +670,7 @@ function SettingsLink({
 }) {
   return (
     <NavLink
+      onKeyDown={onKeyDown}
       className={({ isActive }) =>
         `flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-[13px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none md:gap-2 md:px-2 md:text-sm ${
           isActive

@@ -210,6 +210,7 @@ export function ComposerTools({ attach }: { attach: () => void }) {
 }
 
 export function useModeMenu() {
+  const teachTask = useOptionalTeachTask();
   const t = useT();
   const mode = useInterfaceMode();
   const onboarding = useOptionalOnboardingLx();
@@ -264,6 +265,12 @@ export function useModeMenu() {
           ? []
           : [{ label: t(m.preview), onSelect: () => mode.explore() }]),
       );
+    }
+    if (teachTask && !mode.simple) {
+      items.push({
+        label: t(teachTaskEntryMessages.actionLabel),
+        onSelect: () => teachTask.openStudio({ entry: "composer_menu" }),
+      });
     }
     if (onboarding) {
       if (companionMeshEnabled) {

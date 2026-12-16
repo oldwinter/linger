@@ -203,14 +203,14 @@ private val BottomTabs = listOf(
 
 @Composable
 private fun visibleTabs(active: RootTab): List<BottomTabSpec> {
-    if (LocalModes.current?.session?.simple != true) return BottomTabs
-    val destinations = visibleDestinations(simple = true, active)
+    val simple = LocalModes.current?.session?.simple ?: return BottomTabs
+    val destinations = visibleDestinations(simple, active)
     return BottomTabs.filter { it.tab in destinations }
-        .map { if (it.tab == RootTab.ROOMS) it.copy(labelRes = R.string.mode_chats) else it }
+        .map { if (simple && it.tab == RootTab.ROOMS) it.copy(labelRes = R.string.mode_chats) else it }
 }
 
 /**
- * Locked Hybrid v2 calm flush 5-tab hairline bottom bar with an animated 3.6dp active dot,
+ * Locked Hybrid v2 calm flush hairline bottom bar with an animated 3.6dp active dot,
  * haptic tick on tab switch, and quiet non-occluding semantic indicator pips.
  */
 @Composable

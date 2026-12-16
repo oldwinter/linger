@@ -215,12 +215,17 @@ class InterfaceModeTest {
     }
 
     @Test
-    fun simpleKeepsCurrentToolReachableAndExpertRestoresAllTabs() {
+    fun keepsCurrentToolReachableWithoutPinningWorkAfterLeaving() {
         assertEquals(listOf(RootTab.ROOMS, RootTab.MORE), visibleDestinations(true, RootTab.ROOMS))
         RootTab.entries.forEach { active ->
             val simple = visibleDestinations(true, active)
             assertTrue(active in simple && RootTab.ROOMS in simple && RootTab.MORE in simple)
-            assertEquals(RootTab.entries, visibleDestinations(false, active))
+            val expert = visibleDestinations(false, active)
+            assertEquals(
+                if (active == RootTab.WORK) RootTab.entries.toList()
+                else listOf(RootTab.ROOMS, RootTab.LIVE, RootTab.LIBRARY, RootTab.MORE),
+                expert,
+            )
         }
     }
 }

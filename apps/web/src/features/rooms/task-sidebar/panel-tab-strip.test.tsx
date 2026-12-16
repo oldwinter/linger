@@ -437,6 +437,10 @@ describe("PanelTabStrip", () => {
       />,
     );
     expect(screen.getByRole("button", { name: "Files" })).toBeVisible();
+    const more = screen.getByText("More views");
+    expect(more.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(more);
+    expect(more.closest("details")).toHaveAttribute("open");
     expect(screen.getByRole("button", { name: "Automations" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Collaboration" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Terminals" })).toBeVisible();
