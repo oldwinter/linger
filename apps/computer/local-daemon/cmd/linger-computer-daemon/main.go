@@ -34,6 +34,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/webaccess"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -285,10 +286,15 @@ func run(args []string) (resultErr error) {
 	currentProviderEnvironment := func() map[string]string {
 		return agentRuntimeEnvironment(baseProviderEnvironment, localModelsStateDir)
 	}
-	// A load or unload changes Pi's model list: the library asks for a
-	// full Runtime discovery.
+	// Coalesce changes to Pi's model list into a full Runtime discovery.
 	runtimeRefresh := make(chan struct{}, 1)
 	runtimeRefreshTarget := make(chan string, 8)
+	requestRuntimeRefresh := func() {
+		select {
+		case runtimeRefresh <- struct{}{}:
+		default:
+		}
+	}
 	var localDaemon *daemon.Daemon
 	var controller *controlController
 	var localModelsTool *localmodels.Tool
@@ -346,19 +352,9 @@ func run(args []string) (resultErr error) {
 		WithPiSettingsSync:       withPiSettingsSync,
 		// The library publishes only from Act and Refresh, which the Daemon
 		// calls once it runs.
-		Publish: func(snapshot wire.LocalModelsSnapshot) { localDaemon.PublishLocalModels(snapshot) },
-		RuntimeChanged: func() {
-			select {
-			case runtimeRefresh <- struct{}{}:
-			default:
-			}
-		},
-		CatalogChanged: func() {
-			select {
-			case runtimeRefresh <- struct{}{}:
-			default:
-			}
-		},
+		Publish:        func(snapshot wire.LocalModelsSnapshot) { localDaemon.PublishLocalModels(snapshot) },
+		RuntimeChanged: requestRuntimeRefresh,
+		CatalogChanged: requestRuntimeRefresh,
 		OnModelUnloaded: func(modelID string) {
 			if fn := onLocalModelUnloaded.Load(); fn != nil {
 				(*fn)(modelID)
@@ -543,11 +539,20 @@ func run(args []string) (resultErr error) {
 		return localDaemon != nil && localDaemon.WindowsGitBashActive()
 	}
 	sharedWorktrees := daemon.NewSharedWorktreeManager(computer.StateDirectory)
+	webAccessBridge, err := webaccess.StartBridge(webaccess.BridgeOptions{
+		StateDirectory: computer.StateDirectory,
+		Environment:    providerEnvironment,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, webAccessBridge.Close()) }()
 	resolver := lingercontext.ExecutionResolver{
 		ServiceCommand:        serviceCommand,
 		TeamHubCLIBin:         teamhubBin,
 		TeamHubCLINodePath:    teamhubCLINodePath,
 		ToolsNodePath:         toolsNodePath,
+		WebAccessConfigPath:   webAccessBridge.ConfigPath(),
 		HostEnvironmentGuide:  hostEnvironmentGuide(runtime.GOOS),
 		WindowsGitBashEnabled: windowsGitBashEnabled,
 		ProviderLookup:        providerCatalog.Lookup, WorkspaceGrants: workspaceGrants, Views: views,
@@ -584,6 +589,7 @@ func run(args []string) (resultErr error) {
 		}
 		uiFeatures := computer.UIFeatures
 		toolManager, err = localtools.New(localtools.Options{
+			TakeoverPath: os.Getenv("LINGER_BROWSER_TAKEOVER_SOCKET"), TakeoverSecret: os.Getenv("LINGER_BROWSER_TAKEOVER_SECRET"),
 			StateDirectory: computer.StateDirectory, Environment: hostEnvironment,
 			NodePath: toolInstallation.NodePath, PlaywrightEntry: toolInstallation.PlaywrightEntry, CuaPath: cuaPath,
 			ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
@@ -1154,6 +1160,7 @@ func run(args []string) (resultErr error) {
 		}()
 	}
 	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})
+	modelSource.StartStartupByokMetadataRefresh(ctx, requestRuntimeRefresh)
 	kitUpdater.Start(ctx)
 	startPeriodicRuntimeHomePrune(ctx, runtimeHomeRoot, defaultRuntimeHomePruneInterval, slog.Default())
 	monitorDone := make(chan error, 1)
@@ -1169,6 +1176,7 @@ func run(args []string) (resultErr error) {
 			RefreshInterval:       runtimeMonitorRefreshInterval,
 			FullRefreshEveryTicks: runtimeMonitorFullRefreshEveryTicks,
 			ReadyRefreshInterval:  runtimeMonitorReadyRefreshInterval,
+			BeforePeriodicRefresh: modelSource.RefreshAutomaticByokWindow,
 			RefreshAllowed: func() bool {
 				return runtimeRefreshAllowed(localDaemon.GatewayState())
 			},
@@ -2340,7 +2348,7 @@ func reconcilePiProviderAfterUnload(providerCatalog *lingercontext.ProviderCatal
 }
 
 // byokRuntimeCatalogs shapes Pi's BYOK catalog entries across every source mode
-// (display label, default reasoning effort disabled until explicitly chosen,
+// (display label, lowest available reasoning effort,
 // and effective manual or probed concurrency) so coexisting BYOK entries in
 // local or subscription modes never inherit an unsupported reasoning level and
 // carry their configured or probed concurrency. In BYOK mode it also marks the
@@ -2359,7 +2367,7 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 			if i := slices.IndexFunc(diagnostic.Models, func(model provider.RuntimeModel) bool { return model.ID == source.RuntimeModel }); i >= 0 {
 				byokModel := diagnostic.Models[i]
 				byokModel.Label, byokModel.IsDefault = source.ModelLabel, true
-				byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort = byokReasoningEfforts(byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort)
+				byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort = byokReasoningEfforts(byokModel, byokCreds)
 				byokModel.Concurrency = byokConcurrency
 				models := make([]provider.RuntimeModel, 0, len(diagnostic.Models))
 				models = append(models, byokModel)
@@ -2392,7 +2400,7 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 			} else if suffix, ok := strings.CutPrefix(model.ID, "localmodels-byok/"); ok && suffix != "" {
 				updated.Label = suffix
 			}
-			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated.AllowedReasoningEffort, updated.DefaultReasoningEffort)
+			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated, byokCreds)
 			updated.Concurrency = byokConcurrency
 			models[idx] = updated
 		}
@@ -2407,13 +2415,15 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 	return shaped
 }
 
-// byokReasoningEfforts starts a BYOK model without reasoning. The Runtime
-// lists efforts for the gateway route whatever model sits behind it, and many
-// endpoints reject a request that carries a reasoning effort, so one is only
-// sent once the person picks a level.
-func byokReasoningEfforts(allowed []string, defaultEffort string) ([]string, string) {
+// Keep the legacy implicit off option only when the endpoint did not
+// declare its own levels. Explicit profiles already disable unsupported levels.
+func byokReasoningEfforts(model provider.RuntimeModel, creds *localmodels.ByokCredentials) ([]string, string) {
+	allowed := model.AllowedReasoningEffort
 	if len(allowed) == 0 {
-		return allowed, defaultEffort
+		return allowed, model.DefaultReasoningEffort
+	}
+	if creds != nil && len(creds.SupportedEfforts) != 0 && model.ID == "localmodels-byok/"+creds.ModelID {
+		return allowed, native.NormalizeReasoningEffort("none", allowed, "")
 	}
 	i := slices.IndexFunc(allowed, func(effort string) bool {
 		effort = strings.ToLower(strings.TrimSpace(effort))

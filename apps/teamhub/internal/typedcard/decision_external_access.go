@@ -163,7 +163,7 @@ func (s *Service) OpenExternalAccessRequest(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := lockDecisionRoom(ctx, tx, roomID); err != nil {
+	if err := lockDecisionRoom(ctx, tx, roomID, ""); err != nil {
 		return CreateResult{}, err
 	}
 	queries := store.New(tx)

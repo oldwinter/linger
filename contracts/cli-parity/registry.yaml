@@ -589,6 +589,13 @@ operations:
     exemption_reason: human_decider_only
     hard_deny: true
     notes: "Hard DENY: human decline action on an email canvas."
+  - method: PUT
+    path: /v0/documents/{documentId}/markdown
+    operation_id: replaceDocumentMarkdown
+    domain: docs
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human single-user native Document Markdown editor replacement workflow.
   - method: POST
     path: /v0/documents/{documentId}/open
     operation_id: openDocument
@@ -1103,6 +1110,20 @@ operations:
       - task
       - stop
     server_action: stop_task
+  - method: GET
+    path: /v0/rooms/{roomId}/browser-takeover
+    operation_id: getBrowserTakeover
+    domain: browser
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Paired-phone lookup for a waiting browser page requiring human sign-in, verification, or CAPTCHA takeover.
+  - method: POST
+    path: /v0/rooms/{roomId}/browser-takeover/{id}
+    operation_id: controlBrowserTakeover
+    domain: browser
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Interactive paired-phone browser takeover control for human sign-in, verification, or CAPTCHA resolution.
   - method: GET
     path: /v0/rooms/{roomId}/context-telemetry
     operation_id: getRoomContextTelemetry
@@ -4012,6 +4033,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human connector setup status or UI picker resource listing.
+  - method: PUT
+    path: /v0/web-search/settings
+    operation_id: updateWebSearchSettings
+    domain: apps
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human-only deployment-wide web search reading setting controlling whether unread public pages may be sent to a connected provider.
   - method: GET
     path: /v0/work-items/{workItemId}
     operation_id: getWorkItem

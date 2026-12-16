@@ -69,6 +69,9 @@ type ComputerPermissionError struct {
 
 func (e *ComputerPermissionError) Error() string { return e.Code + ": " + e.Message }
 
+// ErrorCode returns the structured computer permission error code.
+func (e *ComputerPermissionError) ErrorCode() string { return e.Code }
+
 // LingerPermission is one permission the Desktop app reports for itself.
 type LingerPermission struct {
 	ID               string `json:"id"`

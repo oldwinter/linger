@@ -32,6 +32,16 @@
     "zoomIn": "放大",
     "zoomOut": "缩小"
   },
+  "contextMenu": {
+    "copy": "复制",
+    "copyImage": "复制图片",
+    "copyLink": "复制链接地址",
+    "cut": "剪切",
+    "paste": "粘贴",
+    "saveImageAs": "图片另存为…",
+    "saveImageDialogTitle": "图片另存为",
+    "selectAll": "全选"
+  },
   "dialogs": {
     "cancel": "取消",
     "choose": "选择",

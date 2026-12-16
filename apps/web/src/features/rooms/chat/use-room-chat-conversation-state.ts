@@ -371,11 +371,13 @@ export function useRoomChatConversationState({
       actor: liveReplyActor,
       excludedMessageIdsByLineId,
       messages: presentedMessages,
+      pendingMessages: delivery.outgoing,
       startedAt: activeRoomLiveSession.startedAt,
       transcript: activeRoomLiveSession.live.transcript,
     });
   }, [
     activeRoomLiveSession,
+    delivery.outgoing,
     excludedMessageIdsByLineId,
     liveReplyActor,
     presentedMessages,
@@ -505,6 +507,7 @@ export function useRoomChatConversationState({
       errorCode: presentation.errorCode,
       turns: presentation.heardTurns,
       speakingText: presentation.speakingText,
+      speakingTurnId: presentation.speakingTurnId,
       startedAt: previous?.startedAt ?? Date.now(),
       statusLabel,
       text: presentation.text,

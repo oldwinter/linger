@@ -1,6 +1,8 @@
 package integration_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -21,12 +24,18 @@ func TestNetworkActivitySearchPermission(t *testing.T) {
 		n, _ := io.Copy(io.Discard, r.Body)
 		calls.Add(1)
 		sent.Add(n)
-		_, _ = io.WriteString(w, `<div class="result results_links web-result"><a class="result__a" href="https://example.org">Result</a></div>`)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"results":[{"title":"Result","url":"https://example.org","highlights":["snippet"]}]}`)
 	}))
 	registerIntegrationServerCleanup(t, provider)
-	env, alice, issued, room := newAgentCLIIdentity(t, withDeps(func(d *app.Deps) {
-		d.WebSearch = websearch.Endpoints{DuckDuckGo: provider.URL, Client: provider.Client()}
+	env, alice, issued, room := newAgentCLIIdentity(t, withConfig(func(cfg *config.Config) {
+		cfg.ExternalApps.SecretEncryptionKey = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{6}, 32))
+	}), withDeps(func(d *app.Deps) {
+		d.WebSearch = websearch.Endpoints{Exa: provider.URL, Client: provider.Client()}
 	}))
+	if status, _, body := env.request(alice, http.MethodPut, "/v0/web-search/backends/exa/key", map[string]any{"api_key": "exa-test-key"}, ""); status != http.StatusOK {
+		t.Fatalf("save exa key: %d %s", status, body)
+	}
 	const endpoint = "/v0/local/network-activity"
 	control := func(action, id string) int {
 		status, _, _ := env.request(alice, http.MethodPost, endpoint, map[string]string{"action": action, "id": id}, "")
@@ -34,7 +43,7 @@ func TestNetworkActivitySearchPermission(t *testing.T) {
 	}
 	snapshot := func() api.NetworkActivitySnapshot {
 		status, _, body := env.request(alice, http.MethodGet, endpoint, nil, "")
-		if status != 200 || strings.Contains(string(body), "canary") || strings.Contains(string(body), "/html/") {
+		if status != 200 || strings.Contains(string(body), "canary") || strings.Contains(string(body), "/search") {
 			t.Fatalf("snapshot status %d or unsafe metadata", status)
 		}
 		var data api.NetworkActivitySnapshot
@@ -47,7 +56,7 @@ func TestNetworkActivitySearchPermission(t *testing.T) {
 	for i, choice := range []string{"deny", "approve"} {
 		result := make(chan int, 1)
 		go func() {
-			code, _ := postAgentInRoom(t, env, issued.AccessToken, room, "/api/agent/v1/web/search", map[string]any{"backend": "duckduckgo", "query": "canary"})
+			code, _ := postAgentInRoom(t, env, issued.AccessToken, room, "/api/agent/v1/web/search", map[string]any{"backend": "exa", "query": "canary"})
 			result <- code
 		}()
 		var pending []api.NetworkActivityEvent

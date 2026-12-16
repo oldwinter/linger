@@ -265,7 +265,7 @@ interface QueuedRuntimeStage {
 export type PreStartStatus =
   | Extract<RunEvent, { type: "status.changed" }>
   | QueuedRuntimeStage;
-export type RunActivityStage = "loading_local_model";
+export type RunActivityStage = "loading_local_model" | "yielded";
 export type RunActivityKind =
   | "command"
   | "tool"
@@ -306,6 +306,7 @@ export type RunEvent =
       type: "status.changed";
       status: RunActivityStatus | "queued";
       stage?: RunActivityStage;
+      queueAhead?: number;
       title?: string;
     }
   | {

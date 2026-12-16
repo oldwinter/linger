@@ -21,11 +21,10 @@ import type {
   TeamHubMessageMeetingNotesSegment,
 } from "@/features/teamhub/teamhub-types";
 
-import { captureQuickNotesQueryKey } from "./capture-quick-notes-query-key";
+import { captureQuickNotesQueryKey } from "../room-queries";
 import { chatMessages } from "./chat.messages";
 
 export { captureQuickNotesQueryKey };
-
 /** How often a pending card looks again; the Room event usually comes first. */
 const pendingRefreshMs = 3_000;
 

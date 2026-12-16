@@ -920,6 +920,7 @@ function useThreadRoom(
       applyEvent: (event) => projection.applyEvent(event),
       getLastAppliedRoomSeq: projection.getLastAppliedRoomSeq,
       onRoomInvalidated: () => undefined,
+      onRoomResync: (roomSeq) => projection.resync(roomSeq),
       roomId: threadRoomId,
     });
   }, [events, participating, projection, threadRoomId]);

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Deterministic Linger release mode & version checker.
 // Classifies changes since the latest release tag into:
-//   - "desktop" (full Electron shell installer: vX.Y.Z or upstream desktop-vX.Y.Z)
-//   - "app"     (2+1 incremental bundle update: app-vX.Y.Z)
+//   - "desktop" (shell changed -> unified vX.Y.Z / desktop-vX.Y.Z with minShellVersion=X.Y.Z)
+//   - "app"     (2+1 incremental-compatible -> unified vX.Y.Z / desktop-vX.Y.Z on stable
+//                inheriting minShellVersion, or prerelease app-vX.Y.Z on beta/canary)
 //   - "none"    (only docs/tests/CI changed)
 // Reuses apps/desktop/scripts/compute-bundle-inputs.mjs,
 // scripts/prepare-source-archive.mjs, and scripts/ci/changelog.mjs.
@@ -31,9 +32,35 @@ import {
   resolveMinShellVersion,
   VERSION_RE as SEMVER_RE,
 } from "../../../../scripts/ci/release-policy.mjs";
-import { SOURCE_SKELETON_FILES } from "../../../../scripts/prepare-source-archive.mjs";
+import {
+  SHELL_ADVISORY_PATHS as BASE_SHELL_ADVISORY_PATHS,
+  SHELL_REQUIRED_EXACT,
+  SHELL_REQUIRED_EXCEPTIONS,
+  SHELL_REQUIRED_PREFIXES,
+  classifyChangedFiles as baseClassifyChangedFiles,
+  defaultGitExec,
+  hasNativeDepsLockChanged,
+  isTestOrDoc as baseIsTestOrDoc,
+  matchesBundleSpec,
+  readNodeMajorAtRef,
+  resolveUnifiedMinShellFromGit,
+  resolveUnifiedMinShellVersion,
+} from "../../../../scripts/ci/release-classification.mjs";
 
-export { parseReleaseTag };
+export const SHELL_ADVISORY_PATHS = new Set([
+  ...BASE_SHELL_ADVISORY_PATHS,
+  ".github/workflows/release.yml",
+]);
+
+export {
+  SHELL_REQUIRED_EXACT,
+  SHELL_REQUIRED_EXCEPTIONS,
+  SHELL_REQUIRED_PREFIXES,
+  matchesBundleSpec,
+  parseReleaseTag,
+  resolveUnifiedMinShellFromGit,
+  resolveUnifiedMinShellVersion,
+};
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -42,144 +69,131 @@ const REPO_ROOT = path.resolve(
 const DEFAULT_RELEASE_REPO = process.env.RELEASE_REPO || "oldwinter/linger";
 const VALID_CHANNELS = new Set(["stable", "beta", "canary"]);
 
-// Paths whose non-test changes require a full vX.Y.Z or upstream desktop-vX.Y.Z installer.
-// Includes Electron shell, native packaging/distribution, bundled Computer
-// Tools, bundled installer, @linger/local-installation, and source skeleton.
-export const SHELL_REQUIRED_PREFIXES = [
-  "apps/desktop/src/",
-  "apps/desktop/packaging/",
-  "apps/desktop/distribution/",
-  "apps/desktop/resources/",
-  "apps/linger-installer/",
-  "packages/local-installation/",
-  "apps/computer/tools/",
-  "apps/computer/assets/cursor-themes/",
-  "apps/computer/local-daemon/cmd/linger-pi-launcher/",
-  "patches/playwright-core@",
-];
-
-// Exceptions under SHELL_REQUIRED_PREFIXES that ARE delivered by 2+1 bundles.
-export const SHELL_REQUIRED_EXCEPTIONS = new Set([
-  "packages/local-installation/src/v2-esm-resolve.mjs",
-]);
-
-export const SHELL_REQUIRED_EXACT = new Set([
-  "apps/desktop/package.json",
-  "apps/desktop/build.mjs",
-  "apps/desktop/scripts/build-steps.mjs",
-  "apps/desktop/scripts/build-shell-seed-manifest.mjs",
-  "apps/desktop/scripts/stage-bundled-localmodels-kit.mjs",
-  "apps/desktop/scripts/stage-computer-tools.mjs",
-  "apps/desktop/scripts/diagnostics-upload-url.mjs",
-  "apps/desktop/scripts/teamhub.sh",
-  "apps/computer/scripts/bundle-computer-tools.mjs",
-  "scripts/computer-tool-bundle.mjs",
-  "scripts/local-computer-node-distributions.mjs",
-  "scripts/prepare-local-computer-release.mjs",
-  "scripts/prepare-source-archive.mjs",
-  // apps/teamhub/go.mod is only a directory marker in the offline skeleton;
-  // actual TeamHub Go dependency updates ship in the 2+1 backend bundle.
-  ...SOURCE_SKELETON_FILES.filter((file) => file !== "apps/teamhub/go.mod"),
-  ".node-version",
-]);
-
-export const SHELL_ADVISORY_PATHS = new Set([
-  ".github/workflows/desktop-release.yml",
-  ".github/workflows/release.yml",
-  "scripts/ci/desktop-release.sh",
-]);
-
-const TEST_OR_DOC_EXCLUDE = [
-  /(?:^|\/)__tests__\//,
-  /\.(?:test|spec|tear)\.[cm]?[jt]sx?$/,
-  /_test\.go$/,
-  /_test\.py$/,
-  /(?:^|\/)test_[^/]+\.py$/,
-  /\.d\.mts$/,
-  /(?:^|\/)AGENTS\.md$/,
-  /(?:^|\/)README\.md$/,
-];
-
 const DESTRUCTIVE_SQL_RE =
   /\b(?:DROP\s+TABLE|DROP\s+COLUMN|ALTER\s+TABLE\s+\S+\s+DROP|ALTER\s+COLUMN\s+\S+\s+(?:SET\s+DATA\s+)?TYPE|ALTER\s+TYPE|TRUNCATE\s+TABLE)\b/i;
 
-function defaultGitExec(args, { cwd = REPO_ROOT, allowFailure = false } = {}) {
-  try {
-    return execFileSync("git", args, {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: 32 * 1024 * 1024,
-    }).trim();
-  } catch (error) {
-    if (allowFailure) return "";
-    throw error;
-  }
-}
+const TEAR_TEST_RE = /\.tear\.[cm]?[jt]sx?$/;
 
 export function isTestOrDoc(filePath) {
-  return TEST_OR_DOC_EXCLUDE.some((re) => re.test(filePath));
-}
-
-export function matchesBundleSpec(filePath, spec) {
-  if (spec.exclude?.some((re) => re.test(filePath))) return false;
-  return spec.paths.some((p) => filePath === p || filePath.startsWith(`${p}/`));
+  return baseIsTestOrDoc(filePath) || TEAR_TEST_RE.test(filePath);
 }
 
 export function classifyChangedFiles(
   files,
   { nativeDepsLockChanged = true, changedProductionBundles = [] } = {},
 ) {
-  const shellRequired = [];
-  const shellAdvisory = [];
-  const migrations = [];
-  const appBundles = { web: [], backend: [], "node-native-deps": [] };
+  const result = baseClassifyChangedFiles(files, { nativeDepsLockChanged });
   const other = [];
-
-  for (const file of files) {
-    if (!file) continue;
+  for (const file of result.other) {
     if (SHELL_ADVISORY_PATHS.has(file)) {
-      shellAdvisory.push(file);
+      result.shellAdvisory.push(file);
       continue;
     }
-    if (isTestOrDoc(file)) {
-      other.push(file);
-      continue;
-    }
-    if (file.startsWith("apps/teamhub/migrations/") && file.endsWith(".sql")) {
-      migrations.push(file);
-    }
-
-    const isShellPath =
-      !SHELL_REQUIRED_EXCEPTIONS.has(file) &&
-      (SHELL_REQUIRED_EXACT.has(file) ||
-        SHELL_REQUIRED_PREFIXES.some((prefix) => file.startsWith(prefix)));
-    if (isShellPath) {
-      shellRequired.push(file);
-      // .node-version also affects node-native-deps
-      if (file === ".node-version") {
-        appBundles["node-native-deps"].push(file);
+    if (file === "pnpm-lock.yaml" && changedProductionBundles.length > 0) {
+      let matched = false;
+      for (const bundleId of changedProductionBundles) {
+        if (
+          result.appBundles[bundleId] &&
+          !result.appBundles[bundleId].includes(file)
+        ) {
+          result.appBundles[bundleId].push(file);
+          matched = true;
+        }
       }
-      continue;
+      if (matched) continue;
     }
-
-    let matchedAnyBundle = false;
-    for (const [bundleId, spec] of Object.entries(BUNDLE_INPUT_SPECS)) {
-      const matchedLock =
-        file === "pnpm-lock.yaml" &&
-        ((spec.usesNativeDepsLock && nativeDepsLockChanged) ||
-          changedProductionBundles.includes(bundleId));
-      if (matchesBundleSpec(file, spec) || matchedLock) {
-        appBundles[bundleId].push(file);
-        matchedAnyBundle = true;
+    other.push(file);
+  }
+  const stripTear = (list) => {
+    const kept = [];
+    for (const file of list) {
+      if (TEAR_TEST_RE.test(file)) {
+        other.push(file);
+      } else {
+        kept.push(file);
       }
     }
-    if (!matchedAnyBundle) {
-      other.push(file);
+    return kept;
+  };
+  result.shellRequired = stripTear(result.shellRequired);
+  for (const bundleId of Object.keys(result.appBundles)) {
+    result.appBundles[bundleId] = stripTear(result.appBundles[bundleId]);
+  }
+  if (files.includes("pnpm-lock.yaml") && changedProductionBundles.length > 0) {
+    for (const bundleId of changedProductionBundles) {
+      if (
+        result.appBundles[bundleId] &&
+        !result.appBundles[bundleId].includes("pnpm-lock.yaml")
+      ) {
+        result.appBundles[bundleId].push("pnpm-lock.yaml");
+      }
     }
   }
+  result.other = other;
+  return result;
+}
 
-  return { shellRequired, shellAdvisory, migrations, appBundles, other };
+function resolveRepoUnifiedMinShellFromGit({
+  repo,
+  repoRoot = REPO_ROOT,
+  ref = "HEAD",
+  releaseVersion,
+  inputMinShell = "auto",
+  prevManifest = null,
+  gitExec = defaultGitExec,
+}) {
+  const normalizedInput =
+    typeof inputMinShell === "string" ? inputMinShell.trim() : "";
+  const prevMin = prevManifest?.compat?.minShellVersion?.trim();
+  if (!prevMin || (normalizedInput && normalizedInput !== "auto")) {
+    return resolveUnifiedMinShellVersion({
+      inputMinShell: normalizedInput || "auto",
+      releaseVersion,
+      prevManifest,
+    });
+  }
+
+  const prevMinTag = `${desktopTagPrefix(repo)}${prevMin}`;
+  const resolvedTag = gitExec(
+    ["rev-parse", "--verify", `${prevMinTag}^{commit}`],
+    {
+      cwd: repoRoot,
+      allowFailure: true,
+    },
+  );
+  if (!resolvedTag) {
+    return resolveUnifiedMinShellVersion({
+      inputMinShell: normalizedInput || "auto",
+      releaseVersion,
+      prevManifest,
+      prevMinTagFound: false,
+    });
+  }
+
+  const diffOut = gitExec(
+    ["diff", "--name-only", "--no-renames", `${prevMinTag}..${ref}`],
+    { cwd: repoRoot },
+  );
+  const changedFilesSincePrevMin = diffOut
+    ? diffOut.split("\n").filter(Boolean)
+    : [];
+
+  const nativeDepsLockChanged = hasNativeDepsLockChanged(
+    repoRoot,
+    prevMinTag,
+    ref,
+    changedFilesSincePrevMin,
+    gitExec,
+  );
+
+  return resolveUnifiedMinShellVersion({
+    inputMinShell: normalizedInput || "auto",
+    releaseVersion,
+    prevManifest,
+    changedFilesSincePrevMin,
+    prevMinTagFound: true,
+    nativeDepsLockChanged,
+  });
 }
 
 export function computeNextPatchVersion(versions) {
@@ -291,15 +305,6 @@ function readChangelogVersions(cwd, ref, gitExec) {
   return (data.releases ?? []).map((r) => r.version).filter(Boolean);
 }
 
-function readNodeMajorAtRef(cwd, ref, gitExec) {
-  const raw = gitExec(["show", `${ref}:.node-version`], {
-    cwd,
-    allowFailure: true,
-  });
-  const match = /^v?(\d+)/.exec(raw.trim());
-  return match ? match[1] : undefined;
-}
-
 function extractExecErrorMessage(error) {
   const stderr =
     error && typeof error === "object" && "stderr" in error && error.stderr
@@ -314,11 +319,14 @@ function isHttp404Error(error) {
 }
 
 function probeGithubState({ repo, channel, offline }) {
+  const channelSource =
+    channel === "stable" ? "releases/latest" : `channel-${channel}`;
   if (offline) {
     return {
       checked: false,
       latestDesktopTag: null,
       channelStatus: "skipped",
+      channelSource,
       channelError: null,
       channelManifest: null,
       remoteTags: [],
@@ -326,19 +334,34 @@ function probeGithubState({ repo, channel, offline }) {
     };
   }
   // A successful empty list is different from a failed GitHub query.
-  const releases = listReleases(repo);
+  let releases;
+  try {
+    releases = listReleases(repo);
+  } catch (error) {
+    return {
+      checked: false,
+      latestDesktopTag: null,
+      channelStatus: "skipped",
+      channelSource,
+      channelError: extractExecErrorMessage(error),
+      channelManifest: null,
+      remoteTags: [],
+      draftTags: [],
+    };
+  }
   if (releases.length === 0) {
     return {
       checked: true,
       latestDesktopTag: null,
       channelStatus: "missing",
+      channelSource,
       channelError: null,
       channelManifest: null,
       remoteTags: [],
       draftTags: [],
     };
   }
-  const latestDesktopTag = latestShellTag(repo, releases);
+  let latestDesktopTag = latestShellTag(repo, releases);
   let channelManifest = null;
   let channelStatus;
   let channelError = null;
@@ -349,38 +372,99 @@ function probeGithubState({ repo, channel, offline }) {
     if (parsed) (release.isDraft ? draftTags : remoteTags).push(parsed);
   }
 
-  // Distinguish uninitialized channel (HTTP 404) from transient network,
-  // rate-limit, auth, or missing-asset failures.
-  try {
-    execFileSync(
-      "gh",
-      ["api", "--include", `repos/${repo}/releases/tags/channel-${channel}`],
-      {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
-  } catch (error) {
-    if (isHttp404Error(error)) {
+  let downloadTag = `channel-${channel}`;
+  if (channel === "stable") {
+    try {
+      const latestRaw = execFileSync(
+        "gh",
+        ["api", "--include", `repos/${repo}/releases/latest`],
+        {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      const bodyIndex = latestRaw.search(/\r?\n\r?\n/);
+      const latest = JSON.parse(
+        bodyIndex >= 0 ? latestRaw.slice(bodyIndex).trim() : latestRaw,
+      );
+      const assetNames = new Set((latest.assets ?? []).map((a) => a?.name));
+      if (!assetNames.has("app-manifest.json")) {
+        return {
+          checked: true,
+          latestDesktopTag: latest.tag_name ?? latestDesktopTag,
+          channelStatus: "missing",
+          channelSource,
+          channelError: null,
+          channelManifest: null,
+          remoteTags,
+          draftTags,
+        };
+      }
+      downloadTag = latest.tag_name;
+      const parsedLatest = parseReleaseTag(latest.tag_name, repo);
+      if (parsedLatest?.kind === "desktop" && !parsedLatest.prerelease) {
+        latestDesktopTag = latest.tag_name;
+      }
+    } catch (error) {
+      if (isHttp404Error(error)) {
+        return {
+          checked: true,
+          latestDesktopTag,
+          channelStatus: "missing",
+          channelSource,
+          channelError: null,
+          channelManifest: null,
+          remoteTags,
+          draftTags,
+        };
+      }
       return {
         checked: true,
         latestDesktopTag,
-        channelStatus: "missing",
-        channelError: null,
+        channelStatus: "error",
+        channelSource,
+        channelError: extractExecErrorMessage(error),
         channelManifest: null,
         remoteTags,
         draftTags,
       };
     }
-    return {
-      checked: true,
-      latestDesktopTag,
-      channelStatus: "error",
-      channelError: extractExecErrorMessage(error),
-      channelManifest: null,
-      remoteTags,
-      draftTags,
-    };
+  } else {
+    // Distinguish uninitialized prerelease channel (HTTP 404) from transient
+    // network, rate-limit, auth, or missing-asset failures.
+    try {
+      execFileSync(
+        "gh",
+        ["api", "--include", `repos/${repo}/releases/tags/channel-${channel}`],
+        {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+    } catch (error) {
+      if (isHttp404Error(error)) {
+        return {
+          checked: true,
+          latestDesktopTag,
+          channelStatus: "missing",
+          channelSource,
+          channelError: null,
+          channelManifest: null,
+          remoteTags,
+          draftTags,
+        };
+      }
+      return {
+        checked: true,
+        latestDesktopTag,
+        channelStatus: "error",
+        channelSource,
+        channelError: extractExecErrorMessage(error),
+        channelManifest: null,
+        remoteTags,
+        draftTags,
+      };
+    }
   }
 
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "linger-release-check-"));
@@ -390,7 +474,7 @@ function probeGithubState({ repo, channel, offline }) {
       [
         "release",
         "download",
-        `channel-${channel}`,
+        downloadTag,
         "--repo",
         repo,
         "-p",
@@ -406,7 +490,7 @@ function probeGithubState({ repo, channel, offline }) {
       channelStatus = "ready";
     } else {
       channelStatus = "error";
-      channelError = `channel-${channel} release is missing app-manifest.json`;
+      channelError = `${downloadTag} release is missing app-manifest.json`;
     }
   } catch (error) {
     channelManifest = null;
@@ -420,6 +504,7 @@ function probeGithubState({ repo, channel, offline }) {
     checked: true,
     latestDesktopTag,
     channelStatus,
+    channelSource,
     channelError,
     channelManifest,
     remoteTags,
@@ -524,6 +609,9 @@ export function evaluateReleasePlan({
   const ghState =
     providedGhState ?? probeGithubState({ repo, channel, offline });
   const channelStatus = resolveChannelStatus(ghState);
+  const channelSource =
+    ghState.channelSource ??
+    (channel === "stable" ? "releases/latest" : `channel-${channel}`);
   const channelError = ghState.channelError ?? null;
 
   const dedupedTags = new Map();
@@ -634,16 +722,34 @@ export function evaluateReleasePlan({
       : []),
   ];
 
-  const nextVersion = proposedVersion
+  const baseNextVersion = proposedVersion
     ? validateProposedVersion(proposedVersion, occupiedVersions)
     : computeNextPatchVersion(occupiedVersions);
 
-  const testBuild = nextVersion.toLowerCase().includes("-v2test");
+  // Stable releases ALWAYS ship as one unified Latest Release containing both
+  // full installers and 2+1 incremental bundles (`v<version>` on oldwinter/linger,
+  // `desktop-v<version>` on simplexai-labs/linger). Standalone `app-v*` releases
+  // are restricted to prerelease channels.
+  const testBuild = baseNextVersion.toLowerCase().includes("-v2test");
+  const delivery =
+    mode === "none"
+      ? "none"
+      : channel === "stable" || mode === "desktop"
+        ? "unified-desktop-release"
+        : "prerelease-app-bundle";
+
+  const nextVersion =
+    !testBuild &&
+    delivery === "prerelease-app-bundle" &&
+    !baseNextVersion.includes("-")
+      ? `${baseNextVersion}-${channel}.1`
+      : baseNextVersion;
+
   const nextTag = testBuild
     ? null
-    : mode === "desktop"
+    : delivery === "unified-desktop-release"
       ? `${desktopTagPrefix(repo)}${nextVersion}`
-      : mode === "app"
+      : delivery === "prerelease-app-bundle"
         ? `app-v${nextVersion}`
         : null;
 
@@ -655,6 +761,63 @@ export function evaluateReleasePlan({
           latestTag: latestDesktop?.tag,
         })
       : null;
+
+  // Use the exact same `<prefix><prevMinShell>..ref` resolution logic as CI
+  // (`desktop-release.yml`) whenever we have a verified channel manifest or
+  // know the channel is uninitialized, so pre-flight and CI never disagree.
+  let minShellResolution = null;
+  if (!testBuild && delivery === "unified-desktop-release") {
+    if (mode === "desktop") {
+      minShellResolution = {
+        minShellVersion: nextVersion,
+        reason: "shell-changed",
+        shellRequiredFiles: classified.shellRequired,
+      };
+    } else if (channelStatus === "ready") {
+      minShellResolution = resolveRepoUnifiedMinShellFromGit({
+        repo,
+        repoRoot,
+        ref,
+        releaseVersion: nextVersion,
+        inputMinShell: "auto",
+        prevManifest: ghState.channelManifest,
+        gitExec,
+      });
+    } else if (channelStatus === "missing") {
+      minShellResolution = {
+        minShellVersion: nextVersion,
+        reason: "initial-baseline",
+        shellRequiredFiles: [],
+      };
+    }
+  } else if (!testBuild && delivery === "prerelease-app-bundle") {
+    minShellResolution =
+      channelStatus === "ready" &&
+      ghState.channelManifest?.compat?.minShellVersion
+        ? {
+            minShellVersion: ghState.channelManifest.compat.minShellVersion,
+            reason: "inherited",
+            shellRequiredFiles: [],
+          }
+        : latestDesktop
+          ? {
+              minShellVersion: latestDesktop.version,
+              reason: "latest-desktop",
+              shellRequiredFiles: [],
+            }
+          : null;
+  }
+
+  const recommendedMinShellVersion =
+    minShellResolution?.minShellVersion ?? null;
+  const effectiveShellRequiredFiles =
+    classified.shellRequired.length > 0
+      ? classified.shellRequired
+      : (minShellResolution?.shellRequiredFiles ?? []);
+  const shellUpgradeRequired =
+    mode === "desktop" ||
+    (delivery === "unified-desktop-release" &&
+      recommendedMinShellVersion === nextVersion);
   const riskyMigrations = inspectDestructiveMigrations(
     classified.migrations,
     ref,
@@ -665,25 +828,41 @@ export function evaluateReleasePlan({
   const warnings = [];
   if ((nextTag || testBuild) && !releaseRemote)
     warnings.push(missingRemoteMessage(repo));
-  if (classified.shellAdvisory.length > 0 && mode !== "desktop") {
+  if (classified.shellAdvisory.length > 0 && !shellUpgradeRequired) {
     warnings.push(
-      `Release workflow/script changed (${classified.shellAdvisory.join(", ")}); confirm whether a full Desktop Shell rebuild is needed.`,
+      `Release workflow/script changed (${classified.shellAdvisory.join(", ")}); confirm whether min_shell_version should bump to ${nextVersion}.`,
     );
   }
   if (!testBuild && mode === "app" && channelStatus === "missing") {
-    warnings.push(
-      `channel-${channel} does not exist yet on ${repo}; the first app-v* publish will build all 3 baseline bundles (web + backend + node-native-deps).`,
-    );
+    if (delivery === "unified-desktop-release") {
+      warnings.push(
+        `Latest release on ${repo} does not carry app-manifest.json yet; the first unified ${desktopTagPrefix(repo)}* publish will build all 3 baseline 2+1 bundles (web + backend + node-native-deps) with minShellVersion=${nextVersion}.`,
+      );
+    } else {
+      warnings.push(
+        `channel-${channel} does not exist yet on ${repo}; the first app-v* publish will build all 3 baseline bundles (web + backend + node-native-deps).`,
+      );
+    }
   }
   if (channelStatus === "error") {
     warnings.push(
-      `Could not fetch channel-${channel} manifest from ${repo} (${channelError ?? "unknown error"}); channel appVersion, min_shell_version, and bundle reuse checks were skipped.`,
+      `Could not fetch ${channelSource} manifest from ${repo} (${channelError ?? "unknown error"}); channel appVersion, min_shell_version, and bundle reuse checks were skipped.`,
+    );
+  }
+  if (
+    delivery === "unified-desktop-release" &&
+    mode === "app" &&
+    minShellResolution?.reason === "shell-changed"
+  ) {
+    warnings.push(
+      `Shell files changed since desktop-v${ghState.channelManifest?.compat?.minShellVersion} (${effectiveShellRequiredFiles.slice(0, 3).join(", ")}${effectiveShellRequiredFiles.length > 3 ? ", ..." : ""}); CI auto mode will bump minShellVersion to ${nextVersion} (full shell upgrade).`,
     );
   }
   if (
     !testBuild &&
     mode === "app" &&
     channelStatus === "ready" &&
+    !shellUpgradeRequired &&
     ghState.channelManifest?.compat?.minShellVersion &&
     latestDesktop &&
     compareSemver(
@@ -691,17 +870,30 @@ export function evaluateReleasePlan({
       ghState.channelManifest.compat.minShellVersion,
     ) > 0
   ) {
+    const workflowName =
+      delivery === "unified-desktop-release"
+        ? "desktop-release.yml"
+        : "app-release.yml";
     warnings.push(
-      `channel-${channel} minShellVersion is ${ghState.channelManifest.compat.minShellVersion}, older than latest desktop shell ${latestDesktop.version}. If these app changes depend on ${latestDesktop.version} shell APIs, dispatch app-release.yml with min_shell_version=${latestDesktop.version}.`,
+      `${channelSource} minShellVersion is ${ghState.channelManifest.compat.minShellVersion}, older than latest desktop shell ${latestDesktop.version}. If these app changes depend on ${latestDesktop.version} shell APIs, dispatch ${workflowName} with min_shell_version=${latestDesktop.version}.`,
     );
   }
   if (riskyMigrations.length > 0) {
+    const workflowName =
+      delivery === "unified-desktop-release"
+        ? "desktop-release.yml"
+        : "app-release.yml";
     warnings.push(
-      `Potentially irreversible SQL migration(s) detected (${riskyMigrations.join(", ")}); review and set rollback_safe=false if not backward-compatible.`,
+      `Potentially irreversible SQL migration(s) detected (${riskyMigrations.join(", ")}); review and dispatch ${workflowName} with rollback_safe=false if not backward-compatible.`,
     );
   }
   const hasChangelogEntry = changelogVersions.includes(nextVersion);
-  if (!hasChangelogEntry && nextTag) {
+  if (
+    !hasChangelogEntry &&
+    nextTag &&
+    delivery === "unified-desktop-release" &&
+    !nextVersion.includes("-")
+  ) {
     warnings.push(
       `Add version ${nextVersion} to docs/changelog/releases.json and run 'node scripts/ci/changelog.mjs validate --require-version ${nextVersion}' before tagging.`,
     );
@@ -715,6 +907,7 @@ export function evaluateReleasePlan({
     minShellVersion,
     latestDesktopTag: latestDesktop?.tag ?? null,
     channel,
+    channelSource,
     githubChecked: Boolean(ghState.checked),
     channelStatus,
     channelError,
@@ -724,10 +917,14 @@ export function evaluateReleasePlan({
     hasChangelogEntry,
     changedFileCount: changedFiles.length,
     mode,
+    delivery,
+    shellUpgradeRequired,
+    recommendedMinShellVersion,
+    recommendedMinShellReason: minShellResolution?.reason ?? null,
     recommendedVersion: nextVersion,
     recommendedTag: nextTag,
     testBuild,
-    shellRequiredFiles: classified.shellRequired,
+    shellRequiredFiles: effectiveShellRequiredFiles,
     shellAdvisoryFiles: classified.shellAdvisory,
     changedByBundlePath: {
       web: classified.appBundles.web.length,
@@ -749,28 +946,45 @@ export function formatReleasePlan(result) {
     result.channelStatus === "ready"
       ? `appVersion=${result.channelManifestVersion}, minShellVersion=${result.channelMinShellVersion}`
       : result.channelStatus === "missing"
-        ? "not initialized yet (HTTP 404)"
+        ? "not initialized yet (no app-manifest.json)"
         : result.channelStatus === "error"
           ? `unavailable (${result.channelError ?? "fetch failed"})`
           : "skipped (--offline)";
 
+  const prefix = desktopTagPrefix(result.repo);
+  const modeLabel =
+    result.mode === "none"
+      ? "NO RUNTIME RELEASE NEEDED (docs/tests/CI only)"
+      : result.delivery === "prerelease-app-bundle"
+        ? "PRERELEASE 2+1 APP BUNDLE (app-v*)"
+        : result.shellUpgradeRequired
+          ? `UNIFIED RELEASE - FULL DESKTOP SHELL UPGRADE (${prefix}*)`
+          : `UNIFIED RELEASE - 2+1 INCREMENTAL FOR EXISTING CLIENTS (${prefix}*)`;
+
   const lines = [
     `=== Linger Release Plan (${result.sinceTag}..${result.ref}) ===`,
-    `Mode:                ${result.mode === "desktop" ? `FULL DESKTOP SHELL (${desktopTagPrefix(result.repo)}*)` : result.mode === "app" ? "2+1 INCREMENTAL APP BUNDLE (app-v*)" : "NO RUNTIME RELEASE NEEDED"}`,
+    `Mode:                ${modeLabel}`,
     `Recommended Version: ${result.recommendedVersion}${result.recommendedTag ? `  (tag: ${result.recommendedTag})` : ""}`,
     `Release repository:  ${result.repo}`,
     `Verified remote:     ${result.releaseRemote ?? "(none)"}`,
-    ...(result.minShellVersion
-      ? [`Minimum Shell:       ${result.minShellVersion}`]
-      : []),
+    ...(result.recommendedMinShellVersion
+      ? [
+          `Min Shell Version:   ${result.recommendedMinShellVersion}${result.shellUpgradeRequired ? " (shell upgrade required)" : " (compatible clients take 2+1 hot-update)"}`,
+        ]
+      : result.minShellVersion
+        ? [`Minimum Shell:       ${result.minShellVersion}`]
+        : []),
     `Latest Desktop Tag:  ${result.latestDesktopTag ?? "(unknown)"}`,
-    `Channel (${result.channel}):    ${channelSummary}`,
+    `Channel (${result.channel}):    ${channelSummary} [${result.channelSource ?? "releases/latest"}]`,
     `Changed Files:       ${result.changedFileCount} total (shell=${result.shellRequiredFiles.length}, web=${result.changedByBundlePath.web}, backend=${result.changedByBundlePath.backend}, nativeDeps=${result.changedByBundlePath["node-native-deps"]})`,
     `2+1 Plan toBuild:    ${result.exactBundlePlan.toBuild.join(", ") || "none"} (reused: ${result.exactBundlePlan.reused.join(", ") || "none"})`,
   ];
 
   if (result.shellRequiredFiles.length > 0) {
-    lines.push("", "Files requiring a full Desktop Shell installer:");
+    lines.push(
+      "",
+      "Files requiring Desktop Shell upgrade (bumps minShellVersion):",
+    );
     for (const f of result.shellRequiredFiles.slice(0, 20)) {
       lines.push(`  - ${f}`);
     }
@@ -784,25 +998,42 @@ export function formatReleasePlan(result) {
     for (const w of result.warnings) lines.push(`  ! ${w}`);
   }
 
-  if (result.testBuild && result.releaseRemote) {
-    lines.push(
-      "",
-      "Private QA test pack only (no release or tag):",
-      `  gh workflow run desktop-release.yml --repo ${result.repo} --ref main -f version=${result.recommendedVersion} -f publish=false`,
-    );
-  } else if (result.recommendedTag && result.releaseRemote) {
-    const desktop = result.mode === "desktop";
+  if (result.testBuild) {
+    if (result.releaseRemote) {
+      lines.push(
+        "",
+        "Private QA test pack only (no release or tag):",
+        `  gh workflow run desktop-release.yml --repo ${result.repo} --ref main -f version=${result.recommendedVersion} -f publish=false`,
+      );
+    }
+  } else if (
+    result.delivery === "unified-desktop-release" &&
+    result.releaseRemote
+  ) {
     const remote = result.releaseRemote;
     const tag = result.recommendedTag;
     lines.push(
       "",
-      `Next commands (${desktop ? "Full Desktop Shell" : "2+1 Incremental App Bundle"}):`,
+      "Next commands (Unified Desktop + 2+1 Release):",
       `  1. Add "${result.recommendedVersion}" to docs/changelog/releases.json and merge to ${result.repo} main`,
       `     node scripts/ci/changelog.mjs validate --require-version ${result.recommendedVersion}`,
       `  2. git fetch --no-tags ${remote} refs/heads/main && git tag ${tag} FETCH_HEAD && git push ${remote} refs/tags/${tag}`,
-      desktop
-        ? `  3. Check ${result.repo} for the release and verify the installers.`
-        : `     (Or override inputs with 'gh workflow run app-release.yml --repo ${result.repo} --ref main -f version=${result.recommendedVersion} -f publish=false' for a dry run.)`,
+      `     (Or use 'gh workflow run desktop-release.yml --repo ${result.repo} --ref main -f version=${result.recommendedVersion} -f publish=true' if overriding min_shell_version / rollback_safe / rollout_percent / urgent.)`,
+      `  3. After Draft Release passes 3-OS smoke & upgrade verification:`,
+      `     scripts/ci/desktop-release.sh publish ${tag}`,
+      `     (During legacy 0.2.4 cutover, append --sync-channel-stable to refresh the temporary channel-stable pointer.)`,
+    );
+  } else if (
+    result.delivery === "prerelease-app-bundle" &&
+    result.releaseRemote
+  ) {
+    lines.push(
+      "",
+      `Next commands (Prerelease 2+1 App Bundle on ${result.channel}):`,
+      `  gh workflow run app-release.yml --repo ${result.repo} --ref main \\`,
+      `    -f version=${result.recommendedVersion} \\`,
+      `    -f channel=${result.channel} \\`,
+      `    -f publish=true`,
     );
   }
 

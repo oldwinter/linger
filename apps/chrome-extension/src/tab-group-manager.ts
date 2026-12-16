@@ -29,6 +29,24 @@ export interface TabGroupOptions {
   readonly color?: ChromeTabGroupColor;
 }
 
+export interface PreferredTabGroup {
+  readonly groupId: number;
+  readonly windowId: number;
+}
+
+function normalizeGroupOptions(options?: TabGroupOptions): {
+  readonly title: string;
+  readonly color: ChromeTabGroupColor;
+} {
+  const requested = options?.color;
+  const color =
+    requested && VALID_GROUP_COLORS.includes(requested)
+      ? requested
+      : DEFAULT_GROUP_COLOR;
+  const title = options?.title?.trim() || DEFAULT_GROUP_TITLE;
+  return { title, color };
+}
+
 interface SessionGroupConfig {
   readonly title: string;
   readonly color: ChromeTabGroupColor;
@@ -74,12 +92,7 @@ export class TabGroupManager {
   }
 
   register(session: OwnedTabSession, options?: TabGroupOptions): void {
-    const requested = options?.color;
-    const color =
-      requested && VALID_GROUP_COLORS.includes(requested)
-        ? requested
-        : DEFAULT_GROUP_COLOR;
-    const title = options?.title?.trim() || DEFAULT_GROUP_TITLE;
+    const { title, color } = normalizeGroupOptions(options);
     this.#sessions.set(session, {
       title,
       color,
@@ -99,9 +112,86 @@ export class TabGroupManager {
     } else {
       this.#pausedSessions.delete(session);
     }
-    for (const groupId of config.groupIds) {
-      await this.#syncGroupAppearance(groupId, config);
+    await this.#changeGroups(async () => {
+      for (const groupId of config.groupIds) {
+        await this.#syncGroupAppearanceUnlocked(groupId, config);
+      }
+    }).catch(() => {});
+  }
+
+  knownGroupIds(): ReadonlySet<number> {
+    return new Set(this.#knownGroupIds);
+  }
+
+  /**
+   * Finds an existing Linger tab group in any normal Chrome window so new
+   * sessions can reuse the same window, group, and idle Linger tab instead of
+   * spawning duplicate groups across sessions or windows.
+   */
+  async findPreferredGroup(
+    options?: TabGroupOptions,
+  ): Promise<PreferredTabGroup | undefined> {
+    await this.ready;
+    await this.#pendingGroupChanges;
+    const { title, color } = normalizeGroupOptions(options);
+    const knownBeforeQuery = new Set(this.#knownGroupIds);
+    const [queriedGroups, allWindows, lastFocused] = await Promise.all([
+      this.#api.tabGroups.query({}).catch(() => undefined),
+      this.#api.windows.getAll().catch(() => []),
+      this.#api.windows.getLastFocused().catch(() => undefined),
+    ]);
+    const allGroups = queriedGroups ?? [];
+    if (queriedGroups !== undefined) {
+      const liveGroupIds = new Set(queriedGroups.map((group) => group.id));
+      let pruned = false;
+      for (const knownId of knownBeforeQuery) {
+        if (this.#knownGroupIds.has(knownId) && !liveGroupIds.has(knownId)) {
+          this.#forgetGroup(knownId);
+          pruned = true;
+        }
+      }
+      if (pruned) {
+        await this.#recordClientGroups();
+      }
     }
+    const normalWindowIds = new Set<number>();
+    for (const win of allWindows) {
+      if (
+        win.id !== undefined &&
+        (win.type === undefined || win.type === "normal")
+      ) {
+        normalWindowIds.add(win.id);
+      }
+    }
+    const candidates = allGroups.filter(
+      (group) =>
+        normalWindowIds.size === 0 || normalWindowIds.has(group.windowId),
+    );
+    const lastFocusedId = lastFocused?.id;
+
+    // 1. Prefer a group already known to belong to Linger (purple or dimmed grey).
+    const known = candidates.filter((group) =>
+      this.#knownGroupIds.has(group.id),
+    );
+    let match =
+      known.find((group) => group.windowId === lastFocusedId) ?? known[0];
+
+    // 2. Fall back to an existing Linger-titled group (purple or dimmed grey)
+    // in case Chrome restored a session whose session storage was cleared.
+    if (!match) {
+      const named = candidates.filter(
+        (group) =>
+          (group.title ?? "").trim() === title &&
+          (group.color === color || group.color === ORPHAN_COLOR),
+      );
+      match =
+        named.find((group) => group.windowId === lastFocusedId) ?? named[0];
+    }
+    if (!match) return undefined;
+
+    this.#windowGroups.set(match.windowId, match.id);
+    this.#knownGroupIds.add(match.id);
+    return { groupId: match.id, windowId: match.windowId };
   }
 
   async orphan(
@@ -113,42 +203,60 @@ export class TabGroupManager {
     this.#pausedSessions.delete(session);
     if (!config) return;
 
-    for (const groupId of config.groupIds) {
-      if (this.#hasActiveSessionInGroup(groupId)) {
-        // Another Agent session is still active in this shared Linger group;
-        // move only the stopped session's tabs that belong to this specific
-        // group out so tabs in other windows remain intact.
-        if (releasedTabIds.length > 0) {
-          const tabsInGroup: number[] = [];
-          for (const tabId of releasedTabIds) {
-            const liveTab = await this.#api.tabs
-              .get(tabId)
-              .catch(() => undefined);
-            if (!liveTab) continue;
-            const effectiveGroupId =
-              liveTab.groupId !== undefined
-                ? liveTab.groupId
-                : config.tabGroups.get(tabId);
-            if (effectiveGroupId === groupId) {
-              tabsInGroup.push(tabId);
+    await this.#changeGroups(async () => {
+      for (const groupId of config.groupIds) {
+        if (this.#hasActiveSessionInGroup(groupId)) {
+          // Another Agent session is still active in this shared Linger group;
+          // move only the stopped session's still-unowned tabs that belong to
+          // this specific group out so tabs in other windows remain intact.
+          const safeCandidates = releasedTabIds.filter(
+            (tabId) =>
+              this.#registry.ownerOf(tabId) === undefined &&
+              !this.#registry.isDisposing(tabId),
+          );
+          if (safeCandidates.length > 0) {
+            const tabsInGroup: number[] = [];
+            for (const tabId of safeCandidates) {
+              const liveTab = await this.#api.tabs
+                .get(tabId)
+                .catch(() => undefined);
+              if (!liveTab) continue;
+              const effectiveGroupId =
+                liveTab.groupId !== undefined
+                  ? liveTab.groupId
+                  : config.tabGroups.get(tabId);
+              if (effectiveGroupId === groupId) {
+                tabsInGroup.push(tabId);
+              }
+            }
+            if (tabsInGroup.length > 0) {
+              for (const tabId of tabsInGroup) {
+                this.#registry.forgetManagedTab(tabId);
+              }
+              await this.#api.tabs.ungroup(tabsInGroup).catch(() => {});
             }
           }
-          if (tabsInGroup.length > 0) {
-            await this.#changeGroups(() =>
-              this.#api.tabs.ungroup(tabsInGroup),
-            ).catch(() => {});
-          }
+          await this.#syncGroupAppearanceUnlocked(groupId, config);
+          continue;
         }
-        await this.#syncGroupAppearance(groupId, config);
-        continue;
+        // Keep the group tracked in #windowGroups / #knownGroupIds while it
+        // remains alive as a dimmed grey Linger group so the next session reuses
+        // it and lights it back up to purple instead of spawning duplicate groups.
+        const stillAlive = await markOrphanUnlocked(
+          this.#api,
+          groupId,
+          config.title,
+        );
+        if (!stillAlive) {
+          this.#forgetGroup(groupId);
+        }
       }
-      this.#forgetGroup(groupId);
-      await this.#markOrphan(groupId, config.title);
-    }
+    }).catch(() => {});
     await this.#recordClientGroups();
   }
 
   async ungroup(tabId: number): Promise<void> {
+    this.#registry.forgetManagedTab(tabId);
     await this.#changeGroups(() => this.#api.tabs.ungroup(tabId)).catch(
       () => {},
     );
@@ -158,6 +266,7 @@ export class TabGroupManager {
     tab: ChromeTab,
     session: OwnedTabSession,
   ): Promise<void> {
+    await this.ready;
     const config = this.#sessions.get(session);
     const tabId = tab.id;
     if (!config || tabId === undefined || session.closed) return;
@@ -168,9 +277,28 @@ export class TabGroupManager {
       if (session.closed || !this.#sessions.has(session)) {
         return;
       }
-      const existingGroupId = this.#windowGroups.get(windowId);
+      let existingGroupId = this.#windowGroups.get(windowId);
+      if (existingGroupId === undefined) {
+        const currentGroups = await this.#api.tabGroups
+          .query({ windowId })
+          .catch(() => []);
+        const found =
+          currentGroups.find((group) => this.#knownGroupIds.has(group.id)) ??
+          currentGroups.find(
+            (group) =>
+              (group.title ?? "").trim() === config.title &&
+              (group.color === config.color || group.color === ORPHAN_COLOR),
+          );
+        if (found) {
+          existingGroupId = found.id;
+          this.#windowGroups.set(windowId, found.id);
+          this.#knownGroupIds.add(found.id);
+        }
+      }
       if (existingGroupId !== undefined && tab.groupId === existingGroupId) {
         assignedGroupId = existingGroupId;
+        config.groupIds.add(existingGroupId);
+        await this.#syncGroupAppearanceUnlocked(existingGroupId, config);
         return;
       }
       if (existingGroupId !== undefined) {
@@ -182,7 +310,11 @@ export class TabGroupManager {
           if (session.closed || !this.#sessions.has(session)) {
             assignedGroupId = undefined;
             await this.#api.tabs.ungroup(tabId).catch(() => {});
+            return;
           }
+          config.groupIds.add(assignedGroupId);
+          config.tabGroups.set(tabId, assignedGroupId);
+          await this.#syncGroupAppearanceUnlocked(assignedGroupId, config);
           return;
         } catch (groupError) {
           // Verify whether the group actually disappeared before forgetting it
@@ -214,10 +346,8 @@ export class TabGroupManager {
       assignedGroupId = created;
       this.#windowGroups.set(windowId, created);
       this.#knownGroupIds.add(created);
-      await this.#api.tabGroups.update(created, {
-        color: config.color,
-        title: config.title,
-      });
+      config.groupIds.add(created);
+      await this.#syncGroupAppearanceUnlocked(created, config);
     }).catch(() => {});
 
     if (
@@ -240,10 +370,12 @@ export class TabGroupManager {
     const latest = await this.#api.tabs.get(tabId).catch(() => undefined);
     if (!latest) return;
     const groupId = latest.groupId;
-    const inLingerGroup =
+    const inActiveLingerGroup =
+      groupId !== undefined && this.#hasActiveSessionInGroup(groupId);
+    const inAnyLingerGroup =
       groupId !== undefined && this.#knownGroupIds.has(groupId);
     const owner = this.#registry.ownerOf(tabId);
-    if (inLingerGroup) {
+    if (inActiveLingerGroup) {
       if (owner) return;
       if (this.#registry.isReserved(tabId) || !isDebuggableTab(latest)) {
         await this.ungroup(tabId);
@@ -251,8 +383,10 @@ export class TabGroupManager {
       }
       const sole = this.#soleSessionInGroup(groupId);
       if (sole && !sole.closed && !sole.pausedForTakeover) {
-        // User dragged an existing tab into the Linger group; mark it as
-        // user-created so revoking access detaches/ungroups without closing it.
+        // User dragged an existing tab into the Linger group; forget any stale
+        // extension-managed marker (e.g. if dragged out while idle and back in)
+        // and mark it user-created so revoking access detaches/ungroups without closing it.
+        this.#registry.forgetManagedTab(tabId);
         const transferred = await this.#registry.transfer(latest, sole, {
           announce: true,
           createdByExtension: false,
@@ -264,7 +398,10 @@ export class TabGroupManager {
         await this.#ungroupIfUnownedInGroup(tabId, groupId);
       }
     } else if (owner && this.#sessions.has(owner)) {
+      this.#registry.forgetManagedTab(tabId);
       await this.#registry.release(tabId);
+    } else if (!inAnyLingerGroup) {
+      this.#registry.forgetManagedTab(tabId);
     }
   }
 
@@ -288,7 +425,7 @@ export class TabGroupManager {
     }).catch(() => {});
   }
 
-  async #syncGroupAppearance(
+  async #syncGroupAppearanceUnlocked(
     groupId: number,
     fallback: SessionGroupConfig,
   ): Promise<void> {
@@ -309,14 +446,12 @@ export class TabGroupManager {
     const title = allPaused
       ? `${base.title}${TAKEOVER_GROUP_TITLE_SUFFIX}`
       : base.title;
-    await this.#changeGroups(() =>
-      this.#api.tabGroups.update(groupId, { color, title }),
-    ).catch(() => {});
+    await this.#api.tabGroups.update(groupId, { color, title }).catch(() => {});
   }
 
   #hasActiveSessionInGroup(groupId: number): boolean {
-    for (const config of this.#sessions.values()) {
-      if (config.groupIds.has(groupId)) return true;
+    for (const [session, config] of this.#sessions) {
+      if (!session.closed && config.groupIds.has(groupId)) return true;
     }
     return false;
   }
@@ -324,7 +459,7 @@ export class TabGroupManager {
   #soleSessionInGroup(groupId: number): OwnedTabSession | undefined {
     let found: OwnedTabSession | undefined;
     for (const [session, config] of this.#sessions) {
-      if (!config.groupIds.has(groupId)) continue;
+      if (session.closed || !config.groupIds.has(groupId)) continue;
       if (found) return undefined;
       found = session;
     }
@@ -361,22 +496,49 @@ export class TabGroupManager {
     const groupIds = Array.isArray(rawGroupIds)
       ? rawGroupIds.filter((id): id is number => typeof id === "number")
       : [];
+    if (groupIds.length === 0) return;
+    const liveGroups = await this.#api.tabGroups.query({}).catch(() => []);
+    const liveById = new Map(liveGroups.map((group) => [group.id, group]));
     await Promise.all(
-      groupIds.map((id) => this.#markOrphan(id, DEFAULT_GROUP_TITLE)),
+      groupIds.map(async (id) => {
+        const live = liveById.get(id);
+        if (liveGroups.length > 0 && !live) return;
+        const alive = await this.#markOrphan(id, DEFAULT_GROUP_TITLE);
+        if (!alive) return;
+        this.#knownGroupIds.add(id);
+        if (live) {
+          this.#windowGroups.set(live.windowId, id);
+        }
+      }),
     );
-    await this.#api.storage.session.remove(STORAGE_KEY).catch(() => {});
+    await this.#recordClientGroups();
   }
 
-  async #markOrphan(groupId: number, title: string): Promise<void> {
-    await this.#changeGroups(() =>
-      this.#api.tabGroups.update(groupId, { color: ORPHAN_COLOR, title }),
-    ).catch(() => {});
+  async #markOrphan(groupId: number, title: string): Promise<boolean> {
+    return await this.#changeGroups(() =>
+      markOrphanUnlocked(this.#api, groupId, title),
+    ).catch(() => false);
   }
 
   #changeGroups<T>(change: () => Promise<T>): Promise<T> {
     const result = this.#pendingGroupChanges.then(() => retryBounded(change));
     this.#pendingGroupChanges = result.catch(() => {});
     return result;
+  }
+}
+
+async function markOrphanUnlocked(
+  api: ChromeApi,
+  groupId: number,
+  title: string,
+): Promise<boolean> {
+  try {
+    await retryBounded(() =>
+      api.tabGroups.update(groupId, { color: ORPHAN_COLOR, title }),
+    );
+    return true;
+  } catch {
+    return false;
   }
 }
 

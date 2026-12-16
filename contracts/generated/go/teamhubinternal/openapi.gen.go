@@ -716,12 +716,15 @@ func (e AgentRuntimeTurnMetricsGranularity) Valid() bool {
 // Defines values for AgentRuntimeWorkingStatusChangedEventStage.
 const (
 	LoadingLocalModel AgentRuntimeWorkingStatusChangedEventStage = "loading_local_model"
+	Yielded           AgentRuntimeWorkingStatusChangedEventStage = "yielded"
 )
 
 // Valid indicates whether the value is a known member of the AgentRuntimeWorkingStatusChangedEventStage enum.
 func (e AgentRuntimeWorkingStatusChangedEventStage) Valid() bool {
 	switch e {
 	case LoadingLocalModel:
+		return true
+	case Yielded:
 		return true
 	default:
 		return false
@@ -3611,6 +3614,7 @@ func (e VoiceLiveContextClient) Valid() bool {
 // Defines values for VoiceLiveContextLiveEngine.
 const (
 	Cascaded VoiceLiveContextLiveEngine = "cascaded"
+	Openai   VoiceLiveContextLiveEngine = "openai"
 	Xai      VoiceLiveContextLiveEngine = "xai"
 )
 
@@ -3618,6 +3622,8 @@ const (
 func (e VoiceLiveContextLiveEngine) Valid() bool {
 	switch e {
 	case Cascaded:
+		return true
+	case Openai:
 		return true
 	case Xai:
 		return true
@@ -3770,6 +3776,33 @@ func (e VoiceRecordingReportState) Valid() bool {
 	case VoiceRecordingReportStateAvailable:
 		return true
 	case VoiceRecordingReportStateFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebSearchKeyBackend.
+const (
+	WebSearchKeyBackendBrave     WebSearchKeyBackend = "brave"
+	WebSearchKeyBackendExa       WebSearchKeyBackend = "exa"
+	WebSearchKeyBackendFirecrawl WebSearchKeyBackend = "firecrawl"
+	WebSearchKeyBackendTavily    WebSearchKeyBackend = "tavily"
+	WebSearchKeyBackendYou       WebSearchKeyBackend = "you"
+)
+
+// Valid indicates whether the value is a known member of the WebSearchKeyBackend enum.
+func (e WebSearchKeyBackend) Valid() bool {
+	switch e {
+	case WebSearchKeyBackendBrave:
+		return true
+	case WebSearchKeyBackendExa:
+		return true
+	case WebSearchKeyBackendFirecrawl:
+		return true
+	case WebSearchKeyBackendTavily:
+		return true
+	case WebSearchKeyBackendYou:
 		return true
 	default:
 		return false
@@ -4103,6 +4136,9 @@ type AgentEffectiveResources struct {
 	// EffectiveSha256 Deterministic digest of the effective Skill set, connected_apps and connected_app_keys; Agent Service compares it at Run boundaries.
 	EffectiveSha256 string                `json:"effective_sha256"`
 	Skills          []AgentEffectiveSkill `json:"skills"`
+
+	// WebSearchKeyBackends Sorted IDs of web search backends that currently have a usable saved API key (non-rejected). Folded into effective_sha256 so warm sessions rebuild dynamic instructions when keys are added or removed.
+	WebSearchKeyBackends *[]WebSearchKeyBackend `json:"web_search_key_backends,omitempty"`
 }
 
 // AgentEffectiveSkill defines model for AgentEffectiveSkill.
@@ -4916,10 +4952,10 @@ type AgentRuntimeWorkState struct {
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
 type AgentRuntimeWorkingStatusChangedEvent struct {
-	// QueueAhead Optional count of active or queued runs ahead when status is queued.
+	// QueueAhead Optional 1-indexed position in the model or capacity wait queue when status is queued (0 when admitted).
 	QueueAhead *int32 `json:"queue_ahead,omitempty"`
 
-	// Stage Optional structured stage for queued status (for example loading_local_model while a standby local model loads before the Runtime starts). Clients branch on stage, never title prose.
+	// Stage Optional structured stage for queued status (loading_local_model while a standby local model loads before the Runtime starts, or yielded after a background Task yielded its model slot to higher- priority work and is waiting to resume). Clients branch on stage, never title prose.
 	Stage  *AgentRuntimeWorkingStatusChangedEventStage `json:"stage,omitempty"`
 	Status AgentRuntimeWorkingStatusChangedEventStatus `json:"status"`
 
@@ -4928,7 +4964,7 @@ type AgentRuntimeWorkingStatusChangedEvent struct {
 	Type  string  `json:"type"`
 }
 
-// AgentRuntimeWorkingStatusChangedEventStage Optional structured stage for queued status (for example loading_local_model while a standby local model loads before the Runtime starts). Clients branch on stage, never title prose.
+// AgentRuntimeWorkingStatusChangedEventStage Optional structured stage for queued status (loading_local_model while a standby local model loads before the Runtime starts, or yielded after a background Task yielded its model slot to higher- priority work and is waiting to resume). Clients branch on stage, never title prose.
 type AgentRuntimeWorkingStatusChangedEventStage string
 
 // AgentRuntimeWorkingStatusChangedEventStatus defines model for AgentRuntimeWorkingStatusChangedEvent.Status.
@@ -7900,9 +7936,13 @@ type VoiceRuntimeProviderKeys struct {
 
 	// LocalAsrUrl Optional direct OpenAI-compatible speech transcription base URL for headless deployments without an enrolled Computer.
 	LocalAsrUrl  *string `json:"local_asr_url,omitempty"`
+	OpenaiApiKey *string `json:"openai_api_key,omitempty"`
 	SonioxApiKey *string `json:"soniox_api_key,omitempty"`
 	XaiApiKey    *string `json:"xai_api_key,omitempty"`
 }
+
+// WebSearchKeyBackend A backend that takes an API key saved in the product. you is deprecated and removed; naming it fails with 400 invalid_input.
+type WebSearchKeyBackend string
 
 // WorkItemActiveAutomation defines model for WorkItemActiveAutomation.
 type WorkItemActiveAutomation struct {

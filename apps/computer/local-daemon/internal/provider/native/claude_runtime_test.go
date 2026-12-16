@@ -608,7 +608,7 @@ func TestClaudeInitializeFrameUsesCompactSkillsIndexByDefault(t *testing.T) {
 	if !slices.Equal(skills, []string{"inherited-user-skill"}) {
 		t.Fatalf("initialize skills = %v, want [inherited-user-skill]", skills)
 	}
-	if !strings.Contains(prompt, "<skills>\nRead .agents/skills/<name>/SKILL.md when a task matches:\nalpha-skill: Analyze alpha artifacts and verify every detail\n</skills>") {
+	if !strings.Contains(prompt, "<skills>\nRead .agents/skills/<name>/SKILL.md when a task matches:\nalpha-skill: Analyze alpha artifacts and verify every detail thoroughly across large repositories\n</skills>") {
 		t.Fatalf("compact skill index missing or malformed:\n%s", prompt)
 	}
 	if strings.Contains(prompt, "secret-unauth") {

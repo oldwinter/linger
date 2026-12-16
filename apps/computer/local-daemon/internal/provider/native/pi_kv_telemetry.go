@@ -58,6 +58,7 @@ type piTurnKVCacheDegradation struct {
 type piTurnKVCacheObservation struct {
 	operationID                string
 	turnIndex                  int
+	requestIndex               int
 	provider                   string
 	model                      string
 	engine                     string
@@ -201,8 +202,13 @@ func piIsLocalModelsProvider(provider string) bool {
 		strings.HasPrefix(provider, "localmodels-lib-")
 }
 
-func piIsByokProvider(provider string) bool {
+// IsByokPiProvider reports whether the daemon manages this Pi provider's BYOK metadata.
+func IsByokPiProvider(provider string) bool {
 	return provider == "localmodels-byok" || strings.HasPrefix(provider, "localmodels-byok-")
+}
+
+func piIsByokProvider(provider string) bool {
+	return IsByokPiProvider(provider)
 }
 
 func piIsExternalGatewayProvider(provider string) bool {
@@ -283,7 +289,7 @@ func piClassifyEngine(provider, localEngine, baseURL, api string, strataPinActiv
 		return normalizedLocal
 	}
 	normalizedProvider := strings.ToLower(strings.TrimSpace(provider))
-	if piIsByokProvider(normalizedProvider) {
+	if IsByokPiProvider(normalizedProvider) {
 		return normalizedProvider
 	}
 	if piIsExternalGatewayProvider(normalizedProvider) {
@@ -454,6 +460,8 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 	if endpoints != nil {
 		endpoint = endpoints[strings.ToLower(provider)]
 	}
+	requestIndex := t.kvRequestIndex
+	t.kvRequestIndex++
 	engine := piClassifyEngine(provider, t.localEngine, endpoint.BaseURL, endpoint.API, strataPinActive)
 
 	hist := &t.kvHistory
@@ -524,6 +532,7 @@ func (t *piTurn) buildTurnKVCacheObservationLocked(message piWireMessage, fallba
 	return piTurnKVCacheObservation{
 		operationID:                t.operationID,
 		turnIndex:                  turnIndex,
+		requestIndex:               requestIndex,
 		provider:                   provider,
 		model:                      model,
 		engine:                     engine,
@@ -550,6 +559,7 @@ func (t *piTurn) logTurnKVCache(obs piTurnKVCacheObservation) {
 	logger.Info(piTurnKVCacheEvent,
 		"operation_id", obs.operationID,
 		"turn_index", obs.turnIndex,
+		"request_index", obs.requestIndex,
 		"provider", obs.provider,
 		"model", obs.model,
 		"engine", obs.engine,

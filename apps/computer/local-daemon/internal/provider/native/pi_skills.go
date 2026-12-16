@@ -4,8 +4,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
@@ -29,8 +31,9 @@ const piLegacyMinimalSkillsMaxContextWindow = 16 * 1024
 
 const (
 	piSkillFrontmatterReadLimit = 16 * 1024
-	piSkillHintMaxWords         = 7
-	piSkillHintMaxRunes         = 56
+	piSkillHintMaxRunes         = 160
+	piSkillIndexMaxBytes        = 1500
+	piSkillIndexMaxTokens       = 375 // Cost of a full ASCII index.
 )
 
 func usesMinimalSkillIndex(spec RunSpec) bool {
@@ -99,8 +102,17 @@ func compactSkillIndexForAllowedWithBase(dir, workDir string, allowed []string) 
 	if err != nil {
 		return "", nil
 	}
-	var lines []string
+	skillPathPattern := ".agents/skills/<name>/SKILL.md"
+	if workDir != "" && dir != workDir {
+		skillPathPattern = filepath.ToSlash(filepath.Join(dir, ".agents", "skills")) + "/<name>/SKILL.md"
+	}
+	header := "<skills>\nRead " + skillPathPattern + " when a task matches:\n"
+	const footer = "</skills>"
+	type skill struct{ name, hint string }
+	var skills []skill
 	indexed := map[string]bool{}
+	var used piTextSize
+	used.add(header + footer)
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") {
@@ -115,22 +127,43 @@ func compactSkillIndexForAllowedWithBase(dir, workDir string, allowed []string) 
 			continue
 		}
 		indexed[name] = true
-		hint := piSkillHintFromMarkdown(skillFile)
-		if hint != "" {
-			lines = append(lines, name+": "+hint)
-		} else {
-			lines = append(lines, name)
-		}
+		skills = append(skills, skill{name, piSkillHintFromMarkdown(skillFile)})
+		used.add(name + "\n")
 	}
-	if len(lines) == 0 {
+	if len(skills) == 0 {
 		return "", nil
 	}
-	slices.Sort(lines)
-	skillPathPattern := ".agents/skills/<name>/SKILL.md"
-	if workDir != "" && dir != workDir {
-		skillPathPattern = filepath.ToSlash(filepath.Join(dir, ".agents", "skills")) + "/<name>/SKILL.md"
+
+	// Short hints leave their unused share for longer ones, independent of name order.
+	slices.SortStableFunc(skills, func(a, b skill) int { return len(a.hint) - len(b.hint) })
+	lines := make([]string, len(skills))
+	for i, s := range skills {
+		lines[i] = s.name
+		if hint := piFitSkillHint(s.hint, used, len(skills)-i); hint != "" {
+			lines[i] += ": " + hint
+			used.add(": " + hint)
+		}
 	}
-	return "<skills>\nRead " + skillPathPattern + " when a task matches:\n" + strings.Join(lines, "\n") + "\n</skills>", indexed
+	slices.Sort(lines)
+	return header + strings.Join(lines, "\n") + "\n" + footer, indexed
+}
+
+// Measure against a copy so only the trimmed hint counts toward the next share.
+func piFitSkillHint(hint string, used piTextSize, left int) string {
+	tokens := used.tokens()
+	if used.bytes >= piSkillIndexMaxBytes || tokens >= piSkillIndexMaxTokens {
+		return ""
+	}
+	byteLimit := used.bytes + (piSkillIndexMaxBytes-used.bytes)/left
+	tokenLimit := tokens + (piSkillIndexMaxTokens-tokens)/left
+	used.add(": ")
+	for i, r := range hint {
+		used.addRune(r)
+		if used.bytes > byteLimit || used.tokens() > tokenLimit {
+			return piTrimSkillHint(hint, hint[:i])
+		}
+	}
+	return hint
 }
 
 func piSkillHintFromMarkdown(skillFile string) string {
@@ -164,17 +197,50 @@ func piSkillHintFromMarkdown(skillFile string) string {
 	if err := yaml.Unmarshal([]byte(frontmatter), &fm); err != nil {
 		return ""
 	}
-	words := strings.Fields(fm.Description)
-	if len(words) == 0 {
-		return ""
+	description := strings.Join(strings.Fields(fm.Description), " ")
+	hint := piFirstSentence(description)
+	prefix := hint
+	if runes := []rune(hint); len(runes) > piSkillHintMaxRunes {
+		prefix = string(runes[:piSkillHintMaxRunes])
 	}
-	if len(words) > piSkillHintMaxWords {
-		words = words[:piSkillHintMaxWords]
+	return piTrimSkillHint(hint, prefix)
+}
+
+func piTrimSkillHint(hint, prefix string) string {
+	if len(prefix) < len(hint) && hint[len(prefix)] != ' ' {
+		// Avoid discarding most of a short hint or a long stretch of unspaced text.
+		if i := strings.LastIndexByte(prefix, ' '); i >= len(prefix)/2 && utf8.RuneCountInString(prefix[i+1:]) <= 32 {
+			prefix = prefix[:i]
+		}
 	}
-	hint := strings.Join(words, " ")
-	runes := []rune(hint)
-	if len(runes) > piSkillHintMaxRunes {
-		hint = string(runes[:piSkillHintMaxRunes])
+	return strings.TrimRight(prefix, " \t\r\n.,;:-–—。！？，；：、")
+}
+
+var piDottedInitials = regexp.MustCompile(`(?:^|[^\pL\pN])(?:\pL\.){2,}$`)
+
+// piFirstSentence includes the terminator. CJK marks need no following space.
+// Dotted initials can precede an uppercase routing term such as a file format.
+func piFirstSentence(text string) string {
+	for i, r := range text {
+		switch r {
+		case '。', '！', '？':
+			return text[:i+utf8.RuneLen(r)]
+		case '.', '!', '?':
+			rest := text[i+1:]
+			trimmed := strings.TrimLeftFunc(rest, unicode.IsSpace)
+			if len(trimmed) == len(rest) || trimmed == "" {
+				continue
+			}
+			next, _ := utf8.DecodeRuneInString(trimmed)
+			if !unicode.IsUpper(next) && !unicode.IsDigit(next) {
+				continue
+			}
+			word := text[strings.LastIndexByte(text[:i], ' ')+1 : i+1]
+			if r == '.' && piDottedInitials.MatchString(word) {
+				continue
+			}
+			return text[:i+1]
+		}
 	}
-	return strings.TrimRight(hint, " \t\r\n.,;:-–—")
+	return text
 }
