@@ -29,7 +29,10 @@ import {
   stripDeadFalseBranches,
   unwrapOuterParens,
 } from "./wave4-static-analysis-helpers.mjs";
-import { hasLiveGoIf } from "./wave5-round40-security-lock-ratchet.mjs";
+import {
+  hasLiveGoIf,
+  hasTopLevelDisjunct,
+} from "./wave5-round40-security-lock-ratchet.mjs";
 
 const GUARD_ID = "round42-rrule-oauth-wrapped-ratchet";
 const BASELINE_KEY = "round42_rrule_oauth_wrapped_legacy_gaps";
@@ -58,6 +61,12 @@ function liveGoFn(src, name) {
   return fn ? stripDeadFalseBranches(fn) : "";
 }
 
+function joinGoHelperBodies(fileSrc, snippet) {
+  return collectCalledGoHelperBodies(fileSrc, snippet, 2)
+    .map((helper) => helper.body)
+    .join("\n");
+}
+
 function extractCallbackBody(strippedTs, constName) {
   const re = new RegExp(
     `const\\s+${constName}\\s*=\\s*useCallback\\s*\\(\\s*async\\s*\\([^)]*\\)\\s*=>\\s*\\{`,
@@ -71,22 +80,28 @@ function extractCallbackBody(strippedTs, constName) {
 
 function inspectRRuleAndRoutineGaps(loaded, gaps) {
   // 1. #1686: RRULE hourly int64 time.Duration overflow infinite-loop CPU DoS
-  const hourlyFn = liveGoFn(
-    loaded.rruleAdvance,
-    "violatesMinIntervalExactCountHourly",
-  );
-  const hasRawKStepMul = /\btime\.Duration\s*\(\s*k\s*\)\s*\*\s*step\b/.test(
-    hourlyFn,
-  );
-  const hasRawSegMul =
-    /\btime\.Duration\s*\(\s*segHours\s*-\s*1\s*\)\s*\*\s*step\b/.test(
-      hourlyFn,
-    );
-  const hasOverflowGuard =
-    /\bmath\.MaxInt64\b/.test(hourlyFn) ||
-    /\bhourUTC\.Before\s*\(\s*(?:baseHour|prev)\s*\)/.test(hourlyFn) ||
-    /\b(?:next|lastHourUTC)\.Before\s*\(\s*hourUTC\s*\)/.test(hourlyFn);
-  if (!hourlyFn || ((hasRawKStepMul || hasRawSegMul) && !hasOverflowGuard)) {
+  const rruleSrc = stripGoSourceComments(loaded.rruleAdvance);
+  const hourlyFn = liveGoFn(rruleSrc, "violatesMinIntervalExactCountHourly");
+  const countHourlyFn = liveGoFn(rruleSrc, "countHourlyInRange");
+  const hourlyAtFn = liveGoFn(rruleSrc, "hourlyAt");
+  const hasUnboundedDurationAdd = (fn) => {
+    if (!fn) return false;
+    const hasDurMulAdd =
+      /\.Add\s*\([^;\n]*\btime\.Duration\s*\([^)]+\)\s*\*\s*(?!time\.(?:Minute|Second)\b)[A-Za-z0-9_(]/.test(
+        fn,
+      );
+    const hasOverflowGuard =
+      /\bmath\.MaxInt64\b/.test(fn) ||
+      /\bhourUTC\.Before\s*\(\s*(?:baseHour|prev)\s*\)/.test(fn) ||
+      /\b(?:next|lastHourUTC)\.Before\s*\(\s*hourUTC\s*\)/.test(fn);
+    return hasDurMulAdd && !hasOverflowGuard;
+  };
+  if (
+    !hourlyFn ||
+    hasUnboundedDurationAdd(hourlyFn) ||
+    hasUnboundedDurationAdd(countHourlyFn) ||
+    hasUnboundedDurationAdd(hourlyAtFn)
+  ) {
     gaps.push("rrule-advance:hourly-duration-overflow-guard");
   }
 
@@ -100,14 +115,20 @@ function inspectRRuleAndRoutineGaps(loaded, gaps) {
     const bIdx = findGoIfOpenBrace(modelForAuth, m.index + 2);
     if (bIdx < 0) continue;
     const cond = modelForAuth.slice(m.index + 2, bIdx);
-    if (/\bExternalNonOwner\b/.test(cond)) {
+    const positiveExtCond = hasTopLevelDisjunct(
+      cond,
+      (d) =>
+        !/&&/.test(d) &&
+        /^authority\.ExternalAttribution\.ExternalNonOwner$/.test(d),
+    );
+    if (positiveExtCond) {
       const rawBody = readBalancedBraces(modelForAuth, bIdx) ?? "";
       extBody = stripDeadFalseBranches(rawBody);
       break;
     }
   }
   const extScope = extBody
-    ? `${extBody}\n${collectCalledGoHelperBodies(routinesSrc, extBody, 2)}`
+    ? `${extBody}\n${joinGoHelperBodies(routinesSrc, extBody)}`
     : "";
   const clearsResultsTarget =
     /(?:value|model|r)\.ResultsToTarget\s*=\s*(?:nil|"")/.test(extScope);
@@ -121,13 +142,41 @@ function inspectRRuleAndRoutineGaps(loaded, gaps) {
     gaps.push("agent-routines:external-non-owner-p2-fields-redaction");
   }
 
-  // 3. #1688: ReportSourceFailure missing authorizeProtectedRoutineUpdateTx
+  // 3. #1688: ReportSourceFailure protected-routine & ExternalNonOwner auth
   const reportFn = liveGoFn(loaded.eventUpgrade, "ReportSourceFailure");
-  const authIdx = reportFn.search(/\bauthorizeProtectedRoutineUpdateTx\s*\(/);
   const claimIdx = reportFn.search(/\bclaimIdempotency\s*\(/);
-  const hasProtectedAuthBeforeClaim =
-    authIdx >= 0 && (claimIdx < 0 || authIdx < claimIdx);
-  if (!reportFn || !hasProtectedAuthBeforeClaim) {
+  const preClaim = claimIdx >= 0 ? reportFn.slice(0, claimIdx) : reportFn;
+  const checksProtectedAuthErr =
+    hasLiveGoIf(
+      preClaim,
+      (c) =>
+        /\bauthorizeProtectedRoutineUpdateTx\s*\(/.test(c) &&
+        /!=\s*nil\b/.test(c),
+      (b) => /\breturn\b/.test(b),
+    ) ||
+    (() => {
+      const assign =
+        /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*authorizeProtectedRoutineUpdateTx\s*\(/m.exec(
+          preClaim,
+        );
+      if (!assign) return false;
+      const errVar = assign[1];
+      return hasLiveGoIf(
+        preClaim.slice(assign.index + assign[0].length),
+        (c) => new RegExp(`\\b${errVar}\\s*!=\\s*nil\\b`).test(c),
+        (b) => /\breturn\b/.test(b),
+      );
+    })();
+  const blocksExternalNonOwner = hasLiveGoIf(
+    preClaim,
+    (c) =>
+      hasTopLevelDisjunct(
+        c,
+        (d) => !/&&/.test(d) && /^authority\.ExternalNonOwner$/.test(d),
+      ),
+    (b) => /\breturn\b/.test(b) && /\bErrForbidden\b/.test(b),
+  );
+  if (!reportFn || !checksProtectedAuthErr || !blocksExternalNonOwner) {
     gaps.push("event-upgrade:report-source-failure-protected-auth");
   }
 }
@@ -137,7 +186,7 @@ function inspectOAuthWebhookGaps(loaded, gaps) {
   const provFn =
     liveGoFn(oauthSrc, "EnsureManagedOAuthWebhook") ||
     liveGoFn(oauthSrc, "ProvisionOAuthWebhook");
-  const provScope = `${provFn}\n${collectCalledGoHelperBodies(oauthSrc, provFn, 2)}`;
+  const provScope = `${provFn}\n${joinGoHelperBodies(oauthSrc, provFn)}`;
   const blindPickIdx = provFn.search(/\bconnections\s*\[\s*0\s*\]/);
   const beforePick =
     blindPickIdx >= 0 ? provFn.slice(0, blindPickIdx) : provScope;
@@ -154,7 +203,7 @@ function inspectOAuthWebhookGaps(loaded, gaps) {
   }
 
   const originFn = liveGoFn(oauthSrc, "validatePublicWebhookOrigin");
-  const originScope = `${originFn}\n${collectCalledGoHelperBodies(oauthSrc, originFn, 2)}`;
+  const originScope = `${originFn}\n${joinGoHelperBodies(oauthSrc, originFn)}`;
   const delegatesToGuard =
     /\b(?:secguard|netguard|netaddr|urlguard)\.[A-Za-z0-9_]+/.test(
       originScope,
@@ -186,19 +235,21 @@ function inspectWrappedLingerxGaps(loaded, gaps) {
   ];
   let allArraysSafe = Boolean(liveNorm);
   for (const field of guardedArrays) {
-    const bareMapRe = new RegExp(`\\.${field}\\s*\\.map\\s*\\(`);
+    const bareMapRe = new RegExp(`\\.${field}\\s*\\??\\.map\\s*\\(`);
     if (bareMapRe.test(liveNorm)) {
       allArraysSafe = false;
       break;
     }
-    const filterRe = new RegExp(`\\.${field}\\s*\\.filter\\s*\\(`, "g");
+    const filterRe = new RegExp(`\\.${field}\\s*\\??\\.filter\\s*\\(`, "g");
     const m = filterRe.exec(liveNorm);
-    if (m) {
-      const openIdx = m.index + m[0].length - 1;
-      if (!hasRealNonNullFilterCall(liveNorm, openIdx, modelStripped)) {
-        allArraysSafe = false;
-        break;
-      }
+    if (!m) {
+      allArraysSafe = false;
+      break;
+    }
+    const openIdx = m.index + m[0].length - 1;
+    if (!hasRealNonNullFilterCall(liveNorm, openIdx, modelStripped)) {
+      allArraysSafe = false;
+      break;
     }
   }
   if (!allArraysSafe) {

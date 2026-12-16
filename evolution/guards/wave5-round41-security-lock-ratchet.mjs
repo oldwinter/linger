@@ -200,17 +200,25 @@ function verifyTeamHubCliWikiAndConnectorProtectedOutput(loaded) {
     /\bmkdir\s*\([^)]*recursive\s*:\s*false/.test(assertDirFn) &&
     /\blstat\s*\(/.test(assertDirFn) &&
     /\.isSymbolicLink\s*\(\s*\)/.test(assertDirFn);
+  const openFlagsExpr =
+    /\bconst\s+openFlags\s*=\s*([^;]+);/.exec(writeNoFollowFn)?.[1] ?? "";
   const writeNoFollowHardened =
     /\bassertPublicDirectory\s*\(/.test(writeNoFollowFn) &&
-    /\bisWithinBase\s*\(\s*rootDir\.canonicalPath\s*,\s*parentDir\.canonicalPath\s*\)/.test(
+    hasLiveTsIf(
       writeNoFollowFn,
+      (c) =>
+        /!\s*isWithinBase\s*\(\s*rootDir\.canonicalPath\s*,\s*parentDir\.canonicalPath\s*\)/.test(
+          unwrapOuterParens(c),
+        ),
+      (b) => /\bthrow\b/.test(b),
     ) &&
     /\bassertOutputSegments\s*\(\s*canonicalTarget\s*\)/.test(
       writeNoFollowFn,
     ) &&
     /\binspectOutput\s*\(\s*canonicalTarget\s*\)/.test(writeNoFollowFn) &&
-    /constants\.O_NOFOLLOW/.test(writeNoFollowFn) &&
-    !/\?\s*[^:]*O_NOFOLLOW|:\s*[^;\n]*O_NOFOLLOW/.test(writeNoFollowFn);
+    /\bconstants\.O_NOFOLLOW\b/.test(openFlagsExpr) &&
+    !/\?\s*[^:]*O_NOFOLLOW|:\s*[^;\n]*O_NOFOLLOW/.test(openFlagsExpr) &&
+    /\bopen\s*\(\s*canonicalTarget\s*,\s*openFlags\b/.test(writeNoFollowFn);
   if (!assertDirHardened || !writeNoFollowHardened) {
     violations.push(
       "teamhub-cli protected-output.ts must enforce canonical segment, symlink-ancestor, and unconditional O_NOFOLLOW checks in assertPublicDirectory and writeProtectedFileNoFollow (#1651).",
@@ -247,19 +255,20 @@ function verifyTeamHubCliWikiAndConnectorProtectedOutput(loaded) {
   const mediaLive = stripDeadFalseBranches(
     stripCStyleComments(loaded.connectorMedia),
   );
-  const figmaAssertIdx = figmaLive.search(/\bassertPublicDirectory\s*\(/);
-  const figmaMkdirIdx = figmaLive.search(
-    /\bmkdir\s*\(\s*targetDir\.canonicalPath\b/,
-  );
-  const mediaAssertIdx = mediaLive.search(/\bassertPublicDirectory\s*\(/);
-  const mediaMkdirIdx = mediaLive.search(
-    /\bmkdir\s*\(\s*targetDir\.canonicalPath\b/,
-  );
+  const allMkdirCanonicalAfterAssert = (src) => {
+    const assertIdx = src.search(/\bassertPublicDirectory\s*\(/);
+    if (assertIdx < 0) return false;
+    const calls = [...src.matchAll(/\bmkdir\s*\(([^,\n)]+)/g)];
+    return (
+      calls.length > 0 &&
+      calls.every(
+        (m) => m.index > assertIdx && /\btargetDir\.canonicalPath\b/.test(m[1]),
+      )
+    );
+  };
   const connectorsProtected =
-    figmaAssertIdx >= 0 &&
-    figmaMkdirIdx > figmaAssertIdx &&
-    mediaAssertIdx >= 0 &&
-    mediaMkdirIdx > mediaAssertIdx;
+    allMkdirCanonicalAfterAssert(figmaLive) &&
+    allMkdirCanonicalAfterAssert(mediaLive);
   if (!connectorsProtected) {
     violations.push(
       "teamhub-cli connector-figma.ts and connector-media.ts must validate multi-file output dirs via assertPublicDirectory before mkdir(targetDir.canonicalPath) (#1651).",
@@ -330,11 +339,27 @@ function verifyTeamHubEmailWatermarkHardening(loaded) {
   const paraFn = liveGoFn(loaded.watermark, "isMatchingAttributionParagraph");
 
   const rejectsRootStyleAndSheets =
+    hasLiveGoIf(
+      safeCtxFn,
+      (c) =>
+        hasTopLevelDisjunct(
+          c,
+          (d) => !/&&/.test(d) && /^body\.Namespace\s*!=\s*""$/.test(d),
+        ),
+      (b) => /\breturn\s+false\b/.test(b),
+    ) &&
     ["hidden", "style", "inert", "aria-hidden"].every((attr) =>
       new RegExp(goStringLiteralPattern(attr)).test(safeCtxFn),
     ) &&
+    /\bcase\s+"hidden"[\s\S]*?"aria-hidden"\s*:\s*return\s+false\b/.test(
+      safeCtxFn,
+    ) &&
     /\bdoc\.Descendants\s*\(\s*\)/.test(safeCtxFn) &&
-    /\bisDocumentStylesheet\s*\(/.test(safeCtxFn) &&
+    hasLiveGoIf(
+      safeCtxFn,
+      (c) => /\bisDocumentStylesheet\s*\(/.test(c),
+      (b) => /\breturn\s+false\b/.test(b),
+    ) &&
     /"style"/.test(sheetFn) &&
     /"link"/.test(sheetFn) &&
     /EqualFold\s*\([^,]+,\s*"stylesheet"\s*\)/.test(sheetFn);
@@ -571,8 +596,13 @@ function verifyTeamHubRememberedApprovalsAndLeakGuard(loaded) {
 function verifyDaemonReviewerVaultAndOpenKitchen(loaded) {
   const violations = [];
   const reviewFn = liveGoFn(loaded.permReviewer, "Review");
-  const askAssign =
-    /\bautoReviewForcesAsk\s*:=\s*([^\n;]+)/.exec(reviewFn)?.[1] ?? "";
+  const askAssignMatch = /\bautoReviewForcesAsk\s*:=\s*([^\n;]+)/.exec(
+    reviewFn,
+  );
+  const askAssign = askAssignMatch?.[1] ?? "";
+  const afterAskAssign = askAssignMatch
+    ? reviewFn.slice(askAssignMatch.index + askAssignMatch[0].length)
+    : "";
   const askConj = splitTopLevelOp(unwrapOuterParens(askAssign), "&&");
   const unconditionalAsk =
     askConj.length === 2 &&
@@ -581,7 +611,8 @@ function verifyDaemonReviewerVaultAndOpenKitchen(loaded) {
       /^autoReviewOutcome\.Decision\s*==\s*AutoReviewAsk$/.test(
         unwrapOuterParens(p),
       ),
-    );
+    ) &&
+    !/\bautoReviewForcesAsk\s*=(?!=)/.test(afterAskAssign);
   const askGuardsReadOnly = hasLiveGoIf(
     reviewFn,
     (c) =>
@@ -739,7 +770,17 @@ function verifyDaemonReviewerVaultAndOpenKitchen(loaded) {
     !/if\s+!\s*requiresPasswordInputDOM\b/.test(fn) &&
     !/if\s+requiresPasswordInputDOM\s*\([^)]*\)\s*\{/.test(fn) &&
     /\bverifyPasswordInputViaCaller\s*\(/.test(fn) &&
-    /!\s*sameVaultOrigin\s*\(\s*liveURL\s*,\s*evalURL\s*\)/.test(fn);
+    hasLiveGoIf(
+      fn,
+      (c) =>
+        hasTopLevelDisjunct(
+          c,
+          (d) =>
+            !/&&/.test(d) &&
+            /^!\s*sameVaultOrigin\s*\(\s*liveURL\s*,\s*evalURL\s*\)$/.test(d),
+        ),
+      (b) => /\breturn\b/.test(b),
+    );
   const vaultHardened =
     /\bop\.manager\.guardPooledVaultFill\s*\(\s*op\.spec\.AgentID\s*\)/.test(
       recordFilledFn,
@@ -853,6 +894,7 @@ function verifyNodeServicesTeardownAndBlockedSettlement(loaded) {
     ) &&
     clearIdx >= 0 &&
     deactAwaitIdx > clearIdx &&
+    !/this\.#providerReady\s*=\s*true\b/.test(deactMethod) &&
     /this\.#deactivationCleanupFailure\s*=/.test(catchBlock) &&
     !/if\s*\(\s*!\s*this\.#providerReady\s*\)/.test(catchBlock);
 
