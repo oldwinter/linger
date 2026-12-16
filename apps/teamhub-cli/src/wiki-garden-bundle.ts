@@ -1,7 +1,6 @@
-import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import { CliError } from "./errors.js";
+import { writeProtectedFileNoFollow } from "./files/protected-output.js";
 import {
   parseVaultMarkdown,
   scanTextForPotentialSecrets,
@@ -1444,179 +1443,25 @@ export function resolveSafeBundleFilePath(
   return resolvedTarget;
 }
 
-async function ensureSafeRootDirectory(resolvedRoot: string): Promise<string> {
-  // Walk upward to find the nearest existing ancestor of resolvedRoot so we
-  // reject symlinks at resolvedRoot itself or any newly-traversed parent before
-  // creating missing directories (without tripping over OS-level system links
-  // like macOS /var -> /private/var above already-existing temp roots).
-  const missingSegments: string[] = [];
-  let probe = resolvedRoot;
-  while (true) {
-    try {
-      const info = await lstat(probe);
-      if (info.isSymbolicLink()) {
-        throw new CliError(
-          "invalid_input",
-          `Refusing to write through symbolic link directory: ${probe}.`,
-        );
-      }
-      if (!info.isDirectory()) {
-        throw new CliError(
-          "invalid_input",
-          `Expected directory along destination path: ${probe}.`,
-        );
-      }
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
-        throw error;
-      }
-      const parent = path.dirname(probe);
-      if (parent === probe) {
-        throw new CliError(
-          "invalid_input",
-          `Destination root directory does not exist: ${resolvedRoot}.`,
-        );
-      }
-      missingSegments.unshift(path.basename(probe));
-      probe = parent;
-    }
-  }
-
-  let cursor = probe;
-  for (const seg of missingSegments) {
-    cursor = path.join(cursor, seg);
-    try {
-      await mkdir(cursor, { recursive: false });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== "EEXIST") {
-        throw error;
-      }
-    }
-    const info = await lstat(cursor);
-    if (info.isSymbolicLink()) {
-      throw new CliError(
-        "invalid_input",
-        `Refusing to write through symbolic link directory: ${cursor}.`,
-      );
-    }
-    if (!info.isDirectory()) {
-      throw new CliError(
-        "invalid_input",
-        `Expected directory along destination path: ${cursor}.`,
-      );
-    }
-  }
-  return realpath(resolvedRoot);
-}
-
-async function assertNoSymlinkAncestors(
-  rootDir: string,
-  targetPath: string,
-): Promise<void> {
-  const resolvedRoot = path.resolve(rootDir);
-  const realRoot = await ensureSafeRootDirectory(resolvedRoot);
-
-  const targetDir = path.dirname(path.resolve(targetPath));
-  const rel = path.relative(resolvedRoot, targetDir);
-  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-    throw new CliError(
-      "invalid_input",
-      `Refusing to write Knowledge Garden output outside destination directory: ${targetPath}.`,
-    );
-  }
-
-  if (rel && rel !== ".") {
-    let cursor = resolvedRoot;
-    for (const seg of rel.split(path.sep)) {
-      cursor = path.join(cursor, seg);
-      try {
-        const info = await lstat(cursor);
-        if (info.isSymbolicLink()) {
-          throw new CliError(
-            "invalid_input",
-            `Refusing to traverse symbolic link directory: ${cursor}.`,
-          );
-        }
-        if (!info.isDirectory()) {
-          throw new CliError(
-            "invalid_input",
-            `Expected directory along destination path: ${cursor}.`,
-          );
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
-          await mkdir(cursor, { recursive: false });
-          const created = await lstat(cursor);
-          if (created.isSymbolicLink() || !created.isDirectory()) {
-            throw new CliError(
-              "invalid_input",
-              `Refusing to traverse symbolic link directory: ${cursor}.`,
-            );
-          }
-        } else {
-          throw error;
-        }
-      }
-    }
-  }
-
-  // Final realpath boundary check ensures targetDir stays strictly inside realRoot.
-  const realTargetDir = await realpath(targetDir);
-  const realRel = path.relative(realRoot, realTargetDir);
-  if (
-    realRel === ".." ||
-    realRel.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(realRel)
-  ) {
-    throw new CliError(
-      "invalid_input",
-      `Refusing to write Knowledge Garden output outside destination directory: ${targetPath}.`,
-    );
-  }
-}
-
 /**
  * Writes one file strictly inside rootDir using O_NOFOLLOW and unconditional
- * symlink ancestor + realpath boundary verification, respecting --force.
+ * protected-path, symlink ancestor, and realpath boundary checks, respecting --force.
  */
 export async function writeGardenFileNoFollow(
   rootDir: string,
   targetPath: string,
   content: string,
   force: boolean,
+  cwd?: string,
 ): Promise<void> {
-  await assertNoSymlinkAncestors(rootDir, targetPath);
-
-  const openFlags =
-    fsConstants.O_WRONLY |
-    fsConstants.O_CREAT |
-    (force ? fsConstants.O_TRUNC : fsConstants.O_EXCL) |
-    (fsConstants.O_NOFOLLOW ?? 0);
-
-  let handle;
-  try {
-    handle = await open(targetPath, openFlags, 0o644);
-    await handle.writeFile(content, "utf8");
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code === "EEXIST") {
-      throw new CliError(
-        "invalid_input",
-        `Destination file already exists: ${targetPath}. Pass --force to overwrite.`,
-      );
-    }
-    if (code === "ELOOP") {
-      throw new CliError(
-        "invalid_input",
-        `Refusing to write through symbolic link: ${targetPath}.`,
-      );
-    }
-    throw new CliError(
-      "invalid_input",
-      `Could not write Public Garden file to ${targetPath}.`,
-    );
-  } finally {
-    await handle?.close();
-  }
+  await writeProtectedFileNoFollow({
+    rootDir,
+    targetPath,
+    ...(cwd ? { cwd } : {}),
+    content,
+    force,
+    rejectSymlinkAncestors: true,
+    writeErrorMessage: (file) =>
+      `Could not write Public Garden file to ${file}.`,
+  });
 }
