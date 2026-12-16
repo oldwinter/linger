@@ -8,12 +8,12 @@ import (
 	"strings"
 )
 
-func browserPeerArgs(ctx context.Context, client, server, daemon int) []string {
+func (p proxyPeer) browserArgs(ctx context.Context) []string {
 	table, err := os.ReadFile("/proc/net/tcp")
 	if err != nil {
 		return nil
 	}
-	src, dst := fmt.Sprintf("0100007F:%04X", client), fmt.Sprintf("0100007F:%04X", server)
+	src, dst := fmt.Sprintf("0100007F:%04X", p.client), fmt.Sprintf("0100007F:%04X", p.server)
 	for row := range strings.SplitSeq(string(table), "\n") {
 		f := strings.Fields(row)
 		if len(f) < 10 || f[1] != src || f[2] != dst || f[3] != "01" || f[9] == "0" {
@@ -31,7 +31,7 @@ func browserPeerArgs(ctx context.Context, client, server, daemon int) []string {
 				}
 				raw, _ := os.ReadFile("/proc/" + child + "/cmdline")
 				args := strings.Split(string(raw), "\x00")
-				if managedBrowserArgs(args, "http://127.0.0.1:"+strconv.Itoa(server)) && ownsBrowserSocket(ctx, child, inode, 0) {
+				if managedBrowserArgs(args, "http://127.0.0.1:"+strconv.Itoa(p.server)) && ownsBrowserSocket(ctx, child, inode, 0) {
 					return args
 				}
 			}

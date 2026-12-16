@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -186,6 +187,31 @@ func anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL string) []string
 		args = append(args, "--password-store=basic")
 	}
 	return append(args, "--new-window", targetURL)
+}
+
+type windowLaunch struct {
+	executable, profileDir, targetURL string
+	args, env                         []string
+	isSERP, keepExisting              bool
+}
+
+func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, targetURL, proxyURL string, env []string, isSERP bool) (windowSnapshot, error) {
+	return windowLaunch{
+		executable: executable, profileDir: profileDir, targetURL: targetURL,
+		args: anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL),
+		env:  env, isSERP: isSERP,
+	}.read(ctx)
+}
+
+func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {
+	launch := windowLaunch{
+		executable: executable, targetURL: targetURL,
+		args: loggedInWindowBrowserArgs(targetURL), env: env, keepExisting: true,
+	}
+	if runtime.GOOS != "darwin" {
+		launch.profileDir = "everyday:" + strings.ToLower(filepath.Base(executable))
+	}
+	return launch.read(ctx)
 }
 
 // Match the full browser document URL, including path, query and fragment.

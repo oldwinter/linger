@@ -3,6 +3,7 @@ package webaccess
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -10,7 +11,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func browserPeerArgs(ctx context.Context, client, server, daemon int) []string {
+func (p proxyPeer) browserArgs(ctx context.Context) []string {
 	// Only numeric socket coordinates and our PID enter the script.
 	script := fmt.Sprintf(`
  $ErrorActionPreference = 'Stop'
@@ -23,7 +24,7 @@ func browserPeerArgs(ctx context.Context, client, server, daemon int) []string {
      break
    }
    $owner = $proc.ParentProcessId
- }`, client, server, daemon)
+ }`, p.client, p.server, os.Getpid())
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
 	process.Prepare(cmd)
 	out, err := cmd.Output()

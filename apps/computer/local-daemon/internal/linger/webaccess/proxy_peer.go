@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -35,6 +34,8 @@ func managedBrowserArgs(args []string, proxyURL string) bool {
 	return false
 }
 
+type proxyPeer struct{ client, server int }
+
 func managedProxyPeer(r *http.Request) bool {
 	local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
 	if !ok {
@@ -46,6 +47,7 @@ func managedProxyPeer(r *http.Request) bool {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	args := browserPeerArgs(ctx, remote.Port, local.Port, os.Getpid())
+	peer := proxyPeer{client: remote.Port, server: local.Port}
+	args := peer.browserArgs(ctx)
 	return managedBrowserArgs(args, "http://"+local.String())
 }
