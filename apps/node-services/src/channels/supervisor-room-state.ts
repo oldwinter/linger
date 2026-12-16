@@ -46,6 +46,7 @@ import {
   isPendingCardNewerThanEventSeq,
   isPendingCardSuperseded,
   shouldClearSupersededPendingCardAtWatermark,
+  syncRunnerAdapterCardSnapshot,
 } from "./supervisor-card-state.js";
 import type {
   EnabledBindingsSnapshot,
@@ -74,6 +75,7 @@ export {
   resolveQuestionDeliveryTargetForRunner,
   shouldClearSupersededPendingCardAtWatermark,
   shouldDeferRunnerCardCallback,
+  syncRunnerAdapterCardSnapshot,
   type WatermarkSupersededCardClear,
 } from "./supervisor-card-state.js";
 
@@ -749,13 +751,13 @@ export function applyReconciledBindingRoomUpdate(
     runner.pendingCard = hasMatchingPersistedWatermark
       ? parsePendingCardState(next.pending_card)
       : undefined;
-    const syncedCard = isPendingCardSuperseded(runner, runner.pendingCard)
-      ? undefined
-      : runner.pendingCard;
-    if (syncedCard) {
-      runner.adapter.syncAdapterCardState?.(next.adapter_state);
-    }
-    runner.adapter.syncPendingCard?.(syncedCard);
+    syncRunnerAdapterCardSnapshot(
+      runner,
+      next.adapter_state,
+      runner.pendingCard,
+      runner.initialActiveCardRef,
+      { syncAdapterBeforePendingCard: true },
+    );
     runner.anotherMeActorId = next.another_me_actor_id;
     runner.humanActorId = next.human_actor_id;
     syncAuthoritativeBindingCooldown(runner, next);
@@ -979,6 +981,18 @@ export function applyReconciledBindingRoomUpdate(
         } else {
           runner.pendingCard = nextCard;
         }
+      } else if (!nextCard && nextActiveCardRef) {
+        // R15-P1-5: Clear obsolete old card first, then sync and preserve ref-only Card C.
+        const keepMatchingCard = Boolean(
+          runner.pendingCard &&
+          cardRefMatchesPendingCard(nextActiveCardRef, runner.pendingCard),
+        );
+        if (!keepMatchingCard) {
+          runner.pendingCard = undefined;
+          runner.adapter.syncPendingCard?.(undefined);
+        }
+        runner.initialActiveCardRef = nextActiveCardRef;
+        runner.adapter.syncAdapterCardState?.(next.adapter_state);
       } else if (runner.pendingCard) {
         runner.initialActiveCardRef = undefined;
         runner.pendingCard = undefined;
@@ -1337,6 +1351,71 @@ export function collectWantedEnabledBindings(
     wanted.set(binding.id, binding);
   }
   return wanted;
+}
+
+export type ReconcileRetryReason =
+  | "stale_epoch"
+  | "revoke_race"
+  | "retirement_settled";
+
+export interface ReconcileRetryCounters {
+  staleRetries: number;
+  revokeRetries: number;
+  retirementRetries: number;
+}
+
+/**
+ * Evaluates retry caps and backoff exponent for `#reconcileLoop`, mutating
+ * `counters` in place and returning whether to retry or break.
+ */
+export function resolveReconcileLoopRetry(
+  retryReason: ReconcileRetryReason | undefined,
+  counters: ReconcileRetryCounters,
+  caps: {
+    readonly maxStaleRetries: number;
+    readonly maxRevokeRetries: number;
+    readonly maxRetirementRetries: number;
+  },
+  cursor: SnapshotEpochCursor,
+  logger: JsonLogger,
+):
+  | { readonly action: "retry"; readonly backoffStep?: number }
+  | { readonly action: "stop" }
+  | { readonly action: "settled" } {
+  if (retryReason === "stale_epoch") {
+    counters.staleRetries += 1;
+    if (counters.staleRetries > caps.maxStaleRetries) {
+      logger.log("warn", "channels.reconcile_stale_retry_capped", {
+        current_epoch: cursor.epoch,
+        ...(cursor.instanceId ? { instance_id: cursor.instanceId } : {}),
+        attempts: counters.staleRetries,
+      });
+      return { action: "stop" };
+    }
+    return { action: "retry", backoffStep: counters.staleRetries - 1 };
+  }
+  if (retryReason === "revoke_race") {
+    counters.revokeRetries += 1;
+    if (counters.revokeRetries > caps.maxRevokeRetries) {
+      return { action: "stop" };
+    }
+    return counters.revokeRetries > 1
+      ? { action: "retry", backoffStep: counters.revokeRetries - 2 }
+      : { action: "retry" };
+  }
+  if (retryReason === "retirement_settled") {
+    counters.retirementRetries += 1;
+    if (counters.retirementRetries > caps.maxRetirementRetries) {
+      return { action: "stop" };
+    }
+    return counters.retirementRetries > 1
+      ? { action: "retry", backoffStep: counters.retirementRetries - 2 }
+      : { action: "retry" };
+  }
+  counters.staleRetries = 0;
+  counters.revokeRetries = 0;
+  counters.retirementRetries = 0;
+  return { action: "settled" };
 }
 
 export { buildAdapterStatusReport, rememberBoundedSetEntry };

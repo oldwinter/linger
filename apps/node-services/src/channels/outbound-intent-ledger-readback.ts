@@ -71,6 +71,7 @@ export interface PendingOutboundIntentSettlement {
   readonly ownFallback?: PersistedOwnConflictFallback | undefined;
   readonly failureReport?: PendingOutboundFailureReport;
   readonly watchPolls?: number | undefined;
+  readonly diskPersisted?: boolean | undefined;
   readonly updatedAt: number;
 }
 
@@ -278,6 +279,43 @@ export function classifyDbCardForOwnConflictSettlement(params: {
   };
 }
 
+function pendingCardMatchesPersistedRef(
+  card: PendingCardState,
+  ref: Record<string, unknown>,
+): boolean {
+  const refDecisionId =
+    typeof ref.decisionId === "string" && ref.decisionId.trim()
+      ? ref.decisionId.trim()
+      : undefined;
+  if (!refDecisionId || card.decisionId !== refDecisionId) {
+    return false;
+  }
+  if (
+    (ref.kind === "approval" || ref.kind === "question") &&
+    card.kind !== ref.kind
+  ) {
+    return false;
+  }
+  if (
+    typeof ref.version === "number" &&
+    Number.isSafeInteger(ref.version) &&
+    card.version !== ref.version
+  ) {
+    return false;
+  }
+  if (card.kind === "question") {
+    const rawStep = ref.stepIndex ?? ref.questionIndex;
+    if (
+      typeof rawStep === "number" &&
+      Number.isSafeInteger(rawStep) &&
+      card.currentIndex !== rawStep
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function applyAuthoritativeCardSnapshotToRunner(
   runner: IntentLedgerRunnerTarget,
   authCard: PendingCardState | undefined,
@@ -294,14 +332,14 @@ function applyAuthoritativeCardSnapshotToRunner(
     return;
   }
   if (authRef) {
-    const refDecisionId =
-      typeof authRef.decisionId === "string" && authRef.decisionId.trim()
-        ? authRef.decisionId.trim()
-        : undefined;
-    if (
+    // R15-P1-5: Strictly clear obsolete old card A/B FIRST, then sync and
+    // preserve authoritative ref-only Card C (NEVER call syncPendingCard(undefined)
+    // after syncAdapterCardState, which would wipe Discord's #persistedCardRef!).
+    const keepMatchingCard = Boolean(
       runner.pendingCard &&
-      (!refDecisionId || runner.pendingCard.decisionId !== refDecisionId)
-    ) {
+      pendingCardMatchesPersistedRef(runner.pendingCard, authRef),
+    );
+    if (!keepMatchingCard) {
       runner.pendingCard = undefined;
       runner.adapter?.syncPendingCard?.(undefined);
     }
@@ -313,10 +351,10 @@ function applyAuthoritativeCardSnapshotToRunner(
   }
   runner.pendingCard = undefined;
   runner.initialActiveCardRef = undefined;
+  runner.adapter?.syncPendingCard?.(undefined);
   runner.adapter?.syncAdapterCardState?.(
     fullAdapterState ?? { active_card_ref: null },
   );
-  runner.adapter?.syncPendingCard?.(undefined);
 }
 
 /**
@@ -800,6 +838,12 @@ function alignRunnerCardAndWalStateFromAuthoritativeBinding(
     !dbCardSupersededByProgress,
   );
 
+  const dbRefDecisionId =
+    typeof dbActiveCardRef?.decisionId === "string" &&
+    dbActiveCardRef.decisionId.trim()
+      ? dbActiveCardRef.decisionId.trim()
+      : undefined;
+
   if (cardIsActive && dbCard) {
     runner.initialActiveCardRef = dbActiveCardRef;
     runner.pendingCard = dbCard;
@@ -809,11 +853,46 @@ function alignRunnerCardAndWalStateFromAuthoritativeBinding(
     runner.initialActiveCardRef = dbActiveCardRef;
     runner.pendingCard = dbCard;
     runner.adapter?.syncPendingCard?.(undefined);
+    if (
+      dbActiveCardRef &&
+      dbRefDecisionId &&
+      dbRefDecisionId !== dbCard.decisionId
+    ) {
+      // Preserve a distinct authoritative active_card_ref (e.g. ref-only Card C)
+      // AFTER clearing the superseded old dbCard from adapter active state.
+      runner.adapter?.syncAdapterCardState?.(binding.adapter_state);
+    }
   } else {
-    runner.initialActiveCardRef = undefined;
-    runner.pendingCard = undefined;
-    runner.adapter?.syncAdapterCardState?.(binding.adapter_state);
-    runner.adapter?.syncPendingCard?.(undefined);
+    const refBelongsToForeignDbCard = Boolean(
+      dbCardForeignRoom &&
+      dbCard &&
+      dbRefDecisionId &&
+      dbRefDecisionId === dbCard.decisionId,
+    );
+    const effectiveRef =
+      dbActiveCardRef && !refBelongsToForeignDbCard
+        ? dbActiveCardRef
+        : undefined;
+    if (effectiveRef) {
+      // R15-P1-5: Strictly clear superseded/obsolete old card A/B FIRST, then
+      // sync and preserve ref-only Card C in BOTH runner and Discord adapter so
+      // button clicks on Card C NEVER see an emptied #persistedCardRef!
+      const keepMatchingCard = Boolean(
+        runner.pendingCard &&
+        pendingCardMatchesPersistedRef(runner.pendingCard, effectiveRef),
+      );
+      if (!keepMatchingCard) {
+        runner.pendingCard = undefined;
+        runner.adapter?.syncPendingCard?.(undefined);
+      }
+      runner.initialActiveCardRef = effectiveRef;
+      runner.adapter?.syncAdapterCardState?.(binding.adapter_state);
+    } else {
+      runner.initialActiveCardRef = undefined;
+      runner.pendingCard = undefined;
+      runner.adapter?.syncPendingCard?.(undefined);
+      runner.adapter?.syncAdapterCardState?.(binding.adapter_state);
+    }
   }
   if (!activeDbProgress) {
     runner.armedCardProgressKey = undefined;
@@ -980,14 +1059,16 @@ export function applyAuthoritativeBindingReadback(
   if (activeDbProgress?.inFlightIntent) {
     const dbIntent = activeDbProgress.inFlightIntent;
     const isOwnConflictedIntent = Boolean(
-      options?.conflictedIntentId &&
       dbIntent.intentId &&
-      dbIntent.intentId === options.conflictedIntentId &&
-      (!options.conflictedRoomId ||
-        dbIntent.roomId === options.conflictedRoomId) &&
-      (options.conflictedRoomEpoch === undefined ||
-        dbEpoch === undefined ||
-        dbEpoch === options.conflictedRoomEpoch),
+      ((options?.conflictedIntentId &&
+        dbIntent.intentId === options.conflictedIntentId &&
+        (!options.conflictedRoomId ||
+          dbIntent.roomId === options.conflictedRoomId) &&
+        (options.conflictedRoomEpoch === undefined ||
+          dbEpoch === undefined ||
+          dbEpoch === options.conflictedRoomEpoch)) ||
+        (options?.ownedIntentIds?.has(dbIntent.intentId) &&
+          (!effectiveRoomId || dbIntent.roomId === effectiveRoomId))),
     );
     if (isOwnConflictedIntent) {
       runner.foreignIntentWatch = undefined;

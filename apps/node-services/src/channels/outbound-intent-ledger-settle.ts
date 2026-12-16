@@ -354,7 +354,10 @@ export function applyPendingWriteToDisk(
       bindingId,
       expectedEntry,
     );
-    if (inspected.conflicting.length > 0 || !inspected.matched) {
+    if (
+      inspected.conflicting.length > 0 ||
+      (!inspected.matched && expectedEntry.diskPersisted !== false)
+    ) {
       return {
         status: "conflict",
         diskForBinding: inspected.forBinding,
@@ -429,7 +432,10 @@ export function applyConflictReadbackToDisk(
       bindingId,
       expectedEntry,
     );
-    if (inspected.conflicting.length > 0 || !inspected.matched) {
+    if (
+      inspected.conflicting.length > 0 ||
+      (!inspected.matched && expectedEntry.diskPersisted !== false)
+    ) {
       return {
         status: "conflict",
         diskForBinding: inspected.forBinding,
@@ -490,7 +496,10 @@ export function applyForeignWatchToDisk(
       bindingId,
       expectedEntry,
     );
-    if (inspected.conflicting.length > 0 || !inspected.matched) {
+    if (
+      inspected.conflicting.length > 0 ||
+      (!inspected.matched && expectedEntry.diskPersisted !== false)
+    ) {
       return {
         status: "conflict",
         diskForBinding: inspected.forBinding,
@@ -674,6 +683,7 @@ export function hydrateLedgerBindingsFromPersisted(
     readonly maxIntentsPerBinding: number;
     readonly nextEntrySeq: () => number;
     readonly trimBindingsLru: () => void;
+    readonly instanceId?: string | undefined;
     readonly ownerArmedByBinding?: Map<
       string,
       Map<string, PersistedOwnerArmedIntentEntry>
@@ -701,10 +711,18 @@ export function hydrateLedgerBindingsFromPersisted(
         : rawItems;
     if (items.length === 0) continue;
 
-    // Collect owned proof keys so owner records ALWAYS shadow foreign_watch
-    // entries for the exact same (bindingId, roomId, roomEpoch, intentId).
+    // Collect owned proof keys so THIS instance's owner records (and already-
+    // confirmed settlement records) ALWAYS shadow foreign_watch entries for the
+    // exact same (bindingId, roomId, roomEpoch, intentId), while NEVER letting
+    // another live instance's `owner_armed` drop this observer's foreign_watch.
     const ownedKeys = new Set<string>();
     for (const item of items) {
+      if (
+        item.kind === "owner_armed" &&
+        (!options.instanceId || item.ownerInstanceId !== options.instanceId)
+      ) {
+        continue;
+      }
       const ownedIntentId = ownedIntentIdOfPersistedEntry(item);
       if (ownedIntentId) {
         ownedKeys.add(
@@ -722,7 +740,14 @@ export function hydrateLedgerBindingsFromPersisted(
     const rawOwnerSettlements: PersistedOutboundIntentEntry[] = [];
     for (const item of items) {
       if (item.kind === "owner_armed") {
-        if (options.ownerArmedByBinding) {
+        // R15-P1-2: NEVER eagerly adopt another instance's `owner_armed` into
+        // memory during hydration! Only load our own `owner_armed` records;
+        // dead-owner orphans are claimed exclusively on demand via O_CREAT|O_EXCL.
+        if (
+          options.ownerArmedByBinding &&
+          options.instanceId !== undefined &&
+          item.ownerInstanceId === options.instanceId
+        ) {
           let perArmed = options.ownerArmedByBinding.get(bindingId);
           if (!perArmed) {
             perArmed = new Map();

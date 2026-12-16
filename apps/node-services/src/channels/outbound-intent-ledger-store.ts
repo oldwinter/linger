@@ -65,8 +65,30 @@ export interface PersistedOwnerArmedIntentEntry {
   readonly roomSeq: number;
   readonly roomEpoch?: number | undefined;
   readonly intentId: string;
+  readonly ownerInstanceId?: string | undefined;
+  readonly ownerPid?: number | undefined;
+  readonly ownerHost?: string | undefined;
   readonly updatedAt: number;
 }
+
+export interface OwnerArmedClaimRecord {
+  readonly claimedByInstanceId: string;
+  readonly claimedByPid: number;
+  readonly claimedByHost: string;
+  readonly previousOwnerInstanceId: string;
+  readonly bindingId: string;
+  readonly roomId: string;
+  readonly roomEpoch?: number | undefined;
+  readonly intentId: string;
+  readonly claimedAt: number;
+}
+
+export type OwnerArmedClaimResult =
+  | {
+      readonly status: "claimed";
+      readonly entry: PersistedOwnerArmedIntentEntry;
+    }
+  | { readonly status: "not_claimed" };
 
 export interface PersistedPendingWriteIntentEntry {
   readonly kind: "zero_post_revoke" | "post_2xx_checkpoint";
@@ -170,6 +192,34 @@ export function buildOwnerIntentEntryFilename(
   intentId: string,
 ): string {
   return `owner__${hashIdentityPart(bindingId)}__${hashIdentityPart(roomId)}__${formatEpochPart(roomEpoch)}__${hashIdentityPart(intentId)}.json`;
+}
+
+/** Builds the deterministic exclusive takeover claim filename for a dead owner. */
+export function buildOwnerClaimFilename(
+  bindingId: string,
+  roomId: string,
+  roomEpoch: number | undefined,
+  intentId: string,
+  previousOwnerInstanceId: string,
+): string {
+  return `claim__${hashIdentityPart(bindingId)}__${hashIdentityPart(roomId)}__${formatEpochPart(roomEpoch)}__${hashIdentityPart(intentId)}__${hashIdentityPart(previousOwnerInstanceId)}.claim`;
+}
+
+/**
+ * Checks whether a local OS PID is still alive (or cannot be proven dead).
+ * Fails closed (`true`) on `EPERM` or any non-`ESRCH` error; returns `false`
+ * ONLY when `process.kill(pid, 0)` explicitly reports `ESRCH` (or invalid PID).
+ */
+export function isLocalProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code !== "ESRCH";
+  }
 }
 
 /** Builds the deterministic per-entry filename for an observer watch record. */
@@ -383,6 +433,9 @@ function parsePersistedEntry(
     const roomSeq = sanitizeOptionalPositiveInt(raw.roomSeq);
     const intentId = sanitizeId(raw.intentId);
     if (roomSeq === undefined || !intentId) return undefined;
+    const ownerInstanceId = sanitizeId(raw.ownerInstanceId);
+    const ownerPid = sanitizeOptionalPositiveInt(raw.ownerPid);
+    const ownerHost = sanitizeId(raw.ownerHost);
     return {
       kind: "owner_armed",
       bindingId,
@@ -390,6 +443,9 @@ function parsePersistedEntry(
       roomSeq,
       ...(roomEpoch !== undefined ? { roomEpoch } : {}),
       intentId,
+      ...(ownerInstanceId ? { ownerInstanceId } : {}),
+      ...(ownerPid !== undefined ? { ownerPid } : {}),
+      ...(ownerHost ? { ownerHost } : {}),
       updatedAt,
     };
   }
@@ -481,6 +537,9 @@ function sanitizeEntryForDisk(
       const roomSeq = sanitizeOptionalPositiveInt(entry.roomSeq);
       const intentId = sanitizeId(entry.intentId);
       if (roomSeq === undefined || !intentId) return undefined;
+      const ownerInstanceId = sanitizeId(entry.ownerInstanceId);
+      const ownerPid = sanitizeOptionalPositiveInt(entry.ownerPid);
+      const ownerHost = sanitizeId(entry.ownerHost);
       return {
         kind: "owner_armed",
         bindingId,
@@ -488,6 +547,9 @@ function sanitizeEntryForDisk(
         roomSeq,
         ...(roomEpoch !== undefined ? { roomEpoch } : {}),
         intentId,
+        ...(ownerInstanceId ? { ownerInstanceId } : {}),
+        ...(ownerPid !== undefined ? { ownerPid } : {}),
+        ...(ownerHost ? { ownerHost } : {}),
         updatedAt: entry.updatedAt,
       };
     }
@@ -725,6 +787,282 @@ export function writeOutboundIntentLedgerEntry(
   }
 }
 
+function parseOwnerArmedClaimRecord(
+  raw: unknown,
+): OwnerArmedClaimRecord | undefined {
+  if (!isRecord(raw)) return undefined;
+  const claimedByInstanceId = sanitizeId(raw.claimedByInstanceId);
+  const claimedByPid = sanitizeOptionalPositiveInt(raw.claimedByPid);
+  const claimedByHost = sanitizeId(raw.claimedByHost);
+  const previousOwnerInstanceId = sanitizeId(raw.previousOwnerInstanceId);
+  const bindingId = sanitizeId(raw.bindingId);
+  const roomId = sanitizeId(raw.roomId);
+  const roomEpoch = sanitizeOptionalRoomEpoch(raw.roomEpoch);
+  const intentId = sanitizeId(raw.intentId);
+  const claimedAt = sanitizeOptionalPositiveInt(raw.claimedAt);
+  if (
+    !claimedByInstanceId ||
+    claimedByPid === undefined ||
+    !claimedByHost ||
+    !previousOwnerInstanceId ||
+    !bindingId ||
+    !roomId ||
+    roomEpoch === null ||
+    !intentId ||
+    claimedAt === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    claimedByInstanceId,
+    claimedByPid,
+    claimedByHost,
+    previousOwnerInstanceId,
+    bindingId,
+    roomId,
+    ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+    intentId,
+    claimedAt,
+  };
+}
+
+function readOwnerArmedClaimFile(
+  filePath: string,
+): OwnerArmedClaimRecord | undefined {
+  try {
+    const stat = lstatSync(filePath);
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_LEDGER_ENTRY_BYTES
+    ) {
+      return undefined;
+    }
+    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
+    return parseOwnerArmedClaimRecord(parsed);
+  } catch {
+    return undefined;
+  }
+}
+
+function cleanupOwnerClaimFilesByPrefixBestEffort(
+  dirPath: string,
+  prefix: string,
+  expectedBindingId?: string,
+): void {
+  try {
+    const dirStat = lstatSync(dirPath);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+    let unlinkedAny = false;
+    for (const name of readdirSync(dirPath)) {
+      if (!name.startsWith(prefix) || !name.endsWith(".claim")) {
+        continue;
+      }
+      const fullPath = path.join(dirPath, name);
+      try {
+        const stat = lstatSync(fullPath);
+        if (stat.isSymbolicLink() || !stat.isFile()) continue;
+        if (expectedBindingId !== undefined) {
+          const parsed = readOwnerArmedClaimFile(fullPath);
+          if (!parsed || parsed.bindingId !== expectedBindingId) continue;
+        }
+        unlinkSync(fullPath);
+        unlinkedAny = true;
+      } catch {
+        // Best-effort cleanup of completed takeover claim markers.
+      }
+    }
+    if (unlinkedAny) {
+      fsyncDirectoryBestEffort(dirPath);
+    }
+  } catch {
+    // Ignore directory read errors during best-effort claim cleanup.
+  }
+}
+
+const MAX_OWNER_CLAIM_CHAIN_HOPS = 8;
+
+/**
+ * Attempts an atomic, exclusive (`O_CREAT | O_EXCL`) takeover of an
+ * `owner_armed` orphan ONLY after `isOwnerProvablyDead` verifies the prior
+ * owner ran on this host and is provably dead (e.g. `ESRCH` and not in the
+ * process-local active instance registry). At most one contender wins per
+ * dead owner generation; all losers or unproven owners fail closed.
+ */
+export function tryClaimDeadOwnerArmedEntry(
+  persistPath: string,
+  onDisk: PersistedOwnerArmedIntentEntry,
+  claimant: {
+    readonly instanceId: string;
+    readonly pid: number;
+    readonly host: string;
+  },
+  isOwnerProvablyDead: (owner: {
+    readonly instanceId: string;
+    readonly pid: number;
+    readonly host: string;
+  }) => boolean,
+  logger?: JsonLogger,
+): OwnerArmedClaimResult {
+  if (
+    !onDisk.ownerInstanceId ||
+    onDisk.ownerPid === undefined ||
+    !onDisk.ownerHost
+  ) {
+    return { status: "not_claimed" };
+  }
+  if (
+    !isOwnerProvablyDead({
+      instanceId: onDisk.ownerInstanceId,
+      pid: onDisk.ownerPid,
+      host: onDisk.ownerHost,
+    })
+  ) {
+    return { status: "not_claimed" };
+  }
+  const ensured = ensureLedgerDirectory(persistPath, logger);
+  if (!ensured.ok) {
+    return { status: "not_claimed" };
+  }
+  const ownerFilename = buildOwnerIntentEntryFilename(
+    onDisk.bindingId,
+    onDisk.roomId,
+    onDisk.roomEpoch,
+    onDisk.intentId,
+  );
+  const openFlags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_EXCL |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+
+  let targetDeadOwnerId = onDisk.ownerInstanceId;
+  for (let hop = 0; hop < MAX_OWNER_CLAIM_CHAIN_HOPS; hop += 1) {
+    const claimFilename = buildOwnerClaimFilename(
+      onDisk.bindingId,
+      onDisk.roomId,
+      onDisk.roomEpoch,
+      onDisk.intentId,
+      targetDeadOwnerId,
+    );
+    const claimPath = path.join(ensured.dirPath, claimFilename);
+    let fd: number | undefined;
+    try {
+      fd = openSync(claimPath, openFlags, 0o600);
+      try {
+        fchmodSync(fd, 0o600);
+      } catch {
+        // Best-effort on platforms without fchmod.
+      }
+      const record: OwnerArmedClaimRecord = {
+        claimedByInstanceId: claimant.instanceId,
+        claimedByPid: claimant.pid,
+        claimedByHost: claimant.host,
+        previousOwnerInstanceId: targetDeadOwnerId,
+        bindingId: onDisk.bindingId,
+        roomId: onDisk.roomId,
+        ...(onDisk.roomEpoch !== undefined
+          ? { roomEpoch: onDisk.roomEpoch }
+          : {}),
+        intentId: onDisk.intentId,
+        claimedAt: Date.now(),
+      };
+      writeFileSync(fd, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = undefined;
+      fsyncDirectoryBestEffort(ensured.dirPath);
+
+      const latest = readOutboundIntentLedgerEntryByFilename(
+        persistPath,
+        ownerFilename,
+        logger,
+      );
+      if (
+        !latest ||
+        latest.kind !== "owner_armed" ||
+        (latest.ownerInstanceId !== onDisk.ownerInstanceId &&
+          latest.ownerInstanceId !== targetDeadOwnerId)
+      ) {
+        return { status: "not_claimed" };
+      }
+      const claimedEntry: PersistedOwnerArmedIntentEntry = {
+        ...latest,
+        ownerInstanceId: claimant.instanceId,
+        ownerPid: claimant.pid,
+        ownerHost: claimant.host,
+        updatedAt: Date.now(),
+      };
+      const writeRes = writeOutboundIntentLedgerEntry(
+        persistPath,
+        claimedEntry,
+        logger,
+      );
+      if (writeRes.status !== "written") {
+        return { status: "not_claimed" };
+      }
+      return { status: "claimed", entry: claimedEntry };
+    } catch (err) {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors during cleanup.
+        }
+      }
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") {
+        return { status: "not_claimed" };
+      }
+      const existingClaim = readOwnerArmedClaimFile(claimPath);
+      if (!existingClaim) {
+        return { status: "not_claimed" };
+      }
+      if (existingClaim.claimedByInstanceId === claimant.instanceId) {
+        const latest = readOutboundIntentLedgerEntryByFilename(
+          persistPath,
+          ownerFilename,
+          logger,
+        );
+        if (
+          latest?.kind === "owner_armed" &&
+          (latest.ownerInstanceId === onDisk.ownerInstanceId ||
+            latest.ownerInstanceId === targetDeadOwnerId ||
+            latest.ownerInstanceId === claimant.instanceId)
+        ) {
+          const claimedEntry: PersistedOwnerArmedIntentEntry = {
+            ...latest,
+            ownerInstanceId: claimant.instanceId,
+            ownerPid: claimant.pid,
+            ownerHost: claimant.host,
+            updatedAt: Date.now(),
+          };
+          const writeRes = writeOutboundIntentLedgerEntry(
+            persistPath,
+            claimedEntry,
+            logger,
+          );
+          if (writeRes.status === "written") {
+            return { status: "claimed", entry: claimedEntry };
+          }
+        }
+        return { status: "not_claimed" };
+      }
+      if (
+        !isOwnerProvablyDead({
+          instanceId: existingClaim.claimedByInstanceId,
+          pid: existingClaim.claimedByPid,
+          host: existingClaim.claimedByHost,
+        })
+      ) {
+        return { status: "not_claimed" };
+      }
+      targetDeadOwnerId = existingClaim.claimedByInstanceId;
+    }
+  }
+  return { status: "not_claimed" };
+}
+
 /**
  * Deletes ONLY the exact entry file `<persistPath>.d/<filename>`, returning an
  * explicit discriminated status distinguishing `deleted` / `already_absent`
@@ -737,6 +1075,10 @@ export function deleteOutboundIntentLedgerEntryByFilename(
 ): LedgerEntryDeleteResult {
   const dirPath = resolveOutboundIntentLedgerDir(persistPath);
   const targetPath = path.join(dirPath, filename);
+  const ownerClaimPrefix =
+    filename.startsWith("owner__") && filename.endsWith(".json")
+      ? `claim__${filename.slice("owner__".length, -".json".length)}__`
+      : undefined;
   try {
     let dirStat;
     try {
@@ -761,6 +1103,9 @@ export function deleteOutboundIntentLedgerEntryByFilename(
       stat = lstatSync(targetPath);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        if (ownerClaimPrefix) {
+          cleanupOwnerClaimFilesByPrefixBestEffort(dirPath, ownerClaimPrefix);
+        }
         return { status: "already_absent", filePath: targetPath };
       }
       throw err;
@@ -778,9 +1123,15 @@ export function deleteOutboundIntentLedgerEntryByFilename(
       unlinkSync(targetPath);
     } catch (unlinkErr) {
       if ((unlinkErr as NodeJS.ErrnoException).code === "ENOENT") {
+        if (ownerClaimPrefix) {
+          cleanupOwnerClaimFilesByPrefixBestEffort(dirPath, ownerClaimPrefix);
+        }
         return { status: "already_absent", filePath: targetPath };
       }
       throw unlinkErr;
+    }
+    if (ownerClaimPrefix) {
+      cleanupOwnerClaimFilesByPrefixBestEffort(dirPath, ownerClaimPrefix);
     }
     fsyncDirectoryBestEffort(dirPath);
     return { status: "deleted", filePath: targetPath };
@@ -1026,6 +1377,11 @@ export function deleteOutboundIntentLedgerEntriesForBinding(
       failedCount += 1;
     }
   }
+  cleanupOwnerClaimFilesByPrefixBestEffort(
+    resolveOutboundIntentLedgerDir(persistPath),
+    `claim__${hashIdentityPart(cleanBindingId)}__`,
+    cleanBindingId,
+  );
   return {
     ok: failedCount === 0,
     deletedCount,

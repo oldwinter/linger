@@ -50,6 +50,13 @@ export interface OutboundIntentConflictLedger {
     bindingId: string,
     expected: PendingOutboundIntentSettlement,
   ): boolean;
+  collectOwnedIntentIds?(
+    bindingId: string,
+    scope?: {
+      readonly roomId?: string | undefined;
+      readonly roomEpoch?: number | undefined;
+    },
+  ): ReadonlySet<string>;
   clearIntent(bindingId: string, intentId: string): boolean | void;
   clearBinding(bindingId: string): boolean | void;
 }
@@ -199,6 +206,13 @@ export async function handleOutboundIntentConflict(
       return "retry";
     }
     if (readRes.status === "found") {
+      const ownedIntentIds = deps.intentLedger?.collectOwnedIntentIds?.(
+        runner.bindingId,
+        {
+          roomId: conflict.roomId,
+          roomEpoch: conflict.roomEpoch,
+        },
+      );
       const applied = applyAuthoritativeBindingReadback(
         runner,
         readRes.binding,
@@ -206,6 +220,9 @@ export async function handleOutboundIntentConflict(
           conflictedIntentId: conflict.intentId,
           conflictedRoomId: conflict.roomId,
           conflictedRoomEpoch: conflict.roomEpoch,
+          ...(ownedIntentIds && ownedIntentIds.size > 0
+            ? { ownedIntentIds }
+            : {}),
         },
       );
       if (applied.staleSnapshot) {

@@ -72,10 +72,14 @@ import {
   recordConfirmedBindingEpochEntry,
   rememberBoundedSetEntry,
   resetRunnerRoomState,
+  resolveReconcileLoopRetry,
   shouldDeferRunnerCardCallback,
   shouldIgnoreBindingSnapshotForConfirmedEpoch,
   shouldIgnoreReconcileBindingSnapshot,
+  syncRunnerAdapterCardSnapshot,
   type ConfirmedBindingEpoch,
+  type ReconcileRetryCounters,
+  type ReconcileRetryReason,
   type SnapshotEpochCursor,
 } from "./supervisor-room-state.js";
 import {
@@ -471,6 +475,7 @@ export class ChannelSupervisor {
       .catch(() => undefined)
       .finally(() => {
         this.#intentLedger.persistSnapshot();
+        this.#intentLedger.dispose();
       })
       .then(() => undefined);
     return this.#stopPromise;
@@ -498,52 +503,35 @@ export class ChannelSupervisor {
 
   async #reconcileLoop(): Promise<number> {
     let count = this.#runners.size;
-    let staleRetries = 0;
-    let revokeRetries = 0;
-    let retirementRetries = 0;
+    const counters: ReconcileRetryCounters = {
+      staleRetries: 0,
+      revokeRetries: 0,
+      retirementRetries: 0,
+    };
     while (!this.#stopped && !this.#paused) {
       this.#reconcileQueued = false;
       const result = await this.#reconcileOnce();
       count = result.activeCount;
       if (this.#stopped || this.#paused) break;
 
-      if (result.retryReason === "stale_epoch") {
-        staleRetries += 1;
-        if (staleRetries > MAX_RECONCILE_STALE_RETRIES) {
-          this.#logger.log("warn", "channels.reconcile_stale_retry_capped", {
-            current_epoch: this.#snapshotCursor.epoch,
-            ...(this.#snapshotCursor.instanceId
-              ? { instance_id: this.#snapshotCursor.instanceId }
-              : {}),
-            attempts: staleRetries,
-          });
-          break;
-        }
-        await this.#sleepReconcileBackoff(staleRetries - 1);
-        continue;
-      }
-
-      if (result.retryReason === "revoke_race") {
-        revokeRetries += 1;
-        if (revokeRetries > MAX_RECONCILE_REVOKE_RETRIES) break;
-        if (revokeRetries > 1) {
-          await this.#sleepReconcileBackoff(revokeRetries - 2);
+      const decision = resolveReconcileLoopRetry(
+        result.retryReason,
+        counters,
+        {
+          maxStaleRetries: MAX_RECONCILE_STALE_RETRIES,
+          maxRevokeRetries: MAX_RECONCILE_REVOKE_RETRIES,
+          maxRetirementRetries: MAX_RECONCILE_RETIREMENT_RETRIES,
+        },
+        this.#snapshotCursor,
+        this.#logger,
+      );
+      if (decision.action === "stop") break;
+      if (decision.action === "retry") {
+        if (decision.backoffStep !== undefined) {
+          await this.#sleepReconcileBackoff(decision.backoffStep);
         }
         continue;
       }
-
-      if (result.retryReason === "retirement_settled") {
-        retirementRetries += 1;
-        if (retirementRetries > MAX_RECONCILE_RETIREMENT_RETRIES) break;
-        if (retirementRetries > 1) {
-          await this.#sleepReconcileBackoff(retirementRetries - 2);
-        }
-        continue;
-      }
-
-      staleRetries = 0;
-      revokeRetries = 0;
-      retirementRetries = 0;
       if (!this.#reconcileQueued) break;
     }
     return count;
@@ -571,7 +559,7 @@ export class ChannelSupervisor {
 
   async #reconcileOnce(): Promise<{
     readonly activeCount: number;
-    readonly retryReason?: "stale_epoch" | "revoke_race" | "retirement_settled";
+    readonly retryReason?: ReconcileRetryReason;
   }> {
     if (this.#stopped || this.#paused) return { activeCount: 0 };
     // Wait for any already-retiring runners and their bounded outbound intent
@@ -947,10 +935,11 @@ export class ChannelSupervisor {
         binding.outbound_room_id,
       );
     }
-    adapter.syncPendingCard?.(
-      isPendingCardSuperseded(runner, hydrated.pendingCard)
-        ? undefined
-        : hydrated.pendingCard,
+    syncRunnerAdapterCardSnapshot(
+      runner,
+      binding.adapter_state,
+      hydrated.pendingCard,
+      hydrated.initialActiveCardRef,
     );
 
     const done = adapter

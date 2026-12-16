@@ -553,11 +553,12 @@ export function hasMatchingUnhydratedActiveCardRef(
   if (
     currentCard &&
     channelCardDecisionTag(currentCard.decisionId) === probe.tag &&
-    currentCard.kind === probe.kind &&
-    currentCard.version === probe.version &&
-    (currentCard.kind !== "question" ||
-      probe.stepIndex === undefined ||
-      currentCard.currentIndex === probe.stepIndex)
+    (currentCard.version > probe.version ||
+      (currentCard.version === probe.version &&
+        currentCard.kind === probe.kind &&
+        (currentCard.kind !== "question" ||
+          probe.stepIndex === undefined ||
+          currentCard.currentIndex >= probe.stepIndex)))
   ) {
     return false;
   }
@@ -821,4 +822,41 @@ export function isTipEventCardPersisted(
     runner.outboundProgress.cardSent &&
     runner.outboundProgress.cardPersisted,
   );
+}
+
+/**
+ * Syncs a binding snapshot's active card / ref-only `active_card_ref` onto
+ * `runner.adapter`, strictly clearing stale pending cards BEFORE preserving
+ * authoritative ref-only `active_card_ref` (R15-P1-5).
+ */
+export function syncRunnerAdapterCardSnapshot(
+  runner: OutboundRunnerState,
+  adapterState: Record<string, unknown> | undefined,
+  pendingCard: PendingCardState | undefined,
+  initialActiveCardRef: Record<string, unknown> | undefined,
+  options?: { readonly syncAdapterBeforePendingCard?: boolean },
+): void {
+  const pendingCardSuperseded = isPendingCardSuperseded(runner, pendingCard);
+  const effectivePendingCard = pendingCardSuperseded ? undefined : pendingCard;
+  if (effectivePendingCard) {
+    if (options?.syncAdapterBeforePendingCard) {
+      runner.adapter.syncAdapterCardState?.(adapterState);
+    }
+    runner.adapter.syncPendingCard?.(effectivePendingCard);
+    return;
+  }
+  runner.adapter.syncPendingCard?.(undefined);
+  const refDecisionId =
+    typeof initialActiveCardRef?.decisionId === "string" &&
+    initialActiveCardRef.decisionId.trim()
+      ? initialActiveCardRef.decisionId.trim()
+      : undefined;
+  const refBelongsToSupersededCard = Boolean(
+    pendingCardSuperseded &&
+    pendingCard &&
+    refDecisionId === pendingCard.decisionId,
+  );
+  if (initialActiveCardRef && !refBelongsToSupersededCard) {
+    runner.adapter.syncAdapterCardState?.(adapterState);
+  }
 }

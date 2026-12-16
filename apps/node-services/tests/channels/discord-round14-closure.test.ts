@@ -518,6 +518,8 @@ describe("PR #1684 Discord Codex Round 14 closure invariants (7 P1 + 1 P2)", () 
         roomEpoch: 1,
       }),
     ).toBe(true);
+    // Simulate prior host crash/exit before cold restart claims the orphan.
+    priorHostLedger.dispose();
 
     const dbB = createStrictDb({
       roomId: "room_R1",

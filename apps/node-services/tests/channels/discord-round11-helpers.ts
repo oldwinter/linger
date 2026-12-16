@@ -128,51 +128,88 @@ export function applyStrictCardIntentCas(
       return { ok: false, reason: "conflict", status: 409 };
     }
     const incomingProg = report.adapter_state_patch.outbound_progress;
-    const armingNewIntent = Boolean(
+    const incomingIsObj = Boolean(
       incomingProg &&
       typeof incomingProg === "object" &&
-      !Array.isArray(incomingProg) &&
-      (incomingProg as Record<string, unknown>).inFlightIntent &&
-      typeof (incomingProg as Record<string, unknown>).inFlightIntent ===
-        "object",
+      !Array.isArray(incomingProg),
     );
-    if (armingNewIntent) {
-      if (curProg?.ambiguousDelivery) {
+    if (!incomingIsObj) {
+      if (
+        curProg &&
+        curProg.roomId === db.roomId &&
+        curProg.roomSeq > db.roomSeq &&
+        (report.outbound_room_seq === undefined ||
+          report.outbound_room_seq < curProg.roomSeq)
+      ) {
         return { ok: false, reason: "conflict", status: 409 };
       }
+    } else {
       const parsedIncoming = parseOutboundEventProgress(incomingProg);
-      const intent = parsedIncoming?.inFlightIntent;
       if (
         !parsedIncoming ||
-        !intent ||
         parsedIncoming.roomId !== db.roomId ||
-        intent.roomId !== db.roomId ||
-        intent.roomSeq !== parsedIncoming.roomSeq ||
         parsedIncoming.roomSeq <= db.roomSeq
       ) {
+        return { ok: false, reason: "conflict", status: 409 };
+      }
+      const armingNewIntent = Boolean(parsedIncoming.inFlightIntent);
+      if (armingNewIntent && curProg?.ambiguousDelivery) {
         return { ok: false, reason: "conflict", status: 409 };
       }
       if (
         curProg &&
         curProg.roomId === db.roomId &&
-        curProg.roomSeq === parsedIncoming.roomSeq
+        curProg.roomSeq > db.roomSeq
       ) {
-        const regressed =
-          parsedIncoming.sentChunks < curProg.sentChunks ||
-          (curProg.cardSent && !parsedIncoming.cardSent) ||
-          parsedIncoming.sentHtmlAttachments < curProg.sentHtmlAttachments ||
-          parsedIncoming.sentDocuments < curProg.sentDocuments;
-        const stepAlreadyCompleted =
-          (intent.stage === "chunk" && intent.index < curProg.sentChunks) ||
-          (intent.stage === "card" && curProg.cardSent) ||
-          ((intent.stage === "html_attachment" ||
-            intent.stage === "html_fallback") &&
-            intent.index < curProg.sentHtmlAttachments) ||
-          ((intent.stage === "document" ||
-            intent.stage === "document_fallback") &&
-            intent.index < curProg.sentDocuments);
-        if (regressed || stepAlreadyCompleted) {
+        if (parsedIncoming.roomSeq < curProg.roomSeq) {
           return { ok: false, reason: "conflict", status: 409 };
+        }
+        if (
+          parsedIncoming.roomSeq > curProg.roomSeq &&
+          curProg.ambiguousDelivery
+        ) {
+          return { ok: false, reason: "conflict", status: 409 };
+        }
+        if (parsedIncoming.roomSeq === curProg.roomSeq) {
+          const regressed =
+            (curProg.ambiguousDelivery !== undefined &&
+              parsedIncoming.ambiguousDelivery === undefined) ||
+            parsedIncoming.sentChunks < curProg.sentChunks ||
+            (curProg.cardSent && !parsedIncoming.cardSent) ||
+            (curProg.cardPersisted && !parsedIncoming.cardPersisted) ||
+            parsedIncoming.sentHtmlAttachments < curProg.sentHtmlAttachments ||
+            parsedIncoming.sentDocuments < curProg.sentDocuments;
+          if (regressed) {
+            return { ok: false, reason: "conflict", status: 409 };
+          }
+        }
+      }
+      if (armingNewIntent) {
+        const intent = parsedIncoming.inFlightIntent!;
+        if (
+          intent.roomId !== db.roomId ||
+          intent.roomSeq !== parsedIncoming.roomSeq
+        ) {
+          return { ok: false, reason: "conflict", status: 409 };
+        }
+        if (
+          curProg &&
+          curProg.roomId === db.roomId &&
+          curProg.roomSeq > db.roomSeq &&
+          curProg.roomSeq === parsedIncoming.roomSeq
+        ) {
+          const stepAlreadyCompleted =
+            (intent.stage === "chunk" && intent.index < curProg.sentChunks) ||
+            (intent.stage === "card" && curProg.cardSent) ||
+            ((intent.stage === "html_attachment" ||
+              intent.stage === "html_fallback") &&
+              intent.index < curProg.sentHtmlAttachments) ||
+            ((intent.stage === "document" ||
+              intent.stage === "document_fallback") &&
+              intent.index < curProg.sentDocuments);
+          if (stepAlreadyCompleted) {
+            return { ok: false, reason: "conflict", status: 409 };
+          }
         }
       }
     }
