@@ -168,6 +168,9 @@ function createOwnedTabFixture(
 
   const owned = new OwnedTab(api, tab, session, false, true, true);
   return {
+    api,
+    session,
+    tab,
     owned,
     sentCommands,
     getDetachedCount: () => detachedCount,
@@ -404,4 +407,48 @@ describe("OwnedTab human takeover screenshot and command privacy barrier (#1208)
     disposeUninstallGate.resolve();
     await disposePromise;
   });
+});
+
+it("refuses commands during the post-attach URL check and after disposal", async () => {
+  const { owned, api, tab, sentCommands } = createOwnedTabFixture();
+  const gate = createDeferred<ChromeTab>();
+  const checking = createDeferred();
+  vi.spyOn(api.tabs, "get")
+    .mockResolvedValueOnce(tab)
+    .mockImplementationOnce(() => {
+      checking.resolve();
+      return gate.promise;
+    });
+  const pending = owned.attach("1.3");
+  await checking.promise;
+  await expect(
+    owned.sendCommand(undefined, "Runtime.evaluate"),
+  ).rejects.toThrow(/not attached/u);
+  gate.resolve({ ...tab, url: "chrome://settings" });
+  await expect(pending).rejects.toThrow(/restricted/u);
+  await owned.dispose();
+  await expect(
+    owned.sendCommand(undefined, "Runtime.evaluate"),
+  ).rejects.toThrow(/not attached/u);
+  expect(sentCommands).toEqual([]);
+});
+
+it("drops raw network metadata before forwarding debugger events", async () => {
+  const { owned, session } = createOwnedTabFixture();
+  const relay = vi.spyOn(session, "cdpEvent");
+  await owned.attach("1.3");
+  for (const method of [
+    "Network.requestWillBeSentExtraInfo",
+    "Network.responseReceivedExtraInfo",
+    "Fetch.requestPaused",
+  ]) {
+    owned.didReceiveDebuggerEvent({ tabId: 77 }, method, {
+      headers: { Cookie: "private" },
+      headersText: "private",
+    });
+  }
+  expect(relay).not.toHaveBeenCalled();
+  owned.didReceiveDebuggerEvent({ tabId: 77 }, "Page.loadEventFired", {});
+  expect(relay).toHaveBeenCalledTimes(1);
+  await owned.dispose();
 });

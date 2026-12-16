@@ -431,3 +431,31 @@ describe("cdp-policy", () => {
     expect(manifest.optional_host_permissions).toBeUndefined();
   });
 });
+
+it("restricts flattened auto-attach and rejects interception commands", () => {
+  for (const filter of [
+    [{ type: "service_worker" }],
+    [{ type: "shared_worker", exclude: false }],
+    [{ type: "tab" }],
+    [{ type: "browser" }],
+    [{}],
+    null,
+  ]) {
+    expect(() =>
+      assertAllowedCdpMethod("Target.setAutoAttach", {
+        autoAttach: true,
+        flatten: true,
+        filter,
+      }),
+    ).toThrow(/filter/u);
+  }
+  for (const method of [
+    "Fetch.enable",
+    "Fetch.fulfillRequest",
+    "Fetch.continueResponse",
+    "Network.setRequestInterception",
+    "Network.continueInterceptedRequest",
+  ]) {
+    expect(() => assertAllowedCdpMethod(method)).toThrow(/not allowed/u);
+  }
+});

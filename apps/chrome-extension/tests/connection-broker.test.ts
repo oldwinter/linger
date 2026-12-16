@@ -807,6 +807,7 @@ describe("ConnectionBroker", () => {
         tabId: alphaTabId,
         method: "Target.setAutoAttach",
         params: {
+          filter: [{ type: "iframe" }, { type: "worker" }, { exclude: true }],
           autoAttach: true,
           waitForDebuggerOnStart: false,
           flatten: true,

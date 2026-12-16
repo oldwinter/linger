@@ -366,9 +366,9 @@ export class OwnedTab {
       }
       return;
     }
-    if (current && !isDebuggableTab(current)) {
+    if (!current || !isDebuggableTab(current)) {
       throw new Error(
-        `Refusing to attach debugger to restricted URL: ${current.pendingUrl ?? current.url ?? "unknown"}`,
+        `Refusing to attach debugger to restricted URL: ${current?.pendingUrl ?? current?.url ?? "unknown"}`,
       );
     }
     await this.#api.debugger.attach({ tabId: this.tabId }, requiredVersion);
@@ -398,10 +398,10 @@ export class OwnedTab {
       }
       return;
     }
-    if (postAttach && !isDebuggableTab(postAttach)) {
+    if (!postAttach || !isDebuggableTab(postAttach)) {
       await this.#detachDebugger();
       throw new Error(
-        `Refusing to keep debugger attached to restricted URL: ${postAttach.pendingUrl ?? postAttach.url ?? "unknown"}`,
+        `Refusing to keep debugger attached to restricted URL: ${postAttach?.pendingUrl ?? postAttach?.url ?? "unknown"}`,
       );
     }
     if (postAttach) {
@@ -454,6 +454,9 @@ export class OwnedTab {
   ): Promise<unknown> {
     if (this.#isTakeoverPaused()) {
       throw new Error(TAKEOVER_BLOCKED_ERROR);
+    }
+    if (!this.#attached || this.#disposed) {
+      throw new Error("Debugger is not attached to a verified tab");
     }
     const target: ChromeDebuggee = cdpSessionId
       ? { tabId: this.tabId, sessionId: cdpSessionId }
@@ -607,6 +610,16 @@ export class OwnedTab {
     method: string,
     params: unknown,
   ): void {
+    // ExtraInfo includes raw headers, cookie objects and headersText. None
+    // of these events are needed to drive the owned page.
+    if (
+      !this.#attached ||
+      this.#disposed ||
+      method.startsWith("Fetch.") ||
+      method === "Network.requestIntercepted" ||
+      (method.startsWith("Network.") && method.endsWith("ExtraInfo"))
+    )
+      return;
     if (this.#pausedForTakeover || this.#detachingForTakeover) {
       return;
     }
