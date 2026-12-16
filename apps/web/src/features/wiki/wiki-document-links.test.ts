@@ -52,6 +52,11 @@ describe("Wiki page references", () => {
     "#current-areas",
     "https://example.com/guide.md",
     "//example.com/page.md",
+    "/\\example.com/page.md",
+    "\\\\example.com/page.md",
+    "java\tscript:1?alert(1):0",
+    "/\n/example.com/page.md",
+    "https:\n//example.com/page.md",
     "mailto:person@example.com",
     "/t/tenant/documents/document-id",
     "/t/tenant/documents/document.md",
@@ -62,6 +67,38 @@ describe("Wiki page references", () => {
     expect(
       resolveWikiPageReference(href, "people/casey-example.md"),
     ).toBeNull();
+  });
+
+  it("rejects an off-origin base and skips malformed directory entries", async () => {
+    expect(
+      resolveWikiPageReference("relative.md", "//example.com/"),
+    ).toBeNull();
+    const runtime = createTestTeamHubRuntime();
+    serveWikiDocuments(runtime).mockResolvedValue({
+      items: [
+        null,
+        {
+          id: "target",
+          tenant_id: "t1",
+          from: [
+            null,
+            {
+              binding_kind: "wiki_page",
+              context_id: "wiki",
+              page_key: "a/index.md",
+            },
+          ],
+        },
+      ],
+    });
+    await expect(
+      findWikiPageDocument(
+        runtime.client,
+        { id: "home", tenant_id: "t1", from: [] },
+        "wiki",
+        "a",
+      ),
+    ).resolves.toBe("target");
   });
 
   it("loads later directory pages and matches the exact tenant, Wiki and page key", async () => {

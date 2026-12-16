@@ -1,3 +1,4 @@
+import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type {
   TeamHubNeedsYouDecisionItem,
   TeamHubNeedsYouInbox,
@@ -412,10 +413,7 @@ export function extractFirstLineSummary(
 ): string | null {
   if (!text) return null;
   for (const rawLine of text.split(/\r?\n/u)) {
-    const cleaned = rawLine
-      .replace(/^#+\s*/u, "")
-      .replace(/^[-*]\s+/u, "")
-      .trim();
+    const cleaned = markdownPlainText(rawLine.trim().replace(/^#+\s*/u, ""));
     if (cleaned.length > 0) return cleaned;
   }
   return null;

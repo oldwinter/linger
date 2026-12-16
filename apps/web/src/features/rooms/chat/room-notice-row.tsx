@@ -8,6 +8,10 @@ import { Link, useInRouterContext } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import {
+  searchSourceLabel,
+  searchSources,
+} from "@/features/apps/web-search-connectors.labels";
+import {
   actorDisplayName,
   agentDisplayName,
 } from "@/features/teamhub/starter-agent-text";
@@ -195,7 +199,14 @@ function NoticeLine({
         </Pill>
       );
     case "agent_profile_changed": {
-      const changes = Array.isArray(notice.changes) ? notice.changes : [];
+      const changes = Array.isArray(notice.changes)
+        ? notice.changes.filter(
+            (change) =>
+              change != null &&
+              typeof change === "object" &&
+              typeof change.field === "string",
+          )
+        : [];
       const before = agentDisplayName(
         changes.find((change) => change.field === "name")?.before ??
           notice.agent.display_name,
@@ -310,7 +321,7 @@ function NoticeLine({
             message={chatMessages.noticeWebSiteAccess}
             tags={{ author: authorName }}
             values={{
-              author: author.display_name,
+              author: actorDisplayName(author, t),
               count: notice.page_count,
               site: notice.site_domain,
             }}
@@ -342,6 +353,10 @@ function NoticeLine({
     }
     case "web_local_search_updated": {
       const href = webSearchConnectorsPath(tenantId);
+      const engines = searchSources(notice.sources);
+      const sources = engines.length
+        ? engines
+        : searchSources(notice.free_sources);
       return (
         <Pill icon={Globe02Icon}>
           {notice.enabled ? (
@@ -349,16 +364,19 @@ function NoticeLine({
               message={chatMessages.noticeWebLocalSearchUpdated}
               tags={{ author: authorName }}
               values={{
-                author: author.display_name,
+                author: actorDisplayName(author, t),
                 limit: notice.limit,
-                sources: notice.sources.join(", "),
+                sources:
+                  sources
+                    .map((source) => searchSourceLabel(source, t))
+                    .join(t(chatMessages.listSeparator)) || "—",
               }}
             />
           ) : (
             <RichMessage
               message={chatMessages.noticeWebLocalSearchDisabled}
               tags={{ author: authorName }}
-              values={{ author: author.display_name }}
+              values={{ author: actorDisplayName(author, t) }}
             />
           )}
           <Separator />

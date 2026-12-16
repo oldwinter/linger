@@ -22,7 +22,7 @@ import {
 } from "./routine-cadence";
 import {
   defaultEventRuleForSource,
-  SENSITIVE_RULE_VALUE_RE,
+  redactProvisioningSecrets,
 } from "./routine-event-rules";
 import { routineP2Messages as pm } from "./routine-p2.messages";
 import { RRULE_PRESET_EXPRESSIONS } from "./routine-rrule";
@@ -181,6 +181,7 @@ export function applyMentionGuardrails(
 
 import {
   deriveProvisioningTargetKey,
+  provisioningEntries,
   type RoutineProvisioningOutcomeItem,
 } from "./routine-provisioning-store";
 export type { RoutineProvisioningOutcomeItem };
@@ -214,28 +215,21 @@ export function formatProvisioningStatus(status: string, t: Translate): string {
 }
 
 export function sanitizeProvisioningHint(raw: string | undefined): string {
-  const trimmed = raw?.trim() ?? "";
-  if (!trimmed) return "";
-  return trimmed.replace(
-    new RegExp(SENSITIVE_RULE_VALUE_RE.source, "giu"),
-    "[redacted]",
-  );
+  return typeof raw === "string" ? redactProvisioningSecrets(raw.trim()) : "";
 }
 
 export function collectNonSuccessProvisioningItems(
   saved: TeamHubRoutine,
 ): RoutineProvisioningOutcomeItem[] {
-  const entries = saved.webhook_provisioning ?? [];
   const out: RoutineProvisioningOutcomeItem[] = [];
-  for (const entry of entries) {
-    const status = entry.status?.trim().toLowerCase() ?? "";
-    if (status === "active" || status === "reused") continue;
-    const provider = entry.provider?.trim() || "webhook";
+  for (const entry of provisioningEntries(saved)) {
+    if (entry.success) continue;
+    const { provider, status } = entry;
     out.push({
       targetKey: deriveProvisioningTargetKey(provider, entry.target),
       provider,
       target: sanitizeProvisioningHint(entry.target),
-      status: status || "manual_required",
+      status,
       hint: sanitizeProvisioningHint(entry.hint),
     });
   }
@@ -246,14 +240,10 @@ export function buildWebhookProvisioningToast(
   saved: TeamHubRoutine,
   t: Translate,
 ): { message: string; tone: "neutral" | "danger"; durationMs?: number } | null {
-  const entries = saved.webhook_provisioning ?? [];
+  const entries = provisioningEntries(saved);
   if (entries.length === 0) return null;
 
-  const isSuccessStatus = (status: string) =>
-    status === "active" || status === "reused";
-  const failedOrManual = entries.filter(
-    (entry) => !isSuccessStatus(entry.status),
-  );
+  const failedOrManual = entries.filter((entry) => !entry.success);
 
   if (failedOrManual.length > 0) {
     const formatted = failedOrManual.map((entry) => {

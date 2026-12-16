@@ -344,7 +344,7 @@ export function LiveCenterWorkItemRow({
           </div>
 
           {showMetadataLine ? (
-            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-4 text-muted-foreground">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-4 text-muted-foreground">
               {agentActor ? (
                 <span className="inline-flex min-w-0 items-center gap-1">
                   <ActorAvatar
@@ -354,13 +354,18 @@ export function LiveCenterWorkItemRow({
                     showTitle={false}
                     size="micro"
                   />
-                  <span className="max-w-28 truncate text-foreground/75">
+                  <span
+                    className="min-w-0 truncate text-foreground/75"
+                    title={agentActor.display_name}
+                  >
                     {agentActor.display_name}
                   </span>
                 </span>
               ) : null}
               {roomName && roomName !== agentActor?.display_name ? (
-                <span className="max-w-28 truncate">{roomName}</span>
+                <span className="min-w-0 truncate" title={roomName}>
+                  {roomName}
+                </span>
               ) : null}
               {item.wake_source ? (
                 <span className="inline-flex items-center gap-0.5">

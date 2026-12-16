@@ -194,7 +194,10 @@ export function AgentTaskAutomationsSection({
         {!roomArchived ? (
           <button
             aria-label={t(m.newRoutine)}
-            className="flex size-5 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring group-hover/section:opacity-100"
+            className={cn(
+              "flex size-5 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring group-hover/section:opacity-100",
+              visibleRoutines.length > 0 && "opacity-0",
+            )}
             onClick={() => {
               setCreateSessionKey((n) => n + 1);
               setDialogTarget("new");
@@ -355,10 +358,15 @@ export function AgentTaskAutomationsSection({
         {/* Empty-state helper text */}
         {visibleRoutines.length === 0 ? (
           <p
-            className="py-1 pr-2 pl-8 text-xs leading-4 text-muted-foreground"
+            className={cn(
+              "py-1 text-xs leading-4 text-muted-foreground",
+              agentActorId ? "pr-2 pl-8" : "px-2",
+            )}
             data-testid="agent-automations-empty-prompt"
           >
-            {t(m.automationsEmptyPrompt, { name: agentName })}
+            {isDirectRoom
+              ? t(m.automationsEmptyPrompt, { name: agentName })
+              : t(rm.emptyTitle)}
           </p>
         ) : null}
       </div>

@@ -130,6 +130,7 @@ describe("RoomNoticeRow", () => {
       notice(reviewer, {
         agent: reviewer,
         changes: [
+          null as never,
           { after: "Release Reviewer", before: "New Agent", field: "name" },
         ],
         initialized: true,
@@ -234,11 +235,56 @@ describe("RoomNoticeRow", () => {
       }),
     );
     expect(updatedRow).toHaveTextContent(
-      "Nova updated local search (google, bing, baidu · 15 results)",
+      "Nova updated local search (Google, Bing, Baidu · 15 results)",
     );
     expect(
       screen.getByRole("link", { name: "Open Web search" }),
     ).toHaveAttribute("href", "/t/tenant-1/apps?category=web-search");
+  });
+
+  it("localizes engine names and separators while ignoring malformed entries", async () => {
+    await setLanguage("zh-CN");
+    const row = renderNotice(
+      notice(nova, {
+        type: "web_local_search_updated",
+        enabled: true,
+        limit: 15,
+        sources: [
+          null,
+          "google",
+          {},
+          "bing",
+          "baidu",
+          "brave_web",
+          "sogou",
+        ] as never,
+        free_sources: [],
+      }),
+    );
+    const labels = zhCN.connectors;
+    expect(row).toHaveTextContent(
+      [
+        labels.localSearchEngineGoogle,
+        labels.localSearchEngineBing,
+        labels.localSearchEngineBaidu,
+        labels.localSearchEngineBraveWeb,
+        labels.localSearchEngineSogou,
+      ].join(zhCN.chat.listSeparator),
+    );
+    expect(row).not.toHaveTextContent("brave_web");
+  });
+
+  it("renders nil local and free search lists without interrupting the Room", () => {
+    const row = renderNotice(
+      notice(nova, {
+        type: "web_local_search_updated",
+        enabled: true,
+        limit: 10,
+        sources: null as never,
+        free_sources: null as never,
+      }),
+    );
+    expect(row).toHaveTextContent("Nova updated local search (— · 10 results)");
   });
 
   it("shows the plain line for a notice it does not know", () => {

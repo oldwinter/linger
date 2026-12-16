@@ -30,10 +30,15 @@ import type {
   TeamHubRoutine,
   TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
+import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import RoutineDialogContent from "./routine-dialog-content";
-import { sanitizeProvisioningHint } from "./routine-dialog-helpers";
+import {
+  buildWebhookProvisioningToast,
+  collectNonSuccessProvisioningItems,
+  sanitizeProvisioningHint,
+} from "./routine-dialog-helpers";
 import { deleteRoomRoutine } from "./routine-mutations";
 import { RoutineProvisioningNoticeBoundary } from "./routine-provisioning-boundary";
 import { RoutineProvisioningNoticeHost } from "./routine-provisioning-notice";
@@ -84,6 +89,59 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
     clearToasts();
     clearRoutineProvisioningNotices();
     vi.restoreAllMocks();
+  });
+
+  it("ignores malformed provisioning rows and normalizes statuses for both notices and toasts", () => {
+    const scope = setRoutineProvisioningScope({
+      accountId: "account",
+      tenantId: "tenant",
+    });
+    const malformed = makeRoutine({
+      name: undefined,
+      webhook_provisioning: [null, false, "bad"] as never,
+    });
+    expect(recordRoutineProvisioningNotice(malformed, scope)).toBeNull();
+    expect(collectNonSuccessProvisioningItems(malformed)).toEqual([]);
+    expect(buildWebhookProvisioningToast(malformed, translate)).toBeNull();
+    const entry = {
+      provider: "github",
+      target: "org/repo",
+      status: "failed",
+      hint: "Authorization: Basic dXNlcjpwYXNz failed",
+    };
+    const failed = makeRoutine({
+      name: undefined,
+      webhook_provisioning: [null, entry] as never,
+    });
+    const notice = recordRoutineProvisioningNotice(
+      failed,
+      scope,
+      sanitizeProvisioningHint,
+    );
+    expect(notice?.items).toEqual(collectNonSuccessProvisioningItems(failed));
+    expect(notice?.items[0]?.hint).toBe("Authorization: [redacted] failed");
+    expect(
+      buildWebhookProvisioningToast(failed, translate)?.message,
+    ).not.toContain("dXNlcjpwYXNz");
+    for (const status of [" ACTIVE ", "ReUsEd"]) {
+      const success = makeRoutine({
+        webhook_provisioning: [null, { ...entry, status }] as never,
+      });
+      expect(recordRoutineProvisioningNotice(success, scope)).toBeNull();
+      expect(getRoutineProvisioningNoticesSnapshot()).toEqual([]);
+      expect(collectNonSuccessProvisioningItems(success)).toEqual([]);
+      expect(buildWebhookProvisioningToast(success, translate)?.tone).toBe(
+        "neutral",
+      );
+    }
+  });
+
+  it("redacts repeated Basic credentials without hiding normal prose", () => {
+    expect(
+      sanitizeProvisioningHint(
+        "Basic dXNlcjpzZWNyZXRwYXNz, BASIC dTpw and basic settings",
+      ),
+    ).toBe("[redacted], [redacted] and basic settings");
   });
 
   it("[R3-04] preserves unresolved targets across absent-provisioning renames, retains >5 routines without eviction, and clears only on explicit resolution, dismissal, or deletion", async () => {

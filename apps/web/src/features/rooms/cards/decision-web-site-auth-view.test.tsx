@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { WebSiteAuthDecision } from "./decision-web-site-auth-view";
@@ -76,6 +82,75 @@ describe("WebSiteAuthDecision", () => {
         requestId: "decision_site_1",
       }),
     );
+  });
+
+  it("constrains long domains and prevents same-frame duplicate decisions", async () => {
+    const domain = "long-domain.".repeat(15) + "test";
+    let finish!: () => void;
+    const onDecision = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(
+      <WebSiteAuthDecision
+        card={{
+          ...pendingCard,
+          web_site_auth: { site_domain: domain, url: "https://" + domain },
+        }}
+        currentActorId="human_1"
+        messageId="msg_1"
+        onDecision={onDecision}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "Always for " + domain });
+    expect(button).toHaveClass("min-w-0", "max-w-full");
+    expect(screen.getByTitle(domain)).toHaveClass("truncate");
+    act(() => {
+      button.click();
+      button.click();
+      screen.getByRole("button", { name: "Deny" }).click();
+    });
+    expect(onDecision).toHaveBeenCalledTimes(1);
+    expect(button).toBeDisabled();
+    await act(async () => finish());
+    expect(button).toBeEnabled();
+  });
+
+  it("does not expose actions when both viewer and owner are absent", () => {
+    render(
+      <WebSiteAuthDecision
+        card={{ ...pendingCard, decision_owner: undefined as never }}
+        messageId="msg_1"
+        onDecision={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("expires pending actions without a parent rerender", () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <WebSiteAuthDecision
+          card={{
+            ...pendingCard,
+            expires_at: new Date(Date.now() + 1000).toISOString(),
+          }}
+          currentActorId="human_1"
+          messageId="msg_1"
+          onDecision={vi.fn()}
+        />,
+      );
+      act(() => {
+        vi.advanceTimersByTime(1001);
+      });
+      expect(screen.getByText("Expired")).toBeVisible();
+      expect(screen.queryByRole("button")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders settled always-allowed, denied, and expired states", () => {

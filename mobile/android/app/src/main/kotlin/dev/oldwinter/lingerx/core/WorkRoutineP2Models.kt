@@ -8,8 +8,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -300,15 +298,18 @@ object RoutineEventListenerCodec {
         is JsonObject -> el.entries.any { (k, v) -> containsRedactedMarker(k) || containsRedactedElement(v) }
     }
 
+    private fun JsonElement?.stringValue(): String? =
+        (this as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()
+
     fun fromJsonList(rules: List<JsonObject>): List<RoutineEventRuleDraft> = rules.map { obj ->
-        val src = obj["source"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty().ifEmpty { "slack" }
-        val evt = obj["event"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty().ifEmpty {
+        val src = obj["source"].stringValue()?.lowercase().orEmpty().ifEmpty { "slack" }
+        val evt = obj["event"].stringValue()?.lowercase().orEmpty().ifEmpty {
             sourceSpec(src)?.events?.firstOrNull() ?: "message"
         }
         val inList = stringListOf(obj["in"])
         val fromList = stringListOf(obj["from"])
         val exceptList = stringListOf(obj["except"])
-        val rawContains = obj["contains"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val rawContains = obj["contains"].stringValue().orEmpty()
         val extra = obj.filterKeys { it !in knownRuleKeys }
         RoutineEventRuleDraft(
             source = src,
@@ -316,13 +317,13 @@ object RoutineEventListenerCodec {
             inItems = inList,
             fromItems = fromList,
             exceptItems = exceptList,
-            subject = obj["subject"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+            subject = obj["subject"].stringValue().orEmpty(),
             contains = "",
             savedContainsRaw = rawContains.takeIf { it.isNotEmpty() },
-            label = obj["label"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
-            project = obj["project"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
-            on = obj["on"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty(),
-            webhookId = obj["webhook_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+            label = obj["label"].stringValue().orEmpty(),
+            project = obj["project"].stringValue().orEmpty(),
+            on = obj["on"].stringValue()?.lowercase().orEmpty(),
+            webhookId = obj["webhook_id"].stringValue().orEmpty(),
             extraFields = extra,
         )
     }
@@ -446,40 +447,40 @@ object RoutineEventListenerCodec {
 
     /** Formats one event_rule JSON object for display, strictly masking contains & webhook_id. */
     fun formatRedactedChip(rule: JsonObject): String {
-        val src = rule["source"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val evt = rule["event"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val src = rule["source"].stringValue().orEmpty()
+        val evt = rule["event"].stringValue().orEmpty()
         val head = if (src.isNotEmpty() && evt.isNotEmpty()) "$src.$evt" else src.ifEmpty { evt }
         val parts = mutableListOf(head)
         val inList = stringListOf(rule["in"])
         if (inList.isNotEmpty()) parts.add("in=${inList.joinToString(",")}")
-        rule["label"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        rule["label"].stringValue()?.takeIf { it.isNotEmpty() }?.let {
             parts.add("label=$it")
         }
-        rule["project"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        rule["project"].stringValue()?.takeIf { it.isNotEmpty() }?.let {
             parts.add("group=$it")
         }
-        rule["on"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        rule["on"].stringValue()?.takeIf { it.isNotEmpty() }?.let {
             parts.add("on=$it")
         }
-        rule["subject"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let {
+        rule["subject"].stringValue()?.takeIf { it.isNotEmpty() }?.let {
             parts.add("subject=$it")
         }
         val fromList = stringListOf(rule["from"])
         if (fromList.isNotEmpty()) parts.add("from=${fromList.joinToString(",")}")
         val exceptList = stringListOf(rule["except"])
         if (exceptList.isNotEmpty()) parts.add("except=${exceptList.joinToString(",")}")
-        if (!rule["contains"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+        if (!rule["contains"].stringValue().isNullOrBlank()) {
             parts.add("contains=\u2022\u2022\u2022")
         }
-        if (!rule["webhook_id"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+        if (!rule["webhook_id"].stringValue().isNullOrBlank()) {
             parts.add("webhook=\u2022\u2022\u2022")
         }
         return parts.filter { it.isNotBlank() }.joinToString(" ")
     }
 
     private fun stringListOf(el: JsonElement?): List<String> {
-        val arr = runCatching { el?.jsonArray }.getOrNull() ?: return emptyList()
-        return arr.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+        val arr = el as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { it.stringValue()?.takeIf { s -> s.isNotEmpty() } }
     }
 }
 

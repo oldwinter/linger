@@ -27,7 +27,11 @@ const WIKI_ROOT_COLLECTION_PREFIX =
 
 export function resolveWikiPageReference(reference: string, pageKey: string) {
   const value = reference.trim();
-  if (!value || /^(?:#|\\|\/\/|\/t\/|[a-z][a-z\d+.-]*:)/i.test(value))
+  if (
+    !value ||
+    /[\\\p{Cc}]/u.test(reference) ||
+    /^(?:#|\/\/|\/t\/|[a-z][a-z\d+.-]*:)/i.test(value)
+  )
     return null;
   const normalizedValue = WIKI_ROOT_COLLECTION_PREFIX.test(value)
     ? `/${value}`
@@ -37,6 +41,7 @@ export function resolveWikiPageReference(reference: string, pageKey: string) {
       normalizedValue,
       new URL(pageKey, "https://wiki.invalid/"),
     );
+    if (url.origin !== "https://wiki.invalid") return null;
     const pathname = decodeURIComponent(url.pathname.slice(1));
     const path =
       !pathname || pathname.endsWith("/") ? `${pathname}index.md` : pathname;
@@ -57,11 +62,11 @@ export async function findWikiPageDocument(
   const primaryKey = pageKey.endsWith(".md") ? pageKey : `${pageKey}.md`;
   const indexKey = pageKey.endsWith(".md") ? undefined : `${pageKey}/index.md`;
   const matchesPage = (item: WikiDocument, key: string) =>
-    item.tenant_id === source.tenant_id &&
+    item?.tenant_id === source.tenant_id &&
     Array.isArray(item.from) &&
     item.from.some(
       (binding) =>
-        binding.binding_kind === "wiki_page" &&
+        binding?.binding_kind === "wiki_page" &&
         binding.context_id === wikiId &&
         binding.page_key === key,
     );
@@ -88,7 +93,7 @@ export async function findWikiPageDocument(
         matchesPage(item, indexKey),
       )?.id;
     }
-    if (!page.page.has_more) break;
+    if (!page?.page?.has_more) break;
     cursor = page.page.next_cursor;
     if (!cursor || seen.has(cursor))
       throw new Error("Wiki directory could not be loaded. Please try again.");
@@ -126,7 +131,7 @@ export function useWikiDocumentLinks(
     if (anchorLinks.openAnchor(event)) return;
     const binding = Array.isArray(document?.from)
       ? document.from.find(
-          (source) => source.binding_kind === "wiki_page" && source.page_key,
+          (source) => source?.binding_kind === "wiki_page" && source.page_key,
         )
       : undefined;
     const anchor =
@@ -151,7 +156,7 @@ export function useWikiDocumentLinks(
     }
     const target = resolveWikiPageReference(reference, binding.page_key);
     if (!target) {
-      if (!reference || /^(?:#|\/\/|[a-z][a-z\d+.-]*:|\/t\/)/i.test(reference))
+      if (!reference || /^(?:#|[a-z][a-z\d+.-]*:|\/t\/)/i.test(reference))
         return;
       event.preventDefault();
       event.stopPropagation();

@@ -84,6 +84,7 @@ data class WorkUiState(
     val routineRoomFilter: String = "",
     val routineBusyId: String? = null,
     val routineRunBusyId: String? = null,
+    internal val routineScopeToken: Long = 0L,
     val routineSaveBusy: Boolean = false,
     val routineSaveError: String? = null,
     val routineEditLoading: Boolean = false,
@@ -186,9 +187,25 @@ class WorkController(
         refreshPocketNotes(syncOutbox = true)
     }
 
+    internal fun resetRoutineScope() {
+        nextRoutineWebhooksLoadGen()
+        _state.update {
+            it.copy(
+                routineScopeToken = it.routineScopeToken + 1,
+                routineSaveBusy = false,
+                routineSaveError = null,
+                routineProvisioningAlerts = emptyList(),
+                routineWebhooks = emptyList(),
+                routineWebhooksState = RoutineWebhooksLoadState.IDLE,
+                routineWebhooksError = null,
+            )
+        }
+    }
+
     fun onDirty(dirty: List<String>) {
-        if (!gateway.isActive) return
         if (dirty.any { it == "work" }) {
+            resetRoutineScope()
+            if (!gateway.isActive) return
             refreshIssues()
             refreshRoutines()
             refreshPocketNotes(syncOutbox = false)

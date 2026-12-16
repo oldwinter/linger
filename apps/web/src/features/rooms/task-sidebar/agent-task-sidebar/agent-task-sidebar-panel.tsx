@@ -73,6 +73,7 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "../../room-queries";
+import { roomActionsMessages } from "../../room-actions.messages";
 import { roomSurfaceMessages } from "../../room-surface.messages";
 import { AgentTaskAutomationsSection } from "./agent-task-automations-section";
 import {
@@ -970,7 +971,9 @@ export function AgentTaskSidebarPanel({
                 {t(m.emptyNoItemsTitle)}
               </p>
               <p className="leading-4">
-                {t(m.emptyNoItemsBody, { name: headerName })}
+                {isDirectRoom
+                  ? t(m.emptyNoItemsBody, { name: headerName })
+                  : t(roomActionsMessages.roomWorkIdle)}
               </p>
             </div>
           ) : !hasVisibleMatches ? (
