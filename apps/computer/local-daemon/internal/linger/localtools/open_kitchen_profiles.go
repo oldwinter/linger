@@ -326,13 +326,14 @@ func (m *Manager) ClearOpenKitchenSiteSession(ctx context.Context, rawDomain str
 		}
 	}
 	for _, profileDir := range m.offlineProfileDirs(runningProfiles) {
+		if cErr := clearOfflineProfileSiteStorage(ctx, profileDir, domain); cErr != nil {
+			errs = append(errs, cErr)
+			continue
+		}
 		for _, candidate := range profileCookieDBPaths(profileDir) {
 			if cErr := deleteDomainFromSQLiteCookies(ctx, candidate, domain); cErr != nil {
 				errs = append(errs, cErr)
 			}
-		}
-		if cErr := clearOfflineProfileSiteStorage(ctx, profileDir, domain); cErr != nil {
-			errs = append(errs, cErr)
 		}
 	}
 
@@ -555,6 +556,13 @@ func scanStorageOrigins(data []byte, add func(string, string)) {
 	}
 }
 
+var sharedSiteStorageDirs = []string{
+	"Default/Local Storage/leveldb",
+	"Default/Session Storage",
+	"Default/Service Worker",
+	"Default/WebStorage",
+}
+
 // Closed tabs can leave origin keys in shared storage without any cookies.
 // Only read bounded regular files and retain normalized origins, never values.
 func discoverProfileOriginsForDomain(profileDir, domain string) []string {
@@ -580,7 +588,7 @@ func discoverProfileOriginsForDomain(profileDir, domain string) []string {
 			add(extractOriginFromStorageEntryName(entry.Name()))
 		}
 	}
-	for _, dir := range []string{"Default/Local Storage/leveldb", "Default/WebStorage"} {
+	for _, dir := range sharedSiteStorageDirs {
 		remaining := int64(64 << 20)
 		_ = fs.WalkDir(root.FS(), dir, func(name string, entry fs.DirEntry, err error) error {
 			if remaining <= 0 {
@@ -589,8 +597,12 @@ func discoverProfileOriginsForDomain(profileDir, domain string) []string {
 			if err != nil || !entry.Type().IsRegular() {
 				return nil
 			}
-			if dir != "Default/WebStorage" && !strings.HasSuffix(name, ".ldb") && !strings.HasSuffix(name, ".log") {
-				return nil
+			if dir == "Default/Local Storage/leveldb" || dir == "Default/Session Storage" {
+				switch filepath.Ext(name) {
+				case ".ldb", ".sst", ".log":
+				default:
+					return nil
+				}
 			}
 			f, err := root.Open(filepath.FromSlash(name))
 			if err != nil {
@@ -608,6 +620,43 @@ func discoverProfileOriginsForDomain(profileDir, domain string) []string {
 	return origins
 }
 
+var errSharedSiteStorage = errors.New("cannot safely clear shared browser storage offline; open the isolated browser and retry site sign-out")
+
+// LevelDB tables can be compressed and checksummed. Session maps, service
+// worker caches and numbered WebStorage buckets use indirect keys. Absence
+// of a plaintext host in a bounded discovery scan cannot prove sign-out.
+func checkOfflineSharedStorage(ctx context.Context, root *os.Root) error {
+	for _, dir := range sharedSiteStorageDirs {
+		err := fs.WalkDir(root.FS(), dir, func(name string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				if name == dir && errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if dir == "Default/WebStorage" && filepath.ToSlash(filepath.Dir(name)) == dir {
+				if _, host := extractOriginFromStorageEntryName(entry.Name()); host != "" {
+					if entry.IsDir() {
+						return fs.SkipDir
+					}
+					return nil
+				}
+			}
+			if !entry.IsDir() {
+				return errSharedSiteStorage
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Offline we can only delete entries whose names identify a single origin.
 // Shared LevelDB, Session Storage, Service Worker and opaque WebStorage
 // buckets require origin-scoped CDP cleanup while the profile is running.
@@ -620,6 +669,9 @@ func clearOfflineProfileSiteStorage(ctx context.Context, profileDir, domain stri
 		return err
 	}
 	defer root.Close()
+	if err := checkOfflineSharedStorage(ctx, root); err != nil {
+		return err
+	}
 	var errs []error
 	for _, dir := range []string{"Default/IndexedDB", "Default/Local Storage", "Default/WebStorage"} {
 		if err := ctx.Err(); err != nil {

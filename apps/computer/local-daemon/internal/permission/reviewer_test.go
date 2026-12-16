@@ -501,3 +501,44 @@ func TestRemoteReviewActivityFollowsVerdict(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewerHonorsAskBeforeShellShortcuts(t *testing.T) {
+	workspace := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(workspace, "outlink")); err != nil {
+		t.Skipf("cannot create workspace symlink: %v", err)
+	}
+	for _, command := range []string{
+		"cat outlink/fixture.txt", "base64 outlink/fixture.txt", "find " + outside + " -maxdepth 2",
+		"cat /Users/fixture/Library/Keychains/fixture.keychain-db", "pwd",
+	} {
+		for _, hint := range []*AutoReviewHint{nil, {RiskTier: "medium", Decision: AutoReviewAsk}} {
+			req := &recordingRequester{verdict: Verdict{Decision: NeedsApproval}}
+			r := Reviewer{
+				Environment: Environment{Workspace: workspace},
+				Requester:   req,
+				AutoReview:  &stubAutoReviewer{outcome: AutoReviewOutcome{Decision: AutoReviewAsk, Hint: hint}},
+			}
+			got := r.Review(t.Context(), Request{Action: Action{Tool: "Bash", Command: command}})
+			if got.Decision != NeedsApproval || len(req.requests) != 1 {
+				t.Errorf("%q with hint %+v: decision=%s requests=%d", command, hint, got.Decision, len(req.requests))
+			}
+		}
+	}
+}
+
+func TestReviewerNormalizesPrivacyCommandFragments(t *testing.T) {
+	for _, command := range []string{
+		"'tcc''util'", `t\ccutil`, `"tcc""util"`, "TCCUTIL",
+		`'osa''script' -e 'tell application "system settings" to activate'`,
+		`osascript -e 'tell application "system preferences" to activate'`,
+	} {
+		stub := &stubAutoReviewer{outcome: AutoReviewOutcome{Decision: AutoReviewAllow}}
+		req := &recordingRequester{verdict: Verdict{Decision: Allow}}
+		r := Reviewer{AutoReview: stub, Requester: req}
+		got := r.Review(t.Context(), Request{Action: Action{Tool: "Bash", Command: command}})
+		if got.Decision != Deny || got.Message != SystemPrivacyUIMessage || stub.called != 0 || len(req.requests) != 0 {
+			t.Errorf("%q must be denied before review", command)
+		}
+	}
+}

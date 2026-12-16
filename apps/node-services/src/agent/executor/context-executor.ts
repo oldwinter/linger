@@ -1368,10 +1368,12 @@ export class ContextExecutor<TRuntimeSettings> {
       isStopped: () => this.#stopped || this.#activationAborted,
       createCancelledError: () => new ActivationCancelledError(),
       hasActivatedRuntime: () => this.#activatedRuntime !== null,
-      isProviderReady: () => this.#providerReady,
+      isProviderReady: () => this.isRuntimeReady(),
       getDeactivationPromise: () => this.#deactivationPromise,
       getActivationPromise: () => this.#activationPromise,
       getUnreleasedRuntimeError: () => this.#unreleasedRuntimeError(),
+      failBlockedRuns: () =>
+        this.#failQueuedRuns({ code: "cleanup_unconfirmed" }, randomUUID()),
       discardStaleRuntimeSession: () => this.#discardStaleRuntimeSession(),
       beginActivation: (mode) => this.#beginActivation(mode, options),
     });
@@ -1407,7 +1409,8 @@ export class ContextExecutor<TRuntimeSettings> {
     if (!Number.isSafeInteger(idleForMs) || idleForMs < 0) {
       throw new TypeError("idleForMs must be a non-negative safe integer");
     }
-    if (!this.#providerReady || !this.#isIdle()) {
+    const retry = this.#deactivationCleanupFailure && !this.isBusy();
+    if (!retry && !this.#isIdle()) {
       return { status: "not_idle" };
     }
     const now = Date.now();
@@ -2407,23 +2410,19 @@ export class ContextExecutor<TRuntimeSettings> {
       return false;
     }
 
+    this.#providerReady = false;
     try {
       await activated.deactivate();
-      this.#providerReady = false;
       this.#execution = null;
       this.#activatedRuntime = null;
       this.#idleSince = null;
       this.#deactivationCleanupFailure = null;
     } catch (error) {
-      // A failed cleanup is not proof that the native writer stopped. Retain
-      // the handle so another stop cannot falsely report success and permit
-      // a replacement Context to start alongside it.
-      if (!this.#providerReady) {
-        this.#deactivationCleanupFailure =
-          error instanceof ContextRuntimeCleanupError
-            ? error
-            : new ContextRuntimeCleanupError([error]);
-      }
+      // Keep the handle for cleanup retries. A new writer must wait for release.
+      this.#deactivationCleanupFailure =
+        error instanceof ContextRuntimeCleanupError
+          ? error
+          : new ContextRuntimeCleanupError([error]);
       failures.push(error);
     }
     if (failures.length === 1) throw failures[0];
