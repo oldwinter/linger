@@ -518,11 +518,13 @@ func extractAntigravityResultOutput(result *antigravityPrintResult, structured b
 }
 
 type antigravityTurnStream struct {
-	model       string
-	streamed    string
-	overflowed  bool
-	stepUsage   antigravityPrintUsage
-	finalResult *antigravityPrintResult
+	model          string
+	streamed       string
+	overflowed     bool
+	stepUsage      antigravityPrintUsage
+	lastStepUsage  antigravityPrintUsage
+	stepUsageCount int
+	finalResult    *antigravityPrintResult
 }
 
 func readAntigravityTurnStream(
@@ -555,8 +557,10 @@ func readAntigravityTurnStream(
 					}
 				case "step_update":
 					if ev.StepUpdate != nil {
-						if ev.StepUpdate.Usage != nil {
+						if ev.StepUpdate.Usage != nil && ev.StepUpdate.Usage.nonzero() {
 							out.stepUsage = out.stepUsage.add(*ev.StepUpdate.Usage)
+							out.lastStepUsage = *ev.StepUpdate.Usage
+							out.stepUsageCount++
 						}
 						if delta := ev.StepUpdate.TextDelta; delta != "" {
 							size := tracker.buf.Len() + len(delta)
@@ -764,8 +768,12 @@ func invokeAntigravityModelAttempt(
 		}
 		if chosen.nonzero() {
 			count := chosen.count()
+			lastCount := count
+			if turnStream.stepUsageCount > 1 && turnStream.lastStepUsage.nonzero() {
+				lastCount = turnStream.lastStepUsage.count()
+			}
 			out.Usage = map[string]TokenCount{usageModelKey: count}
-			out.LastUsage = map[string]TokenCount{usageModelKey: count}
+			out.LastUsage = map[string]TokenCount{usageModelKey: lastCount}
 		}
 	}
 

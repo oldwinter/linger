@@ -582,6 +582,50 @@ func TestBYORACPHelperProcess(t *testing.T) {
 					},
 				},
 			})
+			if mode == "multistep_usage_and_size" || mode == "multistep_usage_no_update" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-1",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "call-1",
+							"name":          "read_file",
+							"kind":          "read",
+							"status":        "completed",
+							"rawInput":      map[string]any{"Path": "README.md"},
+						},
+					},
+				})
+				if mode == "multistep_usage_and_size" {
+					_ = encoder.Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": "sess-byor-1",
+							"update": map[string]any{
+								"sessionUpdate": "usage_update",
+								"used":          180000,
+								"size":          1048576,
+							},
+						},
+					})
+				}
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":      200000,
+							"outputTokens":     15000,
+							"cachedReadTokens": 4500000,
+						},
+					},
+				})
+				continue
+			}
 			if mode == "usage_and_size" {
 				_ = encoder.Encode(map[string]any{
 					"jsonrpc": "2.0",
@@ -1217,6 +1261,96 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 		want := TokenCount{Input: 8400}
 		if outcome.Usage["model-fast"] != want || outcome.LastUsage["model-fast"] != want {
 			t.Fatalf("usage=%+v last=%+v want %+v", outcome.Usage, outcome.LastUsage, want)
+		}
+	})
+
+	t.Run("multistep_turn_uses_usage_update_for_last_usage_not_cumulative_prompt_usage", func(t *testing.T) {
+		inv := byorHelperInvocation(t, map[string]string{
+			"BYOR_ACP_MODE":       "multistep_usage_and_size",
+			"BYOR_ACP_EXPECT_ARG": "--acp",
+		})
+		byor, _ := LookupBYORSpec("gemini")
+		workDir := t.TempDir()
+		runCtx, runCancel := context.WithCancel(ctx)
+		turn := &byorACPTurn{
+			spec:     byor,
+			profile:  Profile{Env: invocationEnvMap(inv.Env)},
+			runSpec:  RunSpec{Dir: workDir, Model: "model-pro"},
+			runCtx:   runCtx,
+			cancel:   runCancel,
+			events:   make(chan Event, 32),
+			outcome:  make(chan Outcome, 1),
+			tools:    map[string]BackgroundTool{},
+			requests: newModelRequestClock(GranularityDelta),
+		}
+		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
+		if err != nil {
+			runCancel()
+			t.Fatalf("startBYORACPProcess: %v", err)
+		}
+		turn.proc = proc
+		go turn.drive("multi-step task", []any{})
+
+		var modelResp *ModelResponse
+		for ev := range turn.events {
+			if ev.Kind == EventModelResponse && ev.Response != nil {
+				copied := *ev.Response
+				modelResp = &copied
+			}
+		}
+		outcome := <-turn.outcome
+		wantTotal := TokenCount{Input: 200_000, Output: 15_000, CacheRead: 4_500_000}
+		wantLast := TokenCount{Input: 180_000}
+		if outcome.Usage["model-pro"] != wantTotal {
+			t.Fatalf("usage=%+v want %+v", outcome.Usage, wantTotal)
+		}
+		if outcome.LastUsage["model-pro"] != wantLast {
+			t.Fatalf("last=%+v want %+v", outcome.LastUsage, wantLast)
+		}
+		if modelResp == nil || modelResp.Usage != wantLast {
+			t.Fatalf("modelResp=%+v want usage %+v", modelResp, wantLast)
+		}
+	})
+
+	t.Run("multistep_turn_without_usage_update_omits_last_usage", func(t *testing.T) {
+		inv := byorHelperInvocation(t, map[string]string{
+			"BYOR_ACP_MODE":       "multistep_usage_no_update",
+			"BYOR_ACP_EXPECT_ARG": "--acp",
+		})
+		byor, _ := LookupBYORSpec("gemini")
+		workDir := t.TempDir()
+		runCtx, runCancel := context.WithCancel(ctx)
+		turn := &byorACPTurn{
+			spec:     byor,
+			profile:  Profile{Env: invocationEnvMap(inv.Env)},
+			runSpec:  RunSpec{Dir: workDir, Model: "model-pro"},
+			runCtx:   runCtx,
+			cancel:   runCancel,
+			events:   make(chan Event, 32),
+			outcome:  make(chan Outcome, 1),
+			tools:    map[string]BackgroundTool{},
+			requests: newModelRequestClock(GranularityDelta),
+		}
+		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
+		if err != nil {
+			runCancel()
+			t.Fatalf("startBYORACPProcess: %v", err)
+		}
+		turn.proc = proc
+		go turn.drive("multi-step no update", []any{})
+
+		for ev := range turn.events {
+			if ev.Kind == EventModelResponse {
+				t.Fatalf("unexpected EventModelResponse for multi-step cumulative BYOR usage without usage_update: %+v", ev)
+			}
+		}
+		outcome := <-turn.outcome
+		wantTotal := TokenCount{Input: 200_000, Output: 15_000, CacheRead: 4_500_000}
+		if outcome.Usage["model-pro"] != wantTotal {
+			t.Fatalf("usage=%+v want %+v", outcome.Usage, wantTotal)
+		}
+		if outcome.LastUsage != nil {
+			t.Fatalf("expected nil LastUsage for multi-step BYOR without usage_update, got %+v", outcome.LastUsage)
 		}
 	})
 

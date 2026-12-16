@@ -274,3 +274,24 @@ func TestRunModelInvokeTelemetryUsesResolvedContextWindow(t *testing.T) {
 		t.Fatalf("req = %+v, want prompt=25000 context_used_pct=30.0", req)
 	}
 }
+
+func TestTelemetryTrackerOmitsContextUsedPctForOverWindowAggregate(t *testing.T) {
+	now := time.UnixMilli(30_000)
+	tracker := telemetry.NewTracker(func() time.Time { return now })
+
+	// 13.5M aggregate prompt on a 1M context window must not fabricate 100%.
+	tracker.RecordModelResponse("op-over", "Antigravity", "gemini-4-neon", "gemini-4-neon", now.Add(-time.Second), now, now, 13_489_000, 13_000_000, 47_400, 0, 1_000_000)
+	// Genuine full 1 MiB single step on a 1M decimal window stays 100.0%.
+	tracker.RecordModelResponse("op-full", "Antigravity", "gemini-4-neon", "gemini-4-neon", now.Add(-time.Second), now, now, 1_048_576, 900_000, 4_000, 0, 1_000_000)
+
+	summary := tracker.Summary()
+	if len(summary.Requests) != 2 {
+		t.Fatalf("requests len = %d, want 2", len(summary.Requests))
+	}
+	if summary.Requests[0].ContextUsedPct == nil || *summary.Requests[0].ContextUsedPct != 100.0 {
+		t.Fatalf("full single step ContextUsedPct = %v, want 100.0", summary.Requests[0].ContextUsedPct)
+	}
+	if summary.Requests[1].ContextUsedPct != nil {
+		t.Fatalf("over-window aggregate ContextUsedPct = %v, want nil", summary.Requests[1].ContextUsedPct)
+	}
+}

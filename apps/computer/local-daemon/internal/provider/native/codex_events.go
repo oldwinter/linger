@@ -324,7 +324,12 @@ func (op *codexOperation) turnFinished(n *codexNotification) {
 		op.setTurnErrorLocked(message, failureCode, diagnostics)
 	}
 	if usage, ok := codexLiveUsage(n.Turn.Usage); ok {
-		op.liveUsage, op.lastUsage = &usage, &usage
+		op.liveUsage = &usage
+		if op.streamedLastUsage != nil && !op.streamedLastUsage.zero() {
+			op.lastUsage = op.streamedLastUsage
+		} else {
+			op.lastUsage = &usage
+		}
 	}
 	switch status {
 	case "cancelled", "canceled", "aborted", "interrupted":

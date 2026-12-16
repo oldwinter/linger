@@ -245,15 +245,10 @@ func (u byorPromptUsage) count() TokenCount {
 	}
 }
 
-type byorACPUpdate struct {
-	acpUpdate
-	Size json.RawMessage `json:"size,omitempty"`
-}
-
 func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64, size int, isUsageUpdate bool, isCommandsUpdate bool) {
 	var envelope struct {
-		SessionID string        `json:"sessionId"`
-		Update    byorACPUpdate `json:"update"`
+		SessionID string    `json:"sessionId"`
+		Update    acpUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
 		return "", nil, 0, false, false
@@ -788,6 +783,7 @@ type byorACPTurn struct {
 	activeModel             string
 	discoveredContextWindow int
 	latestUsedTokens        *int64
+	toolCallCount           int
 }
 
 func (t *byorACPTurn) transcriptSnapshot() []permission.TranscriptEntry {
@@ -870,12 +866,12 @@ func (t *byorACPTurn) handlePermissionRequest(conn *acpConn, id json.RawMessage,
 
 func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	var envelope struct {
-		Update byorACPUpdate `json:"update"`
+		Update acpUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
 		return
 	}
-	update := envelope.Update.acpUpdate
+	update := envelope.Update
 	rawSize := envelope.Update.Size
 	observed := time.Now()
 	switch update.SessionUpdate {
@@ -916,6 +912,7 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		callID := antigravityInvocationID(update.ToolCallID)
 		t.mu.Lock()
 		t.sawActivity = true
+		t.toolCallCount++
 		t.textID = ""
 		t.tools[update.ToolCallID] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
 		t.transcript.appendToolCall(toolName, update.RawInput)
@@ -1116,29 +1113,49 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	output := t.output.String()
 	latestUsed := t.latestUsedTokens
 	discoveredSize := t.discoveredContextWindow
+	toolCalls := t.toolCallCount
 	t.mu.Unlock()
 	if discoveredSize > 0 {
 		RecordBYORContextWindow(t.spec.Kind, usageModel, discoveredSize)
 	}
 
+	var observedUsed int64
+	if latestUsed != nil && *latestUsed > 0 {
+		observedUsed = *latestUsed
+	}
+	contextWindow := int64(discoveredSize)
+
 	var usageMap, lastUsageMap map[string]TokenCount
 	if promptRes.Usage != nil && promptRes.Usage.nonzero() {
 		count := promptRes.Usage.count()
 		usageMap = map[string]TokenCount{usageModel: count}
-		lastUsageMap = map[string]TokenCount{usageModel: count}
-		if t.requests != nil {
-			now := time.Now()
-			resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
-			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+		switch {
+		case acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextWindow):
+			lastUsageMap = map[string]TokenCount{usageModel: count}
+			if t.requests != nil {
+				now := time.Now()
+				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
+				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+			}
+		case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextWindow):
+			usedCount := TokenCount{Input: observedUsed}
+			lastUsageMap = map[string]TokenCount{usageModel: usedCount}
+			if t.requests != nil {
+				now := time.Now()
+				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: usedCount}, now)
+				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+			}
 		}
-	} else if latestUsed != nil && *latestUsed > 0 {
-		count := TokenCount{Input: *latestUsed}
+	} else if observedUsed > 0 {
+		count := TokenCount{Input: observedUsed}
 		usageMap = map[string]TokenCount{usageModel: count}
-		lastUsageMap = map[string]TokenCount{usageModel: count}
-		if t.requests != nil {
-			now := time.Now()
-			resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
-			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+		if !tokenCountExceedsContextWindow(count, contextWindow) {
+			lastUsageMap = map[string]TokenCount{usageModel: count}
+			if t.requests != nil {
+				now := time.Now()
+				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
+				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+			}
 		}
 	}
 

@@ -22,7 +22,10 @@ import { useLocation, useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { ContextRingGauge } from "@/components/ui/telemetry-viz";
+import {
+  ContextRingGauge,
+  hasValidExactContextOccupancy,
+} from "@/components/ui/telemetry-viz";
 import { showToast } from "@/components/ui/toast-store";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -1185,10 +1188,9 @@ function SideChatContextPressureRing({
   const entry = Array.isArray(query.data?.items)
     ? query.data.items[0]
     : undefined;
-  const occupancyPct =
-    entry?.availability === "exact"
-      ? (entry.last_usage?.occupancy_pct ?? null)
-      : null;
+  const occupancyPct = hasValidExactContextOccupancy(entry)
+    ? (entry?.last_usage?.occupancy_pct ?? null)
+    : null;
   if (
     occupancyPct == null ||
     occupancyPct < SIDE_CHAT_CONTEXT_PRESSURE_THRESHOLD_PCT

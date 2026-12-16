@@ -333,4 +333,158 @@ describe("ComposerContextGauge", () => {
     expect(panel).toHaveTextContent("MCP Tools");
     expect(panel).toHaveTextContent("History & Inbox");
   });
+
+  it("degrades over-window 13M/1M legacy telemetry and ignores over-window liveUsage without losing session totals", async () => {
+    renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            agent_display_name: "Ratchet",
+            runtime_type: "antigravity",
+            model: "gemini-4-neon",
+            link: "subscription",
+            availability: "exact",
+            context_window: 1_000_000,
+            compaction_count: 19,
+            instruction_tier: "full",
+            is_local: false,
+            last_usage: {
+              input: 489_000,
+              cache_read: 13_000_000,
+              cache_write: 0,
+              output: 47_400,
+              reasoning: 7_400,
+              context_used_tokens: 13_536_400,
+              occupancy_pct: 100,
+              cache_hit_pct: 96.4,
+              kv_hit_ratio: 0.96,
+            },
+            session_usage: {
+              input: 38_000_000,
+              cache_read: 1_012_000_000,
+              cache_write: 0,
+              output: 1_000_000,
+              reasoning: 200_000,
+              total_tokens: 1_051_000_000,
+              run_count: 42,
+            },
+            estimated_context_breakdown: {
+              system_instructions_tokens: 1_200,
+              memory_tokens: 800,
+              skills_tokens: 400,
+              mcp_tools_tokens: 600,
+              history_and_inbox_tokens: 1_500,
+              total_estimated_tokens: 4_500,
+              method: "char_estimate_v1",
+              estimated: true,
+            },
+          },
+        ],
+      },
+      {
+        agentWorking: false,
+        liveUsage: {
+          type: "usage.updated",
+          request_count: 1,
+          tool_count: 48,
+          tool_error_count: 0,
+          tool_total_ms: 12_000,
+          kv_hit_ratio: 0.96,
+          last_usage: {
+            input: 489_000,
+            cache_read: 13_000_000,
+            cache_write: 0,
+            output: 47_400,
+          },
+          cumulative_usage: {
+            input: 489_000,
+            cache_read: 13_000_000,
+            cache_write: 0,
+            output: 47_400,
+          },
+        },
+      },
+    );
+
+    const trigger = await screen.findByTestId("composer-context-gauge-trigger");
+    expect(trigger).toHaveAttribute("data-availability", "unavailable");
+    expect(
+      screen.queryByTestId("composer-context-gauge-pct"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(trigger);
+    const popover = screen.getByTestId("composer-context-popover");
+    expect(popover).toHaveTextContent("Context occupancy unavailable");
+    expect(popover).not.toHaveTextContent("13M / 1M");
+    expect(popover).not.toHaveTextContent("No turn usage yet");
+    expect(popover).not.toHaveTextContent("KV 96%");
+    expect(popover).toHaveTextContent("1051M tok");
+    expect(popover).toHaveTextContent("19");
+    expect(popover).toHaveTextContent("Estimated Context Sources");
+  });
+
+  it("ignores legacy aggregate liveUsage when TeamHub reports unavailable occupancy with session totals", async () => {
+    renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            runtime_type: "antigravity",
+            model: "gemini-4-neon",
+            link: "subscription",
+            availability: "unavailable",
+            context_window: 1_000_000,
+            compaction_count: 3,
+            instruction_tier: "full",
+            is_local: false,
+            session_usage: {
+              input: 40_000,
+              cache_read: 760_000,
+              cache_write: 0,
+              output: 4_000,
+              reasoning: 0,
+              total_tokens: 804_000,
+              run_count: 2,
+            },
+          },
+        ],
+      },
+      {
+        agentWorking: false,
+        liveUsage: {
+          type: "usage.updated",
+          request_count: 1,
+          tool_count: 6,
+          tool_error_count: 0,
+          tool_total_ms: 4_200,
+          last_usage: {
+            input: 40_000,
+            cache_read: 760_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+          cumulative_usage: {
+            input: 40_000,
+            cache_read: 760_000,
+            cache_write: 0,
+            output: 4_000,
+          },
+        },
+      },
+    );
+
+    const trigger = await screen.findByTestId("composer-context-gauge-trigger");
+    expect(trigger).toHaveAttribute("data-availability", "unavailable");
+    expect(
+      screen.queryByTestId("composer-context-gauge-pct"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(trigger);
+    const popover = screen.getByTestId("composer-context-popover");
+    expect(popover).toHaveTextContent("Context occupancy unavailable");
+    expect(popover).toHaveTextContent("804K tok");
+  });
 });

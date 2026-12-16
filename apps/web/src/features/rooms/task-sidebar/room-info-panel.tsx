@@ -10,6 +10,7 @@ import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import {
   ContextRingGauge,
   contextOccupancyTone,
+  hasValidExactContextOccupancy,
 } from "@/components/ui/telemetry-viz";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -275,10 +276,14 @@ function RoomContextSummarySection({
           const displayName = member
             ? actorDisplayName(member, t)
             : (item.agent_display_name ?? item.agent_actor_id);
-          const occupancyPct =
-            item.availability === "exact"
-              ? (item.last_usage?.occupancy_pct ?? null)
-              : null;
+          const hasExactContext = hasValidExactContextOccupancy(item);
+          const effectiveAvailability =
+            item.availability === "exact" && !hasExactContext
+              ? "unavailable"
+              : item.availability;
+          const occupancyPct = hasExactContext
+            ? (item.last_usage?.occupancy_pct ?? null)
+            : null;
           const thresholdPct =
             item.compaction_threshold_tokens &&
             item.context_window &&
@@ -318,7 +323,7 @@ function RoomContextSummarySection({
                 <ContextRingGauge
                   percent={occupancyPct}
                   size={16}
-                  state={item.availability}
+                  state={effectiveAvailability}
                   strokeWidth={2}
                   thresholdPct={thresholdPct}
                 />

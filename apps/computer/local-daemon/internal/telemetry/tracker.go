@@ -246,8 +246,12 @@ func (t *Tracker) RecordModelResponse(
 	}
 	var ctxPct *float64
 	if contextWindow > 0 && (inTok+outTok) > 0 {
-		pct := round1(clampFloat((float64(inTok+outTok)/float64(contextWindow))*100, 0, 100))
-		ctxPct = &pct
+		promptLimit := contextWindow + max(contextWindow/20, 4096)
+		totalLimit := contextWindow + max(contextWindow/5, 16384)
+		if inTok <= promptLimit && (inTok+outTok) <= totalLimit {
+			pct := round1(clampFloat((float64(inTok+outTok)/float64(contextWindow))*100, 0, 100))
+			ctxPct = &pct
+		}
 	}
 
 	t.mu.Lock()

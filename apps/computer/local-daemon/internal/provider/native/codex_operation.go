@@ -132,15 +132,16 @@ type codexOperation struct {
 	lastRetryErr    string
 	lastRetryDiag   RuntimeFailureDiagnostics
 	// failureCode is a public failure code from a structured Codex signal.
-	failureCode    string
-	messagePhases  map[string]string
-	respondingItem string
-	itemsDone      map[string]bool
-	toolProgress   map[string]time.Time
-	answer         string
-	liveUsage      *codexUsage
-	lastUsage      *codexUsage
-	compactions    int64
+	failureCode       string
+	messagePhases     map[string]string
+	respondingItem    string
+	itemsDone         map[string]bool
+	toolProgress      map[string]time.Time
+	answer            string
+	liveUsage         *codexUsage
+	lastUsage         *codexUsage
+	streamedLastUsage *codexUsage
+	compactions       int64
 	// steers holds each steer that waits for Codex to show its user message,
 	// by the client id the steer sent.
 	steers           map[string]chan struct{}

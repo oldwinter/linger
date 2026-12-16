@@ -496,6 +496,10 @@ type antigravityTurn struct {
 	transcriptSizeChecked int64
 	turnLinked            bool
 	preTokens             *int64
+	promptToolCalls       int
+	promptUsedTokens      *int64
+	promptFirstItemAt     time.Time
+	latestContextSize     int64
 	textID                string
 	output                strings.Builder
 	lastMessageChunk      string
@@ -1470,6 +1474,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		appDataDir = antigravityAppDataDir(spec.RuntimeHome, t.profile.Env)
 	}
 	transcriptOffset := antigravityTranscriptOffset(appDataDir, sessionID)
+	stepTranscriptOffset := transcriptOffset
 	acpLogPath := antigravityACPLogPath(t.proc.runtimeHome)
 	acpLogOffset := antigravityFileOffset(acpLogPath)
 	t.mu.Lock()
@@ -1486,7 +1491,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		outcome.CompactionCount = &compactions
 		if hasUsage {
 			outcome.Usage = totalUsage
-			outcome.LastUsage = lastUsage
+			if len(lastUsage) > 0 {
+				outcome.LastUsage = lastUsage
+			}
 		}
 		return outcome
 	}
@@ -1555,7 +1562,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			}
 			return promptErrOutcome(res.err)
 		}
-		reason, gotUsage, nonzeroUsage := t.recordPromptUsage(modelName, res.raw, totalUsage, lastUsage)
+		reason, gotUsage, nonzeroUsage := t.recordPromptUsage(modelName, res.raw, totalUsage, lastUsage, appDataDir, sessionID, &stepTranscriptOffset)
 		if gotUsage {
 			hasUsage = true
 		}
@@ -1663,7 +1670,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	t.mu.Unlock()
 	if hasUsage {
 		outcome.Usage = totalUsage
-		outcome.LastUsage = lastUsage
+		if len(lastUsage) > 0 {
+			outcome.LastUsage = lastUsage
+		}
 	}
 	switch stopReason {
 	case "end_turn":
@@ -1716,6 +1725,11 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 }
 
 func (t *antigravityTurn) launchPrompt(sessionID, text string, gen uint64, queue *acpPromptQueue) (func(), error) {
+	t.mu.Lock()
+	t.promptToolCalls = 0
+	t.promptUsedTokens = nil
+	t.promptFirstItemAt = time.Time{}
+	t.mu.Unlock()
 	release, err := t.proc.conn.sendRequestCallback("session/prompt", map[string]any{
 		"sessionId": sessionID,
 		"prompt":    []any{map[string]any{"type": "text", "text": text}},
@@ -1780,7 +1794,13 @@ func (t *antigravityTurn) sendWakePrompt(sessionID string, activeGen *uint64, qu
 	return true, release, nil
 }
 
-func (t *antigravityTurn) recordPromptUsage(model string, raw json.RawMessage, total, last map[string]TokenCount) (string, bool, bool) {
+func (t *antigravityTurn) recordPromptUsage(
+	model string,
+	raw json.RawMessage,
+	total, last map[string]TokenCount,
+	appDataDir, sessionID string,
+	stepTranscriptOffset *int64,
+) (string, bool, bool) {
 	var result struct {
 		StopReason string             `json:"stopReason"`
 		Usage      *antigravityTokens `json:"usage"`
@@ -1798,10 +1818,81 @@ func (t *antigravityTurn) recordPromptUsage(model string, raw json.RawMessage, t
 		CacheWrite: prev.CacheWrite + count.CacheWrite,
 		Reasoning:  prev.Reasoning + count.Reasoning,
 	}
-	last[model] = count
+
+	var steps []antigravityTranscriptStep
+	if stepTranscriptOffset != nil && appDataDir != "" && sessionID != "" {
+		scan, nextOffset := scanAntigravityTurnTranscript(appDataDir, sessionID, *stepTranscriptOffset)
+		if nextOffset > *stepTranscriptOffset {
+			*stepTranscriptOffset = nextOffset
+		}
+		steps = scan.Steps
+	}
+
+	t.mu.Lock()
+	var observedUsed int64
+	if t.promptUsedTokens != nil && *t.promptUsedTokens > 0 {
+		observedUsed = *t.promptUsedTokens
+	}
+	contextSize := t.latestContextSize
+	toolCalls := t.promptToolCalls
+	firstItemAt := t.promptFirstItemAt
+	t.mu.Unlock()
+
 	now := time.Now()
-	response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
-	t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+	switch {
+	case len(steps) > 1:
+		// Multi-step turn with exact per-step PLANNER_RESPONSE records: keep
+		// PromptResponse.usage in total for billing, and emit each individual
+		// LLM request so LastUsage, RunTimeline, and system telemetry reflect
+		// single-step context occupancy rather than the turn-cumulative sum.
+		last[model] = steps[len(steps)-1].Usage
+		prevObserved := firstItemAt
+		for i, step := range steps {
+			observedAt := now
+			if i < len(steps)-1 && !step.CreatedAt.IsZero() && !step.CreatedAt.After(now) {
+				observedAt = step.CreatedAt
+				if !prevObserved.IsZero() && observedAt.Before(prevObserved) {
+					observedAt = prevObserved
+				}
+			} else if !prevObserved.IsZero() && observedAt.Before(prevObserved) {
+				observedAt = prevObserved
+			}
+			prevObserved = observedAt
+			response := t.requests.respond(ModelResponse{Model: model, Usage: step.Usage}, observedAt)
+			t.emit(Event{Kind: EventModelResponse, ObservedAt: observedAt, Response: &response})
+		}
+	case len(steps) == 1:
+		stepCount := steps[0].Usage
+		stepPrompt := tokenCountPrompt(stepCount)
+		rpcPrompt := tokenCountPrompt(count)
+		chosen := stepCount
+		if rpcPrompt <= stepPrompt+max(stepPrompt/5, 2048) && !tokenCountExceedsContextWindow(count, contextSize) {
+			// Single-step turn without subagent inflation: prefer ACP's count
+			// so thoughtTokens and cachedWriteTokens are preserved.
+			chosen = count
+		}
+		last[model] = chosen
+		response := t.requests.respond(ModelResponse{Model: model, Usage: chosen}, now)
+		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+	case acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
+		last[model] = count
+		response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
+		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+	case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextSize):
+		usedCount := TokenCount{Input: observedUsed}
+		last[model] = usedCount
+		response := t.requests.respond(ModelResponse{Model: model, Usage: usedCount}, now)
+		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+	default:
+		// Multi-step cumulative PromptResponse.usage without per-step transcript
+		// data or a usable usage_update.used count: omit LastUsage so cumulative
+		// turn tokens are never mistaken for current context window occupancy.
+		delete(last, model)
+		if !tokenCountExceedsContextWindow(count, contextSize) {
+			response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
+			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+		}
+	}
 	return result.StopReason, true, result.Usage.nonzero()
 }
 
@@ -1919,6 +2010,7 @@ type acpUpdate struct {
 	RawInput      json.RawMessage   `json:"rawInput"`
 	RawOutput     json.RawMessage   `json:"rawOutput"`
 	Used          *int64            `json:"used,omitempty"`
+	Size          json.RawMessage   `json:"size,omitempty"`
 	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
 	Entries       []struct {
 		Content string `json:"content"`
@@ -1957,6 +2049,11 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		t.configOptionsSessionID = envelope.SessionID
 		notifyConfigOptions = true
 	}
+	if update.SessionUpdate == "usage_update" {
+		if size, hasSize := parseAntigravityContextWindow(update.Size); hasSize && size > 0 {
+			t.latestContextSize = int64(size)
+		}
+	}
 	if !prompting && update.SessionUpdate == "user_message_chunk" {
 		t.replayedPrompts++
 	}
@@ -1993,6 +2090,9 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		}
 		t.requests.item("", observed)
 		t.mu.Lock()
+		if t.promptFirstItemAt.IsZero() {
+			t.promptFirstItemAt = observed
+		}
 		if t.textID == "" {
 			// The reply is the last message, as Agent Service reads the
 			// stream, so a new message replaces the output.
@@ -2008,6 +2108,9 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 	case "agent_thought_chunk":
 		if text := acpContentText(update.Content, ""); text != "" {
 			t.mu.Lock()
+			if t.promptFirstItemAt.IsZero() {
+				t.promptFirstItemAt = observed
+			}
 			t.sawActivity = true
 			t.lastMessageChunk = ""
 			t.mu.Unlock()
@@ -2027,6 +2130,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 			t.publishedTools = make(map[string]string)
 		}
 		t.publishedTools[update.ToolCallID] = ""
+		t.promptToolCalls++
 		t.sawActivity = true
 		t.textID = ""
 		t.lastMessageChunk = ""
@@ -2045,10 +2149,11 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 			t.toolProgress(update, observed)
 		}
 	case "usage_update":
-		if t.compaction && update.Used != nil && *update.Used > 0 {
+		if update.Used != nil && *update.Used > 0 {
 			used := *update.Used
 			t.mu.Lock()
-			if t.preTokens == nil {
+			t.promptUsedTokens = &used
+			if t.compaction && t.preTokens == nil {
 				t.preTokens = &used
 			}
 			t.mu.Unlock()
@@ -2794,44 +2899,6 @@ func antigravityTranscriptOffset(appDataDir, sessionID string) int64 {
 }
 
 func countAntigravityTurnCheckpoints(appDataDir, sessionID string, startOffset int64) int64 {
-	file, info, err := runtimehistory.OpenAntigravityTranscript(appDataDir, sessionID)
-	if err != nil {
-		return 0
-	}
-	defer file.Close()
-	size := info.Size()
-	if size <= 0 {
-		return 0
-	}
-	if startOffset < 0 || size < startOffset {
-		startOffset = 0
-	}
-	remaining := size - startOffset
-	if remaining <= 0 {
-		return 0
-	}
-	if remaining > antigravityTranscriptMaxScanBytes {
-		remaining = antigravityTranscriptMaxScanBytes
-	}
-	if startOffset > 0 {
-		if _, err := file.Seek(startOffset, io.SeekStart); err != nil {
-			return 0
-		}
-	}
-	var count int64
-	_ = forEachBoundedJSONLLine(io.LimitReader(file, remaining), maxBoundedJSONLLineBytes, func(trimmed []byte) bool {
-		if !mayContainAntigravityCheckpoint(trimmed) {
-			return true
-		}
-		var entry struct {
-			Type   string `json:"type"`
-			Status string `json:"status"`
-		}
-		if json.Unmarshal(trimmed, &entry) == nil && entry.Type == "CHECKPOINT" &&
-			(entry.Status == "" || entry.Status == "DONE" || entry.Status == "CORTEX_STEP_STATUS_DONE") {
-			count++
-		}
-		return true
-	})
-	return count
+	scan, _ := scanAntigravityTurnTranscript(appDataDir, sessionID, startOffset)
+	return scan.Checkpoints
 }

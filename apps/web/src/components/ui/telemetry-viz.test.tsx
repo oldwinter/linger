@@ -8,6 +8,8 @@ import {
   SegmentedBar,
   formatCompactTokens,
   formatDurationMs,
+  hasValidExactContextOccupancy,
+  isOverWindowContextUsage,
 } from "./telemetry-viz";
 
 describe("telemetry-viz primitives", () => {
@@ -162,5 +164,57 @@ describe("telemetry-viz primitives", () => {
     expect(screen.getByText("45ms")).toBeVisible();
     expect(screen.getByText("Bash")).toHaveClass("text-app-danger");
     expect(screen.getByText("1.85s")).toBeVisible();
+  });
+
+  it("rejects over-window cumulative usage while allowing binary-vs-decimal headroom", () => {
+    expect(
+      isOverWindowContextUsage(
+        {
+          input: 489_000,
+          cache_read: 13_000_000,
+          cache_write: 0,
+          output: 47_400,
+        },
+        1_000_000,
+      ),
+    ).toBe(true);
+
+    expect(
+      isOverWindowContextUsage(
+        {
+          input: 48_576,
+          cache_read: 1_000_000,
+          cache_write: 0,
+          output: 16_000,
+        },
+        1_000_000,
+      ),
+    ).toBe(false);
+
+    expect(
+      hasValidExactContextOccupancy({
+        availability: "exact",
+        context_window: 1_000_000,
+        last_usage: {
+          input: 489_000,
+          cache_read: 13_000_000,
+          cache_write: 0,
+          output: 47_400,
+        },
+      }),
+    ).toBe(false);
+
+    expect(
+      hasValidExactContextOccupancy({
+        availability: "exact",
+        context_window: 1_000_000,
+        last_usage: {
+          input: 4_168,
+          cache_read: 318_398,
+          cache_write: 0,
+          output: 701,
+        },
+      }),
+    ).toBe(true);
   });
 });

@@ -13,6 +13,7 @@ import { Icon } from "@/components/ui/icon";
 import {
   ContextRingGauge,
   contextOccupancyTone,
+  hasValidExactContextOccupancy,
 } from "@/components/ui/telemetry-viz";
 import { useCoreModuleEnabled } from "@/features/core-modules";
 import { appNames } from "@/features/local-computer/runtime-app-names";
@@ -332,7 +333,7 @@ export function AmbientStatusBar({
       readonly thresholdPct: number | null;
     } | null = null;
     for (const item of items) {
-      if (item.availability !== "exact") continue;
+      if (!hasValidExactContextOccupancy(item)) continue;
       const pct = item.last_usage?.occupancy_pct;
       if (pct == null || !Number.isFinite(pct)) continue;
       const thresholdPct =

@@ -7,6 +7,7 @@ import {
   SegmentedBar,
   contextOccupancyTone,
   formatCompactTokens,
+  isOverWindowContextUsage,
   type SegmentedBarMarker,
   type SegmentedBarSegment,
 } from "@/components/ui/telemetry-viz";
@@ -170,14 +171,16 @@ export function ComposerContextGauge({
   const baseEntry = selectAgentTelemetry(items, agentActorId);
   if (!baseEntry) return null;
 
-  const entry = applyLiveUsageToEntry(baseEntry, liveUsage, agentWorking);
+  const safeBaseEntry = sanitizeEntryOccupancy(baseEntry);
+  const entry = applyLiveUsageToEntry(safeBaseEntry, liveUsage, agentWorking);
   const isLiveMidTurn = Boolean(agentWorking && liveUsage);
   const lastUsage = entry.last_usage;
   const contextWindow = entry.context_window;
   const occupancyPct =
     entry.availability === "exact" ? (lastUsage?.occupancy_pct ?? null) : null;
   const roundedPct = occupancyPct != null ? Math.round(occupancyPct) : null;
-  const hasKvWarning = Boolean(lastUsage?.kv_degraded_reason);
+  const hasKvWarning =
+    entry.availability === "exact" && Boolean(lastUsage?.kv_degraded_reason);
   const thresholdPct =
     entry.compaction_threshold_tokens &&
     contextWindow &&
@@ -319,6 +322,39 @@ export function ComposerContextGauge({
   );
 }
 
+function sanitizeEntryOccupancy(
+  entry: TeamHubRoomAgentContextTelemetry,
+): TeamHubRoomAgentContextTelemetry {
+  if (
+    entry.availability === "exact" &&
+    entry.last_usage &&
+    isOverWindowContextUsage(entry.last_usage, entry.context_window)
+  ) {
+    return {
+      ...entry,
+      availability: "unavailable",
+      last_usage: undefined,
+    };
+  }
+  return entry;
+}
+
+function isLegacyAggregateLiveUsage(
+  liveUsage: TeamHubUsageUpdatedEvent,
+): boolean {
+  if (liveUsage.tool_count <= 0 || liveUsage.request_count !== 1) {
+    return false;
+  }
+  const last = liveUsage.last_usage;
+  const cumulative = liveUsage.cumulative_usage;
+  return (
+    Math.max(0, last.input) === Math.max(0, cumulative.input) &&
+    Math.max(0, last.cache_read) === Math.max(0, cumulative.cache_read) &&
+    Math.max(0, last.cache_write) === Math.max(0, cumulative.cache_write) &&
+    Math.max(0, last.output) === Math.max(0, cumulative.output)
+  );
+}
+
 function applyLiveUsageToEntry(
   entry: TeamHubRoomAgentContextTelemetry,
   liveUsage: TeamHubUsageUpdatedEvent | undefined,
@@ -332,6 +368,20 @@ function applyLiveUsageToEntry(
   const output = Math.max(0, liveCounts.output);
   const reasoning = Math.max(0, liveCounts.reasoning ?? 0);
   const contextUsedTokens = input + cacheRead + cacheWrite + output;
+  if (
+    isOverWindowContextUsage(
+      {
+        input,
+        cache_read: cacheRead,
+        cache_write: cacheWrite,
+        output,
+        context_used_tokens: contextUsedTokens,
+      },
+      entry.context_window,
+    )
+  ) {
+    return entry;
+  }
   const kvHitRatio = liveUsage.kv_hit_ratio ?? entry.last_usage?.kv_hit_ratio;
   const cumulativeKvHitRatio =
     liveUsage.cumulative_kv_hit_ratio ??
@@ -362,7 +412,16 @@ function applyLiveUsageToEntry(
     };
   }
 
-  if (contextUsedTokens === 0) return entry;
+  if (!agentWorking && entry.availability === "stale_post_compaction") {
+    return entry;
+  }
+
+  if (
+    contextUsedTokens === 0 ||
+    (!agentWorking && isLegacyAggregateLiveUsage(liveUsage))
+  ) {
+    return entry;
+  }
 
   const contextWindow = entry.context_window;
   const occupancyPct =
@@ -430,6 +489,10 @@ function ComposerContextPopover({
     entry.runtime_type && BYOR_RUNTIMES.has(entry.runtime_type),
   );
 
+  const hasSessionTotals = Boolean(
+    session && (session.total_tokens > 0 || session.run_count > 0),
+  );
+
   const headline =
     entry.availability === "exact" &&
     last &&
@@ -446,9 +509,11 @@ function ComposerContextPopover({
           })
         : entry.availability === "stale_post_compaction"
           ? t(m.contextHeadlineCompacted)
-          : isByor
-            ? t(m.contextHeadlineUnavailableByor)
-            : t(m.contextHeadlineUnavailableEmpty);
+          : hasSessionTotals
+            ? t(m.contextHeadlineUnavailableStep)
+            : isByor
+              ? t(m.contextHeadlineUnavailableByor)
+              : t(m.contextHeadlineUnavailableEmpty);
 
   const hasCompactionMarker = Boolean(
     entry.compaction_threshold_tokens &&
@@ -609,13 +674,15 @@ function ComposerContextPopover({
         <p className="mt-2.5 text-[11px] leading-relaxed text-muted-foreground">
           {entry.availability === "stale_post_compaction"
             ? t(m.contextStaleDetail)
-            : isByor
-              ? t(m.contextUnavailableDetailByor)
-              : t(m.contextUnavailableDetailEmpty)}
+            : hasSessionTotals
+              ? t(m.contextUnavailableDetailStep)
+              : isByor
+                ? t(m.contextUnavailableDetailByor)
+                : t(m.contextUnavailableDetailEmpty)}
         </p>
       )}
 
-      {last?.kv_degraded_reason ? (
+      {entry.availability === "exact" && last?.kv_degraded_reason ? (
         <div
           className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-border/80 bg-muted/50 px-2.5 py-1.5 text-[11px] text-foreground tabular-nums"
           data-testid="composer-context-kv-diagnostic"
@@ -657,7 +724,7 @@ function ComposerContextPopover({
             {entry.availability === "exact" && last?.cache_hit_pct != null
               ? `${Math.round(last.cache_hit_pct)}%`
               : "—"}
-            {last?.kv_hit_ratio != null ? (
+            {entry.availability === "exact" && last?.kv_hit_ratio != null ? (
               <span className="ml-1.5 font-normal text-muted-foreground">
                 {t(m.contextKvCacheHit, {
                   percent: String(Math.round(last.kv_hit_ratio * 100)),

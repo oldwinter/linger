@@ -377,6 +377,12 @@ func (op *codexOperation) observeTokenUsage(thread string, raw json.RawMessage) 
 	if !ok || !hasTotal || !op.proc.advanceTotal(thread, sum) {
 		return
 	}
+	if !last.zero() {
+		lastCopy := last
+		op.mu.Lock()
+		op.streamedLastUsage = &lastCopy
+		op.mu.Unlock()
+	}
 	response := ModelResponse{Model: op.spec.Model, Usage: last.receipt()}
 	if response.Model == "" {
 		op.proc.mu.Lock()
@@ -394,8 +400,11 @@ func (op *codexOperation) collectUsage(out *Outcome) {
 
 func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome) {
 	op.mu.Lock()
-	live, last, compactions := op.liveUsage, op.lastUsage, op.compactions
+	live, last, streamedLast, compactions := op.liveUsage, op.lastUsage, op.streamedLastUsage, op.compactions
 	op.mu.Unlock()
+	if streamedLast != nil && !streamedLast.zero() {
+		last = streamedLast
+	}
 	thread := op.proc.boundThread()
 	model := op.spec.Model
 	var usage *codexUsage
@@ -405,7 +414,10 @@ func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome)
 	if usage == nil {
 		if rollout, ok := codexScanRolloutContext(ctx, op.proc.home, thread, op.startedAt, op.resumed); ok {
 			if rollout.hasUsage && !rollout.usage.zero() {
-				usage, last, compactions = &rollout.usage, rollout.last, rollout.compactions
+				usage, compactions = &rollout.usage, rollout.compactions
+				if rollout.last != nil {
+					last = rollout.last
+				}
 				if model == "" {
 					model = rollout.model
 				}
