@@ -25,7 +25,7 @@ const PLAYWRIGHT_SESSION_SCRIPT = path.join(
 );
 const REPO_ROOT = path.resolve(SCRIPT_DIR, "../../../..");
 const RESERVED_PORTS = new Set([
-  3000, 4319, 4321, 5432, 8080, 17880, 44177, 48210, 54339,
+  3000, 4319, 4321, 5432, 7787, 8080, 17880, 44177, 48210, 54339,
 ]);
 const RUN_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,39}$/;
 
@@ -1023,10 +1023,7 @@ async function cmdUp(flags) {
     );
     state.owner_email = ownerEmail;
 
-    const serviceEnv = {
-      ...process.env,
-      LINGER_HOME: path.join(runDir, "linger-home"),
-      LOCAL_ENV_FILE: state.paths.verifyEnv,
+    const verifyEnvVars = {
       TEAMHUB_DATABASE_URL: databaseUrl,
       WEB_PUBLIC_ORIGIN: webUrl,
       LINGER_SECRET_SEED: secretSeed,
@@ -1045,7 +1042,9 @@ async function cmdUp(flags) {
       TEAMHUB_ARTIFACT_STORAGE_ROOT: path.join(runDir, "teamhub-artifacts"),
       TEAMHUB_VOICE_MEDIA: "off",
       TEAMHUB_PERMISSION_REVIEW: "false",
-      NODE_SERVICES_ROLES: "memory,llm-wiki,agent,document,voice",
+      TEAMHUB_MOBILE_RELAY_URL: "off",
+      TEAMHUB_MOBILE_LAN_ADDRESS: "",
+      NODE_SERVICES_ROLES: "memory,llm-wiki,agent,document,voice,channels",
       LIVEKIT_URL: `ws://127.0.0.1:${unusedLivekitPort}`,
       VOICE_LOCAL_ASR_URL: `http://127.0.0.1:${unusedLocalAsrPort}/v1/audio/transcriptions`,
       VOICE_LOCAL_TTS_URL: `http://127.0.0.1:${unusedLocalTtsPort}/v1/audio/speech`,
@@ -1053,32 +1052,16 @@ async function cmdUp(flags) {
       WEB_ALLOWED_DEV_HOSTS: "127.0.0.1,localhost",
     };
 
-    const envLines = [
-      `TEAMHUB_DATABASE_URL=${databaseUrl}`,
-      `WEB_PUBLIC_ORIGIN=${webUrl}`,
-      `LINGER_SECRET_SEED=${secretSeed}`,
-      `TEAMHUB_SECRET_ENCRYPTION_KEY=${encryptionKey}`,
-      `TEAMHUB_TRUSTED_PROXIES=127.0.0.1/32,::1/128`,
-      `TEAMHUB_BASE_URL=${teamhubUrl}`,
-      `TEAMHUB_HTTP_ADDRESS=127.0.0.1:${teamhubPort}`,
-      `TEAMHUB_NODE_SERVICES_URL=${nodeServicesUrl}`,
-      `NODE_SERVICES_HTTP_ADDRESS=127.0.0.1:${nodeServicesPort}`,
-      `TEAMHUB_DOCUMENT_RUNTIME_URL=${documentRuntimeUrl}`,
-      `DOCUMENT_RUNTIME_HTTP_ADDRESS=127.0.0.1:${documentRuntimePort}`,
-      `TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN=${teamhubUrl}`,
-      `AGENT_RUNNER_PUBLIC_GATEWAY_URL=ws://127.0.0.1:${nodeServicesPort}/v1/runner-gateway`,
-      `AGENT_HOME=${path.join(runDir, "agent-home")}`,
-      `COMPUTER_RELEASE_DIR=${path.join(runDir, "computer-release")}`,
-      `TEAMHUB_ARTIFACT_STORAGE_ROOT=${path.join(runDir, "teamhub-artifacts")}`,
-      `TEAMHUB_VOICE_MEDIA=off`,
-      `TEAMHUB_PERMISSION_REVIEW=false`,
-      `NODE_SERVICES_ROLES=memory,llm-wiki,agent,document,voice`,
-      `LIVEKIT_URL=ws://127.0.0.1:${unusedLivekitPort}`,
-      `VOICE_LOCAL_ASR_URL=http://127.0.0.1:${unusedLocalAsrPort}/v1/audio/transcriptions`,
-      `VOICE_LOCAL_TTS_URL=http://127.0.0.1:${unusedLocalTtsPort}/v1/audio/speech`,
-      `PORT=${webPort}`,
-      `WEB_ALLOWED_DEV_HOSTS=127.0.0.1,localhost`,
-    ];
+    const serviceEnv = {
+      ...process.env,
+      LINGER_HOME: path.join(runDir, "linger-home"),
+      LOCAL_ENV_FILE: state.paths.verifyEnv,
+      ...verifyEnvVars,
+    };
+
+    const envLines = Object.entries(verifyEnvVars).map(
+      ([key, value]) => `${key}=${value}`,
+    );
     await writePrivate(
       state.paths.verifyEnv,
       `${envLines.join("\n")}\n`,
