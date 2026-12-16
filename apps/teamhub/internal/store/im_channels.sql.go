@@ -1015,9 +1015,13 @@ SET runtime_status = CASE
                     (adapter_state_json || CASE
                         WHEN $15::boolean
                          AND $16::text IS NOT NULL
-                         AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text
                          AND jsonb_typeof($14::jsonb->'active_card_ref') = 'null'
+                         AND (
+                             (pending_card_json IS NOT NULL
+                              AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text)
+                             OR (jsonb_typeof(adapter_state_json->'active_card_ref') = 'object'
+                                 AND adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM $16::text)
+                         )
                         THEN $14::jsonb - 'active_card_ref'
                         ELSE $14::jsonb
                     END) - 'remote_user_id'
@@ -1025,9 +1029,13 @@ SET runtime_status = CASE
                     (adapter_state_json || CASE
                         WHEN $15::boolean
                          AND $16::text IS NOT NULL
-                         AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text
                          AND jsonb_typeof($14::jsonb->'active_card_ref') = 'null'
+                         AND (
+                             (pending_card_json IS NOT NULL
+                              AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text)
+                             OR (jsonb_typeof(adapter_state_json->'active_card_ref') = 'object'
+                                 AND adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM $16::text)
+                         )
                         THEN $14::jsonb - 'active_card_ref'
                         ELSE $14::jsonb
                     END) || jsonb_build_object('remote_user_id', adapter_state_json->'remote_user_id')
@@ -1035,9 +1043,13 @@ SET runtime_status = CASE
                     (adapter_state_json || CASE
                         WHEN $15::boolean
                          AND $16::text IS NOT NULL
-                         AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text
                          AND jsonb_typeof($14::jsonb->'active_card_ref') = 'null'
+                         AND (
+                             (pending_card_json IS NOT NULL
+                              AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text)
+                             OR (jsonb_typeof(adapter_state_json->'active_card_ref') = 'object'
+                                 AND adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM $16::text)
+                         )
                         THEN $14::jsonb - 'active_card_ref'
                         ELSE $14::jsonb
                     END) - 'remote_user_id'
@@ -1045,9 +1057,13 @@ SET runtime_status = CASE
                     adapter_state_json || CASE
                         WHEN $15::boolean
                          AND $16::text IS NOT NULL
-                         AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text
                          AND jsonb_typeof($14::jsonb->'active_card_ref') = 'null'
+                         AND (
+                             (pending_card_json IS NOT NULL
+                              AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text)
+                             OR (jsonb_typeof(adapter_state_json->'active_card_ref') = 'object'
+                                 AND adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM $16::text)
+                         )
                         THEN $14::jsonb - 'active_card_ref'
                         ELSE $14::jsonb
                     END

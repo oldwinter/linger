@@ -206,6 +206,18 @@ export function parseStringMessageId(raw: unknown): string | undefined {
   return trimmed || undefined;
 }
 
+/** Returns a validated persisted `active_card_ref` object from `adapterState`, if present. */
+export function extractPersistedActiveCardRef(
+  adapterState: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  return parseChannelPersistedCardRef(
+    adapterState?.active_card_ref,
+    parseAnyMessageId,
+  ) !== undefined
+    ? (adapterState?.active_card_ref as Record<string, unknown>)
+    : undefined;
+}
+
 export function parseChannelPersistedCardRef<TId extends ChannelMessageId>(
   raw: unknown,
   parseId: (v: unknown) => TId | undefined,

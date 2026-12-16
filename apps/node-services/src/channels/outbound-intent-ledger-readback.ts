@@ -1,6 +1,8 @@
+import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isRateLimitRuntimeErrorCode, type ChannelAdapter } from "./adapter.js";
+import { extractPersistedActiveCardRef } from "./card-ref.js";
 import type { PersistedOwnConflictFallback } from "./outbound-intent-ledger-store.js";
 export type { PersistedOwnConflictFallback };
 import {
@@ -11,6 +13,14 @@ import {
   type OutboundInFlightIntent,
   type PendingOutboundFailureReport,
 } from "./outbound-progress.js";
+import {
+  parsePendingCardState,
+  parsePendingCardTransition,
+  parsePendingQuestionDeliveryProgress,
+  readPendingCardOriginMeta,
+  type PendingCardTransition,
+  type PendingQuestionDeliveryProgress,
+} from "./pending-card-codec.js";
 import type {
   ChannelsTeamHubClient,
   InternalIMChannelBinding,
@@ -41,6 +51,7 @@ export interface ForeignOutboundIntentWatch {
 }
 
 export interface PendingOutboundIntentSettlement {
+  readonly entrySeq?: number | undefined;
   readonly kind: PendingOutboundIntentSettlementKind;
   readonly state: PendingOutboundIntentState;
   readonly bindingId: string;
@@ -99,15 +110,26 @@ export interface IntentLedgerFlushDeps {
 
 export interface IntentLedgerRunnerTarget {
   readonly bindingId: string;
-  readonly adapter?: Pick<ChannelAdapter, "syncRateLimitUntil" | "canSend">;
+  readonly adapter?: Pick<
+    ChannelAdapter,
+    | "syncRateLimitUntil"
+    | "canSend"
+    | "syncAdapterCardState"
+    | "syncPendingCard"
+    | "getPendingCardStatePatch"
+  >;
   roomId: string | undefined;
   persistedOutboundRoomId?: string | undefined;
   outboundRoomEpoch?: number | undefined;
   outboundRoomEpochConfirmed?: boolean | undefined;
   outboundSeq: number;
+  pendingCard?: PendingCardState | undefined;
   outboundProgress?: OutboundEventProgress | undefined;
   armedCardProgressKey?: string | undefined;
   foreignIntentWatch?: ForeignOutboundIntentWatch | undefined;
+  pendingCardTransition?: PendingCardTransition | undefined;
+  pendingQuestionDelivery?: PendingQuestionDeliveryProgress | undefined;
+  initialActiveCardRef?: Record<string, unknown> | undefined;
   activeOutboundRateLimitErrorCode?: string | undefined;
   activeOutboundRateLimitCooldownUntil?: string | undefined;
   outboundRateLimitGeneration?: number | undefined;
@@ -138,6 +160,7 @@ export type AuthoritativeBindingReadResult =
 
 export interface AuthoritativeReadbackApplyResult {
   readonly roomChanged: boolean;
+  readonly staleSnapshot?: boolean | undefined;
   readonly safeToContinue: boolean;
   readonly foreignIntentDetected: boolean;
   readonly foreignIntent?: OutboundInFlightIntent | undefined;
@@ -145,6 +168,125 @@ export interface AuthoritativeReadbackApplyResult {
   readonly ownConflictedIntentDetected?: boolean | undefined;
   readonly ownIntent?: OutboundInFlightIntent | undefined;
   readonly syncedCooldownUntilMs?: number | undefined;
+}
+
+export interface OwnConflictCardClearDecision {
+  readonly clearDecisionId: string | undefined;
+  readonly clearActiveCardRef: boolean;
+  readonly preserveDbCard: boolean;
+}
+
+/**
+ * Classifies the currently persisted `pending_card` and `active_card_ref` when
+ * settling THIS process's own still-armed `inFlightIntent` (`tok1`) after its
+ * card backfill hit HTTP 409 because the target decision (`targetDecisionId`,
+ * Card B) closed concurrently. Ensures an older superseded Card A and its
+ * `active_card_ref` are cleared by Card A's exact decision ID while strictly
+ * protecting any newer third-party Card C and its `active_card_ref`.
+ */
+export function classifyDbCardForOwnConflictSettlement(params: {
+  readonly dbCard: PendingCardState | undefined;
+  readonly dbRef: Record<string, unknown> | undefined;
+  readonly dbTransition: PendingCardTransition | undefined;
+  readonly dbWatermark: number;
+  readonly ownRoomId: string;
+  readonly ownRoomSeq: number;
+  readonly targetDecisionId: string;
+  readonly supersededDecisionId?: string | undefined;
+}): OwnConflictCardClearDecision {
+  const {
+    dbCard,
+    dbRef,
+    dbTransition,
+    dbWatermark,
+    ownRoomId,
+    ownRoomSeq,
+    targetDecisionId,
+    supersededDecisionId,
+  } = params;
+  const dbRefDecisionId =
+    typeof dbRef?.decisionId === "string" && dbRef.decisionId.trim()
+      ? dbRef.decisionId.trim()
+      : undefined;
+  const matchesDueTransitionForTarget = Boolean(
+    dbTransition &&
+    dbTransition.roomId === ownRoomId &&
+    dbTransition.roomSeq === ownRoomSeq &&
+    dbTransition.decisionId === targetDecisionId &&
+    dbWatermark < ownRoomSeq,
+  );
+  if (dbCard) {
+    if (dbCard.decisionId === targetDecisionId) {
+      return {
+        clearDecisionId: targetDecisionId,
+        clearActiveCardRef: dbRefDecisionId === targetDecisionId,
+        preserveDbCard: false,
+      };
+    }
+    const origin = readPendingCardOriginMeta(dbCard);
+    const isForeignRoom = Boolean(origin.roomId && origin.roomId !== ownRoomId);
+    const isStrictlyNewerByOrigin = Boolean(
+      !isForeignRoom &&
+      origin.roomSeq !== undefined &&
+      origin.roomSeq > ownRoomSeq,
+    );
+    const isOlderOrEqualByOrigin = Boolean(
+      !isForeignRoom &&
+      origin.roomSeq !== undefined &&
+      origin.roomSeq <= ownRoomSeq,
+    );
+    const matchesCapturedSuperseded = Boolean(
+      supersededDecisionId && dbCard.decisionId === supersededDecisionId,
+    );
+    const changedFromCapturedSuperseded = Boolean(
+      supersededDecisionId &&
+      dbCard.decisionId !== supersededDecisionId &&
+      !isOlderOrEqualByOrigin &&
+      !isForeignRoom,
+    );
+    const isSupersededOldCard =
+      !isStrictlyNewerByOrigin &&
+      (isForeignRoom ||
+        isOlderOrEqualByOrigin ||
+        matchesCapturedSuperseded ||
+        (!changedFromCapturedSuperseded && matchesDueTransitionForTarget));
+    if (isSupersededOldCard) {
+      return {
+        clearDecisionId: dbCard.decisionId,
+        clearActiveCardRef: dbRefDecisionId === dbCard.decisionId,
+        preserveDbCard: false,
+      };
+    }
+    // Newer third-party Card C: protect both pending_card and active_card_ref.
+    return {
+      clearDecisionId: targetDecisionId,
+      clearActiveCardRef: false,
+      preserveDbCard: true,
+    };
+  }
+  if (dbRefDecisionId === targetDecisionId) {
+    return {
+      clearDecisionId: targetDecisionId,
+      clearActiveCardRef: true,
+      preserveDbCard: false,
+    };
+  }
+  if (
+    dbRefDecisionId &&
+    (dbRefDecisionId === supersededDecisionId ||
+      (!supersededDecisionId && matchesDueTransitionForTarget))
+  ) {
+    return {
+      clearDecisionId: dbRefDecisionId,
+      clearActiveCardRef: true,
+      preserveDbCard: false,
+    };
+  }
+  return {
+    clearDecisionId: targetDecisionId,
+    clearActiveCardRef: false,
+    preserveDbCard: false,
+  };
 }
 
 export interface ActiveDbIntentSnapshot {
@@ -352,12 +494,131 @@ export function syncAuthoritativeBindingCooldown(
   return untilMs;
 }
 
+function alignRunnerCardAndWalStateFromAuthoritativeBinding(
+  runner: IntentLedgerRunnerTarget,
+  binding: InternalIMChannelBinding,
+  roomId: string | undefined,
+  nextSeq: number,
+  activeDbProgress: OutboundEventProgress | undefined,
+): void {
+  const dbCard = parsePendingCardState(binding.pending_card);
+  const dbTransition = parsePendingCardTransition(
+    binding.adapter_state?.pending_card_transition,
+  );
+  const dbQuestionWal = parsePendingQuestionDeliveryProgress(
+    binding.adapter_state?.pending_question_delivery,
+  );
+  const dbActiveCardRef = extractPersistedActiveCardRef(binding.adapter_state);
+
+  if (
+    dbTransition &&
+    (!roomId || dbTransition.roomId === roomId) &&
+    (dbTransition.roomSeq > nextSeq ||
+      (dbTransition.roomSeq === nextSeq &&
+        dbCard !== undefined &&
+        dbCard.decisionId !== dbTransition.decisionId))
+  ) {
+    runner.pendingCardTransition = dbTransition;
+  } else {
+    runner.pendingCardTransition = undefined;
+  }
+
+  const dbWalCommitted = Boolean(
+    dbQuestionWal &&
+    dbCard?.kind === "question" &&
+    dbCard.decisionId === dbQuestionWal.decisionId &&
+    (dbCard.version > dbQuestionWal.version ||
+      (dbCard.version === dbQuestionWal.version &&
+        dbCard.currentIndex >= dbQuestionWal.stepIndex)),
+  );
+  const dbCardOrigin = readPendingCardOriginMeta(dbCard);
+  const dbWalOlderThanDbCard = Boolean(
+    dbQuestionWal &&
+    dbCard &&
+    dbCard.decisionId !== dbQuestionWal.decisionId &&
+    dbQuestionWal.roomSeq !== undefined &&
+    dbCardOrigin.roomSeq !== undefined &&
+    (!dbCardOrigin.roomId || !roomId || dbCardOrigin.roomId === roomId) &&
+    dbCardOrigin.roomSeq > dbQuestionWal.roomSeq,
+  );
+  if (
+    dbQuestionWal &&
+    (!roomId || !dbQuestionWal.roomId || dbQuestionWal.roomId === roomId) &&
+    !dbWalCommitted &&
+    !dbWalOlderThanDbCard &&
+    (dbQuestionWal.roomSeq === undefined ||
+      dbQuestionWal.roomSeq >= nextSeq ||
+      (dbCard !== undefined && dbQuestionWal.decisionId === dbCard.decisionId))
+  ) {
+    runner.pendingQuestionDelivery = dbQuestionWal;
+  } else {
+    runner.pendingQuestionDelivery = undefined;
+  }
+
+  const dbCardSupersededByTransition = Boolean(
+    dbCard &&
+    runner.pendingCardTransition &&
+    (!roomId || runner.pendingCardTransition.roomId === roomId) &&
+    runner.pendingCardTransition.decisionId !== dbCard.decisionId,
+  );
+  const dbCardForeignRoom = Boolean(
+    dbCard && dbCardOrigin.roomId && roomId && dbCardOrigin.roomId !== roomId,
+  );
+  const dbCardSupersededByWal = Boolean(
+    dbCard &&
+    runner.pendingQuestionDelivery &&
+    runner.pendingQuestionDelivery.decisionId !== dbCard.decisionId &&
+    (!roomId ||
+      !runner.pendingQuestionDelivery.roomId ||
+      runner.pendingQuestionDelivery.roomId === roomId) &&
+    (dbCardOrigin.roomSeq === undefined ||
+      runner.pendingQuestionDelivery.roomSeq === undefined ||
+      runner.pendingQuestionDelivery.roomSeq >= dbCardOrigin.roomSeq),
+  );
+  const dbCardSupersededByProgress = Boolean(
+    dbCard &&
+    activeDbProgress &&
+    activeDbProgress.cardSent &&
+    (!roomId || activeDbProgress.roomId === roomId) &&
+    (dbCardOrigin.roomSeq === undefined
+      ? !activeDbProgress.cardPersisted && activeDbProgress.roomSeq >= nextSeq
+      : activeDbProgress.roomSeq > dbCardOrigin.roomSeq),
+  );
+  const cardIsActive = Boolean(
+    dbCard &&
+    !dbCardForeignRoom &&
+    !dbCardSupersededByTransition &&
+    !dbCardSupersededByWal &&
+    !dbCardSupersededByProgress,
+  );
+
+  if (cardIsActive && dbCard) {
+    runner.initialActiveCardRef = dbActiveCardRef;
+    runner.pendingCard = dbCard;
+    runner.adapter?.syncAdapterCardState?.(binding.adapter_state);
+    runner.adapter?.syncPendingCard?.(dbCard);
+  } else if (dbCard && !dbCardForeignRoom) {
+    runner.initialActiveCardRef = dbActiveCardRef;
+    runner.pendingCard = dbCard;
+    runner.adapter?.syncPendingCard?.(undefined);
+  } else {
+    runner.initialActiveCardRef = undefined;
+    runner.pendingCard = undefined;
+    runner.adapter?.syncAdapterCardState?.(binding.adapter_state);
+    runner.adapter?.syncPendingCard?.(undefined);
+  }
+  if (!activeDbProgress) {
+    runner.armedCardProgressKey = undefined;
+  }
+}
+
 /**
  * Applies an authoritative TeamHub binding snapshot onto a runner after a 409
- * intent CAS conflict or during read-only foreign-intent polling. Never copies
- * a foreign writer's live `inFlightIntent` onto `runner.outboundProgress` where
- * local ambiguous-promotion could wipe it with its own CAS; instead transitions
- * the runner into read-only foreign-intent watch until the owner clears it.
+ * intent CAS conflict or during read-only foreign-intent polling. Rejects stale
+ * lower-epoch/lower-watermark snapshots without mutating `runner`, never copies
+ * a foreign writer's live `inFlightIntent` onto `runner.outboundProgress`, and
+ * atomically aligns `pendingCard`, `active_card_ref`, `pendingCardTransition`,
+ * `pendingQuestionDelivery`, and adapter caches once a foreign writer settles.
  */
 export function applyAuthoritativeBindingReadback(
   runner: IntentLedgerRunnerTarget,
@@ -371,11 +632,33 @@ export function applyAuthoritativeBindingReadback(
 ): AuthoritativeReadbackApplyResult {
   const snapshot = extractActiveDbIntentFromBinding(binding);
   const { dbRoomId, dbEpoch } = snapshot;
+  const localEpoch = runner.outboundRoomEpoch;
+  const localPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
+  const incomingPersistedRoom = binding.outbound_room_id?.trim() ?? "";
+  const isStaleEpoch = Boolean(
+    (dbEpoch !== undefined &&
+      localEpoch !== undefined &&
+      dbEpoch < localEpoch) ||
+    (dbEpoch === undefined &&
+      (runner.outboundRoomEpochConfirmed === true ||
+        (localEpoch !== undefined && localEpoch > 0))) ||
+    (dbEpoch !== undefined &&
+      localEpoch !== undefined &&
+      dbEpoch === localEpoch &&
+      localPersistedRoom !== "" &&
+      incomingPersistedRoom !== localPersistedRoom),
+  );
+  if (isStaleEpoch) {
+    return {
+      roomChanged: false,
+      staleSnapshot: true,
+      safeToContinue: false,
+      foreignIntentDetected: false,
+    };
+  }
   const roomChanged = Boolean(
     (dbRoomId && runner.roomId && dbRoomId !== runner.roomId) ||
-    (dbEpoch !== undefined &&
-      runner.outboundRoomEpoch !== undefined &&
-      dbEpoch > runner.outboundRoomEpoch),
+    (dbEpoch !== undefined && localEpoch !== undefined && dbEpoch > localEpoch),
   );
   if (roomChanged) {
     if (
@@ -416,6 +699,21 @@ export function applyAuthoritativeBindingReadback(
     };
   }
 
+  const effectiveRoomId = runner.roomId || dbRoomId;
+  const samePersistedRoom = Boolean(
+    !effectiveRoomId ||
+    !binding.outbound_room_id ||
+    binding.outbound_room_id === effectiveRoomId,
+  );
+  if (samePersistedRoom && binding.outbound_room_seq < runner.outboundSeq) {
+    return {
+      roomChanged: false,
+      staleSnapshot: true,
+      safeToContinue: false,
+      foreignIntentDetected: false,
+    };
+  }
+
   const dbProgress = parseOutboundEventProgress(
     binding.adapter_state?.outbound_progress,
   );
@@ -424,13 +722,21 @@ export function applyAuthoritativeBindingReadback(
       ? dbProgress
       : undefined;
 
-  if (
-    (!runner.roomId ||
-      !binding.outbound_room_id ||
-      binding.outbound_room_id === runner.roomId) &&
-    binding.outbound_room_seq > runner.outboundSeq
-  ) {
-    runner.outboundSeq = binding.outbound_room_seq;
+  if (samePersistedRoom) {
+    if (binding.outbound_room_seq > runner.outboundSeq) {
+      runner.outboundSeq = binding.outbound_room_seq;
+    }
+    if (binding.outbound_room_id) {
+      runner.persistedOutboundRoomId = binding.outbound_room_id;
+    }
+    if (
+      dbEpoch !== undefined &&
+      (runner.outboundRoomEpoch === undefined ||
+        dbEpoch >= runner.outboundRoomEpoch)
+    ) {
+      runner.outboundRoomEpoch = dbEpoch;
+      runner.outboundRoomEpochConfirmed = true;
+    }
   }
 
   const activeDbProgress =
@@ -446,6 +752,15 @@ export function applyAuthoritativeBindingReadback(
   if (activeDbProgress?.ambiguousDelivery) {
     runner.foreignIntentWatch = undefined;
     runner.outboundProgress = activeDbProgress;
+    if (samePersistedRoom) {
+      alignRunnerCardAndWalStateFromAuthoritativeBinding(
+        runner,
+        binding,
+        effectiveRoomId,
+        runner.outboundSeq,
+        activeDbProgress,
+      );
+    }
     return {
       roomChanged: false,
       safeToContinue: false,
@@ -483,6 +798,15 @@ export function applyAuthoritativeBindingReadback(
     }
     runner.outboundProgress = undefined;
     runner.armedCardProgressKey = undefined;
+    if (samePersistedRoom) {
+      alignRunnerCardAndWalStateFromAuthoritativeBinding(
+        runner,
+        binding,
+        effectiveRoomId,
+        runner.outboundSeq,
+        activeDbProgress,
+      );
+    }
     runner.foreignIntentWatch = {
       ...(dbIntent.intentId ? { intentId: dbIntent.intentId } : {}),
       ...(options?.conflictedIntentId
@@ -504,7 +828,15 @@ export function applyAuthoritativeBindingReadback(
 
   runner.foreignIntentWatch = undefined;
   runner.outboundProgress = activeDbProgress;
-  if (!activeDbProgress) {
+  if (samePersistedRoom) {
+    alignRunnerCardAndWalStateFromAuthoritativeBinding(
+      runner,
+      binding,
+      effectiveRoomId,
+      runner.outboundSeq,
+      activeDbProgress,
+    );
+  } else if (!activeDbProgress) {
     runner.armedCardProgressKey = undefined;
   }
   const cooldownBlocksContinue =

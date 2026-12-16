@@ -1006,6 +1006,16 @@ export async function reportOutboundFailureAndPause(
       ? { ...failure, runtimeStatus: failure.runtimeStatus ?? "error" }
       : failure,
   );
+  const stripOutboundProgressKey = (
+    patch: Record<string, unknown> | undefined,
+  ): Record<string, unknown> | undefined => {
+    if (!patch) return undefined;
+    if (!Object.prototype.hasOwnProperty.call(patch, "outbound_progress")) {
+      return patch;
+    }
+    const { outbound_progress: _omitted, ...rest } = patch;
+    return Object.keys(rest).length > 0 ? rest : undefined;
+  };
   let nextProgress = progress;
   if (deferredWatermark && progress) {
     if (preserveInFlightAmbiguity) {
@@ -1022,13 +1032,23 @@ export async function reportOutboundFailureAndPause(
       nextProgress = stripTransientOutboundProgressFields(progress);
     }
   }
-  const failurePatch =
-    deferredWatermark && nextProgress
-      ? {
-          ...adapterStatePatch,
-          outbound_progress: serializeOutboundEventProgress(nextProgress),
-        }
-      : adapterStatePatch;
+  // When in-flight intent CAS is enabled (`persistInFlightIntent === true`),
+  // NEVER write `outbound_progress` unless THIS caller currently owns an armed
+  // `originalIntent` (cleared under `expected_outbound_intent_id` CAS). When an
+  // earlier short-429 disarm already revoked our intent before sleeping (or no
+  // intent was armed before a pre-send cooldown/failure), write ZERO
+  // `outbound_progress` so another writer's live `tok2` can never be clobbered.
+  const shouldWriteOutboundProgress = Boolean(
+    deferredWatermark &&
+    nextProgress &&
+    (!persistInFlightIntent || originalIntent !== undefined),
+  );
+  const failurePatch = shouldWriteOutboundProgress
+    ? {
+        ...adapterStatePatch,
+        outbound_progress: serializeOutboundEventProgress(nextProgress!),
+      }
+    : stripOutboundProgressKey(adapterStatePatch);
   const baseCas = originalIntent
     ? buildIntentRoomCas(originalIntent, roomCas)
     : roomCas;
@@ -1050,9 +1070,14 @@ export async function reportOutboundFailureAndPause(
   clearActiveArmedIntent();
   if (outcome.ok) {
     if (originalIntent?.intentId) {
-      ctx.intentLedger?.clearIntent(runner.bindingId, originalIntent.intentId);
+      ctx.intentLedger?.clearIntentForRoomEpoch(
+        runner.bindingId,
+        originalIntent.intentId,
+        originalIntent.roomId,
+        baseCas.expected_outbound_room_epoch,
+      );
     }
-    if (deferredWatermark && nextProgress) {
+    if (shouldWriteOutboundProgress && nextProgress) {
       let settled = nextProgress;
       if (isAmbiguous && settled.ambiguousPersistPending) {
         const {
@@ -1082,11 +1107,16 @@ export async function reportOutboundFailureAndPause(
   }
   if (outcome.reason === "not_found" || outcome.reason === "invalid") {
     if (originalIntent?.intentId) {
-      ctx.intentLedger?.clearIntent(runner.bindingId, originalIntent.intentId);
+      ctx.intentLedger?.clearIntentForRoomEpoch(
+        runner.bindingId,
+        originalIntent.intentId,
+        originalIntent.roomId,
+        baseCas.expected_outbound_room_epoch,
+      );
     }
     return false;
   }
-  if (deferredWatermark && nextProgress) {
+  if (shouldWriteOutboundProgress && nextProgress) {
     if (preserveInFlightAmbiguity) {
       setProgress(nextProgress);
       runner.outboundProgress = nextProgress;

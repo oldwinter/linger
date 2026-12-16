@@ -43,6 +43,7 @@ const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 export interface PersistedOwnConflictFallback {
   readonly decisionId?: string | undefined;
+  readonly supersededDecisionId?: string | undefined;
   readonly advanceWatermarkSeq?: number | undefined;
   readonly clearOutboundProgress?: boolean | undefined;
   readonly clearTransition?: boolean | undefined;
@@ -212,6 +213,7 @@ function sanitizeOwnConflictFallbackForDisk(
 ): PersistedOwnConflictFallback | undefined {
   if (!isRecord(raw)) return undefined;
   const decisionId = sanitizeId(raw.decisionId);
+  const supersededDecisionId = sanitizeId(raw.supersededDecisionId);
   const advanceWatermarkSeq = sanitizeOptionalPositiveInt(
     raw.advanceWatermarkSeq,
   );
@@ -225,6 +227,7 @@ function sanitizeOwnConflictFallbackForDisk(
       : undefined;
   if (
     !decisionId &&
+    !supersededDecisionId &&
     advanceWatermarkSeq === undefined &&
     !clearOutboundProgress &&
     !clearTransition &&
@@ -235,6 +238,7 @@ function sanitizeOwnConflictFallbackForDisk(
   }
   return {
     ...(decisionId ? { decisionId } : {}),
+    ...(supersededDecisionId ? { supersededDecisionId } : {}),
     ...(advanceWatermarkSeq !== undefined ? { advanceWatermarkSeq } : {}),
     ...(clearOutboundProgress ? { clearOutboundProgress: true } : {}),
     ...(clearTransition ? { clearTransition: true } : {}),

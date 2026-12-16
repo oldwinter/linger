@@ -357,8 +357,10 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	}
 	if len(arg.AdapterStatePatch) > 0 {
 		patchBytes := arg.AdapterStatePatch
+		cardMismatch := existingCard != nil && stringField(existingCard, "decisionId") != arg.ClearPendingCardDecisionID.String
+		refMismatch := existingRef != nil && stringField(existingRef, "decisionId") != arg.ClearPendingCardDecisionID.String
 		if !roomSwitched && arg.ClearPendingCard && arg.ClearPendingCardDecisionID.Valid &&
-			existingCard != nil && stringField(existingCard, "decisionId") != arg.ClearPendingCardDecisionID.String &&
+			(cardMismatch || refMismatch) &&
 			hasIncomingRefKey && rawIncomingRef == nil {
 			filtered := make(map[string]any, len(incomingPatch))
 			for k, v := range incomingPatch {

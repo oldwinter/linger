@@ -7,6 +7,7 @@ import {
   readAuthoritativeBindingForIntentReconcile,
   type AuthoritativeReadbackApplyResult,
   type IntentLedgerRunnerTarget,
+  type PendingOutboundIntentSettlement,
   type PersistedOwnConflictFallback,
 } from "./outbound-intent-ledger-readback.js";
 import {
@@ -26,7 +27,7 @@ export interface OutboundIntentConflictLedger {
     readonly roomSeq: number;
     readonly roomEpoch: number | undefined;
     readonly ownFallback?: PersistedOwnConflictFallback | undefined;
-  }): void;
+  }): PendingOutboundIntentSettlement | undefined;
   markForeignIntentWatch(params: {
     readonly bindingId: string;
     readonly foreignIntentId?: string | undefined;
@@ -34,8 +35,17 @@ export interface OutboundIntentConflictLedger {
     readonly roomId: string;
     readonly roomSeq: number;
     readonly roomEpoch: number | undefined;
-  }): void;
+    readonly expectedEntry?: PendingOutboundIntentSettlement | undefined;
+  }): boolean | void;
   nextForeignIntentWatchDelayMs(bindingId: string): number;
+  isEntryCurrent?(
+    bindingId: string,
+    expected: PendingOutboundIntentSettlement,
+  ): boolean;
+  clearEntryIfMatches?(
+    bindingId: string,
+    expected: PendingOutboundIntentSettlement,
+  ): boolean;
   clearIntent(bindingId: string, intentId: string): void;
   clearBinding(bindingId: string): void;
 }
@@ -80,7 +90,7 @@ export async function handleOutboundIntentConflict(
     ) => Promise<"settled" | "deferred" | "conflict">;
   },
 ): Promise<OutboundIntentConflictOutcome> {
-  deps.intentLedger?.markConflictNeedsReadback({
+  const readbackEntry = deps.intentLedger?.markConflictNeedsReadback({
     bindingId: runner.bindingId,
     intentId: conflict.intentId,
     roomId: conflict.roomId,
@@ -94,12 +104,41 @@ export async function handleOutboundIntentConflict(
     room_seq: conflict.roomSeq,
     ...(conflict.intentId ? { intent_id: conflict.intentId } : {}),
   });
+  if (deps.intentLedger && !readbackEntry) {
+    // Ledger refused to downgrade a newer foreign_watch or newer room epoch.
+    deps.scheduleRetry?.(
+      deps.intentLedger.nextForeignIntentWatchDelayMs(runner.bindingId),
+    );
+    return "retry";
+  }
+
+  const isReadbackEntryStillCurrent = (): boolean => {
+    if (!deps.intentLedger || !readbackEntry) return true;
+    return deps.intentLedger.isEntryCurrent
+      ? deps.intentLedger.isEntryCurrent(runner.bindingId, readbackEntry)
+      : true;
+  };
+
+  const clearOwnReadbackEntry = (): boolean => {
+    if (!deps.intentLedger) return true;
+    if (readbackEntry && deps.intentLedger.clearEntryIfMatches) {
+      return deps.intentLedger.clearEntryIfMatches(
+        runner.bindingId,
+        readbackEntry,
+      );
+    }
+    deps.intentLedger.clearIntent(
+      runner.bindingId,
+      conflict.intentId?.trim() || CONFLICT_READBACK_KEY,
+    );
+    return true;
+  };
 
   const enterForeignWatch = (
     applied: AuthoritativeReadbackApplyResult,
     reconcileRoomSwitch: boolean,
   ): OutboundIntentConflictOutcome => {
-    deps.intentLedger?.markForeignIntentWatch({
+    const marked = deps.intentLedger?.markForeignIntentWatch({
       bindingId: runner.bindingId,
       foreignIntentId: applied.foreignIntent?.intentId,
       conflictedIntentId: conflict.intentId,
@@ -109,7 +148,11 @@ export async function handleOutboundIntentConflict(
         applied.foreignRoomEpoch ??
         runner.foreignIntentWatch?.roomEpoch ??
         conflict.roomEpoch,
+      ...(readbackEntry ? { expectedEntry: readbackEntry } : {}),
     });
+    if (marked === false) {
+      return "retry";
+    }
     const pollDelayMs =
       deps.intentLedger?.nextForeignIntentWatchDelayMs(runner.bindingId) ??
       LEDGER_RETRY_DELAY_MS;
@@ -131,10 +174,19 @@ export async function handleOutboundIntentConflict(
   };
 
   for (let pass = 0; pass < 2; pass += 1) {
+    const preReadRoomId = runner.roomId;
+    const preReadEpoch = runner.outboundRoomEpoch;
     const readRes = await readAuthoritativeBindingForIntentReconcile(
       deps.teamHub,
       runner.bindingId,
     );
+    if (
+      !isReadbackEntryStillCurrent() ||
+      runner.roomId !== preReadRoomId ||
+      runner.outboundRoomEpoch !== preReadEpoch
+    ) {
+      return "retry";
+    }
     if (readRes.status === "found") {
       const applied = applyAuthoritativeBindingReadback(
         runner,
@@ -145,11 +197,15 @@ export async function handleOutboundIntentConflict(
           conflictedRoomEpoch: conflict.roomEpoch,
         },
       );
+      if (applied.staleSnapshot) {
+        deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+        return "retry";
+      }
       if (applied.roomChanged) {
         if (applied.foreignIntentDetected) {
           return enterForeignWatch(applied, true);
         }
-        deps.intentLedger?.clearBinding(runner.bindingId);
+        clearOwnReadbackEntry();
         deps.reconcileBestEffort?.();
         return "room_changed";
       }
@@ -160,10 +216,7 @@ export async function handleOutboundIntentConflict(
             applied.ownIntent,
           );
           if (ownOutcome === "settled") {
-            deps.intentLedger?.clearIntent(
-              runner.bindingId,
-              conflict.intentId?.trim() || CONFLICT_READBACK_KEY,
-            );
+            clearOwnReadbackEntry();
             return "settled_own_intent";
           }
           if (ownOutcome === "deferred") {
@@ -179,10 +232,9 @@ export async function handleOutboundIntentConflict(
       if (applied.foreignIntentDetected) {
         return enterForeignWatch(applied, false);
       }
-      deps.intentLedger?.clearIntent(
-        runner.bindingId,
-        conflict.intentId?.trim() || CONFLICT_READBACK_KEY,
-      );
+      if (!clearOwnReadbackEntry()) {
+        return "retry";
+      }
       if (
         applied.syncedCooldownUntilMs !== undefined &&
         applied.syncedCooldownUntilMs > Date.now()
@@ -198,8 +250,15 @@ export async function handleOutboundIntentConflict(
       return "cleared";
     }
     if (readRes.status === "missing") {
-      deps.intentLedger?.clearBinding(runner.bindingId);
-      runner.foreignIntentWatch = undefined;
+      const cleared = clearOwnReadbackEntry();
+      if (
+        cleared &&
+        (!runner.foreignIntentWatch ||
+          (runner.foreignIntentWatch.roomId === conflict.roomId &&
+            runner.foreignIntentWatch.roomEpoch === conflict.roomEpoch))
+      ) {
+        runner.foreignIntentWatch = undefined;
+      }
       if (
         runner.outboundProgress &&
         runner.outboundProgress.roomId === conflict.roomId &&
@@ -267,12 +326,21 @@ export async function reconcileForeignIntentWatchForRunner(
 ): Promise<boolean> {
   const watch = runner.foreignIntentWatch;
   if (!watch) return true;
+  const preReadRoomId = runner.roomId;
+  const preReadEpoch = runner.outboundRoomEpoch;
   const readRes = await readAuthoritativeBindingForIntentReconcile(
     deps.teamHub,
     runner.bindingId,
   );
   if (readRes.status === "error") {
     deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+    return false;
+  }
+  if (
+    runner.foreignIntentWatch !== watch ||
+    runner.roomId !== preReadRoomId ||
+    runner.outboundRoomEpoch !== preReadEpoch
+  ) {
     return false;
   }
   if (readRes.status === "missing") {
@@ -289,6 +357,10 @@ export async function reconcileForeignIntentWatchForRunner(
         }
       : {}),
   });
+  if (applied.staleSnapshot) {
+    deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+    return false;
+  }
   if (applied.roomChanged) {
     deps.reconcileBestEffort?.();
     if (applied.foreignIntentDetected) {

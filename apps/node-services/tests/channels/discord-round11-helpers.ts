@@ -144,12 +144,27 @@ export function applyStrictCardIntentCas(
   ) {
     db.roomSeq = report.outbound_room_seq;
   }
+  const curDecId =
+    typeof db.pendingCard?.decisionId === "string"
+      ? db.pendingCard.decisionId.trim()
+      : "";
+  const curRefObj =
+    db.adapterState.active_card_ref &&
+    typeof db.adapterState.active_card_ref === "object"
+      ? (db.adapterState.active_card_ref as Record<string, unknown>)
+      : undefined;
+  const curRefDecId =
+    typeof curRefObj?.decisionId === "string"
+      ? curRefObj.decisionId.trim()
+      : "";
+  const targetDecId = report.clear_pending_card_decision_id?.trim();
+  const ignoreActiveCardRefClear = Boolean(
+    report.clear_pending_card &&
+    targetDecId &&
+    ((curDecId && curDecId !== targetDecId) ||
+      (curRefDecId && curRefDecId !== targetDecId)),
+  );
   if (report.clear_pending_card) {
-    const targetDecId = report.clear_pending_card_decision_id?.trim();
-    const curDecId =
-      typeof db.pendingCard?.decisionId === "string"
-        ? db.pendingCard.decisionId.trim()
-        : "";
     if (!targetDecId || curDecId === targetDecId) {
       db.pendingCard = undefined;
     }
@@ -172,6 +187,9 @@ export function applyStrictCardIntentCas(
   if (report.adapter_state_patch) {
     const nextState = { ...db.adapterState };
     for (const [k, v] of Object.entries(report.adapter_state_patch)) {
+      if (k === "active_card_ref" && v === null && ignoreActiveCardRefClear) {
+        continue;
+      }
       if (v === null) {
         delete nextState[k];
       } else {

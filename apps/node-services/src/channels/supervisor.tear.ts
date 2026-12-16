@@ -261,12 +261,24 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
           typeof app.persistedPendingCard?.decisionId === "string"
             ? app.persistedPendingCard.decisionId
             : undefined;
+        const curRefObj =
+          app.persistedAdapterState.active_card_ref &&
+          typeof app.persistedAdapterState.active_card_ref === "object"
+            ? (app.persistedAdapterState.active_card_ref as Record<
+                string,
+                unknown
+              >)
+            : undefined;
+        const curRefId =
+          typeof curRefObj?.decisionId === "string"
+            ? curRefObj.decisionId
+            : undefined;
         const ignoreActiveCardRefClear = Boolean(
           !roomChanged &&
           report.clear_pending_card &&
           report.clear_pending_card_decision_id &&
-          curCardId &&
-          curCardId !== report.clear_pending_card_decision_id,
+          ((curCardId && curCardId !== report.clear_pending_card_decision_id) ||
+            (curRefId && curRefId !== report.clear_pending_card_decision_id)),
         );
         if (report.adapter_state_patch) {
           for (const [key, value] of Object.entries(

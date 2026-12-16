@@ -621,9 +621,13 @@ SET runtime_status = CASE
                     (adapter_state_json || CASE
                         WHEN sqlc.arg(clear_pending_card)::boolean
                          AND sqlc.narg(clear_pending_card_decision_id)::text IS NOT NULL
-                         AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text
                          AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') = 'null'
+                         AND (
+                             (pending_card_json IS NOT NULL
+                              AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text)
+                             OR (jsonb_typeof(adapter_state_json->'active_card_ref') = 'object'
+                                 AND adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text)
+                         )
                         THEN sqlc.narg(adapter_state_patch)::jsonb - 'active_card_ref'
                         ELSE sqlc.narg(adapter_state_patch)::jsonb
                     END) - 'remote_user_id'
@@ -631,9 +635,13 @@ SET runtime_status = CASE
                     (adapter_state_json || CASE
                         WHEN sqlc.arg(clear_pending_card)::boolean
                          AND sqlc.narg(clear_pending_card_decision_id)::text IS NOT NULL
-                         AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text
                          AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') = 'null'
+                         AND (
+                             (pending_card_json IS NOT NULL
+                              AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text)
+                             OR (jsonb_typeof(adapter_state_json->'active_card_ref') = 'object'
+                                 AND adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text)
+                         )
                         THEN sqlc.narg(adapter_state_patch)::jsonb - 'active_card_ref'
                         ELSE sqlc.narg(adapter_state_patch)::jsonb
                     END) || jsonb_build_object('remote_user_id', adapter_state_json->'remote_user_id')
@@ -641,9 +649,13 @@ SET runtime_status = CASE
                     (adapter_state_json || CASE
                         WHEN sqlc.arg(clear_pending_card)::boolean
                          AND sqlc.narg(clear_pending_card_decision_id)::text IS NOT NULL
-                         AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text
                          AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') = 'null'
+                         AND (
+                             (pending_card_json IS NOT NULL
+                              AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text)
+                             OR (jsonb_typeof(adapter_state_json->'active_card_ref') = 'object'
+                                 AND adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text)
+                         )
                         THEN sqlc.narg(adapter_state_patch)::jsonb - 'active_card_ref'
                         ELSE sqlc.narg(adapter_state_patch)::jsonb
                     END) - 'remote_user_id'
@@ -651,9 +663,13 @@ SET runtime_status = CASE
                     adapter_state_json || CASE
                         WHEN sqlc.arg(clear_pending_card)::boolean
                          AND sqlc.narg(clear_pending_card_decision_id)::text IS NOT NULL
-                         AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text
                          AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'active_card_ref') = 'null'
+                         AND (
+                             (pending_card_json IS NOT NULL
+                              AND pending_card_json->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text)
+                             OR (jsonb_typeof(adapter_state_json->'active_card_ref') = 'object'
+                                 AND adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM sqlc.narg(clear_pending_card_decision_id)::text)
+                         )
                         THEN sqlc.narg(adapter_state_patch)::jsonb - 'active_card_ref'
                         ELSE sqlc.narg(adapter_state_patch)::jsonb
                     END

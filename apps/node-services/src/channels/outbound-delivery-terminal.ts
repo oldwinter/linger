@@ -25,6 +25,7 @@ import {
 import { handleOutboundIntentConflict } from "./outbound-intent-conflict.js";
 import {
   buildOutboundIntentSettlementReport,
+  classifyDbCardForOwnConflictSettlement,
   reportStatusDetailedOrFallback,
   type RecordPendingOutboundIntentInput,
 } from "./outbound-intent-ledger.js";
@@ -32,6 +33,7 @@ import {
   isPendingCardAlreadyAdvanced,
   isQuestionDeliveryProtectedForEvent,
   parsePendingCardState,
+  parsePendingCardTransition,
 } from "./pending-card-codec.js";
 import {
   isPendingCardNewerThanEventSeq,
@@ -41,6 +43,95 @@ import type {
   InternalIMChannelBinding,
   InternalIMChannelOutboundEvent,
 } from "./teamhub-client.js";
+
+/**
+ * Advances the outbound watermark at-most-once before sending on non-deferred
+ * adapters (e.g. WeChat), atomically clearing any superseded pending card,
+ * `active_card_ref`, and question WAL without disturbing newer open cards.
+ */
+export async function commitNonDeferredOutboundWatermark(
+  runner: OutboundRunnerState,
+  event: InternalIMChannelOutboundEvent,
+  ctx: OutboundDeliveryContext,
+  eventRoomId: string,
+  options: {
+    readonly nextPendingCard: PendingCardState | undefined;
+    readonly skipCardSend: boolean;
+    readonly roomCas: OutboundRoomCasFields;
+  },
+): Promise<boolean> {
+  const { nextPendingCard, skipCardSend, roomCas } = options;
+  const hasOlderSupersededCard = Boolean(
+    nextPendingCard &&
+    runner.pendingCard &&
+    runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
+    !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq),
+  );
+  const nonCardSuperseded = !nextPendingCard
+    ? shouldClearSupersededPendingCardAtWatermark(
+        runner,
+        eventRoomId,
+        event.room_seq,
+        false,
+      )
+    : undefined;
+  const clearSuperseded = Boolean(
+    (nextPendingCard && (!skipCardSend || hasOlderSupersededCard)) ||
+    nonCardSuperseded?.clearCard,
+  );
+  const clearSupersededQuestionDelivery = nextPendingCard
+    ? clearSuperseded &&
+      !isQuestionDeliveryProtectedForEvent(
+        runner.pendingQuestionDelivery,
+        eventRoomId,
+        event.room_seq,
+        {
+          currentDecisionId: nextPendingCard.decisionId,
+          allowSelf: false,
+          initialOutboundSynced: runner.initialOutboundSynced,
+        },
+      )
+    : Boolean(nonCardSuperseded?.clearQuestionDelivery);
+  const committed = await ctx.teamHub.reportStatus(runner.bindingId, {
+    ...roomCas,
+    outbound_room_seq: event.room_seq,
+    ...(clearSuperseded
+      ? {
+          clear_pending_card: true,
+          adapter_state_patch: {
+            active_card_ref: null,
+            ...(clearSupersededQuestionDelivery
+              ? { pending_question_delivery: null }
+              : {}),
+            ...(nonCardSuperseded?.clearOutboundProgress
+              ? { outbound_progress: null }
+              : {}),
+          },
+        }
+      : {}),
+  });
+  if (!committed) {
+    ctx.logger.log("warn", "channels.outbound_watermark_commit_failed", {
+      binding_id: runner.bindingId,
+      room_seq: event.room_seq,
+    });
+    return false;
+  }
+  if (!isRunnerActive(runner, eventRoomId)) return false;
+  runner.outboundSeq = event.room_seq;
+  if (clearSuperseded) {
+    runner.pendingCard = undefined;
+    if (clearSupersededQuestionDelivery) {
+      runner.pendingQuestionDelivery = undefined;
+    }
+    if (nonCardSuperseded?.clearOutboundProgress) {
+      runner.outboundProgress = undefined;
+      runner.armedCardProgressKey = undefined;
+    }
+    runner.adapter.syncPendingCard?.(undefined);
+  }
+  return true;
+}
 
 /**
  * Settles a decision card event whose TeamHub decision is already closed,
@@ -444,6 +535,7 @@ export async function settleOwnCardIntentAfterConflict(
     readonly persistedProgress: OutboundEventProgress | undefined;
     readonly clearTransition: boolean;
     readonly clearStaleQuestionDelivery: boolean;
+    readonly supersededDecisionId?: string | undefined;
     readonly onSettled?: (settledProgress: OutboundEventProgress) => void;
   },
 ): Promise<"settled" | "deferred" | "conflict"> {
@@ -454,6 +546,13 @@ export async function settleOwnCardIntentAfterConflict(
   }
   const dbCard = parsePendingCardState(binding.pending_card);
   const dbRef = extractActiveCardRef(binding.adapter_state);
+  const dbTransition = parsePendingCardTransition(
+    binding.adapter_state?.pending_card_transition,
+  );
+  const dbWatermark =
+    !binding.outbound_room_id || binding.outbound_room_id === ownIntent.roomId
+      ? binding.outbound_room_seq
+      : 0;
   const advancedInDb = Boolean(
     dbCard && isPendingCardAlreadyAdvanced(dbCard, nextPendingCard),
   );
@@ -481,15 +580,21 @@ export async function settleOwnCardIntentAfterConflict(
   }
 
   const clearClosedDecision = decisionClosed && !advancedInDb;
-  const closedDecisionId = clearClosedDecision
-    ? nextPendingCard.decisionId
+  const clearDecision = clearClosedDecision
+    ? classifyDbCardForOwnConflictSettlement({
+        dbCard,
+        dbRef,
+        dbTransition,
+        dbWatermark,
+        ownRoomId: ownIntent.roomId,
+        ownRoomSeq: ownIntent.roomSeq,
+        targetDecisionId: nextPendingCard.decisionId,
+        supersededDecisionId: options.supersededDecisionId,
+      })
     : undefined;
-  const clearActiveCardRef = Boolean(
-    closedDecisionId &&
-    dbRef &&
-    typeof dbRef.decisionId === "string" &&
-    dbRef.decisionId.trim() === closedDecisionId,
-  );
+  const closedDecisionId = clearDecision?.clearDecisionId;
+  const clearActiveCardRef = Boolean(clearDecision?.clearActiveCardRef);
+  const preserveDbCard = Boolean(clearDecision?.preserveDbCard);
   const effectiveCas = buildIntentRoomCas(ownIntent, options.roomCas);
   const effectiveEpoch = effectiveCas.expected_outbound_room_epoch;
   const baseCardProgress: OutboundEventProgress =
@@ -544,7 +649,12 @@ export async function settleOwnCardIntentAfterConflict(
     report,
   );
   if (outcome.ok) {
-    ctx.intentLedger?.clearIntent(runner.bindingId, ownIntentId);
+    ctx.intentLedger?.clearIntentForRoomEpoch(
+      runner.bindingId,
+      ownIntentId,
+      ownIntent.roomId,
+      effectiveEpoch,
+    );
     if (options.mode === "post_commit") {
       if (options.deferredWatermark) {
         runner.outboundSeq = Math.max(runner.outboundSeq, event.room_seq);
@@ -568,16 +678,23 @@ export async function settleOwnCardIntentAfterConflict(
     }
     if (advancedInDb && dbCard) {
       runner.pendingCard = dbCard;
+      runner.initialActiveCardRef = dbRef;
       runner.adapter.syncAdapterCardState?.(binding.adapter_state);
       runner.adapter.syncPendingCard?.(dbCard);
-    } else if (
-      clearClosedDecision &&
-      runner.pendingCard?.decisionId === nextPendingCard.decisionId
-    ) {
-      runner.pendingCard = undefined;
-      runner.adapter.syncPendingCard?.(undefined);
+    } else if (clearClosedDecision && !preserveDbCard) {
+      if (
+        !runner.pendingCard ||
+        runner.pendingCard.decisionId === nextPendingCard.decisionId ||
+        (closedDecisionId && runner.pendingCard.decisionId === closedDecisionId)
+      ) {
+        runner.pendingCard = undefined;
+        runner.initialActiveCardRef = undefined;
+        runner.adapter.syncAdapterCardState?.({ active_card_ref: null });
+        runner.adapter.syncPendingCard?.(undefined);
+      }
     } else if (dbCard && dbCard.decisionId !== nextPendingCard.decisionId) {
       runner.pendingCard = dbCard;
+      runner.initialActiveCardRef = dbRef;
       runner.adapter.syncAdapterCardState?.(binding.adapter_state);
       runner.adapter.syncPendingCard?.(dbCard);
     }
@@ -588,7 +705,12 @@ export async function settleOwnCardIntentAfterConflict(
     return "conflict";
   }
   if (outcome.reason === "not_found" || outcome.reason === "invalid") {
-    ctx.intentLedger?.clearBinding(runner.bindingId);
+    ctx.intentLedger?.clearIntentForRoomEpoch(
+      runner.bindingId,
+      ownIntentId,
+      ownIntent.roomId,
+      effectiveEpoch,
+    );
     ctx.reconcileBestEffort?.();
     return "deferred";
   }
