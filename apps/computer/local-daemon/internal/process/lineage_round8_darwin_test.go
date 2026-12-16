@@ -17,9 +17,9 @@ func TestParseDarwinProcArgs2RejectsTruncatedOrMalformedEnv(t *testing.T) {
 
 	// Well-formed buffer with NUL-terminated execPath, arg, and envp.
 	valid := makeBuf(1, []byte("/usr/bin/app\x00\x00app\x00LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1\x00\x00"))
-	execPath, args, env, ok := parseDarwinProcArgs2(valid)
-	if !ok || execPath != "/usr/bin/app" || len(args) != 1 || env[EnvOperationID] != "op-1" {
-		t.Fatalf("valid parse = (%q, %v, %v, %v), want ok=true", execPath, args, env, ok)
+	execPath, args, env, ok, conflict := parseDarwinProcArgs2(valid)
+	if !ok || conflict || execPath != "/usr/bin/app" || len(args) != 1 || env[EnvOperationID] != "op-1" {
+		t.Fatalf("valid parse = (%q, %v, %v, %v, %v), want ok=true conflict=false", execPath, args, env, ok, conflict)
 	}
 
 	cases := []struct {
@@ -44,7 +44,7 @@ func TestParseDarwinProcArgs2RejectsTruncatedOrMalformedEnv(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, env, envOK := parseDarwinProcArgs2(tc.raw)
+			_, _, env, envOK, _ := parseDarwinProcArgs2(tc.raw)
 			if envOK {
 				t.Fatalf("parseDarwinProcArgs2(%s) returned envOK=true, want false (EnvReadFailed=true)", tc.name)
 			}

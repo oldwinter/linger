@@ -23,18 +23,21 @@ func TestResourceManagerHelperSleeper(t *testing.T) {
 }
 
 func TestLiveUnixScanAndSafeBirthTimeTermination(t *testing.T) {
-	// Spawn a benign child process tagged as belonging to a dead daemon instance
-	// using the test binary itself (non-SIP binary so KERN_PROCARGS2 preserves envp on macOS).
+	// Spawn a benign child process tagged as an ended operation of the current
+	// test process (using a live owner PID so concurrent ReapStaleOrphans tests
+	// in sibling packages never reap this fixture mid-test, and using the test
+	// binary itself so macOS SIP preserves kern.procargs2 envp).
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable() = %v", err)
 	}
+	daemonInst := "daemon-current-" + strconv.Itoa(os.Getpid())
 	cmd := exec.Command(exe, "-test.run=^TestResourceManagerHelperSleeper$")
 	cmd.Env = append(os.Environ(),
 		"LINGERX_RM_TEST_SLEEPER=1",
 		localproc.EnvManaged+"=1",
-		localproc.EnvDaemonInstance+"=daemon-dead-test",
-		localproc.EnvDaemonPID+"=999999",
+		localproc.EnvDaemonInstance+"="+daemonInst,
+		localproc.EnvDaemonPID+"="+strconv.Itoa(os.Getpid()),
 		localproc.EnvOperationID+"=op-live-test",
 		localproc.EnvAgentID+"=agent-test",
 	)
@@ -58,7 +61,7 @@ func TestLiveUnixScanAndSafeBirthTimeTermination(t *testing.T) {
 	svc := NewService(Dependencies{
 		StateDirectory:   t.TempDir(),
 		DaemonPID:        os.Getpid(),
-		DaemonInstanceID: "daemon-current-" + strconv.Itoa(os.Getpid()),
+		DaemonInstanceID: daemonInst,
 	})
 
 	var childNode *ProcessNode

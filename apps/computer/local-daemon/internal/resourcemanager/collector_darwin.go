@@ -10,7 +10,6 @@ import (
 	"math"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -224,9 +223,10 @@ func scanHostProcessesPlatform() ([]rawOSProcess, error) {
 		if procArgsRaw, argsErr := unix.SysctlRaw("kern.procargs2", pid); argsErr != nil || len(procArgsRaw) < 4 {
 			rec.EnvReadFailed = true
 		} else {
-			var envOK bool
-			rec.ExecPath, rec.Args, rec.Env, envOK = decodeDarwinProcArgs(procArgsRaw)
+			var envOK, envConflict bool
+			rec.ExecPath, rec.Args, rec.Env, envOK, envConflict = decodeDarwinProcArgs(procArgsRaw)
 			rec.EnvReadFailed = !envOK
+			rec.EnvTagConflict = envConflict
 		}
 		rec.CWD = readDarwinProcCWD(pid)
 		rec.MemoryBytes, rec.CPUTimeNS = readDarwinProcRusage(pid)
@@ -235,18 +235,18 @@ func scanHostProcessesPlatform() ([]rawOSProcess, error) {
 	return out, nil
 }
 
-func decodeDarwinProcArgs(raw []byte) (execPath string, args []string, env map[string]string, envOK bool) {
+func decodeDarwinProcArgs(raw []byte) (execPath string, args []string, env map[string]string, envOK bool, conflict bool) {
 	if len(raw) < 4 {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	argc := int(int32(binary.LittleEndian.Uint32(raw[:4])))
 	if argc < 0 || argc > 1<<16 {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	pos := 4
 	sep := bytes.IndexByte(raw[pos:], 0)
 	if sep < 0 {
-		return string(raw[pos:]), nil, nil, false
+		return string(raw[pos:]), nil, nil, false, false
 	}
 	execPath = string(raw[pos : pos+sep])
 	pos += sep + 1
@@ -254,53 +254,38 @@ func decodeDarwinProcArgs(raw []byte) (execPath string, args []string, env map[s
 		pos++
 	}
 	if argc > 0 && pos >= len(raw) {
-		return execPath, nil, nil, false
+		return execPath, nil, nil, false, false
 	}
 	args = make([]string, 0, min(argc, 64))
 	for i := 0; i < argc; i++ {
 		if pos >= len(raw) {
-			return execPath, args, nil, false
+			return execPath, args, nil, false, false
 		}
 		next := bytes.IndexByte(raw[pos:], 0)
 		if next < 0 {
 			args = append(args, string(raw[pos:]))
-			return execPath, args, nil, false
+			return execPath, args, nil, false, false
 		}
 		args = append(args, string(raw[pos:pos+next]))
 		pos += next + 1
 	}
 	if pos >= len(raw) {
-		return execPath, args, nil, false
+		return execPath, args, nil, false, false
 	}
 	envOK = true
 	for pos < len(raw) {
 		next := bytes.IndexByte(raw[pos:], 0)
 		if next < 0 {
-			return execPath, args, env, false
+			return execPath, args, env, false, conflict
 		}
 		entry := string(raw[pos : pos+next])
 		pos += next + 1
 		if entry == "" {
 			continue
 		}
-		k, v, ok := strings.Cut(entry, "=")
-		if !ok || strings.TrimSpace(k) == "" {
-			envOK = false
-			continue
-		}
-		if !isTrackedEnvKey(k) {
-			continue
-		}
-		if env == nil {
-			env = make(map[string]string, 7)
-		}
-		env[strings.ToUpper(strings.TrimSpace(k))] = v
+		macproc.RecordPOSIXTrackedEnvEntry(entry, &env, &envOK, &conflict)
 	}
-	return execPath, args, env, envOK
-}
-
-func isTrackedEnvKey(name string) bool {
-	return macproc.IsLineageEnvKey(name) || strings.EqualFold(strings.TrimSpace(name), "PWD")
+	return execPath, args, env, envOK, conflict
 }
 
 func isPIDAlivePlatform(pid int) bool {
@@ -380,9 +365,10 @@ func inspectLiveProcessPlatform(pid int) (rawOSProcess, bool) {
 	if procArgsRaw, argsErr := unix.SysctlRaw("kern.procargs2", pid); argsErr != nil || len(procArgsRaw) < 4 {
 		rec.EnvReadFailed = true
 	} else {
-		var envOK bool
-		rec.ExecPath, rec.Args, rec.Env, envOK = decodeDarwinProcArgs(procArgsRaw)
+		var envOK, envConflict bool
+		rec.ExecPath, rec.Args, rec.Env, envOK, envConflict = decodeDarwinProcArgs(procArgsRaw)
 		rec.EnvReadFailed = !envOK
+		rec.EnvTagConflict = envConflict
 	}
 	rec.CWD = readDarwinProcCWD(pid)
 	rec.MemoryBytes, rec.CPUTimeNS = readDarwinProcRusage(pid)

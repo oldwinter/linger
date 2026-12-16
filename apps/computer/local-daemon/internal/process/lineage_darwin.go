@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"syscall"
 	"unsafe"
 
@@ -106,11 +105,12 @@ func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 		if raw, envErr := unix.SysctlRaw("kern.procargs2", pid); envErr != nil || len(raw) < 4 {
 			info.EnvReadFailed = true
 		} else {
-			execPath, args, env, envOK := parseDarwinProcArgs2(raw)
+			execPath, args, env, envOK, envConflict := parseDarwinProcArgs2(raw)
 			info.ExecPath = execPath
 			info.Args = args
 			info.Env = env
 			info.EnvReadFailed = !envOK
+			info.EnvTagConflict = envConflict
 		}
 		info.CWD = darwinProcessCWD(pid)
 		out = append(out, info)
@@ -121,19 +121,19 @@ func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 // parseDarwinProcArgs2 parses the raw buffer returned by sysctl(kern.procargs2, pid):
 // [int32 argc][exec_path\0][\0 padding][argc NUL-terminated args][NUL-terminated envp...]
 // envOK is true only when the buffer is well-formed and reaches the NUL-terminated
-// environment section without truncation.
-func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[string]string, envOK bool) {
+// environment section without truncation or malformed/conflicting lineage tags.
+func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[string]string, envOK bool, conflict bool) {
 	if len(raw) < 4 {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	argc := int(int32(binary.LittleEndian.Uint32(raw[:4])))
 	if argc < 0 || argc > 1<<16 {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	pos := 4
 	endExec := bytes.IndexByte(raw[pos:], 0)
 	if endExec < 0 {
-		return string(raw[pos:]), nil, nil, false
+		return string(raw[pos:]), nil, nil, false, false
 	}
 	execPath = string(raw[pos : pos+endExec])
 	pos += endExec + 1
@@ -142,55 +142,40 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 		pos++
 	}
 	if argc > 0 && pos >= len(raw) {
-		return execPath, nil, nil, false
+		return execPath, nil, nil, false, false
 	}
 	args = make([]string, 0, argc)
 	for i := 0; i < argc; i++ {
 		if pos >= len(raw) {
-			return execPath, args, nil, false
+			return execPath, args, nil, false, false
 		}
 		idx := bytes.IndexByte(raw[pos:], 0)
 		if idx < 0 {
 			args = append(args, string(raw[pos:]))
-			return execPath, args, nil, false
+			return execPath, args, nil, false, false
 		}
 		args = append(args, string(raw[pos:pos+idx]))
 		pos += idx + 1
 	}
 	if pos >= len(raw) {
-		return execPath, args, nil, false
+		return execPath, args, nil, false, false
 	}
 	envOK = true
 	for pos < len(raw) {
 		idx := bytes.IndexByte(raw[pos:], 0)
 		if idx < 0 {
 			// Truncated/unterminated trailing env token: preserve already-parsed
-			// complete tags and mark envOK=false (EnvReadFailed=true).
-			return execPath, args, env, false
+			// complete tags and conflict state, and mark envOK=false.
+			return execPath, args, env, false, conflict
 		}
 		token := string(raw[pos : pos+idx])
 		pos += idx + 1
 		if token == "" {
 			continue
 		}
-		k, v, ok := strings.Cut(token, "=")
-		if !ok || strings.TrimSpace(k) == "" {
-			// A non-empty envp token missing '=' indicates a malformed or
-			// truncated kern.procargs2 entry (e.g. "LINGERX_OP_ID=B\x00BROKEN\x00");
-			// preserve already-parsed valid tags so cross-operation vetoes still
-			// fire while marking envOK=false (EnvReadFailed=true).
-			envOK = false
-			continue
-		}
-		if !isWantedLineageEnvKey(k) {
-			continue
-		}
-		if env == nil {
-			env = make(map[string]string, 6)
-		}
-		env[strings.ToUpper(strings.TrimSpace(k))] = v
+		RecordPOSIXTrackedEnvEntry(token, &env, &envOK, &conflict)
 	}
-	return execPath, args, env, envOK
+	return execPath, args, env, envOK, conflict
 }
 
 func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
@@ -223,11 +208,12 @@ func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
 	if raw, envErr := unix.SysctlRaw("kern.procargs2", pid); envErr != nil || len(raw) < 4 {
 		info.EnvReadFailed = true
 	} else {
-		execPath, args, env, envOK := parseDarwinProcArgs2(raw)
+		execPath, args, env, envOK, envConflict := parseDarwinProcArgs2(raw)
 		info.ExecPath = execPath
 		info.Args = args
 		info.Env = env
 		info.EnvReadFailed = !envOK
+		info.EnvTagConflict = envConflict
 	}
 	info.CWD = darwinProcessCWD(pid)
 	return info, true

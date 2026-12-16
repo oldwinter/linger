@@ -399,3 +399,140 @@ func isDaemonProcess(p rawOSProcess) bool {
 	}
 	return false
 }
+
+func (s *Service) expandPPIDClosure(rawProcs []rawOSProcess, byPID map[int]rawOSProcess, attributed map[int]*attributedProcess, selfPID int, ancestors map[int]bool) {
+	for {
+		added := false
+		for _, p := range rawProcs {
+			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
+				continue
+			}
+			if _, exists := attributed[p.PID]; exists {
+				continue
+			}
+			parent, ok := attributed[p.PPID]
+			if !ok || parent.raw.PID == selfPID {
+				continue
+			}
+			// Fail closed: never derive killable or orphan attribution from PPID
+			// ancestry for a process whose environment read failed (EnvReadFailed=true),
+			// whose lineage tags conflicted, whose partial env names a live foreign
+			// daemon, or whose parsed LINGERX_OP_ID belongs to a different operation.
+			if p.EnvReadFailed || p.EnvTagConflict || s.hasProtectedForeignOrInvalidDaemonEnv(p, byPID) {
+				continue
+			}
+			if liveOp := envVal(p, process.EnvOperationID); liveOp != "" && liveOp != parent.operationID {
+				continue
+			}
+			ownership := parent.ownershipSource
+			if process.IsKillableOwnership(ownership) {
+				ownership = process.OwnershipDaemonDescendant
+			}
+			canKill := parent.canKill && !parent.isForeignDaemon && !parent.isResident && process.IsKillableOwnership(ownership)
+			scope := parent.killScope
+			if !canKill && scope != KillScopeOperation {
+				scope = KillScopeNone
+			}
+			attributed[p.PID] = &attributedProcess{
+				raw:             p,
+				category:        parent.category,
+				role:            classifyProcessRole(p, parent.category),
+				tier:            2,
+				ownershipSource: ownership,
+				operationID:     parent.operationID,
+				agentID:         parent.agentID,
+				workitemID:      parent.workitemID,
+				runtimeType:     parent.runtimeType,
+				isOrphan:        parent.isOrphan && !parent.isResident && process.IsKillableOwnership(ownership),
+				isForeignDaemon: parent.isForeignDaemon,
+				isResident:      parent.isResident,
+				settlingGrace:   parent.settlingGrace,
+				canKill:         canKill,
+				killScope:       scope,
+			}
+			added = true
+		}
+		if !added {
+			return
+		}
+	}
+}
+
+func attachPGIDDisplayHints(rawProcs []rawOSProcess, attributed map[int]*attributedProcess, selfPID, ownPGID int, ancestors map[int]bool) {
+	pgidOwner := make(map[int]*attributedProcess)
+	for _, ap := range attributed {
+		if ap.raw.PID == selfPID || ap.isForeignDaemon || !process.IsKillableOwnership(ap.ownershipSource) {
+			continue
+		}
+		if ap.raw.PGID > 1 && ap.raw.PGID != ownPGID {
+			if _, exists := pgidOwner[ap.raw.PGID]; !exists {
+				pgidOwner[ap.raw.PGID] = ap
+			}
+		}
+	}
+	if len(pgidOwner) == 0 {
+		return
+	}
+	for _, p := range rawProcs {
+		if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
+			continue
+		}
+		if _, exists := attributed[p.PID]; exists {
+			continue
+		}
+		if p.PGID <= 1 || p.PGID == ownPGID {
+			continue
+		}
+		owner, ok := pgidOwner[p.PGID]
+		if !ok {
+			continue
+		}
+		attributed[p.PID] = &attributedProcess{
+			raw:             p,
+			category:        owner.category,
+			role:            RoleHelper,
+			tier:            2,
+			ownershipSource: process.OwnershipPGIDHint,
+			operationID:     owner.operationID,
+			agentID:         owner.agentID,
+			workitemID:      owner.workitemID,
+			runtimeType:     owner.runtimeType,
+			isOrphan:        false,
+			isForeignDaemon: false,
+			canKill:         false,
+			killScope:       KillScopeNone,
+		}
+	}
+}
+
+func (s *Service) computeCPUPercentRaw(procs map[int]rawOSProcess, now time.Time, cpuCores int) map[int]float64 {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	maxPct := float64(max(cpuCores, 1)) * 100.0
+	out := make(map[int]float64, len(procs))
+	nextPrev := make(map[cpuSampleKey]cpuSamplePoint, len(procs))
+
+	for pid, raw := range procs {
+		key := cpuSampleKey{pid: pid, startTimeNS: raw.StartTimeNS}
+		cur := cpuSamplePoint{cpuNS: raw.CPUTimeNS, sampledAt: now}
+		nextPrev[key] = cur
+		prev, ok := s.prevCPU[key]
+		if !ok || !now.After(prev.sampledAt) || cur.cpuNS < prev.cpuNS {
+			out[pid] = 0
+			continue
+		}
+		wallNS := float64(now.Sub(prev.sampledAt).Nanoseconds())
+		if wallNS <= 0 {
+			out[pid] = 0
+			continue
+		}
+		pct := (float64(cur.cpuNS-prev.cpuNS) / wallNS) * 100.0
+		if pct > maxPct {
+			pct = maxPct
+		}
+		out[pid] = math.Round(pct*10) / 10
+	}
+	s.prevCPU = nextPrev
+	return out
+}

@@ -48,9 +48,10 @@ func CurrentDaemonInstanceID() string {
 }
 
 // IsLineageEnvKey reports whether name is one of the per-Operation LingerX
-// lineage tracking environment variables.
+// lineage tracking environment variables (case-insensitive for cross-platform
+// stripping, never trimming whitespace).
 func IsLineageEnvKey(name string) bool {
-	switch strings.ToUpper(strings.TrimSpace(name)) {
+	switch strings.ToUpper(name) {
 	case EnvManaged, EnvDaemonInstance, EnvDaemonPID, EnvOperationID, EnvAgentID, EnvWorkitemID:
 		return true
 	default:
@@ -58,8 +59,53 @@ func IsLineageEnvKey(name string) bool {
 	}
 }
 
-func isWantedLineageEnvKey(name string) bool {
-	return IsLineageEnvKey(name) || strings.EqualFold(strings.TrimSpace(name), "PWD")
+// IsExactLineageEnvKey reports whether name is an exact POSIX LingerX lineage
+// tracking environment variable name (exact casing, no whitespace trimming).
+func IsExactLineageEnvKey(name string) bool {
+	switch name {
+	case EnvManaged, EnvDaemonInstance, EnvDaemonPID, EnvOperationID, EnvAgentID, EnvWorkitemID:
+		return true
+	default:
+		return false
+	}
+}
+
+// RecordPOSIXTrackedEnvEntry parses one NUL-delimited POSIX "KEY=VALUE" entry
+// into dst without trimming whitespace from KEY. Malformed entries and
+// non-exact whitespace/case-spoofed LINGERX_* keys mark envOK=false without
+// inserting or overwriting canonical tags. Duplicate exact LINGERX_* keys with
+// different values preserve the first value and mark conflict=true + envOK=false
+// so downstream authorization unconditionally vetoes the target.
+func RecordPOSIXTrackedEnvEntry(entry string, dst *map[string]string, envOK, conflict *bool) {
+	k, v, ok := strings.Cut(entry, "=")
+	if !ok || k == "" || strings.TrimSpace(k) == "" {
+		*envOK = false
+		return
+	}
+	if IsExactLineageEnvKey(k) {
+		if *dst == nil {
+			*dst = make(map[string]string, 7)
+		}
+		if prev, exists := (*dst)[k]; exists {
+			if prev != v {
+				*conflict = true
+				*envOK = false
+			}
+			return
+		}
+		(*dst)[k] = v
+		return
+	}
+	if k == "PWD" {
+		if *dst == nil {
+			*dst = make(map[string]string, 7)
+		}
+		(*dst)[k] = v
+		return
+	}
+	if IsLineageEnvKey(strings.TrimSpace(k)) {
+		*envOK = false
+	}
 }
 
 // LineageTags holds the lineage metadata injected into Operation child processes.
@@ -349,21 +395,22 @@ type ReapReport struct {
 }
 
 type lineageProcessInfo struct {
-	PID           int
-	PPID          int
-	PGID          int
-	UID           uint32
-	StartToken    string
-	Name          string
-	ExecPath      string
-	Args          []string
-	Env           map[string]string
-	EnvReadFailed bool
-	CWD           string
+	PID            int
+	PPID           int
+	PGID           int
+	UID            uint32
+	StartToken     string
+	Name           string
+	ExecPath       string
+	Args           []string
+	Env            map[string]string
+	EnvReadFailed  bool
+	EnvTagConflict bool
+	CWD            string
 }
 
 func (p lineageProcessInfo) envKnown() bool {
-	return !p.EnvReadFailed
+	return !p.EnvReadFailed && !p.EnvTagConflict
 }
 
 type lineageSnapshotResult struct {
@@ -459,13 +506,25 @@ func SnapshotOperationLineage(opID string) {
 func extractLineageTagsFromEnv(env []string) (LineageTags, bool) {
 	var tags LineageTags
 	managed := false
+	seen := make(map[string]string, 6)
 	for _, entry := range env {
 		k, v, ok := strings.Cut(entry, "=")
-		if !ok {
+		if !ok || k == "" {
+			continue
+		}
+		canon := strings.ToUpper(k)
+		if !IsLineageEnvKey(k) {
 			continue
 		}
 		v = strings.TrimSpace(v)
-		switch strings.ToUpper(strings.TrimSpace(k)) {
+		if prev, exists := seen[canon]; exists {
+			if prev != v {
+				return LineageTags{}, false
+			}
+			continue
+		}
+		seen[canon] = v
+		switch canon {
 		case EnvManaged:
 			if v == "1" {
 				managed = true

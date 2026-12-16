@@ -834,6 +834,20 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 		if !isEnvManaged(p) {
 			continue
 		}
+		if p.EnvTagConflict {
+			attributed[p.PID] = &attributedProcess{
+				raw:             p,
+				category:        CategoryCoreEngine,
+				role:            RoleHelper,
+				tier:            1,
+				ownershipSource: colproc.OwnershipManagedEnv,
+				operationID:     envVal(p, colproc.EnvOperationID),
+				isOrphan:        false,
+				canKill:         false,
+				killScope:       KillScopeNone,
+			}
+			continue
+		}
 		ownerInst := envVal(p, colproc.EnvDaemonInstance)
 		ownerPID, _ := strconv.Atoi(envVal(p, colproc.EnvDaemonPID))
 		opID := envVal(p, colproc.EnvOperationID)
@@ -1045,6 +1059,22 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			attributed[p.PID] = classifyResident(p, res, workitemID)
 			continue
 		}
+		if p.EnvTagConflict || s.hasProtectedForeignOrInvalidDaemonEnv(p, byPID) {
+			attributed[p.PID] = &attributedProcess{
+				raw:             p,
+				category:        CategoryCoreEngine,
+				role:            RoleHelper,
+				tier:            1,
+				ownershipSource: colproc.OwnershipNativeLease,
+				operationID:     entry.OperationID,
+				workitemID:      workitemID,
+				isForeignDaemon: !p.EnvTagConflict,
+				isOrphan:        false,
+				canKill:         false,
+				killScope:       KillScopeNone,
+			}
+			continue
+		}
 		if liveEnvOp := envVal(p, colproc.EnvOperationID); liveEnvOp != "" {
 			if op, active := activeOps[liveEnvOp]; active {
 				attributed[p.PID] = &attributedProcess{
@@ -1079,7 +1109,7 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 				}
 				continue
 			}
-			if entry.OperationID != "" && liveEnvOp != entry.OperationID {
+			if liveEnvOp != entry.OperationID {
 				attributed[p.PID] = &attributedProcess{
 					raw:             p,
 					category:        CategoryCoreEngine,
@@ -1206,7 +1236,7 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 				continue
 			}
 			cat := classifyManagedCategory(p, localModelsRoot)
-			canKill := cat != CategoryCoreEngine && !p.EnvReadFailed && envVal(p, colproc.EnvOperationID) == ""
+			canKill := cat != CategoryCoreEngine && !p.EnvReadFailed && !p.EnvTagConflict && envVal(p, colproc.EnvOperationID) == "" && !s.hasProtectedForeignOrInvalidDaemonEnv(p, byPID)
 			scope := KillScopeNone
 			if canKill {
 				scope = KillScopeTree
@@ -1225,7 +1255,7 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 
 	// Tier 2a: Verifiable PPID transitive closure ONLY (preserves killable
 	// ownership only along verified parent-child chains).
-	expandPPIDClosure(rawProcs, attributed, selfPID, ancestors)
+	s.expandPPIDClosure(rawProcs, byPID, attributed, selfPID, ancestors)
 
 	// Tier 2b: Display-only PGID association hint (STRICTLY non-killable,
 	// never orphan, never auto-reaped).
@@ -1291,7 +1321,7 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 			}
 			ap.ancestorIdentities = ids
 		}
-		if !colproc.IsKillableOwnership(ap.ownershipSource) {
+		if !colproc.IsKillableOwnership(ap.ownershipSource) || ap.raw.EnvTagConflict {
 			ap.canKill = false
 			ap.killScope = KillScopeNone
 			ap.isOrphan = false
@@ -1332,140 +1362,4 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 	}
 
 	return attributed, activeOps
-}
-
-func expandPPIDClosure(rawProcs []rawOSProcess, attributed map[int]*attributedProcess, selfPID int, ancestors map[int]bool) {
-	for {
-		added := false
-		for _, p := range rawProcs {
-			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
-				continue
-			}
-			if _, exists := attributed[p.PID]; exists {
-				continue
-			}
-			parent, ok := attributed[p.PPID]
-			if !ok || parent.raw.PID == selfPID {
-				continue
-			}
-			// Fail closed: never derive killable or orphan attribution from PPID
-			// ancestry for a process whose environment read failed (EnvReadFailed=true)
-			// or whose parsed LINGERX_OP_ID belongs to a different operation.
-			if p.EnvReadFailed {
-				continue
-			}
-			if liveOp := envVal(p, colproc.EnvOperationID); liveOp != "" && liveOp != parent.operationID {
-				continue
-			}
-			ownership := parent.ownershipSource
-			if colproc.IsKillableOwnership(ownership) {
-				ownership = colproc.OwnershipDaemonDescendant
-			}
-			canKill := parent.canKill && !parent.isForeignDaemon && !parent.isResident && colproc.IsKillableOwnership(ownership)
-			scope := parent.killScope
-			if !canKill && scope != KillScopeOperation {
-				scope = KillScopeNone
-			}
-			attributed[p.PID] = &attributedProcess{
-				raw:             p,
-				category:        parent.category,
-				role:            classifyProcessRole(p, parent.category),
-				tier:            2,
-				ownershipSource: ownership,
-				operationID:     parent.operationID,
-				agentID:         parent.agentID,
-				workitemID:      parent.workitemID,
-				runtimeType:     parent.runtimeType,
-				isOrphan:        parent.isOrphan && !parent.isResident && colproc.IsKillableOwnership(ownership),
-				isForeignDaemon: parent.isForeignDaemon,
-				isResident:      parent.isResident,
-				settlingGrace:   parent.settlingGrace,
-				canKill:         canKill,
-				killScope:       scope,
-			}
-			added = true
-		}
-		if !added {
-			return
-		}
-	}
-}
-
-func attachPGIDDisplayHints(rawProcs []rawOSProcess, attributed map[int]*attributedProcess, selfPID, ownPGID int, ancestors map[int]bool) {
-	pgidOwner := make(map[int]*attributedProcess)
-	for _, ap := range attributed {
-		if ap.raw.PID == selfPID || ap.isForeignDaemon || !colproc.IsKillableOwnership(ap.ownershipSource) {
-			continue
-		}
-		if ap.raw.PGID > 1 && ap.raw.PGID != ownPGID {
-			if _, exists := pgidOwner[ap.raw.PGID]; !exists {
-				pgidOwner[ap.raw.PGID] = ap
-			}
-		}
-	}
-	if len(pgidOwner) == 0 {
-		return
-	}
-	for _, p := range rawProcs {
-		if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || isDaemonProcess(p) {
-			continue
-		}
-		if _, exists := attributed[p.PID]; exists {
-			continue
-		}
-		if p.PGID <= 1 || p.PGID == ownPGID {
-			continue
-		}
-		owner, ok := pgidOwner[p.PGID]
-		if !ok {
-			continue
-		}
-		attributed[p.PID] = &attributedProcess{
-			raw:             p,
-			category:        owner.category,
-			role:            RoleHelper,
-			tier:            2,
-			ownershipSource: colproc.OwnershipPGIDHint,
-			operationID:     owner.operationID,
-			agentID:         owner.agentID,
-			workitemID:      owner.workitemID,
-			runtimeType:     owner.runtimeType,
-			isOrphan:        false,
-			isForeignDaemon: false,
-			canKill:         false,
-			killScope:       KillScopeNone,
-		}
-	}
-}
-
-func (s *Service) computeCPUPercentRaw(procs map[int]rawOSProcess, now time.Time, cpuCores int) map[int]float64 {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-
-	maxPct := float64(max(cpuCores, 1)) * 100.0
-	out := make(map[int]float64, len(procs))
-	nextPrev := make(map[cpuSampleKey]cpuSamplePoint, len(procs))
-
-	for pid, raw := range procs {
-		key := cpuSampleKey{pid: pid, startTimeNS: raw.StartTimeNS}
-		cur := cpuSamplePoint{cpuNS: raw.CPUTimeNS, sampledAt: now}
-		nextPrev[key] = cur
-		prev, ok := s.prevCPU[key]
-		if !ok || !now.After(prev.sampledAt) || cur.cpuNS < prev.cpuNS {
-			out[pid] = 0
-			continue
-		}
-		wallNS := float64(now.Sub(prev.sampledAt).Nanoseconds())
-		if wallNS <= 0 {
-			out[pid] = 0
-			continue
-		}
-		pct := (float64(cur.cpuNS-prev.cpuNS) / wallNS) * 100.0
-		if pct > maxPct {
-			pct = maxPct
-		}
-		out[pid] = math.Round(pct*10) / 10
-	}
-	s.prevCPU = nextPrev
-	return out
 }

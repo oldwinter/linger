@@ -256,6 +256,9 @@ func hasProvenOwnerIdentity(
 	tracked bool,
 	regIndex map[lineageTargetKey][]TrackedLineageEntry,
 ) bool {
+	if p.EnvTagConflict {
+		return false
+	}
 	if isVerifiedRootProcess(p, rootPID, rootStartToken) {
 		return true
 	}
@@ -310,7 +313,7 @@ func isProcessProtectedFromGroupOwner(
 	regIndex map[lineageTargetKey][]TrackedLineageEntry,
 	isProtectedResident func(pid int, opID string, ancestorPIDs []int) bool,
 ) bool {
-	if p.PID <= 1 || p.PID == selfPID || selfAncestors[p.PID] || p.isDaemonBinary() {
+	if p.PID <= 1 || p.PID == selfPID || selfAncestors[p.PID] || p.isDaemonBinary() || p.EnvTagConflict {
 		return true
 	}
 	// If this process (or any ancestor) holds the launch's rootPID, it MUST

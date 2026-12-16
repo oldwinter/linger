@@ -133,9 +133,10 @@ func scanHostProcessesPlatform() ([]rawOSProcess, error) {
 		if envRaw, err := os.ReadFile(filepath.Join(dir, "environ")); err != nil || len(envRaw) == 0 {
 			rec.EnvReadFailed = true
 		} else {
-			env, envOK := parseLinuxTrackedEnv(envRaw)
+			env, envOK, envConflict := parseLinuxTrackedEnv(envRaw)
 			rec.Env = env
 			rec.EnvReadFailed = !envOK
+			rec.EnvTagConflict = envConflict
 		}
 		out = append(out, rec)
 	}
@@ -233,35 +234,23 @@ func splitLinuxNulStrings(raw []byte) []string {
 	return out
 }
 
-func parseLinuxTrackedEnv(raw []byte) (map[string]string, bool) {
+func parseLinuxTrackedEnv(raw []byte) (env map[string]string, envOK bool, conflict bool) {
 	if len(raw) == 0 {
-		return nil, false
+		return nil, false, false
 	}
-	envOK := true
+	envOK = true
 	chunks := bytes.Split(raw, []byte{0})
 	if raw[len(raw)-1] != 0 {
 		envOK = false
 		chunks = chunks[:len(chunks)-1]
 	}
-	var env map[string]string
 	for _, chunk := range chunks {
 		if len(chunk) == 0 {
 			continue
 		}
-		k, v, ok := strings.Cut(string(chunk), "=")
-		if !ok || strings.TrimSpace(k) == "" {
-			envOK = false
-			continue
-		}
-		if !linproc.IsLineageEnvKey(k) && !strings.EqualFold(strings.TrimSpace(k), "PWD") {
-			continue
-		}
-		if env == nil {
-			env = make(map[string]string, 7)
-		}
-		env[strings.ToUpper(strings.TrimSpace(k))] = v
+		linproc.RecordPOSIXTrackedEnvEntry(string(chunk), &env, &envOK, &conflict)
 	}
-	return env, envOK
+	return env, envOK, conflict
 }
 
 func isPIDAlivePlatform(pid int) bool {
@@ -369,9 +358,10 @@ func inspectLiveProcessPlatform(pid int) (rawOSProcess, bool) {
 	if envRaw, err := os.ReadFile(filepath.Join(dir, "environ")); err != nil || len(envRaw) == 0 {
 		rec.EnvReadFailed = true
 	} else {
-		env, envOK := parseLinuxTrackedEnv(envRaw)
+		env, envOK, envConflict := parseLinuxTrackedEnv(envRaw)
 		rec.Env = env
 		rec.EnvReadFailed = !envOK
+		rec.EnvTagConflict = envConflict
 	}
 	return rec, true
 }

@@ -18,9 +18,9 @@ func TestDecodeDarwinProcArgsPreservesTagsAndReportsEnvReadFailed(t *testing.T) 
 	}
 
 	valid := makeBuf(1, []byte("/usr/bin/app\x00\x00app\x00LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1\x00\x00"))
-	execPath, args, env, ok := decodeDarwinProcArgs(valid)
-	if !ok || execPath != "/usr/bin/app" || len(args) != 1 || env[rmproc.EnvOperationID] != "op-1" {
-		t.Fatalf("valid decode = (%q, %v, %v, %v), want ok=true", execPath, args, env, ok)
+	execPath, args, env, ok, conflict := decodeDarwinProcArgs(valid)
+	if !ok || conflict || execPath != "/usr/bin/app" || len(args) != 1 || env[rmproc.EnvOperationID] != "op-1" {
+		t.Fatalf("valid decode = (%q, %v, %v, %v, %v), want ok=true conflict=false", execPath, args, env, ok, conflict)
 	}
 
 	for _, tc := range []struct {
@@ -35,7 +35,7 @@ func TestDecodeDarwinProcArgsPreservesTagsAndReportsEnvReadFailed(t *testing.T) 
 		{name: "op_id_B_then_unterminated", raw: makeBuf(1, []byte("/bin/app\x00arg0\x00LINGERX_OP_ID=B\x00TRUNC")), wantOpID: "B"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, env, envOK := decodeDarwinProcArgs(tc.raw)
+			_, _, env, envOK, _ := decodeDarwinProcArgs(tc.raw)
 			if envOK {
 				t.Fatalf("decodeDarwinProcArgs(%s) returned envOK=true, want false", tc.name)
 			}

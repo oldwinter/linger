@@ -91,8 +91,11 @@ func (s *Service) isTargetStillEligibleLocked(
 	if ap.killScope != KillScopeTree {
 		return false
 	}
+	if ap.raw.EnvTagConflict {
+		return false
+	}
 	liveEnvOp := envVal(ap.raw, verifyproc.EnvOperationID)
-	if liveEnvOp != "" && ap.operationID != "" && liveEnvOp != ap.operationID {
+	if liveEnvOp != "" && liveEnvOp != ap.operationID {
 		return false
 	}
 	if ap.raw.EnvReadFailed {
@@ -106,17 +109,9 @@ func (s *Service) isTargetStillEligibleLocked(
 		}
 	}
 
-	// Re-check foreign daemon liveness and missing-ownerPID safety before signaling.
-	ownerInst := envVal(ap.raw, verifyproc.EnvDaemonInstance)
-	ownerPID, ownerErr := strconv.Atoi(envVal(ap.raw, verifyproc.EnvDaemonPID))
-	if isEnvManaged(ap.raw) && (ownerErr != nil || ownerPID <= 1) {
-		return false
-	}
-	if ownerInst != "" && s.deps.DaemonInstanceID != "" && ownerInst != s.deps.DaemonInstanceID {
-		if ownerPID <= 1 || (ownerPID != s.deps.DaemonPID && s.deps.IsPIDAlive != nil && s.deps.IsPIDAlive(ownerPID)) {
-			return false
-		}
-	} else if ownerPID > 1 && ownerPID != s.deps.DaemonPID && s.deps.IsPIDAlive != nil && s.deps.IsPIDAlive(ownerPID) {
+	// Re-check foreign daemon liveness, partial-env foreign LINGERX_DAEMON_PID,
+	// missing/invalid ownerPID, and tag conflicts before signaling.
+	if s.hasProtectedForeignOrInvalidDaemonEnv(ap.raw, nil) {
 		return false
 	}
 
@@ -232,23 +227,55 @@ func (s *Service) isSelfOrSelfAncestorLive(pid int) bool {
 	return false
 }
 
-func (s *Service) isLiveManagedOwnedAndProtected(p rawOSProcess, byPID map[int]rawOSProcess) (protected bool, okManaged bool) {
-	if !isEnvManaged(p) {
-		return false, false
+// hasProtectedForeignOrInvalidDaemonEnv reports whether p carries conflicting
+// lineage tags, an invalid/missing owner PID, or a foreign LINGERX_DAEMON_PID /
+// LINGERX_DAEMON_INSTANCE whose owner daemon is live (checked via live
+// IsPIDAlive / fail-closed when unknown). It runs BEFORE registry matching and
+// does NOT depend on LINGERX_MANAGED=1 being present so partial/corrupted env
+// blocks (e.g. LINGERX_DAEMON_PID=900\x00BROKEN\x00) still trigger an
+// unconditional hard veto.
+func (s *Service) hasProtectedForeignOrInvalidDaemonEnv(p rawOSProcess, byPID map[int]rawOSProcess) bool {
+	if p.EnvTagConflict {
+		return true
 	}
 	ownerInst := envVal(p, verifyproc.EnvDaemonInstance)
-	ownerPID, err := strconv.Atoi(envVal(p, verifyproc.EnvDaemonPID))
-	if err != nil || ownerPID <= 1 {
-		return true, false
+	rawOwnerPID := envVal(p, verifyproc.EnvDaemonPID)
+	if isEnvManaged(p) {
+		ownerPID, err := strconv.Atoi(rawOwnerPID)
+		if err != nil || ownerPID <= 1 {
+			return true
+		}
+		if ownerInst != "" && s.deps.DaemonInstanceID != "" && ownerInst != s.deps.DaemonInstanceID {
+			return ownerPID != s.deps.DaemonPID && s.isForeignDaemonAlive(ownerPID, byPID)
+		}
+		if ownerPID != s.deps.DaemonPID && s.isForeignDaemonAlive(ownerPID, byPID) {
+			return true
+		}
+		return false
+	}
+	if rawOwnerPID != "" {
+		ownerPID, err := strconv.Atoi(rawOwnerPID)
+		if err != nil || ownerPID <= 1 {
+			return true
+		}
+		if ownerPID != s.deps.DaemonPID && s.isForeignDaemonAlive(ownerPID, byPID) {
+			return true
+		}
 	}
 	if ownerInst != "" && s.deps.DaemonInstanceID != "" && ownerInst != s.deps.DaemonInstanceID {
-		if ownerPID != s.deps.DaemonPID && s.isForeignDaemonAlive(ownerPID, byPID) {
-			return true, false
+		if rawOwnerPID == "" {
+			return true
 		}
-		return false, true
 	}
-	if ownerPID != s.deps.DaemonPID && s.isForeignDaemonAlive(ownerPID, byPID) {
+	return false
+}
+
+func (s *Service) isLiveManagedOwnedAndProtected(p rawOSProcess, byPID map[int]rawOSProcess) (protected bool, okManaged bool) {
+	if s.hasProtectedForeignOrInvalidDaemonEnv(p, byPID) {
 		return true, false
+	}
+	if !isEnvManaged(p) {
+		return false, false
 	}
 	return false, true
 }
@@ -261,6 +288,9 @@ func (s *Service) matchesLiveTrackedRegistry(
 ) (protected bool, matched bool) {
 	if len(tracked) == 0 || p.StartToken == "" {
 		return false, false
+	}
+	if p.EnvTagConflict {
+		return true, false
 	}
 	liveEnvOp := envVal(p, verifyproc.EnvOperationID)
 	if liveEnvOp != "" && checkOpProtected != nil && checkOpProtected(liveEnvOp) {
@@ -277,7 +307,7 @@ func (s *Service) matchesLiveTrackedRegistry(
 			if entry.DaemonPID != s.deps.DaemonPID && s.isForeignDaemonAlive(entry.DaemonPID, byPID) {
 				return true, false
 			}
-			if liveEnvOp != "" && entry.OperationID != "" && liveEnvOp != entry.OperationID {
+			if liveEnvOp != "" && liveEnvOp != entry.OperationID {
 				continue
 			}
 			matched = true
@@ -289,7 +319,7 @@ func (s *Service) matchesLiveTrackedRegistry(
 		if checkOpProtected != nil && checkOpProtected(entry.OperationID) {
 			return true, false
 		}
-		if liveEnvOp != "" && entry.OperationID != "" && liveEnvOp != entry.OperationID {
+		if liveEnvOp != "" && liveEnvOp != entry.OperationID {
 			continue
 		}
 		matched = true
@@ -441,18 +471,22 @@ func (s *Service) isPreparedTargetAllowedLocked(
 		}
 	}
 
+	if liveProc.EnvTagConflict {
+		return false
+	}
 	liveEnvOp := envVal(liveProc, verifyproc.EnvOperationID)
-	if liveEnvOp != "" && ap.operationID != "" && liveEnvOp != ap.operationID {
+	if liveEnvOp != "" && liveEnvOp != ap.operationID {
 		return false
 	}
 
-	// Re-verify live env, lineage registry, & ancestor ownership so post-exec
-	// or cross-operation ownership changes immediately abort SIGTERM/SIGKILL.
+	// Re-verify live env (including partial/non-MANAGED foreign LINGERX_DAEMON_PID
+	// liveness and EnvTagConflict), lineage registry, & ancestor ownership BEFORE
+	// regMatched can authorize SIGTERM/SIGKILL.
 	selfProtected, selfManagedOK := s.isLiveManagedOwnedAndProtected(liveProc, liveByPID)
 	if selfProtected {
 		return false
 	}
-	if liveProc.EnvReadFailed && (liveEnvOp == "" || (ap.operationID != "" && liveEnvOp != ap.operationID)) {
+	if liveProc.EnvReadFailed && (liveEnvOp == "" || liveEnvOp != ap.operationID) {
 		selfManagedOK = false
 	}
 	regProtected, regMatched := s.matchesLiveTrackedRegistry(liveProc, liveByPID, trackedEntries, checkOpProtected)
@@ -467,14 +501,14 @@ func (s *Service) isPreparedTargetAllowedLocked(
 			return false
 		}
 		ancEnvOp := envVal(anc, verifyproc.EnvOperationID)
-		if anc.EnvReadFailed && (ancEnvOp == "" || (ap.operationID != "" && ancEnvOp != ap.operationID)) {
+		if anc.EnvReadFailed && (ancEnvOp == "" || ancEnvOp != ap.operationID) {
 			ancManagedOK = false
 		}
 		ancRegProt, ancRegOK := s.matchesLiveTrackedRegistry(anc, liveByPID, trackedEntries, checkOpProtected)
 		if ancRegProt {
 			return false
 		}
-		if ancEnvOp != "" && ap.operationID != "" && ancEnvOp != ap.operationID {
+		if ancEnvOp != "" && ancEnvOp != ap.operationID {
 			ancestorChainBlocked = true
 		}
 		if !ancestorChainBlocked {

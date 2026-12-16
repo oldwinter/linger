@@ -86,9 +86,10 @@ func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 		if envBytes, envErr := os.ReadFile(filepath.Join(procDir, "environ")); envErr != nil || len(envBytes) == 0 {
 			info.EnvReadFailed = true
 		} else {
-			env, envOK := parseLinuxEnviron(envBytes)
+			env, envOK, envConflict := parseLinuxEnviron(envBytes)
 			info.Env = env
 			info.EnvReadFailed = !envOK
+			info.EnvTagConflict = envConflict
 		}
 		out = append(out, info)
 	}
@@ -128,11 +129,11 @@ func parseNulSeparated(raw []byte) []string {
 	return out
 }
 
-func parseLinuxEnviron(raw []byte) (map[string]string, bool) {
+func parseLinuxEnviron(raw []byte) (env map[string]string, envOK bool, conflict bool) {
 	if len(raw) == 0 {
-		return nil, false
+		return nil, false, false
 	}
-	envOK := true
+	envOK = true
 	parts := bytes.Split(raw, []byte{0})
 	if raw[len(raw)-1] != 0 {
 		// Unterminated trailing entry indicates a truncated /proc/<pid>/environ
@@ -141,29 +142,13 @@ func parseLinuxEnviron(raw []byte) (map[string]string, bool) {
 		envOK = false
 		parts = parts[:len(parts)-1]
 	}
-	var env map[string]string
 	for _, entry := range parts {
 		if len(entry) == 0 {
 			continue
 		}
-		k, v, ok := strings.Cut(string(entry), "=")
-		if !ok || strings.TrimSpace(k) == "" {
-			// A non-empty environ entry missing '=' indicates a truncated or
-			// corrupted environment block (e.g. "LINGERX_OP_ID=B\x00BROKEN\x00");
-			// preserve already-parsed valid tags so cross-operation vetoes still
-			// fire while marking envOK=false (EnvReadFailed=true).
-			envOK = false
-			continue
-		}
-		if !isWantedLineageEnvKey(k) {
-			continue
-		}
-		if env == nil {
-			env = make(map[string]string, 6)
-		}
-		env[strings.ToUpper(strings.TrimSpace(k))] = v
+		RecordPOSIXTrackedEnvEntry(string(entry), &env, &envOK, &conflict)
 	}
-	return env, envOK
+	return env, envOK, conflict
 }
 
 func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
@@ -207,9 +192,10 @@ func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
 	if envBytes, envErr := os.ReadFile(filepath.Join(procDir, "environ")); envErr != nil || len(envBytes) == 0 {
 		info.EnvReadFailed = true
 	} else {
-		env, envOK := parseLinuxEnviron(envBytes)
+		env, envOK, envConflict := parseLinuxEnviron(envBytes)
 		info.Env = env
 		info.EnvReadFailed = !envOK
+		info.EnvTagConflict = envConflict
 	}
 	return info, true
 }

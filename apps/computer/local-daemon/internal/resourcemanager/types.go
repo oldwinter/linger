@@ -321,18 +321,19 @@ type ActionResult struct {
 }
 
 type rawOSProcess struct {
-	PID           int
-	PPID          int
-	PGID          int
-	UID           uint32
-	StartTimeNS   int64
-	StartToken    string
-	Name          string
-	ExecPath      string
-	Args          []string
-	Env           map[string]string
-	EnvReadFailed bool
-	CWD           string
-	MemoryBytes   int64
-	CPUTimeNS     uint64
+	PID            int
+	PPID           int
+	PGID           int
+	UID            uint32
+	StartTimeNS    int64
+	StartToken     string
+	Name           string
+	ExecPath       string
+	Args           []string
+	Env            map[string]string
+	EnvReadFailed  bool
+	EnvTagConflict bool
+	CWD            string
+	MemoryBytes    int64
+	CPUTimeNS      uint64
 }

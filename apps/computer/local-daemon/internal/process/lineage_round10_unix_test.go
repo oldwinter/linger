@@ -289,10 +289,10 @@ func TestRound10DirectRegistryVetoPrecedesAncestorAuthorizationInDaemonShutdownR
 			t.Fatalf("grandchild %d under foreign-registered child %d MUST NOT be selected, got %+v", grandPID, childPID, matched)
 		}
 
-		if recheckDaemonLiveProcess(procChild, []lineageProcessInfo{procOwnRoot, procDaemon}, selfInst, selfPID, selfPID, entries) {
+		if recheckDaemonLiveProcess(procChild, []lineageProcessInfo{procOwnRoot, procDaemon}, selfInst, selfPID, selfPID, entries, nil) {
 			t.Fatal("recheckDaemonLiveProcess fell back to own root 601 despite external daemon registry veto on child 610")
 		}
-		if recheckDaemonLiveProcess(procGrand, []lineageProcessInfo{procChild, procOwnRoot, procDaemon}, selfInst, selfPID, selfPID, entries) {
+		if recheckDaemonLiveProcess(procGrand, []lineageProcessInfo{procChild, procOwnRoot, procDaemon}, selfInst, selfPID, selfPID, entries, nil) {
 			t.Fatal("recheckDaemonLiveProcess walked past external-registered child 610 to own root 601")
 		}
 

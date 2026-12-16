@@ -9,8 +9,8 @@ import (
 )
 
 func TestParseLinuxTrackedEnvPreservesTagsAndReportsEnvReadFailed(t *testing.T) {
-	if env, ok := parseLinuxTrackedEnv([]byte("LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1\x00")); !ok || env[rmproc.EnvOperationID] != "op-1" {
-		t.Fatalf("valid parse = (%v, %v), want ok=true", env, ok)
+	if env, ok, conflict := parseLinuxTrackedEnv([]byte("LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1\x00")); !ok || conflict || env[rmproc.EnvOperationID] != "op-1" {
+		t.Fatalf("valid parse = (%v, %v, %v), want ok=true conflict=false", env, ok, conflict)
 	}
 
 	for _, tc := range []struct {
@@ -25,7 +25,7 @@ func TestParseLinuxTrackedEnvPreservesTagsAndReportsEnvReadFailed(t *testing.T) 
 		{name: "op_id_B_then_unterminated", raw: []byte("LINGERX_OP_ID=B\x00TRUNC"), wantOpID: "B"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env, envOK := parseLinuxTrackedEnv(tc.raw)
+			env, envOK, _ := parseLinuxTrackedEnv(tc.raw)
 			if envOK {
 				t.Fatalf("parseLinuxTrackedEnv(%s) returned envOK=true, want false", tc.name)
 			}

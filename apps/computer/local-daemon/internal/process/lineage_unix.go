@@ -5,7 +5,6 @@ package process
 import (
 	"errors"
 	"os"
-	"strconv"
 	"syscall"
 	"time"
 )
@@ -17,8 +16,9 @@ const (
 )
 
 type matchedLineageTarget struct {
-	info      lineageProcessInfo
-	ownership OwnershipSource
+	info       lineageProcessInfo
+	ownership  OwnershipSource
+	matchedOps map[string]bool
 }
 
 type lineageTargetKey struct {
@@ -128,229 +128,6 @@ func defaultLineageReapOps() lineageReapOps {
 	}
 }
 
-func hasForeignOrMissingOwnerDaemonWith(
-	p lineageProcessInfo,
-	selfPID int,
-	currentInstance string,
-	byPID map[int]lineageProcessInfo,
-	isAlive func(pid int, index map[int]lineageProcessInfo) bool,
-) bool {
-	if !p.isManaged() {
-		return false
-	}
-	ownerInst := p.envValue(EnvDaemonInstance)
-	ownerPID, pidErr := strconv.Atoi(p.envValue(EnvDaemonPID))
-	// Unified conservative invariant: ANY managed process missing a valid
-	// ownerPID (> 1) MUST be rejected from reaping, even with same/missing
-	// daemon instance tag and PPID == 1.
-	if pidErr != nil || ownerPID <= 1 {
-		return true
-	}
-	if ownerInst != "" && currentInstance != "" && ownerInst != currentInstance {
-		return ownerPID != selfPID && isAlive(ownerPID, byPID)
-	}
-	if ownerPID != selfPID {
-		return isAlive(ownerPID, byPID)
-	}
-	return false
-}
-
-func collectAncestorsSlice(pid int, byPID map[int]lineageProcessInfo) []int {
-	var out []int
-	seen := make(map[int]bool)
-	cur := pid
-	for steps := 0; steps < 128; steps++ {
-		info, ok := byPID[cur]
-		if !ok || info.PPID <= 1 || info.PPID == cur || seen[info.PPID] {
-			break
-		}
-		seen[info.PPID] = true
-		out = append(out, info.PPID)
-		cur = info.PPID
-	}
-	return out
-}
-
-func collectAncestorInfos(pid int, byPID map[int]lineageProcessInfo) []lineageProcessInfo {
-	var out []lineageProcessInfo
-	seen := make(map[int]bool)
-	cur := pid
-	for steps := 0; steps < 128; steps++ {
-		info, ok := byPID[cur]
-		if !ok || info.PPID <= 1 || info.PPID == cur || seen[info.PPID] {
-			break
-		}
-		seen[info.PPID] = true
-		anc, ancOK := byPID[info.PPID]
-		if !ancOK {
-			break
-		}
-		out = append(out, anc)
-		cur = info.PPID
-	}
-	return out
-}
-
-func indexRegistryEntriesByIdentity(entries []TrackedLineageEntry) map[lineageTargetKey][]TrackedLineageEntry {
-	if len(entries) == 0 {
-		return nil
-	}
-	out := make(map[lineageTargetKey][]TrackedLineageEntry, len(entries))
-	for _, entry := range entries {
-		if entry.PID <= 1 || entry.StartToken == "" {
-			continue
-		}
-		key := lineageTargetKey{pid: entry.PID, startToken: entry.StartToken}
-		out[key] = append(out[key], entry)
-	}
-	return out
-}
-
-func hasOtherOpEnv(p lineageProcessInfo, targetOpID string) bool {
-	liveOp := p.envValue(EnvOperationID)
-	return liveOp != "" && liveOp != targetOpID
-}
-
-func hasOtherActiveOpEnv(p lineageProcessInfo, targetOpID string, activeOps map[string]bool) bool {
-	if len(activeOps) == 0 {
-		return false
-	}
-	liveOp := p.envValue(EnvOperationID)
-	return liveOp != "" && liveOp != targetOpID && activeOps[liveOp]
-}
-
-func hasOtherActiveRegistryOp(
-	pid int,
-	startToken string,
-	targetOpID string,
-	activeOps map[string]bool,
-	regIndex map[lineageTargetKey][]TrackedLineageEntry,
-) bool {
-	if len(activeOps) == 0 {
-		return false
-	}
-	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
-		if entry.OperationID != "" && entry.OperationID != targetOpID && activeOps[entry.OperationID] {
-			return true
-		}
-	}
-	return false
-}
-
-// isVetoedByOtherOperation enforces the cross-operation veto invariant: any
-// process whose live LINGERX_OP_ID is non-empty and differs from targetOpID,
-// whose (PID, StartToken) is tracked under another currently active operation,
-// or whose managed ancestor chain belongs to another currently active operation
-// MUST be excluded from targetOpID reaping regardless of stale registry records
-// or older ancestor derivation.
-func isVetoedByOtherOperation(
-	p lineageProcessInfo,
-	targetOpID string,
-	ancestorInfos []lineageProcessInfo,
-	activeOps map[string]bool,
-	regIndex map[lineageTargetKey][]TrackedLineageEntry,
-) bool {
-	if hasOtherOpEnv(p, targetOpID) {
-		return true
-	}
-	if hasOtherActiveRegistryOp(p.PID, p.StartToken, targetOpID, activeOps, regIndex) {
-		return true
-	}
-	for _, anc := range ancestorInfos {
-		if hasOtherActiveOpEnv(anc, targetOpID, activeOps) {
-			return true
-		}
-		if hasOtherActiveRegistryOp(anc.PID, anc.StartToken, targetOpID, activeOps, regIndex) {
-			return true
-		}
-	}
-	return false
-}
-
-type directMatchVerdict int
-
-const (
-	directMatchAbsent directMatchVerdict = iota
-	directMatchAllowed
-	directMatchVetoed
-)
-
-func hasRegistryEntryForOp(
-	regIndex map[lineageTargetKey][]TrackedLineageEntry,
-	pid int,
-	startToken string,
-	opID string,
-) bool {
-	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
-		if entry.OperationID == opID {
-			return true
-		}
-	}
-	return false
-}
-
-func evaluateOperationDirectWith(
-	p lineageProcessInfo,
-	opID string,
-	currentInstance string,
-	selfPID int,
-	activeOps map[string]bool,
-	regIndex map[lineageTargetKey][]TrackedLineageEntry,
-	byPID map[int]lineageProcessInfo,
-	isAlive func(pid int, byPID map[int]lineageProcessInfo) bool,
-) (directMatchVerdict, OwnershipSource) {
-	if p.PID <= 1 || p.PID == selfPID || p.isDaemonBinary() {
-		return directMatchVetoed, OwnershipNone
-	}
-	if isAlive == nil {
-		isAlive = isProcessAliveInHost
-	}
-	// Live non-empty LINGERX_OP_ID != targetOpID unconditionally vetoes stale
-	// registry entries or ancestor derivation (including partial/corrupted env
-	// blocks that preserved LINGERX_OP_ID=B alongside EnvReadFailed=true).
-	if hasOtherOpEnv(p, opID) {
-		return directMatchVetoed, OwnershipNone
-	}
-	if hasOtherActiveRegistryOp(p.PID, p.StartToken, opID, activeOps, regIndex) {
-		return directMatchVetoed, OwnershipNone
-	}
-	if hasForeignOrMissingOwnerDaemonWith(p, selfPID, currentInstance, byPID, isAlive) {
-		return directMatchVetoed, OwnershipNone
-	}
-	if !p.isManaged() {
-		if gotPID := p.envValue(EnvDaemonPID); gotPID != "" {
-			if ownerPID, err := strconv.Atoi(gotPID); err != nil || ownerPID <= 1 || (ownerPID != selfPID && isAlive(ownerPID, byPID)) {
-				return directMatchVetoed, OwnershipNone
-			}
-		}
-	}
-
-	hasAllowedRegistry := false
-	for _, entry := range trackedEntriesForTarget(regIndex, p.PID, p.StartToken) {
-		if entry.DaemonPID <= 1 {
-			return directMatchVetoed, OwnershipNone
-		}
-		if entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance != currentInstance {
-			if entry.DaemonPID != selfPID && isAlive(entry.DaemonPID, byPID) {
-				return directMatchVetoed, OwnershipNone
-			}
-		} else if entry.DaemonPID != selfPID && isAlive(entry.DaemonPID, byPID) {
-			return directMatchVetoed, OwnershipNone
-		}
-		if entry.OperationID == opID {
-			hasAllowedRegistry = true
-		}
-	}
-
-	if p.isManaged() && p.envValue(EnvOperationID) == opID {
-		return directMatchAllowed, OwnershipManagedEnv
-	}
-	if hasAllowedRegistry {
-		return directMatchAllowed, OwnershipNativeLease
-	}
-	return directMatchAbsent, OwnershipNone
-}
-
 func selectOperationLineageTargets(
 	opID string,
 	currentInstance string,
@@ -384,7 +161,11 @@ func selectOperationLineageTargetsWith(
 					skipped++
 					continue
 				}
-				matched[p.PID] = matchedLineageTarget{info: p, ownership: ownership}
+				matched[p.PID] = matchedLineageTarget{
+					info:       p,
+					ownership:  ownership,
+					matchedOps: map[string]bool{opID: true},
+				}
 			case directMatchVetoed:
 				if (p.isManaged() && p.envValue(EnvOperationID) == opID) || hasRegistryEntryForOp(regIndex, p.PID, p.StartToken, opID) {
 					skipped++
@@ -395,12 +176,15 @@ func selectOperationLineageTargetsWith(
 		// explicit ownership (IsKillableOwnership) and its direct PPID descendants
 		// with readable environment (EnvReadFailed==false) and no direct veto may
 		// be reaped, protecting user editors, terminals, and other operations.
-		allowChild := func(p lineageProcessInfo) bool {
+		allowChild := func(p lineageProcessInfo, parent matchedLineageTarget) bool {
 			verdict, _ := evaluateOperationDirectWith(p, opID, currentInstance, selfPID, activeOps, regIndex, byPID, isAlive)
 			if verdict == directMatchVetoed {
 				return false
 			}
 			if verdict == directMatchAbsent && !p.envKnown() {
+				return false
+			}
+			if !canInheritFromParentOps(p, parent.matchedOps) {
 				return false
 			}
 			if isVetoedByOtherOperation(p, opID, collectAncestorInfos(p.PID, byPID), activeOps, regIndex) {
@@ -522,62 +306,19 @@ func reapOperationLineagePlatform(opID, _ string) ReapReport {
 	return report
 }
 
-func evaluateDaemonDirectWith(
-	p lineageProcessInfo,
-	daemonInstance string,
-	daemonPID, selfPID int,
-	regIndex map[lineageTargetKey][]TrackedLineageEntry,
-) (directMatchVerdict, OwnershipSource) {
-	if p.PID <= 1 || p.PID == selfPID || p.isDaemonBinary() {
-		return directMatchVetoed, OwnershipNone
-	}
-	wantPID := strconv.Itoa(daemonPID)
-
-	// Check ALL registry entries for (p.PID, p.StartToken): ANY record owned by
-	// another daemon instance/PID or missing a valid DaemonPID is an
-	// unconditional hard veto so ancestor authorization can never override it.
-	hasAllowedRegistry := false
-	for _, entry := range trackedEntriesForTarget(regIndex, p.PID, p.StartToken) {
-		if entry.DaemonPID <= 1 || entry.DaemonInstance != daemonInstance || (daemonPID > 1 && entry.DaemonPID != daemonPID) {
-			return directMatchVetoed, OwnershipNone
-		}
-		hasAllowedRegistry = true
-	}
-
-	hasAllowedEnv := false
-	if p.isManaged() {
-		if p.envValue(EnvDaemonInstance) != daemonInstance {
-			return directMatchVetoed, OwnershipNone
-		}
-		gotPID := p.envValue(EnvDaemonPID)
-		if parsedPID, err := strconv.Atoi(gotPID); err != nil || parsedPID <= 1 || (daemonPID > 1 && gotPID != wantPID) {
-			return directMatchVetoed, OwnershipNone
-		}
-		hasAllowedEnv = true
-	} else {
-		if ownerInst := p.envValue(EnvDaemonInstance); ownerInst != "" && ownerInst != daemonInstance {
-			return directMatchVetoed, OwnershipNone
-		}
-		if gotPID := p.envValue(EnvDaemonPID); gotPID != "" {
-			if parsedPID, err := strconv.Atoi(gotPID); err != nil || parsedPID <= 1 || (daemonPID > 1 && gotPID != wantPID) {
-				return directMatchVetoed, OwnershipNone
-			}
-		}
-	}
-
-	if hasAllowedEnv {
-		return directMatchAllowed, OwnershipManagedEnv
-	}
-	if hasAllowedRegistry {
-		return directMatchAllowed, OwnershipNativeLease
-	}
-	return directMatchAbsent, OwnershipNone
-}
-
 func selectDaemonLineageTargets(
 	daemonInstance string,
 	daemonPID, selfPID int,
 	registryEntries []TrackedLineageEntry,
+) lineageSelector {
+	return selectDaemonLineageTargetsWith(daemonInstance, daemonPID, selfPID, registryEntries, currentActiveOperationIDs())
+}
+
+func selectDaemonLineageTargetsWith(
+	daemonInstance string,
+	daemonPID, selfPID int,
+	registryEntries []TrackedLineageEntry,
+	activeOps map[string]bool,
 ) lineageSelector {
 	return func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
 		matched := make(map[int]matchedLineageTarget)
@@ -587,27 +328,37 @@ func selectDaemonLineageTargets(
 			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
 				continue
 			}
-			verdict, ownership := evaluateDaemonDirectWith(p, daemonInstance, daemonPID, selfPID, regIndex)
+			verdict, ownership, directOps := evaluateDaemonDirectWith(p, daemonInstance, daemonPID, selfPID, regIndex, activeOps)
 			switch verdict {
 			case directMatchAllowed:
-				matched[p.PID] = matchedLineageTarget{info: p, ownership: ownership}
+				if hasActiveOpInAncestors(collectAncestorInfos(p.PID, byPID), activeOps, regIndex) {
+					skipped++
+					continue
+				}
+				matched[p.PID] = matchedLineageTarget{info: p, ownership: ownership, matchedOps: directOps}
 			case directMatchVetoed:
 				skipped++
 			}
 		}
-		allowChild := func(p lineageProcessInfo) bool {
-			verdict, _ := evaluateDaemonDirectWith(p, daemonInstance, daemonPID, selfPID, regIndex)
+		allowChild := func(p lineageProcessInfo, parent matchedLineageTarget) bool {
+			verdict, _, _ := evaluateDaemonDirectWith(p, daemonInstance, daemonPID, selfPID, regIndex, activeOps)
 			if verdict == directMatchVetoed {
 				return false
 			}
 			if verdict == directMatchAbsent && !p.envKnown() {
 				return false
 			}
+			if !canInheritFromParentOps(p, parent.matchedOps) {
+				return false
+			}
+			if hasActiveOpInAncestors(collectAncestorInfos(p.PID, byPID), activeOps, regIndex) {
+				return false
+			}
 			return true
 		}
 		expandDescendantsFiltered(snapshot, matched, selfPID, ancestors, allowChild)
 		for pid, target := range matched {
-			if !IsKillableOwnership(target.ownership) || isProtectedByLiveResident(pid, target.info.envValue(EnvOperationID), collectAncestorsSlice(pid, byPID)) {
+			if !IsKillableOwnership(target.ownership) || isProtectedByLiveResidentForTarget(pid, target.info, target.matchedOps, collectAncestorsSlice(pid, byPID), isProtectedByLiveResident) {
 				delete(matched, pid)
 				continue
 			}
@@ -622,9 +373,13 @@ func recheckDaemonLiveProcess(
 	daemonInstance string,
 	daemonPID, selfPID int,
 	registryEntries []TrackedLineageEntry,
+	activeOps map[string]bool,
 ) bool {
 	regIndex := indexRegistryEntriesByIdentity(registryEntries)
-	switch verdict, _ := evaluateDaemonDirectWith(live, daemonInstance, daemonPID, selfPID, regIndex); verdict {
+	if hasActiveOpInAncestors(liveAncestors, activeOps, regIndex) {
+		return false
+	}
+	switch verdict, _, _ := evaluateDaemonDirectWith(live, daemonInstance, daemonPID, selfPID, regIndex, activeOps); verdict {
 	case directMatchAllowed:
 		return true
 	case directMatchVetoed:
@@ -633,15 +388,22 @@ func recheckDaemonLiveProcess(
 		if !live.envKnown() {
 			return false
 		}
+		requiredOp := live.envValue(EnvOperationID)
 		for _, anc := range liveAncestors {
-			switch ancVerdict, _ := evaluateDaemonDirectWith(anc, daemonInstance, daemonPID, selfPID, regIndex); ancVerdict {
+			switch ancVerdict, _, ancOps := evaluateDaemonDirectWith(anc, daemonInstance, daemonPID, selfPID, regIndex, activeOps); ancVerdict {
 			case directMatchAllowed:
-				return true
+				return requiredOp == "" || ancOps[requiredOp]
 			case directMatchVetoed:
 				return false
 			default: // directMatchAbsent
 				if !anc.envKnown() {
 					return false
+				}
+				if ancOp := anc.envValue(EnvOperationID); ancOp != "" {
+					if requiredOp != "" && ancOp != requiredOp {
+						return false
+					}
+					requiredOp = ancOp
 				}
 			}
 		}
@@ -653,6 +415,9 @@ func runDaemonLineageReap(daemonInstance string, daemonPID int, ops lineageReapO
 	if ops.selfPID <= 0 {
 		ops.selfPID = os.Getpid()
 	}
+	if ops.activeOps == nil {
+		ops.activeOps = currentActiveOperationIDs
+	}
 	if ops.snapshotRegistryWith == nil && ops.registry == nil {
 		ops.snapshotRegistryWith = snapshotTrackedLineageWithPlatform
 	}
@@ -662,14 +427,14 @@ func runDaemonLineageReap(daemonInstance string, daemonPID int, ops lineageReapO
 			live lineageProcessInfo,
 			liveAncestors []lineageProcessInfo,
 			registryEntries []TrackedLineageEntry,
-			_ map[string]bool,
+			activeOps map[string]bool,
 		) bool {
-			return recheckDaemonLiveProcess(live, liveAncestors, daemonInstance, daemonPID, selfPID, registryEntries)
+			return recheckDaemonLiveProcess(live, liveAncestors, daemonInstance, daemonPID, selfPID, registryEntries, activeOps)
 		}
 	}
 	return runLineageReapWith(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
-		registryEntries, _ := ops.snapshotRegistryAndActiveOps()
-		sel := selectDaemonLineageTargets(daemonInstance, daemonPID, selfPID, registryEntries)
+		registryEntries, activeOps := ops.snapshotRegistryAndActiveOps()
+		sel := selectDaemonLineageTargetsWith(daemonInstance, daemonPID, selfPID, registryEntries, activeOps)
 		return sel(snapshot, byPID, ancestors)
 	}, ops)
 }
@@ -678,77 +443,6 @@ func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport 
 	report := runDaemonLineageReap(daemonInstance, daemonPID, defaultLineageReapOps())
 	pruneAfterReap(report.Survivors)
 	return report
-}
-
-func evaluateStaleOrphanDirectWith(
-	p lineageProcessInfo,
-	currentInstance string,
-	currentPID, selfPID int,
-	regIndex map[lineageTargetKey][]TrackedLineageEntry,
-	activeOps map[string]bool,
-	byPID map[int]lineageProcessInfo,
-	isAlive func(pid int, byPID map[int]lineageProcessInfo) bool,
-) (directMatchVerdict, OwnershipSource) {
-	if p.PID <= 1 || p.PID == selfPID || p.PID == currentPID || p.isDaemonBinary() {
-		return directMatchVetoed, OwnershipNone
-	}
-	if isAlive == nil {
-		isAlive = isProcessAliveInHost
-	}
-
-	// Check ALL registry entries for (p.PID, p.StartToken) first: ANY record
-	// owned by the current daemon, an active operation, a still-alive daemon,
-	// or missing an authoritative dead DaemonPID is an unconditional hard veto.
-	hasAllowedRegistry := false
-	for _, entry := range trackedEntriesForTarget(regIndex, p.PID, p.StartToken) {
-		if entry.DaemonPID <= 1 || entry.DaemonPID == selfPID || entry.DaemonPID == currentPID {
-			return directMatchVetoed, OwnershipNone
-		}
-		if entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance == currentInstance && entry.DaemonPID == currentPID {
-			return directMatchVetoed, OwnershipNone
-		}
-		if entry.OperationID != "" && activeOps[entry.OperationID] {
-			return directMatchVetoed, OwnershipNone
-		}
-		if isAlive(entry.DaemonPID, byPID) {
-			return directMatchVetoed, OwnershipNone
-		}
-		hasAllowedRegistry = true
-	}
-
-	// Any process carrying an active operation ID (even in a partial/corrupted
-	// env block without LINGERX_MANAGED=1) triggers an unconditional hard veto.
-	if opID := p.envValue(EnvOperationID); opID != "" && activeOps[opID] {
-		return directMatchVetoed, OwnershipNone
-	}
-
-	hasAllowedEnv := false
-	if p.isManaged() {
-		ownerInst := p.envValue(EnvDaemonInstance)
-		ownerPID, err := strconv.Atoi(p.envValue(EnvDaemonPID))
-		if err != nil || ownerPID <= 1 || ownerPID == selfPID || ownerPID == currentPID {
-			return directMatchVetoed, OwnershipNone
-		}
-		if ownerInst != "" && currentInstance != "" && ownerInst == currentInstance && ownerPID == currentPID {
-			return directMatchVetoed, OwnershipNone
-		}
-		if isAlive(ownerPID, byPID) {
-			return directMatchVetoed, OwnershipNone
-		}
-		hasAllowedEnv = true
-	} else if gotPID := p.envValue(EnvDaemonPID); gotPID != "" {
-		if ownerPID, err := strconv.Atoi(gotPID); err != nil || ownerPID <= 1 || ownerPID == selfPID || ownerPID == currentPID || isAlive(ownerPID, byPID) {
-			return directMatchVetoed, OwnershipNone
-		}
-	}
-
-	if hasAllowedEnv {
-		return directMatchAllowed, OwnershipManagedEnv
-	}
-	if hasAllowedRegistry {
-		return directMatchAllowed, OwnershipNativeLease
-	}
-	return directMatchAbsent, OwnershipNone
 }
 
 func selectStaleOrphans(
@@ -777,30 +471,40 @@ func selectStaleOrphansWith(
 			if p.PID <= 1 || p.PID == selfPID || p.PID == currentPID || ancestors[p.PID] || p.isDaemonBinary() {
 				continue
 			}
-			verdict, ownership := evaluateStaleOrphanDirectWith(p, currentInstance, currentPID, selfPID, regIndex, activeOps, byPID, isAlive)
+			verdict, ownership, directOps := evaluateStaleOrphanDirectWith(p, currentInstance, currentPID, selfPID, regIndex, activeOps, byPID, isAlive)
 			switch verdict {
 			case directMatchAllowed:
-				matched[p.PID] = matchedLineageTarget{info: p, ownership: ownership}
+				if hasActiveOpInAncestors(collectAncestorInfos(p.PID, byPID), activeOps, regIndex) {
+					skipped++
+					continue
+				}
+				matched[p.PID] = matchedLineageTarget{info: p, ownership: ownership, matchedOps: directOps}
 			case directMatchVetoed:
 				skipped++
 			}
 		}
-		allowChild := func(p lineageProcessInfo) bool {
+		allowChild := func(p lineageProcessInfo, parent matchedLineageTarget) bool {
 			if p.PID == currentPID {
 				return false
 			}
-			verdict, _ := evaluateStaleOrphanDirectWith(p, currentInstance, currentPID, selfPID, regIndex, activeOps, byPID, isAlive)
+			verdict, _, _ := evaluateStaleOrphanDirectWith(p, currentInstance, currentPID, selfPID, regIndex, activeOps, byPID, isAlive)
 			if verdict == directMatchVetoed {
 				return false
 			}
 			if verdict == directMatchAbsent && !p.envKnown() {
 				return false
 			}
+			if !canInheritFromParentOps(p, parent.matchedOps) {
+				return false
+			}
+			if hasActiveOpInAncestors(collectAncestorInfos(p.PID, byPID), activeOps, regIndex) {
+				return false
+			}
 			return true
 		}
 		expandDescendantsFiltered(snapshot, matched, selfPID, ancestors, allowChild)
 		for pid, target := range matched {
-			if !IsKillableOwnership(target.ownership) || isProtectedByLiveResident(pid, target.info.envValue(EnvOperationID), collectAncestorsSlice(pid, byPID)) {
+			if !IsKillableOwnership(target.ownership) || isProtectedByLiveResidentForTarget(pid, target.info, target.matchedOps, collectAncestorsSlice(pid, byPID), isProtectedByLiveResident) {
 				delete(matched, pid)
 			}
 		}
@@ -818,7 +522,10 @@ func recheckStaleOrphanLiveProcess(
 	isAlive func(pid int, byPID map[int]lineageProcessInfo) bool,
 ) bool {
 	regIndex := indexRegistryEntriesByIdentity(registryEntries)
-	switch verdict, _ := evaluateStaleOrphanDirectWith(live, currentInstance, currentPID, selfPID, regIndex, activeOps, nil, isAlive); verdict {
+	if hasActiveOpInAncestors(liveAncestors, activeOps, regIndex) {
+		return false
+	}
+	switch verdict, _, _ := evaluateStaleOrphanDirectWith(live, currentInstance, currentPID, selfPID, regIndex, activeOps, nil, isAlive); verdict {
 	case directMatchAllowed:
 		return true
 	case directMatchVetoed:
@@ -827,15 +534,22 @@ func recheckStaleOrphanLiveProcess(
 		if !live.envKnown() {
 			return false
 		}
+		requiredOp := live.envValue(EnvOperationID)
 		for _, anc := range liveAncestors {
-			switch ancVerdict, _ := evaluateStaleOrphanDirectWith(anc, currentInstance, currentPID, selfPID, regIndex, activeOps, nil, isAlive); ancVerdict {
+			switch ancVerdict, _, ancOps := evaluateStaleOrphanDirectWith(anc, currentInstance, currentPID, selfPID, regIndex, activeOps, nil, isAlive); ancVerdict {
 			case directMatchAllowed:
-				return true
+				return requiredOp == "" || ancOps[requiredOp]
 			case directMatchVetoed:
 				return false
 			default: // directMatchAbsent
 				if !anc.envKnown() {
 					return false
+				}
+				if ancOp := anc.envValue(EnvOperationID); ancOp != "" {
+					if requiredOp != "" && ancOp != requiredOp {
+						return false
+					}
+					requiredOp = ancOp
 				}
 			}
 		}
@@ -1031,7 +745,7 @@ func expandDescendantsFiltered(
 	matched map[int]matchedLineageTarget,
 	selfPID int,
 	ancestors map[int]bool,
-	allowChild func(lineageProcessInfo) bool,
+	allowChild func(child lineageProcessInfo, parent matchedLineageTarget) bool,
 ) {
 	if len(matched) == 0 {
 		return
@@ -1049,10 +763,14 @@ func expandDescendantsFiltered(
 			if !parentMatched || !IsKillableOwnership(parent.ownership) {
 				continue
 			}
-			if allowChild != nil && !allowChild(p) {
+			if allowChild != nil && !allowChild(p, parent) {
 				continue
 			}
-			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipDaemonDescendant}
+			matched[p.PID] = matchedLineageTarget{
+				info:       p,
+				ownership:  OwnershipDaemonDescendant,
+				matchedOps: parent.matchedOps,
+			}
 			added = true
 		}
 		if !added {
@@ -1158,6 +876,9 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 				if protectedResident(pid, liveOpID, liveAncPIDs) {
 					return false
 				}
+				if liveOpID == "" && isProtectedByLiveResidentForTarget(pid, live, target.matchedOps, liveAncPIDs, protectedResident) {
+					return false
+				}
 				if ops.recheckLiveLocked != nil {
 					return ops.recheckLiveLocked(live, liveAncInfos, freshReg, freshActive)
 				}
@@ -1201,6 +922,9 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 		}
 		return func(freshReg []TrackedLineageEntry, freshActive map[string]bool) bool {
 			if protectedResident(pid, liveOpID, freshAncPIDs) {
+				return false
+			}
+			if liveOpID == "" && isProtectedByLiveResidentForTarget(pid, freshTarget.info, target.matchedOps, freshAncPIDs, protectedResident) {
 				return false
 			}
 			if ops.recheckLiveLocked != nil {

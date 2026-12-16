@@ -204,11 +204,27 @@ func registryOwnershipConflicts(existing, incoming lineageRegistryEntry, isOpAct
 }
 
 func processOwnedByDifferentOrMissingDaemon(p lineageProcessInfo, targetInstance string, targetPID int) bool {
-	if !p.isManaged() {
-		return false
+	if p.EnvTagConflict {
+		return true
 	}
 	ownerInst := p.envValue(EnvDaemonInstance)
-	ownerPID, err := strconv.Atoi(p.envValue(EnvDaemonPID))
+	rawOwnerPID := p.envValue(EnvDaemonPID)
+	if !p.isManaged() {
+		if rawOwnerPID != "" {
+			ownerPID, err := strconv.Atoi(rawOwnerPID)
+			if err != nil || ownerPID <= 1 {
+				return true
+			}
+			if targetPID > 1 && ownerPID != targetPID {
+				return true
+			}
+		}
+		if ownerInst != "" && targetInstance != "" && ownerInst != targetInstance {
+			return true
+		}
+		return false
+	}
+	ownerPID, err := strconv.Atoi(rawOwnerPID)
 	if err != nil || ownerPID <= 1 {
 		return true
 	}
@@ -444,6 +460,9 @@ func trackLineageProcessIntoStore(
 	if expectedStartToken != "" && liveProc.StartToken != expectedStartToken {
 		return
 	}
+	if liveProc.EnvTagConflict {
+		return
+	}
 	if processOwnedByDifferentOrMissingDaemon(liveProc, tags.DaemonInstance, tags.DaemonPID) {
 		return
 	}
@@ -656,7 +675,13 @@ func snapshotLineageDescendantsFromSnapshot(
 		if p, ok := byPID[rootPID]; ok &&
 			isVerifiedRootProcess(p, rootPID, rootStartToken) &&
 			p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() && !isForeignOrOtherOp(p) {
-			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease}
+			var rootOps map[string]bool
+			if op := tags.OperationID; op != "" {
+				rootOps = map[string]bool{op: true}
+			} else if op := p.envValue(EnvOperationID); op != "" {
+				rootOps = map[string]bool{op: true}
+			}
+			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease, matchedOps: rootOps}
 		}
 	}
 	if tags.OperationID != "" {
@@ -672,7 +697,11 @@ func snapshotLineageDescendantsFromSnapshot(
 			if isForeignOrOtherOp(p) {
 				continue
 			}
-			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipManagedEnv}
+			matched[p.PID] = matchedLineageTarget{
+				info:       p,
+				ownership:  OwnershipManagedEnv,
+				matchedOps: map[string]bool{tags.OperationID: true},
+			}
 		}
 		for _, entry := range existingEntries {
 			if entry.OperationID != tags.OperationID {
@@ -685,7 +714,11 @@ func snapshotLineageDescendantsFromSnapshot(
 				continue
 			}
 			if p, ok := byPID[entry.PID]; ok && p.StartToken == entry.StartToken && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() && !isForeignOrOtherOp(p) {
-				matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease}
+				matched[p.PID] = matchedLineageTarget{
+					info:       p,
+					ownership:  OwnershipNativeLease,
+					matchedOps: map[string]bool{tags.OperationID: true},
+				}
 			}
 		}
 	}
@@ -697,8 +730,11 @@ func snapshotLineageDescendantsFromSnapshot(
 	// a child tagged with a foreign daemon, missing ownerPID, another operation
 	// (via live env, lineage registry, ancestors, or PGID), or any descendant of
 	// an exited/reused rootPID.
-	allowChild := func(p lineageProcessInfo) bool {
+	allowChild := func(p lineageProcessInfo, parent matchedLineageTarget) bool {
 		if !p.envKnown() {
+			return false
+		}
+		if !canInheritFromParentOps(p, parent.matchedOps) {
 			return false
 		}
 		if isUnverifiedRoot(p) || isForeignOrOtherOp(p) {

@@ -5,16 +5,16 @@ package process
 import "testing"
 
 func TestParseLinuxEnvironRejectsEmptyOrTruncatedBuffer(t *testing.T) {
-	if env, ok := parseLinuxEnviron([]byte("LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1\x00")); !ok || env[EnvOperationID] != "op-1" {
-		t.Fatalf("valid parse = (%v, %v), want ok=true", env, ok)
+	if env, ok, conflict := parseLinuxEnviron([]byte("LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1\x00")); !ok || conflict || env[EnvOperationID] != "op-1" {
+		t.Fatalf("valid parse = (%v, %v, %v), want ok=true conflict=false", env, ok, conflict)
 	}
-	if _, ok := parseLinuxEnviron(nil); ok {
+	if _, ok, _ := parseLinuxEnviron(nil); ok {
 		t.Fatal("nil buffer must return ok=false")
 	}
-	if _, ok := parseLinuxEnviron([]byte{}); ok {
+	if _, ok, _ := parseLinuxEnviron([]byte{}); ok {
 		t.Fatal("empty buffer must return ok=false")
 	}
-	if env, ok := parseLinuxEnviron([]byte("LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1")); ok || env[EnvManaged] != "1" || env[EnvOperationID] != "" {
+	if env, ok, _ := parseLinuxEnviron([]byte("LINGERX_MANAGED=1\x00LINGERX_OP_ID=op-1")); ok || env[EnvManaged] != "1" || env[EnvOperationID] != "" {
 		t.Fatalf("unterminated/truncated buffer = (%v, %v), want managed preserved and ok=false", env, ok)
 	}
 	for _, tc := range []struct {
@@ -31,7 +31,7 @@ func TestParseLinuxEnvironRejectsEmptyOrTruncatedBuffer(t *testing.T) {
 		{name: "op_id_B_then_unterminated", raw: []byte("LINGERX_OP_ID=B\x00TRUNC"), wantEnvOpID: "B"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env, ok := parseLinuxEnviron(tc.raw)
+			env, ok, _ := parseLinuxEnviron(tc.raw)
 			if ok {
 				t.Fatalf("parseLinuxEnviron(%q) = (%v, true), want ok=false (EnvReadFailed=true)", string(tc.raw), env)
 			}
