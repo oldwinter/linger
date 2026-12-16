@@ -80,7 +80,8 @@ export interface PendingStartState {
 export interface PendingCompletedSyncJob {
   job: CrewDiagnosisJob;
   readonly jobId: string;
-  lastReconciledMountEpoch: number;
+  mountedAttemptInCurrentRound: boolean;
+  remountRecoveryEligible: boolean;
   readonly suggestionId: string;
 }
 
@@ -144,6 +145,7 @@ export interface DiagnosisReconcileOps {
       readonly waitForInFlight?: boolean;
     },
   ) => Promise<SingleFlightOverviewResult>;
+  readonly hasActiveConsumers: (rec: ReconcileScopeRecord) => boolean;
   readonly invalidateActivePoll: (
     rec: ReconcileScopeRecord,
     options?: { readonly forceCancelReconcile?: boolean },
@@ -332,7 +334,7 @@ export function stampSyncBackoffFromNow(rec: ReconcileScopeRecord): number {
 export function recordPendingCompletedSyncJob(
   rec: ReconcileScopeRecord,
   job: CrewDiagnosisJob | null | undefined,
-  options?: { readonly lastReconciledMountEpoch?: number },
+  options?: { readonly mountedAttempt?: boolean },
 ): void {
   if (
     !job ||
@@ -352,19 +354,64 @@ export function recordPendingCompletedSyncJob(
     existing.suggestionId === suggestionId
   ) {
     existing.job = job;
-    if (options?.lastReconciledMountEpoch !== undefined) {
-      existing.lastReconciledMountEpoch = options.lastReconciledMountEpoch;
+    if (options?.mountedAttempt) {
+      existing.mountedAttemptInCurrentRound = true;
     }
     return;
   }
-  const lastReconciledMountEpoch =
-    options?.lastReconciledMountEpoch ?? rec.mountEpoch;
   rec.pendingCompletedSyncJob = {
     job,
     jobId: job.job_id,
-    lastReconciledMountEpoch,
+    mountedAttemptInCurrentRound: Boolean(options?.mountedAttempt),
+    remountRecoveryEligible: false,
     suggestionId,
   };
+}
+
+/**
+ * Transitions an exhausted `pendingCompletedSyncJob` to `failed` while strictly
+ * guarding `remountRecoveryEligible` (R9):
+ *  - Marks eligible ONLY when the completed sync cycle ran and exhausted
+ *    completely while unmounted (no mounted attempt in this round, no active
+ *    consumers at settlement, and not exhausted by a remount/hydrate check).
+ *  - Detaches sync request sequence & timer BEFORE `settleToFailed` emits.
+ */
+export function settlePendingCompletedSyncFailure(
+  rec: ReconcileScopeRecord,
+  job: CrewDiagnosisJob,
+  error: CrewActionError,
+  ops: DiagnosisReconcileOps,
+  options?: { readonly allowUnmountedExhaustion?: boolean },
+): void {
+  const pending = rec.pendingCompletedSyncJob;
+  if (pending && pending.jobId === job.job_id) {
+    pending.remountRecoveryEligible =
+      options?.allowUnmountedExhaustion !== false &&
+      !pending.mountedAttemptInCurrentRound &&
+      !ops.hasActiveConsumers(rec);
+  }
+  clearSyncState(rec, { resetBackoff: false });
+  ops.settleToFailed(rec, job, error);
+}
+
+/**
+ * Detaches active sync flight/timer on full consumer unmount while preserving
+ * `syncNextAllowedAt`, `syncAttemptsUsed`, `syncTargetKey`, and
+ * `lastChargedSyncFlightId` across remounts (R7 I2 + R8 P2-1 + R9). Only marks
+ * a `pendingCompletedSyncJob` eligible for a fresh post-failure recovery cycle
+ * when the scope was ALREADY settled in sync-`failed` before unmount.
+ */
+export function detachSyncOnConsumerUnmount(rec: ReconcileScopeRecord): void {
+  const wasSettledFailedCompletedSync =
+    rec.state.phase === "failed" &&
+    rec.pendingCompletedSyncJob !== null &&
+    rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS &&
+    rec.activeSyncRequestSeq === null &&
+    rec.syncTimer === null;
+  clearSyncState(rec, { resetBackoff: false });
+  if (wasSettledFailedCompletedSync && rec.pendingCompletedSyncJob) {
+    rec.pendingCompletedSyncJob.remountRecoveryEligible = true;
+  }
 }
 
 export function clearPendingCompletedSyncJob(
@@ -835,18 +882,20 @@ export function applyOverviewJobUpdate(
         }
         const targetKey = jobSyncTargetKey(matchingPendingCompleted.jobId);
         ensureSyncTargetForJob(rec, targetKey);
-        matchingPendingCompleted.lastReconciledMountEpoch = rec.mountEpoch;
+        if (ops.hasActiveConsumers(rec)) {
+          matchingPendingCompleted.mountedAttemptInCurrentRound = true;
+        }
         if (syncAttemptAlreadyCounted && flightId === null) {
           stampSyncBackoffFromNow(rec);
         } else {
           chargeSyncAttemptOnce(rec, targetKey, flightId);
         }
         if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
-          clearSyncTimer(rec);
-          ops.settleToFailed(
+          settlePendingCompletedSyncFailure(
             rec,
             matchingPendingCompleted.job,
             SYNC_MISMATCH_ERROR,
+            ops,
           );
           return { accepted: false, advanced: true, retryDelayMs: undefined };
         }
@@ -977,7 +1026,7 @@ export function applyOverviewJobUpdate(
     }
     ensureSyncTargetForJob(rec, targetKey);
     recordPendingCompletedSyncJob(rec, job, {
-      lastReconciledMountEpoch: rec.mountEpoch,
+      mountedAttempt: ops.hasActiveConsumers(rec),
     });
     if (syncAttemptAlreadyCounted && flightId === null) {
       stampSyncBackoffFromNow(rec);
@@ -987,8 +1036,7 @@ export function applyOverviewJobUpdate(
     onAcceptWriteCache?.();
 
     if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
-      clearSyncTimer(rec);
-      ops.settleToFailed(rec, job, SYNC_MISMATCH_ERROR);
+      settlePendingCompletedSyncFailure(rec, job, SYNC_MISMATCH_ERROR, ops);
       return { accepted: true, advanced: true, retryDelayMs: undefined };
     }
 
@@ -1118,7 +1166,7 @@ export async function settleTerminalServerJob(
   beginSyncTarget(rec, targetKey);
   if (expectedSuggestionId) {
     recordPendingCompletedSyncJob(rec, serverJob, {
-      lastReconciledMountEpoch: rec.mountEpoch,
+      mountedAttempt: ops.hasActiveConsumers(rec),
     });
   }
 
@@ -1144,6 +1192,12 @@ export async function settleTerminalServerJob(
       {
         onDispatch: (physicalFlightId) => {
           dispatchedFlightId = physicalFlightId;
+          if (
+            ops.hasActiveConsumers(rec) &&
+            rec.pendingCompletedSyncJob?.jobId === serverJob.job_id
+          ) {
+            rec.pendingCompletedSyncJob.mountedAttemptInCurrentRound = true;
+          }
           chargeSyncAttemptOnce(rec, targetKey, physicalFlightId);
         },
         shouldContinue: () =>
@@ -1171,8 +1225,12 @@ export async function settleTerminalServerJob(
           stampSyncBackoffFromNow(rec);
         }
         if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
-          clearSyncTimer(rec);
-          ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
+          settlePendingCompletedSyncFailure(
+            rec,
+            serverJob,
+            SYNC_MISMATCH_ERROR,
+            ops,
+          );
         } else {
           ops.triggerSyncReconcile(rec);
         }
@@ -1193,10 +1251,17 @@ export async function settleTerminalServerJob(
         rec.syncAttemptsUsed = MAX_SYNC_ATTEMPTS;
         stampSyncBackoffFromNow(rec);
         recordPendingCompletedSyncJob(rec, serverJob, {
-          lastReconciledMountEpoch: rec.mountEpoch,
+          mountedAttempt: ops.hasActiveConsumers(rec),
         });
+        settlePendingCompletedSyncFailure(
+          rec,
+          serverJob,
+          SYNC_MISMATCH_ERROR,
+          ops,
+        );
+      } else {
+        ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
       }
-      ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
       return;
     }
 
@@ -1230,8 +1295,12 @@ export async function settleTerminalServerJob(
         ) {
           stampSyncBackoffFromNow(rec);
           if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
-            clearSyncTimer(rec);
-            ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
+            settlePendingCompletedSyncFailure(
+              rec,
+              serverJob,
+              SYNC_MISMATCH_ERROR,
+              ops,
+            );
           } else {
             ops.triggerSyncReconcile(rec);
           }
@@ -1239,7 +1308,12 @@ export async function settleTerminalServerJob(
       } else if (expectedSuggestionId) {
         stampSyncBackoffFromNow(rec);
         if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
-          ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
+          settlePendingCompletedSyncFailure(
+            rec,
+            serverJob,
+            SYNC_MISMATCH_ERROR,
+            ops,
+          );
         } else {
           ops.triggerSyncReconcile(rec);
         }
@@ -1308,9 +1382,14 @@ export async function settleTerminalServerJob(
         rec.syncAttemptsUsed = MAX_SYNC_ATTEMPTS;
         stampSyncBackoffFromNow(rec);
         recordPendingCompletedSyncJob(rec, serverJob, {
-          lastReconciledMountEpoch: rec.mountEpoch,
+          mountedAttempt: ops.hasActiveConsumers(rec),
         });
-        ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
+        settlePendingCompletedSyncFailure(
+          rec,
+          serverJob,
+          SYNC_MISMATCH_ERROR,
+          ops,
+        );
       } else {
         clearPendingCompletedSyncJob(rec, serverJob.job_id);
         clearSyncState(rec, { resetBackoff: true });

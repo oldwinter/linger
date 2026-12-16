@@ -826,9 +826,7 @@ export async function settleAcceptedStartDiagnosis(
       clearUnreconciledIfAttempt(attemptId, false);
       if (serverJob.status === "completed" && serverJob.suggestion_id?.trim()) {
         beginSyncTarget(rec, jobSyncTargetKey(serverJob.job_id));
-        recordPendingCompletedSyncJob(rec, serverJob, {
-          lastReconciledMountEpoch: -1,
-        });
+        recordPendingCompletedSyncJob(rec, serverJob);
         return;
       }
       clearPendingCompletedSyncJob(rec);

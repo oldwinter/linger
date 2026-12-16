@@ -81,16 +81,6 @@ function CrewBackgroundStatusHost({
     enabled: Boolean(accountId && tenantId),
   });
 
-  useEffect(() => {
-    hydrateCrewDiagnosisFromOverview({
-      accountId,
-      adapter,
-      overview: overviewQuery.data,
-      queryClient,
-      tenantId,
-    });
-  }, [accountId, adapter, overviewQuery.data, queryClient, tenantId]);
-
   const runtimeRef = useRef({ accountId, adapter, queryClient, tenantId });
   useLayoutEffect(() => {
     runtimeRef.current = { accountId, adapter, queryClient, tenantId };
@@ -108,6 +98,16 @@ function CrewBackgroundStatusHost({
       releaseCrewDiagnosisScopeHost(scopeKey);
     };
   }, [scopeKey]);
+
+  useEffect(() => {
+    hydrateCrewDiagnosisFromOverview({
+      accountId,
+      adapter,
+      overview: overviewQuery.data,
+      queryClient,
+      tenantId,
+    });
+  }, [accountId, adapter, overviewQuery.data, queryClient, tenantId]);
 
   return (
     <CrewBackgroundPill

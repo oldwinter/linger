@@ -23,6 +23,7 @@ import {
   REMOUNT_RECONCILE_BACKOFF_MS,
   retireDeliveredCompletedJob,
   retireTerminalSuggestionHandled,
+  settlePendingCompletedSyncFailure,
   stampSyncBackoffFromNow,
   SYNC_BACKOFF_BASE_MS,
   SYNC_MISMATCH_ERROR,
@@ -418,13 +419,19 @@ async function reconcilePendingCompletedSyncJob(
   let scheduleRetryAfterMiss = false;
 
   const handleMiss = (error?: unknown): void => {
+    if (ops.hasActiveConsumers(rec)) {
+      pending.mountedAttemptInCurrentRound = true;
+    }
     chargeSyncAttemptOnce(rec, targetKey, dispatchedFlightId);
     if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
-      pending.lastReconciledMountEpoch = rec.mountEpoch;
-      clearSyncTimer(rec);
       const terminalError =
         error !== undefined ? classifyCrewError(error) : SYNC_MISMATCH_ERROR;
-      ops.reconcileOps.settleToFailed(rec, pending.job, terminalError);
+      settlePendingCompletedSyncFailure(
+        rec,
+        pending.job,
+        terminalError,
+        ops.reconcileOps,
+      );
       return;
     }
     scheduleRetryAfterMiss = true;
@@ -441,6 +448,9 @@ async function reconcilePendingCompletedSyncJob(
         joinFreshInFlight: true,
         onDispatch: (physicalFlightId) => {
           dispatchedFlightId = physicalFlightId;
+          if (ops.hasActiveConsumers(rec)) {
+            pending.mountedAttemptInCurrentRound = true;
+          }
           chargeSyncAttemptOnce(rec, targetKey, physicalFlightId);
         },
         shouldContinue: () =>
@@ -472,12 +482,11 @@ async function reconcilePendingCompletedSyncJob(
       if (dispatchedFlightId !== null) {
         stampSyncBackoffFromNow(rec);
         if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
-          pending.lastReconciledMountEpoch = rec.mountEpoch;
-          clearSyncTimer(rec);
-          ops.reconcileOps.settleToFailed(
+          settlePendingCompletedSyncFailure(
             rec,
             pending.job,
             SYNC_MISMATCH_ERROR,
+            ops.reconcileOps,
           );
         } else if (canReschedule) {
           scheduleRetryAfterMiss = true;
@@ -747,23 +756,27 @@ export function triggerSyncReconcileIfNeeded(
   }
 
   const isFailedRecovery = rec.state.phase === "failed";
-  const isNewMountRound =
-    pendingCompleted.lastReconciledMountEpoch !== rec.mountEpoch;
 
   if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
     if (!isFailedRecovery) {
-      pendingCompleted.lastReconciledMountEpoch = rec.mountEpoch;
-      clearSyncTimer(rec);
-      ops.reconcileOps.settleToFailed(
+      settlePendingCompletedSyncFailure(
         rec,
         pendingCompleted.job,
         SYNC_MISMATCH_ERROR,
+        ops.reconcileOps,
+        { allowUnmountedExhaustion: false },
       );
       return;
     }
-    if (!isNewMountRound) {
+    if (!pendingCompleted.remountRecoveryEligible) {
       return;
     }
+    // Consume post-failure remount recovery eligibility once per genuine
+    // remount so the same mount cannot trigger twice while still honoring
+    // persisted wall-clock backoff (`syncNextAllowedAt >= 1000ms`).
+    pendingCompleted.remountRecoveryEligible = false;
+    pendingCompleted.mountedAttemptInCurrentRound = false;
+    rec.syncAttemptsUsed = 0;
   }
 
   const waitMs = Math.max(0, rec.syncNextAllowedAt - Date.now());
@@ -771,15 +784,6 @@ export function triggerSyncReconcileIfNeeded(
     scheduleSyncTimer(rec, waitMs, ops, { requireConsumers });
     return;
   }
-
-  if (
-    isFailedRecovery &&
-    isNewMountRound &&
-    rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS
-  ) {
-    rec.syncAttemptsUsed = 0;
-  }
-  pendingCompleted.lastReconciledMountEpoch = rec.mountEpoch;
 
   rec.syncRequestSeq += 1;
   const mySeq = rec.syncRequestSeq;

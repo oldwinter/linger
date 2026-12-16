@@ -31,6 +31,7 @@ import {
   clearPendingCancelIntentForIntent,
   clearPendingCompletedSyncJob,
   clearSyncState,
+  detachSyncOnConsumerUnmount,
   isPollingEligibleRunningServerJob,
   unsettledSyncTargetKey,
   type DiagnosisCancelOptions,
@@ -190,7 +191,7 @@ function asInternalRecord(rec: ReconcileScopeRecord): InternalScopeRecord {
   return rec as InternalScopeRecord;
 }
 
-function hasActiveConsumers(rec: RemountScopeRecord): boolean {
+function hasActiveConsumers(rec: ReconcileScopeRecord): boolean {
   const internal = asInternalRecord(rec);
   return internal.hostConsumers > 0 || internal.dialogConsumers > 0;
 }
@@ -492,6 +493,7 @@ const reconcileOps: DiagnosisReconcileOps = {
   clearNoticeTimer,
   clearPollTimer,
   fetchOverviewSingleFlight,
+  hasActiveConsumers,
   invalidateActivePoll,
   readTrackedSessionJobId,
   scheduleNextPoll,
@@ -729,10 +731,7 @@ function cleanupWhenAllConsumersUnmounted(rec: InternalScopeRecord): void {
   if (hasActiveConsumers(rec)) return;
   invalidateActivePoll(rec);
   clearNoticeTimer(rec);
-  // Pillar 2 (R7 I2 + R8 P2-1): detach active sync flight & clear timer handle
-  // on unmount while preserving `syncNextAllowedAt`, `syncAttemptsUsed`,
-  // `syncTargetKey`, and `lastChargedSyncFlightId` across remounts.
-  clearSyncState(rec, { resetBackoff: false });
+  detachSyncOnConsumerUnmount(rec);
   rec.pollingStopped = true;
 
   // Invariant (F6 + P2-5): order-independent cleanup once all mounted
