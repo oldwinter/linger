@@ -260,12 +260,12 @@ export function RoomSpotlightCard({
 
       <div
         className={cn(
-          "relative z-10 p-5 sm:p-6",
+          "relative z-10 p-5 sm:px-6 sm:py-3",
           style === "split-flap" && "px-6",
         )}
       >
         {/* Eyebrow row: progress / reason tag + live status pill */}
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             {eyebrow}
             <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 text-2xs font-medium text-secondary-foreground">
@@ -342,7 +342,7 @@ export function RoomSpotlightCard({
         {/* Active running task summary strip (Expert mode or waiting approval) */}
         {latestTaskSummary &&
         (!simpleMode || pulse.kind === "waiting_approval") ? (
-          <div className="mt-4 flex items-center gap-2 rounded-xl border border-border bg-muted px-3 py-2 text-xs text-secondary-foreground">
+          <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-border bg-muted px-3 py-2 text-xs text-secondary-foreground">
             <span
               className={cn(
                 "size-1.5 shrink-0 rounded-full",
@@ -356,7 +356,7 @@ export function RoomSpotlightCard({
         ) : null}
 
         {/* Latest message quote or Room mission description */}
-        <div className="mt-4 rounded-xl border border-border bg-app-surface-soft px-4 py-3.5">
+        <div className="mt-2.5 rounded-xl border border-border bg-app-surface-soft px-4 py-2">
           {displayPreview ? (
             <>
               {isMessageQuote && room.latest_message ? (
@@ -388,7 +388,7 @@ export function RoomSpotlightCard({
                   ) : null}
                 </div>
               ) : null}
-              <p className="line-clamp-4 break-words [overflow-wrap:anywhere] text-sm leading-6 text-foreground">
+              <p className="line-clamp-4 break-words [overflow-wrap:anywhere] text-sm leading-6 text-foreground sm:line-clamp-3">
                 {displayPreview}
               </p>
             </>
@@ -400,7 +400,7 @@ export function RoomSpotlightCard({
         </div>
 
         {/* Metadata bar: member mosaic + activity depth + Quick Peek trigger */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-app-muted">
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-app-muted">
           <div className="flex flex-wrap items-center gap-2.5">
             {!simpleMode && memberPreview.length > 1 ? (
               <span className="inline-flex items-center gap-1.5">
@@ -469,7 +469,7 @@ export function RoomSpotlightCard({
 
         {/* Primary & secondary actions footer */}
         {actions ? (
-          <div className="mt-5 flex min-w-0 flex-wrap items-center justify-between gap-2.5 border-t border-border pt-4">
+          <div className="mt-3 flex min-w-0 flex-wrap items-center justify-between gap-2.5 border-t border-border pt-3">
             {actions}
           </div>
         ) : null}

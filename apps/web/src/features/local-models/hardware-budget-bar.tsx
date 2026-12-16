@@ -496,9 +496,6 @@ export function HardwareBudgetBar({
       }),
     );
   }
-  if (host?.engine_label) {
-    hardwareChips.push(host.engine_label);
-  }
 
   // Unified memory segments + markers + external holders on UMA hosts.
   const umaExternalHolders = unifiedPool
@@ -680,12 +677,14 @@ export function HardwareBudgetBar({
           </div>
           {hardwareChips.length > 0 ? (
             <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
-              {hardwareChips.map((chip, idx) => (
-                <span className="inline-flex items-center gap-2" key={chip}>
-                  {idx > 0 ? <span aria-hidden="true">·</span> : null}
-                  <span>{chip}</span>
-                </span>
+              {hardwareChips.map((chip) => (
+                <span key={chip}>{chip}</span>
               ))}
+            </p>
+          ) : null}
+          {host?.engine_label ? (
+            <p className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+              {host.engine_label}
             </p>
           ) : null}
         </div>

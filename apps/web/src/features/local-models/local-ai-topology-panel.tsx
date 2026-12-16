@@ -18,6 +18,7 @@ import {
   formatSystemModelTarget,
   useSystemModelRoutes,
 } from "@/features/settings/system-model-routes-queries";
+import { networkMessages } from "@/features/system-monitor/network-activity.messages";
 import {
   formatGiB,
   formatInteger,
@@ -446,23 +447,32 @@ export function LocalAiTopologyPanel({
           </div>
         </button>
 
-        <div className="flex shrink-0 items-center gap-2">
-          <Link
-            className="inline-flex items-center gap-1 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            to={systemMonitorUrl}
-          >
-            <Icon
-              className="text-muted-foreground"
-              icon={Activity01Icon}
-              size={13}
-            />
-            <span>{t(m.openSystemMonitor)}</span>
-            <Icon
-              className="text-muted-foreground"
-              icon={ArrowUpRight01Icon}
-              size={12}
-            />
-          </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          {[
+            { href: systemMonitorUrl, label: t(m.openSystemMonitor) },
+            {
+              href: `/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`,
+              label: t(networkMessages.title),
+            },
+          ].map(({ href, label }) => (
+            <Link
+              key={href}
+              className="inline-flex items-center gap-1 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              to={href}
+            >
+              <Icon
+                className="text-muted-foreground"
+                icon={Activity01Icon}
+                size={13}
+              />
+              <span>{label}</span>
+              <Icon
+                className="text-muted-foreground"
+                icon={ArrowUpRight01Icon}
+                size={12}
+              />
+            </Link>
+          ))}
         </div>
       </div>
 

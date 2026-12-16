@@ -105,6 +105,9 @@ describe("HardwareBudgetBar", () => {
       container.querySelector('[data-hardware-budget-bar="uma"]'),
     ).toBeVisible();
     expect(screen.getByText("Unified memory budget")).toBeVisible();
+    const engine = screen.getByText("oMLX · Apple Silicon");
+    expect(engine.tagName).toBe("P");
+    expect(engine.previousElementSibling).toHaveTextContent("24 GB");
     expect(
       container.querySelector('[data-bar-marker="safe-ceiling"]'),
     ).toBeVisible();

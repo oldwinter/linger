@@ -2437,14 +2437,14 @@ button.select-pill[role="combobox"][aria-expanded="true"] {
    chosen; a checkbox pill keeps its input visually hidden just before it. */
 .select-pill[aria-pressed="true"],
 .select-pill[aria-pressed="true"]:hover:not(:disabled),
-input:checked + .select-pill,
-input:checked + .select-pill:hover {
+input:not([role="switch"]):checked + .select-pill:not([role="combobox"]),
+input:not([role="switch"]):checked + .select-pill:not([role="combobox"]):hover {
   border-color: hsl(var(--town-primary));
   background-color: hsl(var(--town-primary));
   color: hsl(var(--town-primary-foreground));
 }
 
-input:focus-visible + .select-pill {
+input:not([role="switch"]):focus-visible + .select-pill:not([role="combobox"]) {
   box-shadow: 0 0 0 2px var(--app-ring);
 }
 

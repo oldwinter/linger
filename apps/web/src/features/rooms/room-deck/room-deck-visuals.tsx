@@ -200,9 +200,8 @@ export function OrbitalSurpriseDial({
 
   return (
     <div
-      className="relative flex w-full items-center justify-between gap-4 overflow-hidden rounded-2xl border border-border bg-card px-5 py-3 shadow-sm"
+      className="relative flex w-full items-center justify-between gap-4 overflow-hidden rounded-2xl border border-border bg-card px-4 py-2 shadow-sm"
       data-deck-visual="orbital-dial"
-      style={{ height: 138 }}
     >
       <div
         aria-hidden="true"
@@ -211,7 +210,7 @@ export function OrbitalSurpriseDial({
       />
       <div
         className="relative flex shrink-0 items-center justify-center"
-        style={{ height: 112, width: 112 }}
+        style={{ height: 76, width: 76 }}
       >
         <svg
           aria-hidden="true"
@@ -324,7 +323,8 @@ export function OrbitalSurpriseDial({
         >
           {phase === "idle" ? t(dm.orbitalReady) : resolvedActiveTitle}
         </p>
-        <div className="flex items-center gap-3 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          <span>{t(dm.orbitalLegend)}</span>
           <span className="inline-flex items-center gap-1.5">
             <span className="size-1.5 rounded-full bg-app-info" />
             <span>{t(dm.modeActive)}</span>
@@ -362,7 +362,7 @@ export function OrbitalCatchUpGauge({
 
   return (
     <div
-      className="relative flex items-center justify-between gap-4 overflow-hidden rounded-2xl border border-border bg-card px-5 py-3 shadow-sm"
+      className="relative flex items-center justify-between gap-4 overflow-hidden rounded-2xl border border-border bg-card px-4 py-2 shadow-sm"
       data-deck-visual="orbital-dial"
     >
       <div
@@ -372,7 +372,7 @@ export function OrbitalCatchUpGauge({
       />
       <div
         className="relative flex shrink-0 items-center justify-center"
-        style={{ height: 86, width: 86 }}
+        style={{ height: 64, width: 64 }}
       >
         <svg
           aria-hidden="true"
@@ -521,7 +521,7 @@ export function AwakeConstellationDial({
 
   return (
     <div
-      className="relative flex items-center justify-between gap-4 overflow-hidden rounded-2xl border border-border bg-card px-5 py-3 shadow-sm"
+      className="relative flex items-center justify-between gap-4 overflow-hidden rounded-2xl border border-border bg-card px-4 py-2 shadow-sm"
       data-deck-visual="orbital-dial"
     >
       <div

@@ -130,6 +130,7 @@ export const roomDeckMessages = defineMessages("roomDeck", {
   trailLabel: "Recent trail",
   emptyCreateRoom: "Create Room",
   emptyBrowseAwake: "See who is awake",
+  orbitalLegend: "Dial key",
   orbitalReady: "Ready to spin",
   orbitalCandidateCount: {
     one: "{count} room in orbit",
@@ -214,7 +215,7 @@ export const roomDeckMessages = defineMessages("roomDeck", {
   awakeFilterLabel: "Filter Agents",
   awakeFilterAll: "All",
   awakeFilterOnline: "Online only",
-  awakeFilterLocal: "Local model",
+  awakeFilterLocal: "Local computer",
   awakeFilterWorking: "Working",
   awakeLocalBadge: "Local",
   awakeCloudBadge: "Cloud",

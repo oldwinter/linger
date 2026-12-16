@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 import { workspaceSection } from "@/features/library/library-section";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { radioControls as worldRadio } from "@/features/world-radio/world-radio-controls.messages";
 import type { Translate } from "@/i18n/language";
 
 import { navigationMessages } from "./room-navigation.messages";
@@ -84,6 +85,7 @@ export function resolveShellPageTitle({
   if (section === "apps") return t(navigationMessages.connectors);
   if (section === "settings") return t(roomSurfaceMessages.routeSettings);
   if (section === "briefing") return t(navigationMessages.briefing);
+  if (section === "radio") return t(worldRadio.brandName);
   if (section === "studio") return t(navigationMessages.studio);
   if (section === "computers") {
     return t(roomSurfaceMessages.routeLocalComputers);

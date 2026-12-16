@@ -878,9 +878,9 @@ export function SurpriseRoomPage() {
             <span className="inline-flex size-9 items-center justify-center rounded-xl border border-border bg-muted text-foreground">
               <Icon icon={ShuffleIcon} size={17} />
             </span>
-            <p className="text-lg font-semibold tracking-tight text-foreground">
+            <h2 className="text-lg font-semibold tracking-tight text-foreground">
               {t(m.surpriseReady)}
-            </p>
+            </h2>
           </div>
           <p className="max-w-md text-sm leading-6 text-muted-foreground">
             {t(m.surpriseDescription)}
@@ -907,6 +907,7 @@ export function SurpriseRoomPage() {
   return (
     <RoomDeckPageShell style={preferences.style}>
       <SubpageHeader
+        className="sm:flex-row sm:items-start sm:gap-4"
         backLabel={t(m.backToChats)}
         backTo={chatsPath}
         description={timeOfDayGreeting(t)}
@@ -1054,6 +1055,7 @@ export function SurpriseRoomPage() {
             className={cn(
               "min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-sm font-medium text-muted-foreground",
               phase === "landed" && "text-foreground",
+              phase === "idle" && "sr-only",
             )}
             role="status"
           >
@@ -1092,7 +1094,7 @@ export function SurpriseRoomPage() {
               </div>
             </RoomDeckEmptyCard>
           ) : (
-            <div className="flex flex-col gap-3.5">
+            <div className="flex flex-col gap-3.5 sm:gap-2">
               {/* Style-specific top visual instrument */}
               {preferences.style === "orbital-dial" ? (
                 <OrbitalSurpriseDial
@@ -1112,7 +1114,7 @@ export function SurpriseRoomPage() {
                   tag={t(dm.flapModeTag)}
                   title={
                     phase === "idle"
-                      ? t(m.surpriseReady)
+                      ? t(m.surpriseTitle)
                       : (shownTitle ?? t(m.surpriseSpinning))
                   }
                 />

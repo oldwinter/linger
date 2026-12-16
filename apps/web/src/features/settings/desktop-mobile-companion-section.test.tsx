@@ -61,6 +61,21 @@ afterEach(() => {
 });
 
 describe("DesktopMobileCompanionSection lifecycle", () => {
+  it("shows the disabled gateway status once and keeps the switch accessible", async () => {
+    const state = makeCompanionState({
+      running: false,
+      config: { ...makeCompanionState().config, enabled: false },
+    });
+    const bridge = createBridge(state);
+    render(<DesktopMobileCompanionSection bridge={bridge} />);
+    const toggle = await screen.findByRole("switch", {
+      name: "Enable Mobile Companion Gateway",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText("Disabled")).toBeVisible();
+    expect(toggle.parentElement).toHaveTextContent(/^$/u);
+  });
+
   it("stops the pairing countdown interval once the pairing expires", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-05T10:00:00Z"));
