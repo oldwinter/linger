@@ -2184,92 +2184,89 @@ describe("Agent memory sized to the model's context window", () => {
     }
   });
 
-  it.each([
+  it.each<[string | undefined, string]>([
     ["gpt-5-old", "runtime_changed"],
     [undefined, "legacy_target_unknown"],
     ["", "manual_tidy"],
-  ] as const)(
-    "recovers exhausted consolidation via %s (%s)",
-    async (model, reason) => {
-      const runtime = {
-        model: model ?? "",
-        placement: { ...OWNER, computerId: "computer-1", runtimeType: "codex" },
-      };
-      const f = fixture({ inputSequence: "0", ghostRuntime: runtime });
-      f.documents.set("A", {
-        revision: 3,
-        summary: "",
-        memory: "",
-        sessions: {
-          ["a".repeat(64)]: {
-            context_key: encodeExecutionContextRef({
-              kind: "meta",
-              agentId: "A",
-              roomId: "room-A",
-            }),
-            thread_id: "thread-A",
-            through: 1,
-            updated_revision: 3,
-            summary: "Discussed lantern-482",
-            raw_memory: "Remember lantern-482",
-          },
-        },
-        cursors: {},
-        pending: {
-          stage: "consolidate",
-          prompt: JSON.stringify({
-            previous: "",
-            memory_sections: [],
-            extractions: [],
+  ])("recovers exhausted consolidation via %s (%s)", async (model, reason) => {
+    const runtime = {
+      model: model ?? "",
+      placement: { ...OWNER, computerId: "computer-1", runtimeType: "codex" },
+    };
+    const f = fixture({ inputSequence: "0", ghostRuntime: runtime });
+    f.documents.set("A", {
+      revision: 3,
+      summary: "",
+      memory: "",
+      sessions: {
+        ["a".repeat(64)]: {
+          context_key: encodeExecutionContextRef({
+            kind: "meta",
+            agentId: "A",
+            roomId: "room-A",
           }),
-          attempt: 3,
-          ...(model !== undefined
-            ? { target: JSON.stringify(["computer-1", "codex", model]) }
-            : {}),
+          thread_id: "thread-A",
+          through: 1,
+          updated_revision: 3,
+          summary: "Discussed lantern-482",
+          raw_memory: "Remember lantern-482",
         },
-      });
-      try {
-        if (reason === "manual_tidy") {
-          for (let i = 0; i < 4; i++) {
-            await f.coordinator.reconcile();
-            await f.coordinator.wake("A");
-            f.advance(7 * 60 * 60_000);
-          }
-          expect(f.memory.read).toHaveBeenCalledTimes(1);
-          expect(f.host.getGhost).toHaveBeenCalledTimes(1);
-          expect(f.contextWindow).not.toHaveBeenCalled();
-          expect(f.respond).not.toHaveBeenCalled();
-          expect(f.logger.log.mock.calls.map(([, event]) => event)).toEqual([
-            "agent_memory.stage_exhausted",
-          ]);
-          f.receiveInput();
+      },
+      cursors: {},
+      pending: {
+        stage: "consolidate",
+        prompt: JSON.stringify({
+          previous: "",
+          memory_sections: [],
+          extractions: [],
+        }),
+        attempt: 3,
+        ...(model !== undefined
+          ? { target: JSON.stringify(["computer-1", "codex", model]) }
+          : {}),
+      },
+    });
+    try {
+      if (reason === "manual_tidy") {
+        for (let i = 0; i < 4; i++) {
           await f.coordinator.reconcile();
-          expect(f.memory.read).toHaveBeenCalledTimes(2);
-          expect(f.logger.log).toHaveBeenCalledTimes(1);
-          expect(f.respond).not.toHaveBeenCalled();
-          expect(f.coordinator.tidy("A").status).toBe("started");
-        } else if (reason === "runtime_changed") {
           await f.coordinator.wake("A");
-          expect(f.respond).not.toHaveBeenCalled();
-          runtime.model = "gpt-5-new";
-          f.coordinator.onActivation("A");
+          f.advance(7 * 60 * 60_000);
         }
+        expect(f.memory.read).toHaveBeenCalledTimes(1);
+        expect(f.host.getGhost).toHaveBeenCalledTimes(1);
+        expect(f.contextWindow).not.toHaveBeenCalled();
+        expect(f.respond).not.toHaveBeenCalled();
+        expect(f.logger.log.mock.calls.map(([, event]) => event)).toEqual([
+          "agent_memory.stage_exhausted",
+        ]);
+        f.receiveInput();
+        await f.coordinator.reconcile();
+        expect(f.memory.read).toHaveBeenCalledTimes(2);
+        expect(f.logger.log).toHaveBeenCalledTimes(1);
+        expect(f.respond).not.toHaveBeenCalled();
+        expect(f.coordinator.tidy("A").status).toBe("started");
+      } else if (reason === "runtime_changed") {
         await f.coordinator.wake("A");
-        expect(f.logger.log).toHaveBeenCalledWith(
-          "info",
-          "agent_memory.pending_reset",
-          { agentId: "A", stage: "consolidate", reason },
-        );
-        expect(f.stages()).toEqual(
-          reason === "manual_tidy"
-            ? ["consolidate", "extract", "consolidate"]
-            : ["consolidate"],
-        );
-        expect(f.documents.get("A")!.pending).toBeUndefined();
-        expect(f.documents.get("A")!.memory).toContain("lantern-482");
-      } finally {
-        await f.coordinator.close();
+        expect(f.respond).not.toHaveBeenCalled();
+        runtime.model = "gpt-5-new";
+        f.coordinator.onActivation("A");
       }
-    },
-  );
+      await f.coordinator.wake("A");
+      expect(f.logger.log).toHaveBeenCalledWith(
+        "info",
+        "agent_memory.pending_reset",
+        { agentId: "A", stage: "consolidate", reason },
+      );
+      expect(f.stages()).toEqual(
+        reason === "manual_tidy"
+          ? ["consolidate", "extract", "consolidate"]
+          : ["consolidate"],
+      );
+      expect(f.documents.get("A")!.pending).toBeUndefined();
+      expect(f.documents.get("A")!.memory).toContain("lantern-482");
+    } finally {
+      await f.coordinator.close();
+    }
+  });
 });
