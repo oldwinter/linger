@@ -211,10 +211,10 @@ export function parseChannelPersistedCardRef<TId extends ChannelMessageId>(
   parseId: (v: unknown) => TId | undefined,
 ): ChannelPersistedCardRef<TId> | undefined {
   if (!isRecord(raw)) return undefined;
-  const tag = typeof raw.tag === "string" ? raw.tag.trim() : "";
   const decisionId =
     typeof raw.decisionId === "string" ? raw.decisionId.trim() : "";
-  if (!tag || !decisionId) return undefined;
+  if (!decisionId) return undefined;
+  const explicitTag = typeof raw.tag === "string" ? raw.tag.trim() : "";
   const kind =
     raw.kind === "approval" || raw.kind === "question" ? raw.kind : undefined;
   const version =
@@ -230,6 +230,15 @@ export function parseChannelPersistedCardRef<TId extends ChannelMessageId>(
       ? raw.stepIndex
       : undefined;
   const messageId = parseId(raw.messageId);
+  if (
+    !explicitTag &&
+    kind === undefined &&
+    version === undefined &&
+    messageId === undefined
+  ) {
+    return undefined;
+  }
+  const tag = explicitTag || channelCardDecisionTag(decisionId);
   const selectedCheckboxes = Array.isArray(raw.selectedCheckboxes)
     ? raw.selectedCheckboxes.filter(
         (idx): idx is number =>

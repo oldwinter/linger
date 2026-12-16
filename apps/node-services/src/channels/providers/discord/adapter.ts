@@ -50,6 +50,7 @@ import {
   DiscordApiError,
   DiscordIntentConflictError,
   DiscordPreSendAirgapError,
+  DiscordPreSendRateLimitError,
   DiscordRequestAbortedError,
   discordSnowflakeToTimestampMs,
   extractDiscordBotIdFromToken,
@@ -647,6 +648,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           ? { maxInlineRateLimitWaitMs: this.#maxInlineRateLimitWaitMs }
           : {}),
         ...(beforeAttempt ? { beforeAttempt } : {}),
+        getActiveCooldownUntilMs: () => this.#runtime.activeCooldownUntilMs(),
       }).finally(() => {
         this.#dmChannelPromise = undefined;
       });
@@ -801,6 +803,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         ...(media.beforePhysicalSend
           ? { beforePhysicalSend: media.beforePhysicalSend }
           : {}),
+        getActiveCooldownUntilMs: () => this.#runtime.activeCooldownUntilMs(),
       });
       const sentMessageId = typeof sent?.id === "string" ? sent.id.trim() : "";
       if (!sentMessageId) {
@@ -899,6 +902,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         ...(beforeAttempt ? { beforeAttempt } : {}),
         ...(beforePhysicalSend ? { beforePhysicalSend } : {}),
         ...(disarmPhysicalSend ? { disarmPhysicalSend } : {}),
+        getActiveCooldownUntilMs: () => this.#runtime.activeCooldownUntilMs(),
       });
       const sentMessageId = typeof sent?.id === "string" ? sent.id.trim() : "";
       if (!sentMessageId) {
@@ -982,6 +986,20 @@ export class DiscordBotAdapter implements ChannelAdapter {
         retryable: false,
         confirmedNotSent: true,
         errorCode: "AIRGAP_BLOCKED",
+      };
+    }
+    if (err instanceof DiscordPreSendRateLimitError) {
+      const remainingMs = Math.max(err.cooldownUntilMs - this.#nowMs(), 1);
+      const retrySec = Math.max(Math.ceil(remainingMs / 1000), 1);
+      return {
+        ok: false,
+        retryable: false,
+        permanentRejection: false,
+        confirmedNotSent: true,
+        errorCode: "DISCORD_RATE_LIMITED",
+        runtimeStatus: "cooldown",
+        cooldownSec: retrySec,
+        cooldownUntil: new Date(err.cooldownUntilMs).toISOString(),
       };
     }
     if (err instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound()) {

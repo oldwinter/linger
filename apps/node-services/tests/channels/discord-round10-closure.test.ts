@@ -860,7 +860,28 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
     supC2.wakeRoom(dbC.roomId);
     await new Promise((r) => setTimeout(r, 80));
 
-    expect(existsSync(ledgerPathC)).toBe(false);
+    expect(existsSync(ledgerPathC)).toBe(true);
+    const watchRawC = readFileSync(ledgerPathC, "utf8");
+    expect(watchRawC).not.toContain(VALID_DISCORD_TOKEN);
+    const watchParsedC = JSON.parse(watchRawC) as {
+      version: number;
+      entries: Array<{
+        kind: string;
+        bindingId: string;
+        roomId: string;
+        roomEpoch?: number;
+        observedIntentId?: string;
+      }>;
+    };
+    expect(watchParsedC.entries).toEqual([
+      expect.objectContaining({
+        kind: "foreign_watch",
+        bindingId: bindingIdC,
+        roomId: "room_R1",
+        roomEpoch: 1,
+        observedIntentId: foreignTokC,
+      }),
+    ]);
     expect(foreignWritesC).toEqual([]);
     expect(
       parseOutboundEventProgress(dbC.adapterState.outbound_progress)
@@ -876,6 +897,7 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
       expect(dbC.roomSeq).toBe(1);
       expect(postsC).toBe(1);
     });
+    expect(existsSync(ledgerPathC)).toBe(false);
     await supC2.stop();
   });
 

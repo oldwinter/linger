@@ -23,10 +23,8 @@ import {
   type OutboundSendFailure,
   type PendingOutboundFailureReport,
 } from "./outbound-delivery-helpers.js";
-import {
-  handleOutboundIntentConflict,
-  reportStatusDetailedOrFallback,
-} from "./outbound-intent-ledger.js";
+import { handleOutboundIntentConflict } from "./outbound-intent-conflict.js";
+import { reportStatusDetailedOrFallback } from "./outbound-intent-ledger.js";
 import type { PendingCardTransition } from "./pending-card-codec.js";
 import type {
   InternalIMChannelOutboundEvent,
@@ -55,9 +53,12 @@ export async function handlePausedAmbiguousOutbound(
   progress: OutboundEventProgress,
   roomCas: OutboundRoomCasFields,
 ): Promise<false> {
-  if (runner.foreignIntentWatch) {
-    // Strictly read-only while watching another writer's live intent; never
-    // promote or CAS-clear a foreign `inFlightIntent`.
+  if (
+    runner.foreignIntentWatch ||
+    ctx.intentLedger?.isReadOnlyWatching(runner.bindingId)
+  ) {
+    // Strictly read-only while watching another writer's live intent or
+    // awaiting 409 conflict read-back; never promote or CAS-clear it.
     return false;
   }
   let current = progress;

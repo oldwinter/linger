@@ -1,21 +1,53 @@
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
-import type { PairingClaimInput, PairingClaimOutcome } from "./adapter.js";
+import type {
+  AdapterStateReadResult,
+  AdapterStatusUpdate,
+  AdapterStatusWriteOutcome,
+  CardActionOutcome,
+  InboundCardAction,
+  InboundChannelMessage,
+  PairingClaimInput,
+  PairingClaimOutcome,
+} from "./adapter.js";
 import {
   deliverChannelEvent,
   verifyRunnerAuthorized,
   type OutboundRunnerState,
 } from "./outbound-delivery.js";
-import { recordRunnerSendFailureRateLimitState } from "./outbound-delivery-helpers.js";
 import {
-  reconcileForeignIntentWatchForRunner,
+  recordRunnerSendFailureRateLimitState,
+  syncRunnerRateLimitFromAdapterStatus,
+} from "./outbound-delivery-helpers.js";
+import { runConditionalAdapterStatusClear } from "./outbound-delivery-wal.js";
+import { reconcileForeignIntentWatchForRunner } from "./outbound-intent-conflict.js";
+import {
+  readAuthoritativeBindingForIntentReconcile,
+  reportStatusDetailedOrFallback,
   type OutboundIntentRecoveryLedger,
 } from "./outbound-intent-ledger.js";
+import type {
+  BoundReactionInboundIntent,
+  ExpectedPendingCardTarget,
+  PersistedInboundIntentEntry,
+} from "./pending-card-codec.js";
+import type {
+  PendingCardReplyResult,
+  QuestionWalRecoveryResult,
+} from "./pending-card-reply.js";
+import type {
+  ChannelReactionApprovalHook,
+  ReactionApprovalRunnerView,
+} from "./reaction-approval-lingerx.js";
 import {
   applyCommittedWatermarkCleanup,
+  buildAdapterStatusReport,
+  buildExpectedCardTarget,
   buildRoomSwitchStatusReport,
   buildWatermarkAdvanceReport,
+  checkCardActionTargetState,
+  detectSupersededCardActionBlock,
   hasRecoverableQuestionWal,
   isRunnerOutboundCardSettled,
   isTipEventCardPersisted,
@@ -24,7 +56,10 @@ import {
   resolveTrailingWatermarkCleanup,
   type ConfirmedBindingEpoch,
 } from "./supervisor-room-state.js";
-import type { ChannelsTeamHubClient } from "./teamhub-client.js";
+import type {
+  ChannelsTeamHubClient,
+  InternalIMChannelStatusReport,
+} from "./teamhub-client.js";
 
 export interface SupervisorDrainRunner extends OutboundRunnerState {
   readonly controller: AbortController;
@@ -548,4 +583,228 @@ export function setRunnerTypingBestEffort(
   } catch {
     // Typing indicator is best-effort and must not block delivery.
   }
+}
+
+/**
+ * Executes a serialized inbound card button/modal action for a live runner,
+ * recovering any pending question WAL first and checking target dominance.
+ */
+export async function executeRunnerCardAction(
+  runner: OutboundRunnerState & {
+    readonly handledCardExternalIds: Set<string>;
+    readonly drainPromise: Promise<void> | undefined;
+  },
+  action: InboundCardAction,
+  deps: {
+    readonly logger: JsonLogger;
+    readonly isLive: (signal?: AbortSignal) => boolean;
+    readonly reconcilePendingQuestionDelivery: (
+      signal?: AbortSignal,
+    ) => Promise<QuestionWalRecoveryResult>;
+    readonly rememberHandledCard: (externalId: string) => void;
+    readonly sendNotice: (text: string) => Promise<void>;
+    readonly drainOutbound: () => Promise<void>;
+    readonly tryHandlePendingCardReply: (
+      externalId: string,
+      senderExternalId: string,
+      answerText: string,
+      adapterStatePatch: Record<string, unknown> | undefined,
+      allowTextDecisionReply: boolean,
+      expectedTarget: ExpectedPendingCardTarget,
+      signal?: AbortSignal,
+    ) => Promise<PendingCardReplyResult>;
+  },
+): Promise<CardActionOutcome> {
+  if (!deps.isLive(action.signal)) {
+    return "error";
+  }
+  if (hasRecoverableQuestionWal(runner)) {
+    const walRecovery = await deps.reconcilePendingQuestionDelivery(
+      action.signal,
+    );
+    if (walRecovery === "deferred") {
+      return "error";
+    }
+    if (walRecovery === "error") {
+      return deps.isLive(action.signal) ? "deferred" : "error";
+    }
+    if (!deps.isLive(action.signal)) {
+      return "error";
+    }
+  }
+  if (runner.handledCardExternalIds.has(action.externalId)) {
+    return "stale";
+  }
+  const blockedAction = detectSupersededCardActionBlock(
+    runner,
+    action.externalId,
+    action.decisionId,
+  );
+  if (blockedAction) {
+    deps.logger.log("warn", blockedAction.eventName, blockedAction.logFields);
+    deps.rememberHandledCard(action.externalId);
+    await deps.sendNotice(
+      "That prompt was already answered or changed in Linger.",
+    );
+    return "stale";
+  }
+  const mismatchOutcome = checkCardActionTargetState(runner, action);
+  if (mismatchOutcome) {
+    if (mismatchOutcome === "deferred" && !runner.drainPromise) {
+      void deps.drainOutbound();
+    }
+    return mismatchOutcome;
+  }
+  try {
+    const result = await deps.tryHandlePendingCardReply(
+      action.externalId,
+      action.senderExternalId,
+      action.answerText,
+      action.adapterStatePatch,
+      true,
+      buildExpectedCardTarget(action),
+      action.signal,
+    );
+    if (!result.handled) {
+      return "stale";
+    }
+    return result.outcomeKind ?? "submitted";
+  } catch {
+    return "error";
+  }
+}
+
+/**
+ * Evaluates a text-based emoji approval reply through the shared reaction
+ * approval hook and maps the result to inbound handler directives.
+ */
+export async function executeRunnerInboundEmojiReaction(
+  reactionApproval: ChannelReactionApprovalHook,
+  runnerView: ReactionApprovalRunnerView,
+  inboundMsg: InboundChannelMessage,
+  trimmedText: string,
+  boundIntent: BoundReactionInboundIntent | undefined,
+  intentSnapshot: readonly PersistedInboundIntentEntry[] | undefined,
+): Promise<{
+  readonly handled: boolean;
+  readonly patchPersisted: boolean;
+  readonly staleTarget: boolean;
+  readonly stopProcessing: boolean;
+}> {
+  const mergedPatch =
+    inboundMsg.adapterStatePatch || intentSnapshot
+      ? {
+          ...inboundMsg.adapterStatePatch,
+          ...(intentSnapshot ? { inbound_intents: intentSnapshot } : {}),
+        }
+      : undefined;
+  const reactionResult = await reactionApproval.handleReaction(
+    runnerView,
+    {
+      reactionEventId: inboundMsg.externalId,
+      senderExternalId: inboundMsg.senderExternalId,
+      emoji: trimmedText,
+      ...(boundIntent
+        ? {
+            targetDecisionId: boundIntent.decisionId,
+            expectedVersion: boundIntent.version,
+            ...(boundIntent.digest
+              ? { expectedPayloadDigest: boundIntent.digest }
+              : {}),
+          }
+        : {}),
+      receivedAtMs: inboundMsg.receivedAtMs,
+      ...(mergedPatch ? { adapterStatePatch: mergedPatch } : {}),
+    },
+    { allowShortcodes: false },
+  );
+  return {
+    handled: reactionResult.handled,
+    patchPersisted: reactionResult.patchPersisted,
+    staleTarget:
+      boundIntent !== undefined &&
+      (reactionResult.outcome === "rejected_target_mismatch" ||
+        reactionResult.outcome === "rejected_digest_mismatch" ||
+        reactionResult.outcome === "ignored"),
+    stopProcessing:
+      reactionResult.outcome === "rejected_owner_mismatch" ||
+      reactionResult.outcome === "rejected_missing_digest" ||
+      reactionResult.outcome === "rejected_digest_mismatch" ||
+      reactionResult.outcome === "rejected_unsupported_card",
+  };
+}
+
+/**
+ * Forwards an adapter status report (or conditional runtime-clear check) to
+ * TeamHub while guarding against stopped, aborted, or revoked runners.
+ */
+export async function handleRunnerAdapterStatus(
+  runner: OutboundRunnerState & { readonly controller: AbortController },
+  update: AdapterStatusUpdate,
+  deps: {
+    readonly teamHub: ChannelsTeamHubClient;
+    readonly isLive: (signal?: AbortSignal) => boolean;
+  },
+  callSignal?: AbortSignal,
+): Promise<AdapterStatusWriteOutcome> {
+  if (!deps.isLive(callSignal)) {
+    return { ok: false, reason: "not_found", status: 0 };
+  }
+  const effectiveSignal =
+    callSignal && callSignal !== runner.controller.signal
+      ? AbortSignal.any([runner.controller.signal, callSignal])
+      : runner.controller.signal;
+  const reportDetailed = (
+    bindingId: string,
+    report: InternalIMChannelStatusReport,
+    sig?: AbortSignal,
+  ): Promise<AdapterStatusWriteOutcome> => {
+    if (sig?.aborted) {
+      return Promise.resolve({ ok: false, reason: "conflict", status: 409 });
+    }
+    return reportStatusDetailedOrFallback(deps.teamHub, bindingId, report, sig);
+  };
+  if (update.conditionalRuntimeClear) {
+    return runConditionalAdapterStatusClear(runner, update, {
+      teamHub: deps.teamHub,
+      signal: effectiveSignal,
+      buildReport: buildAdapterStatusReport,
+      reportDetailed: (bindingId, report, sig) =>
+        reportDetailed(bindingId, report, sig ?? effectiveSignal),
+    });
+  }
+  syncRunnerRateLimitFromAdapterStatus(runner, update);
+  return reportDetailed(
+    runner.bindingId,
+    buildAdapterStatusReport(update),
+    effectiveSignal,
+  );
+}
+
+/**
+ * Reads the authoritative TeamHub `adapter_state` for a live runner.
+ */
+export async function readRunnerAdapterStateFromTeamHub(
+  runner: OutboundRunnerState & { readonly controller: AbortController },
+  deps: {
+    readonly teamHub: ChannelsTeamHubClient;
+    readonly isLive: (signal?: AbortSignal) => boolean;
+  },
+  signal?: AbortSignal,
+): Promise<AdapterStateReadResult> {
+  if (!deps.isLive(signal)) {
+    return { status: "not_found" };
+  }
+  const effectiveSig =
+    signal && signal !== runner.controller.signal
+      ? AbortSignal.any([runner.controller.signal, signal])
+      : runner.controller.signal;
+  const res = await readAuthoritativeBindingForIntentReconcile(
+    deps.teamHub,
+    runner.bindingId,
+    effectiveSig,
+  );
+  if (res.status === "error") return { status: "error" };
+  if (res.status === "missing") return { status: "not_found" };
+  return { status: "ok", adapterState: res.binding.adapter_state };
 }

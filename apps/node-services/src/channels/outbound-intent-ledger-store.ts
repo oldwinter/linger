@@ -19,6 +19,7 @@ import { isRecord } from "@linger/service-kit";
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import type { ChannelRuntimeStatus } from "./adapter.js";
+import { channelCardDecisionTag } from "./card-ref.js";
 import {
   parseOutboundEventProgress,
   stripTransientOutboundProgressFields,
@@ -28,6 +29,7 @@ import {
 
 const LEDGER_FILE_VERSION = 1;
 const MAX_LEDGER_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_SAFE_ID_LEN = 256;
 const VALID_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
   "starting",
   "connected",
@@ -39,23 +41,84 @@ const VALID_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
 ]);
 const SAFE_ERROR_CODE_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
-export interface PersistedOutboundIntentEntry {
+export interface PersistedOwnConflictFallback {
+  readonly decisionId?: string | undefined;
+  readonly advanceWatermarkSeq?: number | undefined;
+  readonly clearOutboundProgress?: boolean | undefined;
+  readonly clearTransition?: boolean | undefined;
+  readonly clearStaleQuestionDelivery?: boolean | undefined;
+  readonly confirmedProgress?: OutboundEventProgress | undefined;
+}
+
+export interface PersistedPendingWriteIntentEntry {
+  readonly kind: "zero_post_revoke" | "post_2xx_checkpoint";
   readonly bindingId: string;
   readonly roomId: string;
   readonly roomEpoch?: number | undefined;
   readonly intentId: string;
-  readonly kind: "zero_post_revoke" | "post_2xx_checkpoint";
   readonly confirmedProgress: OutboundEventProgress;
+  readonly advanceWatermarkSeq?: number | undefined;
+  readonly clearOutboundProgress?: boolean | undefined;
+  readonly closedDecisionId?: string | undefined;
+  readonly clearTransition?: boolean | undefined;
+  readonly clearStaleQuestionDelivery?: boolean | undefined;
+  readonly clearActiveCardRef?: boolean | undefined;
   readonly failureReport?: PendingOutboundFailureReport | undefined;
   readonly updatedAt: number;
+}
+
+export interface PersistedForeignWatchIntentEntry {
+  readonly kind: "foreign_watch";
+  readonly bindingId: string;
+  readonly roomId: string;
+  readonly roomSeq: number;
+  readonly roomEpoch?: number | undefined;
+  readonly observedIntentId?: string | undefined;
+  readonly conflictedIntentId?: string | undefined;
+  readonly updatedAt: number;
+}
+
+export interface PersistedNeedsReadbackIntentEntry {
+  readonly kind: "needs_readback";
+  readonly bindingId: string;
+  readonly roomId: string;
+  readonly roomSeq: number;
+  readonly roomEpoch?: number | undefined;
+  readonly conflictedIntentId?: string | undefined;
+  readonly ownFallback?: PersistedOwnConflictFallback | undefined;
+  readonly updatedAt: number;
+}
+
+export type PersistedOutboundIntentEntry =
+  | PersistedPendingWriteIntentEntry
+  | PersistedForeignWatchIntentEntry
+  | PersistedNeedsReadbackIntentEntry;
+
+function sanitizeId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_SAFE_ID_LEN) return undefined;
+  return trimmed;
+}
+
+function sanitizeOptionalRoomEpoch(raw: unknown): number | undefined | null {
+  if (raw === undefined) return undefined;
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0
+    ? raw
+    : null;
+}
+
+function sanitizeOptionalPositiveInt(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1
+    ? raw
+    : undefined;
 }
 
 function sanitizeActiveCardRef(
   raw: unknown,
 ): Record<string, unknown> | undefined {
   if (!isRecord(raw)) return undefined;
-  const decisionId =
-    typeof raw.decisionId === "string" ? raw.decisionId.trim() : "";
+  const decisionId = sanitizeId(raw.decisionId);
   const kind =
     raw.kind === "approval" || raw.kind === "question" ? raw.kind : undefined;
   const version =
@@ -77,11 +140,9 @@ function sanitizeActiveCardRef(
       : typeof raw.messageId === "number" && Number.isSafeInteger(raw.messageId)
         ? raw.messageId
         : undefined;
-  const channelId =
-    typeof raw.channelId === "string" && raw.channelId.trim()
-      ? raw.channelId.trim()
-      : undefined;
+  const channelId = sanitizeId(raw.channelId);
   return {
+    tag: channelCardDecisionTag(decisionId),
     decisionId,
     kind,
     version,
@@ -145,38 +206,114 @@ function sanitizeFailureReportForDisk(
   };
 }
 
+function sanitizeOwnConflictFallbackForDisk(
+  raw: unknown,
+  roomId: string,
+): PersistedOwnConflictFallback | undefined {
+  if (!isRecord(raw)) return undefined;
+  const decisionId = sanitizeId(raw.decisionId);
+  const advanceWatermarkSeq = sanitizeOptionalPositiveInt(
+    raw.advanceWatermarkSeq,
+  );
+  const clearOutboundProgress = raw.clearOutboundProgress === true;
+  const clearTransition = raw.clearTransition === true;
+  const clearStaleQuestionDelivery = raw.clearStaleQuestionDelivery === true;
+  const parsedProgress = parseOutboundEventProgress(raw.confirmedProgress);
+  const confirmedProgress =
+    parsedProgress && parsedProgress.roomId === roomId
+      ? sanitizeConfirmedProgressForDisk(parsedProgress)
+      : undefined;
+  if (
+    !decisionId &&
+    advanceWatermarkSeq === undefined &&
+    !clearOutboundProgress &&
+    !clearTransition &&
+    !clearStaleQuestionDelivery &&
+    !confirmedProgress
+  ) {
+    return undefined;
+  }
+  return {
+    ...(decisionId ? { decisionId } : {}),
+    ...(advanceWatermarkSeq !== undefined ? { advanceWatermarkSeq } : {}),
+    ...(clearOutboundProgress ? { clearOutboundProgress: true } : {}),
+    ...(clearTransition ? { clearTransition: true } : {}),
+    ...(clearStaleQuestionDelivery ? { clearStaleQuestionDelivery: true } : {}),
+    ...(confirmedProgress ? { confirmedProgress } : {}),
+  };
+}
+
 function parsePersistedEntry(
   raw: unknown,
 ): PersistedOutboundIntentEntry | undefined {
   if (!isRecord(raw)) return undefined;
-  const bindingId =
-    typeof raw.bindingId === "string" ? raw.bindingId.trim() : "";
-  const roomId = typeof raw.roomId === "string" ? raw.roomId.trim() : "";
-  const intentId = typeof raw.intentId === "string" ? raw.intentId.trim() : "";
-  const kind =
-    raw.kind === "zero_post_revoke" || raw.kind === "post_2xx_checkpoint"
-      ? raw.kind
-      : undefined;
-  if (!bindingId || !roomId || !intentId || !kind) return undefined;
-  const roomEpoch =
-    raw.roomEpoch === undefined
-      ? undefined
-      : typeof raw.roomEpoch === "number" &&
-          Number.isSafeInteger(raw.roomEpoch) &&
-          raw.roomEpoch >= 0
-        ? raw.roomEpoch
-        : null;
+  const bindingId = sanitizeId(raw.bindingId);
+  const roomId = sanitizeId(raw.roomId);
+  if (!bindingId || !roomId) return undefined;
+  const roomEpoch = sanitizeOptionalRoomEpoch(raw.roomEpoch);
   if (roomEpoch === null) return undefined;
-  const parsedProgress = parseOutboundEventProgress(raw.confirmedProgress);
-  if (!parsedProgress || parsedProgress.roomId !== roomId) return undefined;
-  const confirmedProgress = sanitizeConfirmedProgressForDisk(parsedProgress);
-  const failureReport = sanitizeFailureReportForDisk(raw.failureReport);
   const updatedAt =
     typeof raw.updatedAt === "number" &&
     Number.isSafeInteger(raw.updatedAt) &&
     raw.updatedAt > 0
       ? raw.updatedAt
       : Date.now();
+
+  if (raw.kind === "foreign_watch") {
+    const roomSeq = sanitizeOptionalPositiveInt(raw.roomSeq);
+    if (roomSeq === undefined) return undefined;
+    const observedIntentId = sanitizeId(raw.observedIntentId);
+    const conflictedIntentId = sanitizeId(raw.conflictedIntentId);
+    return {
+      kind: "foreign_watch",
+      bindingId,
+      roomId,
+      roomSeq,
+      ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+      ...(observedIntentId ? { observedIntentId } : {}),
+      ...(conflictedIntentId ? { conflictedIntentId } : {}),
+      updatedAt,
+    };
+  }
+
+  if (raw.kind === "needs_readback") {
+    const roomSeq = sanitizeOptionalPositiveInt(raw.roomSeq);
+    if (roomSeq === undefined) return undefined;
+    const conflictedIntentId = sanitizeId(raw.conflictedIntentId);
+    const ownFallback = sanitizeOwnConflictFallbackForDisk(
+      raw.ownFallback,
+      roomId,
+    );
+    return {
+      kind: "needs_readback",
+      bindingId,
+      roomId,
+      roomSeq,
+      ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+      ...(conflictedIntentId ? { conflictedIntentId } : {}),
+      ...(ownFallback ? { ownFallback } : {}),
+      updatedAt,
+    };
+  }
+
+  const intentId = sanitizeId(raw.intentId);
+  const kind =
+    raw.kind === "zero_post_revoke" || raw.kind === "post_2xx_checkpoint"
+      ? raw.kind
+      : undefined;
+  if (!intentId || !kind) return undefined;
+  const parsedProgress = parseOutboundEventProgress(raw.confirmedProgress);
+  if (!parsedProgress || parsedProgress.roomId !== roomId) return undefined;
+  const confirmedProgress = sanitizeConfirmedProgressForDisk(parsedProgress);
+  const failureReport = sanitizeFailureReportForDisk(raw.failureReport);
+  const advanceWatermarkSeq = sanitizeOptionalPositiveInt(
+    raw.advanceWatermarkSeq,
+  );
+  const clearOutboundProgress = raw.clearOutboundProgress === true;
+  const closedDecisionId = sanitizeId(raw.closedDecisionId);
+  const clearTransition = raw.clearTransition === true;
+  const clearStaleQuestionDelivery = raw.clearStaleQuestionDelivery === true;
+  const clearActiveCardRef = raw.clearActiveCardRef === true;
   return {
     bindingId,
     roomId,
@@ -184,9 +321,98 @@ function parsePersistedEntry(
     intentId,
     kind,
     confirmedProgress,
+    ...(advanceWatermarkSeq !== undefined ? { advanceWatermarkSeq } : {}),
+    ...(clearOutboundProgress ? { clearOutboundProgress: true } : {}),
+    ...(closedDecisionId ? { closedDecisionId } : {}),
+    ...(clearTransition ? { clearTransition: true } : {}),
+    ...(clearStaleQuestionDelivery ? { clearStaleQuestionDelivery: true } : {}),
+    ...(clearActiveCardRef ? { clearActiveCardRef: true } : {}),
     ...(failureReport ? { failureReport } : {}),
     updatedAt,
   };
+}
+
+function sanitizeEntryForDisk(
+  entry: PersistedOutboundIntentEntry,
+): PersistedOutboundIntentEntry | undefined {
+  const bindingId = sanitizeId(entry.bindingId);
+  const roomId = sanitizeId(entry.roomId);
+  if (!bindingId || !roomId) return undefined;
+  const roomEpoch = sanitizeOptionalRoomEpoch(entry.roomEpoch);
+  if (roomEpoch === null) return undefined;
+
+  switch (entry.kind) {
+    case "foreign_watch": {
+      const roomSeq = sanitizeOptionalPositiveInt(entry.roomSeq);
+      if (roomSeq === undefined) return undefined;
+      const observedIntentId = sanitizeId(entry.observedIntentId);
+      const conflictedIntentId = sanitizeId(entry.conflictedIntentId);
+      return {
+        kind: "foreign_watch",
+        bindingId,
+        roomId,
+        roomSeq,
+        ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+        ...(observedIntentId ? { observedIntentId } : {}),
+        ...(conflictedIntentId ? { conflictedIntentId } : {}),
+        updatedAt: entry.updatedAt,
+      };
+    }
+    case "needs_readback": {
+      const roomSeq = sanitizeOptionalPositiveInt(entry.roomSeq);
+      if (roomSeq === undefined) return undefined;
+      const conflictedIntentId = sanitizeId(entry.conflictedIntentId);
+      const ownFallback = sanitizeOwnConflictFallbackForDisk(
+        entry.ownFallback,
+        roomId,
+      );
+      return {
+        kind: "needs_readback",
+        bindingId,
+        roomId,
+        roomSeq,
+        ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+        ...(conflictedIntentId ? { conflictedIntentId } : {}),
+        ...(ownFallback ? { ownFallback } : {}),
+        updatedAt: entry.updatedAt,
+      };
+    }
+    case "zero_post_revoke":
+    case "post_2xx_checkpoint": {
+      const intentId = sanitizeId(entry.intentId);
+      if (!intentId) return undefined;
+      const safeProgress = sanitizeConfirmedProgressForDisk(
+        entry.confirmedProgress,
+      );
+      const safeFailure = sanitizeFailureReportForDisk(entry.failureReport);
+      const advanceWatermarkSeq = sanitizeOptionalPositiveInt(
+        entry.advanceWatermarkSeq,
+      );
+      const closedDecisionId = sanitizeId(entry.closedDecisionId);
+      return {
+        bindingId,
+        roomId,
+        ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+        intentId,
+        kind: entry.kind,
+        confirmedProgress: safeProgress,
+        ...(advanceWatermarkSeq !== undefined ? { advanceWatermarkSeq } : {}),
+        ...(entry.clearOutboundProgress ? { clearOutboundProgress: true } : {}),
+        ...(closedDecisionId ? { closedDecisionId } : {}),
+        ...(entry.clearTransition ? { clearTransition: true } : {}),
+        ...(entry.clearStaleQuestionDelivery
+          ? { clearStaleQuestionDelivery: true }
+          : {}),
+        ...(entry.clearActiveCardRef ? { clearActiveCardRef: true } : {}),
+        ...(safeFailure ? { failureReport: safeFailure } : {}),
+        updatedAt: entry.updatedAt,
+      };
+    }
+    default: {
+      const _exhaustive: never = entry;
+      return _exhaustive;
+    }
+  }
 }
 
 /**
@@ -288,24 +514,26 @@ export function saveOutboundIntentLedgerFile(
       }
     }
 
-    const sanitizedEntries = entries.map((entry) => {
-      const safeProgress = sanitizeConfirmedProgressForDisk(
-        entry.confirmedProgress,
-      );
-      const safeFailure = sanitizeFailureReportForDisk(entry.failureReport);
-      return {
-        bindingId: entry.bindingId,
-        roomId: entry.roomId,
-        ...(entry.roomEpoch !== undefined
-          ? { roomEpoch: entry.roomEpoch }
-          : {}),
-        intentId: entry.intentId,
-        kind: entry.kind,
-        confirmedProgress: safeProgress,
-        ...(safeFailure ? { failureReport: safeFailure } : {}),
-        updatedAt: entry.updatedAt,
-      };
-    });
+    const sanitizedEntries: PersistedOutboundIntentEntry[] = [];
+    for (const entry of entries) {
+      const sanitized = sanitizeEntryForDisk(entry);
+      if (sanitized) {
+        sanitizedEntries.push(sanitized);
+      }
+    }
+    if (sanitizedEntries.length === 0) {
+      try {
+        const stat = lstatSync(filePath);
+        if (!stat.isSymbolicLink()) {
+          rmSync(filePath, { force: true });
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          throw err;
+        }
+      }
+      return;
+    }
 
     const payload = `${JSON.stringify(
       {

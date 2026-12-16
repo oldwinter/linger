@@ -18,6 +18,7 @@ import {
   clearInFlightOutboundProgress,
   commitConditionalRateLimitClear,
   deliverCardChanged,
+  extractActiveCardRef,
   isAbortedSendOutcome,
   isConfirmedNotSentOutcome,
   isPermanentSendRejection,
@@ -32,6 +33,7 @@ import {
   sendCardWithRetry,
   sendTextWithRetry,
   stripActiveCardRef,
+  syncRecoveredActiveCardRefToAdapter,
   type AmbiguousOutboundStage,
   type OutboundDeliveryContext,
   type OutboundEventProgress,
@@ -42,6 +44,7 @@ import {
 import { deliverOutboundTrailingMedia } from "./outbound-delivery-media.js";
 import {
   settleClosedOutboundDecisionCard,
+  settleOwnCardIntentAfterConflict,
   skipPermanentlyRejectedOutboundEvent,
   suspendUncertainOutboundQuestionWal,
 } from "./outbound-delivery-terminal.js";
@@ -57,8 +60,8 @@ import {
 import {
   handleOutboundIntentConflict,
   reconcileForeignIntentWatchForRunner,
-  reportStatusDetailedOrFallback,
-} from "./outbound-intent-ledger.js";
+} from "./outbound-intent-conflict.js";
+import { reportStatusDetailedOrFallback } from "./outbound-intent-ledger.js";
 import {
   attachPendingCardOriginMeta,
   hasAdvancedQuestionDeliveryForCard,
@@ -882,6 +885,13 @@ export async function deliverChannelEvent(
       !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq)
     ) {
       runner.pendingCard = nextPendingCard;
+      if (originalCardStatePatch) {
+        syncRecoveredActiveCardRefToAdapter(
+          runner,
+          nextPendingCard,
+          extractActiveCardRef(originalCardStatePatch),
+        );
+      }
       runner.adapter.syncPendingCard?.(nextPendingCard);
       runner.armedCardProgressKey = cardArmedKey;
     } else {
@@ -973,8 +983,10 @@ export async function deliverChannelEvent(
           : roomCas();
         return {
           writtenCard: atomic.pendingCard,
+          writtenCardRef: extractActiveCardRef(atomic.cardRefPatch),
           clearedStalePreCard: clearStalePreCard,
           clearedStaleQuestionDelivery: clearStaleQuestionDelivery,
+          clearedTransition: deferredWatermark && !hasNewerTransition,
           rateLimitClear,
           cardStepIntent,
           report: {
@@ -1068,6 +1080,11 @@ export async function deliverChannelEvent(
           }
           adapterStatePatch = undefined;
           if (cardAttempt.writtenCard) {
+            syncRecoveredActiveCardRefToAdapter(
+              runner,
+              cardAttempt.writtenCard,
+              cardAttempt.writtenCardRef,
+            );
             await reconcileConcurrentPendingCardChange(
               runner,
               ctx,
@@ -1078,7 +1095,7 @@ export async function deliverChannelEvent(
           ctx.onTipCardPersisted?.();
         } else if (cardRes.reason === "conflict") {
           clearActiveArmedIntent();
-          await handleOutboundIntentConflict(
+          const conflictOutcome = await handleOutboundIntentConflict(
             runner,
             buildConflictDeps(runner, ctx),
             {
@@ -1087,9 +1104,53 @@ export async function deliverChannelEvent(
               roomSeq: event.room_seq,
               roomEpoch: cardAttempt.report.expected_outbound_room_epoch,
               source: "card_persist",
+              ...(cardAttempt.cardStepIntent?.intentId
+                ? {
+                    ownFallback: {
+                      decisionId: nextPendingCard.decisionId,
+                      ...(cardAttempt.clearedTransition
+                        ? { clearTransition: true }
+                        : {}),
+                      ...(cardAttempt.clearedStaleQuestionDelivery
+                        ? { clearStaleQuestionDelivery: true }
+                        : {}),
+                      ...(persistedProgress
+                        ? { confirmedProgress: persistedProgress }
+                        : {}),
+                    },
+                    onOwnIntentDetected: (binding, ownIntent) =>
+                      settleOwnCardIntentAfterConflict(
+                        runner,
+                        event,
+                        ctx,
+                        eventRoomId,
+                        nextPendingCard,
+                        binding,
+                        ownIntent,
+                        {
+                          mode: "card_persist",
+                          deferredWatermark,
+                          roomCas: roomCas(),
+                          nonCardAdapterStatePatch: adapterStatePatch,
+                          persistedProgress,
+                          clearTransition: cardAttempt.clearedTransition,
+                          clearStaleQuestionDelivery:
+                            cardAttempt.clearedStaleQuestionDelivery,
+                          onSettled: (settledProgress) => {
+                            cardPersisted = true;
+                            progress = settledProgress;
+                            adapterStatePatch = undefined;
+                          },
+                        },
+                      ),
+                  }
+                : {}),
             },
           );
-          return false;
+          if (conflictOutcome !== "settled_own_intent") {
+            return false;
+          }
+          ctx.onTipCardPersisted?.();
         } else if (deferredWatermark) {
           if (persistInFlightIntent && progress && getActiveArmedIntent()) {
             recordPost2xxPendingCheckpoint(progress, adapterStatePatch);
@@ -1234,6 +1295,7 @@ export async function deliverChannelEvent(
       : roomCas();
     return {
       writtenCard: atomic.pendingCard,
+      writtenCardRef: extractActiveCardRef(atomic.cardRefPatch),
       clearedSupersededCard: clearSupersededCard,
       clearedStaleQuestionDelivery: clearStaleQuestionDelivery,
       clearedTransition: clearTransition,
@@ -1286,13 +1348,59 @@ export async function deliverChannelEvent(
     clearActiveArmedIntent();
   } else if (postRes.reason === "conflict") {
     clearActiveArmedIntent();
-    await handleOutboundIntentConflict(runner, buildConflictDeps(runner, ctx), {
-      intentId: postAttempt.postStepIntent?.intentId,
-      roomId: eventRoomId,
-      roomSeq: event.room_seq,
-      roomEpoch: postAttempt.report.expected_outbound_room_epoch,
-      source: "post_commit",
-    });
+    const conflictOutcome = await handleOutboundIntentConflict(
+      runner,
+      buildConflictDeps(runner, ctx),
+      {
+        intentId: postAttempt.postStepIntent?.intentId,
+        roomId: eventRoomId,
+        roomSeq: event.room_seq,
+        roomEpoch: postAttempt.report.expected_outbound_room_epoch,
+        source: "post_commit",
+        ...(nextPendingCard && postAttempt.postStepIntent?.intentId
+          ? {
+              ownFallback: {
+                decisionId: nextPendingCard.decisionId,
+                ...(deferredWatermark
+                  ? {
+                      advanceWatermarkSeq: event.room_seq,
+                      clearOutboundProgress: true,
+                    }
+                  : {}),
+                ...(postAttempt.clearedTransition
+                  ? { clearTransition: true }
+                  : {}),
+                ...(postAttempt.clearedStaleQuestionDelivery
+                  ? { clearStaleQuestionDelivery: true }
+                  : {}),
+              },
+              onOwnIntentDetected: (binding, ownIntent) =>
+                settleOwnCardIntentAfterConflict(
+                  runner,
+                  event,
+                  ctx,
+                  eventRoomId,
+                  nextPendingCard,
+                  binding,
+                  ownIntent,
+                  {
+                    mode: "post_commit",
+                    deferredWatermark,
+                    roomCas: roomCas(),
+                    nonCardAdapterStatePatch: adapterStatePatch,
+                    persistedProgress: progress,
+                    clearTransition: postAttempt.clearedTransition,
+                    clearStaleQuestionDelivery:
+                      postAttempt.clearedStaleQuestionDelivery,
+                  },
+                ),
+            }
+          : {}),
+      },
+    );
+    if (conflictOutcome === "settled_own_intent") {
+      return isRunnerActive(runner, eventRoomId);
+    }
     return false;
   } else if (
     deferredWatermark &&
@@ -1352,6 +1460,11 @@ export async function deliverChannelEvent(
       runner.pendingQuestionDelivery = undefined;
     }
     if (postAttempt.writtenCard) {
+      syncRecoveredActiveCardRefToAdapter(
+        runner,
+        postAttempt.writtenCard,
+        postAttempt.writtenCardRef,
+      );
       await reconcileConcurrentPendingCardChange(
         runner,
         ctx,

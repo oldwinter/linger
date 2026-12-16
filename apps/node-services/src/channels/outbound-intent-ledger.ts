@@ -1,26 +1,61 @@
 import { sleep } from "@linger/service-kit";
 import type { JsonLogger } from "@linger/service-kit/node";
 
-import { isRateLimitRuntimeErrorCode, type ChannelAdapter } from "./adapter.js";
+import {
+  applyAuthoritativeBindingReadback,
+  buildOutboundIntentSettlementReport,
+  CONFLICT_READBACK_KEY,
+  extractActiveDbIntentFromBinding,
+  LEDGER_RETRY_DELAY_MS,
+  readAuthoritativeBindingForIntentReconcile,
+  reportStatusDetailedOrFallback,
+  syncAuthoritativeBindingCooldown,
+  type ActiveDbIntentSnapshot,
+  type AuthoritativeBindingReadResult,
+  type AuthoritativeReadbackApplyResult,
+  type ForeignOutboundIntentWatch,
+  type IntentLedgerFlushDeps,
+  type IntentLedgerFlushOptions,
+  type IntentLedgerRunnerTarget,
+  type PendingOutboundIntentSettlement,
+  type PendingOutboundIntentSettlementKind,
+  type PendingOutboundIntentState,
+  type RecordPendingOutboundIntentInput,
+  type SettlePendingIntentsDeps,
+} from "./outbound-intent-ledger-readback.js";
 import {
   loadOutboundIntentLedgerFile,
   saveOutboundIntentLedgerFile,
   type PersistedOutboundIntentEntry,
+  type PersistedOwnConflictFallback,
 } from "./outbound-intent-ledger-store.js";
 import {
-  parseOutboundEventProgress,
-  serializeOutboundEventProgress,
   stripTransientOutboundProgressFields,
   type OutboundEventProgress,
   type OutboundInFlightIntent,
-  type PendingOutboundFailureReport,
 } from "./outbound-progress.js";
-import type {
-  ChannelsTeamHubClient,
-  InternalIMChannelBinding,
-  InternalIMChannelStatusReport,
-  StatusReportOutcome,
-} from "./teamhub-client.js";
+import type { InternalIMChannelBinding } from "./teamhub-client.js";
+
+export {
+  applyAuthoritativeBindingReadback,
+  buildOutboundIntentSettlementReport,
+  extractActiveDbIntentFromBinding,
+  readAuthoritativeBindingForIntentReconcile,
+  reportStatusDetailedOrFallback,
+  syncAuthoritativeBindingCooldown,
+  type ActiveDbIntentSnapshot,
+  type AuthoritativeBindingReadResult,
+  type AuthoritativeReadbackApplyResult,
+  type ForeignOutboundIntentWatch,
+  type IntentLedgerFlushDeps,
+  type IntentLedgerFlushOptions,
+  type IntentLedgerRunnerTarget,
+  type PendingOutboundIntentSettlement,
+  type PendingOutboundIntentSettlementKind,
+  type PendingOutboundIntentState,
+  type RecordPendingOutboundIntentInput,
+  type SettlePendingIntentsDeps,
+};
 
 const MAX_LEDGER_BINDINGS = 10_000;
 const MAX_INTENTS_PER_BINDING = 8;
@@ -28,366 +63,8 @@ const DEFAULT_FLUSH_MAX_ATTEMPTS = 3;
 const DEFAULT_FLUSH_RETRY_BASE_MS = 50;
 const DEFAULT_FLUSH_MAX_TOTAL_MS = 2_500;
 const DEFAULT_FLUSH_ATTEMPT_TIMEOUT_MS = 1_500;
-const DEFAULT_READBACK_TIMEOUT_MS = 2_500;
-const LEDGER_RETRY_DELAY_MS = 250;
 const MAX_FOREIGN_INTENT_WATCH_POLL_MS = 2_000;
 const FOREIGN_INTENT_WATCH_KEY = "__foreign_intent_watch__";
-const CONFLICT_READBACK_KEY = "__conflict_readback__";
-
-export type PendingOutboundIntentSettlementKind =
-  | "zero_post_revoke"
-  | "post_2xx_checkpoint";
-
-export type PendingOutboundIntentState =
-  | "pending_write"
-  | "needs_readback"
-  | "foreign_intent_watch";
-
-export interface ForeignOutboundIntentWatch {
-  readonly intentId?: string | undefined;
-  readonly conflictedIntentId?: string | undefined;
-  readonly roomId: string;
-  readonly roomSeq: number;
-  readonly roomEpoch?: number | undefined;
-  readonly pendingReadback?: boolean | undefined;
-}
-
-export interface PendingOutboundIntentSettlement {
-  readonly kind: PendingOutboundIntentSettlementKind;
-  readonly state: PendingOutboundIntentState;
-  readonly bindingId: string;
-  readonly intentId: string;
-  readonly foreignIntentId?: string | undefined;
-  readonly roomId: string;
-  readonly roomSeq: number;
-  readonly roomEpoch: number | undefined;
-  readonly confirmedProgress: OutboundEventProgress;
-  readonly adapterStatePatch?: Record<string, unknown>;
-  readonly failureReport?: PendingOutboundFailureReport;
-  readonly watchPolls?: number | undefined;
-  readonly updatedAt: number;
-}
-
-export interface RecordPendingOutboundIntentInput {
-  readonly kind: PendingOutboundIntentSettlementKind;
-  readonly bindingId: string;
-  readonly intentId: string;
-  readonly roomId: string;
-  readonly roomSeq: number;
-  readonly roomEpoch: number | undefined;
-  readonly confirmedProgress: OutboundEventProgress;
-  readonly adapterStatePatch?: Record<string, unknown>;
-  readonly failureReport?: PendingOutboundFailureReport;
-}
-
-export interface IntentLedgerFlushOptions {
-  readonly maxAttempts?: number;
-  readonly retryBaseMs?: number;
-  readonly maxTotalMs?: number;
-  readonly perAttemptTimeoutMs?: number;
-}
-
-export interface IntentLedgerFlushDeps {
-  readonly teamHub: Pick<
-    ChannelsTeamHubClient,
-    "reportStatus" | "reportStatusDetailed"
-  >;
-  readonly logger: JsonLogger;
-  readonly isRevoked?: (bindingId: string) => boolean;
-}
-
-export interface IntentLedgerRunnerTarget {
-  readonly bindingId: string;
-  readonly adapter?: Pick<ChannelAdapter, "syncRateLimitUntil" | "canSend">;
-  roomId: string | undefined;
-  persistedOutboundRoomId?: string | undefined;
-  outboundRoomEpoch?: number | undefined;
-  outboundRoomEpochConfirmed?: boolean | undefined;
-  outboundSeq: number;
-  outboundProgress?: OutboundEventProgress | undefined;
-  armedCardProgressKey?: string | undefined;
-  foreignIntentWatch?: ForeignOutboundIntentWatch | undefined;
-  activeOutboundRateLimitErrorCode?: string | undefined;
-  activeOutboundRateLimitCooldownUntil?: string | undefined;
-  outboundRateLimitGeneration?: number | undefined;
-}
-
-export interface SettlePendingIntentsDeps {
-  readonly teamHub: Pick<
-    ChannelsTeamHubClient,
-    | "reportStatus"
-    | "reportStatusDetailed"
-    | "listEnabledBindings"
-    | "listEnabledBindingsSnapshot"
-  >;
-  readonly logger: JsonLogger;
-  readonly isRevoked?: (bindingId: string) => boolean;
-  readonly scheduleRetry?: (delayMs: number) => void;
-  readonly reconcileBestEffort?: () => void;
-  readonly onFailureReportCommitted?: (
-    failure: PendingOutboundFailureReport,
-  ) => void;
-}
-
-export type AuthoritativeBindingReadResult =
-  | { readonly status: "found"; readonly binding: InternalIMChannelBinding }
-  | { readonly status: "missing" }
-  | { readonly status: "error" };
-
-export interface AuthoritativeReadbackApplyResult {
-  readonly roomChanged: boolean;
-  readonly safeToContinue: boolean;
-  readonly foreignIntentDetected: boolean;
-  readonly foreignIntent?: OutboundInFlightIntent | undefined;
-  readonly syncedCooldownUntilMs?: number | undefined;
-}
-
-/**
- * Calls `reportStatusDetailed` when supported, falling back to `reportStatus`
- * without ever misclassifying a failed write as a 409 conflict.
- */
-export async function reportStatusDetailedOrFallback(
-  teamHub: Pick<ChannelsTeamHubClient, "reportStatus" | "reportStatusDetailed">,
-  bindingId: string,
-  report: InternalIMChannelStatusReport,
-  signal?: AbortSignal,
-): Promise<StatusReportOutcome> {
-  try {
-    if (teamHub.reportStatusDetailed) {
-      return await teamHub.reportStatusDetailed(bindingId, report, signal);
-    }
-    const ok = await teamHub.reportStatus(bindingId, report);
-    return ok ? { ok: true } : { ok: false, reason: "uncertain", status: 0 };
-  } catch {
-    return { ok: false, reason: "uncertain", status: 0 };
-  }
-}
-
-/**
- * Builds an exact `expected_outbound_intent_id` + room/epoch CAS report for
- * clearing an armed `inFlightIntent` back to clean `confirmedProgress`.
- */
-export function buildOutboundIntentSettlementReport(
-  entry: Pick<
-    PendingOutboundIntentSettlement,
-    | "intentId"
-    | "roomId"
-    | "roomEpoch"
-    | "confirmedProgress"
-    | "adapterStatePatch"
-    | "failureReport"
-  >,
-): InternalIMChannelStatusReport {
-  const cleanProgress = stripTransientOutboundProgressFields(
-    entry.confirmedProgress,
-  );
-  return {
-    outbound_room_id: entry.roomId,
-    expected_outbound_room_id: entry.roomId,
-    ...(entry.roomEpoch !== undefined
-      ? { expected_outbound_room_epoch: entry.roomEpoch }
-      : {}),
-    expected_outbound_intent_id: entry.intentId,
-    ...(entry.failureReport?.runtimeStatus
-      ? { runtime_status: entry.failureReport.runtimeStatus }
-      : {}),
-    ...(entry.failureReport?.errorCode
-      ? { runtime_error_code: entry.failureReport.errorCode }
-      : {}),
-    ...(entry.failureReport?.cooldownUntil
-      ? { cooldown_until: entry.failureReport.cooldownUntil }
-      : {}),
-    adapter_state_patch: {
-      ...entry.adapterStatePatch,
-      outbound_progress: serializeOutboundEventProgress(cleanProgress),
-    },
-  };
-}
-
-/**
- * Reads the authoritative enabled binding snapshot from TeamHub to reconcile
- * local outbound intent state after an HTTP 409 CAS conflict or while watching
- * a foreign writer's active intent.
- */
-export async function readAuthoritativeBindingForIntentReconcile(
-  teamHub: Pick<
-    ChannelsTeamHubClient,
-    "listEnabledBindings" | "listEnabledBindingsSnapshot"
-  >,
-  bindingId: string,
-  signal?: AbortSignal,
-): Promise<AuthoritativeBindingReadResult> {
-  const effectiveSignal =
-    signal ?? AbortSignal.timeout(DEFAULT_READBACK_TIMEOUT_MS);
-  try {
-    const bindings = teamHub.listEnabledBindingsSnapshot
-      ? (await teamHub.listEnabledBindingsSnapshot(effectiveSignal))?.bindings
-      : await teamHub.listEnabledBindings(effectiveSignal);
-    if (!bindings) {
-      return { status: "error" };
-    }
-    const found = bindings.find((b) => b.id === bindingId && b.enabled);
-    return found ? { status: "found", binding: found } : { status: "missing" };
-  } catch {
-    return { status: "error" };
-  }
-}
-
-/**
- * Synchronizes an authoritative rate-limit cooldown snapshot from TeamHub onto
- * both the runner's tracking fields and the underlying adapter cooldown gate.
- */
-export function syncAuthoritativeBindingCooldown(
-  runner: IntentLedgerRunnerTarget,
-  binding: InternalIMChannelBinding,
-): number | undefined {
-  if (
-    binding.runtime_status !== "cooldown" ||
-    !isRateLimitRuntimeErrorCode(binding.runtime_error_code) ||
-    typeof binding.cooldown_until !== "string" ||
-    !binding.cooldown_until.trim()
-  ) {
-    return undefined;
-  }
-  const untilMs = Date.parse(binding.cooldown_until.trim());
-  if (!Number.isFinite(untilMs)) {
-    return undefined;
-  }
-  const canonicalUntil = new Date(untilMs).toISOString();
-  const existingMs = runner.activeOutboundRateLimitCooldownUntil
-    ? Date.parse(runner.activeOutboundRateLimitCooldownUntil)
-    : Number.NaN;
-  if (
-    !Number.isFinite(existingMs) ||
-    untilMs > existingMs ||
-    runner.activeOutboundRateLimitErrorCode !== binding.runtime_error_code
-  ) {
-    runner.activeOutboundRateLimitErrorCode = binding.runtime_error_code;
-    runner.activeOutboundRateLimitCooldownUntil = canonicalUntil;
-    runner.outboundRateLimitGeneration =
-      (runner.outboundRateLimitGeneration ?? 0) + 1;
-  }
-  runner.adapter?.syncRateLimitUntil?.(untilMs);
-  return untilMs;
-}
-
-/**
- * Applies an authoritative TeamHub binding snapshot onto a runner after a 409
- * intent CAS conflict or during read-only foreign-intent polling. Never copies
- * a foreign writer's live `inFlightIntent` onto `runner.outboundProgress` where
- * local ambiguous-promotion could wipe it with its own CAS; instead transitions
- * the runner into read-only foreign-intent watch until the owner clears it.
- */
-export function applyAuthoritativeBindingReadback(
-  runner: IntentLedgerRunnerTarget,
-  binding: InternalIMChannelBinding,
-  options?: {
-    readonly conflictedIntentId?: string | undefined;
-  },
-): AuthoritativeReadbackApplyResult {
-  const dbRoomId = binding.another_me_room_id || binding.outbound_room_id;
-  const dbEpoch =
-    typeof binding.outbound_room_epoch === "number" &&
-    Number.isSafeInteger(binding.outbound_room_epoch) &&
-    binding.outbound_room_epoch >= 0
-      ? binding.outbound_room_epoch
-      : undefined;
-  const roomChanged = Boolean(
-    (dbRoomId && runner.roomId && dbRoomId !== runner.roomId) ||
-    (dbEpoch !== undefined &&
-      runner.outboundRoomEpoch !== undefined &&
-      dbEpoch > runner.outboundRoomEpoch),
-  );
-  if (roomChanged) {
-    runner.foreignIntentWatch = undefined;
-    if (
-      runner.outboundProgress?.checkpointPersistPending ||
-      runner.outboundProgress?.inFlightIntent
-    ) {
-      runner.outboundProgress = undefined;
-      runner.armedCardProgressKey = undefined;
-    }
-    return {
-      roomChanged: true,
-      safeToContinue: false,
-      foreignIntentDetected: false,
-    };
-  }
-
-  const dbProgress = parseOutboundEventProgress(
-    binding.adapter_state?.outbound_progress,
-  );
-  const matchingDbProgress =
-    dbProgress && (!runner.roomId || dbProgress.roomId === runner.roomId)
-      ? dbProgress
-      : undefined;
-
-  if (
-    (!runner.roomId ||
-      !binding.outbound_room_id ||
-      binding.outbound_room_id === runner.roomId) &&
-    binding.outbound_room_seq > runner.outboundSeq
-  ) {
-    runner.outboundSeq = binding.outbound_room_seq;
-  }
-
-  const activeDbProgress =
-    matchingDbProgress && matchingDbProgress.roomSeq > runner.outboundSeq
-      ? matchingDbProgress
-      : undefined;
-
-  const syncedCooldownUntilMs = syncAuthoritativeBindingCooldown(
-    runner,
-    binding,
-  );
-
-  if (activeDbProgress?.ambiguousDelivery) {
-    runner.foreignIntentWatch = undefined;
-    runner.outboundProgress = activeDbProgress;
-    return {
-      roomChanged: false,
-      safeToContinue: false,
-      foreignIntentDetected: false,
-      ...(syncedCooldownUntilMs !== undefined ? { syncedCooldownUntilMs } : {}),
-    };
-  }
-
-  if (activeDbProgress?.inFlightIntent) {
-    const foreignIntent = activeDbProgress.inFlightIntent;
-    runner.outboundProgress = undefined;
-    runner.armedCardProgressKey = undefined;
-    runner.foreignIntentWatch = {
-      ...(foreignIntent.intentId ? { intentId: foreignIntent.intentId } : {}),
-      ...(options?.conflictedIntentId
-        ? { conflictedIntentId: options.conflictedIntentId }
-        : {}),
-      roomId: foreignIntent.roomId,
-      roomSeq: foreignIntent.roomSeq,
-      ...(dbEpoch !== undefined ? { roomEpoch: dbEpoch } : {}),
-    };
-    return {
-      roomChanged: false,
-      safeToContinue: false,
-      foreignIntentDetected: true,
-      foreignIntent,
-      ...(syncedCooldownUntilMs !== undefined ? { syncedCooldownUntilMs } : {}),
-    };
-  }
-
-  runner.foreignIntentWatch = undefined;
-  runner.outboundProgress = activeDbProgress;
-  if (!activeDbProgress) {
-    runner.armedCardProgressKey = undefined;
-  }
-  const cooldownBlocksContinue =
-    syncedCooldownUntilMs !== undefined && syncedCooldownUntilMs > Date.now();
-  return {
-    roomChanged: false,
-    safeToContinue: !cooldownBlocksContinue,
-    foreignIntentDetected: false,
-    ...(syncedCooldownUntilMs !== undefined ? { syncedCooldownUntilMs } : {}),
-  };
-}
 
 /**
  * Supervisor-level cross-runner ledger of pending `inFlightIntent` revocations
@@ -426,6 +103,25 @@ export class OutboundIntentRecoveryLedger {
   }
 
   recordPending(input: RecordPendingOutboundIntentInput): void {
+    this.#recordPendingInternal(input, false);
+  }
+
+  /**
+   * Promotes an intent whose HTTP 409 authoritative read-back PROVED TeamHub
+   * still holds this process's own `intentId` (e.g. concurrent decision close
+   * rejecting card metadata) into a clean no-card `pending_write` entry so
+   * transient 503 retries and cold restarts settle our own `intentId` safely.
+   */
+  promoteOwnConflictToPendingWrite(
+    input: RecordPendingOutboundIntentInput,
+  ): void {
+    this.#recordPendingInternal(input, true);
+  }
+
+  #recordPendingInternal(
+    input: RecordPendingOutboundIntentInput,
+    allowReplaceOwnNeedsReadback: boolean,
+  ): void {
     const bindingId = input.bindingId.trim();
     const intentId = input.intentId.trim();
     if (!bindingId || !intentId) return;
@@ -444,8 +140,9 @@ export class OutboundIntentRecoveryLedger {
       this.#byBinding.set(bindingId, perBinding);
     }
     const existing = perBinding.get(intentId);
-    if (existing?.state === "needs_readback") {
-      // Once 409 conflicted, NEVER revert this intentId back to pending_write.
+    if (existing?.state === "needs_readback" && !allowReplaceOwnNeedsReadback) {
+      // Once 409 conflicted, NEVER revert this intentId back to pending_write
+      // without authoritative read-back proving DB still holds our own intentId.
       return;
     }
     const entry: PendingOutboundIntentSettlement = {
@@ -462,6 +159,18 @@ export class OutboundIntentRecoveryLedger {
       ...(input.adapterStatePatch
         ? { adapterStatePatch: input.adapterStatePatch }
         : {}),
+      ...(input.advanceWatermarkSeq !== undefined
+        ? { advanceWatermarkSeq: input.advanceWatermarkSeq }
+        : {}),
+      ...(input.clearOutboundProgress ? { clearOutboundProgress: true } : {}),
+      ...(input.closedDecisionId
+        ? { closedDecisionId: input.closedDecisionId }
+        : {}),
+      ...(input.clearTransition ? { clearTransition: true } : {}),
+      ...(input.clearStaleQuestionDelivery
+        ? { clearStaleQuestionDelivery: true }
+        : {}),
+      ...(input.clearActiveCardRef ? { clearActiveCardRef: true } : {}),
       ...(input.failureReport ? { failureReport: input.failureReport } : {}),
       updatedAt: Date.now(),
     };
@@ -481,6 +190,7 @@ export class OutboundIntentRecoveryLedger {
     readonly roomId: string;
     readonly roomSeq: number;
     readonly roomEpoch: number | undefined;
+    readonly ownFallback?: PersistedOwnConflictFallback | undefined;
   }): void {
     const bindingId = params.bindingId.trim();
     const intentId = params.intentId?.trim() || CONFLICT_READBACK_KEY;
@@ -512,6 +222,7 @@ export class OutboundIntentRecoveryLedger {
         perBinding.delete(key);
       }
     }
+    const ownFallback = params.ownFallback ?? existing?.ownFallback;
     perBinding.set(intentId, {
       kind: existing?.kind ?? "zero_post_revoke",
       state: "needs_readback",
@@ -521,16 +232,18 @@ export class OutboundIntentRecoveryLedger {
       roomSeq: params.roomSeq,
       roomEpoch: params.roomEpoch,
       confirmedProgress: placeholderProgress,
+      ...(ownFallback ? { ownFallback } : {}),
       updatedAt: Date.now(),
     });
     this.persistSnapshot();
   }
 
   /**
-   * Transitions `bindingId` into read-only foreign-intent watch, clearing any
+   * Transitions `bindingId` into read-only foreign-intent watch, replacing any
    * superseded local `pending_write` / `needs_readback` entries for this
-   * binding (and removing them from disk) so zero writes or CAS clears occur
-   * until the foreign writer's intent settles in TeamHub.
+   * binding and atomically persisting the read-only watch to disk so cold
+   * restarts keep watching `foreignIntentId` without ever promoting it to
+   * `ambiguousDelivery`.
    */
   markForeignIntentWatch(params: {
     readonly bindingId: string;
@@ -545,7 +258,10 @@ export class OutboundIntentRecoveryLedger {
     const existing = this.getForeignIntentWatch(bindingId);
     const foreignIntentId = params.foreignIntentId?.trim() || undefined;
     const watchPolls =
-      existing && existing.foreignIntentId === foreignIntentId
+      existing &&
+      existing.foreignIntentId === foreignIntentId &&
+      existing.roomId === params.roomId &&
+      existing.roomEpoch === params.roomEpoch
         ? (existing.watchPolls ?? 0) + 1
         : 0;
     const perBinding = new Map<string, PendingOutboundIntentSettlement>();
@@ -582,10 +298,173 @@ export class OutboundIntentRecoveryLedger {
     );
   }
 
+  /**
+   * Returns true when `bindingId` is either actively watching a foreign
+   * writer's intent or awaiting authoritative read-back after an HTTP 409.
+   */
+  isReadOnlyWatching(bindingId: string): boolean {
+    const perBinding = this.#byBinding.get(bindingId);
+    if (!perBinding) return false;
+    for (const entry of perBinding.values()) {
+      if (
+        entry.state === "foreign_intent_watch" ||
+        entry.state === "needs_readback"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   getForeignIntentWatch(
     bindingId: string,
   ): PendingOutboundIntentSettlement | undefined {
     return this.#byBinding.get(bindingId)?.get(FOREIGN_INTENT_WATCH_KEY);
+  }
+
+  /**
+   * Returns the active read-only `foreign_intent_watch` entry (if present), or
+   * otherwise the pending `needs_readback` entry for `bindingId`.
+   */
+  getReadOnlyWatchOrPendingReadback(
+    bindingId: string,
+  ): PendingOutboundIntentSettlement | undefined {
+    const perBinding = this.#byBinding.get(bindingId);
+    if (!perBinding) return undefined;
+    const watch = perBinding.get(FOREIGN_INTENT_WATCH_KEY);
+    if (watch) return watch;
+    for (const entry of perBinding.values()) {
+      if (entry.state === "needs_readback") return entry;
+    }
+    return undefined;
+  }
+
+  /**
+   * Clears a read-only watch entry ONLY when it strictly belongs to an older
+   * room/epoch than `(newRoomId, newRoomEpoch)`, preserving any watch already
+   * scoped to the destination room/epoch.
+   */
+  clearReadOnlyWatchForOlderRoomEpoch(
+    bindingId: string,
+    newRoomId: string | undefined,
+    newRoomEpoch: number | undefined,
+  ): void {
+    const watch = this.getForeignIntentWatch(bindingId);
+    if (!watch) return;
+    const belongsToOlderRoom = Boolean(newRoomId && watch.roomId !== newRoomId);
+    const belongsToOlderEpoch =
+      newRoomEpoch !== undefined &&
+      watch.roomEpoch !== undefined &&
+      watch.roomEpoch < newRoomEpoch;
+    if (belongsToOlderRoom || belongsToOlderEpoch) {
+      this.clearBinding(bindingId);
+    }
+  }
+
+  /**
+   * Reconciles a freshly fetched TeamHub binding snapshot against ledger state
+   * BEFORE hydrating a newly started runner (including after cold restart or
+   * old-epoch pre-flush 409). Isolates any foreign live `inFlightIntent` into
+   * a persisted `foreign_watch` so startup hydration NEVER copies a foreign
+   * intent into `runner.outboundProgress` where it could be marked ambiguous.
+   */
+  reconcileStartupBindingSnapshot(
+    binding: InternalIMChannelBinding,
+  ): PendingOutboundIntentSettlement | undefined {
+    const bindingId = binding.id;
+    const entries = this.getPendingForBinding(bindingId);
+    if (entries.length === 0) {
+      return undefined;
+    }
+    const { dbEpoch, activeIntent } = extractActiveDbIntentFromBinding(binding);
+    const existingWatch = this.getForeignIntentWatch(bindingId);
+    if (existingWatch) {
+      if (activeIntent) {
+        const needsRefresh =
+          existingWatch.roomId !== activeIntent.roomId ||
+          existingWatch.roomSeq !== activeIntent.roomSeq ||
+          existingWatch.roomEpoch !== dbEpoch ||
+          existingWatch.foreignIntentId !== activeIntent.intentId;
+        if (needsRefresh) {
+          this.markForeignIntentWatch({
+            bindingId,
+            foreignIntentId: activeIntent.intentId,
+            conflictedIntentId:
+              existingWatch.intentId !== FOREIGN_INTENT_WATCH_KEY
+                ? existingWatch.intentId
+                : undefined,
+            roomId: activeIntent.roomId,
+            roomSeq: activeIntent.roomSeq,
+            roomEpoch: dbEpoch,
+          });
+        }
+        return this.getForeignIntentWatch(bindingId);
+      }
+      return existingWatch;
+    }
+
+    const readbackEntry = entries.find((e) => e.state === "needs_readback");
+    if (readbackEntry) {
+      if (activeIntent) {
+        const isOwnReadbackIntent = Boolean(
+          readbackEntry.intentId !== CONFLICT_READBACK_KEY &&
+          activeIntent.intentId === readbackEntry.intentId &&
+          activeIntent.roomId === readbackEntry.roomId &&
+          (readbackEntry.roomEpoch === undefined ||
+            dbEpoch === undefined ||
+            dbEpoch === readbackEntry.roomEpoch),
+        );
+        if (!isOwnReadbackIntent) {
+          this.markForeignIntentWatch({
+            bindingId,
+            foreignIntentId: activeIntent.intentId,
+            conflictedIntentId:
+              readbackEntry.intentId !== CONFLICT_READBACK_KEY
+                ? readbackEntry.intentId
+                : undefined,
+            roomId: activeIntent.roomId,
+            roomSeq: activeIntent.roomSeq,
+            roomEpoch: dbEpoch,
+          });
+          return this.getForeignIntentWatch(bindingId);
+        }
+      }
+      return readbackEntry;
+    }
+
+    if (activeIntent) {
+      const ownedMatch = entries.some(
+        (e) =>
+          e.state === "pending_write" &&
+          e.roomId === activeIntent.roomId &&
+          (e.roomEpoch === undefined ||
+            dbEpoch === undefined ||
+            e.roomEpoch === dbEpoch) &&
+          e.intentId === activeIntent.intentId,
+      );
+      if (!ownedMatch) {
+        const olderEpochOrRoomEntry = entries.find(
+          (e) =>
+            e.state === "pending_write" &&
+            (e.roomId !== activeIntent.roomId ||
+              (e.roomEpoch !== undefined &&
+                dbEpoch !== undefined &&
+                dbEpoch > e.roomEpoch)),
+        );
+        if (olderEpochOrRoomEntry) {
+          this.markForeignIntentWatch({
+            bindingId,
+            foreignIntentId: activeIntent.intentId,
+            conflictedIntentId: olderEpochOrRoomEntry.intentId,
+            roomId: activeIntent.roomId,
+            roomSeq: activeIntent.roomSeq,
+            roomEpoch: dbEpoch,
+          });
+          return this.getForeignIntentWatch(bindingId);
+        }
+      }
+    }
+    return undefined;
   }
 
   nextForeignIntentWatchDelayMs(bindingId: string): number {
@@ -637,15 +516,51 @@ export class OutboundIntentRecoveryLedger {
   }
 
   /**
-   * Atomically flushes all current `pending_write` entries to the configured
-   * local handoff file (or deletes the file when 0 pending writes remain).
+   * Atomically flushes all unsettled entries (`pending_write`, `foreign_watch`,
+   * and `needs_readback`) to the configured credential-free local handoff file
+   * (or deletes the file when 0 unsettled entries remain).
    */
   persistSnapshot(): void {
     if (!this.#persistPath) return;
     const entries: PersistedOutboundIntentEntry[] = [];
     for (const perBinding of this.#byBinding.values()) {
       for (const entry of perBinding.values()) {
-        if (entry.state !== "pending_write") continue;
+        if (entry.state === "foreign_intent_watch") {
+          entries.push({
+            kind: "foreign_watch",
+            bindingId: entry.bindingId,
+            roomId: entry.roomId,
+            roomSeq: entry.roomSeq,
+            ...(entry.roomEpoch !== undefined
+              ? { roomEpoch: entry.roomEpoch }
+              : {}),
+            ...(entry.foreignIntentId
+              ? { observedIntentId: entry.foreignIntentId }
+              : {}),
+            ...(entry.intentId !== FOREIGN_INTENT_WATCH_KEY
+              ? { conflictedIntentId: entry.intentId }
+              : {}),
+            updatedAt: entry.updatedAt,
+          });
+          continue;
+        }
+        if (entry.state === "needs_readback") {
+          entries.push({
+            kind: "needs_readback",
+            bindingId: entry.bindingId,
+            roomId: entry.roomId,
+            roomSeq: entry.roomSeq,
+            ...(entry.roomEpoch !== undefined
+              ? { roomEpoch: entry.roomEpoch }
+              : {}),
+            ...(entry.intentId !== CONFLICT_READBACK_KEY
+              ? { conflictedIntentId: entry.intentId }
+              : {}),
+            ...(entry.ownFallback ? { ownFallback: entry.ownFallback } : {}),
+            updatedAt: entry.updatedAt,
+          });
+          continue;
+        }
         entries.push({
           bindingId: entry.bindingId,
           roomId: entry.roomId,
@@ -655,6 +570,20 @@ export class OutboundIntentRecoveryLedger {
           intentId: entry.intentId,
           kind: entry.kind,
           confirmedProgress: entry.confirmedProgress,
+          ...(entry.advanceWatermarkSeq !== undefined
+            ? { advanceWatermarkSeq: entry.advanceWatermarkSeq }
+            : {}),
+          ...(entry.clearOutboundProgress
+            ? { clearOutboundProgress: true }
+            : {}),
+          ...(entry.closedDecisionId
+            ? { closedDecisionId: entry.closedDecisionId }
+            : {}),
+          ...(entry.clearTransition ? { clearTransition: true } : {}),
+          ...(entry.clearStaleQuestionDelivery
+            ? { clearStaleQuestionDelivery: true }
+            : {}),
+          ...(entry.clearActiveCardRef ? { clearActiveCardRef: true } : {}),
           ...(entry.failureReport
             ? { failureReport: entry.failureReport }
             : {}),
@@ -766,12 +695,39 @@ export class OutboundIntentRecoveryLedger {
 
     for (const entry of entries) {
       if (
-        entry.state !== "foreign_intent_watch" &&
+        entry.state === "pending_write" &&
         runner.outboundRoomEpochConfirmed === true &&
         entry.roomEpoch !== undefined &&
         runner.outboundRoomEpoch !== undefined &&
         runner.outboundRoomEpoch > entry.roomEpoch
       ) {
+        const newerEpochIntent =
+          runner.outboundProgress && !runner.outboundProgress.ambiguousDelivery
+            ? runner.outboundProgress.inFlightIntent
+            : undefined;
+        if (newerEpochIntent) {
+          this.markForeignIntentWatch({
+            bindingId,
+            foreignIntentId: newerEpochIntent.intentId,
+            conflictedIntentId: entry.intentId,
+            roomId: newerEpochIntent.roomId,
+            roomSeq: newerEpochIntent.roomSeq,
+            roomEpoch: runner.outboundRoomEpoch,
+          });
+          runner.outboundProgress = undefined;
+          runner.armedCardProgressKey = undefined;
+          runner.foreignIntentWatch = {
+            ...(newerEpochIntent.intentId
+              ? { intentId: newerEpochIntent.intentId }
+              : {}),
+            conflictedIntentId: entry.intentId,
+            roomId: newerEpochIntent.roomId,
+            roomSeq: newerEpochIntent.roomSeq,
+            roomEpoch: runner.outboundRoomEpoch,
+          };
+          deps.scheduleRetry?.(this.nextForeignIntentWatchDelayMs(bindingId));
+          return false;
+        }
         this.clearIntent(bindingId, entry.intentId);
         continue;
       }
@@ -790,10 +746,18 @@ export class OutboundIntentRecoveryLedger {
             runner.roomId === entry.roomId &&
             (entry.roomEpoch === undefined ||
               runner.outboundRoomEpoch === undefined ||
-              runner.outboundRoomEpoch === entry.roomEpoch) &&
-            runner.outboundSeq < entry.roomSeq
+              runner.outboundRoomEpoch === entry.roomEpoch)
           ) {
-            runner.outboundProgress = entry.confirmedProgress;
+            if (entry.clearOutboundProgress) {
+              const targetSeq = entry.advanceWatermarkSeq ?? entry.roomSeq;
+              if (targetSeq > runner.outboundSeq) {
+                runner.outboundSeq = targetSeq;
+              }
+              runner.outboundProgress = undefined;
+              runner.armedCardProgressKey = undefined;
+            } else if (runner.outboundSeq < entry.roomSeq) {
+              runner.outboundProgress = entry.confirmedProgress;
+            }
           }
           if (entry.failureReport) {
             deps.onFailureReportCommitted?.(entry.failureReport);
@@ -837,8 +801,9 @@ export class OutboundIntentRecoveryLedger {
         });
       }
 
-      // `needs_readback` / `foreign_intent_watch`: zero further writes;
-      // verify authoritative TeamHub state read-only until any foreign intent clears.
+      // `needs_readback` / `foreign_intent_watch`: verify authoritative TeamHub
+      // state read-only; isolate foreign intents (`tok2 !== tok1`) into
+      // persisted read-only watch and settle confirmed own `tok1` intents.
       const readRes = await readAuthoritativeBindingForIntentReconcile(
         deps.teamHub,
         bindingId,
@@ -858,15 +823,67 @@ export class OutboundIntentRecoveryLedger {
         entry.intentId === CONFLICT_READBACK_KEY
           ? undefined
           : entry.intentId;
+      const ownedIntentIds = new Set<string>();
+      for (const item of this.getPendingForBinding(bindingId)) {
+        if (item.state === "pending_write") {
+          ownedIntentIds.add(item.intentId);
+        }
+      }
       const applied = applyAuthoritativeBindingReadback(
         runner,
         readRes.binding,
-        { conflictedIntentId },
+        {
+          conflictedIntentId,
+          conflictedRoomId: entry.roomId,
+          conflictedRoomEpoch: entry.roomEpoch,
+          ownedIntentIds,
+        },
       );
       if (applied.roomChanged) {
+        if (applied.foreignIntentDetected) {
+          this.markForeignIntentWatch({
+            bindingId,
+            foreignIntentId: applied.foreignIntent?.intentId,
+            conflictedIntentId,
+            roomId: applied.foreignIntent?.roomId ?? entry.roomId,
+            roomSeq: applied.foreignIntent?.roomSeq ?? entry.roomSeq,
+            roomEpoch:
+              applied.foreignRoomEpoch ??
+              runner.foreignIntentWatch?.roomEpoch ??
+              entry.roomEpoch,
+          });
+          const pollDelayMs = this.nextForeignIntentWatchDelayMs(bindingId);
+          deps.logger.log("warn", "channels.outbound_foreign_intent_watch", {
+            binding_id: bindingId,
+            ...(conflictedIntentId
+              ? { conflicted_intent_id: conflictedIntentId }
+              : {}),
+            ...(applied.foreignIntent?.intentId
+              ? { foreign_intent_id: applied.foreignIntent.intentId }
+              : {}),
+            room_seq: applied.foreignIntent?.roomSeq ?? entry.roomSeq,
+            next_poll_ms: pollDelayMs,
+          });
+          deps.reconcileBestEffort?.();
+          deps.scheduleRetry?.(pollDelayMs);
+          return false;
+        }
         this.clearBinding(bindingId);
         deps.reconcileBestEffort?.();
         return false;
+      }
+      if (applied.ownConflictedIntentDetected && applied.ownIntent) {
+        const settledOwn = await this.#settleOwnConflictedIntentFromReadback(
+          runner,
+          entry,
+          applied.ownIntent,
+          readRes.binding,
+          deps,
+        );
+        if (!settledOwn) {
+          return false;
+        }
+        continue;
       }
       if (applied.foreignIntentDetected) {
         this.markForeignIntentWatch({
@@ -875,7 +892,10 @@ export class OutboundIntentRecoveryLedger {
           conflictedIntentId,
           roomId: applied.foreignIntent?.roomId ?? entry.roomId,
           roomSeq: applied.foreignIntent?.roomSeq ?? entry.roomSeq,
-          roomEpoch: runner.foreignIntentWatch?.roomEpoch ?? entry.roomEpoch,
+          roomEpoch:
+            applied.foreignRoomEpoch ??
+            runner.foreignIntentWatch?.roomEpoch ??
+            entry.roomEpoch,
         });
         const pollDelayMs = this.nextForeignIntentWatchDelayMs(bindingId);
         deps.logger.log("warn", "channels.outbound_foreign_intent_watch", {
@@ -916,6 +936,124 @@ export class OutboundIntentRecoveryLedger {
     return !this.hasPendingForBinding(bindingId);
   }
 
+  async #settleOwnConflictedIntentFromReadback(
+    runner: IntentLedgerRunnerTarget,
+    entry: PendingOutboundIntentSettlement,
+    ownIntent: OutboundInFlightIntent,
+    binding: InternalIMChannelBinding,
+    deps: SettlePendingIntentsDeps,
+  ): Promise<boolean> {
+    const bindingId = runner.bindingId;
+    const ownIntentId = ownIntent.intentId?.trim();
+    if (!ownIntentId) {
+      deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+      return false;
+    }
+    const fallback = entry.ownFallback;
+    const baseProgress: OutboundEventProgress =
+      stripTransientOutboundProgressFields(
+        fallback?.confirmedProgress ?? {
+          ...entry.confirmedProgress,
+          ...(entry.confirmedProgress.cardSent
+            ? { cardPersisted: true, cardStatePatch: undefined }
+            : {}),
+        },
+      );
+    const dbPendingDecisionId =
+      typeof binding.pending_card?.decisionId === "string"
+        ? binding.pending_card.decisionId.trim()
+        : undefined;
+    const dbRef =
+      binding.adapter_state?.active_card_ref &&
+      typeof binding.adapter_state.active_card_ref === "object"
+        ? (binding.adapter_state.active_card_ref as Record<string, unknown>)
+        : undefined;
+    const dbRefDecisionId =
+      typeof dbRef?.decisionId === "string"
+        ? dbRef.decisionId.trim()
+        : undefined;
+    let closedDecisionId: string | undefined;
+    if (fallback?.decisionId) {
+      if (!dbPendingDecisionId || dbPendingDecisionId !== fallback.decisionId) {
+        closedDecisionId = fallback.decisionId;
+      } else if (deps.teamHub.checkDecisionOpen) {
+        const openState = await deps.teamHub.checkDecisionOpen(
+          bindingId,
+          fallback.decisionId,
+        );
+        if (openState === "error") {
+          deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+          return false;
+        }
+        if (openState === "closed") {
+          closedDecisionId = fallback.decisionId;
+        }
+      }
+    }
+    const clearActiveCardRef = Boolean(
+      closedDecisionId && dbRefDecisionId === closedDecisionId,
+    );
+    const settlementInput: RecordPendingOutboundIntentInput = {
+      kind: fallback ? "post_2xx_checkpoint" : entry.kind,
+      bindingId,
+      intentId: ownIntentId,
+      roomId: ownIntent.roomId,
+      roomSeq: ownIntent.roomSeq,
+      roomEpoch: ownIntent.roomEpoch ?? entry.roomEpoch,
+      confirmedProgress: baseProgress,
+      ...(fallback?.advanceWatermarkSeq !== undefined
+        ? { advanceWatermarkSeq: fallback.advanceWatermarkSeq }
+        : {}),
+      ...(fallback?.clearOutboundProgress
+        ? { clearOutboundProgress: true }
+        : {}),
+      ...(closedDecisionId ? { closedDecisionId } : {}),
+      ...(fallback?.clearTransition ? { clearTransition: true } : {}),
+      ...(fallback?.clearStaleQuestionDelivery
+        ? { clearStaleQuestionDelivery: true }
+        : {}),
+      ...(clearActiveCardRef ? { clearActiveCardRef: true } : {}),
+      ...(entry.failureReport ? { failureReport: entry.failureReport } : {}),
+    };
+    const report = buildOutboundIntentSettlementReport(settlementInput);
+    const outcome = await reportStatusDetailedOrFallback(
+      deps.teamHub,
+      bindingId,
+      report,
+      AbortSignal.timeout(DEFAULT_FLUSH_ATTEMPT_TIMEOUT_MS),
+    );
+    if (outcome.ok) {
+      this.clearIntent(bindingId, entry.intentId);
+      if (runner.roomId === ownIntent.roomId) {
+        if (settlementInput.clearOutboundProgress) {
+          const targetSeq =
+            settlementInput.advanceWatermarkSeq ?? ownIntent.roomSeq;
+          if (targetSeq > runner.outboundSeq) {
+            runner.outboundSeq = targetSeq;
+          }
+          runner.outboundProgress = undefined;
+          runner.armedCardProgressKey = undefined;
+        } else if (runner.outboundSeq < ownIntent.roomSeq) {
+          runner.outboundProgress = settlementInput.confirmedProgress;
+        }
+      }
+      return true;
+    }
+    if (outcome.reason === "not_found") {
+      this.clearBinding(bindingId);
+      runner.foreignIntentWatch = undefined;
+      deps.reconcileBestEffort?.();
+      return false;
+    }
+    if (outcome.reason === "uncertain") {
+      this.promoteOwnConflictToPendingWrite(settlementInput);
+      deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+      return false;
+    }
+    deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+    return false;
+  }
+
   #hydrateFromDisk(): void {
     if (!this.#persistPath) return;
     const loaded = loadOutboundIntentLedgerFile(
@@ -929,22 +1067,114 @@ export class OutboundIntentRecoveryLedger {
         this.#byBinding.set(item.bindingId, perBinding);
         this.#trimBindingsLru();
       }
-      perBinding.set(item.intentId, {
-        kind: item.kind,
-        state: "pending_write",
-        bindingId: item.bindingId,
-        intentId: item.intentId,
-        roomId: item.roomId,
-        roomSeq: item.confirmedProgress.roomSeq,
-        roomEpoch: item.roomEpoch,
-        confirmedProgress: item.confirmedProgress,
-        ...(item.failureReport ? { failureReport: item.failureReport } : {}),
-        updatedAt: item.updatedAt,
-      });
-      while (perBinding.size > MAX_INTENTS_PER_BINDING) {
-        const oldest = perBinding.keys().next().value;
-        if (oldest === undefined) break;
-        perBinding.delete(oldest);
+      switch (item.kind) {
+        case "foreign_watch": {
+          perBinding.clear();
+          perBinding.set(FOREIGN_INTENT_WATCH_KEY, {
+            kind: "zero_post_revoke",
+            state: "foreign_intent_watch",
+            bindingId: item.bindingId,
+            intentId: item.conflictedIntentId || FOREIGN_INTENT_WATCH_KEY,
+            ...(item.observedIntentId
+              ? { foreignIntentId: item.observedIntentId }
+              : {}),
+            roomId: item.roomId,
+            roomSeq: item.roomSeq,
+            roomEpoch: item.roomEpoch,
+            confirmedProgress: {
+              roomId: item.roomId,
+              roomSeq: item.roomSeq,
+              sentChunks: 0,
+              cardSent: false,
+              cardPersisted: false,
+              sentHtmlAttachments: 0,
+              sentDocuments: 0,
+            },
+            watchPolls: 0,
+            updatedAt: item.updatedAt,
+          });
+          break;
+        }
+        case "needs_readback": {
+          if (perBinding.has(FOREIGN_INTENT_WATCH_KEY)) {
+            break;
+          }
+          const key = item.conflictedIntentId || CONFLICT_READBACK_KEY;
+          for (const [existingKey, existingItem] of perBinding) {
+            if (existingKey !== key && existingItem.state === "pending_write") {
+              perBinding.delete(existingKey);
+            }
+          }
+          perBinding.set(key, {
+            kind: item.ownFallback ? "post_2xx_checkpoint" : "zero_post_revoke",
+            state: "needs_readback",
+            bindingId: item.bindingId,
+            intentId: key,
+            roomId: item.roomId,
+            roomSeq: item.roomSeq,
+            roomEpoch: item.roomEpoch,
+            confirmedProgress: item.ownFallback?.confirmedProgress ?? {
+              roomId: item.roomId,
+              roomSeq: item.roomSeq,
+              sentChunks: 0,
+              cardSent: false,
+              cardPersisted: false,
+              sentHtmlAttachments: 0,
+              sentDocuments: 0,
+            },
+            ...(item.ownFallback ? { ownFallback: item.ownFallback } : {}),
+            updatedAt: item.updatedAt,
+          });
+          break;
+        }
+        case "zero_post_revoke":
+        case "post_2xx_checkpoint": {
+          if (perBinding.has(FOREIGN_INTENT_WATCH_KEY)) {
+            break;
+          }
+          const existing = perBinding.get(item.intentId);
+          if (existing?.state === "needs_readback") {
+            break;
+          }
+          perBinding.set(item.intentId, {
+            kind: item.kind,
+            state: "pending_write",
+            bindingId: item.bindingId,
+            intentId: item.intentId,
+            roomId: item.roomId,
+            roomSeq: item.confirmedProgress.roomSeq,
+            roomEpoch: item.roomEpoch,
+            confirmedProgress: item.confirmedProgress,
+            ...(item.advanceWatermarkSeq !== undefined
+              ? { advanceWatermarkSeq: item.advanceWatermarkSeq }
+              : {}),
+            ...(item.clearOutboundProgress
+              ? { clearOutboundProgress: true }
+              : {}),
+            ...(item.closedDecisionId
+              ? { closedDecisionId: item.closedDecisionId }
+              : {}),
+            ...(item.clearTransition ? { clearTransition: true } : {}),
+            ...(item.clearStaleQuestionDelivery
+              ? { clearStaleQuestionDelivery: true }
+              : {}),
+            ...(item.clearActiveCardRef ? { clearActiveCardRef: true } : {}),
+            ...(item.failureReport
+              ? { failureReport: item.failureReport }
+              : {}),
+            updatedAt: item.updatedAt,
+          });
+          while (perBinding.size > MAX_INTENTS_PER_BINDING) {
+            const oldest = perBinding.keys().next().value;
+            if (oldest === undefined) break;
+            perBinding.delete(oldest);
+          }
+          break;
+        }
+        default: {
+          const _exhaustive: never = item;
+          void _exhaustive;
+        }
       }
     }
   }
@@ -1067,217 +1297,4 @@ export class OutboundIntentRecoveryLedger {
       this.#byBinding.delete(oldest);
     }
   }
-}
-
-/**
- * Stops all further writes on an HTTP 409 `expected_outbound_intent_id` CAS
- * conflict, marks the intent as `needs_readback` in the cross-runner ledger,
- * and immediately reconciles local runner progress against TeamHub's
- * authoritative binding snapshot. If DB holds another writer's live intent
- * (`tok2`), enters read-only foreign-intent watch instead of copying `tok2`
- * onto `runner.outboundProgress`.
- */
-export async function handleOutboundIntentConflict(
-  runner: IntentLedgerRunnerTarget,
-  deps: {
-    readonly teamHub: Pick<
-      ChannelsTeamHubClient,
-      "listEnabledBindings" | "listEnabledBindingsSnapshot"
-    >;
-    readonly logger: JsonLogger;
-    readonly intentLedger?: OutboundIntentRecoveryLedger;
-    readonly reconcileBestEffort?: () => void;
-    readonly scheduleRetry?: (delayMs: number) => void;
-  },
-  conflict: {
-    readonly intentId?: string | undefined;
-    readonly roomId: string;
-    readonly roomSeq: number;
-    readonly roomEpoch: number | undefined;
-    readonly source: string;
-  },
-): Promise<void> {
-  deps.intentLedger?.markConflictNeedsReadback({
-    bindingId: runner.bindingId,
-    intentId: conflict.intentId,
-    roomId: conflict.roomId,
-    roomSeq: conflict.roomSeq,
-    roomEpoch: conflict.roomEpoch,
-  });
-  deps.logger.log("warn", "channels.outbound_intent_cas_conflict", {
-    binding_id: runner.bindingId,
-    source: conflict.source,
-    room_seq: conflict.roomSeq,
-    ...(conflict.intentId ? { intent_id: conflict.intentId } : {}),
-  });
-  const readRes = await readAuthoritativeBindingForIntentReconcile(
-    deps.teamHub,
-    runner.bindingId,
-  );
-  if (readRes.status === "found") {
-    const applied = applyAuthoritativeBindingReadback(runner, readRes.binding, {
-      conflictedIntentId: conflict.intentId,
-    });
-    if (applied.roomChanged) {
-      deps.intentLedger?.clearBinding(runner.bindingId);
-      deps.reconcileBestEffort?.();
-      return;
-    }
-    if (applied.foreignIntentDetected) {
-      deps.intentLedger?.markForeignIntentWatch({
-        bindingId: runner.bindingId,
-        foreignIntentId: applied.foreignIntent?.intentId,
-        conflictedIntentId: conflict.intentId,
-        roomId: applied.foreignIntent?.roomId ?? conflict.roomId,
-        roomSeq: applied.foreignIntent?.roomSeq ?? conflict.roomSeq,
-        roomEpoch: runner.foreignIntentWatch?.roomEpoch ?? conflict.roomEpoch,
-      });
-      const pollDelayMs =
-        deps.intentLedger?.nextForeignIntentWatchDelayMs(runner.bindingId) ??
-        LEDGER_RETRY_DELAY_MS;
-      deps.logger.log("warn", "channels.outbound_foreign_intent_watch", {
-        binding_id: runner.bindingId,
-        source: conflict.source,
-        ...(conflict.intentId
-          ? { conflicted_intent_id: conflict.intentId }
-          : {}),
-        ...(applied.foreignIntent?.intentId
-          ? { foreign_intent_id: applied.foreignIntent.intentId }
-          : {}),
-        room_seq: applied.foreignIntent?.roomSeq ?? conflict.roomSeq,
-        next_poll_ms: pollDelayMs,
-      });
-      deps.scheduleRetry?.(pollDelayMs);
-      return;
-    }
-    deps.intentLedger?.clearIntent(
-      runner.bindingId,
-      conflict.intentId?.trim() || CONFLICT_READBACK_KEY,
-    );
-    if (
-      applied.syncedCooldownUntilMs !== undefined &&
-      applied.syncedCooldownUntilMs > Date.now()
-    ) {
-      deps.scheduleRetry?.(
-        Math.max(applied.syncedCooldownUntilMs - Date.now(), 250),
-      );
-      return;
-    }
-    if (!applied.safeToContinue) {
-      deps.reconcileBestEffort?.();
-    }
-    return;
-  }
-  if (readRes.status === "missing") {
-    deps.intentLedger?.clearBinding(runner.bindingId);
-    runner.foreignIntentWatch = undefined;
-    if (
-      runner.outboundProgress &&
-      runner.outboundProgress.roomId === conflict.roomId &&
-      runner.outboundProgress.roomSeq === conflict.roomSeq
-    ) {
-      const localIntentId =
-        runner.outboundProgress.inFlightIntent?.intentId ??
-        runner.outboundProgress.pendingCheckpointIntentId ??
-        runner.outboundProgress.ambiguousIntentId;
-      if (!conflict.intentId || localIntentId === conflict.intentId) {
-        runner.outboundProgress = stripTransientOutboundProgressFields(
-          runner.outboundProgress,
-        );
-      }
-    }
-    deps.reconcileBestEffort?.();
-    return;
-  }
-  runner.foreignIntentWatch = {
-    ...(conflict.intentId ? { conflictedIntentId: conflict.intentId } : {}),
-    roomId: conflict.roomId,
-    roomSeq: conflict.roomSeq,
-    ...(conflict.roomEpoch !== undefined
-      ? { roomEpoch: conflict.roomEpoch }
-      : {}),
-    pendingReadback: true,
-  };
-  if (
-    runner.outboundProgress &&
-    runner.outboundProgress.roomId === conflict.roomId &&
-    runner.outboundProgress.roomSeq === conflict.roomSeq
-  ) {
-    const localIntentId =
-      runner.outboundProgress.inFlightIntent?.intentId ??
-      runner.outboundProgress.pendingCheckpointIntentId ??
-      runner.outboundProgress.ambiguousIntentId;
-    if (!conflict.intentId || localIntentId === conflict.intentId) {
-      runner.outboundProgress = undefined;
-      runner.armedCardProgressKey = undefined;
-    }
-  }
-  deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
-}
-
-/**
- * Performs a read-only TeamHub snapshot check for a runner in foreign-intent
- * watch when no Supervisor-level `OutboundIntentRecoveryLedger` is attached.
- * Returns true only once the foreign intent has cleared and delivery may resume.
- */
-export async function reconcileForeignIntentWatchForRunner(
-  runner: IntentLedgerRunnerTarget,
-  deps: {
-    readonly teamHub: Pick<
-      ChannelsTeamHubClient,
-      "listEnabledBindings" | "listEnabledBindingsSnapshot"
-    >;
-    readonly logger: JsonLogger;
-    readonly reconcileBestEffort?: () => void;
-    readonly scheduleRetry?: (delayMs: number) => void;
-  },
-): Promise<boolean> {
-  const watch = runner.foreignIntentWatch;
-  if (!watch) return true;
-  const readRes = await readAuthoritativeBindingForIntentReconcile(
-    deps.teamHub,
-    runner.bindingId,
-  );
-  if (readRes.status === "error") {
-    deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
-    return false;
-  }
-  if (readRes.status === "missing") {
-    runner.foreignIntentWatch = undefined;
-    deps.reconcileBestEffort?.();
-    return false;
-  }
-  const applied = applyAuthoritativeBindingReadback(runner, readRes.binding, {
-    conflictedIntentId: watch.conflictedIntentId,
-  });
-  if (applied.roomChanged) {
-    deps.reconcileBestEffort?.();
-    return false;
-  }
-  if (applied.foreignIntentDetected) {
-    deps.logger.log("warn", "channels.outbound_foreign_intent_watch", {
-      binding_id: runner.bindingId,
-      ...(applied.foreignIntent?.intentId
-        ? { foreign_intent_id: applied.foreignIntent.intentId }
-        : {}),
-      room_seq: applied.foreignIntent?.roomSeq ?? watch.roomSeq,
-      next_poll_ms: LEDGER_RETRY_DELAY_MS,
-    });
-    deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
-    return false;
-  }
-  if (
-    applied.syncedCooldownUntilMs !== undefined &&
-    applied.syncedCooldownUntilMs > Date.now()
-  ) {
-    deps.scheduleRetry?.(
-      Math.max(applied.syncedCooldownUntilMs - Date.now(), 250),
-    );
-    return false;
-  }
-  if (!applied.safeToContinue) {
-    deps.reconcileBestEffort?.();
-    return false;
-  }
-  return true;
 }

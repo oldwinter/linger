@@ -1,6 +1,7 @@
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 
 import {
+  extractActiveCardRef,
   isConfirmedNotSentOutcome,
   isRunnerActive,
   recordRunnerSendFailureRateLimitState,
@@ -21,16 +22,25 @@ import {
   clearAbortedOutboundIntent,
   type OutboundRoomCasFields,
 } from "./outbound-delivery-wal.js";
+import { handleOutboundIntentConflict } from "./outbound-intent-conflict.js";
 import {
-  handleOutboundIntentConflict,
+  buildOutboundIntentSettlementReport,
   reportStatusDetailedOrFallback,
+  type RecordPendingOutboundIntentInput,
 } from "./outbound-intent-ledger.js";
-import { isQuestionDeliveryProtectedForEvent } from "./pending-card-codec.js";
+import {
+  isPendingCardAlreadyAdvanced,
+  isQuestionDeliveryProtectedForEvent,
+  parsePendingCardState,
+} from "./pending-card-codec.js";
 import {
   isPendingCardNewerThanEventSeq,
   shouldClearSupersededPendingCardAtWatermark,
 } from "./supervisor-room-state.js";
-import type { InternalIMChannelOutboundEvent } from "./teamhub-client.js";
+import type {
+  InternalIMChannelBinding,
+  InternalIMChannelOutboundEvent,
+} from "./teamhub-client.js";
 
 /**
  * Settles a decision card event whose TeamHub decision is already closed,
@@ -398,4 +408,199 @@ export async function skipPermanentlyRejectedOutboundEvent(
     }
   }
   return true;
+}
+
+function readNumericCardStateVersion(
+  card: Record<string, unknown> | undefined,
+): number {
+  if (!card) return 0;
+  const raw = card.cardStateVersion ?? card.card_state_version;
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0
+    ? raw
+    : 0;
+}
+
+/**
+ * Settles THIS process's own confirmed-2xx card `inFlightIntent` (`tok1`) when
+ * TeamHub rejected the card backfill write with HTTP 409 because the decision
+ * closed (or advanced/was superseded) concurrently while DB still holds our own
+ * `tok1`. Clears `tok1` under exact `expected_outbound_intent_id` + room/epoch
+ * CAS without resurrecting a closed decision, forging `active_card_ref`, or
+ * misclassifying our own `tok1` as a foreign writer.
+ */
+export async function settleOwnCardIntentAfterConflict(
+  runner: OutboundRunnerState,
+  event: InternalIMChannelOutboundEvent,
+  ctx: OutboundDeliveryContext,
+  eventRoomId: string,
+  nextPendingCard: PendingCardState,
+  binding: InternalIMChannelBinding,
+  ownIntent: OutboundInFlightIntent,
+  options: {
+    readonly mode: "card_persist" | "post_commit";
+    readonly deferredWatermark: boolean;
+    readonly roomCas: OutboundRoomCasFields;
+    readonly nonCardAdapterStatePatch: Record<string, unknown> | undefined;
+    readonly persistedProgress: OutboundEventProgress | undefined;
+    readonly clearTransition: boolean;
+    readonly clearStaleQuestionDelivery: boolean;
+    readonly onSettled?: (settledProgress: OutboundEventProgress) => void;
+  },
+): Promise<"settled" | "deferred" | "conflict"> {
+  const ownIntentId = ownIntent.intentId?.trim();
+  if (!ownIntentId) {
+    ctx.scheduleRetry?.(runner, 250);
+    return "deferred";
+  }
+  const dbCard = parsePendingCardState(binding.pending_card);
+  const dbRef = extractActiveCardRef(binding.adapter_state);
+  const advancedInDb = Boolean(
+    dbCard && isPendingCardAlreadyAdvanced(dbCard, nextPendingCard),
+  );
+  let decisionClosed = false;
+  if (!advancedInDb) {
+    if (ctx.teamHub.checkDecisionOpen) {
+      const openState = await ctx.teamHub.checkDecisionOpen(
+        runner.bindingId,
+        nextPendingCard.decisionId,
+      );
+      if (openState === "error") {
+        ctx.scheduleRetry?.(runner, 250);
+        return "deferred";
+      }
+      decisionClosed = openState === "closed";
+    } else if (!dbCard || dbCard.decisionId !== nextPendingCard.decisionId) {
+      decisionClosed = true;
+    } else {
+      const dbCsv = readNumericCardStateVersion(binding.pending_card);
+      const localCsv = readNumericCardStateVersion(
+        nextPendingCard as unknown as Record<string, unknown>,
+      );
+      decisionClosed = dbCsv === 0 || dbCsv <= localCsv;
+    }
+  }
+
+  const clearClosedDecision = decisionClosed && !advancedInDb;
+  const closedDecisionId = clearClosedDecision
+    ? nextPendingCard.decisionId
+    : undefined;
+  const clearActiveCardRef = Boolean(
+    closedDecisionId &&
+    dbRef &&
+    typeof dbRef.decisionId === "string" &&
+    dbRef.decisionId.trim() === closedDecisionId,
+  );
+  const effectiveCas = buildIntentRoomCas(ownIntent, options.roomCas);
+  const effectiveEpoch = effectiveCas.expected_outbound_room_epoch;
+  const baseCardProgress: OutboundEventProgress =
+    stripTransientOutboundProgressFields(
+      options.persistedProgress
+        ? {
+            ...options.persistedProgress,
+            cardSent: true,
+            cardPersisted: true,
+            cardStatePatch: undefined,
+          }
+        : {
+            roomId: eventRoomId,
+            roomSeq: event.room_seq,
+            sentChunks: 0,
+            cardSent: true,
+            cardPersisted: true,
+            sentHtmlAttachments: 0,
+            sentDocuments: 0,
+          },
+    );
+  const cleanNonCardPatch = stripActiveCardRef(
+    options.nonCardAdapterStatePatch,
+  );
+  const settlementInput: RecordPendingOutboundIntentInput = {
+    kind: "post_2xx_checkpoint",
+    bindingId: runner.bindingId,
+    intentId: ownIntentId,
+    roomId: ownIntent.roomId,
+    roomSeq: ownIntent.roomSeq,
+    roomEpoch: effectiveEpoch,
+    confirmedProgress: baseCardProgress,
+    ...(cleanNonCardPatch ? { adapterStatePatch: cleanNonCardPatch } : {}),
+    ...(options.mode === "post_commit" && options.deferredWatermark
+      ? {
+          advanceWatermarkSeq: event.room_seq,
+          clearOutboundProgress: true,
+        }
+      : {}),
+    ...(closedDecisionId ? { closedDecisionId } : {}),
+    ...(options.clearTransition ? { clearTransition: true } : {}),
+    ...(options.clearStaleQuestionDelivery
+      ? { clearStaleQuestionDelivery: true }
+      : {}),
+    ...(clearActiveCardRef ? { clearActiveCardRef: true } : {}),
+  };
+
+  const report = buildOutboundIntentSettlementReport(settlementInput);
+  const outcome = await reportStatusDetailedOrFallback(
+    ctx.teamHub,
+    runner.bindingId,
+    report,
+  );
+  if (outcome.ok) {
+    ctx.intentLedger?.clearIntent(runner.bindingId, ownIntentId);
+    if (options.mode === "post_commit") {
+      if (options.deferredWatermark) {
+        runner.outboundSeq = Math.max(runner.outboundSeq, event.room_seq);
+        runner.outboundProgress = undefined;
+        runner.armedCardProgressKey = undefined;
+      }
+    } else {
+      runner.outboundProgress = baseCardProgress;
+      runner.armedCardProgressKey = undefined;
+    }
+    if (
+      options.clearTransition &&
+      runner.pendingCardTransition &&
+      runner.pendingCardTransition.roomId === eventRoomId &&
+      runner.pendingCardTransition.roomSeq <= event.room_seq
+    ) {
+      runner.pendingCardTransition = undefined;
+    }
+    if (options.clearStaleQuestionDelivery) {
+      runner.pendingQuestionDelivery = undefined;
+    }
+    if (advancedInDb && dbCard) {
+      runner.pendingCard = dbCard;
+      runner.adapter.syncAdapterCardState?.(binding.adapter_state);
+      runner.adapter.syncPendingCard?.(dbCard);
+    } else if (
+      clearClosedDecision &&
+      runner.pendingCard?.decisionId === nextPendingCard.decisionId
+    ) {
+      runner.pendingCard = undefined;
+      runner.adapter.syncPendingCard?.(undefined);
+    } else if (dbCard && dbCard.decisionId !== nextPendingCard.decisionId) {
+      runner.pendingCard = dbCard;
+      runner.adapter.syncAdapterCardState?.(binding.adapter_state);
+      runner.adapter.syncPendingCard?.(dbCard);
+    }
+    options.onSettled?.(baseCardProgress);
+    return "settled";
+  }
+  if (outcome.reason === "conflict") {
+    return "conflict";
+  }
+  if (outcome.reason === "not_found" || outcome.reason === "invalid") {
+    ctx.intentLedger?.clearBinding(runner.bindingId);
+    ctx.reconcileBestEffort?.();
+    return "deferred";
+  }
+  ctx.intentLedger?.promoteOwnConflictToPendingWrite(settlementInput);
+  if (options.mode === "card_persist") {
+    runner.outboundProgress = buildPendingCheckpointProgress(
+      baseCardProgress,
+      ownIntentId,
+      effectiveEpoch,
+      cleanNonCardPatch,
+    );
+  }
+  ctx.scheduleRetry?.(runner, 250);
+  return "deferred";
 }

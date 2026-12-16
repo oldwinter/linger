@@ -15,6 +15,11 @@ import {
   type SendOutcome,
 } from "./adapter.js";
 import {
+  channelCardDecisionTag,
+  parseAnyMessageId,
+  sameChannelMessageId,
+} from "./card-ref.js";
+import {
   reportStatusDetailedOrFallback,
   type ForeignOutboundIntentWatch,
   type OutboundIntentRecoveryLedger,
@@ -662,6 +667,63 @@ export function cardRefMatchesPendingCard(
   return true;
 }
 
+export function ensureActiveCardRefTag(
+  rawRef: Record<string, unknown>,
+): Record<string, unknown> {
+  const existingTag = typeof rawRef.tag === "string" ? rawRef.tag.trim() : "";
+  if (existingTag) {
+    return rawRef;
+  }
+  const decisionId =
+    typeof rawRef.decisionId === "string" ? rawRef.decisionId.trim() : "";
+  if (!decisionId) {
+    return rawRef;
+  }
+  return {
+    ...rawRef,
+    tag: channelCardDecisionTag(decisionId),
+  };
+}
+
+/**
+ * Synchronizes a recovered or delayed-backfill `active_card_ref` (including
+ * deterministic `tag` and external `messageId`) back into the live channel
+ * adapter whenever the adapter does not yet know that message ID (for example
+ * after persistent 503 cold-start recovery), so valid interactive buttons are
+ * never misclassified as stale and removed.
+ */
+export function syncRecoveredActiveCardRefToAdapter(
+  runner: OutboundRunnerState,
+  targetCard: PendingCardState,
+  rawRef: Record<string, unknown> | undefined,
+): void {
+  if (!rawRef || !cardRefMatchesPendingCard(rawRef, targetCard)) {
+    return;
+  }
+  const normalizedRef = ensureActiveCardRefTag(rawRef);
+  const targetMessageId = parseAnyMessageId(normalizedRef.messageId);
+  if (targetMessageId === undefined) {
+    return;
+  }
+  const liveRef = extractActiveCardRef(
+    runner.adapter.getPendingCardStatePatch?.(targetCard),
+  );
+  const liveMessageId = parseAnyMessageId(liveRef?.messageId);
+  if (
+    liveRef &&
+    cardRefMatchesPendingCard(liveRef, targetCard) &&
+    sameChannelMessageId(liveMessageId, targetMessageId)
+  ) {
+    return;
+  }
+  runner.adapter.syncAdapterCardState?.({
+    active_card_ref: normalizedRef,
+  });
+  if (isSamePendingCardStep(runner.pendingCard, targetCard)) {
+    runner.adapter.syncPendingCard?.(runner.pendingCard);
+  }
+}
+
 export function resolveAtomicCardWrite(
   runner: OutboundRunnerState,
   originalCard: PendingCardState,
@@ -688,7 +750,7 @@ export function resolveAtomicCardWrite(
       cardRefMatchesPendingCard(extractActiveCardRef(livePatch), currentCard)
         ? livePatch
         : originalRef && cardRefMatchesPendingCard(originalRef, currentCard)
-          ? { active_card_ref: originalRef }
+          ? { active_card_ref: ensureActiveCardRefTag(originalRef) }
           : undefined;
     const effectiveRefPatch =
       matchingPatch ??

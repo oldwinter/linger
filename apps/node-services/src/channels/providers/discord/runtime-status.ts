@@ -92,6 +92,16 @@ export class DiscordRuntimeStatusController {
     return this.#cooldownUntilMs;
   }
 
+  /**
+   * Synchronously returns the active future cooldown deadline in Unix ms if
+   * rate-limited right now, or `undefined` when clear to send.
+   */
+  activeCooldownUntilMs(): number | undefined {
+    return this.#cooldownUntilMs > this.#nowMs()
+      ? this.#cooldownUntilMs
+      : undefined;
+  }
+
   preflight(): SendPreflight | undefined {
     if (this.#fatalErrorCode && this.#fatalRuntimeStatus) {
       return {
