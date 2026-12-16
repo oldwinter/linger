@@ -904,4 +904,189 @@ describe("LiveCenterPanel", () => {
       `/t/${tenantId}/rooms/room-parent/chat?thread=msg-root-deploy&message=msg-dec-9`,
     );
   });
+
+  it("renders the unified filtered empty state with Clear filters on Schedule view when search or agent filter has zero matches (#1654)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+    const codexActor = {
+      display_name: "Codex",
+      id: "actor-codex",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const atlasActor = {
+      display_name: "Atlas",
+      id: "actor-atlas",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const rooms: TeamHubRoomListItem[] = [
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: ownerActor,
+        direct_peer: codexActor,
+        id: "room-codex",
+        kind: "direct",
+        latest_room_seq: 5,
+        name: "Codex",
+        read_through_room_seq: 5,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: ownerActor,
+        direct_peer: atlasActor,
+        id: "room-atlas",
+        kind: "direct",
+        latest_room_seq: 5,
+        name: "Atlas",
+        read_through_room_seq: 5,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+    ];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [
+          { actor: codexActor, created_by: ownerActor },
+          { actor: atlasActor, created_by: ownerActor },
+        ],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [
+          {
+            cadence: { kind: "daily", time_of_day: "09:00" },
+            created_at: "2026-12-01T00:00:00Z",
+            created_by_actor_id: ownerActor.id,
+            enabled: true,
+            id: "rt-digest",
+            instruction: "Summarize daily PR status",
+            name: "Morning PR digest",
+            next_run_at: "2026-12-13T09:00:00Z",
+            revision: 1,
+            room_id: "room-codex",
+            tenant_id: tenantId,
+            timezone: "UTC",
+            updated_at: "2026-12-12T00:00:00Z",
+          },
+        ],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents/{agentId}/look-around", () => ({
+        enabled: true,
+        interval_minutes: 60,
+        last_status: "idle",
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        ({ params }) => ({
+          items:
+            params.agentId === codexActor.id
+              ? [
+                  {
+                    created_at: "2026-12-12T10:00:00Z",
+                    id: "sug-ci",
+                    status: "open",
+                    summary: "Check flaky CI lane",
+                    title: "Triage flaky CI",
+                  },
+                ]
+              : [],
+          page: { has_more: false },
+        }),
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={rooms}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("live-center-tab-schedule"));
+    expect(await screen.findByText("Morning PR digest")).toBeVisible();
+    expect(await screen.findByText("Triage flaky CI")).toBeVisible();
+
+    // Non-matching search shows the unified filtered empty state instead of zero-data copy.
+    const searchInput =
+      screen.getByTestId<HTMLInputElement>("live-center-search");
+    fireEvent.change(searchInput, { target: { value: "zzz-no-match" } });
+
+    expect(await screen.findByText("No matching activity")).toBeVisible();
+    expect(
+      screen.getByText("Try clearing a filter or searching with another term."),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(
+        "Scheduled Automations and active waits across your Agents will appear here.",
+      ),
+    ).toBeNull();
+    expect(
+      screen.queryByText("No proactive suggestions right now."),
+    ).toBeNull();
+
+    // Clicking Clear filters restores both sections.
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(searchInput.value).toBe("");
+    expect(await screen.findByText("Morning PR digest")).toBeVisible();
+    expect(await screen.findByText("Triage flaky CI")).toBeVisible();
+
+    // Matching only an automation hides the empty Up Next zero-data copy.
+    fireEvent.change(searchInput, { target: { value: "Morning PR" } });
+    expect(screen.getByText("Morning PR digest")).toBeVisible();
+    expect(
+      screen.queryByText("No proactive suggestions right now."),
+    ).toBeNull();
+    expect(screen.queryByText("No matching activity")).toBeNull();
+
+    // Filtering by an agent with zero schedules/suggestions shows the same empty state.
+    fireEvent.change(searchInput, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("live-center-filter-button"));
+    fireEvent.click(
+      within(screen.getByTestId("live-center-filter-popover")).getByRole(
+        "button",
+        { name: /Atlas/ },
+      ),
+    );
+    expect(await screen.findByText("No matching activity")).toBeVisible();
+    expect(
+      within(screen.getByTestId("live-center-feed")).getByRole("button", {
+        name: "Clear filters",
+      }),
+    ).toBeVisible();
+  });
 });

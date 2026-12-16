@@ -28,6 +28,7 @@ import type {
 } from "../use-room-activity";
 import {
   computeActionCenterSummary,
+  isRoomArchivedOrInactiveDirectPeer,
   type ActionCenterSummary,
   type ActionCenterTab,
   type ActiveRoomEntry,
@@ -469,13 +470,17 @@ export function buildLiveCenterModel({
   // Build agent directory options with active counts for cross-agent filtering.
   const agentDirectory = new Map<string, LiveCenterAgentOption>();
   const directRoomByAgentId = new Map<string, string>();
+  const inactiveDirectAgentIds = new Set<string>();
   for (const room of safeRooms) {
     if (
-      !room.archived_at &&
       room.kind === "direct" &&
       room.direct_peer?.kind === "agent" &&
       room.direct_peer.id
     ) {
+      if (isRoomArchivedOrInactiveDirectPeer(room)) {
+        inactiveDirectAgentIds.add(room.direct_peer.id);
+        continue;
+      }
       directRoomByAgentId.set(room.direct_peer.id, room.id);
       if (!agentDirectory.has(room.direct_peer.id)) {
         agentDirectory.set(room.direct_peer.id, {
@@ -491,6 +496,14 @@ export function buildLiveCenterModel({
     }
   }
   for (const reg of safeAgents) {
+    if (
+      reg.archived_at ||
+      reg.status === "archived" ||
+      (inactiveDirectAgentIds.has(reg.actor.id) &&
+        !directRoomByAgentId.has(reg.actor.id))
+    ) {
+      continue;
+    }
     const existing = agentDirectory.get(reg.actor.id);
     if (!existing) {
       agentDirectory.set(reg.actor.id, {

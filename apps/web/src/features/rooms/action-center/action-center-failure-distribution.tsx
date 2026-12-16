@@ -72,6 +72,7 @@ export function formatFailureCodeBadge(code: string, t: Translate): string {
       return t(m.failureCodeUnclassified);
     case "auth_expired":
     case "auth_failed":
+    case "authentication_required":
     case "unauthorized":
     case "invalid_api_key":
       return t(m.failureCodeAuthExpired);

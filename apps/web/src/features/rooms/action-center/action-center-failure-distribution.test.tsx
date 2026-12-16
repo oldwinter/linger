@@ -195,6 +195,9 @@ describe("ActionCenterFailureDistribution", () => {
     expect(formatFailureCodeBadge("interrupted", translate)).toBe(
       zhCN.actionCenter.failureCodeInterrupted,
     );
+    expect(formatFailureCodeBadge("authentication_required", translate)).toBe(
+      zhCN.actionCenter.failureCodeAuthExpired,
+    );
     expect(formatWakeSource("interrupt_recovery", translate)).toBe(
       zhCN.actionCenter.wakeSourceInterruptRecovery,
     );

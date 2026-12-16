@@ -196,6 +196,83 @@ describe("computeActionCenterSummary", () => {
     ]);
     expect(summary.defaultTab).toBe("running");
   });
+
+  it("excludes archived and inactive direct-peer rooms and their child threads from Needs attention and Active runs (#1654)", () => {
+    const activeDirect = makeRoom("room-active-bot", {
+      direct_peer: {
+        display_name: "Active Bot",
+        id: "agent-active",
+        kind: "agent",
+        tenant_id: "tenant-a",
+      },
+      direct_peer_active: true,
+      direct_peer_archived: false,
+      kind: "direct",
+      name: "Active Bot",
+    });
+    const archivedPeerDirect = makeRoom("room-archived-peer", {
+      direct_peer: {
+        display_name: "Archived Bot",
+        id: "agent-archived",
+        kind: "agent",
+        tenant_id: "tenant-a",
+      },
+      direct_peer_active: false,
+      direct_peer_archived: true,
+      kind: "direct",
+      name: "Archived Bot",
+      unread_mention_count: 2,
+    });
+    const inactivePeerDirect = makeRoom("room-inactive-peer", {
+      direct_peer: {
+        display_name: "Inactive Bot",
+        id: "agent-inactive",
+        kind: "agent",
+        tenant_id: "tenant-a",
+      },
+      direct_peer_active: false,
+      kind: "direct",
+      name: "Inactive Bot",
+      unread_mention_count: 1,
+    });
+    const archivedPeerThread = makeRoom("thread-under-archived-peer", {
+      kind: "thread",
+      name: "Stale thread",
+      parent_room_id: "room-archived-peer",
+      root_message_id: "msg-root-stale",
+      unread_mention_count: 1,
+    });
+
+    const summary = computeActionCenterSummary({
+      failedRoomIds: [
+        "room-active-bot",
+        "room-archived-peer",
+        "room-inactive-peer",
+        "thread-under-archived-peer",
+      ],
+      inbox: EMPTY_NEEDS_YOU_INBOX,
+      rooms: [
+        activeDirect,
+        archivedPeerDirect,
+        inactivePeerDirect,
+        archivedPeerThread,
+      ],
+      runningRoomIds: [
+        "room-archived-peer",
+        "room-inactive-peer",
+        "thread-under-archived-peer",
+      ],
+      runningTasks: [],
+    });
+
+    expect(summary.attentionEntries.map((entry) => entry.room.id)).toEqual([
+      "room-active-bot",
+    ]);
+    expect(summary.attentionItemCount).toBe(1);
+    expect(summary.needsYouCount).toBe(1);
+    expect(summary.activeEntries).toEqual([]);
+    expect(summary.activeRunCount).toBe(0);
+  });
 });
 
 describe("countNeedsYouOutsideRoom", () => {
