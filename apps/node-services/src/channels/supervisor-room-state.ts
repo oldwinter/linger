@@ -162,6 +162,7 @@ export function hydrateInitialRunnerRoomState(
     rawQuestionDelivery.phase === "dispatching_question" &&
     !rawQuestionDelivery.cardSent &&
     !rawQuestionDelivery.ambiguousDelivery &&
+    rawQuestionDelivery.inFlightChunk === undefined &&
     rawQuestionDelivery.sentChunks > 0 &&
     rawQuestionDelivery.resumePending === true &&
     rawQuestionDelivery.nextState !== undefined &&
@@ -1141,6 +1142,7 @@ export function hasResumableDispatchingQuestionWal(
     !wal.cardSent &&
     !wal.ambiguousDelivery &&
     !wal.uncertainRestart &&
+    wal.inFlightChunk === undefined &&
     wal.sentChunks > 0 &&
     wal.resumePending === true &&
     wal.nextState !== undefined &&
@@ -1428,7 +1430,7 @@ export function buildAdapterStatusReport(
     ...(update.expectedRuntimeStatus
       ? { expected_runtime_status: update.expectedRuntimeStatus }
       : {}),
-    ...(update.expectedRuntimeErrorCode
+    ...(update.expectedRuntimeErrorCode !== undefined
       ? { expected_runtime_error_code: update.expectedRuntimeErrorCode }
       : {}),
     ...(update.expectedCooldownUntil

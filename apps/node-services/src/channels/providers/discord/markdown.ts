@@ -217,6 +217,7 @@ export function splitDiscordText(
   let rest = text.replace(/\r\n?/g, "\n").trim();
 
   while (rest.length > limit) {
+    const prevRestLength = rest.length;
     const urls = scanUrlSpans(rest);
     const fenceAtLimit = activeFenceAt(rest, limit);
 
@@ -321,18 +322,36 @@ export function splitDiscordText(
         openContentStart > openBodyStart &&
         (maxBodyLen <= openContentStart || maxSafeCut <= openContentStart)
       ) {
-        // Excess leading blank/whitespace lines inside a chunk-leading fence
-        // exceed the remaining budget: collapse them so the real body can fit,
-        // or swallow the entire fence if it contains only whitespace before close/EOF.
+        // Excess leading blank/whitespace characters inside a chunk-leading
+        // fence exceed the remaining budget: collapse both leading blank lines
+        // and oversized horizontal indentation up to the first non-whitespace
+        // character so every iteration strictly consumes >= 1 input character,
+        // or swallow the fence completely if only whitespace precedes close/EOF.
         const leadingTail = resolveFenceTailAfterCut(
           rest.slice(openBodyStart),
           openAtCut.ticks.length,
           true,
         );
-        rest = leadingTail.closed
-          ? leadingTail.remaining
-          : `${reopenPrefix}${leadingTail.remaining}`.trim();
-        continue;
+        if (leadingTail.closed) {
+          rest = leadingTail.remaining;
+          if (rest.length < prevRestLength) {
+            continue;
+          }
+        } else {
+          const leadingInlineWs = firstNonWhitespaceAfter(
+            leadingTail.remaining,
+            0,
+          );
+          const trimmedBody =
+            leadingInlineWs > 0
+              ? leadingTail.remaining.slice(leadingInlineWs)
+              : leadingTail.remaining;
+          const candidate = `${reopenPrefix}${trimmedBody}`.trim();
+          if (candidate.length < prevRestLength) {
+            rest = candidate;
+            continue;
+          }
+        }
       }
 
       if (
@@ -358,24 +377,23 @@ export function splitDiscordText(
             bodyContent.trim().length > 0 &&
             headRaw.length + closeSuffix.length <= limit
           ) {
-            chunks.push(`${headRaw}${closeSuffix}`);
-            if (!tailRaw) {
-              rest = "";
-              continue;
-            }
             const startsAtLineStart =
               strippedLeadingNewlines || cut === 0 || rest[cut - 1] === "\n";
-            const tailResolution = resolveFenceTailAfterCut(
-              tailRaw,
-              openAtCut.ticks.length,
-              startsAtLineStart,
-            );
-            if (tailResolution.closed) {
-              rest = tailResolution.remaining;
-            } else {
-              rest = `${reopenPrefix}${tailResolution.remaining}`.trim();
+            const tailResolution = tailRaw
+              ? resolveFenceTailAfterCut(
+                  tailRaw,
+                  openAtCut.ticks.length,
+                  startsAtLineStart,
+                )
+              : { closed: true, remaining: "" };
+            const candidateRest = tailResolution.closed
+              ? tailResolution.remaining
+              : `${reopenPrefix}${tailResolution.remaining}`.trim();
+            if (candidateRest.length < prevRestLength) {
+              chunks.push(`${headRaw}${closeSuffix}`);
+              rest = candidateRest;
+              continue;
             }
-            continue;
           }
         }
       }
@@ -393,11 +411,12 @@ export function splitDiscordText(
     }
 
     const chunk = rest.slice(0, cut).trim();
-    if (chunk) {
+    const afterCutRest = rest.slice(cut).trim();
+    if (chunk && afterCutRest.length < prevRestLength) {
       chunks.push(chunk);
-      rest = rest.slice(cut).trim();
+      rest = afterCutRest;
     } else {
-      const forcedCut = graphemeSafeCut(rest, limit);
+      const forcedCut = Math.max(1, graphemeSafeCut(rest, limit));
       const forced = rest.slice(0, forcedCut).trim();
       if (forced) chunks.push(forced);
       rest = rest.slice(forcedCut).trim();

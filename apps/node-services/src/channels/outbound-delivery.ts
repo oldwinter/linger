@@ -51,6 +51,7 @@ import {
   handlePausedAmbiguousOutbound,
   persistOutboundInFlightIntent,
   settleClosedOutboundDecisionCard,
+  skipPermanentlyRejectedOutboundEvent,
   suspendUncertainOutboundQuestionWal,
 } from "./outbound-delivery-wal.js";
 import {
@@ -69,7 +70,10 @@ import {
   isPendingCardNewerThanEventSeq,
   shouldClearSupersededPendingCardAtWatermark,
 } from "./supervisor-room-state.js";
-import type { InternalIMChannelOutboundEvent } from "./teamhub-client.js";
+import type {
+  InternalIMChannelOutboundEvent,
+  InternalIMChannelStatusReport,
+} from "./teamhub-client.js";
 
 export {
   applyCommittedRoomTransition,
@@ -468,7 +472,11 @@ export async function deliverChannelEvent(
         : failure,
     );
     if (deferredWatermark && progress) {
-      if (ambiguousStep && isAmbiguous) {
+      const preserveInFlightAmbiguity =
+        ambiguousStep !== undefined &&
+        (isAmbiguous ||
+          (persistInFlightIntent && !isConfirmedNotSentOutcome(failure)));
+      if (preserveInFlightAmbiguity) {
         progress = withAmbiguousOutboundProgress(
           progress,
           ambiguousStep.stage,
@@ -513,111 +521,23 @@ export async function deliverChannelEvent(
     return false;
   };
 
-  const skipPermanentlyRejectedEvent = async (
+  const skipPermanentlyRejectedEvent = (
     failure: OutboundSendFailure,
-  ): Promise<boolean> => {
-    if (!isRunnerActive(runner, eventRoomId)) return false;
-    ctx.logger.log("warn", "channels.outbound_message_permanently_rejected", {
-      binding_id: runner.bindingId,
-      room_seq: event.room_seq,
-      ...(event.message_id ? { message_id: event.message_id } : {}),
-      error_code: failure.errorCode,
-    });
-    // When abandoning a new decision card B on permanent rejection (initial or
-    // cold-start replay), atomically clear any prior pending card A, its
-    // active_card_ref, and pending_question_delivery in the same DB update
-    // BEFORE advancing the outbound watermark so queued replies never mis-approve A.
-    const hasOlderSupersededCard = Boolean(
-      nextPendingCard &&
-      runner.pendingCard &&
-      runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
-      !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq),
+  ): Promise<boolean> =>
+    skipPermanentlyRejectedOutboundEvent(
+      runner,
+      event,
+      ctx,
+      eventRoomId,
+      failure,
+      {
+        nextPendingCard,
+        skipCardSend,
+        deferredWatermark,
+        adapterStatePatch,
+        roomCas: roomCas(),
+      },
     );
-    const nonCardSuperseded = !nextPendingCard
-      ? shouldClearSupersededPendingCardAtWatermark(
-          runner,
-          eventRoomId,
-          event.room_seq,
-          false,
-        )
-      : undefined;
-    const clearSupersededCard = Boolean(
-      (nextPendingCard && (!skipCardSend || hasOlderSupersededCard)) ||
-      nonCardSuperseded?.clearCard,
-    );
-    const clearSupersededQuestionDelivery = nextPendingCard
-      ? clearSupersededCard &&
-        !isQuestionDeliveryProtectedForEvent(
-          runner.pendingQuestionDelivery,
-          eventRoomId,
-          event.room_seq,
-          {
-            currentDecisionId: nextPendingCard.decisionId,
-            allowSelf: true,
-            initialOutboundSynced: runner.initialOutboundSynced,
-          },
-        )
-      : Boolean(nonCardSuperseded?.clearQuestionDelivery);
-    const hasNewerTransition = Boolean(
-      runner.pendingCardTransition &&
-      runner.pendingCardTransition.roomId === eventRoomId &&
-      runner.pendingCardTransition.roomSeq > event.room_seq,
-    );
-    const basePatch = clearSupersededCard
-      ? stripActiveCardRef(adapterStatePatch)
-      : adapterStatePatch;
-    const skipPatch: Record<string, unknown> = {
-      ...basePatch,
-      ...(clearSupersededCard
-        ? {
-            active_card_ref: null,
-            ...(clearSupersededQuestionDelivery
-              ? { pending_question_delivery: null }
-              : {}),
-          }
-        : {}),
-      ...(deferredWatermark
-        ? {
-            outbound_progress: null,
-            ...(!hasNewerTransition ? { pending_card_transition: null } : {}),
-          }
-        : {}),
-    };
-    recordRunnerSendFailureRateLimitState(runner, failure);
-    const committed = await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...roomCas(),
-      ...(clearSupersededCard ? { clear_pending_card: true } : {}),
-      ...(deferredWatermark ? { outbound_room_seq: event.room_seq } : {}),
-      ...(failure.runtimeStatus
-        ? { runtime_status: failure.runtimeStatus }
-        : {}),
-      runtime_error_code: failure.errorCode,
-      ...(Object.keys(skipPatch).length > 0
-        ? { adapter_state_patch: skipPatch }
-        : {}),
-    });
-    if (!committed || !isRunnerActive(runner, eventRoomId)) return false;
-    if (clearSupersededCard) {
-      runner.pendingCard = undefined;
-      if (clearSupersededQuestionDelivery) {
-        runner.pendingQuestionDelivery = undefined;
-      }
-      runner.adapter.syncPendingCard?.(undefined);
-    }
-    if (deferredWatermark) {
-      runner.outboundSeq = event.room_seq;
-      runner.outboundProgress = undefined;
-      runner.armedCardProgressKey = undefined;
-      if (
-        runner.pendingCardTransition &&
-        runner.pendingCardTransition.roomId === eventRoomId &&
-        runner.pendingCardTransition.roomSeq <= event.room_seq
-      ) {
-        runner.pendingCardTransition = undefined;
-      }
-    }
-    return true;
-  };
 
   const cardPreviouslySent = Boolean(progress?.cardSent);
   const cardPreviouslyPersisted = Boolean(progress?.cardPersisted);
@@ -1026,23 +946,41 @@ export async function deliverChannelEvent(
         cardAttempt.clearedStalePreCard ||
         deferredWatermark
       ) {
-        cardPersisted = await ctx.teamHub.reportStatus(
-          runner.bindingId,
-          cardAttempt.report,
-        );
-        if (!cardPersisted && isRunnerActive(runner, eventRoomId)) {
+        const reportCardStatus = async (
+          report: InternalIMChannelStatusReport,
+        ): Promise<{
+          readonly ok: boolean;
+          readonly runtimeCleared?: boolean;
+        }> => {
+          if (ctx.teamHub.reportStatusDetailed) {
+            const res = await ctx.teamHub.reportStatusDetailed(
+              runner.bindingId,
+              report,
+            );
+            return {
+              ok: res.ok,
+              ...(res.runtimeCleared !== undefined
+                ? { runtimeCleared: res.runtimeCleared }
+                : {}),
+            };
+          }
+          return {
+            ok: await ctx.teamHub.reportStatus(runner.bindingId, report),
+          };
+        };
+        let cardRes = await reportCardStatus(cardAttempt.report);
+        if (!cardRes.ok && isRunnerActive(runner, eventRoomId)) {
           cardAttempt = buildCardReport();
-          cardPersisted = await ctx.teamHub.reportStatus(
-            runner.bindingId,
-            cardAttempt.report,
-          );
+          cardRes = await reportCardStatus(cardAttempt.report);
         }
+        cardPersisted = cardRes.ok;
         if (cardPersisted) {
           await commitConditionalRateLimitClear(
             runner,
             ctx.teamHub,
             cardAttempt.rateLimitClear,
             roomCas(),
+            cardRes.runtimeCleared,
           );
           if (persistedProgress) {
             progress = persistedProgress;
@@ -1350,7 +1288,7 @@ export async function deliverChannelEvent(
       clearSupersededPreCard || Boolean(nonCardSuperseded?.clearCard);
     const clearStaleQuestionDelivery = nextPendingCard
       ? Boolean(
-          runner.pendingQuestionDelivery &&
+          (runner.pendingQuestionDelivery || clearSupersededPreCard) &&
           !isQuestionDeliveryProtectedForEvent(
             runner.pendingQuestionDelivery,
             eventRoomId,
@@ -1408,12 +1346,26 @@ export async function deliverChannelEvent(
   };
 
   let postAttempt = buildPostReport();
-  let saved = await ctx.teamHub.reportStatus(
-    runner.bindingId,
-    postAttempt.report,
-  );
+  const reportPostAttempt = async (
+    report: InternalIMChannelStatusReport,
+  ): Promise<{ readonly ok: boolean; readonly runtimeCleared?: boolean }> => {
+    if (ctx.teamHub.reportStatusDetailed) {
+      const res = await ctx.teamHub.reportStatusDetailed(
+        runner.bindingId,
+        report,
+      );
+      return {
+        ok: res.ok,
+        ...(res.runtimeCleared !== undefined
+          ? { runtimeCleared: res.runtimeCleared }
+          : {}),
+      };
+    }
+    return { ok: await ctx.teamHub.reportStatus(runner.bindingId, report) };
+  };
+  let postRes = await reportPostAttempt(postAttempt.report);
   if (
-    !saved &&
+    !postRes.ok &&
     (Boolean(postAttempt.writtenCard) ||
       postAttempt.clearedSupersededCard ||
       deferredWatermark) &&
@@ -1422,11 +1374,9 @@ export async function deliverChannelEvent(
     // Re-read current card step on retry so an in-flight Q1 -> Q2 advance is
     // never overwritten by a stale Q1 payload.
     postAttempt = buildPostReport();
-    saved = await ctx.teamHub.reportStatus(
-      runner.bindingId,
-      postAttempt.report,
-    );
+    postRes = await reportPostAttempt(postAttempt.report);
   }
+  const saved = postRes.ok;
   if (deferredWatermark) {
     if (!saved || !isRunnerActive(runner, eventRoomId)) return false;
     runner.outboundSeq = event.room_seq;
@@ -1439,6 +1389,7 @@ export async function deliverChannelEvent(
       ctx.teamHub,
       postAttempt.rateLimitClear,
       roomCas(),
+      postRes.runtimeCleared,
     );
     runner.armedCardProgressKey = undefined;
     if (

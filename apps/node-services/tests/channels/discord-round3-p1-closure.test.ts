@@ -233,7 +233,7 @@ function extractCheckboxSelectionsFromComponents(
     for (const btn of items) {
       const customId = typeof btn.custom_id === "string" ? btn.custom_id : "";
       if (customId.startsWith("qt:") && btn.style === 1) {
-        const idx = Number(customId.split(":").at(-1));
+        const idx = Number(customId.split(":")[4]);
         if (Number.isInteger(idx)) selected.push(idx);
       }
     }

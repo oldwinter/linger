@@ -645,6 +645,14 @@ export interface PendingQuestionDeliveryProgress {
   readonly questionIndex: number;
   readonly sourceExternalId: string;
   readonly sentChunks: number;
+  /**
+   * Non-negative chunk index (`0..totalChunks-1`) when a physical chunk or
+   * final card POST is currently in flight. Cleared (`undefined`) at clean
+   * between-chunk checkpoints (`resumePending: true`) so cold restarts resume
+   * deterministically when `inFlightChunk === undefined` and fail closed as
+   * `uncertainRestart` ONLY when a crash happened while a chunk was in flight.
+   */
+  readonly inFlightChunk?: number;
   readonly cardSent: boolean;
   readonly roomId?: string;
   readonly roomSeq?: number;
@@ -703,6 +711,9 @@ export function serializePendingQuestionDeliveryProgress(
     questionIndex: progress.questionIndex,
     sourceExternalId: progress.sourceExternalId,
     sentChunks: progress.sentChunks,
+    ...(progress.inFlightChunk !== undefined
+      ? { inFlightChunk: progress.inFlightChunk }
+      : {}),
     cardSent: progress.cardSent,
     ...(progress.roomId ? { roomId: progress.roomId } : {}),
     ...(progress.roomSeq !== undefined ? { roomSeq: progress.roomSeq } : {}),
@@ -738,6 +749,12 @@ export function parsePendingQuestionDeliveryProgress(
   const sourceExternalId =
     typeof raw.sourceExternalId === "string" ? raw.sourceExternalId.trim() : "";
   const sentChunks = typeof raw.sentChunks === "number" ? raw.sentChunks : -1;
+  const inFlightChunk =
+    typeof raw.inFlightChunk === "number" &&
+    Number.isInteger(raw.inFlightChunk) &&
+    raw.inFlightChunk >= 0
+      ? raw.inFlightChunk
+      : undefined;
   const cardSent = raw.cardSent === true;
   const roomId =
     typeof raw.roomId === "string" && raw.roomId.trim()
@@ -816,6 +833,9 @@ export function parsePendingQuestionDeliveryProgress(
     questionIndex: stepIndex,
     sourceExternalId,
     sentChunks,
+    ...(inFlightChunk !== undefined && phase !== "sent_question" && !cardSent
+      ? { inFlightChunk }
+      : {}),
     cardSent: phase === "sent_question" ? true : cardSent,
     ...(roomId ? { roomId } : {}),
     ...(roomSeq !== undefined ? { roomSeq } : {}),

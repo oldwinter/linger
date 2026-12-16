@@ -203,12 +203,24 @@ export type SendOutcome =
       readonly cooldownUntil?: string;
     };
 
+export interface AuthoritativeChannelRuntimeState {
+  readonly runtimeStatus: ChannelRuntimeStatus;
+  readonly errorCode?: string;
+  readonly cooldownUntil?: string;
+}
+
 export type AdapterStatusWriteOutcome =
-  | { readonly ok: true }
+  | {
+      readonly ok: true;
+      readonly runtimeCleared?: boolean;
+      readonly runtimeState?: AuthoritativeChannelRuntimeState;
+    }
   | {
       readonly ok: false;
       readonly reason: "conflict" | "not_found" | "invalid" | "uncertain";
       readonly status: number;
+      readonly runtimeCleared?: boolean;
+      readonly runtimeState?: AuthoritativeChannelRuntimeState;
     };
 
 export type AdapterStateReadResult =

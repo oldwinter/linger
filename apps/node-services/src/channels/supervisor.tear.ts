@@ -154,7 +154,39 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
     reportStatus(_bindingId: string, report: InternalIMChannelStatusReport) {
       return trackAsync(app, async () => {
         await hop();
-        // Mirrors TeamHub's SQL UpdateIMChannelRuntimeState strict cross-room CAS.
+        // Mirrors TeamHub's SQL UpdateIMChannelRuntimeState strict WAL-identity
+        // and cross-room CAS.
+        if (
+          report.expected_question_wal_decision_id !== undefined ||
+          report.expected_question_wal_source_external_id !== undefined ||
+          report.expected_question_wal_step_index !== undefined
+        ) {
+          const curWal = app.persistedAdapterState.pending_question_delivery;
+          if (!curWal || typeof curWal !== "object" || Array.isArray(curWal)) {
+            return false;
+          }
+          const walRec = curWal as Record<string, unknown>;
+          if (
+            report.expected_question_wal_decision_id !== undefined &&
+            walRec.decisionId !== report.expected_question_wal_decision_id
+          ) {
+            return false;
+          }
+          if (
+            report.expected_question_wal_source_external_id !== undefined &&
+            walRec.sourceExternalId !==
+              report.expected_question_wal_source_external_id
+          ) {
+            return false;
+          }
+          if (
+            report.expected_question_wal_step_index !== undefined &&
+            (walRec.stepIndex ?? walRec.questionIndex) !==
+              report.expected_question_wal_step_index
+          ) {
+            return false;
+          }
+        }
         const currentRoom = app.persistedOutboundRoomId ?? "";
         if (
           report.expected_outbound_room_id !== undefined &&

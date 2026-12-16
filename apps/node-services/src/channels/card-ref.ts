@@ -27,12 +27,14 @@ export type ParsedInteractiveCardAction =
       readonly version: number;
       readonly stepIndex: number;
       readonly optionIndex: number;
+      readonly selectionRevision?: number;
     }
   | {
       readonly kind: "checkbox_submit";
       readonly tag: string;
       readonly version: number;
       readonly stepIndex: number;
+      readonly selectionRevision?: number;
     };
 
 export interface ChannelPersistedCardRef<
@@ -45,6 +47,7 @@ export interface ChannelPersistedCardRef<
   readonly stepIndex?: number;
   readonly messageId?: TId;
   readonly selectedCheckboxes?: readonly number[];
+  readonly selectionRevision?: number;
   readonly uiSyncPending?: boolean;
 }
 
@@ -90,7 +93,7 @@ export function parseInteractiveCardPayload(
     return { kind: "approval", tag, version, approve: parts[3] === "1" };
   }
 
-  if ((kind === "qr" || kind === "qt") && parts.length === 5) {
+  if (kind === "qr" && parts.length === 5) {
     const version = Number(parts[2]);
     const stepIndex = Number(parts[3]);
     const optionIndex = Number(parts[4]);
@@ -105,7 +108,7 @@ export function parseInteractiveCardPayload(
       return undefined;
     }
     return {
-      kind: kind === "qr" ? "radio" : "checkbox_toggle",
+      kind: "radio",
       tag,
       version,
       stepIndex,
@@ -113,7 +116,39 @@ export function parseInteractiveCardPayload(
     };
   }
 
-  if (kind === "qs" && parts.length === 4) {
+  if (kind === "qt" && (parts.length === 5 || parts.length === 6)) {
+    const version = Number(parts[2]);
+    const stepIndex = Number(parts[3]);
+    const optionIndex = Number(parts[4]);
+    if (
+      !Number.isInteger(version) ||
+      version < 1 ||
+      !Number.isInteger(stepIndex) ||
+      stepIndex < 0 ||
+      !Number.isInteger(optionIndex) ||
+      optionIndex < 0
+    ) {
+      return undefined;
+    }
+    let selectionRevision: number | undefined;
+    if (parts.length === 6) {
+      const rawRev = parts[5] ?? "";
+      if (!/^\d+$/.test(rawRev)) return undefined;
+      const parsedRev = Number(rawRev);
+      if (!Number.isSafeInteger(parsedRev) || parsedRev < 0) return undefined;
+      selectionRevision = parsedRev;
+    }
+    return {
+      kind: "checkbox_toggle",
+      tag,
+      version,
+      stepIndex,
+      optionIndex,
+      ...(selectionRevision !== undefined ? { selectionRevision } : {}),
+    };
+  }
+
+  if (kind === "qs" && (parts.length === 4 || parts.length === 5)) {
     const version = Number(parts[2]);
     const stepIndex = Number(parts[3]);
     if (
@@ -124,7 +159,21 @@ export function parseInteractiveCardPayload(
     ) {
       return undefined;
     }
-    return { kind: "checkbox_submit", tag, version, stepIndex };
+    let selectionRevision: number | undefined;
+    if (parts.length === 5) {
+      const rawRev = parts[4] ?? "";
+      if (!/^\d+$/.test(rawRev)) return undefined;
+      const parsedRev = Number(rawRev);
+      if (!Number.isSafeInteger(parsedRev) || parsedRev < 0) return undefined;
+      selectionRevision = parsedRev;
+    }
+    return {
+      kind: "checkbox_submit",
+      tag,
+      version,
+      stepIndex,
+      ...(selectionRevision !== undefined ? { selectionRevision } : {}),
+    };
   }
 
   return undefined;
@@ -187,6 +236,12 @@ export function parseChannelPersistedCardRef<TId extends ChannelMessageId>(
           typeof idx === "number" && Number.isInteger(idx) && idx >= 0,
       )
     : undefined;
+  const selectionRevision =
+    typeof raw.selectionRevision === "number" &&
+    Number.isSafeInteger(raw.selectionRevision) &&
+    raw.selectionRevision >= 0
+      ? raw.selectionRevision
+      : undefined;
   const uiSyncPending = raw.uiSyncPending === true;
   return {
     tag,
@@ -195,9 +250,8 @@ export function parseChannelPersistedCardRef<TId extends ChannelMessageId>(
     ...(version !== undefined ? { version } : {}),
     ...(stepIndex !== undefined ? { stepIndex } : {}),
     ...(messageId !== undefined ? { messageId } : {}),
-    ...(selectedCheckboxes && selectedCheckboxes.length > 0
-      ? { selectedCheckboxes }
-      : {}),
+    ...(selectedCheckboxes !== undefined ? { selectedCheckboxes } : {}),
+    ...(selectionRevision !== undefined ? { selectionRevision } : {}),
     ...(uiSyncPending ? { uiSyncPending: true } : {}),
   };
 }

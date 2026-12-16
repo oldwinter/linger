@@ -1372,6 +1372,15 @@ export class ChannelSupervisor {
       })
       .finally(() => {
         runner.drainPromise = undefined;
+        if (
+          runner.drainQueued &&
+          !this.#stopped &&
+          !this.#paused &&
+          !runner.controller.signal.aborted &&
+          this.#runners.get(runner.bindingId) === runner
+        ) {
+          void this.#drainOutbound(runner);
+        }
       });
     runner.drainPromise = promise;
     return promise;

@@ -18,6 +18,8 @@ export type InternalIMChannelBinding =
   components["schemas"]["InternalIMChannelBinding"];
 export type InternalIMChannelStatusReport =
   components["schemas"]["InternalIMChannelStatusReport"];
+export type InternalIMChannelStatusReportResponse =
+  components["schemas"]["InternalIMChannelStatusReportResponse"];
 export type InternalIMChannelInboundRequest =
   components["schemas"]["InternalIMChannelInboundRequest"];
 export type InternalIMChannelInboundResponse =
@@ -69,12 +71,24 @@ export type ChannelTeamHubCallResult<T> =
       readonly retryable: boolean;
     };
 
+export interface StatusReportRuntimeState {
+  readonly runtimeStatus: components["schemas"]["IMChannelRuntimeStatus"];
+  readonly errorCode?: string;
+  readonly cooldownUntil?: string;
+}
+
 export type StatusReportOutcome =
-  | { readonly ok: true }
+  | {
+      readonly ok: true;
+      readonly runtimeCleared?: boolean;
+      readonly runtimeState?: StatusReportRuntimeState;
+    }
   | {
       readonly ok: false;
       readonly reason: "conflict" | "not_found" | "invalid" | "uncertain";
       readonly status: number;
+      readonly runtimeCleared?: boolean;
+      readonly runtimeState?: StatusReportRuntimeState;
     };
 
 export function isRetryableTeamHubStatus(status: number): boolean {
@@ -537,10 +551,43 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     if (!res) {
       return { ok: false, reason: "uncertain", status: 0 };
     }
-    await res.body?.cancel().catch(() => undefined);
     if (res.ok) {
-      return { ok: true };
+      if (res.status === 204) {
+        await res.body?.cancel().catch(() => undefined);
+        return { ok: true };
+      }
+      try {
+        const body =
+          (await res.json()) as Partial<InternalIMChannelStatusReportResponse>;
+        const runtimeStatus =
+          typeof body.runtime_status === "string"
+            ? body.runtime_status
+            : undefined;
+        const runtimeState: StatusReportRuntimeState | undefined = runtimeStatus
+          ? {
+              runtimeStatus,
+              ...(typeof body.runtime_error_code === "string" &&
+              body.runtime_error_code.trim()
+                ? { errorCode: body.runtime_error_code.trim() }
+                : {}),
+              ...(typeof body.cooldown_until === "string" &&
+              body.cooldown_until.trim()
+                ? { cooldownUntil: body.cooldown_until.trim() }
+                : {}),
+            }
+          : undefined;
+        return {
+          ok: true,
+          ...(typeof body.runtime_cleared === "boolean"
+            ? { runtimeCleared: body.runtime_cleared }
+            : {}),
+          ...(runtimeState ? { runtimeState } : {}),
+        };
+      } catch {
+        return { ok: true };
+      }
     }
+    await res.body?.cancel().catch(() => undefined);
     if (res.status === 409) {
       return { ok: false, reason: "conflict", status: 409 };
     }

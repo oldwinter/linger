@@ -23,6 +23,7 @@ import type {
 } from "../../adapter.js";
 import { constantTimeStringEqual } from "../../reaction-approval-lingerx.js";
 import { buildDiscordCardComponents } from "./cards.js";
+import { writeAdapterStatusDetailed } from "./checkbox-sync.js";
 import {
   DiscordGatewayClient,
   type DiscordWebSocketFactory,
@@ -369,6 +370,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         : {}),
       sleepImpl: this.#sleepImpl,
       randomImpl: this.#randomImpl,
+      nowMs: this.#nowMs,
       ...(this.#invalidSessionDelayMs !== undefined
         ? { invalidSessionDelayMs: this.#invalidSessionDelayMs }
         : {}),
@@ -389,7 +391,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           const capturedRateLimitGen = this.#rateLimitGeneration;
           const capturedCooldownUntilMs = this.#cooldownUntilMs;
           if (capturedCooldownUntilMs <= this.#nowMs()) {
-            const saved = await ctx.onStatus({
+            const res = await writeAdapterStatusDetailed(ctx, {
               runtimeStatus: "connected",
               errorCode: null,
               cooldownUntil: null,
@@ -404,8 +406,13 @@ export class DiscordBotAdapter implements ChannelAdapter {
                   }
                 : { expectedCooldownAbsent: true }),
             });
-            if (saved !== false) {
+            if (res.ok && res.runtimeCleared !== false) {
               this.#clearCooldownIfUnchanged(capturedRateLimitGen);
+            } else if (res.runtimeState?.cooldownUntil) {
+              const parsedUntil = Date.parse(res.runtimeState.cooldownUntil);
+              if (Number.isFinite(parsedUntil) && parsedUntil > this.#nowMs()) {
+                this.#recordRateLimitCooldown(parsedUntil);
+              }
             }
           }
         },
@@ -426,7 +433,13 @@ export class DiscordBotAdapter implements ChannelAdapter {
             error_code: errorCode,
             diagnostic,
           });
-          await ctx.onStatus({ runtimeStatus, errorCode });
+          const capturedRateLimitGen = this.#rateLimitGeneration;
+          await ctx.onStatus({
+            runtimeStatus,
+            errorCode,
+            cooldownUntil: null,
+          });
+          this.#clearCooldownIfUnchanged(capturedRateLimitGen);
         },
         onTransientError: async ({
           errorCode,
@@ -438,12 +451,24 @@ export class DiscordBotAdapter implements ChannelAdapter {
             if (Number.isFinite(parsed)) {
               this.#recordRateLimitCooldown(parsed);
             }
+            await ctx.onStatus({
+              runtimeStatus,
+              errorCode,
+              cooldownUntil,
+            });
+            return;
           }
+          const capturedRateLimitGen = this.#rateLimitGeneration;
+          const cooldownExpiredOrAbsent =
+            this.#cooldownUntilMs <= this.#nowMs();
           await ctx.onStatus({
             runtimeStatus,
             errorCode,
-            ...(cooldownUntil ? { cooldownUntil } : {}),
+            ...(cooldownExpiredOrAbsent ? { cooldownUntil: null } : {}),
           });
+          if (cooldownExpiredOrAbsent) {
+            this.#clearCooldownIfUnchanged(capturedRateLimitGen);
+          }
         },
       });
     } finally {
@@ -795,10 +820,12 @@ export class DiscordBotAdapter implements ChannelAdapter {
     const blocked = this.#preflightSend(signal);
     if (blocked) return blocked;
     const capturedRateLimitGen = this.#rateLimitGeneration;
+    let enteredNonIdempotentPost = false;
     try {
       const dm = await this.#ensureDmChannelId(signal, beforeAttempt);
       const afterDmBlocked = this.#preflightSend(signal);
       if (afterDmBlocked) return afterDmBlocked;
+      enteredNonIdempotentPost = true;
       const sent = await sendDiscordOutboundMedia({
         baseOrigin: this.#baseOrigin,
         ...(this.#allowedOrigin ? { allowedOrigin: this.#allowedOrigin } : {}),
@@ -840,6 +867,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         media.roomSeq,
         "channels.discord_media_send_failed",
         signal,
+        enteredNonIdempotentPost,
       );
     }
   }
@@ -878,8 +906,10 @@ export class DiscordBotAdapter implements ChannelAdapter {
     beforeAttempt?: OutboundBeforeAttemptCheck,
   ): Promise<SendOutcome> {
     const capturedRateLimitGen = this.#rateLimitGeneration;
+    let enteredNonIdempotentPost = false;
     try {
       const dm = await this.#ensureDmChannelId(signal, beforeAttempt);
+      enteredNonIdempotentPost = true;
       const sent = await postDiscordChannelMessage({
         baseOrigin: this.#baseOrigin,
         ...(this.#allowedOrigin ? { allowedOrigin: this.#allowedOrigin } : {}),
@@ -932,6 +962,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         roomSeq,
         "channels.discord_send_failed",
         signal,
+        enteredNonIdempotentPost,
       );
     }
   }
@@ -941,6 +972,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
     roomSeq: number,
     logEvent: string,
     signal?: AbortSignal,
+    nonIdempotentPost = false,
   ): SendOutcome {
     // Non-idempotent 2xx body-read / size-limit / parse / missing-id failures
     // MUST classify as ambiguousDelivery even if airgap or abort fired after 2xx.
@@ -1043,10 +1075,21 @@ export class DiscordBotAdapter implements ChannelAdapter {
       room_seq: roomSeq,
       error: redactDiscordToken(String(err), this.#botToken),
     });
+    if (nonIdempotentPost) {
+      return {
+        ok: false,
+        retryable: false,
+        permanentRejection: false,
+        confirmedNotSent: false,
+        ambiguousDelivery: true,
+        errorCode: "DISCORD_AMBIGUOUS_DELIVERY",
+        runtimeStatus: "error",
+      };
+    }
     return {
       ok: false,
       retryable: true,
-      confirmedNotSent: false,
+      confirmedNotSent: true,
       errorCode: "DISCORD_NETWORK_ERROR",
     };
   }

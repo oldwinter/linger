@@ -382,3 +382,198 @@ func TestConditionalRuntimeClearCAS(t *testing.T) {
 		t.Fatalf("matching T2 clear failed to clear runtime state: %+v", b)
 	}
 }
+
+func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	i64Ptr := func(v int64) *int64 { return &v }
+	fs := newFakeStore()
+	svc := New(fs, &fakeCollab{}, &fakeDecisions{}, testSecretBox(t), &fakeNode{}, nil)
+
+	bindingID := "imc_r4_cas"
+	fs.bindings[bindingID] = store.ImChannelBinding{
+		ID:                bindingID,
+		TenantID:          "ten_1",
+		HumanActorID:      "act_1",
+		Provider:          "discord",
+		Enabled:           true,
+		RuntimeStatus:     "connected",
+		OutboundRoomID:    pgtype.Text{String: "room_1", Valid: true},
+		OutboundRoomSeq:   1,
+		OutboundRoomEpoch: 1,
+		ConfigJson:        []byte(`{"bot_id":"123456789012345678","remote_user_id":"222333444555666777"}`),
+		PendingCardJson:   []byte(`{"kind":"question","decisionId":"dec_A","version":1,"currentIndex":0}`),
+		AdapterStateJson:  []byte(`{"pending_question_delivery":{"phase":"dispatching_question","decisionId":"dec_A","version":1,"stepIndex":1,"sourceExternalId":"ix_A","sentChunks":1,"cardSent":false,"roomId":"room_1","roomSeq":1}}`),
+	}
+
+	// 1. R4-P1-4: Same-room new Card B clears old WAL A and installs Card B.
+	seq2 := int64(2)
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_1"),
+		ExpectedOutboundRoomID:    strPtr("room_1"),
+		ExpectedOutboundRoomEpoch: i64Ptr(1),
+		OutboundRoomSeq:           &seq2,
+		PendingCard:               map[string]any{"kind": "question", "decisionId": "dec_B", "version": 1, "currentIndex": 0},
+		AdapterStatePatch:         map[string]any{"pending_question_delivery": nil},
+	}); err != nil {
+		t.Fatalf("Card B replace: %v", err)
+	}
+
+	// Late Card A commit carrying original WAL identity MUST fail with ErrStaleCardState (409)
+	// when DB WAL is empty/null and MUST NOT overwrite Card B!
+	err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:                      strPtr("room_1"),
+		ExpectedOutboundRoomID:              strPtr("room_1"),
+		ExpectedOutboundRoomEpoch:           i64Ptr(1),
+		ExpectedQuestionWalDecisionID:       strPtr("dec_A"),
+		ExpectedQuestionWalSourceExternalID: strPtr("ix_A"),
+		ExpectedQuestionWalStepIndex:        i64Ptr(1),
+		PendingCard:                         map[string]any{"kind": "question", "decisionId": "dec_A", "version": 1, "currentIndex": 1},
+		AdapterStatePatch:                   map[string]any{"pending_question_delivery": nil},
+	})
+	if !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("late Card A commit on cleared WAL: got %v, want ErrStaleCardState", err)
+	}
+	if !strings.Contains(string(fs.bindings[bindingID].PendingCardJson), `"dec_B"`) {
+		t.Fatalf("Card B overwritten by stale Card A: %s", string(fs.bindings[bindingID].PendingCardJson))
+	}
+
+	// Also when DB holds Card B's own WAL, Card A's WAL-identity CAS MUST fail with ErrStaleCardState.
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_1"),
+		ExpectedOutboundRoomID:    strPtr("room_1"),
+		ExpectedOutboundRoomEpoch: i64Ptr(1),
+		AdapterStatePatch: map[string]any{
+			"pending_question_delivery": map[string]any{
+				"phase":            "dispatching_question",
+				"decisionId":       "dec_B",
+				"version":          1,
+				"stepIndex":        1,
+				"sourceExternalId": "ix_B",
+				"sentChunks":       0,
+				"cardSent":         false,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("seed Card B WAL: %v", err)
+	}
+	err = svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:                      strPtr("room_1"),
+		ExpectedOutboundRoomID:              strPtr("room_1"),
+		ExpectedOutboundRoomEpoch:           i64Ptr(1),
+		ExpectedQuestionWalDecisionID:       strPtr("dec_A"),
+		ExpectedQuestionWalSourceExternalID: strPtr("ix_A"),
+		ExpectedQuestionWalStepIndex:        i64Ptr(1),
+		PendingCard:                         map[string]any{"kind": "question", "decisionId": "dec_A", "version": 1, "currentIndex": 1},
+		AdapterStatePatch:                   map[string]any{"pending_question_delivery": nil},
+	})
+	if !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("late Card A commit on Card B WAL: got %v, want ErrStaleCardState", err)
+	}
+
+	// Matching Card B WAL identity SUCCEEDS atomically.
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:                      strPtr("room_1"),
+		ExpectedOutboundRoomID:              strPtr("room_1"),
+		ExpectedOutboundRoomEpoch:           i64Ptr(1),
+		ExpectedQuestionWalDecisionID:       strPtr("dec_B"),
+		ExpectedQuestionWalSourceExternalID: strPtr("ix_B"),
+		ExpectedQuestionWalStepIndex:        i64Ptr(1),
+		PendingCard:                         map[string]any{"kind": "question", "decisionId": "dec_B", "version": 1, "currentIndex": 1},
+		AdapterStatePatch:                   map[string]any{"pending_question_delivery": nil},
+	}); err != nil {
+		t.Fatalf("matching Card B WAL commit failed: %v", err)
+	}
+
+	// 2. R4-P2-2: Delayed T2 cooldown restore MUST NOT shorten newer T3 cooldown.
+	t2 := time.Now().UTC().Add(30 * time.Second).Truncate(time.Microsecond)
+	t3 := time.Now().UTC().Add(120 * time.Second).Truncate(time.Microsecond)
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:    strPtr("cooldown"),
+		RuntimeErrorCode: strPtr("DISCORD_RATE_LIMITED"),
+		CooldownUntil:    &t3,
+	}); err != nil {
+		t.Fatalf("write T3: %v", err)
+	}
+	resT2, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:            strPtr("cooldown"),
+		RuntimeErrorCode:         strPtr("DISCORD_RATE_LIMITED"),
+		CooldownUntil:            &t2,
+		MonotonicCooldownRestore: true,
+	})
+	if err != nil {
+		t.Fatalf("delayed T2 monotonic restore: %v", err)
+	}
+	if resT2.CooldownUntil == nil || !resT2.CooldownUntil.Equal(t3) {
+		t.Fatalf("delayed T2 shortened T3: got %v, want %v", resT2.CooldownUntil, t3)
+	}
+	// Even non-restore out-of-order cooldown write T2 < T3 keeps T3 monotonically.
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:    strPtr("cooldown"),
+		RuntimeErrorCode: strPtr("DISCORD_RATE_LIMITED"),
+		CooldownUntil:    &t2,
+	}); err != nil {
+		t.Fatalf("out-of-order T2 write: %v", err)
+	}
+	if got := fs.bindings[bindingID].CooldownUntil; !got.Valid || !got.Time.Equal(t3) {
+		t.Fatalf("out-of-order T2 shortened T3: got %+v, want %v", got, t3)
+	}
+
+	// 3. R4-P2-3: Non-429 error after expired cooldown clears stale cooldown_until;
+	//    conditional_runtime_clear mismatch explicitly returns RuntimeCleared=false + authoritative snapshot.
+	expiredT1 := time.Now().UTC().Add(-10 * time.Second).Truncate(time.Microsecond)
+	b := fs.bindings[bindingID]
+	b.RuntimeStatus = "cooldown"
+	b.RuntimeErrorCode = pgtype.Text{String: "DISCORD_RATE_LIMITED", Valid: true}
+	b.CooldownUntil = pgtype.Timestamptz{Time: expiredT1, Valid: true}
+	fs.bindings[bindingID] = b
+
+	netRes, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:    strPtr("error"),
+		RuntimeErrorCode: strPtr("DISCORD_NETWORK_ERROR"),
+	})
+	if err != nil {
+		t.Fatalf("network error after expired cooldown: %v", err)
+	}
+	if netRes.RuntimeStatus != "error" || netRes.RuntimeErrorCode != "DISCORD_NETWORK_ERROR" || netRes.CooldownUntil != nil {
+		t.Fatalf("expired cooldown not normalized on non-429 error: %+v", netRes)
+	}
+
+	// Simulate legacy row stuck with error + stale expired cooldown_until:
+	b = fs.bindings[bindingID]
+	b.CooldownUntil = pgtype.Timestamptz{Time: expiredT1, Valid: true}
+	fs.bindings[bindingID] = b
+
+	missRes, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:           strPtr("connected"),
+		ClearErrorCode:          true,
+		ClearCooldown:           true,
+		ConditionalRuntimeClear: true,
+		ExpectedCooldownAbsent:  true,
+	})
+	if err != nil {
+		t.Fatalf("mismatched conditional clear: %v", err)
+	}
+	if missRes.RuntimeCleared {
+		t.Fatalf("expected RuntimeCleared=false on snapshot mismatch, got true")
+	}
+	if missRes.RuntimeStatus != "error" || missRes.RuntimeErrorCode != "DISCORD_NETWORK_ERROR" || missRes.CooldownUntil == nil || !missRes.CooldownUntil.Equal(expiredT1) {
+		t.Fatalf("unexpected authoritative snapshot on mismatch: %+v", missRes)
+	}
+
+	// Follow-up conditional clear matching returned snapshot clears atomically.
+	hitRes, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:            strPtr("connected"),
+		ClearErrorCode:           true,
+		ClearCooldown:            true,
+		ConditionalRuntimeClear:  true,
+		ExpectedRuntimeStatus:    strPtr(missRes.RuntimeStatus),
+		ExpectedRuntimeErrorCode: strPtr(missRes.RuntimeErrorCode),
+		ExpectedCooldownUntil:    missRes.CooldownUntil,
+	})
+	if err != nil {
+		t.Fatalf("follow-up snapshot conditional clear: %v", err)
+	}
+	if !hitRes.RuntimeCleared || hitRes.RuntimeStatus != "connected" || hitRes.RuntimeErrorCode != "" || hitRes.CooldownUntil != nil {
+		t.Fatalf("expected clean connected clear, got %+v", hitRes)
+	}
+}

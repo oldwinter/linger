@@ -66,6 +66,7 @@ function chunkIntoActionRows(
 export function buildDiscordCardComponents(
   state: PendingCardState,
   selectedOptionIndices?: ReadonlySet<number>,
+  selectionRevision = 0,
 ): readonly DiscordActionRowComponent[] | undefined {
   const tag = discordCardDecisionTag(state.decisionId);
   if (state.kind === "approval") {
@@ -124,6 +125,10 @@ export function buildDiscordCardComponents(
 
   if (question.options.length > MAX_CHECKBOX_TOGGLE_BUTTONS) return undefined;
   const selected = selectedOptionIndices ?? new Set<number>();
+  const normalizedRevision =
+    Number.isSafeInteger(selectionRevision) && selectionRevision >= 0
+      ? selectionRevision
+      : 0;
   const toggleButtons: DiscordButtonComponent[] = question.options.map(
     (opt, idx) => {
       const isSelected = selected.has(idx);
@@ -140,6 +145,7 @@ export function buildDiscordCardComponents(
           String(state.version),
           String(state.currentIndex),
           String(idx),
+          String(normalizedRevision),
         ]),
       };
     },
@@ -158,6 +164,7 @@ export function buildDiscordCardComponents(
           tag,
           String(state.version),
           String(state.currentIndex),
+          String(normalizedRevision),
         ]),
       },
     ],

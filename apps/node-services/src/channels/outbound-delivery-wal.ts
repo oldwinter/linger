@@ -3,15 +3,18 @@ import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type {
   AdapterStatusUpdate,
   AdapterStatusWriteOutcome,
+  AuthoritativeChannelRuntimeState,
 } from "./adapter.js";
 import {
   clearInFlightOutboundProgress,
   commitConditionalRateLimitClear,
+  isRateLimitErrorCode,
   isRunnerActive,
   recordRunnerSendFailureRateLimitState,
   reportSendFailure,
   sendTextWithRetry,
   serializeOutboundEventProgress,
+  stripActiveCardRef,
   withAmbiguousOutboundProgress,
   withInFlightOutboundProgress,
   type ConditionalRateLimitClearResult,
@@ -19,11 +22,16 @@ import {
   type OutboundEventProgress,
   type OutboundInFlightIntent,
   type OutboundRunnerState,
+  type OutboundSendFailure,
 } from "./outbound-delivery-helpers.js";
 import {
   isQuestionDeliveryProtectedForEvent,
   type PendingCardTransition,
 } from "./pending-card-codec.js";
+import {
+  isPendingCardNewerThanEventSeq,
+  shouldClearSupersededPendingCardAtWatermark,
+} from "./supervisor-room-state.js";
 import type {
   ChannelsTeamHubClient,
   InternalIMChannelOutboundEvent,
@@ -363,10 +371,210 @@ export async function suspendUncertainOutboundQuestionWal(
 }
 
 /**
+ * Permanently skips a rejected outbound event, atomically clearing any
+ * superseded active pending card, active_card_ref, and pending_question_delivery
+ * before advancing the outbound watermark.
+ */
+export async function skipPermanentlyRejectedOutboundEvent(
+  runner: OutboundRunnerState,
+  event: InternalIMChannelOutboundEvent,
+  ctx: OutboundDeliveryContext,
+  eventRoomId: string,
+  failure: OutboundSendFailure,
+  options: {
+    readonly nextPendingCard: PendingCardState | undefined;
+    readonly skipCardSend: boolean;
+    readonly deferredWatermark: boolean;
+    readonly adapterStatePatch: Record<string, unknown> | undefined;
+    readonly roomCas: OutboundRoomCasFields;
+  },
+): Promise<boolean> {
+  if (!isRunnerActive(runner, eventRoomId)) return false;
+  const {
+    nextPendingCard,
+    skipCardSend,
+    deferredWatermark,
+    adapterStatePatch,
+    roomCas,
+  } = options;
+  ctx.logger.log("warn", "channels.outbound_message_permanently_rejected", {
+    binding_id: runner.bindingId,
+    room_seq: event.room_seq,
+    ...(event.message_id ? { message_id: event.message_id } : {}),
+    error_code: failure.errorCode,
+  });
+  // When abandoning a new decision card B on permanent rejection (initial or
+  // cold-start replay), atomically clear any prior pending card A, its
+  // active_card_ref, and pending_question_delivery in the same DB update
+  // BEFORE advancing the outbound watermark so queued replies never mis-approve A.
+  const hasOlderSupersededCard = Boolean(
+    nextPendingCard &&
+    runner.pendingCard &&
+    runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
+    !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq),
+  );
+  const nonCardSuperseded = !nextPendingCard
+    ? shouldClearSupersededPendingCardAtWatermark(
+        runner,
+        eventRoomId,
+        event.room_seq,
+        false,
+      )
+    : undefined;
+  const clearSupersededCard = Boolean(
+    (nextPendingCard && (!skipCardSend || hasOlderSupersededCard)) ||
+    nonCardSuperseded?.clearCard,
+  );
+  const clearSupersededQuestionDelivery = nextPendingCard
+    ? clearSupersededCard &&
+      !isQuestionDeliveryProtectedForEvent(
+        runner.pendingQuestionDelivery,
+        eventRoomId,
+        event.room_seq,
+        {
+          currentDecisionId: nextPendingCard.decisionId,
+          allowSelf: true,
+          initialOutboundSynced: runner.initialOutboundSynced,
+        },
+      )
+    : Boolean(nonCardSuperseded?.clearQuestionDelivery);
+  const hasNewerTransition = Boolean(
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === eventRoomId &&
+    runner.pendingCardTransition.roomSeq > event.room_seq,
+  );
+  const basePatch = clearSupersededCard
+    ? stripActiveCardRef(adapterStatePatch)
+    : adapterStatePatch;
+  const skipPatch: Record<string, unknown> = {
+    ...basePatch,
+    ...(clearSupersededCard
+      ? {
+          active_card_ref: null,
+          ...(clearSupersededQuestionDelivery
+            ? { pending_question_delivery: null }
+            : {}),
+        }
+      : {}),
+    ...(deferredWatermark
+      ? {
+          outbound_progress: null,
+          ...(!hasNewerTransition ? { pending_card_transition: null } : {}),
+        }
+      : {}),
+  };
+  recordRunnerSendFailureRateLimitState(runner, failure);
+  const committed = await ctx.teamHub.reportStatus(runner.bindingId, {
+    ...roomCas,
+    ...(clearSupersededCard ? { clear_pending_card: true } : {}),
+    ...(deferredWatermark ? { outbound_room_seq: event.room_seq } : {}),
+    ...(failure.runtimeStatus ? { runtime_status: failure.runtimeStatus } : {}),
+    runtime_error_code: failure.errorCode,
+    ...(Object.keys(skipPatch).length > 0
+      ? { adapter_state_patch: skipPatch }
+      : {}),
+  });
+  if (!committed || !isRunnerActive(runner, eventRoomId)) return false;
+  if (clearSupersededCard) {
+    runner.pendingCard = undefined;
+    if (clearSupersededQuestionDelivery) {
+      runner.pendingQuestionDelivery = undefined;
+    }
+    runner.adapter.syncPendingCard?.(undefined);
+  }
+  if (deferredWatermark) {
+    runner.outboundSeq = event.room_seq;
+    runner.outboundProgress = undefined;
+    runner.armedCardProgressKey = undefined;
+    if (
+      runner.pendingCardTransition &&
+      runner.pendingCardTransition.roomId === eventRoomId &&
+      runner.pendingCardTransition.roomSeq <= event.room_seq
+    ) {
+      runner.pendingCardTransition = undefined;
+    }
+  }
+  return true;
+}
+
+const NON_CLEARABLE_RUNTIME_ERROR_CODES = new Set<string>([
+  "DISCORD_AMBIGUOUS_DELIVERY",
+  "CHANNEL_AMBIGUOUS_DELIVERY",
+  "DISCORD_DM_BLOCKED",
+  "DISCORD_FORBIDDEN",
+  "DISCORD_UNAUTHORIZED",
+  "TELEGRAM_BOT_BLOCKED",
+  "TELEGRAM_UNAUTHORIZED",
+]);
+
+function isClearableAuthoritativeRuntimeState(
+  state: AuthoritativeChannelRuntimeState,
+  nowMs: number,
+): boolean {
+  if (state.cooldownUntil) {
+    const parsedUntil = Date.parse(state.cooldownUntil);
+    if (Number.isFinite(parsedUntil) && parsedUntil > nowMs) {
+      return false;
+    }
+  }
+  if (
+    state.runtimeStatus === "auth_expired" ||
+    state.runtimeStatus === "conflict"
+  ) {
+    return false;
+  }
+  if (
+    state.errorCode &&
+    NON_CLEARABLE_RUNTIME_ERROR_CODES.has(state.errorCode)
+  ) {
+    return false;
+  }
+  return (
+    state.runtimeStatus === "starting" ||
+    state.runtimeStatus === "disconnected" ||
+    state.runtimeStatus === "cooldown" ||
+    state.runtimeStatus === "error"
+  );
+}
+
+function adoptAuthoritativeFutureCooldown(
+  runner: OutboundRunnerState,
+  state: AuthoritativeChannelRuntimeState,
+  nowMs: number,
+): void {
+  if (!state.cooldownUntil) return;
+  const parsedUntil = Date.parse(state.cooldownUntil);
+  if (!Number.isFinite(parsedUntil) || parsedUntil <= nowMs) return;
+  const existingUntil = runner.activeOutboundRateLimitCooldownUntil
+    ? Date.parse(runner.activeOutboundRateLimitCooldownUntil)
+    : Number.NaN;
+  if (Number.isFinite(existingUntil) && existingUntil >= parsedUntil) {
+    return;
+  }
+  const code = isRateLimitErrorCode(state.errorCode)
+    ? state.errorCode
+    : runner.adapter.provider === "discord"
+      ? "DISCORD_RATE_LIMITED"
+      : runner.adapter.provider === "telegram"
+        ? "TELEGRAM_RATE_LIMITED"
+        : "WECHAT_SESSION_COOLDOWN";
+  recordRunnerSendFailureRateLimitState(
+    runner,
+    {
+      runtimeStatus: "cooldown",
+      errorCode: code,
+      cooldownUntil: state.cooldownUntil,
+    },
+    state.cooldownUntil,
+  );
+}
+
+/**
  * Runs a guarded conditional runtime clear (such as Discord `READY` clearing
  * an expired cooldown or startup status) with monotonic generation capture
- * BEFORE awaiting TeamHub and atomic server-side expected-snapshot CAS so an
- * out-of-order clear can never erase a concurrent newer 429 cooldown.
+ * BEFORE awaiting TeamHub, atomic server-side expected-snapshot CAS, and
+ * authoritative snapshot recovery when a stale error/expired cooldown caused
+ * the initial conditional predicate to miss.
  */
 export async function runConditionalAdapterStatusClear(
   runner: OutboundRunnerState,
@@ -397,14 +605,26 @@ export async function runConditionalAdapterStatusClear(
         adapter_state_patch: update.adapterStatePatch,
       });
     }
-    return { ok: false, reason: "conflict", status: 409 };
+    return {
+      ok: false,
+      reason: "conflict",
+      status: 409,
+      runtimeCleared: false,
+    };
   }
+  const {
+    expectedRuntimeStatus: callerExpectedStatus,
+    expectedRuntimeErrorCode: callerExpectedErrorCode,
+    expectedCooldownUntil: callerExpectedCooldownUntil,
+    expectedCooldownAbsent: _callerExpectedCooldownAbsent,
+    ...baseUpdate
+  } = update;
   const capturedRunnerGen = runner.outboundRateLimitGeneration ?? 0;
   const capturedAdapterGen = runner.adapter.getRateLimitGeneration?.();
   const trackedCode = runner.activeOutboundRateLimitErrorCode;
   const trackedCooldownUntil = runner.activeOutboundRateLimitCooldownUntil;
   const report = deps.buildReport({
-    ...update,
+    ...baseUpdate,
     conditionalRuntimeClear: true,
     ...(trackedCode
       ? {
@@ -414,12 +634,74 @@ export async function runConditionalAdapterStatusClear(
             ? { expectedCooldownUntil: trackedCooldownUntil }
             : { expectedCooldownAbsent: true }),
         }
-      : update.expectedCooldownUntil
-        ? { expectedCooldownUntil: update.expectedCooldownUntil }
-        : { expectedCooldownAbsent: true }),
+      : {
+          ...(callerExpectedStatus !== undefined
+            ? { expectedRuntimeStatus: callerExpectedStatus }
+            : {}),
+          ...(callerExpectedErrorCode !== undefined
+            ? { expectedRuntimeErrorCode: callerExpectedErrorCode }
+            : {}),
+          ...(callerExpectedCooldownUntil
+            ? { expectedCooldownUntil: callerExpectedCooldownUntil }
+            : { expectedCooldownAbsent: true }),
+        }),
   });
-  const outcome = await deps.reportDetailed(runner.bindingId, report);
+  let outcome = await deps.reportDetailed(runner.bindingId, report);
   if (!outcome.ok) return outcome;
+
+  const hasConcurrentLocalTransition = (): boolean =>
+    (runner.outboundRateLimitGeneration ?? 0) !== capturedRunnerGen ||
+    (capturedAdapterGen !== undefined &&
+      runner.adapter.getRateLimitGeneration?.() !== capturedAdapterGen) ||
+    Boolean(runner.adapter.canSend && !runner.adapter.canSend().ok) ||
+    runner.outboundProgress?.ambiguousDelivery !== undefined ||
+    runner.pendingQuestionDelivery?.ambiguousDelivery === true;
+
+  if (outcome.runtimeCleared === false && outcome.runtimeState) {
+    const snapshot = outcome.runtimeState;
+    const nowMs = Date.now();
+    if (
+      snapshot.runtimeStatus === "connected" &&
+      !snapshot.errorCode &&
+      !snapshot.cooldownUntil
+    ) {
+      outcome = { ...outcome, runtimeCleared: true };
+    } else if (
+      !hasConcurrentLocalTransition() &&
+      isClearableAuthoritativeRuntimeState(snapshot, nowMs)
+    ) {
+      const { adapterStatePatch: _alreadyApplied, ...retryUpdate } = baseUpdate;
+      const retryReport = deps.buildReport({
+        ...retryUpdate,
+        conditionalRuntimeClear: true,
+        expectedRuntimeStatus: snapshot.runtimeStatus,
+        expectedRuntimeErrorCode: snapshot.errorCode ?? "",
+        ...(snapshot.cooldownUntil
+          ? { expectedCooldownUntil: snapshot.cooldownUntil }
+          : { expectedCooldownAbsent: true }),
+      });
+      outcome = await deps.reportDetailed(runner.bindingId, retryReport);
+      if (!outcome.ok) return outcome;
+    }
+  }
+
+  if (outcome.runtimeCleared === false) {
+    if (outcome.runtimeState) {
+      adoptAuthoritativeFutureCooldown(
+        runner,
+        outcome.runtimeState,
+        Date.now(),
+      );
+    }
+    return {
+      ok: false,
+      reason: "conflict",
+      status: 409,
+      runtimeCleared: false,
+      ...(outcome.runtimeState ? { runtimeState: outcome.runtimeState } : {}),
+    };
+  }
+
   const hadConcurrentTransition =
     (runner.outboundRateLimitGeneration ?? 0) !== capturedRunnerGen ||
     (capturedAdapterGen !== undefined &&
@@ -432,12 +714,26 @@ export async function runConditionalAdapterStatusClear(
     capturedAdapterGen,
     fields: {},
   };
-  await commitConditionalRateLimitClear(runner, deps.teamHub, clearResult, {});
+  await commitConditionalRateLimitClear(
+    runner,
+    deps.teamHub,
+    clearResult,
+    {},
+    outcome.runtimeCleared,
+  );
   if (
     hadConcurrentTransition ||
     (runner.adapter.canSend && !runner.adapter.canSend().ok)
   ) {
-    return { ok: false, reason: "conflict", status: 409 };
+    return {
+      ok: false,
+      reason: "conflict",
+      status: 409,
+      ...(outcome.runtimeCleared !== undefined
+        ? { runtimeCleared: outcome.runtimeCleared }
+        : {}),
+      ...(outcome.runtimeState ? { runtimeState: outcome.runtimeState } : {}),
+    };
   }
   return outcome;
 }

@@ -36,7 +36,11 @@ import {
   isPendingCardSupersededByOutboundProgress,
   resolveQuestionDeliveryTargetForRunner,
 } from "./supervisor-room-state.js";
-import type { ChannelsTeamHubClient } from "./teamhub-client.js";
+import type {
+  ChannelsTeamHubClient,
+  InternalIMChannelStatusReport,
+  StatusReportOutcome,
+} from "./teamhub-client.js";
 
 export interface PendingCardReplyRunner extends OutboundRunnerState {
   ownerExternalId?: string | undefined;
@@ -157,6 +161,51 @@ export function buildRoomCasFields(
     switchingRoom,
     committedEpoch,
   };
+}
+
+export function buildQuestionWalCasFields(
+  wal: Pick<
+    PendingQuestionDeliveryProgress,
+    "decisionId" | "sourceExternalId" | "stepIndex"
+  >,
+): {
+  readonly expected_question_wal_decision_id: string;
+  readonly expected_question_wal_source_external_id: string;
+  readonly expected_question_wal_step_index: number;
+} {
+  return {
+    expected_question_wal_decision_id: wal.decisionId,
+    expected_question_wal_source_external_id: wal.sourceExternalId,
+    expected_question_wal_step_index: wal.stepIndex,
+  };
+}
+
+export function isOwnQuestionWalActive(
+  runner: PendingCardReplyRunner,
+  wal: Pick<
+    PendingQuestionDeliveryProgress,
+    "decisionId" | "sourceExternalId" | "stepIndex"
+  >,
+): boolean {
+  const cur = runner.pendingQuestionDelivery;
+  return Boolean(
+    cur &&
+    cur.decisionId === wal.decisionId &&
+    cur.sourceExternalId === wal.sourceExternalId &&
+    cur.stepIndex === wal.stepIndex,
+  );
+}
+
+export async function reportQuestionWalStatus(
+  teamHub: ChannelsTeamHubClient,
+  bindingId: string,
+  report: InternalIMChannelStatusReport,
+): Promise<StatusReportOutcome> {
+  if (teamHub.reportStatusDetailed) {
+    return teamHub.reportStatusDetailed(bindingId, report);
+  }
+  const ok = await teamHub.reportStatus(bindingId, report);
+  return ok ? { ok: true } : { ok: false, reason: "uncertain", status: 0 };
 }
 
 export function isQuestionWalBlocked(
@@ -295,14 +344,21 @@ export async function reconcilePendingQuestionDeliveryCommit(
     runner.pendingCard.currentIndex >= wal.stepIndex
   ) {
     const clearCas = buildRoomCasFields(runner, walRoomId);
-    const cleared = await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...clearCas.fields,
-      adapter_state_patch: {
-        ...extraAdapterStatePatch,
-        pending_question_delivery: null,
+    const clearRes = await reportQuestionWalStatus(
+      ctx.teamHub,
+      runner.bindingId,
+      {
+        ...clearCas.fields,
+        ...buildQuestionWalCasFields(wal),
+        adapter_state_patch: {
+          ...extraAdapterStatePatch,
+          pending_question_delivery: null,
+        },
       },
-    });
-    if (!cleared) return "error";
+    );
+    if (!clearRes.ok) {
+      return clearRes.reason === "conflict" ? "noop" : "error";
+    }
     recordRoomCasSuccess(runner, walRoomId, clearCas);
     if (runner.pendingQuestionDelivery === wal) {
       runner.pendingQuestionDelivery = undefined;
@@ -327,25 +383,30 @@ export async function reconcilePendingQuestionDeliveryCommit(
       ) {
         return "error";
       }
-      if (runner.pendingQuestionDelivery !== wal) {
+      if (!isOwnQuestionWalActive(runner, wal)) {
         return "noop";
       }
       const closeCas = buildRoomCasFields(runner, walRoomId);
-      const closedSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
-        ...closeCas.fields,
-        clear_pending_card: true,
-        clear_pending_card_decision_id: wal.decisionId,
-        adapter_state_patch: {
-          ...extraAdapterStatePatch,
-          active_card_ref: null,
-          pending_question_delivery: null,
+      const closedRes = await reportQuestionWalStatus(
+        ctx.teamHub,
+        runner.bindingId,
+        {
+          ...closeCas.fields,
+          ...buildQuestionWalCasFields(wal),
+          clear_pending_card: true,
+          clear_pending_card_decision_id: wal.decisionId,
+          adapter_state_patch: {
+            ...extraAdapterStatePatch,
+            active_card_ref: null,
+            pending_question_delivery: null,
+          },
         },
-      });
-      if (!closedSaved) {
-        return "error";
+      );
+      if (!closedRes.ok) {
+        return closedRes.reason === "conflict" ? "noop" : "error";
       }
       recordRoomCasSuccess(runner, walRoomId, closeCas);
-      if (runner.pendingQuestionDelivery === wal) {
+      if (isOwnQuestionWalActive(runner, wal)) {
         runner.pendingQuestionDelivery = undefined;
       }
       if (runner.pendingCard?.decisionId === wal.decisionId) {
@@ -363,7 +424,7 @@ export async function reconcilePendingQuestionDeliveryCommit(
   ) {
     return "error";
   }
-  if (runner.pendingQuestionDelivery !== wal) {
+  if (!isOwnQuestionWalActive(runner, wal)) {
     if (
       runner.pendingCard?.kind === "question" &&
       runner.pendingCard.decisionId === wal.decisionId &&
@@ -396,20 +457,25 @@ export async function reconcilePendingQuestionDeliveryCommit(
     pending_question_delivery: null,
   };
   const commitCas = buildRoomCasFields(runner, walRoomId);
-  const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
-    ...commitCas.fields,
-    ...(commitCas.switchingRoom
-      ? { outbound_room_seq: wal.roomSeq ?? runner.outboundSeq }
-      : {}),
-    pending_card: committedNextState as unknown as Record<string, unknown>,
-    touch_inbound: true,
-    adapter_state_patch: mergedPatch,
-  });
-  if (!saved) {
-    return "error";
+  const commitRes = await reportQuestionWalStatus(
+    ctx.teamHub,
+    runner.bindingId,
+    {
+      ...commitCas.fields,
+      ...buildQuestionWalCasFields(wal),
+      ...(commitCas.switchingRoom
+        ? { outbound_room_seq: wal.roomSeq ?? runner.outboundSeq }
+        : {}),
+      pending_card: committedNextState as unknown as Record<string, unknown>,
+      touch_inbound: true,
+      adapter_state_patch: mergedPatch,
+    },
+  );
+  if (!commitRes.ok) {
+    return commitRes.reason === "conflict" ? "noop" : "error";
   }
   recordRoomCasSuccess(runner, walRoomId, commitCas);
-  if (runner.pendingQuestionDelivery === wal) {
+  if (isOwnQuestionWalActive(runner, wal)) {
     runner.pendingQuestionDelivery = undefined;
   }
 
@@ -433,17 +499,6 @@ export async function reconcilePendingQuestionDeliveryCommit(
   if (canInstallNext) {
     runner.pendingCard = committedNextState;
     runner.adapter.syncPendingCard?.(committedNextState);
-  } else if (
-    currentAfterCommit &&
-    currentAfterCommit.decisionId !== wal.decisionId
-  ) {
-    const refPatch =
-      runner.adapter.getPendingCardStatePatch?.(currentAfterCommit);
-    await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...buildRoomCasFields(runner, runner.roomId).fields,
-      pending_card: currentAfterCommit as unknown as Record<string, unknown>,
-      ...(refPatch ? { adapter_state_patch: refPatch } : {}),
-    });
   }
   ctx.rememberHandledCard(wal.sourceExternalId);
   return "committed";
@@ -485,26 +540,35 @@ export async function clearZeroSendDispatchingQuestionWal(
   if (
     qProgress.sentChunks !== 0 ||
     qProgress.cardSent ||
+    !isOwnQuestionWalActive(runner, qProgress) ||
     !canMutateOwnQuestionWal(runner, walTarget)
   ) {
     return false;
   }
   const locallyAlive = isRunnerLocallyAliveForWalWrite(runner, questionRoomId);
   let cleared = false;
+  let conflicted = false;
   if (locallyAlive) {
     const clearCas = buildRoomCasFields(runner, questionRoomId);
-    cleared = await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...clearCas.fields,
-      adapter_state_patch: { pending_question_delivery: null },
-    });
+    const clearRes = await reportQuestionWalStatus(
+      ctx.teamHub,
+      runner.bindingId,
+      {
+        ...clearCas.fields,
+        ...buildQuestionWalCasFields(qProgress),
+        adapter_state_patch: { pending_question_delivery: null },
+      },
+    );
+    cleared = clearRes.ok;
+    conflicted = !clearRes.ok && clearRes.reason === "conflict";
     if (cleared) {
       recordRoomCasSuccess(runner, questionRoomId, clearCas);
     }
   }
   if (
-    canMutateOwnQuestionWal(runner, walTarget) &&
-    runner.pendingQuestionDelivery?.sourceExternalId ===
-      qProgress.sourceExternalId
+    !conflicted &&
+    isOwnQuestionWalActive(runner, qProgress) &&
+    canMutateOwnQuestionWal(runner, walTarget)
   ) {
     if (cleared) {
       runner.pendingQuestionDelivery = undefined;
@@ -521,10 +585,11 @@ export async function clearZeroSendDispatchingQuestionWal(
 
 /**
  * Marks a partially-sent `dispatching_question` WAL (`sentChunks > 0`) as
- * `resumePending: true` when a subsequent chunk/card fails with a
- * confirmed-not-sent abort (e.g., transient `/active` 503 between chunks)
- * while the runner itself is still locally active, then schedules background
- * resume so only the remaining suffix chunks/card are delivered.
+ * `resumePending: true` (with `inFlightChunk` cleared) when a subsequent
+ * chunk/card fails with a confirmed-not-sent abort (e.g., transient `/active`
+ * 503 between chunks) while the runner itself is still locally active, then
+ * schedules background resume so only the remaining suffix chunks/card are
+ * delivered.
  */
 export async function markResumableQuestionWalOnAbort(
   runner: PendingCardReplyRunner,
@@ -539,37 +604,50 @@ export async function markResumableQuestionWalOnAbort(
     qProgress.cardSent ||
     qProgress.nextState === undefined ||
     qProgress.nextPrompt === undefined ||
-    !canMutateOwnQuestionWal(runner, walTarget, true) ||
+    !isOwnQuestionWalActive(runner, qProgress) ||
+    !canMutateOwnQuestionWal(runner, walTarget) ||
     !isRunnerLocallyAliveForWalWrite(runner, questionRoomId)
   ) {
     return false;
   }
+  const { inFlightChunk: _clearedInFlight, ...baseProgress } = qProgress;
   const resumableWal: PendingQuestionDeliveryProgress = {
-    ...qProgress,
+    ...baseProgress,
     resumePending: true,
     ...(sendPatch ? { sendPatch } : {}),
   };
-  runner.pendingQuestionDelivery = resumableWal;
   const walCas = buildRoomCasFields(runner, questionRoomId);
-  const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+  const saveRes = await reportQuestionWalStatus(ctx.teamHub, runner.bindingId, {
     ...walCas.fields,
+    ...buildQuestionWalCasFields(qProgress),
     adapter_state_patch: {
       pending_question_delivery:
         serializePendingQuestionDeliveryProgress(resumableWal),
     },
   });
-  if (saved) {
+  if (!saveRes.ok && saveRes.reason === "conflict") {
+    return false;
+  }
+  if (saveRes.ok) {
     recordRoomCasSuccess(runner, questionRoomId, walCas);
   }
-  ctx.scheduleRetry?.(1_000);
-  return saved;
+  if (isOwnQuestionWalActive(runner, qProgress)) {
+    runner.pendingQuestionDelivery = resumableWal;
+    ctx.scheduleRetry?.(1_000);
+  }
+  return saveRes.ok;
 }
 
+export type QuestionChunkTransitionResult =
+  | { readonly status: "ok"; readonly wal: PendingQuestionDeliveryProgress }
+  | { readonly status: "deferred" }
+  | { readonly status: "conflict" };
+
 /**
- * Persists incremental leading-chunk progress (`sentChunks`) into the
- * `dispatching_question` WAL before dispatching the next chunk or final card.
- * If DB persistence fails, marks `resumePending: true` in memory and schedules
- * background resume so already-sent prefixes are never duplicated.
+ * Phase A of the per-chunk two-phase checkpoint: immediately after chunk `k`
+ * receives an authoritative 2xx confirmation while remaining chunks/card are
+ * still unsent, durably persists a clean resumable checkpoint (`sentChunks = k + 1`,
+ * `inFlightChunk = undefined`, `resumePending = true`) under atomic WAL-identity CAS.
  */
 export async function persistQuestionChunkProgress(
   runner: PendingCardReplyRunner,
@@ -578,52 +656,117 @@ export async function persistQuestionChunkProgress(
   walTarget: QuestionDeliveryWalTarget,
   questionRoomId: string | undefined,
   effectiveSignal?: AbortSignal,
-): Promise<boolean> {
-  if (!canMutateOwnQuestionWal(runner, walTarget, true)) {
-    return false;
+): Promise<QuestionChunkTransitionResult> {
+  if (
+    !isOwnQuestionWalActive(runner, qProgress) ||
+    !canMutateOwnQuestionWal(runner, walTarget)
+  ) {
+    return { status: "conflict" };
   }
-  runner.pendingQuestionDelivery = qProgress;
   if (!isRunnerLocallyAliveForWalWrite(runner, questionRoomId)) {
-    return false;
+    return { status: "deferred" };
   }
+  const { inFlightChunk: _clearedInFlight, ...baseProgress } = qProgress;
+  const canMarkResumable =
+    baseProgress.sentChunks > 0 &&
+    !baseProgress.cardSent &&
+    baseProgress.nextState !== undefined &&
+    baseProgress.nextPrompt !== undefined;
+  const checkpointWal: PendingQuestionDeliveryProgress = canMarkResumable
+    ? { ...baseProgress, resumePending: true }
+    : baseProgress;
   const callerAborted = Boolean(effectiveSignal?.aborted);
-  const progressToSave: PendingQuestionDeliveryProgress =
-    callerAborted &&
-    qProgress.sentChunks > 0 &&
-    qProgress.nextState !== undefined &&
-    qProgress.nextPrompt !== undefined
-      ? { ...qProgress, resumePending: true }
-      : qProgress;
-  runner.pendingQuestionDelivery = progressToSave;
   const progressCas = buildRoomCasFields(runner, questionRoomId);
-  const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+  const saveRes = await reportQuestionWalStatus(ctx.teamHub, runner.bindingId, {
     ...progressCas.fields,
+    ...buildQuestionWalCasFields(qProgress),
     adapter_state_patch: {
       pending_question_delivery:
-        serializePendingQuestionDeliveryProgress(progressToSave),
+        serializePendingQuestionDeliveryProgress(checkpointWal),
     },
   });
-  if (saved) {
-    recordRoomCasSuccess(runner, questionRoomId, progressCas);
-    if (callerAborted && progressToSave.resumePending) {
-      ctx.scheduleRetry?.(500);
-      return false;
+  if (!saveRes.ok) {
+    if (saveRes.reason === "conflict") {
+      return { status: "conflict" };
     }
-    return true;
+    if (canMarkResumable && isOwnQuestionWalActive(runner, qProgress)) {
+      runner.pendingQuestionDelivery = checkpointWal;
+      ctx.scheduleRetry?.(500);
+    }
+    return { status: "deferred" };
   }
-  if (
-    qProgress.sentChunks > 0 &&
-    qProgress.nextState !== undefined &&
-    qProgress.nextPrompt !== undefined &&
-    canMutateOwnQuestionWal(runner, walTarget, true)
-  ) {
-    runner.pendingQuestionDelivery = {
-      ...qProgress,
-      resumePending: true,
-    };
+  recordRoomCasSuccess(runner, questionRoomId, progressCas);
+  if (!isOwnQuestionWalActive(runner, qProgress)) {
+    return { status: "conflict" };
+  }
+  runner.pendingQuestionDelivery = checkpointWal;
+  if (callerAborted && checkpointWal.resumePending) {
     ctx.scheduleRetry?.(500);
+    return { status: "deferred" };
   }
-  return false;
+  return { status: "ok", wal: checkpointWal };
+}
+
+/**
+ * Phase B of the per-chunk two-phase checkpoint: right BEFORE sending the next
+ * unsent chunk or final card `nextChunkIndex`, transitions the WAL via atomic
+ * WAL-identity CAS from the clean checkpoint to in-flight (`inFlightChunk = nextChunkIndex`,
+ * `resumePending` cleared) so a mid-send crash fails closed as `uncertainRestart`.
+ */
+export async function armNextQuestionChunkInFlight(
+  runner: PendingCardReplyRunner,
+  ctx: PendingCardReplyContext,
+  checkpointWal: PendingQuestionDeliveryProgress,
+  nextChunkIndex: number,
+  walTarget: QuestionDeliveryWalTarget,
+  questionRoomId: string | undefined,
+  effectiveSignal?: AbortSignal,
+): Promise<QuestionChunkTransitionResult> {
+  if (
+    !isOwnQuestionWalActive(runner, checkpointWal) ||
+    !canMutateOwnQuestionWal(runner, walTarget)
+  ) {
+    return { status: "conflict" };
+  }
+  if (!isLocallyAliveForWalWrite(runner, questionRoomId, effectiveSignal)) {
+    if (isRunnerLocallyAliveForWalWrite(runner, questionRoomId)) {
+      ctx.scheduleRetry?.(500);
+    }
+    return { status: "deferred" };
+  }
+  const { resumePending: _clearedResume, ...inFlightBase } = checkpointWal;
+  const inFlightWal: PendingQuestionDeliveryProgress = {
+    ...inFlightBase,
+    inFlightChunk: nextChunkIndex,
+  };
+  const armCas = buildRoomCasFields(runner, questionRoomId);
+  const armRes = await reportQuestionWalStatus(ctx.teamHub, runner.bindingId, {
+    ...armCas.fields,
+    ...buildQuestionWalCasFields(checkpointWal),
+    adapter_state_patch: {
+      pending_question_delivery:
+        serializePendingQuestionDeliveryProgress(inFlightWal),
+    },
+  });
+  if (!armRes.ok) {
+    if (armRes.reason === "conflict") {
+      return { status: "conflict" };
+    }
+    ctx.scheduleRetry?.(500);
+    return { status: "deferred" };
+  }
+  recordRoomCasSuccess(runner, questionRoomId, armCas);
+  if (
+    !isOwnQuestionWalActive(runner, checkpointWal) ||
+    !canMutateOwnQuestionWal(runner, walTarget)
+  ) {
+    return { status: "conflict" };
+  }
+  if (!isLocallyAliveForWalWrite(runner, questionRoomId, effectiveSignal)) {
+    return { status: "deferred" };
+  }
+  runner.pendingQuestionDelivery = inFlightWal;
+  return { status: "ok", wal: inFlightWal };
 }
 
 /**
@@ -652,12 +795,17 @@ export async function cleanupZeroSendQuestionWal(
     return "error";
   }
   const clearCas = buildRoomCasFields(runner, walRoomId);
-  const cleared = await ctx.teamHub.reportStatus(runner.bindingId, {
-    ...clearCas.fields,
-    adapter_state_patch: { pending_question_delivery: null },
-  });
-  if (!cleared) {
-    return "error";
+  const clearRes = await reportQuestionWalStatus(
+    ctx.teamHub,
+    runner.bindingId,
+    {
+      ...clearCas.fields,
+      ...buildQuestionWalCasFields(wal),
+      adapter_state_patch: { pending_question_delivery: null },
+    },
+  );
+  if (!clearRes.ok) {
+    return clearRes.reason === "conflict" ? "noop" : "error";
   }
   recordRoomCasSuccess(runner, walRoomId, clearCas);
   if (runner.pendingQuestionDelivery === wal) {
@@ -684,6 +832,7 @@ export async function resumePendingQuestionDelivery(
     wal.cardSent ||
     wal.ambiguousDelivery ||
     wal.uncertainRestart ||
+    wal.inFlightChunk !== undefined ||
     wal.sentChunks <= 0 ||
     wal.resumePending !== true ||
     !wal.nextState ||
@@ -712,11 +861,18 @@ export async function resumePendingQuestionDelivery(
     runner.pendingCard.currentIndex >= wal.stepIndex
   ) {
     const clearCas = buildRoomCasFields(runner, walRoomId);
-    const cleared = await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...clearCas.fields,
-      adapter_state_patch: { pending_question_delivery: null },
-    });
-    if (!cleared) return "error";
+    const clearRes = await reportQuestionWalStatus(
+      ctx.teamHub,
+      runner.bindingId,
+      {
+        ...clearCas.fields,
+        ...buildQuestionWalCasFields(wal),
+        adapter_state_patch: { pending_question_delivery: null },
+      },
+    );
+    if (!clearRes.ok) {
+      return clearRes.reason === "conflict" ? "noop" : "error";
+    }
     recordRoomCasSuccess(runner, walRoomId, clearCas);
     if (runner.pendingQuestionDelivery === wal) {
       runner.pendingQuestionDelivery = undefined;
@@ -753,22 +909,29 @@ export async function resumePendingQuestionDelivery(
       ) {
         return "error";
       }
-      if (runner.pendingQuestionDelivery !== wal) {
+      if (!isOwnQuestionWalActive(runner, wal)) {
         return "noop";
       }
       const closeCas = buildRoomCasFields(runner, walRoomId);
-      const closedSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
-        ...closeCas.fields,
-        clear_pending_card: true,
-        clear_pending_card_decision_id: wal.decisionId,
-        adapter_state_patch: {
-          active_card_ref: null,
-          pending_question_delivery: null,
+      const closedRes = await reportQuestionWalStatus(
+        ctx.teamHub,
+        runner.bindingId,
+        {
+          ...closeCas.fields,
+          ...buildQuestionWalCasFields(wal),
+          clear_pending_card: true,
+          clear_pending_card_decision_id: wal.decisionId,
+          adapter_state_patch: {
+            active_card_ref: null,
+            pending_question_delivery: null,
+          },
         },
-      });
-      if (!closedSaved) return "error";
+      );
+      if (!closedRes.ok) {
+        return closedRes.reason === "conflict" ? "noop" : "error";
+      }
       recordRoomCasSuccess(runner, walRoomId, closeCas);
-      if (runner.pendingQuestionDelivery === wal) {
+      if (isOwnQuestionWalActive(runner, wal)) {
         runner.pendingQuestionDelivery = undefined;
       }
       if (runner.pendingCard?.decisionId === wal.decisionId) {
@@ -786,7 +949,7 @@ export async function resumePendingQuestionDelivery(
   ) {
     return "error";
   }
-  if (runner.pendingQuestionDelivery !== wal) {
+  if (!isOwnQuestionWalActive(runner, wal)) {
     return "noop";
   }
   if (isWalSupersededByNewerState(runner, wal, walRoomId)) {
@@ -818,7 +981,7 @@ export async function resumePendingQuestionDelivery(
     return "error";
   }
   if (
-    runner.pendingQuestionDelivery !== wal ||
+    !isOwnQuestionWalActive(runner, wal) ||
     isWalSupersededByNewerState(runner, wal, walRoomId)
   ) {
     return "noop";
@@ -837,27 +1000,43 @@ export async function resumePendingQuestionDelivery(
           runner.pendingCard,
         );
   const { resumePending: _clearedResume, ...inFlightWalBase } = wal;
-  let qProgress: PendingQuestionDeliveryProgress = inFlightWalBase;
-  // Pre-send durability barrier: clear `resumePending` in DB BEFORE sending
-  // the next unsent chunk/card so a mid-flight crash fails closed on restart.
+  let qProgress: PendingQuestionDeliveryProgress = {
+    ...inFlightWalBase,
+    inFlightChunk: wal.sentChunks,
+  };
+  // Pre-send durability barrier: transition WAL from clean checkpoint to
+  // `inFlightChunk = wal.sentChunks` (clearing `resumePending`) under atomic
+  // WAL-identity CAS BEFORE sending the next unsent chunk/card.
   const preSendCas = buildRoomCasFields(runner, walRoomId);
-  const preSendSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
-    ...preSendCas.fields,
-    adapter_state_patch: {
-      pending_question_delivery:
-        serializePendingQuestionDeliveryProgress(qProgress),
+  const preSendRes = await reportQuestionWalStatus(
+    ctx.teamHub,
+    runner.bindingId,
+    {
+      ...preSendCas.fields,
+      ...buildQuestionWalCasFields(wal),
+      adapter_state_patch: {
+        pending_question_delivery:
+          serializePendingQuestionDeliveryProgress(qProgress),
+      },
     },
-  });
-  if (!preSendSaved) {
+  );
+  if (!preSendRes.ok) {
+    if (preSendRes.reason === "conflict") {
+      return "noop";
+    }
     ctx.scheduleRetry?.(500);
     return "error";
   }
   recordRoomCasSuccess(runner, walRoomId, preSendCas);
   if (
-    effectiveSignal?.aborted ||
-    !isRunnerActive(runner, runner.roomId ? walRoomId : undefined) ||
-    runner.pendingQuestionDelivery !== wal ||
+    !isOwnQuestionWalActive(runner, wal) ||
     isWalSupersededByNewerState(runner, wal, walRoomId)
+  ) {
+    return "noop";
+  }
+  if (
+    effectiveSignal?.aborted ||
+    !isRunnerActive(runner, runner.roomId ? walRoomId : undefined)
   ) {
     return "error";
   }
@@ -883,31 +1062,46 @@ export async function resumePendingQuestionDelivery(
       { readonly ok: false }
     >,
   ): Promise<QuestionWalRecoveryResult> => {
+    if (
+      !isOwnQuestionWalActive(runner, qProgress) ||
+      isWalSupersededByNewerState(runner, qProgress, walRoomId)
+    ) {
+      return "noop";
+    }
     if (isPermanentSendRejection(outcome)) {
       recordRunnerSendFailureRateLimitState(runner, outcome);
-      const canClear = canMutateOwnQuestionWal(runner, walTarget);
-      if (canClear) runner.pendingQuestionDelivery = undefined;
+      const termCas = buildRoomCasFields(runner, walRoomId);
+      const termRes = await reportQuestionWalStatus(
+        ctx.teamHub,
+        runner.bindingId,
+        {
+          ...termCas.fields,
+          ...buildQuestionWalCasFields(qProgress),
+          ...(outcome.runtimeStatus
+            ? { runtime_status: outcome.runtimeStatus }
+            : {}),
+          runtime_error_code: outcome.errorCode,
+          clear_pending_card: true,
+          clear_pending_card_decision_id: wal.decisionId,
+          adapter_state_patch: {
+            ...sendPatch,
+            active_card_ref: null,
+            pending_question_delivery: null,
+          },
+        },
+      );
+      if (!termRes.ok && termRes.reason === "conflict") {
+        return "noop";
+      }
+      if (termRes.ok) recordRoomCasSuccess(runner, walRoomId, termCas);
+      if (isOwnQuestionWalActive(runner, qProgress)) {
+        runner.pendingQuestionDelivery = undefined;
+      }
       if (runner.pendingCard?.decisionId === wal.decisionId) {
         runner.pendingCard = undefined;
         runner.adapter.syncPendingCard?.(undefined);
       }
       ctx.rememberHandledCard(wal.sourceExternalId);
-      const termCas = buildRoomCasFields(runner, walRoomId);
-      const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
-        ...termCas.fields,
-        ...(outcome.runtimeStatus
-          ? { runtime_status: outcome.runtimeStatus }
-          : {}),
-        runtime_error_code: outcome.errorCode,
-        clear_pending_card: true,
-        clear_pending_card_decision_id: wal.decisionId,
-        adapter_state_patch: {
-          ...sendPatch,
-          active_card_ref: null,
-          ...(canClear ? { pending_question_delivery: null } : {}),
-        },
-      });
-      if (saved) recordRoomCasSuccess(runner, walRoomId, termCas);
       if (
         outcome.errorCode !== "TELEGRAM_BOT_BLOCKED" &&
         outcome.errorCode !== "DISCORD_DM_BLOCKED"
@@ -916,7 +1110,6 @@ export async function resumePendingQuestionDelivery(
       }
       return "closed";
     }
-    const canWriteWal = canMutateOwnQuestionWal(runner, walTarget, true);
     if (isAmbiguousDeliveryOutcome(outcome)) {
       recordRunnerSendFailureRateLimitState(runner, {
         ...outcome,
@@ -928,22 +1121,28 @@ export async function resumePendingQuestionDelivery(
         ambiguousErrorCode: outcome.errorCode,
         ...(sendPatch ? { sendPatch } : {}),
       };
-      if (canWriteWal) runner.pendingQuestionDelivery = ambiguousWal;
       const ambigCas = buildRoomCasFields(runner, walRoomId);
-      const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
-        ...ambigCas.fields,
-        runtime_status: outcome.runtimeStatus ?? "error",
-        runtime_error_code: outcome.errorCode,
-        ...(canWriteWal
-          ? {
-              adapter_state_patch: {
-                pending_question_delivery:
-                  serializePendingQuestionDeliveryProgress(ambiguousWal),
-              },
-            }
-          : {}),
-      });
-      if (saved) recordRoomCasSuccess(runner, walRoomId, ambigCas);
+      const ambigRes = await reportQuestionWalStatus(
+        ctx.teamHub,
+        runner.bindingId,
+        {
+          ...ambigCas.fields,
+          ...buildQuestionWalCasFields(qProgress),
+          runtime_status: outcome.runtimeStatus ?? "error",
+          runtime_error_code: outcome.errorCode,
+          adapter_state_patch: {
+            pending_question_delivery:
+              serializePendingQuestionDeliveryProgress(ambiguousWal),
+          },
+        },
+      );
+      if (!ambigRes.ok && ambigRes.reason === "conflict") {
+        return "noop";
+      }
+      if (ambigRes.ok) recordRoomCasSuccess(runner, walRoomId, ambigCas);
+      if (isOwnQuestionWalActive(runner, qProgress)) {
+        runner.pendingQuestionDelivery = ambiguousWal;
+      }
       return "error";
     }
     const confirmedNotSent = isConfirmedNotSentOutcome(outcome);
@@ -954,39 +1153,50 @@ export async function resumePendingQuestionDelivery(
     const resumable =
       confirmedNotSent &&
       isLocallyAliveForWalWrite(runner, walRoomId, effectiveSignal);
-    const nextWal: PendingQuestionDeliveryProgress = {
-      ...qProgress,
-      ...(resumable ? { resumePending: true } : {}),
-      ...(sendPatch ? { sendPatch } : {}),
-    };
-    if (canWriteWal) {
-      runner.pendingQuestionDelivery = nextWal;
-    }
+    const { inFlightChunk: _clearedInFlight, ...cleanBase } = qProgress;
+    const nextWal: PendingQuestionDeliveryProgress = resumable
+      ? {
+          ...cleanBase,
+          resumePending: true,
+          ...(sendPatch ? { sendPatch } : {}),
+        }
+      : {
+          ...qProgress,
+          ...(sendPatch ? { sendPatch } : {}),
+        };
     if (
       !isAbortedSendOutcome(outcome) ||
       isLocallyAliveForWalWrite(runner, walRoomId, effectiveSignal)
     ) {
       const failCas = buildRoomCasFields(runner, walRoomId);
-      const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
-        ...failCas.fields,
-        ...(outcome.runtimeStatus
-          ? { runtime_status: outcome.runtimeStatus }
-          : {}),
-        ...(outcome.runtimeStatus
-          ? { runtime_error_code: outcome.errorCode }
-          : {}),
-        ...(canonicalCooldown ? { cooldown_until: canonicalCooldown } : {}),
-        ...(canWriteWal
-          ? {
-              adapter_state_patch: {
-                pending_question_delivery:
-                  serializePendingQuestionDeliveryProgress(nextWal),
-              },
-            }
-          : {}),
-      });
-      if (saved) recordRoomCasSuccess(runner, walRoomId, failCas);
+      const failRes = await reportQuestionWalStatus(
+        ctx.teamHub,
+        runner.bindingId,
+        {
+          ...failCas.fields,
+          ...buildQuestionWalCasFields(qProgress),
+          ...(outcome.runtimeStatus
+            ? { runtime_status: outcome.runtimeStatus }
+            : {}),
+          ...(outcome.runtimeStatus
+            ? { runtime_error_code: outcome.errorCode }
+            : {}),
+          ...(canonicalCooldown ? { cooldown_until: canonicalCooldown } : {}),
+          adapter_state_patch: {
+            pending_question_delivery:
+              serializePendingQuestionDeliveryProgress(nextWal),
+          },
+        },
+      );
+      if (!failRes.ok && failRes.reason === "conflict") {
+        return "noop";
+      }
+      if (failRes.ok) recordRoomCasSuccess(runner, walRoomId, failCas);
     }
+    if (!isOwnQuestionWalActive(runner, qProgress)) {
+      return "noop";
+    }
+    runner.pendingQuestionDelivery = nextWal;
     if (resumable) {
       ctx.scheduleRetry?.(
         outcome.cooldownSec && outcome.cooldownSec > 0
@@ -1027,7 +1237,7 @@ export async function resumePendingQuestionDelivery(
         sentChunks: i + 1,
         ...(sendPatch ? { sendPatch } : {}),
       };
-      const persisted = await persistQuestionChunkProgress(
+      const checkpoint = await persistQuestionChunkProgress(
         runner,
         ctx,
         qProgress,
@@ -1035,7 +1245,20 @@ export async function resumePendingQuestionDelivery(
         walRoomId,
         effectiveSignal,
       );
-      if (!persisted) return "deferred";
+      if (checkpoint.status === "conflict") return "noop";
+      if (checkpoint.status === "deferred") return "deferred";
+      const armed = await armNextQuestionChunkInFlight(
+        runner,
+        ctx,
+        checkpoint.wal,
+        i + 1,
+        walTarget,
+        walRoomId,
+        effectiveSignal,
+      );
+      if (armed.status === "conflict") return "noop";
+      if (armed.status === "deferred") return "deferred";
+      qProgress = armed.wal;
     }
 
     const cardOutcome = await sendCardWithRetry(
@@ -1058,8 +1281,13 @@ export async function resumePendingQuestionDelivery(
         ? { promptedAtMs: cardOutcome.sentAtMs }
         : {}),
     };
+    const {
+      inFlightChunk: _clearedCardInFlight,
+      resumePending: _clearedCardResume,
+      ...sentCardBase
+    } = qProgress;
     qProgress = {
-      ...qProgress,
+      ...sentCardBase,
       phase: "sent_question",
       cardSent: true,
       nextState: sentCardNextState,
@@ -1102,7 +1330,7 @@ export async function resumePendingQuestionDelivery(
         ...(sendPatch ? { sendPatch } : {}),
       };
       if (i < promptChunks.length - 1) {
-        const persisted = await persistQuestionChunkProgress(
+        const checkpoint = await persistQuestionChunkProgress(
           runner,
           ctx,
           qProgress,
@@ -1110,15 +1338,33 @@ export async function resumePendingQuestionDelivery(
           walRoomId,
           effectiveSignal,
         );
-        if (!persisted) return "deferred";
+        if (checkpoint.status === "conflict") return "noop";
+        if (checkpoint.status === "deferred") return "deferred";
+        const armed = await armNextQuestionChunkInFlight(
+          runner,
+          ctx,
+          checkpoint.wal,
+          i + 1,
+          walTarget,
+          walRoomId,
+          effectiveSignal,
+        );
+        if (armed.status === "conflict") return "noop";
+        if (armed.status === "deferred") return "deferred";
+        qProgress = armed.wal;
       }
     }
     const sentTextNextState: PendingQuestionCardState = {
       ...wal.nextState,
       ...(lastSentAtMs !== undefined ? { promptedAtMs: lastSentAtMs } : {}),
     };
+    const {
+      inFlightChunk: _clearedTextInFlight,
+      resumePending: _clearedTextResume,
+      ...sentTextBase
+    } = qProgress;
     qProgress = {
-      ...qProgress,
+      ...sentTextBase,
       phase: "sent_question",
       cardSent: true,
       nextState: sentTextNextState,
@@ -1130,20 +1376,43 @@ export async function resumePendingQuestionDelivery(
     };
   }
 
-  if (canMutateOwnQuestionWal(runner, walTarget, true)) {
-    runner.pendingQuestionDelivery = qProgress;
-    const receiptCas = buildRoomCasFields(runner, walRoomId);
-    const receiptSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
+  // Strictly verify local ownership BEFORE any receipt or commit write, and
+  // enforce atomic WAL-identity CAS in SQL so a concurrent newer Card B that
+  // cleared or replaced A's WAL in DB ALWAYS rejects A's late commit with 409.
+  if (
+    !isOwnQuestionWalActive(runner, qProgress) ||
+    isWalSupersededByNewerState(runner, qProgress, walRoomId) ||
+    !isRunnerActive(runner, runner.roomId ? walRoomId : undefined)
+  ) {
+    return "noop";
+  }
+
+  const receiptCas = buildRoomCasFields(runner, walRoomId);
+  const receiptRes = await reportQuestionWalStatus(
+    ctx.teamHub,
+    runner.bindingId,
+    {
       ...receiptCas.fields,
+      ...buildQuestionWalCasFields(qProgress),
       adapter_state_patch: {
         pending_question_delivery:
           serializePendingQuestionDeliveryProgress(qProgress),
       },
-    });
-    if (receiptSaved) {
-      recordRoomCasSuccess(runner, walRoomId, receiptCas);
-    }
+    },
+  );
+  if (!receiptRes.ok && receiptRes.reason === "conflict") {
+    return "noop";
   }
+  if (receiptRes.ok) {
+    recordRoomCasSuccess(runner, walRoomId, receiptCas);
+  }
+  if (
+    !isOwnQuestionWalActive(runner, qProgress) ||
+    isWalSupersededByNewerState(runner, qProgress, walRoomId)
+  ) {
+    return "noop";
+  }
+  runner.pendingQuestionDelivery = qProgress;
 
   const rateLimitClear = resolveConditionalRateLimitClearFields(
     runner,
@@ -1153,22 +1422,28 @@ export async function resumePendingQuestionDelivery(
   );
   const committedNextState = qProgress.nextState ?? wal.nextState;
   const commitCas = buildRoomCasFields(runner, walRoomId);
-  const commitSaved = await ctx.teamHub.reportStatus(runner.bindingId, {
-    ...commitCas.fields,
-    ...rateLimitClear.fields,
-    ...(commitCas.switchingRoom
-      ? { outbound_room_seq: qProgress.roomSeq ?? runner.outboundSeq }
-      : {}),
-    pending_card: committedNextState as unknown as Record<string, unknown>,
-    touch_inbound: true,
-    adapter_state_patch: {
-      ...qProgress.sendPatch,
-      ...(canMutateOwnQuestionWal(runner, walTarget, true)
-        ? { pending_question_delivery: null }
+  const commitRes = await reportQuestionWalStatus(
+    ctx.teamHub,
+    runner.bindingId,
+    {
+      ...commitCas.fields,
+      ...buildQuestionWalCasFields(qProgress),
+      ...rateLimitClear.fields,
+      ...(commitCas.switchingRoom
+        ? { outbound_room_seq: qProgress.roomSeq ?? runner.outboundSeq }
         : {}),
+      pending_card: committedNextState as unknown as Record<string, unknown>,
+      touch_inbound: true,
+      adapter_state_patch: {
+        ...qProgress.sendPatch,
+        pending_question_delivery: null,
+      },
     },
-  });
-  if (!commitSaved) {
+  );
+  if (!commitRes.ok) {
+    if (commitRes.reason === "conflict") {
+      return "noop";
+    }
     ctx.scheduleRetry?.(250);
     return "error";
   }
@@ -1178,8 +1453,9 @@ export async function resumePendingQuestionDelivery(
     ctx.teamHub,
     rateLimitClear,
     commitCas.fields,
+    commitRes.runtimeCleared,
   );
-  if (canMutateOwnQuestionWal(runner, walTarget)) {
+  if (isOwnQuestionWalActive(runner, qProgress)) {
     runner.pendingQuestionDelivery = undefined;
   }
   const currentCard = runner.pendingCard;

@@ -20,6 +20,12 @@ import type {
   DiscordInteraction,
 } from "./protocol.js";
 
+export interface AuthoritativeCheckboxSelection {
+  readonly hasAuthoritativeSelection: true;
+  readonly selected: readonly number[];
+  readonly selectionRevision?: number;
+}
+
 export interface PersistedCheckboxUiSync {
   readonly tag: string;
   readonly decisionId: string;
@@ -28,6 +34,13 @@ export interface PersistedCheckboxUiSync {
   readonly messageId: string;
   readonly confirmedCheckboxes: readonly number[];
   readonly targetCheckboxes: readonly number[];
+  readonly confirmedRevision?: number;
+  readonly targetRevision?: number;
+  /**
+   * Explicitly records an authoritative selection snapshot read back from
+   * TeamHub (distinguishing `undefined` = unread from `{ hasAuthoritativeSelection: true, selected: [] }` = empty set).
+   */
+  readonly authoritativeSelection?: AuthoritativeCheckboxSelection;
   /**
    * In-memory only (never persisted): true when a TeamHub status write
    * returned an uncertain outcome so reconciliation MUST read back TeamHub's
@@ -40,6 +53,8 @@ export interface TrackedDiscordCardState {
   readonly state: PendingCardState;
   readonly messageId: string | undefined;
   readonly selectedCheckboxes: Set<number>;
+  selectionRevision: number;
+  interactionEpoch: number;
   uiSyncPending: boolean;
 }
 
@@ -86,6 +101,29 @@ function parseIndexList(raw: unknown): number[] {
   return [...unique].sort((a, b) => a - b);
 }
 
+function parseNonNegInt(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0
+    ? raw
+    : undefined;
+}
+
+function parseAuthoritativeCheckboxSelection(
+  raw: unknown,
+): AuthoritativeCheckboxSelection | undefined {
+  if (!isRecord(raw) || raw.hasAuthoritativeSelection !== true) {
+    return undefined;
+  }
+  if (!Array.isArray(raw.selected)) {
+    return undefined;
+  }
+  const selectionRevision = parseNonNegInt(raw.selectionRevision);
+  return {
+    hasAuthoritativeSelection: true,
+    selected: parseIndexList(raw.selected),
+    ...(selectionRevision !== undefined ? { selectionRevision } : {}),
+  };
+}
+
 export function parsePersistedCheckboxUiSync(
   raw: unknown,
 ): PersistedCheckboxUiSync | undefined {
@@ -115,6 +153,11 @@ export function parsePersistedCheckboxUiSync(
   ) {
     return undefined;
   }
+  const confirmedRevision = parseNonNegInt(raw.confirmedRevision);
+  const targetRevision = parseNonNegInt(raw.targetRevision);
+  const authoritativeSelection = parseAuthoritativeCheckboxSelection(
+    raw.authoritativeSelection,
+  );
   return {
     tag,
     decisionId,
@@ -123,6 +166,9 @@ export function parsePersistedCheckboxUiSync(
     messageId,
     confirmedCheckboxes: parseIndexList(raw.confirmedCheckboxes),
     targetCheckboxes: parseIndexList(raw.targetCheckboxes),
+    ...(confirmedRevision !== undefined ? { confirmedRevision } : {}),
+    ...(targetRevision !== undefined ? { targetRevision } : {}),
+    ...(authoritativeSelection ? { authoritativeSelection } : {}),
   };
 }
 
@@ -137,6 +183,26 @@ export function serializeCheckboxUiSync(
     messageId: sync.messageId,
     confirmedCheckboxes: [...sync.confirmedCheckboxes],
     targetCheckboxes: [...sync.targetCheckboxes],
+    ...(sync.confirmedRevision !== undefined
+      ? { confirmedRevision: sync.confirmedRevision }
+      : {}),
+    ...(sync.targetRevision !== undefined
+      ? { targetRevision: sync.targetRevision }
+      : {}),
+    ...(sync.authoritativeSelection
+      ? {
+          authoritativeSelection: {
+            hasAuthoritativeSelection: true,
+            selected: [...sync.authoritativeSelection.selected],
+            ...(sync.authoritativeSelection.selectionRevision !== undefined
+              ? {
+                  selectionRevision:
+                    sync.authoritativeSelection.selectionRevision,
+                }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -184,6 +250,7 @@ type AuthoritativeCheckboxReadResult =
   | {
       readonly status: "ok";
       readonly selectedCheckboxes: number[];
+      readonly selectionRevision?: number;
       readonly hasPendingSync: boolean;
     }
   | { readonly status: "gone" }
@@ -237,16 +304,26 @@ async function readAuthoritativeCheckboxState(
     return {
       status: "ok",
       selectedCheckboxes: clampIndexList(dbRef.selectedCheckboxes, maxOptions),
+      ...(dbRef.selectionRevision !== undefined
+        ? { selectionRevision: dbRef.selectionRevision }
+        : {}),
       hasPendingSync,
     };
   }
   if (hasPendingSync && dbSync) {
+    const authoritativeSelected = dbSync.authoritativeSelection
+      ?.hasAuthoritativeSelection
+      ? dbSync.authoritativeSelection.selected
+      : dbSync.confirmedCheckboxes;
+    const authoritativeRevision =
+      dbSync.authoritativeSelection?.selectionRevision ??
+      dbSync.confirmedRevision;
     return {
       status: "ok",
-      selectedCheckboxes: clampIndexList(
-        dbSync.confirmedCheckboxes,
-        maxOptions,
-      ),
+      selectedCheckboxes: clampIndexList(authoritativeSelected, maxOptions),
+      ...(authoritativeRevision !== undefined
+        ? { selectionRevision: authoritativeRevision }
+        : {}),
       hasPendingSync: true,
     };
   }
@@ -325,22 +402,9 @@ export async function reconcilePendingCheckboxSync(
       matchedMessageId,
     );
 
-  let confirmedSelections = clampIndexList(
-    [...tracked.selectedCheckboxes],
-    currentQuestion.options.length,
-  );
-  if (
-    confirmedSelections.length === 0 &&
-    ref?.selectedCheckboxes &&
-    tracked.selectedCheckboxes.size === 0
-  ) {
-    confirmedSelections = clampIndexList(
-      ref.selectedCheckboxes,
-      currentQuestion.options.length,
-    );
-  }
-
-  const currentPending = host.getPendingSync();
+  let currentPending = host.getPendingSync();
+  let confirmedSelections: number[];
+  let authoritativeRevision: number | undefined;
   if (currentPending?.dbStateUncertain === true) {
     const authoritative = await readAuthoritativeCheckboxState(
       ctx,
@@ -362,20 +426,104 @@ export async function reconcilePendingCheckboxSync(
       return;
     }
     confirmedSelections = authoritative.selectedCheckboxes;
+    authoritativeRevision = authoritative.selectionRevision;
+    const nextTargetRevision =
+      Math.max(
+        tracked.selectionRevision,
+        currentPending.targetRevision ?? 0,
+        ref?.selectionRevision ?? 0,
+        authoritativeRevision ?? 0,
+      ) + 1;
+    const authoritativeSnapshot: AuthoritativeCheckboxSelection = {
+      hasAuthoritativeSelection: true,
+      selected: confirmedSelections,
+      ...(authoritativeRevision !== undefined
+        ? { selectionRevision: authoritativeRevision }
+        : {}),
+    };
+    const updatedPending: PersistedCheckboxUiSync = {
+      ...currentPending,
+      confirmedCheckboxes: confirmedSelections,
+      confirmedRevision:
+        authoritativeRevision ??
+        currentPending.confirmedRevision ??
+        tracked.selectionRevision,
+      targetRevision: nextTargetRevision,
+      authoritativeSelection: authoritativeSnapshot,
+      dbStateUncertain: false,
+    };
+    // Durably persist the authoritative snapshot (including empty `[]`) BEFORE
+    // PATCHing Discord UI so a subsequent PATCH 429 or restart never reverts
+    // to a stale pre-read-back ref.
+    const persistAuthRes = await writeAdapterStatusDetailed(ctx, {
+      runtimeStatus: "connected",
+      preserveRuntimeStatus: true,
+      adapterStatePatch: {
+        dm_channel_id: channelId,
+        checkbox_ui_sync: serializeCheckboxUiSync(updatedPending),
+      },
+    });
+    if (!persistAuthRes.ok || isAborted() || !isCurrent()) {
+      if (isCurrent()) {
+        host.setPendingSync({
+          ...updatedPending,
+          dbStateUncertain:
+            !persistAuthRes.ok && persistAuthRes.reason === "uncertain",
+        });
+        tracked.uiSyncPending = true;
+      }
+      if (!isAborted()) {
+        await host.sendEphemeralFollowup(ix, stillSyncingNotice, signal);
+      }
+      return;
+    }
     tracked.selectedCheckboxes.clear();
     for (const idx of confirmedSelections) {
       tracked.selectedCheckboxes.add(idx);
     }
+    host.setPendingSync(updatedPending);
+    currentPending = updatedPending;
+  } else if (
+    currentPending?.authoritativeSelection?.hasAuthoritativeSelection === true
+  ) {
+    confirmedSelections = clampIndexList(
+      currentPending.authoritativeSelection.selected,
+      currentQuestion.options.length,
+    );
+    authoritativeRevision =
+      currentPending.authoritativeSelection.selectionRevision;
+  } else if (currentPending !== undefined) {
+    confirmedSelections = clampIndexList(
+      currentPending.confirmedCheckboxes,
+      currentQuestion.options.length,
+    );
+    authoritativeRevision = currentPending.confirmedRevision;
+  } else {
+    confirmedSelections = clampIndexList(
+      [...tracked.selectedCheckboxes],
+      currentQuestion.options.length,
+    );
+    authoritativeRevision = tracked.selectionRevision;
+  }
+
+  const reconcileRevision =
+    Math.max(
+      tracked.selectionRevision,
+      currentPending?.targetRevision ?? 0,
+      ref?.selectionRevision ?? 0,
+      authoritativeRevision ?? 0,
+    ) + 1;
+  if (currentPending) {
     host.setPendingSync({
       ...currentPending,
-      confirmedCheckboxes: confirmedSelections,
-      dbStateUncertain: false,
+      targetRevision: reconcileRevision,
     });
   }
 
   const confirmedComponents = buildDiscordCardComponents(
     tracked.state,
     new Set(confirmedSelections),
+    reconcileRevision,
   );
   if (!confirmedComponents) return;
   const reconcilePatch = await host.patchComponentsStrict(
@@ -386,6 +534,7 @@ export async function reconcilePendingCheckboxSync(
   );
   if (!reconcilePatch.ok) {
     // NEVER clear `checkbox_ui_sync` on any reconcile PATCH failure or 429!
+    tracked.interactionEpoch += 1;
     if (!isAborted()) {
       await host.sendEphemeralFollowup(
         ix,
@@ -409,6 +558,7 @@ export async function reconcilePendingCheckboxSync(
     stepIndex: parsed.stepIndex,
     messageId: matchedMessageId,
     selectedCheckboxes: confirmedSelections,
+    selectionRevision: reconcileRevision,
   };
   const clearRes = await writeAdapterStatusDetailed(ctx, {
     runtimeStatus: "connected",
@@ -425,6 +575,14 @@ export async function reconcilePendingCheckboxSync(
       host.setPendingSync({
         ...livePending,
         confirmedCheckboxes: confirmedSelections,
+        targetRevision: reconcileRevision,
+        authoritativeSelection: {
+          hasAuthoritativeSelection: true,
+          selected: confirmedSelections,
+          ...(authoritativeRevision !== undefined
+            ? { selectionRevision: authoritativeRevision }
+            : {}),
+        },
         ...(clearRes.ok
           ? {}
           : { dbStateUncertain: clearRes.reason === "uncertain" }),
@@ -441,6 +599,8 @@ export async function reconcilePendingCheckboxSync(
   for (const idx of confirmedSelections) {
     tracked.selectedCheckboxes.add(idx);
   }
+  tracked.selectionRevision = reconcileRevision;
+  tracked.interactionEpoch += 1;
   tracked.uiSyncPending = false;
   host.setPendingSync(undefined);
   host.setPersistedCardRef(confirmedRef);
@@ -475,6 +635,7 @@ export async function resolveFailedCheckboxCommit(
     readonly maxOptions: number;
     readonly prevSelections: readonly number[];
     readonly sortedSelections: readonly number[];
+    readonly nextRevision: number;
     readonly pendingSync: PersistedCheckboxUiSync;
     readonly nextRef: DiscordPersistedCardRef;
     readonly saveRes: AdapterStatusWriteOutcome;
@@ -494,6 +655,7 @@ export async function resolveFailedCheckboxCommit(
     maxOptions,
     prevSelections,
     sortedSelections,
+    nextRevision,
     pendingSync,
     nextRef,
     saveRes,
@@ -513,6 +675,7 @@ export async function resolveFailedCheckboxCommit(
   if (!saveRes.ok && saveRes.reason === "not_found") return;
 
   let authoritativeSelections: number[] | undefined;
+  let authoritativeRevision: number | undefined;
   if (isUncertain) {
     const readBack = await readAuthoritativeCheckboxState(
       ctx,
@@ -539,7 +702,11 @@ export async function resolveFailedCheckboxCommit(
       );
       return;
     }
-    if (sameIndexList(readBack.selectedCheckboxes, sortedSelections)) {
+    if (
+      sameIndexList(readBack.selectedCheckboxes, sortedSelections) &&
+      (readBack.selectionRevision === undefined ||
+        readBack.selectionRevision === nextRevision)
+    ) {
       // TeamHub already committed `sortedSelections`, matching Discord UI!
       if (readBack.hasPendingSync) {
         const clearSyncRes = await writeAdapterStatusDetailed(ctx, {
@@ -556,6 +723,11 @@ export async function resolveFailedCheckboxCommit(
             host.setPendingSync({
               ...pendingSync,
               confirmedCheckboxes: sortedSelections,
+              authoritativeSelection: {
+                hasAuthoritativeSelection: true,
+                selected: sortedSelections,
+                selectionRevision: nextRevision,
+              },
               dbStateUncertain:
                 !clearSyncRes.ok && clearSyncRes.reason === "uncertain",
             });
@@ -568,12 +740,15 @@ export async function resolveFailedCheckboxCommit(
       for (const idx of sortedSelections) {
         tracked.selectedCheckboxes.add(idx);
       }
+      tracked.selectionRevision = nextRevision;
+      tracked.interactionEpoch += 1;
       tracked.uiSyncPending = false;
       host.setPendingSync(undefined);
       host.setPersistedCardRef(nextRef);
       return;
     }
     authoritativeSelections = readBack.selectedCheckboxes;
+    authoritativeRevision = readBack.selectionRevision;
   } else if (ctx.readAdapterState) {
     // Definitive 409/400 rejection: verify authoritative DB state when readable.
     const readBack = await readAuthoritativeCheckboxState(
@@ -602,8 +777,10 @@ export async function resolveFailedCheckboxCommit(
       return;
     }
     authoritativeSelections = readBack.selectedCheckboxes;
+    authoritativeRevision = readBack.selectionRevision;
   } else {
     authoritativeSelections = [...prevSelections];
+    authoritativeRevision = pendingSync.confirmedRevision;
   }
 
   await rollbackCheckboxUiToAuthoritative(host, {
@@ -614,6 +791,12 @@ export async function resolveFailedCheckboxCommit(
     channelId,
     matchedMessageId,
     authoritativeSelections,
+    ...(authoritativeRevision !== undefined ? { authoritativeRevision } : {}),
+    priorTargetRevision: Math.max(
+      tracked.selectionRevision,
+      pendingSync.targetRevision ?? 0,
+      nextRevision,
+    ),
     targetSelections: sortedSelections,
     ctx,
     signal,
@@ -635,6 +818,8 @@ async function rollbackCheckboxUiToAuthoritative(
     readonly channelId: string;
     readonly matchedMessageId: string;
     readonly authoritativeSelections: readonly number[];
+    readonly authoritativeRevision?: number;
+    readonly priorTargetRevision: number;
     readonly targetSelections: readonly number[];
     readonly ctx: AdapterRunContext;
     readonly signal: AbortSignal;
@@ -650,12 +835,20 @@ async function rollbackCheckboxUiToAuthoritative(
     channelId,
     matchedMessageId,
     authoritativeSelections,
+    authoritativeRevision,
+    priorTargetRevision,
     targetSelections,
     ctx,
     signal,
     isAborted,
     isCardStillCurrent,
   } = params;
+  const rollbackRevision =
+    Math.max(
+      tracked.selectionRevision,
+      priorTargetRevision,
+      authoritativeRevision ?? 0,
+    ) + 1;
   const rollbackSync: PersistedCheckboxUiSync = {
     tag: parsed.tag,
     decisionId,
@@ -664,6 +857,15 @@ async function rollbackCheckboxUiToAuthoritative(
     messageId: matchedMessageId,
     confirmedCheckboxes: authoritativeSelections,
     targetCheckboxes: targetSelections,
+    confirmedRevision: authoritativeRevision ?? tracked.selectionRevision,
+    targetRevision: rollbackRevision,
+    authoritativeSelection: {
+      hasAuthoritativeSelection: true,
+      selected: authoritativeSelections,
+      ...(authoritativeRevision !== undefined
+        ? { selectionRevision: authoritativeRevision }
+        : {}),
+    },
   };
   // Step 1: Durably persist rollback pending-reconcile marker BEFORE PATCHing UI.
   const markRes = await writeAdapterStatusDetailed(ctx, {
@@ -698,6 +900,7 @@ async function rollbackCheckboxUiToAuthoritative(
   const rollbackComponents = buildDiscordCardComponents(
     tracked.state,
     new Set(authoritativeSelections),
+    rollbackRevision,
   );
   if (!rollbackComponents) return;
   const rolledBack = await host.patchComponentsStrict(
@@ -707,6 +910,7 @@ async function rollbackCheckboxUiToAuthoritative(
     signal,
   );
   if (!rolledBack.ok || isAborted() || !isCardStillCurrent()) {
+    tracked.interactionEpoch += 1;
     if (!isAborted()) {
       await host.sendEphemeralFollowup(
         ix,
@@ -727,6 +931,7 @@ async function rollbackCheckboxUiToAuthoritative(
     stepIndex: parsed.stepIndex,
     messageId: matchedMessageId,
     selectedCheckboxes: [...authoritativeSelections],
+    selectionRevision: rollbackRevision,
   };
   const restoreRes = await writeAdapterStatusDetailed(ctx, {
     runtimeStatus: "connected",
@@ -742,6 +947,8 @@ async function rollbackCheckboxUiToAuthoritative(
     for (const idx of authoritativeSelections) {
       tracked.selectedCheckboxes.add(idx);
     }
+    tracked.selectionRevision = rollbackRevision;
+    tracked.interactionEpoch += 1;
     tracked.uiSyncPending = false;
     host.setPendingSync(undefined);
     host.setPersistedCardRef(authoritativeRef);

@@ -78,6 +78,7 @@ export interface DiscordGatewayClientOptions {
   readonly invalidSessionDelayMs?: number;
   readonly helloTimeoutMs?: number;
   readonly readyTimeoutMs?: number;
+  readonly nowMs?: () => number;
 }
 
 function defaultWebSocketFactory(url: string): DiscordWebSocketLike {
@@ -144,6 +145,7 @@ export class DiscordGatewayClient {
   readonly #wsFactory: DiscordWebSocketFactory;
   readonly #sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly #randomImpl: () => number;
+  readonly #nowMs: () => number;
   readonly #invalidSessionDelayMs: number | undefined;
   readonly #helloTimeoutMs: number;
   readonly #readyTimeoutMs: number;
@@ -165,6 +167,7 @@ export class DiscordGatewayClient {
     this.#wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.#sleepImpl = options.sleepImpl ?? sleep;
     this.#randomImpl = options.randomImpl ?? Math.random;
+    this.#nowMs = options.nowMs ?? (() => Date.now());
     this.#invalidSessionDelayMs = options.invalidSessionDelayMs;
     this.#helloTimeoutMs = Math.max(
       10,
@@ -252,7 +255,9 @@ export class DiscordGatewayClient {
           await callbacks.onTransientError({
             errorCode: "DISCORD_RATE_LIMITED",
             runtimeStatus: "cooldown",
-            cooldownUntil: new Date(Date.now() + retrySec * 1000).toISOString(),
+            cooldownUntil: new Date(
+              this.#nowMs() + retrySec * 1000,
+            ).toISOString(),
           });
           await this.#sleepImpl(retrySec * 1000, signal).catch(() => undefined);
           continue;

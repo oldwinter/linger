@@ -86,22 +86,41 @@ func (f *fakeStore) decisionClosed(decisionID string) bool {
 	return ok && st.Status != "" && st.Status != "pending"
 }
 
-func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.UpdateIMChannelRuntimeStateParams) (int64, error) {
+func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.UpdateIMChannelRuntimeStateParams) (store.UpdateIMChannelRuntimeStateRow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	b, ok := f.bindings[arg.ID]
 	if !ok || !b.Enabled {
-		return 0, nil
+		return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+	}
+	existingState := decodeObjectJSON(b.AdapterStateJson)
+	if arg.ExpectedQuestionWalDecisionID.Valid || arg.ExpectedQuestionWalSourceExternalID.Valid || arg.ExpectedQuestionWalStepIndex.Valid {
+		wal, walIsObj := existingState["pending_question_delivery"].(map[string]any)
+		if !walIsObj {
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+		}
+		if arg.ExpectedQuestionWalDecisionID.Valid && strings.TrimSpace(stringField(wal, "decisionId")) != strings.TrimSpace(arg.ExpectedQuestionWalDecisionID.String) {
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+		}
+		if arg.ExpectedQuestionWalSourceExternalID.Valid && strings.TrimSpace(stringField(wal, "sourceExternalId")) != strings.TrimSpace(arg.ExpectedQuestionWalSourceExternalID.String) {
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+		}
+		if arg.ExpectedQuestionWalStepIndex.Valid {
+			walStep, hasWalStep := parseJSONNonNegInt(wal, "stepIndex", "questionIndex")
+			if !hasWalStep || walStep != arg.ExpectedQuestionWalStepIndex.Int64 {
+				return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+			}
+		}
 	}
 	currentRoom := ""
 	if b.OutboundRoomID.Valid {
 		currentRoom = strings.TrimSpace(b.OutboundRoomID.String)
 	}
 	if arg.ExpectedOutboundRoomID.Valid && currentRoom != strings.TrimSpace(arg.ExpectedOutboundRoomID.String) {
-		return 0, nil
+		return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 	}
 	if arg.ExpectedOutboundRoomEpoch.Valid && b.OutboundRoomEpoch != arg.ExpectedOutboundRoomEpoch.Int64 {
-		return 0, nil
+		return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 	}
 	roomTransitioned := arg.OutboundRoomID.Valid && currentRoom != strings.TrimSpace(arg.OutboundRoomID.String)
 	if roomTransitioned {
@@ -109,7 +128,7 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 			strings.TrimSpace(arg.ExpectedOutboundRoomID.String) != currentRoom ||
 			!arg.ExpectedOutboundRoomEpoch.Valid ||
 			b.OutboundRoomEpoch != arg.ExpectedOutboundRoomEpoch.Int64 {
-			return 0, nil
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 		}
 	}
 	roomSwitched := currentRoom != "" && roomTransitioned
@@ -118,7 +137,6 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	if len(b.PendingCardJson) > 0 {
 		_ = json.Unmarshal(b.PendingCardJson, &existingCard)
 	}
-	existingState := decodeObjectJSON(b.AdapterStateJson)
 	existingRef, _ := existingState["active_card_ref"].(map[string]any)
 
 	var incomingCard map[string]any
@@ -134,32 +152,32 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 
 	if roomSwitched {
 		if !arg.ClearPendingCard && incomingCard != nil && f.decisionClosed(stringField(incomingCard, "decisionId")) {
-			return 0, nil
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 		}
 		if !arg.ClearPendingCard && incomingRefIsObj {
 			refDecID := stringField(incomingRef, "decisionId")
 			if f.decisionClosed(refDecID) {
-				return 0, nil
+				return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 			}
 			if incomingCard != nil {
 				if refDecID != stringField(incomingCard, "decisionId") {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 				refStep, hasRefStep := parseJSONNonNegInt(incomingRef, "stepIndex", "questionIndex", "question_index")
 				inStep, _ := parseJSONNonNegInt(incomingCard, "currentIndex", "questionIndex", "question_index")
 				if stringField(incomingCard, "kind") == "question" && hasRefStep && refStep != inStep {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 			}
 		}
 	} else {
 		if arg.OutboundRoomSeq.Valid && arg.OutboundRoomSeq.Int64 < b.OutboundRoomSeq && (len(arg.PendingCardJson) > 0 || hasIncomingRefKey) {
-			return 0, nil
+			return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 		}
 		if !arg.ClearPendingCard && incomingCard != nil {
 			inDecID := stringField(incomingCard, "decisionId")
 			if f.decisionClosed(inDecID) {
-				return 0, nil
+				return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 			}
 			inVer, _ := parseJSONNonNegInt(incomingCard, "version")
 			inStep, _ := parseJSONNonNegInt(incomingCard, "currentIndex", "questionIndex", "question_index")
@@ -169,56 +187,56 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 				exStep, _ := parseJSONNonNegInt(existingCard, "currentIndex", "questionIndex", "question_index")
 				exCSV, _ := parseJSONNonNegInt(existingCard, "cardStateVersion", "card_state_version")
 				if inVer < exVer {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 				if inVer == exVer && stringField(existingCard, "kind") == "question" && stringField(incomingCard, "kind") == "question" && inStep < exStep {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 				if inVer == exVer && (stringField(existingCard, "kind") != "question" || stringField(incomingCard, "kind") != "question" || inStep == exStep) && exCSV > 0 && inCSV < exCSV {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 			}
 			if existingRef != nil && stringField(existingRef, "decisionId") == inDecID {
 				exRefVer, hasExRefVer := parseJSONNonNegInt(existingRef, "version")
 				if hasExRefVer && inVer > 0 && inVer < exRefVer {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 				exRefStep, hasExRefStep := parseJSONNonNegInt(existingRef, "stepIndex", "questionIndex", "question_index")
 				if (!hasExRefVer || inVer == 0 || inVer == exRefVer) && stringField(incomingCard, "kind") == "question" && hasExRefStep && inStep < exRefStep {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 			}
 		}
 		if !arg.ClearPendingCard && incomingRefIsObj {
 			refDecID := stringField(incomingRef, "decisionId")
 			if f.decisionClosed(refDecID) {
-				return 0, nil
+				return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 			}
 			refVer, hasRefVer := parseJSONNonNegInt(incomingRef, "version")
 			refStep, hasRefStep := parseJSONNonNegInt(incomingRef, "stepIndex", "questionIndex", "question_index")
 			refCSV, _ := parseJSONNonNegInt(incomingRef, "cardStateVersion", "card_state_version")
 			if incomingCard != nil {
 				if refDecID != stringField(incomingCard, "decisionId") {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 				inStep, _ := parseJSONNonNegInt(incomingCard, "currentIndex", "questionIndex", "question_index")
 				if stringField(incomingCard, "kind") == "question" && hasRefStep && refStep != inStep {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 			}
 			if existingCard != nil && stringField(existingCard, "decisionId") != "" {
 				exDecID := stringField(existingCard, "decisionId")
 				if incomingCard == nil && exDecID != refDecID {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 				if exDecID == refDecID {
 					exVer, hasExVer := parseJSONNonNegInt(existingCard, "version")
 					exStep, _ := parseJSONNonNegInt(existingCard, "currentIndex", "questionIndex", "question_index")
 					if hasRefVer && hasExVer && refVer < exVer {
-						return 0, nil
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 					}
 					if (!hasRefVer || !hasExVer || refVer == exVer) && stringField(existingCard, "kind") == "question" && hasRefStep && refStep < exStep {
-						return 0, nil
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 					}
 				}
 			}
@@ -227,41 +245,45 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 				exRefStep, hasExRefStep := parseJSONNonNegInt(existingRef, "stepIndex", "questionIndex", "question_index")
 				exRefCSV, _ := parseJSONNonNegInt(existingRef, "cardStateVersion", "card_state_version")
 				if hasRefVer && hasExRefVer && refVer < exRefVer {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 				if (!hasRefVer || !hasExRefVer || refVer == exRefVer) && hasRefStep && hasExRefStep && refStep < exRefStep {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 				if (!hasRefVer || !hasExRefVer || refVer == exRefVer) && (!hasRefStep || !hasExRefStep || refStep == exRefStep) && exRefCSV > 0 && refCSV < exRefCSV {
-					return 0, nil
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
 				}
 			}
 		}
 	}
 
-	applyRuntimeFields := true
-	if arg.ConditionalRuntimeClear {
-		if arg.ExpectedRuntimeStatus.Valid && b.RuntimeStatus != arg.ExpectedRuntimeStatus.String {
-			applyRuntimeFields = false
+	runtimeClearMatched := true
+	curErrCode := ""
+	if b.RuntimeErrorCode.Valid {
+		curErrCode = b.RuntimeErrorCode.String
+	}
+	if arg.ExpectedRuntimeStatus.Valid && b.RuntimeStatus != arg.ExpectedRuntimeStatus.String {
+		runtimeClearMatched = false
+	}
+	if arg.ExpectedRuntimeErrorCode.Valid && curErrCode != arg.ExpectedRuntimeErrorCode.String {
+		runtimeClearMatched = false
+	}
+	if arg.ExpectedCooldownAbsent {
+		if b.CooldownUntil.Valid || (!arg.ExpectedRuntimeStatus.Valid && b.RuntimeStatus == "cooldown") {
+			runtimeClearMatched = false
 		}
-		curErrCode := ""
-		if b.RuntimeErrorCode.Valid {
-			curErrCode = b.RuntimeErrorCode.String
-		}
-		if arg.ExpectedRuntimeErrorCode.Valid && curErrCode != arg.ExpectedRuntimeErrorCode.String {
-			applyRuntimeFields = false
-		}
-		if arg.ExpectedCooldownAbsent {
-			if b.CooldownUntil.Valid || (!arg.ExpectedRuntimeStatus.Valid && b.RuntimeStatus == "cooldown") {
-				applyRuntimeFields = false
-			}
-		} else if arg.ExpectedCooldownUntil.Valid {
-			if !b.CooldownUntil.Valid || !b.CooldownUntil.Time.UTC().Truncate(time.Microsecond).Equal(arg.ExpectedCooldownUntil.Time.UTC().Truncate(time.Microsecond)) {
-				applyRuntimeFields = false
-			}
+	} else if arg.ExpectedCooldownUntil.Valid {
+		if !b.CooldownUntil.Valid || !b.CooldownUntil.Time.UTC().Truncate(time.Microsecond).Equal(arg.ExpectedCooldownUntil.Time.UTC().Truncate(time.Microsecond)) {
+			runtimeClearMatched = false
 		}
 	}
+
+	monotonicAllowed := (b.RuntimeStatus == "connected" && !b.CooldownUntil.Valid && curErrCode == "") ||
+		(b.RuntimeStatus == "cooldown" && (!b.CooldownUntil.Valid || (arg.CooldownUntil.Valid && arg.CooldownUntil.Time.After(b.CooldownUntil.Time))))
+
+	applyRuntimeFields := (!arg.ConditionalRuntimeClear || runtimeClearMatched) && (!arg.MonotonicCooldownRestore || monotonicAllowed)
 	if applyRuntimeFields {
+		prevStatus := b.RuntimeStatus
 		if arg.RuntimeStatus.Valid {
 			b.RuntimeStatus = arg.RuntimeStatus.String
 		}
@@ -271,7 +293,15 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 		if arg.ClearCooldown {
 			b.CooldownUntil = pgtype.Timestamptz{}
 		} else if arg.CooldownUntil.Valid {
-			b.CooldownUntil = arg.CooldownUntil
+			if b.CooldownUntil.Valid && prevStatus == "cooldown" && arg.RuntimeStatus.Valid && arg.RuntimeStatus.String == "cooldown" {
+				if arg.CooldownUntil.Time.After(b.CooldownUntil.Time) {
+					b.CooldownUntil = arg.CooldownUntil
+				}
+			} else {
+				b.CooldownUntil = arg.CooldownUntil
+			}
+		} else if arg.RuntimeStatus.Valid && arg.RuntimeStatus.String != "cooldown" && b.CooldownUntil.Valid && !b.CooldownUntil.Time.After(time.Now().UTC()) {
+			b.CooldownUntil = pgtype.Timestamptz{}
 		}
 	}
 	if roomSwitched {
@@ -328,7 +358,12 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 		}
 	}
 	f.bindings[arg.ID] = b
-	return 1, nil
+	return store.UpdateIMChannelRuntimeStateRow{
+		RuntimeStatus:    b.RuntimeStatus,
+		RuntimeErrorCode: b.RuntimeErrorCode,
+		CooldownUntil:    b.CooldownUntil,
+		RuntimeCleared:   arg.ConditionalRuntimeClear && runtimeClearMatched,
+	}, nil
 }
 
 func (f *fakeStore) ClearIMChannelPendingCardByDecision(_ context.Context, arg store.ClearIMChannelPendingCardByDecisionParams) error {

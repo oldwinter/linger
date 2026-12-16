@@ -5208,6 +5208,17 @@ export interface components {
       expected_cooldown_until?: components["schemas"]["Timestamp"];
       /** @description When true with conditional_runtime_clear, requires persisted cooldown_until to be NULL (and runtime_status != cooldown unless expected_runtime_status is explicitly supplied). */
       expected_cooldown_absent?: boolean;
+      /** @description When true, applies runtime_status/runtime_error_code/cooldown_until only if persisted state is connected without error/cooldown or in cooldown with a strictly earlier (or absent) cooldown_until, preventing delayed re-assertions from shortening newer cooldowns or clobbering newer errors. */
+      monotonic_cooldown_restore?: boolean;
+      /** @description Expected decisionId inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409. */
+      expected_question_wal_decision_id?: string;
+      /** @description Expected sourceExternalId inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409. */
+      expected_question_wal_source_external_id?: string;
+      /**
+       * Format: int64
+       * @description Expected stepIndex inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409.
+       */
+      expected_question_wal_step_index?: number;
       adapter_state_patch?: {
         [key: string]: unknown;
       };
@@ -5229,6 +5240,16 @@ export interface components {
       clear_pending_card_decision_id?: string;
       touch_inbound?: boolean;
       touch_outbound?: boolean;
+    };
+    InternalIMChannelStatusReportResponse: {
+      /** @description True when conditional_runtime_clear matched the persisted runtime snapshot and cleared runtime_status/runtime_error_code/cooldown_until. */
+      runtime_cleared: boolean;
+      /** @description Authoritative persisted runtime_status after applying the update. */
+      runtime_status: components["schemas"]["IMChannelRuntimeStatus"];
+      /** @description Authoritative persisted runtime_error_code after applying the update (omitted when absent). */
+      runtime_error_code?: string;
+      /** @description Authoritative persisted cooldown_until timestamp after applying the update (omitted when absent). */
+      cooldown_until?: components["schemas"]["Timestamp"];
     };
     InternalIMChannelInboundRequest: {
       external_id: string;
@@ -8195,12 +8216,14 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Status updated. */
-      204: {
+      /** @description Status updated with authoritative post-update runtime snapshot. */
+      200: {
         headers: {
           [name: string]: unknown;
         };
-        content?: never;
+        content: {
+          "application/json": components["schemas"]["InternalIMChannelStatusReportResponse"];
+        };
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];

@@ -164,6 +164,9 @@ async function discordRestCallOnce<T>(
       "Air-Gapped Mode is active: Discord API requests are blocked.",
     );
   }
+  if (options.abortSignal?.aborted) {
+    throw new DiscordRequestAbortedError("Discord request aborted", true);
+  }
   const url = buildDiscordApiUrl(
     options.baseOrigin,
     options.path,
@@ -226,13 +229,22 @@ async function discordRestCallOnce<T>(
         );
       }
       if (options.abortSignal?.aborted) {
-        throw new DiscordRequestAbortedError("Discord request aborted");
+        throw new DiscordRequestAbortedError("Discord request aborted", false);
+      }
+      if (options.nonIdempotentDelivery) {
+        throw new DiscordAmbiguousDeliveryError(
+          `Discord ${options.path} non-idempotent POST delivery outcome unknown: ${redactDiscordToken(String(err), options.botToken)}`,
+        );
       }
       // eslint-disable-next-line preserve-caught-error -- Raw fetch errors may embed sensitive headers.
       throw new Error(redactDiscordToken(String(err), options.botToken));
     }
 
-    const isAmbiguous2xx = Boolean(options.nonIdempotentDelivery && res.ok);
+    const isConfirmedNotSentHttp =
+      !res.ok && res.status >= 400 && res.status < 500 && res.status !== 408;
+    const isAmbiguousDeliveryResponse = Boolean(
+      options.nonIdempotentDelivery && !isConfirmedNotSentHttp,
+    );
     let rawBytes: Uint8Array | undefined;
     try {
       rawBytes = await readBoundedBytes(res, DISCORD_MAX_API_RESPONSE_BYTES);
@@ -244,10 +256,17 @@ async function discordRestCallOnce<T>(
         0,
         true,
       );
-      if (isAmbiguous2xx) {
+      if (isAmbiguousDeliveryResponse) {
         throw new DiscordAmbiguousDeliveryError(
-          `Discord ${options.path} 2xx response read failed: ${redactDiscordToken(String(err), options.botToken)}`,
+          `Discord ${options.path} HTTP ${String(res.status)} response read failed: ${redactDiscordToken(String(err), options.botToken)}`,
         );
+      }
+      if (options.nonIdempotentDelivery && isConfirmedNotSentHttp) {
+        throw new DiscordApiError({
+          endpoint: options.path,
+          httpStatus: res.status,
+          description: `HTTP ${String(res.status)}`,
+        });
       }
       if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
         throw new AirgapBlockedError(
@@ -263,10 +282,17 @@ async function discordRestCallOnce<T>(
 
     if (!rawBytes) {
       reportActivity("failed", DISCORD_MAX_API_RESPONSE_BYTES, true);
-      if (isAmbiguous2xx) {
+      if (isAmbiguousDeliveryResponse) {
         throw new DiscordAmbiguousDeliveryError(
-          `Discord ${options.path} 2xx response exceeded ${String(DISCORD_MAX_API_RESPONSE_BYTES)} bytes`,
+          `Discord ${options.path} HTTP ${String(res.status)} response exceeded ${String(DISCORD_MAX_API_RESPONSE_BYTES)} bytes`,
         );
+      }
+      if (options.nonIdempotentDelivery && isConfirmedNotSentHttp) {
+        throw new DiscordApiError({
+          endpoint: options.path,
+          httpStatus: res.status,
+          description: `HTTP ${String(res.status)}`,
+        });
       }
       throw new Error(
         `Discord ${options.path} response exceeded ${String(DISCORD_MAX_API_RESPONSE_BYTES)} bytes`,
@@ -276,7 +302,7 @@ async function discordRestCallOnce<T>(
     const receivedBytes = rawBytes.byteLength;
     if (res.status === 204 || (res.ok && receivedBytes === 0)) {
       reportActivity("complete", receivedBytes);
-      if (isAmbiguous2xx) {
+      if (isAmbiguousDeliveryResponse) {
         throw new DiscordAmbiguousDeliveryError(
           `Discord ${options.path} 2xx response had empty body`,
         );
@@ -297,6 +323,11 @@ async function discordRestCallOnce<T>(
 
     if (!res.ok) {
       reportActivity("failed", receivedBytes);
+      if (isAmbiguousDeliveryResponse) {
+        throw new DiscordAmbiguousDeliveryError(
+          `Discord ${options.path} non-idempotent POST returned ambiguous HTTP ${String(res.status)}`,
+        );
+      }
       const retryAfterSec = parseDiscordRetryAfterSec(res.headers, parsed);
       const discordCode =
         isRecord(parsed) && typeof parsed.code === "number"
@@ -315,7 +346,7 @@ async function discordRestCallOnce<T>(
       });
     }
 
-    if (isAmbiguous2xx && jsonParseFailed) {
+    if (isAmbiguousDeliveryResponse && jsonParseFailed) {
       reportActivity("failed", receivedBytes);
       throw new DiscordAmbiguousDeliveryError(
         `Discord ${options.path} 2xx response was not valid JSON`,
@@ -473,13 +504,19 @@ export async function discordUploadMultipart(options: {
         );
       }
       if (options.abortSignal?.aborted) {
-        throw new DiscordRequestAbortedError("Discord media upload aborted");
+        throw new DiscordRequestAbortedError(
+          "Discord media upload aborted",
+          false,
+        );
       }
-      // eslint-disable-next-line preserve-caught-error -- Raw fetch errors may embed request headers.
-      throw new Error(redactDiscordToken(String(err), options.botToken));
+      throw new DiscordAmbiguousDeliveryError(
+        `Discord media upload non-idempotent POST delivery outcome unknown: ${redactDiscordToken(String(err), options.botToken)}`,
+      );
     }
 
-    const isAmbiguous2xx = res.ok;
+    const isConfirmedNotSentHttp =
+      !res.ok && res.status >= 400 && res.status < 500 && res.status !== 408;
+    const isAmbiguousUploadResponse = !isConfirmedNotSentHttp;
     let rawBytes: Uint8Array | undefined;
     try {
       rawBytes = await readBoundedBytes(res, DISCORD_MAX_API_RESPONSE_BYTES);
@@ -490,33 +527,30 @@ export async function discordUploadMultipart(options: {
           : "failed",
         0,
       );
-      if (isAmbiguous2xx) {
+      if (isAmbiguousUploadResponse) {
         throw new DiscordAmbiguousDeliveryError(
-          `Discord media upload 2xx response read failed: ${redactDiscordToken(String(err), options.botToken)}`,
+          `Discord media upload HTTP ${String(res.status)} response read failed: ${redactDiscordToken(String(err), options.botToken)}`,
         );
       }
-      if (guarded.isAirgapAborted() || err instanceof AirgapBlockedError) {
-        throw new AirgapBlockedError(
-          "Air-Gapped Mode is active: Discord media upload is blocked.",
-        );
-      }
-      if (options.abortSignal?.aborted) {
-        throw new DiscordRequestAbortedError(
-          "Discord media upload response read aborted",
-        );
-      }
-      // eslint-disable-next-line preserve-caught-error -- Raw body errors may embed metadata.
-      throw new Error(redactDiscordToken(String(err), options.botToken));
+      throw new DiscordApiError({
+        endpoint: path,
+        httpStatus: res.status,
+        description: `HTTP ${String(res.status)}`,
+      });
     }
 
     if (!rawBytes) {
       reportActivity("failed", DISCORD_MAX_API_RESPONSE_BYTES);
-      if (isAmbiguous2xx) {
+      if (isAmbiguousUploadResponse) {
         throw new DiscordAmbiguousDeliveryError(
-          "Discord media upload 2xx response exceeded size limit",
+          `Discord media upload HTTP ${String(res.status)} response exceeded size limit`,
         );
       }
-      throw new Error("Discord media upload response exceeded size limit");
+      throw new DiscordApiError({
+        endpoint: path,
+        httpStatus: res.status,
+        description: `HTTP ${String(res.status)}`,
+      });
     }
 
     let parsed: unknown;
@@ -528,6 +562,11 @@ export async function discordUploadMultipart(options: {
 
     if (!res.ok) {
       reportActivity("failed", rawBytes.byteLength);
+      if (isAmbiguousUploadResponse) {
+        throw new DiscordAmbiguousDeliveryError(
+          `Discord media upload non-idempotent POST returned ambiguous HTTP ${String(res.status)}`,
+        );
+      }
       const retryAfterSec = parseDiscordRetryAfterSec(res.headers, parsed);
       const discordCode =
         isRecord(parsed) && typeof parsed.code === "number"

@@ -513,8 +513,15 @@ export async function commitConditionalRateLimitClear(
     readonly expected_outbound_room_id?: string;
     readonly expected_outbound_room_epoch?: number;
   },
+  runtimeCleared?: boolean,
 ): Promise<void> {
   if (!clearResult.shouldClear) {
+    return;
+  }
+  if (runtimeCleared === false) {
+    // Authoritative server response proved the conditional clear did NOT
+    // modify persisted runtime_status/cooldown_until, so neither clear local
+    // rate-limit tracking nor issue a delayed cooldown re-assertion.
     return;
   }
   const currentRunnerGen = runner.outboundRateLimitGeneration ?? 0;
@@ -550,6 +557,7 @@ export async function commitConditionalRateLimitClear(
           ...roomCas,
           runtime_status: "cooldown",
           runtime_error_code: newerCode,
+          monotonic_cooldown_restore: true,
           ...(cooldownUntil ? { cooldown_until: cooldownUntil } : {}),
         })
         .catch(() => false);
@@ -1118,13 +1126,21 @@ export async function sendTextWithRetry(
     ...(runner.signal ? { signal: runner.signal } : {}),
     beforeAttempt,
   };
+  const forbidUncertainRetry = Boolean(
+    runner.adapter.capabilities.persistInFlightIntentBeforeSend,
+  );
   let last: SendOutcome | undefined;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
     if (!(await verifyBeforePhysicalAttempt(runner, auth))) {
       return abortedSendOutcome(attempt === 0);
     }
     last = await runner.adapter.sendText(payload);
-    if (last.ok || !last.retryable) {
+    if (
+      last.ok ||
+      !last.retryable ||
+      isAmbiguousDeliveryOutcome(last) ||
+      (forbidUncertainRetry && last.confirmedNotSent !== true)
+    ) {
       return last;
     }
   }
@@ -1156,13 +1172,21 @@ export async function sendCardWithRetry(
         : {}),
     beforeAttempt,
   };
+  const forbidUncertainRetry = Boolean(
+    runner.adapter.capabilities.persistInFlightIntentBeforeSend,
+  );
   let last: SendOutcome | undefined;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
     if (!(await verifyBeforePhysicalAttempt(runner, auth, payload.signal))) {
       return abortedSendOutcome(attempt === 0);
     }
     last = await runner.adapter.sendCard(payload);
-    if (last.ok || !last.retryable) {
+    if (
+      last.ok ||
+      !last.retryable ||
+      isAmbiguousDeliveryOutcome(last) ||
+      (forbidUncertainRetry && last.confirmedNotSent !== true)
+    ) {
       return last;
     }
   }
@@ -1192,13 +1216,21 @@ export async function sendMediaWithRetry(
         : {}),
     beforeAttempt,
   };
+  const forbidUncertainRetry = Boolean(
+    runner.adapter.capabilities.persistInFlightIntentBeforeSend,
+  );
   let last: SendOutcome | undefined;
   for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
     if (!(await verifyBeforePhysicalAttempt(runner, auth, payload.signal))) {
       return abortedSendOutcome(attempt === 0);
     }
     last = await runner.adapter.sendMedia(payload);
-    if (last.ok || !last.retryable) {
+    if (
+      last.ok ||
+      !last.retryable ||
+      isAmbiguousDeliveryOutcome(last) ||
+      (forbidUncertainRetry && last.confirmedNotSent !== true)
+    ) {
       return last;
     }
   }

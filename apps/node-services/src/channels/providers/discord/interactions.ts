@@ -61,6 +61,11 @@ export interface PreparedDiscordInteraction {
   readonly channelId: string;
   readonly ixMessageId: string | undefined;
   readonly receivedAtMs: number;
+  readonly enqueuedCardMatched: boolean;
+  readonly enqueuedSelectionRevision: number | undefined;
+  readonly enqueuedInteractionEpoch: number | undefined;
+  readonly enqueuedWhileUiSyncPending: boolean;
+  readonly enqueuedRevisionMismatch: boolean;
 }
 
 const MAX_HANDLED_DISCORD_CARD_STEPS = 200;
@@ -182,6 +187,8 @@ export class DiscordCardInteractionController {
         state: card,
         messageId: existing.messageId,
         selectedCheckboxes: existing.selectedCheckboxes,
+        selectionRevision: existing.selectionRevision,
+        interactionEpoch: existing.interactionEpoch,
         uiSyncPending: existing.uiSyncPending,
       });
       return;
@@ -204,6 +211,10 @@ export class DiscordCardInteractionController {
         if (idx >= 0 && idx < maxOptions) restoredSelections.add(idx);
       }
     }
+    const restoredRevision =
+      (refMatches ? this.#persistedCardRef?.selectionRevision : undefined) ??
+      cachedSent?.selectionRevision ??
+      0;
     const messageId =
       cachedSent?.messageId ??
       (refMatches ? this.#persistedCardRef?.messageId : undefined);
@@ -227,6 +238,8 @@ export class DiscordCardInteractionController {
       state: card,
       messageId,
       selectedCheckboxes: restoredSelections,
+      selectionRevision: restoredRevision,
+      interactionEpoch: 0,
       uiSyncPending,
     });
     this.#persistedCardRef = {
@@ -236,9 +249,10 @@ export class DiscordCardInteractionController {
       version: card.version,
       ...(stepIndex !== undefined ? { stepIndex } : {}),
       ...(messageId !== undefined ? { messageId } : {}),
-      ...(restoredSelections.size > 0
+      ...(card.kind === "question"
         ? {
             selectedCheckboxes: [...restoredSelections].sort((a, b) => a - b),
+            selectionRevision: restoredRevision,
           }
         : {}),
       ...(uiSyncPending ? { uiSyncPending: true } : {}),
@@ -266,6 +280,9 @@ export class DiscordCardInteractionController {
         : cachedSent?.selectedCheckboxes
           ? [...cachedSent.selectedCheckboxes]
           : [];
+    const selectionRevision =
+      (refMatches ? this.#persistedCardRef?.selectionRevision : undefined) ??
+      cachedSent?.selectionRevision;
     const activeRef: DiscordPersistedCardRef = {
       tag: discordCardDecisionTag(card.decisionId),
       decisionId: card.decisionId,
@@ -274,6 +291,7 @@ export class DiscordCardInteractionController {
       ...(stepIndex !== undefined ? { stepIndex } : {}),
       messageId,
       selectedCheckboxes,
+      ...(selectionRevision !== undefined ? { selectionRevision } : {}),
     };
     return { active_card_ref: activeRef };
   }
@@ -313,6 +331,7 @@ export class DiscordCardInteractionController {
       ...(stepIndex !== undefined ? { stepIndex } : {}),
       ...(messageId !== undefined ? { messageId } : {}),
       selectedCheckboxes: [],
+      ...(card.kind === "question" ? { selectionRevision: 0 } : {}),
     };
     this.#rememberSentCardRef(stepKey, sentRef);
     if (!deferActivation) {
@@ -321,6 +340,8 @@ export class DiscordCardInteractionController {
         state: card,
         messageId,
         selectedCheckboxes: new Set<number>(),
+        selectionRevision: 0,
+        interactionEpoch: 0,
         uiSyncPending: false,
       });
       this.#persistedCardRef = sentRef;
@@ -379,13 +400,61 @@ export class DiscordCardInteractionController {
       this.#onDmChannelObserved(channelId);
     }
 
+    const parsed = parseDiscordCustomId(ix.data?.custom_id);
+    let enqueuedCardMatched = false;
+    let enqueuedSelectionRevision: number | undefined;
+    let enqueuedInteractionEpoch: number | undefined;
+    let enqueuedWhileUiSyncPending = false;
+    let enqueuedRevisionMismatch = false;
+    if (
+      parsed &&
+      (parsed.kind === "checkbox_toggle" || parsed.kind === "checkbox_submit")
+    ) {
+      const tracked = this.#activeCards.get(parsed.tag);
+      const ref =
+        this.#persistedCardRef?.tag === parsed.tag
+          ? this.#persistedCardRef
+          : undefined;
+      const arrivalMatch = resolveChannelActiveCallbackCardMatch(
+        tracked,
+        ref,
+        parsed,
+        ixMessageId,
+      );
+      if (arrivalMatch.matched) {
+        enqueuedCardMatched = true;
+        enqueuedSelectionRevision =
+          tracked?.selectionRevision ?? ref?.selectionRevision ?? 0;
+        enqueuedInteractionEpoch = tracked?.interactionEpoch;
+        enqueuedWhileUiSyncPending = Boolean(
+          tracked?.uiSyncPending === true ||
+          ref?.uiSyncPending === true ||
+          this.#hasPendingCheckboxSyncFor(
+            arrivalMatch.decisionId,
+            parsed.version,
+            parsed.stepIndex,
+            arrivalMatch.messageId,
+          ),
+        );
+        enqueuedRevisionMismatch =
+          parsed.kind === "checkbox_submit" &&
+          parsed.selectionRevision !== undefined &&
+          parsed.selectionRevision !== enqueuedSelectionRevision;
+      }
+    }
+
     return {
       ix,
-      parsed: parseDiscordCustomId(ix.data?.custom_id),
+      parsed,
       senderId,
       channelId,
       ixMessageId,
       receivedAtMs: this.#nowMs(),
+      enqueuedCardMatched,
+      enqueuedSelectionRevision,
+      enqueuedInteractionEpoch,
+      enqueuedWhileUiSyncPending,
+      enqueuedRevisionMismatch,
     };
   }
 
@@ -628,7 +697,10 @@ export class DiscordCardInteractionController {
         const authorized = await ctx
           .verifyBindingActive(signal)
           .catch(() => false);
-        if (!authorized || isAborted()) return;
+        if (!authorized || isAborted()) {
+          tracked.interactionEpoch += 1;
+          return;
+        }
       }
       const prevSelections = [...tracked.selectedCheckboxes].sort(
         (a, b) => a - b,
@@ -640,9 +712,17 @@ export class DiscordCardInteractionController {
         nextSelections.add(parsed.optionIndex);
       }
       const sortedSelections = [...nextSelections].sort((a, b) => a - b);
+      const prevRevision = tracked.selectionRevision;
+      const nextRevision =
+        Math.max(
+          prevRevision,
+          this.#persistedCardRef?.selectionRevision ?? 0,
+          this.#pendingCheckboxSync?.targetRevision ?? 0,
+        ) + 1;
       const updatedComponents = buildDiscordCardComponents(
         tracked.state,
         nextSelections,
+        nextRevision,
       );
       if (!channelId || !updatedComponents) {
         return;
@@ -665,6 +745,8 @@ export class DiscordCardInteractionController {
         messageId: matchedMessageId,
         confirmedCheckboxes: prevSelections,
         targetCheckboxes: sortedSelections,
+        confirmedRevision: prevRevision,
+        targetRevision: nextRevision,
       };
       // Phase 1: Durably record in-flight UI sync intent BEFORE PATCHing
       // Discord without mutating the confirmed `active_card_ref` snapshot.
@@ -677,6 +759,9 @@ export class DiscordCardInteractionController {
         },
       });
       if (!preSave.ok || isAborted() || !isCardStillCurrent()) {
+        if (isCardStillCurrent()) {
+          tracked.interactionEpoch += 1;
+        }
         if (!isAborted()) {
           await this.#sendEphemeralFollowupBestEffort(
             ix,
@@ -698,6 +783,9 @@ export class DiscordCardInteractionController {
         signal,
       );
       if (!patchRes.ok) {
+        if (isCardStillCurrent()) {
+          tracked.interactionEpoch += 1;
+        }
         // Fresh toggle (verified no prior pending reconcile existed): clear
         // `checkbox_ui_sync` ONLY on confirmed non-mutation (e.g. 429/4xx).
         if (patchRes.confirmedUnchanged && !isAborted()) {
@@ -737,6 +825,7 @@ export class DiscordCardInteractionController {
         stepIndex: parsed.stepIndex,
         messageId: matchedMessageId,
         selectedCheckboxes: sortedSelections,
+        selectionRevision: nextRevision,
       };
       const saveRes = await writeAdapterStatusDetailed(ctx, {
         runtimeStatus: "connected",
@@ -758,6 +847,7 @@ export class DiscordCardInteractionController {
           maxOptions: currentQuestion.options.length,
           prevSelections,
           sortedSelections,
+          nextRevision,
           pendingSync,
           nextRef,
           saveRes,
@@ -773,6 +863,8 @@ export class DiscordCardInteractionController {
       }
       tracked.selectedCheckboxes.clear();
       for (const idx of nextSelections) tracked.selectedCheckboxes.add(idx);
+      tracked.selectionRevision = nextRevision;
+      tracked.interactionEpoch += 1;
       tracked.uiSyncPending = false;
       this.#pendingCheckboxSync = undefined;
       this.#persistedCardRef = nextRef;
@@ -781,6 +873,37 @@ export class DiscordCardInteractionController {
 
     if (!ctx.onCardAction) {
       return;
+    }
+
+    if (parsed.kind === "checkbox_submit") {
+      const authoritativeRevision =
+        tracked?.selectionRevision ?? ref?.selectionRevision ?? 0;
+      const staleCustomIdRevision =
+        parsed.selectionRevision !== undefined &&
+        parsed.selectionRevision !== authoritativeRevision;
+      const arrivedWhilePending = prepared.enqueuedWhileUiSyncPending;
+      const arrivedWithStaleRevision = prepared.enqueuedRevisionMismatch;
+      const revisionChangedInQueue =
+        prepared.enqueuedSelectionRevision !== undefined &&
+        prepared.enqueuedSelectionRevision !== authoritativeRevision;
+      const epochChangedInQueue =
+        prepared.enqueuedInteractionEpoch !== undefined &&
+        tracked !== undefined &&
+        prepared.enqueuedInteractionEpoch !== tracked.interactionEpoch;
+      if (
+        arrivedWhilePending ||
+        arrivedWithStaleRevision ||
+        staleCustomIdRevision ||
+        revisionChangedInQueue ||
+        epochChangedInQueue
+      ) {
+        await this.#sendEphemeralFollowupBestEffort(
+          ix,
+          "Selections changed before your submit was processed. Please review and tap Submit again.",
+          signal,
+        );
+        return;
+      }
     }
 
     const submission = resolveChannelCallbackSubmissionPayload(
