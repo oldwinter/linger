@@ -9,6 +9,7 @@ import {
 
 import { Icon } from "@/components/ui/icon";
 import { useT, useTranslation } from "@/i18n/use-translation";
+import { shouldIgnoreWrappedKeyboardEvent } from "./wrapped-keyboard";
 import {
   PALETTE_SWATCH_COLORS,
   WRAPPED_PALETTES,
@@ -76,8 +77,14 @@ export function Act3LocalAutonomyStage({
       ? Math.round(la.automationSuccessRate * 100)
       : null;
 
-  const effectiveTelemetryStatus: WrappedTelemetryStatus =
+  const rawTelemetryStatus: WrappedTelemetryStatus =
     telemetryStatus ?? (localTelemetry?.reachable ? "live" : "hidden");
+  const effectiveTelemetryStatus: WrappedTelemetryStatus =
+    rawTelemetryStatus === "live" &&
+    localTelemetry &&
+    !localTelemetry.daemonHealthy
+      ? "offline"
+      : rawTelemetryStatus;
 
   const daemonPillText = (() => {
     if (effectiveTelemetryStatus === "hidden") return null;
@@ -87,7 +94,9 @@ export function Act3LocalAutonomyStage({
     if (effectiveTelemetryStatus === "offline") {
       return t(m.act3DaemonOffline);
     }
-    if (!localTelemetry?.reachable) return null;
+    if (!localTelemetry?.reachable || !localTelemetry.daemonHealthy) {
+      return null;
+    }
     if (localTelemetry.airGapped) {
       return t(m.act3DaemonAirgap);
     }
@@ -469,20 +478,9 @@ export function Act4WallpaperStage({
         onClick={onSkipOrb}
         onKeyDown={(e) => {
           if (
-            e.nativeEvent.isComposing ||
-            e.metaKey ||
-            e.ctrlKey ||
-            e.altKey ||
-            e.shiftKey
-          ) {
-            return;
-          }
-          if (
-            e.target !== e.currentTarget &&
-            e.target instanceof Element &&
-            e.target.closest(
-              'button, a, input, select, textarea, [role="button"], [role="switch"], [contenteditable]',
-            ) !== null
+            shouldIgnoreWrappedKeyboardEvent(e, {
+              allowSelfTarget: e.currentTarget,
+            })
           ) {
             return;
           }

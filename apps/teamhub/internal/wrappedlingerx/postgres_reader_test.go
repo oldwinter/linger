@@ -36,6 +36,7 @@ func TestPostgresReaderPredicatesAndChannelNames(t *testing.T) {
 
 	pred := visibleAgentPredicate("reg", "$2")
 	for _, needle := range []string{
+		"reg.status = 'active'",
 		"reg.agent_type = 'anotherme'",
 		"reg.represented_human_actor_id = $2",
 		"reg.visibility_scope = 'workspace'",
@@ -44,6 +45,17 @@ func TestPostgresReaderPredicatesAndChannelNames(t *testing.T) {
 	} {
 		if !strings.Contains(pred, needle) {
 			t.Fatalf("visibleAgentPredicate missing %q: %s", needle, pred)
+		}
+	}
+
+	authorPred := visibleMessageAuthorPredicate("a", "reg", "$2")
+	for _, needle := range []string{
+		"a.kind IS DISTINCT FROM 'agent'",
+		"reg.actor_id IS NOT NULL",
+		"reg.status = 'active'",
+	} {
+		if !strings.Contains(authorPred, needle) {
+			t.Fatalf("visibleMessageAuthorPredicate missing %q: %s", needle, authorPred)
 		}
 	}
 

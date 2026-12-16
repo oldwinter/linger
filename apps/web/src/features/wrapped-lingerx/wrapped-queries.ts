@@ -96,13 +96,18 @@ export function summarizeLocalDaemonTelemetry({
   airgapKnown,
   airGapped,
   activityAvailable,
+  daemonHealthy = true,
   rawEvents,
 }: {
   readonly airgapKnown: boolean;
   readonly airGapped: boolean;
   readonly activityAvailable: boolean;
+  readonly daemonHealthy?: boolean;
   readonly rawEvents: readonly ActivityEvent[];
 }): WrappedLocalDaemonTelemetry | null {
+  if (!daemonHealthy) {
+    return null;
+  }
   if (!airgapKnown && !activityAvailable) {
     return null;
   }
@@ -141,6 +146,7 @@ export function summarizeLocalDaemonTelemetry({
 
   return {
     reachable: true,
+    daemonHealthy: true,
     airgapKnown,
     airGapped,
     activityAvailable,
@@ -236,15 +242,23 @@ export function useWrappedLocalTelemetryQuery(
 
       signal.throwIfAborted();
 
+      // On Desktop, validate the local daemon bridge snapshot explicitly so a
+      // successful TeamHub /v0/local/airgap 200 never masks a null/failed
+      // desktop daemon snapshot as "Live runtime".
+      const daemonHealthy = !desktopPresent || daemonActivityOk;
+      if (!daemonHealthy) {
+        throw new Error("Local desktop daemon telemetry unavailable");
+      }
+
       // On Desktop, require both server and daemon activity snapshots so an
       // interrupted daemon bridge never masquerades as zero external egress.
-      const activityAvailable =
-        serverActivityOk && (!desktopPresent || daemonActivityOk);
+      const activityAvailable = serverActivityOk && daemonHealthy;
 
       const summary = summarizeLocalDaemonTelemetry({
         airgapKnown,
         airGapped,
         activityAvailable,
+        daemonHealthy,
         rawEvents,
       });
       if (!summary) {

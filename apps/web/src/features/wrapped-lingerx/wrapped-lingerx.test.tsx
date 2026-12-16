@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { anotherMeQueryKey } from "@/features/rooms/bootstrap-queries";
 import { RoomShell } from "@/features/rooms/room-shell";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { AboutWrappedButton } from "./about-wrapped-button";
 import { WrappedBanner } from "./wrapped-banner-slot";
@@ -754,10 +755,16 @@ describe("WrappedLingerxPage & entry components", () => {
     }) => WrappedSummary | Response | Promise<WrappedSummary | Response>;
     airgapResponse?:
       | Record<string, unknown>
-      | (() => Record<string, unknown> | Response);
+      | (() =>
+          | Record<string, unknown>
+          | Response
+          | Promise<Record<string, unknown> | Response>);
     networkActivityResponse?:
       | Record<string, unknown>
-      | (() => Record<string, unknown> | Response);
+      | (() =>
+          | Record<string, unknown>
+          | Response
+          | Promise<Record<string, unknown> | Response>);
   }) {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/wrapped", (ctx) => {
@@ -1124,6 +1131,182 @@ describe("WrappedLingerxPage & entry components", () => {
     expect(pill).not.toHaveTextContent(/Zero external egress/i);
   });
 
+  it("renders offline/stale (never Live runtime) on Desktop when daemon snapshot is null despite TeamHub airgap HTTP 200", async () => {
+    const liveDaemonEvent = {
+      id: "req-desktop-daemon-1",
+      at: 1_700_000_001_000,
+      source: "daemon",
+      kind: "model",
+      target: "127.0.0.1",
+      state: "complete",
+      boundary: "local",
+      sent: 100,
+      received: 200,
+      estimated: false,
+    };
+
+    // Case 1: Initial load on Desktop with daemon = null + TeamHub airgap HTTP 200 (enabled: true) -> offline, never Live.
+    const networkActivity = vi
+      .fn()
+      .mockResolvedValue({ updates: [], daemon: null });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      networkActivity,
+    };
+
+    const firstRender = renderWrappedPage({
+      summaryResponse: makeRichLiveSummary(),
+      airgapResponse: { enabled: true, locked_by_enterprise: false },
+      networkActivityResponse: { enabled: true, events: [liveDaemonEvent] },
+    });
+
+    const startBtn1 = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(startBtn1).not.toBeDisabled());
+    fireEvent.click(startBtn1);
+    fireEvent.click(screen.getByTestId("wrapped-pill-3"));
+
+    const offlinePill = await screen.findByTestId(
+      "wrapped-daemon-telemetry-pill",
+    );
+    expect(networkActivity).toHaveBeenCalledWith(false);
+    expect(offlinePill).toHaveAttribute("data-telemetry-status", "offline");
+    expect(offlinePill).toHaveTextContent(/Runtime telemetry offline/i);
+    expect(offlinePill).not.toHaveTextContent(/Live runtime/i);
+
+    firstRender.unmount();
+
+    // Case 2: Live on Desktop -> subsequent refresh returns daemon = null while airgap HTTP 200 stays healthy -> stale, never Live.
+    let daemonOnline = true;
+    const transitionBridge = vi.fn(async () => ({
+      updates: [],
+      daemon: daemonOnline ? [liveDaemonEvent] : null,
+    }));
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      networkActivity: transitionBridge,
+    };
+
+    const { queryClient } = renderWrappedPage({
+      summaryResponse: makeRichLiveSummary(),
+      airgapResponse: { enabled: false, locked_by_enterprise: false },
+      networkActivityResponse: { enabled: true, events: [] },
+    });
+
+    const startBtn2 = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(startBtn2).not.toBeDisabled());
+    fireEvent.click(startBtn2);
+    fireEvent.click(screen.getByTestId("wrapped-pill-3"));
+
+    const pill = await screen.findByTestId("wrapped-daemon-telemetry-pill");
+    expect(pill).toHaveAttribute("data-telemetry-status", "live");
+    expect(pill).toHaveTextContent("Live runtime · Zero external egress");
+
+    daemonOnline = false;
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: ["wrapped-lingerx", "local-telemetry"],
+      });
+    });
+
+    await waitFor(() => {
+      expect(pill).toHaveAttribute("data-telemetry-status", "stale");
+      expect(pill).toHaveTextContent(/Runtime snapshot stale/i);
+      expect(pill).not.toHaveTextContent(/Live runtime/i);
+    });
+
+    // Verify localized zh-CN stale/offline labels never carry the live-runtime prefix.
+    const zhLivePrefix = zhCN.wrappedLingerx.act3DaemonAirgap.split(" · ")[0]!;
+    expect(zhLivePrefix.length).toBeGreaterThan(0);
+    expect(zhCN.wrappedLingerx.act3DaemonStale).not.toContain(zhLivePrefix);
+    expect(zhCN.wrappedLingerx.act3DaemonOffline).not.toContain(zhLivePrefix);
+  });
+
+  it("expires Act 3 live telemetry to stale at the exact 30 s deadline when a subsequent refresh hangs", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
+    });
+    vi.setSystemTime(new Date("2026-12-16T10:00:00.000Z"));
+    let airgapCalls = 0;
+    let releaseHangingAirgap: () => void = () => {};
+    try {
+      renderWrappedPage({
+        summaryResponse: makeRichLiveSummary(),
+        airgapResponse: () => {
+          airgapCalls += 1;
+          if (airgapCalls === 1) {
+            return { enabled: false, locked_by_enterprise: false };
+          }
+          return new Promise<Record<string, unknown>>((resolve) => {
+            releaseHangingAirgap = () =>
+              resolve({ enabled: false, locked_by_enterprise: false });
+          });
+        },
+        networkActivityResponse: () => {
+          if (airgapCalls === 1) {
+            return {
+              enabled: true,
+              events: [
+                {
+                  id: "req-deadline-1",
+                  at: 1_700_000_001_000,
+                  source: "daemon",
+                  kind: "model",
+                  target: "127.0.0.1",
+                  state: "complete",
+                  boundary: "local",
+                  sent: 64,
+                  received: 128,
+                  estimated: false,
+                },
+              ],
+            };
+          }
+          return new Promise<Record<string, unknown>>(() => {
+            // Intentionally hangs past the 30 s freshness deadline.
+          });
+        },
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const startBtn = screen.getByTestId("wrapped-get-started");
+      expect(startBtn).not.toBeDisabled();
+
+      fireEvent.click(startBtn);
+      fireEvent.click(screen.getByTestId("wrapped-pill-3"));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const pill = screen.getByTestId("wrapped-daemon-telemetry-pill");
+      expect(pill).toHaveAttribute("data-telemetry-status", "live");
+      expect(pill).toHaveTextContent("Live runtime · Zero external egress");
+
+      // Advance to 29,999 ms: polling has triggered a hanging 2nd refresh, still live right before deadline.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(29_999);
+      });
+      expect(airgapCalls).toBeGreaterThanOrEqual(2);
+      expect(pill).toHaveAttribute("data-telemetry-status", "live");
+
+      // Advance final 1 ms (30,000 ms exact deadline): flips immediately from Live -> Stale while refetch still hangs.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(pill).toHaveAttribute("data-telemetry-status", "stale");
+      expect(pill).toHaveTextContent(/Runtime snapshot stale/i);
+      expect(pill).not.toHaveTextContent(/Live runtime/i);
+    } finally {
+      releaseHangingAirgap();
+      vi.useRealTimers();
+    }
+  });
+
   it("aborts superseded period requests, shows no stale cross-period data, gates navigation on query failure, and recovers on Retry", async () => {
     let callCount = 0;
     const signals: AbortSignal[] = [];
@@ -1250,14 +1433,30 @@ describe("WrappedLingerxPage & entry components", () => {
     const startBtn = await screen.findByTestId("wrapped-get-started");
     await waitFor(() => expect(startBtn).not.toBeDisabled());
 
-    // Modified shortcuts (Cmd+1, Ctrl+ArrowRight, Alt+ArrowLeft, Shift+ArrowRight, Cmd+P) MUST be ignored.
+    // Modified shortcuts (Cmd+1, Ctrl+ArrowRight, Alt+ArrowLeft, Shift+ArrowRight, Cmd+P, Shift+P, Shift+M, Shift+1)
+    // and IME composing events MUST be ignored consistently.
+    const muteBtn = screen.getByTestId("wrapped-mute-btn");
+    const initialMutePressed = muteBtn.getAttribute("aria-pressed");
+
     fireEvent.keyDown(window, { key: "p", metaKey: true });
+    fireEvent.keyDown(window, { key: "P", shiftKey: true });
+    fireEvent.keyDown(window, { key: "p", shiftKey: true });
+    fireEvent.keyDown(window, { key: "p", isComposing: true });
+    fireEvent.keyDown(window, { key: "p", keyCode: 229 });
     expect(screen.getByTestId("wrapped-lingerx-page")).not.toHaveClass(
       "is-privacy",
     );
+
+    fireEvent.keyDown(window, { key: "M", shiftKey: true });
+    fireEvent.keyDown(window, { key: "m", shiftKey: true });
+    fireEvent.keyDown(window, { key: "m", isComposing: true });
+    fireEvent.keyDown(window, { key: "m", keyCode: 229 });
+    expect(muteBtn.getAttribute("aria-pressed")).toBe(initialMutePressed);
+
     fireEvent.keyDown(window, { key: "1", metaKey: true });
-    expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
     fireEvent.keyDown(window, { key: "1", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "1", shiftKey: true });
+    fireEvent.keyDown(window, { key: "1", isComposing: true });
     expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
     fireEvent.keyDown(window, { key: "ArrowRight", ctrlKey: true });
     expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
@@ -1265,6 +1464,20 @@ describe("WrappedLingerxPage & entry components", () => {
     expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
     fireEvent.keyDown(window, { key: "ArrowRight", shiftKey: true });
     expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
+
+    // Unmodified p and m still work when no modifiers / IME composition are active.
+    fireEvent.keyDown(window, { key: "p" });
+    expect(screen.getByTestId("wrapped-lingerx-page")).toHaveClass(
+      "is-privacy",
+    );
+    fireEvent.keyDown(window, { key: "p" });
+    expect(screen.getByTestId("wrapped-lingerx-page")).not.toHaveClass(
+      "is-privacy",
+    );
+    fireEvent.keyDown(window, { key: "m" });
+    expect(muteBtn.getAttribute("aria-pressed")).not.toBe(initialMutePressed);
+    fireEvent.keyDown(window, { key: "m" });
+    expect(muteBtn.getAttribute("aria-pressed")).toBe(initialMutePressed);
 
     // Space / shortcut keys when focus is inside a button MUST be ignored.
     startBtn.focus();
@@ -1278,13 +1491,18 @@ describe("WrappedLingerxPage & entry components", () => {
     fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
     expect(screen.getByTestId("wrapped-stage-rhythm")).toHaveClass("is-active");
 
-    // Navigate to Act 4 -> verify modified Enter/Space on orb trigger does NOT reveal wallpaper.
+    // Navigate to Act 4 -> verify modified & IME composing Enter/Space on orb trigger do NOT reveal wallpaper.
     fireEvent.click(screen.getByTestId("wrapped-pill-4"));
     const act4 = screen.getByTestId("wrapped-stage-wallpaper");
     const orbTrigger = screen.getByTestId("wrapped-orb-reveal-trigger");
     fireEvent.keyDown(orbTrigger, { key: " ", ctrlKey: true });
     fireEvent.keyDown(orbTrigger, { key: "Enter", metaKey: true });
     fireEvent.keyDown(orbTrigger, { key: " ", altKey: true });
+    fireEvent.keyDown(orbTrigger, { key: "Enter", shiftKey: true });
+    fireEvent.keyDown(orbTrigger, { key: " ", shiftKey: true });
+    fireEvent.keyDown(orbTrigger, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(orbTrigger, { key: " ", isComposing: true });
+    fireEvent.keyDown(orbTrigger, { key: "Enter", keyCode: 229 });
     expect(act4).not.toHaveClass("is-revealed");
     fireEvent.keyDown(orbTrigger, { key: "Enter" });
     expect(act4).toHaveClass("is-revealed");

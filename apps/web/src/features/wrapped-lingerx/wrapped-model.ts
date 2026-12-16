@@ -32,6 +32,7 @@ export const WRAPPED_PALETTES: readonly WrappedPaletteId[] = [
 
 export interface WrappedLocalDaemonTelemetry {
   readonly reachable: boolean;
+  readonly daemonHealthy: boolean;
   readonly airgapKnown: boolean;
   readonly airGapped: boolean;
   readonly activityAvailable: boolean;

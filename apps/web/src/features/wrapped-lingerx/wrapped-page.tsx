@@ -25,6 +25,7 @@ import {
   exportSummarySnapshot,
   renderWallpaperPngDataUrl,
 } from "./wrapped-exporter";
+import { shouldIgnoreWrappedKeyboardEvent } from "./wrapped-keyboard";
 import {
   WRAPPED_STAGES,
   buildSampleWrappedSummary,
@@ -86,27 +87,6 @@ function hasInAppHistory(locationKey: string): boolean {
   const index = (window.history.state as { idx?: unknown } | null)?.idx;
   if (typeof index === "number") return index > 0;
   return locationKey !== "default";
-}
-
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  return (
-    target.tagName === "INPUT" ||
-    target.tagName === "TEXTAREA" ||
-    target.tagName === "SELECT" ||
-    (target instanceof HTMLElement && target.isContentEditable) ||
-    target.closest('[contenteditable="true"], [contenteditable=""]') !== null
-  );
-}
-
-function isInteractiveControl(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  if (isEditableElement(target)) return true;
-  return (
-    target.closest(
-      'button, a, input, select, textarea, [role="button"], [role="switch"]',
-    ) !== null
-  );
 }
 
 function resolveBrowserTimeZone(): string | undefined {
@@ -192,15 +172,41 @@ export function WrappedLingerxPage() {
   const [telemetryClockMs, setTelemetryClockMs] = useState<number>(() =>
     Date.now(),
   );
+  const localTelemetryUpdatedAt = localTelemetryQuery.dataUpdatedAt;
+  const hasLiveTelemetrySnapshot =
+    localTelemetryActive &&
+    !localTelemetryQuery.isError &&
+    Boolean(
+      localTelemetryQuery.data?.reachable &&
+      localTelemetryQuery.data.daemonHealthy,
+    ) &&
+    localTelemetryUpdatedAt > 0;
 
   useEffect(() => {
-    if (!localTelemetryActive) return;
-    setTelemetryClockMs(Date.now());
-    const id = window.setInterval(() => {
-      setTelemetryClockMs(Date.now());
-    }, 5_000);
-    return () => window.clearInterval(id);
-  }, [localTelemetryActive, localTelemetryQuery.dataUpdatedAt]);
+    if (!hasLiveTelemetrySnapshot) return;
+    const deadlineMs = localTelemetryUpdatedAt + LIVE_TELEMETRY_STALE_AFTER_MS;
+    const now = Date.now();
+    setTelemetryClockMs(now);
+    const remainingMs = Math.max(0, deadlineMs - now);
+    if (remainingMs === 0) return;
+
+    let timerId: number | null = null;
+    const scheduleDeadline = (delayMs: number) => {
+      timerId = window.setTimeout(() => {
+        const currentNow = Date.now();
+        setTelemetryClockMs(currentNow);
+        if (currentNow < deadlineMs) {
+          scheduleDeadline(Math.max(1, deadlineMs - currentNow));
+        }
+      }, delayMs);
+    };
+    scheduleDeadline(remainingMs);
+    return () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [hasLiveTelemetrySnapshot, localTelemetryUpdatedAt]);
 
   const localTelemetryStatus: WrappedTelemetryStatus = (() => {
     if (!localTelemetryActive) return "hidden";
@@ -208,9 +214,11 @@ export function WrappedLingerxPage() {
       return localTelemetryQuery.data ? "stale" : "offline";
     }
     if (!localTelemetryQuery.data?.reachable) return "hidden";
+    if (!localTelemetryQuery.data.daemonHealthy) return "offline";
+    const effectiveClockMs = Math.max(telemetryClockMs, Date.now());
     if (
-      localTelemetryQuery.dataUpdatedAt > 0 &&
-      telemetryClockMs - localTelemetryQuery.dataUpdatedAt >
+      localTelemetryUpdatedAt > 0 &&
+      effectiveClockMs - localTelemetryUpdatedAt >=
         LIVE_TELEMETRY_STALE_AFTER_MS
     ) {
       return "stale";
@@ -402,11 +410,11 @@ export function WrappedLingerxPage() {
   // Global keyboard shortcuts: Enter, Space, ←, →, 1-5, Esc, M, P
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-
-      const target = event.target;
-      if (isEditableElement(target)) {
+      if (
+        shouldIgnoreWrappedKeyboardEvent(event, {
+          ignoreInteractiveControls: event.key !== "Escape",
+        })
+      ) {
         return;
       }
 
@@ -424,15 +432,7 @@ export function WrappedLingerxPage() {
 
       if (desktopModalOpen) return;
 
-      // Never hijack Space / shortcut keys when focus is inside interactive controls.
-      if (isInteractiveControl(target)) {
-        return;
-      }
-
-      if (
-        !event.shiftKey &&
-        (event.key === "ArrowRight" || event.key === " ")
-      ) {
+      if (event.key === "ArrowRight" || event.key === " ") {
         event.preventDefault();
         if (!isReady) return;
         if (activeStage === "wallpaper" && !wallpaperRevealed) {
@@ -443,7 +443,7 @@ export function WrappedLingerxPage() {
         return;
       }
 
-      if (!event.shiftKey && event.key === "Enter") {
+      if (event.key === "Enter") {
         event.preventDefault();
         if (!isReady) return;
         if (activeStage === "wallpaper" && !wallpaperRevealed) {
@@ -454,7 +454,7 @@ export function WrappedLingerxPage() {
         return;
       }
 
-      if (!event.shiftKey && event.key === "ArrowLeft") {
+      if (event.key === "ArrowLeft") {
         event.preventDefault();
         if (stageIndex > 0) {
           goToStage(stageIndex - 1);
@@ -462,7 +462,7 @@ export function WrappedLingerxPage() {
         return;
       }
 
-      if (!event.shiftKey && event.key >= "1" && event.key <= "5") {
+      if (event.key >= "1" && event.key <= "5") {
         event.preventDefault();
         if (!isReady) return;
         goToStage(Number(event.key));

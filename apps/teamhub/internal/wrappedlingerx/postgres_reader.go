@@ -98,21 +98,37 @@ WITH accessible_rooms AS (
 
 const visibleMessageCutoff = `(ar.left_at IS NULL OR (ar.left_room_seq IS NOT NULL AND m.room_seq IS NOT NULL AND m.room_seq <= ar.left_room_seq))`
 
-// visibleAgentPredicate restricts an active agent_registrations alias to agents
+// visibleAgentPredicate restricts an agent_registrations alias to active agents
 // visible to the calling human actor (own Another Me, workspace-scoped general
 // agents, or sponsor/artifact-owned agents).
 func visibleAgentPredicate(alias, humanParam string) string {
 	return fmt.Sprintf(`(
-		(%s.agent_type = 'anotherme' AND %s.represented_human_actor_id = %s)
-		OR (
-			%s.agent_type <> 'anotherme'
-			AND (
-				%s.visibility_scope = 'workspace'
-				OR %s.created_by_actor_id = %s
-				OR %s.user_artifact_owner_actor_id = %s
+		%s.status = 'active'
+		AND (
+			(%s.agent_type = 'anotherme' AND %s.represented_human_actor_id = %s)
+			OR (
+				%s.agent_type <> 'anotherme'
+				AND (
+					%s.visibility_scope = 'workspace'
+					OR %s.created_by_actor_id = %s
+					OR %s.user_artifact_owner_actor_id = %s
+				)
 			)
 		)
-	)`, alias, alias, humanParam, alias, alias, alias, humanParam, alias, humanParam)
+	)`, alias, alias, alias, humanParam, alias, alias, alias, humanParam, alias, humanParam)
+}
+
+// visibleMessageAuthorPredicate restricts a conversation messages query that
+// LEFT JOINs actors and agent_registrations so messages authored by hidden,
+// private, archived, or revoked agents are excluded consistently across
+// join-date, available-years, and message aggregate queries.
+func visibleMessageAuthorPredicate(actorAlias, regAlias, humanParam string) string {
+	return fmt.Sprintf(
+		"(%s.kind IS DISTINCT FROM 'agent' OR (%s.actor_id IS NOT NULL AND %s))",
+		actorAlias,
+		regAlias,
+		visibleAgentPredicate(regAlias, humanParam),
+	)
 }
 
 func localTimestampSQL(col string, paramIndex int, bounds WindowBounds) (string, any) {
@@ -211,15 +227,24 @@ func (r *postgresReader) readInstalledAt(ctx context.Context, tenantID, humanAct
 		return nil, err
 	}
 
+	authorVis := visibleMessageAuthorPredicate("a", "reg", "$2")
 	var firstMsg *time.Time
-	err = r.pool.QueryRow(ctx, accessibleRoomsCTE+`
+	err = r.pool.QueryRow(ctx, accessibleRoomsCTE+fmt.Sprintf(`
 		SELECT MIN(m.created_at)
 		FROM accessible_rooms ar
 		JOIN messages m
 		  ON m.room_id = ar.room_id
 		 AND m.tenant_id = $1
+		LEFT JOIN actors a
+		  ON a.id = m.author_actor_id
+		 AND a.tenant_id = m.tenant_id
+		LEFT JOIN agent_registrations reg
+		  ON reg.actor_id = m.author_actor_id
+		 AND reg.tenant_id = m.tenant_id
 		WHERE m.message_kind = 'conversation'
-		  AND `+visibleMessageCutoff, tenantID, humanActorID).Scan(&firstMsg)
+		  AND %s
+		  AND %s
+	`, visibleMessageCutoff, authorVis), tenantID, humanActorID).Scan(&firstMsg)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
@@ -238,16 +263,24 @@ func (r *postgresReader) readInstalledAt(ctx context.Context, tenantID, humanAct
 
 func (r *postgresReader) readAvailableYears(ctx context.Context, tenantID, humanActorID string, bounds WindowBounds) ([]int, error) {
 	localTS, tzArg := localTimestampSQL("m.created_at", 3, bounds)
+	authorVis := visibleMessageAuthorPredicate("a", "reg", "$2")
 	query := accessibleRoomsCTE + fmt.Sprintf(`
 		SELECT EXTRACT(YEAR FROM %s)::int AS local_year
 		FROM accessible_rooms ar
 		JOIN messages m
 		  ON m.room_id = ar.room_id
 		 AND m.tenant_id = $1
+		LEFT JOIN actors a
+		  ON a.id = m.author_actor_id
+		 AND a.tenant_id = m.tenant_id
+		LEFT JOIN agent_registrations reg
+		  ON reg.actor_id = m.author_actor_id
+		 AND reg.tenant_id = m.tenant_id
 		WHERE m.message_kind = 'conversation'
 		  AND %s
+		  AND %s
 		GROUP BY 1
-	`, localTS, visibleMessageCutoff)
+	`, localTS, visibleMessageCutoff, authorVis)
 
 	rows, err := r.pool.Query(ctx, query, tenantID, humanActorID, tzArg)
 	if err != nil {
@@ -273,6 +306,7 @@ func (r *postgresReader) readMessageAggregates(
 ) ([]ActivityBucketFact, []AgentActivityFact, []RoomActivityFact, []RoomAgentActivityFact, error) {
 	localTS, tzArg := localTimestampSQL("m.created_at", 5, bounds)
 	agentVis := visibleAgentPredicate("reg", "$2")
+	authorVis := visibleMessageAuthorPredicate("a", "reg", "$2")
 
 	// 1. Time-bucketed conversation message totals (strictly message_kind = 'conversation',
 	//    user_messages scoped solely to requesting humanActorID, and agent_messages scoped
@@ -297,9 +331,9 @@ func (r *postgresReader) readMessageAggregates(
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
 		  AND %s
-		  AND (a.kind IS DISTINCT FROM 'agent' OR (reg.actor_id IS NOT NULL AND %s))
+		  AND %s
 		GROUP BY 1, 2
-	`, localTS, localTS, agentVis, visibleMessageCutoff, agentVis)
+	`, localTS, localTS, agentVis, visibleMessageCutoff, authorVis)
 
 	bucketRows, err := r.pool.Query(ctx, bucketQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC, tzArg)
 	if err != nil {
@@ -385,9 +419,9 @@ func (r *postgresReader) readMessageAggregates(
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
 		  AND %s
-		  AND (a.kind IS DISTINCT FROM 'agent' OR (reg.actor_id IS NOT NULL AND %s))
+		  AND %s
 		GROUP BY 1, 2
-	`, visibleMessageCutoff, agentVis)
+	`, visibleMessageCutoff, authorVis)
 	roomRows, err := r.pool.Query(ctx, roomQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -864,9 +898,7 @@ func (r *postgresReader) readKnowledgeGrowth(ctx context.Context, tenantID, huma
 		  AND d.status = 'active'
 		  AND d.created_at >= $3 AND d.created_at < $4
 		  AND (
-		      d.owner_actor_id = $2
-		      OR d.creator_actor_id = $2
-		      OR EXISTS (
+		      EXISTS (
 		          SELECT 1
 		          FROM document_context_bindings dcb
 		          JOIN accessible_rooms ar
@@ -876,6 +908,17 @@ func (r *postgresReader) readKnowledgeGrowth(ctx context.Context, tenantID, huma
 		            AND dcb.binding_kind = 'room'
 		            AND dcb.status = 'active'
 		            AND ar.left_at IS NULL
+		      )
+		      OR (
+		          (d.owner_actor_id = $2 OR d.creator_actor_id = $2)
+		          AND NOT EXISTS (
+		              SELECT 1
+		              FROM document_context_bindings dcb
+		              WHERE dcb.document_id = d.id
+		                AND dcb.tenant_id = d.tenant_id
+		                AND dcb.binding_kind = 'room'
+		                AND dcb.status = 'active'
+		          )
 		      )
 		  )
 	`, tenantID, humanActorID, startUTC, endUTC)
@@ -900,8 +943,7 @@ func (r *postgresReader) readKnowledgeGrowth(ctx context.Context, tenantID, huma
 		  AND wi.archived_at IS NULL
 		  AND wi.created_at >= $3 AND wi.created_at < $4
 		  AND (
-		      wi.created_by_actor_id = $2
-		      OR EXISTS (
+		      EXISTS (
 		          SELECT 1
 		          FROM work_item_room_links wirl
 		          JOIN accessible_rooms ar
@@ -909,6 +951,15 @@ func (r *postgresReader) readKnowledgeGrowth(ctx context.Context, tenantID, huma
 		          WHERE wirl.work_item_id = wi.id
 		            AND wirl.tenant_id = wi.tenant_id
 		            AND ar.left_at IS NULL
+		      )
+		      OR (
+		          wi.created_by_actor_id = $2
+		          AND NOT EXISTS (
+		              SELECT 1
+		              FROM work_item_room_links wirl
+		              WHERE wirl.work_item_id = wi.id
+		                AND wirl.tenant_id = wi.tenant_id
+		          )
 		      )
 		  )
 	`, tenantID, humanActorID, startUTC, endUTC)

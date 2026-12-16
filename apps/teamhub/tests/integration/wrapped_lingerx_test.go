@@ -1,8 +1,8 @@
 package integration_test
 
 import (
-	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/wrappedlingerx"
 )
@@ -30,6 +31,7 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 	nowUTC := time.Now().UTC()
 	year := nowUTC.Year()
 	prevYear := year - 1
+	olderYear := year - 2
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 
 	tenantA := "ten_wrp_a_" + suffix
@@ -45,6 +47,8 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 	agentShared := "ag_wrp_shared_" + suffix
 	agentBobAM := "ag_wrp_bob_am_" + suffix
 	agentBobPrivate := "ag_wrp_bob_priv_" + suffix
+	agentBobArchived := "ag_wrp_bob_arch_" + suffix
+	agentBobRevoked := "ag_wrp_bob_rev_" + suffix
 
 	roomShared := "room_wrp_shared_" + suffix
 	roomDeparted := "room_wrp_dep_" + suffix
@@ -98,6 +102,23 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 	seedAgent(agentShared, "Shared Architect", "sh_"+suffix, "general", "workspace", actorAlice, nil)
 	seedAgent(agentBobAM, "Bob Another Me", "bam_"+suffix, "anotherme", "sponsor", actorBob, &actorBob)
 	seedAgent(agentBobPrivate, "Bob Secret Agent", "bp_"+suffix, "general", "sponsor", actorBob, nil)
+
+	// Another user's archived and revoked workspace-scoped agents MUST NEVER leak
+	// via roomless runs, usage buckets, messages, join-date, or available years.
+	agentArchTS := time.Date(year, 3, 15, 0, 0, 0, 0, time.UTC)
+	mustExec(`INSERT INTO actors (id, tenant_id, kind, display_name, handle) VALUES
+		($1, $3, 'agent', 'Bob Archived Workspace Agent', $4),
+		($2, $3, 'agent', 'Bob Revoked Workspace Agent', $5)`,
+		agentBobArchived, agentBobRevoked, tenantA, "ba_"+suffix, "br_"+suffix)
+	mustExec(`INSERT INTO agent_registrations (
+		actor_id, tenant_id, agent_management_id, status, instructions, runtime_model,
+		created_by_actor_id, agent_type, visibility_scope,
+		computer_id, local_runtime_type, workspace_grant_id,
+		archived_at, archived_by_actor_id
+	) VALUES
+		($1, $3, $4, 'archived', 'archived test', 'test-model', $6, 'general', 'workspace', 'comp_wrp', 'codex', 'grant_wrp', $7, $6),
+		($2, $3, $5, 'revoked', 'revoked test', 'test-model', $6, 'general', 'workspace', NULL, NULL, NULL, NULL, NULL)`,
+		agentBobArchived, agentBobRevoked, tenantA, "mgmt_"+agentBobArchived, "mgmt_"+agentBobRevoked, actorBob, agentArchTS)
 
 	// 2. Seed rooms covering every visibility, AuthZ, and left_room_seq branch.
 	mustExec(`INSERT INTO rooms (id, tenant_id, name, created_by_actor_id) VALUES
@@ -195,9 +216,18 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 	insertMsg("msg_notice_"+suffix, tenantA, roomShared, actorAlice, "room_notice", time.Date(year, 7, 15, 17, 0, 0, 0, time.UTC), 6, &noticePayload, nil)
 	insertMsg("msg_term_"+suffix, tenantA, roomShared, agentShared, "task_terminal_notice", time.Date(year, 7, 15, 17, 1, 0, 0, time.UTC), 7, nil, nil)
 
-	// Adversarial private-agent & other-user anotherme messages in roomShared MUST NEVER leak.
+	// Adversarial private-agent, other-user anotherme, archived, and revoked agent messages in roomShared MUST NEVER leak.
 	insertMsg("msg_bpriv_shared_"+suffix, tenantA, roomShared, agentBobPrivate, "conversation", time.Date(year, 7, 15, 18, 0, 0, 0, time.UTC), 8, nil, nil)
 	insertMsg("msg_bam_shared_"+suffix, tenantA, roomShared, agentBobAM, "conversation", time.Date(year, 7, 15, 18, 5, 0, 0, time.UTC), 9, nil, nil)
+	insertMsg("msg_barch_shared_"+suffix, tenantA, roomShared, agentBobArchived, "conversation", time.Date(year, 7, 15, 18, 10, 0, 0, time.UTC), 15, nil, nil)
+	insertMsg("msg_brev_shared_"+suffix, tenantA, roomShared, agentBobRevoked, "conversation", time.Date(year, 7, 15, 18, 15, 0, 0, time.UTC), 16, nil, nil)
+
+	// Older messages authored by hidden/private/archived/revoked agents in accessible roomShared
+	// MUST NOT shift workspace join date (InstalledAt) earlier than actorCreated or add olderYear to AvailableYears.
+	olderHiddenTS := time.Date(olderYear, 5, 1, 12, 0, 0, 0, time.UTC)
+	insertMsg("msg_old_bpriv_"+suffix, tenantA, roomShared, agentBobPrivate, "conversation", olderHiddenTS, 17, nil, nil)
+	insertMsg("msg_old_brev_"+suffix, tenantA, roomShared, agentBobRevoked, "conversation", olderHiddenTS.Add(time.Minute), 18, nil, nil)
+	insertMsg("msg_old_barch_"+suffix, tenantA, roomShared, agentBobArchived, "conversation", olderHiddenTS.Add(2*time.Minute), 19, nil, nil)
 
 	// roomDeparted messages: seq 1 & 2 (<= left_room_seq 3) VISIBLE; seq 4..9 (> left_room_seq 3) EXCLUDED.
 	depRootMsgID := "msg_dep_pre1_" + suffix
@@ -302,7 +332,7 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 		VALUES ($1, $2, $3, 'fold-key-1')`,
 		rrOkID, tenantA, msgRRFolded)
 
-	// 6. Seed 25+ model usage buckets + boundary traps + departed room trap + private agent traps.
+	// 6. Seed 25+ model usage buckets + boundary traps + departed room trap + private/archived/revoked agent traps.
 	for i := 1; i <= 24; i++ {
 		mustExec(`INSERT INTO agent_usage_buckets (
 			tenant_id, bucket_day, agent_actor_id, room_id, workload_kind,
@@ -321,45 +351,81 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 		($1, $12::date, $5, $8, 'chat', 'openai', 'departed-room-model', 5000, 5000, 0, 10000, 88),
 		($1, $12::date, $6, $7, 'chat', 'openai', 'bob-private-in-shared', 5000, 5000, 0, 10000, 77),
 		($1, $12::date, $9, $7, 'chat', 'openai', 'bob-anotherme-in-shared', 5000, 5000, 0, 10000, 66),
-		($1, $12::date, $6, '', 'chat', 'openai', 'bob-private-no-room', 5000, 5000, 0, 10000, 55)`,
+		($1, $12::date, $6, '', 'chat', 'openai', 'bob-private-no-room', 5000, 5000, 0, 10000, 55),
+		($1, $12::date, $13, '', 'chat', 'openai', 'bob-archived-workspace-no-room', 5000, 5000, 0, 10000, 44),
+		($1, $12::date, $14, '', 'chat', 'openai', 'bob-revoked-workspace-no-room', 5000, 5000, 0, 10000, 33)`,
 		tenantA,
 		fmt.Sprintf("%04d-01-01", year), fmt.Sprintf("%04d-12-31", year),
 		agentAliceAM, agentShared, agentBobPrivate,
 		roomShared, roomDeparted, agentBobAM,
-		fmt.Sprintf("%04d-12-31", prevYear), fmt.Sprintf("%04d-01-01", year+1), fmt.Sprintf("%04d-06-15", year))
+		fmt.Sprintf("%04d-12-31", prevYear), fmt.Sprintf("%04d-01-01", year+1), fmt.Sprintf("%04d-06-15", year),
+		agentBobArchived, agentBobRevoked)
 
-	// 7. Seed room-bound docs, room-linked work items, and voice sessions (active roomShared vs departed roomDeparted).
+	// 7. Seed room-bound and roomless docs, work items, and voice sessions:
+	//    - active roomShared docs/work items: included
+	//    - departed roomDeparted docs/work items (including Alice-authored!): excluded
+	//    - genuinely roomless Alice-authored doc/work item: included
+	//    - genuinely roomless Bob-authored doc/work item: excluded
 	resTS := time.Date(year, 7, 20, 12, 0, 0, 0, time.UTC)
 	docShared := "doc_wrp_shared_" + suffix
 	docDeparted := "doc_wrp_dep_" + suffix
+	docAliceDeparted := "doc_wrp_alice_dep_" + suffix
+	docAliceRoomless := "doc_wrp_alice_rl_" + suffix
+	docBobRoomless := "doc_wrp_bob_rl_" + suffix
 	mustExec(`INSERT INTO documents (
 		id, tenant_id, title, format, owner_actor_id, owner_actor_kind,
 		creator_actor_id, creator_actor_kind, status, created_at
 	) VALUES
-		($1, $3, 'Shared Spec', 'markdown', $4, 'human', $4, 'human', 'active', $5),
-		($2, $3, 'Departed Spec', 'markdown', $4, 'human', $4, 'human', 'active', $5)`,
-		docShared, docDeparted, tenantA, actorBob, resTS)
+		($1, $6, 'Shared Spec', 'markdown', $8, 'human', $8, 'human', 'active', $9),
+		($2, $6, 'Departed Spec', 'markdown', $8, 'human', $8, 'human', 'active', $9),
+		($3, $6, 'Alice Departed Spec', 'markdown', $7, 'human', $7, 'human', 'active', $9),
+		($4, $6, 'Alice Roomless Note', 'markdown', $7, 'human', $7, 'human', 'active', $9),
+		($5, $6, 'Bob Roomless Note', 'markdown', $8, 'human', $8, 'human', 'active', $9)`,
+		docShared, docDeparted, docAliceDeparted, docAliceRoomless, docBobRoomless, tenantA, actorAlice, actorBob, resTS)
 	mustExec(`INSERT INTO document_context_bindings (
 		id, tenant_id, document_id, binding_kind, room_id, status
 	) VALUES
-		($1, $3, $4, 'room', $6, 'active'),
-		($2, $3, $5, 'room', $7, 'active')`,
-		"dcb_sh_"+suffix, "dcb_dep_"+suffix, tenantA, docShared, docDeparted, roomShared, roomDeparted)
+		($1, $4, $5, 'room', $8, 'active'),
+		($2, $4, $6, 'room', $9, 'active'),
+		($3, $4, $7, 'room', $9, 'active')`,
+		"dcb_sh_"+suffix, "dcb_dep_"+suffix, "dcb_adep_"+suffix, tenantA, docShared, docDeparted, docAliceDeparted, roomShared, roomDeparted)
+
+	// Roomless document-context runs for Bob's archived & revoked workspace agents MUST NEVER leak.
+	seedRoomlessDocRun := func(ctxKey, runID, agentID, docID string, createdAt time.Time) {
+		mustExec(`INSERT INTO agent_execution_contexts (
+			context_key, tenant_id, agent_actor_id, agent_management_id, context_kind,
+			target_residency, document_id
+		) VALUES ($1, $2, $3, $4, 'document', 'active', $5)`,
+			ctxKey, tenantA, agentID, "mgmt_"+agentID, docID)
+		mustExec(`INSERT INTO agent_local_runs (
+			run_id, context_key, status, created_at, started_at, finished_at, terminal, status_room_id
+		) VALUES ($1, $2, 'succeeded', $3, $3, $3, '{"outcome":"succeeded"}'::jsonb, NULL)`,
+			runID, ctxKey, createdAt)
+	}
+	seedRoomlessDocRun("ctx_barch_rl_"+suffix, "run_barch_rl_"+suffix, agentBobArchived, docShared, runTS)
+	seedRoomlessDocRun("ctx_brev_rl_"+suffix, "run_brev_rl_"+suffix, agentBobRevoked, docShared, runTS)
 
 	wiShared := "wi_wrp_shared_" + suffix
 	wiDeparted := "wi_wrp_dep_" + suffix
+	wiAliceDeparted := "wi_wrp_alice_dep_" + suffix
+	wiAliceRoomless := "wi_wrp_alice_rl_" + suffix
+	wiBobRoomless := "wi_wrp_bob_rl_" + suffix
 	mustExec(`INSERT INTO work_items (
 		id, tenant_id, number, kind, title, created_by_actor_id, updated_by_actor_id, created_at
 	) VALUES
-		($1, $3, 1, 'issue', 'Shared Work Item', $4, $4, $5),
-		($2, $3, 2, 'issue', 'Departed Work Item', $4, $4, $5)`,
-		wiShared, wiDeparted, tenantA, actorBob, resTS)
+		($1, $6, 1, 'issue', 'Shared Work Item', $8, $8, $9),
+		($2, $6, 2, 'issue', 'Departed Work Item', $8, $8, $9),
+		($3, $6, 3, 'issue', 'Alice Departed Work Item', $7, $7, $9),
+		($4, $6, 4, 'issue', 'Alice Roomless Work Item', $7, $7, $9),
+		($5, $6, 5, 'issue', 'Bob Roomless Work Item', $8, $8, $9)`,
+		wiShared, wiDeparted, wiAliceDeparted, wiAliceRoomless, wiBobRoomless, tenantA, actorAlice, actorBob, resTS)
 	mustExec(`INSERT INTO work_item_room_links (
 		work_item_id, tenant_id, link_type, room_id, linked_by_actor_id
 	) VALUES
-		($1, $3, 'origin', $4, $6),
-		($2, $3, 'origin', $5, $6)`,
-		wiShared, wiDeparted, tenantA, roomShared, roomDeparted, actorBob)
+		($1, $4, 'origin', $5, $7),
+		($2, $4, 'origin', $6, $7),
+		($3, $4, 'origin', $6, $8)`,
+		wiShared, wiDeparted, wiAliceDeparted, tenantA, roomShared, roomDeparted, actorBob, actorAlice)
 
 	mustExec(`INSERT INTO voice_sessions (
 		id, tenant_id, room_id, created_by_actor_id, status,
@@ -407,9 +473,13 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 		t.Fatalf("GetSummary(Alice, %d, America/New_York): %v", year, err)
 	}
 
-	// AvailableYears must include prevYear and year from SQL GROUP BY.
+	// Workspace join date (InstalledAt) MUST remain actorCreated (never shifted earlier by
+	// hidden/private/archived/revoked agent messages), and AvailableYears MUST exclude olderYear.
+	if sum.Meta.InstalledAt == nil || !sum.Meta.InstalledAt.Equal(actorCreated) {
+		t.Fatalf("InstalledAt = %v, want %v (hidden/private/archived/revoked agent messages must not shift join date)", sum.Meta.InstalledAt, actorCreated)
+	}
 	if len(sum.Meta.AvailableYears) != 2 || sum.Meta.AvailableYears[0] != prevYear || sum.Meta.AvailableYears[1] != year {
-		t.Fatalf("AvailableYears = %v, want [%d %d]", sum.Meta.AvailableYears, prevYear, year)
+		t.Fatalf("AvailableYears = %v, want [%d %d] (older hidden/revoked agent year %d must be excluded)", sum.Meta.AvailableYears, prevYear, year, olderYear)
 	}
 
 	// Messages: 4 in roomShared + 2 pre-departure in roomDeparted = 6 total; 2 authored by Alice.
@@ -438,13 +508,13 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 		}
 	}
 
-	// Private agent & Bob's anotherme MUST NEVER appear in TopAgents or TopPair.
+	// Private, other-user anotherme, archived, and revoked agents MUST NEVER appear in TopAgents or TopPair.
 	if len(sum.Crew.TopAgents) != 2 {
-		t.Fatalf("len(TopAgents) = %d (%+v), want 2 visible agents only", len(sum.Crew.TopAgents), sum.Crew.TopAgents)
+		t.Fatalf("len(TopAgents) = %d (%+v), want 2 visible active agents only", len(sum.Crew.TopAgents), sum.Crew.TopAgents)
 	}
 	for _, ag := range sum.Crew.TopAgents {
-		if ag.ID == agentBobPrivate || ag.ID == agentBobAM {
-			t.Fatalf("invisible agent leaked into TopAgents: %+v", ag)
+		if ag.ID == agentBobPrivate || ag.ID == agentBobAM || ag.ID == agentBobArchived || ag.ID == agentBobRevoked {
+			t.Fatalf("invisible/inactive agent leaked into TopAgents: %+v", ag)
 		}
 	}
 	if sum.Crew.TopPair == nil || sum.Crew.TopPair.AgentA != "Another Me" || sum.Crew.TopPair.AgentB != "Shared Architect" {
@@ -472,17 +542,25 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 	if len(sum.LocalAutonomy.TopModels) != 5 {
 		t.Fatalf("len(TopModels) = %d, want 5", len(sum.LocalAutonomy.TopModels))
 	}
+	for _, mdl := range sum.LocalAutonomy.TopModels {
+		if strings.Contains(mdl.Name, "bob-") || strings.Contains(mdl.Name, "departed-") {
+			t.Fatalf("excluded usage bucket leaked into TopModels: %+v", mdl)
+		}
+	}
 
-	// Docs, Work Items, Voice Sessions: strictly 1 each (from active roomShared, NEVER roomDeparted).
-	if sum.LocalAutonomy.KnowledgeGrowth.DocsCreated != 1 {
-		t.Fatalf("DocsCreated = %d, want 1 (departed room doc must be excluded)", sum.LocalAutonomy.KnowledgeGrowth.DocsCreated)
+	// Docs: 2 = docShared (active roomShared) + docAliceRoomless (genuinely roomless);
+	// BOTH docDeparted and caller-authored docAliceDeparted (bound only to roomDeparted) and docBobRoomless MUST be excluded.
+	if sum.LocalAutonomy.KnowledgeGrowth.DocsCreated != 2 {
+		t.Fatalf("DocsCreated = %d, want 2 (active room + roomless caller doc only; departed-room caller doc must be excluded)", sum.LocalAutonomy.KnowledgeGrowth.DocsCreated)
 	}
 	actionCounts := make(map[string]int, len(sum.Rhythm.TopActions))
 	for _, a := range sum.Rhythm.TopActions {
 		actionCounts[a.ID] = a.Count
 	}
-	if actionCounts["work_items"] != 1 {
-		t.Fatalf("work_items count = %d, want 1 (departed room work item must be excluded)", actionCounts["work_items"])
+	// Work Items: 2 = wiShared (active roomShared) + wiAliceRoomless (genuinely roomless);
+	// BOTH wiDeparted and caller-authored wiAliceDeparted (linked only to roomDeparted) and wiBobRoomless MUST be excluded.
+	if actionCounts["work_items"] != 2 {
+		t.Fatalf("work_items count = %d, want 2 (active room + roomless caller work item only; departed-room caller work item must be excluded)", actionCounts["work_items"])
 	}
 	if actionCounts["voice"] != 1 {
 		t.Fatalf("voice count = %d, want 1 (departed room voice session must be excluded)", actionCounts["voice"])
@@ -492,9 +570,9 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 	if sum.LocalAutonomy.EnabledSkillsCount != 2 {
 		t.Fatalf("EnabledSkillsCount = %d, want 2", sum.LocalAutonomy.EnabledSkillsCount)
 	}
-	// TotalEvents = 6 messages + 1 agent run + 4 automations + 1 doc = 12 (excludes EnabledSkillsCount=2).
-	if sum.Meta.TotalEvents != 12 {
-		t.Fatalf("TotalEvents = %d, want 12", sum.Meta.TotalEvents)
+	// TotalEvents = 6 messages + 1 agent run + 4 automations + 2 docs = 13 (excludes EnabledSkillsCount=2).
+	if sum.Meta.TotalEvents != 13 {
+		t.Fatalf("TotalEvents = %d, want 13", sum.Meta.TotalEvents)
 	}
 
 	// Legacy-only prior year -> AutomationSuccessRate MUST be nil.
@@ -515,14 +593,90 @@ func TestWrappedLingerxPostgresInvariants(t *testing.T) {
 			sumPrev.LocalAutonomy.AutomationsExecuted, sumPrev.LocalAutonomy.AutomationsSucceeded, sumPrev.LocalAutonomy.AutomationSuccessRate)
 	}
 
-	// Real DB error propagation: canceled context MUST return error (never silently swallowed as 0).
-	canceledCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	if _, err := svc.GetSummary(canceledCtx, wrappedlingerx.QueryInput{
-		TenantID:     tenantA,
-		AccountID:    accAlice,
-		HumanActorID: actorAlice,
-	}); err == nil {
-		t.Fatal("expected canceled context error to propagate from postgresReader, got nil")
+}
+
+func TestWrappedLingerxPostgresErrorPropagation(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	databaseURL := newIntegrationDatabaseWithoutSkills(t)
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("connect isolated integration db: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	tenantID := "ten_wrp_err_" + suffix
+	accountID := "acc_wrp_err_" + suffix
+	actorID := "act_wrp_err_" + suffix
+
+	mustExec := func(sql string, args ...any) {
+		t.Helper()
+		if _, execErr := pool.Exec(ctx, sql, args...); execErr != nil {
+			t.Fatalf("exec failed: %v\nSQL: %s", execErr, sql)
+		}
+	}
+
+	mustExec(`INSERT INTO accounts (id, email, password_hash) VALUES ($1, $1 || '@example.com', 'hash')`, accountID)
+	mustExec(`INSERT INTO actors (id, tenant_id, kind, display_name, account_id) VALUES ($1, $2, 'human', 'Error Probe', $3)`,
+		actorID, tenantID, accountID)
+
+	// Replace optional table pinned_widgets with a view backed by a VOLATILE set-returning
+	// function that raises a server-side PostgreSQL error (SQLSTATE P0001) whenever queried
+	// by optionalCount in readKnowledgeGrowth.
+	mustExec(`CREATE FUNCTION public.fail_wrapped_optional_count()
+		RETURNS TABLE (
+			tenant_id text,
+			owner_actor_id text,
+			created_at timestamp with time zone
+		)
+		LANGUAGE plpgsql
+		VOLATILE
+		AS $$
+		BEGIN
+			RAISE EXCEPTION 'injected wrapped optionalCount failure' USING ERRCODE = 'P0001';
+		END;
+		$$`)
+	mustExec(`DROP TABLE public.pinned_widgets CASCADE`)
+	mustExec(`CREATE VIEW public.pinned_widgets AS
+		SELECT tenant_id, owner_actor_id, created_at
+		FROM public.fail_wrapped_optional_count()`)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := wrappedlingerx.New(pool, logger)
+	queryInput := wrappedlingerx.QueryInput{
+		TenantID:        tenantID,
+		AccountID:       accountID,
+		HumanActorID:    actorID,
+		Period:          wrappedlingerx.PeriodYear,
+		Year:            time.Now().UTC().Year(),
+		HasExplicitYear: true,
+		TimeZone:        "UTC",
+	}
+
+	// Real server-side PostgreSQL error (SQLSTATE P0001) MUST propagate cleanly through optionalCount
+	// rather than collapsing to zero.
+	_, err = svc.GetSummary(ctx, queryInput)
+	if err == nil {
+		t.Fatal("expected PostgreSQL P0001 error to propagate from ReadSnapshot/optionalCount, got nil")
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("expected *pgconn.PgError from ReadSnapshot/optionalCount, got %T: %v", err, err)
+	}
+	if pgErr.Code != "P0001" {
+		t.Fatalf("pgErr.Code = %q, want %q (err=%v)", pgErr.Code, "P0001", err)
+	}
+
+	// Contrast: dropping the view altogether yields 42P01 (undefined_table), which optionalCount
+	// intentionally degrades to 0 for optional tables.
+	mustExec(`DROP VIEW public.pinned_widgets`)
+	sum, err := svc.GetSummary(ctx, queryInput)
+	if err != nil {
+		t.Fatalf("expected absent optional table (42P01) to degrade gracefully, got error: %v", err)
+	}
+	if sum.LocalAutonomy.KnowledgeGrowth.LivePanelsCreated != 0 {
+		t.Fatalf("LivePanelsCreated = %d, want 0 when optional table absent", sum.LocalAutonomy.KnowledgeGrowth.LivePanelsCreated)
 	}
 }
