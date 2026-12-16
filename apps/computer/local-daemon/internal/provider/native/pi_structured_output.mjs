@@ -1,7 +1,11 @@
 import { readFileSync } from "node:fs";
 
-const { schema, messages } = JSON.parse(
-  readFileSync(new URL("./schema.json", import.meta.url), "utf8"),
+const {
+  schema,
+  messages,
+  reasoning_budget_tokens: budget,
+} = JSON.parse(
+  readFileSync(new URL("./structured.json", import.meta.url), "utf8"),
 );
 const omlxCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
@@ -21,6 +25,7 @@ export default function registerStructuredOutputExtension(pi) {
     return {
       ...event.payload,
       ...(messages ? { messages } : {}),
+      ...(budget ? { reasoning_budget_tokens: budget } : {}),
       response_format: {
         type: "json_schema",
         json_schema: {

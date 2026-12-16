@@ -159,6 +159,9 @@ type ModelInvokeRequest struct {
 	// a minimal Pi extension when targeting a managed local model (llama.cpp,
 	// oMLX, or MLX) or a probed openai-chat BYOK endpoint that enforces it.
 	PiNativeJSONSchema bool
+	// PiReasoningBudgetTokens bounds automatic reasoning before the first
+	// streamed reply. Zero leaves the engine's own policy unchanged.
+	PiReasoningBudgetTokens int
 	// LocalEngine names the structured local serving engine ("polystrata",
 	// "omlx", "mlx", or "llama.cpp") resolved from the local model catalog for
 	// telemetry and cache-isolation hooks.

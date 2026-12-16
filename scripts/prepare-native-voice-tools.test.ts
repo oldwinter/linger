@@ -150,6 +150,7 @@ describe("native voice tools publisher", () => {
     expect(missingComponents({ encoders })).toContain("decoders:opus");
     expect(missingComponents({ encoders })).toContain("protocols:file");
     expect(missingComponents({ encoders })).toContain("filters:aresample");
+    expect(missingComponents({ encoders })).toContain("muxers:segment");
     expect(missingComponents({ encoders })).not.toContain("encoders:aac");
   });
 

@@ -136,7 +136,7 @@ func TestAntigravityRunsOneTurnOverACP(t *testing.T) {
 	if open["cwd"] != h.dir {
 		t.Fatalf("cwd=%v", open["cwd"])
 	}
-	if appended := open["_meta"].(map[string]any)["antigravity"].(map[string]any)["systemPrompt"].(map[string]any)["append"]; appended != "Be brief." {
+	if appended := open["_meta"].(map[string]any)["antigravity"].(map[string]any)["systemPrompt"].(map[string]any)["append"]; appended != "Be brief.\n\n"+antigravityWriteGuide {
 		t.Fatalf("append=%v", appended)
 	}
 	servers, _ := json.Marshal(open["mcpServers"])
@@ -153,6 +153,26 @@ func TestAntigravityRunsOneTurnOverACP(t *testing.T) {
 	}
 	if len(requests["authenticate"]) != 0 {
 		t.Fatal("a signed-in Antigravity must not be re-authenticated")
+	}
+}
+
+func TestAntigravityLeavesPromptUnchangedWithoutHooks(t *testing.T) {
+	previous := antigravityHookEndpointFunc
+	t.Cleanup(func() { antigravityHookEndpointFunc = previous })
+	antigravityHookEndpointFunc = func() (*AntigravityHookEndpoint, error) {
+		return nil, errors.New("hook endpoint unavailable")
+	}
+	h := newAgyHarness(t, "turn", nil)
+	run, err := h.runtime.Start(t.Context(), "list files", RunSpec{Dir: h.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, out := drainAgy(t, run); out.Status != statusCompleted {
+		t.Fatalf("outcome=%+v", out)
+	}
+	open := h.requests(t)["session/new"][0]["params"].(map[string]any)
+	if open["_meta"] != nil {
+		t.Fatalf("unexpected instructions without hooks: %v", open["_meta"])
 	}
 }
 
@@ -686,8 +706,8 @@ func TestAntigravityRunCommandMapsToSharedCommandShape(t *testing.T) {
 	if input["command"] != "teamhub message send --content hi" {
 		t.Fatalf("input = %#v", input)
 	}
-	review := antigravityReview(acpUpdate{Kind: "execute", RawInput: json.RawMessage(`{"CommandLine":"rm -rf build"}`)}, t.TempDir())
-	if review.Action.Command != "rm -rf build" || review.Action.Tool != "Bash" {
+	review := toolReview("antigravity", "run_command", true, input, t.TempDir())
+	if review.Action.Command != input["command"] || review.Action.Tool != "Bash" {
 		t.Fatalf("review = %#v", review.Action)
 	}
 	for _, test := range []struct {
@@ -2185,6 +2205,27 @@ func TestAntigravityProbeContextWindowsFromUsageUpdates(t *testing.T) {
 	})
 }
 
+func TestAntigravityProbeCatalogDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		stage   string
+		timeout time.Duration
+	}{
+		{"catalog", 750 * time.Millisecond},
+		{"catalog_retry", 1750 * time.Millisecond},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			shortenForTest(t, &antigravityProbeCatalogWait, time.Second)
+			h := newAgyHarness(t, "turn", map[string]string{agyFakeEmptySessionsEnv: "2"})
+			ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
+			defer cancel()
+			probe, err := ProbeAntigravity(ctx, h.inv, "")
+			if !errors.Is(err, context.DeadlineExceeded) || probe.Stage != tc.stage {
+				t.Fatalf("stage=%s err=%v", probe.Stage, err)
+			}
+		})
+	}
+}
+
 func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	shortenForTest(t, &antigravityProbeCatalogWait, 150*time.Millisecond)
 	shortenForTest(t, &antigravityProbeUsageWait, 120*time.Millisecond)
@@ -2241,6 +2282,31 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 		}
 	})
 
+	t.Run("auth_only_skips_catalog_retry", func(t *testing.T) {
+		h := newAgyHarness(t, "turn", map[string]string{agyFakeEmptySessionsEnv: "2"})
+		probe, err := ProbeAntigravityWithOptions(t.Context(), h.inv, AntigravityProbeOptions{SkipModelCatalog: true})
+		if err != nil || probe.AuthenticationRequired || len(h.requests(t)["session/new"]) != 1 {
+			t.Fatalf("auth-only probe = %+v, err=%v, want one authenticated session", probe, err)
+		}
+	})
+
+	for _, mode := range []string{"late-catalog", "retry-catalog", "late-catalog-retry-error"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newAgyHarness(t, mode, map[string]string{agyFakeEmptySessionsEnv: "2"})
+			probe, err := ProbeAntigravity(t.Context(), h.inv, "")
+			if err != nil || len(probe.Models.Models) != 2 || len(h.requests(t)["session/new"]) != 2 {
+				t.Fatalf("late catalog = %+v, err=%v", probe, err)
+			}
+		})
+	}
+
+	t.Run("failed_retry_without_catalog_is_a_probe_failure", func(t *testing.T) {
+		h := newAgyHarness(t, "retry-error", map[string]string{agyFakeEmptySessionsEnv: "1"})
+		if _, err := ProbeAntigravity(t.Context(), h.inv, ""); err == nil {
+			t.Fatal("lost session/new retry error")
+		}
+	})
+
 	t.Run("recovers_via_single_session_retry", func(t *testing.T) {
 		h := newAgyHarness(t, "turn", map[string]string{
 			agyFakeEmptySessionsEnv: "1",
@@ -2258,18 +2324,29 @@ func TestAntigravityProbeEmptyCatalogRecoveryAndSkipWindows(t *testing.T) {
 	})
 
 	t.Run("retry_auth_required_propagates_authentication_required", func(t *testing.T) {
-		h := newAgyHarness(t, "signed-out-on-retry", map[string]string{
-			agyFakeEmptySessionsEnv: "1",
-		})
-		probe, err := ProbeAntigravity(t.Context(), h.inv, "")
-		if err != nil {
-			t.Fatal(err)
+		// A retry can require sign-in with or without a first-session catalog.
+		for _, delay := range []string{"", "0"} {
+			h := newAgyHarness(t, "signed-out-on-retry", map[string]string{
+				agyFakeEmptySessionsEnv:     "1",
+				agyFakeConfigUpdateDelayEnv: delay,
+			})
+			probe, err := ProbeAntigravity(t.Context(), h.inv, "")
+			if err != nil || !probe.AuthenticationRequired || len(probe.Models.Models) != 0 || len(h.requests(t)["session/new"]) != 2 {
+				t.Fatalf("delay=%q: probe=%+v err=%v, want sign-in on retry", delay, probe, err)
+			}
 		}
-		if !probe.AuthenticationRequired || len(probe.Models.Models) != 0 {
-			t.Fatalf("probe = %+v, want AuthenticationRequired=true with empty models", probe)
-		}
-		if got := len(h.requests(t)["session/new"]); got != 2 {
-			t.Fatalf("session/new count = %d, want 2 (initial empty + auth-required retry)", got)
+	})
+
+	t.Run("unconfirmed_shutdown_keeps_explicit_logout", func(t *testing.T) {
+		check := func(_ *exec.Cmd, budget time.Duration) bool { return budget != antigravityGroupWait }
+		previous := antigravityTreeCheck.Swap(&check)
+		t.Cleanup(func() { antigravityTreeCheck.Store(previous) })
+		for _, mode := range []string{"turn", "signed-out", "signed-out-on-retry"} {
+			h := newAgyHarness(t, mode, map[string]string{agyFakeEmptySessionsEnv: "1"})
+			probe, err := ProbeAntigravityWithOptions(t.Context(), h.inv, AntigravityProbeOptions{SkipModelCatalog: mode == "turn"})
+			if err == nil || probe.Stage != "shutdown" || probe.AuthenticationRequired != (mode != "turn") {
+				t.Fatalf("%s: probe=%+v err=%v", mode, probe, err)
+			}
 		}
 	})
 

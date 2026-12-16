@@ -51,6 +51,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "local_gateway_v1",
     "model_invoke_delta",
     "antigravity_model_source",
+    "activity_progress",
     "runner_draining",
     "model_invoke_failure_code",
     "local_health_tuning",

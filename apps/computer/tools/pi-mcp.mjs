@@ -8,6 +8,7 @@ import {
   extractUiExecObservationMeta,
   isPlainRecord,
   positiveInt,
+  stripLeadingUiInvalidateBaselinesDirectives,
 } from "./pi-ui-obs-meta.mjs";
 import { buildZeroLlmUiCompaction as buildZeroLlmUiCompactionImpl } from "./pi-ui-compaction.mjs";
 import { registerUiObservationMasking as registerUiObservationMaskingImpl } from "./pi-ui-masking.mjs";
@@ -70,6 +71,10 @@ export function resolveDeferExternalMcp({ contextWindow, fallback } = {}) {
 // so child shells never inherit internal control variables.
 const uiFeaturesEnvRaw = process.env.LINGER_PI_UI_FEATURES;
 delete process.env.LINGER_PI_UI_FEATURES;
+// Opt-in flag forwarded from the Daemon only for foreground managed PolyStrata
+// Runs whose Runner Gateway advertised activity_progress.
+const prefillProgressEnvRaw = process.env.LINGER_PI_PREFILL_PROGRESS;
+delete process.env.LINGER_PI_PREFILL_PROGRESS;
 
 const UI_FEATURE_KEYS = [
   "guide_v2",
@@ -217,10 +222,12 @@ export function applyWindowsBashEnv(env) {
 export const WINDOWS_BASH_PREFIX =
   'if command -v teamhub.exe >/dev/null 2>&1; then teamhub() { command teamhub.exe "$@"; }; export -f teamhub; fi';
 
+const DEFAULT_WINDOWS_BASH_TIMEOUT_SEC = 120;
+
 // Overrides Pi's built-in bash tool on Windows so Git Bash runs with MSYS2
 // path conversion disabled, UTF-8 locale defaults, explicit shellPath (preventing
-// WSL System32\bash.exe hijacking), and direct teamhub.exe dispatch. Pi activates
-// the tool only when --tools allows "bash".
+// WSL System32\bash.exe hijacking), direct teamhub.exe dispatch, and a default
+// 120-second timeout. Pi activates the tool only when --tools allows "bash".
 export function registerWindowsBashTool(
   pi,
   {
@@ -242,17 +249,24 @@ export function registerWindowsBashTool(
     typeof shellPath === "string" && shellPath.trim()
       ? shellPath.trim()
       : undefined;
-  pi.registerTool(
-    createToolDefinition(cwd, {
-      commandPrefix: WINDOWS_BASH_PREFIX,
-      ...(resolvedShellPath ? { shellPath: resolvedShellPath } : {}),
-      ...(operations ? { operations } : {}),
-      spawnHook: (context) => ({
-        ...context,
-        env: applyWindowsBashEnv(context.env),
-      }),
+  const tool = createToolDefinition(cwd, {
+    commandPrefix: WINDOWS_BASH_PREFIX,
+    ...(resolvedShellPath ? { shellPath: resolvedShellPath } : {}),
+    ...(operations ? { operations } : {}),
+    spawnHook: (context) => ({
+      ...context,
+      env: applyWindowsBashEnv(context.env),
     }),
-  );
+  });
+  pi.registerTool({
+    ...tool,
+    async execute(toolCallId, params, ...rest) {
+      if (params?.timeout == null) {
+        params = { ...params, timeout: DEFAULT_WINDOWS_BASH_TIMEOUT_SEC };
+      }
+      return tool.execute(toolCallId, params, ...rest);
+    },
+  });
   return true;
 }
 
@@ -423,6 +437,7 @@ export function applyOrderedActiveTools(pi, next) {
 
 const TEAMHUB_PROGRAM_PATTERN = /\bteamhub(?:\.(?:exe|cmd))?\b/iu;
 const TEAMHUB_SUBCOMMAND_PATTERN = /^[a-z][a-z0-9-]*$/u;
+const WINDOWS_FIND_PROGRAM_PATTERN = /\bfind(?:\.exe)?\b/iu;
 
 /**
  * Reports whether Pi's Windows powershell tool resolves to Windows PowerShell
@@ -448,16 +463,15 @@ export function isWindowsPowerShell51({
 }
 
 /**
- * Refuses a bash or powershell call whose TeamHub text the shell would corrupt,
- * by invoking the Daemon's shell-text-hook. Fast-paths skip the hook (and
- * PowerShell 5.1 detection) unless the command names teamhub and contains
- * characters that the target shell can corrupt. A hook that cannot run lets
- * the call proceed.
+ * Refuses a bash or powershell call that the Daemon's shell-text-hook rejects
+ * (corrupted TeamHub text, or on Windows a Git Bash root/proc find search).
+ * Fast-paths skip the hook (and PowerShell 5.1 detection) unless the command
+ * matches a guarded pattern. A hook that cannot run lets the call proceed.
  */
 export async function refuseRewrittenShellText(
   event,
   hook = shellTextHook,
-  { isPowerShell51 } = {},
+  { isPowerShell51, platform = process.platform } = {},
 ) {
   const command = event?.input?.command;
   if (!hook || typeof command !== "string") {
@@ -465,7 +479,13 @@ export async function refuseRewrittenShellText(
   }
   let payload;
   if (event.toolName === "bash") {
-    if (!TEAMHUB_PROGRAM_PATTERN.test(command) || !/[$`]/u.test(command)) {
+    const checkTeamHub =
+      TEAMHUB_PROGRAM_PATTERN.test(command) && /[$`]/u.test(command);
+    const checkWindowsRootFind =
+      platform === "win32" &&
+      WINDOWS_FIND_PROGRAM_PATTERN.test(command) &&
+      /[\\/]/u.test(command);
+    if (!checkTeamHub && !checkWindowsRootFind) {
       return undefined;
     }
     payload = { tool_name: "bash", tool_input: { command } };
@@ -681,7 +701,10 @@ function isPureUiHelpCall(input) {
 }
 
 function uiExecCodeSignature(input) {
-  const code = typeof input?.code === "string" ? input.code.trim() : "";
+  const code =
+    typeof input?.code === "string"
+      ? stripLeadingUiInvalidateBaselinesDirectives(input.code).trim()
+      : "";
   return `mcp__computer__ui_exec:code:${code}`;
 }
 
@@ -1344,7 +1367,7 @@ export function parseStrataPinConfig(raw) {
     throw new Error("Invalid strata_pin.prefill_only");
   }
   const resident = parsed.resident ?? "ram";
-  if (resident !== "ram" && resident !== "spill") {
+  if (resident !== "ram" && resident !== "disk") {
     throw new Error("Invalid strata_pin.resident");
   }
   if (
@@ -1560,13 +1583,189 @@ export function extractRequestMaxTokens(payload) {
   return undefined;
 }
 
+const foregroundGuardsByPi = new WeakMap();
+
 /**
- * Signals each provider wait without blocking the request. Available token caps
- * distinguish context-clamped length stops from output caps.
+ * Tracks foreground turn/request ownership per Pi instance so background
+ * requests (such as CacheWarmer refreshes or compaction calls) cannot reset
+ * active prefill progress, reopen model-waiting status, or send opt-in headers.
+ */
+function getForegroundRequestGuard(pi) {
+  let guard = foregroundGuardsByPi.get(pi);
+  if (guard) {
+    return guard;
+  }
+  const state = {
+    sawLifecycle: false,
+    inTurn: false,
+    inCompaction: false,
+    headerClaimed: false,
+    requestInFlight: false,
+    sawFirstOutput: false,
+    warmingHeadersPending: false,
+    warmingRequestPending: false,
+    onHeaders: [],
+    onForegroundRequest: [],
+    onReset: [],
+  };
+
+  const resetRequest = (nextInTurn) => {
+    state.sawLifecycle = true;
+    if (nextInTurn !== undefined) {
+      state.inTurn = nextInTurn;
+    }
+    state.headerClaimed = false;
+    state.requestInFlight = false;
+    state.sawFirstOutput = false;
+    state.warmingHeadersPending = false;
+    state.warmingRequestPending = false;
+    for (const cb of state.onReset) {
+      cb();
+    }
+  };
+
+  pi.on("session_start", () => {
+    state.inCompaction = false;
+    resetRequest(false);
+    return undefined;
+  });
+  pi.on("agent_start", () => {
+    state.inCompaction = false;
+    resetRequest(true);
+    return undefined;
+  });
+  pi.on("turn_start", () => {
+    state.inCompaction = false;
+    resetRequest(true);
+    return undefined;
+  });
+  pi.on("turn_end", () => {
+    resetRequest(false);
+    return undefined;
+  });
+  pi.on("agent_end", () => {
+    resetRequest(false);
+    return undefined;
+  });
+  pi.on("session_before_compact", () => {
+    state.inCompaction = true;
+    resetRequest(false);
+    return undefined;
+  });
+  pi.on("session_compact", () => {
+    state.inCompaction = false;
+    resetRequest(false);
+    return undefined;
+  });
+  pi.on("session_compact_failed", () => {
+    state.inCompaction = false;
+    resetRequest(false);
+    return undefined;
+  });
+  pi.on("cache_warming_decision", (event) => {
+    if (event?.action !== "stop") {
+      state.warmingHeadersPending = true;
+      state.warmingRequestPending = true;
+    }
+    return undefined;
+  });
+  pi.on("message_start", () => {
+    state.sawLifecycle = true;
+    return undefined;
+  });
+  pi.on("message_update", (event) => {
+    const updateType = event?.assistantMessageEvent?.type;
+    if (
+      updateType === "text_start" ||
+      updateType === "text_delta" ||
+      updateType === "thinking_start" ||
+      updateType === "thinking_delta" ||
+      updateType === "toolcall_start" ||
+      updateType === "toolcall_delta"
+    ) {
+      state.sawFirstOutput = true;
+    }
+    return undefined;
+  });
+  pi.on("message_end", (event) => {
+    if (event?.message?.role === "assistant") {
+      // Tool calls run between assistant message_end and turn_end; close the
+      // turn window here so a CacheWarmer refresh during tool execution cannot
+      // claim foreground headers or emit a bogus provider_request wait.
+      resetRequest(false);
+    }
+    return undefined;
+  });
+  pi.on("before_provider_headers", (event, ctx) => {
+    let isForeground = true;
+    if (state.warmingHeadersPending) {
+      state.warmingHeadersPending = false;
+      isForeground = false;
+    } else if (
+      state.inCompaction ||
+      state.requestInFlight ||
+      state.headerClaimed ||
+      (state.sawLifecycle && !state.inTurn)
+    ) {
+      isForeground = false;
+    } else if (state.sawLifecycle) {
+      state.headerClaimed = true;
+    }
+    for (const cb of state.onHeaders) {
+      cb(event, ctx, { isForeground });
+    }
+    return undefined;
+  });
+  pi.on("before_provider_request", (event, ctx) => {
+    let isForeground = true;
+    if (state.warmingRequestPending && !state.headerClaimed) {
+      state.warmingRequestPending = false;
+      state.warmingHeadersPending = false;
+      isForeground = false;
+    } else if (
+      state.inCompaction ||
+      state.requestInFlight ||
+      (state.sawLifecycle && !state.inTurn)
+    ) {
+      isForeground = false;
+    } else if (state.sawLifecycle) {
+      state.requestInFlight = true;
+      state.headerClaimed = false;
+    }
+    if (isForeground) {
+      for (const cb of state.onForegroundRequest) {
+        cb(event, ctx);
+      }
+    }
+    return undefined;
+  });
+
+  guard = {
+    state,
+    onHeaders(cb) {
+      state.onHeaders.push(cb);
+    },
+    onForegroundRequest(cb) {
+      state.onForegroundRequest.push(cb);
+    },
+    onReset(cb) {
+      state.onReset.push(cb);
+    },
+  };
+  foregroundGuardsByPi.set(pi, guard);
+  return guard;
+}
+
+/**
+ * Signals each foreground provider wait without blocking the request. Available
+ * token caps distinguish context-clamped length stops from output caps.
  */
 export function registerProviderRequestTelemetry(pi) {
-  if (typeof pi?.on !== "function") return false;
-  pi.on("before_provider_request", (event, ctx) => {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  const guard = getForegroundRequestGuard(pi);
+  guard.onForegroundRequest((event, ctx) => {
     const requestMaxTokens = extractRequestMaxTokens(event?.payload);
     const modelMaxTokens = positiveInt(ctx?.model?.maxTokens);
     const contextWindow = positiveInt(ctx?.model?.contextWindow);
@@ -1576,12 +1775,327 @@ export function registerProviderRequestTelemetry(pi) {
       ...(contextWindow !== undefined ? { contextWindow } : {}),
     };
     ctx?.ui?.setStatus?.(PROVIDER_REQUEST_STATUS_KEY, JSON.stringify(meta));
-    return undefined;
   });
   return true;
 }
 
 export const KV_CACHE_STATUS_KEY = "linger.kv_cache";
+
+export const PREFILL_PROGRESS_STATUS_KEY = "linger.prefill_progress";
+
+const PREFILL_PROGRESS_MIN_INTERVAL_MS = 400;
+const PREFILL_PROGRESS_MIN_PERCENT_DELTA = 5;
+const STRATA_PROGRESS_HEADER = "X-Strata-Progress";
+const STRATA_PROGRESS_HEADER_LOWER = "x-strata-progress";
+
+function isIPv4Loopback(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") {
+    return false;
+  }
+  return parts.every((part) => {
+    if (!/^\d{1,3}$/.test(part)) {
+      return false;
+    }
+    const n = Number(part);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
+function isLoopbackHttpBaseUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (
+      parsed.protocol !== "http:" ||
+      !parsed.port ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "::1" || isIPv4Loopback(host);
+  } catch {
+    return false;
+  }
+}
+
+function isManagedLocalLibraryProviderId(provider) {
+  const normalized =
+    typeof provider === "string" ? provider.trim().toLowerCase() : "";
+  return normalized.startsWith("localmodels-lib-");
+}
+
+function isEligiblePrefillProgressModel(model, streamEvent) {
+  if (!isPlainRecord(model)) {
+    return false;
+  }
+  const provider =
+    typeof model.provider === "string" ? model.provider.trim() : "";
+  const api = typeof model.api === "string" ? model.api.trim() : "";
+  if (
+    !isManagedLocalLibraryProviderId(provider) ||
+    api !== "openai-completions" ||
+    !isLoopbackHttpBaseUrl(model.baseUrl)
+  ) {
+    return false;
+  }
+  if (streamEvent) {
+    if (
+      streamEvent.provider !== undefined &&
+      streamEvent.provider !== provider
+    ) {
+      return false;
+    }
+    if (
+      streamEvent.api !== undefined &&
+      streamEvent.api !== "openai-completions"
+    ) {
+      return false;
+    }
+    if (
+      streamEvent.model !== undefined &&
+      typeof model.id === "string" &&
+      model.id.trim() !== "" &&
+      streamEvent.model !== model.id
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stripStrataProgressHeader(headers, modelHeaders) {
+  if (!headers || typeof headers !== "object") {
+    return;
+  }
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === STRATA_PROGRESS_HEADER_LOWER) {
+      headers[key] = null;
+    }
+  }
+  if (modelHeaders && typeof modelHeaders === "object") {
+    for (const key of Object.keys(modelHeaders)) {
+      if (key.toLowerCase() === STRATA_PROGRESS_HEADER_LOWER) {
+        headers[key] = null;
+      }
+    }
+  }
+}
+
+function safeNonNegativeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+/**
+ * Validates a PolyStrata opt-in `strata_progress` SSE event payload.
+ * Returns normalized stage and progress fields, or undefined for unrelated events.
+ */
+export function parseStrataProgressEvent(data) {
+  if (!isPlainRecord(data)) {
+    return undefined;
+  }
+  const raw = isPlainRecord(data.strata_progress)
+    ? data.strata_progress
+    : undefined;
+  if (!raw) {
+    return undefined;
+  }
+  const stage = typeof raw.stage === "string" ? raw.stage.trim() : "";
+  if (stage !== "queued" && stage !== "prefilling") {
+    return undefined;
+  }
+  if (stage === "queued") {
+    return { stage: "queued" };
+  }
+  const cachedTokens =
+    raw.cached_tokens === undefined
+      ? 0
+      : (safeNonNegativeInt(raw.cached_tokens) ?? 0);
+  const prefillTotal =
+    raw.prefill_total === undefined ? 0 : safeNonNegativeInt(raw.prefill_total);
+  const prefillDoneRaw =
+    raw.prefill_done === undefined ? 0 : safeNonNegativeInt(raw.prefill_done);
+  if (
+    prefillTotal === undefined ||
+    prefillTotal === 0 ||
+    prefillDoneRaw === undefined
+  ) {
+    return {
+      stage: "prefilling",
+      prefillDone: 0,
+      prefillTotal: 0,
+      cachedTokens,
+    };
+  }
+  const prefillDone = Math.min(prefillDoneRaw, prefillTotal);
+  let percent;
+  if (
+    typeof raw.percent === "number" &&
+    Number.isFinite(raw.percent) &&
+    raw.percent >= 0
+  ) {
+    percent = Math.min(99, Math.max(0, Math.trunc(raw.percent)));
+  } else {
+    percent = Math.min(
+      99,
+      Math.max(0, Math.floor((prefillDone / prefillTotal) * 100)),
+    );
+  }
+  return {
+    stage: "prefilling",
+    prefillDone,
+    prefillTotal,
+    cachedTokens,
+    percent,
+  };
+}
+
+/**
+ * Applies request-scoped `X-Strata-Progress: 1` opt-in headers on eligible
+ * foreground managed PolyStrata requests (stripping stray headers everywhere
+ * else) and forwards per-request queue/prefill SSE progress until the first
+ * output delta arrives.
+ */
+export function registerPrefillProgressTelemetry(pi, options = {}) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  const enabled = Boolean(options?.enabled);
+  const nowFn =
+    typeof options?.now === "function" ? options.now : () => Date.now();
+  const minIntervalMs =
+    typeof options?.minIntervalMs === "number" &&
+    Number.isFinite(options.minIntervalMs)
+      ? Math.max(0, options.minIntervalMs)
+      : PREFILL_PROGRESS_MIN_INTERVAL_MS;
+  const minPercentDelta =
+    typeof options?.minPercentDelta === "number" &&
+    Number.isFinite(options.minPercentDelta)
+      ? Math.max(1, Math.trunc(options.minPercentDelta))
+      : PREFILL_PROGRESS_MIN_PERCENT_DELTA;
+
+  const guard = getForegroundRequestGuard(pi);
+
+  let inEligibleRequest = false;
+  let lastStage;
+  let lastPercent;
+  let lastDone;
+  let lastEmitAt = 0;
+
+  const resetProgress = () => {
+    inEligibleRequest = false;
+    lastStage = undefined;
+    lastPercent = undefined;
+    lastDone = undefined;
+    lastEmitAt = 0;
+  };
+
+  guard.onReset(resetProgress);
+
+  guard.onHeaders((event, ctx, { isForeground }) => {
+    if (!event?.headers || typeof event.headers !== "object") {
+      return;
+    }
+    stripStrataProgressHeader(event.headers, ctx?.model?.headers);
+    if (enabled && isForeground && isEligiblePrefillProgressModel(ctx?.model)) {
+      event.headers[STRATA_PROGRESS_HEADER] = "1";
+    }
+  });
+
+  guard.onForegroundRequest((_event, ctx) => {
+    if (!enabled || !isEligiblePrefillProgressModel(ctx?.model)) {
+      resetProgress();
+      return;
+    }
+    inEligibleRequest = true;
+    lastStage = undefined;
+    lastPercent = undefined;
+    lastDone = undefined;
+    lastEmitAt = 0;
+  });
+
+  pi.on("provider_stream_event", (event, ctx) => {
+    if (!enabled || !inEligibleRequest || guard.state.sawFirstOutput) {
+      return undefined;
+    }
+    if (!isEligiblePrefillProgressModel(ctx?.model, event)) {
+      return undefined;
+    }
+    const parsed = parseStrataProgressEvent(event?.data);
+    if (!parsed) {
+      return undefined;
+    }
+    const now = nowFn();
+    const stageChanged = parsed.stage !== lastStage;
+    if (parsed.stage === "queued") {
+      if (!stageChanged) {
+        return undefined;
+      }
+      lastStage = "queued";
+      lastPercent = undefined;
+      lastDone = undefined;
+      lastEmitAt = now;
+      ctx?.ui?.setStatus?.(PREFILL_PROGRESS_STATUS_KEY, JSON.stringify(parsed));
+      return undefined;
+    }
+    let percent = parsed.percent;
+    let prefillDone = parsed.prefillDone;
+    if (!stageChanged) {
+      if (
+        percent !== undefined &&
+        lastPercent !== undefined &&
+        percent < lastPercent
+      ) {
+        percent = lastPercent;
+      }
+      if (
+        parsed.prefillTotal > 0 &&
+        lastDone !== undefined &&
+        prefillDone < lastDone
+      ) {
+        prefillDone = Math.min(lastDone, parsed.prefillTotal);
+      }
+    }
+    const percentDelta =
+      percent !== undefined && lastPercent !== undefined
+        ? Math.abs(percent - lastPercent)
+        : percent !== lastPercent
+          ? minPercentDelta
+          : 0;
+    const elapsed = now - lastEmitAt;
+    const changed = percent !== lastPercent || prefillDone !== lastDone;
+    if (
+      !stageChanged &&
+      percentDelta < minPercentDelta &&
+      !(elapsed >= minIntervalMs && changed)
+    ) {
+      return undefined;
+    }
+    const normalized =
+      percent !== undefined
+        ? { ...parsed, prefillDone, percent }
+        : { ...parsed, prefillDone };
+    lastStage = "prefilling";
+    lastPercent = percent;
+    lastDone = normalized.prefillDone;
+    lastEmitAt = now;
+    ctx?.ui?.setStatus?.(
+      PREFILL_PROGRESS_STATUS_KEY,
+      JSON.stringify(normalized),
+    );
+    return undefined;
+  });
+
+  return true;
+}
 
 /**
  * Reports whether any tool whose exposure is `deferred` or `codemode` is
@@ -4052,29 +4566,39 @@ export function registerThinkingBudgetGears(pi, opts = {}) {
 // because a resident Pi process may serve a reviewed Run after an unreviewed
 // one. A call a shell guard refuses never reaches review, and a refused call is
 // neither run nor rewritten.
-export default async function managedExtension(pi) {
-  registerWindowsPowerShellTool(pi);
-  registerWindowsBashTool(pi);
+export default async function managedExtension(
+  pi,
+  { platform = process.platform } = {},
+) {
+  registerWindowsPowerShellTool(pi, { platform });
+  registerWindowsBashTool(pi, { platform });
   const strataPinConfig = parseStrataPinConfig(strataPinEnvRaw);
   const isPrefixWarmup = Boolean(strataPinConfig) || omlxWarmupEnabled;
   registerProviderRequestTelemetry(pi);
   registerNetworkObservation(pi);
   registerKvCacheTelemetry(pi, { strataPinActive: Boolean(strataPinConfig) });
   registerCompactionGuard(pi);
+  // Always register so before_provider_headers strips any stray progress
+  // headers on pin, disabled, or ineligible runs; opt-in header injection and
+  // SSE progress forwarding activate only when explicitly enabled by the Daemon.
+  registerPrefillProgressTelemetry(pi, {
+    enabled: !strataPinConfig && prefillProgressEnvRaw === "1",
+  });
+  const uiMaskHooks = {};
   if (strataPinConfig) {
     registerStrataPinHooks(pi, strataPinConfig);
   } else if (omlxWarmupEnabled) {
     registerOMLXPrefixWarmupHooks(pi);
   } else {
     registerIncompleteResponseGuard(pi);
-    registerUiObservationMasking(pi);
+    registerUiObservationMasking(pi, { hookOut: uiMaskHooks });
     registerThinkingBudgetGears(pi);
   }
   const failureLoop = createFailureLoopTracker();
   let cachedPowerShell51;
   const isPowerShell51 = () => {
     if (cachedPowerShell51 === undefined) {
-      cachedPowerShell51 = isWindowsPowerShell51();
+      cachedPowerShell51 = isWindowsPowerShell51({ platform });
     }
     return cachedPowerShell51;
   };
@@ -4086,11 +4610,13 @@ export default async function managedExtension(pi) {
       repairAndValidateToolCallInput(event, pi) ??
       (await refuseRewrittenShellText(event, shellTextHook, {
         isPowerShell51,
+        platform,
       })) ??
       failureLoop.beforeToolCall(event) ??
       (await reviewToolCall(event, ctx.ui, ctx.signal));
     if (blocked) return blocked;
     enablePipefail(event);
+    uiMaskHooks.onToolCall?.(event);
     return undefined;
   });
   pi.on("tool_result", (event) => failureLoop.onToolResult(event));

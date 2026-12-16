@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
@@ -49,7 +50,7 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 			pending = append(pending, input)
 		}
 		active.inputMu.Unlock()
-		active.cancel()
+		active.cancel(nil)
 		// Finish every claimed input before committing the terminal sequence.
 		// Cancellation releases native confirmation waits; reconnect alone does not.
 		for _, input := range pending {
@@ -231,7 +232,11 @@ func (d *Daemon) handleOperationCancel(command protocol.Command) error {
 			payload.Reason = "Operation cancelled"
 		}
 		active.reason = payload.Reason
-		active.cancel()
+		var cause error
+		if payload.Reason == "user_stop" {
+			cause = native.ErrUserStop
+		}
+		active.cancel(cause)
 	}
 	return nil
 }

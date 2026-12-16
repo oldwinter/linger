@@ -76,6 +76,20 @@ export function isFrameStreamingAutoregressiveTts(
   );
 }
 
+export const DEFAULT_MOSS_SPEED = 1.05;
+
+// The shared normal-speed setting is 1.0. Keep explicit non-default
+// preferences and apply the faster default only to MOSS.
+export function localSpeechSpeed(
+  modelId: string | undefined,
+  speed: number | undefined,
+): number | undefined {
+  return isFrameStreamingAutoregressiveTts(modelId) &&
+    (speed === undefined || speed === 1)
+    ? DEFAULT_MOSS_SPEED
+    : speed;
+}
+
 /**
  * Softens high-arousal punctuation (`!`, fullwidth `!`, drawl `~`) and
  * long-pause dashes (`—`, `--`, spaced `–`) before autoregressive TTS
@@ -367,11 +381,28 @@ function splitByWeight(text: string, maxWeight: number): string[] {
   return result;
 }
 
+// A delta ending in "10:" or "12," needs one more character to distinguish
+// a numeric separator from a clause break. The next push rescans the buffer.
+export function isNumericSeparator(text: string, index: number): boolean {
+  // Match at this offset so digits spanning two UTF-16 code units stay intact.
+  const separator = /(?<=\p{Nd})[,:](?=\p{Nd}|$)/uy;
+  separator.lastIndex = index;
+  return separator.test(text);
+}
+
 function splitIntoClauses(segment: string): string[] {
-  return segment
-    .split(/(?<=[,;:\u3001\uff0c\uff1b\uff1a\u2014])\s*/u)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
+  const clauses: string[] = [];
+  let start = 0;
+  for (const { index } of segment.matchAll(
+    /[,;:\u3001\uff0c\uff1b\uff1a\u2014]/gu,
+  )) {
+    if (isNumericSeparator(segment, index)) continue;
+    clauses.push(segment.slice(start, index + 1).trim());
+    start = index + 1;
+  }
+  const tail = segment.slice(start).trim();
+  if (tail) clauses.push(tail);
+  return clauses;
 }
 
 function splitOversizedSegment(segment: string, maxWeight: number): string[] {

@@ -61,7 +61,7 @@ func init() {
 		os.Exit(sandbox.RunHelper(os.Args[2:]))
 	}
 	if len(os.Args) == 3 && os.Args[1] == "antigravity-hook" {
-		os.Exit(AntigravityRunHook(os.Stdin, os.Stdout, os.Stderr, os.Args[2]))
+		os.Exit(AntigravityRunHook(os.Stdin, os.Stdout, os.Args[2], agyFakeHookEnv()))
 	}
 	if mode := os.Getenv(agyFakeEnv); mode != "" {
 		os.Exit(agyFake(mode, os.Args[1:]))
@@ -347,6 +347,10 @@ func (f *agyFakeProcess) writeStartupFiles(args []string) {
 	_ = os.WriteFile(metaPath, meta, 0o600)
 }
 
+func agyFakeHookEnv() map[string]string {
+	return map[string]string{antigravityHookProcessEnv: os.Getenv(antigravityHookProcessEnv)}
+}
+
 func (f *agyFakeProcess) callHook(payload map[string]any) AntigravityHookResponse {
 	if f.addDir == "" {
 		return AntigravityHookResponse{}
@@ -360,7 +364,9 @@ func (f *agyFakeProcess) callHook(payload map[string]any) AntigravityHookRespons
 		return AntigravityHookResponse{}
 	}
 	eventName, _ := payload["hookEventName"].(string)
-	cmdStr := agyFakeHookCommand(doc, eventName)
+	tool, _ := payload["toolCall"].(map[string]any)
+	name, _ := tool["name"].(string)
+	cmdStr := agyFakeHookCommand(doc, eventName, name)
 	if cmdStr == "" {
 		return AntigravityHookResponse{}
 	}
@@ -380,8 +386,8 @@ func (f *agyFakeProcess) callHook(payload map[string]any) AntigravityHookRespons
 		return AntigravityHookResponse{}
 	}
 	encoded, _ := json.Marshal(payload)
-	var out, errBuf bytes.Buffer
-	if AntigravityRunHook(bytes.NewReader(encoded), &out, &errBuf, arg) != 0 {
+	var out bytes.Buffer
+	if AntigravityRunHook(bytes.NewReader(encoded), &out, arg, agyFakeHookEnv()) != 0 {
 		return AntigravityHookResponse{}
 	}
 	var resp AntigravityHookResponse
@@ -389,10 +395,13 @@ func (f *agyFakeProcess) callHook(payload map[string]any) AntigravityHookRespons
 	return resp
 }
 
-func agyFakeHookCommand(doc map[string]map[string][]map[string]any, eventName string) string {
+func agyFakeHookCommand(doc map[string]map[string][]map[string]any, eventName, name string) string {
 	for _, group := range doc {
 		entries := group[eventName]
 		for _, entry := range entries {
+			if matcher, _ := entry["matcher"].(string); matcher != "" && matcher != "*" && matcher != name {
+				continue
+			}
 			if cmd, ok := entry["command"].(string); ok && cmd != "" {
 				return cmd
 			}
@@ -511,6 +520,13 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 				f.fail(id, -32603, "internal storage unavailable")
 				return
 			}
+			if f.sessionSeq == 1 && (f.mode == "late-catalog" || f.mode == "late-catalog-retry-error") {
+				f.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": agyFakeSession(sessionID)["configOptions"]})
+			}
+			if f.sessionSeq == 1 && (f.mode == "retry-error" || f.mode == "late-catalog-retry-error") {
+				f.fail(id, -32603, "session retry failed")
+				return
+			}
 			f.sessionSeq++
 			if f.sessionSeq > 1 {
 				sessionID = fmt.Sprintf("%s-%d", sessionID, f.sessionSeq)
@@ -578,6 +594,9 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 		}
 		f.result(id, sessionPayload)
 		if delayedConfigOptions {
+			if f.mode == "retry-catalog" && f.sessionSeq == 2 {
+				f.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": fullConfigOptions})
+			}
 			if os.Getenv(agyFakeFailUntilConfigEnv) == "1" {
 				f.configMu.Lock()
 				f.pendingConfigOpts = fullConfigOptions
@@ -854,6 +873,20 @@ func (f *agyFakeProcess) prompt(id json.RawMessage, sessionID, promptText string
 			}
 		}
 		f.result(id, map[string]any{"stopReason": "end_turn", "usage": map[string]any{"inputTokens": 12, "outputTokens": 6}})
+		return
+	}
+
+	if f.mode == "child-write" {
+		cwd, _ := os.Getwd()
+		resp := f.callHook(map[string]any{
+			"cwd": cwd, "workspacePaths": []string{cwd},
+			"hookEventName": "PreToolUse", "conversationId": sessionID + "-child",
+			"toolCall": map[string]any{"name": "write_file", "args": map[string]any{"Path": "child.txt"}},
+		})
+		f.update(sessionID, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{
+			"type": "text", "text": resp.Decision + " " + resp.Overwrite["Path"],
+		}})
+		f.result(id, map[string]any{"stopReason": "end_turn", "usage": map[string]any{"inputTokens": 5, "outputTokens": 4}})
 		return
 	}
 

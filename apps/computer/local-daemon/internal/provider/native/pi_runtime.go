@@ -192,7 +192,7 @@ func hasExternalMCPTarget(targets map[string]string) bool {
 func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPlan, adopted bool) (run *Run, stale bool, err error) {
 	runCtx, cancel := budgetContext(ctx, plan.spec.Budget)
 	proc.mu.Lock()
-	validateTranscript := !(adopted && proc.prestartCreated)
+	validateTranscript := !(adopted && proc.pendingCreate)
 	proc.mu.Unlock()
 	probeCtx, probeCancel := context.WithTimeout(runCtx, piProbeBudget)
 	err = proc.probeIdleWithTranscript(probeCtx, validateTranscript)
@@ -251,7 +251,7 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 		proc.deferExternalMCP = wantDefer
 	}
 	proc.mu.Lock()
-	proc.prestartCreated = false
+	proc.pendingCreate = plan.spec.AssignSessionID != ""
 	proc.mu.Unlock()
 	proc.setModel(plan.spec.Model)
 	fail := func(err error) (*Run, bool, error) {
@@ -388,6 +388,7 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	proc.shape, proc.lock, proc.mcp, proc.front, proc.releaseTemp = plan.shape, lock, mcp, front, releaseTemp
 	proc.canSyncMCP = plan.canSyncMCP
 	proc.deferExternalMCP = usesMinimalSkillIndex(spec)
+	proc.pendingCreate = spec.AssignSessionID != ""
 	proc.setModel(plan.spec.Model)
 	proc.res.bind(plan.sessionDir, p.profile)
 	proc.res.bindRuntimeHome(piRuntimeHomePath(spec.RuntimeHome, plan.sessionDir))

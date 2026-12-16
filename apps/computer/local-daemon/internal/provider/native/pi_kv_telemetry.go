@@ -112,6 +112,12 @@ func piIsLocalPrefixCacheEngine(engine string) bool {
 	}
 }
 
+// IsPolyStrataLocalEngine reports whether engine identifies a managed
+// PolyStrata local serving backend.
+func IsPolyStrataLocalEngine(engine string) bool {
+	return normalizePiLocalEngine(engine) == "polystrata"
+}
+
 func piSaturatingAddInt64(a, b int64) int64 {
 	if a <= 0 {
 		return max(b, 0)
