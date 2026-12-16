@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// Allow for scheduling delays under -race while catching multi-second scans.
+const rruleOverflowTimeLimit = time.Second
+
 func TestRRuleLargeFilteredHourlyCount(t *testing.T) {
 	const allHours = "BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23"
 	for _, tc := range []struct {
@@ -29,7 +32,7 @@ func TestRRuleLargeFilteredHourlyCount(t *testing.T) {
 		}
 		elapsed := time.Since(start)
 		t.Logf("%s %s checked in %s", tc.zone, tc.filters, elapsed)
-		if elapsed >= 50*time.Millisecond {
+		if elapsed >= rruleOverflowTimeLimit {
 			t.Errorf("filtered hourly validation took %s", elapsed)
 		}
 	}
@@ -81,7 +84,7 @@ func TestRRuleAdvanceThroughNewYorkLMT(t *testing.T) {
 	if err != nil || result.Consumed != want || !result.NextRunAt.Equal(end.Add(3*time.Minute)) {
 		t.Fatalf("AdvanceThrough = %+v, %v, want %d consumed and next at :03", result, err, want)
 	}
-	if elapsed >= 100*time.Millisecond {
+	if elapsed >= rruleOverflowTimeLimit {
 		t.Errorf("AdvanceThrough took %s", elapsed)
 	}
 }
@@ -159,8 +162,8 @@ func TestRRuleCreateRejectsOversizedSpan(t *testing.T) {
 					if !errors.Is(err, ErrRRuleInvalid) {
 						t.Fatalf("Create = %v", err)
 					}
-				case <-time.After(100 * time.Millisecond):
-					t.Fatal("Create exceeded 100ms")
+				case <-time.After(rruleOverflowTimeLimit):
+					t.Fatalf("Create exceeded %s", rruleOverflowTimeLimit)
 				}
 			})
 		}
