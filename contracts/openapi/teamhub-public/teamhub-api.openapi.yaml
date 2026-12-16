@@ -7724,6 +7724,8 @@ paths:
     $ref: '../paths/teamhub-public-crew.yaml#/crewOverview'
   /v0/tenants/{tenantId}/crew/diagnose:
     $ref: '../paths/teamhub-public-crew.yaml#/crewDiagnose'
+  /v0/tenants/{tenantId}/crew/diagnose/cancel:
+    $ref: '../paths/teamhub-public-crew.yaml#/crewDiagnoseCancel'
   /v0/tenants/{tenantId}/crew/dry-run:
     $ref: '../paths/teamhub-public-crew.yaml#/crewDryRun'
   /v0/tenants/{tenantId}/crew/suggestions/{suggestionId}/apply:

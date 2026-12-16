@@ -8,6 +8,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import {
+  classifyCrewDiagnosisJobError,
   classifyCrewError,
   createCrewIdempotencyKey,
   createTeamHubCrewAdapter,
@@ -486,6 +487,8 @@ describe("crew-transport", () => {
       ["CREW_MODEL_UNCONFIGURED", 503, "model_unconfigured", false],
       ["CREW_COMPUTER_OFFLINE", 503, "computer_offline", true],
       ["CREW_RUNTIME_UNAVAILABLE", 503, "runtime_unavailable", true],
+      ["CREW_DIAGNOSIS_TIMEOUT", 503, "diagnosis_timeout", true],
+      ["CREW_DIAGNOSIS_CANCELLED", 409, "diagnosis_cancelled", true],
       ["IDEMPOTENCY_KEY_REUSED", 409, "conflict", false],
       ["UNAUTHENTICATED", 401, "unauthorized", false],
       ["FORBIDDEN", 403, "unauthorized", false],
@@ -504,5 +507,160 @@ describe("crew-transport", () => {
       kind: "network",
       retryable: true,
     });
+
+    expect(
+      classifyCrewDiagnosisJobError("CREW_DIAGNOSIS_TIMEOUT", "Timed out"),
+    ).toEqual({
+      code: "CREW_DIAGNOSIS_TIMEOUT",
+      kind: "diagnosis_timeout",
+      message: "Timed out",
+      retryable: true,
+    });
+    expect(
+      classifyCrewDiagnosisJobError("CREW_DIAGNOSIS_CANCELLED", "Cancelled"),
+    ).toEqual({
+      code: "CREW_DIAGNOSIS_CANCELLED",
+      kind: "diagnosis_cancelled",
+      message: "Cancelled",
+      retryable: true,
+    });
+  });
+
+  it("supports async 202 startDiagnosis and explicit cancelDiagnosis", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const bodies: unknown[] = [];
+
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/crew/diagnose", (req) => {
+      bodies.push(req.body);
+      return new Response(
+        JSON.stringify({
+          crew_state_version: 5,
+          diagnosis_job: {
+            evidence_count: 14,
+            helper_count: 6,
+            job_id: "cjob_async_01",
+            stage: "analyzing_model",
+            started_at: "2026-12-15T01:00:00Z",
+            status: "running",
+            template_lens: "auto",
+            updated_at: "2026-12-15T01:00:02Z",
+          },
+        }),
+        {
+          headers: { "content-type": "application/json" },
+          status: 202,
+        },
+      );
+    });
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/crew/diagnose/cancel",
+      (req) => {
+        bodies.push(req.body);
+        return {
+          cancelled: true,
+          diagnosis_job: {
+            job_id: "cjob_async_01",
+            stage: "analyzing_model",
+            started_at: "2026-12-15T01:00:00Z",
+            status: "cancelled",
+            template_lens: "auto",
+            updated_at: "2026-12-15T01:00:04Z",
+          },
+        };
+      },
+    );
+
+    const adapter = createTeamHubCrewAdapter(runtime.client);
+    const started = await adapter.startDiagnosis!(tenantId, {
+      template_lens: "auto",
+    });
+    expect(started.kind).toBe("accepted");
+    if (started.kind === "accepted") {
+      expect(started.response.diagnosis_job.job_id).toBe("cjob_async_01");
+      expect(started.response.diagnosis_job.helper_count).toBe(6);
+      expect(started.response.diagnosis_job.evidence_count).toBe(14);
+    }
+
+    const cancelled = await adapter.cancelDiagnosis!(tenantId, {
+      job_id: "cjob_async_01",
+    });
+    expect(cancelled.cancelled).toBe(true);
+    expect(cancelled.diagnosis_job?.status).toBe("cancelled");
+
+    expect(bodies).toEqual([
+      { async: true, template_lens: "auto" },
+      { job_id: "cjob_async_01" },
+    ]);
+  });
+
+  it("falls back transparently when older TeamHub rejects async or lacks cancel endpoint", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const diagnoseBodies: Record<string, unknown>[] = [];
+
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/crew/diagnose", (req) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      diagnoseBodies.push(body);
+      if ("async" in body) {
+        return teamHubErrorResponse(
+          400,
+          "INVALID_REQUEST",
+          'json: unknown field "async"',
+        );
+      }
+      return {
+        crew_state_version: 3,
+        model_used: "local-pi",
+        suggestion: {
+          base_crew_version: 3,
+          bottlenecks: [],
+          created_at: "2026-12-15T01:00:00Z",
+          evidence_items: [],
+          expires_at: "2099-01-01T00:00:00Z",
+          facts: [],
+          headline: "Fallback sync suggestion",
+          id: "csug_sync_fallback",
+          matter_key: "scenario:fallback",
+          operations: [],
+          origin: "manual",
+          out_of_scope_followups: [],
+          recommended_template: "expert_panel",
+          stale: false,
+          status: "proposed",
+          summary: "Summary",
+          template_lens: "expert_panel",
+          unchanged_guarantees: [{ code: "history_preserved" }],
+          verdict: "propose",
+        },
+      };
+    });
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/crew/diagnose/cancel",
+      () => teamHubErrorResponse(404, "NOT_FOUND", "route not found"),
+    );
+
+    const adapter = createTeamHubCrewAdapter(runtime.client);
+    const started = await adapter.startDiagnosis!(tenantId, {
+      template_lens: "expert_panel",
+    });
+    expect(started.kind).toBe("completed");
+    if (started.kind === "completed") {
+      expect(started.response.suggestion.id).toBe("csug_sync_fallback");
+    }
+    expect(diagnoseBodies).toEqual([
+      { async: true, template_lens: "expert_panel" },
+      { template_lens: "expert_panel" },
+    ]);
+
+    await expect(
+      adapter.cancelDiagnosis!(tenantId, {
+        job_id: "cjob_missing",
+      }),
+    ).rejects.toMatchObject({ status: 404 });
   });
 });

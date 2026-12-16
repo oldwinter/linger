@@ -271,6 +271,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/another-me/channels/:channel", nil, session, a.openAnotherMeChannel),
 		route(http.MethodGet, "/v0/tenants/:tenantId/crew/overview", nil, session, a.getCrewOverview),
 		route(http.MethodPost, "/v0/tenants/:tenantId/crew/diagnose", nil, session, a.diagnoseCrew),
+		route(http.MethodPost, "/v0/tenants/:tenantId/crew/diagnose/cancel", nil, session, a.cancelCrewDiagnosis),
 		route(http.MethodPost, "/v0/tenants/:tenantId/crew/dry-run", nil, session, a.dryRunCrewPlan),
 		route(http.MethodPost, "/v0/tenants/:tenantId/crew/suggestions/:suggestionId/apply", httpapi.ApplyCrewSuggestionParams{}, session, idempotencyKeyRequired, a.applyCrewSuggestion),
 		route(http.MethodPost, "/v0/tenants/:tenantId/crew/suggestions/:suggestionId/action", nil, session, a.actOnCrewSuggestion),

@@ -1,4 +1,4 @@
-import type { QueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, type QueryClient } from "@tanstack/react-query";
 import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 
 import {
@@ -9,9 +9,24 @@ import {
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 
 import {
+  crewOverviewQueryKey,
+  crewQueryRootKey,
+} from "./crew-diagnosis-freshness";
+import {
+  fetchCrewOverviewForQuery,
+  mergeFreshCrewOverviewForScope,
+} from "./crew-diagnosis-store";
+import {
+  crewScopeKey,
+  type CrewOverview,
+  type CrewSuggestion,
+} from "./crew-model";
+import {
   createTeamHubCrewAdapter,
   type CrewApiAdapter,
 } from "./crew-transport";
+
+export { crewOverviewQueryKey, crewQueryRootKey };
 
 export interface CrewScopeToken {
   readonly channel?: string;
@@ -117,18 +132,130 @@ export function useCrewAdapter(
   );
 }
 
-export function crewQueryRootKey(
-  tenantId: string,
-  accountId: string | undefined,
-) {
-  return ["teamhub", tenantId, accountId ?? "anon", "crew"] as const;
+function isCrewOverview(value: unknown): value is CrewOverview {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "crew_state_version" in value &&
+    typeof value.crew_state_version === "number" &&
+    "recent_suggestions" in value &&
+    Array.isArray(value.recent_suggestions)
+  );
 }
 
-export function crewOverviewQueryKey(
-  tenantId: string,
-  accountId: string | undefined,
-) {
-  return [...crewQueryRootKey(tenantId, accountId), "overview"] as const;
+function parseIsoTimestampMs(value: string | undefined): number {
+  if (!value) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+function hasNewerSuggestionInOverview(
+  current: CrewOverview,
+  target: CrewSuggestion,
+): boolean {
+  const targetMs = parseIsoTimestampMs(target.created_at);
+  if (
+    current.active_suggestion &&
+    current.active_suggestion.id !== target.id &&
+    parseIsoTimestampMs(current.active_suggestion.created_at) > targetMs
+  ) {
+    return true;
+  }
+  return current.recent_suggestions.some(
+    (item) =>
+      item.id !== target.id && parseIsoTimestampMs(item.created_at) > targetMs,
+  );
+}
+
+function isPreferencesStrictlyNewer(
+  current: CrewOverview["preferences"],
+  incoming: CrewOverview["preferences"],
+): boolean {
+  const currentMs = parseIsoTimestampMs(current.updated_at);
+  const incomingMs = parseIsoTimestampMs(incoming.updated_at);
+  return (
+    currentMs !== Number.NEGATIVE_INFINITY &&
+    incomingMs !== Number.NEGATIVE_INFINITY &&
+    currentMs > incomingMs
+  );
+}
+
+function mergeRecentSuggestionInOrder(
+  recent: readonly CrewSuggestion[],
+  suggestion: CrewSuggestion,
+  preserveOrderForStaleTarget: boolean,
+): CrewSuggestion[] {
+  const existingIndex = recent.findIndex((item) => item.id === suggestion.id);
+  if (preserveOrderForStaleTarget) {
+    if (existingIndex >= 0) {
+      return recent.map((item, idx) =>
+        idx === existingIndex ? { ...item, ...suggestion } : item,
+      );
+    }
+    const targetMs = parseIsoTimestampMs(suggestion.created_at);
+    const insertIndex = recent.findIndex(
+      (item) => targetMs > parseIsoTimestampMs(item.created_at),
+    );
+    if (insertIndex === -1) {
+      return [...recent, suggestion];
+    }
+    return [
+      ...recent.slice(0, insertIndex),
+      suggestion,
+      ...recent.slice(insertIndex),
+    ];
+  }
+  return [suggestion, ...recent.filter((item) => item.id !== suggestion.id)];
+}
+
+/**
+ * Applies a suggestion action (`snooze` / `dismiss` / `reopen`) response to
+ * the cached `CrewOverview` without clobbering a newer `active_suggestion`,
+ * overwriting fresher `preferences`, or prepending a stale suggestion ahead of
+ * newer `recent_suggestions` entries (P2-4).
+ */
+export function applySuggestionActionToOverviewCache(
+  current: CrewOverview | undefined,
+  input: {
+    readonly action: "dismiss" | "reopen" | "snooze";
+    readonly preferences: CrewOverview["preferences"];
+    readonly suggestion: CrewSuggestion;
+    readonly targetSuggestionId: string;
+  },
+): CrewOverview | undefined {
+  if (!current) return current;
+  const { action, preferences, suggestion, targetSuggestionId } = input;
+  const matchesActive = current.active_suggestion?.id === targetSuggestionId;
+  const newerInCache = hasNewerSuggestionInOverview(current, suggestion);
+  const canAdoptReopened =
+    action === "reopen" &&
+    !newerInCache &&
+    (matchesActive || current.active_suggestion === undefined);
+  const isStaleTarget =
+    action === "reopen"
+      ? !matchesActive && !canAdoptReopened
+      : !matchesActive || newerInCache;
+
+  const nextPreferences =
+    isStaleTarget ||
+    isPreferencesStrictlyNewer(current.preferences, preferences)
+      ? current.preferences
+      : preferences;
+
+  return {
+    ...current,
+    active_suggestion: matchesActive
+      ? suggestion
+      : canAdoptReopened
+        ? suggestion
+        : current.active_suggestion,
+    preferences: nextPreferences,
+    recent_suggestions: mergeRecentSuggestionInOrder(
+      current.recent_suggestions,
+      suggestion,
+      isStaleTarget,
+    ),
+  };
 }
 
 export function crewOverviewQueryOptions(
@@ -136,13 +263,33 @@ export function crewOverviewQueryOptions(
   tenantId: string,
   accountId: string | undefined,
 ) {
+  const scopeKey = crewScopeKey(accountId, tenantId);
   return {
     queryKey: crewOverviewQueryKey(tenantId, accountId),
-    queryFn: ({ signal }: { signal: AbortSignal }) =>
-      adapter.getOverview(tenantId, signal),
+    queryFn: ({
+      client,
+      signal,
+    }: {
+      readonly client: QueryClient;
+      readonly signal: AbortSignal;
+    }) =>
+      fetchCrewOverviewForQuery({
+        accountId,
+        adapter,
+        queryClient: client,
+        signal,
+        tenantId,
+      }),
     refetchOnWindowFocus: true,
-    staleTime: 20_000,
     retry: false,
+    staleTime: 20_000,
+    structuralSharing: (oldData: unknown, newData: unknown): unknown => {
+      const merged =
+        isCrewOverview(oldData) && isCrewOverview(newData)
+          ? mergeFreshCrewOverviewForScope(scopeKey, oldData, newData)
+          : newData;
+      return replaceEqualDeep(oldData, merged);
+    },
   };
 }
 

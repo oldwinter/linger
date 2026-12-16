@@ -9064,6 +9064,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/crew/diagnose/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Cancel an in-flight background crew diagnosis job for the caller and prevent stale results from persisting. */
+    post: operations["cancelCrewDiagnosis"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/crew/dry-run": {
     parameters: {
       query?: never;
@@ -25083,6 +25102,36 @@ export interface components {
       undone_at?: components["schemas"]["Timestamp"];
       review: components["schemas"]["CrewRevisionReview"];
     };
+    /**
+     * @description Lifecycle status of an asynchronous or tracked per-owner crew diagnosis job.
+     * @enum {string}
+     */
+    CrewDiagnosisJobStatus: "running" | "completed" | "failed" | "cancelled";
+    /**
+     * @description Real-time execution stage reported by a tracked crew diagnosis job.
+     * @enum {string}
+     */
+    CrewDiagnosisJobStage:
+      | "collecting_evidence"
+      | "analyzing_model"
+      | "validating_proposal"
+      | "repairing_proposal"
+      | "saving_suggestion";
+    CrewDiagnosisJob: {
+      job_id: string;
+      status: components["schemas"]["CrewDiagnosisJobStatus"];
+      stage: components["schemas"]["CrewDiagnosisJobStage"];
+      started_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      template_lens: components["schemas"]["CrewTemplateLens"];
+      template_ids?: components["schemas"]["CrewTemplateKind"][];
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
+      helper_count?: number;
+      evidence_count?: number;
+      suggestion_id?: components["schemas"]["Id"];
+      error_code?: string;
+      error_message?: string;
+    };
     CrewOverview: {
       /** Format: int64 */
       crew_state_version: number;
@@ -25096,6 +25145,7 @@ export interface components {
       recent_suggestions: components["schemas"]["CrewSuggestion"][];
       recent_revisions: components["schemas"]["CrewRevisionSummary"][];
       another_me_room_id?: components["schemas"]["Id"];
+      diagnosis_job?: components["schemas"]["CrewDiagnosisJob"];
     };
     CrewDiagnoseRequest: {
       template_lens?: components["schemas"]["CrewTemplateLens"];
@@ -25104,12 +25154,26 @@ export interface components {
       focus_prompt?: string;
       window_days?: number;
       reopen_suggestion_id?: components["schemas"]["Id"];
+      /** @description Public API only: when true, starts or joins a background crew diagnosis job decoupled from the HTTP connection and returns 202 Accepted with diagnosis_job immediately. Omitted or false preserves synchronous 200 OK behavior. */
+      async?: boolean;
     };
     CrewDiagnoseResponse: {
       suggestion: components["schemas"]["CrewSuggestion"];
       /** Format: int64 */
       crew_state_version: number;
       model_used?: string;
+    };
+    CrewDiagnoseAcceptedResponse: {
+      diagnosis_job: components["schemas"]["CrewDiagnosisJob"];
+      /** Format: int64 */
+      crew_state_version: number;
+    };
+    CrewDiagnoseCancelRequest: {
+      job_id?: string;
+    };
+    CrewDiagnoseCancelResponse: {
+      cancelled: boolean;
+      diagnosis_job?: components["schemas"]["CrewDiagnosisJob"];
     };
     CrewOperationOverride: {
       operation_id: string;
@@ -43192,12 +43256,52 @@ export interface operations {
           "application/json": components["schemas"]["CrewDiagnoseResponse"];
         };
       };
+      /** @description Background crew diagnosis started or joined; poll GET /crew/overview for live stage progress and result. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewDiagnoseAcceptedResponse"];
+        };
+      };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  cancelCrewDiagnosis: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["CrewDiagnoseCancelRequest"];
+      };
+    };
+    responses: {
+      /** @description Cancellation state for the caller's current diagnosis job. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CrewDiagnoseCancelResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
   dryRunCrewPlan: {

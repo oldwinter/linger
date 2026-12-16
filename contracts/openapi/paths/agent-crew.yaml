@@ -29,7 +29,7 @@ diagnose:
       content:
         application/json:
           schema:
-            $ref: "../components/crew.yaml#/components/schemas/CrewDiagnoseRequest"
+            $ref: "../components/crew.yaml#/components/schemas/AgentCrewDiagnoseRequest"
     responses:
       "200":
         description: Proposal recorded for Human preview and confirmation (never applied automatically).
@@ -45,6 +45,8 @@ diagnose:
         $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
       "404":
         $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
       "502":
         $ref: "../components/agent-api-errors.yaml#/components/responses/BadGateway"
       "503":

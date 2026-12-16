@@ -3245,6 +3245,57 @@ func (e CrewAvailabilityStatus) Valid() bool {
 	}
 }
 
+// Defines values for CrewDiagnosisJobStage.
+const (
+	CrewDiagnosisStageAnalyzingModel     CrewDiagnosisJobStage = "analyzing_model"
+	CrewDiagnosisStageCollectingEvidence CrewDiagnosisJobStage = "collecting_evidence"
+	CrewDiagnosisStageRepairingProposal  CrewDiagnosisJobStage = "repairing_proposal"
+	CrewDiagnosisStageSavingSuggestion   CrewDiagnosisJobStage = "saving_suggestion"
+	CrewDiagnosisStageValidatingProposal CrewDiagnosisJobStage = "validating_proposal"
+)
+
+// Valid indicates whether the value is a known member of the CrewDiagnosisJobStage enum.
+func (e CrewDiagnosisJobStage) Valid() bool {
+	switch e {
+	case CrewDiagnosisStageAnalyzingModel:
+		return true
+	case CrewDiagnosisStageCollectingEvidence:
+		return true
+	case CrewDiagnosisStageRepairingProposal:
+		return true
+	case CrewDiagnosisStageSavingSuggestion:
+		return true
+	case CrewDiagnosisStageValidatingProposal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewDiagnosisJobStatus.
+const (
+	CrewDiagnosisJobStatusCancelled CrewDiagnosisJobStatus = "cancelled"
+	CrewDiagnosisJobStatusCompleted CrewDiagnosisJobStatus = "completed"
+	CrewDiagnosisJobStatusFailed    CrewDiagnosisJobStatus = "failed"
+	CrewDiagnosisJobStatusRunning   CrewDiagnosisJobStatus = "running"
+)
+
+// Valid indicates whether the value is a known member of the CrewDiagnosisJobStatus enum.
+func (e CrewDiagnosisJobStatus) Valid() bool {
+	switch e {
+	case CrewDiagnosisJobStatusCancelled:
+		return true
+	case CrewDiagnosisJobStatusCompleted:
+		return true
+	case CrewDiagnosisJobStatusFailed:
+		return true
+	case CrewDiagnosisJobStatusRunning:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for CrewDiagnosisVerdict.
 const (
 	CrewVerdictNeedsInput     CrewDiagnosisVerdict = "needs_input"
@@ -7047,6 +7098,18 @@ type AgentCreationMessageSegment struct {
 
 // AgentCreationMessageSegments Ordered text or Actor-reference segments for the first message created after approval. Copy one of these JSON shapes: {"type":"text","content":"..."} or {"type":"reference","content":"...","target":"actor_...","target_type":"agent"}. Every item needs its type discriminator; combined content must be non-blank and no longer than 50,000 Unicode characters.
 type AgentCreationMessageSegments = []AgentCreationMessageSegment
+
+// AgentCrewDiagnoseRequest defines model for AgentCrewDiagnoseRequest.
+type AgentCrewDiagnoseRequest struct {
+	// FocusAreas Optional structured life-domain areas selected for synchronous Agent API diagnosis.
+	FocusAreas  *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
+	FocusPrompt *string              `json:"focus_prompt,omitempty"`
+
+	// ReopenSuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ReopenSuggestionId *Id               `json:"reopen_suggestion_id,omitempty"`
+	TemplateLens       *CrewTemplateLens `json:"template_lens,omitempty"`
+	WindowDays         *int              `json:"window_days,omitempty"`
+}
 
 // AgentCurrentDocumentProjection Host-only canonical Markdown for the committed Revision. The Agent CLI must write these exact bytes to the active read-only latest Document projection and omit them from the model-visible Tool result.
 type AgentCurrentDocumentProjection struct {
@@ -11206,24 +11269,45 @@ type CrewBottleneck struct {
 	Summary        string   `json:"summary"`
 }
 
-// CrewDiagnoseRequest defines model for CrewDiagnoseRequest.
-type CrewDiagnoseRequest struct {
-	// FocusAreas Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these areas and forbids mutating untagged or unselected-area objects without scoring absent areas. Diagnosis still reads the owner's structured private workspace metadata (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional focus_prompt, recent feedback notes, and suppression reasons — never raw chat message bodies, attachments, personal wiki, or memory text) and sends it to the owner's configured Another Me model runtime (which may use an external model provider), retaining suggestion and model-call records server-side.
-	FocusAreas  *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
-	FocusPrompt *string              `json:"focus_prompt,omitempty"`
-
-	// ReopenSuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ReopenSuggestionId *Id               `json:"reopen_suggestion_id,omitempty"`
-	TemplateLens       *CrewTemplateLens `json:"template_lens,omitempty"`
-	WindowDays         *int              `json:"window_days,omitempty"`
-}
-
 // CrewDiagnoseResponse defines model for CrewDiagnoseResponse.
 type CrewDiagnoseResponse struct {
 	CrewStateVersion int64          `json:"crew_state_version"`
 	ModelUsed        *string        `json:"model_used,omitempty"`
 	Suggestion       CrewSuggestion `json:"suggestion"`
 }
+
+// CrewDiagnosisJob defines model for CrewDiagnosisJob.
+type CrewDiagnosisJob struct {
+	ErrorCode     *string              `json:"error_code,omitempty"`
+	ErrorMessage  *string              `json:"error_message,omitempty"`
+	EvidenceCount *int                 `json:"evidence_count,omitempty"`
+	FocusAreas    *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
+	HelperCount   *int                 `json:"helper_count,omitempty"`
+	JobId         string               `json:"job_id"`
+
+	// Stage Real-time execution stage reported by a tracked crew diagnosis job.
+	Stage CrewDiagnosisJobStage `json:"stage"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt Timestamp `json:"started_at"`
+
+	// Status Lifecycle status of an asynchronous or tracked per-owner crew diagnosis job.
+	Status CrewDiagnosisJobStatus `json:"status"`
+
+	// SuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SuggestionId *Id                 `json:"suggestion_id,omitempty"`
+	TemplateIds  *[]CrewTemplateKind `json:"template_ids,omitempty"`
+	TemplateLens CrewTemplateLens    `json:"template_lens"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// CrewDiagnosisJobStage Real-time execution stage reported by a tracked crew diagnosis job.
+type CrewDiagnosisJobStage string
+
+// CrewDiagnosisJobStatus Lifecycle status of an asynchronous or tracked per-owner crew diagnosis job.
+type CrewDiagnosisJobStatus string
 
 // CrewDiagnosisVerdict defines model for CrewDiagnosisVerdict.
 type CrewDiagnosisVerdict string
@@ -11444,6 +11528,7 @@ type CrewOverview struct {
 	AnotherMeRoomId   *Id                      `json:"another_me_room_id,omitempty"`
 	Availability      CrewAvailability         `json:"availability"`
 	CrewStateVersion  int64                    `json:"crew_state_version"`
+	DiagnosisJob      *CrewDiagnosisJob        `json:"diagnosis_job,omitempty"`
 	Groups            []CrewGroup              `json:"groups"`
 	Helpers           []CrewHelperSummary      `json:"helpers"`
 	Preferences       CrewPreferences          `json:"preferences"`
@@ -13864,7 +13949,7 @@ type RequestAgentSecureFormJSONRequestBody RequestAgentSecureFormJSONBody
 type SubmitAgentCreationApprovalRequestJSONRequestBody = AgentRoomCreationApprovalRequest
 
 // DiagnoseAgentCliCrewJSONRequestBody defines body for DiagnoseAgentCliCrew for application/json ContentType.
-type DiagnoseAgentCliCrewJSONRequestBody = CrewDiagnoseRequest
+type DiagnoseAgentCliCrewJSONRequestBody = AgentCrewDiagnoseRequest
 
 // DryRunAgentCliCrewJSONRequestBody defines body for DryRunAgentCliCrew for application/json ContentType.
 type DryRunAgentCliCrewJSONRequestBody = CrewDryRunRequest

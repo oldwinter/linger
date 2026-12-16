@@ -868,19 +868,25 @@ describe("CrewOrganizerDialog", () => {
       suggestion_id: "csug-1",
     });
 
-    // Re-check op-group and verify confirm -> apply carries both overrides and displays included member names
+    // Re-check op-group and verify confirm -> apply carries both overrides and displays included member chips
     fireEvent.click(groupCheckbox);
+    const previewMembers = screen
+      .getByTestId("crew-diff-list")
+      .querySelector('[data-crew-group-members="op-group"]')!;
     expect(
-      screen
-        .getByTestId("crew-diff-list")
-        .querySelector('[data-crew-group-members="op-group"]'),
-    ).toHaveTextContent("Includes helpers: Mina, Kai");
+      Array.from(
+        previewMembers.querySelectorAll('[data-crew-member-chip="op-group"]'),
+      ).map((chip) => chip.textContent),
+    ).toEqual(["Mina", "Kai"]);
     fireEvent.click(screen.getByTestId("crew-review-selected-button"));
+    const confirmMembers = screen
+      .getByTestId("crew-confirm-step")
+      .querySelector('[data-crew-confirm-group-members="op-group"]')!;
     expect(
-      screen
-        .getByTestId("crew-confirm-step")
-        .querySelector('[data-crew-confirm-group-members="op-group"]'),
-    ).toHaveTextContent("Includes helpers: Mina, Kai");
+      Array.from(
+        confirmMembers.querySelectorAll('[data-crew-member-chip="op-group"]'),
+      ).map((chip) => chip.textContent),
+    ).toEqual(["Mina", "Kai"]);
     expect(
       screen
         .getByTestId("crew-confirm-step")
@@ -1289,9 +1295,16 @@ describe("CrewOrganizerDialog", () => {
     expect(groupCheckbox).toBeDisabled();
     expect(groupCheckbox).not.toBeChecked();
     expect(diffList.textContent).not.toContain("actor_absent");
+    const absentMembers = diffList.querySelector(
+      '[data-crew-group-members="op-group-absent"]',
+    )!;
     expect(
-      diffList.querySelector('[data-crew-group-members="op-group-absent"]'),
-    ).toHaveTextContent("Includes helpers: Mina, Helper unavailable");
+      Array.from(
+        absentMembers.querySelectorAll(
+          '[data-crew-member-chip="op-group-absent"]',
+        ),
+      ).map((chip) => chip.textContent),
+    ).toEqual(["Mina", "Helper unavailable"]);
 
     // 2. Role with absent entry_agent_actor_id & handoff_to_actor_id starts blocked until both are swapped.
     const roleCheckbox = diffList.querySelector<HTMLInputElement>(

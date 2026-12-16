@@ -11,7 +11,8 @@ import { teamHubData } from "./http-client.js";
 import { invalidFlag } from "./input-issues.js";
 
 type Json = Record<string, unknown>;
-type CrewDiagnoseBody = CrewApiComponents["schemas"]["CrewDiagnoseRequest"];
+type CrewDiagnoseBody =
+  CrewApiComponents["schemas"]["AgentCrewDiagnoseRequest"];
 type CrewDryRunBody = CrewApiComponents["schemas"]["CrewDryRunRequest"];
 type CrewResolveBody = CrewApiComponents["schemas"]["CrewResolveRouteRequest"];
 type CrewTemplateLens = CrewApiComponents["schemas"]["CrewTemplateLens"];

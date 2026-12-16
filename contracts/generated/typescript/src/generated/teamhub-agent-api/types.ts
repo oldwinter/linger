@@ -8739,6 +8739,36 @@ export interface components {
       undone_at?: components["schemas"]["Timestamp"];
       review: components["schemas"]["CrewRevisionReview"];
     };
+    /**
+     * @description Lifecycle status of an asynchronous or tracked per-owner crew diagnosis job.
+     * @enum {string}
+     */
+    CrewDiagnosisJobStatus: "running" | "completed" | "failed" | "cancelled";
+    /**
+     * @description Real-time execution stage reported by a tracked crew diagnosis job.
+     * @enum {string}
+     */
+    CrewDiagnosisJobStage:
+      | "collecting_evidence"
+      | "analyzing_model"
+      | "validating_proposal"
+      | "repairing_proposal"
+      | "saving_suggestion";
+    CrewDiagnosisJob: {
+      job_id: string;
+      status: components["schemas"]["CrewDiagnosisJobStatus"];
+      stage: components["schemas"]["CrewDiagnosisJobStage"];
+      started_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      template_lens: components["schemas"]["CrewTemplateLens"];
+      template_ids?: components["schemas"]["CrewTemplateKind"][];
+      focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
+      helper_count?: number;
+      evidence_count?: number;
+      suggestion_id?: components["schemas"]["Id"];
+      error_code?: string;
+      error_message?: string;
+    };
     CrewOverview: {
       /** Format: int64 */
       crew_state_version: number;
@@ -8752,10 +8782,11 @@ export interface components {
       recent_suggestions: components["schemas"]["CrewSuggestion"][];
       recent_revisions: components["schemas"]["CrewRevisionSummary"][];
       another_me_room_id?: components["schemas"]["Id"];
+      diagnosis_job?: components["schemas"]["CrewDiagnosisJob"];
     };
-    CrewDiagnoseRequest: {
+    AgentCrewDiagnoseRequest: {
       template_lens?: components["schemas"]["CrewTemplateLens"];
-      /** @description Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these areas and forbids mutating untagged or unselected-area objects without scoring absent areas. Diagnosis still reads the owner's structured private workspace metadata (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional focus_prompt, recent feedback notes, and suppression reasons — never raw chat message bodies, attachments, personal wiki, or memory text) and sends it to the owner's configured Another Me model runtime (which may use an external model provider), retaining suggestion and model-call records server-side. */
+      /** @description Optional structured life-domain areas selected for synchronous Agent API diagnosis. */
       focus_areas?: components["schemas"]["CrewLifeWheelArea"][];
       focus_prompt?: string;
       window_days?: number;
@@ -15416,7 +15447,7 @@ export interface operations {
     };
     requestBody?: {
       content: {
-        "application/json": components["schemas"]["CrewDiagnoseRequest"];
+        "application/json": components["schemas"]["AgentCrewDiagnoseRequest"];
       };
     };
     responses: {
@@ -15433,6 +15464,7 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
     };

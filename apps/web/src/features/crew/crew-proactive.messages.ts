@@ -61,4 +61,24 @@ export const crewProactiveMessages = defineMessages("crewProactive", {
     "Not scanned: chat message text, attachments, personal Wiki text, and private memory text are not read for crew diagnosis.",
   dataScopeDetailModelRetention:
     "Model & records: diagnosis runs on your configured model, which may be processed by an external model service. Diagnosis records are kept by the system, and you can turn off proactive checks anytime in My Rules.",
+
+  // Floating background diagnosis status pill (Raycast-style non-blocking indicator)
+  backgroundPillRegion: "Crew analysis status",
+  backgroundPillRunning: "Organizing crew",
+  backgroundPillElapsed: "{seconds}s",
+  backgroundPillReady: "Crew suggestion ready · View",
+  backgroundPillFailed: "Crew check incomplete · View reason",
+  backgroundPillDismissAria: "Dismiss crew status notice",
+  backgroundPillMinimizedHint:
+    "Continuing in the background — click here anytime to check progress.",
+  backgroundPillStageCollecting:
+    "Step 1/3 · Gathering recent collaboration signals",
+  backgroundPillStageAnalyzing:
+    "Step 2/3 · Another Me is analyzing roles & groups",
+  backgroundPillStageRepairing:
+    "Step 2/3 · Refining plan to pass safety checks",
+  backgroundPillStageValidating:
+    "Step 3/3 · Verifying safety & building preview",
+  backgroundPillCountsTooltip:
+    "{stage} ({helpers} helpers, {evidence} signals)",
 });

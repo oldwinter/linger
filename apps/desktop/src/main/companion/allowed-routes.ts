@@ -13,6 +13,7 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["GET", "/v0/tenants/:/another-me"],
   ["GET", "/v0/tenants/:/crew/overview"],
   ["POST", "/v0/tenants/:/crew/diagnose"],
+  ["POST", "/v0/tenants/:/crew/diagnose/cancel"],
   ["POST", "/v0/tenants/:/crew/dry-run"],
   ["POST", "/v0/tenants/:/crew/suggestions/:/apply"],
   ["POST", "/v0/tenants/:/crew/suggestions/:/action"],

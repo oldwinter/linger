@@ -4370,6 +4370,13 @@ operations:
       - diagnose
     server_action: diagnose_crew
   - method: POST
+    path: /v0/tenants/{tenantId}/crew/diagnose/cancel
+    operation_id: cancelCrewDiagnosis
+    domain: crew
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Explicit cancellation of a background human UI crew diagnosis job.
+  - method: POST
     path: /v0/tenants/{tenantId}/crew/dry-run
     operation_id: dryRunCrewPlan
     domain: crew
