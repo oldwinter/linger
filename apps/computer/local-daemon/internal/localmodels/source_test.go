@@ -2352,7 +2352,7 @@ func TestModelSourceHotPathFileCacheHitAndInvalidation(t *testing.T) {
 		t.Fatalf("warm EnsureGatewayForModel: %v", err)
 	}
 	if ms.ManagedPiDirFor(runtimeModel) != piDir ||
-		!ms.SupportsByokReasoningEffortControl(runtimeModel) ||
+		!ms.SupportsByokReasoningEffortControl(runtimeModel, false) ||
 		!ms.SupportsByokNativeJSONSchema(runtimeModel, true) ||
 		ms.GatewayMode("pi") != "byok" {
 		t.Fatal("warm hot-path checks returned unexpected results")
@@ -2376,7 +2376,7 @@ func TestModelSourceHotPathFileCacheHitAndInvalidation(t *testing.T) {
 				if gotDir := ms.ManagedPiDirFor(runtimeModel); gotDir != piDir {
 					t.Errorf("ManagedPiDirFor = %q, want %q", gotDir, piDir)
 				}
-				if !ms.SupportsByokReasoningEffortControl(runtimeModel) {
+				if !ms.SupportsByokReasoningEffortControl(runtimeModel, false) {
 					t.Error("SupportsByokReasoningEffortControl = false, want true")
 				}
 				if !ms.SupportsByokNativeJSONSchema(runtimeModel, true) {

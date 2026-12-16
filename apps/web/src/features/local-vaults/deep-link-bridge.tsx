@@ -20,12 +20,30 @@ import {
 } from "./deep-link-store";
 import {
   consumePendingDesktopDeepLinks,
+  desktopLocalVaults,
   subscribeDesktopDeepLink,
 } from "./desktop-bridge";
 import { resolveSettingsSectionPath, type DesktopDeepLinkEvent } from "./types";
 
 export interface DeepLinkShellBridgeProps {
   readonly tenantId: string;
+}
+
+async function resolveVaultLabel(
+  event: Extract<DesktopDeepLinkEvent, { kind: "ask" }>,
+) {
+  if (!event.vaultId || !event.relativePath) return;
+  if (event.vaultLabel?.trim()) return event.vaultLabel.trim();
+  // Some Desktop bridges only forward the physical name after file validation.
+  // Use the mounted ID for display metadata, never the external URL's vault ref.
+  try {
+    const vaults = await desktopLocalVaults()?.list();
+    return vaults
+      ?.find((vault) => vault.vault_id === event.vaultId)
+      ?.label.trim();
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -141,9 +159,10 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
 
         case "ask": {
           // Security invariant: prefill composer ONLY, NEVER auto-send!
-          const roomId = event.agentRef
-            ? await resolveAgentDirectRoom(event.agentRef)
-            : undefined;
+          const [roomId, vaultLabel] = await Promise.all([
+            event.agentRef ? resolveAgentDirectRoom(event.agentRef) : undefined,
+            resolveVaultLabel(event),
+          ]);
           setPendingDeepLinkAsk({
             id: event.id,
             ...(roomId ? { roomId } : {}),
@@ -151,6 +170,7 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
             prompt: event.prompt ?? "",
             ...(event.vaultId ? { vaultId: event.vaultId } : {}),
             ...(event.vaultName ? { vaultName: event.vaultName } : {}),
+            ...(vaultLabel ? { vaultLabel } : {}),
             ...(event.relativePath ? { relativePath: event.relativePath } : {}),
             ...(event.isObsidianVault !== undefined
               ? { isObsidianVault: event.isObsidianVault }

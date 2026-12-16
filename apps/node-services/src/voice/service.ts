@@ -49,9 +49,15 @@ import {
 } from "./runtime-probe.js";
 import { sanitizeErrorForLog } from "./sanitize-error.js";
 
-export type VoiceWorker = "asr" | "recorder" | "live" | "bridge" | "companion";
+export type VoiceWorker =
+  | "asr"
+  | "recorder"
+  | "live"
+  | "openai-live"
+  | "bridge"
+  | "companion";
 /** Workers that run on a provider key; the Bridge and Companion need none. */
-const PROVIDER_WORKERS = ["asr", "recorder", "live"] as const;
+const PROVIDER_WORKERS = ["asr", "recorder", "live", "openai-live"] as const;
 const VOICE_WORKERS = [...PROVIDER_WORKERS, "bridge", "companion"] as const;
 // LiveKit drains for 2 s, then allows jobs 68 s to save their final media.
 export const VOICE_DRAIN_MS = 72_000;
@@ -144,13 +150,14 @@ export function resolveCompanionLocalLlmEnv(
 /**
  * Computes which voice workers should run and the sanitized provider env each
  * receives. Soniox or local speech turns on both ASR and recorder workers;
- * xAI turns on Live independently.
+ * Each cloud key starts only its own LiveKit dispatch target.
  */
 export function workerKeys(
   keys: ProviderKeys,
 ): Map<VoiceWorker, VoiceWorkerActivation> {
   const soniox = keys.soniox_api_key?.trim() ?? "";
   const xai = keys.xai_api_key?.trim() ?? "";
+  const openai = keys.openai_api_key?.trim() ?? "";
   const localAsrEnabled = keys.local_asr_enabled === true;
   const localAsrUrl = keys.local_asr_url?.trim() ?? "";
   const workers = new Map<VoiceWorker, VoiceWorkerActivation>();
@@ -158,6 +165,7 @@ export function workerKeys(
     const asrEnv: Record<string, string> = {
       SONIOX_API_KEY: soniox,
       XAI_API_KEY: "",
+      OPENAI_LIVE_API_KEY: "",
       VOICE_LOCAL_ASR_URL: localAsrUrl,
     };
     workers.set("asr", {
@@ -167,6 +175,7 @@ export function workerKeys(
     const recorderEnv: Record<string, string> = {
       SONIOX_API_KEY: soniox,
       XAI_API_KEY: "",
+      OPENAI_LIVE_API_KEY: "",
     };
     workers.set("recorder", {
       env: recorderEnv,
@@ -178,9 +187,16 @@ export function workerKeys(
       env: {
         SONIOX_API_KEY: soniox,
         XAI_API_KEY: xai,
+        OPENAI_LIVE_API_KEY: "",
         VOICE_LOCAL_ASR_URL: localAsrUrl,
       },
       digest: sha256Hex(JSON.stringify([xai, soniox, localAsrUrl])),
+    });
+  }
+  if (openai) {
+    workers.set("openai-live", {
+      env: { SONIOX_API_KEY: "", XAI_API_KEY: "", OPENAI_LIVE_API_KEY: openai },
+      digest: sha256Hex(openai),
     });
   }
   return workers;
@@ -262,12 +278,14 @@ async function fetchProviderKeys(
   const {
     soniox_api_key: soniox,
     xai_api_key: xai,
+    openai_api_key: openai,
     local_asr_enabled: localAsrEnabled,
     local_asr_url: localAsrUrl,
   } = body;
   if (
     (soniox !== undefined && typeof soniox !== "string") ||
     (xai !== undefined && typeof xai !== "string") ||
+    (openai !== undefined && typeof openai !== "string") ||
     (localAsrEnabled !== undefined && typeof localAsrEnabled !== "boolean") ||
     (localAsrUrl !== undefined && typeof localAsrUrl !== "string")
   )
@@ -277,6 +295,7 @@ async function fetchProviderKeys(
     keys: {
       ...(soniox ? { soniox_api_key: soniox } : {}),
       ...(xai ? { xai_api_key: xai } : {}),
+      ...(openai ? { openai_api_key: openai } : {}),
       ...(localAsrEnabled !== undefined
         ? { local_asr_enabled: localAsrEnabled }
         : {}),
@@ -556,6 +575,7 @@ export async function startVoiceService(options: {
                 : {}),
               SONIOX_API_KEY: "",
               XAI_API_KEY: "",
+              OPENAI_LIVE_API_KEY: "",
               ...localRelayEnv,
               ...activation.env,
               TEAMHUB_BASE_URL: config.teamHubBaseUrl,

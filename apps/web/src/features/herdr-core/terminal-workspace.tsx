@@ -672,8 +672,10 @@ export function TerminalWorkspace({
         className="flex min-w-0 shrink-0 flex-wrap items-center gap-1 border-b border-border py-1"
         data-testid="terminal-workspace-toolbar"
       >
-        {tool(PanelLeftIcon, t(list ? m.closePanel : m.backToList), () =>
-          setList((v) => !v),
+        {tool(
+          PanelLeftIcon,
+          t(list ? m.collapseTerminalList : m.backToList),
+          () => setList((v) => !v),
         )}
         {project ? (
           <Select

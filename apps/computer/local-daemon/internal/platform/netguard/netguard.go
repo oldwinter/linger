@@ -117,6 +117,14 @@ func FilterDialAddrs(ips []netip.Addr, requirePrivate bool) ([]netip.Addr, error
 	return allowed, nil
 }
 
+// PreferIPv4 orders IPv4 addresses ahead of IPv6 addresses while preserving the
+// resolver order within each family. On Windows, localhost resolves to ::1
+// before 127.0.0.1, so trying IPv4 first avoids the ~2s TCP RST stall against
+// IPv4-only local servers (Ollama, LM Studio, local proxies).
+func PreferIPv4(addrs []netip.Addr) []netip.Addr {
+	return netaddr.PreferIPv4(addrs)
+}
+
 // DialContext returns a net.Dialer.DialContext wrapper that resolves hostnames
 // and enforces ValidateDialAddr / FilterDialAddrs at connect time to prevent
 // DNS rebinding and SSRF.
@@ -161,7 +169,7 @@ func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Co
 			return nil, err
 		}
 		var lastErr error
-		for _, ip := range preferIPv4(allowed) {
+		for _, ip := range PreferIPv4(allowed) {
 			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
@@ -171,10 +179,6 @@ func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Co
 		return nil, lastErr
 	}
 	return airgap.WrapDialContext(baseDial, &networkactivity.Device, "model", "probe")
-}
-
-func preferIPv4(ips []netip.Addr) []netip.Addr {
-	return netaddr.PreferIPv4(ips)
 }
 
 // NewHTTPClient builds an outbound HTTP client with redirects disabled,

@@ -117,6 +117,7 @@ export type DesktopDeepLinkEvent =
       readonly prompt?: string;
       readonly vaultId?: string;
       readonly vaultName?: string;
+      readonly vaultLabel?: string;
       readonly relativePath?: string;
       readonly isObsidianVault?: boolean;
       readonly prefillOnly: true;
@@ -170,6 +171,7 @@ export interface DeepLinkAskPrefill {
   readonly prompt: string;
   readonly vaultId?: string;
   readonly vaultName?: string;
+  readonly vaultLabel?: string;
   readonly relativePath?: string;
   readonly isObsidianVault?: boolean;
   readonly prefillOnly: true;

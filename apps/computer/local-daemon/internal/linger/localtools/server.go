@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +18,21 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/uiruntime"
 )
+
+type responseHeartbeatKey struct{}
+
+// A runtime may close an idle HTTP connection before the Human notices a
+// pending request. JSON whitespace keeps one reply alive without exposing
+// intermediate results. Only the handler goroutine writes this response.
+func responseHeartbeat(w http.ResponseWriter) func() error {
+	return func() error {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := w.Write([]byte("\n")); err != nil {
+			return err
+		}
+		return http.NewResponseController(w).Flush()
+	}
+}
 
 type toolServer struct {
 	server    *http.Server
@@ -208,6 +224,9 @@ func (s *toolServer) handle(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		startedTool = true
+		if params.Name == "ui_exec" && s.timeout > unifiedToolTimeout {
+			ctx = context.WithValue(ctx, responseHeartbeatKey{}, responseHeartbeat(w))
+		}
 		var rawResult json.RawMessage
 		rawResult, err = s.call(ctx, params.Name, params.Arguments)
 		if err == nil && s.scrub != nil {
@@ -243,6 +262,18 @@ func (s *toolServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func wrapErrorCode(err error, code string) error {
+	return uiruntime.WithErrorCode(err, code)
+}
+
+func codedError(code, msg string) error {
+	return uiruntime.WithErrorCode(errors.New(code+": "+msg), code)
+}
+
+func codedErrorf(code, format string, args ...any) error {
+	return uiruntime.WithErrorCode(fmt.Errorf(code+": "+format, args...), code)
+}
+
 func toolError(err error, startedTool bool) json.RawMessage {
 	outcome := "failed"
 	switch {
@@ -254,6 +285,11 @@ func toolError(err error, startedTool bool) json.RawMessage {
 		outcome = "not_dispatched"
 	}
 	structured := map[string]string{"outcome": outcome, "error": err.Error()}
+	if code := uiruntime.ErrorCode(err); code != "" {
+		structured["code"] = code
+	} else if outcome == "not_dispatched" && errors.Is(err, errBrowserRouteHumanlike) {
+		structured["code"] = "COMPUTER_ROUTE_HUMANLIKE"
+	}
 	if errors.Is(err, uiruntime.ErrFrontWindowBlocked) {
 		structured["error_reason"] = "front_window_blocked"
 	}

@@ -1,10 +1,4 @@
-import {
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -16,7 +10,6 @@ import { setLanguage } from "@/i18n/language";
 
 import { DesktopUpdateEntry } from "./desktop-update-entry";
 import { desktopUpdateMessages } from "./desktop-update.messages";
-import { openDesktopUpdatePanel } from "./desktop-update-panel-trigger";
 import { MODULE_ACTIVITY_STORAGE_KEY } from "./release-unbox-model";
 
 const desktopWindow = window as { lingerDesktop?: Record<string, unknown> };
@@ -111,16 +104,19 @@ describe("DesktopUpdate idle Changelog fallback (#1572)", () => {
       info: {
         appVersion: "0.9.0",
         shellVersion: "0.9.0",
-        lastSeenChangelogVersion: "0.9.0",
+        completedUpdate: { version: "0.9.0", fromVersion: "0.8.9" },
       },
       changelog: SAMPLE_FEED,
       openDownloadPage,
     });
 
     render(<DesktopUpdateEntry />);
-    await waitFor(() => {
-      expect(openDesktopUpdatePanel()).toBe(true);
-    });
+    const toast = await screen.findByTestId("desktop-update-completed-toast");
+    fireEvent.click(
+      within(toast).getByRole("button", {
+        name: desktopUpdateMessages.viewReleaseNotes.source,
+      }),
+    );
 
     const dialog = await screen.findByRole("dialog", { name: "LingerX 0.9.0" });
     expect(
@@ -144,16 +140,19 @@ describe("DesktopUpdate idle Changelog fallback (#1572)", () => {
       info: {
         appVersion: "0.9.0",
         shellVersion: "0.9.0",
-        lastSeenChangelogVersion: "0.9.0",
+        completedUpdate: { version: "0.9.0", fromVersion: "0.8.9" },
       },
       changelog: null,
       openDownloadPage,
     });
 
     render(<DesktopUpdateEntry />);
-    await waitFor(() => {
-      expect(openDesktopUpdatePanel()).toBe(true);
-    });
+    const toast = await screen.findByTestId("desktop-update-completed-toast");
+    fireEvent.click(
+      within(toast).getByRole("button", {
+        name: desktopUpdateMessages.viewReleaseNotes.source,
+      }),
+    );
 
     const dialog = await screen.findByRole("dialog", { name: "LingerX 0.9.0" });
     expect(

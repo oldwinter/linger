@@ -51,6 +51,15 @@ export type CrewFeedbackResponse =
   components["schemas"]["CrewFeedbackResponse"];
 export type CrewDiagnoseResponse =
   components["schemas"]["CrewDiagnoseResponse"];
+export type CrewDiagnosisJobStatus =
+  components["schemas"]["CrewDiagnosisJobStatus"];
+export type CrewDiagnosisJobStage =
+  components["schemas"]["CrewDiagnosisJobStage"];
+export type CrewDiagnosisJob = components["schemas"]["CrewDiagnosisJob"];
+export type CrewDiagnoseAcceptedResponse =
+  components["schemas"]["CrewDiagnoseAcceptedResponse"];
+export type CrewDiagnoseCancelResponse =
+  components["schemas"]["CrewDiagnoseCancelResponse"];
 
 export const CREW_TEMPLATE_KINDS: readonly CrewTemplateKind[] = [
   "by_purpose",
@@ -116,6 +125,8 @@ export type CrewErrorKind =
   | "model_unconfigured"
   | "computer_offline"
   | "runtime_unavailable"
+  | "diagnosis_timeout"
+  | "diagnosis_cancelled"
   | "conflict"
   | "unauthorized"
   | "network"
@@ -390,6 +401,25 @@ export function canEditOperationHandoffMode(
   return (
     operation.kind === "set_scenario_role" &&
     Boolean(operation.payload.handoff_mode)
+  );
+}
+
+const supportedOperationKinds = new Set<CrewProposedOperation["kind"]>([
+  "upsert_group",
+  "assign_group_member",
+  "remove_group_member",
+  "upsert_scenario",
+  "set_scenario_role",
+  "remove_scenario_role",
+]);
+
+/** Only show operations this client can describe, rehearse and confirm. */
+export function supportedCrewOperations(
+  operations: CrewSuggestion["operations"] | undefined,
+): CrewProposedOperation[] {
+  if (!Array.isArray(operations)) return [];
+  return operations.filter(
+    (op) => op?.payload && supportedOperationKinds.has(op.kind),
   );
 }
 
@@ -754,8 +784,8 @@ export function findPendingReviewRevision(
   return revisions.find(
     (rev) =>
       !rev.undone_at &&
-      rev.review.readiness === "ready" &&
-      rev.review.feedback.length === 0,
+      rev.review?.readiness === "ready" &&
+      rev.review.feedback?.length === 0,
   );
 }
 
@@ -792,13 +822,11 @@ export function resolveProactiveCrewBanner({
   if (quietActive) return null;
   if (!overview) return null;
 
-  if (overview.preferences.proactive_enabled === false) {
+  if (overview.preferences?.proactive_enabled === false) {
     return null;
   }
-  if (
-    overview.preferences.snoozed_until &&
-    Date.parse(overview.preferences.snoozed_until) > Date.now()
-  ) {
+  const snoozedUntil = overview.preferences?.snoozed_until;
+  if (snoozedUntil && Date.parse(snoozedUntil) > Date.now()) {
     return null;
   }
 

@@ -276,7 +276,10 @@ func TestOptionalPacksDirectoryPriorityAndExistence(t *testing.T) {
 }
 
 func TestInstalledDiscoversWindowsWebInstallerExtensionsDirectory(t *testing.T) {
-	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	installDir := filepath.Join(base, "Programs", "LingerX")
 	resourcesRoot := filepath.Join(installDir, "resources")
 	toolsDir := filepath.Join(resourcesRoot, "cli", "computer-tools")

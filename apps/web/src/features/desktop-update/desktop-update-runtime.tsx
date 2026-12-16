@@ -4,6 +4,7 @@ import {
   AlertCircleIcon,
   ArrowDown02Icon,
   ArrowUp02Icon,
+  Cancel01Icon,
   GiftIcon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -19,18 +20,20 @@ import { createPortal } from "react-dom";
 import { useInRouterContext, useLocation, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
-import type {
-  DeferredBackgroundUpgradeState,
-  DesktopChangelogEntry,
-  DesktopChangelogFeed,
-  DesktopShellUpdateHost,
-  DesktopUpdateGuardReport,
-  DesktopUpdateProgress,
-  DesktopUpdateState,
-  DesktopVersionInfo,
+import {
+  type DeferredBackgroundUpgradeState,
+  type DesktopChangelogEntry,
+  type DesktopChangelogFeed,
+  type DesktopShellUpdateHost,
+  type DesktopUpdateGuardReport,
+  type DesktopUpdateProgress,
+  type DesktopUpdateState,
+  type DesktopVersionInfo,
+  normalizeVersion as normalizeVersionString,
 } from "@/features/auth/desktop-update";
 import { useTranslation } from "@/i18n/use-translation";
 
+import type { DesktopUpdateOrbKind } from "./desktop-update-orb";
 import {
   registerDesktopUpdatePanelOpener,
   registerDesktopWhatsNewOpener,
@@ -46,6 +49,7 @@ import {
   recordModuleVisit,
   resolveUnseenUpgradeRange,
 } from "./release-unbox-model";
+import { useManualUpdateCheck } from "./use-manual-update-check";
 
 const LazyDesktopUpdateSheet = lazy(() =>
   import("./desktop-update-sheet").then((mod) => ({
@@ -83,6 +87,8 @@ function RouterActivityAndNavBridge({
 
 const ORB_RADIUS = 13.2;
 const ORB_CIRCUMFERENCE = 2 * Math.PI * ORB_RADIUS;
+const COMPLETED_TOAST_AUTO_DISMISS_MS = 8_000;
+const UP_TO_DATE_TOAST_AUTO_DISMISS_MS = 4_000;
 
 function readDesktopHost(): DesktopShellUpdateHost | undefined {
   return typeof window === "undefined"
@@ -91,7 +97,7 @@ function readDesktopHost(): DesktopShellUpdateHost | undefined {
 }
 
 function normalizeVersion(version: unknown): string {
-  return typeof version === "string" ? version.trim().replace(/^v/i, "") : "";
+  return typeof version === "string" ? normalizeVersionString(version) : "";
 }
 
 function computeProgressPercent(
@@ -110,7 +116,6 @@ function computeProgressPercent(
   if (!Number.isFinite(raw)) return null;
   return Math.max(0, Math.min(100, raw));
 }
-
 function findReleaseEntry(
   feed: DesktopChangelogFeed | null | undefined,
   version: unknown,
@@ -165,7 +170,97 @@ function findFallbackReleaseEntry(
 }
 
 /**
- * Lazy-loaded v11 desktop update controller. Renders the 28×28 porcelain orb
+ * Portaled top-center porcelain status capsule with independent hover/focus
+ * pause flags. Unmounting the component resets both flags cleanly.
+ */
+function UpdateStatusToast({
+  actionLabel,
+  autoDismissMs,
+  closeLabel,
+  label,
+  onAction,
+  onDismiss,
+  testId,
+}: {
+  readonly actionLabel?: string;
+  readonly autoDismissMs: number;
+  readonly closeLabel: string;
+  readonly label: string;
+  readonly onAction?: () => void;
+  readonly onDismiss: () => void;
+  readonly testId: string;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [pageVisible, setPageVisible] = useState(
+    () =>
+      typeof document === "undefined" || document.visibilityState === "visible",
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const syncVisibility = () => {
+      setPageVisible(document.visibilityState === "visible");
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (hovered || focused || !pageVisible) return;
+    const timer = window.setTimeout(onDismiss, autoDismissMs);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [autoDismissMs, focused, hovered, onDismiss, pageVisible]);
+
+  const toastNode = (
+    <div
+      className="linger-upd-toast"
+      data-testid={testId}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) {
+          setFocused(false);
+        }
+      }}
+      onFocus={() => setFocused(true)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      role="status"
+    >
+      <span aria-hidden="true" className="linger-upd-toast-dot" />
+      <span className="linger-upd-toast-label">{label}</span>
+      {actionLabel && onAction ? (
+        <button
+          className="linger-upd-toast-action"
+          onClick={onAction}
+          type="button"
+        >
+          {actionLabel}
+        </button>
+      ) : null}
+      <button
+        aria-label={closeLabel}
+        className="linger-upd-toast-close"
+        data-voice-close
+        onClick={onDismiss}
+        type="button"
+      >
+        <Icon icon={Cancel01Icon} size={11} />
+      </button>
+    </div>
+  );
+
+  return typeof document !== "undefined"
+    ? createPortal(toastNode, document.body)
+    : toastNode;
+}
+
+/**
+ * Lazy-loaded v12 desktop update controller. Renders the 28×28 porcelain orb
  * above the bottom-left avatar only when an update is downloading, ready,
  * available, waiting, installing, failed during download/install, or rolled
  * back (never for background/manual check failures where no update is known),
@@ -186,6 +281,12 @@ export function DesktopUpdateRuntime() {
     useState<DesktopUpdateGuardReport | null>(null);
   const [open, setOpen] = useState(false);
   const [openCount, setOpenCount] = useState(0);
+  const [dismissedCompletedVersion, setDismissedCompletedVersion] = useState<
+    string | null
+  >(null);
+  const [justUpdatedVersion, setJustUpdatedVersion] = useState<string | null>(
+    null,
+  );
   const [changelogResult, setChangelogResult] = useState<{
     readonly key: string;
     readonly attempt: number;
@@ -211,6 +312,58 @@ export function DesktopUpdateRuntime() {
       routerNavigateRef.current = fn;
     },
     [],
+  );
+
+  const stateRef = useRef<DesktopUpdateState | undefined>(undefined);
+  const currentVersionRef = useRef(host?.version ?? "");
+  const rollbackNoticeRef =
+    useRef<DesktopVersionInfo["rollbackNotice"]>(undefined);
+
+  const currentVersion =
+    typeof guardReport?.currentVersion === "string" &&
+    guardReport.currentVersion.trim()
+      ? guardReport.currentVersion
+      : typeof info?.appVersion === "string"
+        ? info.appVersion
+        : typeof host?.version === "string"
+          ? host.version
+          : "";
+  const rollbackNotice = info?.rollbackNotice;
+  const completedUpdate = info?.completedUpdate;
+
+  useEffect(() => {
+    currentVersionRef.current = currentVersion;
+  }, [currentVersion]);
+
+  useEffect(() => {
+    rollbackNoticeRef.current = rollbackNotice;
+  }, [rollbackNotice]);
+
+  const activeCompletedUpdate =
+    completedUpdate &&
+    info?.lastSeenChangelogVersion !== completedUpdate.version &&
+    dismissedCompletedVersion !== completedUpdate.version
+      ? completedUpdate
+      : undefined;
+
+  const acknowledgeCompletedUpdate = useCallback(
+    (version: string) => {
+      setDismissedCompletedVersion(version);
+      setInfo((prev) =>
+        prev
+          ? {
+              ...prev,
+              lastSeenChangelogVersion: version,
+              completedUpdate:
+                prev.completedUpdate?.version === version
+                  ? undefined
+                  : prev.completedUpdate,
+            }
+          : prev,
+      );
+      void api?.markChangelogSeen?.(version).catch(() => undefined);
+    },
+    [api],
   );
 
   const openPanel = useCallback(() => {
@@ -267,6 +420,31 @@ export function DesktopUpdateRuntime() {
     return () => window.removeEventListener("popstate", onPopState);
   }, [inRouter]);
 
+  const handleBeforeManualCheck = useCallback(() => {
+    if (activeCompletedUpdate) {
+      acknowledgeCompletedUpdate(activeCompletedUpdate.version);
+    }
+  }, [acknowledgeCompletedUpdate, activeCompletedUpdate]);
+
+  const {
+    upToDateToast,
+    dismissUpToDateToast,
+    handleStateChange,
+    triggerMenuAction,
+  } = useManualUpdateCheck({
+    api,
+    stateRef,
+    currentVersionRef,
+    rollbackNoticeRef,
+    onBeforeManualCheck: handleBeforeManualCheck,
+    onOpenPanel: openPanel,
+  });
+
+  const openPanelAndClearToast = useCallback(() => {
+    dismissUpToDateToast();
+    openPanel();
+  }, [dismissUpToDateToast, openPanel]);
+
   useEffect(() => {
     if (!api) return;
     let active = true;
@@ -274,7 +452,10 @@ export function DesktopUpdateRuntime() {
       void api
         .getInfo?.()
         .then((next) => {
-          if (active && next) setInfo(next);
+          if (!active || !next) return;
+          setInfo(next);
+          if (next.appVersion) currentVersionRef.current = next.appVersion;
+          rollbackNoticeRef.current = next.rollbackNotice;
         })
         .catch(() => undefined);
       void api
@@ -287,16 +468,20 @@ export function DesktopUpdateRuntime() {
     void api
       .getState()
       .then((next) => {
-        if (active && next && typeof next === "object") setState(next);
+        if (!active || !next || typeof next !== "object") return;
+        stateRef.current = next;
+        setState(next);
       })
       .catch(() => undefined);
     refreshInfo();
     const off = api.onState((next) => {
       if (!active || !next || typeof next !== "object") return;
+      stateRef.current = next;
       setState(next);
       if (next.kind === "idle" || next.kind === "failed") {
         refreshInfo();
       }
+      handleStateChange(next);
     });
     if (api.getDeferredBackgroundUpgrade) {
       void api
@@ -323,32 +508,21 @@ export function DesktopUpdateRuntime() {
       off();
       offDeferred?.();
     };
-  }, [api]);
+  }, [api, handleStateChange]);
 
   useEffect(() => {
     if (!api) return;
-    const offUpdate = registerDesktopUpdatePanelOpener(openPanel);
+    const offUpdate = registerDesktopUpdatePanelOpener(triggerMenuAction);
     const offWhatsNew = registerDesktopWhatsNewOpener(openWhatsNewReplay);
     return () => {
       offUpdate();
       offWhatsNew();
     };
-  }, [api, openPanel, openWhatsNewReplay]);
-
-  const currentVersion =
-    typeof guardReport?.currentVersion === "string" &&
-    guardReport.currentVersion.trim()
-      ? guardReport.currentVersion
-      : typeof info?.appVersion === "string"
-        ? info.appVersion
-        : typeof host?.version === "string"
-          ? host.version
-          : "";
-  const rollbackNotice = info?.rollbackNotice;
+  }, [api, openWhatsNewReplay, triggerMenuAction]);
 
   const isCheckFailed = state?.kind === "failed" && state.phase === "check";
 
-  const orbKind = useMemo(() => {
+  const orbKind = useMemo<DesktopUpdateOrbKind | null>(() => {
     if (state) {
       if (
         state.kind === "installing" ||
@@ -625,7 +799,10 @@ export function DesktopUpdateRuntime() {
   );
   const changelog = changelogResult?.feed ?? null;
 
-  const handleClose = useCallback(() => setOpen(false), []);
+  const handleClose = useCallback(() => {
+    setOpen(false);
+    setJustUpdatedVersion(null);
+  }, []);
   const handleInstall = useCallback(() => {
     void api?.install().catch(() => undefined);
   }, [api]);
@@ -666,6 +843,7 @@ export function DesktopUpdateRuntime() {
     [api],
   );
   const handleCheck = useCallback(() => {
+    setJustUpdatedVersion(null);
     void api?.check().catch(() => undefined);
   }, [api]);
   const handleDismissRollback = useCallback(() => {
@@ -684,6 +862,20 @@ export function DesktopUpdateRuntime() {
     setConfirmForceSwitch(false);
     void api?.forceSwitchBackgroundEngine?.().catch(() => undefined);
   }, [api]);
+  const handleOpenCompletedNotes = useCallback(() => {
+    if (!activeCompletedUpdate) return;
+    setJustUpdatedVersion(activeCompletedUpdate.version);
+    acknowledgeCompletedUpdate(activeCompletedUpdate.version);
+    openPanelAndClearToast();
+  }, [
+    acknowledgeCompletedUpdate,
+    activeCompletedUpdate,
+    openPanelAndClearToast,
+  ]);
+  const handleDismissCompletedToast = useCallback(() => {
+    if (!activeCompletedUpdate) return;
+    acknowledgeCompletedUpdate(activeCompletedUpdate.version);
+  }, [acknowledgeCompletedUpdate, activeCompletedUpdate]);
 
   const changelogEntry = useMemo(
     () => findReleaseEntry(changelog, targetVersion),
@@ -704,10 +896,22 @@ export function DesktopUpdateRuntime() {
     deferredUpgrade && deferredUpgrade.phase !== "idle",
   );
   const showGiftOrb = !orbKind && hasUnseenHighlights;
+  const showCompletedToast = Boolean(
+    activeCompletedUpdate && !orbKind && !open,
+  );
+  const showUpToDateToast = Boolean(
+    upToDateToast && !showCompletedToast && !orbKind && !open,
+  );
 
   if (
     !api ||
-    (!orbKind && !open && !showGiftOrb && !giftCardOpen && !showDeferredStrip)
+    (!orbKind &&
+      !open &&
+      !showCompletedToast &&
+      !showUpToDateToast &&
+      !showGiftOrb &&
+      !giftCardOpen &&
+      !showDeferredStrip)
   ) {
     return inRouter ? (
       <RouterActivityAndNavBridge onNavigateReady={handleRouterNavigateReady} />
@@ -716,7 +920,6 @@ export function DesktopUpdateRuntime() {
 
   const dlProgress = state?.kind === "downloading" ? state.progress : undefined;
   const pct = computeProgressPercent(dlProgress);
-
   const isDownloading = orbKind === "downloading";
   const isInstalling = orbKind === "installing";
   const showRing = isDownloading || isInstalling;
@@ -726,30 +929,39 @@ export function DesktopUpdateRuntime() {
       ? ORB_CIRCUMFERENCE * (1 - pct / 100)
       : ORB_CIRCUMFERENCE * 0.72;
   const isErrorTone = orbKind === "rollback" || orbKind === "failed";
+  const normalizedTargetVersion = normalizeVersion(targetVersion);
 
   const tooltip = (() => {
     switch (orbKind) {
+      case "ready":
+        return t(m.tooltipReady, { version: normalizedTargetVersion });
       case "downloading":
         return pct !== null
           ? t(m.tooltipDownloadingPercent, {
-              version: targetVersion,
+              version: normalizedTargetVersion,
               percent: pct,
             })
-          : t(m.tooltipDownloading, { version: targetVersion });
+          : t(m.tooltipDownloading, { version: normalizedTargetVersion });
       case "waiting":
-        return t(m.tooltipWaiting, { version: targetVersion });
+        return t(m.tooltipWaiting, { version: normalizedTargetVersion });
       case "installing":
-        return t(m.tooltipInstalling, { version: targetVersion });
+        return t(m.tooltipInstalling, { version: normalizedTargetVersion });
       case "rollback":
         return t(m.tooltipRollback);
       case "failed":
         return state?.kind === "failed" && state.version
-          ? t(m.tooltipFailedVersion, { version: state.version })
+          ? t(m.tooltipFailedVersion, {
+              version: normalizeVersion(state.version),
+            })
           : t(m.tooltipFailed);
       default:
-        return t(m.tooltipAvailable, { version: targetVersion });
+        return t(m.tooltipAvailable, { version: normalizedTargetVersion });
     }
   })();
+
+  const upToDateVersion = normalizeVersion(
+    upToDateToast?.version || currentVersion,
+  );
 
   return (
     <>
@@ -768,7 +980,7 @@ export function DesktopUpdateRuntime() {
           data-testid="desktop-update-orb"
           onClick={() => {
             if (open) setOpen(false);
-            else openPanel();
+            else openPanelAndClearToast();
           }}
           type="button"
         >
@@ -849,6 +1061,36 @@ export function DesktopUpdateRuntime() {
             {t(m.giftOrbTooltip, { version: currentVersion })}
           </span>
         </button>
+      ) : null}
+
+      {showCompletedToast && activeCompletedUpdate ? (
+        <UpdateStatusToast
+          actionLabel={t(m.viewReleaseNotes)}
+          autoDismissMs={COMPLETED_TOAST_AUTO_DISMISS_MS}
+          closeLabel={t(m.dismissNotice)}
+          key={`completed-${activeCompletedUpdate.version}`}
+          label={t(m.completedToast, {
+            version: normalizeVersion(activeCompletedUpdate.version),
+          })}
+          onAction={handleOpenCompletedNotes}
+          onDismiss={handleDismissCompletedToast}
+          testId="desktop-update-completed-toast"
+        />
+      ) : null}
+
+      {showUpToDateToast && upToDateToast ? (
+        <UpdateStatusToast
+          autoDismissMs={UP_TO_DATE_TOAST_AUTO_DISMISS_MS}
+          closeLabel={t(m.dismissNotice)}
+          key={`uptodate-${upToDateToast.id}`}
+          label={
+            upToDateVersion
+              ? t(m.upToDateToast, { version: upToDateVersion })
+              : t(m.subUpToDate)
+          }
+          onDismiss={dismissUpToDateToast}
+          testId="desktop-update-uptodate-toast"
+        />
       ) : null}
 
       {giftCardOpen ? (
@@ -1006,6 +1248,11 @@ export function DesktopUpdateRuntime() {
             changelogLoading={changelogLoading}
             currentVersion={currentVersion}
             fallbackChangelogEntry={fallbackChangelogEntry}
+            justUpdated={
+              Boolean(justUpdatedVersion) &&
+              normalizeVersion(justUpdatedVersion ?? "") ===
+                normalizeVersion(currentVersion)
+            }
             onCancelDownload={handleCancelDownload}
             onCancelWait={handleCancelWait}
             onCheck={handleCheck}

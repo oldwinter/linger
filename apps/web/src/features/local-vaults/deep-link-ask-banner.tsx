@@ -4,6 +4,7 @@ import {
   File01Icon,
   LinkSquare01Icon,
   Shield01Icon,
+  Tick02Icon,
 } from "@hugeicons/core-free-icons";
 
 import { Button } from "@/components/ui/button";
@@ -58,6 +59,8 @@ export function DeepLinkAskBanner({
   if (pendingAsk.roomId && roomId && pendingAsk.roomId !== roomId) return null;
 
   const formattedDraft = formatDeepLinkDraft(pendingAsk).trim();
+  const vaultDisplayName =
+    pendingAsk.vaultLabel?.trim() || pendingAsk.vaultName;
   const noticeText =
     autoFillSkippedReason === "existing_draft"
       ? t(m.deepLinkDraftPreserved)
@@ -84,7 +87,10 @@ export function DeepLinkAskBanner({
             <div className="flex flex-wrap items-center gap-1.5 font-medium">
               <span>{t(m.deepLinkPrefillTitle)}</span>
               <span className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
-                <Icon icon={LinkSquare01Icon} size={10} />
+                <Icon
+                  icon={autoFillSkippedReason ? LinkSquare01Icon : Tick02Icon}
+                  size={10}
+                />
                 {t(m.deepLinkPrefillBadge)}
               </span>
             </div>
@@ -103,7 +109,7 @@ export function DeepLinkAskBanner({
                 <span>{t(m.deepLinkAutoSendBlocked)}</span>
               </p>
             ) : null}
-            {pendingAsk.vaultName && pendingAsk.relativePath ? (
+            {vaultDisplayName && pendingAsk.relativePath ? (
               <p
                 className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-foreground"
                 data-deep-link-verified-file="true"
@@ -111,7 +117,7 @@ export function DeepLinkAskBanner({
                 <Icon icon={File01Icon} size={12} />
                 <span className="truncate">
                   {t(m.deepLinkFileVerified, {
-                    vault: pendingAsk.vaultName,
+                    vault: vaultDisplayName,
                     path: pendingAsk.relativePath,
                   })}
                 </span>
@@ -145,7 +151,7 @@ export function DeepLinkAskBanner({
               {t(m.deepLinkAppendDraft)}
             </Button>
           ) : null}
-          {onApplyToDraft ? (
+          {autoFillSkippedReason && onApplyToDraft ? (
             <Button
               className="h-7 px-2 text-[11px]"
               data-deep-link-apply-draft="true"

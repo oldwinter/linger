@@ -103,6 +103,9 @@ const (
 	// DeliveryGone indicates the device token is permanently invalid and the
 	// caller should evict its stored grant.
 	DeliveryGone
+	// DeliveryRefused indicates the upstream push provider refused the alert
+	// before delivery, so retryable verification alerts can safely retry.
+	DeliveryRefused
 )
 
 // ErrBackendNotConfigured indicates the Push Service has no credentials
@@ -199,9 +202,23 @@ var alerts = map[string]struct {
 		"en":    "A coding terminal is waiting for input",
 		"zh-CN": "\u6709\u7f16\u7801\u7ec8\u7aef\u6b63\u5728\u7b49\u5f85\u4f60\u7684\u8f93\u5165",
 	}},
+	"verification": {"time-sensitive", map[string]string{
+		"en":    "Your task is paused. Tap to return to the chat.",
+		"zh-CN": "\u4efb\u52a1\u5df2\u6682\u505c\u3002\u70b9\u6309\u8fd4\u56de\u539f\u804a\u5929\u3002",
+	}},
 }
 
 const alertTitle = "Linger"
+
+func alertTitleForKind(kind, language string) string {
+	if kind != "verification" {
+		return alertTitle
+	}
+	if language == "zh-CN" {
+		return "\u8bf7\u63a5\u7ba1\u7f51\u9875\u5b8c\u6210\u9a8c\u8bc1"
+	}
+	return "Take over the web page to verify"
+}
 
 var liveActivityStartBodies = map[string]string{
 	"en":    "Linger agents are active on your Mac",
@@ -815,13 +832,12 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "RATE_LIMITED")
 		return
 	}
-
 	var msg Alert
 	if isLiveActivity {
 		title := ""
 		body := ""
 		if liveActivity.Event == LiveActivityEventStart {
-			title = alertTitle
+			title = alertTitleForKind(KindLiveActivity, grant.Language)
 			body = liveActivityStartAlertBody(grant.Language)
 		}
 		msg = Alert{
@@ -843,7 +859,7 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 		}
 		msg = Alert{
 			Token: target,
-			Title: alertTitle,
+			Title: alertTitleForKind(request.Kind, grant.Language),
 			Body:  alertBody(request.Kind, grant.Language),
 			Kind:  request.Kind,
 			Level: alert.level,
@@ -858,6 +874,13 @@ func (s *Service) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "BACKEND_NOT_CONFIGURED")
 	case err != nil:
 		s.options.Logger.Warn("push.delivery_failed", "provider", provider, "error", err)
+		// A missing receipt can follow delivery. Only a known refusal
+		// or a failed dial is safe for the verification sender to retry.
+		var op *net.OpError
+		if request.Kind == "verification" && (status == DeliveryRefused || (errors.As(err, &op) && op.Op == "dial")) {
+			writeError(w, http.StatusServiceUnavailable, "DELIVERY_FAILED")
+			return
+		}
 		writeError(w, http.StatusBadGateway, "DELIVERY_FAILED")
 	case status == DeliveryGone:
 		writeError(w, http.StatusGone, "DEVICE_NOT_REGISTERED")
@@ -899,12 +922,17 @@ func (b *expoBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, e
 	// One notification per Room and kind: a new one replaces the last on
 	// iOS (collapseId) and Android (tag), and a Room's alerts group together.
 	room := msg.Data["kind"] + ":" + msg.Data["room_id"]
-	payload, err := json.Marshal([]map[string]any{{
+	message := map[string]any{
 		"to": msg.Token, "title": msg.Title, "body": msg.Body, "data": msg.Data,
 		"sound": "default", "priority": "high",
 		"collapseId": room, "tag": room, "threadId": msg.Data["room_id"],
 		"interruptionLevel": msg.Level,
-	}})
+	}
+	if msg.Data["kind"] == "verification" {
+		// Do not let a provider queue the alert beyond the maximum page wait.
+		message["ttl"] = int((12 * time.Hour).Seconds())
+	}
+	payload, err := json.Marshal([]map[string]any{message})
 	if err != nil {
 		return DeliveryOK, err
 	}
@@ -922,6 +950,9 @@ func (b *expoBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, e
 		return DeliveryOK, fmt.Errorf("expo request failed: %w", unwrapURLError(err))
 	}
 	defer response.Body.Close()
+	if response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != http.StatusRequestTimeout {
+		return DeliveryRefused, fmt.Errorf("expo answered %d", response.StatusCode)
+	}
 	var result struct {
 		Data []struct {
 			Status  string `json:"status"`
@@ -940,7 +971,10 @@ func (b *expoBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, e
 		if result.Data[0].Details.Error == "DeviceNotRegistered" {
 			return DeliveryGone, nil
 		}
-		return DeliveryOK, fmt.Errorf("expo refused the alert: %s", sanitizeReason(result.Data[0].Details.Error))
+		return DeliveryRefused, fmt.Errorf("expo refused the alert: %s", sanitizeReason(result.Data[0].Details.Error))
+	}
+	if result.Data[0].Status != "ok" {
+		return DeliveryOK, errors.New("expo returned an unknown receipt")
 	}
 	return DeliveryOK, nil
 }

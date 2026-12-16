@@ -432,15 +432,28 @@ export function MessageTimeline({
   const {
     entries: voiceLiveEntries,
     hasLeadingReplies: hasLeadingLiveReplies,
-  } = useMemo(
-    () =>
-      buildVoiceLiveTimelineEntries({
+    repliesBefore,
+  } = useMemo(() => {
+    const repliesBefore = new Map<string, VoiceLiveReply[]>();
+    const tail: VoiceLiveReply[] = [];
+    for (const reply of safeVoiceLiveReplies) {
+      const id = reply.beforeMessageId;
+      if (!id) tail.push(reply);
+      else {
+        const group = repliesBefore.get(id);
+        if (group) group.push(reply);
+        else repliesBefore.set(id, [reply]);
+      }
+    }
+    return {
+      repliesBefore,
+      ...buildVoiceLiveTimelineEntries({
         draft: voiceLiveDraft,
         pendingTurnIds,
-        replies: safeVoiceLiveReplies,
+        replies: tail,
       }),
-    [pendingTurnIds, safeVoiceLiveReplies, voiceLiveDraft],
-  );
+    };
+  }, [pendingTurnIds, safeVoiceLiveReplies, voiceLiveDraft]);
   const anchoredTerminalRuns = useMemo(() => {
     if (terminalRunNotices.length === 0) {
       return anchorTerminalRunNotices<AgentRunStatusView>({
@@ -557,6 +570,21 @@ export function MessageTimeline({
     }),
     [avatarStatusStore, onOpenActivityLog, onOpenProfile],
   );
+  const renderReplies = (
+    replies: readonly VoiceLiveReply[] | undefined,
+    previousAuthor?: string,
+  ) =>
+    replies?.map((reply, index) => (
+      <VoiceLiveReplyRow
+        key={reply.id}
+        hasReply={hasReplyAction}
+        reply={reply}
+        startsGroup={
+          (index ? replies[index - 1]!.actor.id : previousAuthor) !==
+          reply.actor.id
+        }
+      />
+    ));
   const renderMessageDividers = (
     message: TeamHubMessage,
     index: number,
@@ -605,6 +633,9 @@ export function MessageTimeline({
     options?: { forceShowAuthor?: boolean; startsConversation?: boolean },
   ) => {
     const previous = candidateMessages[index - 1];
+    const before = repliesBefore.get(message.id);
+    const previousAuthor =
+      previous && !isRoomNotice(previous) ? previous.author.id : undefined;
     return (
       <MessageRow
         entering={
@@ -614,8 +645,7 @@ export function MessageTimeline({
         showAuthor={
           options?.forceShowAuthor ||
           Boolean(options?.startsConversation) ||
-          previous?.author.id !== message.author.id ||
-          isRoomNotice(previous)
+          (before?.at(-1)?.actor.id ?? previousAuthor) !== message.author.id
         }
         actorDisplayNames={actorDisplayNames}
         authorComputerIdentity={agentComputerByActorId?.get(message.author.id)}
@@ -676,8 +706,12 @@ export function MessageTimeline({
     const previous = candidateMessages[index - 1];
     const startsConversation =
       !hideTime && messageStartsConversation(message, previous);
+    const before = repliesBefore.get(message.id);
+    const previousAuthor =
+      previous && !isRoomNotice(previous) ? previous.author.id : undefined;
     return (
       <Fragment key={message.id}>
+        {renderReplies(before, previousAuthor)}
         {renderMessageDividers(message, index, hideTime)}
         {renderMessageRow(message, index, {
           forceShowAuthor,
@@ -840,9 +874,19 @@ export function MessageTimeline({
                   ? safePendingMessages[index - 1]!.createdAt
                   : candidateMessages.at(-1)?.created_at,
               );
+              const before = repliesBefore.get(message.clientId);
+              const last = candidateMessages.at(-1);
               return (
                 <Fragment key={message.clientId}>
                   {renderTerminalNoticeSlot(leadingNotices)}
+                  {renderReplies(
+                    before,
+                    index > 0
+                      ? currentActorId
+                      : last && !isRoomNotice(last)
+                        ? last.author.id
+                        : undefined,
+                  )}
                   {startsConversation ? (
                     <div className="room-conversation-time text-center text-xs text-app-subtle">
                       <time
@@ -866,6 +910,7 @@ export function MessageTimeline({
                     startsGroup={
                       hasLeadingNotices ||
                       startsConversation ||
+                      !!before ||
                       (index === 0 && startsOwnGroup)
                     }
                     message={message}

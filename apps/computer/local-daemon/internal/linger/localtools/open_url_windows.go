@@ -19,7 +19,7 @@ const swShowNormal = 1
 
 // launchWindowsURL opens a validated HTTP(S) URL or local file path in the
 // user's default browser via ShellExecuteW without shell interpolation.
-func launchWindowsURL(target string) error {
+var launchWindowsURL = func(target string) error {
 	verb, err := syscall.UTF16PtrFromString("open")
 	if err != nil {
 		return err

@@ -69,6 +69,10 @@ function createHarness(options?: {
   let nextTabId = 100;
   let nextGroupId = 10;
   const tabs = new Map<number, ChromeTab>();
+  const groups = new Map<
+    number,
+    { windowId: number; color: ChromeTabGroupColor; title?: string }
+  >();
   const attachedTabs = new Set<number>();
   const groupUpdates: Array<{
     id: number;
@@ -184,27 +188,72 @@ function createHarness(options?: {
       },
       group: async ({ groupId, tabIds }) => {
         const assigned = groupId ?? ++nextGroupId;
+        let windowId = 1;
         for (const id of Array.isArray(tabIds) ? tabIds : [tabIds]) {
           const prev = tabs.get(id);
-          if (prev) tabs.set(id, { ...prev, groupId: assigned });
+          if (prev) {
+            tabs.set(id, { ...prev, groupId: assigned });
+            if (prev.windowId !== undefined) windowId = prev.windowId;
+          }
+        }
+        if (!groups.has(assigned)) {
+          groups.set(assigned, { windowId, color: "purple" });
         }
         return assigned;
       },
-      ungroup: async () => {},
+      ungroup: async (tabIds) => {
+        for (const id of Array.isArray(tabIds) ? tabIds : [tabIds]) {
+          const prev = tabs.get(id);
+          if (prev) tabs.set(id, { ...prev, groupId: -1 });
+        }
+      },
       onCreated,
       onRemoved,
       onUpdated,
       onActivated,
     },
     tabGroups: {
-      query: async () => [],
+      query: async (queryInfo) => {
+        const result: Array<{
+          id: number;
+          windowId: number;
+          color: ChromeTabGroupColor;
+          title?: string;
+        }> = [];
+        for (const [id, info] of groups.entries()) {
+          if (
+            queryInfo.windowId !== undefined &&
+            info.windowId !== queryInfo.windowId
+          ) {
+            continue;
+          }
+          const hasTabs = [...tabs.values()].some((tab) => tab.groupId === id);
+          if (!hasTabs) continue;
+          result.push({ id, ...info });
+        }
+        return result;
+      },
       update: async (id, props) => {
         groupUpdates.push({ id, ...props });
+        const prev = groups.get(id) ?? {
+          windowId: 1,
+          color: "purple" as ChromeTabGroupColor,
+        };
+        const next = {
+          windowId: prev.windowId,
+          color: props.color ?? prev.color,
+          ...(props.title !== undefined
+            ? { title: props.title }
+            : prev.title !== undefined
+              ? { title: prev.title }
+              : {}),
+        };
+        groups.set(id, next);
         return {
           id,
-          windowId: 1,
-          color: props.color ?? "purple",
-          title: props.title,
+          windowId: next.windowId,
+          color: next.color,
+          title: next.title,
         };
       },
       onRemoved: onGroupRemoved,

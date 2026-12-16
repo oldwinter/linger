@@ -1071,6 +1071,88 @@ components:
         review:
           $ref: "#/components/schemas/CrewRevisionReview"
 
+    CrewDiagnosisJobStatus:
+      type: string
+      enum:
+        - running
+        - completed
+        - failed
+        - cancelled
+      x-enum-varnames:
+        - CrewDiagnosisJobStatusRunning
+        - CrewDiagnosisJobStatusCompleted
+        - CrewDiagnosisJobStatusFailed
+        - CrewDiagnosisJobStatusCancelled
+      description: Lifecycle status of an asynchronous or tracked per-owner crew diagnosis job.
+
+    CrewDiagnosisJobStage:
+      type: string
+      enum:
+        - collecting_evidence
+        - analyzing_model
+        - validating_proposal
+        - repairing_proposal
+        - saving_suggestion
+      x-enum-varnames:
+        - CrewDiagnosisStageCollectingEvidence
+        - CrewDiagnosisStageAnalyzingModel
+        - CrewDiagnosisStageValidatingProposal
+        - CrewDiagnosisStageRepairingProposal
+        - CrewDiagnosisStageSavingSuggestion
+      description: Real-time execution stage reported by a tracked crew diagnosis job.
+
+    CrewDiagnosisJob:
+      type: object
+      additionalProperties: false
+      required:
+        - job_id
+        - status
+        - stage
+        - started_at
+        - updated_at
+        - template_lens
+      properties:
+        job_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        status:
+          $ref: "#/components/schemas/CrewDiagnosisJobStatus"
+        stage:
+          $ref: "#/components/schemas/CrewDiagnosisJobStage"
+        started_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        template_lens:
+          $ref: "#/components/schemas/CrewTemplateLens"
+        template_ids:
+          type: array
+          maxItems: 4
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewTemplateKind"
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+        helper_count:
+          type: integer
+          minimum: 0
+        evidence_count:
+          type: integer
+          minimum: 0
+        suggestion_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        error_code:
+          type: string
+          maxLength: 64
+        error_message:
+          type: string
+          maxLength: 280
+
     CrewOverview:
       type: object
       additionalProperties: false
@@ -1127,6 +1209,32 @@ components:
             $ref: "#/components/schemas/CrewRevisionSummary"
         another_me_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        diagnosis_job:
+          $ref: "#/components/schemas/CrewDiagnosisJob"
+
+    AgentCrewDiagnoseRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        template_lens:
+          $ref: "#/components/schemas/CrewTemplateLens"
+        focus_areas:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/CrewLifeWheelArea"
+          description: >-
+            Optional structured life-domain areas selected for synchronous Agent API diagnosis.
+        focus_prompt:
+          type: string
+          maxLength: 400
+        window_days:
+          type: integer
+          minimum: 7
+          maximum: 90
+        reopen_suggestion_id:
+          $ref: "./common.yaml#/components/schemas/Id"
 
     CrewDiagnoseRequest:
       type: object
@@ -1159,6 +1267,12 @@ components:
           maximum: 90
         reopen_suggestion_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        async:
+          type: boolean
+          description: >-
+            Public API only: when true, starts or joins a background crew diagnosis job decoupled
+            from the HTTP connection and returns 202 Accepted with diagnosis_job immediately.
+            Omitted or false preserves synchronous 200 OK behavior.
 
     CrewDiagnoseResponse:
       type: object
@@ -1176,6 +1290,40 @@ components:
         model_used:
           type: string
           maxLength: 120
+
+    CrewDiagnoseAcceptedResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - diagnosis_job
+        - crew_state_version
+      properties:
+        diagnosis_job:
+          $ref: "#/components/schemas/CrewDiagnosisJob"
+        crew_state_version:
+          type: integer
+          format: int64
+          minimum: 1
+
+    CrewDiagnoseCancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        job_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+
+    CrewDiagnoseCancelResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - cancelled
+      properties:
+        cancelled:
+          type: boolean
+        diagnosis_job:
+          $ref: "#/components/schemas/CrewDiagnosisJob"
 
     CrewOperationOverride:
       type: object

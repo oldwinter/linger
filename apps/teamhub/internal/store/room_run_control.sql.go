@@ -407,6 +407,9 @@ WITH latest AS (
       ON agent_member.room_id=context.room_id
      AND agent_member.actor_id=context.agent_actor_id
      AND agent_member.membership_epoch_id=context.membership_epoch_id
+    JOIN rooms status_room
+      ON status_room.id=COALESCE(run.status_room_id, context.room_id)
+     AND status_room.tenant_id=context.tenant_id
     JOIN rooms room ON room.id=context.room_id AND room.tenant_id=context.tenant_id
     JOIN actors caller ON caller.tenant_id=room.tenant_id
       AND caller.account_id=$1::text AND caller.kind='human'
@@ -414,9 +417,12 @@ WITH latest AS (
     WHERE context.context_kind='meta'
       AND run.created_at > clock_timestamp() - interval '7 days'
       AND context.tenant_id=$2::text
+      AND status_room.deleted_at IS NULL AND status_room.deletion_started_at IS NULL
+      AND room_actor_participating(status_room.id,caller.id)
       AND room.deleted_at IS NULL AND room.deletion_started_at IS NULL
       AND NOT room.mute_notifications
       AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
+      AND room_actor_participating(room.id,caller.id)
     ORDER BY room.id, run.created_at DESC, run.run_id DESC
 )
 SELECT latest.room_id,
@@ -698,7 +704,7 @@ func (q *Queries) ListRoomQueuedMessagesForAccount(ctx context.Context, arg List
 }
 
 const listRunningRoomIDsForTenantAccount = `-- name: ListRunningRoomIDsForTenantAccount :many
-SELECT DISTINCT room.id
+SELECT room.id
 FROM agent_local_runs run
 JOIN agent_execution_contexts context ON context.context_key=run.context_key
 JOIN active_room_members agent_member
@@ -745,7 +751,72 @@ WHERE context.context_kind='meta'
   AND room.deletion_started_at IS NULL
   AND (room.side_chat_kind <> 'btw' OR room.owner_human_actor_id = caller.id)
   AND room_actor_participating(room.id,caller.id)
-ORDER BY room.id
+UNION
+SELECT room.id
+FROM work_items item
+JOIN task_execution_generations generation
+  ON generation.task_id=item.id
+ AND generation.tenant_id=item.tenant_id
+ AND generation.generation=item.task_execution_generation
+CROSS JOIN LATERAL (
+  SELECT origin.room_id
+  FROM work_item_room_links origin
+  WHERE origin.work_item_id=item.id
+    AND origin.tenant_id=item.tenant_id
+    AND origin.link_type='origin'
+  UNION
+  SELECT live.home_room_id AS room_id
+  FROM voice_live_tasks live
+  WHERE live.work_item_id=item.id
+) task_link
+JOIN rooms task_room
+  ON task_room.id=task_link.room_id
+ AND task_room.tenant_id=item.tenant_id
+JOIN rooms room
+  ON room.id=COALESCE(task_room.parent_room_id,task_room.id)
+ AND room.tenant_id=item.tenant_id
+JOIN actors caller
+  ON caller.tenant_id=room.tenant_id
+ AND caller.account_id=$1::text
+ AND caller.kind='human'
+JOIN active_room_members membership
+  ON membership.room_id=room.id
+ AND membership.actor_id=caller.id
+JOIN agent_registrations registration
+  ON registration.actor_id=generation.result_agent_actor_id
+ AND registration.tenant_id=item.tenant_id
+ AND registration.status='active'
+LEFT JOIN local_computers computer
+  ON computer.computer_id=registration.computer_id
+ AND computer.removed_at IS NULL
+WHERE item.tenant_id=$2::text
+  AND item.kind='task'
+  AND item.archived_at IS NULL
+  AND NOT item.quiet
+  AND item.task_execution_generation IS NOT NULL
+  AND item.task_execution_status='running'
+  AND (
+    coalesce(registration.computer_id,'')=''
+    OR computer.status='online'
+    OR EXISTS (
+      SELECT 1
+      FROM agent_execution_contexts alter_ego_context
+      JOIN agent_local_runs alter_ego_run
+        ON alter_ego_run.context_key=alter_ego_context.context_key
+      WHERE alter_ego_context.tenant_id=item.tenant_id
+        AND alter_ego_context.context_kind='alter_ego'
+        AND alter_ego_context.agent_actor_id=generation.result_agent_actor_id
+        AND alter_ego_context.task_id=item.id
+        AND alter_ego_run.status='running'
+    )
+  )
+  AND task_room.deleted_at IS NULL
+  AND task_room.deletion_started_at IS NULL
+  AND room_actor_participating(task_room.id,caller.id)
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+  AND room_actor_participating(room.id,caller.id)
+ORDER BY id
 `
 
 type ListRunningRoomIDsForTenantAccountParams struct {
@@ -753,11 +824,13 @@ type ListRunningRoomIDsForTenantAccountParams struct {
 	TenantID  string `json:"tenant_id"`
 }
 
-// Active Meta Local Runs with a visible status Room that have not replied light
-// the Room; a Thread lights its parent. Queued Runs whose Local Computer is not
-// online stay off the sidebar so an offline Computer never leaves a Room
+// Active Meta Local Runs with a visible status Room that have not replied, plus
+// visible non-quiet running background Tasks (delegated from the Room or
+// started by Voice Live for that home Room), light the Room; a Thread lights
+// its parent. Queued Runs and pending background Tasks whose Local Computer is
+// not online stay off the sidebar so an offline Computer never leaves a Room
 // spinning indefinitely, while Cloud Agents and online Computers stay aligned
-// 1:1 with the Dock.
+// with active work.
 func (q *Queries) ListRunningRoomIDsForTenantAccount(ctx context.Context, arg ListRunningRoomIDsForTenantAccountParams) ([]string, error) {
 	rows, err := q.db.Query(ctx, listRunningRoomIDsForTenantAccount, arg.AccountID, arg.TenantID)
 	if err != nil {

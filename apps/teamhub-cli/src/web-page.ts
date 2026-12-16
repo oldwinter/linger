@@ -26,6 +26,11 @@ import remarkStringify from "remark-stringify";
 import { unified } from "unified";
 import type { CommandExecutionContext } from "./command-definition.js";
 import { CliError } from "./errors.js";
+import {
+  classifyStructuredPage,
+  minWebBodyLength,
+  type WebPageSignal,
+} from "./web-signals.js";
 
 /** The same cut TeamHub applies to a page a provider opened. */
 export const maxMarkdownCharacters = 20000;
@@ -35,7 +40,9 @@ const maxURLBytes = 2048;
 // the page is reported truncated.
 const maxPageBytes = 5 * 1024 * 1024;
 const fetchTimeoutMs = 30000;
+const directFetchTimeoutMs = 20_000;
 const maxRedirectHops = 5;
+const maxDirectRedirects = 5;
 
 const extraBlockedMetadataHosts = new Set([
   "metadata",
@@ -59,6 +66,29 @@ export interface WebPage {
   truncated: boolean;
 }
 
+export type DirectFetchOutcome =
+  | { readonly kind: "ok"; readonly page: WebPage }
+  | {
+      readonly kind: "stop";
+      readonly reason:
+        | "network_error"
+        | "server_error"
+        | "binary_content"
+        | "too_many_redirects"
+        | "http_error";
+      readonly httpStatus?: number;
+      readonly mediaType?: string;
+      readonly finalUrl: string;
+    }
+  | {
+      readonly kind: "escalate";
+      readonly signal: WebPageSignal;
+      readonly httpStatus: number;
+      readonly finalUrl: string;
+      /** Present when HTTP 200 yielded readable text shorter than minWebBodyLength. */
+      readonly shortPage?: WebPage;
+    };
+
 interface HastNode {
   type: string;
   tagName?: string;
@@ -70,6 +100,11 @@ interface HastNode {
 interface MarkdownNode {
   type: string;
   children?: MarkdownNode[];
+}
+
+interface HtmlStructureSignals {
+  readonly hasPasswordInput: boolean;
+  readonly iframeUrls: readonly string[];
 }
 
 const alwaysDropped = new Set([
@@ -108,6 +143,8 @@ const droppedRoles = new Set([
   "dialog",
 ]);
 
+const hiddenOpacityPattern = /(?:^|;)opacity:0(?:\.0+)?(?:;|$)/u;
+
 const unreadable = (message: string, details: Record<string, unknown> = {}) =>
   new CliError("page_unreadable", message, details);
 
@@ -125,6 +162,84 @@ function isSafePublicWebHost(host: string): boolean {
     return false;
   }
   return true;
+}
+
+function isRedirectStatus(status: number): boolean {
+  return (
+    status === 301 ||
+    status === 302 ||
+    status === 303 ||
+    status === 307 ||
+    status === 308
+  );
+}
+
+function isHiddenNode(node: HastNode): boolean {
+  const props = node.properties ?? {};
+  if (props.hidden !== undefined && props.hidden !== false) return true;
+  if (props.ariaHidden === true || props.ariaHidden === "true") return true;
+  if (typeof props.style === "string") {
+    const style = props.style.toLowerCase().replace(/\s+/gu, "");
+    if (
+      style.includes("display:none") ||
+      style.includes("visibility:hidden") ||
+      hiddenOpacityPattern.test(style)
+    )
+      return true;
+  }
+  return false;
+}
+
+function inspectHtmlSignals(
+  tree: HastNode,
+  pageURL: string,
+): HtmlStructureSignals {
+  let hasPasswordInput = false;
+  const iframeUrls: string[] = [];
+
+  function walk(node: HastNode, hidden: boolean): void {
+    const nowHidden = hidden || isHiddenNode(node);
+    if (node.type === "element") {
+      const tag = (node.tagName ?? "").toLowerCase();
+      const props = node.properties ?? {};
+      if (tag === "input" && !nowHidden) {
+        const inputType =
+          typeof props.type === "string" ? props.type.toLowerCase() : "";
+        if (inputType === "password") hasPasswordInput = true;
+      }
+      if (
+        tag === "iframe" &&
+        typeof props.src === "string" &&
+        props.src.trim()
+      ) {
+        const resolved = resolve(props.src.trim(), pageURL);
+        iframeUrls.push(resolved ?? props.src.trim());
+      }
+    }
+    for (const child of node.children ?? []) walk(child, nowHidden);
+  }
+
+  walk(tree, false);
+  return { hasPasswordInput, iframeUrls };
+}
+
+function clampMarkdown(
+  markdown: string,
+  alreadyCut: boolean,
+): {
+  readonly markdown: string;
+  readonly truncated: boolean;
+  readonly length: number;
+} {
+  const characters = Array.from(markdown);
+  return {
+    markdown:
+      characters.length > maxMarkdownCharacters
+        ? characters.slice(0, maxMarkdownCharacters).join("")
+        : markdown,
+    truncated: alreadyCut || characters.length > maxMarkdownCharacters,
+    length: characters.length,
+  };
 }
 
 /**
@@ -452,6 +567,7 @@ export async function openDirect(
       { reason: "http_error", http_status: response.status },
     );
   }
+
   const contentType = (response.headers.get("content-type") ?? "")
     .toLowerCase()
     .trim();
@@ -470,6 +586,7 @@ export async function openDirect(
       { reason: "unsupported_media_type", media_type: mediaType },
     );
   }
+
   const { bytes, cut } = await readPage(response);
   const text = decode(bytes, contentType, html || mediaType === "");
   const finalURL =
@@ -495,6 +612,272 @@ export async function openDirect(
   });
 }
 
+/**
+ * Performs CH1 direct cookie-free HTTP fetch (max 5 redirects, 20s timeout)
+ * with SSRF, DNS-rebinding, Air-Gapped Mode, and prompt-injection fencing
+ * guards, classifying the response via structured HTTP/DOM signals for the
+ * O1-O10 fallback chain.
+ */
+export async function openDirectStructured(
+  url: string,
+  context: DirectOpenContext,
+): Promise<DirectFetchOutcome> {
+  if (isDirectFetchAirgapBlocked(context.env)) {
+    throw new CliError(
+      "forbidden",
+      "Direct web page opening is blocked while Air-Gapped Mode is enabled.",
+    );
+  }
+  const requestHeaders = {
+    accept:
+      "text/html,application/xhtml+xml,text/plain;q=0.9,text/markdown;q=0.9,*/*;q=0.1",
+    "user-agent": "Mozilla/5.0 (compatible; teamhub-cli)",
+  };
+  const customFetch =
+    context.fetch && context.fetch !== globalThis.fetch
+      ? context.fetch
+      : undefined;
+  const deadline = AbortSignal.timeout(directFetchTimeoutMs);
+  let currentURL = url;
+  let response: Response | undefined;
+
+  for (let hop = 0; hop <= maxDirectRedirects; hop++) {
+    if (!webURL(currentURL)) {
+      throw unreadable(blockedTargetMessage);
+    }
+    if (customFetch && context.lookup) {
+      await resolvePublicHostIPs(new URL(currentURL).hostname, context.lookup);
+    }
+    try {
+      response = customFetch
+        ? await customFetch(currentURL, {
+            redirect: "manual",
+            credentials: "omit",
+            signal: deadline,
+            headers: requestHeaders,
+          })
+        : await safeNodeFetch(
+            currentURL,
+            requestHeaders,
+            deadline,
+            context.lookup,
+          );
+    } catch (error) {
+      if (error instanceof CliError) throw error;
+      return { kind: "stop", reason: "network_error", finalUrl: currentURL };
+    }
+    if (!isRedirectStatus(response.status)) break;
+    const location = response.headers.get("location")?.trim();
+    await response.body?.cancel().catch(() => undefined);
+    if (!location) break;
+    if (hop === maxDirectRedirects) {
+      return {
+        kind: "stop",
+        reason: "too_many_redirects",
+        httpStatus: response.status,
+        finalUrl: currentURL,
+      };
+    }
+    let next: URL;
+    try {
+      next = new URL(location, currentURL);
+    } catch {
+      return { kind: "stop", reason: "network_error", finalUrl: currentURL };
+    }
+    if (next.protocol !== "http:" && next.protocol !== "https:") {
+      return { kind: "stop", reason: "network_error", finalUrl: currentURL };
+    }
+    if (!webURL(next.href)) {
+      throw unreadable(blockedTargetMessage);
+    }
+    currentURL = next.href;
+  }
+
+  if (!response) {
+    return { kind: "stop", reason: "network_error", finalUrl: currentURL };
+  }
+  if (response.url && !webURL(response.url)) {
+    await response.body?.cancel().catch(() => undefined);
+    throw unreadable(blockedTargetMessage);
+  }
+
+  const finalUrl = webURL(response.url) ? response.url : currentURL;
+  const httpStatus = response.status;
+  const wwwAuthenticate = Boolean(
+    response.headers.get("www-authenticate")?.trim(),
+  );
+  const cfMitigated = (response.headers.get("cf-mitigated") ?? "")
+    .toLowerCase()
+    .includes("challenge");
+
+  // 5xx server failures stop immediately (O2 -> OX).
+  if (httpStatus >= 500) {
+    await response.body?.cancel().catch(() => undefined);
+    return {
+      kind: "stop",
+      reason: "server_error",
+      httpStatus,
+      finalUrl,
+    };
+  }
+
+  // 401/WWW-Authenticate -> login; 429/cf-mitigated -> captcha; 403 -> escalate.
+  if (httpStatus === 401 || wwwAuthenticate) {
+    await response.body?.cancel().catch(() => undefined);
+    return { kind: "escalate", signal: "login", httpStatus, finalUrl };
+  }
+  if (httpStatus === 429 || cfMitigated) {
+    await response.body?.cancel().catch(() => undefined);
+    return { kind: "escalate", signal: "captcha", httpStatus, finalUrl };
+  }
+  if (httpStatus === 403) {
+    const forbiddenContentType = (response.headers.get("content-type") ?? "")
+      .toLowerCase()
+      .trim();
+    const forbiddenMediaType = forbiddenContentType.split(";", 1)[0]!.trim();
+    const maybeHtml =
+      forbiddenMediaType === "text/html" ||
+      forbiddenMediaType === "application/xhtml+xml" ||
+      forbiddenMediaType === "";
+    let hasPasswordInput = false;
+    let iframeUrls: readonly string[] = [];
+    if (maybeHtml) {
+      try {
+        const { bytes } = await readPage(response);
+        const rawText = decode(bytes, forbiddenContentType, true);
+        if (
+          forbiddenMediaType !== "" ||
+          /^\s*<(?:!doctype|html|head|body|div|form|iframe)/iu.test(rawText)
+        ) {
+          const tree = unified()
+            .use(rehypeParse)
+            .parse(rawText) as unknown as HastNode;
+          const htmlSignals = inspectHtmlSignals(tree, finalUrl);
+          hasPasswordInput = htmlSignals.hasPasswordInput;
+          iframeUrls = htmlSignals.iframeUrls;
+        }
+      } catch {
+        // Ignore truncated or unreadable 403 body and fall back to status signals.
+      }
+    } else {
+      await response.body?.cancel().catch(() => undefined);
+    }
+    const signal = classifyStructuredPage({
+      url: finalUrl,
+      httpStatus,
+      wwwAuthenticate,
+      cfMitigatedChallenge: cfMitigated,
+      hasPasswordInput,
+      iframeUrls,
+      bodyLength: 0,
+    });
+    return { kind: "escalate", signal, httpStatus, finalUrl };
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    return {
+      kind: "stop",
+      reason: "http_error",
+      httpStatus,
+      finalUrl,
+    };
+  }
+
+  const contentType = (response.headers.get("content-type") ?? "")
+    .toLowerCase()
+    .trim();
+  const mediaType = contentType.split(";", 1)[0]!.trim();
+  const html =
+    mediaType === "text/html" || mediaType === "application/xhtml+xml";
+  if (
+    !html &&
+    !mediaType.startsWith("text/") &&
+    mediaType !== "application/json" &&
+    mediaType !== ""
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    return {
+      kind: "stop",
+      reason: "binary_content",
+      httpStatus,
+      mediaType,
+      finalUrl,
+    };
+  }
+
+  let bytes: Buffer;
+  let cut: boolean;
+  try {
+    ({ bytes, cut } = await readPage(response));
+  } catch {
+    return { kind: "stop", reason: "network_error", httpStatus, finalUrl };
+  }
+
+  const text = decode(bytes, contentType, html || mediaType === "");
+  const isHtmlDoc =
+    html || (mediaType === "" && /^\s*<(?:!doctype|html)/iu.test(text));
+
+  if (!isHtmlDoc) {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return { kind: "escalate", signal: "short_body", httpStatus, finalUrl };
+    }
+    const clamped = clampMarkdown(trimmed, cut);
+    const signal = classifyStructuredPage({
+      url: finalUrl,
+      httpStatus,
+      wwwAuthenticate,
+      cfMitigatedChallenge: cfMitigated,
+      hasPasswordInput: false,
+      iframeUrls: [],
+      bodyLength: clamped.length,
+    });
+    const nonHtmlPage = fenceDirectWebPage({
+      url: finalUrl,
+      markdown: clamped.markdown,
+      truncated: clamped.truncated,
+    });
+    if (signal === "login" || signal === "captcha") {
+      return { kind: "escalate", signal, httpStatus, finalUrl };
+    }
+    return { kind: "ok", page: nonHtmlPage };
+  }
+
+  const tree = unified().use(rehypeParse).parse(text) as unknown as HastNode;
+  const htmlSignals = inspectHtmlSignals(tree, finalUrl);
+  const converted = await hastToMarkdown(tree, finalUrl);
+  const clamped = clampMarkdown(converted.markdown, cut);
+  const signal = classifyStructuredPage({
+    url: finalUrl,
+    httpStatus,
+    wwwAuthenticate,
+    cfMitigatedChallenge: cfMitigated,
+    hasPasswordInput: htmlSignals.hasPasswordInput,
+    iframeUrls: htmlSignals.iframeUrls,
+    bodyLength: clamped.length,
+  });
+
+  const webPage = fenceDirectWebPage({
+    url: finalUrl,
+    ...(converted.title ? { title: converted.title } : {}),
+    markdown: clamped.markdown,
+    truncated: clamped.truncated,
+  });
+
+  if (signal === "ok" && clamped.length >= minWebBodyLength) {
+    return { kind: "ok", page: webPage };
+  }
+  return {
+    kind: "escalate",
+    signal,
+    httpStatus,
+    finalUrl,
+    ...(signal === "short_body" && clamped.length > 0
+      ? { shortPage: webPage }
+      : {}),
+  };
+}
+
 async function readPage(
   response: Response,
 ): Promise<{ bytes: Buffer; cut: boolean }> {
@@ -515,10 +898,7 @@ async function readPage(
       size += next.value.byteLength;
     }
   } catch {
-    throw unreadable(
-      "The page stopped loading before it finished. Run the command again, or try a provider backend with --backend.",
-      { reason: "load_interrupted" },
-    );
+    throw new Error("The page stopped loading before it finished.");
   } finally {
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
@@ -545,6 +925,13 @@ export async function htmlToMarkdown(
   pageURL: string,
 ): Promise<{ title?: string; markdown: string }> {
   const tree = unified().use(rehypeParse).parse(html) as unknown as HastNode;
+  return hastToMarkdown(tree, pageURL);
+}
+
+async function hastToMarkdown(
+  tree: HastNode,
+  pageURL: string,
+): Promise<{ title?: string; markdown: string }> {
   const baseHref = findAll(tree, "base").find(
     (node) => typeof node.properties?.href === "string",
   )?.properties?.href;

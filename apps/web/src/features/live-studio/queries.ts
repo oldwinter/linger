@@ -122,7 +122,8 @@ export function usePrefersReducedMotion(): boolean {
 }
 
 function isStudioRelevantSignal(signal: TeamHubEventSignal): boolean {
-  if (signal.type === "stream.resync") return true;
+  if (signal.type === "stream.resync" || signal.type === "room.resync")
+    return true;
   if (signal.type === "room.event") {
     const kind = signal.event.event_type;
     return (

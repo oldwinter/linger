@@ -141,11 +141,15 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
   const attemptsRef = useRef(attempts);
   const countdownRef = useRef(countdownSeconds);
   const visualStateRef = useRef(visualState);
+  const pausedRef = useRef(paused);
+  const diagnosticsOpenRef = useRef(diagnosticsOpen);
+  const wasHiddenRef = useRef(
+    typeof document !== "undefined" && document.visibilityState === "hidden",
+  );
   const mountedRef = useRef(true);
   const inFlightControllerRef = useRef<AbortController | null>(null);
   const redirectTimerRef = useRef<number | undefined>(undefined);
   const toastTimerRef = useRef<number | undefined>(undefined);
-  const visibilityListenerRef = useRef<(() => void) | null>(null);
 
   const updateCountdown = useCallback((seconds: number) => {
     countdownRef.current = seconds;
@@ -163,6 +167,14 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
   useEffect(() => {
     visualStateRef.current = visualState;
   }, [visualState]);
+
+  useEffect(() => {
+    pausedRef.current = paused;
+  }, [paused]);
+
+  useEffect(() => {
+    diagnosticsOpenRef.current = diagnosticsOpen;
+  }, [diagnosticsOpen]);
 
   // Desktop shells can connect to either their built-in local server or a
   // remote TeamHub host; ask the desktop preload rather than assuming every
@@ -204,16 +216,6 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
     }, TOAST_DURATION_MS);
   }, []);
 
-  const clearVisibilityWait = useCallback(() => {
-    if (visibilityListenerRef.current) {
-      document.removeEventListener(
-        "visibilitychange",
-        visibilityListenerRef.current,
-      );
-      visibilityListenerRef.current = null;
-    }
-  }, []);
-
   const clearRedirectTimer = useCallback(() => {
     if (redirectTimerRef.current !== undefined) {
       window.clearTimeout(redirectTimerRef.current);
@@ -226,7 +228,6 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
       if (!mountedRef.current) return;
       if (inFlightControllerRef.current) return;
 
-      clearVisibilityWait();
       clearRedirectTimer();
       setVisualState("reconnecting");
 
@@ -299,7 +300,6 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
     [
       baseState,
       clearRedirectTimer,
-      clearVisibilityWait,
       location.pathname,
       showToast,
       updateCountdown,
@@ -311,7 +311,6 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      clearVisibilityWait();
       clearRedirectTimer();
       if (toastTimerRef.current !== undefined) {
         window.clearTimeout(toastTimerRef.current);
@@ -320,7 +319,43 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
       inFlightControllerRef.current?.abort();
       inFlightControllerRef.current = null;
     };
-  }, [clearRedirectTimer, clearVisibilityWait]);
+  }, [clearRedirectTimer]);
+
+  // Auto-probe immediately when a hidden window or background tab becomes
+  // visible again so a preloaded or backgrounded error surface recovers right away.
+  useEffect(() => {
+    if (!content.transientUnavailable) return;
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        wasHiddenRef.current = true;
+        return;
+      }
+      if (!wasHiddenRef.current) return;
+      wasHiddenRef.current = false;
+
+      if (
+        !mountedRef.current ||
+        pausedRef.current ||
+        diagnosticsOpenRef.current ||
+        inFlightControllerRef.current ||
+        isBrowserOffline() ||
+        autoReloadBudgetExhausted(location.pathname)
+      ) {
+        return;
+      }
+      const state = visualStateRef.current;
+      if (state !== "unreachable" && state !== "local" && state !== "offline") {
+        return;
+      }
+      void runProbe("auto");
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [content.transientUnavailable, location.pathname, runProbe]);
 
   // Countdown tick for auto-recovery in `unreachable` and `local` states.
   useEffect(() => {
@@ -334,6 +369,11 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
       return;
     }
 
+    if (countdownRef.current <= 0 && document.visibilityState === "hidden") {
+      wasHiddenRef.current = true;
+      return;
+    }
+
     const intervalId = window.setInterval(() => {
       const next = countdownRef.current - 1;
       if (next > 0) {
@@ -343,16 +383,7 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
       window.clearInterval(intervalId);
       updateCountdown(0);
       if (document.visibilityState === "hidden") {
-        clearVisibilityWait();
-        const onVisible = () => {
-          if (!mountedRef.current || document.visibilityState === "hidden") {
-            return;
-          }
-          clearVisibilityWait();
-          void runProbe("auto");
-        };
-        visibilityListenerRef.current = onVisible;
-        document.addEventListener("visibilitychange", onVisible);
+        wasHiddenRef.current = true;
       } else {
         void runProbe("auto");
       }
@@ -362,7 +393,6 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
       window.clearInterval(intervalId);
     };
   }, [
-    clearVisibilityWait,
     content.transientUnavailable,
     countdownCycle,
     diagnosticsOpen,
@@ -378,7 +408,6 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
     if (!content.transientUnavailable) return;
 
     const handleOffline = () => {
-      clearVisibilityWait();
       clearRedirectTimer();
       inFlightControllerRef.current?.abort();
       inFlightControllerRef.current = null;
@@ -392,16 +421,7 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
         return;
       }
       if (document.visibilityState === "hidden") {
-        clearVisibilityWait();
-        const onVisible = () => {
-          if (!mountedRef.current || document.visibilityState === "hidden") {
-            return;
-          }
-          clearVisibilityWait();
-          void runProbe("auto");
-        };
-        visibilityListenerRef.current = onVisible;
-        document.addEventListener("visibilitychange", onVisible);
+        wasHiddenRef.current = true;
         return;
       }
       void runProbe("auto");
@@ -415,7 +435,6 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
     };
   }, [
     clearRedirectTimer,
-    clearVisibilityWait,
     content.transientUnavailable,
     location.pathname,
     runProbe,
@@ -437,7 +456,6 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
   );
 
   const handleManualRetry = useCallback(() => {
-    clearVisibilityWait();
     clearRedirectTimer();
     if (content.restricted) {
       void navigateRef.current("/");
@@ -451,7 +469,6 @@ export function FullPageRouteErrorView({ tenantId }: { tenantId?: string }) {
     void runProbe("manual");
   }, [
     clearRedirectTimer,
-    clearVisibilityWait,
     content.restricted,
     content.transientUnavailable,
     runProbe,

@@ -37,6 +37,11 @@ export interface RollbackNotice {
   readonly dbBackupFile?: string;
 }
 
+export interface CompletedUpdateNotice {
+  readonly version: string;
+  readonly fromVersion?: string;
+}
+
 export type ReleaseProgressStage =
   | "preparing"
   | "stopping"
@@ -245,6 +250,7 @@ export class ReleaseOrchestratorModule implements Module {
   #state: OrchestratorState = { kind: "idle" };
   #stagedVersion: string | undefined;
   #stagingSeq = 0;
+  #deferredStagedVersion: string | undefined;
   #stagingPromise: Promise<void> | undefined;
   #applyingPromise: Promise<boolean> | undefined;
   #recoveryPromise: Promise<boolean> | undefined;
@@ -262,6 +268,7 @@ export class ReleaseOrchestratorModule implements Module {
   #waitingUserInitiated = false;
   readonly #autoApplyDismissedVersions = new Set<string>();
   #cooldownTimer: NodeJS.Timeout | undefined;
+  #completedUpdate: CompletedUpdateNotice | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(hooks: ReleaseOrchestratorHooks) {
@@ -292,10 +299,25 @@ export class ReleaseOrchestratorModule implements Module {
     }
   }
 
+  completedUpdate(): CompletedUpdateNotice | undefined {
+    return this.#completedUpdate;
+  }
+
+  dismissCompletedUpdate(version?: string): void {
+    if (!this.#completedUpdate) return;
+    if (version && this.#completedUpdate.version !== version) return;
+    this.#completedUpdate = undefined;
+  }
+
+  waitForStaging(): Promise<void> {
+    return this.#stagingPromise?.catch(() => undefined) ?? Promise.resolve();
+  }
+
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#shuttingDown = false;
+    this.#deferredStagedVersion = undefined;
     this.#shutdownController = new AbortController();
     this.#prepareShutdownPromise = undefined;
     this.#clearIdleDebounceTimer();
@@ -407,6 +429,7 @@ export class ReleaseOrchestratorModule implements Module {
     this.#waitingUserInitiated = false;
     clearTimeout(this.#cooldownTimer);
     this.#cooldownTimer = undefined;
+    this.#deferredStagedVersion = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
     if (this.#ctx) {
       this.#ctx.get<HealthWatchdogModule>("HealthWatchdog").stopObservation();
@@ -449,14 +472,12 @@ export class ReleaseOrchestratorModule implements Module {
   }
 
   async onBundleStaged(appVersion: string): Promise<void> {
-    if (
-      !this.#ctx ||
-      this.#shuttingDown ||
-      this.#activeRollback ||
-      this.#state.kind === "applying"
-    ) {
+    if (!this.#ctx || this.#shuttingDown) return;
+    if (this.#applyingPromise || this.#state.kind === "applying") {
+      this.#deferredStagedVersion = appVersion;
       return;
     }
+    if (this.#activeRollback) return;
     if (this.#state.kind === "waiting" && this.#state.version === appVersion) {
       return;
     }
@@ -467,13 +488,14 @@ export class ReleaseOrchestratorModule implements Module {
       if (!next) return;
       const current = await store.currentRelease();
       const diff = diffReleaseModules(current, next);
-      if (
-        seq !== this.#stagingSeq ||
-        this.#shuttingDown ||
-        this.#applyingPromise ||
-        this.#activeRollback ||
-        this.#state.kind === "applying"
-      ) {
+      if (seq !== this.#stagingSeq || this.#shuttingDown) {
+        return;
+      }
+      if (this.#applyingPromise || this.#state.kind === "applying") {
+        this.#deferredStagedVersion = appVersion;
+        return;
+      }
+      if (this.#activeRollback) {
         return;
       }
       if (this.#state.kind === "waiting") {
@@ -517,10 +539,11 @@ export class ReleaseOrchestratorModule implements Module {
       }
       this.#setState({ kind: "ready", version: appVersion, diff });
     })();
-    this.#stagingPromise = task.finally(() => {
-      if (this.#stagingPromise === task) this.#stagingPromise = undefined;
+    const tracked = task.finally(() => {
+      if (this.#stagingPromise === tracked) this.#stagingPromise = undefined;
     });
-    await this.#stagingPromise;
+    this.#stagingPromise = tracked;
+    await tracked;
   }
 
   #isAutoApplyEnabled(): boolean {
@@ -773,8 +796,26 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#applyingPromise) return this.#applyingPromise;
     const force = options?.force === true;
     const userInitiated = options?.userInitiated === true;
-    const run = this.#applyStagedInternal(force, userInitiated).finally(() => {
+    let appliedVersion: string | undefined;
+    const run = this.#applyStagedInternal(force, userInitiated, (version) => {
+      appliedVersion = version;
+    }).finally(() => {
       if (this.#applyingPromise === run) this.#applyingPromise = undefined;
+      const deferred = this.#deferredStagedVersion;
+      this.#deferredStagedVersion = undefined;
+      if (
+        deferred &&
+        !this.#shuttingDown &&
+        deferred !== appliedVersion &&
+        !this.#rollbackNotice?.manualRecoveryRequired
+      ) {
+        void this.onBundleStaged(deferred).catch((err) => {
+          this.#ctx?.log.warn("release_orchestrator.deferred_stage_failed", {
+            appVersion: deferred,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
     });
     this.#applyingPromise = run;
     return run;
@@ -783,6 +824,7 @@ export class ReleaseOrchestratorModule implements Module {
   async #applyStagedInternal(
     force: boolean,
     userInitiated: boolean,
+    onVersionResolved?: (version: string) => void,
   ): Promise<boolean> {
     if (this.#recoveryPromise) await this.#recoveryPromise;
     if (this.#activeRollback) await this.#activeRollback;
@@ -790,6 +832,7 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#shuttingDown) return false;
     const version = this.#stagedVersion;
     if (!version) return false;
+    onVersionResolved?.(version);
     return this.#applyVersion(version, force, userInitiated);
   }
 
@@ -1134,12 +1177,18 @@ export class ReleaseOrchestratorModule implements Module {
         writeFenceEnabled = false;
       }
       this.#stagedVersion = undefined;
-      this.#setState({ kind: "idle" });
+      this.#rollbackNotice = undefined;
+      this.#completedUpdate = {
+        version,
+        ...(current?.appVersion ? { fromVersion: current.appVersion } : {}),
+      };
+      this.#state = { kind: "idle" };
       ctx.log.info("release_orchestrator.committed", {
         appVersion: version,
         changedModules: diff.changedModules,
       });
       ctx.bus.emit("release.committed", version);
+      ctx.bus.emit("update.changed", "idle");
 
       if (this.#shuttingDown) {
         return true;
@@ -1491,14 +1540,16 @@ export class ReleaseOrchestratorModule implements Module {
         manualRecoveryRequired: true,
         ...(dbBackupFile ? { dbBackupFile } : {}),
       };
+      this.#completedUpdate = undefined;
       this.#rollbackNotice = notice;
-      this.#setState({ kind: "rolled_back", notice });
+      this.#state = { kind: "rolled_back", notice };
       ctx.bus.emit(
         "release.rolled_back",
         notice.fromVersion,
         notice.toVersion,
         notice.reason,
       );
+      ctx.bus.emit("update.changed", "rolled_back");
       return { manualRecoveryBlocked: true };
     }
 
@@ -1703,14 +1754,16 @@ export class ReleaseOrchestratorModule implements Module {
           error: err instanceof Error ? err.message : String(err),
         });
       });
+      this.#completedUpdate = undefined;
       this.#rollbackNotice = notice;
-      this.#setState({ kind: "rolled_back", notice });
+      this.#state = { kind: "rolled_back", notice };
       ctx.bus.emit(
         "release.rolled_back",
         notice.fromVersion,
         notice.toVersion,
         notice.reason,
       );
+      ctx.bus.emit("update.changed", "rolled_back");
       if (blockBootForManualRecovery) {
         const blockReason = `Automatic database restore failed for non-rollbackSafe upgrade ${failedVersion}; manual recovery from ${dbBackupFile ?? "backup"} is required before starting local services.`;
         await this.#hooks.onManualRecoveryBlocked?.(blockReason, dbBackupFile);

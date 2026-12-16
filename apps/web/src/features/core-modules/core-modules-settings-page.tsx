@@ -4,6 +4,7 @@ import {
   AlarmClockIcon,
   ArrowRight01Icon,
   BookOpen01Icon,
+  Cancel01Icon,
   InformationCircleIcon,
   LaptopIcon,
   Mic01Icon,
@@ -17,7 +18,7 @@ import KeyboardIcon from "@hugeicons/core-free-icons/KeyboardIcon";
 import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 import Plug01Icon from "@hugeicons/core-free-icons/Plug01Icon";
 import SmartPhone01Icon from "@hugeicons/core-free-icons/SmartPhone01Icon";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -177,6 +178,7 @@ export function CoreModulesSettingsPage() {
   const t = useT();
   const { tenantId } = useParams();
   const modules = useCoreModules();
+  const searchRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<FilterCategory>("all");
 
@@ -209,6 +211,11 @@ export function CoreModulesSettingsPage() {
       }))
       .filter((group) => group.items.length > 0);
   }, [category, filteredModules]);
+
+  function clearSearch() {
+    setQuery("");
+    searchRef.current?.focus();
+  }
 
   async function handleResetDefaults() {
     const previous = await modules.resetDefaults();
@@ -279,13 +286,24 @@ export function CoreModulesSettingsPage() {
           />
           <input
             aria-label={t(m.searchPlaceholder)}
-            className="h-9 w-full rounded-lg border border-border bg-background pr-3 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="h-9 w-full rounded-lg border border-border bg-background pr-9 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
             data-testid="core-modules-search"
             onChange={(event) => setQuery(event.target.value)}
             placeholder={t(m.searchPlaceholder)}
+            ref={searchRef}
             type="search"
             value={query}
           />
+          {query ? (
+            <button
+              aria-label={t(m.clearSearch)}
+              className="absolute inset-y-0 right-0 inline-flex w-9 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={clearSearch}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={14} />
+            </button>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -322,8 +340,19 @@ export function CoreModulesSettingsPage() {
       </div>
 
       {groupedSections.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-border px-6 py-10 text-center text-sm text-muted-foreground">
-          {t(m.emptySearch)}
+        <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border px-6 py-10 text-center text-sm text-muted-foreground">
+          <p>{t(m.emptySearch)}</p>
+          <Button
+            onClick={() => {
+              setCategory("all");
+              clearSearch();
+            }}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(m.clearFilters)}
+          </Button>
         </div>
       ) : (
         groupedSections.map((group) => (

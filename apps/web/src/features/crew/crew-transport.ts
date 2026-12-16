@@ -10,6 +10,8 @@ import {
 import type {
   CrewActionError,
   CrewApplyResponse,
+  CrewDiagnoseAcceptedResponse,
+  CrewDiagnoseCancelResponse,
   CrewDiagnoseResponse,
   CrewDryRunResponse,
   CrewFeedbackResponse,
@@ -21,6 +23,17 @@ import type {
 } from "./crew-model";
 
 export type CrewDiagnoseInput = components["schemas"]["CrewDiagnoseRequest"];
+export type CrewDiagnoseCancelInput =
+  components["schemas"]["CrewDiagnoseCancelRequest"];
+export type CrewStartDiagnosisResult =
+  | {
+      readonly kind: "accepted";
+      readonly response: CrewDiagnoseAcceptedResponse;
+    }
+  | {
+      readonly kind: "completed";
+      readonly response: CrewDiagnoseResponse;
+    };
 export type CrewDryRunInput = components["schemas"]["CrewDryRunRequest"];
 export type CrewApplyInput = components["schemas"]["CrewApplyRequest"];
 export type CrewSuggestionActionInput =
@@ -41,6 +54,15 @@ export interface CrewApiAdapter {
     body?: CrewDiagnoseInput,
     signal?: AbortSignal,
   ): Promise<CrewDiagnoseResponse>;
+  startDiagnosis?(
+    tenantId: string,
+    body?: CrewDiagnoseInput,
+    signal?: AbortSignal,
+  ): Promise<CrewStartDiagnosisResult>;
+  cancelDiagnosis?(
+    tenantId: string,
+    body?: CrewDiagnoseCancelInput,
+  ): Promise<CrewDiagnoseCancelResponse>;
   dryRun(
     tenantId: string,
     body: CrewDryRunInput,
@@ -167,6 +189,20 @@ export function classifyCrewError(error: unknown): CrewActionError {
           message: error.message,
           retryable: true,
         };
+      case "CREW_DIAGNOSIS_TIMEOUT":
+        return {
+          code,
+          kind: "diagnosis_timeout",
+          message: error.message,
+          retryable: true,
+        };
+      case "CREW_DIAGNOSIS_CANCELLED":
+        return {
+          code,
+          kind: "diagnosis_cancelled",
+          message: error.message,
+          retryable: true,
+        };
       case "IDEMPOTENCY_KEY_REUSED":
         return {
           code,
@@ -204,6 +240,45 @@ export function classifyCrewError(error: unknown): CrewActionError {
 }
 
 /**
+ * Maps a sanitized server `diagnosis_job.error_code` / `error_message` pair
+ * into the same structured `CrewActionError` union used for direct responses.
+ */
+export function classifyCrewDiagnosisJobError(
+  errorCode: string | undefined,
+  errorMessage: string | undefined,
+): CrewActionError {
+  const code = (errorCode ?? "").trim().toUpperCase();
+  const message = errorMessage?.trim() || undefined;
+  switch (code) {
+    case "CREW_DIAGNOSIS_TIMEOUT":
+      return { code, kind: "diagnosis_timeout", message, retryable: true };
+    case "CREW_DIAGNOSIS_CANCELLED":
+      return { code, kind: "diagnosis_cancelled", message, retryable: true };
+    case "CREW_DIAGNOSIS_INVALID_OUTPUT":
+      return { code, kind: "diagnosis_invalid", message, retryable: true };
+    case "CREW_MODEL_UNCONFIGURED":
+      return { code, kind: "model_unconfigured", message, retryable: false };
+    case "CREW_COMPUTER_OFFLINE":
+      return { code, kind: "computer_offline", message, retryable: true };
+    case "CREW_RUNTIME_UNAVAILABLE":
+      return { code, kind: "runtime_unavailable", message, retryable: true };
+    case "CREW_SUGGESTION_STALE":
+      return { code, kind: "stale_suggestion", message, retryable: true };
+    case "CREW_HELPER_ARCHIVED":
+      return { code, kind: "helper_archived", message, retryable: true };
+    case "CREW_HELPER_UNAVAILABLE":
+      return { code, kind: "helper_unavailable", message, retryable: true };
+    default:
+      return {
+        code: code || undefined,
+        kind: "network",
+        message,
+        retryable: true,
+      };
+  }
+}
+
+/**
  * Generates an `8..128` character Idempotency-Key header value for mutating
  * Crew endpoints (`apply`, `undo`, `dispatch`).
  */
@@ -230,12 +305,68 @@ export function createTeamHubCrewAdapter(
       );
     },
 
-    diagnose(tenantId, body, signal) {
-      return teamHubData(
+    async diagnose(tenantId, body, signal) {
+      const data = await teamHubData(
         client.api.POST("/v0/tenants/{tenantId}/crew/diagnose", {
           body: body ?? {},
           params: { path: { tenantId } },
           signal,
+        }),
+      );
+      return data as CrewDiagnoseResponse;
+    },
+
+    async startDiagnosis(tenantId, body, signal) {
+      try {
+        const data = await teamHubData(
+          client.api.POST("/v0/tenants/{tenantId}/crew/diagnose", {
+            body: { ...(body ?? {}), async: true },
+            params: { path: { tenantId } },
+            signal,
+          }),
+        );
+        if (data && typeof data === "object" && "diagnosis_job" in data) {
+          return {
+            kind: "accepted",
+            response: data,
+          };
+        }
+        return {
+          kind: "completed",
+          response: data,
+        };
+      } catch (error) {
+        // Mixed-version compatibility: older TeamHub servers reject unknown
+        // `async` field with 400 INVALID_REQUEST; transparently fall back once
+        // to the synchronous diagnosis payload without `async`.
+        if (
+          error instanceof TeamHubError &&
+          error.status === 400 &&
+          error.code.toUpperCase() === "INVALID_REQUEST"
+        ) {
+          const syncBody = { ...(body ?? {}) };
+          delete syncBody.async;
+          const data = await teamHubData(
+            client.api.POST("/v0/tenants/{tenantId}/crew/diagnose", {
+              body: syncBody,
+              params: { path: { tenantId } },
+              signal,
+            }),
+          );
+          return {
+            kind: "completed",
+            response: data as CrewDiagnoseResponse,
+          };
+        }
+        throw error;
+      }
+    },
+
+    cancelDiagnosis(tenantId, body) {
+      return teamHubData(
+        client.api.POST("/v0/tenants/{tenantId}/crew/diagnose/cancel", {
+          body: body ?? {},
+          params: { path: { tenantId } },
         }),
       );
     },

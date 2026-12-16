@@ -459,6 +459,9 @@ func setDelegatedTaskStatus(
 		actorID, snapshot.Version, nextRevision, toStatus, true); err != nil {
 		return 0, err
 	}
+	if err := agentruntimestate.PublishTaskOriginInvalidations(ctx, queries, snapshot.TenantID, snapshot.TaskID); err != nil {
+		return 0, err
+	}
 	return nextRevision, nil
 }
 

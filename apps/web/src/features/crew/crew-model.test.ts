@@ -399,6 +399,36 @@ describe("crew-model (contract e5369fe19)", () => {
     expect(new Set([s1, s2, s3, s4]).size).toBe(4);
   });
 
+  it("defaults missing preferences to enabled and skips incomplete reviews", () => {
+    const overview = makeOverview();
+    Reflect.deleteProperty(overview, "preferences");
+    const base = {
+      activeRoomId: "room-am",
+      anotherMeRoomId: "room-am",
+      isChannel: false,
+      isDirectRoom: true,
+      isSideChat: false,
+      overview,
+      quietActive: false,
+    };
+    expect(resolveProactiveCrewBanner(base)).toEqual({
+      kind: "suggestion",
+      suggestion: overview.active_suggestion,
+    });
+    const revision = makeRevision();
+    Reflect.deleteProperty(revision, "review");
+    expect(
+      resolveProactiveCrewBanner({
+        ...base,
+        overview: {
+          ...overview,
+          active_suggestion: undefined,
+          recent_revisions: [revision],
+        },
+      }),
+    ).toBeNull();
+  });
+
   it("restricts proactive banner strictly to owner Another Me direct room and honors preferences/staleness", () => {
     const overview = makeOverview();
     const base = {

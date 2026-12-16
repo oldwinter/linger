@@ -836,7 +836,7 @@ export class ModelQueue {
         }
         performSuspend();
       },
-      resume: (signal) => {
+      resume: (signal, onQueueWait) => {
         if (result) return Promise.resolve();
         if (!suspended) {
           pendingSuspend = false;
@@ -868,11 +868,16 @@ export class ModelQueue {
             seq,
             signal: waitSignal,
             chain: work.chain,
+            ...(onQueueWait ? { onQueuePosition: onQueueWait } : {}),
             resumeLeaseId: leaseId,
             lastQueueAhead: -1,
             admit: () => {
               suspended = false;
               state.suspended -= 1;
+              if (waiter.lastQueueAhead > 0) {
+                waiter.lastQueueAhead = 0;
+                waiter.onQueuePosition?.(0);
+              }
               clear();
               resolve();
             },
@@ -881,12 +886,16 @@ export class ModelQueue {
               reject(error);
             },
             onAbort: () => {
-              this.#removeWaiter(state, waiter);
+              if (this.#removeWaiter(state, waiter)) {
+                this.#notifyQueuePositions(state);
+              }
               waiter.reject(waitSignal?.reason);
               this.#drainAfterAbort(state);
             },
             cancel: () => {
-              this.#removeWaiter(state, waiter);
+              if (this.#removeWaiter(state, waiter)) {
+                this.#notifyQueuePositions(state);
+              }
               clear();
               resolve();
             },

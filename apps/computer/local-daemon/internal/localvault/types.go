@@ -303,6 +303,7 @@ type AppendInboxResponse struct {
 type ResolvedFileResult struct {
 	VaultID         string `json:"vault_id"`
 	VaultName       string `json:"vault_name"`
+	Label           string `json:"label"`
 	IsObsidianVault bool   `json:"is_obsidian_vault"`
 	RelPath         string `json:"rel_path"`
 	RealPath        string `json:"real_path"`

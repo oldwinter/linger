@@ -234,6 +234,7 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
         requestTimeoutMs: READINESS_TIMEOUT_MS,
       }),
       ...(host.flashback ? { flashback: host.flashback } : {}),
+      disableMemoryMaintenance: config.disableMemoryMaintenance,
       ...(modelCall ? { modelCall } : {}),
       serviceToken,
       inboundServiceToken,

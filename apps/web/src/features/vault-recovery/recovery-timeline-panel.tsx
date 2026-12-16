@@ -305,9 +305,21 @@ export function RecoveryTimelinePanel({
                   <Skeleton className="h-14 w-full" />
                 </div>
               ) : safeSnapshots.length === 0 ? (
-                <p className="px-3 py-8 text-center text-xs text-app-muted">
-                  {t(m.timelineEmpty)}
-                </p>
+                <div className="flex flex-col items-center gap-2 px-3 py-8 text-center text-xs text-app-muted">
+                  <p>
+                    {t(triggerFilter ? m.timelineFilterEmpty : m.timelineEmpty)}
+                  </p>
+                  {triggerFilter ? (
+                    <Button
+                      onClick={() => onTriggerFilterChange("")}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      {t(m.timelineClearFilters)}
+                    </Button>
+                  ) : null}
+                </div>
               ) : (
                 <div className="space-y-1">
                   {safeSnapshots.map((snap) => {
@@ -360,7 +372,9 @@ export function RecoveryTimelinePanel({
                               data-snapshot-short-id=""
                               title={snap.id}
                             >
-                              {shortSnapshotId(snap.id)}
+                              {t(m.snapshotId, {
+                                id: shortSnapshotId(snap.id),
+                              })}
                             </span>
                           ) : null}
                         </div>
@@ -407,17 +421,42 @@ export function RecoveryTimelinePanel({
                       <StatusPill tone="info">{t(m.snapshotPinned)}</StatusPill>
                     ) : null}
                   </div>
-                  <p className="mt-0.5 text-[11px] text-app-muted">
-                    {formatSnapshotTime(selectedSnapshot.created_at, language)}{" "}
-                    ·{" "}
-                    {t(m.snapshotAssetsCount, {
-                      count: selectedSnapshot.asset_count,
-                    })}
+                  <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-app-muted">
+                    <span>
+                      {formatSnapshotTime(
+                        selectedSnapshot.created_at,
+                        language,
+                      )}{" "}
+                      ·{" "}
+                      {t(m.snapshotAssetsCount, {
+                        count: selectedSnapshot.asset_count,
+                      })}
+                    </span>
+                    {isExpert ? (
+                      <span
+                        className="whitespace-nowrap font-mono"
+                        title={selectedSnapshot.id}
+                      >
+                        {t(m.snapshotId, {
+                          id: shortSnapshotId(selectedSnapshot.id),
+                        })}
+                      </span>
+                    ) : null}
                     {isExpert &&
                     typeof selectedSnapshot.composite_sha256 === "string" &&
-                    selectedSnapshot.composite_sha256.length > 0
-                      ? ` · ${selectedSnapshot.composite_sha256.slice(0, 12)}`
-                      : ""}
+                    selectedSnapshot.composite_sha256.length > 0 ? (
+                      <span
+                        className="whitespace-nowrap font-mono"
+                        title={selectedSnapshot.composite_sha256}
+                      >
+                        {t(m.snapshotSha256, {
+                          digest: selectedSnapshot.composite_sha256.slice(
+                            0,
+                            12,
+                          ),
+                        })}
+                      </span>
+                    ) : null}
                   </p>
                 </div>
 

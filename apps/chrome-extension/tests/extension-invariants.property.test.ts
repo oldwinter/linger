@@ -99,6 +99,7 @@ interface FakeChromeHooks {
     active?: boolean;
     windowId?: number;
   }) => Promise<ChromeTab> | undefined;
+  onTabsGet?: (tabId: number) => Promise<ChromeTab> | undefined;
   onTabsGroup?: (options: {
     groupId?: number;
     tabIds: number | readonly number[];
@@ -217,6 +218,10 @@ function createFakeChrome(hooks: FakeChromeHooks = {}) {
         return tab;
       },
       get: async (tabId) => {
+        if (hooks.onTabsGet) {
+          const override = hooks.onTabsGet(tabId);
+          if (override) return await override;
+        }
         const tab = tabs.get(tabId);
         if (!tab) throw new Error(`Missing tab ${String(tabId)}`);
         return tab;
@@ -1845,11 +1850,17 @@ describe("chrome-extension property invariants (7d1d74fa8, 470eed7f0)", () => {
           fc.boolean(),
           async (closeKind, ungroupFails) => {
             let releaseGroup: ((id: number) => void) | undefined;
+            let markGroupStarted: (() => void) | undefined;
+            const groupStarted = new Promise<void>((resolve) => {
+              markGroupStarted = resolve;
+            });
             const chrome = createFakeChrome({
-              onTabsGroup: () =>
-                new Promise<number>((resolve) => {
+              onTabsGroup: () => {
+                markGroupStarted?.();
+                return new Promise<number>((resolve) => {
                   releaseGroup = resolve;
-                }),
+                });
+              },
               onTabsUngroup: ungroupFails
                 ? () => Promise.reject(new Error("tab already closing"))
                 : undefined,
@@ -1877,16 +1888,17 @@ describe("chrome-extension property invariants (7d1d74fa8, 470eed7f0)", () => {
             chrome.tabs.set(55, tab);
 
             registry.claim(tab, session, { announce: false });
-            await Promise.resolve();
-            await Promise.resolve();
+            await groupStarted;
 
+            let orphanPromise: Promise<void> | undefined;
             if (closeKind === "session_closed") {
               session.closed = true;
             } else {
-              await mgr.orphan(session, [55]);
+              orphanPromise = mgr.orphan(session, [55]);
             }
 
             releaseGroup?.(42);
+            await orphanPromise;
             for (let i = 0; i < 10; i += 1) {
               await Promise.resolve();
             }
@@ -1929,12 +1941,21 @@ describe("chrome-extension property invariants (7d1d74fa8, 470eed7f0)", () => {
       await fc.assert(
         fc.asyncProperty(interferenceArb, async (interference) => {
           const releaseHook: { run?: () => void } = {};
+          const postReleaseHook: { run?: () => void } = {};
           const chrome = createFakeChrome({
             onDebuggerDetach: async (target) => {
               if (target.tabId !== undefined) {
                 chrome.debuggerAttachedTabs.delete(target.tabId);
               }
               releaseHook.run?.();
+            },
+            onTabsGet: (tabId) => {
+              if (tabId === 900 && postReleaseHook.run) {
+                const run = postReleaseHook.run;
+                postReleaseHook.run = undefined;
+                run();
+              }
+              return undefined;
             },
           });
           const listeners = new ChromeListeners();
@@ -1964,6 +1985,7 @@ describe("chrome-extension property invariants (7d1d74fa8, 470eed7f0)", () => {
           registry.claim(initialTab, sessionA, { announce: false });
           await registry.ownedTab(900)!.attach("1.3");
 
+          let detachClaimThrew = false;
           releaseHook.run = () => {
             switch (interference) {
               case "navigate_chrome":
@@ -1991,7 +2013,12 @@ describe("chrome-extension property invariants (7d1d74fa8, 470eed7f0)", () => {
                 sessionB.closed = true;
                 break;
               case "competing_claim":
-                registry.claim(initialTab, sessionC, { announce: false });
+                // Claiming while the previous debugger is still detaching must be rejected.
+                try {
+                  registry.claim(initialTab, sessionC, { announce: false });
+                } catch {
+                  detachClaimThrew = true;
+                }
                 break;
               case "tab_removed":
                 chrome.tabs.delete(900);
@@ -2000,6 +2027,12 @@ describe("chrome-extension property invariants (7d1d74fa8, 470eed7f0)", () => {
                 break;
             }
           };
+          if (interference === "competing_claim") {
+            // Once release() finishes detaching, a competing session claims during tabs.get().
+            postReleaseHook.run = () => {
+              registry.claim(initialTab, sessionC, { announce: false });
+            };
+          }
 
           await registry.transfer(initialTab, sessionB, {
             announce: false,
@@ -2011,6 +2044,7 @@ describe("chrome-extension property invariants (7d1d74fa8, 470eed7f0)", () => {
           } else {
             expect(registry.ownerOf(900)).not.toBe(sessionB);
             if (interference === "competing_claim") {
+              expect(detachClaimThrew).toBe(true);
               expect(registry.ownerOf(900)).toBe(sessionC);
             } else {
               expect(registry.ownerOf(900)).toBeUndefined();

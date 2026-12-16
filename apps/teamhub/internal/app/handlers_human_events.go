@@ -1,10 +1,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -22,6 +24,11 @@ import (
 // maxEventStreamRoomCursors bounds the per-wake Room reread; a client keeps
 // cursors only for the Rooms it displays.
 const maxEventStreamRoomCursors = 50
+
+// sseCoalesceWriteBytes bounds each coalesced SSE batch write below the
+// mobile gateway's 60 KiB dataChunk so multi-event replays pack into far
+// fewer Noise frames without delaying single live events.
+const sseCoalesceWriteBytes = 48 * 1024
 
 // maxCachedRoomTenants bounds the process-wide Room-to-Tenant lookup cache
 // so Room traffic cannot grow memory without limit.
@@ -233,6 +240,19 @@ type resourceInvalidatedEvent struct {
 	RoomSeq  int64  `json:"room_seq,omitempty"`
 }
 
+type roomResyncEvent struct {
+	TenantID string `json:"tenant_id"`
+	RoomID   string `json:"room_id"`
+	RoomSeq  int64  `json:"room_seq"`
+	Reason   string `json:"reason"`
+}
+
+type humanEventReader interface {
+	RoomEventWatermarks(ctx context.Context, accountID string, roomIDs []string) (map[string]int64, error)
+	RoomEventsThrough(ctx context.Context, accountID, roomID string, after, through int64, limit int32) ([]collaboration.RoomEventEnvelope, error)
+	RoomTenants(ctx context.Context, roomIDs []string) (map[string]string, error)
+}
+
 // parseRoomCursors reads roomId:room_seq values. A repeated Room keeps its
 // lowest cursor, so nothing the client has not applied is skipped.
 func parseRoomCursors(values []string) (map[string]int64, bool) {
@@ -319,18 +339,28 @@ func (b filteredHumanWakeBurst) hasWork() bool {
 type humanEventStream struct {
 	app       *App
 	ctx       context.Context
-	writer    *sseWriter
+	reader    humanEventReader
+	sse       *sseWriter
+	writer    io.Writer
+	flusher   http.Flusher
 	accountID string
 	// tenantID is the Human's Space, the only Tenant whose hints it forwards.
 	tenantID string
 	cursors  map[string]int64
+	// roomTenants caches each Room's Tenant when no process-wide App cache is
+	// attached (for example in unit tests).
+	roomTenants     map[string]string
+	roomResync      bool
+	replayBatchSize int
+	replayMaxEvents int
 }
 
 // streamEvents is the browser's single business SSE.
 func (a *App) streamEvents(c *gin.Context) {
+	params := contractParams[httpapi.StreamEventsParams](c)
 	var rawCursors []string
-	if room := contractParams[httpapi.StreamEventsParams](c).Room; room != nil {
-		rawCursors = *room
+	if params.Room != nil {
+		rawCursors = *params.Room
 	}
 	cursors, ok := parseRoomCursors(rawCursors)
 	if !ok {
@@ -338,6 +368,7 @@ func (a *App) streamEvents(c *gin.Context) {
 			fmt.Sprintf("room must be up to %d roomId:room_seq values", maxEventStreamRoomCursors))
 		return
 	}
+	roomResync := params.RoomResync != nil && *params.RoomResync
 	principal := currentPrincipal(c)
 	topic := realtime.HumanEventsTopic
 	if principal.Session.HumanTenantID != "" {
@@ -372,8 +403,16 @@ func (a *App) streamEvents(c *gin.Context) {
 	streamCtx, cancelStream := a.streamContext(c.Request.Context())
 	defer cancelStream()
 	stream := &humanEventStream{
-		app: a, ctx: streamCtx, writer: writer, accountID: principal.Session.AccountID,
-		tenantID: principal.Session.HumanTenantID, cursors: cursors,
+		app:             a,
+		ctx:             streamCtx,
+		reader:          a.collaboration,
+		sse:             writer,
+		accountID:       principal.Session.AccountID,
+		tenantID:        principal.Session.HumanTenantID,
+		cursors:         cursors,
+		roomResync:      roomResync,
+		replayBatchSize: a.cfg.SSEReplayBatchSize,
+		replayMaxEvents: a.cfg.SSEReplayMaxEvents,
 	}
 	if !stream.syncCursorRooms(stream.cursorRoomIDs()) || !stream.writeResync("connected") {
 		return
@@ -547,6 +586,13 @@ func (s *humanEventStream) cursorRoomIDs() []string {
 	return roomIDs
 }
 
+func (s *humanEventStream) eventReader() humanEventReader {
+	if s.reader != nil {
+		return s.reader
+	}
+	return s.app.collaboration
+}
+
 // syncCursorRooms sends every committed Room Event past each listed cursor.
 // A Room the Account can no longer read loses its cursor and yields one room
 // hint, so the client refetches it and learns the outcome from that read.
@@ -554,29 +600,49 @@ func (s *humanEventStream) syncCursorRooms(roomIDs []string) bool {
 	if len(roomIDs) == 0 {
 		return true
 	}
-	latest, err := s.app.collaboration.RoomEventWatermarks(s.ctx, s.accountID, roomIDs)
+	latest, err := s.eventReader().RoomEventWatermarks(s.ctx, s.accountID, roomIDs)
 	if err != nil {
 		return false
 	}
 	var lost []string
+	var tenantLookup []string
 	for _, roomID := range roomIDs {
 		watermark, readable := latest[roomID]
 		if !readable {
 			delete(s.cursors, roomID)
 			lost = append(lost, roomID)
+			tenantLookup = append(tenantLookup, roomID)
 			continue
 		}
-		s.app.roomTenants.Put(roomID, s.tenantID)
-		if !s.sendRoomEvents(roomID, watermark) {
+		if s.shouldResyncRoom(roomID, watermark) {
+			tenantLookup = append(tenantLookup, roomID)
+		}
+	}
+	var visibilities map[string]collaboration.RoomRealtimeVisibility
+	if len(tenantLookup) > 0 {
+		var ok bool
+		visibilities, ok = s.resolveRoomVisibilities(tenantLookup)
+		if !ok {
 			return false
 		}
 	}
-	if len(lost) == 0 {
-		return true
-	}
-	visibilities, ok := s.resolveRoomVisibilities(lost)
-	if !ok {
-		return false
+	for _, roomID := range roomIDs {
+		watermark, readable := latest[roomID]
+		if !readable {
+			continue
+		}
+		if s.shouldResyncRoom(roomID, watermark) {
+			if !s.sendRoomResync(roomID, watermark, visibilities[roomID].TenantID) {
+				return false
+			}
+			continue
+		}
+		if s.app != nil {
+			s.app.roomTenants.Put(roomID, s.tenantID)
+		}
+		if !s.sendRoomEvents(roomID, watermark) {
+			return false
+		}
 	}
 	for _, roomID := range lost {
 		vis := visibilities[roomID]
@@ -590,10 +656,50 @@ func (s *humanEventStream) syncCursorRooms(roomIDs []string) bool {
 	return true
 }
 
+func (s *humanEventStream) shouldResyncRoom(roomID string, through int64) bool {
+	cursor := s.cursors[roomID]
+	return s.roomResync && s.replayMaxEvents > 0 && through > cursor && through-cursor > int64(s.replayMaxEvents)
+}
+
+func (s *humanEventStream) sendRoomResync(roomID string, through int64, tenantID string) bool {
+	if tenantID == "" {
+		// Room vanished between watermark and tenant lookup; drop cursor.
+		delete(s.cursors, roomID)
+		return true
+	}
+	if !s.writeRoomResync(roomResyncEvent{
+		TenantID: tenantID,
+		RoomID:   roomID,
+		RoomSeq:  through,
+		Reason:   "replay_limit",
+	}) {
+		return false
+	}
+	s.cursors[roomID] = through
+	return true
+}
+
 func (s *humanEventStream) sendRoomEvents(roomID string, through int64) bool {
+	cursor := s.cursors[roomID]
+	if through <= cursor {
+		return true
+	}
+	if s.shouldResyncRoom(roomID, through) {
+		visibilities, ok := s.resolveRoomVisibilities([]string{roomID})
+		if !ok {
+			return false
+		}
+		return s.sendRoomResync(roomID, through, visibilities[roomID].TenantID)
+	}
+	batchSize := s.replayBatchSize
+	if batchSize <= 0 {
+		batchSize = 200
+	}
+	var buf bytes.Buffer
 	for s.cursors[roomID] < through {
-		rows, err := s.app.collaboration.RoomEventsThrough(s.ctx, s.accountID, roomID,
-			s.cursors[roomID], through, int32(s.app.cfg.SSEReplayBatchSize))
+		prevCursor := s.cursors[roomID]
+		rows, err := s.eventReader().RoomEventsThrough(s.ctx, s.accountID, roomID,
+			prevCursor, through, int32(batchSize))
 		if err != nil {
 			return false
 		}
@@ -602,18 +708,46 @@ func (s *humanEventStream) sendRoomEvents(roomID string, through int64) bool {
 			// sync drops the cursor.
 			return true
 		}
+		buf.Reset()
+		bufferedSeq := prevCursor
+		flushBuffered := func() bool {
+			if buf.Len() == 0 {
+				return true
+			}
+			if !s.writeBytes(buf.Bytes()) {
+				return false
+			}
+			s.cursors[roomID] = bufferedSeq
+			buf.Reset()
+			return true
+		}
 		for _, row := range rows {
+			if row.RoomSeq <= bufferedSeq {
+				continue
+			}
 			encoded, err := json.Marshal(row)
 			if err != nil {
 				return false
 			}
-			if !s.writer.writeEventBuffered("room.event", encoded) {
-				return false
+			frameLen := len("event: room.event\ndata: ") + len(encoded) + len("\n\n")
+			if buf.Len() > 0 && buf.Len()+frameLen > sseCoalesceWriteBytes {
+				if !flushBuffered() {
+					return false
+				}
 			}
-			s.cursors[roomID] = row.RoomSeq
+			buf.WriteString("event: room.event\ndata: ")
+			buf.Write(encoded)
+			buf.WriteString("\n\n")
+			bufferedSeq = row.RoomSeq
 		}
-		if !s.writer.flush() {
+		if !flushBuffered() {
 			return false
+		}
+		if !s.flush() {
+			return false
+		}
+		if s.cursors[roomID] <= prevCursor {
+			return true
 		}
 	}
 	return true
@@ -635,13 +769,84 @@ func (a *App) lookupRoomVisibilities(ctx context.Context, roomIDs []string) (map
 }
 
 // resolveRoomVisibilities fills the Tenant and /btw owner visibility of each
-// uncached Room through the process-wide coalesced cache.
+// uncached Room through the process-wide coalesced cache (or the stream's
+// local reader/cache in unit tests).
 func (s *humanEventStream) resolveRoomVisibilities(roomIDs []string) (map[string]collaboration.RoomRealtimeVisibility, bool) {
-	visibilities, err := s.app.roomTenants.ResolveVisibilities(s.ctx, roomIDs, s.app.lookupRoomVisibilities)
+	if s.app != nil {
+		visibilities, err := s.app.roomTenants.ResolveVisibilities(s.ctx, roomIDs, s.app.lookupRoomVisibilities)
+		if err != nil {
+			return nil, false
+		}
+		return visibilities, true
+	}
+	result := make(map[string]collaboration.RoomRealtimeVisibility, len(roomIDs))
+	var unknown []string
+	seen := make(map[string]struct{}, len(roomIDs))
+	for _, roomID := range roomIDs {
+		if _, dup := seen[roomID]; dup {
+			continue
+		}
+		seen[roomID] = struct{}{}
+		if tenantID, ok := s.roomTenants[roomID]; ok {
+			result[roomID] = collaboration.RoomRealtimeVisibility{TenantID: tenantID}
+		} else {
+			unknown = append(unknown, roomID)
+		}
+	}
+	if len(unknown) == 0 {
+		return result, true
+	}
+	tenants, err := s.eventReader().RoomTenants(s.ctx, unknown)
 	if err != nil {
 		return nil, false
 	}
-	return visibilities, true
+	if s.roomTenants == nil {
+		s.roomTenants = make(map[string]string, len(tenants))
+	}
+	for roomID, tenantID := range tenants {
+		s.roomTenants[roomID] = tenantID
+		result[roomID] = collaboration.RoomRealtimeVisibility{TenantID: tenantID}
+	}
+	return result, true
+}
+
+func (s *humanEventStream) writeBytes(p []byte) bool {
+	if s.sse != nil {
+		if !s.sse.prepareWrite() {
+			return false
+		}
+		if _, err := s.sse.c.Writer.Write(p); err != nil {
+			s.sse.failed = true
+			return false
+		}
+		return true
+	}
+	_, err := s.writer.Write(p)
+	return err == nil
+}
+
+func (s *humanEventStream) flush() bool {
+	if s.sse != nil {
+		return s.sse.flush()
+	}
+	if s.flusher != nil {
+		s.flusher.Flush()
+	}
+	return true
+}
+
+func (s *humanEventStream) writeEvent(event string, payload any) bool {
+	if s.sse != nil {
+		return s.sse.writeEvent(event, "", payload)
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	if _, err := fmt.Fprintf(s.writer, "event: %s\ndata: %s\n\n", event, encoded); err != nil {
+		return false
+	}
+	return s.flush()
 }
 
 // writeInvalidation forwards a hint of the Human's Space; a Room that no
@@ -650,11 +855,22 @@ func (s *humanEventStream) writeInvalidation(hint realtime.Invalidation) bool {
 	if hint.TenantID == "" || hint.TenantID != s.tenantID {
 		return true
 	}
-	return s.writer.writeEvent("resource.invalidated", "", resourceInvalidatedEvent{
+	return s.writeEvent("resource.invalidated", resourceInvalidatedEvent{
 		TenantID: hint.TenantID, Resource: hint.Resource, ID: hint.ID, RoomSeq: hint.RoomSeq,
 	})
 }
 
+func (s *humanEventStream) writeRoomResync(event roomResyncEvent) bool {
+	return s.writeEvent("room.resync", event)
+}
+
 func (s *humanEventStream) writeResync(reason string) bool {
-	return s.writer.writeRaw(fmt.Sprintf("event: stream.resync\ndata: {\"reason\":%q}\n\n", reason))
+	raw := fmt.Sprintf("event: stream.resync\ndata: {\"reason\":%q}\n\n", reason)
+	if s.sse != nil {
+		return s.sse.writeRaw(raw)
+	}
+	if _, err := io.WriteString(s.writer, raw); err != nil {
+		return false
+	}
+	return s.flush()
 }

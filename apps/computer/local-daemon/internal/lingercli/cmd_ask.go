@@ -3,6 +3,7 @@ package lingercli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -254,12 +255,13 @@ func (c *askCommand) Run(ctx context.Context, rt *Runtime, args []string) int {
 		sentSeq = *sent.RoomSeq
 	}
 	replyMsg, timedOut, err := waitForAgentReply(ctx, sess, roomID, target.Actor.ID, sent.ID, sentSeq, time.Duration(timeoutS)*time.Second)
-	if err != nil {
+	var runErr *askRunError
+	if err != nil && !errors.As(err, &runErr) {
 		return failCLI(rt, asJSON, "POLL_ERROR", err.Error())
 	}
 	if asJSON {
 		out := map[string]any{
-			"ok":         !timedOut,
+			"ok":         !timedOut && runErr == nil,
 			"agent_id":   target.Actor.ID,
 			"agent_name": target.Actor.DisplayName,
 			"room_id":    roomID,
@@ -276,11 +278,17 @@ func (c *askCommand) Run(ctx context.Context, rt *Runtime, args []string) int {
 			out["reply_message_id"] = replyMsg.ID
 			out["reply"] = replyMsg.RawMessage
 		}
+		if runErr != nil {
+			out["error"] = runErr
+		}
 		rc := writeJSON(rt.Stdout, out)
-		if timedOut {
+		if timedOut || runErr != nil {
 			return 1
 		}
 		return rc
+	}
+	if runErr != nil {
+		return failCLI(rt, false, runErr.Code, runErr.Error())
 	}
 	if timedOut {
 		_, _ = fmt.Fprintf(rt.Stderr, "Timed out after %ds waiting for %s to reply (message %s).\n", timeoutS, target.Actor.DisplayName, sent.ID)
@@ -292,6 +300,7 @@ func (c *askCommand) Run(ctx context.Context, rt *Runtime, args []string) int {
 
 type polledMessage struct {
 	ID          string `json:"id"`
+	ReplyTo     string `json:"reply_to_message_id"`
 	MessageKind string `json:"message_kind"`
 	RawMessage  string `json:"raw_message"`
 	RoomSeq     *int64 `json:"room_seq"`
@@ -301,13 +310,26 @@ type polledMessage struct {
 }
 
 func waitForAgentReply(ctx context.Context, sess *APISession, roomID, agentActorID, sentMessageID string, sentSeq int64, timeout time.Duration) (*polledMessage, bool, error) {
-	deadline := time.Now().Add(timeout)
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	pollPath := fmt.Sprintf("/v0/rooms/%s/messages?limit=20", escapePathSegment(roomID))
-	ticker := time.NewTicker(400 * time.Millisecond)
+	runPath := fmt.Sprintf("/v0/rooms/%s/runtime-presentation-runs?message_id=%s", escapePathSegment(roomID), url.QueryEscape(sentMessageID))
+	checkRuns := sentMessageID != ""
+	ticker := time.NewTicker(askPollInterval)
 	defer ticker.Stop()
 
 	for {
-		code, body, err := sess.DoJSON(ctx, http.MethodGet, pollPath, nil, nil)
+		// Check messages after the status snapshot so a posted reply wins even
+		// if the run subsequently stopped.
+		var runErr *askRunError
+		if checkRuns {
+			runErr, checkRuns = pollAskRun(waitCtx, sess, runPath, roomID, agentActorID)
+		}
+		code, body, err := sess.DoJSON(waitCtx, http.MethodGet, pollPath, nil, nil)
+		if waitCtx.Err() != nil {
+			err := ctx.Err()
+			return nil, err == nil, err
+		}
 		if err != nil {
 			return nil, false, fmt.Errorf("poll room messages: %w", err)
 		}
@@ -326,7 +348,7 @@ func waitForAgentReply(ctx context.Context, sess *APISession, roomID, agentActor
 						}
 						continue
 					}
-					if m.Author.ID != agentActorID {
+					if m.Author.ID != agentActorID || (m.ReplyTo != "" && m.ReplyTo != sentMessageID) {
 						continue
 					}
 					if m.MessageKind != "" && m.MessageKind != "conversation" {
@@ -339,14 +361,15 @@ func waitForAgentReply(ctx context.Context, sess *APISession, roomID, agentActor
 						return m, false, nil
 					}
 				}
+				if runErr != nil {
+					return nil, false, runErr
+				}
 			}
 		}
-		if time.Now().After(deadline) {
-			return nil, true, nil
-		}
 		select {
-		case <-ctx.Done():
-			return nil, false, ctx.Err()
+		case <-waitCtx.Done():
+			err := ctx.Err()
+			return nil, err == nil, err
 		case <-ticker.C:
 		}
 	}

@@ -14,6 +14,7 @@ import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-feat
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
+import { applyTeamHubEventSignal } from "./event-sync";
 import { RoomNavigation } from "./room-navigation";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 
@@ -111,6 +112,67 @@ describe("Room navigation", () => {
       expect(screen.getByRole("img", { name: "Agent working" })).toBeVisible(),
     );
     expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates a background Room's working spinner live when task activity starts and clears", async () => {
+    const fixture = await navigationFixture();
+    const backgroundRoom = fixture.rooms[0]!;
+    const otherRoom = fixture.rooms[1]!;
+    let runningRoomIds: string[] = [];
+    const read = vi.fn(() => ({
+      failed_room_ids: [],
+      running_room_ids: runningRoomIds,
+    }));
+    fixture.runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/room-activity",
+      read,
+    );
+    const queryClient = new QueryClient();
+    renderNavigation(
+      fixture,
+      queryClient,
+      `/t/${fixture.tenant.id}/rooms/${otherRoom.id}/chat`,
+    );
+    const backgroundLink = screen.getByRole("link", {
+      name: backgroundRoom.name,
+    });
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    expect(
+      within(backgroundLink).queryByRole("img", { name: "Agent working" }),
+    ).toBeNull();
+
+    runningRoomIds = [backgroundRoom.id];
+    await applyTeamHubEventSignal(queryClient, {
+      hint: {
+        id: backgroundRoom.id,
+        resource: "room",
+        tenant_id: fixture.tenant.id,
+      },
+      type: "resource.invalidated",
+    });
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(
+        within(backgroundLink).getByRole("img", { name: "Agent working" }),
+      ).toBeVisible(),
+    );
+
+    runningRoomIds = [];
+    await applyTeamHubEventSignal(queryClient, {
+      hint: {
+        id: "work-room-task-1",
+        resource: "room",
+        tenant_id: fixture.tenant.id,
+      },
+      type: "resource.invalidated",
+    });
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    await waitFor(() =>
+      expect(
+        within(backgroundLink).queryByRole("img", { name: "Agent working" }),
+      ).toBeNull(),
+    );
   });
 
   it("keeps the primary rail free of Search on Room routes and opens search from the top bar and Room navigation", async () => {

@@ -95,6 +95,7 @@ interface TrajectoryCall {
   paths?: string[];
   messageText?: string;
   pending: boolean;
+  settled: boolean;
   verb: CallVerb;
 }
 
@@ -112,10 +113,13 @@ export function hasVisibleTrajectoryItems(
  */
 export function RuntimeTrajectoryView({
   live,
+  paused = false,
   records,
 }: {
   /** Whether the turn is still running, so a call without a result is pending. */
   live: boolean;
+  /** Suspends pending shimmer animations while waiting/yielded without settling unconfirmed calls. */
+  paused?: boolean;
   records: TeamHubMessageActivityRecord[];
 }) {
   const { t } = useTranslation();
@@ -144,17 +148,23 @@ export function RuntimeTrajectoryView({
           </li>
         ) : item.kind === "compaction" ? (
           <TrajectoryCompactionMilestone info={item.info} key={item.key} />
-        ) : item.call.messageText && !item.call.failed && !item.call.pending ? (
+        ) : item.call.messageText && !item.call.failed && item.call.settled ? (
           <ActivityMessageOutput key={item.key} text={item.call.messageText} />
         ) : (
-          <TrajectoryCallRow call={item.call} key={item.key} />
+          <TrajectoryCallRow call={item.call} key={item.key} paused={paused} />
         ),
       )}
     </ol>
   );
 }
 
-function TrajectoryCallRow({ call }: { call: TrajectoryCall }) {
+function TrajectoryCallRow({
+  call,
+  paused = false,
+}: {
+  call: TrajectoryCall;
+  paused?: boolean;
+}) {
   const { catalog, language, t } = useTranslation();
   const panelId = useId();
   const [open, setOpen] = useState(false);
@@ -180,7 +190,7 @@ function TrajectoryCallRow({ call }: { call: TrajectoryCall }) {
     <span
       className={cn(
         "min-w-0 truncate",
-        call.pending && !messageDelivery && "activity-shimmer",
+        call.pending && !paused && !messageDelivery && "activity-shimmer",
       )}
       title={titleText}
     >
@@ -462,6 +472,7 @@ function trajectoryCall(
     failed,
     output: result ? nativeOutput(result) : undefined,
     pending: live && !settled,
+    settled,
   };
   const tool = name.toLowerCase();
   const command = nativeCommand(record);

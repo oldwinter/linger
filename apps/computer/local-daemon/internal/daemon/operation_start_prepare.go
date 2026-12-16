@@ -204,6 +204,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 				spec.TrustedLocalMCPTools = nil
 				spec.LocalEvidence = nil
 				spec.LocalAllowed = nil
+				spec.WaitingForHuman = nil
 				spec.ResolveComputerTarget = nil
 				spec.RegisterToolReviewer = wrapToolReviewerForPolicyMode(spec, nil)
 			} else {
@@ -211,6 +212,7 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 				spec.TrustedLocalMCPTools = proxies.LocalToolNames()
 				spec.LocalEvidence = proxies.LocalEvidence
 				spec.LocalAllowed = proxies.LocalAllowed
+				spec.WaitingForHuman = proxies.WaitingForHuman
 				if proxies.HasComputerTargetResolver() {
 					spec.ResolveComputerTarget = proxies.ResolveComputerTarget
 				}

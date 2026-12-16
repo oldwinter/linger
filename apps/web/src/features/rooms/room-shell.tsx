@@ -1380,15 +1380,16 @@ function RoomShellContent({
                 />
               </Suspense>
             ) : null}
-            {activeCrew ? (
+            {safeIdentity.account.id && tenantId ? (
               <Suspense fallback={null}>
                 <LazyCrewHost
                   accountId={safeIdentity.account.id}
                   anotherMeActorId={anotherMeActorId}
                   anotherMeRoomId={anotherMeRoomId}
                   intent={activeCrew}
-                  mode="dialog"
+                  mode="workspace"
                   onClose={() => setCrewState(null)}
+                  onOpenOrganizer={openCrewOrganizer}
                   rooms={rooms}
                   tenantId={tenantId}
                 />

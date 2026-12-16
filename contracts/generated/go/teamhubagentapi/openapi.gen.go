@@ -362,6 +362,27 @@ func (e AgentApiErrorCode) Valid() bool {
 	}
 }
 
+// Defines values for AgentApiErrorDetailsNext.
+const (
+	AgentApiErrorDetailsNextBrowserOpen   AgentApiErrorDetailsNext = "browser_open"
+	AgentApiErrorDetailsNextBrowserSearch AgentApiErrorDetailsNext = "browser_search"
+	AgentApiErrorDetailsNextProviderOpen  AgentApiErrorDetailsNext = "provider_open"
+)
+
+// Valid indicates whether the value is a known member of the AgentApiErrorDetailsNext enum.
+func (e AgentApiErrorDetailsNext) Valid() bool {
+	switch e {
+	case AgentApiErrorDetailsNextBrowserOpen:
+		return true
+	case AgentApiErrorDetailsNextBrowserSearch:
+		return true
+	case AgentApiErrorDetailsNextProviderOpen:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentApiErrorDetailsOrigin.
 const (
 	AgentApiErrorDetailsOriginRequested AgentApiErrorDetailsOrigin = "requested"
@@ -3239,6 +3260,57 @@ func (e CrewAvailabilityStatus) Valid() bool {
 	case CrewAvailabilityReady:
 		return true
 	case CrewAvailabilityUnconfigured:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewDiagnosisJobStage.
+const (
+	CrewDiagnosisStageAnalyzingModel     CrewDiagnosisJobStage = "analyzing_model"
+	CrewDiagnosisStageCollectingEvidence CrewDiagnosisJobStage = "collecting_evidence"
+	CrewDiagnosisStageRepairingProposal  CrewDiagnosisJobStage = "repairing_proposal"
+	CrewDiagnosisStageSavingSuggestion   CrewDiagnosisJobStage = "saving_suggestion"
+	CrewDiagnosisStageValidatingProposal CrewDiagnosisJobStage = "validating_proposal"
+)
+
+// Valid indicates whether the value is a known member of the CrewDiagnosisJobStage enum.
+func (e CrewDiagnosisJobStage) Valid() bool {
+	switch e {
+	case CrewDiagnosisStageAnalyzingModel:
+		return true
+	case CrewDiagnosisStageCollectingEvidence:
+		return true
+	case CrewDiagnosisStageRepairingProposal:
+		return true
+	case CrewDiagnosisStageSavingSuggestion:
+		return true
+	case CrewDiagnosisStageValidatingProposal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CrewDiagnosisJobStatus.
+const (
+	CrewDiagnosisJobStatusCancelled CrewDiagnosisJobStatus = "cancelled"
+	CrewDiagnosisJobStatusCompleted CrewDiagnosisJobStatus = "completed"
+	CrewDiagnosisJobStatusFailed    CrewDiagnosisJobStatus = "failed"
+	CrewDiagnosisJobStatusRunning   CrewDiagnosisJobStatus = "running"
+)
+
+// Valid indicates whether the value is a known member of the CrewDiagnosisJobStatus enum.
+func (e CrewDiagnosisJobStatus) Valid() bool {
+	switch e {
+	case CrewDiagnosisJobStatusCancelled:
+		return true
+	case CrewDiagnosisJobStatusCompleted:
+		return true
+	case CrewDiagnosisJobStatusFailed:
+		return true
+	case CrewDiagnosisJobStatusRunning:
 		return true
 	default:
 		return false
@@ -6214,6 +6286,9 @@ type AgentApiErrorDetails struct {
 	InteractionId     *string `json:"interaction_id,omitempty"`
 	MessageId         *string `json:"message_id,omitempty"`
 
+	// Next Ordered next actions the Agent or CLI may take after this failure.
+	Next *[]AgentApiErrorDetailsNext `json:"next,omitempty"`
+
 	// Origin requested when the command named the backend the card shows; suggested when it named none and TeamHub picked one.
 	Origin            *AgentApiErrorDetailsOrigin `json:"origin,omitempty"`
 	ReadyBackends     *[]string                   `json:"ready_backends,omitempty"`
@@ -6221,9 +6296,15 @@ type AgentApiErrorDetails struct {
 	RetryAfterSeconds *int                        `json:"retry_after_seconds,omitempty"`
 	RoomId            *string                     `json:"room_id,omitempty"`
 
+	// TipPosted True when TeamHub posted a non-blocking search_key tip card for this failure so the Agent does not ask for a key in prose.
+	TipPosted *bool `json:"tip_posted,omitempty"`
+
 	// UnknownSkills Requested Skill names outside the calling Agent's effective set.
 	UnknownSkills *[]string `json:"unknown_skills,omitempty"`
 }
+
+// AgentApiErrorDetailsNext defines model for AgentApiErrorDetails.Next.
+type AgentApiErrorDetailsNext string
 
 // AgentApiErrorDetailsOrigin requested when the command named the backend the card shows; suggested when it named none and TeamHub picked one.
 type AgentApiErrorDetailsOrigin string
@@ -7047,6 +7128,18 @@ type AgentCreationMessageSegment struct {
 
 // AgentCreationMessageSegments Ordered text or Actor-reference segments for the first message created after approval. Copy one of these JSON shapes: {"type":"text","content":"..."} or {"type":"reference","content":"...","target":"actor_...","target_type":"agent"}. Every item needs its type discriminator; combined content must be non-blank and no longer than 50,000 Unicode characters.
 type AgentCreationMessageSegments = []AgentCreationMessageSegment
+
+// AgentCrewDiagnoseRequest defines model for AgentCrewDiagnoseRequest.
+type AgentCrewDiagnoseRequest struct {
+	// FocusAreas Optional structured life-domain areas selected for synchronous Agent API diagnosis.
+	FocusAreas  *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
+	FocusPrompt *string              `json:"focus_prompt,omitempty"`
+
+	// ReopenSuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ReopenSuggestionId *Id               `json:"reopen_suggestion_id,omitempty"`
+	TemplateLens       *CrewTemplateLens `json:"template_lens,omitempty"`
+	WindowDays         *int              `json:"window_days,omitempty"`
+}
 
 // AgentCurrentDocumentProjection Host-only canonical Markdown for the committed Revision. The Agent CLI must write these exact bytes to the active read-only latest Document projection and omit them from the model-visible Tool result.
 type AgentCurrentDocumentProjection struct {
@@ -11206,24 +11299,45 @@ type CrewBottleneck struct {
 	Summary        string   `json:"summary"`
 }
 
-// CrewDiagnoseRequest defines model for CrewDiagnoseRequest.
-type CrewDiagnoseRequest struct {
-	// FocusAreas Optional structured life-domain areas selected by the user (e.g. a subset of the 8 life_wheel domains). Restricts proposed operations and dry-run rehearsal to these areas and forbids mutating untagged or unselected-area objects without scoring absent areas. Diagnosis still reads the owner's structured private workspace metadata (helpers, groups, scenarios, task/handoff/reminder/usage summaries, optional focus_prompt, recent feedback notes, and suppression reasons — never raw chat message bodies, attachments, personal wiki, or memory text) and sends it to the owner's configured Another Me model runtime (which may use an external model provider), retaining suggestion and model-call records server-side.
-	FocusAreas  *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
-	FocusPrompt *string              `json:"focus_prompt,omitempty"`
-
-	// ReopenSuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	ReopenSuggestionId *Id               `json:"reopen_suggestion_id,omitempty"`
-	TemplateLens       *CrewTemplateLens `json:"template_lens,omitempty"`
-	WindowDays         *int              `json:"window_days,omitempty"`
-}
-
 // CrewDiagnoseResponse defines model for CrewDiagnoseResponse.
 type CrewDiagnoseResponse struct {
 	CrewStateVersion int64          `json:"crew_state_version"`
 	ModelUsed        *string        `json:"model_used,omitempty"`
 	Suggestion       CrewSuggestion `json:"suggestion"`
 }
+
+// CrewDiagnosisJob defines model for CrewDiagnosisJob.
+type CrewDiagnosisJob struct {
+	ErrorCode     *string              `json:"error_code,omitempty"`
+	ErrorMessage  *string              `json:"error_message,omitempty"`
+	EvidenceCount *int                 `json:"evidence_count,omitempty"`
+	FocusAreas    *[]CrewLifeWheelArea `json:"focus_areas,omitempty"`
+	HelperCount   *int                 `json:"helper_count,omitempty"`
+	JobId         string               `json:"job_id"`
+
+	// Stage Real-time execution stage reported by a tracked crew diagnosis job.
+	Stage CrewDiagnosisJobStage `json:"stage"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt Timestamp `json:"started_at"`
+
+	// Status Lifecycle status of an asynchronous or tracked per-owner crew diagnosis job.
+	Status CrewDiagnosisJobStatus `json:"status"`
+
+	// SuggestionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SuggestionId *Id                 `json:"suggestion_id,omitempty"`
+	TemplateIds  *[]CrewTemplateKind `json:"template_ids,omitempty"`
+	TemplateLens CrewTemplateLens    `json:"template_lens"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// CrewDiagnosisJobStage Real-time execution stage reported by a tracked crew diagnosis job.
+type CrewDiagnosisJobStage string
+
+// CrewDiagnosisJobStatus Lifecycle status of an asynchronous or tracked per-owner crew diagnosis job.
+type CrewDiagnosisJobStatus string
 
 // CrewDiagnosisVerdict defines model for CrewDiagnosisVerdict.
 type CrewDiagnosisVerdict string
@@ -11444,6 +11558,7 @@ type CrewOverview struct {
 	AnotherMeRoomId   *Id                      `json:"another_me_room_id,omitempty"`
 	Availability      CrewAvailability         `json:"availability"`
 	CrewStateVersion  int64                    `json:"crew_state_version"`
+	DiagnosisJob      *CrewDiagnosisJob        `json:"diagnosis_job,omitempty"`
 	Groups            []CrewGroup              `json:"groups"`
 	Helpers           []CrewHelperSummary      `json:"helpers"`
 	Preferences       CrewPreferences          `json:"preferences"`
@@ -12830,19 +12945,22 @@ type VoiceCompanionBriefingPocketNote struct {
 
 // WebBackendsQuery defines model for WebBackendsQuery.
 type WebBackendsQuery struct {
-	// Backend A web search backend. duckduckgo searches without a key. direct opens pages only and is fetched by the Agent CLI on the Agent's computer; TeamHub never fetches a page itself.
+	// Backend A web search backend. tavily, brave, firecrawl and exa take an API key saved in the product; direct opens pages on the Agent's computer. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	Backend *WebSearchBackendId `json:"backend,omitempty"`
+
+	// IncludeQuota When false, TeamHub lists backends and settings without calling any provider usage endpoint.
+	IncludeQuota *bool `json:"include_quota,omitempty"`
 }
 
 // WebConnectRequest defines model for WebConnectRequest.
 type WebConnectRequest struct {
-	// Backend A backend that takes an API key saved in the product.
+	// Backend A backend that takes an API key saved in the product. you is deprecated and removed; naming it fails with 400 invalid_input.
 	Backend WebSearchKeyBackend `json:"backend"`
 }
 
 // WebConnectResponse defines model for WebConnectResponse.
 type WebConnectResponse struct {
-	// Backend One backend with the static text a client shows for it and its live state. status is ready when a call would run now: DuckDuckGo and direct always, You.com also without a key, the others with a key that is not rejected.
+	// Backend One backend with the static text a client shows for it and its live state. status is ready when a call would run now: direct always, and the keyed search backends (tavily, brave, firecrawl, exa) with a saved key that is not rejected.
 	Backend       *WebSearchBackend        `json:"backend,omitempty"`
 	InteractionId *string                  `json:"interaction_id,omitempty"`
 	MessageId     *string                  `json:"message_id,omitempty"`
@@ -12875,7 +12993,7 @@ type WebOpenResponse struct {
 	Url string `json:"url"`
 }
 
-// WebSearchBackend One backend with the static text a client shows for it and its live state. status is ready when a call would run now: DuckDuckGo and direct always, You.com also without a key, the others with a key that is not rejected.
+// WebSearchBackend One backend with the static text a client shows for it and its live state. status is ready when a call would run now: direct always, and the keyed search backends (tavily, brave, firecrawl, exa) with a saved key that is not rejected.
 type WebSearchBackend struct {
 	Commands []WebSearchCommand `json:"commands"`
 
@@ -12888,7 +13006,7 @@ type WebSearchBackend struct {
 	// FreeTier The provider's free allowance, for display.
 	FreeTier *string `json:"free_tier,omitempty"`
 
-	// Id A web search backend. duckduckgo searches without a key. direct opens pages only and is fetched by the Agent CLI on the Agent's computer; TeamHub never fetches a page itself.
+	// Id A web search backend. tavily, brave, firecrawl and exa take an API key saved in the product; direct opens pages on the Agent's computer. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	Id       WebSearchBackendId       `json:"id"`
 	KeyState WebSearchBackendKeyState `json:"key_state"`
 
@@ -12912,7 +13030,7 @@ type WebSearchBackend struct {
 	Quota  *WebSearchQuota        `json:"quota,omitempty"`
 	Status WebSearchBackendStatus `json:"status"`
 
-	// Tier How a call to the backend runs now. key: with an API key saved in the product (or one it still needs); free: without a key, on a free service with limits that TeamHub does not count (DuckDuckGo, and You.com without a key); none: direct, which needs no account.
+	// Tier How a call to the backend runs now. key: with an API key saved in the product (or one it still needs); free: retained in the enum for backward compatibility with older clients; none: direct, which needs no account.
 	Tier WebSearchBackendTier `json:"tier"`
 
 	// TierText A short display line for the tier, set for free.
@@ -12925,25 +13043,27 @@ type WebSearchBackendKeyState string
 // WebSearchBackendStatus defines model for WebSearchBackend.Status.
 type WebSearchBackendStatus string
 
-// WebSearchBackendTier How a call to the backend runs now. key: with an API key saved in the product (or one it still needs); free: without a key, on a free service with limits that TeamHub does not count (DuckDuckGo, and You.com without a key); none: direct, which needs no account.
+// WebSearchBackendTier How a call to the backend runs now. key: with an API key saved in the product (or one it still needs); free: retained in the enum for backward compatibility with older clients; none: direct, which needs no account.
 type WebSearchBackendTier string
 
-// WebSearchBackendId A web search backend. duckduckgo searches without a key. direct opens pages only and is fetched by the Agent CLI on the Agent's computer; TeamHub never fetches a page itself.
+// WebSearchBackendId A web search backend. tavily, brave, firecrawl and exa take an API key saved in the product; direct opens pages on the Agent's computer. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 type WebSearchBackendId string
 
-// WebSearchBackendList Every backend in TeamHub's default order. default_search is the backend a search without one uses now: the default a Human saved (chosen_default_search) even when its key stopped working, else the first backend with a usable key in that order, else duckduckgo.
+// WebSearchBackendList Every active backend in TeamHub's default order. default_search is the backend a search without one uses now: the default a Human saved (chosen_default_search) when usable, else the first backend with a usable key in order (tavily, brave, firecrawl, exa). Absent when no usable key is saved.
 type WebSearchBackendList struct {
-	Backends []WebSearchBackend `json:"backends"`
+	// AllowProviderOpen When true, automatic fallback during default web open may send public web pages that cannot be read locally to a connected provider extractor (Firecrawl, Tavily, or Exa). Explicit provider calls to POST /api/agent/v1/web/open specify a backend directly. Private and intranet addresses are never sent. Defaults to false.
+	AllowProviderOpen *bool              `json:"allow_provider_open,omitempty"`
+	Backends          []WebSearchBackend `json:"backends"`
 
 	// CanSaveKeys False when the deployment has no TEAMHUB_SECRET_ENCRYPTION_KEY to seal keys with.
 	CanSaveKeys bool `json:"can_save_keys"`
 
-	// ChosenDefaultSearch A backend that runs searches.
+	// ChosenDefaultSearch A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	ChosenDefaultSearch *WebSearchSearchBackend `json:"chosen_default_search,omitempty"`
 	DefaultOpen         string                  `json:"default_open"`
 
-	// DefaultSearch A backend that runs searches.
-	DefaultSearch WebSearchSearchBackend `json:"default_search"`
+	// DefaultSearch A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
+	DefaultSearch *WebSearchSearchBackend `json:"default_search,omitempty"`
 }
 
 // WebSearchCommand defines model for WebSearchCommand.
@@ -12952,7 +13072,7 @@ type WebSearchCommand string
 // WebSearchFilter defines model for WebSearchFilter.
 type WebSearchFilter string
 
-// WebSearchKeyBackend A backend that takes an API key saved in the product.
+// WebSearchKeyBackend A backend that takes an API key saved in the product. you is deprecated and removed; naming it fails with 400 invalid_input.
 type WebSearchKeyBackend string
 
 // WebSearchQuota What is left on the backend's account. from says where the numbers came from: provider is the provider's official usage endpoint read for this response; last_response is the rate-limit headers of the last call (Brave), as of observed_at; unavailable carries no numbers and reason says why.
@@ -12966,7 +13086,7 @@ type WebSearchQuota struct {
 	ObservedAt *Timestamp `json:"observed_at,omitempty"`
 	Plan       *string    `json:"plan,omitempty"`
 
-	// Reason no_key: no key is saved; not_reported: there is no usage endpoint to read (keyless You.com, DuckDuckGo, Exa, direct); not_observed: Brave has answered no call yet; key_rejected: the provider refused the saved key; provider_unavailable: the usage endpoint did not answer in time.
+	// Reason no_key: no key is saved; not_reported: there is no usage endpoint to read (Exa, direct); not_observed: Brave has answered no call yet; key_rejected: the provider refused the saved key; provider_unavailable: the usage endpoint did not answer in time.
 	Reason    *WebSearchQuotaReason `json:"reason,omitempty"`
 	Remaining *float32              `json:"remaining,omitempty"`
 
@@ -12978,7 +13098,7 @@ type WebSearchQuota struct {
 // WebSearchQuotaFrom defines model for WebSearchQuota.From.
 type WebSearchQuotaFrom string
 
-// WebSearchQuotaReason no_key: no key is saved; not_reported: there is no usage endpoint to read (keyless You.com, DuckDuckGo, Exa, direct); not_observed: Brave has answered no call yet; key_rejected: the provider refused the saved key; provider_unavailable: the usage endpoint did not answer in time.
+// WebSearchQuotaReason no_key: no key is saved; not_reported: there is no usage endpoint to read (Exa, direct); not_observed: Brave has answered no call yet; key_rejected: the provider refused the saved key; provider_unavailable: the usage endpoint did not answer in time.
 type WebSearchQuotaReason string
 
 // WebSearchQuotaUnit defines model for WebSearchQuota.Unit.
@@ -12989,7 +13109,7 @@ type WebSearchRecency string
 
 // WebSearchRequest defines model for WebSearchRequest.
 type WebSearchRequest struct {
-	// Backend A backend that runs searches.
+	// Backend A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	Backend *WebSearchSearchBackend `json:"backend,omitempty"`
 
 	// Limit Defaults to 10.
@@ -13003,7 +13123,9 @@ type WebSearchRequest struct {
 
 // WebSearchResponse defines model for WebSearchResponse.
 type WebSearchResponse struct {
-	Results []WebSearchResult `json:"results"`
+	// Backend A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
+	Backend *WebSearchSearchBackend `json:"backend,omitempty"`
+	Results []WebSearchResult       `json:"results"`
 }
 
 // WebSearchResult defines model for WebSearchResult.
@@ -13015,7 +13137,7 @@ type WebSearchResult struct {
 	Url         string  `json:"url"`
 }
 
-// WebSearchSearchBackend A backend that runs searches.
+// WebSearchSearchBackend A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 type WebSearchSearchBackend string
 
 // WebhookAdapter Signature verification and payload adapter for an inbound webhook endpoint.
@@ -13864,7 +13986,7 @@ type RequestAgentSecureFormJSONRequestBody RequestAgentSecureFormJSONBody
 type SubmitAgentCreationApprovalRequestJSONRequestBody = AgentRoomCreationApprovalRequest
 
 // DiagnoseAgentCliCrewJSONRequestBody defines body for DiagnoseAgentCliCrew for application/json ContentType.
-type DiagnoseAgentCliCrewJSONRequestBody = CrewDiagnoseRequest
+type DiagnoseAgentCliCrewJSONRequestBody = AgentCrewDiagnoseRequest
 
 // DryRunAgentCliCrewJSONRequestBody defines body for DryRunAgentCliCrew for application/json ContentType.
 type DryRunAgentCliCrewJSONRequestBody = CrewDryRunRequest
