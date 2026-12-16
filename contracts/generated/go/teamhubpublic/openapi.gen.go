@@ -15554,6 +15554,75 @@ func (e WorkItemTaskExecutionSummaryDesiredControl) Valid() bool {
 	}
 }
 
+// Defines values for WrappedArchetypeId.
+const (
+	WrappedArchetypeAutomationArtisan WrappedArchetypeId = "automation_artisan"
+	WrappedArchetypeLocalSovereign    WrappedArchetypeId = "local_sovereign"
+	WrappedArchetypeNightArchitect    WrappedArchetypeId = "night_architect"
+	WrappedArchetypeOrchestrator      WrappedArchetypeId = "orchestrator"
+	WrappedArchetypeSteadyBuilder     WrappedArchetypeId = "steady_builder"
+)
+
+// Valid indicates whether the value is a known member of the WrappedArchetypeId enum.
+func (e WrappedArchetypeId) Valid() bool {
+	switch e {
+	case WrappedArchetypeAutomationArtisan:
+		return true
+	case WrappedArchetypeLocalSovereign:
+		return true
+	case WrappedArchetypeNightArchitect:
+		return true
+	case WrappedArchetypeOrchestrator:
+		return true
+	case WrappedArchetypeSteadyBuilder:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WrappedPaletteId.
+const (
+	WrappedPaletteCobalt  WrappedPaletteId = "cobalt"
+	WrappedPaletteCrimson WrappedPaletteId = "crimson"
+	WrappedPaletteEmerald WrappedPaletteId = "emerald"
+	WrappedPaletteOrchid  WrappedPaletteId = "orchid"
+)
+
+// Valid indicates whether the value is a known member of the WrappedPaletteId enum.
+func (e WrappedPaletteId) Valid() bool {
+	switch e {
+	case WrappedPaletteCobalt:
+		return true
+	case WrappedPaletteCrimson:
+		return true
+	case WrappedPaletteEmerald:
+		return true
+	case WrappedPaletteOrchid:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WrappedPeriod.
+const (
+	WrappedPeriod30d  WrappedPeriod = "30d"
+	WrappedPeriodYear WrappedPeriod = "year"
+)
+
+// Valid indicates whether the value is a known member of the WrappedPeriod enum.
+func (e WrappedPeriod) Valid() bool {
+	switch e {
+	case WrappedPeriod30d:
+		return true
+	case WrappedPeriodYear:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ListLibraryDocumentsParamsView.
 const (
 	Owned     ListLibraryDocumentsParamsView = "owned"
@@ -34858,6 +34927,194 @@ type WorkItemVersionRequest struct {
 	ExpectedVersion int64 `json:"expected_version"`
 }
 
+// WrappedAgentPair defines model for WrappedAgentPair.
+type WrappedAgentPair struct {
+	AgentA string `json:"agentA"`
+	AgentB string `json:"agentB"`
+	Count  int    `json:"count"`
+}
+
+// WrappedArchetype defines model for WrappedArchetype.
+type WrappedArchetype struct {
+	// Id Deterministic workflow archetype derived from normalized fingerprint axes.
+	Id        WrappedArchetypeId `json:"id"`
+	ScoreAxes WrappedScoreAxes   `json:"scoreAxes"`
+}
+
+// WrappedArchetypeId Deterministic workflow archetype derived from normalized fingerprint axes.
+type WrappedArchetypeId string
+
+// WrappedChannelUsed defines model for WrappedChannelUsed.
+type WrappedChannelUsed struct {
+	Active bool   `json:"active"`
+	Id     string `json:"id"`
+	Label  string `json:"label"`
+}
+
+// WrappedCoverage defines model for WrappedCoverage.
+type WrappedCoverage struct {
+	HasAgentRuns       bool `json:"hasAgentRuns"`
+	HasAutomations     bool `json:"hasAutomations"`
+	HasChannels        bool `json:"hasChannels"`
+	HasKnowledgeGrowth bool `json:"hasKnowledgeGrowth"`
+	HasMessages        bool `json:"hasMessages"`
+	HasModelUsage      bool `json:"hasModelUsage"`
+}
+
+// WrappedCrew defines model for WrappedCrew.
+type WrappedCrew struct {
+	ActiveAgentsCount   int                      `json:"activeAgentsCount"`
+	Archetype           WrappedArchetype         `json:"archetype"`
+	DirectVsDelegated   WrappedDirectVsDelegated `json:"directVsDelegated"`
+	HighlightRoom       *WrappedHighlightRoom    `json:"highlightRoom,omitempty"`
+	PeakTimelineIndex   int                      `json:"peakTimelineIndex"`
+	TimelineCounts      []int                    `json:"timelineCounts"`
+	TimelineLabels      []string                 `json:"timelineLabels"`
+	TopAgents           []WrappedTopAgent        `json:"topAgents"`
+	TopPair             *WrappedAgentPair        `json:"topPair,omitempty"`
+	TotalCollaborations int                      `json:"totalCollaborations"`
+}
+
+// WrappedDirectVsDelegated defines model for WrappedDirectVsDelegated.
+type WrappedDirectVsDelegated struct {
+	Delegated int `json:"delegated"`
+	Direct    int `json:"direct"`
+}
+
+// WrappedFingerprint defines model for WrappedFingerprint.
+type WrappedFingerprint struct {
+	AutonomyDensity float64 `json:"autonomyDensity"`
+	CrewBreadth     float64 `json:"crewBreadth"`
+	LocalPurity     float64 `json:"localPurity"`
+	NightOwl        float64 `json:"nightOwl"`
+
+	// RecommendedPalette Recommended spectral palette for the deterministic bespoke wallpaper.
+	RecommendedPalette WrappedPaletteId `json:"recommendedPalette"`
+	Seed               float64          `json:"seed"`
+}
+
+// WrappedHighlightRoom defines model for WrappedHighlightRoom.
+type WrappedHighlightRoom struct {
+	AgentNames   []string `json:"agentNames"`
+	Id           string   `json:"id"`
+	MessageCount int      `json:"messageCount"`
+	Title        string   `json:"title"`
+}
+
+// WrappedKnowledgeGrowth defines model for WrappedKnowledgeGrowth.
+type WrappedKnowledgeGrowth struct {
+	DocsCreated       int `json:"docsCreated"`
+	LivePanelsCreated int `json:"livePanelsCreated"`
+	MemoriesAdded     int `json:"memoriesAdded"`
+	RulesAdded        int `json:"rulesAdded"`
+}
+
+// WrappedLocalAutonomy defines model for WrappedLocalAutonomy.
+type WrappedLocalAutonomy struct {
+	// AutomationSuccessRate Success ratio over executed automation runs that recorded a terminal outcome; omitted/null when no terminal outcome records exist.
+	AutomationSuccessRate *float64             `json:"automationSuccessRate,omitempty"`
+	AutomationsExecuted   int                  `json:"automationsExecuted"`
+	AutomationsSucceeded  int                  `json:"automationsSucceeded"`
+	ChannelsUsed          []WrappedChannelUsed `json:"channelsUsed"`
+	CloudRuns             int                  `json:"cloudRuns"`
+
+	// EnabledSkillsCount Current point-in-time count of enabled agent skills in this workspace; strictly excluded from historical period event totals.
+	EnabledSkillsCount int                    `json:"enabledSkillsCount"`
+	KnowledgeGrowth    WrappedKnowledgeGrowth `json:"knowledgeGrowth"`
+	LocalRatio         float64                `json:"localRatio"`
+	LocalRuns          int                    `json:"localRuns"`
+	TopAutomations     []WrappedTopAutomation `json:"topAutomations"`
+	TopModels          []WrappedTopModel      `json:"topModels"`
+}
+
+// WrappedMeta defines model for WrappedMeta.
+type WrappedMeta struct {
+	ActiveDays        int             `json:"activeDays"`
+	AvailableYears    []int           `json:"availableYears"`
+	Coverage          WrappedCoverage `json:"coverage"`
+	DaysSinceInstall  int             `json:"daysSinceInstall"`
+	GeneratedAt       time.Time       `json:"generatedAt"`
+	InstalledAt       *time.Time      `json:"installedAt,omitempty"`
+	IsSparse          bool            `json:"isSparse"`
+	LongestStreakDays int             `json:"longestStreakDays"`
+
+	// Period Aggregation window for LingerX Wrapped (full calendar year or trailing 30 local days).
+	Period      WrappedPeriod `json:"period"`
+	TotalEvents int           `json:"totalEvents"`
+	Year        int           `json:"year"`
+}
+
+// WrappedPaletteId Recommended spectral palette for the deterministic bespoke wallpaper.
+type WrappedPaletteId string
+
+// WrappedPeriod Aggregation window for LingerX Wrapped (full calendar year or trailing 30 local days).
+type WrappedPeriod string
+
+// WrappedRhythm defines model for WrappedRhythm.
+type WrappedRhythm struct {
+	AfterHoursAutonomyCount int     `json:"afterHoursAutonomyCount"`
+	AfterHoursAutonomyRatio float64 `json:"afterHoursAutonomyRatio"`
+	HourlyActivity          []int   `json:"hourlyActivity"`
+	PeakHour                int     `json:"peakHour"`
+
+	// PeakWeekday Day of week in local time where 0 is Sunday and 6 is Saturday.
+	PeakWeekday       int                `json:"peakWeekday"`
+	TopActions        []WrappedTopAction `json:"topActions"`
+	TotalAgentRuns    int                `json:"totalAgentRuns"`
+	TotalMessages     int                `json:"totalMessages"`
+	TotalUserMessages int                `json:"totalUserMessages"`
+}
+
+// WrappedScoreAxes defines model for WrappedScoreAxes.
+type WrappedScoreAxes struct {
+	AutonomyDensity float64 `json:"autonomyDensity"`
+	CrewBreadth     float64 `json:"crewBreadth"`
+	LocalPurity     float64 `json:"localPurity"`
+	NightOwl        float64 `json:"nightOwl"`
+}
+
+// WrappedSummaryResponse defines model for WrappedSummaryResponse.
+type WrappedSummaryResponse struct {
+	Crew          WrappedCrew          `json:"crew"`
+	Fingerprint   WrappedFingerprint   `json:"fingerprint"`
+	LocalAutonomy WrappedLocalAutonomy `json:"localAutonomy"`
+	Meta          WrappedMeta          `json:"meta"`
+	Rhythm        WrappedRhythm        `json:"rhythm"`
+}
+
+// WrappedTopAction defines model for WrappedTopAction.
+type WrappedTopAction struct {
+	Category string `json:"category"`
+	Count    int    `json:"count"`
+	Id       string `json:"id"`
+	Label    string `json:"label"`
+}
+
+// WrappedTopAgent defines model for WrappedTopAgent.
+type WrappedTopAgent struct {
+	Avatar *string `json:"avatar,omitempty"`
+	Count  int     `json:"count"`
+	Id     string  `json:"id"`
+	Name   string  `json:"name"`
+	Role   string  `json:"role"`
+}
+
+// WrappedTopAutomation defines model for WrappedTopAutomation.
+type WrappedTopAutomation struct {
+	Count int    `json:"count"`
+	Id    string `json:"id"`
+	Name  string `json:"name"`
+}
+
+// WrappedTopModel defines model for WrappedTopModel.
+type WrappedTopModel struct {
+	Count    int    `json:"count"`
+	IsLocal  bool   `json:"isLocal"`
+	Name     string `json:"name"`
+	Provider string `json:"provider"`
+	Tokens   int64  `json:"tokens"`
+}
+
 // ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 type ActorId = Id
 
@@ -35865,6 +36122,14 @@ type ListWorkItemsParamsScope string
 type CreateWorkItemParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// GetTenantWrappedSummaryParams defines parameters for GetTenantWrappedSummary.
+type GetTenantWrappedSummaryParams struct {
+	Period          *WrappedPeriod `form:"period,omitempty" json:"period,omitempty"`
+	Year            *int           `form:"year,omitempty" json:"year,omitempty"`
+	Tz              *string        `form:"tz,omitempty" json:"tz,omitempty"`
+	TzOffsetMinutes *int           `form:"tzOffsetMinutes,omitempty" json:"tzOffsetMinutes,omitempty"`
 }
 
 // GetUrlPreviewFramingParams defines parameters for GetUrlPreviewFraming.

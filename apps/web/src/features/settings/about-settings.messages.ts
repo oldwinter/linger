@@ -26,6 +26,7 @@ export const aboutSettingsMessages = defineMessages("aboutSettings", {
   tryAgain: "Try again",
   whatsNew: "What's new",
   evolutionAtlas: "Evolution Atlas",
+  wrapped: "LingerX Wrapped",
   restartApp: "Restart app",
   restartingApp: "Restarting…",
   restartAppFailed: "Could not restart LingerX. Try quitting and reopening.",

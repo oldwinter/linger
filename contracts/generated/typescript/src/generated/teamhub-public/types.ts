@@ -8909,6 +8909,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/wrapped": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the signed-in Human's tenant-scoped LingerX Wrapped annual or 30-day review summary.
+     * @description Computes read-only aggregated metrics strictly scoped to the authenticated Human's tenant for either a calendar year or the trailing 30 local days. Never exposes message bodies or cross-tenant data. Query tz accepts an IANA timezone identifier (e.g. America/Los_Angeles, Asia/Shanghai, UTC) for DST-accurate calendar bucketing. Legacy tzOffsetMinutes follows ECMAScript Date.prototype.getTimezoneOffset() (UTC minus local in minutes, e.g. -480 for UTC+8) and is validated within [-840, 840] when tz is omitted.
+     */
+    get: operations["getTenantWrappedSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/personal-pulse/moments": {
     parameters: {
       query?: never;
@@ -24634,6 +24656,179 @@ export interface components {
       action: components["schemas"]["LifeUndercurrentActionKind"];
       /** @description Optional quiet reflection note saved alongside the zero-penalty action. */
       feedback_note?: string;
+    };
+    /**
+     * @description Aggregation window for LingerX Wrapped (full calendar year or trailing 30 local days).
+     * @enum {string}
+     */
+    WrappedPeriod: "year" | "30d";
+    WrappedCoverage: {
+      hasMessages: boolean;
+      hasAgentRuns: boolean;
+      hasAutomations: boolean;
+      hasModelUsage: boolean;
+      hasKnowledgeGrowth: boolean;
+      hasChannels: boolean;
+    };
+    WrappedMeta: {
+      period: components["schemas"]["WrappedPeriod"];
+      year: number;
+      availableYears: number[];
+      /** Format: date-time */
+      generatedAt: string;
+      /** Format: date-time */
+      installedAt?: string;
+      daysSinceInstall: number;
+      activeDays: number;
+      longestStreakDays: number;
+      isSparse: boolean;
+      totalEvents: number;
+      coverage: components["schemas"]["WrappedCoverage"];
+    };
+    WrappedTopAction: {
+      id: string;
+      label: string;
+      category: string;
+      count: number;
+    };
+    WrappedRhythm: {
+      totalMessages: number;
+      totalUserMessages: number;
+      totalAgentRuns: number;
+      hourlyActivity: number[];
+      peakHour: number;
+      /** @description Day of week in local time where 0 is Sunday and 6 is Saturday. */
+      peakWeekday: number;
+      afterHoursAutonomyCount: number;
+      /** Format: double */
+      afterHoursAutonomyRatio: number;
+      topActions: components["schemas"]["WrappedTopAction"][];
+    };
+    WrappedDirectVsDelegated: {
+      direct: number;
+      delegated: number;
+    };
+    WrappedTopAgent: {
+      id: string;
+      name: string;
+      avatar?: string;
+      role: string;
+      count: number;
+    };
+    WrappedAgentPair: {
+      agentA: string;
+      agentB: string;
+      count: number;
+    };
+    WrappedHighlightRoom: {
+      id: string;
+      title: string;
+      messageCount: number;
+      agentNames: string[];
+    };
+    /**
+     * @description Deterministic workflow archetype derived from normalized fingerprint axes.
+     * @enum {string}
+     */
+    WrappedArchetypeId:
+      | "night_architect"
+      | "orchestrator"
+      | "local_sovereign"
+      | "automation_artisan"
+      | "steady_builder";
+    WrappedScoreAxes: {
+      /** Format: double */
+      nightOwl: number;
+      /** Format: double */
+      localPurity: number;
+      /** Format: double */
+      crewBreadth: number;
+      /** Format: double */
+      autonomyDensity: number;
+    };
+    WrappedArchetype: {
+      id: components["schemas"]["WrappedArchetypeId"];
+      scoreAxes: components["schemas"]["WrappedScoreAxes"];
+    };
+    WrappedCrew: {
+      activeAgentsCount: number;
+      totalCollaborations: number;
+      directVsDelegated: components["schemas"]["WrappedDirectVsDelegated"];
+      topAgents: components["schemas"]["WrappedTopAgent"][];
+      topPair?: components["schemas"]["WrappedAgentPair"];
+      timelineLabels: string[];
+      timelineCounts: number[];
+      peakTimelineIndex: number;
+      highlightRoom?: components["schemas"]["WrappedHighlightRoom"];
+      archetype: components["schemas"]["WrappedArchetype"];
+    };
+    WrappedTopModel: {
+      name: string;
+      provider: string;
+      isLocal: boolean;
+      count: number;
+      /** Format: int64 */
+      tokens: number;
+    };
+    WrappedTopAutomation: {
+      id: string;
+      name: string;
+      count: number;
+    };
+    WrappedKnowledgeGrowth: {
+      memoriesAdded: number;
+      rulesAdded: number;
+      docsCreated: number;
+      livePanelsCreated: number;
+    };
+    WrappedChannelUsed: {
+      id: string;
+      label: string;
+      active: boolean;
+    };
+    WrappedLocalAutonomy: {
+      localRuns: number;
+      cloudRuns: number;
+      /** Format: double */
+      localRatio: number;
+      topModels: components["schemas"]["WrappedTopModel"][];
+      automationsExecuted: number;
+      automationsSucceeded: number;
+      /**
+       * Format: double
+       * @description Success ratio over executed automation runs that recorded a terminal outcome; omitted/null when no terminal outcome records exist.
+       */
+      automationSuccessRate?: number | null;
+      topAutomations: components["schemas"]["WrappedTopAutomation"][];
+      knowledgeGrowth: components["schemas"]["WrappedKnowledgeGrowth"];
+      /** @description Current point-in-time count of enabled agent skills in this workspace; strictly excluded from historical period event totals. */
+      enabledSkillsCount: number;
+      channelsUsed: components["schemas"]["WrappedChannelUsed"][];
+    };
+    /**
+     * @description Recommended spectral palette for the deterministic bespoke wallpaper.
+     * @enum {string}
+     */
+    WrappedPaletteId: "crimson" | "orchid" | "emerald" | "cobalt";
+    WrappedFingerprint: {
+      /** Format: double */
+      nightOwl: number;
+      /** Format: double */
+      localPurity: number;
+      /** Format: double */
+      crewBreadth: number;
+      /** Format: double */
+      autonomyDensity: number;
+      /** Format: double */
+      seed: number;
+      recommendedPalette: components["schemas"]["WrappedPaletteId"];
+    };
+    WrappedSummaryResponse: {
+      meta: components["schemas"]["WrappedMeta"];
+      rhythm: components["schemas"]["WrappedRhythm"];
+      crew: components["schemas"]["WrappedCrew"];
+      localAutonomy: components["schemas"]["WrappedLocalAutonomy"];
+      fingerprint: components["schemas"]["WrappedFingerprint"];
     };
     /** @enum {string} */
     PersonalMomentsEditionSlot: "morning" | "midday" | "evening" | "late";
@@ -43141,6 +43336,36 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+    };
+  };
+  getTenantWrappedSummary: {
+    parameters: {
+      query?: {
+        period?: components["schemas"]["WrappedPeriod"];
+        year?: number;
+        tz?: string;
+        tzOffsetMinutes?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant-scoped LingerX Wrapped summary payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WrappedSummaryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   getPersonalMomentsEdition: {

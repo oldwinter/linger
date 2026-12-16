@@ -77,6 +77,8 @@ tags:
     description: End-to-end encrypted Trusted Person A2A network for mutual-consent peer invites, title-free schedule availability negotiation, controlled E2EE file transfer, task status sync, local owner approval gates, and strictly isolated ephemeral group assistant contexts.
   - name: Team Bots
     description: Enterprise intranet shared specialist Team Bots with organization/group RBAC visibility, strictly isolated encrypted per-member 1:1 private contexts, automatic public-channel anti-leak enforcement, and admin-approved shared knowledge promotion.
+  - name: Wrapped
+    description: Tenant-scoped LingerX Wrapped annual and 30-day theatrical review metrics aggregated from real collaboration, automation, model usage, and knowledge records.
 security:
   - sessionCookie: []
 paths:
@@ -7812,6 +7814,8 @@ paths:
     $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyFlashbackAction'
   /v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action:
     $ref: '../paths/teamhub-public-life-alchemy.yaml#/tenantLifeAlchemyUndercurrentAction'
+  /v0/tenants/{tenantId}/wrapped:
+    $ref: '../paths/teamhub-public-wrapped-lingerx.yaml#/tenantWrappedSummary'
   /v0/tenants/{tenantId}/personal-pulse/moments:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsEdition'
   /v0/tenants/{tenantId}/personal-pulse/moments/feedback:

@@ -398,6 +398,27 @@ export function buildSearchPlaces(
       path: `/t/${encodedTenant}/evolution`,
       title: t(m.placeEvolutionAtlasTitle),
     },
+    {
+      detail: t(settingsMessages.about),
+      id: "wrapped",
+      keywords: [
+        "wrapped",
+        "lingerx wrapped",
+        "annual",
+        "year in review",
+        "recap",
+        "summary",
+        "30 days",
+        "wallpaper",
+        "\u5e74\u5ea6\u56de\u987e",
+        "\u5e74\u5ea6\u603b\u7ed3",
+        "\u56de\u987e",
+        "\u5e74\u62a5",
+        "\u58c1\u7eb8",
+      ],
+      path: `/t/${encodedTenant}/wrapped`,
+      title: t(m.placeWrappedTitle),
+    },
   ];
   const quickNavigationExtras: JumpPlace[] = [
     {

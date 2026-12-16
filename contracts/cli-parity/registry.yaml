@@ -5348,3 +5348,10 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Owner-only dry-run tester for Auto-review rules and prompt-injection heuristics.
+  - method: GET
+    path: /v0/tenants/{tenantId}/wrapped
+    operation_id: getTenantWrappedSummary
+    domain: wrapped
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Read-only theatrical annual and 30-day LingerX Wrapped visual review summary for browser and desktop UI.

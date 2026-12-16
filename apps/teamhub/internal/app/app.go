@@ -273,6 +273,7 @@ type App struct {
 	livePanelCompleterClient   agentpackage.PreviewCompleter
 	agentPackagePreview        agentPackagePreviewService
 	lifeAlchemy                lifeAlchemyService
+	wrappedLingerX             wrappedLingerXService
 	personalPulse              personalPulseService
 	wikiSyncStoreOverride      wikiSyncStore
 	wikiCorrectionSinkOverride WikiCorrectionSink
@@ -894,6 +895,7 @@ func (a *App) registerCollaboration(runtimeState *agentruntimestate.Service) {
 	a.registerAgentPackages()
 	a.registerPinnedWidgets()
 	a.registerLifeAlchemy()
+	a.registerWrappedLingerX()
 	a.registerPersonalPulse()
 	a.restartResume = restartresume.New(a.pool, restartresume.Options{
 		ParentCtx: a.workerContext,

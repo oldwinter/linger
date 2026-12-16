@@ -1035,6 +1035,7 @@ export interface LingerDesktopApi {
   readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
   readonly openKitchen?: DesktopOpenKitchenApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
+  readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {

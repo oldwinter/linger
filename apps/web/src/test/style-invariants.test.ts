@@ -15,6 +15,7 @@ const ALLOWED_CSS_FILES = [
   "app/room-chat-surface.css",
   "app/visual-theme.css",
   "app/world-radio.css",
+  "app/wrapped-lingerx.css",
   "components/knowledge-document.css",
   "components/read-only-blocknote-document.css",
   // Upstream lazy-loaded Desktop updater sheet (only imported inside Desktop builds).

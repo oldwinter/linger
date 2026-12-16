@@ -97,6 +97,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Per-page wiki display choices, layout state owned by the wiki view.",
   "features/world-radio/world-radio-storage.ts":
     "Account-scoped World Radio favorites, exploration footprint, and tuner preferences (`linger.world-radio.v1:*`); clearing browser caches must not wipe saved stations or explored countries.",
+  "features/wrapped-lingerx/wrapped-storage.ts":
+    "LingerX Wrapped year-end banner dismissal marker and theater display preferences (`lingerx.wrapped.*`), managed inline inside Wrapped and banner controls.",
   "features/work-items/work-item-view-mode.ts":
     "Dashboard List/Board view mode preference (`linger:dashboard:view-mode`), layout state toggled inline in the Dashboard header.",
   "i18n/language.ts":

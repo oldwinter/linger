@@ -1,0 +1,61 @@
+tenantWrappedSummary:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Wrapped]
+    operationId: getTenantWrappedSummary
+    summary: Read the signed-in Human's tenant-scoped LingerX Wrapped annual or 30-day review summary.
+    description: >-
+      Computes read-only aggregated metrics strictly scoped to the authenticated
+      Human's tenant for either a calendar year or the trailing 30 local days.
+      Never exposes message bodies or cross-tenant data. Query tz accepts an
+      IANA timezone identifier (e.g. America/Los_Angeles, Asia/Shanghai, UTC)
+      for DST-accurate calendar bucketing. Legacy tzOffsetMinutes follows
+      ECMAScript Date.prototype.getTimezoneOffset() (UTC minus local in minutes,
+      e.g. -480 for UTC+8) and is validated within [-840, 840] when tz is
+      omitted.
+    parameters:
+      - name: period
+        in: query
+        required: false
+        schema:
+          $ref: "../components/wrapped-lingerx.yaml#/components/schemas/WrappedPeriod"
+      - name: year
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 2024
+          maximum: 2100
+      - name: tz
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 64
+      - name: tzOffsetMinutes
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: -840
+          maximum: 840
+          default: 0
+    responses:
+      "200":
+        description: Tenant-scoped LingerX Wrapped summary payload.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wrapped-lingerx.yaml#/components/schemas/WrappedSummaryResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

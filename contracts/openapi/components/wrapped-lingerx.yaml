@@ -1,0 +1,486 @@
+components:
+  schemas:
+    WrappedPeriod:
+      type: string
+      enum: [year, 30d]
+      x-enum-varnames:
+        - WrappedPeriodYear
+        - WrappedPeriod30d
+      description: Aggregation window for LingerX Wrapped (full calendar year or trailing 30 local days).
+
+    WrappedArchetypeId:
+      type: string
+      enum:
+        - night_architect
+        - orchestrator
+        - local_sovereign
+        - automation_artisan
+        - steady_builder
+      x-enum-varnames:
+        - WrappedArchetypeNightArchitect
+        - WrappedArchetypeOrchestrator
+        - WrappedArchetypeLocalSovereign
+        - WrappedArchetypeAutomationArtisan
+        - WrappedArchetypeSteadyBuilder
+      description: Deterministic workflow archetype derived from normalized fingerprint axes.
+
+    WrappedPaletteId:
+      type: string
+      enum: [crimson, orchid, emerald, cobalt]
+      x-enum-varnames:
+        - WrappedPaletteCrimson
+        - WrappedPaletteOrchid
+        - WrappedPaletteEmerald
+        - WrappedPaletteCobalt
+      description: Recommended spectral palette for the deterministic bespoke wallpaper.
+
+    WrappedCoverage:
+      type: object
+      additionalProperties: false
+      required:
+        - hasMessages
+        - hasAgentRuns
+        - hasAutomations
+        - hasModelUsage
+        - hasKnowledgeGrowth
+        - hasChannels
+      properties:
+        hasMessages:
+          type: boolean
+        hasAgentRuns:
+          type: boolean
+        hasAutomations:
+          type: boolean
+        hasModelUsage:
+          type: boolean
+        hasKnowledgeGrowth:
+          type: boolean
+        hasChannels:
+          type: boolean
+
+    WrappedMeta:
+      type: object
+      additionalProperties: false
+      required:
+        - period
+        - year
+        - availableYears
+        - generatedAt
+        - daysSinceInstall
+        - activeDays
+        - longestStreakDays
+        - isSparse
+        - totalEvents
+        - coverage
+      properties:
+        period:
+          $ref: "#/components/schemas/WrappedPeriod"
+        year:
+          type: integer
+          minimum: 2024
+          maximum: 2100
+        availableYears:
+          type: array
+          items:
+            type: integer
+        generatedAt:
+          type: string
+          format: date-time
+        installedAt:
+          type: string
+          format: date-time
+        daysSinceInstall:
+          type: integer
+          minimum: 0
+        activeDays:
+          type: integer
+          minimum: 0
+        longestStreakDays:
+          type: integer
+          minimum: 0
+        isSparse:
+          type: boolean
+        totalEvents:
+          type: integer
+          minimum: 0
+        coverage:
+          $ref: "#/components/schemas/WrappedCoverage"
+
+    WrappedTopAction:
+      type: object
+      additionalProperties: false
+      required: [id, label, category, count]
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        category:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+
+    WrappedRhythm:
+      type: object
+      additionalProperties: false
+      required:
+        - totalMessages
+        - totalUserMessages
+        - totalAgentRuns
+        - hourlyActivity
+        - peakHour
+        - peakWeekday
+        - afterHoursAutonomyCount
+        - afterHoursAutonomyRatio
+        - topActions
+      properties:
+        totalMessages:
+          type: integer
+          minimum: 0
+        totalUserMessages:
+          type: integer
+          minimum: 0
+        totalAgentRuns:
+          type: integer
+          minimum: 0
+        hourlyActivity:
+          type: array
+          minItems: 24
+          maxItems: 24
+          items:
+            type: integer
+            minimum: 0
+        peakHour:
+          type: integer
+          minimum: 0
+          maximum: 23
+        peakWeekday:
+          type: integer
+          minimum: 0
+          maximum: 6
+          description: Day of week in local time where 0 is Sunday and 6 is Saturday.
+        afterHoursAutonomyCount:
+          type: integer
+          minimum: 0
+        afterHoursAutonomyRatio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        topActions:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedTopAction"
+
+    WrappedDirectVsDelegated:
+      type: object
+      additionalProperties: false
+      required: [direct, delegated]
+      properties:
+        direct:
+          type: integer
+          minimum: 0
+        delegated:
+          type: integer
+          minimum: 0
+
+    WrappedTopAgent:
+      type: object
+      additionalProperties: false
+      required: [id, name, role, count]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        avatar:
+          type: string
+        role:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+
+    WrappedAgentPair:
+      type: object
+      additionalProperties: false
+      required: [agentA, agentB, count]
+      properties:
+        agentA:
+          type: string
+        agentB:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+
+    WrappedHighlightRoom:
+      type: object
+      additionalProperties: false
+      required: [id, title, messageCount, agentNames]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        messageCount:
+          type: integer
+          minimum: 0
+        agentNames:
+          type: array
+          items:
+            type: string
+
+    WrappedScoreAxes:
+      type: object
+      additionalProperties: false
+      required: [nightOwl, localPurity, crewBreadth, autonomyDensity]
+      properties:
+        nightOwl:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        localPurity:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        crewBreadth:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        autonomyDensity:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+
+    WrappedArchetype:
+      type: object
+      additionalProperties: false
+      required: [id, scoreAxes]
+      properties:
+        id:
+          $ref: "#/components/schemas/WrappedArchetypeId"
+        scoreAxes:
+          $ref: "#/components/schemas/WrappedScoreAxes"
+
+    WrappedCrew:
+      type: object
+      additionalProperties: false
+      required:
+        - activeAgentsCount
+        - totalCollaborations
+        - directVsDelegated
+        - topAgents
+        - timelineLabels
+        - timelineCounts
+        - peakTimelineIndex
+        - archetype
+      properties:
+        activeAgentsCount:
+          type: integer
+          minimum: 0
+        totalCollaborations:
+          type: integer
+          minimum: 0
+        directVsDelegated:
+          $ref: "#/components/schemas/WrappedDirectVsDelegated"
+        topAgents:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedTopAgent"
+        topPair:
+          $ref: "#/components/schemas/WrappedAgentPair"
+        timelineLabels:
+          type: array
+          items:
+            type: string
+        timelineCounts:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+        peakTimelineIndex:
+          type: integer
+          minimum: 0
+        highlightRoom:
+          $ref: "#/components/schemas/WrappedHighlightRoom"
+        archetype:
+          $ref: "#/components/schemas/WrappedArchetype"
+
+    WrappedTopModel:
+      type: object
+      additionalProperties: false
+      required: [name, provider, isLocal, count, tokens]
+      properties:
+        name:
+          type: string
+        provider:
+          type: string
+        isLocal:
+          type: boolean
+        count:
+          type: integer
+          minimum: 0
+        tokens:
+          type: integer
+          format: int64
+          minimum: 0
+
+    WrappedTopAutomation:
+      type: object
+      additionalProperties: false
+      required: [id, name, count]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+
+    WrappedKnowledgeGrowth:
+      type: object
+      additionalProperties: false
+      required: [memoriesAdded, rulesAdded, docsCreated, livePanelsCreated]
+      properties:
+        memoriesAdded:
+          type: integer
+          minimum: 0
+        rulesAdded:
+          type: integer
+          minimum: 0
+        docsCreated:
+          type: integer
+          minimum: 0
+        livePanelsCreated:
+          type: integer
+          minimum: 0
+
+    WrappedChannelUsed:
+      type: object
+      additionalProperties: false
+      required: [id, label, active]
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        active:
+          type: boolean
+
+    WrappedLocalAutonomy:
+      type: object
+      additionalProperties: false
+      required:
+        - localRuns
+        - cloudRuns
+        - localRatio
+        - topModels
+        - automationsExecuted
+        - automationsSucceeded
+        - topAutomations
+        - knowledgeGrowth
+        - enabledSkillsCount
+        - channelsUsed
+      properties:
+        localRuns:
+          type: integer
+          minimum: 0
+        cloudRuns:
+          type: integer
+          minimum: 0
+        localRatio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        topModels:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedTopModel"
+        automationsExecuted:
+          type: integer
+          minimum: 0
+        automationsSucceeded:
+          type: integer
+          minimum: 0
+        automationSuccessRate:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          nullable: true
+          description: Success ratio over executed automation runs that recorded a terminal outcome; omitted/null when no terminal outcome records exist.
+        topAutomations:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedTopAutomation"
+        knowledgeGrowth:
+          $ref: "#/components/schemas/WrappedKnowledgeGrowth"
+        enabledSkillsCount:
+          type: integer
+          minimum: 0
+          description: Current point-in-time count of enabled agent skills in this workspace; strictly excluded from historical period event totals.
+        channelsUsed:
+          type: array
+          items:
+            $ref: "#/components/schemas/WrappedChannelUsed"
+
+    WrappedFingerprint:
+      type: object
+      additionalProperties: false
+      required:
+        - nightOwl
+        - localPurity
+        - crewBreadth
+        - autonomyDensity
+        - seed
+        - recommendedPalette
+      properties:
+        nightOwl:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        localPurity:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        crewBreadth:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        autonomyDensity:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        seed:
+          type: number
+          format: double
+        recommendedPalette:
+          $ref: "#/components/schemas/WrappedPaletteId"
+
+    WrappedSummaryResponse:
+      type: object
+      additionalProperties: false
+      required: [meta, rhythm, crew, localAutonomy, fingerprint]
+      properties:
+        meta:
+          $ref: "#/components/schemas/WrappedMeta"
+        rhythm:
+          $ref: "#/components/schemas/WrappedRhythm"
+        crew:
+          $ref: "#/components/schemas/WrappedCrew"
+        localAutonomy:
+          $ref: "#/components/schemas/WrappedLocalAutonomy"
+        fingerprint:
+          $ref: "#/components/schemas/WrappedFingerprint"
