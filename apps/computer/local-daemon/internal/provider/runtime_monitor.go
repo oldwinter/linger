@@ -65,6 +65,11 @@ type RuntimeMonitorOptions struct {
 	// Runtime type (for example after a live operation fails with
 	// authentication_required), bypassing ready-state throttling and backoff.
 	RefreshRuntime <-chan string
+	// CheckCredentials wakes the monitor to re-evaluate external credential
+	// fingerprints (for example after a lightweight filesystem or Keychain-DB
+	// stat change) without running any CLI probes unless a credential
+	// fingerprint actually changed.
+	CheckCredentials <-chan struct{}
 	// InitialPublished is what the caller already published for Initial,
 	// such as the hello's diagnostics; nil publishes Shape(Initial).
 	InitialPublished *DiscoveryResult
@@ -278,6 +283,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	defer ticker.Stop()
 	for tick := 0; ; {
 		isTick := false
+		checkCredentialsOnly := false
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
@@ -290,6 +296,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			if kind != "" {
 				requestedRuntimes[kind] = true
 			}
+		case <-options.CheckCredentials:
+			checkCredentialsOnly = true
 		}
 		if options.RefreshAllowed != nil && !options.RefreshAllowed() {
 			continue
@@ -306,7 +314,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			prevAntigravityCred = nextAntigravityCred
 			backoff.reset("antigravity")
 			delete(lastReadyVerifiedAt, "antigravity")
-			requested = true
+			requestedRuntimes["antigravity"] = true
 			antigravityTracker.notifyHostCredentialsChanged(options.OnCredentialsChanged)
 		} else if !antigravityCredInconclusive && !hasPrevAntigravityCred && hasNextAntigravityCred {
 			prevAntigravityCred, hasPrevAntigravityCred = nextAntigravityCred, true
@@ -327,6 +335,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			delete(lastReadyVerifiedAt, kind)
 		}
 		executablesChanged := runtimeExecutablesChanged(current.Diagnostics)
+		if checkCredentialsOnly && !requested && !envChanged && !executablesChanged && !antigravityCredChanged && len(requestedRuntimes) == 0 {
+			continue
+		}
 		scheduledFull := isTick && tick%options.FullRefreshEveryTicks == 0
 		fullAllowed := options.FullRefreshAllowed == nil || options.FullRefreshAllowed()
 		var resolvedEnv map[string]string
@@ -345,7 +356,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		var probedTypes []string
 		var rawObserved []RuntimeDiagnostic
 		antigravityFresh := false
-		forceFull := requested || envChanged || executablesChanged || antigravityCredChanged || terminalPathChanged
+		forceFull := requested || envChanged || executablesChanged || terminalPathChanged
 		busyUnderMemoryPressure := options.RuntimeBusy != nil && options.RuntimeBusy() &&
 			options.MemoryPressure != nil && isElevatedMemoryPressure(options.MemoryPressure())
 		if busyUnderMemoryPressure && !forceFull && len(requestedRuntimes) == 0 {
@@ -1131,21 +1142,23 @@ func refreshRuntimeAuthenticationScheduled(
 			// validate a replacement executable, never an auth-only probe.
 			continue
 		}
-		if (diagnostic.Type == "codex" || diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "error" && diagnostic.ModelCatalogError != "" {
+		isUrgent := urgent[diagnostic.Type]
+		if !isUrgent && (diagnostic.Type == "codex" || diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "error" && diagnostic.ModelCatalogError != "" {
 			continue
 		}
 		if diagnostic.ExecutablePath == "" || (diagnostic.Status != "ready" && diagnostic.Status != "authentication_required" &&
-			!(retryFailed && diagnostic.Status == "error" && diagnostic.Version != "" && diagnostic.authProbeFailed && diagnostic.Error != nil && diagnostic.Error.Code == "RUNTIME_DIAGNOSTIC_FAILED")) {
+			!(retryFailed && diagnostic.Status == "error" && diagnostic.Version != "" && diagnostic.authProbeFailed && diagnostic.Error != nil && diagnostic.Error.Code == "RUNTIME_DIAGNOSTIC_FAILED") &&
+			!(isUrgent && diagnostic.Status == "error" && diagnostic.Version != "" && diagnostic.ModelCatalogError != "")) {
 			continue
 		}
 		policy := runtimeDetectionPolicies[diagnostic.Type]
 		if !policy.authenticationRefresh || policy.authenticationProbe == nil {
 			continue
 		}
-		if !urgent[diagnostic.Type] && backoff.shouldSkip(diagnostic.Type, now) {
+		if !isUrgent && backoff.shouldSkip(diagnostic.Type, now) {
 			continue
 		}
-		if readyRefreshInterval > 0 && !urgent[diagnostic.Type] && isHealthyReadyRuntime(&diagnostic, transientFailures, backoff) {
+		if readyRefreshInterval > 0 && !isUrgent && isHealthyReadyRuntime(&diagnostic, transientFailures, backoff) {
 			if !allowRoutineReadyRefresh || index != selectedHealthyIdx {
 				continue
 			}
@@ -1159,7 +1172,7 @@ func refreshRuntimeAuthenticationScheduled(
 		}
 		attempt := backoff.nextAttempt(diagnostic.Type, now, stabilityWindow)
 		probeStarted := time.Now()
-		outcome := refreshAuthenticationProbe(ctx, diagnostic, environment, options, attempt)
+		outcome := refreshAuthenticationProbe(ctx, diagnostic, environment, options, attempt, isUrgent)
 		probedTypes = append(probedTypes, diagnostic.Type)
 		diagnostic.Status = outcome.Status
 		diagnostic.authProbeFailed = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
@@ -1233,13 +1246,14 @@ func hasResolvedModelLinks(models []RuntimeModel) bool {
 	return true
 }
 
-func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnostic, environment map[string]string, options DiscoveryOptions, attempt int) runtimeProbeOutcome {
+func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnostic, environment map[string]string, options DiscoveryOptions, attempt int, urgent bool) runtimeProbeOutcome {
 	budget := boundedAuthTimeout(options.Timeout)
 	probeOpts := probeOptions{
 		runtimeHomeRoot: options.RuntimeHomeRoot,
 		tempBase:        options.TempBase,
 		attempt:         attempt,
-		skipAntigravityContextWindows: diagnostic.Type == "antigravity" &&
+		skipAntigravityContextWindows: !urgent &&
+			diagnostic.Type == "antigravity" &&
 			diagnostic.Status == "ready" &&
 			hasResolvedModelLinks(diagnostic.Models),
 	}

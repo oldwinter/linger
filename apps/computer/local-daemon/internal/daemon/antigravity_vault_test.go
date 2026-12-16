@@ -192,3 +192,103 @@ func TestHandleAntigravityVaultCommandReadOnlyAuthAndOrcaStatus(t *testing.T) {
 		t.Fatalf("unexpected accounts/buckets: %+v", resp.Snapshot.Accounts)
 	}
 }
+
+func TestHandleAntigravityVaultCommandNudgesRefreshWhenAccountChanged(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	orcaOutput := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [
+					{
+						"id": "acct-b",
+						"email": "bob@example.test",
+						"subject": "sub-bob",
+						"authMethod": "consumer"
+					}
+				],
+				"activeAccountId": "acct-b",
+				"selectedAccountId": "acct-b",
+				"currentAccount": {
+					"email": "bob@example.test",
+					"subject": "sub-bob",
+					"authMethod": "consumer"
+				}
+			}
+		}
+	}`)
+	inspector := provider.NewAntigravityAccountInspector(provider.AntigravityAccountInspectorOptions{
+		GOOS:        func() string { return "darwin" },
+		ResolveOrca: func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		RunOrcaList: func(context.Context, string, map[string]string) ([]byte, error) { return orcaOutput, nil },
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			return localworkspace.AntigravityStorageKeychain, "", true
+		},
+	})
+
+	refreshCalls := 0
+	d := &Daemon{
+		computerID:           "comp-1",
+		protocolVersion:      protocol.Version,
+		owners:               []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		antigravityInspector: inspector,
+		antigravityEnv: func() map[string]string {
+			return map[string]string{"HOME": t.TempDir(), "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
+		},
+		antigravityState: antigravityIdentityState{
+			present:      true,
+			status:       "ready",
+			accountEmail: "alice@example.test",
+		},
+		antigravityRefresh: func() {
+			refreshCalls++
+		},
+		now: func() time.Time { return now },
+	}
+
+	sendList := func(cmdID string) {
+		t.Helper()
+		frame := wire.CapabilityAntigravityVault{
+			ProtocolVersion: protocol.Version,
+			CommandID:       cmdID,
+			RunnerID:        "comp-1",
+			TenantID:        "tenant-1",
+			OwnerActorID:    "owner-1",
+			ConnectionEpoch: 1,
+			ExpiresAt:       now.Add(30 * time.Second).Format(time.RFC3339Nano),
+			Type:            wire.TypeExecute,
+			Kind:            wire.KindAntigravityVault,
+			Action:          "list",
+		}
+		payload, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := &lockedTestStream{}
+		if err := d.handleAntigravityVaultCommand(context.Background(), stream, protocol.Command{
+			Type:            protocol.CommandCapabilityAntigravityVault,
+			ProtocolVersion: protocol.Version,
+			CommandID:       frame.CommandID,
+			RunnerID:        frame.RunnerID,
+			TenantID:        frame.TenantID,
+			OwnerActorID:    frame.OwnerActorID,
+			ConnectionEpoch: frame.ConnectionEpoch,
+			Payload:         payload,
+		}); err != nil {
+			t.Fatalf("handleAntigravityVaultCommand: %v", err)
+		}
+	}
+
+	// Snapshot email (bob) differs from daemon state (alice) -> triggers refresh nudge.
+	sendList("cmd-diff")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d after account mismatch, want 1", refreshCalls)
+	}
+
+	// Once daemon state matches bob@example.test, steady-state list does NOT nudge refresh.
+	d.antigravityState.accountEmail = "bob@example.test"
+	sendList("cmd-same")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d after matching account, want 1", refreshCalls)
+	}
+}

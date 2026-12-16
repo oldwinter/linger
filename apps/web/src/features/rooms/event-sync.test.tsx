@@ -7,6 +7,7 @@ import { render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { antigravityAccountsQueryKey } from "@/features/local-models/antigravity-accounts-queries";
 import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
 import { modelSourceQueryKey } from "@/features/local-models/model-source-queries";
 import { privacyRouterOverviewQueryKey } from "@/features/privacy-router/queries";
@@ -299,9 +300,16 @@ describe("TeamHub event signals", () => {
       queryClient,
       modelSourceQueryKey("tenant-a", "lab"),
     );
+    const antigravityAccounts = observe(
+      queryClient,
+      antigravityAccountsQueryKey("tenant-a", "lab"),
+    );
     await vi.waitFor(() => expect(lab.fetch).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(mac.fetch).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(modelSource.fetch).toHaveBeenCalledOnce());
+    await vi.waitFor(() =>
+      expect(antigravityAccounts.fetch).toHaveBeenCalledOnce(),
+    );
 
     await applyTeamHubEventSignal(queryClient, {
       hint: { id: "lab", resource: "local-models", tenant_id: "tenant-a" },
@@ -309,10 +317,13 @@ describe("TeamHub event signals", () => {
     });
 
     await vi.waitFor(() => expect(lab.fetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() =>
+      expect(antigravityAccounts.fetch).toHaveBeenCalledTimes(2),
+    );
     expect(mac.fetch).toHaveBeenCalledOnce();
     expect(modelSource.fetch).toHaveBeenCalledOnce();
 
-    // A Computer's connection and its Agents are part of every models view.
+    // A Computer's connection, diagnostics, and active Antigravity account stay in sync.
     await applyTeamHubEventSignal(queryClient, {
       hint: { id: "tenant-a", resource: "computers", tenant_id: "tenant-a" },
       type: "resource.invalidated",
@@ -321,9 +332,13 @@ describe("TeamHub event signals", () => {
     await vi.waitFor(() => expect(lab.fetch).toHaveBeenCalledTimes(3));
     await vi.waitFor(() => expect(mac.fetch).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(modelSource.fetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() =>
+      expect(antigravityAccounts.fetch).toHaveBeenCalledTimes(3),
+    );
     lab.stop();
     mac.stop();
     modelSource.stop();
+    antigravityAccounts.stop();
   });
 
   it("refreshes the directory, the Room members, the Room list, and local models it shows", async () => {

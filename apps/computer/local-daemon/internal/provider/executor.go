@@ -713,10 +713,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
-		antigravityHome, antigravityErr := localworkspace.PrepareAntigravityRuntimeHome(ctx, e.RuntimeHomeRoot, environment, localworkspace.RuntimeHomeIdentity{
+		antigravityHome, antigravityErr := localworkspace.PrepareAntigravityRuntimeHomeWithOptions(ctx, e.RuntimeHomeRoot, environment, localworkspace.RuntimeHomeIdentity{
 			TenantID: spec.TenantID, OwnerActorID: spec.OwnerActorID, AgentID: spec.AgentID,
 			ScopeID: spec.ScopeID, ProviderType: spec.Provider,
-		}, retireAntigravityResident)
+		}, retireAntigravityResident, localworkspace.AntigravityRuntimeHomeOptions{
+			ExpectedAccountKeyHash: strings.TrimSpace(spec.AccountKeyHash),
+		})
 		if antigravityErr != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()

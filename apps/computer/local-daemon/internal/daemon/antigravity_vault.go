@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -95,7 +97,10 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 	callCtx, cancel := context.WithTimeout(ctx, expiresAt.Sub(now))
 	defer cancel()
 
-	snapshot, execErr := d.antigravityInspector.Inspect(callCtx, d.antigravityVaultEnvironment())
+	vaultEnv := d.antigravityVaultEnvironment()
+	d.maybeRequestAntigravityRefreshBeforeInspect(vaultEnv)
+
+	snapshot, execErr := d.antigravityInspector.Inspect(callCtx, vaultEnv)
 	if execErr != nil {
 		code, message, retryable := classifyAntigravityInspectError(execErr)
 		slog.Warn("antigravity_vault.action_failed",
@@ -105,6 +110,7 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 		)
 		return sendFailed(code, message, retryable)
 	}
+	d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
 
 	frame := wire.CapabilityAntigravityVaultSucceeded{
 		ProtocolVersion: request.ProtocolVersion,
@@ -142,6 +148,38 @@ func classifyAntigravityInspectError(err error) (code, message string, retryable
 		return "ANTIGRAVITY_VAULT_TIMEOUT", "Antigravity status inspection timed out; try again.", true
 	}
 	return "ANTIGRAVITY_VAULT_FAILED", "Antigravity status inspection failed on this Computer.", true
+}
+
+func (d *Daemon) maybeRequestAntigravityRefreshBeforeInspect(env map[string]string) {
+	if d == nil || d.antigravityRefresh == nil {
+		return
+	}
+	localworkspace.InvalidateAntigravityOrcaIdentityCache()
+	activeID, ok := localworkspace.ReadAntigravityHostActivePublicIdentity(env)
+	if !ok {
+		return
+	}
+	d.inventoryMu.RLock()
+	state := d.antigravityState
+	d.inventoryMu.RUnlock()
+	if !state.present || state.status != "ready" ||
+		provider.AntigravityAccountIdentityChanged(state.accountEmail, state.accountKeyHash, activeID.Email, activeID.AccountKeyHash) {
+		d.antigravityRefresh()
+	}
+}
+
+func (d *Daemon) maybeRequestAntigravityRefreshFromSnapshot(snapshot provider.AntigravityStatusSnapshot) {
+	if d == nil || d.antigravityRefresh == nil || !snapshot.CurrentAccount.Present {
+		return
+	}
+	d.inventoryMu.RLock()
+	state := d.antigravityState
+	d.inventoryMu.RUnlock()
+	snapEmail := strings.TrimSpace(snapshot.CurrentAccount.Email)
+	if !state.present || state.status != "ready" ||
+		(snapEmail != "" && !strings.EqualFold(strings.TrimSpace(state.accountEmail), snapEmail)) {
+		d.antigravityRefresh()
+	}
 }
 
 func wireAntigravityStatusSnapshot(snap provider.AntigravityStatusSnapshot) wire.AntigravityVaultSnapshot {

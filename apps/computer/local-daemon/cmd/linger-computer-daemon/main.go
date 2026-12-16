@@ -967,7 +967,13 @@ func run(args []string) (resultErr error) {
 		LegacyDownloadSourceFile: legacyDownloadSourceFile,
 		DownloadSourceEnv:        baseProviderEnvironment,
 		AntigravityEnv:           currentProviderEnvironment,
-		LocalSpeech:              localSpeech, LocalTts: localTts,
+		OnAntigravityRefreshRequested: func() {
+			select {
+			case runtimeRefreshTarget <- "antigravity":
+			default:
+			}
+		},
+		LocalSpeech: localSpeech, LocalTts: localTts,
 		ModelSource:     modelSource,
 		SystemTelemetry: telemetryCollector, TelemetryTracker: telemetryCollector.Tracker(),
 		RuntimeSetup: runtimeSetup,
@@ -1164,6 +1170,13 @@ func run(args []string) (resultErr error) {
 	modelSource.StartStartupByokMetadataRefresh(ctx, requestRuntimeRefresh)
 	kitUpdater.Start(ctx)
 	startPeriodicRuntimeHomePrune(ctx, runtimeHomeRoot, defaultRuntimeHomePruneInterval, slog.Default())
+	runtimeCheckCredentials := make(chan struct{}, 1)
+	provider.StartAntigravityCredentialWatcher(ctx, currentProviderEnvironment, runtimeMonitorCredentialWatchInterval, func() {
+		select {
+		case runtimeCheckCredentials <- struct{}{}:
+		default:
+		}
+	})
 	monitorDone := make(chan error, 1)
 	go func() {
 		monitorDone <- provider.MonitorRuntimeDiagnostics(ctx, provider.RuntimeMonitorOptions{
@@ -1190,8 +1203,9 @@ func run(args []string) (resultErr error) {
 			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
 			QuotaCooldown:  localDaemon.QuotaCooldown(),
 			HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
-			Refresh:        runtimeRefresh,
-			RefreshRuntime: runtimeRefreshTarget,
+			Refresh:          runtimeRefresh,
+			RefreshRuntime:   runtimeRefreshTarget,
+			CheckCredentials: runtimeCheckCredentials,
 			OnCredentialsChanged: func(runtimeType string) {
 				if runtimeType != "antigravity" {
 					return
@@ -1654,9 +1668,10 @@ func reconcileStartupLocalModelsConfig(
 }
 
 const (
-	runtimeMonitorRefreshInterval       = 15 * time.Second
-	runtimeMonitorFullRefreshEveryTicks = 4
-	runtimeMonitorReadyRefreshInterval  = 15 * time.Minute
+	runtimeMonitorRefreshInterval         = 15 * time.Second
+	runtimeMonitorCredentialWatchInterval = 1 * time.Second
+	runtimeMonitorFullRefreshEveryTicks   = 4
+	runtimeMonitorReadyRefreshInterval    = 15 * time.Minute
 )
 
 // runtimeRefreshAllowed stops periodic CLI probes once the daemon is parked in

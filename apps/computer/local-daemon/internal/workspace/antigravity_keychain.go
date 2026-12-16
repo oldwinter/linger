@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -241,11 +242,19 @@ func unquoteKeychainDisplayString(quoted string) (string, error) {
 // antigravityKeychainHooks allows deterministic, race-safe test overrides of
 // platform zero-prompt Keychain metadata probes and container checks.
 var (
-	antigravityKeychainHooksMu  sync.RWMutex
-	antigravityGOOS             = func() string { return runtime.GOOS }
-	antigravityKeychainMetaFn   = probeAntigravityKeychainMetadataPlatform
-	antigravityContainerCheckFn = detectContainerMarkerFiles
+	antigravityKeychainHooksMu    sync.RWMutex
+	antigravityGOOS               = func() string { return runtime.GOOS }
+	antigravityKeychainMetaFn     = probeAntigravityKeychainMetadataPlatform
+	antigravityKeychainMetaHooked bool
+	antigravityContainerCheckFn   = detectContainerMarkerFiles
 )
+
+func isAntigravityKeychainMetaHooked() bool {
+	antigravityKeychainHooksMu.RLock()
+	hooked := antigravityKeychainMetaHooked
+	antigravityKeychainHooksMu.RUnlock()
+	return hooked
+}
 
 func currentAntigravityGOOS() string {
 	antigravityKeychainHooksMu.RLock()
@@ -340,6 +349,23 @@ func AntigravityKeychainEligibility(
 		return false, AntigravityStorageFileStore
 	}
 	return true, AntigravityStorageKeychain
+}
+
+// AntigravityKeychainLoginDBPath returns the default macOS login Keychain
+// database path when macOS Keychain storage is eligible for environment, or ""
+// otherwise. Callers may stat this path to detect in-place Keychain updates
+// without accessing secrets or spawning subprocesses on idle ticks.
+func AntigravityKeychainLoginDBPath(environment map[string]string) string {
+	appDataDir := AntigravityUserAppDataDir(environment)
+	eligible, _ := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, appDataDir)
+	if !eligible {
+		return ""
+	}
+	home := strings.TrimSpace(EnvLookup(environment, "HOME"))
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, "Library", "Keychains", "login.keychain-db")
 }
 
 // AntigravityStorageMode resolves the active Antigravity credential storage

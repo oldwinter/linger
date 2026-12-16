@@ -153,6 +153,10 @@ type Options struct {
 	// AntigravityEnv resolves the live host environment for read-only
 	// Antigravity status inspection.
 	AntigravityEnv func() map[string]string
+	// OnAntigravityRefreshRequested notifies the runtime monitor to immediately
+	// re-probe Antigravity when an on-demand inspection observes a newer account
+	// or recovered state.
+	OnAntigravityRefreshRequested func()
 	// GoogleOAuth manages local Direct Google OAuth credentials, token refresh,
 	// and SSRF-locked Gmail/Calendar/Drive REST calls. When nil and
 	// StateDirectory is set, Daemon initializes a default encrypted FileStore
@@ -353,6 +357,7 @@ type Daemon struct {
 	antigravityVault     atomic.Bool
 	antigravityInspector *provider.AntigravityAccountInspector
 	antigravityEnv       func() map[string]string
+	antigravityRefresh   func()
 	// googleDirect holds whether the current Agent Service declared
 	// serviceFeatureGoogleDirect in its welcome.
 	googleDirect atomic.Bool
@@ -613,6 +618,7 @@ func New(options Options) (*Daemon, error) {
 		executor:                  executor,
 		antigravityInspector:      antigravityInspector,
 		antigravityEnv:            options.AntigravityEnv,
+		antigravityRefresh:        options.OnAntigravityRefreshRequested,
 		googleOAuth:               resolveGoogleOAuthManager(options.GoogleOAuth, options.StateDirectory),
 		protocolVersion:           protocol.Version,
 		computerID:                options.ComputerID,

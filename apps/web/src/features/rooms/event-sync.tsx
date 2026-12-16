@@ -18,7 +18,10 @@ import {
 } from "@/features/local-models/local-models-queries";
 import { tenantModelSourceQueryKey } from "@/features/local-models/model-source-queries";
 import { privacyRouterTenantQueryKey } from "@/features/privacy-router/queries";
-import { antigravityAccountsQueryKey } from "@/features/local-models/antigravity-accounts-queries";
+import {
+  antigravityAccountsQueryKey,
+  tenantAntigravityAccountsQueryKey,
+} from "@/features/local-models/antigravity-accounts-queries";
 import {
   localSpeechQueryKey,
   localTtsQueryKey,
@@ -271,6 +274,7 @@ async function applyInvalidation(
       if (hint.resource === "computers") {
         queries.push(
           tenantModelSourceQueryKey(tenantId),
+          tenantAntigravityAccountsQueryKey(tenantId),
           tenantLocalSpeechQueryKey(tenantId),
           tenantLocalTtsQueryKey(tenantId),
         );

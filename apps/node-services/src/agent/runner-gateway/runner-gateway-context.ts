@@ -266,6 +266,10 @@ export interface RunnerGatewayOptions {
   readonly debugInspectionTimeoutMs?: number;
   readonly computerDaemonIdentityVerifier: ComputerDaemonIdentityVerifier;
   readonly localComputerReconnectWaitMs?: number;
+  /** Maximum time startOperation waits for an Antigravity runtime_diagnostics
+   * catalog recovery after a local account switch when a requested model is
+   * missing from a stale catalog. */
+  readonly antigravityModelRecoveryWaitMs?: number;
   /** How long disconnected per-runner cross-reconnect metadata is retained in memory (default 24h). */
   readonly runnerMetadataTtlMs?: number;
   /** Maximum per-runner cross-reconnect metadata entries retained in memory (default 10,000). */
@@ -447,6 +451,7 @@ export interface RunnerGatewayContext {
   readonly agentRunnerReadyTimeoutMs: number;
   readonly debugInspectionTimeoutMs: number;
   readonly localComputerReconnectWaitMs: number;
+  readonly antigravityModelRecoveryWaitMs: number;
   readonly runnerMetadataTtlMs: number;
   readonly maxCachedRunnerMetadata: number;
   readonly runtimeModels: LocalRuntimeModelCatalog;
@@ -484,6 +489,7 @@ const DEFAULT_OPERATION_CANCEL_TIMEOUT_MS = 15_000;
 const DEFAULT_AGENT_RUNNER_READY_TIMEOUT_MS = 10_000;
 const DEFAULT_DEBUG_INSPECTION_TIMEOUT_MS = 15_000;
 const DEFAULT_LOCAL_COMPUTER_RECONNECT_WAIT_MS = 30_000;
+const DEFAULT_ANTIGRAVITY_MODEL_RECOVERY_WAIT_MS = 8_000;
 const DEFAULT_RUNNER_METADATA_TTL_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_CACHED_RUNNER_METADATA = 10_000;
 export function createRunnerGatewayContext(
@@ -508,6 +514,9 @@ export function createRunnerGatewayContext(
   const localComputerReconnectWaitMs =
     options.localComputerReconnectWaitMs ??
     DEFAULT_LOCAL_COMPUTER_RECONNECT_WAIT_MS;
+  const antigravityModelRecoveryWaitMs =
+    options.antigravityModelRecoveryWaitMs ??
+    DEFAULT_ANTIGRAVITY_MODEL_RECOVERY_WAIT_MS;
   const runnerMetadataTtlMs =
     options.runnerMetadataTtlMs ?? DEFAULT_RUNNER_METADATA_TTL_MS;
   const maxCachedRunnerMetadata =
@@ -529,6 +538,7 @@ export function createRunnerGatewayContext(
     agentRunnerReadyTimeoutMs,
     debugInspectionTimeoutMs,
     localComputerReconnectWaitMs,
+    antigravityModelRecoveryWaitMs,
     runnerMetadataTtlMs,
     maxCachedRunnerMetadata,
     runtimeModels,
@@ -563,6 +573,8 @@ export function validateRunnerGatewayContext(
     context.debugInspectionTimeoutMs <= 0 ||
     !Number.isSafeInteger(context.localComputerReconnectWaitMs) ||
     context.localComputerReconnectWaitMs < 0 ||
+    !Number.isSafeInteger(context.antigravityModelRecoveryWaitMs) ||
+    context.antigravityModelRecoveryWaitMs < 0 ||
     !Number.isSafeInteger(context.runnerMetadataTtlMs) ||
     context.runnerMetadataTtlMs < 0 ||
     !Number.isSafeInteger(context.maxCachedRunnerMetadata) ||

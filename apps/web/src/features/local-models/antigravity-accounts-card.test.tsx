@@ -6,8 +6,9 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -60,7 +61,7 @@ function renderCard(options?: {
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
-  return { ...view, getCalls: () => calls };
+  return { ...view, getCalls: () => calls, queryClient };
 }
 
 afterEach(() => {
@@ -71,7 +72,7 @@ afterEach(() => {
 describe("AntigravityAccountsCard", () => {
   it("renders Orca-managed accounts and quota buckets strictly read-only", async () => {
     const resetAt = new Date(Date.now() + 90 * 60_000).toISOString();
-    const { container, getCalls } = renderCard({
+    const { container, getCalls, queryClient } = renderCard({
       response: {
         accounts: [
           {
@@ -150,9 +151,13 @@ describe("AntigravityAccountsCard", () => {
     expect(buttons).toHaveLength(1);
     expect(buttons[0]).toHaveAccessibleName("Refresh");
 
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
     fireEvent.click(buttons[0]!);
     await waitFor(() => {
       expect(getCalls()).toBe(2);
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: localComputersQueryKey(tenantId),
     });
 
     // Uses data-theme status tokens without OS-media dark: classes.

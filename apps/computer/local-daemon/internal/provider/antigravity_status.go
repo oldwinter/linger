@@ -122,7 +122,7 @@ func NewAntigravityAccountInspector(opts AntigravityAccountInspectorOptions) *An
 	}
 	readIdentity := opts.ReadIdentity
 	if readIdentity == nil {
-		readIdentity = localworkspace.ReadAntigravityLocalPublicIdentity
+		readIdentity = localworkspace.ReadAntigravityHostActivePublicIdentity
 	}
 	return &AntigravityAccountInspector{
 		envFn:        opts.Environment,

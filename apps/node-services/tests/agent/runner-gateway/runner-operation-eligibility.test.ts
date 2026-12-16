@@ -443,4 +443,243 @@ describe("RunnerGateway operation eligibility and placement drift", () => {
         "stage=workspace_authorization; code=workspace_grant_missing; error=RunnerWorkspaceGrantUnavailableError",
     });
   });
+
+  it("recovers Antigravity startOperation when a stale degraded catalog refreshes to offer the requested model", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      antigravityModelRecoveryWaitMs: 3_000,
+      createId: sequenceIds(),
+    });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      {
+        ...contextHello(),
+        runtimes: ["antigravity"],
+        runtime_diagnostics: [
+          {
+            type: "antigravity",
+            status: "ready",
+            protocol: "acp",
+            checked_at: "2026-12-16T00:00:00Z",
+            account_email: "exhausted-a@example.com",
+            models: [
+              {
+                id: "gemini-4-hydrogen",
+                label: "Gemini 4 Hydrogen",
+                allowed_reasoning_effort: [],
+              },
+              {
+                id: "gemini-4-neon",
+                label: "Gemini 4 Neon",
+                allowed_reasoning_effort: [],
+              },
+            ],
+          },
+        ],
+      },
+      defaultAgentPlacement({
+        workspaceGrantId: "grant-owner",
+        runtime: { type: "antigravity", model: "gemini-4-neon" },
+      }),
+    );
+
+    // Account A hits 7-day quota exhaustion and Google degrades its catalog to models=1.
+    await connection.receive({
+      type: "runner.runtime_diagnostics",
+      protocol_version: "2",
+      runner_id: "runner-local",
+      revision: 2,
+      sent_at: "2026-12-16T00:00:01Z",
+      runtime_diagnostics: [
+        {
+          type: "antigravity",
+          status: "ready",
+          protocol: "acp",
+          checked_at: "2026-12-16T00:00:01Z",
+          account_email: "exhausted-a@example.com",
+          models: [
+            {
+              id: "gemini-4-hydrogen",
+              label: "Gemini 4 Hydrogen",
+              allowed_reasoning_effort: [],
+            },
+          ],
+        },
+      ],
+    });
+
+    const base = contextRunTarget(localContextViewIdentity(), []);
+    const target = {
+      ...base,
+      request: {
+        ...base.request,
+        runtime: {
+          type: "antigravity" as const,
+          model: "gemini-4-neon",
+        },
+      },
+    };
+    const permit = await gateway.acquireOperationCapacity(
+      target,
+      new AbortController().signal,
+    );
+
+    let vaultCommands = 0;
+    const origSend = peer.send.bind(peer);
+    peer.send = async (envelope) => {
+      await origSend(envelope);
+      if (
+        envelope.type === "execute" &&
+        envelope.kind === "antigravity_vault"
+      ) {
+        vaultCommands += 1;
+        // Simulate Daemon pushing refreshed models=2 + Account B diagnostics
+        // right after the local account switch completes.
+        queueMicrotask(() => {
+          void connection.receive({
+            type: "runner.runtime_diagnostics",
+            protocol_version: "2",
+            runner_id: envelope.runner_id,
+            revision: 3,
+            sent_at: "2026-12-16T00:00:02Z",
+            runtime_diagnostics: [
+              {
+                type: "antigravity",
+                status: "ready",
+                protocol: "acp",
+                checked_at: "2026-12-16T00:00:02Z",
+                account_email: "healthy-b@example.com",
+                models: [
+                  {
+                    id: "gemini-4-hydrogen",
+                    label: "Gemini 4 Hydrogen",
+                    allowed_reasoning_effort: [],
+                  },
+                  {
+                    id: "gemini-4-neon",
+                    label: "Gemini 4 Neon",
+                    allowed_reasoning_effort: [],
+                  },
+                ],
+              },
+            ],
+          });
+        });
+      }
+      if (envelope.type === "agent_runner.ensure") {
+        queueMicrotask(() => {
+          void acknowledgeEnsuredAgent(connection, peer);
+        });
+      }
+    };
+
+    const operation = await gateway.startOperation({
+      ...target,
+      capacityPermit: permit,
+    });
+    expect(vaultCommands).toBe(1);
+    expect(operation.operationId).toBeTruthy();
+    expect(
+      peer.sent.some(
+        (frame) =>
+          frame.type === "operation.start" &&
+          frame.runtime_type === "antigravity" &&
+          frame.request.runtime.model === "gemini-4-neon",
+      ),
+    ).toBe(true);
+    gateway.close();
+  });
+
+  it("fails fast with LocalComputerModelError when antigravity_vault confirms the same account still lacks the model", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      antigravityModelRecoveryWaitMs: 5_000,
+      createId: sequenceIds(),
+    });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      {
+        ...contextHello(),
+        runtimes: ["antigravity"],
+        runtime_diagnostics: [
+          {
+            type: "antigravity",
+            status: "ready",
+            protocol: "acp",
+            checked_at: "2026-12-16T00:00:00Z",
+            account_email: "exhausted-a@example.com",
+            models: [
+              {
+                id: "gemini-4-hydrogen",
+                label: "Gemini 4 Hydrogen",
+                allowed_reasoning_effort: [],
+              },
+            ],
+          },
+        ],
+      },
+      defaultAgentPlacement({
+        workspaceGrantId: "grant-owner",
+        runtime: { type: "antigravity", model: "gemini-4-hydrogen" },
+      }),
+    );
+
+    const origSend = peer.send.bind(peer);
+    peer.send = async (envelope) => {
+      await origSend(envelope);
+      if (
+        envelope.type === "execute" &&
+        envelope.kind === "antigravity_vault"
+      ) {
+        queueMicrotask(() => {
+          void connection.receive({
+            type: "executed",
+            kind: "antigravity_vault",
+            protocol_version: envelope.protocol_version,
+            command_id: envelope.command_id,
+            runner_id: envelope.runner_id,
+            tenant_id: envelope.tenant_id,
+            owner_actor_id: envelope.owner_actor_id,
+            connection_epoch: envelope.connection_epoch,
+            expires_at: envelope.expires_at,
+            action: "list",
+            outcome: "succeeded",
+            snapshot: {
+              source: "orca",
+              orca_installed: true,
+              storage_mode: "orca",
+              current_account: {
+                present: true,
+                email: "exhausted-a@example.com",
+                storage_mode: "orca",
+              },
+              accounts: [],
+            },
+          });
+        });
+      }
+    };
+
+    const base = contextRunTarget(localContextViewIdentity(), []);
+    const target = {
+      ...base,
+      request: {
+        ...base.request,
+        runtime: {
+          type: "antigravity" as const,
+          model: "gemini-4-neon",
+        },
+      },
+    };
+    const startedAt = Date.now();
+    await expect(gateway.startOperation(target)).rejects.toBeInstanceOf(
+      LocalComputerModelError,
+    );
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    gateway.close();
+  });
 });

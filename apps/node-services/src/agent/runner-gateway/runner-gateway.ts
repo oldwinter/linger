@@ -26,8 +26,10 @@ import {
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
   FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
   FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
+  findRuntimeModel,
   isComputerVersionAtLeast,
   LocalComputerCapabilityError,
+  LocalComputerModelError,
   LocalComputerNotFoundError,
   LocalComputerOfflineError,
   type LocalAgentRunnerManagement,
@@ -61,6 +63,7 @@ import {
 } from "./local-computer-management.js";
 import { RunnerCliCredentials } from "./runner-cli-credentials.js";
 import {
+  isServingConnection,
   RunnerConnections,
   type OutdatedComputerHello,
   type OutdatedComputerWelcome,
@@ -154,7 +157,10 @@ import {
 } from "./runner-model-invocation.js";
 import { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import { RunnerLookAround } from "./runner-look-around.js";
-import { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
+import {
+  LocalAntigravityVaultError,
+  RunnerAntigravityVault,
+} from "./runner-antigravity-vault.js";
 import { RunnerGoogleDirect } from "./runner-google-direct.js";
 import { RunnerRoutinePrecheck } from "./runner-routine-precheck.js";
 import { RunnerLookAroundProbe } from "./runner-look-around-probe.js";
@@ -537,7 +543,141 @@ export class RunnerGateway
   async startOperation(
     target: RunnerOperationTarget,
   ): Promise<RunnerOperation> {
-    return this.#operations.startOperation(target);
+    try {
+      return await this.#operations.startOperation(target);
+    } catch (error) {
+      if (
+        !(error instanceof LocalComputerModelError) ||
+        target.request.runtime.type !== "antigravity" ||
+        target.request.runtime.model === undefined
+      ) {
+        throw error;
+      }
+      const recovered =
+        await this.#awaitAntigravityModelCatalogRecovery(target);
+      if (!recovered) {
+        throw error;
+      }
+      // The failed attempt released any caller-supplied capacityPermit in its
+      // finally block; omit capacityPermit so the retry reserves fresh capacity.
+      return await this.#operations.startOperation({
+        ...target,
+        capacityPermit: undefined,
+      });
+    }
+  }
+
+  async #awaitAntigravityModelCatalogRecovery(
+    target: RunnerOperationTarget,
+  ): Promise<boolean> {
+    const selectedModel = target.request.runtime.model;
+    if (
+      target.request.runtime.type !== "antigravity" ||
+      selectedModel === undefined ||
+      !target.ownerActorId ||
+      this.#context.antigravityModelRecoveryWaitMs <= 0
+    ) {
+      return false;
+    }
+    const waitSignal = target.preemptSignal
+      ? target.signal
+        ? AbortSignal.any([target.signal, target.preemptSignal])
+        : target.preemptSignal
+      : target.signal;
+    if (waitSignal?.aborted) {
+      return false;
+    }
+    const connection = this.#connections.getConnection(target.runnerId);
+    if (
+      !isServingConnection(connection) ||
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
+      )
+    ) {
+      return false;
+    }
+    const beforeDiagnostic = connection.hello.runtime_diagnostics.find(
+      ({ type }) => type === "antigravity",
+    );
+    if (beforeDiagnostic?.status !== "ready") {
+      return false;
+    }
+    const beforeRevision = connection.runtimeDiagnosticsRevision;
+    const beforeEmail =
+      beforeDiagnostic.account_email?.trim().toLowerCase() ?? "";
+    const modelOffered = (): boolean =>
+      findRuntimeModel(
+        this.#preparation.runtimeModelsForComputer(target.runnerId),
+        "antigravity",
+        selectedModel,
+      ) !== undefined;
+    if (modelOffered()) {
+      return true;
+    }
+
+    const recoveryAbort = new AbortController();
+    const combinedSignal = waitSignal
+      ? AbortSignal.any([waitSignal, recoveryAbort.signal])
+      : recoveryAbort.signal;
+
+    // Subscribe to runtime_diagnostics before nudging the Daemon so a probe
+    // that was already in flight cannot settle between the check and the wait.
+    const diagnosticsWait = this.#connections
+      .waitForRuntimeDiagnosticsUpdate(
+        target.runnerId,
+        modelOffered,
+        this.#context.antigravityModelRecoveryWaitMs,
+        combinedSignal,
+      )
+      .catch(() => false);
+
+    // Nudge the Daemon to check host credentials immediately and refresh
+    // Antigravity if the account switched; short-circuit early when the Daemon
+    // confirms the exact same known account and diagnostics revision.
+    const vaultCheck = this.executeAntigravityVault({
+      tenantId: target.tenantId,
+      ownerActorId: target.ownerActorId,
+      computerId: target.runnerId,
+      action: "list",
+      signal: combinedSignal,
+    }).then(
+      (result) => {
+        const snapshotEmail =
+          result.snapshot.current_account.email?.trim().toLowerCase() ?? "";
+        const currentConnection = this.#connections.getConnection(
+          target.runnerId,
+        );
+        if (
+          beforeEmail !== "" &&
+          snapshotEmail !== "" &&
+          snapshotEmail === beforeEmail &&
+          currentConnection?.runtimeDiagnosticsRevision === beforeRevision &&
+          !modelOffered()
+        ) {
+          recoveryAbort.abort();
+        }
+      },
+      (vaultError) => {
+        if (
+          vaultError instanceof LocalAntigravityVaultError &&
+          !vaultError.retryable
+        ) {
+          recoveryAbort.abort();
+        }
+      },
+    );
+
+    try {
+      const recovered = await diagnosticsWait;
+      if (waitSignal?.aborted) {
+        throw waitSignal.reason;
+      }
+      return recovered && modelOffered();
+    } finally {
+      recoveryAbort.abort();
+      await vaultCheck.catch(() => undefined);
+    }
   }
 
   async authorizeLocalMcpRelay(options: {

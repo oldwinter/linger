@@ -140,6 +140,7 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		return result, err
 	}
 	defer release()
+	preRunTokenDigest, preRunTokenExists := localworkspace.AntigravityAppDataTokenDigest(appDataDir)
 	result.Stage = "start"
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -229,7 +230,9 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		err = errors.New("Antigravity probe process did not exit")
 	}
 	if err == nil && !result.AuthenticationRequired {
-		if identity, ok := localworkspace.ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, env); ok {
+		postRunTokenDigest, postRunTokenExists := localworkspace.AntigravityAppDataTokenDigest(appDataDir)
+		appDataTokenModified := postRunTokenExists && (!preRunTokenExists || postRunTokenDigest != preRunTokenDigest)
+		if identity, ok := localworkspace.ResolveAntigravityProbePublicIdentity(appDataDir, appDataTokenModified, env); ok {
 			result.AccountIdentityKnown = true
 			result.AccountEmail = strings.TrimSpace(identity.Email)
 			result.AccountKeyHash = strings.TrimSpace(identity.AccountKeyHash)

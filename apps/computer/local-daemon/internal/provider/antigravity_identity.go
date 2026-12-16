@@ -19,6 +19,8 @@ type pinnedOperationIdentity struct {
 	adoptedEmail            string
 	adoptedIdentityKnown    bool
 	preRunRuntimeHomeHash   string
+	preRunRuntimeHomeDigest string
+	preRunRuntimeHomeExists bool
 	quotaGeneration         uint64
 	accountEmail            string
 	accountIdentityKnown    bool
@@ -26,6 +28,9 @@ type pinnedOperationIdentity struct {
 	overrideSource          string
 	hostIdentity            ws.AntigravityPublicIdentity
 	hasHostIdentity         bool
+	hostActiveIdentity      ws.AntigravityPublicIdentity
+	hasHostActiveIdentity   bool
+	hostKeychainActive      bool
 }
 
 func resolveRuntimeAccountIdentity(
@@ -39,7 +44,7 @@ func resolveRuntimeAccountIdentity(
 		return accountEmail, accountKeyHash, true
 	}
 	if runtimeType == "antigravity" {
-		if identity, ok := ws.ReadAntigravityLocalPublicIdentity(environment); ok {
+		if identity, ok := ws.ReadAntigravityHostActivePublicIdentity(environment); ok {
 			return SanitizePublicAccountEmail(identity.Email), strings.TrimSpace(identity.AccountKeyHash), true
 		}
 	}
@@ -68,6 +73,12 @@ func resolveEffectiveOperationAccountIdentity(
 						return email, true
 					}
 				}
+				if active, activeOK := ws.ReadAntigravityHostActivePublicIdentity(spec.Environment); activeOK &&
+					ws.AntigravitySameAccount(isolated, active) {
+					if email := SanitizePublicAccountEmail(active.Email); email != "" {
+						return email, true
+					}
+				}
 				return "", true
 			}
 		}
@@ -83,7 +94,7 @@ func resolveEffectiveOperationAccountIdentity(
 		if spec.AccountIdentityKnown {
 			return "", true
 		}
-		if identity, ok := ws.ReadAntigravityLocalPublicIdentity(spec.Environment); ok {
+		if identity, ok := ws.ReadAntigravityHostActivePublicIdentity(spec.Environment); ok {
 			return SanitizePublicAccountEmail(identity.Email), true
 		}
 		return "", false
@@ -123,6 +134,18 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		pinned.accountKeyHash, pinned.adoptedEmail, pinned.adoptedIdentityKnown, pinned.adoptedIdentity, pinned.quotaGeneration =
 			e.QuotaCooldown.resolveObservedIdentity(spec.Provider, pinned.baseScope, pinned.discoveryAccountKeyHash)
 		pinned.hostIdentity, pinned.hasHostIdentity = ws.ReadAntigravityLocalPublicIdentity(spec.Environment)
+		pinned.hostActiveIdentity, pinned.hasHostActiveIdentity, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityWithMode(spec.Environment)
+		if !pinned.adoptedIdentity &&
+			pinned.hostKeychainActive &&
+			pinned.hasHostActiveIdentity &&
+			strings.TrimSpace(spec.ExecutableOverride) == "" {
+			activeHash := strings.TrimSpace(pinned.hostActiveIdentity.AccountKeyHash)
+			if activeHash != "" && (pinned.discoveryAccountKeyHash == "" || pinned.discoveryAccountKeyHash != activeHash) {
+				pinned.accountKeyHash = activeHash
+				pinned.adoptedEmail = SanitizePublicAccountEmail(pinned.hostActiveIdentity.Email)
+				pinned.adoptedIdentityKnown = true
+			}
+		}
 		return pinned
 	}
 	pinned.quotaGeneration = e.QuotaCooldown.Generation(spec.Provider)
@@ -131,8 +154,18 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 
 func runtimeHomeIdentityMatchesUntouchedHostSeed(
 	isolated ws.AntigravityPublicIdentity,
+	postDigest string,
+	postExists bool,
 	pinned pinnedOperationIdentity,
 ) bool {
+	if postExists && (!pinned.preRunRuntimeHomeExists || postDigest != pinned.preRunRuntimeHomeDigest) {
+		// Child process or wrapper created/modified the isolated token file
+		// during this run; always treat it as authoritative.
+		return false
+	}
+	if pinned.hostKeychainActive && pinned.hasHostIdentity && ws.AntigravitySameAccount(isolated, pinned.hostIdentity) {
+		return true
+	}
 	if pinned.accountKeyHash == "" || !pinned.hasHostIdentity {
 		return false
 	}
@@ -154,9 +187,10 @@ func pinOperationRuntimeHomeIdentity(
 ) {
 	effectiveHomePath := runtimeHomePath
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && runtimeHomePath != "" {
+		pinned.preRunRuntimeHomeDigest, pinned.preRunRuntimeHomeExists = ws.AntigravityRuntimeHomeTokenDigest(runtimeHomePath)
 		if preRun, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
 			pinned.preRunRuntimeHomeHash = strings.TrimSpace(preRun.AccountKeyHash)
-			if runtimeHomeIdentityMatchesUntouchedHostSeed(preRun, *pinned) {
+			if runtimeHomeIdentityMatchesUntouchedHostSeed(preRun, pinned.preRunRuntimeHomeDigest, pinned.preRunRuntimeHomeExists, *pinned) {
 				effectiveHomePath = ""
 			}
 		}
@@ -173,8 +207,9 @@ func resolveCompletedOperationFailureIdentity(
 	var observed ws.AntigravityPublicIdentity
 	hasObserved := false
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && runtimeHomePath != "" {
+		postDigest, postExists := ws.AntigravityRuntimeHomeTokenDigest(runtimeHomePath)
 		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
-			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, pinned) {
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, postDigest, postExists, pinned) {
 			observed = candidate
 			hasObserved = true
 		}
@@ -193,6 +228,11 @@ func resolveCompletedOperationFailureIdentityWithObserved(
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && hasObserved {
 		if email := SanitizePublicAccountEmail(observed.Email); email != "" {
 			return email, true, overridePath, overrideSource
+		}
+		if pinned.hasHostActiveIdentity && ws.AntigravitySameAccount(observed, pinned.hostActiveIdentity) {
+			if email := SanitizePublicAccountEmail(pinned.hostActiveIdentity.Email); email != "" {
+				return email, true, overridePath, overrideSource
+			}
 		}
 		if pinned.hasHostIdentity && ws.AntigravitySameAccount(observed, pinned.hostIdentity) {
 			if email := SanitizePublicAccountEmail(pinned.hostIdentity.Email); email != "" {
@@ -215,8 +255,9 @@ func applyCompletedOperationIdentityAndCooldown(
 	var observed ws.AntigravityPublicIdentity
 	hasObserved := false
 	if isAntigravity && runtimeHomePath != "" {
+		postDigest, postExists := ws.AntigravityRuntimeHomeTokenDigest(runtimeHomePath)
 		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
-			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, pinned) {
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, postDigest, postExists, pinned) {
 			observed = candidate
 			hasObserved = true
 		}
