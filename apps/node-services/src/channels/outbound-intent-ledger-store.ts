@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -8,11 +8,12 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
-  type Stats,
 } from "node:fs";
 import path from "node:path";
 
@@ -30,14 +31,12 @@ import {
 
 const LEDGER_FILE_VERSION = 1;
 const MAX_LEDGER_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_LEDGER_ENTRY_BYTES = 256 * 1024;
 const MAX_SAFE_ID_LEN = 256;
-const LOCK_ACQUIRE_TIMEOUT_MS = 2_000;
-const LOCK_STALE_MS = 15_000;
-const LOCK_UNREADABLE_GRACE_MS = 2_000;
-const LOCK_RETRY_INITIAL_MS = 2;
-const LOCK_RETRY_MAX_MS = 25;
-const LOCK_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
-const activeLocalLockTokens = new Set<string>();
+const FILENAME_HASH_HEX_LEN = 24;
+const WATCH_FALLBACK_KEY = "__foreign_intent_watch__";
+const READBACK_FALLBACK_KEY = "__conflict_readback__";
+
 const VALID_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
   "starting",
   "connected",
@@ -57,6 +56,16 @@ export interface PersistedOwnConflictFallback {
   readonly clearTransition?: boolean | undefined;
   readonly clearStaleQuestionDelivery?: boolean | undefined;
   readonly confirmedProgress?: OutboundEventProgress | undefined;
+}
+
+export interface PersistedOwnerArmedIntentEntry {
+  readonly kind: "owner_armed";
+  readonly bindingId: string;
+  readonly roomId: string;
+  readonly roomSeq: number;
+  readonly roomEpoch?: number | undefined;
+  readonly intentId: string;
+  readonly updatedAt: number;
 }
 
 export interface PersistedPendingWriteIntentEntry {
@@ -99,9 +108,19 @@ export interface PersistedNeedsReadbackIntentEntry {
 }
 
 export type PersistedOutboundIntentEntry =
+  | PersistedOwnerArmedIntentEntry
   | PersistedPendingWriteIntentEntry
   | PersistedForeignWatchIntentEntry
   | PersistedNeedsReadbackIntentEntry;
+
+export type LedgerEntryWriteResult =
+  | { readonly status: "written"; readonly filePath: string }
+  | { readonly status: "failed"; readonly error: unknown };
+
+export type LedgerEntryDeleteResult =
+  | { readonly status: "deleted"; readonly filePath: string }
+  | { readonly status: "already_absent"; readonly filePath: string }
+  | { readonly status: "failed"; readonly error: unknown };
 
 function sanitizeId(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -121,6 +140,95 @@ function sanitizeOptionalPositiveInt(raw: unknown): number | undefined {
   return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1
     ? raw
     : undefined;
+}
+
+function hashIdentityPart(value: string): string {
+  return createHash("sha256")
+    .update(value, "utf8")
+    .digest("hex")
+    .slice(0, FILENAME_HASH_HEX_LEN);
+}
+
+function formatEpochPart(roomEpoch: number | undefined): string {
+  return roomEpoch !== undefined ? `e${String(roomEpoch)}` : "eu";
+}
+
+/**
+ * Derives the isolated per-entry ledger directory (`<persistPath>.d`) from the
+ * configured ledger path so every owner and watcher record lives in its own
+ * independent atomic `0600` file with zero shared-file lock contention.
+ */
+export function resolveOutboundIntentLedgerDir(persistPath: string): string {
+  return `${persistPath}.d`;
+}
+
+/** Builds the deterministic per-entry filename for an owner record. */
+export function buildOwnerIntentEntryFilename(
+  bindingId: string,
+  roomId: string,
+  roomEpoch: number | undefined,
+  intentId: string,
+): string {
+  return `owner__${hashIdentityPart(bindingId)}__${hashIdentityPart(roomId)}__${formatEpochPart(roomEpoch)}__${hashIdentityPart(intentId)}.json`;
+}
+
+/** Builds the deterministic per-entry filename for an observer watch record. */
+export function buildWatchIntentEntryFilename(
+  bindingId: string,
+  roomId: string,
+  roomEpoch: number | undefined,
+  targetIntentId: string,
+): string {
+  return `watch__${hashIdentityPart(bindingId)}__${hashIdentityPart(roomId)}__${formatEpochPart(roomEpoch)}__${hashIdentityPart(targetIntentId)}.json`;
+}
+
+/** Returns the exact isolated filename owning `entry` inside `<persistPath>.d/`. */
+export function buildOutboundIntentEntryFilename(
+  entry: PersistedOutboundIntentEntry,
+): string {
+  switch (entry.kind) {
+    case "foreign_watch": {
+      const target =
+        entry.observedIntentId ||
+        entry.conflictedIntentId ||
+        WATCH_FALLBACK_KEY;
+      return buildWatchIntentEntryFilename(
+        entry.bindingId,
+        entry.roomId,
+        entry.roomEpoch,
+        target,
+      );
+    }
+    case "needs_readback": {
+      if (entry.conflictedIntentId) {
+        return buildOwnerIntentEntryFilename(
+          entry.bindingId,
+          entry.roomId,
+          entry.roomEpoch,
+          entry.conflictedIntentId,
+        );
+      }
+      return buildWatchIntentEntryFilename(
+        entry.bindingId,
+        entry.roomId,
+        entry.roomEpoch,
+        READBACK_FALLBACK_KEY,
+      );
+    }
+    case "owner_armed":
+    case "zero_post_revoke":
+    case "post_2xx_checkpoint":
+      return buildOwnerIntentEntryFilename(
+        entry.bindingId,
+        entry.roomId,
+        entry.roomEpoch,
+        entry.intentId,
+      );
+    default: {
+      const _exhaustive: never = entry;
+      return _exhaustive;
+    }
+  }
 }
 
 function sanitizeActiveCardRef(
@@ -271,6 +379,21 @@ function parsePersistedEntry(
       ? raw.updatedAt
       : Date.now();
 
+  if (raw.kind === "owner_armed") {
+    const roomSeq = sanitizeOptionalPositiveInt(raw.roomSeq);
+    const intentId = sanitizeId(raw.intentId);
+    if (roomSeq === undefined || !intentId) return undefined;
+    return {
+      kind: "owner_armed",
+      bindingId,
+      roomId,
+      roomSeq,
+      ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+      intentId,
+      updatedAt,
+    };
+  }
+
   if (raw.kind === "foreign_watch") {
     const roomSeq = sanitizeOptionalPositiveInt(raw.roomSeq);
     if (roomSeq === undefined) return undefined;
@@ -354,6 +477,20 @@ function sanitizeEntryForDisk(
   if (roomEpoch === null) return undefined;
 
   switch (entry.kind) {
+    case "owner_armed": {
+      const roomSeq = sanitizeOptionalPositiveInt(entry.roomSeq);
+      const intentId = sanitizeId(entry.intentId);
+      if (roomSeq === undefined || !intentId) return undefined;
+      return {
+        kind: "owner_armed",
+        bindingId,
+        roomId,
+        roomSeq,
+        ...(roomEpoch !== undefined ? { roomEpoch } : {}),
+        intentId,
+        updatedAt: entry.updatedAt,
+      };
+    }
     case "foreign_watch": {
       const roomSeq = sanitizeOptionalPositiveInt(entry.roomSeq);
       if (roomSeq === undefined) return undefined;
@@ -427,12 +564,308 @@ function sanitizeEntryForDisk(
   }
 }
 
+function fsyncDirectoryBestEffort(dirPath: string): void {
+  let fd: number | undefined;
+  try {
+    fd = openSync(dirPath, constants.O_RDONLY);
+    fsyncSync(fd);
+  } catch {
+    // Directory fsync is unsupported on some platforms/filesystems (e.g. Windows).
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function ensureLedgerDirectory(
+  persistPath: string,
+  logger?: JsonLogger,
+):
+  | { readonly ok: true; readonly dirPath: string }
+  | { readonly ok: false; readonly error: unknown } {
+  const dirPath = resolveOutboundIntentLedgerDir(persistPath);
+  try {
+    try {
+      const stat = lstatSync(dirPath);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        const err = new Error(
+          `Refusing non-directory or symlink ledger directory: ${dirPath}`,
+        );
+        logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
+          path: dirPath,
+        });
+        return { ok: false, error: err };
+      }
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw statErr;
+      }
+      mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(dirPath, 0o700);
+      } catch {
+        // Best-effort on platforms where POSIX mode bits are unsupported.
+      }
+      const createdStat = lstatSync(dirPath);
+      if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+        const err = new Error(
+          `Refusing non-directory or symlink ledger directory: ${dirPath}`,
+        );
+        logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
+          path: dirPath,
+        });
+        return { ok: false, error: err };
+      }
+    }
+    return { ok: true, dirPath };
+  } catch (err) {
+    logger?.log("warn", "channels.outbound_intent_ledger_save_failed", {
+      error: String(err),
+    });
+    return { ok: false, error: err };
+  }
+}
+
 /**
- * Loads validated pending outbound intent settlement entries from a local
- * atomic handoff file. Rejects symlinks, oversized files, and corrupt entries
- * without throwing so cold startup remains fail-safe.
+ * Atomically persists one isolated ledger entry to `<persistPath>.d/<filename>`
+ * using a unique temp file (`0600` + `fsync` + `rename` + dir `fsync`). Never
+ * acquires a shared cross-entry lock and never touches any other entry file.
  */
-export function loadOutboundIntentLedgerFile(
+export function writeOutboundIntentLedgerEntry(
+  persistPath: string,
+  entry: PersistedOutboundIntentEntry,
+  logger?: JsonLogger,
+): LedgerEntryWriteResult {
+  const sanitized = sanitizeEntryForDisk(entry);
+  if (!sanitized) {
+    return {
+      status: "failed",
+      error: new Error("Refusing to persist invalid outbound intent entry"),
+    };
+  }
+  const ensured = ensureLedgerDirectory(persistPath, logger);
+  if (!ensured.ok) {
+    return { status: "failed", error: ensured.error };
+  }
+  const filename = buildOutboundIntentEntryFilename(sanitized);
+  const targetPath = path.join(ensured.dirPath, filename);
+  try {
+    try {
+      const existing = lstatSync(targetPath);
+      if (existing.isSymbolicLink() || !existing.isFile()) {
+        const err = new Error(
+          `Refusing symlink or non-file ledger entry: ${targetPath}`,
+        );
+        logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
+          path: targetPath,
+        });
+        return { status: "failed", error: err };
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    const payload = `${JSON.stringify(
+      {
+        version: LEDGER_FILE_VERSION,
+        entry: sanitized,
+      },
+      null,
+      2,
+    )}\n`;
+
+    const tmpPath = `${targetPath}.${String(process.pid)}.${randomUUID()}.tmp`;
+    const openFlags =
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_EXCL |
+      (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+    let fd: number | undefined;
+    try {
+      fd = openSync(tmpPath, openFlags, 0o600);
+      try {
+        fchmodSync(fd, 0o600);
+      } catch {
+        // Best-effort on platforms without fchmod.
+      }
+      writeFileSync(fd, payload, "utf8");
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = undefined;
+      renameSync(tmpPath, targetPath);
+      fsyncDirectoryBestEffort(ensured.dirPath);
+      return { status: "written", filePath: targetPath };
+    } catch (err) {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close errors during cleanup.
+        }
+      }
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore temp file cleanup errors.
+      }
+      throw err;
+    }
+  } catch (err) {
+    logger?.log("warn", "channels.outbound_intent_ledger_save_failed", {
+      error: String(err),
+    });
+    return { status: "failed", error: err };
+  }
+}
+
+/**
+ * Deletes ONLY the exact entry file `<persistPath>.d/<filename>`, returning an
+ * explicit discriminated status distinguishing `deleted` / `already_absent`
+ * from real filesystem failures (`failed`).
+ */
+export function deleteOutboundIntentLedgerEntryByFilename(
+  persistPath: string,
+  filename: string,
+  logger?: JsonLogger,
+): LedgerEntryDeleteResult {
+  const dirPath = resolveOutboundIntentLedgerDir(persistPath);
+  const targetPath = path.join(dirPath, filename);
+  try {
+    let dirStat;
+    try {
+      dirStat = lstatSync(dirPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return { status: "already_absent", filePath: targetPath };
+      }
+      throw err;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      const err = new Error(
+        `Refusing non-directory or symlink ledger directory: ${dirPath}`,
+      );
+      logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
+        path: dirPath,
+      });
+      return { status: "failed", error: err };
+    }
+    let stat;
+    try {
+      stat = lstatSync(targetPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return { status: "already_absent", filePath: targetPath };
+      }
+      throw err;
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      const err = new Error(
+        `Refusing to unlink symlink or non-file ledger entry: ${targetPath}`,
+      );
+      logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
+        path: targetPath,
+      });
+      return { status: "failed", error: err };
+    }
+    try {
+      unlinkSync(targetPath);
+    } catch (unlinkErr) {
+      if ((unlinkErr as NodeJS.ErrnoException).code === "ENOENT") {
+        return { status: "already_absent", filePath: targetPath };
+      }
+      throw unlinkErr;
+    }
+    fsyncDirectoryBestEffort(dirPath);
+    return { status: "deleted", filePath: targetPath };
+  } catch (err) {
+    logger?.log("warn", "channels.outbound_intent_ledger_delete_failed", {
+      path: targetPath,
+      error: String(err),
+    });
+    return { status: "failed", error: err };
+  }
+}
+
+/** Deletes the exact per-entry file corresponding to `entry`. */
+export function deleteOutboundIntentLedgerEntry(
+  persistPath: string,
+  entry: PersistedOutboundIntentEntry,
+  logger?: JsonLogger,
+): LedgerEntryDeleteResult {
+  return deleteOutboundIntentLedgerEntryByFilename(
+    persistPath,
+    buildOutboundIntentEntryFilename(entry),
+    logger,
+  );
+}
+
+/** Reads and validates a single per-entry ledger file without throwing. */
+export function readOutboundIntentLedgerEntryByFilename(
+  persistPath: string,
+  filename: string,
+  logger?: JsonLogger,
+): PersistedOutboundIntentEntry | undefined {
+  const dirPath = resolveOutboundIntentLedgerDir(persistPath);
+  const filePath = path.join(dirPath, filename);
+  try {
+    let stat;
+    try {
+      stat = lstatSync(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        return undefined;
+      }
+      throw err;
+    }
+    if (
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size <= 0 ||
+      stat.size > MAX_LEDGER_ENTRY_BYTES
+    ) {
+      return undefined;
+    }
+    const raw = readFileSync(filePath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || parsed.version !== LEDGER_FILE_VERSION) {
+      return undefined;
+    }
+    return parsePersistedEntry(parsed.entry);
+  } catch (err) {
+    logger?.log("warn", "channels.outbound_intent_ledger_load_failed", {
+      path: filePath,
+      error: String(err),
+    });
+    return undefined;
+  }
+}
+
+/** Lists all `.json` entry filenames currently stored in `<persistPath>.d/`. */
+export function listOutboundIntentLedgerEntryFiles(
+  persistPath: string,
+): string[] {
+  const dirPath = resolveOutboundIntentLedgerDir(persistPath);
+  try {
+    const stat = lstatSync(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      return [];
+    }
+    return readdirSync(dirPath)
+      .filter((name) => name.endsWith(".json"))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+function loadLegacySingleLedgerFileReadOnly(
   filePath: string,
   logger?: JsonLogger,
 ): PersistedOutboundIntentEntry[] {
@@ -479,456 +912,123 @@ export function loadOutboundIntentLedgerFile(
   }
 }
 
-interface LedgerFileLockHandle {
-  readonly lockPath: string;
-  readonly token: string;
-}
+/**
+ * Loads all validated per-entry files from `<persistPath>.d/` (with optional
+ * binding-hash filtering) and performs a read-only backward-compatible load of
+ * a legacy single file at `persistPath` when present.
+ */
+export function loadOutboundIntentLedgerEntries(
+  persistPath: string,
+  options?: {
+    readonly bindingIdFilter?: string | undefined;
+    readonly includeLegacy?: boolean | undefined;
+    readonly logger?: JsonLogger | undefined;
+  },
+): PersistedOutboundIntentEntry[] {
+  const bindingIdFilter = options?.bindingIdFilter?.trim() || undefined;
+  const bindingHashToken = bindingIdFilter
+    ? `__${hashIdentityPart(bindingIdFilter)}__`
+    : undefined;
+  const byFilename = new Map<string, PersistedOutboundIntentEntry>();
 
-interface ParsedLockMetadata {
-  readonly pid?: number | undefined;
-  readonly token?: string | undefined;
-  readonly createdAt?: number | undefined;
-}
-
-export type LedgerFileMutationPlan<T> =
-  | {
-      readonly write: false;
-      readonly result: T;
+  const files = listOutboundIntentLedgerEntryFiles(persistPath);
+  for (const filename of files) {
+    if (bindingHashToken && !filename.includes(bindingHashToken)) {
+      continue;
     }
-  | {
-      readonly write: true;
-      readonly nextEntries: readonly PersistedOutboundIntentEntry[];
-      readonly result: T;
-    };
-
-export type LedgerFileMutationOutcome<T> =
-  | {
-      readonly locked: true;
-      readonly wrote: boolean;
-      readonly result: T;
-      readonly diskEntries: readonly PersistedOutboundIntentEntry[];
+    const entry = readOutboundIntentLedgerEntryByFilename(
+      persistPath,
+      filename,
+      options?.logger,
+    );
+    if (!entry) continue;
+    if (bindingIdFilter && entry.bindingId !== bindingIdFilter) {
+      continue;
     }
-  | {
-      readonly locked: false;
-      readonly wrote: false;
-    };
-
-function sleepSyncMs(ms: number): void {
-  Atomics.wait(LOCK_SLEEP_BUFFER, 0, 0, Math.max(1, ms));
-}
-
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-function readLockMetadata(lockPath: string): ParsedLockMetadata | undefined {
-  try {
-    const stat = lstatSync(lockPath);
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 4096) {
-      return undefined;
-    }
-    const raw = readFileSync(lockPath, "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) return undefined;
-    const pid =
-      typeof parsed.pid === "number" &&
-      Number.isSafeInteger(parsed.pid) &&
-      parsed.pid > 0
-        ? parsed.pid
-        : undefined;
-    const token =
-      typeof parsed.token === "string" && parsed.token.trim()
-        ? parsed.token.trim()
-        : undefined;
-    const createdAt =
-      typeof parsed.createdAt === "number" &&
-      Number.isSafeInteger(parsed.createdAt) &&
-      parsed.createdAt > 0
-        ? parsed.createdAt
-        : undefined;
-    return { pid, token, createdAt };
-  } catch {
-    return undefined;
-  }
-}
-
-function isStaleLockFile(lockPath: string, stat: Stats): boolean {
-  const ageMs = Date.now() - stat.mtimeMs;
-  if (ageMs > LOCK_STALE_MS) {
-    return true;
-  }
-  const meta = readLockMetadata(lockPath);
-  if (!meta) {
-    return ageMs > LOCK_UNREADABLE_GRACE_MS;
-  }
-  if (meta.token && activeLocalLockTokens.has(meta.token)) {
-    return false;
-  }
-  if (
-    meta.createdAt !== undefined &&
-    Date.now() - meta.createdAt > LOCK_STALE_MS
-  ) {
-    return true;
-  }
-  if (
-    meta.pid !== undefined &&
-    meta.pid !== process.pid &&
-    !isProcessAlive(meta.pid)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function tryEvictStaleLockFile(lockPath: string): void {
-  const stalePath = `${lockPath}.stale.${String(process.pid)}.${randomUUID()}`;
-  try {
-    renameSync(lockPath, stalePath);
-  } catch {
-    return;
-  }
-  try {
-    rmSync(stalePath, { force: true });
-  } catch {
-    // Best-effort cleanup of evicted stale lock.
-  }
-}
-
-function acquireLedgerFileLock(
-  filePath: string,
-  logger?: JsonLogger,
-): LedgerFileLockHandle | undefined {
-  try {
-    const existingTarget = lstatSync(filePath);
-    if (existingTarget.isSymbolicLink()) {
-      logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
-        path: filePath,
-      });
-      return undefined;
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      logger?.log("warn", "channels.outbound_intent_ledger_lock_failed", {
-        error: String(err),
-      });
-      return undefined;
-    }
+    byFilename.set(filename, entry);
   }
 
-  const dir = path.dirname(filePath);
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // Best-effort on platforms where POSIX mode bits are unsupported.
-    }
-  } catch (err) {
-    logger?.log("warn", "channels.outbound_intent_ledger_lock_failed", {
-      error: String(err),
-    });
-    return undefined;
-  }
-
-  const lockPath = `${filePath}.lock`;
-  const token = randomUUID();
-  const openFlags =
-    constants.O_WRONLY |
-    constants.O_CREAT |
-    constants.O_EXCL |
-    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
-  const deadlineMs = Date.now() + LOCK_ACQUIRE_TIMEOUT_MS;
-  let waitMs = LOCK_RETRY_INITIAL_MS;
-
-  while (true) {
-    let fd: number | undefined;
-    try {
-      fd = openSync(lockPath, openFlags, 0o600);
-      try {
-        fchmodSync(fd, 0o600);
-      } catch {
-        // Best-effort on platforms without fchmod.
-      }
-      const payload = JSON.stringify({
-        pid: process.pid,
-        token,
-        createdAt: Date.now(),
-      });
-      writeFileSync(fd, payload, "utf8");
-      fsyncSync(fd);
-      closeSync(fd);
-      fd = undefined;
-      activeLocalLockTokens.add(token);
-      return { lockPath, token };
-    } catch (err) {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore close failure on lock creation error.
-        }
-        try {
-          rmSync(lockPath, { force: true });
-        } catch {
-          // Ignore cleanup failure on lock creation error.
-        }
-      }
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") {
-        logger?.log("warn", "channels.outbound_intent_ledger_lock_failed", {
-          error: String(err),
-        });
-        return undefined;
-      }
-      let stat: Stats;
-      try {
-        stat = lstatSync(lockPath);
-      } catch (statErr) {
-        if ((statErr as NodeJS.ErrnoException).code === "ENOENT") {
-          continue;
-        }
-        logger?.log("warn", "channels.outbound_intent_ledger_lock_failed", {
-          error: String(statErr),
-        });
-        return undefined;
-      }
-      if (stat.isSymbolicLink() || !stat.isFile()) {
-        logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
-          path: lockPath,
-        });
-        return undefined;
-      }
-      if (isStaleLockFile(lockPath, stat)) {
-        tryEvictStaleLockFile(lockPath);
+  if (options?.includeLegacy !== false) {
+    const legacy = loadLegacySingleLedgerFileReadOnly(
+      persistPath,
+      options?.logger,
+    );
+    for (const entry of legacy) {
+      if (bindingIdFilter && entry.bindingId !== bindingIdFilter) {
         continue;
       }
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 0) {
-        logger?.log("warn", "channels.outbound_intent_ledger_lock_timeout", {
-          path: filePath,
-        });
-        return undefined;
+      const filename = buildOutboundIntentEntryFilename(entry);
+      if (!byFilename.has(filename)) {
+        byFilename.set(filename, entry);
       }
-      sleepSyncMs(Math.min(waitMs, remainingMs));
-      waitMs = Math.min(waitMs * 2, LOCK_RETRY_MAX_MS);
     }
   }
-}
 
-function releaseLedgerFileLock(handle: LedgerFileLockHandle): void {
-  activeLocalLockTokens.delete(handle.token);
-  try {
-    const meta = readLockMetadata(handle.lockPath);
-    if (meta?.token === handle.token) {
-      rmSync(handle.lockPath, { force: true });
-    }
-  } catch {
-    // Ignore cleanup errors on lock release.
-  }
-}
-
-function writeOutboundIntentLedgerFileUnlocked(
-  filePath: string,
-  entries: readonly PersistedOutboundIntentEntry[],
-  logger?: JsonLogger,
-): boolean {
-  try {
-    if (entries.length === 0) {
-      try {
-        const stat = lstatSync(filePath);
-        if (stat.isSymbolicLink()) {
-          logger?.log(
-            "warn",
-            "channels.outbound_intent_ledger_symlink_refused",
-            {
-              path: filePath,
-            },
-          );
-          return false;
-        }
-        rmSync(filePath, { force: true });
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-          throw err;
-        }
-      }
-      return true;
-    }
-
-    const dir = path.dirname(filePath);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // Best-effort on platforms where POSIX mode bits are unsupported.
-    }
-
-    try {
-      const existing = lstatSync(filePath);
-      if (existing.isSymbolicLink()) {
-        logger?.log("warn", "channels.outbound_intent_ledger_symlink_refused", {
-          path: filePath,
-        });
-        return false;
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        throw err;
-      }
-    }
-
-    const sanitizedEntries: PersistedOutboundIntentEntry[] = [];
-    for (const entry of entries) {
-      const sanitized = sanitizeEntryForDisk(entry);
-      if (sanitized) {
-        sanitizedEntries.push(sanitized);
-      }
-    }
-    if (sanitizedEntries.length === 0) {
-      try {
-        const stat = lstatSync(filePath);
-        if (!stat.isSymbolicLink()) {
-          rmSync(filePath, { force: true });
-        }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-          throw err;
-        }
-      }
-      return true;
-    }
-
-    const payload = `${JSON.stringify(
-      {
-        version: LEDGER_FILE_VERSION,
-        entries: sanitizedEntries,
-      },
-      null,
-      2,
-    )}\n`;
-
-    const tmpPath = `${filePath}.${String(process.pid)}.${randomUUID()}.tmp`;
-    const openFlags =
-      constants.O_WRONLY |
-      constants.O_CREAT |
-      constants.O_EXCL |
-      (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
-    let fd: number | undefined;
-    try {
-      fd = openSync(tmpPath, openFlags, 0o600);
-      try {
-        fchmodSync(fd, 0o600);
-      } catch {
-        // Best-effort on platforms without fchmod.
-      }
-      writeFileSync(fd, payload, "utf8");
-      fsyncSync(fd);
-      closeSync(fd);
-      fd = undefined;
-      renameSync(tmpPath, filePath);
-      return true;
-    } catch (err) {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore close errors on failure cleanup.
-        }
-      }
-      try {
-        rmSync(tmpPath, { force: true });
-      } catch {
-        // Ignore temp file cleanup errors.
-      }
-      throw err;
-    }
-  } catch (err) {
-    logger?.log("warn", "channels.outbound_intent_ledger_save_failed", {
-      error: String(err),
-    });
-    return false;
-  }
+  return [...byFilename.values()];
 }
 
 /**
- * Executes a cross-process serialized read-modify-write (RMW) transaction on
- * the local handoff file guarded by an `O_CREAT|O_EXCL` same-directory lock
- * with stale-lock eviction. Re-reads the latest on-disk entries under lock,
- * invokes `updater`, and atomically writes (`0600` + `fsync` + rename) only
- * when `updater` returns `write: true`. Fails closed without touching the file
- * if the lock cannot be acquired or a symlink is encountered.
+ * Loads all persisted outbound intent entries from the isolated per-entry
+ * directory `<filePath>.d/` (plus read-only fallback on legacy `<filePath>`).
  */
-export function mutateOutboundIntentLedgerFile<T>(
+export function loadOutboundIntentLedgerFile(
   filePath: string,
-  updater: (
-    diskEntries: readonly PersistedOutboundIntentEntry[],
-  ) => LedgerFileMutationPlan<T>,
   logger?: JsonLogger,
-): LedgerFileMutationOutcome<T> {
-  const lock = acquireLedgerFileLock(filePath, logger);
-  if (!lock) {
-    return { locked: false, wrote: false };
+): PersistedOutboundIntentEntry[] {
+  return loadOutboundIntentLedgerEntries(filePath, {
+    includeLegacy: true,
+    logger,
+  });
+}
+
+/**
+ * Unlinks every per-entry file in `<persistPath>.d/` belonging to `bindingId`
+ * without touching any unrelated binding's files, returning whether all
+ * deletions succeeded.
+ */
+export function deleteOutboundIntentLedgerEntriesForBinding(
+  persistPath: string,
+  bindingId: string,
+  logger?: JsonLogger,
+): {
+  readonly ok: boolean;
+  readonly deletedCount: number;
+  readonly failedCount: number;
+} {
+  const cleanBindingId = bindingId.trim();
+  if (!cleanBindingId) {
+    return { ok: true, deletedCount: 0, failedCount: 0 };
   }
-  try {
-    const diskEntries = loadOutboundIntentLedgerFile(filePath, logger);
-    const plan = updater(diskEntries);
-    if (!plan.write) {
-      return {
-        locked: true,
-        wrote: false,
-        result: plan.result,
-        diskEntries,
-      };
+  const bindingHashToken = `__${hashIdentityPart(cleanBindingId)}__`;
+  const files = listOutboundIntentLedgerEntryFiles(persistPath);
+  let deletedCount = 0;
+  let failedCount = 0;
+  for (const filename of files) {
+    if (!filename.includes(bindingHashToken)) {
+      continue;
     }
-    const wrote = writeOutboundIntentLedgerFileUnlocked(
-      filePath,
-      plan.nextEntries,
+    const parsed = readOutboundIntentLedgerEntryByFilename(
+      persistPath,
+      filename,
       logger,
     );
-    return {
-      locked: true,
-      wrote,
-      result: plan.result,
-      diskEntries: wrote ? plan.nextEntries : diskEntries,
-    };
-  } finally {
-    releaseLedgerFileLock(lock);
-  }
-}
-
-/**
- * Atomically persists pending outbound intent settlement entries with strict
- * `0600` permissions, `fsync`, and atomic rename under the shared handoff file
- * lock. Deletes the handoff file immediately when `entries` is empty so settled
- * state leaves zero residue.
- */
-export function saveOutboundIntentLedgerFile(
-  filePath: string,
-  entries: readonly PersistedOutboundIntentEntry[],
-  logger?: JsonLogger,
-): void {
-  if (entries.length === 0) {
-    try {
-      lstatSync(filePath);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        return;
-      }
+    if (!parsed || parsed.bindingId !== cleanBindingId) {
+      continue;
+    }
+    const res = deleteOutboundIntentLedgerEntryByFilename(
+      persistPath,
+      filename,
+      logger,
+    );
+    if (res.status === "deleted") {
+      deletedCount += 1;
+    } else if (res.status === "failed") {
+      failedCount += 1;
     }
   }
-  mutateOutboundIntentLedgerFile(
-    filePath,
-    () => ({
-      write: true,
-      nextEntries: entries,
-      result: undefined,
-    }),
-    logger,
-  );
+  return {
+    ok: failedCount === 0,
+    deletedCount,
+    failedCount,
+  };
 }

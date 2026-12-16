@@ -771,11 +771,16 @@ WHERE im_channel_bindings.id = target.binding_id
               = btrim(sqlc.narg(expected_outbound_intent_id)::text)
       )
   )
-  -- Atomic mutual exclusion for outbound_progress mutations without
-  -- expected_outbound_intent_id: on any same-room update that modifies
-  -- outbound_progress, reject with 409 whenever DB currently holds an active
-  -- unsettled inFlightIntent (and when arming a new inFlightIntent, also
-  -- reject whenever DB holds an ambiguousDelivery marker).
+  -- Atomic mutual exclusion and monotonic watermark/step guard for
+  -- outbound_progress mutations without expected_outbound_intent_id:
+  -- 1. Reject with 409 whenever DB currently holds an active unsettled
+  --    inFlightIntent (or when arming a new inFlightIntent while DB holds an
+  --    ambiguousDelivery marker), using strictly two-valued IS DISTINCT FROM
+  --    predicates to avoid SQL three-valued NULL traps when keys are absent.
+  -- 2. When arming a new inFlightIntent on the same room, atomically verify
+  --    that candidate roomSeq is strictly above current outbound_room_seq,
+  --    matches the bound room, does not regress an unfinished DB
+  --    outbound_progress, and targets a step/chunk not already completed.
   AND (
       sqlc.narg(expected_outbound_intent_id)::text IS NOT NULL
       OR sqlc.narg(adapter_state_patch)::jsonb IS NULL
@@ -787,16 +792,113 @@ WHERE im_channel_bindings.id = target.binding_id
           AND sqlc.narg(outbound_room_id)::text IS NOT NULL
           AND btrim(outbound_room_id) <> btrim(sqlc.narg(outbound_room_id)::text)
       )
-      OR jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress') IS DISTINCT FROM 'object'
       OR (
-          NOT (
-              jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent') = 'object'
-              AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') IS DISTINCT FROM 'object'
+          (
+              jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress') IS DISTINCT FROM 'object'
+              OR (
+                  (
+                      jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent') IS DISTINCT FROM 'object'
+                      OR jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') IS NOT DISTINCT FROM 'object'
+                  )
+                  AND (
+                      jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress') IS DISTINCT FROM 'object'
+                      OR jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent') IS DISTINCT FROM 'object'
+                      OR jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') IS DISTINCT FROM 'object'
+                  )
+              )
           )
-          AND NOT (
-              jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress') = 'object'
-              AND jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent') = 'object'
-              AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') = 'object'
+          AND (
+              jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress') IS DISTINCT FROM 'object'
+              OR jsonb_typeof(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent') IS DISTINCT FROM 'object'
+              OR (
+                  (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomSeq', '') ~ '^[0-9]+$'
+                        THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomSeq')::bigint ELSE -1 END)
+                  = (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'roomSeq', '') ~ '^[0-9]+$'
+                          THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'roomSeq')::bigint ELSE -2 END)
+                  AND (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomSeq', '') ~ '^[0-9]+$'
+                            THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomSeq')::bigint ELSE -1 END)
+                      > im_channel_bindings.outbound_room_seq
+                  AND (
+                      outbound_room_id IS NULL
+                      OR btrim(outbound_room_id) = ''
+                      OR (
+                          btrim(COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomId', '')) = btrim(outbound_room_id)
+                          AND btrim(COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'roomId', '')) = btrim(outbound_room_id)
+                      )
+                  )
+                  AND COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'stage', '') IN (
+                      'chunk', 'card', 'html_attachment', 'html_fallback', 'document', 'document_fallback'
+                  )
+                  AND COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index', '') ~ '^[0-9]+$'
+                  AND (
+                      jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress') IS DISTINCT FROM 'object'
+                      OR btrim(COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'roomId', ''))
+                         <> btrim(COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomId', ''))
+                      OR (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'roomSeq', '') ~ '^[0-9]+$'
+                               THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'roomSeq')::bigint ELSE 0 END)
+                         <= im_channel_bindings.outbound_room_seq
+                      OR (
+                          (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomSeq', '') ~ '^[0-9]+$'
+                                THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomSeq')::bigint ELSE -1 END)
+                          > (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'roomSeq', '') ~ '^[0-9]+$'
+                                  THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'roomSeq')::bigint ELSE 0 END)
+                      )
+                      OR (
+                          (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomSeq', '') ~ '^[0-9]+$'
+                                THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'roomSeq')::bigint ELSE -1 END)
+                          = (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'roomSeq', '') ~ '^[0-9]+$'
+                                  THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'roomSeq')::bigint ELSE 0 END)
+                          AND (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'sentChunks', '') ~ '^[0-9]+$'
+                                    THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'sentChunks')::bigint ELSE 0 END)
+                              >= (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentChunks', '') ~ '^[0-9]+$'
+                                       THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentChunks')::bigint ELSE 0 END)
+                          AND (
+                              COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'cardSent', 'false') <> 'true'
+                              OR COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'cardSent', 'false') = 'true'
+                          )
+                          AND (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'sentHtmlAttachments', '') ~ '^[0-9]+$'
+                                    THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'sentHtmlAttachments')::bigint ELSE 0 END)
+                              >= (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentHtmlAttachments', '') ~ '^[0-9]+$'
+                                       THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentHtmlAttachments')::bigint ELSE 0 END)
+                          AND (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'sentDocuments', '') ~ '^[0-9]+$'
+                                    THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->>'sentDocuments')::bigint ELSE 0 END)
+                              >= (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentDocuments', '') ~ '^[0-9]+$'
+                                       THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentDocuments')::bigint ELSE 0 END)
+                          AND (
+                              CASE COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'stage', '')
+                                  WHEN 'chunk' THEN
+                                      (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index', '') ~ '^[0-9]+$'
+                                            THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index')::bigint ELSE -1 END)
+                                      >= (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentChunks', '') ~ '^[0-9]+$'
+                                               THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentChunks')::bigint ELSE 0 END)
+                                  WHEN 'card' THEN
+                                      COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'cardSent', 'false') <> 'true'
+                                  WHEN 'html_attachment' THEN
+                                      (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index', '') ~ '^[0-9]+$'
+                                            THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index')::bigint ELSE -1 END)
+                                      >= (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentHtmlAttachments', '') ~ '^[0-9]+$'
+                                               THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentHtmlAttachments')::bigint ELSE 0 END)
+                                  WHEN 'html_fallback' THEN
+                                      (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index', '') ~ '^[0-9]+$'
+                                            THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index')::bigint ELSE -1 END)
+                                      >= (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentHtmlAttachments', '') ~ '^[0-9]+$'
+                                               THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentHtmlAttachments')::bigint ELSE 0 END)
+                                  WHEN 'document' THEN
+                                      (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index', '') ~ '^[0-9]+$'
+                                            THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index')::bigint ELSE -1 END)
+                                      >= (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentDocuments', '') ~ '^[0-9]+$'
+                                               THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentDocuments')::bigint ELSE 0 END)
+                                  WHEN 'document_fallback' THEN
+                                      (CASE WHEN COALESCE(sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index', '') ~ '^[0-9]+$'
+                                            THEN (sqlc.narg(adapter_state_patch)::jsonb->'outbound_progress'->'inFlightIntent'->>'index')::bigint ELSE -1 END)
+                                      >= (CASE WHEN COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentDocuments', '') ~ '^[0-9]+$'
+                                               THEN (im_channel_bindings.adapter_state_json->'outbound_progress'->>'sentDocuments')::bigint ELSE 0 END)
+                                  ELSE false
+                              END
+                          )
+                      )
+                  )
+              )
           )
       )
   )

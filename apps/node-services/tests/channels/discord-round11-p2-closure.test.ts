@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -20,6 +14,10 @@ import {
 } from "../../src/channels/outbound-delivery.js";
 import { syncRecoveredActiveCardRefToAdapter } from "../../src/channels/outbound-delivery-helpers.js";
 import { OutboundIntentRecoveryLedger } from "../../src/channels/outbound-intent-ledger.js";
+import {
+  listOutboundIntentLedgerEntryFiles,
+  resolveOutboundIntentLedgerDir,
+} from "../../src/channels/outbound-intent-ledger-store.js";
 import { DiscordBotAdapter } from "../../src/channels/providers/discord/index.js";
 import { TelegramBotAdapter } from "../../src/channels/providers/telegram/index.js";
 import { ChannelSupervisor } from "../../src/channels/supervisor.js";
@@ -144,19 +142,24 @@ describe("PR #1603 Codex Round 11 — P2 Tag Recovery & Sync Barriers (R11-P2-1.
     await sup1.stop();
 
     expect(cardPosts).toBe(1);
-    expect(existsSync(ledgerPath)).toBe(true);
-    const rawDisk = readFileSync(ledgerPath, "utf8");
+    const entryFiles = listOutboundIntentLedgerEntryFiles(ledgerPath);
+    expect(entryFiles).toHaveLength(1);
+    const entryFilePath = path.join(
+      resolveOutboundIntentLedgerDir(ledgerPath),
+      entryFiles[0]!,
+    );
+    const rawDisk = readFileSync(entryFilePath, "utf8");
     expect(rawDisk).not.toContain(VALID_DISCORD_TOKEN);
     const parsedDisk = JSON.parse(rawDisk) as {
       version: number;
-      entries: Array<{
+      entry: {
         confirmedProgress: {
           cardStatePatch?: { active_card_ref?: Record<string, unknown> };
         };
-      }>;
+      };
     };
     expect(
-      parsedDisk.entries[0]?.confirmedProgress.cardStatePatch?.active_card_ref,
+      parsedDisk.entry.confirmedProgress.cardStatePatch?.active_card_ref,
     ).toMatchObject({
       tag: expectedTag,
       decisionId,
@@ -165,12 +168,12 @@ describe("PR #1603 Codex Round 11 — P2 Tag Recovery & Sync Barriers (R11-P2-1.
       messageId: discordCardMsgId,
     });
 
-    // Also simulate a legacy handoff file on disk that had `tag` stripped —
+    // Also simulate a legacy handoff entry on disk that had `tag` stripped —
     // cold-start load MUST deterministically recompute `tag` from `decisionId`!
     const withoutTag = structuredClone(parsedDisk);
-    delete withoutTag.entries[0]!.confirmedProgress.cardStatePatch!
-      .active_card_ref!.tag;
-    writeFileSync(ledgerPath, `${JSON.stringify(withoutTag, null, 2)}\n`, {
+    delete withoutTag.entry.confirmedProgress.cardStatePatch!.active_card_ref!
+      .tag;
+    writeFileSync(entryFilePath, `${JSON.stringify(withoutTag, null, 2)}\n`, {
       mode: 0o600,
     });
 
@@ -207,7 +210,7 @@ describe("PR #1603 Codex Round 11 — P2 Tag Recovery & Sync Barriers (R11-P2-1.
       expect(db.pendingCard?.decisionId).toBe(decisionId);
     });
     expect(cardPosts).toBe(1);
-    expect(existsSync(ledgerPath)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(0);
     expect(db.adapterState.active_card_ref).toMatchObject({
       tag: expectedTag,
       decisionId,
@@ -590,8 +593,8 @@ describe("PR #1603 Codex Round 11 — P2 Tag Recovery & Sync Barriers (R11-P2-1.
       expect(postCalls).toBe(0);
       expect(armedTok1).toBeTruthy();
       expect(revokeCasCalls).toBe(1);
-      // Because revoke hit 503, original tok1 was durably saved to ledger file!
-      expect(existsSync(ledgerPath)).toBe(true);
+      // Because revoke hit 503, original tok1 was durably saved to ledger dir!
+      expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(1);
       expect(
         parseOutboundEventProgress(db.adapterState.outbound_progress)
           ?.ambiguousDelivery,
@@ -600,7 +603,7 @@ describe("PR #1603 Codex Round 11 — P2 Tag Recovery & Sync Barriers (R11-P2-1.
       // TeamHub recovers -> ledger settles zero_post_revoke with original tok1 CAS!
       revokeOutage = false;
       await ledger.flushAll({ teamHub, logger: silentLogger() });
-      expect(existsSync(ledgerPath)).toBe(false);
+      expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(0);
       expect(
         parseOutboundEventProgress(db.adapterState.outbound_progress)
           ?.inFlightIntent,

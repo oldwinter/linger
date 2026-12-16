@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -13,6 +13,10 @@ import {
   type OutboundRunnerState,
 } from "../../src/channels/outbound-delivery.js";
 import { OutboundIntentRecoveryLedger } from "../../src/channels/outbound-intent-ledger.js";
+import {
+  listOutboundIntentLedgerEntryFiles,
+  loadOutboundIntentLedgerFile,
+} from "../../src/channels/outbound-intent-ledger-store.js";
 import { ChannelSupervisor } from "../../src/channels/supervisor.js";
 import type {
   ChannelsTeamHubClient,
@@ -169,7 +173,7 @@ describe("PR #1684 Codex Round 12 — Final Closure Invariants (1 P0 + 3 P1 + 1 
     expect(dbA.adapterState.active_card_ref).toBeUndefined();
     expect(dbA.adapterState.pending_card_transition).toBeUndefined();
     expect(dbA.adapterState.outbound_progress).toBeUndefined();
-    expect(existsSync(ledgerPathA)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathA)).toHaveLength(0);
     await sup1.stop();
 
     // Cold-restart Process 2 from persisted DB and send plain-text reply "1":
@@ -402,7 +406,7 @@ describe("PR #1684 Codex Round 12 — Final Closure Invariants (1 P0 + 3 P1 + 1 
     expect(await supD1.reconcile()).toBe(1);
     await hitReadbackOutageD.promise;
     await supD1.stop();
-    expect(existsSync(ledgerPathD)).toBe(true);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathD)).toHaveLength(1);
 
     failReadbackD = false;
     const supD2 = new ChannelSupervisor({
@@ -422,7 +426,7 @@ describe("PR #1684 Codex Round 12 — Final Closure Invariants (1 P0 + 3 P1 + 1 
     expect(dbD.pendingCard).toBeUndefined();
     expect(dbD.adapterState.active_card_ref).toBeUndefined();
     expect(dbD.adapterState.pending_card_transition).toBeUndefined();
-    expect(existsSync(ledgerPathD)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathD)).toHaveLength(0);
     await supD2.stop();
   });
 
@@ -524,12 +528,10 @@ describe("PR #1684 Codex Round 12 — Final Closure Invariants (1 P0 + 3 P1 + 1 
       roomId: "room_R2",
       roomEpoch: 2,
     });
-    expect(existsSync(ledgerPath)).toBe(true);
-    const onDisk = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
-      entries: Array<Record<string, unknown>>;
-    };
-    expect(onDisk.entries).toHaveLength(1);
-    expect(onDisk.entries[0]).toMatchObject({
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(1);
+    const onDisk = loadOutboundIntentLedgerFile(ledgerPath);
+    expect(onDisk).toHaveLength(1);
+    expect(onDisk[0]).toMatchObject({
       kind: "foreign_watch",
       bindingId,
       roomId: "room_R2",
@@ -687,12 +689,10 @@ describe("PR #1684 Codex Round 12 — Final Closure Invariants (1 P0 + 3 P1 + 1 
 
     expect(await supervisor.reconcile()).toBe(1);
     await vi.waitFor(() => {
-      expect(existsSync(ledgerPath)).toBe(true);
-      const raw = JSON.parse(readFileSync(ledgerPath, "utf8")) as {
-        entries: Array<{ kind: string; observedIntentId?: string }>;
-      };
+      const entries = loadOutboundIntentLedgerFile(ledgerPath);
+      expect(entries.length).toBeGreaterThan(0);
       if (
-        raw.entries.some(
+        entries.some(
           (e) =>
             e.kind === "foreign_watch" &&
             e.observedIntentId === "tok_external_writer_b",
@@ -700,7 +700,7 @@ describe("PR #1684 Codex Round 12 — Final Closure Invariants (1 P0 + 3 P1 + 1 
       ) {
         foreignWatchEntered.resolve();
       }
-      expect(raw.entries[0]?.kind).toBe("foreign_watch");
+      expect(entries.some((e) => e.kind === "foreign_watch")).toBe(true);
     });
     await foreignWatchEntered.promise;
 
@@ -732,7 +732,7 @@ describe("PR #1684 Codex Round 12 — Final Closure Invariants (1 P0 + 3 P1 + 1 
     // aligns runner + adapter state, and runs same-watermark drain (afterSeq=2).
     supervisor.wakeRoom(db.roomId);
     await vi.waitFor(() => {
-      expect(existsSync(ledgerPath)).toBe(false);
+      expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(0);
       expect(listOutboundAtSeq2Calls).toBeGreaterThanOrEqual(1);
     });
 
@@ -1116,7 +1116,7 @@ describe("PR #1684 Codex Round 12 — Final Closure Invariants (1 P0 + 3 P1 + 1 
     expect(cardPosts).toBe(1);
     expect(uploadedFilenames).toEqual([]);
     expect(db.roomSeq).toBe(0);
-    expect(existsSync(ledgerPath)).toBe(true);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(1);
 
     // Process 2 cold-starts: ledger replays own-intent settlement -> succeeds!
     // Must NOT advance watermark past unsent trailing attachments: resumes HTML
@@ -1171,7 +1171,7 @@ describe("PR #1684 Codex Round 12 — Final Closure Invariants (1 P0 + 3 P1 + 1 
     expect(db.pendingCard).toBeUndefined();
     expect(db.adapterState.active_card_ref).toBeUndefined();
     expect(db.adapterState.outbound_progress).toBeUndefined();
-    expect(existsSync(ledgerPath)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(0);
     await sup3.stop();
   });
 });

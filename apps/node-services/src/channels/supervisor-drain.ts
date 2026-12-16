@@ -41,13 +41,19 @@ import type {
   ReactionApprovalRunnerView,
 } from "./reaction-approval-lingerx.js";
 import {
+  refreshUnhydratedActiveCardRefFromTeamHub,
+  type UnhydratedActiveCardRefRefreshResult,
+} from "./supervisor-card-readback.js";
+import {
   applyCommittedWatermarkCleanup,
   buildAdapterStatusReport,
+  buildCardActionDeferralProbe,
   buildExpectedCardTarget,
   buildRoomSwitchStatusReport,
   buildWatermarkAdvanceReport,
   checkCardActionTargetState,
   detectSupersededCardActionBlock,
+  hasMatchingUnhydratedActiveCardRef,
   hasRecoverableQuestionWal,
   isRunnerOutboundCardSettled,
   isTipEventCardPersisted,
@@ -56,6 +62,11 @@ import {
   resolveTrailingWatermarkCleanup,
   type ConfirmedBindingEpoch,
 } from "./supervisor-room-state.js";
+
+export {
+  refreshUnhydratedActiveCardRefFromTeamHub,
+  type UnhydratedActiveCardRefRefreshResult,
+};
 import type {
   ChannelsTeamHubClient,
   InternalIMChannelStatusReport,
@@ -587,7 +598,8 @@ export function setRunnerTypingBestEffort(
 
 /**
  * Executes a serialized inbound card button/modal action for a live runner,
- * recovering any pending question WAL first and checking target dominance.
+ * recovering any pending question WAL first, performing epoch-guarded lazy
+ * readback for unhydrated ref-only active cards, and checking target dominance.
  */
 export async function executeRunnerCardAction(
   runner: OutboundRunnerState & {
@@ -601,6 +613,10 @@ export async function executeRunnerCardAction(
     readonly reconcilePendingQuestionDelivery: (
       signal?: AbortSignal,
     ) => Promise<QuestionWalRecoveryResult>;
+    readonly refreshUnhydratedActiveCardRef?: (
+      action: InboundCardAction,
+      signal?: AbortSignal,
+    ) => Promise<UnhydratedActiveCardRefRefreshResult>;
     readonly rememberHandledCard: (externalId: string) => void;
     readonly sendNotice: (text: string) => Promise<void>;
     readonly drainOutbound: () => Promise<void>;
@@ -648,7 +664,34 @@ export async function executeRunnerCardAction(
     );
     return "stale";
   }
-  const mismatchOutcome = checkCardActionTargetState(runner, action);
+  let mismatchOutcome = checkCardActionTargetState(runner, action);
+  if (
+    mismatchOutcome &&
+    deps.refreshUnhydratedActiveCardRef &&
+    runner.initialOutboundSynced === true &&
+    hasMatchingUnhydratedActiveCardRef(
+      runner,
+      buildCardActionDeferralProbe(runner, action),
+    )
+  ) {
+    const refreshOutcome = await deps.refreshUnhydratedActiveCardRef(
+      action,
+      action.signal,
+    );
+    if (!deps.isLive(action.signal)) {
+      return "error";
+    }
+    if (refreshOutcome === "stale") {
+      return "stale";
+    }
+    if (refreshOutcome === "deferred") {
+      if (!runner.drainPromise) {
+        void deps.drainOutbound();
+      }
+      return "deferred";
+    }
+    mismatchOutcome = checkCardActionTargetState(runner, action);
+  }
   if (mismatchOutcome) {
     if (mismatchOutcome === "deferred" && !runner.drainPromise) {
       void deps.drainOutbound();

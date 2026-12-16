@@ -165,7 +165,8 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	}
 	if !arg.ExpectedOutboundIntentID.Valid && !roomSwitched && incomingPatch != nil {
 		if rawIncomingProg, hasIncomingProg := incomingPatch["outbound_progress"]; hasIncomingProg {
-			if curProg, curProgIsObj := existingState["outbound_progress"].(map[string]any); curProgIsObj {
+			curProg, curProgIsObj := existingState["outbound_progress"].(map[string]any)
+			if curProgIsObj {
 				_, curHasIntent := curProg["inFlightIntent"].(map[string]any)
 				_, curHasAmbig := curProg["ambiguousDelivery"].(map[string]any)
 				if curHasIntent && !curHasAmbig {
@@ -174,6 +175,70 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 				if incomingProg, incomingProgIsObj := rawIncomingProg.(map[string]any); incomingProgIsObj {
 					if _, incomingHasIntent := incomingProg["inFlightIntent"].(map[string]any); incomingHasIntent && curHasAmbig {
 						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+				}
+			}
+			if incomingProg, incomingProgIsObj := rawIncomingProg.(map[string]any); incomingProgIsObj {
+				if incomingIntent, incomingHasIntent := incomingProg["inFlightIntent"].(map[string]any); incomingHasIntent {
+					progSeq, hasProgSeq := parseJSONNonNegInt(incomingProg, "roomSeq")
+					intentSeq, hasIntentSeq := parseJSONNonNegInt(incomingIntent, "roomSeq")
+					if !hasProgSeq || !hasIntentSeq || progSeq != intentSeq || progSeq <= b.OutboundRoomSeq {
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+					progRoom := strings.TrimSpace(stringField(incomingProg, "roomId"))
+					intentRoom := strings.TrimSpace(stringField(incomingIntent, "roomId"))
+					if currentRoom != "" && (progRoom != currentRoom || intentRoom != currentRoom) {
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+					stage := strings.TrimSpace(stringField(incomingIntent, "stage"))
+					stepIdx, hasStepIdx := parseJSONNonNegInt(incomingIntent, "index")
+					switch stage {
+					case "chunk", "card", "html_attachment", "html_fallback", "document", "document_fallback":
+					default:
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+					if !hasStepIdx {
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+					if curProgIsObj {
+						curProgRoom := strings.TrimSpace(stringField(curProg, "roomId"))
+						curProgSeq, hasCurProgSeq := parseJSONNonNegInt(curProg, "roomSeq")
+						if curProgRoom == progRoom && hasCurProgSeq && curProgSeq > b.OutboundRoomSeq {
+							if progSeq < curProgSeq {
+								return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+							}
+							if progSeq == curProgSeq {
+								inChunks, _ := parseJSONNonNegInt(incomingProg, "sentChunks")
+								curChunks, _ := parseJSONNonNegInt(curProg, "sentChunks")
+								inHTML, _ := parseJSONNonNegInt(incomingProg, "sentHtmlAttachments")
+								curHTML, _ := parseJSONNonNegInt(curProg, "sentHtmlAttachments")
+								inDocs, _ := parseJSONNonNegInt(incomingProg, "sentDocuments")
+								curDocs, _ := parseJSONNonNegInt(curProg, "sentDocuments")
+								curCardSent, _ := curProg["cardSent"].(bool)
+								inCardSent, _ := incomingProg["cardSent"].(bool)
+								if inChunks < curChunks || (curCardSent && !inCardSent) || inHTML < curHTML || inDocs < curDocs {
+									return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+								}
+								switch stage {
+								case "chunk":
+									if stepIdx < curChunks {
+										return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+									}
+								case "card":
+									if curCardSent {
+										return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+									}
+								case "html_attachment", "html_fallback":
+									if stepIdx < curHTML {
+										return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+									}
+								case "document", "document_fallback":
+									if stepIdx < curDocs {
+										return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+									}
+								}
+							}
+						}
 					}
 				}
 			}

@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -17,6 +11,11 @@ import {
   type OutboundDeliveryContext,
   type OutboundRunnerState,
 } from "../../src/channels/outbound-delivery.js";
+import {
+  listOutboundIntentLedgerEntryFiles,
+  loadOutboundIntentLedgerFile,
+  resolveOutboundIntentLedgerDir,
+} from "../../src/channels/outbound-intent-ledger-store.js";
 import { DiscordBotAdapter } from "../../src/channels/providers/discord/index.js";
 import { ChannelSupervisor } from "../../src/channels/supervisor.js";
 import type {
@@ -599,27 +598,20 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
     await stopA1;
 
     expect(postsA).toBe(0);
-    expect(existsSync(ledgerPathA)).toBe(true);
+    const entryFilesA = listOutboundIntentLedgerEntryFiles(ledgerPathA);
+    expect(entryFilesA).toHaveLength(1);
+    const entryFilePathA = path.join(
+      resolveOutboundIntentLedgerDir(ledgerPathA),
+      entryFilesA[0]!,
+    );
     if (process.platform !== "win32") {
-      expect(statSync(ledgerPathA).mode & 0o777).toBe(0o600);
+      expect(statSync(entryFilePathA).mode & 0o777).toBe(0o600);
     }
-    const rawFileA = readFileSync(ledgerPathA, "utf8");
+    const rawFileA = readFileSync(entryFilePathA, "utf8");
     expect(rawFileA).not.toContain(VALID_DISCORD_TOKEN);
-    const parsedFileA = JSON.parse(rawFileA) as {
-      version: number;
-      entries: Array<{
-        bindingId: string;
-        roomId: string;
-        roomEpoch?: number;
-        intentId: string;
-        kind: string;
-        confirmedProgress: { sentChunks: number };
-        updatedAt: number;
-      }>;
-    };
-    expect(parsedFileA.version).toBe(1);
-    expect(parsedFileA.entries).toHaveLength(1);
-    expect(parsedFileA.entries[0]).toMatchObject({
+    const entriesA = loadOutboundIntentLedgerFile(ledgerPathA);
+    expect(entriesA).toHaveLength(1);
+    expect(entriesA[0]).toMatchObject({
       bindingId: bindingIdA,
       roomId: "room_R1",
       roomEpoch: 1,
@@ -627,7 +619,7 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
       kind: "zero_post_revoke",
       confirmedProgress: { sentChunks: 0 },
     });
-    expect(typeof parsedFileA.entries[0]?.updatedAt).toBe("number");
+    expect(typeof entriesA[0]?.updatedAt).toBe("number");
 
     // Brand-new Supervisor process cold-starts while TeamHub STILL returns 503!
     const attemptsBeforeColdStartA = revokeAttemptsA.length;
@@ -663,7 +655,7 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
       expect(dbA.roomSeq).toBe(1);
       expect(postsA).toBe(1);
     });
-    expect(existsSync(ledgerPathA)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathA)).toHaveLength(0);
     expect(dbA.runtimeErrorCode).toBeUndefined();
     for (const attempt of revokeAttemptsA) {
       expect(attempt.expected_outbound_intent_id).toBe(tok1A);
@@ -731,7 +723,9 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
     await supB1.stop();
 
     expect(sentContentsB).toHaveLength(1);
-    expect(existsSync(ledgerPathB)).toBe(true);
+    expect(
+      listOutboundIntentLedgerEntryFiles(ledgerPathB).length,
+    ).toBeGreaterThan(0);
     expect(
       parseOutboundEventProgress(dbB.adapterState.outbound_progress)
         ?.inFlightIntent?.intentId,
@@ -758,7 +752,7 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
       expect(dbB.roomSeq).toBe(1);
       expect(sentContentsB).toHaveLength(2);
     });
-    expect(existsSync(ledgerPathB)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathB)).toHaveLength(0);
     expect(sentContentsB[0]).toContain("a".repeat(100));
     expect(sentContentsB[1]).toContain("b".repeat(100));
     expect(dbB.runtimeErrorCode).toBeUndefined();
@@ -835,7 +829,9 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
     const stopC1 = supC1.stop();
     releaseArmC.resolve();
     await stopC1;
-    expect(existsSync(ledgerPathC)).toBe(true);
+    expect(
+      listOutboundIntentLedgerEntryFiles(ledgerPathC).length,
+    ).toBeGreaterThan(0);
 
     // Another writer replaces DB with foreignTokC before Process 2 cold-starts.
     replaceDbIntentId(dbC, foreignTokC);
@@ -860,20 +856,14 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
     supC2.wakeRoom(dbC.roomId);
     await new Promise((r) => setTimeout(r, 80));
 
-    expect(existsSync(ledgerPathC)).toBe(true);
-    const watchRawC = readFileSync(ledgerPathC, "utf8");
+    const watchFilesC = listOutboundIntentLedgerEntryFiles(ledgerPathC);
+    expect(watchFilesC).toHaveLength(1);
+    const watchRawC = readFileSync(
+      path.join(resolveOutboundIntentLedgerDir(ledgerPathC), watchFilesC[0]!),
+      "utf8",
+    );
     expect(watchRawC).not.toContain(VALID_DISCORD_TOKEN);
-    const watchParsedC = JSON.parse(watchRawC) as {
-      version: number;
-      entries: Array<{
-        kind: string;
-        bindingId: string;
-        roomId: string;
-        roomEpoch?: number;
-        observedIntentId?: string;
-      }>;
-    };
-    expect(watchParsedC.entries).toEqual([
+    expect(loadOutboundIntentLedgerFile(ledgerPathC)).toEqual([
       expect.objectContaining({
         kind: "foreign_watch",
         bindingId: bindingIdC,
@@ -897,7 +887,7 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
       expect(dbC.roomSeq).toBe(1);
       expect(postsC).toBe(1);
     });
-    expect(existsSync(ledgerPathC)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathC)).toHaveLength(0);
     await supC2.stop();
   });
 
@@ -1042,7 +1032,9 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
     const stop1 = sup1.stop();
     releaseArmA.resolve();
     await stop1;
-    expect(existsSync(ledgerPath)).toBe(true);
+    expect(
+      listOutboundIntentLedgerEntryFiles(ledgerPath).length,
+    ).toBeGreaterThan(0);
 
     // Step 2: Start sup2 with ONLY binding B enabled (A is disabled/unowned,
     // still sitting in ledger as pending_write while outageA=true!).
@@ -1428,7 +1420,9 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
     await first503B.promise;
     await supB1.stop();
     expect(postsB).toBe(1);
-    expect(existsSync(ledgerPathB)).toBe(true);
+    expect(
+      listOutboundIntentLedgerEntryFiles(ledgerPathB).length,
+    ).toBeGreaterThan(0);
 
     // Cold-start Process 2 while TeamHub still returns 503 during initial
     // pre-flush, then recover -> settles long 429 -> syncs adapter -> blocks!
@@ -1458,7 +1452,7 @@ describe("PR #1603 Codex Round 10 — Final 2 P1 + 2 P2 Closure", () => {
     await vi.waitFor(() => {
       expect(coldAdapterB!.canSend().ok).toBe(false);
     });
-    expect(existsSync(ledgerPathB)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathB)).toHaveLength(0);
     supB2.wakeRoom(dbB.roomId);
     await new Promise((r) => setTimeout(r, 100));
     expect(postsB).toBe(1);

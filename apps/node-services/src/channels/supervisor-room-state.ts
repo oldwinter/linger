@@ -18,8 +18,10 @@ import {
   type OutboundRunnerState,
 } from "./outbound-delivery-helpers.js";
 import {
+  extractActiveDbIntentFromBinding,
   syncAuthoritativeBindingCooldown,
   type ForeignOutboundIntentWatch,
+  type OutboundIntentRecoveryLedger,
   type PendingOutboundIntentSettlement,
 } from "./outbound-intent-ledger.js";
 import {
@@ -52,10 +54,12 @@ import type {
 } from "./teamhub-client.js";
 
 export {
+  buildCardActionDeferralProbe,
   buildExpectedCardTarget,
   checkCardActionTargetState,
   detectSupersededCardActionBlock,
   findSupersedingQuestionWalForCard,
+  hasMatchingUnhydratedActiveCardRef,
   hasPendingZeroSendWalCleanup,
   hasRecoverableQuestionWal,
   hasRecoverableSentQuestionWal,
@@ -66,6 +70,7 @@ export {
   isPendingCardSupersededByOutboundProgress,
   isRunnerOutboundCardSettled,
   isTipEventCardPersisted,
+  parseRunnerPersistedCardRef,
   resolveQuestionDeliveryTargetForRunner,
   shouldClearSupersededPendingCardAtWatermark,
   shouldDeferRunnerCardCallback,
@@ -250,15 +255,19 @@ export function hydrateInitialRunnerStartupState(
   binding: InternalIMChannelBinding,
   adapter: Pick<ChannelAdapter, "syncRateLimitUntil">,
   foreignWatchEntry?: PendingOutboundIntentSettlement,
+  ownedIntentVerified?: boolean,
 ): HydratedRunnerStartupState {
   const hydrated = hydrateInitialRunnerRoomState(binding);
   const initialRoomEpoch = normalizeRoomEpoch(binding.outbound_room_epoch);
-  const outboundProgress =
-    foreignWatchEntry &&
+  const unprovenLiveIntent =
     hydrated.outboundProgress?.inFlightIntent &&
-    !hydrated.outboundProgress.ambiguousDelivery
-      ? undefined
-      : hydrated.outboundProgress;
+    !hydrated.outboundProgress.ambiguousDelivery &&
+    (foreignWatchEntry !== undefined || ownedIntentVerified === false)
+      ? hydrated.outboundProgress.inFlightIntent
+      : undefined;
+  const outboundProgress = unprovenLiveIntent
+    ? undefined
+    : hydrated.outboundProgress;
   const activeOutboundRateLimitErrorCode =
     binding.runtime_status === "cooldown" &&
     isRateLimitErrorCode(binding.runtime_error_code)
@@ -296,7 +305,20 @@ export function hydrateInitialRunnerStartupState(
             ? { roomEpoch: foreignWatchEntry.roomEpoch }
             : {}),
         }
-      : undefined;
+      : unprovenLiveIntent
+        ? {
+            ...(unprovenLiveIntent.intentId
+              ? { intentId: unprovenLiveIntent.intentId }
+              : {}),
+            roomId: unprovenLiveIntent.roomId,
+            roomSeq: unprovenLiveIntent.roomSeq,
+            ...(initialRoomEpoch !== undefined
+              ? { roomEpoch: initialRoomEpoch }
+              : unprovenLiveIntent.roomEpoch !== undefined
+                ? { roomEpoch: unprovenLiveIntent.roomEpoch }
+                : {}),
+          }
+        : undefined;
   return {
     ...hydrated,
     outboundProgress,
@@ -305,6 +327,37 @@ export function hydrateInitialRunnerStartupState(
     activeOutboundRateLimitErrorCode,
     activeOutboundRateLimitCooldownUntil,
   };
+}
+
+/**
+ * Reconciles startup intent ownership against `intentLedger` and hydrates the
+ * runner's initial room, epoch, cooldown, and foreign-intent watch state.
+ */
+export function hydrateInitialRunnerStartupStateWithLedger(
+  binding: InternalIMChannelBinding,
+  adapter: Pick<ChannelAdapter, "syncRateLimitUntil">,
+  intentLedger: Pick<
+    OutboundIntentRecoveryLedger,
+    "reconcileStartupBindingSnapshot" | "hasOwnedIntentProof"
+  >,
+): HydratedRunnerStartupState {
+  const startupWatch = intentLedger.reconcileStartupBindingSnapshot(binding);
+  const { dbEpoch: startupEpoch, activeIntent: startupLiveIntent } =
+    extractActiveDbIntentFromBinding(binding);
+  const ownedIntentVerified = startupLiveIntent
+    ? intentLedger.hasOwnedIntentProof(
+        binding.id,
+        startupLiveIntent.intentId,
+        startupLiveIntent.roomId,
+        startupEpoch ?? startupLiveIntent.roomEpoch,
+      )
+    : undefined;
+  return hydrateInitialRunnerStartupState(
+    binding,
+    adapter,
+    startupWatch,
+    ownedIntentVerified,
+  );
 }
 
 export function normalizeRoomEpoch(raw: unknown): number | undefined {
@@ -555,6 +608,10 @@ export function applyReconciledBindingRoomUpdate(
   next: InternalIMChannelBinding,
   confirmed?: ConfirmedBindingEpoch,
   ledgerWatchEntry?: PendingOutboundIntentSettlement,
+  isOwnedIntent?: (
+    intent: OutboundInFlightIntent,
+    roomEpoch: number | undefined,
+  ) => boolean,
 ): {
   readonly roomSwitched: boolean;
   readonly observedServerEpoch: boolean;
@@ -776,12 +833,28 @@ export function applyReconciledBindingRoomUpdate(
         : undefined;
 
     runner.outboundSeq = nextSeq;
-    const safeDbProgress =
-      (runner.foreignIntentWatch || ledgerWatchEntry) &&
+    const effectiveEpoch = incomingEpoch ?? runner.outboundRoomEpoch;
+    const unownedLiveIntent =
       nextProgress?.inFlightIntent &&
-      !nextProgress.ambiguousDelivery
-        ? undefined
-        : nextProgress;
+      !nextProgress.ambiguousDelivery &&
+      (runner.foreignIntentWatch !== undefined ||
+        ledgerWatchEntry !== undefined ||
+        (isOwnedIntent !== undefined &&
+          !isOwnedIntent(nextProgress.inFlightIntent, effectiveEpoch)))
+        ? nextProgress.inFlightIntent
+        : undefined;
+    const safeDbProgress = unownedLiveIntent ? undefined : nextProgress;
+    if (unownedLiveIntent && nextProgress && nextProgress.roomSeq > nextSeq) {
+      detectedSameRoomForeignIntent = unownedLiveIntent;
+      runner.foreignIntentWatch = {
+        ...(unownedLiveIntent.intentId
+          ? { intentId: unownedLiveIntent.intentId }
+          : {}),
+        roomId: unownedLiveIntent.roomId,
+        roomSeq: unownedLiveIntent.roomSeq,
+        ...(effectiveEpoch !== undefined ? { roomEpoch: effectiveEpoch } : {}),
+      };
+    }
     pruneSupersededSameRoomOutboundProgress(runner, {
       roomId: nextRoomId,
       coveredSeq: nextSeq,

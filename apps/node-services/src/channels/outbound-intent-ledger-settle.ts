@@ -13,9 +13,15 @@ import {
   type SettlePendingIntentsDeps,
 } from "./outbound-intent-ledger-readback.js";
 import {
-  loadOutboundIntentLedgerFile,
-  mutateOutboundIntentLedgerFile,
+  buildOutboundIntentEntryFilename,
+  deleteOutboundIntentLedgerEntriesForBinding,
+  deleteOutboundIntentLedgerEntry,
+  deleteOutboundIntentLedgerEntryByFilename,
+  loadOutboundIntentLedgerEntries,
+  writeOutboundIntentLedgerEntry,
+  type LedgerEntryWriteResult,
   type PersistedOutboundIntentEntry,
+  type PersistedOwnerArmedIntentEntry,
 } from "./outbound-intent-ledger-store.js";
 import {
   stripTransientOutboundProgressFields,
@@ -43,12 +49,48 @@ export interface OwnConflictedIntentLedgerOps {
   readonly promoteOwnConflictToPendingWrite: (
     input: RecordPendingOutboundIntentInput,
     expectedEntry?: PendingOutboundIntentSettlement,
-  ) => void;
+  ) => boolean | void;
+}
+
+/** Returns the owned `intentId` for owner-side persisted entries, else undefined. */
+export function ownedIntentIdOfPersistedEntry(
+  entry: PersistedOutboundIntentEntry,
+): string | undefined {
+  switch (entry.kind) {
+    case "owner_armed":
+    case "zero_post_revoke":
+    case "post_2xx_checkpoint":
+      return entry.intentId;
+    case "needs_readback":
+      return entry.conflictedIntentId;
+    case "foreign_watch":
+      return undefined;
+    default: {
+      const _exhaustive: never = entry;
+      return _exhaustive;
+    }
+  }
+}
+
+/** Returns true when `entry` is an owner-side record (`owner__...`). */
+export function isOwnerPersistedEntry(
+  entry: PersistedOutboundIntentEntry,
+): boolean {
+  return ownedIntentIdOfPersistedEntry(entry) !== undefined;
+}
+
+function ownerProofKey(
+  bindingId: string,
+  roomId: string,
+  roomEpoch: number | undefined,
+  intentId: string,
+): string {
+  return `${bindingId}\0${roomId}\0${roomEpoch !== undefined ? String(roomEpoch) : "u"}\0${intentId}`;
 }
 
 /**
  * Serializes an in-memory ledger settlement entry into its credential-free
- * persisted handoff file representation.
+ * persisted per-entry representation.
  */
 export function serializeSettlementToPersistedEntry(
   entry: PendingOutboundIntentSettlement,
@@ -175,9 +217,10 @@ export function maxPersistedEntryEpoch(
 }
 
 /**
- * Returns true when `item` (already filtered to `expected.bindingId`) conflicts
- * with an expected entry mutation/deletion (for example a concurrent `R2`
- * `foreign_watch`, a different `needs_readback`, or a different room/epoch).
+ * Returns true when `item` (already filtered to `expected.bindingId`) reflects
+ * a strictly newer room epoch that supersedes `expected`. Same-epoch watcher
+ * records (`watch__...`) and owner records (`owner__...`) live in isolated
+ * files and NEVER conflict with each other.
  */
 export function isDiskEntryConflictingWithExpected(
   item: PersistedOutboundIntentEntry,
@@ -186,21 +229,15 @@ export function isDiskEntryConflictingWithExpected(
   if (matchesPersistedEntryIdentity(item, expected)) {
     return false;
   }
-  if (item.kind === "foreign_watch" || item.kind === "needs_readback") {
+  if (isDiskEpochStrictlyNewer(item.roomEpoch, expected.roomEpoch)) {
     return true;
   }
-  if (
-    item.roomId !== expected.roomId ||
-    item.roomEpoch !== expected.roomEpoch
-  ) {
-    return true;
-  }
-  return expected.state !== "pending_write";
+  return false;
 }
 
 /**
  * Evaluates a binding's on-disk entries against `expected` without mutating
- * disk, distinguishing an exact match from concurrent replacement or removal.
+ * disk, distinguishing an exact match from strictly newer-epoch supersession.
  */
 export function inspectBindingDiskEntriesForExpected(
   diskEntries: readonly PersistedOutboundIntentEntry[],
@@ -231,155 +268,58 @@ export function inspectBindingDiskEntriesForExpected(
   return { matched, conflicting, forBinding, otherBindings };
 }
 
-/**
- * Checks whether the on-disk handoff file holds any entry for `bindingId` that
- * differs from `expected` (for example a newer `(R2, epoch2, tok2)` foreign
- * watch written concurrently), returning those entries so callers never erase them.
- */
-export function findConflictingDiskEntriesForBinding(
-  persistPath: string | undefined,
-  bindingId: string,
-  expected: PendingOutboundIntentSettlement,
-  logger?: JsonLogger,
-): PersistedOutboundIntentEntry[] | undefined {
-  if (!persistPath) return undefined;
-  const onDisk = loadOutboundIntentLedgerFile(persistPath, logger);
-  const inspected = inspectBindingDiskEntriesForExpected(
-    onDisk,
-    bindingId,
-    expected,
-  );
-  return inspected.conflicting.length > 0
-    ? [...inspected.forBinding]
-    : undefined;
-}
-
-/**
- * Merges this instance's in-memory snapshot with the latest locked on-disk
- * entries without ever deleting unrelated bindings or downgrading newer-epoch
- * / higher-precedence (`foreign_watch` > `needs_readback` > `pending_write`)
- * entries written by another instance.
- */
-export function mergeSnapshotEntriesWithDisk(
-  diskEntries: readonly PersistedOutboundIntentEntry[],
-  memoryByBinding: ReadonlyMap<
-    string,
-    ReadonlyMap<string, PendingOutboundIntentSettlement>
-  >,
-  maxIntentsPerBinding: number,
-): PersistedOutboundIntentEntry[] {
-  const diskByBinding = new Map<string, PersistedOutboundIntentEntry[]>();
-  for (const item of diskEntries) {
-    let list = diskByBinding.get(item.bindingId);
-    if (!list) {
-      list = [];
-      diskByBinding.set(item.bindingId, list);
-    }
-    list.push(item);
-  }
-  const merged: PersistedOutboundIntentEntry[] = [];
-  const visitedBindings = new Set<string>();
-
-  for (const [bindingId, perBinding] of memoryByBinding) {
-    visitedBindings.add(bindingId);
-    const memList: PersistedOutboundIntentEntry[] = [];
-    for (const entry of perBinding.values()) {
-      memList.push(serializeSettlementToPersistedEntry(entry));
-    }
-    const diskList = diskByBinding.get(bindingId);
-    if (!diskList || diskList.length === 0) {
-      merged.push(...memList);
-      continue;
-    }
-    if (memList.length === 0) {
-      merged.push(...diskList);
-      continue;
-    }
-    const diskEpoch = maxPersistedEntryEpoch(diskList);
-    const memEpoch = maxPersistedEntryEpoch(memList);
-    if (isDiskEpochStrictlyNewer(diskEpoch, memEpoch)) {
-      merged.push(...diskList);
-      continue;
-    }
-    if (isDiskEpochStrictlyNewer(memEpoch, diskEpoch)) {
-      merged.push(...memList);
-      continue;
-    }
-    const diskWatch = diskList.find((e) => e.kind === "foreign_watch");
-    const memWatch = memList.find((e) => e.kind === "foreign_watch");
-    if (diskWatch && !memWatch) {
-      merged.push(...diskList);
-      continue;
-    }
-    if (diskWatch && memWatch) {
-      const preferMem =
-        memWatch.roomId === diskWatch.roomId &&
-        memWatch.observedIntentId === diskWatch.observedIntentId &&
-        memWatch.updatedAt > diskWatch.updatedAt;
-      merged.push(...(preferMem ? memList : diskList));
-      continue;
-    }
-    if (memWatch && !diskWatch) {
-      const diskDiffRoom = diskList.some((e) => e.roomId !== memWatch.roomId);
-      const diskNewer = diskList.some((e) => e.updatedAt >= memWatch.updatedAt);
-      merged.push(...(diskDiffRoom && diskNewer ? diskList : memList));
-      continue;
-    }
-    const diskHasReadback = diskList.some((e) => e.kind === "needs_readback");
-    const memHasReadback = memList.some((e) => e.kind === "needs_readback");
-    if (diskHasReadback && !memHasReadback) {
-      merged.push(...diskList);
-      continue;
-    }
-    if (memHasReadback && !diskHasReadback) {
-      merged.push(...memList);
-      continue;
-    }
-    const combinedByKey = new Map<string, PersistedOutboundIntentEntry>();
-    const keyOf = (item: PersistedOutboundIntentEntry): string =>
-      item.kind === "needs_readback"
-        ? `rb:${item.conflictedIntentId || CONFLICT_READBACK_KEY}`
-        : item.kind === "foreign_watch"
-          ? FOREIGN_INTENT_WATCH_KEY
-          : `pw:${item.intentId}`;
-    for (const item of diskList) {
-      combinedByKey.set(keyOf(item), item);
-    }
-    for (const item of memList) {
-      const key = keyOf(item);
-      const existing = combinedByKey.get(key);
-      if (!existing || item.updatedAt > existing.updatedAt) {
-        combinedByKey.set(key, item);
-      }
-    }
-    const combined = [...combinedByKey.values()];
-    if (combined.length > maxIntentsPerBinding) {
-      merged.push(...combined.slice(combined.length - maxIntentsPerBinding));
-    } else {
-      merged.push(...combined);
-    }
-  }
-
-  for (const [bindingId, diskList] of diskByBinding) {
-    if (!visitedBindings.has(bindingId)) {
-      merged.push(...diskList);
-    }
-  }
-  return merged;
-}
-
-export type DiskBindingMutationResult =
-  | { readonly status: "committed" }
-  | { readonly status: "lock_failed" }
+export type DiskBindingWriteResult =
+  | { readonly status: "written"; readonly filePath: string }
+  | { readonly status: "failed"; readonly error: unknown }
   | {
       readonly status: "conflict";
       readonly diskForBinding: readonly PersistedOutboundIntentEntry[];
     };
 
+export type DiskBindingDeleteResult =
+  | { readonly status: "deleted"; readonly filePath: string }
+  | { readonly status: "already_absent"; readonly filePath: string }
+  | { readonly status: "failed"; readonly error: unknown }
+  | {
+      readonly status: "conflict";
+      readonly diskForBinding: readonly PersistedOutboundIntentEntry[];
+    };
+
+function pruneStrictlyOlderEpochFilesForBinding(
+  persistPath: string,
+  newEpoch: number | undefined,
+  diskForBinding: readonly PersistedOutboundIntentEntry[],
+  keepFilename: string,
+  logger?: JsonLogger,
+): void {
+  if (newEpoch === undefined) return;
+  for (const item of diskForBinding) {
+    if (!isDiskEpochStrictlyNewer(newEpoch, item.roomEpoch)) {
+      continue;
+    }
+    const itemFilename = buildOutboundIntentEntryFilename(item);
+    if (itemFilename === keepFilename) continue;
+    deleteOutboundIntentLedgerEntryByFilename(
+      persistPath,
+      itemFilename,
+      logger,
+    );
+  }
+}
+
+/** Atomically writes an isolated `owner_armed` proof file (`owner__...`). */
+export function applyOwnerArmedToDisk(
+  persistPath: string,
+  entry: PersistedOwnerArmedIntentEntry,
+  logger?: JsonLogger,
+): LedgerEntryWriteResult {
+  return writeOutboundIntentLedgerEntry(persistPath, entry, logger);
+}
+
 /**
- * Atomically records a `pending_write` entry into the locked handoff file,
- * refusing to overwrite a `foreign_watch`, newer epoch, or conflicting entry,
- * and preserving all unrelated bindings.
+ * Atomically writes an isolated owner `pending_write` file (`owner__...`),
+ * completely unaffected by any observer's `watch__...` file for the same
+ * token/epoch, while refusing strictly older-epoch writes.
  */
 export function applyPendingWriteToDisk(
   persistPath: string,
@@ -390,10 +330,9 @@ export function applyPendingWriteToDisk(
     readonly entry: PendingOutboundIntentSettlement;
     readonly allowReplaceOwnNeedsReadback: boolean;
     readonly expectedEntry?: PendingOutboundIntentSettlement | undefined;
-    readonly maxIntentsPerBinding: number;
   },
   logger?: JsonLogger,
-): DiskBindingMutationResult {
+): DiskBindingWriteResult {
   const {
     bindingId,
     intentId,
@@ -401,188 +340,129 @@ export function applyPendingWriteToDisk(
     entry,
     allowReplaceOwnNeedsReadback,
     expectedEntry,
-    maxIntentsPerBinding,
   } = params;
   const persisted = serializeSettlementToPersistedEntry(entry);
-  const outcome = mutateOutboundIntentLedgerFile(
-    persistPath,
-    (diskEntries) => {
-      const otherBindings = diskEntries.filter(
-        (item) => item.bindingId !== bindingId,
-      );
-      const diskForBinding = diskEntries.filter(
-        (item) => item.bindingId === bindingId,
-      );
-      if (expectedEntry) {
-        const inspected = inspectBindingDiskEntriesForExpected(
-          diskEntries,
-          bindingId,
-          expectedEntry,
-        );
-        if (inspected.conflicting.length > 0 || !inspected.matched) {
-          return {
-            write: false,
-            result: { accepted: false, diskForBinding: inspected.forBinding },
-          };
-        }
-      } else {
-        if (diskForBinding.some((item) => item.kind === "foreign_watch")) {
-          return {
-            write: false,
-            result: { accepted: false, diskForBinding },
-          };
-        }
-        if (
-          isDiskEpochStrictlyNewer(
-            maxPersistedEntryEpoch(diskForBinding),
-            roomEpoch,
-          )
-        ) {
-          return {
-            write: false,
-            result: { accepted: false, diskForBinding },
-          };
-        }
-        if (
-          !allowReplaceOwnNeedsReadback &&
-          diskForBinding.some(
-            (item) =>
-              item.kind === "needs_readback" &&
-              (item.conflictedIntentId || CONFLICT_READBACK_KEY) === intentId,
-          )
-        ) {
-          return {
-            write: false,
-            result: { accepted: false, diskForBinding },
-          };
-        }
-      }
-      const nextForBinding = diskForBinding.filter((item) => {
-        if (
-          (item.kind === "zero_post_revoke" ||
-            item.kind === "post_2xx_checkpoint") &&
-          item.intentId === intentId
-        ) {
-          return false;
-        }
-        if (
-          allowReplaceOwnNeedsReadback &&
-          item.kind === "needs_readback" &&
-          (item.conflictedIntentId || CONFLICT_READBACK_KEY) === intentId
-        ) {
-          return false;
-        }
-        return true;
-      });
-      nextForBinding.push(persisted);
-      const trimmed =
-        nextForBinding.length > maxIntentsPerBinding
-          ? nextForBinding.slice(nextForBinding.length - maxIntentsPerBinding)
-          : nextForBinding;
+  const diskForBinding = loadOutboundIntentLedgerEntries(persistPath, {
+    bindingIdFilter: bindingId,
+    includeLegacy: false,
+    logger,
+  });
+
+  if (expectedEntry) {
+    const inspected = inspectBindingDiskEntriesForExpected(
+      diskForBinding,
+      bindingId,
+      expectedEntry,
+    );
+    if (inspected.conflicting.length > 0 || !inspected.matched) {
       return {
-        write: true,
-        nextEntries: [...otherBindings, ...trimmed],
-        result: { accepted: true, diskForBinding: trimmed },
+        status: "conflict",
+        diskForBinding: inspected.forBinding,
       };
-    },
+    }
+  } else {
+    if (
+      isDiskEpochStrictlyNewer(
+        maxPersistedEntryEpoch(diskForBinding),
+        roomEpoch,
+      )
+    ) {
+      return { status: "conflict", diskForBinding };
+    }
+    if (
+      !allowReplaceOwnNeedsReadback &&
+      diskForBinding.some(
+        (item) =>
+          item.kind === "needs_readback" &&
+          item.roomId === entry.roomId &&
+          item.roomEpoch === entry.roomEpoch &&
+          item.conflictedIntentId === intentId,
+      )
+    ) {
+      return { status: "conflict", diskForBinding };
+    }
+  }
+
+  const writeRes = writeOutboundIntentLedgerEntry(
+    persistPath,
+    persisted,
     logger,
   );
-  if (!outcome.locked) return { status: "lock_failed" };
-  if (!outcome.result.accepted) {
-    return {
-      status: "conflict",
-      diskForBinding: outcome.result.diskForBinding,
-    };
+  if (writeRes.status === "written") {
+    pruneStrictlyOlderEpochFilesForBinding(
+      persistPath,
+      roomEpoch,
+      diskForBinding,
+      buildOutboundIntentEntryFilename(persisted),
+      logger,
+    );
   }
-  return { status: "committed" };
+  return writeRes;
 }
 
 /**
- * Atomically transitions `bindingId` to `needs_readback` inside the locked
- * handoff file, refusing to downgrade `foreign_watch`, newer epochs, or
- * replaced `expectedEntry`, while preserving all unrelated bindings.
+ * Atomically writes an isolated `needs_readback` file (in `owner__...` when
+ * scoped to our own conflicted `intentId`, or `watch__...` when generic),
+ * refusing strictly older-epoch writes or replaced `expectedEntry`.
  */
 export function applyConflictReadbackToDisk(
   persistPath: string,
   params: {
     readonly bindingId: string;
-    readonly intentId: string;
     readonly roomEpoch: number | undefined;
     readonly nextEntry: PendingOutboundIntentSettlement;
     readonly expectedEntry?: PendingOutboundIntentSettlement | undefined;
   },
   logger?: JsonLogger,
-): DiskBindingMutationResult {
-  const { bindingId, intentId, roomEpoch, nextEntry, expectedEntry } = params;
+): DiskBindingWriteResult {
+  const { bindingId, roomEpoch, nextEntry, expectedEntry } = params;
   const persisted = serializeSettlementToPersistedEntry(nextEntry);
-  const outcome = mutateOutboundIntentLedgerFile(
-    persistPath,
-    (diskEntries) => {
-      const otherBindings = diskEntries.filter(
-        (item) => item.bindingId !== bindingId,
-      );
-      const diskForBinding = diskEntries.filter(
-        (item) => item.bindingId === bindingId,
-      );
-      if (expectedEntry) {
-        const inspected = inspectBindingDiskEntriesForExpected(
-          diskEntries,
-          bindingId,
-          expectedEntry,
-        );
-        if (inspected.conflicting.length > 0 || !inspected.matched) {
-          return {
-            write: false,
-            result: { accepted: false, diskForBinding: inspected.forBinding },
-          };
-        }
-      } else {
-        if (diskForBinding.some((item) => item.kind === "foreign_watch")) {
-          return {
-            write: false,
-            result: { accepted: false, diskForBinding },
-          };
-        }
-        if (
-          isDiskEpochStrictlyNewer(
-            maxPersistedEntryEpoch(diskForBinding),
-            roomEpoch,
-          )
-        ) {
-          return {
-            write: false,
-            result: { accepted: false, diskForBinding },
-          };
-        }
-      }
-      const nextForBinding = diskForBinding.filter(
-        (item) =>
-          item.kind === "needs_readback" &&
-          (item.conflictedIntentId || CONFLICT_READBACK_KEY) !== intentId,
-      );
-      nextForBinding.push(persisted);
+  const diskForBinding = loadOutboundIntentLedgerEntries(persistPath, {
+    bindingIdFilter: bindingId,
+    includeLegacy: false,
+    logger,
+  });
+
+  if (expectedEntry) {
+    const inspected = inspectBindingDiskEntriesForExpected(
+      diskForBinding,
+      bindingId,
+      expectedEntry,
+    );
+    if (inspected.conflicting.length > 0 || !inspected.matched) {
       return {
-        write: true,
-        nextEntries: [...otherBindings, ...nextForBinding],
-        result: { accepted: true, diskForBinding: nextForBinding },
+        status: "conflict",
+        diskForBinding: inspected.forBinding,
       };
-    },
+    }
+  } else if (
+    isDiskEpochStrictlyNewer(maxPersistedEntryEpoch(diskForBinding), roomEpoch)
+  ) {
+    return { status: "conflict", diskForBinding };
+  }
+
+  const writeRes = writeOutboundIntentLedgerEntry(
+    persistPath,
+    persisted,
     logger,
   );
-  if (!outcome.locked) return { status: "lock_failed" };
-  if (!outcome.result.accepted) {
-    return {
-      status: "conflict",
-      diskForBinding: outcome.result.diskForBinding,
-    };
+  if (writeRes.status === "written") {
+    pruneStrictlyOlderEpochFilesForBinding(
+      persistPath,
+      roomEpoch,
+      diskForBinding,
+      buildOutboundIntentEntryFilename(persisted),
+      logger,
+    );
   }
-  return { status: "committed" };
+  return writeRes;
 }
 
 /**
- * Atomically transitions `bindingId` to read-only `foreign_watch` inside the
- * locked handoff file, refusing to clobber a newer epoch or concurrently
- * replaced `expectedEntry`, while preserving all unrelated bindings.
+ * Atomically writes an isolated observer `foreign_watch` file (`watch__...`),
+ * refusing to clobber strictly newer epochs or replaced `expectedEntry`, and
+ * never modifying or deleting any owner `owner__...` file owned by another
+ * writer.
  */
 export function applyForeignWatchToDisk(
   persistPath: string,
@@ -591,166 +471,201 @@ export function applyForeignWatchToDisk(
     readonly roomEpoch: number | undefined;
     readonly watchEntry: PendingOutboundIntentSettlement;
     readonly expectedEntry?: PendingOutboundIntentSettlement | undefined;
+    readonly previousWatch?: PendingOutboundIntentSettlement | undefined;
   },
   logger?: JsonLogger,
-): DiskBindingMutationResult {
-  const { bindingId, roomEpoch, watchEntry, expectedEntry } = params;
+): DiskBindingWriteResult {
+  const { bindingId, roomEpoch, watchEntry, expectedEntry, previousWatch } =
+    params;
   const persisted = serializeSettlementToPersistedEntry(watchEntry);
-  const outcome = mutateOutboundIntentLedgerFile(
-    persistPath,
-    (diskEntries) => {
-      const otherBindings = diskEntries.filter(
-        (item) => item.bindingId !== bindingId,
-      );
-      const diskForBinding = diskEntries.filter(
-        (item) => item.bindingId === bindingId,
-      );
-      if (expectedEntry) {
-        const inspected = inspectBindingDiskEntriesForExpected(
-          diskEntries,
-          bindingId,
-          expectedEntry,
-        );
-        if (inspected.conflicting.length > 0 || !inspected.matched) {
-          return {
-            write: false,
-            result: { accepted: false, diskForBinding: inspected.forBinding },
-          };
-        }
-      } else if (
-        isDiskEpochStrictlyNewer(
-          maxPersistedEntryEpoch(diskForBinding),
-          roomEpoch,
-        )
-      ) {
-        return {
-          write: false,
-          result: { accepted: false, diskForBinding },
-        };
-      }
+  const diskForBinding = loadOutboundIntentLedgerEntries(persistPath, {
+    bindingIdFilter: bindingId,
+    includeLegacy: false,
+    logger,
+  });
+
+  if (expectedEntry) {
+    const inspected = inspectBindingDiskEntriesForExpected(
+      diskForBinding,
+      bindingId,
+      expectedEntry,
+    );
+    if (inspected.conflicting.length > 0 || !inspected.matched) {
       return {
-        write: true,
-        nextEntries: [...otherBindings, persisted],
-        result: { accepted: true, diskForBinding: [persisted] },
+        status: "conflict",
+        diskForBinding: inspected.forBinding,
       };
-    },
+    }
+  } else if (
+    isDiskEpochStrictlyNewer(maxPersistedEntryEpoch(diskForBinding), roomEpoch)
+  ) {
+    return { status: "conflict", diskForBinding };
+  }
+
+  const writeRes = writeOutboundIntentLedgerEntry(
+    persistPath,
+    persisted,
     logger,
   );
-  if (!outcome.locked) return { status: "lock_failed" };
-  if (!outcome.result.accepted) {
-    return {
-      status: "conflict",
-      diskForBinding: outcome.result.diskForBinding,
-    };
+  if (writeRes.status === "failed") {
+    return writeRes;
   }
-  return { status: "committed" };
+
+  const nextFilename = buildOutboundIntentEntryFilename(persisted);
+  if (expectedEntry) {
+    const expectedFilename = buildOutboundIntentEntryFilename(
+      serializeSettlementToPersistedEntry(expectedEntry),
+    );
+    if (expectedFilename !== nextFilename) {
+      deleteOutboundIntentLedgerEntryByFilename(
+        persistPath,
+        expectedFilename,
+        logger,
+      );
+    }
+  }
+  if (previousWatch) {
+    const prevFilename = buildOutboundIntentEntryFilename(
+      serializeSettlementToPersistedEntry(previousWatch),
+    );
+    if (prevFilename !== nextFilename) {
+      deleteOutboundIntentLedgerEntryByFilename(
+        persistPath,
+        prevFilename,
+        logger,
+      );
+    }
+  }
+  if (
+    persisted.kind === "foreign_watch" &&
+    persisted.conflictedIntentId &&
+    persisted.conflictedIntentId !== persisted.observedIntentId
+  ) {
+    for (const item of diskForBinding) {
+      if (
+        ownedIntentIdOfPersistedEntry(item) !== persisted.conflictedIntentId
+      ) {
+        continue;
+      }
+      const conflictedFilename = buildOutboundIntentEntryFilename(item);
+      if (conflictedFilename !== nextFilename) {
+        deleteOutboundIntentLedgerEntryByFilename(
+          persistPath,
+          conflictedFilename,
+          logger,
+        );
+      }
+    }
+  }
+  pruneStrictlyOlderEpochFilesForBinding(
+    persistPath,
+    roomEpoch,
+    diskForBinding,
+    nextFilename,
+    logger,
+  );
+  return writeRes;
 }
 
 /**
- * Atomically deletes ONLY the exact entry `expected` for `bindingId` inside
- * the locked handoff file, returning `conflict` with the newer disk entries if
- * another instance replaced or superseded `expected` on disk.
+ * Unlinks ONLY the exact per-entry file for `expected` without touching any
+ * other entry or binding. Returns `failed` on real filesystem errors so
+ * callers never mistake failed cleanup for settlement, and returns `conflict`
+ * when a strictly newer room epoch exists on disk.
  */
 export function applyClearExpectedEntryOnDisk(
   persistPath: string,
   bindingId: string,
   expected: PendingOutboundIntentSettlement,
   logger?: JsonLogger,
-): DiskBindingMutationResult {
-  const outcome = mutateOutboundIntentLedgerFile(
+): DiskBindingDeleteResult {
+  const diskForBinding = loadOutboundIntentLedgerEntries(persistPath, {
+    bindingIdFilter: bindingId,
+    includeLegacy: false,
+    logger,
+  });
+  const persistedExpected = serializeSettlementToPersistedEntry(expected);
+  const delRes = deleteOutboundIntentLedgerEntry(
     persistPath,
-    (diskEntries) => {
-      const inspected = inspectBindingDiskEntriesForExpected(
-        diskEntries,
-        bindingId,
-        expected,
-      );
-      if (inspected.conflicting.length > 0) {
-        return {
-          write: false,
-          result: { cleared: false, diskForBinding: inspected.forBinding },
-        };
-      }
-      if (!inspected.matched) {
-        return {
-          write: false,
-          result: { cleared: true, diskForBinding: inspected.forBinding },
-        };
-      }
-      const remainingForBinding = inspected.forBinding.filter(
-        (item) => !matchesPersistedEntryIdentity(item, expected),
-      );
-      return {
-        write: true,
-        nextEntries: [...inspected.otherBindings, ...remainingForBinding],
-        result: { cleared: true, diskForBinding: remainingForBinding },
-      };
-    },
+    persistedExpected,
     logger,
   );
-  if (!outcome.locked) return { status: "lock_failed" };
-  if (!outcome.result.cleared) {
-    return {
-      status: "conflict",
-      diskForBinding: outcome.result.diskForBinding,
-    };
+  if (delRes.status === "failed") {
+    return delRes;
   }
-  return { status: "committed" };
+  const remaining = diskForBinding.filter(
+    (item) => !matchesPersistedEntryIdentity(item, expected),
+  );
+  if (
+    isDiskEpochStrictlyNewer(
+      maxPersistedEntryEpoch(remaining),
+      expected.roomEpoch,
+    )
+  ) {
+    return { status: "conflict", diskForBinding: remaining };
+  }
+  return delRes;
 }
 
-/** Atomically removes a single non-foreign-watch `intentId` entry from disk. */
+/**
+ * Unlinks matching non-watch owner file(s) for `(bindingId, intentId)`,
+ * returning explicit success/failure so callers never drop memory state on I/O
+ * failure.
+ */
 export function applyClearIntentOnDisk(
   persistPath: string,
   bindingId: string,
   intentId: string,
   logger?: JsonLogger,
-): void {
-  mutateOutboundIntentLedgerFile(
-    persistPath,
-    (diskEntries) => {
-      const nextEntries = diskEntries.filter((item) => {
-        if (item.bindingId !== bindingId) return true;
-        if (item.kind === "foreign_watch") return true;
-        if (item.kind === "needs_readback") {
-          return (
-            (item.conflictedIntentId || CONFLICT_READBACK_KEY) !== intentId
-          );
-        }
-        return item.intentId !== intentId;
-      });
-      if (nextEntries.length === diskEntries.length) {
-        return { write: false, result: undefined };
-      }
-      return { write: true, nextEntries, result: undefined };
-    },
+): { readonly ok: boolean; readonly deletedCount: number } {
+  const diskForBinding = loadOutboundIntentLedgerEntries(persistPath, {
+    bindingIdFilter: bindingId,
+    includeLegacy: false,
     logger,
-  );
+  });
+  let deletedCount = 0;
+  let failedCount = 0;
+  for (const item of diskForBinding) {
+    if (item.kind === "foreign_watch") continue;
+    const itemIntentId =
+      item.kind === "needs_readback"
+        ? item.conflictedIntentId || CONFLICT_READBACK_KEY
+        : item.intentId;
+    if (itemIntentId !== intentId) continue;
+    const res = deleteOutboundIntentLedgerEntry(persistPath, item, logger);
+    if (res.status === "deleted") {
+      deletedCount += 1;
+    } else if (res.status === "failed") {
+      failedCount += 1;
+    }
+  }
+  return { ok: failedCount === 0, deletedCount };
 }
 
-/** Atomically removes all entries for `bindingId` from disk, preserving others. */
+/** Unlinks all per-entry files belonging to `bindingId`, preserving others. */
 export function applyClearBindingOnDisk(
   persistPath: string,
   bindingId: string,
   logger?: JsonLogger,
-): void {
-  mutateOutboundIntentLedgerFile(
+): { readonly ok: boolean; readonly deletedCount: number } {
+  const res = deleteOutboundIntentLedgerEntriesForBinding(
     persistPath,
-    (diskEntries) => {
-      const nextEntries = diskEntries.filter(
-        (item) => item.bindingId !== bindingId,
-      );
-      if (nextEntries.length === diskEntries.length) {
-        return { write: false, result: undefined };
-      }
-      return { write: true, nextEntries, result: undefined };
-    },
+    bindingId,
     logger,
   );
+  return { ok: res.ok, deletedCount: res.deletedCount };
 }
 
 /**
- * Hydrates persisted ledger entries into the in-memory per-binding map while
- * preserving `foreign_watch` dominance and LRU bounds.
+ * Hydrates persisted per-entry ledger records into memory.
+ *
+ * Precedence invariants:
+ * 1. Strictly newer confirmed room epochs dominate older epochs for the same
+ *    binding.
+ * 2. Owner records (`owner_armed`, `zero_post_revoke`, `post_2xx_checkpoint`,
+ *    own `needs_readback`) STRICTLY dominate observer `foreign_watch` records
+ *    targeting the same `(bindingId, roomId, roomEpoch, intentId)`, ensuring an
+ *    observer's watch file NEVER locks out the true owner of `tok2`.
  */
 export function hydrateLedgerBindingsFromPersisted(
   byBinding: Map<string, Map<string, PendingOutboundIntentSettlement>>,
@@ -759,33 +674,131 @@ export function hydrateLedgerBindingsFromPersisted(
     readonly maxIntentsPerBinding: number;
     readonly nextEntrySeq: () => number;
     readonly trimBindingsLru: () => void;
+    readonly ownerArmedByBinding?: Map<
+      string,
+      Map<string, PersistedOwnerArmedIntentEntry>
+    >;
   },
 ): void {
+  const grouped = new Map<string, PersistedOutboundIntentEntry[]>();
   for (const item of loaded) {
-    let perBinding = byBinding.get(item.bindingId);
+    let list = grouped.get(item.bindingId);
+    if (!list) {
+      list = [];
+      grouped.set(item.bindingId, list);
+    }
+    list.push(item);
+  }
+
+  for (const [bindingId, rawItems] of grouped) {
+    const maxEpoch = maxPersistedEntryEpoch(rawItems);
+    const items =
+      maxEpoch !== undefined
+        ? rawItems.filter(
+            (item) =>
+              item.roomEpoch !== undefined && item.roomEpoch >= maxEpoch,
+          )
+        : rawItems;
+    if (items.length === 0) continue;
+
+    // Collect owned proof keys so owner records ALWAYS shadow foreign_watch
+    // entries for the exact same (bindingId, roomId, roomEpoch, intentId).
+    const ownedKeys = new Set<string>();
+    for (const item of items) {
+      const ownedIntentId = ownedIntentIdOfPersistedEntry(item);
+      if (ownedIntentId) {
+        ownedKeys.add(
+          ownerProofKey(
+            item.bindingId,
+            item.roomId,
+            item.roomEpoch,
+            ownedIntentId,
+          ),
+        );
+      }
+    }
+
+    const activeWatches: PersistedOutboundIntentEntry[] = [];
+    const rawOwnerSettlements: PersistedOutboundIntentEntry[] = [];
+    for (const item of items) {
+      if (item.kind === "owner_armed") {
+        if (options.ownerArmedByBinding) {
+          let perArmed = options.ownerArmedByBinding.get(bindingId);
+          if (!perArmed) {
+            perArmed = new Map();
+            options.ownerArmedByBinding.set(bindingId, perArmed);
+          }
+          perArmed.set(item.intentId, item);
+        }
+        continue;
+      }
+      if (item.kind === "foreign_watch") {
+        if (
+          item.observedIntentId &&
+          ownedKeys.has(
+            ownerProofKey(
+              item.bindingId,
+              item.roomId,
+              item.roomEpoch,
+              item.observedIntentId,
+            ),
+          )
+        ) {
+          // Owner record strictly takes precedence over same-token watch!
+          continue;
+        }
+        activeWatches.push(item);
+        continue;
+      }
+      rawOwnerSettlements.push(item);
+    }
+
+    const conflictedByWatch = new Set<string>();
+    for (const watch of activeWatches) {
+      if (watch.kind === "foreign_watch" && watch.conflictedIntentId) {
+        conflictedByWatch.add(watch.conflictedIntentId);
+      }
+    }
+    const ownerSettlements = rawOwnerSettlements.filter((item) => {
+      const ownedId = ownedIntentIdOfPersistedEntry(item);
+      return !ownedId || !conflictedByWatch.has(ownedId);
+    });
+
+    if (activeWatches.length === 0 && ownerSettlements.length === 0) {
+      continue;
+    }
+
+    let perBinding = byBinding.get(bindingId);
     if (!perBinding) {
       perBinding = new Map();
-      byBinding.set(item.bindingId, perBinding);
+      byBinding.set(bindingId, perBinding);
       options.trimBindingsLru();
     }
-    switch (item.kind) {
-      case "foreign_watch": {
+
+    if (activeWatches.length > 0 && ownerSettlements.length === 0) {
+      activeWatches.sort((a, b) => {
+        const epochDiff = (b.roomEpoch ?? -1) - (a.roomEpoch ?? -1);
+        if (epochDiff !== 0) return epochDiff;
+        return b.updatedAt - a.updatedAt;
+      });
+      const chosen = activeWatches[0]!;
+      if (chosen.kind === "foreign_watch") {
         perBinding.clear();
         perBinding.set(FOREIGN_INTENT_WATCH_KEY, {
           entrySeq: options.nextEntrySeq(),
           kind: "zero_post_revoke",
           state: "foreign_intent_watch",
-          bindingId: item.bindingId,
-          intentId: item.conflictedIntentId || FOREIGN_INTENT_WATCH_KEY,
-          ...(item.observedIntentId
-            ? { foreignIntentId: item.observedIntentId }
+          bindingId: chosen.bindingId,
+          intentId: chosen.conflictedIntentId || FOREIGN_INTENT_WATCH_KEY,
+          ...(chosen.observedIntentId
+            ? { foreignIntentId: chosen.observedIntentId }
             : {}),
-          roomId: item.roomId,
-          roomSeq: item.roomSeq,
-          roomEpoch: item.roomEpoch,
+          roomId: chosen.roomId,
+          roomSeq: chosen.roomSeq,
+          roomEpoch: chosen.roomEpoch,
           confirmedProgress: {
-            roomId: item.roomId,
-            roomSeq: item.roomSeq,
+            roomId: chosen.roomId,
+            roomSeq: chosen.roomSeq,
             sentChunks: 0,
             cardSent: false,
             cardPersisted: false,
@@ -793,20 +806,16 @@ export function hydrateLedgerBindingsFromPersisted(
             sentDocuments: 0,
           },
           watchPolls: 0,
-          updatedAt: item.updatedAt,
+          updatedAt: chosen.updatedAt,
         });
-        break;
       }
-      case "needs_readback": {
-        if (perBinding.has(FOREIGN_INTENT_WATCH_KEY)) {
-          break;
-        }
+      continue;
+    }
+
+    // Hydrate owner settlements (needs_readback and pending_write).
+    for (const item of ownerSettlements) {
+      if (item.kind === "needs_readback") {
         const key = item.conflictedIntentId || CONFLICT_READBACK_KEY;
-        for (const [existingKey, existingItem] of perBinding) {
-          if (existingKey !== key && existingItem.state === "pending_write") {
-            perBinding.delete(existingKey);
-          }
-        }
         perBinding.set(key, {
           entrySeq: options.nextEntrySeq(),
           kind: item.ownFallback ? "post_2xx_checkpoint" : "zero_post_revoke",
@@ -828,16 +837,13 @@ export function hydrateLedgerBindingsFromPersisted(
           ...(item.ownFallback ? { ownFallback: item.ownFallback } : {}),
           updatedAt: item.updatedAt,
         });
-        break;
-      }
-      case "zero_post_revoke":
-      case "post_2xx_checkpoint": {
-        if (perBinding.has(FOREIGN_INTENT_WATCH_KEY)) {
-          break;
-        }
+      } else if (
+        item.kind === "zero_post_revoke" ||
+        item.kind === "post_2xx_checkpoint"
+      ) {
         const existing = perBinding.get(item.intentId);
         if (existing?.state === "needs_readback") {
-          break;
+          continue;
         }
         perBinding.set(item.intentId, {
           entrySeq: options.nextEntrySeq(),
@@ -871,11 +877,6 @@ export function hydrateLedgerBindingsFromPersisted(
           if (oldest === undefined) break;
           perBinding.delete(oldest);
         }
-        break;
-      }
-      default: {
-        const _exhaustive: never = item;
-        void _exhaustive;
       }
     }
   }
@@ -996,8 +997,11 @@ export async function settleOwnConflictedIntentFromReadback(
   }
   if (outcome.ok) {
     const cleared = ledger.clearEntryIfMatches(bindingId, entry);
+    if (!cleared) {
+      deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+      return false;
+    }
     if (
-      !cleared ||
       runner.roomId !== preRoomId ||
       runner.outboundRoomEpoch !== preEpoch ||
       runner.roomId !== ownIntent.roomId ||
@@ -1048,7 +1052,11 @@ export async function settleOwnConflictedIntentFromReadback(
     return true;
   }
   if (outcome.reason === "not_found") {
-    ledger.clearEntryIfMatches(bindingId, entry);
+    const cleared = ledger.clearEntryIfMatches(bindingId, entry);
+    if (!cleared) {
+      deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+      return false;
+    }
     if (
       runner.roomId === preRoomId &&
       runner.outboundRoomEpoch === preEpoch &&

@@ -50,8 +50,8 @@ export interface OutboundIntentConflictLedger {
     bindingId: string,
     expected: PendingOutboundIntentSettlement,
   ): boolean;
-  clearIntent(bindingId: string, intentId: string): void;
-  clearBinding(bindingId: string): void;
+  clearIntent(bindingId: string, intentId: string): boolean | void;
+  clearBinding(bindingId: string): boolean | void;
 }
 
 export type OutboundIntentConflictOutcome =
@@ -138,11 +138,11 @@ export async function handleOutboundIntentConflict(
         readbackEntry,
       );
     }
-    deps.intentLedger.clearIntent(
+    const res = deps.intentLedger.clearIntent(
       runner.bindingId,
       conflict.intentId?.trim() || CONFLICT_READBACK_KEY,
     );
-    return true;
+    return res !== false;
   };
 
   const enterForeignWatch = (
@@ -216,7 +216,10 @@ export async function handleOutboundIntentConflict(
         if (applied.foreignIntentDetected) {
           return enterForeignWatch(applied, true);
         }
-        clearOwnReadbackEntry();
+        if (!clearOwnReadbackEntry()) {
+          deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+          return "retry";
+        }
         deps.reconcileBestEffort?.();
         return "room_changed";
       }
@@ -229,7 +232,10 @@ export async function handleOutboundIntentConflict(
           );
           if (ownOutcome === "settled") {
             if (isReadbackEntryStillCurrent()) {
-              clearOwnReadbackEntry();
+              if (!clearOwnReadbackEntry()) {
+                deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+                return "retry";
+              }
             }
             return "settled_own_intent";
           }
@@ -247,6 +253,7 @@ export async function handleOutboundIntentConflict(
         return enterForeignWatch(applied, false);
       }
       if (!clearOwnReadbackEntry()) {
+        deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
         return "retry";
       }
       if (
@@ -265,6 +272,10 @@ export async function handleOutboundIntentConflict(
     }
     if (readRes.status === "missing") {
       const cleared = clearOwnReadbackEntry();
+      if (!cleared) {
+        deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
+        return "retry";
+      }
       if (
         cleared &&
         (!runner.foreignIntentWatch ||

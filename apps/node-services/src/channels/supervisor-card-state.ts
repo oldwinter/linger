@@ -250,7 +250,8 @@ export interface WatermarkSupersededCardClear {
 /**
  * Determines whether advancing `eventRoomId`'s watermark to `nextSeq` MUST
  * atomically clear a superseded `pending_card` + `active_card_ref` (while
- * preserving any superseding card's own `pending_question_delivery` WAL).
+ * preserving any superseding card's own `pending_question_delivery` WAL and
+ * never clearing an unattributed/newer third-party Card C).
  */
 export function shouldClearSupersededPendingCardAtWatermark(
   runner: OutboundRunnerState,
@@ -268,6 +269,11 @@ export function shouldClearSupersededPendingCardAtWatermark(
 
   const card = runner.pendingCard;
   const cardOrigin = readPendingCardOriginMeta(card);
+  const localRefDecisionId =
+    typeof runner.initialActiveCardRef?.decisionId === "string" &&
+    runner.initialActiveCardRef.decisionId.trim()
+      ? runner.initialActiveCardRef.decisionId.trim()
+      : undefined;
   const cardStrictlyNewerThanDueTransition = Boolean(
     dueTransition &&
     card &&
@@ -275,11 +281,27 @@ export function shouldClearSupersededPendingCardAtWatermark(
     (!cardOrigin.roomId || cardOrigin.roomId === eventRoomId) &&
     cardOrigin.roomSeq > dueTransition.roomSeq,
   );
-  const preTransitionSuperseded = Boolean(
+  const cardProvablySupersededByDueTransition = Boolean(
     dueTransition &&
-    card?.decisionId !== dueTransition.decisionId &&
-    !cardStrictlyNewerThanDueTransition,
+    card &&
+    card.decisionId !== dueTransition.decisionId &&
+    !cardStrictlyNewerThanDueTransition &&
+    ((cardOrigin.roomId !== undefined && cardOrigin.roomId !== eventRoomId) ||
+      (cardOrigin.roomSeq !== undefined &&
+        cardOrigin.roomSeq <= dueTransition.roomSeq) ||
+      (dueTransition.supersededCardId !== undefined &&
+        card.decisionId === dueTransition.supersededCardId)),
   );
+  const refProvablySupersededByDueTransition = Boolean(
+    dueTransition &&
+    !card &&
+    dueTransition.supersededCardId !== undefined &&
+    (!localRefDecisionId ||
+      localRefDecisionId === dueTransition.supersededCardId),
+  );
+  const preTransitionSuperseded =
+    cardProvablySupersededByDueTransition ||
+    refProvablySupersededByDueTransition;
   const foreignRoomCard = Boolean(
     card && cardOrigin.roomId && cardOrigin.roomId !== eventRoomId,
   );
@@ -512,11 +534,115 @@ export function hasRecoverableQuestionWal(
   );
 }
 
+/** Parses a persisted `active_card_ref` payload with any provider message ID shape. */
+export function parseRunnerPersistedCardRef(raw: unknown) {
+  return parseChannelPersistedCardRef(raw, parseAnyMessageId);
+}
+
+/**
+ * Returns true when `runner.initialActiveCardRef` matches `probe` while
+ * `runner.pendingCard` does NOT yet hold the matching hydrated card metadata
+ * (e.g. ref-only Card C preserved by TeamHub CAS) and no newer same-room
+ * transition, WAL, or card dispatch has provably superseded it.
+ */
+export function hasMatchingUnhydratedActiveCardRef(
+  runner: OutboundRunnerState,
+  probe: CardCallbackDeferralProbe,
+): boolean {
+  const currentCard = runner.pendingCard;
+  if (
+    currentCard &&
+    channelCardDecisionTag(currentCard.decisionId) === probe.tag &&
+    currentCard.kind === probe.kind &&
+    currentCard.version === probe.version &&
+    (currentCard.kind !== "question" ||
+      probe.stepIndex === undefined ||
+      currentCard.currentIndex === probe.stepIndex)
+  ) {
+    return false;
+  }
+  const initialRef = parseChannelPersistedCardRef(
+    runner.initialActiveCardRef,
+    parseAnyMessageId,
+  );
+  if (!initialRef || !matchesChannelPersistedCardRefProbe(initialRef, probe)) {
+    return false;
+  }
+  const progress = runner.outboundProgress;
+  const progressRef =
+    progress && progress.cardSent
+      ? parseChannelPersistedCardRef(
+          extractActiveCardRef(progress.cardStatePatch),
+          parseAnyMessageId,
+        )
+      : undefined;
+  const transition = runner.pendingCardTransition;
+  const wal = runner.pendingQuestionDelivery;
+  const transitionProvablySupersedesRef = Boolean(
+    transition &&
+    (!runner.roomId || transition.roomId === runner.roomId) &&
+    transition.decisionId !== initialRef.decisionId &&
+    transition.supersededCardId === initialRef.decisionId,
+  );
+  const walSupersedesRef = Boolean(
+    wal &&
+    (!runner.roomId || !wal.roomId || wal.roomId === runner.roomId) &&
+    wal.decisionId !== initialRef.decisionId &&
+    (wal.roomSeq === undefined || wal.roomSeq > runner.outboundSeq),
+  );
+  const progressSupersedesRef = Boolean(
+    progressRef &&
+    (!runner.roomId || progress?.roomId === runner.roomId) &&
+    progressRef.decisionId !== initialRef.decisionId,
+  );
+  return !(
+    transitionProvablySupersedesRef ||
+    walSupersedesRef ||
+    progressSupersedesRef
+  );
+}
+
+/**
+ * Builds the canonical deferral probe for an inbound card action, inferring
+ * card kind and version from `initialActiveCardRef` / WAL / transition when
+ * `runner.pendingCard` is not yet hydrated.
+ */
+export function buildCardActionDeferralProbe(
+  runner: OutboundRunnerState,
+  action: Pick<
+    InboundCardAction,
+    "decisionId" | "expectedVersion" | "stepIndex"
+  >,
+): CardCallbackDeferralProbe {
+  const initialRef = parseChannelPersistedCardRef(
+    runner.initialActiveCardRef,
+    parseAnyMessageId,
+  );
+  const inferredKind: "approval" | "question" =
+    action.stepIndex !== undefined
+      ? "question"
+      : initialRef?.decisionId === action.decisionId && initialRef.kind
+        ? initialRef.kind
+        : runner.pendingCardTransition?.decisionId === action.decisionId
+          ? runner.pendingCardTransition.cardKind
+          : runner.pendingQuestionDelivery?.decisionId === action.decisionId
+            ? "question"
+            : "approval";
+  return {
+    tag: channelCardDecisionTag(action.decisionId),
+    decisionId: action.decisionId,
+    kind: inferredKind,
+    version: action.expectedVersion ?? initialRef?.version ?? 1,
+    ...(action.stepIndex !== undefined ? { stepIndex: action.stepIndex } : {}),
+  };
+}
+
 /**
  * Reports whether an inbound card callback targeting `probe` MUST be deferred
  * (never marked stale, never deleting inline buttons, never advancing offset)
- * because cold-start outbound replay or an unsettled card transition/dispatch
- * or uncommitted question-step WAL has not finished committing yet.
+ * because cold-start outbound replay, an unsettled card transition/dispatch,
+ * an uncommitted question-step WAL, or an unhydrated ref-only `active_card_ref`
+ * has not finished hydrating yet.
  */
 export function shouldDeferRunnerCardCallback(
   runner: OutboundRunnerState,
@@ -525,7 +651,16 @@ export function shouldDeferRunnerCardCallback(
   const coldStartPending = runner.initialOutboundSynced !== true;
   const cardUnsettled = !isRunnerOutboundCardSettled(runner);
   const questionDeliveryUnsettled = hasUncommittedQuestionDelivery(runner);
-  if (!coldStartPending && !cardUnsettled && !questionDeliveryUnsettled) {
+  const matchingUnhydratedRef = hasMatchingUnhydratedActiveCardRef(
+    runner,
+    probe,
+  );
+  if (
+    !coldStartPending &&
+    !cardUnsettled &&
+    !questionDeliveryUnsettled &&
+    !matchingUnhydratedRef
+  ) {
     return false;
   }
 
@@ -612,31 +747,8 @@ export function shouldDeferRunnerCardCallback(
     return true;
   }
 
-  const initialRef = parseChannelPersistedCardRef(
-    runner.initialActiveCardRef,
-    parseAnyMessageId,
-  );
-  if (
-    coldStartPending &&
-    !currentCardMatchesProbe &&
-    initialRef &&
-    matchesChannelPersistedCardRefProbe(initialRef, probe)
-  ) {
-    const progressRef =
-      progress && progress.cardSent
-        ? parseChannelPersistedCardRef(
-            extractActiveCardRef(progress.cardStatePatch),
-            parseAnyMessageId,
-          )
-        : undefined;
-    const superseded = Boolean(
-      (transition && transition.decisionId !== initialRef.decisionId) ||
-      (wal && wal.decisionId !== initialRef.decisionId) ||
-      (progressRef && progressRef.decisionId !== initialRef.decisionId),
-    );
-    if (!superseded) {
-      return true;
-    }
+  if (!currentCardMatchesProbe && matchingUnhydratedRef) {
+    return true;
   }
 
   if (
@@ -654,8 +766,8 @@ export function shouldDeferRunnerCardCallback(
 
 /**
  * Validates that an inbound card action matches `runner.pendingCard`, returning
- * `"deferred"` when cold-start outbound replay is still hydrating the target
- * card, `"stale"` when genuinely mismatched, or `undefined` when ready to run.
+ * `"deferred"` when cold-start outbound replay or ref-only hydration is still
+ * pending, `"stale"` when genuinely mismatched, or `undefined` when ready to run.
  */
 export function checkCardActionTargetState(
   runner: OutboundRunnerState,
@@ -675,21 +787,7 @@ export function checkCardActionTargetState(
   if (matched) {
     return undefined;
   }
-  const inferredKind: "approval" | "question" =
-    action.stepIndex !== undefined
-      ? "question"
-      : runner.pendingCardTransition?.decisionId === action.decisionId
-        ? runner.pendingCardTransition.cardKind
-        : runner.pendingQuestionDelivery?.decisionId === action.decisionId
-          ? "question"
-          : "approval";
-  const probe: CardCallbackDeferralProbe = {
-    tag: channelCardDecisionTag(action.decisionId),
-    decisionId: action.decisionId,
-    kind: inferredKind,
-    version: action.expectedVersion ?? 1,
-    ...(action.stepIndex !== undefined ? { stepIndex: action.stepIndex } : {}),
-  };
+  const probe = buildCardActionDeferralProbe(runner, action);
   return shouldDeferRunnerCardCallback(runner, probe) ? "deferred" : "stale";
 }
 

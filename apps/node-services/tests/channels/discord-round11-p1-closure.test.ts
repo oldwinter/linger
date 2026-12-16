@@ -1,10 +1,4 @@
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -13,6 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetNodeAirgapForTest } from "../../src/airgap-runtime.js";
 import { parseOutboundEventProgress } from "../../src/channels/outbound-delivery.js";
 import { OutboundIntentRecoveryLedger } from "../../src/channels/outbound-intent-ledger.js";
+import {
+  listOutboundIntentLedgerEntryFiles,
+  loadOutboundIntentLedgerFile,
+  resolveOutboundIntentLedgerDir,
+} from "../../src/channels/outbound-intent-ledger-store.js";
 import { ChannelSupervisor } from "../../src/channels/supervisor.js";
 import type {
   ChannelsTeamHubClient,
@@ -159,19 +158,19 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
     });
     await new Promise((r) => setTimeout(r, 50));
 
-    // Verify credential-free 0600 handoff file contains foreign_watch for tok2!
-    expect(existsSync(ledgerPath)).toBe(true);
+    // Verify credential-free 0600 per-entry handoff file contains foreign_watch for tok2!
+    const entryFiles = listOutboundIntentLedgerEntryFiles(ledgerPath);
+    expect(entryFiles).toHaveLength(1);
+    const entryFilePath = path.join(
+      resolveOutboundIntentLedgerDir(ledgerPath),
+      entryFiles[0]!,
+    );
     if (process.platform !== "win32") {
-      expect(statSync(ledgerPath).mode & 0o777).toBe(0o600);
+      expect(statSync(entryFilePath).mode & 0o777).toBe(0o600);
     }
-    const rawOnDisk = readFileSync(ledgerPath, "utf8");
+    const rawOnDisk = readFileSync(entryFilePath, "utf8");
     expect(rawOnDisk).not.toContain(VALID_DISCORD_TOKEN);
-    const parsedOnDisk = JSON.parse(rawOnDisk) as {
-      version: number;
-      entries: Array<Record<string, unknown>>;
-    };
-    expect(parsedOnDisk.version).toBe(1);
-    expect(parsedOnDisk.entries).toEqual([
+    expect(loadOutboundIntentLedgerFile(ledgerPath)).toEqual([
       expect.objectContaining({
         kind: "foreign_watch",
         bindingId,
@@ -183,7 +182,7 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
 
     // Cold-stop Process 1 while tok2 is STILL live in DB!
     await sup1.stop();
-    expect(existsSync(ledgerPath)).toBe(true);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(1);
     expect(writesWhileForeignLive).toEqual([]);
 
     // Brand-new Process 2 cold-starts while tok2 is STILL live in DB!
@@ -216,7 +215,7 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
     );
     expect(dbProgWhileWatching?.inFlightIntent?.intentId).toBe(foreignTok2);
     expect(dbProgWhileWatching?.ambiguousDelivery).toBeUndefined();
-    expect(existsSync(ledgerPath)).toBe(true);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(1);
 
     // Foreign owner settles tok2 -> Process 2 clears foreign_watch (deletes
     // handoff file) and delivers cleanly!
@@ -227,7 +226,7 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
       expect(db.roomSeq).toBe(1);
       expect(posts).toBe(1);
     });
-    expect(existsSync(ledgerPath)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(0);
     expect(db.runtimeErrorCode).toBeUndefined();
     await sup2.stop();
   });
@@ -272,7 +271,7 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
         sentDocuments: 0,
       },
     });
-    expect(existsSync(ledgerPathA)).toBe(true);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathA)).toHaveLength(1);
 
     const dbA = createStrictDb({
       roomId: "room_R2",
@@ -376,11 +375,8 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
       parseOutboundEventProgress(dbA.adapterState.outbound_progress)
         ?.ambiguousDelivery,
     ).toBeUndefined();
-    expect(existsSync(ledgerPathA)).toBe(true);
-    const persistedA = JSON.parse(readFileSync(ledgerPathA, "utf8")) as {
-      entries: Array<Record<string, unknown>>;
-    };
-    expect(persistedA.entries).toEqual([
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathA)).toHaveLength(1);
+    expect(loadOutboundIntentLedgerFile(ledgerPathA)).toEqual([
       expect.objectContaining({
         kind: "foreign_watch",
         bindingId: bindingIdA,
@@ -398,7 +394,7 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
       expect(dbA.roomSeq).toBe(1);
       expect(postsA).toBe(1);
     });
-    expect(existsSync(ledgerPathA)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathA)).toHaveLength(0);
     await supA.stop();
 
     // Part B: Live runner on (room_R1, epoch 1) reconciles room switch to
@@ -497,11 +493,8 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
       parseOutboundEventProgress(dbB.adapterState.outbound_progress)
         ?.inFlightIntent?.intentId,
     ).toBe(newRoomTok2B);
-    expect(existsSync(ledgerPathB)).toBe(true);
-    const persistedB = JSON.parse(readFileSync(ledgerPathB, "utf8")) as {
-      entries: Array<Record<string, unknown>>;
-    };
-    expect(persistedB.entries).toEqual([
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathB)).toHaveLength(1);
+    expect(loadOutboundIntentLedgerFile(ledgerPathB)).toEqual([
       expect.objectContaining({
         kind: "foreign_watch",
         bindingId: bindingIdB,
@@ -519,7 +512,7 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
       expect(dbB.roomSeq).toBe(1);
       expect(postsB).toBe(1);
     });
-    expect(existsSync(ledgerPathB)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPathB)).toHaveLength(0);
     await supB.stop();
   });
 
@@ -618,7 +611,7 @@ describe("PR #1603 Codex Round 11 — P1 Ownership Invariants (R11-P1-1..3)", ()
     expect(db.pendingCard).toBeUndefined();
     expect(db.adapterState.active_card_ref).toBeUndefined();
     expect(db.adapterState.outbound_progress).toBeUndefined();
-    expect(existsSync(ledgerPath)).toBe(false);
+    expect(listOutboundIntentLedgerEntryFiles(ledgerPath)).toHaveLength(0);
     expect(sentMessages[1]).toContain("Follow-up message");
     await supervisor.stop();
 

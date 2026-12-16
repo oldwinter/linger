@@ -782,6 +782,208 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 		}); !errors.Is(err, imchannel.ErrStaleCardState) {
 			t.Fatalf("PG re-revoking cleared outbound_progress err = %v, want ErrStaleCardState", err)
 		}
+
+		// R14-P1-1 + R14-P1-2 (Real PG):
+		// After revoke above, DB holds clean outbound_progress WITHOUT inFlightIntent
+		// (roomSeq=1, sentChunks=0, outbound_room_seq=0). SQL three-valued logic MUST NOT
+		// reject normal re-arming, 2nd chunk arming, 503 clear, or Telegram card commits!
+		intentReArm429 := "pg_intent_r14_rearm_429"
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": intentReArm429, "stage": "chunk", "index": 0,
+						"roomId": curRoom, "roomSeq": 1, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG R14-P1-1 429 re-arm over clean outbound_progress failed: %v", err)
+		}
+		// Chunk 0 completes -> clean checkpoint (sentChunks=1, NO inFlightIntent).
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			ExpectedOutboundIntentID:  &intentReArm429,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 1,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG R14-P1-1 chunk 0 clean checkpoint failed: %v", err)
+		}
+		// R14-P1-2 (Real PG): stale writer A attempting to re-arm already-completed chunk 0
+		// (or regress sentChunks=0) MUST atomically 409!
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": "pg_intent_r14_stale_chunk0", "stage": "chunk", "index": 0,
+						"roomId": curRoom, "roomSeq": 1, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG R14-P1-2 stale chunk 0 arm err = %v, want ErrStaleCardState", err)
+		}
+		// R14-P1-1 (Real PG): Discord 2nd chunk arming (index=1, sentChunks=1) over clean
+		// outbound_progress MUST succeed!
+		intentChunk1 := "pg_intent_r14_chunk1"
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 1,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": intentChunk1, "stage": "chunk", "index": 1,
+						"roomId": curRoom, "roomSeq": 1, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG R14-P1-1 2nd chunk arm over clean outbound_progress failed: %v", err)
+		}
+		// Active tok2 (intentChunk1) MUST still block unguarded arm/clear with 409.
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 1,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": "pg_intent_r14_overlap_tok3", "stage": "chunk", "index": 1,
+						"roomId": curRoom, "roomSeq": 1, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG R14-P1-1 active tok2 mutual exclusion err = %v, want ErrStaleCardState", err)
+		}
+		// Chunk 1 finishes -> cardSent=true clean checkpoint (no inFlightIntent).
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			ExpectedOutboundIntentID:  &intentChunk1,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 2,
+					"cardSent": true, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG R14-P1-1 chunk 1 clean checkpoint failed: %v", err)
+		}
+		// R14-P1-2 (Real PG): cardSent=true MUST reject arming stage="card" with 409,
+		// while allowing stage="html_attachment" index=0.
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 2,
+					"cardSent": true, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": "pg_intent_r14_dup_card", "stage": "card", "index": 0,
+						"roomId": curRoom, "roomSeq": 1, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG R14-P1-2 duplicate card arm when cardSent=true err = %v, want ErrStaleCardState", err)
+		}
+		// R14-P1-1 (Real PG): Telegram card commit + clean outbound_progress=null without
+		// expected_outbound_intent_id MUST succeed over clean outbound_progress and advance watermark to 5.
+		seq5 := int64(5)
+		tgCard := map[string]any{
+			"kind":       "approval",
+			"decisionId": "dec_pg_r14_tg_card",
+			"version":    1,
+			"title":      "Telegram Card R14",
+		}
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			OutboundRoomSeq:           &seq5,
+			TouchOutbound:             true,
+			PendingCard:               tgCard,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": nil,
+			},
+		}); err != nil {
+			t.Fatalf("PG R14-P1-1 Telegram card commit + clean outbound_progress clear failed: %v", err)
+		}
+		// R14-P1-2 (Real PG): Once watermark is 5, arming candidate seq=5 (or seq=4) MUST atomically 409!
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 5, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": "pg_intent_r14_covered_seq5", "stage": "chunk", "index": 0,
+						"roomId": curRoom, "roomSeq": 5, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG R14-P1-2 arming watermark-covered seq=5 err = %v, want ErrStaleCardState", err)
+		}
+		// Arming seq=6 (> watermark 5) succeeds, and 503 replay clean clear over clean progress succeeds.
+		intentSeq6 := "pg_intent_r14_seq6"
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 6, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": intentSeq6, "stage": "chunk", "index": 0,
+						"roomId": curRoom, "roomSeq": 6, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG R14-P1-2 arming seq=6 above watermark 5 failed: %v", err)
+		}
+		seq6 := int64(6)
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			ExpectedOutboundIntentID:  &intentSeq6,
+			OutboundRoomSeq:           &seq6,
+			TouchOutbound:             true,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": nil,
+			},
+		}); err != nil {
+			t.Fatalf("PG R14-P1-1 503 replay settlement of seq=6 failed: %v", err)
+		}
 	}
 
 	// 4. Round-6 P1-1 (Real PG): node == nil on SetEnabled(false) and Disconnect preserves im_channel_pending_revokes and returns 503.

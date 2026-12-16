@@ -63,14 +63,50 @@ export async function handlePausedAmbiguousOutbound(
   }
   let current = progress;
   if (!current.ambiguousDelivery && current.inFlightIntent) {
+    const intent = current.inFlightIntent;
+    const effectiveEpoch =
+      intent.roomEpoch ?? roomCas.expected_outbound_room_epoch;
+    if (
+      ctx.intentLedger &&
+      !ctx.intentLedger.hasOwnedIntentProof(
+        runner.bindingId,
+        intent.intentId,
+        intent.roomId,
+        effectiveEpoch,
+      )
+    ) {
+      // R14-P1-4: Never CAS-promote an unproven active `inFlightIntent` to
+      // `ambiguousDelivery` (for example, on an empty-ledger cold start seeing
+      // another live instance's `tok2`). Enter strictly read-only watch instead.
+      ctx.intentLedger.markForeignIntentWatch({
+        bindingId: runner.bindingId,
+        foreignIntentId: intent.intentId,
+        roomId: intent.roomId,
+        roomSeq: intent.roomSeq,
+        roomEpoch: effectiveEpoch,
+      });
+      runner.foreignIntentWatch = {
+        ...(intent.intentId ? { intentId: intent.intentId } : {}),
+        roomId: intent.roomId,
+        roomSeq: intent.roomSeq,
+        ...(effectiveEpoch !== undefined ? { roomEpoch: effectiveEpoch } : {}),
+      };
+      runner.outboundProgress = undefined;
+      runner.armedCardProgressKey = undefined;
+      ctx.scheduleRetry?.(
+        runner,
+        ctx.intentLedger.nextForeignIntentWatchDelayMs(runner.bindingId),
+      );
+      return false;
+    }
     const errorCode =
       runner.adapter.provider === "discord"
         ? "DISCORD_AMBIGUOUS_DELIVERY"
         : "CHANNEL_AMBIGUOUS_DELIVERY";
     const promoted = withAmbiguousOutboundProgress(
       current,
-      current.inFlightIntent.stage,
-      current.inFlightIntent.index,
+      intent.stage,
+      intent.index,
       errorCode,
       true,
     );
@@ -378,6 +414,27 @@ export async function persistOutboundInFlightIntent(
   }
   const preRoomId = runner.roomId;
   const preEpoch = runner.outboundRoomEpoch;
+  const effectiveIntentEpoch =
+    intent?.roomEpoch ?? roomCas.expected_outbound_room_epoch;
+  if (intent?.intentId && ctx.intentLedger) {
+    const ownerProofSaved = ctx.intentLedger.recordOwnerArmed({
+      bindingId: runner.bindingId,
+      intentId: intent.intentId,
+      roomId: intent.roomId,
+      roomSeq: intent.roomSeq,
+      roomEpoch: effectiveIntentEpoch,
+    });
+    if (!ownerProofSaved) {
+      ctx.logger.log("warn", "channels.outbound_in_flight_intent_wal_failed", {
+        binding_id: runner.bindingId,
+        room_seq: intent.roomSeq,
+        stage: intent.stage,
+        index: intent.index,
+        owner_proof_failed: true,
+      });
+      return undefined;
+    }
+  }
   const nextProgress = intent
     ? withInFlightOutboundProgress(progress, intent)
     : progress;
@@ -410,6 +467,14 @@ export async function persistOutboundInFlightIntent(
     walUncertain = !walSaved;
   }
   if (walConflict) {
+    if (intent?.intentId) {
+      ctx.intentLedger?.clearOwnerArmed(
+        runner.bindingId,
+        intent.intentId,
+        intent.roomId,
+        effectiveIntentEpoch,
+      );
+    }
     const conflictOutcome = await handleOutboundIntentConflict(
       runner,
       buildConflictDeps(runner, ctx),
@@ -464,6 +529,13 @@ export async function persistOutboundInFlightIntent(
         nextProgress,
         adapterStatePatch,
         roomCas,
+      );
+    } else if (intent?.intentId) {
+      ctx.intentLedger?.clearOwnerArmed(
+        runner.bindingId,
+        intent.intentId,
+        intent.roomId,
+        effectiveIntentEpoch,
       );
     }
     ctx.logger.log(

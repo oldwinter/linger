@@ -43,6 +43,10 @@ import {
   type PendingQuestionDeliveryProgress,
 } from "./pending-card-codec.js";
 import {
+  createRunnerCardActionRefresher,
+  enqueueRunnerUnhydratedCardRefRefresh,
+} from "./supervisor-card-readback.js";
+import {
   executeRunnerCardAction,
   executeRunnerInboundEmojiReaction,
   executeRunnerPairingClaim,
@@ -58,11 +62,12 @@ import {
   collectWantedEnabledBindings,
   evaluateReconcileSnapshotHeader,
   hasConfirmedRoomEpoch,
+  hasMatchingUnhydratedActiveCardRef,
   hasPendingZeroSendWalCleanup,
   hasRecoverableQuestionWal,
   hasRecoverableSentQuestionWal,
   hasResumableDispatchingQuestionWal,
-  hydrateInitialRunnerStartupState,
+  hydrateInitialRunnerStartupStateWithLedger,
   isPendingCardSuperseded,
   recordConfirmedBindingEpochEntry,
   rememberBoundedSetEntry,
@@ -687,6 +692,18 @@ export class ChannelSupervisor {
         next,
         confirmedEpoch,
         this.#intentLedger.getReadOnlyWatchOrPendingReadback(id),
+        (intent, epoch) =>
+          Boolean(
+            intent.intentId &&
+            (runner.outboundProgress?.inFlightIntent?.intentId ===
+              intent.intentId ||
+              this.#intentLedger.hasOwnedIntentProof(
+                id,
+                intent.intentId,
+                intent.roomId,
+                epoch,
+              )),
+          ),
       );
       if (roomUpdate.observedServerEpoch) {
         runner.strictEpochRequired = true;
@@ -872,12 +889,10 @@ export class ChannelSupervisor {
     }
     const controller = new AbortController();
     const generation = ++this.#runnerGenerationSeq;
-    const startupWatch =
-      this.#intentLedger.reconcileStartupBindingSnapshot(binding);
-    const hydrated = hydrateInitialRunnerStartupState(
+    const hydrated = hydrateInitialRunnerStartupStateWithLedger(
       binding,
       adapter,
-      startupWatch,
+      this.#intentLedger,
     );
     const initialInboundIntents = parseInboundIntents(
       binding.adapter_state?.inbound_intents,
@@ -1099,6 +1114,15 @@ export class ChannelSupervisor {
     if (!shouldDeferRunnerCardCallback(runner, probe)) return false;
     if (hasRecoverableQuestionWal(runner)) {
       this.#enqueueQuestionWalRecovery(runner);
+    } else if (
+      runner.initialOutboundSynced === true &&
+      hasMatchingUnhydratedActiveCardRef(runner, probe)
+    ) {
+      enqueueRunnerUnhydratedCardRefRefresh(runner, probe, {
+        teamHub: this.#teamHub,
+        isLive: (signal) => this.#isRunnerLive(runner, signal),
+        reconcileBestEffort: () => this.#reconcileBestEffort(),
+      });
     } else if (!runner.drainPromise) {
       void this.#drainOutbound(runner);
     }
@@ -1164,6 +1188,11 @@ export class ChannelSupervisor {
       isLive: (signal) => this.#isRunnerLive(runner, signal),
       reconcilePendingQuestionDelivery: (signal) =>
         this.#reconcilePendingQuestionDeliveryNow(runner, signal),
+      refreshUnhydratedActiveCardRef: createRunnerCardActionRefresher(runner, {
+        teamHub: this.#teamHub,
+        isLive: (sig) => this.#isRunnerLive(runner, sig),
+        reconcileBestEffort: () => this.#reconcileBestEffort(),
+      }),
       rememberHandledCard: (id) => {
         this.#rememberHandledCard(runner, id);
       },

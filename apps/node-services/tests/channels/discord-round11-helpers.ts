@@ -136,8 +136,45 @@ export function applyStrictCardIntentCas(
       typeof (incomingProg as Record<string, unknown>).inFlightIntent ===
         "object",
     );
-    if (armingNewIntent && curProg?.ambiguousDelivery) {
-      return { ok: false, reason: "conflict", status: 409 };
+    if (armingNewIntent) {
+      if (curProg?.ambiguousDelivery) {
+        return { ok: false, reason: "conflict", status: 409 };
+      }
+      const parsedIncoming = parseOutboundEventProgress(incomingProg);
+      const intent = parsedIncoming?.inFlightIntent;
+      if (
+        !parsedIncoming ||
+        !intent ||
+        parsedIncoming.roomId !== db.roomId ||
+        intent.roomId !== db.roomId ||
+        intent.roomSeq !== parsedIncoming.roomSeq ||
+        parsedIncoming.roomSeq <= db.roomSeq
+      ) {
+        return { ok: false, reason: "conflict", status: 409 };
+      }
+      if (
+        curProg &&
+        curProg.roomId === db.roomId &&
+        curProg.roomSeq === parsedIncoming.roomSeq
+      ) {
+        const regressed =
+          parsedIncoming.sentChunks < curProg.sentChunks ||
+          (curProg.cardSent && !parsedIncoming.cardSent) ||
+          parsedIncoming.sentHtmlAttachments < curProg.sentHtmlAttachments ||
+          parsedIncoming.sentDocuments < curProg.sentDocuments;
+        const stepAlreadyCompleted =
+          (intent.stage === "chunk" && intent.index < curProg.sentChunks) ||
+          (intent.stage === "card" && curProg.cardSent) ||
+          ((intent.stage === "html_attachment" ||
+            intent.stage === "html_fallback") &&
+            intent.index < curProg.sentHtmlAttachments) ||
+          ((intent.stage === "document" ||
+            intent.stage === "document_fallback") &&
+            intent.index < curProg.sentDocuments);
+        if (regressed || stepAlreadyCompleted) {
+          return { ok: false, reason: "conflict", status: 409 };
+        }
+      }
     }
   }
   if (!report.clear_pending_card && report.pending_card) {

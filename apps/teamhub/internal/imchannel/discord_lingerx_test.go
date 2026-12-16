@@ -734,7 +734,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 		AdapterStatePatch: map[string]any{
 			"outbound_progress": map[string]any{
 				"roomId":              "room_R2",
-				"roomSeq":             1,
+				"roomSeq":             6,
 				"sentChunks":          0,
 				"cardSent":            false,
 				"cardPersisted":       false,
@@ -745,7 +745,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 					"stage":     "chunk",
 					"index":     0,
 					"roomId":    "room_R2",
-					"roomSeq":   1,
+					"roomSeq":   6,
 					"roomEpoch": 2,
 				},
 			},
@@ -761,7 +761,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 		ExpectedOutboundIntentID:  strPtr("intent_r8_other"),
 		AdapterStatePatch: map[string]any{
 			"outbound_progress": map[string]any{
-				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"roomId": "room_R2", "roomSeq": 6, "sentChunks": 0,
 				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
 			},
 		},
@@ -776,7 +776,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 		ExpectedOutboundIntentID:  strPtr("intent_r8_tok_1"),
 		AdapterStatePatch: map[string]any{
 			"outbound_progress": map[string]any{
-				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"roomId": "room_R2", "roomSeq": 6, "sentChunks": 0,
 				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
 			},
 		},
@@ -791,7 +791,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 		ExpectedOutboundIntentID:  strPtr("intent_r8_tok_1"),
 		AdapterStatePatch: map[string]any{
 			"outbound_progress": map[string]any{
-				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"roomId": "room_R2", "roomSeq": 6, "sentChunks": 0,
 				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
 			},
 		},
@@ -805,9 +805,9 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 		ExpectedOutboundRoomEpoch: &r2Epoch,
 		AdapterStatePatch: map[string]any{
 			"outbound_progress": map[string]any{
-				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"roomId": "room_R2", "roomSeq": 6, "sentChunks": 0,
 				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
-				"inFlightIntent":    map[string]any{"intentId": "intent_r8_ambig", "stage": "chunk", "index": 0, "roomId": "room_R2", "roomSeq": 1},
+				"inFlightIntent":    map[string]any{"intentId": "intent_r8_ambig", "stage": "chunk", "index": 0, "roomId": "room_R2", "roomSeq": 6},
 				"ambiguousDelivery": map[string]any{"stage": "chunk", "index": 0, "errorCode": "DISCORD_AMBIGUOUS_DELIVERY"},
 			},
 		},
@@ -821,7 +821,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 		ExpectedOutboundIntentID:  strPtr("intent_r8_ambig"),
 		AdapterStatePatch: map[string]any{
 			"outbound_progress": map[string]any{
-				"roomId": "room_R2", "roomSeq": 1, "sentChunks": 0,
+				"roomId": "room_R2", "roomSeq": 6, "sentChunks": 0,
 				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
 			},
 		},
@@ -835,9 +835,9 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 		ExpectedOutboundRoomEpoch: &r2Epoch,
 		AdapterStatePatch: map[string]any{
 			"outbound_progress": map[string]any{
-				"roomId": "room_R2", "roomSeq": 2, "sentChunks": 0,
+				"roomId": "room_R2", "roomSeq": 7, "sentChunks": 0,
 				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
-				"inFlightIntent": map[string]any{"intentId": "intent_r13_over_ambig", "stage": "chunk", "index": 0, "roomId": "room_R2", "roomSeq": 2},
+				"inFlightIntent": map[string]any{"intentId": "intent_r13_over_ambig", "stage": "chunk", "index": 0, "roomId": "room_R2", "roomSeq": 7},
 			},
 		},
 	}); !errors.Is(err, ErrStaleCardState) {
@@ -870,7 +870,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 		Status: "pending",
 		Open:   true,
 	}
-	r11Seq1 := int64(5)
+	r11Seq1 := int64(6)
 	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
 		OutboundRoomID:            strPtr("room_R2"),
 		ExpectedOutboundRoomID:    strPtr("room_R2"),
@@ -959,7 +959,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 
 	// When a newer open card dec_r11_open_newer is already installed, settling closed
 	// dec_r11_closed's own intent MUST preserve dec_r11_open_newer untouched.
-	r11Seq2 := int64(6)
+	r11Seq2 := int64(7)
 	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
 		OutboundRoomID:            strPtr("room_R2"),
 		ExpectedOutboundRoomID:    strPtr("room_R2"),
@@ -1036,7 +1036,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 	// decision ID atomically clears A's pending_card + active_card_ref + transition,
 	// while protecting any newer Card C (even if pending_card_json is already NULL and
 	// only active_card_ref holds Card C).
-	r12Seq1 := int64(7)
+	r12Seq1 := int64(8)
 	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
 		OutboundRoomID:            strPtr("room_R2"),
 		ExpectedOutboundRoomID:    strPtr("room_R2"),
@@ -1119,7 +1119,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 	// Guard check: even when pending_card_json is NULL while active_card_ref holds a
 	// newer Card C, a decision-scoped clear for dec_r12_old_a with active_card_ref=nil
 	// MUST preserve Card C's active_card_ref, while still clearing an orphaned ref for A.
-	r12Seq2 := int64(8)
+	r12Seq2 := int64(9)
 	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
 		OutboundRoomID:            strPtr("room_R2"),
 		ExpectedOutboundRoomID:    strPtr("room_R2"),
@@ -1185,7 +1185,7 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 	// 13. R13-P1-5: Arming a new inFlightIntent (or modifying outbound_progress) without
 	//     expected_outbound_intent_id MUST atomically reject with ErrStaleCardState (409)
 	//     whenever another writer's active tok2 is still armed, keeping tok2 intact.
-	r13Seq := int64(9)
+	r13Seq := int64(10)
 	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
 		OutboundRoomID:            strPtr("room_R2"),
 		ExpectedOutboundRoomID:    strPtr("room_R2"),
@@ -1267,5 +1267,87 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 		},
 	}); err != nil {
 		t.Fatalf("R13-P1-5 arming tok3 after tok2 settled failed: %v", err)
+	}
+
+	// 14. R14-P1-1 + R14-P1-2: Clean checkpoint (no inFlightIntent) permits arming
+	//     chunk 1, rejects already-completed chunk 0 with 409, and once watermark
+	//     advances past seq 9, arming seq 9 rejects with 409.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		ExpectedOutboundIntentID:  strPtr("intent_r13_delayed_tok3"),
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": r13Seq, "sentChunks": 1,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("R14-P1-1 commit chunk 0 clean checkpoint: %v", err)
+	}
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": r13Seq, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				"inFlightIntent": map[string]any{
+					"intentId": "intent_r14_dup_chunk0", "stage": "chunk", "index": 0,
+					"roomId": "room_R2", "roomSeq": r13Seq, "roomEpoch": r2Epoch,
+				},
+			},
+		},
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("R14-P1-2 stale chunk 0 arm err = %v, want ErrStaleCardState", err)
+	}
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": r13Seq, "sentChunks": 1,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				"inFlightIntent": map[string]any{
+					"intentId": "intent_r14_chunk1", "stage": "chunk", "index": 1,
+					"roomId": "room_R2", "roomSeq": r13Seq, "roomEpoch": r2Epoch,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("R14-P1-1 arming chunk 1 over clean progress failed: %v", err)
+	}
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		ExpectedOutboundIntentID:  strPtr("intent_r14_chunk1"),
+		OutboundRoomSeq:           &r13Seq,
+		TouchOutbound:             true,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": nil,
+		},
+	}); err != nil {
+		t.Fatalf("R14-P1-2 advance watermark to seq 9: %v", err)
+	}
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		OutboundRoomID:            strPtr("room_R2"),
+		ExpectedOutboundRoomID:    strPtr("room_R2"),
+		ExpectedOutboundRoomEpoch: &r2Epoch,
+		AdapterStatePatch: map[string]any{
+			"outbound_progress": map[string]any{
+				"roomId": "room_R2", "roomSeq": r13Seq, "sentChunks": 0,
+				"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				"inFlightIntent": map[string]any{
+					"intentId": "intent_r14_covered_seq9", "stage": "chunk", "index": 0,
+					"roomId": "room_R2", "roomSeq": r13Seq, "roomEpoch": r2Epoch,
+				},
+			},
+		},
+	}); !errors.Is(err, ErrStaleCardState) {
+		t.Fatalf("R14-P1-2 arming covered seq 9 err = %v, want ErrStaleCardState", err)
 	}
 }

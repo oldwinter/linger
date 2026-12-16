@@ -24,7 +24,12 @@ import {
   classifyDbCardForOwnConflictSettlement,
   OutboundIntentRecoveryLedger,
 } from "../../src/channels/outbound-intent-ledger.js";
-import { loadOutboundIntentLedgerFile } from "../../src/channels/outbound-intent-ledger-store.js";
+import {
+  listOutboundIntentLedgerEntryFiles,
+  loadOutboundIntentLedgerFile,
+  resolveOutboundIntentLedgerDir,
+} from "../../src/channels/outbound-intent-ledger-store.js";
+import { ChannelSupervisor } from "../../src/channels/supervisor.js";
 import { applyReconciledBindingRoomUpdate } from "../../src/channels/supervisor-room-state.js";
 import type {
   ChannelsTeamHubClient,
@@ -415,8 +420,10 @@ describe("PR #1684 Discord Codex Round 13 P1 closure invariants", () => {
       ]),
     );
 
-    // Stale-lock eviction: plant an expired lock file from a dead PID and verify
-    // RMW atomically recovers the lock, completes the write with 0600, and leaves 0 lock residue.
+    // Zero shared lock dependency (R14-P1-5): even if a legacy stale `.lock`
+    // file sits next to `filePath`, per-entry isolated atomic files in
+    // `<filePath>.d/` complete immediately with `0600` mode and NEVER touch or
+    // steal locks.
     const lockPath = `${filePath}.lock`;
     writeFileSync(
       lockPath,
@@ -430,7 +437,7 @@ describe("PR #1684 Discord Codex Round 13 P1 closure invariants", () => {
     const oldTime = new Date(Date.now() - 60_000);
     utimesSync(lockPath, oldTime, oldTime);
 
-    ledgerB.clearBinding(otherBindingId);
+    expect(ledgerB.clearBinding(otherBindingId)).toBe(true);
     const persistedAfterRecovery = loadOutboundIntentLedgerFile(filePath);
     expect(persistedAfterRecovery).toEqual([
       expect.objectContaining({
@@ -441,11 +448,32 @@ describe("PR #1684 Discord Codex Round 13 P1 closure invariants", () => {
         observedIntentId: "tok2_r2_inst_b",
       }),
     ]);
+    const entryFilesAfterRecovery =
+      listOutboundIntentLedgerEntryFiles(filePath);
+    expect(entryFilesAfterRecovery).toHaveLength(1);
     if (process.platform !== "win32") {
-      expect(statSync(filePath).mode & 0o777).toBe(0o600);
+      expect(
+        statSync(
+          path.join(
+            resolveOutboundIntentLedgerDir(filePath),
+            entryFilesAfterRecovery[0]!,
+          ),
+        ).mode & 0o777,
+      ).toBe(0o600);
     }
-    const dirEntries = readdirSync(dir);
-    expect(dirEntries).toEqual(["outbound-intent-handoff.json"]);
+    const ledgerDirEntries = readdirSync(
+      resolveOutboundIntentLedgerDir(filePath),
+    );
+    expect(ledgerDirEntries).toHaveLength(1);
+    expect(ledgerDirEntries[0]).toMatch(/^watch__.*\.json$/);
+    expect(
+      ledgerDirEntries.some(
+        (name) => name.endsWith(".tmp") || name.endsWith(".lock"),
+      ),
+    ).toBe(false);
+    expect(readdirSync(dir).includes("outbound-intent-handoff.json.d")).toBe(
+      true,
+    );
   });
 
   it("R13-P1-3: uncaptured old card A with only newer Card C ref (and B trailing-media post_commit 503 replay) NEVER clears newer third-party Card C", async () => {
@@ -671,7 +699,7 @@ describe("PR #1684 Discord Codex Round 13 P1 closure invariants", () => {
     });
   });
 
-  it("R13-P1-4: when SQL CAS preserves newer Card C during settlement, local runner and Discord adapter immediately sync authoritative active_card_ref so same-watermark clicks on C NEVER strip C's buttons (authoritative response, ref-only preservation, and legacy readback)", async () => {
+  it("R13-P1-4 / R14-P1-7: when SQL CAS preserves newer Card C during settlement, real ChannelSupervisor + supervisor-card-state + Discord interactions sync and lazily hydrate ref-only Card C with epoch-guarded readback so same-watermark clicks submit C and NEVER strip C's buttons", async () => {
     for (const mode of [
       "authoritative_response",
       "authoritative_ref_only",
@@ -700,23 +728,34 @@ describe("PR #1684 Discord Codex Round 13 P1 closure invariants", () => {
         roomSeq: 9,
         roomEpoch: 1,
       });
-      const ledger = new OutboundIntentRecoveryLedger({
-        retryBaseMs: 5,
-        logger: silentLogger(),
-      });
 
       let armIntentId: string | undefined;
       let injectedCardC = false;
       const strippedButtonPatches: Record<string, unknown>[] = [];
       const ephemeralFollowups: Record<string, unknown>[] = [];
-      const cardActions: string[] = [];
+      const decidedCards: Array<{ decisionId: string; decision?: string }> = [];
+      let patchesBeforeDecide = -1;
       let sock: ControlledSocket | undefined;
+      let cardBEventSent = false;
+
+      const cardBEvent = makeApprovalCardEvent(10, decB);
+      const cardCEvent = makeApprovalCardEvent(10, decC);
 
       const teamHub: ChannelsTeamHubClient = {
         listEnabledBindings: async () => [makeBindingFromDb(bindingId, db)],
+        verifyBindingActive: async () => "active",
         checkDecisionOpen: async (_id, decId) =>
           db.closedDecisionIds.has(decId) ? "closed" : "open",
-        reportStatus: async () => true,
+        decideCard: async (_id, decisionId, req) => {
+          patchesBeforeDecide = strippedButtonPatches.length;
+          decidedCards.push({
+            decisionId,
+            ...(req.decision ? { decision: req.decision } : {}),
+          });
+          return "ok";
+        },
+        reportStatus: async (_id, report) =>
+          applyStrictCardIntentCas(db, report).ok,
         reportStatusDetailed: async (_id, report) => {
           const prog = parseOutboundEventProgress(
             report.adapter_state_patch?.outbound_progress,
@@ -751,50 +790,64 @@ describe("PR #1684 Discord Codex Round 13 P1 closure invariants", () => {
           return applyStrictCardIntentCas(db, report);
         },
         ingestInbound: acceptInbound,
-        listOutbound: async () => undefined,
+        listOutbound: async (_id, afterSeq) => {
+          // Initial drain (afterSeq=9) delivers Card B (seq 10). Once Card C is
+          // preserved ref-only at watermark 10, epoch-guarded lazy readback
+          // queries same-room outbound history (afterSeq=0) and hydrates Card C!
+          const items: InternalIMChannelOutboundEvent[] = [];
+          if (afterSeq < 10) {
+            if (!cardBEventSent || afterSeq === 0) {
+              items.push(cardBEvent);
+            }
+            if (injectedCardC && afterSeq === 0) {
+              items.push(cardCEvent);
+            }
+          }
+          return {
+            room_id: db.roomId,
+            another_me_actor_id: "bot_1",
+            human_actor_id: "human_1",
+            latest_room_seq: 10,
+            has_more: false,
+            items,
+          };
+        },
       };
 
-      const adapter = makeDiscordAdapterForBinding(
-        makeBindingFromDb(bindingId, db),
-        {
-          onSocket: (s) => {
-            sock = s;
-          },
-          onPost: async () => {
-            db.closedDecisionIds.add(decB);
-            return Response.json({
-              id: `dc_msg_b_${mode}`,
-              timestamp: new Date().toISOString(),
-            });
-          },
-          onPatch: async (_url, body) => {
-            if (
-              Array.isArray(body.components) &&
-              body.components.length === 0
-            ) {
-              strippedButtonPatches.push(body);
-            }
-            return Response.json({ id: cardCMessageId });
-          },
-          onFollowup: async (body) => {
-            ephemeralFollowups.push(body);
-            return Response.json({ id: "dc_followup_r13" });
-          },
-        },
-      );
-
-      const ac = new AbortController();
-      let patchesBeforeAction = -1;
-      const adapterLoop = adapter.start({
-        signal: ac.signal,
-        onInbound: async () => true,
-        onCardAction: async (action) => {
-          patchesBeforeAction = strippedButtonPatches.length;
-          cardActions.push(action.decisionId);
-          return "submitted";
-        },
-        onStatus: async () => {},
+      const supervisor = new ChannelSupervisor({
+        teamHub,
+        logger: silentLogger(),
+        intentFlushRetryBaseMs: 5,
+        createAdapter: (binding) =>
+          makeDiscordAdapterForBinding(binding, {
+            onSocket: (s) => {
+              sock = s;
+            },
+            onPost: async () => {
+              cardBEventSent = true;
+              db.closedDecisionIds.add(decB);
+              return Response.json({
+                id: `dc_msg_b_${mode}`,
+                timestamp: new Date().toISOString(),
+              });
+            },
+            onPatch: async (_url, body) => {
+              if (
+                Array.isArray(body.components) &&
+                body.components.length === 0
+              ) {
+                strippedButtonPatches.push(body);
+              }
+              return Response.json({ id: cardCMessageId });
+            },
+            onFollowup: async (body) => {
+              ephemeralFollowups.push(body);
+              return Response.json({ id: "dc_followup_r13" });
+            },
+          }),
       });
+
+      expect(await supervisor.reconcile()).toBe(1);
       await vi.waitFor(() => expect(sock).toBeDefined());
       sock!.emit({ op: 10, d: { heartbeat_interval: 60_000 } });
       sock!.emit({
@@ -804,53 +857,23 @@ describe("PR #1684 Discord Codex Round 13 P1 closure invariants", () => {
         d: { session_id: `sess_${mode}`, user: { id: BOT_ID } },
       });
 
-      const runner: OutboundRunnerState = {
-        bindingId,
-        adapter,
-        roomId: "room_R1",
-        persistedOutboundRoomId: "room_R1",
-        outboundRoomEpoch: 1,
-        outboundRoomEpochConfirmed: true,
-        anotherMeActorId: "bot_1",
-        humanActorId: "human_1",
-        outboundSeq: 9,
-        pendingCard: undefined,
-        initialOutboundSynced: true,
-      };
+      await vi.waitFor(() => {
+        expect(injectedCardC).toBe(true);
+        expect(db.roomSeq).toBe(10);
+      });
 
-      const settled = await deliverChannelEvent(
-        runner,
-        makeApprovalCardEvent(10, decB),
-        {
-          teamHub,
-          logger: silentLogger(),
-          setTypingBestEffort: () => {},
-          intentLedger: ledger,
-        },
-        "room_R1",
-      );
-      expect(settled).toBe(true);
-      expect(injectedCardC).toBe(true);
-      expect(db.roomSeq).toBe(10);
-      expect(runner.outboundSeq).toBe(10);
-
-      // SQL CAS protected Card C, and local runner + adapter MUST have synced
-      // Card C immediately (NEVER blindly cleared at same watermark!).
+      // SQL CAS protected Card C in DB!
       expect(db.adapterState.active_card_ref).toEqual(refC);
-      expect(runner.initialActiveCardRef).toEqual(refC);
       if (mode !== "authoritative_ref_only") {
         expect(db.pendingCard?.decisionId).toBe(decC);
-        expect(runner.pendingCard?.decisionId).toBe(decC);
-        expect(adapter.getPendingCardStatePatch(cardC)).toEqual({
-          active_card_ref: expect.objectContaining({
-            decisionId: decC,
-            messageId: cardCMessageId,
-          }),
-        });
+      } else {
+        expect(db.pendingCard).toBeUndefined();
       }
 
-      // Clicking Approve on Card C in Discord at the same watermark MUST match
-      // Card C and NEVER strip C's buttons via interactions.ts!
+      // Emit a REAL Discord button click on Card C through the FULL
+      // DiscordBotAdapter -> interactions.ts -> ChannelSupervisor.#handleCardAction
+      // -> executeRunnerCardAction -> checkCardActionTargetState ->
+      // refreshUnhydratedActiveCardRefFromTeamHub -> decideCard pipeline!
       sock!.emit({
         op: 0,
         s: 2,
@@ -871,15 +894,16 @@ describe("PR #1684 Discord Codex Round 13 P1 closure invariants", () => {
         },
       });
       await vi.waitFor(() => {
-        expect(cardActions).toEqual([decC]);
+        expect(decidedCards).toEqual([
+          { decisionId: decC, decision: "approve" },
+        ]);
       });
-      // Must have matched Card C directly (0 stale button-strip patches before action
-      // and 0 "This prompt is no longer active." ephemeral notices).
-      expect(patchesBeforeAction).toBe(0);
+      // Must have hydrated and submitted Card C directly (0 stale button-strip
+      // patches BEFORE decideCard and 0 "This prompt is no longer active." notices).
+      expect(patchesBeforeDecide).toBe(0);
       expect(ephemeralFollowups).toEqual([]);
 
-      ac.abort();
-      await adapterLoop;
+      await supervisor.stop();
     }
   });
 
