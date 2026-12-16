@@ -56,7 +56,7 @@ func (a *App) listWebSearchBackends(c *gin.Context) {
 	c.JSON(http.StatusOK, list)
 }
 
-func (a *App) authorizeWebSearchSettingsWrite(c *gin.Context) bool {
+func (a *App) enforceEnterpriseWebSearchPolicy(c *gin.Context) bool {
 	// Provider keys, the default backend and provider-open are deployment-wide.
 	if !a.cfg.Enterprise.Mode {
 		owner, err := a.resolveDeploymentHostOwnerAccountID(c.Request.Context())
@@ -97,7 +97,7 @@ func (a *App) saveWebSearchKey(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search key request is invalid")
 		return
 	}
-	if !a.authorizeWebSearchSettingsWrite(c) {
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
 		return
 	}
 	ctx := c.Request.Context()
@@ -194,7 +194,7 @@ func (a *App) deleteWebSearchKey(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search backend is invalid")
 		return
 	}
-	if !a.authorizeWebSearchSettingsWrite(c) {
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
 		return
 	}
 	if err := a.webSearch.RemoveKey(c.Request.Context(), backend); err != nil {
@@ -210,7 +210,7 @@ func (a *App) setWebSearchDefault(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search default request is invalid")
 		return
 	}
-	if !a.authorizeWebSearchSettingsWrite(c) {
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
 		return
 	}
 	chosen, err := a.webSearch.SetDefault(c.Request.Context(), websearch.Backend(request.Backend))
@@ -225,7 +225,7 @@ func (a *App) setWebSearchDefault(c *gin.Context) {
 }
 
 func (a *App) clearWebSearchDefault(c *gin.Context) {
-	if !a.authorizeWebSearchSettingsWrite(c) {
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
 		return
 	}
 	chosen, err := a.webSearch.ClearDefault(c.Request.Context())
@@ -242,7 +242,7 @@ func (a *App) updateWebSearchSettings(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search settings request is invalid")
 		return
 	}
-	if !a.authorizeWebSearchSettingsWrite(c) {
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
 		return
 	}
 	settings, err := a.webSearch.SetAllowProviderOpen(c.Request.Context(), request.AllowProviderOpen)
