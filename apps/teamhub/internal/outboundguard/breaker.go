@@ -29,6 +29,10 @@ const (
 	hourWindow              = time.Hour
 )
 
+// WebSearchTargetPrefix identifies shared search providers. The individual
+// caller gets Retry-After even before the entire tenant reaches its threshold.
+const WebSearchTargetPrefix = "service:websearch:"
+
 // MaxAllowedCooldownSeconds is the hard upper bound (24 hours) for circuit
 // breaker cooldown durations, preventing int64 time.Duration overflow.
 const MaxAllowedCooldownSeconds = maxAllowedCooldownSecs
@@ -359,18 +363,18 @@ func (s *Service) RecordOutcome(tenantID, rawTarget string, statusCode int, retr
 
 	if statusCode == 429 || statusCode == 403 {
 		b.consecutiveErrors++
-		if b.consecutiveErrors >= st.cfg.ConsecutiveErrorThreshold || (statusCode == 429 && retryAfter > 0) {
-			reason := TripReasonConsecutiveHTTP
-			if statusCode == 429 && retryAfter > 0 && b.consecutiveErrors < st.cfg.ConsecutiveErrorThreshold {
-				reason = TripReasonUpstreamRateLimit
+		reason := TripReasonConsecutiveHTTP
+		if b.consecutiveErrors < st.cfg.ConsecutiveErrorThreshold {
+			if statusCode != 429 || retryAfter <= 0 || strings.HasPrefix(target, WebSearchTargetPrefix) {
+				return nil
 			}
-			tripBucket(b, st.cfg, reason, now, retryAfter)
-			alert := makeAlert(b, st.cfg, now)
-			return &alert
+			reason = TripReasonUpstreamRateLimit
 		}
-		return nil
+		tripBucket(b, st.cfg, reason, now, retryAfter)
+		alert := makeAlert(b, st.cfg, now)
+		return &alert
 	}
-	if statusCode >= 200 && statusCode < 400 {
+	if statusCode >= 200 && (statusCode < 400 || strings.HasPrefix(target, WebSearchTargetPrefix)) {
 		b.consecutiveErrors = 0
 	}
 	return nil
@@ -559,7 +563,7 @@ func tripBucket(b *bucket, cfg Config, reason TripReason, now time.Time, retryAf
 	}
 	cooldown := time.Duration(cooldownSecs) * time.Second
 	maxCooldown := time.Duration(maxSecs) * time.Second
-	if retryAfter > cooldown {
+	if retryAfter > cooldown || (retryAfter > 0 && strings.HasPrefix(b.target, WebSearchTargetPrefix)) {
 		cooldown = min(retryAfter, maxCooldown)
 	}
 	b.cooldownUntil = now.Add(cooldown)

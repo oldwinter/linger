@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -332,7 +333,7 @@ describe("Web search connectors", () => {
     const revoked: string[] = [];
     runtime.server
       .on("GET", "/v0/web-search/site-authorizations", () => ({
-        items: grants,
+        items: [null, 42, ...grants],
       }))
       .on(
         "DELETE",
@@ -349,11 +350,13 @@ describe("Web search connectors", () => {
     await within(section).findByText("github.com");
     expect(within(section).getByText("Researcher · Always")).toBeVisible();
 
-    fireEvent.click(
-      within(section).getByRole("button", {
-        name: "Revoke github.com for Researcher",
-      }),
-    );
+    const revoke = within(section).getByRole("button", {
+      name: "Revoke github.com for Researcher",
+    });
+    act(() => {
+      revoke.click();
+      revoke.click();
+    });
     await within(section).findByText("No signed-in sites authorized yet.");
     expect(revoked).toEqual(["web_site_auth_1"]);
   });
@@ -575,6 +578,44 @@ describe("Web search connectors", () => {
     });
   });
 
+  it("handles nil lists and malformed local search entries on display and update", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.seed.webSearch = {
+      ...runtime.seed.webSearch,
+      local_search: {
+        enabled: true,
+        available_engines: null,
+        sources: null,
+        available_free_sources: [null, {}, "you"],
+        free_sources: null,
+      } as never,
+    };
+    const put = vi.fn(() => runtime.seed.webSearch.local_search);
+    runtime.server.on("PUT", "/v0/web-search/local-search", put);
+    renderPage(runtime, "/apps?category=web-search");
+    const section = await screen.findByRole("region", { name: "Web search" });
+    fireEvent.click(
+      within(section).getByRole("button", { name: "Local search" }),
+    );
+    expect(
+      within(section).getByRole("group", { name: "Local browser engines" }),
+    ).toBeEmptyDOMElement();
+    const free = within(section).getByRole("group", {
+      name: "Parallel built-in free sources",
+    });
+    const chip = within(free).getByRole("button");
+    act(() => {
+      chip.click();
+      chip.click();
+    });
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
+    expect(put).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: { enabled: true, free_sources: ["you"] },
+      }),
+    );
+  });
+
   it("shows a Turn on recovery button when Local search is disabled via API", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.seed.webSearch = {
@@ -694,9 +735,14 @@ describe("Web search connectors", () => {
       within(enginesGroup).getByRole("button", { name: "future_engine" }),
     ).toBeVisible();
 
-    fireEvent.click(
-      within(enginesGroup).getByRole("button", { name: "Brave (Web)" }),
-    );
+    const brave = within(enginesGroup).getByRole("button", {
+      name: "Brave (Web)",
+    });
+    act(() => {
+      brave.click();
+      brave.click();
+    });
+    expect(brave).toBeDisabled();
     fireEvent.click(
       within(enginesGroup).getByRole("button", { name: "Yahoo" }),
     );

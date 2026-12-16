@@ -578,6 +578,7 @@ function renderPanel(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   props?: {
     onOpenAgentSettings?: (tab?: AgentSettingsDestination) => void;
+    groupRoom?: boolean;
     queryClient?: QueryClient;
     roomArchived?: boolean;
   },
@@ -595,14 +596,14 @@ function renderPanel(
       <TeamHubRuntimeProvider runtime={runtime}>
         <MemoryRouter>
           <AgentTaskSidebarPanel
-            agentActor={AGENT_ACTOR}
+            agentActor={props?.groupRoom ? undefined : AGENT_ACTOR}
             currentActorId={HUMAN_ID}
-            isDirectRoom
+            isDirectRoom={!props?.groupRoom}
             mentionOptions={[AGENT_ACTOR]}
             onOpenAgentSettings={onOpenAgentSettings}
             roomArchived={props?.roomArchived}
             roomId={ROOM_ID}
-            roomName="Codex"
+            roomName={props?.groupRoom ? "Planning" : "Codex"}
             tenantId={TENANT_ID}
           />
         </MemoryRouter>
@@ -764,6 +765,45 @@ describe("AgentTaskSidebarPanel", () => {
     fireEvent.click(within(detail).getByRole("button", { name: "Back" }));
     expect(await screen.findByTestId("agent-task-sidebar-list")).toBeVisible();
   });
+
+  it.each(["en", "zh-CN"] as const)(
+    "uses Room copy and exposes creation without hover in empty group chats (%s)",
+    async (language) => {
+      await setLanguage(language);
+      const { runtime } = setupRuntime({
+        items: [],
+        decisions: [],
+        routines: [],
+      });
+      renderPanel(runtime, { groupRoom: true });
+      expect(
+        await screen.findByText(
+          language === "en"
+            ? "Nothing is happening in this room."
+            : zhCN.roomActions.roomWorkIdle,
+        ),
+      ).toBeVisible();
+      expect(screen.queryByTestId("agent-tidy-memory-row")).toBeNull();
+      const prompt = screen.getByTestId("agent-automations-empty-prompt");
+      expect(prompt).toHaveClass("px-2");
+      expect(prompt).not.toHaveClass("pl-8");
+      expect(prompt).toHaveTextContent(
+        language === "en"
+          ? "No automations in this room yet."
+          : zhCN.routines.emptyTitle,
+      );
+      const button = screen.getByRole("button", {
+        name:
+          language === "en"
+            ? "New Automation"
+            : zhCN.agentTaskSidebar.newRoutine,
+      });
+      expect(button).toBeVisible();
+      expect(button).not.toHaveClass("opacity-0");
+      fireEvent.click(button);
+      expect(await screen.findByRole("dialog")).toBeVisible();
+    },
+  );
 
   it("renders bottom Automations (Tidy memory + empty prompt / routines) and Up Next (Start, Dismiss, Look now)", async () => {
     const { runtime, spies } = setupRuntime({

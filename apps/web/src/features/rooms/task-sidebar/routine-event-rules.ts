@@ -355,12 +355,11 @@ export function transitionEventRule(
   if (!spec?.supportsFromExcept) {
     delete next.from;
     delete next.except;
-  } else if (
-    Array.isArray(next.from) &&
-    !(nextSource === "github" && resolvedEvent === "pr_opened")
-  ) {
-    const filtered = (next.from as string[]).filter(
-      (entry) => entry.toLowerCase() !== "me",
+  } else if (Array.isArray(next.from)) {
+    const allowMe = nextSource === "github" && resolvedEvent === "pr_opened";
+    const filtered = next.from.filter(
+      (entry) =>
+        typeof entry === "string" && (allowMe || entry.toLowerCase() !== "me"),
     );
     if (filtered.length > 0) next.from = filtered;
     else delete next.from;
@@ -389,7 +388,15 @@ export function transitionEventRule(
 export function sanitizeEventRulesForSubmit(
   rules: readonly TeamHubRoutineEventRule[],
 ): TeamHubRoutineEventRule[] {
-  return rules.map((rule) => {
+  if (!Array.isArray(rules)) return [];
+  return rules.flatMap((rule) => {
+    if (
+      !rule ||
+      typeof rule !== "object" ||
+      typeof rule.source !== "string" ||
+      typeof rule.event !== "string"
+    )
+      return [];
     const copy: Record<string, unknown> = {
       ...(rule as Record<string, unknown>),
       source: rule.source,
@@ -562,6 +569,17 @@ function isLikelyOpaqueBasicToken(token: string): boolean {
   const hasUpper = /[A-Z]/u.test(token);
   const hasDigit = /[0-9]/u.test(token);
   return (hasDigit && (hasLower || hasUpper)) || (hasLower && hasUpper);
+}
+
+export function redactProvisioningSecrets(value: string): string {
+  return value
+    .replace(new RegExp(SENSITIVE_RULE_VALUE_RE.source, "giu"), "[redacted]")
+    .replace(BASIC_AUTH_INLINE_RE, (match: string, token: string) =>
+      isEncodedBasicCredential(token) ||
+      (token.length >= 16 && isLikelyOpaqueBasicToken(token))
+        ? match.replace(/basic[ \t]+.+$/iu, "[redacted]")
+        : match,
+    );
 }
 
 function containsBasicAuthSecret(trimmed: string): boolean {

@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 )
 
 // TestWebSiteAuthorizationFlowAndReceipts verifies the full PR 4 TeamHub
@@ -194,5 +196,106 @@ func TestWebSiteAuthorizationFlowAndReceipts(t *testing.T) {
 	decode(t, body, &checkResp)
 	if checkResp.Authorized {
 		t.Fatalf("expected authorized=false after revoke, got %+v", checkResp)
+	}
+	status, body = postAgentInRoom(t, env, issued.AccessToken, roomID, "/api/agent/v1/web/site-receipts", map[string]any{
+		"site_domain": "github.com", "run_id": "run_site_receipt_1",
+	})
+	if status != http.StatusForbidden || countRows(t, env, "SELECT count(*) FROM web_site_access_receipts WHERE message_id=$1 AND page_count=3", receipt1.MessageID) != 1 {
+		t.Fatalf("revoked grant allowed receipt update: %d %s", status, body)
+	}
+
+}
+
+func TestWebSiteAuthorizationInputAndReceiptScope(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, _, issued, room := newAgentCLIIdentity(t)
+	post := func(route string, payload map[string]any, want int, errorCode string) {
+		t.Helper()
+		code, body := postAgentInRoom(t, env, issued.AccessToken, room, "/api/agent/v1/web/"+route, payload)
+		if code != want || !strings.Contains(string(body), `"code":"`+errorCode+`"`) {
+			t.Fatalf("%s %q: %d %s", route, payload, code, body)
+		}
+	}
+	for _, raw := range []string{
+		"example.com", "http://127.1:8080/admin", "http://0177.0.0.1", "http://0x7f000001", "https://metadata.goog",
+		"https://g\u0456thub.com", "https://example.com:99999", "https://github.com/\x00",
+	} {
+		post("site-authorizations/check", map[string]any{"url": raw, "request_if_missing": true}, http.StatusBadRequest, "invalid_input")
+	}
+	if countRows(t, env, "SELECT count(*) FROM decisions WHERE kind='web_site_auth'") != 0 {
+		t.Fatal("invalid site requests posted a decision")
+	}
+	for _, field := range []string{"run_id", "site_domain", "url"} {
+		for _, control := range []string{"\x00", "\n", "\u0085"} {
+			payload := map[string]any{"site_domain": "github.com", "url": "https://github.com", "run_id": "run_receipt"}
+			payload[field] = payload[field].(string) + control
+			post("site-receipts", payload, http.StatusBadRequest, "invalid_request")
+		}
+	}
+	post("site-receipts", map[string]any{"site_domain": "github.com", "url": "https://gitlab.com"}, http.StatusBadRequest, "invalid_request")
+	if _, err := env.pool.Exec(t.Context(), `INSERT INTO web_site_authorizations
+ (id,tenant_id,human_actor_id,agent_actor_id,site_domain,scope,status,expires_at) VALUES
+ ('expired', 'tenant_acme','actor_acme_alice','actor_acme_official','github.com','once','active',now()-interval '1 second'),
+ ('other_human','tenant_acme','actor_acme_bob','actor_acme_official','github.com','always','active',NULL),
+ ('other_agent','tenant_acme','actor_acme_alice','actor_other','github.com','always','active',NULL),
+ ('other_tenant','tenant_other','actor_acme_alice','actor_acme_official','github.com','always','active',NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, domain := range []string{"github.com", "never-authorized.example.com"} {
+		post("site-receipts", map[string]any{"site_domain": domain}, http.StatusForbidden, "forbidden")
+	}
+	if countRows(t, env, "SELECT count(*) FROM web_site_access_receipts") != 0 {
+		t.Fatal("invalid or ungranted receipt was persisted")
+	}
+}
+
+func TestWebSearchRestrictedRoomRuns(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	const signingKey = "0123456789abcdef0123456789abcdef"
+	env, _, issued, room := newAgentCLIIdentity(t, withConfig(func(c *config.Config) { c.SigningKey = signingKey }))
+	if _, err := env.pool.Exec(t.Context(), `INSERT INTO web_site_authorizations
+ (id,tenant_id,human_actor_id,agent_actor_id,site_domain,scope,status)
+ VALUES ('grant', 'tenant_acme','actor_acme_alice','actor_acme_official','github.com','always','active')`); err != nil {
+		t.Fatal(err)
+	}
+	forEachRestrictedRoomRun(t, env, signingKey, room, func(caller, token string) {
+		for _, tc := range []struct {
+			name, route string
+			payload     map[string]any
+		}{
+			{"grant", "site-authorizations/check", map[string]any{"url": "https://github.com", "request_if_missing": false}},
+			{"card", "site-authorizations/check", map[string]any{"url": "https://example.com", "request_if_missing": true}},
+			{"receipt", "site-receipts", map[string]any{"site_domain": "github.com", "pages_increment": 5}},
+			{"notice", "search-notices", map[string]any{"kind": "setup_tip"}},
+			{"config_read", "local-search/config", map[string]any{}},
+			{"config_write", "local-search/config", map[string]any{"enabled": false}},
+		} {
+			t.Run(caller+"/"+tc.name, func(t *testing.T) {
+				code, body := doAgentHTTP(t, env, http.MethodPost, "/api/agent/v1/web/"+tc.route, token, nil, tc.payload)
+				if code != http.StatusForbidden {
+					t.Fatalf("%s: %d %s", tc.route, code, body)
+				}
+			})
+		}
+		if caller == "ExternalNonOwner" {
+			for route, payload := range map[string]map[string]any{
+				"backends/query": {"include_quota": false},
+				"search":         {"query": "example"},
+			} {
+				code, body := doAgentHTTP(t, env, http.MethodPost, "/api/agent/v1/web/"+route, token, nil, payload)
+				if (route == "backends/query" && code != http.StatusOK) || (route == "search" && code != http.StatusServiceUnavailable) ||
+					strings.Contains(string(body), `"local_search"`) || strings.Contains(string(body), `"tip_posted"`) {
+					t.Fatalf("unexpected restricted %s response: %d %s", route, code, body)
+				}
+			}
+		}
+	})
+	if countRows(t, env, "SELECT count(*) FROM decisions WHERE kind IN ('web_site_auth','search_key')") != 0 ||
+		countRows(t, env, "SELECT count(*) FROM web_site_access_receipts") != 0 {
+		t.Fatal("restricted runs left a card or receipt")
+	}
+	code, body := postAgentInRoom(t, env, issued.AccessToken, room, "/api/agent/v1/web/search-notices", map[string]any{"kind": "setup_tip"})
+	if code != http.StatusOK || !strings.Contains(string(body), `"posted":true`) {
+		t.Fatalf("owner notice throttled by restricted run: %d %s", code, body)
 	}
 }

@@ -503,13 +503,14 @@ var actionPolicyTable = map[string]ActionPolicy{
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
 	},
-	"web_search": {
-		Tier:                    ActionTierLegacy,
-		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
-		ExternalNonOwnerAllowed: true,
-		GeneralAgentAllowed:     true,
-	},
+	// Only ordinary web search is available to external non-owners and sweeps.
+	"web_search":                     {Tier: ActionTierLegacy, ReadOnlySweepAllowed: true, TaskContextAllowed: true, ExternalNonOwnerAllowed: true, GeneralAgentAllowed: true},
+	"check_web_site_authorization":   {Tier: ActionTierA, TaskContextAllowed: true, GeneralAgentAllowed: true},
+	"read_web_local_search":          {Tier: ActionTierA, TaskContextAllowed: true, GeneralAgentAllowed: true},
+	"request_web_site_authorization": {Tier: ActionTierLegacy, TaskContextAllowed: true, GeneralAgentAllowed: true, Stage1SensitiveWrite: true},
+	"record_web_site_receipt":        {Tier: ActionTierLegacy, TaskContextAllowed: true, GeneralAgentAllowed: true, Stage1SensitiveWrite: true},
+	"record_web_search_notice":       {Tier: ActionTierLegacy, TaskContextAllowed: true, GeneralAgentAllowed: true, Stage1SensitiveWrite: true},
+	"update_web_local_search":        {Tier: ActionTierLegacy, GeneralAgentAllowed: true, Stage1SensitiveWrite: true},
 	"list_mcp_servers": {
 		Tier:                    ActionTierLegacy,
 		ReadOnlySweepAllowed:    true,

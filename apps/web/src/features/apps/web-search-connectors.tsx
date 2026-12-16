@@ -33,7 +33,6 @@ import { WebSearchKeysUnavailable } from "@/features/web-search/web-search-keys-
 import { webSearchBackendLogo } from "@/features/web-search/web-search-logos";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, type Translation } from "@/i18n/language";
-import type { Message } from "@/i18n/messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { formatUpdatedAt } from "@/lib/date-format";
 import { cn } from "@/lib/cn";
@@ -42,6 +41,10 @@ import { webSearchBackendFreeTier } from "@/features/web-search/web-search-backe
 import { WEB_SEARCH_FILTER } from "./app-groups";
 import { AppLogo } from "./app-logo";
 import { connectorMessages as m } from "./connectors.messages";
+import {
+  searchSourceLabel,
+  searchSources,
+} from "./web-search-connectors.labels";
 
 /**
  * The web search backends as Connectors cards. They need no Composio key:
@@ -65,8 +68,11 @@ export function WebSearchSection({
   const t = useT();
   const [openID, setOpenID] = useState<string | null>(null);
   const safeBackends = Array.isArray(backends)
-    ? backends.filter((backend): backend is ShownWebSearchBackend =>
-        Boolean(backend),
+    ? backends.filter(
+        (backend): backend is ShownWebSearchBackend =>
+          backend != null &&
+          typeof backend === "object" &&
+          typeof backend.id === "string",
       )
     : [];
   const opened = safeBackends.find((backend) => backend.id === openID);
@@ -118,7 +124,7 @@ export function WebSearchSection({
             </p>
           )}
           <LocalSearchSettingsSection
-            config={list.data.local_search}
+            config={list.data?.local_search}
             tenantId={tenantId}
           />
           <AuthorizedSitesSection />
@@ -444,6 +450,7 @@ function AuthorizedSitesSection() {
       teamHubData(client.api.GET("/v0/web-search/site-authorizations")),
     queryKey: webSiteAuthorizationsQueryKey,
   });
+  const revokeInFlightRef = useRef(false);
   const revoke = useMutation({
     mutationFn: (grantId: string) =>
       teamHubDone(
@@ -455,11 +462,25 @@ function AuthorizedSitesSection() {
       queryClient.invalidateQueries({
         queryKey: webSiteAuthorizationsQueryKey,
       }),
+    onSettled: () => {
+      revokeInFlightRef.current = false;
+    },
   });
-  const items: readonly TeamHubWebSiteAuthorization[] = query.data?.items ?? [];
+  const items: readonly TeamHubWebSiteAuthorization[] = Array.isArray(
+    query.data?.items,
+  )
+    ? query.data.items.filter(
+        (grant) =>
+          grant != null &&
+          typeof grant === "object" &&
+          typeof grant.id === "string" &&
+          typeof grant.site_domain === "string" &&
+          typeof grant.agent_actor_id === "string",
+      )
+    : [];
 
   return (
-    <div className="mt-3 flex flex-col gap-2 rounded-xl border border-border/70 bg-muted/20 px-4 py-3">
+    <div className="mt-3 flex min-w-0 flex-col gap-2 rounded-xl border border-border/70 bg-muted/20 px-4 py-3">
       <div>
         <p className="text-sm font-medium text-foreground">
           {t(m.authorizedSitesHeading)}
@@ -479,14 +500,20 @@ function AuthorizedSitesSection() {
       ) : (
         <ul className="divide-y divide-border/50">
           {items.map((grant) => {
-            const agentLabel = grant.agent_display_name || grant.agent_actor_id;
+            const agentLabel =
+              (typeof grant.agent_display_name === "string" &&
+                grant.agent_display_name) ||
+              grant.agent_actor_id;
             return (
               <li
                 className="flex items-center justify-between gap-3 py-2 first:pt-1 last:pb-0"
                 key={grant.id}
               >
                 <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-foreground">
+                  <p
+                    className="truncate text-sm font-medium text-foreground"
+                    title={grant.site_domain}
+                  >
                     {grant.site_domain}
                   </p>
                   <p className="truncate text-xs text-muted-foreground">
@@ -505,7 +532,11 @@ function AuthorizedSitesSection() {
                   })}
                   data-voice-risk="confirm"
                   disabled={revoke.isPending}
-                  onClick={() => revoke.mutate(grant.id)}
+                  onClick={() => {
+                    if (revokeInFlightRef.current) return;
+                    revokeInFlightRef.current = true;
+                    revoke.mutate(grant.id);
+                  }}
                   size="compact"
                   tone="subtle"
                 >
@@ -525,21 +556,6 @@ function AuthorizedSitesSection() {
   );
 }
 
-const LOCAL_ENGINE_LABELS: Record<TeamHubWebLocalSearchEngine, Message> = {
-  google: m.localSearchEngineGoogle,
-  bing: m.localSearchEngineBing,
-  baidu: m.localSearchEngineBaidu,
-  brave_web: m.localSearchEngineBraveWeb,
-  sogou: m.localSearchEngineSogou,
-  yahoo: m.localSearchEngineYahoo,
-  yandex: m.localSearchEngineYandex,
-};
-
-const FREE_SOURCE_LABELS: Record<TeamHubWebFreeSearchSource, Message> = {
-  duckduckgo: m.localSearchFreeDuckDuckGo,
-  you: m.localSearchFreeYou,
-};
-
 const DEFAULT_LOCAL_SEARCH_CONFIG: TeamHubWebLocalSearchConfig = {
   enabled: true,
   sources: ["google", "bing", "baidu"],
@@ -558,6 +574,16 @@ const DEFAULT_LOCAL_SEARCH_CONFIG: TeamHubWebLocalSearchConfig = {
   max_engines: 7,
 };
 
+function normalizeLocalSearch(config: TeamHubWebLocalSearchConfig) {
+  return {
+    ...config,
+    sources: searchSources(config.sources),
+    available_engines: searchSources(config.available_engines),
+    free_sources: searchSources(config.free_sources),
+    available_free_sources: searchSources(config.available_free_sources),
+  };
+}
+
 function LocalSearchSettingsSection({
   config,
   tenantId,
@@ -569,29 +595,30 @@ function LocalSearchSettingsSection({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const [expanded, setExpanded] = useState(false);
-  const inFlightCountRef = useRef(0);
+  const inFlight = useRef(new Set<string>());
+  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const baselineRef = useRef<TeamHubWebSearchBackendList | undefined>(
     undefined,
   );
   const queryKey = webSearchBackendsQueryOptions(client, tenantId).queryKey;
-  const current = config ?? DEFAULT_LOCAL_SEARCH_CONFIG;
+  const current = normalizeLocalSearch(config ?? DEFAULT_LOCAL_SEARCH_CONFIG);
 
   const update = useMutation({
     scope: { id: `web-local-search:${tenantId ?? ""}` },
-    mutationFn: (body: TeamHubUpdateWebLocalSearchConfigRequest) =>
+    mutationFn: ({
+      body,
+    }: {
+      key: string;
+      body: TeamHubUpdateWebLocalSearchConfigRequest;
+    }) =>
       teamHubData(
         client.api.PUT("/v0/web-search/local-search", {
           body,
           ...(tenantId ? { params: { query: { tenant_id: tenantId } } } : {}),
         }),
       ),
-    onMutate: (body) => {
+    onMutate: ({ body }) => {
       void queryClient.cancelQueries({ queryKey });
-      if (inFlightCountRef.current === 0) {
-        baselineRef.current =
-          queryClient.getQueryData<TeamHubWebSearchBackendList>(queryKey);
-      }
-      inFlightCountRef.current += 1;
       queryClient.setQueryData<TeamHubWebSearchBackendList>(queryKey, (old) => {
         if (!old) return old;
         const base = old.local_search ?? DEFAULT_LOCAL_SEARCH_CONFIG;
@@ -616,25 +643,37 @@ function LocalSearchSettingsSection({
       void queryClient.invalidateQueries({ queryKey });
     },
     onSuccess: (updated) => {
-      if (inFlightCountRef.current <= 1) {
+      if (inFlight.current.size <= 1) {
         queryClient.setQueryData<TeamHubWebSearchBackendList>(
           queryKey,
           (old) => (old ? { ...old, local_search: updated } : old),
         );
       }
     },
-    onSettled: () => {
-      inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
-      if (inFlightCountRef.current === 0) {
+    onSettled: (_data, _error, { key }) => {
+      inFlight.current.delete(key);
+      setPending(new Set(inFlight.current));
+      if (inFlight.current.size === 0) {
         baselineRef.current = undefined;
       }
     },
   });
 
+  function submit(key: string, body: TeamHubUpdateWebLocalSearchConfigRequest) {
+    if (inFlight.current.has(key)) return;
+    if (inFlight.current.size === 0) {
+      baselineRef.current =
+        queryClient.getQueryData<TeamHubWebSearchBackendList>(queryKey);
+    }
+    inFlight.current.add(key);
+    setPending(new Set(inFlight.current));
+    update.mutate({ key, body });
+  }
+
   function latestLocalSearch(): TeamHubWebLocalSearchConfig {
-    return (
+    return normalizeLocalSearch(
       queryClient.getQueryData<TeamHubWebSearchBackendList>(queryKey)
-        ?.local_search ?? current
+        ?.local_search ?? current,
     );
   }
 
@@ -643,13 +682,13 @@ function LocalSearchSettingsSection({
     const selected = latest.sources.includes(engine);
     if (selected) {
       if (latest.sources.length <= 1) return;
-      update.mutate({
+      submit(engine, {
         enabled: true,
         sources: latest.sources.filter((item) => item !== engine),
       });
       return;
     }
-    update.mutate({ enabled: true, sources: [...latest.sources, engine] });
+    submit(engine, { enabled: true, sources: [...latest.sources, engine] });
   }
 
   function toggleFreeSource(source: TeamHubWebFreeSearchSource) {
@@ -658,7 +697,7 @@ function LocalSearchSettingsSection({
     const next = selected
       ? latest.free_sources.filter((item) => item !== source)
       : [...latest.free_sources, source];
-    update.mutate({ enabled: true, free_sources: next });
+    submit(source, { enabled: true, free_sources: next });
   }
 
   const isDisabled = !current.enabled;
@@ -696,8 +735,8 @@ function LocalSearchSettingsSection({
             {t(m.localSearchDisabledNotice)}
           </p>
           <Button
-            loading={update.isPending}
-            onClick={() => update.mutate({ enabled: true })}
+            loading={pending.has("enable")}
+            onClick={() => submit("enable", { enabled: true })}
             size="compact"
             tone="secondary"
           >
@@ -720,7 +759,6 @@ function LocalSearchSettingsSection({
               {current.available_engines.map((engine) => {
                 const selected = current.sources.includes(engine);
                 const atMin = selected && current.sources.length <= 1;
-                const label = LOCAL_ENGINE_LABELS[engine];
                 return (
                   <button
                     aria-pressed={selected}
@@ -730,12 +768,12 @@ function LocalSearchSettingsSection({
                         ? "border-foreground bg-foreground text-background"
                         : "border-border bg-background text-muted-foreground hover:border-foreground/40 hover:text-foreground",
                     )}
-                    disabled={atMin}
+                    disabled={atMin || pending.has(engine)}
                     key={engine}
                     onClick={() => toggleEngine(engine)}
                     type="button"
                   >
-                    {label ? t(label) : engine}
+                    {searchSourceLabel(engine, t)}
                   </button>
                 );
               })}
@@ -753,7 +791,6 @@ function LocalSearchSettingsSection({
             >
               {current.available_free_sources.map((source) => {
                 const selected = current.free_sources.includes(source);
-                const label = FREE_SOURCE_LABELS[source];
                 return (
                   <button
                     aria-pressed={selected}
@@ -763,11 +800,12 @@ function LocalSearchSettingsSection({
                         ? "border-foreground bg-foreground text-background"
                         : "border-border bg-background text-muted-foreground hover:border-foreground/40 hover:text-foreground",
                     )}
+                    disabled={pending.has(source)}
                     key={source}
                     onClick={() => toggleFreeSource(source)}
                     type="button"
                   >
-                    {label ? t(label) : source}
+                    {searchSourceLabel(source, t)}
                   </button>
                 );
               })}
@@ -777,7 +815,7 @@ function LocalSearchSettingsSection({
       ) : null}
 
       {update.error ? (
-        <p className="mt-3 text-xs text-app-danger" role="alert">
+        <p className="mt-3 px-4 pb-3 text-xs text-app-danger" role="alert">
           {update.error.message}
         </p>
       ) : null}

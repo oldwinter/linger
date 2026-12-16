@@ -540,6 +540,27 @@ describe("ReadOnlyBlockNoteDocument", () => {
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
   });
 
+  it("renders ambiguous network paths as text even with a custom Wiki resolver", () => {
+    render(
+      <ReadOnlyBlockNoteDocument
+        ariaLabel="Wiki"
+        markdown={
+          "[Mixed](/\\example.com/a.md) [Network](//example.com/a.md) [Rewritten](./a.md) [Safe](./b.md)"
+        }
+        presentation="knowledge"
+        resolveLink={(ref) => (ref === "./a.md" ? "/\\example.com/a.md" : ref)}
+      />,
+    );
+    for (const name of ["Mixed", "Network", "Rewritten"]) {
+      expect(screen.queryByRole("link", { name })).toBeNull();
+      expect(screen.getByText(new RegExp(name))).toBeVisible();
+    }
+    expect(screen.getByRole("link", { name: "Safe" })).toHaveAttribute(
+      "href",
+      "./b.md",
+    );
+  });
+
   it("loads only relative images inside the Room preview snapshot", () => {
     render(
       <ReadOnlyBlockNoteDocument
