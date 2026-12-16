@@ -242,11 +242,6 @@ func Text(input string) string {
 				continue
 			}
 		}
-		// Keep the unified diff marker outside the next word or key block.
-		if (i == 0 || input[i-1] == '\n') && (input[i] == '-' || input[i] == '+') {
-			i++
-			continue
-		}
 		// Keep indented, hunk-header, and combined-diff markers outside the next word.
 		if input[i] == '-' || input[i] == '+' {
 			i++
