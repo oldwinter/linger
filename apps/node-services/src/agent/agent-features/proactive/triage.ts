@@ -40,7 +40,7 @@ export const PROACTIVE_TRIAGE_SCHEMA: Readonly<Record<string, unknown>> =
   Object.freeze({
     type: "object",
     additionalProperties: false,
-    required: ["action", "reason"],
+    required: ["action", "reason", "tracking_title", "summary"],
     properties: {
       action: {
         type: "string",
@@ -51,16 +51,8 @@ export const PROACTIVE_TRIAGE_SCHEMA: Readonly<Record<string, unknown>> =
         minLength: 1,
         maxLength: MAX_REASON_CHARS,
       },
-      tracking_title: {
-        type: "string",
-        minLength: 1,
-        maxLength: MAX_TRACKING_TITLE_CHARS,
-      },
-      summary: {
-        type: "string",
-        minLength: 1,
-        maxLength: MAX_SUMMARY_CHARS,
-      },
+      tracking_title: { type: ["string", "null"] },
+      summary: { type: ["string", "null"] },
     },
   });
 
@@ -73,6 +65,7 @@ const COMPACT_WINDOW_TRIAGE_INSTRUCTIONS = [
   '- "track": a concrete future follow-up, reminder, commitment, or waiting question that does NOT require telling the user now; include a concise "tracking_title" (<= 200 chars).',
   '- "wake": urgent/imminent conflict or deadline, something the user must be told now, multiple complex tracking updates/routines, or a shadow rule divergence that requires the main session; include a compact "summary" of what matters.',
   'Always provide a concise machine-readable "reason" (<= 240 chars).',
+  'Always include "tracking_title" and "summary". Set each to null when it does not apply.',
 ].join("\n");
 
 function clipText(value: string, maxChars: number): string {

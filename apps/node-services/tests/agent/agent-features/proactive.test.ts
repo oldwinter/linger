@@ -269,6 +269,61 @@ describe("proactive reviewRoom", () => {
     );
   });
 
+  it("requires every property and forbids extra keys throughout the strict triage schema", () => {
+    function checkSchema(value: unknown) {
+      if (!value || typeof value !== "object") return;
+      if ("type" in value && value.type === "object") {
+        expect(value).toHaveProperty("additionalProperties", false);
+        expect(value).toHaveProperty("properties");
+        const { properties, required } = value as Record<string, unknown>;
+        expect(required).toEqual(
+          expect.arrayContaining(Object.keys(properties as object)),
+        );
+      }
+      Object.values(value).forEach(checkSchema);
+    }
+    checkSchema(PROACTIVE_TRIAGE_SCHEMA);
+    expect(PROACTIVE_TRIAGE_SCHEMA.properties).toMatchObject({
+      tracking_title: { type: ["string", "null"] },
+      summary: { type: ["string", "null"] },
+    });
+  });
+
+  it.each([null, "", "  "])("omits unused triage fields set to %j", (value) => {
+    const decision = { action: "NO_REPLY", reason: "routine_chat" };
+    expect(
+      parseProactiveTriageDecision({
+        ...decision,
+        tracking_title: value,
+        summary: value,
+      }),
+    ).toStrictEqual(parseProactiveTriageDecision(decision));
+  });
+
+  it("trims and bounds populated triage fields", () => {
+    expect(
+      parseProactiveTriageDecision({
+        action: "track",
+        reason: " follow_up ",
+        tracking_title: " Review the release ",
+        summary: " Check the deployment ",
+      }),
+    ).toStrictEqual({
+      action: "track",
+      reason: "follow_up",
+      trackingTitle: "Review the release",
+      summary: "Check the deployment",
+    });
+    const long = parseProactiveTriageDecision({
+      action: "wake",
+      reason: "urgent",
+      tracking_title: "x".repeat(201),
+      summary: "x".repeat(1001),
+    });
+    expect(long.trackingTitle).toHaveLength(200);
+    expect(long.summary).toHaveLength(1000);
+  });
+
   it("routes Stage-1 triage calls through kind=triage / workloadKind=triage with strict JSON schema", async () => {
     const call = vi.fn(async () => ({
       output: { action: "NO_REPLY", reason: "routine_chat" },
