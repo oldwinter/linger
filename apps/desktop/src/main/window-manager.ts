@@ -1245,9 +1245,9 @@ export class WindowManagerModule implements Module {
     this.#loadLocal("updating", "1");
   }
 
-  // Shows the minimal centered updating view on `app://offline/?updating=1`
-  // and pushes subsequent stage updates in-place without reloading the page.
+  // Shows `app://offline/?updating=1` and pushes subsequent progress in-place.
   showUpdatingProgress(progress: UpdatingProgressState): void {
+    if (this.deferBackendNavigation) return;
     const normalized: UpdatingProgressState = {
       title: progress.title,
       detail: progress.detail,

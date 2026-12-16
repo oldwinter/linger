@@ -1,10 +1,14 @@
-import { lstat, mkdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { components } from "@linger/wire-contracts/teamhub-agent-api/types";
 import type { CommandDefinition } from "./command-definition.js";
 import { assertPositionals, option } from "./command-input.js";
 import { displayText } from "./display-text.js";
 import { CliError } from "./errors.js";
+import {
+  assertOutputSegments,
+  assertPublicDirectory,
+} from "./files/protected-output.js";
 import { teamHubData } from "./http-client.js";
 import { invalidFlag, usageError } from "./input-issues.js";
 import {
@@ -331,7 +335,11 @@ const wikiSyncCommand: CommandDefinition = {
     return { input };
   },
   execute: async (input, context) => {
-    const vaultDir = resolvePathArg(context.cwd, "--dir", String(input.dir));
+    const rawDir = String(input.dir);
+    const vaultDir = resolvePathArg(context.cwd, "--dir", rawDir);
+    await assertPublicDirectory(rawDir, context.cwd, {
+      rejectSymlinkAncestors: true,
+    });
     const mode = (input.mode as SyncMode | undefined) ?? "bidirectional";
     const dryRun = input.dry_run === true;
     const force = input.force === true;
@@ -429,7 +437,10 @@ const wikiSyncCommand: CommandDefinition = {
         );
         if (!dryRun) {
           const target = resolveSafeVaultPath(vaultDir, pageKey);
-          await writeFileAtomic(target, rendered);
+          await writeFileAtomic(target, rendered, {
+            rootDir: vaultDir,
+            cwd: context.cwd,
+          });
         }
         exported.push(pageKey);
         nextPages[pageKey] = {
@@ -562,7 +573,10 @@ const wikiSyncCommand: CommandDefinition = {
     }
 
     if (!dryRun && (mode === "export" || mode === "bidirectional")) {
-      await mkdir(vaultDir, { recursive: true });
+      await assertPublicDirectory(rawDir, context.cwd, {
+        rejectSymlinkAncestors: true,
+        create: true,
+      });
       const manifest: VaultManifest = {
         schema_version: VAULT_MANIFEST_SCHEMA_VERSION,
         wiki_revision_id: remoteResp.wiki_revision_id,
@@ -570,7 +584,7 @@ const wikiSyncCommand: CommandDefinition = {
         updated_at: nowIso,
         pages: nextPages,
       };
-      await writeVaultManifest(vaultDir, manifest);
+      await writeVaultManifest(vaultDir, manifest, { cwd: context.cwd });
     }
 
     return {
@@ -749,11 +763,10 @@ const wikiExportGardenCommand: CommandDefinition = {
     return { input };
   },
   execute: async (input, context) => {
-    const outputPath = resolvePathArg(
-      context.cwd,
-      "--output",
-      String(input.output),
-    );
+    const rawOutput = String(input.output);
+    assertOutputSegments(rawOutput);
+    const outputPath = resolvePathArg(context.cwd, "--output", rawOutput);
+    assertOutputSegments(outputPath);
     const bundleFormat =
       (input.bundle as GardenBundleFormat | undefined) ?? "markdown";
     const dryRun = input.dry_run === true;
@@ -811,25 +824,9 @@ const wikiExportGardenCommand: CommandDefinition = {
 
       const filesWritten: string[] = [];
       if (!dryRun && built.files.length > 0) {
-        try {
-          const info = await lstat(outputPath);
-          if (info.isSymbolicLink()) {
-            throw new CliError(
-              "invalid_input",
-              `Refusing to write through symbolic link directory: ${outputPath}.`,
-            );
-          }
-          if (info.isFile()) {
-            throw new CliError(
-              "invalid_input",
-              `Destination must be a directory for --bundle ${bundleFormat}: ${outputPath}.`,
-            );
-          }
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
-            throw error;
-          }
-        }
+        await assertPublicDirectory(rawOutput, context.cwd, {
+          rejectSymlinkAncestors: true,
+        });
         // Validate every destination path before writing the first file.
         const resolvedWrites = built.files.map((file) => ({
           destPath: resolveSafeBundleFilePath(outputPath, file.relativePath),
@@ -841,6 +838,7 @@ const wikiExportGardenCommand: CommandDefinition = {
             item.destPath,
             item.content,
             force,
+            context.cwd,
           );
           filesWritten.push(item.destPath);
         }
@@ -870,26 +868,12 @@ const wikiExportGardenCommand: CommandDefinition = {
     // Standard "markdown" export (single file or flat directory) with O_NOFOLLOW protection.
     const writeAsSingleFile =
       data.pages.length === 1 && outputPath.toLowerCase().endsWith(".md");
-    if (!writeAsSingleFile && data.pages.length > 0 && !dryRun) {
-      try {
-        const info = await lstat(outputPath);
-        if (info.isSymbolicLink()) {
-          throw new CliError(
-            "invalid_input",
-            `Refusing to write through symbolic link directory: ${outputPath}.`,
-          );
-        }
-        if (info.isFile()) {
-          throw new CliError(
-            "invalid_input",
-            `Destination must be a directory when exporting ${data.pages.length} pages: ${outputPath}.`,
-          );
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") {
-          throw error;
-        }
-      }
+    if (data.pages.length > 0 && !dryRun) {
+      await assertPublicDirectory(
+        writeAsSingleFile ? path.dirname(outputPath) : rawOutput,
+        context.cwd,
+        { rejectSymlinkAncestors: true },
+      );
     }
 
     const emitted: Json[] = [];
@@ -913,6 +897,7 @@ const wikiExportGardenCommand: CommandDefinition = {
           destPath,
           page.sanitized_markdown,
           force,
+          context.cwd,
         );
         filesWritten.push(destPath);
       }
