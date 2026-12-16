@@ -691,11 +691,11 @@ describe("CompanionGateway pair rate-limit bucket pruning [b43871516]", () => {
                 hostId: "host_rate",
                 getHostName: () => "RateHost",
                 desktopVersion: "1.0.0",
-                hostname: "localhost",
+                hostname: "rate-host.local",
                 getAddresses: () => ({
-                  lan: ["127.0.0.1"],
+                  lan: ["192.168.1.25"],
                   tailscale: [],
-                  allIps: ["127.0.0.1", "::1"],
+                  allIps: ["127.0.0.1", "::1", "192.168.1.25"],
                 }),
                 getTeamHubBaseUrl: () => undefined,
                 getDocumentRuntimeUrl: () => undefined,
@@ -734,8 +734,9 @@ describe("CompanionGateway pair rate-limit bucket pruning [b43871516]", () => {
                   model.set(ev.ip, currentBucket);
                 }
 
+                // Remote peers must address the LAN interface to reach the limiter.
                 const req = makeFakeIncomingMessage(
-                  { host: "127.0.0.1:19999", "content-length": "2" },
+                  { host: "192.168.1.25:19999", "content-length": "2" },
                   ev.ip,
                 );
                 let statusCode = 0;
