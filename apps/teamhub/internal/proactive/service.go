@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -18,6 +19,12 @@ import (
 // Owner is the one Human every call is scoped to.
 type Owner struct {
 	TenantID, ActorID string
+}
+
+// AllowsOwnerAction checks the represented Human boundary after action authorization.
+// External conversations can resolve an owner but cannot exercise their mandates.
+func AllowsOwnerAction(auth agentauth.Authorization) bool {
+	return auth.Principal != nil && auth.UserArtifactOwnerActorID != "" && !auth.ExternalAttribution.ExternalNonOwner
 }
 
 // GuidelineSource returns a Human's current reminder guideline.

@@ -946,7 +946,8 @@ func (s *Service) runSingleBackend(ctx context.Context, ring keyring, b Backend,
 	guardTarget := outboundguard.WebSearchTargetPrefix + string(b)
 	if request.Command == CommandOpen && strings.TrimSpace(request.URL) != "" {
 		if norm := outboundguard.NormalizeTarget(request.URL); norm != "" {
-			guardTarget = norm
+			// Keep independent host buckets under the same Retry-After policy as search.
+			guardTarget = outboundguard.WebSearchTargetPrefix + "open:" + norm
 		}
 	}
 	guardTenantID := strings.TrimSpace(request.TenantID)

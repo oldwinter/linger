@@ -303,6 +303,9 @@ func webSearchFailureStatus(failure *websearch.Failure) (api.AgentApiErrorCode, 
 
 func webSearchFailureMessage(failure *websearch.Failure) string {
 	name := websearch.DisplayName(failure.Backend)
+	if name == "" {
+		name = "Web search"
+	}
 	switch failure.Code {
 	case websearch.CodeQuotaExhausted:
 		return fmt.Sprintf("The %s account has no credit or quota left. Try another ready backend, or tell the user.", name)

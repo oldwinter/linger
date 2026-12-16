@@ -29,7 +29,7 @@ const (
 	hourWindow              = time.Hour
 )
 
-// WebSearchTargetPrefix identifies shared search providers. The individual
+// WebSearchTargetPrefix identifies search providers and per-host web opens. The individual
 // caller gets Retry-After even before the entire tenant reaches its threshold.
 const WebSearchTargetPrefix = "service:websearch:"
 

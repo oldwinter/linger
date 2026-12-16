@@ -306,7 +306,7 @@ func (s *Service) ListSubscriptionsForAgent(
 	if err != nil {
 		return nil, err
 	}
-	if auth.Principal == nil || auth.UserArtifactOwnerActorID == "" {
+	if !AllowsOwnerAction(auth) {
 		return nil, agentauth.ErrForbidden
 	}
 	queries := store.New(s.pool)
@@ -363,7 +363,7 @@ func (s *Service) DropSubscriptionForAgent(
 	if err != nil {
 		return DropSubscriptionResult{}, err
 	}
-	if auth.Principal == nil || auth.UserArtifactOwnerActorID == "" {
+	if !AllowsOwnerAction(auth) {
 		return DropSubscriptionResult{}, agentauth.ErrForbidden
 	}
 	queries := store.New(tx)

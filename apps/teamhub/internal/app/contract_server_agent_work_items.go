@@ -75,6 +75,10 @@ func (a *App) listAgentCliWorkItems(c *gin.Context) {
 	if !a.decodeAgentRequest(c, &req) {
 		return
 	}
+	if req.Cursor != nil && invalidWorkItemCursor(*req.Cursor) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Invalid Work Item cursor")
+		return
+	}
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, "work_item_list")
 	if a.writeAgentAuthError(c, "list work items", err) {
 		return

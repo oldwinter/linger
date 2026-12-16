@@ -2,9 +2,11 @@ package app
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -136,4 +138,70 @@ func TestRejectURLNULMiddlewareAndRoomDeleteNUL(t *testing.T) {
 			t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+func TestRejectTextNULBeforeDatabaseAccess(t *testing.T) {
+	t.Parallel()
+
+	// No session store, authorizer or database: the real contracts must reject
+	// these inputs before looking up the authenticated user or querying data.
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("request_id", "req_text_nul") })
+	(&App{}).registerContractRoutes(engine)
+	cursor := base64.RawURLEncoding.EncodeToString([]byte(`{"rank":1,"updated_at":"2026-12-01T00:00:00Z","id":"wi_\u0000bad"}`))
+	for _, tc := range []struct {
+		method, target, body string
+	}{
+		{"PUT", "/v0/web-search/backends/tavily/key", `{"api_key":"test","decision_id":"dec_\u0000bad"}`},
+		{"GET", "/v0/tenants/t/work-items?cursor=" + cursor, ""},
+		{"GET", "/v0/rooms/r/work-items?cursor=" + cursor, ""},
+		{"GET", "/v0/work-items/w/comments?cursor=" + cursor, ""},
+		{"GET", "/v0/work-items/w/timeline?cursor=" + cursor, ""},
+		{"POST", "/api/agent/v1/work-items/query", `{"cursor":"` + cursor + `"}`},
+		{"PUT", "/v0/tenants/t/voice-settings", `{"tts_voice":"af_heart\u0000bad"}`},
+		{"PUT", "/v0/tenants/t/me/pocket-notes/today", `{"text":"hello\u0000world"}`},
+		{"POST", "/api/agent/v1/proactive/subscriptions/list", `{"task_id":"wi_\u0000bad"}`},
+		{"POST", "/api/agent/v1/proactive/subscriptions/drop", `{"subscription_id":"tsub_00000000000000000000000000000001","reason":"drop\u0000reason"}`},
+		{"POST", "/v0/work-items/w/subscriptions/tsub_00000000000000000000000000000001/drop", `{"reason":"drop\u0000reason"}`},
+		{"POST", "/api/agent/v1/proactive/shadow-divergences", `{"rule_id":"pr_1","matter":"a\u0000b","shadow_action":"track","taken_action":"notify"}`},
+		{"POST", "/v0/voice-captures/c/questions", `{"question":"a\u0000b"}`},
+		{"GET", "/v0/work-items/w%00bad/comments", ""},
+		{"GET", "/v0/tenants/t/work-items?assignee_actor_id=a%00bad", ""},
+		{"POST", "/api/agent/v1/work-items/query", `{"parent_work_item_id":"wi_\u0000bad"}`},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			want := "INVALID_REQUEST"
+			if strings.HasPrefix(tc.target, "/api/agent/") {
+				want = "invalid_request"
+				req.Header.Set("Authorization", "Bearer th_agent_fixture")
+			}
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			var response struct {
+				Error struct{ Code string } `json:"error"`
+			}
+			if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &response) != nil || response.Error.Code != want {
+				t.Fatalf("want 400 %s, got %d %s", want, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestRejectJSONNULPreservesLiteralEscapes(t *testing.T) {
+	t.Parallel()
+	engine := gin.New()
+	engine.POST("/", (&App{}).rejectJSONNUL(1024), func(c *gin.Context) {
+		var body struct{ Text string }
+		if err := decodeJSON(c, &body); err != nil || body.Text != `literal \u0000` {
+			t.Fatalf("unexpected decoded body %+v, error %v", body, err)
+		}
+		c.Status(http.StatusNoContent)
+	})
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest("POST", "/", strings.NewReader(`{"text":"literal \\u0000"}`)))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("literal escape rejected: %d", rec.Code)
+	}
 }

@@ -101,7 +101,7 @@ func (s *Service) Act(ctx context.Context, contexts agentauth.Authorizer, token 
 	if err != nil {
 		return ActResult{}, err
 	}
-	if auth.Principal == nil || auth.UserArtifactOwnerActorID == "" {
+	if !AllowsOwnerAction(auth) {
 		return ActResult{}, agentauth.ErrForbidden
 	}
 	idempotencyParts := []string{input.RuleID, input.EventSource, input.EventExternalID}

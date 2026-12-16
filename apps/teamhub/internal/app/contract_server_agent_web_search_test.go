@@ -109,3 +109,10 @@ func TestWebSearchSettingsRequireEnterpriseAdminAndPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestWebSearchFailureMessageWithoutBackend(t *testing.T) {
+	message := webSearchFailureMessage(&websearch.Failure{Code: websearch.CodeProviderUnavailable})
+	if !strings.HasPrefix(message, "Web search could not be reached") {
+		t.Fatalf("missing fallback backend name: %q", message)
+	}
+}

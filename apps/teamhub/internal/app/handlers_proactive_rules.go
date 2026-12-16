@@ -181,7 +181,7 @@ func (a *App) writeProactiveRuleBook(c *gin.Context, operation string, book proa
 // where one of its Human's shadow rules would have acted differently.
 func (a *App) recordProactiveShadowDivergence(c *gin.Context) {
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "), "record_shadow_divergence")
-	if err == nil && (auth.Principal == nil || auth.UserArtifactOwnerActorID == "") {
+	if err == nil && !proactive.AllowsOwnerAction(auth) {
 		err = agentauth.ErrForbidden
 	}
 	if a.writeAgentAuthError(c, "authorize shadow divergence", err) {
