@@ -94,7 +94,7 @@ describe("Guard 57 live repository checks (Round 41 security hardening lock)", (
   });
 });
 
-describe("Guard 57 live-source Round 41 regression proofs (26 mutations)", () => {
+describe("Guard 57 live-source Round 41 regression proofs (32 mutations)", () => {
   function loadLive() {
     const out = {};
     for (const rel of Object.values(G57_FILES)) {
@@ -377,6 +377,76 @@ describe("Guard 57 live-source Round 41 regression proofs (26 mutations)", () =>
           s,
           "if (unreleased) return rejectUnreleased(unreleased);",
           "if (unreleased) throw unreleased;",
+        ),
+      "#1361",
+    ],
+    [
+      "G57-1 (#1714) hasSafeWatermarkContext returns true instead of false on style/sheet",
+      G57_FILES.watermarkVerify,
+      (s) =>
+        mustReplace(
+          s,
+          `case "hidden", "style", "inert", "aria-hidden":\n\t\t\t\treturn false`,
+          `case "hidden", "style", "inert", "aria-hidden":\n\t\t\t\treturn true`,
+        ),
+      "#1185",
+    ],
+    [
+      "G57-2 (#1714) protected-output empties !isWithinBase throw and spoofs void O_NOFOLLOW",
+      G57_FILES.protectedOutput,
+      (s) =>
+        mustReplace(
+          mustReplace(
+            s,
+            /if \(!isWithinBase\(rootDir\.canonicalPath, parentDir\.canonicalPath\)\) \{[\s\S]*?\}/,
+            "if (!isWithinBase(rootDir.canonicalPath, parentDir.canonicalPath)) {}",
+          ),
+          "(constants.O_NOFOLLOW ?? 0);",
+          "0;\n  void constants.O_NOFOLLOW;",
+        ),
+      "#1651",
+    ],
+    [
+      "G57-10 (#1714) connector-figma adds unguarded mkdir(rawDir) after assertPublicDirectory",
+      G57_FILES.connectorFigma,
+      (s) =>
+        mustReplace(
+          s,
+          "await mkdir(targetDir.canonicalPath, { mode: 0o700 });",
+          "await mkdir(targetDir.canonicalPath, { mode: 0o700 });\n    await mkdir(String(input.output), { mode: 0o700 });",
+        ),
+      "#1651",
+    ],
+    [
+      "G57-3 (#1714) credential_vault empties !sameVaultOrigin branch body in vaultFillCall",
+      G57_FILES.credentialVault,
+      (s) =>
+        mustReplace(
+          s,
+          /if !sameVaultOrigin\(liveURL, evalURL\) \{\s*return nil, errors\.New\("VAULT_DOMAIN_MISMATCH: active browser page origin changed during target verification"\)\s*\}/,
+          "if !sameVaultOrigin(liveURL, evalURL) {}",
+        ),
+      "#1543",
+    ],
+    [
+      "G57-5 (#1714) reviewer.go reassigns autoReviewForcesAsk = false after declaration",
+      G57_FILES.permReviewer,
+      (s) =>
+        mustReplace(
+          s,
+          "autoReviewForcesAsk := hasAutoReview && autoReviewOutcome.Decision == AutoReviewAsk",
+          "autoReviewForcesAsk := hasAutoReview && autoReviewOutcome.Decision == AutoReviewAsk\n\tautoReviewForcesAsk = false",
+        ),
+      "#1510",
+    ],
+    [
+      "G57-9 (#1714) context-executor resets this.#providerReady = true inside catch",
+      G57_FILES.contextExec,
+      (s) =>
+        mustReplace(
+          s,
+          "new ContextRuntimeCleanupError([error]);\n      failures.push(error);",
+          "new ContextRuntimeCleanupError([error]);\n      this.#providerReady = true;\n      failures.push(error);",
         ),
       "#1361",
     ],

@@ -83,6 +83,9 @@ func (a *App) agentRoutineModelForAuth(
 `,
     [G58_FILES.eventUpgrade]: `package reminder
 func (s *Service) ReportSourceFailure(ctx context.Context, authority agentauth.Authorization, routineID string) (RoutineRun, error) {
+  if authority.ExternalNonOwner {
+    return RoutineRun{}, ErrForbidden
+  }
   if authErr := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, record); authErr != nil {
     return RoutineRun{}, authErr
   }
@@ -385,7 +388,7 @@ func (s *Service) ReportSourceFailure(ctx context.Context, authority agentauth.A
   }
 });
 
-describe("Guard 58 live-source Round 42 zero-debt regression proofs (8 mutations)", () => {
+describe("Guard 58 live-source Round 42 zero-debt regression proofs (15 mutations)", () => {
   function mustReplace(src, needle, replacement) {
     const next = src.replace(needle, replacement);
     assert.notEqual(next, src, `expected needle to match: ${needle}`);
@@ -479,7 +482,103 @@ describe("Guard 58 live-source Round 42 zero-debt regression proofs (8 mutations
         ),
       "useRef",
     ],
+    [
+      "G58-1 (#1714) hourlyAt reverts to base.Add(time.Duration(index)*interval*Hour)",
+      G58_FILES.rruleAdvance,
+      (s) =>
+        mustReplace(
+          s,
+          "return time.Unix(base.Unix()+index*int64(interval)*3600, 0).UTC()",
+          "return base.Add(time.Duration(index) * time.Duration(interval) * time.Hour)",
+        ),
+      "#1686",
+    ],
+    [
+      "G58-2 (#1714) violatesMinIntervalExactCountHourly uses non-step duration var",
+      G58_FILES.rruleAdvance,
+      (s) =>
+        mustReplace(
+          s,
+          /hourUTC := hourlyAt\(baseHour, k, r\.Interval\)/g,
+          "dur := time.Duration(r.Interval) * time.Hour; hourUTC := baseHour.Add(time.Duration(k) * dur)",
+        ),
+      "#1686",
+    ],
+    [
+      "G58-3 (#1714) agentRoutineModelForAuth weakens ExternalNonOwner with && isOwner",
+      G58_FILES.agentRoutines,
+      (s) =>
+        mustReplace(
+          s,
+          "if authority.ExternalAttribution.ExternalNonOwner || (!isOwner && !isCreator)",
+          "if authority.ExternalAttribution.ExternalNonOwner && isOwner",
+        ),
+      "#1687",
+    ],
+    [
+      "G58-4 (#1714) agentRoutineModelForAuth negates ExternalNonOwner",
+      G58_FILES.agentRoutines,
+      (s) =>
+        mustReplace(
+          s,
+          "if authority.ExternalAttribution.ExternalNonOwner || (!isOwner && !isCreator)",
+          "if !authority.ExternalAttribution.ExternalNonOwner || (!isOwner && !isCreator)",
+        ),
+      "#1687",
+    ],
+    [
+      "G58-5 (#1714) ReportSourceFailure discards authorizeProtectedRoutineUpdateTx error",
+      G58_FILES.eventUpgrade,
+      (s) =>
+        mustReplace(
+          s,
+          /if err := authorizeProtectedRoutineUpdateTx\(([^)]+)\); err != nil \{\s*return RoutineRun\{\}, err\s*\}/,
+          "_ = authorizeProtectedRoutineUpdateTx($1)",
+        ),
+      "#1688",
+    ],
+    [
+      "G58-6 (#1714) ReportSourceFailure drops ExternalNonOwner ErrForbidden check",
+      G58_FILES.eventUpgrade,
+      (s) =>
+        mustReplace(
+          s,
+          /if authority\.ExternalNonOwner \{\s*return RoutineRun\{\}, ErrForbidden\s*\}/,
+          "",
+        ),
+      "#1688",
+    ],
+    [
+      "G58-7 (#1714) wrapped-model replaces .filter(isRecord).map( with ?.map(",
+      G58_FILES.wrappedModel,
+      (s) => mustReplace(s, /\.filter\(isRecord\)\.map\(/g, "?.map("),
+      "wrapped-model.ts",
+    ],
   ];
+
+  test("resolves Go helper bodies when ExternalNonOwner redaction is extracted (#1714)", () => {
+    const live = loadLive();
+    live[G58_FILES.agentRoutines] =
+      mustReplace(
+        live[G58_FILES.agentRoutines],
+        `		value.PrecheckCommand = nil
+		value.ResultsToTarget = nil
+		value.WatchPR = nil
+		value.Cadence.WaitEventKey = ""`,
+        `		redactExternalP2Fields(&value)`,
+      ) +
+      `
+func redactExternalP2Fields(value *reminder.Reminder) {
+	value.PrecheckCommand = nil
+	value.ResultsToTarget = nil
+	value.Cadence.WaitEventKey = ""
+}
+`;
+    withTempRepo(live, (dir) => {
+      const res = checkGuard58(dir, LIVE_BASELINE);
+      assert.equal(res.ok, true, res.violations.join("\n"));
+    });
+  });
 
   for (const [label, rel, mutate, expectedSubstr] of liveCases) {
     test(`catches live regression: ${label}`, () => {
