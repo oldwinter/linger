@@ -4286,6 +4286,24 @@ func (e EnterpriseSSOProtocol) Valid() bool {
 	}
 }
 
+// Defines values for ExecutableOverrideSource.
+const (
+	ExecutableOverrideSourceConfig ExecutableOverrideSource = "config"
+	ExecutableOverrideSourceEnv    ExecutableOverrideSource = "env"
+)
+
+// Valid indicates whether the value is a known member of the ExecutableOverrideSource enum.
+func (e ExecutableOverrideSource) Valid() bool {
+	switch e {
+	case ExecutableOverrideSourceConfig:
+		return true
+	case ExecutableOverrideSourceEnv:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ExternalAccessRequestDecisionViewProvider.
 const (
 	ExternalAccessRequestDecisionViewProviderGithub ExternalAccessRequestDecisionViewProvider = "github"
@@ -16838,10 +16856,18 @@ type AgentRuntimeEstimatedContextBreakdownMethod string
 
 // AgentRuntimeExecutionFailure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
 type AgentRuntimeExecutionFailure struct {
-	Code AgentRuntimeExecutionFailureCode `json:"code"`
+	// AccountEmail Optional non-secret active login email associated with the Runtime failure.
+	AccountEmail *string                          `json:"account_email,omitempty"`
+	Code         AgentRuntimeExecutionFailureCode `json:"code"`
 
 	// Detail Optional redacted, single-line diagnostic detail explaining why the Run failed, for display in the Activity log. Must contain no credentials or control characters.
 	Detail *string `json:"detail,omitempty"`
+
+	// ExecutableOverride Optional home-redacted executable path when the failing Runtime used an explicit custom override.
+	ExecutableOverride *string `json:"executable_override,omitempty"`
+
+	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+	ExecutableOverrideSource *ExecutableOverrideSource `json:"executable_override_source,omitempty"`
 
 	// ProfileId Optional subscription account profile identifier associated with the failure.
 	ProfileId *string `json:"profile_id,omitempty"`
@@ -21044,6 +21070,9 @@ type ErrorResponse struct {
 	Error Error `json:"error"`
 }
 
+// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+type ExecutableOverrideSource string
+
 // ExportEnterpriseAuditReportRequest defines model for ExportEnterpriseAuditReportRequest.
 type ExportEnterpriseAuditReportRequest struct {
 	FromSeq   *int64 `json:"from_seq,omitempty"`
@@ -23932,13 +23961,22 @@ type LocalComputerPage struct {
 
 // LocalComputerRuntime defines model for LocalComputerRuntime.
 type LocalComputerRuntime struct {
+	// AccountEmail Optional non-secret active login email observed for this Runtime on the Computer.
+	AccountEmail *string `json:"account_email,omitempty"`
+
 	// AvailableVersion Newer pinned version available for one-click update on this Computer when strictly higher than the active version.
 	AvailableVersion *string                          `json:"available_version,omitempty"`
 	ErrorCode        *LocalRuntimeDiagnosticErrorCode `json:"error_code,omitempty"`
-	Message          *string                          `json:"message,omitempty"`
-	Models           []AgentModel                     `json:"models"`
-	Status           LocalRuntimeDiagnosticStatus     `json:"status"`
-	Type             LocalRuntimeType                 `json:"type"`
+
+	// ExecutableOverride Optional home-redacted executable path when this Runtime is launched through an explicit custom override.
+	ExecutableOverride *string `json:"executable_override,omitempty"`
+
+	// ExecutableOverrideSource Where an explicit custom executable override originated (environment variable or Computer config).
+	ExecutableOverrideSource *ExecutableOverrideSource    `json:"executable_override_source,omitempty"`
+	Message                  *string                      `json:"message,omitempty"`
+	Models                   []AgentModel                 `json:"models"`
+	Status                   LocalRuntimeDiagnosticStatus `json:"status"`
+	Type                     LocalRuntimeType             `json:"type"`
 
 	// Version Observed diagnostic value; never a compatibility gate.
 	Version *string `json:"version,omitempty"`

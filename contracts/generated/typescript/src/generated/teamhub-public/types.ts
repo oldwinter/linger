@@ -12908,6 +12908,11 @@ export interface components {
       /** @description When changing helper_purpose away from ongoing_help (or changing ongoing_help cadence preference), pauses enabled Routines in the Helper's Direct Room. Defaults to true when leaving ongoing_help. */
       pause_routines_on_purpose_change?: boolean;
     };
+    /**
+     * @description Where an explicit custom executable override originated (environment variable or Computer config).
+     * @enum {string}
+     */
+    ExecutableOverrideSource: "env" | "config";
     AgentModel: {
       id: string;
       label: string;
@@ -12930,6 +12935,11 @@ export interface components {
       version?: string;
       /** @description Newer pinned version available for one-click update on this Computer when strictly higher than the active version. */
       available_version?: string;
+      /** @description Optional non-secret active login email observed for this Runtime on the Computer. */
+      account_email?: string;
+      /** @description Optional home-redacted executable path when this Runtime is launched through an explicit custom override. */
+      executable_override?: string;
+      executable_override_source?: components["schemas"]["ExecutableOverrideSource"];
       error_code?: components["schemas"]["LocalRuntimeDiagnosticErrorCode"];
       message?: string;
       models: components["schemas"]["AgentModel"][];
@@ -17295,6 +17305,11 @@ export interface components {
       quota_resets_at?: string;
       /** @description Optional subscription account profile identifier associated with the failure. */
       profile_id?: string;
+      /** @description Optional non-secret active login email associated with the Runtime failure. */
+      account_email?: string;
+      /** @description Optional home-redacted executable path when the failing Runtime used an explicit custom override. */
+      executable_override?: string;
+      executable_override_source?: components["schemas"]["ExecutableOverrideSource"];
     };
     TenantFailedRoomRun: {
       /** @description Visible parent Room ID that this failure belongs to (matching failed_room_ids). */

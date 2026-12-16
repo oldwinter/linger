@@ -18,7 +18,7 @@ type AntigravityPublicIdentity struct {
 	DisplayName    string
 	Subject        string
 	AuthMethod     string
-	AccountKeyHash string
+	AccountKeyHash string `json:"-"`
 }
 
 // ParseAntigravityPublicIdentity extracts strictly non-secret account metadata
@@ -72,6 +72,89 @@ func ParseAntigravityPublicIdentity(raw []byte) (AntigravityPublicIdentity, bool
 		AuthMethod:     authMethod,
 		AccountKeyHash: computeAntigravityIdentityHash(subject, email, refreshToken, trimmed),
 	}, true
+}
+
+// ReadAntigravityPublicIdentityInAppDataDir performs a symlink-safe,
+// zero-prompt read of strictly non-secret account metadata from
+// `<appDataDir>/antigravity-oauth-token` when present. Raw OAuth tokens are
+// never returned or retained, and OS Keychain is never accessed.
+func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPublicIdentity, bool) {
+	trimmed := strings.TrimSpace(appDataDir)
+	if trimmed == "" {
+		return AntigravityPublicIdentity{}, false
+	}
+	root, err := openRealDirRoot(trimmed)
+	if err != nil || root == nil {
+		return AntigravityPublicIdentity{}, false
+	}
+	defer root.Close()
+	data, err := readAntigravitySeedFileFromRoot(root, antigravityOAuthTokenFile)
+	if err != nil || len(data) == 0 {
+		return AntigravityPublicIdentity{}, false
+	}
+	return ParseAntigravityPublicIdentity(data)
+}
+
+// ReadAntigravityRuntimeHomePublicIdentity reads strictly non-secret account
+// metadata from an isolated Antigravity Runtime home (`<runtimeHome>/gemini/antigravity-cli`).
+func ReadAntigravityRuntimeHomePublicIdentity(runtimeHome string) (AntigravityPublicIdentity, bool) {
+	trimmed := strings.TrimSpace(runtimeHome)
+	if trimmed == "" {
+		return AntigravityPublicIdentity{}, false
+	}
+	return ReadAntigravityPublicIdentityInAppDataDir(AntigravityAppDataDir(trimmed))
+}
+
+// AntigravitySameAccount reports whether two non-secret Antigravity identities
+// are confirmed to represent the same account (matching OIDC subject, or
+// matching AccountKeyHash when neither identity carries a subject).
+func AntigravitySameAccount(left, right AntigravityPublicIdentity) bool {
+	leftSub, rightSub := strings.TrimSpace(left.Subject), strings.TrimSpace(right.Subject)
+	if leftSub != "" && rightSub != "" {
+		return leftSub == rightSub
+	}
+	if leftSub != "" || rightSub != "" {
+		return false
+	}
+	leftHash, rightHash := strings.TrimSpace(left.AccountKeyHash), strings.TrimSpace(right.AccountKeyHash)
+	return leftHash != "" && rightHash != "" && leftHash == rightHash
+}
+
+// ResolveAntigravityEffectivePublicIdentityInAppDataDir prefers the active
+// token observed inside appDataDir (which captures wrapper-enforced accounts).
+// When appDataDir holds a token without an email, the host identity's email is
+// borrowed only when both identities are confirmed to represent the same
+// account; a distinct wrapper account without an email preserves an empty
+// email rather than borrowing the host account's email.
+func ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir string, environment map[string]string) (AntigravityPublicIdentity, bool) {
+	if strings.TrimSpace(appDataDir) != "" {
+		if isolated, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
+			if strings.TrimSpace(isolated.Email) != "" {
+				return isolated, true
+			}
+			if host, hostOK := ReadAntigravityLocalPublicIdentity(environment); hostOK &&
+				strings.TrimSpace(host.Email) != "" &&
+				AntigravitySameAccount(isolated, host) {
+				isolated.Email = host.Email
+				if isolated.DisplayName == "" {
+					isolated.DisplayName = host.DisplayName
+				}
+			}
+			return isolated, true
+		}
+	}
+	return ReadAntigravityLocalPublicIdentity(environment)
+}
+
+// ReadAntigravityEffectivePublicIdentity prefers the active token actually
+// present inside runtimeHome (which captures accounts rewritten by wrapper
+// scripts such as agy-locked with AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1) and
+// borrows the host account's email only when confirmed to be the same account.
+func ReadAntigravityEffectivePublicIdentity(runtimeHome string, environment map[string]string) (AntigravityPublicIdentity, bool) {
+	if trimmed := strings.TrimSpace(runtimeHome); trimmed != "" {
+		return ResolveAntigravityEffectivePublicIdentityInAppDataDir(AntigravityAppDataDir(trimmed), environment)
+	}
+	return ReadAntigravityLocalPublicIdentity(environment)
 }
 
 // ReadAntigravityLocalPublicIdentity performs a zero-prompt read of non-secret

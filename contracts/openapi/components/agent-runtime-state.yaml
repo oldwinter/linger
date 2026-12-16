@@ -1441,6 +1441,20 @@ components:
           maxLength: 128
           description: >-
             Optional subscription account profile identifier associated with the failure.
+        account_email:
+          type: string
+          minLength: 1
+          maxLength: 254
+          description: >-
+            Optional non-secret active login email associated with the Runtime failure.
+        executable_override:
+          type: string
+          minLength: 1
+          maxLength: 240
+          description: >-
+            Optional home-redacted executable path when the failing Runtime used an explicit custom override.
+        executable_override_source:
+          $ref: "./domain.yaml#/components/schemas/ExecutableOverrideSource"
     AgentRuntimeStoppedStatusChangedEvent:
       type: object
       additionalProperties: false

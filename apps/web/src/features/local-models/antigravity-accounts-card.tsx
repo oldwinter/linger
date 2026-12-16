@@ -14,7 +14,14 @@ import {
   antigravityAccountsQueryOptions,
   type AntigravityQuotaBucket,
 } from "./antigravity-accounts-queries";
+import { runtimeOverrideEnvVarNames } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
+
+export interface AntigravityRuntimeIdentity {
+  account_email?: string;
+  executable_override?: string;
+  executable_override_source?: "config" | "env";
+}
 
 function formatResetCountdown(
   resetsAt: string,
@@ -91,10 +98,14 @@ function inspectErrorMessage(error: unknown, fallback: string): string {
 export function AntigravityAccountsCard({
   computerId,
   offline,
+  runtime,
+  simpleMode = false,
   tenantId,
 }: {
   computerId?: string;
   offline: boolean;
+  runtime?: AntigravityRuntimeIdentity;
+  simpleMode?: boolean;
   tenantId: string;
 }) {
   const t = useT();
@@ -139,10 +150,32 @@ export function AntigravityAccountsCard({
 
   const source = data?.source ?? "native_single";
   const currentAccount = data?.current_account;
-  const currentPrimary =
-    currentAccount?.email?.trim() ||
-    currentAccount?.display_name?.trim() ||
-    (currentAccount?.present ? t(m.antigravityCurrentUnknown) : null);
+  const runtimeAccountEmail = runtime?.account_email?.trim();
+  const runtimeOverridePath = runtime?.executable_override?.trim();
+  const runtimeOverrideSource = runtime?.executable_override_source;
+  const hasAnyActiveAccount = accounts.some((acct) => acct.is_active);
+  const displayedActiveAccount =
+    source === "orca"
+      ? (accounts.find((acct) => acct.is_active) ??
+        accounts.find((acct) => Boolean(acct.is_selected)))
+      : undefined;
+  const displayedActiveEmail =
+    source === "orca"
+      ? displayedActiveAccount?.email?.trim()
+      : currentAccount?.email?.trim();
+  const hasRuntimeAccountMismatch = Boolean(
+    !runtimeOverridePath &&
+    runtimeAccountEmail &&
+    displayedActiveEmail &&
+    runtimeAccountEmail.toLowerCase() !== displayedActiveEmail.toLowerCase(),
+  );
+  const hostSignedIn = Boolean(currentAccount?.present);
+  const currentPrimary = hostSignedIn
+    ? currentAccount?.email?.trim() ||
+      currentAccount?.display_name?.trim() ||
+      (!runtimeOverridePath ? runtimeAccountEmail : undefined) ||
+      t(m.antigravityCurrentUnknown)
+    : null;
 
   const description =
     source === "orca"
@@ -186,6 +219,44 @@ export function AntigravityAccountsCard({
         </Button>
       </div>
 
+      {runtimeOverridePath ? (
+        <div
+          className="mt-4 rounded-xl border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface)/60 px-3.5 py-2.5 text-xs text-(--app-status-warning-text)"
+          data-antigravity-runtime-override=""
+        >
+          <p className="font-medium select-text">
+            {runtimeAccountEmail
+              ? t(m.antigravityRuntimeOverrideWithAccount, {
+                  email: runtimeAccountEmail,
+                  path: runtimeOverridePath,
+                })
+              : t(m.antigravityRuntimeOverrideOnly, {
+                  path: runtimeOverridePath,
+                })}
+          </p>
+          {!simpleMode &&
+          (runtimeOverrideSource === "env" ||
+            runtimeOverrideSource === "config") ? (
+            <p className="mt-1 text-[11px] opacity-90">
+              {runtimeOverrideSource === "env"
+                ? t(m.antigravityRuntimeOverrideEnvNote, {
+                    envVar: runtimeOverrideEnvVarNames.antigravity,
+                  })
+                : t(m.antigravityRuntimeOverrideConfigNote)}
+            </p>
+          ) : null}
+        </div>
+      ) : hasRuntimeAccountMismatch && runtimeAccountEmail ? (
+        <div
+          className="mt-4 rounded-xl border border-border/60 bg-muted/35 px-3.5 py-2.5 text-xs text-muted-foreground"
+          data-antigravity-runtime-mismatch=""
+        >
+          {t(m.antigravityRuntimeActiveMismatch, {
+            email: runtimeAccountEmail,
+          })}
+        </div>
+      ) : null}
+
       {offline ? (
         <div className="mt-4">
           <FormFeedback tone="info">{t(m.antigravityOfflineHint)}</FormFeedback>
@@ -220,7 +291,9 @@ export function AntigravityAccountsCard({
                 ? acct.email.trim()
                 : null;
             const buckets = acct.quota_buckets ?? [];
-            const isCurrent = acct.is_active || Boolean(acct.is_selected);
+            const isCurrent = hasAnyActiveAccount
+              ? acct.is_active
+              : Boolean(acct.is_selected);
 
             return (
               <li
@@ -332,7 +405,7 @@ export function AntigravityAccountsCard({
           <p className="text-xs font-medium text-muted-foreground">
             {t(m.antigravityCurrentLabel)}
           </p>
-          {currentAccount?.present && currentPrimary ? (
+          {hostSignedIn && currentPrimary ? (
             <div className="mt-1.5 flex flex-wrap items-center gap-2">
               <span className="text-sm font-medium text-foreground">
                 {currentPrimary}

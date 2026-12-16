@@ -426,15 +426,16 @@ func run(args []string) (resultErr error) {
 			pinnedVersions = activeTool.PinnedRuntimeVersions()
 		}
 		return provider.DiscoveryOptions{
-			ConfiguredPaths:  configuredPaths,
-			ManagedPaths:     managedPaths,
-			BundledPaths:     bundledPaths,
-			PinnedVersions:   pinnedVersions,
-			Runtimes:         computer.EnabledRuntimes,
-			PreferredRuntime: computer.PreferredRuntime,
-			RuntimeHomeRoot:  filepath.Join(computer.StateDirectory, "runtime-homes"),
-			TempBase:         operationTempBase,
-			Environment:      currentProviderEnvironment(),
+			ConfiguredPaths:       configuredPaths,
+			ConfiguredPathSources: daemonConfiguredPathSources(configuredPaths, environment),
+			ManagedPaths:          managedPaths,
+			BundledPaths:          bundledPaths,
+			PinnedVersions:        pinnedVersions,
+			Runtimes:              computer.EnabledRuntimes,
+			PreferredRuntime:      computer.PreferredRuntime,
+			RuntimeHomeRoot:       filepath.Join(computer.StateDirectory, "runtime-homes"),
+			TempBase:              operationTempBase,
+			Environment:           currentProviderEnvironment(),
 		}
 	}
 	shapeDiscovered := func(result provider.DiscoveryResult) provider.DiscoveryResult {
@@ -907,12 +908,13 @@ func run(args []string) (resultErr error) {
 		Runtimes:           runtimes,
 		EnabledRuntimes:    computer.EnabledRuntimes,
 		RuntimeDiagnostics: diagnostics, WorkspaceGrants: encodedGrants,
-		WorkspaceGrantRoots: workspaceGrants,
-		StateDirectory:      computer.StateDirectory,
-		RuntimeHomeRoot:     filepath.Join(computer.StateDirectory, "runtime-homes"),
-		AntigravityHome:     antigravityHome,
-		RuntimeObservations: runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
-		OnModelUnavailable:  inventory.reject,
+		WorkspaceGrantRoots:       workspaceGrants,
+		StateDirectory:            computer.StateDirectory,
+		RuntimeHomeRoot:           filepath.Join(computer.StateDirectory, "runtime-homes"),
+		AntigravityHome:           antigravityHome,
+		AntigravityAccountKeyHash: antigravityAccountKeyHashFromDiagnostics(discovered.Diagnostics),
+		RuntimeObservations:       runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
+		OnModelUnavailable:        inventory.reject,
 		OnRuntimeAuthFailure: func(runtimeType string) {
 			if runtimeType == "" {
 				return
@@ -1176,6 +1178,8 @@ func run(args []string) (resultErr error) {
 				return localDaemon.ActiveOperationCount() > 0
 			},
 			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
+			QuotaCooldown:  localDaemon.QuotaCooldown(),
+			HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
 			Refresh:        runtimeRefresh,
 			RefreshRuntime: runtimeRefreshTarget,
 			OnCredentialsChanged: func(runtimeType string) {
@@ -1183,7 +1187,7 @@ func run(args []string) (resultErr error) {
 					return
 				}
 				if localDaemon != nil {
-					localDaemon.InvalidateAntigravityResidents("credentials_changed")
+					localDaemon.NotifyAntigravityCredentialsChanged()
 				}
 				if inventory.rejected != nil && inventory.rejected.Expire() {
 					go inventory.republish()
@@ -1656,25 +1660,6 @@ func runtimeRefreshAllowed(gatewayState string) bool {
 	}
 }
 
-// antigravityExecutableTracker detects changes to Antigravity's discovered
-// executable path across refreshes so parked residents are invalidated even
-// when status and version stay identical.
-type antigravityExecutableTracker struct {
-	mu   sync.Mutex
-	path string
-}
-
-func (t *antigravityExecutableTracker) changed(next provider.DiscoveryResult) bool {
-	nextPath := next.Installations["antigravity"].ExecutablePath
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.path == nextPath {
-		return false
-	}
-	t.path = nextPath
-	return true
-}
-
 func applyRuntimeDiscovery(
 	publishCtx context.Context,
 	next provider.DiscoveryResult,
@@ -1685,7 +1670,9 @@ func applyRuntimeDiscovery(
 	inventory *runtimeInventory,
 ) error {
 	nextProviders, nextRuntimes := providerInstallations(next, environment, localModelsStateDir)
+	inventory.reconcileAntigravityBeforeCatalog(next.Diagnostics)
 	providerCatalog.Replace(nextProviders)
+	inventory.confirmAntigravityAfterCatalog(next.Diagnostics)
 	if controller != nil {
 		controller.UpdateDiagnostics(next.Diagnostics)
 	}
@@ -1699,19 +1686,21 @@ func applyRuntimeDiscovery(
 // runtimeInventory publishes the discovered Runtimes to the Gateway without
 // the models their current login refused.
 type runtimeInventory struct {
-	mu                   sync.Mutex
-	daemon               *daemon.Daemon
-	ctx                  context.Context
-	computer             computerconfig.Config
-	rejected             *provider.RejectedModels
-	onRejected           func(runtimeType string)
-	runtimes             []string
-	diagnostics          []provider.RuntimeDiagnostic
-	revision             uint64
-	hasPublished         bool
-	publishedRuntimes    []string
-	publishedGateway     []byte
-	publishedDiagnostics []provider.RuntimeDiagnostic
+	mu                          sync.Mutex
+	daemon                      *daemon.Daemon
+	ctx                         context.Context
+	computer                    computerconfig.Config
+	rejected                    *provider.RejectedModels
+	onRejected                  func(runtimeType string)
+	runtimes                    []string
+	diagnostics                 []provider.RuntimeDiagnostic
+	revision                    uint64
+	hasPublished                bool
+	hasDirtyDaemonInventory     bool
+	publishedRuntimes           []string
+	publishedGateway            []byte
+	publishedDiagnostics        []provider.RuntimeDiagnostic
+	publishedAntigravityKeyHash string
 }
 
 func newRuntimeInventory(computer computerconfig.Config, rejected *provider.RejectedModels, runtimes []string, diagnostics []provider.RuntimeDiagnostic, revision uint64) (*runtimeInventory, error) {
@@ -1730,6 +1719,7 @@ func newRuntimeInventory(computer computerconfig.Config, rejected *provider.Reje
 	inventory.publishedRuntimes = slices.Clone(runtimes)
 	inventory.publishedGateway = payload
 	inventory.publishedDiagnostics = slices.Clone(diagnostics)
+	inventory.publishedAntigravityKeyHash = antigravityAccountKeyHashFromDiagnostics(diagnostics)
 	return inventory, nil
 }
 
@@ -1769,13 +1759,13 @@ func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, run
 	}
 	clonedRuntimes := slices.Clone(runtimes)
 	clonedDiagnostics := slices.Clone(diagnostics)
-	if i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) {
-		i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
+	if !i.hasDirtyDaemonInventory && i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) {
+		i.syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes, clonedDiagnostics)
 		return nil, false, nil
 	}
 	previousDiagnostics := slices.Clone(i.publishedDiagnostics)
 	i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
-	if err := i.publishLocked(ctx); err != nil {
+	if err := i.publishLocked(ctx, !antigravityObservationCached(clonedDiagnostics)); err != nil {
 		return nil, false, err
 	}
 	return previousDiagnostics, true, nil
@@ -1802,26 +1792,30 @@ func gatewayDiagnosticsPayload(visible []provider.RuntimeDiagnostic) ([]byte, er
 	return provider.DiagnosticsJSON(normalized)
 }
 
-func (i *runtimeInventory) publishLocked(ctx context.Context) error {
+func (i *runtimeInventory) publishLocked(ctx context.Context, antigravityFresh bool) error {
 	visible := i.visibleDiagnosticsLocked(i.diagnostics)
 	gatewayPayload, err := gatewayDiagnosticsPayload(visible)
 	if err != nil {
 		return err
 	}
+	nextAntigravityKeyHash := antigravityAccountKeyHashFromDiagnostics(i.diagnostics)
 	if i.daemon != nil {
 		encoded, err := provider.DiagnosticsJSON(visible)
 		if err != nil {
 			return err
 		}
 		i.revision++
-		if err := i.daemon.UpdateRuntimeInventory(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision)); err != nil {
+		if err := i.daemon.UpdateRuntimeInventoryWithAntigravityObservation(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision), nextAntigravityKeyHash, antigravityFresh); err != nil {
+			i.hasDirtyDaemonInventory = true
 			return err
 		}
 	}
+	i.hasDirtyDaemonInventory = false
 	i.hasPublished = true
 	i.publishedRuntimes = slices.Clone(i.runtimes)
 	i.publishedGateway = gatewayPayload
 	i.publishedDiagnostics = slices.Clone(i.diagnostics)
+	i.publishedAntigravityKeyHash = nextAntigravityKeyHash
 	return nil
 }
 
@@ -1855,14 +1849,13 @@ func runtimeCredentialFiles(environment map[string]string) map[string]string {
 }
 
 func runtimeObservations(computer computerconfig.Config, diagnostics []provider.RuntimeDiagnostic, revision uint64) []transport.RegistrationObservation {
-	result := make([]transport.RegistrationObservation, 0, len(computer.Owners)*len(diagnostics))
+	helloDiagnostics, _ := provider.StripRuntimeIdentityDiagnostics(diagnostics)
+	result := make([]transport.RegistrationObservation, 0, len(computer.Owners)*len(helloDiagnostics))
 	for _, owner := range computer.Owners {
-		for _, diagnostic := range diagnostics {
-			status := "unavailable"
-			capabilities := []string{}
+		for _, diagnostic := range helloDiagnostics {
+			status, capabilities := "unavailable", []string{}
 			if diagnostic.Status == "ready" || diagnostic.Status == "authentication_required" {
-				status = "online"
-				capabilities = []string{"turn"}
+				status, capabilities = "online", []string{"turn"}
 			}
 			encoded, _ := json.Marshal(diagnostic)
 			result = append(result, transport.RegistrationObservation{
@@ -1897,6 +1890,8 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 		gateway := localmodels.GatewayRuntime(environment, localModelsStateDir, runtimeType)
 		providers[runtimeType] = lingercontext.ProviderInstallation{
 			Type: runtimeType, ExecutablePath: diagnostic.ExecutablePath, EntryPath: diagnostic.EntryPath,
+			AccountEmail: diagnostic.AccountEmail, AccountKeyHash: diagnostic.AccountKeyHash, AccountIdentityKnown: diagnostic.AccountIdentityKnown,
+			ExecutableOverride: diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
 			Environment: runtimeEnvironment, Version: diagnostic.Version, ContextWindows: contextWindows,
 			DefaultModel: defaultModel, Models: slices.Clone(diagnostic.Models), ModelGateway: gateway,
 			APILink: gateway || slices.ContainsFunc(diagnostic.Models, provider.RuntimeModel.OnAPILink),
@@ -2118,8 +2113,8 @@ func regularFile(path string) bool {
 }
 
 func runtimeDiagnosticLogAttrs(diagnostic provider.RuntimeDiagnostic) []any {
-	attributes := []any{"type", diagnostic.Type, "status", diagnostic.Status, "version", diagnostic.Version,
-		"executable", diagnostic.ExecutablePath, "models", len(diagnostic.Models)}
+	attributes := appendRuntimeIdentityLogAttrs([]any{"type", diagnostic.Type, "status", diagnostic.Status, "version", diagnostic.Version,
+		"executable", diagnostic.ExecutablePath, "models", len(diagnostic.Models)}, diagnostic)
 	if diagnostic.Error != nil {
 		attributes = append(attributes, "code", diagnostic.Error.Code, "error", redact.Text(diagnostic.Error.Message))
 	}

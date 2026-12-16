@@ -16,12 +16,15 @@ const maxFailureDetailRunes = 500
 // RuntimeExecutionFailure carries the structured public failure classification
 // and an optional redacted, single-line diagnostic detail for Activity display.
 type RuntimeExecutionFailure struct {
-	Code           string `json:"code"`
-	RuntimeType    string `json:"runtime_type"`
-	RuntimeVersion string `json:"runtime_version,omitempty"`
-	Detail         string `json:"detail,omitempty"`
-	QuotaResetsAt  string `json:"quota_resets_at,omitempty"`
-	ProfileID      string `json:"profile_id,omitempty"`
+	Code                     string `json:"code"`
+	RuntimeType              string `json:"runtime_type"`
+	RuntimeVersion           string `json:"runtime_version,omitempty"`
+	Detail                   string `json:"detail,omitempty"`
+	QuotaResetsAt            string `json:"quota_resets_at,omitempty"`
+	ProfileID                string `json:"profile_id,omitempty"`
+	AccountEmail             string `json:"account_email,omitempty"`
+	ExecutableOverride       string `json:"executable_override,omitempty"`
+	ExecutableOverrideSource string `json:"executable_override_source,omitempty"`
 }
 
 // A CLI reports its version as a whole line, and every CLI decorates it

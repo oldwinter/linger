@@ -32,6 +32,17 @@ type runtimeProbeOutcome struct {
 	Message          string
 	protocolVerified bool
 	timedOut         bool
+	// accountEmail holds strictly non-secret active login email observed during
+	// the probe (for example Antigravity's effective id_token_email).
+	accountEmail string
+	// accountIdentityKnown reports that the probe observed an authoritative
+	// isolated account token (even if that token had no email claim), so callers
+	// must not borrow an unrelated host account email.
+	accountIdentityKnown bool
+	// accountKeyHash holds a strictly local-only one-way hash identifying the
+	// effective account observed during the probe (never serialized on the wire
+	// or logged).
+	accountKeyHash string
 	// catalog is the model list an authentication probe already read, so
 	// discovery does not start the Runtime a second time for it.
 	catalog *native.ModelList

@@ -411,6 +411,7 @@ export const runnerGatewayEnvelopeSchema = {
         "model_invoke_failure_code",
         "local_health_tuning",
         "host_memory_pressure",
+        "runtime_identity_diagnostics",
       ],
     },
     ReasoningEffort: {
@@ -476,6 +477,19 @@ export const runnerGatewayEnvelopeSchema = {
           type: "string",
           minLength: 1,
           maxLength: 120,
+        },
+        account_email: {
+          type: "string",
+          minLength: 1,
+          maxLength: 254,
+        },
+        executable_override: {
+          type: "string",
+          minLength: 1,
+          maxLength: 240,
+        },
+        executable_override_source: {
+          enum: ["env", "config"],
         },
         models: {
           type: "array",
@@ -11603,6 +11617,19 @@ export const runnerGatewayEnvelopeSchema = {
           type: "string",
           minLength: 1,
           maxLength: 128,
+        },
+        account_email: {
+          type: "string",
+          minLength: 1,
+          maxLength: 254,
+        },
+        executable_override: {
+          type: "string",
+          minLength: 1,
+          maxLength: 240,
+        },
+        executable_override_source: {
+          enum: ["env", "config"],
         },
       },
     },

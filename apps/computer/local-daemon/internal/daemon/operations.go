@@ -148,6 +148,12 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 			"cooldown_blocked", result.CooldownBlocked,
 		)
 	}
+	if accountEmail := provider.SanitizePublicAccountEmail(result.AccountEmail); accountEmail != "" {
+		finishLogArgs = append(finishLogArgs, "account_email", accountEmail)
+	}
+	if overridePath := provider.SanitizeExecutableOverride(result.ExecutableOverride, spec.Environment); overridePath != "" {
+		finishLogArgs = append(finishLogArgs, "executable_override", overridePath)
+	}
 	slog.Info("runner.operation.finished", finishLogArgs...)
 	var worktreeSummary *worktree.TaskSummary
 	if terminalType == protocol.EventOperationCompleted && spec.WorktreeIsolation != nil && d.agentTaskWorktree.Load() {
@@ -470,16 +476,18 @@ func operationIdentity(command protocol.Command) OperationIdentity {
 }
 
 type failurePayloadFeatures struct {
-	byokAuthenticationFailed bool
-	runtimeFailureDetail     bool
-	quotaLimitMetadata       bool
+	byokAuthenticationFailed   bool
+	runtimeFailureDetail       bool
+	quotaLimitMetadata         bool
+	runtimeIdentityDiagnostics bool
 }
 
 func (d *Daemon) failurePayloadFeatures() failurePayloadFeatures {
 	return failurePayloadFeatures{
-		byokAuthenticationFailed: d.byokAuthenticationFailed.Load(),
-		runtimeFailureDetail:     d.runtimeFailureDetail.Load(),
-		quotaLimitMetadata:       d.quotaLimitMetadata.Load(),
+		byokAuthenticationFailed:   d.byokAuthenticationFailed.Load(),
+		runtimeFailureDetail:       d.runtimeFailureDetail.Load(),
+		quotaLimitMetadata:         d.quotaLimitMetadata.Load(),
+		runtimeIdentityDiagnostics: d.runtimeIdentityDiagnostics.Load(),
 	}
 }
 
@@ -488,7 +496,7 @@ func (d *Daemon) failurePayloadFeatures() failurePayloadFeatures {
 // current welcome omitted the corresponding feature flags. The ledger retains
 // the full canonical payload for future compatible connections.
 func downgradeUnsupportedFailurePayload(event protocol.Event, features failurePayloadFeatures) protocol.Event {
-	if (features.byokAuthenticationFailed && features.runtimeFailureDetail && features.quotaLimitMetadata) ||
+	if (features.byokAuthenticationFailed && features.runtimeFailureDetail && features.quotaLimitMetadata && features.runtimeIdentityDiagnostics) ||
 		event.Type != protocol.EventOperationFailed ||
 		len(event.Payload) == 0 {
 		return event
@@ -529,6 +537,14 @@ func downgradeUnsupportedFailurePayload(event protocol.Event, features failurePa
 			changed = true
 		}
 	}
+	if !features.runtimeIdentityDiagnostics {
+		for _, field := range []string{"account_email", "executable_override", "executable_override_source"} {
+			if _, exists := failure[field]; exists {
+				delete(failure, field)
+				changed = true
+			}
+		}
+	}
 	if !changed {
 		return event
 	}
@@ -566,6 +582,31 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 			if includeQuotaMetadata {
 				failure.QuotaResetsAt = result.QuotaLimit.ResetsAt.UTC().Format(time.RFC3339)
 				failure.ProfileID = result.QuotaLimit.ProfileID
+			}
+		}
+		if includeQuotaMetadata && (result.QuotaLimit != nil || failure.Code == "rate_limited" || failure.Code == "authentication_required") {
+			accountEmail := ""
+			accountIdentityKnown := result.AccountIdentityKnown
+			if result.QuotaLimit != nil {
+				accountEmail = provider.SanitizePublicAccountEmail(result.QuotaLimit.AccountEmail)
+				accountIdentityKnown = accountIdentityKnown || result.QuotaLimit.AccountIdentityKnown
+			}
+			if accountEmail == "" {
+				accountEmail = provider.SanitizePublicAccountEmail(result.AccountEmail)
+			}
+			if accountEmail == "" && !accountIdentityKnown {
+				accountEmail = provider.SanitizePublicAccountEmail(spec.AccountEmail)
+			}
+			failure.AccountEmail = accountEmail
+			overridePath := provider.SanitizeExecutableOverride(result.ExecutableOverride, spec.Environment)
+			overrideSource := provider.NormalizeExecutableOverrideSource(result.ExecutableOverrideSource)
+			if overridePath == "" {
+				overridePath = provider.SanitizeExecutableOverride(spec.ExecutableOverride, spec.Environment)
+				overrideSource = provider.NormalizeExecutableOverrideSource(spec.ExecutableOverrideSource)
+			}
+			if overridePath != "" {
+				failure.ExecutableOverride = overridePath
+				failure.ExecutableOverrideSource = overrideSource
 			}
 		}
 		if includeDetail {

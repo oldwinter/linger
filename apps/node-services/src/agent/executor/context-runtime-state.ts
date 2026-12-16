@@ -773,9 +773,41 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           };
           continue;
         }
-        // An older TeamHub rejects unknown properties on terminal.failure.
-        // Drop optional detail and quota metadata once and retry so rolling
-        // upgrades keep settling failed Runs.
+        // An older TeamHub rejects newly added identity/override fields on
+        // terminal.failure with HTTP 400. Strip only those additive fields
+        // first so pre-existing detail, quota_resets_at, and profile_id stay
+        // intact during rolling upgrades.
+        if (
+          body?.terminal.type === "failed" &&
+          (body.terminal.failure?.account_email !== undefined ||
+            body.terminal.failure?.executable_override !== undefined ||
+            body.terminal.failure?.executable_override_source !== undefined) &&
+          error instanceof TeamHubRuntimeStateError &&
+          error.status === 400
+        ) {
+          logAgentEvent("warn", "local_run.failure_identity_rejected", {
+            runId,
+            writeAttempt,
+            error,
+          });
+          const {
+            account_email: _rejectedAccountEmail,
+            executable_override: _rejectedExecutableOverride,
+            executable_override_source: _rejectedExecutableOverrideSource,
+            ...failureWithoutIdentityFields
+          } = body.terminal.failure;
+          body = {
+            ...body,
+            terminal: {
+              ...body.terminal,
+              failure: failureWithoutIdentityFields,
+            },
+          };
+          continue;
+        }
+        // An even older TeamHub rejects pre-existing optional detail and quota
+        // metadata on terminal.failure. Drop those once and retry if stripping
+        // identity/override fields alone still returned HTTP 400.
         if (
           body?.terminal.type === "failed" &&
           (body.terminal.failure?.detail !== undefined ||
