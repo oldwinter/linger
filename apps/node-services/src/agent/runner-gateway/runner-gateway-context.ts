@@ -43,6 +43,7 @@ import {
 } from "./local-computer-management.js";
 import type { LocalComputerRegistry } from "./local-computer-registry.js";
 import type { RunnerCliCredentials } from "./runner-cli-credentials.js";
+import { RuntimeDiagnosticsWaiterRegistry } from "./runtime-diagnostics-waiters.js";
 import type { RunnerConnections } from "./runner-connections.js";
 import type { RunnerDebugInspection } from "./runner-debug-inspection.js";
 import type { RunnerLocalCapabilities } from "./runner-local-capabilities.js";
@@ -458,6 +459,7 @@ export interface RunnerGatewayContext {
   readonly agentCliCredentialIssuer: AgentCliCredentialIssuer | undefined;
   readonly computerRegistry: LocalComputerRegistry | undefined;
   readonly computerDaemonIdentityVerifier: ComputerDaemonIdentityVerifier;
+  readonly runtimeDiagnosticsWaiters: RuntimeDiagnosticsWaiterRegistry;
   deploymentFeatures: DeploymentPromptFeatures;
 }
 export interface RunnerGatewayControllers {
@@ -545,6 +547,7 @@ export function createRunnerGatewayContext(
     agentCliCredentialIssuer,
     computerRegistry,
     computerDaemonIdentityVerifier: options.computerDaemonIdentityVerifier,
+    runtimeDiagnosticsWaiters: new RuntimeDiagnosticsWaiterRegistry(),
     deploymentFeatures: {
       connectedApps: true,
       permissionReview: false,

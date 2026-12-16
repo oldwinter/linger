@@ -435,9 +435,7 @@ func AntigravityCredentialRevision(environment map[string]string) string {
 	sum := sha256.New()
 	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
 	if eligible {
-		ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
-		meta, status, _ := probeAntigravityKeychainMetadata(ctx)
-		cancel()
+		meta, status, _ := probeAntigravityKeychainWithTimeout()
 		switch status {
 		case AntigravityKeychainFound:
 			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
@@ -470,12 +468,9 @@ func writeAntigravityStableKeychainIdentityHashChecked(
 ) (inconclusive bool) {
 	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
 	if eligible {
-		ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
-		meta, status, _ := probeAntigravityKeychainMetadata(ctx)
-		cancel()
+		meta, status, orcaID, orcaStatus := probeAntigravityKeychainAndOrca(environment)
 		switch status {
 		case AntigravityKeychainFound:
-			orcaID, orcaStatus := resolveAntigravityOrcaActiveIdentity(environment, meta.Fingerprint())
 			switch orcaStatus {
 			case antigravityOrcaIdentityFound:
 				_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\x00orca\x00account\x00%s\n",

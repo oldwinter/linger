@@ -959,21 +959,16 @@ func run(args []string) (resultErr error) {
 		CLICredentials:      cliCredentials,
 		TeamHubCLIBin:       teamhubBin,
 		HerdrPanes:          herdrPanes, HerdrCore: herdrCore, Worktrees: sharedWorktrees,
-		WindowsGitBash:           daemonWindowsGitBash,
-		LocalModels:              localModels,
-		LocalModelsStateDir:      localModelsStateDir,
-		BasePiAgentDir:           baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
-		DownloadSourceFile:       downloadSourceFile,
-		LegacyDownloadSourceFile: legacyDownloadSourceFile,
-		DownloadSourceEnv:        baseProviderEnvironment,
-		AntigravityEnv:           currentProviderEnvironment,
-		OnAntigravityRefreshRequested: func() {
-			select {
-			case runtimeRefreshTarget <- "antigravity":
-			default:
-			}
-		},
-		LocalSpeech: localSpeech, LocalTts: localTts,
+		WindowsGitBash:                daemonWindowsGitBash,
+		LocalModels:                   localModels,
+		LocalModelsStateDir:           localModelsStateDir,
+		BasePiAgentDir:                baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
+		DownloadSourceFile:            downloadSourceFile,
+		LegacyDownloadSourceFile:      legacyDownloadSourceFile,
+		DownloadSourceEnv:             baseProviderEnvironment,
+		AntigravityEnv:                currentProviderEnvironment,
+		OnAntigravityRefreshRequested: antigravityRefreshRequester(runtimeRefreshTarget),
+		LocalSpeech:                   localSpeech, LocalTts: localTts,
 		ModelSource:     modelSource,
 		SystemTelemetry: telemetryCollector, TelemetryTracker: telemetryCollector.Tracker(),
 		RuntimeSetup: runtimeSetup,
@@ -1170,13 +1165,6 @@ func run(args []string) (resultErr error) {
 	modelSource.StartStartupByokMetadataRefresh(ctx, requestRuntimeRefresh)
 	kitUpdater.Start(ctx)
 	startPeriodicRuntimeHomePrune(ctx, runtimeHomeRoot, defaultRuntimeHomePruneInterval, slog.Default())
-	runtimeCheckCredentials := make(chan struct{}, 1)
-	provider.StartAntigravityCredentialWatcher(ctx, currentProviderEnvironment, runtimeMonitorCredentialWatchInterval, func() {
-		select {
-		case runtimeCheckCredentials <- struct{}{}:
-		default:
-		}
-	})
 	monitorDone := make(chan error, 1)
 	go func() {
 		monitorDone <- provider.MonitorRuntimeDiagnostics(ctx, provider.RuntimeMonitorOptions{
@@ -1203,21 +1191,11 @@ func run(args []string) (resultErr error) {
 			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
 			QuotaCooldown:  localDaemon.QuotaCooldown(),
 			HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
-			Refresh:          runtimeRefresh,
-			RefreshRuntime:   runtimeRefreshTarget,
-			CheckCredentials: runtimeCheckCredentials,
-			OnCredentialsChanged: func(runtimeType string) {
-				if runtimeType != "antigravity" {
-					return
-				}
-				if localDaemon != nil {
-					localDaemon.NotifyAntigravityCredentialsChanged()
-				}
-				if inventory.rejected != nil && inventory.rejected.Expire() {
-					go inventory.republish()
-				}
-			},
-			OnCatalogObserved: inventory.reconcileOffered,
+			Refresh:              runtimeRefresh,
+			RefreshRuntime:       runtimeRefreshTarget,
+			CheckCredentials:     startAntigravityCredentialCheckChannel(ctx, currentProviderEnvironment),
+			OnCredentialsChanged: antigravityCredentialsChangedHandler(localDaemon, inventory),
+			OnCatalogObserved:    inventory.reconcileOffered,
 			OnChanged: func(next provider.DiscoveryResult) error {
 				return applyDiscovered(ctx, next)
 			},
@@ -1668,10 +1646,9 @@ func reconcileStartupLocalModelsConfig(
 }
 
 const (
-	runtimeMonitorRefreshInterval         = 15 * time.Second
-	runtimeMonitorCredentialWatchInterval = 1 * time.Second
-	runtimeMonitorFullRefreshEveryTicks   = 4
-	runtimeMonitorReadyRefreshInterval    = 15 * time.Minute
+	runtimeMonitorRefreshInterval       = 15 * time.Second
+	runtimeMonitorFullRefreshEveryTicks = 4
+	runtimeMonitorReadyRefreshInterval  = 15 * time.Minute
 )
 
 // runtimeRefreshAllowed stops periodic CLI probes once the daemon is parked in

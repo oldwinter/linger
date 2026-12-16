@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"log/slog"
 	"maps"
 	"slices"
@@ -9,6 +10,55 @@ import (
 
 	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
+
+func prepareAntigravityOperationHome(
+	ctx context.Context,
+	runtimeHomeRoot string,
+	environment map[string]string,
+	spec OperationSpec,
+	retire func(string) error,
+) (*ws.RuntimeHome, error) {
+	return ws.PrepareAntigravityRuntimeHomeWithOptions(
+		ctx,
+		runtimeHomeRoot,
+		environment,
+		ws.RuntimeHomeIdentity{
+			TenantID:     spec.TenantID,
+			OwnerActorID: spec.OwnerActorID,
+			AgentID:      spec.AgentID,
+			ScopeID:      spec.ScopeID,
+			ProviderType: spec.Provider,
+		},
+		retire,
+		ws.AntigravityRuntimeHomeOptions{
+			ExpectedAccountKeyHash: strings.TrimSpace(spec.AccountKeyHash),
+		},
+	)
+}
+
+func antigravityWatchPaths(env map[string]string) (sourceDir, keyringMarkerFile, keychainDBPath string) {
+	return ws.AntigravityUserAppDataDir(env), ws.AntigravityKeyringUnavailableFile, ws.AntigravityKeychainLoginDBPath(env)
+}
+
+func invalidateAntigravityOrcaCache() {
+	ws.InvalidateAntigravityOrcaIdentityCache()
+}
+
+// AntigravityHostActiveAccountChanged invalidates any cached Orca identity and
+// reports whether the live host Antigravity account differs from the cached
+// ready state (or whether the cached state is not ready while a host account
+// is active).
+func AntigravityHostActiveAccountChanged(env map[string]string, present bool, status, accountEmail, accountKeyHash string) bool {
+	ws.InvalidateAntigravityOrcaIdentityCache()
+	activeID, ok := ws.ReadAntigravityHostActivePublicIdentity(env)
+	if !ok {
+		return false
+	}
+	if !present || status != "ready" {
+		return true
+	}
+	return AntigravityAccountIdentityChanged(accountEmail, accountKeyHash, activeID.Email, activeID.AccountKeyHash)
+}
 
 type pinnedOperationIdentity struct {
 	baseScope               string

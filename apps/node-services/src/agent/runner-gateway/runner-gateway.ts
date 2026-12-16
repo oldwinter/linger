@@ -623,9 +623,11 @@ export class RunnerGateway
 
     // Subscribe to runtime_diagnostics before nudging the Daemon so a probe
     // that was already in flight cannot settle between the check and the wait.
-    const diagnosticsWait = this.#connections
-      .waitForRuntimeDiagnosticsUpdate(
+    const diagnosticsWait = this.#context.runtimeDiagnosticsWaiters
+      .waitForUpdate(
         target.runnerId,
+        () =>
+          isServingConnection(this.#connections.getConnection(target.runnerId)),
         modelOffered,
         this.#context.antigravityModelRecoveryWaitMs,
         combinedSignal,

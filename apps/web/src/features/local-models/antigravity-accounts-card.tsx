@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
-import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
+import { invalidateLocalComputersQuery } from "@/features/local-computer/local-computer-queries";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -215,9 +215,7 @@ export function AntigravityAccountsCard({
           disabled={offline || query.isFetching}
           onClick={() => {
             void query.refetch();
-            void queryClient.invalidateQueries({
-              queryKey: localComputersQueryKey(tenantId),
-            });
+            void invalidateLocalComputersQuery(queryClient, tenantId);
           }}
           size="compact"
           tone="secondary"

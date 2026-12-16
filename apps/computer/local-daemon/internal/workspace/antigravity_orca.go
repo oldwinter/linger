@@ -181,7 +181,28 @@ func isAntigravityHostUserHome(environment map[string]string) bool {
 	return cleanEnv == cleanHost
 }
 
+func probeAntigravityKeychainAndOrca(
+	environment map[string]string,
+) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, AntigravityPublicIdentity, antigravityOrcaIdentityStatus) {
+	meta, status, _ := probeAntigravityKeychainWithTimeout()
+	if status != AntigravityKeychainFound {
+		return meta, status, AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable
+	}
+	orcaID, orcaStatus := resolveAntigravityOrcaActiveIdentity(environment, meta.Fingerprint())
+	return meta, status, orcaID, orcaStatus
+}
+
 func resolveAntigravityOrcaExecutable(goos string, env map[string]string) string {
+	return ResolveAntigravityOrcaExecutable(goos, env, false)
+}
+
+// ResolveAntigravityOrcaExecutable locates the Orca CLI binary safely without
+// ever running bare `orca` on Linux (where /usr/bin/orca is the GNOME screen
+// reader). When allowHostFallback is false, default PATH and macOS app bundle
+// discovery runs only when env targets the current OS user's home directory,
+// preventing isolated unit tests with temporary HOMEs from shelling out to a
+// developer's installed Orca desktop app.
+func ResolveAntigravityOrcaExecutable(goos string, env map[string]string, allowHostFallback bool) string {
 	if explicit := strings.TrimSpace(EnvLookup(env, "ORCA_CLI_COMMAND")); explicit != "" {
 		if isOrcaExecutableFile(explicit) {
 			return explicit
@@ -189,11 +210,11 @@ func resolveAntigravityOrcaExecutable(goos string, env map[string]string) string
 		if found, err := exec.LookPath(explicit); err == nil {
 			return found
 		}
-		return ""
+		if !allowHostFallback {
+			return ""
+		}
 	}
-	// Avoid shelling out to the host desktop's Orca binary when running against
-	// a synthetic temporary HOME (such as isolated unit tests).
-	if !isAntigravityHostUserHome(env) {
+	if !allowHostFallback && !isAntigravityHostUserHome(env) {
 		return ""
 	}
 

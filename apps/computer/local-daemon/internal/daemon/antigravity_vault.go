@@ -11,7 +11,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
-	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -154,16 +153,10 @@ func (d *Daemon) maybeRequestAntigravityRefreshBeforeInspect(env map[string]stri
 	if d == nil || d.antigravityRefresh == nil {
 		return
 	}
-	localworkspace.InvalidateAntigravityOrcaIdentityCache()
-	activeID, ok := localworkspace.ReadAntigravityHostActivePublicIdentity(env)
-	if !ok {
-		return
-	}
 	d.inventoryMu.RLock()
 	state := d.antigravityState
 	d.inventoryMu.RUnlock()
-	if !state.present || state.status != "ready" ||
-		provider.AntigravityAccountIdentityChanged(state.accountEmail, state.accountKeyHash, activeID.Email, activeID.AccountKeyHash) {
+	if provider.AntigravityHostActiveAccountChanged(env, state.present, state.status, state.accountEmail, state.accountKeyHash) {
 		d.antigravityRefresh()
 	}
 }

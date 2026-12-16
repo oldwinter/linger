@@ -285,6 +285,12 @@ func detectContainerMarkerFiles() bool {
 	return false
 }
 
+func probeAntigravityKeychainWithTimeout() (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
+	defer cancel()
+	return probeAntigravityKeychainMetadata(ctx)
+}
+
 func probeAntigravityKeychainMetadata(ctx context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
 	antigravityKeychainHooksMu.RLock()
 	fn := antigravityKeychainMetaFn
@@ -384,9 +390,7 @@ func AntigravityCredentialProbe(environment map[string]string) (AntigravityCrede
 	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, appDataDir)
 	revision := AntigravityCredentialRevision(environment)
 	if eligible {
-		ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
-		_, status, _ := probeAntigravityKeychainMetadata(ctx)
-		cancel()
+		_, status, _ := probeAntigravityKeychainWithTimeout()
 		if status == AntigravityKeychainFound {
 			return AntigravityStorageKeychain, revision, true
 		}

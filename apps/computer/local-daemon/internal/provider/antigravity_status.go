@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -235,71 +233,7 @@ func normalizeAntigravityInspectStorageMode(mode localworkspace.AntigravityCrede
 // defaultResolveOrcaExecutable locates the Orca CLI binary safely without ever
 // running bare `orca` on Linux (where /usr/bin/orca is the GNOME screen reader).
 func defaultResolveOrcaExecutable(goos string, env map[string]string) string {
-	if explicit := strings.TrimSpace(localworkspace.EnvLookup(env, "ORCA_CLI_COMMAND")); explicit != "" {
-		if isExecutableFile(explicit) {
-			return explicit
-		}
-		if found, err := exec.LookPath(explicit); err == nil {
-			return found
-		}
-	}
-
-	pathVal := localworkspace.EnvLookup(env, "PATH")
-	switch goos {
-	case "linux":
-		return lookPathInEnv("orca-ide", pathVal)
-	case "darwin":
-		if found := lookPathInEnv("orca", pathVal); found != "" {
-			return found
-		}
-		candidates := []string{"/Applications/Orca.app/Contents/Resources/bin/orca"}
-		if home := strings.TrimSpace(localworkspace.EnvLookup(env, "HOME")); home != "" {
-			candidates = append(candidates, filepath.Join(home, "Applications", "Orca.app", "Contents", "Resources", "bin", "orca"))
-		}
-		for _, candidate := range candidates {
-			if isExecutableFile(candidate) {
-				return candidate
-			}
-		}
-		return ""
-	default:
-		return lookPathInEnv("orca", pathVal)
-	}
-}
-
-func lookPathInEnv(name, pathEnv string) string {
-	trimmedPath := strings.TrimSpace(pathEnv)
-	if trimmedPath != "" {
-		for _, dir := range filepath.SplitList(trimmedPath) {
-			if dir == "" {
-				continue
-			}
-			candidate := filepath.Join(dir, name)
-			if isExecutableFile(candidate) {
-				return candidate
-			}
-			if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
-				if isExecutableFile(candidate + ".exe") {
-					return candidate + ".exe"
-				}
-			}
-		}
-	}
-	if found, err := exec.LookPath(name); err == nil {
-		return found
-	}
-	return ""
-}
-
-func isExecutableFile(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return info.Mode().IsRegular()
-	}
-	return info.Mode().IsRegular() && info.Mode()&0o111 != 0
+	return localworkspace.ResolveAntigravityOrcaExecutable(goos, env, true)
 }
 
 func defaultRunOrcaAccountList(ctx context.Context, executable string, env map[string]string) ([]byte, error) {

@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 const (
@@ -51,7 +49,7 @@ func statAntigravityWatchPath(path string) antigravityWatchFileStat {
 }
 
 func snapshotAntigravityAppDataWatch(env map[string]string) antigravityAppDataWatchSnapshot {
-	sourceDir := localworkspace.AntigravityUserAppDataDir(env)
+	sourceDir, keyringMarkerFile, _ := antigravityWatchPaths(env)
 	if sourceDir == "" {
 		return antigravityAppDataWatchSnapshot{}
 	}
@@ -60,12 +58,12 @@ func snapshotAntigravityAppDataWatch(env map[string]string) antigravityAppDataWa
 		dirStat:       statAntigravityWatchPath(sourceDir),
 		tokenStat:     statAntigravityWatchPath(filepath.Join(sourceDir, "antigravity-oauth-token")),
 		switchLock:    statAntigravityWatchPath(filepath.Join(sourceDir, ".orca-credential-switch")),
-		keyringMarker: statAntigravityWatchPath(filepath.Join(sourceDir, "cache", localworkspace.AntigravityKeyringUnavailableFile)),
+		keyringMarker: statAntigravityWatchPath(filepath.Join(sourceDir, "cache", keyringMarkerFile)),
 	}
 }
 
 func snapshotAntigravityKeychainDBWatch(env map[string]string) antigravityKeychainDBWatchSnapshot {
-	path := localworkspace.AntigravityKeychainLoginDBPath(env)
+	_, _, path := antigravityWatchPaths(env)
 	if path == "" {
 		return antigravityKeychainDBWatchSnapshot{}
 	}
@@ -127,7 +125,7 @@ func StartAntigravityCredentialWatcher(
 				if appChanged {
 					keychainPending = false
 					lastKeychainNotify = now
-					localworkspace.InvalidateAntigravityOrcaIdentityCache()
+					invalidateAntigravityOrcaCache()
 					onChanged()
 					continue
 				}
@@ -137,10 +135,47 @@ func StartAntigravityCredentialWatcher(
 				if keychainPending && (lastKeychainNotify.IsZero() || now.Sub(lastKeychainNotify) >= defaultAntigravityKeychainDBWatchDebounce) {
 					keychainPending = false
 					lastKeychainNotify = now
-					localworkspace.InvalidateAntigravityOrcaIdentityCache()
+					invalidateAntigravityOrcaCache()
 					onChanged()
 				}
 			}
 		}
 	}()
+}
+
+func shouldSkipCredentialsOnlyMonitorWake(
+	checkCredentialsOnly, requested, envChanged, executablesChanged, antigravityCredChanged bool,
+	requestedRuntimes map[string]bool,
+) bool {
+	return checkCredentialsOnly && !requested && !envChanged && !executablesChanged && !antigravityCredChanged && len(requestedRuntimes) == 0
+}
+
+func shouldSkipAuthDiagnosticRefresh(diagnostic RuntimeDiagnostic, retryFailed, isUrgent bool) bool {
+	if !isUrgent && (diagnostic.Type == "codex" || diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "error" && diagnostic.ModelCatalogError != "" {
+		return true
+	}
+	if diagnostic.ExecutablePath == "" {
+		return true
+	}
+	switch diagnostic.Status {
+	case "ready", "authentication_required":
+		return false
+	case "error":
+		if diagnostic.Version == "" {
+			return true
+		}
+		if retryFailed && diagnostic.authProbeFailed && diagnostic.Error != nil && diagnostic.Error.Code == "RUNTIME_DIAGNOSTIC_FAILED" {
+			return false
+		}
+		return !(isUrgent && diagnostic.ModelCatalogError != "")
+	default:
+		return true
+	}
+}
+
+func shouldSkipAntigravityContextWindowSweep(diagnostic RuntimeDiagnostic, urgent bool) bool {
+	return !urgent &&
+		diagnostic.Type == "antigravity" &&
+		diagnostic.Status == "ready" &&
+		hasResolvedModelLinks(diagnostic.Models)
 }

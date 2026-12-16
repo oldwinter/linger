@@ -104,8 +104,6 @@ export class RunnerConnections {
 
   readonly #localComputerReconnectWaiters = new Map<string, Set<() => void>>();
 
-  readonly #runtimeDiagnosticsWaiters = new Map<string, Set<() => void>>();
-
   readonly #connections = new Map<string, ConnectedRunner>();
 
   // Strictly monotonic across the lifetime of this RunnerConnections instance
@@ -175,9 +173,7 @@ export class RunnerConnections {
     for (const waiters of [...this.#localComputerReconnectWaiters.values()]) {
       for (const wake of [...waiters]) wake();
     }
-    for (const waiters of [...this.#runtimeDiagnosticsWaiters.values()]) {
-      for (const wake of [...waiters]) wake();
-    }
+    this.context.runtimeDiagnosticsWaiters.close();
     this.#localComputerReconnectWaiters.clear();
     this.#localComputerReadyListeners.clear();
     this.#lastWindowsGitBash.clear();
@@ -266,74 +262,6 @@ export class RunnerConnections {
       } catch {
         // Runner readiness is committed; one recovery observer cannot roll it back.
       }
-    }
-  }
-
-  /**
-   * Waits until either a subsequent `runner.runtime_diagnostics` update makes
-   * `predicate()` return true, the Computer disconnects, `timeoutMs` elapses,
-   * or `signal` aborts.
-   */
-  async waitForRuntimeDiagnosticsUpdate(
-    computerId: string,
-    predicate: () => boolean,
-    timeoutMs: number,
-    signal?: AbortSignal,
-  ): Promise<boolean> {
-    if (predicate()) return true;
-    if (
-      timeoutMs <= 0 ||
-      !isServingConnection(this.#connections.get(computerId))
-    ) {
-      return false;
-    }
-    signal?.throwIfAborted();
-    return await new Promise<boolean>((resolve, reject) => {
-      let waiters = this.#runtimeDiagnosticsWaiters.get(computerId);
-      if (waiters === undefined) {
-        waiters = new Set();
-        this.#runtimeDiagnosticsWaiters.set(computerId, waiters);
-      }
-      const ownWaiters = waiters;
-      const finish = (): void => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        ownWaiters.delete(onUpdate);
-        if (ownWaiters.size === 0) {
-          this.#runtimeDiagnosticsWaiters.delete(computerId);
-        }
-      };
-      const onUpdate = (): void => {
-        if (predicate()) {
-          finish();
-          resolve(true);
-          return;
-        }
-        if (!isServingConnection(this.#connections.get(computerId))) {
-          finish();
-          resolve(false);
-        }
-      };
-      const onTimeout = (): void => {
-        finish();
-        resolve(predicate());
-      };
-      const onAbort = (): void => {
-        finish();
-        reject(signal?.reason);
-      };
-      const timer = setTimeout(onTimeout, timeoutMs);
-      timer.unref();
-      signal?.addEventListener("abort", onAbort, { once: true });
-      ownWaiters.add(onUpdate);
-    });
-  }
-
-  #notifyRuntimeDiagnosticsWaiters(computerId: string): void {
-    for (const wake of [
-      ...(this.#runtimeDiagnosticsWaiters.get(computerId) ?? []),
-    ]) {
-      wake();
     }
   }
 
@@ -949,7 +877,7 @@ export class RunnerConnections {
       await this.owners
         .lifecycle()
         .refreshComputerPlacements(connection.runnerId);
-      this.#notifyRuntimeDiagnosticsWaiters(connection.runnerId);
+      this.context.runtimeDiagnosticsWaiters.notify(connection.runnerId);
       return;
     }
     if (envelope.type === "runner.herdr_event") {
@@ -1562,7 +1490,7 @@ export class RunnerConnections {
       this.owners.operations().wakeCapacityWaiters();
       this.owners.operations().expireInputReceipts(connection.runnerId);
       this.#connections.delete(connection.runnerId);
-      this.#notifyRuntimeDiagnosticsWaiters(connection.runnerId);
+      this.context.runtimeDiagnosticsWaiters.notify(connection.runnerId);
       this.#touchOnDisconnect(connection.runnerId, this.context.now());
       this.owners
         .lifecycle()

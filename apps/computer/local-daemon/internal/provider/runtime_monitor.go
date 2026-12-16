@@ -335,7 +335,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			delete(lastReadyVerifiedAt, kind)
 		}
 		executablesChanged := runtimeExecutablesChanged(current.Diagnostics)
-		if checkCredentialsOnly && !requested && !envChanged && !executablesChanged && !antigravityCredChanged && len(requestedRuntimes) == 0 {
+		if shouldSkipCredentialsOnlyMonitorWake(checkCredentialsOnly, requested, envChanged, executablesChanged, antigravityCredChanged, requestedRuntimes) {
 			continue
 		}
 		scheduledFull := isTick && tick%options.FullRefreshEveryTicks == 0
@@ -1143,12 +1143,7 @@ func refreshRuntimeAuthenticationScheduled(
 			continue
 		}
 		isUrgent := urgent[diagnostic.Type]
-		if !isUrgent && (diagnostic.Type == "codex" || diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "error" && diagnostic.ModelCatalogError != "" {
-			continue
-		}
-		if diagnostic.ExecutablePath == "" || (diagnostic.Status != "ready" && diagnostic.Status != "authentication_required" &&
-			!(retryFailed && diagnostic.Status == "error" && diagnostic.Version != "" && diagnostic.authProbeFailed && diagnostic.Error != nil && diagnostic.Error.Code == "RUNTIME_DIAGNOSTIC_FAILED") &&
-			!(isUrgent && diagnostic.Status == "error" && diagnostic.Version != "" && diagnostic.ModelCatalogError != "")) {
+		if shouldSkipAuthDiagnosticRefresh(diagnostic, retryFailed, isUrgent) {
 			continue
 		}
 		policy := runtimeDetectionPolicies[diagnostic.Type]
@@ -1249,13 +1244,10 @@ func hasResolvedModelLinks(models []RuntimeModel) bool {
 func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnostic, environment map[string]string, options DiscoveryOptions, attempt int, urgent bool) runtimeProbeOutcome {
 	budget := boundedAuthTimeout(options.Timeout)
 	probeOpts := probeOptions{
-		runtimeHomeRoot: options.RuntimeHomeRoot,
-		tempBase:        options.TempBase,
-		attempt:         attempt,
-		skipAntigravityContextWindows: !urgent &&
-			diagnostic.Type == "antigravity" &&
-			diagnostic.Status == "ready" &&
-			hasResolvedModelLinks(diagnostic.Models),
+		runtimeHomeRoot:               options.RuntimeHomeRoot,
+		tempBase:                      options.TempBase,
+		attempt:                       attempt,
+		skipAntigravityContextWindows: shouldSkipAntigravityContextWindowSweep(diagnostic, urgent),
 	}
 	if diagnostic.Type != "codex" {
 		return probeRuntimeAuthentication(ctx, diagnostic.Type, diagnostic.ExecutablePath, environment, budget, probeOpts)

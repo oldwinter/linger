@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -231,11 +230,8 @@ func ReadAntigravityHostActivePublicIdentityWithMode(environment map[string]stri
 			isAntigravityHostUserHome(environment) ||
 			strings.TrimSpace(EnvLookup(environment, "ORCA_CLI_COMMAND")) != ""
 		if useKeychainProbe {
-			ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
-			meta, status, _ := probeAntigravityKeychainMetadata(ctx)
-			cancel()
+			_, status, orcaID, orcaStatus := probeAntigravityKeychainAndOrca(environment)
 			if status == AntigravityKeychainFound {
-				orcaID, orcaStatus := resolveAntigravityOrcaActiveIdentity(environment, meta.Fingerprint())
 				if orcaStatus == antigravityOrcaIdentityFound {
 					return orcaID, true, true
 				}
