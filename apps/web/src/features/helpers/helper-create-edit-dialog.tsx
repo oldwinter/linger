@@ -32,7 +32,6 @@ import {
 import { writeRoomComposerDraft } from "@/features/rooms/room-drafts";
 import {
   tenantAgentsQueryKey,
-  tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
 import { roomChatPath } from "@/features/rooms/room-routes";
@@ -223,11 +222,12 @@ export function HelperCreateEditDialog({
     mode === "create" &&
     existingHelpers.length === 0 &&
     typeof client.api?.GET === "function";
-  const directoryAgentsQuery = useQuery({
-    ...tenantAgentsQueryOptions(client, tenantId),
-    enabled: shouldFetchDirectory,
-    retry: false,
+  const placementState = useLocalComputerPlacement({
+    client,
+    enabled: needsPlacement,
+    tenantId,
   });
+  const { directoryAgents } = placementState;
   // Hydrate authoritative routines in edit mode if the caller did not pass them
   // (e.g., opened from the sidebar before entering the helper's room).
   const editOverviewQuery = useQuery({
@@ -251,7 +251,7 @@ export function HelperCreateEditDialog({
     if (!isEdit || !initialTarget) return undefined;
     const agent = latestHelperAgent(
       editOverviewQuery.data?.agent,
-      directoryAgentsQuery.data?.items?.find(
+      directoryAgents?.find(
         (item) => item?.actor?.id === initialTarget.actorId,
       ),
     );
@@ -267,12 +267,7 @@ export function HelperCreateEditDialog({
       ...resolveHelperProfile({ agent }),
       instructions: agent.instructions ?? "",
     };
-  }, [
-    directoryAgentsQuery.data,
-    editOverviewQuery.data,
-    initialTarget,
-    isEdit,
-  ]);
+  }, [directoryAgents, editOverviewQuery.data, initialTarget, isEdit]);
 
   const [draftIntent, setIntent] = useState<string>();
   const intent = draftIntent ?? editTarget?.description ?? "";
@@ -364,12 +359,6 @@ export function HelperCreateEditDialog({
   const [confirmConversion, setConfirmConversion] = useState(false);
   const [pauseRemindersOnConvert, setPauseRemindersOnConvert] = useState(true);
 
-  const placementState = useLocalComputerPlacement({
-    client,
-    enabled: needsPlacement,
-    tenantId,
-  });
-
   useEffect(() => {
     if (!isEdit) {
       intentInputRef.current?.focus();
@@ -391,14 +380,10 @@ export function HelperCreateEditDialog({
   const resolvedExistingHelpers = useMemo(() => {
     if (existingHelpers.length > 0) return existingHelpers;
     return buildHelperDirectory({
-      agents: directoryAgentsQuery.data?.items ?? [],
+      agents: directoryAgents ?? [],
       rooms: directoryRoomsQuery.data?.items ?? [],
     });
-  }, [
-    directoryAgentsQuery.data?.items,
-    directoryRoomsQuery.data?.items,
-    existingHelpers,
-  ]);
+  }, [directoryAgents, directoryRoomsQuery.data?.items, existingHelpers]);
 
   const existingHelperOptionById = useMemo(
     () =>

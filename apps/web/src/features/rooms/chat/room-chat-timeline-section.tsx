@@ -68,6 +68,7 @@ const RoomActionReceiptCollector = lazy(async () => ({
 interface RoomChatTimelineSectionProps {
   actions: RoomChatTimelineActions;
   data: RoomChatData;
+  showHelperIntro: boolean;
   state: RoomChatConversationState;
 }
 
@@ -75,6 +76,7 @@ interface RoomChatTimelineSectionProps {
 export function RoomChatTimelineSection({
   actions,
   data,
+  showHelperIntro,
   state,
 }: RoomChatTimelineSectionProps) {
   const translation = useTranslation();
@@ -364,6 +366,9 @@ export function RoomChatTimelineSection({
             </Suspense>
           ) : (
             <MessageTimelineEmptyState
+              helper={
+                showHelperIntro ? actions.directAgentRegistration : undefined
+              }
               members={emptyStateMembers}
               onSelectStarterPrompt={onSelectStarterPrompt}
             />

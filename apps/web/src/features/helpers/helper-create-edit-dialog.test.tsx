@@ -56,6 +56,39 @@ function makeReadyComputerResponse() {
   };
 }
 
+function serveAnotherMeDefaults(
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+) {
+  const config = {
+    model: "gpt-5",
+    reasoning_effort: "high",
+    placement: {
+      type: "local",
+      computer_id: "comp-1",
+      runtime_type: "codex",
+      workspace_grant_id: "grant-1",
+    },
+  };
+  const me = runtime.seed.tenantAgents.find(
+    (item) => item.agent_type === "anotherme",
+  )!;
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+    items: [
+      {
+        ...me,
+        actor: { ...me.actor, tenant_id: "t-1" },
+        created_by: { ...me.created_by, tenant_id: "t-1" },
+        runtime: config,
+      },
+    ],
+    page: { has_more: false },
+  }));
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
+    makeReadyComputerResponse(),
+  );
+  return config;
+}
+
 function makeExistingHelper(
   overrides: Partial<HelperProfileSummary> = {},
 ): HelperProfileSummary {
@@ -187,9 +220,7 @@ describe("HelperCreateEditDialog", () => {
 
   it("recommends purpose locally, allows manual override with dynamic follow-up, and creates a real helper", async () => {
     const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
-      makeReadyComputerResponse(),
-    );
+    const inherited = serveAnotherMeDefaults(runtime);
     const createdBodies: unknown[] = [];
     runtime.server.on("POST", "/v0/tenants/{tenantId}/agents", ({ body }) => {
       createdBodies.push(body);
@@ -279,6 +310,7 @@ describe("HelperCreateEditDialog", () => {
       helper_rule: "My recipe notes",
       name: "Recipe Advisor",
       open_direct_room: true,
+      runtime: inherited,
     });
   });
 
@@ -408,6 +440,7 @@ describe("HelperCreateEditDialog", () => {
       expect(onClose).toHaveBeenCalledOnce();
     });
     expect(patchedAgents).toHaveLength(1);
+    expect(patchedAgents[0]).not.toHaveProperty("runtime");
     expect(patchedAgents[0]).toMatchObject({
       helper_purpose: "on_demand_qa",
       pause_routines_on_purpose_change: true,
@@ -416,9 +449,7 @@ describe("HelperCreateEditDialog", () => {
 
   it("carries only explicitly checked experience entries in reuse mode", async () => {
     const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () =>
-      makeReadyComputerResponse(),
-    );
+    const inherited = serveAnotherMeDefaults(runtime);
     const digest = "a".repeat(64);
     const previewRequests: unknown[] = [];
     const commitRequests: Array<{
@@ -556,6 +587,7 @@ describe("HelperCreateEditDialog", () => {
     });
     expect(previewRequests.length).toBeGreaterThanOrEqual(1);
     expect(commitRequests[0]?.mode).toBe("to_new_helper");
+    expect(commitRequests[0]?.new_helper).toMatchObject({ runtime: inherited });
     expect(commitRequests[0]?.confirmed_payload_sha256).toBe(digest);
     expect(commitRequests[0]?.confirmed_items).toEqual([
       expect.objectContaining({ content: "Keep one main stop per day" }),

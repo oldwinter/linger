@@ -2,7 +2,10 @@ import { Message01Icon } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
-import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubActorRef,
+  TeamHubTenantAgent,
+} from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
 import { ActorAvatar } from "../members/actor-avatar";
@@ -12,13 +15,16 @@ const MAX_EMPTY_STATE_MEMBERS = 5;
 
 /** Invites the first Message in a Room that has none. */
 export function MessageTimelineEmptyState({
+  helper,
   members,
   onSelectStarterPrompt,
 }: {
+  readonly helper?: TeamHubTenantAgent;
   readonly members?: readonly TeamHubActorRef[];
   readonly onSelectStarterPrompt?: (prompt: string) => void;
 }) {
   const t = useT();
+  const scope = helper?.description?.trim() || helper?.helper_rule?.trim();
   const visibleMembers = members?.slice(0, MAX_EMPTY_STATE_MEMBERS) ?? [];
   const hiddenMemberCount = Math.max(
     0,
@@ -35,7 +41,15 @@ export function MessageTimelineEmptyState({
       className="mx-auto flex max-w-md flex-col items-center px-4 text-center"
       data-testid="room-empty-state"
     >
-      {visibleMembers.length > 0 ? (
+      {helper ? (
+        <ActorAvatar
+          actorId={helper.actor.id}
+          avatarKey={helper.avatar_key}
+          kind={helper.actor.kind}
+          name={helper.actor.display_name}
+          size="md"
+        />
+      ) : visibleMembers.length > 0 ? (
         <div
           className="flex flex-wrap items-center justify-center gap-2"
           data-testid="room-empty-state-members"
@@ -67,11 +81,11 @@ export function MessageTimelineEmptyState({
           <Icon icon={Message01Icon} size={20} />
         </span>
       )}
-      <h2 className="mt-4 text-base font-semibold text-app-ink">
-        {t(chatMessages.emptyTimelineTitle)}
+      <h2 className="mt-4 text-base font-semibold wrap-anywhere text-app-ink">
+        {helper?.actor.display_name ?? t(chatMessages.emptyTimelineTitle)}
       </h2>
-      <p className="mt-1 text-sm text-app-muted">
-        {t(chatMessages.emptyTimelineBody)}
+      <p className="mt-1 text-sm wrap-anywhere text-app-muted">
+        {scope || t(chatMessages.emptyTimelineBody)}
       </p>
       {onSelectStarterPrompt ? (
         <div
@@ -84,7 +98,9 @@ export function MessageTimelineEmptyState({
             <button
               className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-app-ink shadow-2xs transition-colors hover:border-border-hover hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               key={prompt}
-              onClick={() => onSelectStarterPrompt(prompt)}
+              onClick={() =>
+                onSelectStarterPrompt(scope ? `${scope}\n\n${prompt}` : prompt)
+              }
               type="button"
             >
               {prompt}
