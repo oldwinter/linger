@@ -1211,20 +1211,31 @@ func (a *App) resolveAgentEventRuleWebhooks(
 }
 
 func (a *App) agentRoutineModelForAuth(authority agentauth.Authorization, value reminder.Reminder) teamhubagentapi.AgentRoutine {
-	if authority.ExternalAttribution.ExternalNonOwner || authority.Principal == nil {
-		return redactedAgentRoutineModel(value)
+	isOwner := authority.Principal != nil && canViewEventRuleWebhookID(value, authority.UserArtifactOwnerActorID)
+	isCreator := authority.Principal != nil && value.EventOwnerActorID == "" &&
+		value.CreatedByActorID != "" && value.CreatedByActorID == authority.AgentActorID
+	if authority.ExternalAttribution.ExternalNonOwner || (!isOwner && !isCreator) {
+		// Watch PR embeds its target in the generated name and instruction as well.
+		if value.WatchPR != nil {
+			value.Name = "[redacted]"
+		}
+		value.Instruction = "[redacted]"
+		value.LastFireDetail = ""
+		value.PrecheckCommand = nil
+		value.ResultsToTarget = nil
+		value.WatchPR = nil
+		value.Cadence.WaitEventKey = ""
+		value.Cadence.WaitEventKinds = nil
+		value.Cadence.EventRules = nil
+		value.EventUpgradeSuggestion = nil
+		return agentRoutineModelWithWebhookEncoder(value, nil)
 	}
-	owner := authority.UserArtifactOwnerActorID
-	canViewOwner := canViewEventRuleWebhookID(value, owner)
-	creator := value.EventOwnerActorID == "" && value.CreatedByActorID != "" && value.CreatedByActorID == authority.AgentActorID
-	if !canViewOwner && !creator {
-		return redactedAgentRoutineModel(value)
-	}
-	if value.ResultsToOwnerActorID != "" && value.ResultsToOwnerActorID != owner {
+
+	if value.ResultsToOwnerActorID != "" && value.ResultsToOwnerActorID != authority.UserArtifactOwnerActorID {
 		value.ResultsToTarget = nil
 	}
 	var encodeWebhook func(realID string) string
-	if canViewOwner {
+	if isOwner {
 		whAuth := webhook.Authority{
 			TenantID:         authority.TenantID,
 			OwnerActorID:     authority.UserArtifactOwnerActorID,
@@ -1239,24 +1250,6 @@ func (a *App) agentRoutineModelForAuth(authority agentauth.Authorization, value 
 		}
 	}
 	return agentRoutineModelWithWebhookEncoder(value, encodeWebhook)
-}
-
-// Project a copy so query, get and mutation responses share the same boundary.
-// Watch PR embeds its target in the generated name and instruction as well.
-func redactedAgentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
-	if value.WatchPR != nil {
-		value.Name = "[redacted]"
-	}
-	value.Instruction = "[redacted]"
-	value.LastFireDetail = ""
-	value.PrecheckCommand = nil
-	value.ResultsToTarget = nil
-	value.WatchPR = nil
-	value.Cadence.WaitEventKey = ""
-	value.Cadence.WaitEventKinds = nil
-	value.Cadence.EventRules = nil
-	value.EventUpgradeSuggestion = nil
-	return agentRoutineModelWithWebhookEncoder(value, nil)
 }
 
 func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
