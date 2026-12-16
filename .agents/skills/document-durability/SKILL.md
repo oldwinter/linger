@@ -7,8 +7,8 @@ description: "Formal TLA+ model check for native Room Document online body durab
 
 Model-checks every interleaving across `await` boundaries on the Document Runtime worker thread between WebSocket session opening/unloading, pending-open aborts, client edits, background durability flushes, and TeamHub server changes (`semantic`, `restore`, `comment_anchor`) sharing `document_bodies`.
 
-- **Sync commit**: `3cda5925849ea63605275360e9186a3196c4134c` (verified clean against `bb2424b45` — zero changes in `apps/node-services/src/document/` or cross-repo `document_bodies` / `DocumentDurabilityCoordinator` callers)
-- **Baseline outcome at sync commit**: `NoDeadlock` **PASS**, `CommittedEditsPreserved` **PASS**, `ResidentHasAppliedChange` **PASS** (438 distinct states, 1,021 generated; non-vacuity verified by removing `~openWatchStale` in `SessionOpenColdRegister` and removing the `dbSeq = batchBaseSeq` CAS guard in `DrainSaveSuccess`).
+- **Sync commit**: `ff0288c22bdf13c10b98cd1f60d57297b569510b` (verified against `3cda59258` — reviewed `3dd3cc590` (#904) refcounted `RealtimeAdmissionController` / `document.once("destroy")` in `realtime.ts`, `041676da0` (#804) `realtime-admission.tear.ts`, and `383584ce6` TeamHub `ReplaceMarkdown` calling the existing `DocumentChangeCoordinator.apply` `restore` path with `expected_seq`; zero durability protocol changes)
+- **Baseline outcome at sync commit**: `NoDeadlock` **PASS**, `CommittedEditsPreserved` **PASS**, `ResidentHasAppliedChange` **PASS** (438 distinct states, 1,021 generated; non-vacuity verified by removing `~openWatchStale` in `SessionOpenColdRegister`, skipping `reconciling_applied` in `ChangeStartFindOp`, removing the `dbSeq = batchBaseSeq` CAS guard in `DrainSaveSuccess`, and disabling `SessionOpenColdReloadRegister` for `NoDeadlock`).
 - **Check command**: `node .agents/skills/document-durability/scripts/check.mjs`
 - **Result presentation**: Read every check result with the `/statechart` skill (never copy `/statechart` paths, flags, or scripts into this skill).
 
@@ -36,7 +36,7 @@ Model-checks every interleaving across `await` boundaries on the Document Runtim
 
 ## When a Change Touches Covered Code
 
-1. **Check for covered changes.** Run `git diff 3cda5925849ea63605275360e9186a3196c4134c..HEAD -- apps/node-services/src/document/` and check whether any covered function moved, split, or gained new callers writing `document_bodies` or `DocumentDurabilityCoordinator`.
+1. **Check for covered changes.** Run `git diff ff0288c22bdf13c10b98cd1f60d57297b569510b..HEAD -- apps/node-services/src/document/` and check whether any covered function moved, split, or gained new callers writing `document_bodies` or `DocumentDurabilityCoordinator`.
 2. **Run the current check first.** Run `node .agents/skills/document-durability/scripts/check.mjs` (uses TLC v1.7.4; first run caches `tla2tools-1.7.4.jar` verified by SHA-256 under `~/.cache/linger-formal-verification/`).
 3. **Update the model from the code.** Keep each synchronous TypeScript turn between `await` points as one TLA+ action in [DocumentDurability.tla](./DocumentDurability.tla). Update actions from the diff before re-running; never weaken `CommittedEditsPreserved` or `ResidentHasAppliedChange` to hide a failure.
 4. **Read every result with `/statechart`.** Run `/statechart` against [DocumentDurability.tla](./DocumentDurability.tla) and [DocumentDurability.cfg](./DocumentDurability.cfg) in a scratch directory outside the repo to inspect the state graph and shortest path to any rule break.
