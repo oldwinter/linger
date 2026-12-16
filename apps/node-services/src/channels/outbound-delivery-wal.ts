@@ -55,6 +55,11 @@ export async function handlePausedAmbiguousOutbound(
   progress: OutboundEventProgress,
   roomCas: OutboundRoomCasFields,
 ): Promise<false> {
+  if (runner.foreignIntentWatch) {
+    // Strictly read-only while watching another writer's live intent; never
+    // promote or CAS-clear a foreign `inFlightIntent`.
+    return false;
+  }
   let current = progress;
   if (!current.ambiguousDelivery && current.inFlightIntent) {
     const errorCode =

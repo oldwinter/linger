@@ -1,11 +1,13 @@
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import type { ChannelAdapter } from "./adapter.js";
 import {
   applyCommittedRoomTransition,
   buildAdapterStatusReport,
   cardRefMatchesPendingCard,
   extractActiveCardRef,
+  isRateLimitErrorCode,
   isSamePendingCardStep,
   parseOutboundEventProgress,
   pruneSupersededSameRoomOutboundProgress,
@@ -14,6 +16,11 @@ import {
   type OutboundEventProgress,
   type OutboundRunnerState,
 } from "./outbound-delivery-helpers.js";
+import {
+  syncAuthoritativeBindingCooldown,
+  type ForeignOutboundIntentWatch,
+  type PendingOutboundIntentSettlement,
+} from "./outbound-intent-ledger.js";
 import {
   hasAdvancedQuestionDeliveryForCard,
   isPendingCardAlreadyAdvanced,
@@ -226,6 +233,70 @@ export function hydrateInitialRunnerRoomState(
   };
 }
 
+export interface HydratedRunnerStartupState extends HydratedRunnerRoomState {
+  readonly initialRoomEpoch: number | undefined;
+  readonly foreignIntentWatch: ForeignOutboundIntentWatch | undefined;
+  readonly activeOutboundRateLimitErrorCode: string | undefined;
+  readonly activeOutboundRateLimitCooldownUntil: string | undefined;
+}
+
+/**
+ * Hydrates initial room, epoch, cooldown, and foreign-intent watch state for a
+ * newly started runner, syncing any authoritative cooldown deadline into the
+ * adapter and keeping foreign `inFlightIntent` entries out of `outboundProgress`.
+ */
+export function hydrateInitialRunnerStartupState(
+  binding: InternalIMChannelBinding,
+  adapter: Pick<ChannelAdapter, "syncRateLimitUntil">,
+  foreignWatchEntry?: PendingOutboundIntentSettlement,
+): HydratedRunnerStartupState {
+  const hydrated = hydrateInitialRunnerRoomState(binding);
+  const initialRoomEpoch = normalizeRoomEpoch(binding.outbound_room_epoch);
+  const outboundProgress =
+    foreignWatchEntry &&
+    hydrated.outboundProgress?.inFlightIntent &&
+    !hydrated.outboundProgress.ambiguousDelivery
+      ? undefined
+      : hydrated.outboundProgress;
+  const activeOutboundRateLimitErrorCode =
+    binding.runtime_status === "cooldown" &&
+    isRateLimitErrorCode(binding.runtime_error_code)
+      ? binding.runtime_error_code
+      : undefined;
+  const activeOutboundRateLimitCooldownUntil =
+    activeOutboundRateLimitErrorCode &&
+    typeof binding.cooldown_until === "string"
+      ? binding.cooldown_until
+      : undefined;
+  if (activeOutboundRateLimitCooldownUntil) {
+    const untilMs = Date.parse(activeOutboundRateLimitCooldownUntil);
+    if (Number.isFinite(untilMs)) {
+      adapter.syncRateLimitUntil?.(untilMs);
+    }
+  }
+  const foreignIntentWatch: ForeignOutboundIntentWatch | undefined =
+    foreignWatchEntry
+      ? {
+          ...(foreignWatchEntry.foreignIntentId
+            ? { intentId: foreignWatchEntry.foreignIntentId }
+            : {}),
+          roomId: foreignWatchEntry.roomId,
+          roomSeq: foreignWatchEntry.roomSeq,
+          ...(foreignWatchEntry.roomEpoch !== undefined
+            ? { roomEpoch: foreignWatchEntry.roomEpoch }
+            : {}),
+        }
+      : undefined;
+  return {
+    ...hydrated,
+    outboundProgress,
+    initialRoomEpoch,
+    foreignIntentWatch,
+    activeOutboundRateLimitErrorCode,
+    activeOutboundRateLimitCooldownUntil,
+  };
+}
+
 export function normalizeRoomEpoch(raw: unknown): number | undefined {
   return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0
     ? raw
@@ -433,6 +504,7 @@ export function resetRunnerRoomState(
   runner.outboundSeq = 0;
   runner.outboundProgress = undefined;
   runner.armedCardProgressKey = undefined;
+  runner.foreignIntentWatch = undefined;
   runner.pendingCardTransition = undefined;
   runner.pendingQuestionDelivery = undefined;
   runner.initialActiveCardRef = undefined;
@@ -497,6 +569,7 @@ export function applyReconciledBindingRoomUpdate(
         ? nextProgress
         : undefined;
     runner.armedCardProgressKey = undefined;
+    runner.foreignIntentWatch = undefined;
     runner.pendingCardTransition =
       nextTransition && nextTransition.roomId === nextRoomId
         ? nextTransition
@@ -526,9 +599,11 @@ export function applyReconciledBindingRoomUpdate(
     runner.adapter.syncPendingCard?.(syncedCard);
     runner.anotherMeActorId = next.another_me_actor_id;
     runner.humanActorId = next.human_actor_id;
+    syncAuthoritativeBindingCooldown(runner, next);
     return { roomSwitched: true, observedServerEpoch };
   }
   runner.roomId = nextRoomId;
+  syncAuthoritativeBindingCooldown(runner, next);
   if (
     snapshotEpochCurrent &&
     (!nextRoomId || next.outbound_room_id === nextRoomId) &&
@@ -554,11 +629,17 @@ export function applyReconciledBindingRoomUpdate(
         : undefined;
 
     runner.outboundSeq = nextSeq;
+    const safeDbProgress =
+      runner.foreignIntentWatch &&
+      nextProgress?.inFlightIntent &&
+      !nextProgress.ambiguousDelivery
+        ? undefined
+        : nextProgress;
     pruneSupersededSameRoomOutboundProgress(runner, {
       roomId: nextRoomId,
       coveredSeq: nextSeq,
       nextCard,
-      dbProgress: nextProgress,
+      dbProgress: safeDbProgress,
     });
 
     const localTransitionNewer = Boolean(

@@ -46,6 +46,7 @@ import {
   suspendUncertainOutboundQuestionWal,
 } from "./outbound-delivery-terminal.js";
 import {
+  buildConflictDeps,
   buildIntentRoomCas,
   clearAbortedOutboundIntent,
   createOutboundDeliveryStepWal,
@@ -55,6 +56,7 @@ import {
 } from "./outbound-delivery-wal.js";
 import {
   handleOutboundIntentConflict,
+  reconcileForeignIntentWatchForRunner,
   reportStatusDetailedOrFallback,
 } from "./outbound-intent-ledger.js";
 import {
@@ -107,6 +109,53 @@ export async function deliverChannelEvent(
 ): Promise<boolean> {
   if (!isRunnerActive(runner, eventRoomId)) return false;
   if (event.room_seq <= runner.outboundSeq) return true;
+
+  if (ctx.intentLedger?.hasPendingForBinding(runner.bindingId)) {
+    const settled = await ctx.intentLedger.settlePendingForRunner(runner, {
+      teamHub: ctx.teamHub,
+      logger: ctx.logger,
+      ...(ctx.reconcileBestEffort
+        ? { reconcileBestEffort: ctx.reconcileBestEffort }
+        : {}),
+      ...(ctx.scheduleRetry
+        ? {
+            scheduleRetry: (delayMs: number) => {
+              ctx.scheduleRetry?.(runner, delayMs);
+            },
+          }
+        : {}),
+      onFailureReportCommitted: (failureReport) => {
+        recordRunnerSendFailureRateLimitState(runner, failureReport);
+      },
+    });
+    if (!settled || !isRunnerActive(runner, eventRoomId)) {
+      return false;
+    }
+    if (event.room_seq <= runner.outboundSeq) {
+      return true;
+    }
+  } else if (runner.foreignIntentWatch) {
+    const watchCleared = await reconcileForeignIntentWatchForRunner(runner, {
+      teamHub: ctx.teamHub,
+      logger: ctx.logger,
+      ...(ctx.reconcileBestEffort
+        ? { reconcileBestEffort: ctx.reconcileBestEffort }
+        : {}),
+      ...(ctx.scheduleRetry
+        ? {
+            scheduleRetry: (delayMs: number) => {
+              ctx.scheduleRetry?.(runner, delayMs);
+            },
+          }
+        : {}),
+    });
+    if (!watchCleared || !isRunnerActive(runner, eventRoomId)) {
+      return false;
+    }
+    if (event.room_seq <= runner.outboundSeq) {
+      return true;
+    }
+  }
 
   if (event.event_type === "card_changed") {
     return deliverCardChanged(
@@ -342,50 +391,6 @@ export async function deliverChannelEvent(
   }
 
   const skipCardSend = cardAlreadyAdvanced || hasAdvancedQuestionWal;
-
-  if (
-    deferredWatermark &&
-    ctx.intentLedger?.hasPendingForBinding(runner.bindingId)
-  ) {
-    const settled = await ctx.intentLedger.settlePendingForRunner(runner, {
-      teamHub: ctx.teamHub,
-      logger: ctx.logger,
-      ...(ctx.reconcileBestEffort
-        ? { reconcileBestEffort: ctx.reconcileBestEffort }
-        : {}),
-      ...(ctx.scheduleRetry
-        ? {
-            scheduleRetry: (delayMs: number) => {
-              ctx.scheduleRetry?.(runner, delayMs);
-            },
-          }
-        : {}),
-      onFailureReportCommitted: (failureReport) => {
-        recordRunnerSendFailureRateLimitState(runner, failureReport);
-      },
-    });
-    if (!settled || !isRunnerActive(runner, eventRoomId)) {
-      return false;
-    }
-    if (event.room_seq <= runner.outboundSeq) {
-      return true;
-    }
-    progress =
-      runner.outboundProgress &&
-      runner.outboundProgress.roomId === eventRoomId &&
-      runner.outboundProgress.roomSeq === event.room_seq
-        ? runner.outboundProgress
-        : {
-            roomId: eventRoomId,
-            roomSeq: event.room_seq,
-            sentChunks: 0,
-            cardSent: false,
-            cardPersisted: false,
-            sentHtmlAttachments: 0,
-            sentDocuments: 0,
-          };
-    runner.outboundProgress = progress;
-  }
 
   if (progress?.ambiguousDelivery || progress?.inFlightIntent) {
     return handlePausedAmbiguousOutbound(
@@ -1075,14 +1080,7 @@ export async function deliverChannelEvent(
           clearActiveArmedIntent();
           await handleOutboundIntentConflict(
             runner,
-            {
-              teamHub: ctx.teamHub,
-              logger: ctx.logger,
-              ...(ctx.intentLedger ? { intentLedger: ctx.intentLedger } : {}),
-              ...(ctx.reconcileBestEffort
-                ? { reconcileBestEffort: ctx.reconcileBestEffort }
-                : {}),
-            },
+            buildConflictDeps(runner, ctx),
             {
               intentId: cardAttempt.cardStepIntent?.intentId,
               roomId: eventRoomId,
@@ -1288,24 +1286,13 @@ export async function deliverChannelEvent(
     clearActiveArmedIntent();
   } else if (postRes.reason === "conflict") {
     clearActiveArmedIntent();
-    await handleOutboundIntentConflict(
-      runner,
-      {
-        teamHub: ctx.teamHub,
-        logger: ctx.logger,
-        ...(ctx.intentLedger ? { intentLedger: ctx.intentLedger } : {}),
-        ...(ctx.reconcileBestEffort
-          ? { reconcileBestEffort: ctx.reconcileBestEffort }
-          : {}),
-      },
-      {
-        intentId: postAttempt.postStepIntent?.intentId,
-        roomId: eventRoomId,
-        roomSeq: event.room_seq,
-        roomEpoch: postAttempt.report.expected_outbound_room_epoch,
-        source: "post_commit",
-      },
-    );
+    await handleOutboundIntentConflict(runner, buildConflictDeps(runner, ctx), {
+      intentId: postAttempt.postStepIntent?.intentId,
+      roomId: eventRoomId,
+      roomSeq: event.room_seq,
+      roomEpoch: postAttempt.report.expected_outbound_room_epoch,
+      source: "post_commit",
+    });
     return false;
   } else if (
     deferredWatermark &&

@@ -16,6 +16,7 @@ import {
 } from "./adapter.js";
 import {
   reportStatusDetailedOrFallback,
+  type ForeignOutboundIntentWatch,
   type OutboundIntentRecoveryLedger,
 } from "./outbound-intent-ledger.js";
 import {
@@ -81,6 +82,11 @@ export interface OutboundRunnerState {
   pendingCard: PendingCardState | undefined;
   outboundProgress?: OutboundEventProgress | undefined;
   armedCardProgressKey?: string | undefined;
+  /**
+   * Read-only foreign-intent watch state entered after a 409 intent CAS
+   * conflict reveals another writer's live `inFlightIntent` in TeamHub.
+   */
+  foreignIntentWatch?: ForeignOutboundIntentWatch | undefined;
   pendingCardTransition?: PendingCardTransition | undefined;
   pendingQuestionDelivery?: PendingQuestionDeliveryProgress | undefined;
   initialActiveCardRef?: Record<string, unknown> | undefined;
@@ -206,6 +212,12 @@ export function recordRunnerSendFailureRateLimitState(
     runner.activeOutboundRateLimitErrorCode = failure.errorCode;
     runner.activeOutboundRateLimitCooldownUntil = resolvedUntil;
     bumpRunnerRateLimitGeneration(runner);
+    if (resolvedUntil) {
+      const untilMs = Date.parse(resolvedUntil);
+      if (Number.isFinite(untilMs)) {
+        runner.adapter.syncRateLimitUntil?.(untilMs);
+      }
+    }
     return resolvedUntil;
   } else if (failure.runtimeStatus !== undefined) {
     runner.activeOutboundRateLimitErrorCode = undefined;

@@ -452,6 +452,12 @@ export interface ChannelAdapter {
   canSend?(): SendPreflight;
   /** Monotonic generation incremented whenever the adapter enters a new rate-limit cooldown. */
   getRateLimitGeneration?(): number;
+  /**
+   * Synchronizes an authoritative rate-limit cooldown deadline (epoch ms)
+   * into the adapter's local preflight gate without shortening any longer
+   * local cooldown, preventing premature POSTs on wake or periodic polls.
+   */
+  syncRateLimitUntil?(cooldownUntilMs: number): void;
   /** Monotonic generation incremented on every disconnect, reconnect, or connection-state change. */
   getConnectionGeneration?(): number;
   formatText?(markdown: string): string;

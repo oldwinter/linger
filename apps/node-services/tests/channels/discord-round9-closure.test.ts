@@ -1236,7 +1236,8 @@ describe("PR #1603 Codex Round 9 — Final 3 P1 Closure (R9-P1-1, R9-P1-2, R9-P1
       parseOutboundEventProgress(dbA.adapterState.outbound_progress)
         ?.inFlightIntent?.intentId,
     ).toBe(newerTokA);
-    expect(runnerA.outboundProgress?.inFlightIntent?.intentId).toBe(newerTokA);
+    expect(runnerA.outboundProgress?.inFlightIntent).toBeUndefined();
+    expect(runnerA.foreignIntentWatch?.intentId).toBe(newerTokA);
     expect(runnerA.outboundProgress?.checkpointPersistPending).toBeUndefined();
 
     // Part B: Long 429 (30s > inline cap) hits 503 on failure persistence ->
@@ -1350,7 +1351,8 @@ describe("PR #1603 Codex Round 9 — Final 3 P1 Closure (R9-P1-1, R9-P1-2, R9-P1
       parseOutboundEventProgress(dbB.adapterState.outbound_progress)
         ?.inFlightIntent?.intentId,
     ).toBe(newerTokB);
-    expect(runnerB.outboundProgress?.inFlightIntent?.intentId).toBe(newerTokB);
+    expect(runnerB.outboundProgress?.inFlightIntent).toBeUndefined();
+    expect(runnerB.foreignIntentWatch?.intentId).toBe(newerTokB);
     expect(runnerB.outboundProgress?.checkpointPersistPending).toBeUndefined();
 
     // Part C: Post-2xx chunk-0 clean checkpoint 503 retry ALSO preserves
@@ -1463,7 +1465,8 @@ describe("PR #1603 Codex Round 9 — Final 3 P1 Closure (R9-P1-1, R9-P1-2, R9-P1
       parseOutboundEventProgress(dbC.adapterState.outbound_progress)
         ?.inFlightIntent?.intentId,
     ).toBe(newerTokC);
-    expect(runnerC.outboundProgress?.inFlightIntent?.intentId).toBe(newerTokC);
+    expect(runnerC.outboundProgress?.inFlightIntent).toBeUndefined();
+    expect(runnerC.foreignIntentWatch?.intentId).toBe(newerTokC);
     expect(runnerC.outboundProgress?.checkpointPersistPending).toBeUndefined();
   });
 });

@@ -1,5 +1,6 @@
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
 import type { PairingClaimInput, PairingClaimOutcome } from "./adapter.js";
 import {
   deliverChannelEvent,
@@ -7,7 +8,10 @@ import {
   type OutboundRunnerState,
 } from "./outbound-delivery.js";
 import { recordRunnerSendFailureRateLimitState } from "./outbound-delivery-helpers.js";
-import type { OutboundIntentRecoveryLedger } from "./outbound-intent-ledger.js";
+import {
+  reconcileForeignIntentWatchForRunner,
+  type OutboundIntentRecoveryLedger,
+} from "./outbound-intent-ledger.js";
 import {
   applyCommittedWatermarkCleanup,
   buildRoomSwitchStatusReport,
@@ -207,6 +211,19 @@ export async function runSupervisorDrainLoop(
           },
         });
         if (!settled || deps.isStopped() || runner.controller.signal.aborted) {
+          drainedToTip = false;
+          break;
+        }
+      } else if (runner.foreignIntentWatch) {
+        const cleared = await reconcileForeignIntentWatchForRunner(runner, {
+          teamHub: deps.teamHub,
+          logger: deps.logger,
+          reconcileBestEffort: deps.reconcileBestEffort,
+          scheduleRetry: (delayMs) => {
+            deps.scheduleRetry(runner, delayMs);
+          },
+        });
+        if (!cleared || deps.isStopped() || runner.controller.signal.aborted) {
           drainedToTip = false;
           break;
         }
@@ -508,5 +525,27 @@ export async function sendAuthorizedRunnerNotice(
     await deps.teamHub.reportStatus(runner.bindingId, {
       adapter_state_patch: notice.adapterStatePatch,
     });
+  }
+}
+
+/** Sends a best-effort typing indicator on a live runner without blocking delivery. */
+export function setRunnerTypingBestEffort(
+  runner: OutboundRunnerState,
+  active: boolean,
+): void {
+  if (
+    !runner.adapter.capabilities.supportsTyping ||
+    !runner.adapter.setTyping ||
+    runner.signal?.aborted ||
+    isNodeAirgapBlockingOutbound()
+  ) {
+    return;
+  }
+  try {
+    void Promise.resolve(runner.adapter.setTyping(active, runner.signal)).catch(
+      () => undefined,
+    );
+  } catch {
+    // Typing indicator is best-effort and must not block delivery.
   }
 }

@@ -130,6 +130,23 @@ export class DiscordRuntimeStatusController {
     }
   }
 
+  /**
+   * Monotonically synchronizes an authoritative rate-limit deadline from
+   * TeamHub / supervisor recovery into local preflight state without
+   * shortening or disrupting an already-longer local cooldown.
+   */
+  syncRateLimitCooldown(nextUntilMs: number): boolean {
+    if (
+      !Number.isFinite(nextUntilMs) ||
+      nextUntilMs <= this.#nowMs() ||
+      nextUntilMs <= this.#cooldownUntilMs
+    ) {
+      return false;
+    }
+    this.recordRateLimitCooldown(nextUntilMs);
+    return true;
+  }
+
   clearCooldownIfUnchanged(capturedRateLimitGen: number): void {
     if (this.#rateLimitGeneration === capturedRateLimitGen) {
       this.#cooldownUntilMs = 0;

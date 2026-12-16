@@ -324,6 +324,10 @@ export class DiscordBotAdapter implements ChannelAdapter {
     return this.#runtime.rateLimitGeneration;
   }
 
+  syncRateLimitUntil(cooldownUntilMs: number): void {
+    this.#runtime.syncRateLimitCooldown(cooldownUntilMs);
+  }
+
   getConnectionGeneration(): number {
     return this.#runtime.connectionGeneration;
   }
@@ -840,6 +844,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
       !active ||
       !this.#dmChannelId ||
       this.#runtime.hasFatalError ||
+      this.#runtime.preflight() !== undefined ||
       signal?.aborted ||
       isNodeAirgapBlockingOutbound()
     ) {
@@ -869,6 +874,8 @@ export class DiscordBotAdapter implements ChannelAdapter {
     beforePhysicalSend?: OutboundBeforePhysicalSendHook,
     disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
   ): Promise<SendOutcome> {
+    const preBlocked = this.#preflightSend(signal);
+    if (preBlocked) return preBlocked;
     const capturedRateLimitGen = this.#runtime.rateLimitGeneration;
     let enteredNonIdempotentPost = false;
     try {
