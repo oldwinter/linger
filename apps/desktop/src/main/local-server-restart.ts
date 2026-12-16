@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -7,16 +7,33 @@ import { inspectNativeProcess } from "@linger/local-installation/native-process"
 
 import { LOCAL_INSTANCE } from "./modules.js";
 
+export interface RestartCoreServiceProof {
+  readonly pid?: number;
+  readonly instanceId?: string;
+  readonly startedAtMs?: number;
+  readonly bootToken?: string;
+}
+
+export interface CoreServiceInspectionResult {
+  readonly running: boolean;
+  readonly pid?: number;
+  readonly startedAtMs?: number;
+  readonly bootToken?: string;
+}
+
 export interface RestartCoreServiceOptions {
   readonly signal?: AbortSignal;
   readonly healthTimeoutMs?: number;
   readonly pollIntervalMs?: number;
+  readonly preProbeAttempts?: number;
+  readonly preProbeDelayMs?: number;
   readonly targetRelease?: string;
   readonly fetchImpl?: typeof fetch;
+  readonly now?: () => number;
   readonly inspectService?: (
     root: string,
     service: "teamhub" | "node-services",
-  ) => Promise<{ readonly running: boolean; readonly pid?: number }>;
+  ) => Promise<CoreServiceInspectionResult>;
   readonly log?: {
     info(event: string, data: Record<string, unknown>): void;
   };
@@ -32,10 +49,15 @@ export interface RestartCoreServiceHost {
       readonly services: readonly ("teamhub" | "node-services")[];
       readonly signal?: AbortSignal;
     },
-  ): Promise<void>;
+  ): Promise<void | RestartCoreServiceProof>;
 }
 
 const VALID_RELEASE_VERSION = /^[A-Za-z0-9._+-]{1,64}$/;
+const DEFAULT_PRE_PROBE_ATTEMPTS = 3;
+
+export function isValidPositivePid(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
 
 async function resolveRestartTargetRelease(
   home: string,
@@ -86,9 +108,44 @@ async function resolveInstalledHome(defaultHome: string): Promise<string> {
 }
 
 type CoreServiceInspectState =
-  | { readonly state: "running"; readonly pid: number }
+  | {
+      readonly state: "running";
+      readonly pid: number;
+      readonly startedAtMs?: number;
+      readonly bootToken?: string;
+    }
   | { readonly state: "stopped" }
   | { readonly state: "unknown"; readonly reason: string };
+
+async function defaultInspectCoreService(
+  instanceRoot: string,
+  serviceId: "teamhub" | "node-services",
+): Promise<CoreServiceInspectionResult> {
+  const inspected = await inspectNativeProcess(instanceRoot, serviceId);
+  if (!inspected.running || !isValidPositivePid(inspected.pid)) {
+    return inspected;
+  }
+  let startedAtMs: number | undefined;
+  try {
+    const recordPath = path.join(
+      instanceRoot,
+      "native",
+      "processes",
+      `${serviceId}.json`,
+    );
+    const info = await stat(recordPath);
+    if (Number.isFinite(info.mtimeMs) && info.mtimeMs > 0) {
+      startedAtMs = info.mtimeMs;
+    }
+  } catch {
+    // Lease record mtime unavailable; proceed without startedAtMs proof.
+  }
+  return {
+    running: inspected.running,
+    pid: inspected.pid,
+    ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+  };
+}
 
 async function inspectCoreServiceState(
   inspectService: NonNullable<RestartCoreServiceOptions["inspectService"]>,
@@ -106,12 +163,24 @@ async function inspectCoreServiceState(
     if (!inspected.running) {
       return { state: "stopped" };
     }
-    if (
-      typeof inspected.pid === "number" &&
-      Number.isSafeInteger(inspected.pid) &&
-      inspected.pid > 1
-    ) {
-      return { state: "running", pid: inspected.pid };
+    if (isValidPositivePid(inspected.pid)) {
+      const startedAtMs =
+        typeof inspected.startedAtMs === "number" &&
+        Number.isFinite(inspected.startedAtMs) &&
+        inspected.startedAtMs > 0
+          ? inspected.startedAtMs
+          : undefined;
+      const bootToken =
+        typeof inspected.bootToken === "string" &&
+        inspected.bootToken.trim().length > 0
+          ? inspected.bootToken.trim()
+          : undefined;
+      return {
+        state: "running",
+        pid: inspected.pid,
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        ...(bootToken ? { bootToken } : {}),
+      };
     }
     return {
       state: "unknown",
@@ -125,10 +194,68 @@ async function inspectCoreServiceState(
   }
 }
 
+async function capturePreRestartCoreServiceBaseline(
+  inspectService: NonNullable<RestartCoreServiceOptions["inspectService"]>,
+  instanceRoot: string,
+  serviceId: "teamhub" | "node-services",
+  maxAttempts: number,
+  retryDelayMs: number,
+  signal?: AbortSignal,
+): Promise<CoreServiceInspectState> {
+  let lastUnknown: CoreServiceInspectState = {
+    state: "unknown",
+    reason: "service inspection did not return a baseline",
+  };
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    signal?.throwIfAborted();
+    const state = await inspectCoreServiceState(
+      inspectService,
+      instanceRoot,
+      serviceId,
+    );
+    if (state.state !== "unknown") {
+      return state;
+    }
+    lastUnknown = state;
+    if (attempt + 1 < maxAttempts) {
+      await delay(retryDelayMs, undefined, ...(signal ? [{ signal }] : []));
+    }
+  }
+  return lastUnknown;
+}
+
+function hasCredibleCoreServiceNewProcessProof(
+  postState: Extract<CoreServiceInspectState, { readonly state: "running" }>,
+  restartStartedAtMs: number,
+  restartProof: RestartCoreServiceProof | undefined,
+): boolean {
+  if (
+    isValidPositivePid(restartProof?.pid) &&
+    postState.pid === restartProof.pid
+  ) {
+    return true;
+  }
+  const proofBootToken =
+    typeof restartProof?.bootToken === "string"
+      ? restartProof.bootToken.trim()
+      : "";
+  if (proofBootToken.length > 0 && postState.bootToken === proofBootToken) {
+    return true;
+  }
+  if (
+    postState.startedAtMs !== undefined &&
+    postState.startedAtMs > restartStartedAtMs
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Restarts a single allowlisted local core service (`teamhub` or
  * `node-services`) in place via `LocalServerModule.switchRelease` and waits
- * until the process is running and its loopback health probe responds OK.
+ * until the process is running with a valid positive PID, verified replacement
+ * or credible new-process proof, and its loopback `/readyz` probe responds OK.
  *
  * Never touches `WindowManager.setServer`, `config.serverUrl`, or
  * `config.localServer`, so users connected to a remote server stay on their
@@ -143,47 +270,61 @@ export async function executeRestartCoreService(
     throw new Error("LingerX is not installed on this computer.");
   }
   const signal = options?.signal;
+  const now = options?.now ?? Date.now;
   const healthTimeoutMs = options?.healthTimeoutMs ?? 20_000;
   const pollIntervalMs = Math.max(25, options?.pollIntervalMs ?? 250);
+  const preProbeAttempts = Math.max(
+    1,
+    options?.preProbeAttempts ?? DEFAULT_PRE_PROBE_ATTEMPTS,
+  );
+  const preProbeDelayMs = Math.max(
+    10,
+    options?.preProbeDelayMs ?? Math.min(pollIntervalMs, 100),
+  );
   const fetchImpl = options?.fetchImpl ?? fetch;
-  const inspectService = options?.inspectService ?? inspectNativeProcess;
+  const inspectService = options?.inspectService ?? defaultInspectCoreService;
   const installHome = await resolveInstalledHome(host.home);
 
   const releaseRecovery = await host.suspendRecovery(
     "resource_manager_restart",
   );
   try {
-    // Capture the pre-restart tri-state (running with valid positive PID,
-    // explicitly stopped, or unknown/probe error) so probe failures or missing
-    // PIDs are never misclassified as an already-rotated replacement.
+    // Capture the pre-restart tri-state with bounded short retries so transient
+    // probe errors can resolve into an authoritative baseline. Never equate a
+    // persistently unknown pre-restart baseline with stopped.
     const preInstance = await loadInstance({
       name: LOCAL_INSTANCE,
       home: installHome,
     }).catch(() => undefined);
     const preInstanceRoot =
       preInstance?.root ?? path.join(installHome, "instances", LOCAL_INSTANCE);
-    const preState = await inspectCoreServiceState(
+    const preState = await capturePreRestartCoreServiceBaseline(
       inspectService,
       preInstanceRoot,
       serviceId,
+      preProbeAttempts,
+      preProbeDelayMs,
+      signal,
     );
 
     const targetRelease = await resolveRestartTargetRelease(
       installHome,
       options?.targetRelease,
     );
-    await host.switchRelease(targetRelease, {
-      services: [serviceId],
-      ...(signal ? { signal } : {}),
-    });
+    const restartStartedAtMs = now();
+    const restartProof =
+      (await host.switchRelease(targetRelease, {
+        services: [serviceId],
+        ...(signal ? { signal } : {}),
+      })) ?? undefined;
 
     // Both TeamHub and node-services expose /readyz (DB & dependency readiness);
     // never fall back to /healthz or treat a missing port or missing PID as ready.
     const readyPath = "/readyz";
-    const deadline = Date.now() + healthTimeoutMs;
+    const deadline = now() + healthTimeoutMs;
     let lastReason = "service did not report running";
 
-    while (Date.now() < deadline) {
+    while (now() < deadline) {
       signal?.throwIfAborted();
       const instance = await loadInstance({
         name: LOCAL_INSTANCE,
@@ -201,9 +342,20 @@ export async function executeRestartCoreService(
         serviceId,
       );
       const procRunningWithValidPid = postState.state === "running";
-      const instanceRefreshed =
-        postState.state === "running" &&
-        (preState.state !== "running" || postState.pid !== preState.pid);
+      let instanceRefreshed = false;
+      if (postState.state === "running") {
+        if (preState.state === "running") {
+          instanceRefreshed = postState.pid !== preState.pid;
+        } else if (preState.state === "stopped") {
+          instanceRefreshed = true;
+        } else {
+          instanceRefreshed = hasCredibleCoreServiceNewProcessProof(
+            postState,
+            restartStartedAtMs,
+            restartProof,
+          );
+        }
+      }
 
       let endpointReady = false;
       if (postState.state === "stopped") {
@@ -211,7 +363,10 @@ export async function executeRestartCoreService(
       } else if (postState.state === "unknown") {
         lastReason = postState.reason;
       } else if (!instanceRefreshed) {
-        lastReason = "waiting for replaced service PID";
+        lastReason =
+          preState.state === "unknown"
+            ? "restart_baseline_unverified: pre-restart state was unknown and restart produced no credible new-process proof"
+            : "waiting for replaced service PID";
       } else if (
         typeof readyPort !== "number" ||
         !Number.isSafeInteger(readyPort) ||

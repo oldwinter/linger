@@ -164,6 +164,7 @@ type HealthSummary struct {
 	BackpressureActive       bool       `json:"backpressure_active"`
 	DaemonPID                int        `json:"daemon_pid"`
 	DaemonInstanceID         string     `json:"daemon_instance_id"`
+	DaemonStartedAtMs        int64      `json:"daemon_started_at_ms,omitempty"`
 }
 
 // HostMetrics carries host-level memory and CPU metrics in full snapshots.

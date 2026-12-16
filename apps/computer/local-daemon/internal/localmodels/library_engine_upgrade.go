@@ -134,6 +134,18 @@ func (l *Library) isEngineRestartingLocked(id string) bool {
 	return overlay != nil && overlay.restarting
 }
 
+func (l *Library) clearEngineUpgradeOverlayLocked(modelID string, overlayID uint64) {
+	cur := l.engineUpgrades[modelID]
+	if cur == nil || (overlayID != 0 && cur.id != overlayID) {
+		return
+	}
+	wasRestarting := cur.restarting
+	delete(l.engineUpgrades, modelID)
+	if wasRestarting {
+		l.notifyLifecycleWaitersLocked()
+	}
+}
+
 func (l *Library) hasPendingOrActiveEngineUpgradeLocked(id string) bool {
 	if _, active := l.engineUpgrades[id]; active {
 		return true
@@ -470,9 +482,7 @@ func (l *Library) releasePreclaimedEngineUpgrade(modelID string, overlayID uint6
 		return
 	}
 	l.mu.Lock()
-	if cur := l.engineUpgrades[modelID]; cur != nil && cur.id == overlayID {
-		delete(l.engineUpgrades, modelID)
-	}
+	l.clearEngineUpgradeOverlayLocked(modelID, overlayID)
 	delete(l.jobs, modelID)
 	l.jobEnded[modelID] = l.commits
 	l.mu.Unlock()
@@ -870,9 +880,7 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 		canceled := code == "CANCELLED" || code == "CANCELED"
 		slog.Info("local_models.engine_upgrade_stage_stopped", "model", action.Model, "exit_code", exitCode, "canceled", canceled)
 		l.mu.Lock()
-		if cur := l.engineUpgrades[action.Model]; cur != nil && cur.id == overlayID {
-			delete(l.engineUpgrades, action.Model)
-		}
+		l.clearEngineUpgradeOverlayLocked(action.Model, overlayID)
 		if canceled {
 			delete(l.engineUpgradeNotices, action.Model)
 		} else {
@@ -899,9 +907,7 @@ func (l *Library) superviseEngineUpgrade(action Action, events <-chan upgradeEve
 	slog.Info("local_models.engine_upgrade_finished", attrs...)
 
 	l.mu.Lock()
-	if cur := l.engineUpgrades[action.Model]; cur != nil && cur.id == overlayID {
-		delete(l.engineUpgrades, action.Model)
-	}
+	l.clearEngineUpgradeOverlayLocked(action.Model, overlayID)
 	delete(l.jobs, action.Model)
 	l.jobEnded[action.Model] = l.commits
 	switch {
@@ -944,18 +950,14 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 	l.publishMu.Lock()
 	l.mu.Lock()
 	if l.closed || l.stoppingCount > 0 {
-		if cur := l.engineUpgrades[action.Model]; cur != nil && cur.id == overlayID {
-			delete(l.engineUpgrades, action.Model)
-		}
+		l.clearEngineUpgradeOverlayLocked(action.Model, overlayID)
 		l.mu.Unlock()
 		l.publishMu.Unlock()
 		return
 	}
 	row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == action.Model })
 	if row == nil || (row.State != "loaded" && row.State != "idle") || l.jobs[action.Model] != nil || l.isUnloadingLocked(action.Model) {
-		if cur := l.engineUpgrades[action.Model]; cur != nil && cur.id == overlayID {
-			delete(l.engineUpgrades, action.Model)
-		}
+		l.clearEngineUpgradeOverlayLocked(action.Model, overlayID)
 		l.mu.Unlock()
 		l.publishMu.Unlock()
 		l.Refresh(l.ctx)
@@ -966,9 +968,7 @@ func (l *Library) completeEngineUpgradeStage(action Action, overlayID uint64) {
 		activeLeases = act.activeLeases
 	}
 	if row.State == "loaded" && activeLeases > 0 && !action.ForceTerminate {
-		if cur := l.engineUpgrades[action.Model]; cur != nil && cur.id == overlayID {
-			delete(l.engineUpgrades, action.Model)
-		}
+		l.clearEngineUpgradeOverlayLocked(action.Model, overlayID)
 		l.pendingEngineUpgrades[action.Model] = pendingEngineUpgrade{
 			action: swapAction,
 			staged: true,

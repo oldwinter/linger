@@ -282,16 +282,135 @@ type localModelUnloadGuard interface {
 	HasPendingUnload() bool
 	WaitPendingUnloads(ctx context.Context) error
 	AcquireUseChecked(piModel string) (func(), bool)
+	RequiresUseLease(piModel string) bool
 }
 
-func (d *Daemon) acquireLocalModelUseChecked(runtimeType, model string) (func(), bool) {
+const maxLocalModelLeaseAttempts = 8
+
+var errLocalModelLeaseUnavailable = errors.New("local model is unloading or restarting; unable to acquire active use lease")
+
+func (d *Daemon) hasLocalModelUnloadGuard() bool {
+	if d.localModels == nil {
+		return false
+	}
+	_, ok := d.localModels.(localModelUnloadGuard)
+	return ok
+}
+
+func (d *Daemon) localModelUnavailableFailureCode(ctx context.Context) string {
+	unavailableSupported := d.localModelUnavailable.Load()
+	if snap, hasSnap := acceptedLocalModelFeaturesFromContext(ctx); hasSnap {
+		unavailableSupported = snap.unavailable
+	}
+	if unavailableSupported {
+		return "local_model_unavailable"
+	}
+	return "model_unavailable"
+}
+
+// acquireLocalModelUseForHealthyCheck obtains an active local model use lease
+// for a wake_local_model=false call and confirms the target is loaded and
+// healthy while holding that lease. It never returns ok=true for a known local
+// model (or transitioning empty-model call) without holding an active lease.
+func (d *Daemon) acquireLocalModelUseForHealthyCheck(ctx context.Context, runtimeType, model string) (func(), bool) {
 	if d.localModels == nil || runtimeType != "pi" {
+		return func() {}, true
+	}
+	guard, hasGuard := d.localModels.(localModelUnloadGuard)
+	if !hasGuard {
+		release := d.localModels.AcquireUse(model)
+		return release, d.isLocalModelLoadedHealthy(ctx, runtimeType, model)
+	}
+	release, acquired := guard.AcquireUseChecked(model)
+	if !d.isLocalModelLoadedHealthy(ctx, runtimeType, model) {
+		return release, false
+	}
+	if acquired {
+		if model != "" || !guard.HasPendingUnload() {
+			return release, true
+		}
+		release()
 		return func() {}, false
 	}
-	if guard, ok := d.localModels.(localModelUnloadGuard); ok {
-		return guard.AcquireUseChecked(model)
+	if !guard.RequiresUseLease(model) {
+		return func() {}, true
 	}
-	return d.localModels.AcquireUse(model), true
+	// A known local model finished loading/restarting or populated cache between
+	// AcquireUseChecked and IsLoadedHealthy: re-acquire and re-verify health
+	// under the active lease so no known local model ever runs unleased.
+	release, acquired = guard.AcquireUseChecked(model)
+	if !acquired {
+		return func() {}, false
+	}
+	if !d.isLocalModelLoadedHealthy(ctx, runtimeType, model) || (model == "" && guard.HasPendingUnload()) {
+		return release, false
+	}
+	return release, true
+}
+
+// ensureAndAcquireLocalModelUse enforces the hard lease invariant before a Pi
+// model_invoke or session_compact invokes a local model: wait for any pending
+// unload or engine restart transitions, ensure the model is loaded, and loop
+// (bounded) until AcquireUseChecked confirms acquired==true for any known local
+// model (or active empty-model local library target). Never returns nil error
+// without an active lease for a known local model.
+func (d *Daemon) ensureAndAcquireLocalModelUse(ctx context.Context, runtimeType, model string) (func(), string, error) {
+	if d.localModels == nil || runtimeType != "pi" {
+		return func() {}, "", nil
+	}
+	guard, hasGuard := d.localModels.(localModelUnloadGuard)
+	if !hasGuard {
+		release := d.localModels.AcquireUse(model)
+		if failureCode, err := d.ensureLocalModel(ctx, runtimeType, model); err != nil {
+			release()
+			return func() {}, failureCode, err
+		}
+		return release, "", nil
+	}
+
+	for attempt := 0; attempt < maxLocalModelLeaseAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return func() {}, "", err
+		}
+
+		release, acquired := guard.AcquireUseChecked(model)
+		if !acquired && guard.RequiresUseLease(model) && guard.HasPendingUnload() {
+			if err := guard.WaitPendingUnloads(ctx); err != nil {
+				return func() {}, "", err
+			}
+			release, acquired = guard.AcquireUseChecked(model)
+		}
+
+		if failureCode, err := d.ensureLocalModel(ctx, runtimeType, model); err != nil {
+			release()
+			return func() {}, failureCode, err
+		}
+
+		if acquired {
+			if model != "" || !guard.HasPendingUnload() {
+				return release, "", nil
+			}
+			release()
+		} else {
+			release, acquired = guard.AcquireUseChecked(model)
+			if acquired {
+				if model != "" || !guard.HasPendingUnload() {
+					return release, "", nil
+				}
+				release()
+			} else if !guard.RequiresUseLease(model) {
+				return func() {}, "", nil
+			}
+		}
+
+		if guard.HasPendingUnload() {
+			if err := guard.WaitPendingUnloads(ctx); err != nil {
+				return func() {}, "", err
+			}
+		}
+	}
+
+	return func() {}, d.localModelUnavailableFailureCode(ctx), errLocalModelLeaseUnavailable
 }
 
 // isLocalModelLoadedHealthy reports whether a Pi Runtime model_invoke with
@@ -313,8 +432,8 @@ func (d *Daemon) isLocalModelLoadedHealthy(ctx context.Context, runtimeType, mod
 // ensureLocalModel loads the library model a Pi Run names before the Run
 // starts, so a model a quit unloaded does not fail every Run until someone
 // loads it by hand. For empty-model Pi calls, it waits for any in-flight model
-// unload reservation to settle before proceeding. On failure it returns the
-// public Run failure code.
+// unload or engine restart reservation to settle before proceeding. On failure
+// it returns the public Run failure code.
 func (d *Daemon) ensureLocalModel(ctx context.Context, runtimeType, model string) (string, error) {
 	if d.localModels == nil || runtimeType != "pi" {
 		return "", nil
@@ -351,14 +470,7 @@ func (d *Daemon) ensureLocalModel(ctx context.Context, runtimeType, model string
 		return "", err
 	}
 	slog.Warn("runner.local_model.unavailable", "runtime_type", runtimeType, "model", loadErr.ModelID, "code", loadErr.Code)
-	unavailableSupported := d.localModelUnavailable.Load()
-	if hasSnap {
-		unavailableSupported = snap.unavailable
-	}
-	if unavailableSupported {
-		return "local_model_unavailable", err
-	}
-	return "model_unavailable", err
+	return d.localModelUnavailableFailureCode(ctx), err
 }
 
 type localModelPiProfileProvider interface {

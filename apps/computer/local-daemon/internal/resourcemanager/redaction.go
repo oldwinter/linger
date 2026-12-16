@@ -80,47 +80,21 @@ var headerFlagNames = map[string]bool{
 	"--proxy-header": true,
 }
 
-var inlineScriptFlags = map[string]bool{
-	"-c":              true,
-	"-lc":             true,
-	"-ec":             true,
-	"-xc":             true,
-	"-ic":             true,
-	"-pc":             true,
-	"-cl":             true,
-	"-ce":             true,
-	"-cx":             true,
-	"-cp":             true,
-	"-euoc":           true,
-	"/c":              true,
-	"/k":              true,
-	"-command":        true,
-	"-encodedcommand": true,
-	"-enc":            true,
-	"-e":              true,
-	"--eval":          true,
-	"-eval":           true,
-	"--exec":          true,
-}
-
-var inlineScriptEqPrefixes = []string{
-	"--eval=",
-	"-eval=",
-	"--exec=",
-	"-command=",
-	"-encodedcommand=",
-	"-enc=",
-}
-
-type shellContextKind int
+type commandKind int
 
 const (
-	shellKindNone shellContextKind = iota
-	shellKindPOSIX
-	shellKindPowerShell
-	shellKindCmd
-	shellKindInterpreter
+	cmdKindGeneric commandKind = iota
+	cmdKindPOSIXShell
+	cmdKindPowerShell
+	cmdKindCmd
+	cmdKindJSRuntime
+	cmdKindPython
+	cmdKindRubyPerl
+	cmdKindPHP
+	cmdKindLua
 )
+
+const maxWrapperDepth = 8
 
 var posixShellNames = map[string]bool{
 	"sh":   true,
@@ -134,18 +108,127 @@ var posixShellNames = map[string]bool{
 	"fish": true,
 }
 
-var interpreterNames = map[string]bool{
-	"node":      true,
-	"deno":      true,
-	"bun":       true,
-	"python":    true,
-	"python2":   true,
-	"python3":   true,
+var jsRuntimeNames = map[string]bool{
+	"node":   true,
+	"nodejs": true,
+	"deno":   true,
+	"bun":    true,
+}
+
+var rubyPerlNames = map[string]bool{
 	"ruby":      true,
 	"perl":      true,
-	"php":       true,
-	"lua":       true,
 	"osascript": true,
+}
+
+var envArgFlags = map[string]bool{
+	"-u":               true,
+	"--unset":          true,
+	"-C":               true,
+	"--chdir":          true,
+	"-P":               true,
+	"-a":               true,
+	"--argv0":          true,
+	"--block-signal":   true,
+	"--default-signal": true,
+	"--ignore-signal":  true,
+}
+
+var sudoArgFlags = map[string]bool{
+	"-u":                true,
+	"--user":            true,
+	"-g":                true,
+	"--group":           true,
+	"-h":                true,
+	"--host":            true,
+	"-p":                true,
+	"--prompt":          true,
+	"-r":                true,
+	"--role":            true,
+	"-t":                true,
+	"--type":            true,
+	"-C":                true,
+	"--close-from":      true,
+	"-D":                true,
+	"--chdir":           true,
+	"-R":                true,
+	"--chroot":          true,
+	"-T":                true,
+	"--command-timeout": true,
+	"-U":                true,
+	"--other-user":      true,
+}
+
+var ioniceArgFlags = map[string]bool{
+	"-c":          true,
+	"--class":     true,
+	"-n":          true,
+	"--classdata": true,
+	"-p":          true,
+	"-P":          true,
+	"-u":          true,
+}
+
+var timeArgFlags = map[string]bool{
+	"-f":       true,
+	"--format": true,
+	"-o":       true,
+	"--output": true,
+}
+
+var timeoutArgFlags = map[string]bool{
+	"-k":           true,
+	"--kill-after": true,
+	"-s":           true,
+	"--signal":     true,
+}
+
+var stdbufArgFlags = map[string]bool{
+	"-i":       true,
+	"--input":  true,
+	"-o":       true,
+	"--output": true,
+	"-e":       true,
+	"--error":  true,
+}
+
+var pythonBoolShortFlags = map[byte]bool{
+	'u': true, 'B': true, 'E': true, 'I': true, 'O': true,
+	'P': true, 'S': true, 's': true, 'q': true, 'v': true,
+	'i': true, 'b': true, 'd': true, 't': true, 'x': true,
+}
+
+var jsRuntimeEqPrefixes = []string{
+	"--print=",
+	"--eval=",
+	"--exec=",
+	"-p=",
+	"-e=",
+}
+
+var rubyPerlEqPrefixes = []string{
+	"--eval=",
+	"-eval=",
+	"--exec=",
+	"-e=",
+}
+
+var powerShellEqPrefixes = []string{
+	"-command=",
+	"-c=",
+	"-encodedcommand=",
+	"-ec=",
+	"-enc=",
+	"-e=",
+}
+
+var powerShellInlineFlags = map[string]bool{
+	"-command":        true,
+	"-c":              true,
+	"-encodedcommand": true,
+	"-ec":             true,
+	"-enc":            true,
+	"-e":              true,
 }
 
 func normalizeExecBase(name string) string {
@@ -159,57 +242,315 @@ func normalizeExecBase(name string) string {
 	return base
 }
 
-func classifyShellOrInterpreter(name string) shellContextKind {
+func classifyCommandKind(name string) commandKind {
 	base := normalizeExecBase(name)
-	if posixShellNames[base] {
-		return shellKindPOSIX
+	switch {
+	case posixShellNames[base]:
+		return cmdKindPOSIXShell
+	case base == "pwsh" || base == "powershell":
+		return cmdKindPowerShell
+	case base == "cmd":
+		return cmdKindCmd
+	case jsRuntimeNames[base]:
+		return cmdKindJSRuntime
+	case base == "python" || base == "python2" || base == "python3" || strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2."):
+		return cmdKindPython
+	case rubyPerlNames[base]:
+		return cmdKindRubyPerl
+	case base == "php":
+		return cmdKindPHP
+	case base == "lua":
+		return cmdKindLua
+	default:
+		return cmdKindGeneric
 	}
-	if base == "pwsh" || base == "powershell" {
-		return shellKindPowerShell
-	}
-	if base == "cmd" {
-		return shellKindCmd
-	}
-	if interpreterNames[base] || strings.HasPrefix(base, "python3.") || strings.HasPrefix(base, "python2.") {
-		return shellKindInterpreter
-	}
-	return shellKindNone
 }
 
-func isInlineScriptFlag(tok string, kind shellContextKind) bool {
-	lower := strings.ToLower(strings.TrimSpace(tok))
-	if inlineScriptFlags[lower] {
-		return true
+func isEnvAssignment(tok string) bool {
+	key, _, hasEq := strings.Cut(tok, "=")
+	if !hasEq || key == "" || strings.HasPrefix(key, "-") {
+		return false
 	}
-	// Combined POSIX short shell option clusters containing 'c' (e.g. -pc, -lc,
-	// -ec, -xc, -euoc, -elc). Scoped to POSIX shells so PowerShell long single-
-	// dash flags like -ExecutionPolicy are never misclassified as inline scripts.
-	if kind == shellKindPOSIX && len(lower) >= 2 && lower[0] == '-' && lower[1] != '-' {
-		hasC := false
-		for _, ch := range lower[1:] {
-			if ch < 'a' || ch > 'z' {
-				return false
+	return !strings.ContainsAny(key, "/\\:?&")
+}
+
+func skipWrapperOptions(args []string, start int, argFlags map[string]bool, allowEnvAssign bool) int {
+	i := start
+	endOpts := false
+	for i < len(args) {
+		tok := strings.TrimSpace(args[i])
+		if tok == "" {
+			i++
+			continue
+		}
+		if !endOpts {
+			if tok == "--" {
+				endOpts = true
+				i++
+				continue
 			}
-			if ch == 'c' {
-				hasC = true
+			if argFlags != nil && argFlags[tok] {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(tok, "-") && tok != "-" {
+				i++
+				continue
 			}
 		}
-		return hasC
+		if allowEnvAssign && isEnvAssignment(tok) {
+			i++
+			continue
+		}
+		return i
 	}
-	return false
+	return len(args)
 }
 
-func redactAttachedInlineScriptFlag(tok string, kind shellContextKind) (string, bool) {
-	lower := strings.ToLower(tok)
-	for _, prefix := range inlineScriptEqPrefixes {
+func skipEnvWrapper(args []string, start int) (nextIdx int, splitStringIdx int, stop bool) {
+	i := start
+	endOpts := false
+	for i < len(args) {
+		tok := strings.TrimSpace(args[i])
+		if tok == "" {
+			i++
+			continue
+		}
+		if !endOpts {
+			if tok == "--" {
+				endOpts = true
+				i++
+				continue
+			}
+			if tok == "-" {
+				i++
+				continue
+			}
+			if tok == "-S" || tok == "--split-string" {
+				if i+1 < len(args) && strings.ContainsAny(args[i+1], " \t\n\r") {
+					return i, i, true
+				}
+				i++
+				continue
+			}
+			if strings.HasPrefix(tok, "--split-string=") || (len(tok) > 2 && strings.HasPrefix(tok, "-S")) {
+				return i, i, true
+			}
+			if envArgFlags[tok] {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(tok, "-") {
+				i++
+				continue
+			}
+		}
+		if isEnvAssignment(tok) {
+			i++
+			continue
+		}
+		return i, -1, false
+	}
+	return len(args), -1, true
+}
+
+func resolveEffectiveCommand(args []string, fallbackExec string) (cmdIdx int, cmdBase string, cmdKind commandKind, envSplitIdx int) {
+	envSplitIdx = -1
+	if len(args) == 0 {
+		base := normalizeExecBase(fallbackExec)
+		return -1, base, classifyCommandKind(fallbackExec), -1
+	}
+
+	idx := 0
+	for depth := 0; depth < maxWrapperDepth && idx < len(args); depth++ {
+		rawTok := strings.TrimSpace(args[idx])
+		if rawTok == "" {
+			if idx == 0 {
+				rawTok = fallbackExec
+			} else {
+				idx++
+				continue
+			}
+		}
+		base := normalizeExecBase(rawTok)
+		switch base {
+		case "env":
+			next, splitIdx, stop := skipEnvWrapper(args, idx+1)
+			if stop {
+				return len(args), "", cmdKindGeneric, splitIdx
+			}
+			idx = next
+		case "sudo":
+			idx = skipWrapperOptions(args, idx+1, sudoArgFlags, true)
+		case "nohup":
+			idx = skipWrapperOptions(args, idx+1, nil, false)
+		case "nice":
+			idx = skipWrapperOptions(args, idx+1, map[string]bool{"-n": true, "--adjustment": true}, false)
+		case "ionice":
+			idx = skipWrapperOptions(args, idx+1, ioniceArgFlags, false)
+		case "time":
+			idx = skipWrapperOptions(args, idx+1, timeArgFlags, false)
+		case "timeout":
+			next := skipWrapperOptions(args, idx+1, timeoutArgFlags, false)
+			// Skip the mandatory positional <duration> operand after timeout flags.
+			if next < len(args) {
+				next++
+			}
+			idx = next
+		case "stdbuf":
+			idx = skipWrapperOptions(args, idx+1, stdbufArgFlags, false)
+		case "exec":
+			idx = skipWrapperOptions(args, idx+1, map[string]bool{"-a": true}, false)
+		case "command":
+			idx = skipWrapperOptions(args, idx+1, nil, false)
+		default:
+			return idx, base, classifyCommandKind(rawTok), -1
+		}
+	}
+
+	if idx >= len(args) {
+		return len(args), "", cmdKindGeneric, envSplitIdx
+	}
+	rawTok := strings.TrimSpace(args[idx])
+	if rawTok == "" && idx == 0 {
+		rawTok = fallbackExec
+	}
+	return idx, normalizeExecBase(rawTok), classifyCommandKind(rawTok), envSplitIdx
+}
+
+func isASCIIShortClusterContaining(tok string, targets string, allowUpper bool) bool {
+	if len(tok) < 2 || tok[0] != '-' || tok[1] == '-' {
+		return false
+	}
+	matched := false
+	for i := 1; i < len(tok); i++ {
+		ch := tok[i]
+		isLower := ch >= 'a' && ch <= 'z'
+		isUpper := allowUpper && ch >= 'A' && ch <= 'Z'
+		if !isLower && !isUpper {
+			return false
+		}
+		if strings.IndexByte(targets, ch) >= 0 {
+			matched = true
+		}
+	}
+	return matched
+}
+
+func isInlineScriptFlag(tok string, kind commandKind, cmdBase string) bool {
+	trimmed := strings.TrimSpace(tok)
+	lower := strings.ToLower(trimmed)
+	switch kind {
+	case cmdKindPOSIXShell:
+		return trimmed == "-c" || isASCIIShortClusterContaining(trimmed, "c", true)
+	case cmdKindJSRuntime:
+		if lower == "-p" || lower == "--print" || lower == "-e" || lower == "--eval" {
+			return true
+		}
+		if cmdBase == "deno" && lower == "eval" {
+			return true
+		}
+		return isASCIIShortClusterContaining(trimmed, "ep", false)
+	case cmdKindPython:
+		if trimmed == "-c" {
+			return true
+		}
+		if len(trimmed) >= 2 && trimmed[0] == '-' && trimmed[1] != '-' && trimmed[len(trimmed)-1] == 'c' {
+			for i := 1; i < len(trimmed)-1; i++ {
+				if !pythonBoolShortFlags[trimmed[i]] {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	case cmdKindRubyPerl:
+		if lower == "-e" || lower == "--eval" || lower == "--exec" {
+			return true
+		}
+		if (cmdBase == "ruby" || cmdBase == "perl") && len(trimmed) >= 2 && trimmed[0] == '-' && trimmed[1] != '-' && trimmed[len(trimmed)-1] == 'e' {
+			return isASCIIShortClusterContaining(trimmed, "e", true)
+		}
+		return false
+	case cmdKindPHP:
+		return trimmed == "-r" || lower == "--run" || trimmed == "-R" || trimmed == "-B" || trimmed == "-E"
+	case cmdKindLua:
+		return trimmed == "-e"
+	case cmdKindPowerShell:
+		return powerShellInlineFlags[lower]
+	case cmdKindCmd:
+		return lower == "/c" || lower == "/k"
+	default:
+		return false
+	}
+}
+
+func matchEqPrefix(tok, lower string, prefixes []string) (string, bool) {
+	for _, prefix := range prefixes {
 		if strings.HasPrefix(lower, prefix) {
 			flagPart, _, _ := strings.Cut(tok, "=")
 			return flagPart + "=[REDACTED_SCRIPT]", true
 		}
 	}
-	if len(tok) > 2 && (strings.HasPrefix(tok, "-c") || strings.HasPrefix(tok, "-e") || strings.HasPrefix(lower, "/c") || strings.HasPrefix(lower, "/k")) {
-		rest := tok[2:]
-		if kind != shellKindNone || strings.ContainsAny(rest, " \t\n;|$&'\"`()=") {
+	return "", false
+}
+
+func redactAttachedInlineScriptFlag(tok string, kind commandKind) (string, bool) {
+	lower := strings.ToLower(tok)
+	switch kind {
+	case cmdKindPOSIXShell:
+		if len(tok) > 2 && strings.HasPrefix(tok, "-c") {
+			return "-c[REDACTED_SCRIPT]", true
+		}
+	case cmdKindJSRuntime:
+		if redacted, ok := matchEqPrefix(tok, lower, jsRuntimeEqPrefixes); ok {
+			return redacted, true
+		}
+		if len(tok) > 2 && (strings.HasPrefix(tok, "-p") || strings.HasPrefix(tok, "-e")) {
+			return tok[:2] + "[REDACTED_SCRIPT]", true
+		}
+	case cmdKindPython:
+		if strings.HasPrefix(lower, "-c=") {
+			return "-c=[REDACTED_SCRIPT]", true
+		}
+		if len(tok) > 2 && strings.HasPrefix(tok, "-c") {
+			return "-c[REDACTED_SCRIPT]", true
+		}
+		if len(tok) > 2 && tok[0] == '-' && tok[1] != '-' {
+			for i := 1; i < len(tok)-1; i++ {
+				if tok[i] == 'c' {
+					return tok[:i+1] + "[REDACTED_SCRIPT]", true
+				}
+				if !pythonBoolShortFlags[tok[i]] {
+					break
+				}
+			}
+		}
+	case cmdKindRubyPerl:
+		if redacted, ok := matchEqPrefix(tok, lower, rubyPerlEqPrefixes); ok {
+			return redacted, true
+		}
+		if len(tok) > 2 && strings.HasPrefix(tok, "-e") {
+			return "-e[REDACTED_SCRIPT]", true
+		}
+	case cmdKindPHP:
+		if redacted, ok := matchEqPrefix(tok, lower, []string{"--run=", "-r="}); ok {
+			return redacted, true
+		}
+		if len(tok) > 2 && (strings.HasPrefix(tok, "-r") || strings.HasPrefix(tok, "-R") || strings.HasPrefix(tok, "-B") || strings.HasPrefix(tok, "-E")) {
+			return tok[:2] + "[REDACTED_SCRIPT]", true
+		}
+	case cmdKindLua:
+		if strings.HasPrefix(lower, "-e=") {
+			return "-e=[REDACTED_SCRIPT]", true
+		}
+		if len(tok) > 2 && strings.HasPrefix(tok, "-e") {
+			return "-e[REDACTED_SCRIPT]", true
+		}
+	case cmdKindPowerShell:
+		return matchEqPrefix(tok, lower, powerShellEqPrefixes)
+	case cmdKindCmd:
+		if len(tok) > 2 && (strings.HasPrefix(lower, "/c") || strings.HasPrefix(lower, "/k")) {
 			return tok[:2] + "[REDACTED_SCRIPT]", true
 		}
 	}
@@ -220,15 +561,15 @@ func redactAttachedInlineScriptFlag(tok string, kind shellContextKind) (string, 
 // space-separated secret flags (`--token secret`, `-H "Authorization: Bearer ..."`)
 // and URL credentials cannot leak across argument boundaries.
 func (s *Service) sanitizeCommandSummary(p rawOSProcess) string {
-	var execName string
+	var rawExec string
 	if len(p.Args) > 0 && strings.TrimSpace(p.Args[0]) != "" {
-		execName = filepath.Base(strings.TrimSpace(p.Args[0]))
+		rawExec = strings.TrimSpace(p.Args[0])
 	} else if strings.TrimSpace(p.ExecPath) != "" {
-		execName = filepath.Base(strings.TrimSpace(p.ExecPath))
+		rawExec = strings.TrimSpace(p.ExecPath)
 	} else {
-		execName = strings.TrimSpace(p.Name)
+		rawExec = strings.TrimSpace(p.Name)
 	}
-	execName = s.redactTokenText(execName)
+	execName := s.redactTokenText(filepath.Base(rawExec))
 
 	if len(p.Args) <= 1 {
 		return clipSummary(execName)
@@ -239,26 +580,61 @@ func (s *Service) sanitizeCommandSummary(p rawOSProcess) string {
 		tokens = append(tokens, execName)
 	}
 
+	cmdIdx, cmdBase, cmdKind, envSplitIdx := resolveEffectiveCommand(p.Args, rawExec)
 	args := p.Args[1:]
-	shellKind := classifyShellOrInterpreter(execName)
 	for i := 0; i < len(args) && len(tokens) < maxCommandSummaryArgs+1; i++ {
 		tok := strings.TrimSpace(args[i])
 		if tok == "" {
 			continue
 		}
-		if shellKind == shellKindNone && !strings.HasPrefix(tok, "-") {
-			if detected := classifyShellOrInterpreter(tok); detected != shellKindNone {
-				shellKind = detected
+		argIdx := i + 1
+
+		// Redact combined `env -S "<cmd string>"` strings cleanly without leaking inline code.
+		if envSplitIdx >= 0 && argIdx == envSplitIdx {
+			lowerTok := strings.ToLower(tok)
+			if strings.HasPrefix(lowerTok, "--split-string=") {
+				flagPart, _, _ := strings.Cut(tok, "=")
+				tokens = append(tokens, flagPart+"=[REDACTED_SCRIPT]")
+				break
 			}
+			if len(tok) > 2 && strings.HasPrefix(tok, "-S") {
+				tokens = append(tokens, "-S[REDACTED_SCRIPT]")
+				break
+			}
+			if i+1 < len(args) {
+				tokens = append(tokens, tok, "[REDACTED_SCRIPT]")
+			} else {
+				tokens = append(tokens, tok)
+			}
+			break
 		}
-		inShellContext := shellKind != shellKindNone
+
+		// The resolved executable slot itself (after wrappers like env/sudo/timeout)
+		// is never treated as a flag or sensitive value.
+		if argIdx == cmdIdx {
+			tokens = append(tokens, s.redactTokenText(tok))
+			continue
+		}
+
+		activeKind := cmdKindGeneric
+		activeBase := ""
+		if argIdx > cmdIdx {
+			activeKind = cmdKind
+			activeBase = cmdBase
+		}
+		isPOSIXShell := activeKind == cmdKindPOSIXShell
+		nextTok := ""
+		if i+1 < len(args) {
+			nextTok = strings.TrimSpace(args[i+1])
+		}
+		// Never allow a wrapper option before cmdIdx to consume the resolved command token.
+		canConsumeNext := i+1 < len(args) && (argIdx > cmdIdx || argIdx+1 < cmdIdx)
 
 		// Handle header flags (`-H "Authorization: Bearer ..."` or `--header=...` or `-HAuthorization:...`).
-		// Never treat `-H` or `-h` as an HTTP header flag inside shell/interpreter contexts
-		// (e.g. `bash -H -c ...` or `bash -h -c ...`).
+		// Never treat `-H` as an HTTP header flag inside POSIX shells (e.g. `bash -H -c ...`).
 		lowerTok := strings.ToLower(tok)
-		if headerFlagNames[lowerTok] || (!inShellContext && tok == "-H") {
-			if i+1 < len(args) {
+		if headerFlagNames[lowerTok] || (!isPOSIXShell && tok == "-H") {
+			if canConsumeNext {
 				i++
 				tokens = append(tokens, tok, s.sanitizeHeaderArg(args[i]))
 			} else {
@@ -271,18 +647,14 @@ func (s *Service) sanitizeCommandSummary(p rawOSProcess) string {
 			tokens = append(tokens, flagPart+"="+s.sanitizeHeaderArg(headerVal))
 			continue
 		}
-		if !inShellContext && len(tok) > 2 && strings.HasPrefix(tok, "-H") && strings.Contains(tok[2:], ":") {
+		if !isPOSIXShell && len(tok) > 2 && strings.HasPrefix(tok, "-H") && strings.Contains(tok[2:], ":") {
 			tokens = append(tokens, tok[:2]+s.sanitizeHeaderArg(tok[2:]))
 			continue
 		}
 
-		// Handle inline shell/interpreter script flags (`-c`, `-pc`, `-lc`, `-ec`,
-		// `-xc`, `/c`, `/k`, `-Command`, `-EncodedCommand`, `-e`, `--eval`) and
-		// attached forms. Collapse the ENTIRE command tail (all remaining tokens)
-		// into a single `[REDACTED_SCRIPT]` so multi-token invocations like
-		// `pwsh -Command Write-Output SECRET` or `cmd /c echo SECRET & set K=1`
-		// never leak trailing arguments.
-		if isInlineScriptFlag(tok, shellKind) {
+		// Handle inline shell/interpreter script flags strictly scoped to activeKind.
+		// Collapse the ENTIRE remaining tail into a single `[REDACTED_SCRIPT]`.
+		if isInlineScriptFlag(tok, activeKind, activeBase) {
 			if i+1 < len(args) {
 				tokens = append(tokens, tok, "[REDACTED_SCRIPT]")
 			} else {
@@ -290,7 +662,7 @@ func (s *Service) sanitizeCommandSummary(p rawOSProcess) string {
 			}
 			break
 		}
-		if redactedScript, ok := redactAttachedInlineScriptFlag(tok, shellKind); ok {
+		if redactedScript, ok := redactAttachedInlineScriptFlag(tok, activeKind); ok {
 			tokens = append(tokens, redactedScript)
 			break
 		}
@@ -309,12 +681,9 @@ func (s *Service) sanitizeCommandSummary(p rawOSProcess) string {
 			continue
 		}
 
-		// Handle space-separated sensitive flags (`--token <secret>`, `--api-key <secret>`, `-p <pass>`).
-		// In shell/interpreter contexts, short POSIX flags `-p`, `-u`, `-b` are
-		// shell options (privileged/unbuffered/nounset/notify) and must never
-		// swallow a following `-c` / `-e` script flag.
-		if isSensitiveFlag(tok, inShellContext) {
-			if i+1 < len(args) {
+		// Handle space-separated sensitive flags (`--token <secret>`, `--api-key <secret>`, `-p <pass>`, `-u <user:pass>`).
+		if isSensitiveFlag(tok, activeKind, nextTok) {
+			if canConsumeNext {
 				i++
 				tokens = append(tokens, tok, "[REDACTED]")
 			} else {
@@ -323,9 +692,8 @@ func (s *Service) sanitizeCommandSummary(p rawOSProcess) string {
 			continue
 		}
 
-		// Handle attached short auth flags (`-uuser:pass`, `-psecret`) outside
-		// shell/interpreter contexts.
-		if !inShellContext && len(tok) > 2 && (strings.HasPrefix(tok, "-p") || strings.HasPrefix(tok, "-u")) {
+		// Handle attached short auth flags (`-uuser:pass`, `-psecret`) outside POSIX shells.
+		if !isPOSIXShell && len(tok) > 2 && (strings.HasPrefix(tok, "-p") || strings.HasPrefix(tok, "-u")) {
 			tokens = append(tokens, tok[:2]+"[REDACTED]")
 			continue
 		}
@@ -348,13 +716,24 @@ func (s *Service) sanitizeHeaderArg(raw string) string {
 	return "[REDACTED]"
 }
 
-func isSensitiveFlag(tok string, inShellContext bool) bool {
+func isSensitiveFlag(tok string, kind commandKind, nextTok string) bool {
 	if !strings.HasPrefix(tok, "-") {
 		return false
 	}
 	lower := strings.ToLower(strings.TrimSpace(tok))
-	if inShellContext && (lower == "-p" || lower == "-u" || lower == "-b") {
-		return false
+	switch kind {
+	case cmdKindPOSIXShell:
+		if lower == "-p" || lower == "-u" || lower == "-b" {
+			return false
+		}
+	case cmdKindPython:
+		if (lower == "-u" || lower == "-b") && strings.HasPrefix(nextTok, "-") {
+			return false
+		}
+	case cmdKindRubyPerl:
+		if lower == "-p" && strings.HasPrefix(nextTok, "-") {
+			return false
+		}
 	}
 	if exact, known := exactSensitiveFlags[lower]; known {
 		return exact

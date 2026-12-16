@@ -53,6 +53,8 @@ export interface RawDaemonHealth {
   backpressure_active?: boolean;
   daemon_pid?: number;
   daemon_instance_id?: string;
+  daemon_started_at_ms?: number;
+  daemon_boot_token?: string;
 }
 
 export interface RawDaemonPIDMetric {

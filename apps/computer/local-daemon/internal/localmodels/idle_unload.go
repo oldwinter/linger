@@ -47,45 +47,52 @@ func (l *Library) markUnloadingLocked(id string) {
 	l.unloading[id] = struct{}{}
 }
 
-func (l *Library) clearUnloadingLocked(id string) {
-	delete(l.unloading, id)
+func (l *Library) notifyLifecycleWaitersLocked() {
 	if l.unloadWaitCh != nil {
 		close(l.unloadWaitCh)
 		l.unloadWaitCh = nil
 	}
 }
 
+func (l *Library) hasPendingLifecycleTransitionLocked() bool {
+	if len(l.unloading) > 0 {
+		return true
+	}
+	for _, overlay := range l.engineUpgrades {
+		if overlay != nil && overlay.restarting {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *Library) clearUnloadingLocked(id string) {
+	delete(l.unloading, id)
+	l.notifyLifecycleWaitersLocked()
+}
+
 // HasPendingUnload reports whether any local model is currently reserved for
-// unloading or engine restart so empty-model Pi calls never race into a
-// shutting-down model server.
+// unloading or engine restart so callers never race into a shutting-down or
+// restarting model server.
 func (l *Library) HasPendingUnload() bool {
 	if l == nil {
 		return false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.unloading) > 0 {
-		return true
-	}
-	if l.current != nil {
-		for _, m := range l.current.Models {
-			if m.State == "loaded" && l.isEngineRestartingLocked(m.ID) {
-				return true
-			}
-		}
-	}
-	return false
+	return l.hasPendingLifecycleTransitionLocked()
 }
 
-// WaitPendingUnloads blocks until all currently reserved model unloads have
-// finished updating state and syncing pi-profile, or ctx is canceled.
+// WaitPendingUnloads blocks until all currently reserved model unloads and
+// engine restarts have finished updating state and syncing pi-profile, or ctx
+// is canceled.
 func (l *Library) WaitPendingUnloads(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
 	for {
 		l.mu.Lock()
-		if l.closed || len(l.unloading) == 0 {
+		if l.closed || !l.hasPendingLifecycleTransitionLocked() {
 			l.mu.Unlock()
 			return nil
 		}
@@ -102,10 +109,58 @@ func (l *Library) WaitPendingUnloads(ctx context.Context) error {
 	}
 }
 
+// RequiresUseLease reports whether piModel targets a known local library model
+// (or, when piModel is empty, whether any local model is currently loaded or
+// undergoing an unload/restart transition) so callers must hold an active use
+// lease before invoking the model.
+func (l *Library) RequiresUseLease(piModel string) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	if piModel == "" {
+		if l.hasPendingLifecycleTransitionLocked() {
+			l.mu.Unlock()
+			return true
+		}
+		if l.current != nil {
+			for _, model := range l.current.Models {
+				if model.State == "loaded" {
+					l.mu.Unlock()
+					return true
+				}
+			}
+		}
+		l.mu.Unlock()
+		return false
+	}
+	if l.rowByPiModelLocked(piModel) != nil {
+		l.mu.Unlock()
+		return true
+	}
+	knownSnapshot := l.current != nil && l.current.Available
+	tool := l.currentTool()
+	l.mu.Unlock()
+	if knownSnapshot {
+		return false
+	}
+	if tool != nil && tool.StateDirectory != "" {
+		if _, _, found := findDiskModelByPiModel(tool.StateDirectory, piModel); found {
+			return true
+		}
+	}
+	return IsLocalRuntimeModel(piModel)
+}
+
 // AcquireUse holds an active use lease for the local library model whose
 // pi_model is piModel, preventing idle auto-unload while a Run or model_invoke
-// uses it. An empty piModel leases every loaded non-unloading library model,
-// because a Pi call that names no model answers with whichever one is loaded.
+// uses it. An empty piModel leases every loaded library model once no unload
+// or engine restart transition is active, because a Pi call that names no
+// model answers with whichever one is loaded.
 // The returned release function is idempotent and updates lastUsedAt when the
 // final active lease for a model is released.
 func (l *Library) AcquireUse(piModel string) func() {
@@ -114,11 +169,18 @@ func (l *Library) AcquireUse(piModel string) func() {
 }
 
 // AcquireUseChecked acquires an active use lease like AcquireUse and reports
-// whether at least one non-unloading model was actually leased.
+// whether at least one non-unloading, non-restarting model was actually leased.
 func (l *Library) AcquireUseChecked(piModel string) (func(), bool) {
 	l.mu.Lock()
 	var ids []string
 	if piModel == "" {
+		// Never grant a partial empty-model lease while any local model is
+		// reserved for unloading or engine restart; callers wait for the
+		// transition to settle and reselect under l.mu.
+		if l.hasPendingLifecycleTransitionLocked() {
+			l.mu.Unlock()
+			return func() {}, false
+		}
 		if l.current != nil {
 			for _, model := range l.current.Models {
 				if model.State == "loaded" && !l.isUnloadingLocked(model.ID) && !l.isEngineRestartingLocked(model.ID) {
@@ -219,7 +281,7 @@ func (l *Library) IsStandbyModel(piModel string) bool {
 		return false
 	}
 	row := l.rowByPiModelLocked(piModel)
-	return row != nil && InPiCatalog(*row) && (row.State != "loaded" || l.isUnloadingLocked(row.ID))
+	return row != nil && InPiCatalog(*row) && (row.State != "loaded" || l.isUnloadingLocked(row.ID) || l.isEngineRestartingLocked(row.ID))
 }
 
 func isUnloadTimeoutError(ctx context.Context, err error) bool {

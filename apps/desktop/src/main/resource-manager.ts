@@ -27,6 +27,10 @@ import {
   type DesktopResourceTaskEntry,
 } from "../shared/resource-manager-api.js";
 import { redactDiagnosticValue } from "./diagnostics.js";
+import {
+  isValidPositivePid,
+  type RestartCoreServiceProof,
+} from "./local-server-restart.js";
 import type { DaemonControlRequester } from "./local-vaults.js";
 import { LOCAL_INSTANCE } from "./modules.js";
 import {
@@ -103,9 +107,10 @@ export interface ResourceManagerBridgeOptions {
   ) => Promise<readonly NativeServiceMetric[]>;
   readonly restartCoreService?: (
     serviceId: DesktopCoreServiceRestartId,
-  ) => Promise<void>;
+  ) => Promise<void | RestartCoreServiceProof>;
   readonly daemonRestartReadyTimeoutMs?: number;
   readonly daemonRestartPollMs?: number;
+  readonly daemonPreProbeAttempts?: number;
   readonly saveExportFile?: (
     defaultFilename: string,
     content: string,
@@ -808,11 +813,18 @@ export class ResourceManagerBridge {
       try {
         const preHealth =
           request.serviceId === "computer-daemon"
-            ? await this.#probeDaemonHealthIdentity()
+            ? await this.#captureDaemonPreRestartBaseline()
             : undefined;
-        await this.#options.restartCoreService(request.serviceId);
+        const restartStartedAtMs = this.#now();
+        const restartProof =
+          (await this.#options.restartCoreService(request.serviceId)) ??
+          undefined;
         if (request.serviceId === "computer-daemon" && preHealth) {
-          await this.#waitForDaemonReadyAfterRestart(preHealth);
+          await this.#waitForDaemonReadyAfterRestart(
+            preHealth,
+            restartStartedAtMs,
+            restartProof,
+          );
         }
         void this.getHealth().catch(() => undefined);
         return {
@@ -1044,8 +1056,10 @@ export class ResourceManagerBridge {
   async #probeDaemonHealthIdentity(): Promise<
     | {
         readonly state: "running";
-        readonly instanceId?: string;
-        readonly pid?: number;
+        readonly instanceId: string;
+        readonly pid: number;
+        readonly startedAtMs?: number;
+        readonly bootToken?: string;
       }
     | {
         readonly state: "invalid_response";
@@ -1083,12 +1097,9 @@ export class ResourceManagerBridge {
         body.daemon_instance_id.trim().length > 0
           ? body.daemon_instance_id.trim()
           : undefined;
-      const pid =
-        typeof body.daemon_pid === "number" &&
-        Number.isSafeInteger(body.daemon_pid) &&
-        body.daemon_pid > 1
-          ? body.daemon_pid
-          : undefined;
+      const pid = isValidPositivePid(body.daemon_pid)
+        ? body.daemon_pid
+        : undefined;
       if (instanceId === undefined && pid === undefined) {
         return {
           state: "invalid_response",
@@ -1096,10 +1107,36 @@ export class ResourceManagerBridge {
             "health endpoint response is missing daemon_instance_id and daemon_pid",
         };
       }
+      if (pid === undefined) {
+        return {
+          state: "invalid_response",
+          reason:
+            "health endpoint response is missing valid positive daemon_pid",
+        };
+      }
+      if (instanceId === undefined) {
+        return {
+          state: "invalid_response",
+          reason: "health endpoint response is missing daemon_instance_id",
+        };
+      }
+      const startedAtMs =
+        typeof body.daemon_started_at_ms === "number" &&
+        Number.isFinite(body.daemon_started_at_ms) &&
+        body.daemon_started_at_ms > 0
+          ? body.daemon_started_at_ms
+          : undefined;
+      const bootToken =
+        typeof body.daemon_boot_token === "string" &&
+        body.daemon_boot_token.trim().length > 0
+          ? body.daemon_boot_token.trim()
+          : undefined;
       return {
         state: "running",
-        ...(instanceId ? { instanceId } : {}),
-        ...(pid !== undefined ? { pid } : {}),
+        instanceId,
+        pid,
+        ...(startedAtMs !== undefined ? { startedAtMs } : {}),
+        ...(bootToken ? { bootToken } : {}),
       };
     } catch (error) {
       return {
@@ -1112,52 +1149,87 @@ export class ResourceManagerBridge {
     }
   }
 
+  async #captureDaemonPreRestartBaseline(): Promise<
+    | {
+        readonly state: "running";
+        readonly instanceId: string;
+        readonly pid: number;
+      }
+    | { readonly state: "unknown"; readonly reason: string }
+  > {
+    const maxAttempts = Math.max(1, this.#options.daemonPreProbeAttempts ?? 3);
+    const pollMs = Math.max(20, this.#options.daemonRestartPollMs ?? 150);
+    const retryDelayMs = Math.min(pollMs, 50);
+    let lastReason = "control endpoint unreachable";
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const probe = await this.#probeDaemonHealthIdentity();
+      if (probe.state === "running") {
+        return {
+          state: "running",
+          instanceId: probe.instanceId,
+          pid: probe.pid,
+        };
+      }
+      lastReason = probe.reason;
+      if (attempt + 1 < maxAttempts) {
+        await delay(retryDelayMs);
+      }
+    }
+    return { state: "unknown", reason: lastReason };
+  }
+
   async #waitForDaemonReadyAfterRestart(
     preProbe:
       | {
           readonly state: "running";
-          readonly instanceId?: string;
-          readonly pid?: number;
+          readonly instanceId: string;
+          readonly pid: number;
         }
-      | { readonly state: "invalid_response"; readonly reason: string }
-      | { readonly state: "unreachable"; readonly reason: string },
+      | { readonly state: "unknown"; readonly reason: string },
+    restartStartedAtMs: number,
+    restartProof: RestartCoreServiceProof | undefined,
   ): Promise<void> {
     const timeoutMs = this.#options.daemonRestartReadyTimeoutMs ?? 15_000;
     const pollMs = Math.max(20, this.#options.daemonRestartPollMs ?? 150);
-    const deadline = Date.now() + timeoutMs;
+    const deadline = this.#now() + timeoutMs;
     let lastReason = "control endpoint did not answer ready";
 
-    while (Date.now() < deadline) {
+    while (this.#now() < deadline) {
       const probe = await this.#probeDaemonHealthIdentity();
       if (probe.state !== "running") {
+        // Hard post-state gate: missing or non-positive daemon_pid or missing
+        // daemon_instance_id ALWAYS fails readiness even if instanceId changed.
         lastReason = probe.reason;
       } else if (preProbe.state === "running") {
-        const rotatedByInstance =
-          preProbe.instanceId !== undefined && probe.instanceId !== undefined
-            ? probe.instanceId !== preProbe.instanceId
-            : undefined;
-        const rotatedByPid =
-          preProbe.pid !== undefined && probe.pid !== undefined
-            ? probe.pid !== preProbe.pid
-            : undefined;
-        const instanceChanged =
-          rotatedByInstance !== undefined
-            ? rotatedByInstance
-            : rotatedByPid !== undefined
-              ? rotatedByPid
-              : false;
-        if (instanceChanged) {
+        if (
+          probe.instanceId !== preProbe.instanceId ||
+          probe.pid !== preProbe.pid
+        ) {
           return;
         }
         lastReason = "waiting for replacement daemon instance identity";
-      } else if (probe.instanceId !== undefined && probe.pid !== undefined) {
-        // Pre-restart health was unreachable or malformed; require a complete
-        // valid identity (non-empty daemon_instance_id AND positive daemon_pid)
-        // after restartCoreService succeeded.
-        return;
       } else {
+        // Pre-restart baseline remained unknown after bounded retries: never
+        // equate unknown to stopped; require credible new-process proof tied to
+        // this restart execution alongside valid positive PID and instance ID.
+        const proofByPid =
+          isValidPositivePid(restartProof?.pid) &&
+          probe.pid === restartProof.pid;
+        const proofBootToken =
+          typeof restartProof?.bootToken === "string"
+            ? restartProof.bootToken.trim()
+            : "";
+        const proofByBootToken =
+          proofBootToken.length > 0 && probe.bootToken === proofBootToken;
+        const proofByStartedAt =
+          probe.startedAtMs !== undefined &&
+          probe.startedAtMs > restartStartedAtMs;
+        if (proofByPid || proofByBootToken || proofByStartedAt) {
+          return;
+        }
         lastReason =
-          "health response missing complete daemon_instance_id and daemon_pid";
+          "restart_baseline_unverified: pre-restart daemon baseline was unknown and no credible new-process proof was observed";
       }
       await delay(pollMs);
     }

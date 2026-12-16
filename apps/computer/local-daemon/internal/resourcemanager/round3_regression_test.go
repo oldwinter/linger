@@ -357,8 +357,9 @@ func TestReapOrphansNeverSIGKILLsTargetDiscoveredOnlyInRescan(t *testing.T) {
 func TestActionsNeverTreatRescanFailureDisqualificationOrProbeUnknownAsExited(t *testing.T) {
 	now := time.Unix(1_700_013_000, 0)
 	startNS := now.Add(-20 * time.Second).UnixNano()
+	const orphanStartToken = "1700012980.000000"
 	orphanProc := rawOSProcess{
-		PID: 870, PPID: 1, PGID: 870, StartTimeNS: startNS, Name: "node", MemoryBytes: 180 << 20,
+		PID: 870, PPID: 1, PGID: 870, StartTimeNS: startNS, StartToken: orphanStartToken, Name: "node", MemoryBytes: 180 << 20,
 		Env: map[string]string{localproc.EnvManaged: "1", localproc.EnvDaemonInstance: "daemon-500", localproc.EnvDaemonPID: "500", localproc.EnvOperationID: "op-stale-870"},
 	}
 	daemonProc := rawOSProcess{PID: 500, PPID: 1, PGID: 500, StartTimeNS: startNS, Name: "linger-computer-daemon", ExecPath: "/bin/linger-computer-daemon"}
@@ -451,20 +452,41 @@ func TestActionsNeverTreatRescanFailureDisqualificationOrProbeUnknownAsExited(t 
 
 	t.Run("probe_unknown_read_error_never_counted_as_exited", func(t *testing.T) {
 		afterTerm := false
+		singleScanMiss := false
+		probeStatus := localproc.ProbeUnknown
+		lookupCalls := 0
+		lookupReused := false
 		svc := NewService(Dependencies{
 			StateDirectory:   t.TempDir(),
 			DaemonPID:        500,
 			DaemonInstanceID: "daemon-500",
 			SampleHostMemory: fixedHostMemory("normal", 24, 12, 0),
 			ScanHostProcesses: func() ([]rawOSProcess, error) {
+				if singleScanMiss {
+					return []rawOSProcess{daemonProc}, nil
+				}
 				return []rawOSProcess{daemonProc, orphanProc}, nil
+			},
+			LookupSingleProcess: func(pid int) (int64, string, int64, bool) {
+				lookupCalls++
+				if pid != 870 {
+					return 0, "", 0, false
+				}
+				if lookupReused {
+					return startNS + 9999, "1700099999.000001", 64 << 20, true
+				}
+				if !afterTerm {
+					return startNS, orphanStartToken, 180 << 20, true
+				}
+				// Consecutive read error (!ok) matching ProbeUnknown on a real host.
+				return 0, "", 0, false
 			},
 			ProbeProcessIdentity: func(pid int, gotStartNS int64) localproc.ProcessProbeStatus {
 				if pid == 870 && gotStartNS == startNS {
 					if !afterTerm {
 						return localproc.ProbeAlive
 					}
-					return localproc.ProbeUnknown
+					return probeStatus
 				}
 				return localproc.ProbeExited
 			},
@@ -497,8 +519,37 @@ func TestActionsNeverTreatRescanFailureDisqualificationOrProbeUnknownAsExited(t 
 		if reapRes.OK || reapRes.ConfirmedCount != 0 || reapRes.FailedCount != 1 || reapRes.ReclaimedBytesEstimate != 0 || reapRes.ErrorCode != "probe_error" {
 			t.Fatalf("reap_orphans on ProbeUnknown = %+v, want ok=false confirmed=0 failed=1 reclaimed=0 error_code=probe_error", reapRes)
 		}
-		if h := svc.Health(); h.KnownOrphanCount != 1 {
-			t.Fatalf("known orphan cache must retain ProbeUnknown orphan, got %+v", h)
+		// Health() MUST hit LookupSingleProcess and still retain the cached orphan
+		// with its StartToken when both probe (ProbeUnknown) and lookup (!ok) fail.
+		beforeLookup := lookupCalls
+		if h := svc.Health(); h.KnownOrphanCount != 1 || h.KnownOrphanBytes != 180<<20 {
+			t.Fatalf("known orphan cache must retain ProbeUnknown orphan even when LookupSingleProcess returns !ok, got %+v", h)
+		}
+		if lookupCalls <= beforeLookup {
+			t.Fatalf("expected Health() to exercise LookupSingleProcess path (calls=%d)", lookupCalls)
+		}
+
+		// A subsequent Snapshot() that misses PID 870 in a single scan MUST also
+		// retain the cached orphan (carrying its StartToken) while probe is ProbeUnknown.
+		singleScanMiss = true
+		if _, err := svc.Snapshot(); err != nil {
+			t.Fatal(err)
+		}
+		if h := svc.Health(); h.KnownOrphanCount != 1 || h.KnownOrphanBytes != 180<<20 {
+			t.Fatalf("single-scan miss with ProbeUnknown cleared cached orphan, got %+v", h)
+		}
+		svc.stateMu.Lock()
+		cachedToken := svc.knownOrphans[870].startToken
+		svc.stateMu.Unlock()
+		if cachedToken != orphanStartToken {
+			t.Fatalf("retained orphan lost StartToken: got %q, want %q", cachedToken, orphanStartToken)
+		}
+
+		// Once LookupSingleProcess positively succeeds with a different StartToken
+		// (PID reuse) or ProbeProcessIdentity returns ProbeExited, Health() prunes it.
+		lookupReused = true
+		if h := svc.Health(); h.KnownOrphanCount != 0 || h.KnownOrphanBytes != 0 {
+			t.Fatalf("expected Health() to prune orphan after positive PID reuse proof, got %+v", h)
 		}
 	})
 }

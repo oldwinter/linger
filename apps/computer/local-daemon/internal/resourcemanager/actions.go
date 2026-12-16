@@ -859,8 +859,22 @@ func (s *Service) execReapOrphans() (ActionResult, error) {
 	}
 
 	// Refresh cached orphan state truthfully from actual remaining survivors
-	// instead of blindly zeroing out the cache.
+	// instead of blindly zeroing out the cache, and retain previously cached
+	// orphans missed by this single scan unless positively confirmed exited.
+	initialTargetPIDs := make(map[int]bool, len(initialTargets))
+	for _, ap := range initialTargets {
+		initialTargetPIDs[ap.raw.PID] = true
+	}
+	liveResPIDs := s.liveResidentPIDSet()
 	s.stateMu.Lock()
+	for pid, prev := range s.knownOrphans {
+		if _, already := survivingOrphans[pid]; already || liveResPIDs[pid] || initialTargetPIDs[pid] {
+			continue
+		}
+		if s.verifyTrackedOrphanAlive(prev) {
+			survivingOrphans[pid] = prev
+		}
+	}
 	s.knownOrphans = survivingOrphans
 	s.recomputeOrphanCacheLocked()
 	s.stateMu.Unlock()

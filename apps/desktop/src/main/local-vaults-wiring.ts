@@ -152,6 +152,25 @@ export function registerPackagedDeepLinkSchemes(
   }
 }
 
+export interface DesktopLocalVaultsDeps {
+  readonly daemon?: { rotateToExpectedBinaryNow: () => Promise<void> };
+  readonly localServer?: RestartCoreServiceHost;
+  readonly bundleStore?: {
+    readCurrent: () => Promise<{ readonly appVersion?: string } | undefined>;
+  };
+  readonly tray?: {
+    setResourceManager?: (bridge: ResourceManagerBridge) => void;
+    refreshResourceHealth?: () => void;
+  };
+  readonly optionalPacks?: {
+    readonly manager: {
+      snapshot: () => Promise<{
+        packs: ReadonlyArray<{ id: string; state: OptionalPackState }>;
+      }>;
+    };
+  };
+}
+
 export function createDesktopLocalVaultsHost(options: {
   readonly electron: {
     readonly app: DeepLinkAppLike;
@@ -167,24 +186,11 @@ export function createDesktopLocalVaultsHost(options: {
   readonly userData: string;
   readonly home: string;
   readonly lifecycle: { handleActivate: () => void };
-  readonly optionalPacks?: {
-    snapshot: () => Promise<{
-      packs: ReadonlyArray<{ id: string; state: OptionalPackState }>;
-    }>;
-  };
-  readonly resourceDeps?: {
-    readonly daemon?: { rotateToExpectedBinaryNow: () => Promise<void> };
-    readonly localServer?: RestartCoreServiceHost;
-    readonly bundleStore?: {
-      readCurrent: () => Promise<{ readonly appVersion?: string } | undefined>;
-    };
-    readonly tray?: {
-      setResourceManager?: (bridge: ResourceManagerBridge) => void;
-      refreshResourceHealth?: () => void;
-    };
-  };
+  readonly deps?: DesktopLocalVaultsDeps;
   readonly log: Logger;
 }): DesktopLocalVaultsIpcHost {
+  const resourceDeps = options.deps;
+  const optionalPacks = resourceDeps?.optionalPacks?.manager;
   const { app: electronApp, dialog, shell } = options.electron;
   registerPackagedDeepLinkSchemes(electronApp);
   const resolveDaemonStateDir = () =>
@@ -236,10 +242,10 @@ export function createDesktopLocalVaultsHost(options: {
     requestDaemon,
     resolveStateDirectory: resolveDaemonStateDir,
     platform: process.platform,
-    ...(options.optionalPacks
+    ...(optionalPacks
       ? {
           resolveComputerUsePackState: async () => {
-            const snap = await options.optionalPacks!.snapshot();
+            const snap = await optionalPacks.snapshot();
             return snap.packs.find((pack) => pack.id === "computer-use")?.state;
           },
         }
@@ -249,28 +255,26 @@ export function createDesktopLocalVaultsHost(options: {
   const resourceManager = new ResourceManagerBridge({
     requestDaemon,
     getAppMetrics: () => electronApp.getAppMetrics?.() ?? [],
-    resolveLocalServerHome: () => options.resourceDeps?.localServer?.home,
+    resolveLocalServerHome: () => resourceDeps?.localServer?.home,
     resolveDiagnosticHomes: () =>
-      [options.home, options.resourceDeps?.localServer?.home].filter(
+      [options.home, resourceDeps?.localServer?.home].filter(
         (entry): entry is string => Boolean(entry),
       ),
     restartCoreService: async (serviceId: DesktopCoreServiceRestartId) => {
       if (serviceId === "computer-daemon") {
-        const daemon = options.resourceDeps?.daemon;
+        const daemon = resourceDeps?.daemon;
         if (!daemon) {
           throw new Error("Local Computer Daemon controller is unavailable");
         }
         await daemon.rotateToExpectedBinaryNow();
         return;
       }
-      const localServer = options.resourceDeps?.localServer;
+      const localServer = resourceDeps?.localServer;
       if (!localServer) {
         throw new Error("Local server manager is unavailable");
       }
       const activeRelease = (
-        await options.resourceDeps?.bundleStore
-          ?.readCurrent()
-          .catch(() => undefined)
+        await resourceDeps?.bundleStore?.readCurrent().catch(() => undefined)
       )?.appVersion;
       await executeRestartCoreService(serviceId, localServer, {
         ...(activeRelease ? { targetRelease: activeRelease } : {}),
@@ -309,10 +313,10 @@ export function createDesktopLocalVaultsHost(options: {
     },
     homeDir: electronApp.getPath("home"),
     onHealthUpdated: () => {
-      options.resourceDeps?.tray?.refreshResourceHealth?.();
+      resourceDeps?.tray?.refreshResourceHealth?.();
     },
   });
-  options.resourceDeps?.tray?.setResourceManager?.(resourceManager);
+  resourceDeps?.tray?.setResourceManager?.(resourceManager);
 
   return {
     localVaults,

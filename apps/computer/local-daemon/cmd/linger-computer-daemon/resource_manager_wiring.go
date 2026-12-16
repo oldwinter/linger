@@ -101,6 +101,21 @@ func newDaemonResourceManager(
 		},
 	})
 	daemon.SetOperationHygieneObserver(svc.RecordOperationHygieneReport)
+	if localDaemon != nil {
+		rmwireproc.SetActiveOperationsProvider(func() map[string]bool {
+			raw := localDaemon.ActiveOperationsSnapshot()
+			if len(raw) == 0 {
+				return nil
+			}
+			active := make(map[string]bool, len(raw))
+			for _, op := range raw {
+				if id := strings.TrimSpace(op.OperationID); id != "" {
+					active[id] = true
+				}
+			}
+			return active
+		})
+	}
 	return svc
 }
 

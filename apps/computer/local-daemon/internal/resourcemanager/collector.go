@@ -46,12 +46,13 @@ type Service struct {
 	policy          ResourcePolicy
 	policyPersisted bool
 
-	stateMu         sync.Mutex
-	prevCPU         map[cpuSampleKey]cpuSamplePoint
-	knownOrphans    map[int]trackedOrphan
-	lastOrphanCount int
-	lastOrphanBytes int64
-	homeDir         string
+	stateMu           sync.Mutex
+	prevCPU           map[cpuSampleKey]cpuSamplePoint
+	knownOrphans      map[int]trackedOrphan
+	lastOrphanCount   int
+	lastOrphanBytes   int64
+	homeDir           string
+	daemonStartedAtMs int64
 }
 
 // NewService creates a Resource Manager service, loads persisted policy if any,
@@ -112,10 +113,11 @@ func NewService(deps Dependencies) *Service {
 
 	homeDir, _ := os.UserHomeDir()
 	svc := &Service{
-		deps:         deps,
-		prevCPU:      make(map[cpuSampleKey]cpuSamplePoint),
-		knownOrphans: make(map[int]trackedOrphan),
-		homeDir:      strings.TrimRight(homeDir, string(os.PathSeparator)),
+		deps:              deps,
+		prevCPU:           make(map[cpuSampleKey]cpuSamplePoint),
+		knownOrphans:      make(map[int]trackedOrphan),
+		homeDir:           strings.TrimRight(homeDir, string(os.PathSeparator)),
+		daemonStartedAtMs: deps.Now().UnixMilli(),
 	}
 	loaded, persisted := svc.loadPolicyFromDisk()
 	svc.policy = loaded
@@ -315,6 +317,7 @@ func (s *Service) Health() HealthSummary {
 		BackpressureActive:       host.BackpressureActive,
 		DaemonPID:                s.deps.DaemonPID,
 		DaemonInstanceID:         s.deps.DaemonInstanceID,
+		DaemonStartedAtMs:        s.daemonStartedAtMs,
 	}
 }
 
@@ -375,13 +378,20 @@ func (s *Service) verifyTrackedOrphanAlive(entry trackedOrphan) bool {
 	if s.probeProcessIdentity(entry.pid, entry.startTimeNS) == colproc.ProbeExited {
 		return false
 	}
-	if entry.startToken != "" && s.deps.LookupSingleProcess != nil {
+	// Never clear a cached orphan when a secondary single-PID lookup fails
+	// (!ok) or when identity probing returned ProbeUnknown. Deletion requires
+	// positive confirmation of exit (ProbeExited) or positive proof from a
+	// successful lookup (ok == true) that the PID was replaced by a different
+	// birth time or StartToken.
+	if s.deps.LookupSingleProcess != nil {
 		gotNS, gotToken, _, ok := s.deps.LookupSingleProcess(entry.pid)
-		if !ok || gotNS != entry.startTimeNS {
-			return false
-		}
-		if gotToken != "" && gotToken != entry.startToken {
-			return false
+		if ok {
+			if gotNS > 0 && gotNS != entry.startTimeNS {
+				return false
+			}
+			if entry.startToken != "" && gotToken != "" && gotToken != entry.startToken {
+				return false
+			}
 		}
 	}
 	return true
@@ -538,9 +548,10 @@ func (s *Service) syncKnownOrphansFromAttributed(attributed map[int]*attributedP
 			}
 			continue
 		}
-		if prev.fromLifecycleReport &&
-			now.Sub(prev.observedAt) <= orphanSettlementGrace &&
-			s.verifyTrackedOrphanAlive(prev) {
+		// Single full-scan miss: retain prev (with its StartToken intact) unless
+		// positively confirmed exited (ProbeExited or PID reused with different
+		// StartTimeNS/StartToken).
+		if s.verifyTrackedOrphanAlive(prev) {
 			next[pid] = prev
 		}
 	}

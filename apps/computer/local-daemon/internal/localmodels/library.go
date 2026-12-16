@@ -485,10 +485,7 @@ func (l *Library) Close() {
 	l.stop()
 	l.mu.Lock()
 	l.closed = true
-	if l.unloadWaitCh != nil {
-		close(l.unloadWaitCh)
-		l.unloadWaitCh = nil
-	}
+	l.notifyLifecycleWaitersLocked()
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()
 		l.progressTimer = nil

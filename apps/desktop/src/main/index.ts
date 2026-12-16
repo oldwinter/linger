@@ -1188,8 +1188,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     userData,
     home,
     lifecycle,
-    optionalPacks: optionalPacks.manager,
-    resourceDeps: { daemon, localServer, tray, bundleStore },
+    deps: { daemon, localServer, tray, bundleStore, optionalPacks },
     log,
   });
   const modules: Module[] = [

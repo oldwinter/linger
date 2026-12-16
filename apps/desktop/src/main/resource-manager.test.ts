@@ -1134,15 +1134,53 @@ describe("ResourceManagerBridge", () => {
     expect(resPartial.ok).toBe(false);
     expect(resPartial.errorCode).toBe("RESTART_FAILED");
 
-    // Pre-restart unreachable daemon succeeds once restart completes and health returns full valid identity.
-    let stepRecover = 0;
-    const recoverBridge = new ResourceManagerBridge({
+    // Pre-restart persistently unknown (all baseline retries fail) with NO credible
+    // new-process proof MUST reject with restart_baseline_unverified even when post-restart
+    // health returns a complete daemon_pid + daemon_instance_id.
+    let stepUnknownNoProof = 0;
+    const unknownNoProofBridge = new ResourceManagerBridge({
       requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
         if (reqPath !== "/v1/resources/health")
           return { status: 404, body: {} };
-        stepRecover += 1;
-        if (stepRecover === 1) {
+        stepUnknownNoProof += 1;
+        if (stepUnknownNoProof <= 3) {
           throw new Error("ECONNREFUSED");
+        }
+        return {
+          status: 200,
+          body: { daemon_pid: 4202, daemon_instance_id: "daemon-4202" },
+        };
+      }),
+      getAppMetrics: () => [],
+      restartCoreService: async () => undefined,
+      daemonRestartReadyTimeoutMs: 140,
+      daemonRestartPollMs: 25,
+      daemonPreProbeAttempts: 3,
+      homeDir: "/Users/alice",
+    });
+    const resUnknownNoProof = await unknownNoProofBridge.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(resUnknownNoProof.ok).toBe(false);
+    expect(resUnknownNoProof.errorCode).toBe("RESTART_FAILED");
+    expect(resUnknownNoProof.message).toMatch(/restart_baseline_unverified/i);
+
+    // Pre-restart transient failure recovered on short baseline retry, then rotated -> succeeds!
+    let stepRetryBaseline = 0;
+    const retryBaselineBridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+        if (reqPath !== "/v1/resources/health")
+          return { status: 404, body: {} };
+        stepRetryBaseline += 1;
+        if (stepRetryBaseline === 1) {
+          throw new Error("transient ECONNRESET");
+        }
+        if (stepRetryBaseline === 2) {
+          return {
+            status: 200,
+            body: { daemon_pid: 4201, daemon_instance_id: "daemon-4201" },
+          };
         }
         return {
           status: 200,
@@ -1153,13 +1191,112 @@ describe("ResourceManagerBridge", () => {
       restartCoreService: async () => undefined,
       daemonRestartReadyTimeoutMs: 500,
       daemonRestartPollMs: 25,
+      daemonPreProbeAttempts: 3,
       homeDir: "/Users/alice",
     });
-    const resRecover = await recoverBridge.runAction({
+    const resRetryBaseline = await retryBaselineBridge.runAction({
       action: "restart_core_service",
       serviceId: "computer-daemon",
     });
-    expect(resRecover.ok).toBe(true);
+    expect(resRetryBaseline.ok).toBe(true);
+
+    // Pre-restart persistently unknown + credible new-process proof (matching launched PID
+    // OR daemon_started_at_ms strictly after restartStartedAtMs) + valid positive PID -> succeeds!
+    let stepProofPid = 0;
+    const proofPidBridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+        if (reqPath !== "/v1/resources/health")
+          return { status: 404, body: {} };
+        stepProofPid += 1;
+        if (stepProofPid <= 3) {
+          throw new Error("ECONNREFUSED");
+        }
+        return {
+          status: 200,
+          body: { daemon_pid: 4203, daemon_instance_id: "daemon-4203" },
+        };
+      }),
+      getAppMetrics: () => [],
+      restartCoreService: async () => ({ pid: 4203 }),
+      daemonRestartReadyTimeoutMs: 500,
+      daemonRestartPollMs: 25,
+      daemonPreProbeAttempts: 3,
+      homeDir: "/Users/alice",
+    });
+    const resProofPid = await proofPidBridge.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(resProofPid.ok).toBe(true);
+
+    let stepProofStarted = 0;
+    const futureStartedAtMs = Date.now() + 60_000;
+    const proofStartedAtBridge = new ResourceManagerBridge({
+      requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+        if (reqPath !== "/v1/resources/health")
+          return { status: 404, body: {} };
+        stepProofStarted += 1;
+        if (stepProofStarted <= 3) {
+          throw new Error("ECONNREFUSED");
+        }
+        return {
+          status: 200,
+          body: {
+            daemon_pid: 4204,
+            daemon_instance_id: "daemon-4204",
+            daemon_started_at_ms: futureStartedAtMs,
+          },
+        };
+      }),
+      getAppMetrics: () => [],
+      restartCoreService: async () => undefined,
+      daemonRestartReadyTimeoutMs: 500,
+      daemonRestartPollMs: 25,
+      daemonPreProbeAttempts: 3,
+      homeDir: "/Users/alice",
+    });
+    const resProofStartedAt = await proofStartedAtBridge.runAction({
+      action: "restart_core_service",
+      serviceId: "computer-daemon",
+    });
+    expect(resProofStartedAt.ok).toBe(true);
+
+    // Known pre-restart baseline followed by changed daemon_instance_id with missing or <= 0 daemon_pid MUST reject!
+    for (const badPid of [undefined, 0, -42]) {
+      let stepBadPid = 0;
+      const badPidBridge = new ResourceManagerBridge({
+        requestDaemon: vi.fn(async (_method: string, reqPath: string) => {
+          if (reqPath !== "/v1/resources/health")
+            return { status: 404, body: {} };
+          stepBadPid += 1;
+          if (stepBadPid === 1) {
+            return {
+              status: 200,
+              body: { daemon_pid: 4300, daemon_instance_id: "daemon-4300" },
+            };
+          }
+          return {
+            status: 200,
+            body: {
+              daemon_instance_id: "daemon-4301-changed",
+              ...(badPid !== undefined ? { daemon_pid: badPid } : {}),
+            },
+          };
+        }),
+        getAppMetrics: () => [],
+        restartCoreService: async () => undefined,
+        daemonRestartReadyTimeoutMs: 120,
+        daemonRestartPollMs: 25,
+        homeDir: "/Users/alice",
+      });
+      const resBadPid = await badPidBridge.runAction({
+        action: "restart_core_service",
+        serviceId: "computer-daemon",
+      });
+      expect(resBadPid.ok).toBe(false);
+      expect(resBadPid.errorCode).toBe("RESTART_FAILED");
+      expect(resBadPid.message).toMatch(/missing valid positive daemon_pid/i);
+    }
 
     // 2. executeRestartCoreService: verify missing PID / probe failure NEVER passes as rotated.
     const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "linger-rm-pid-"));
@@ -1236,16 +1373,18 @@ describe("ResourceManagerBridge", () => {
         }),
       ).rejects.toThrow(/without a valid positive PID/i);
 
-      // Case B: Pre-restart probe throws (unknown), post-restart still missing PID + /readyz 200 -> MUST reject!
+      // Case B: Pre-restart probe throws across retries (unknown), post-restart still missing PID + /readyz 200 -> MUST reject!
       let preThrowCalls = 0;
       await expect(
         executeRestartCoreService("node-services", localServer, {
           healthTimeoutMs: 140,
           pollIntervalMs: 25,
+          preProbeAttempts: 2,
+          preProbeDelayMs: 10,
           fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
           inspectService: async () => {
             preThrowCalls += 1;
-            if (preThrowCalls === 1) {
+            if (preThrowCalls <= 2) {
               throw new Error("EACCES pre-restart inspect");
             }
             return { running: true };
@@ -1253,21 +1392,91 @@ describe("ResourceManagerBridge", () => {
         }),
       ).rejects.toThrow(/without a valid positive PID/i);
 
-      // Case C: Pre-restart probe throws (unknown), switchRelease executes, post-restart returns valid positive PID + /readyz 200 -> succeeds!
-      let recoverCalls = 0;
+      // Case C: Pre-restart probe persistently throws (unknown) with NO credible new-process proof -> MUST reject!
+      let unknownPersistCalls = 0;
+      await expect(
+        executeRestartCoreService("teamhub", localServer, {
+          healthTimeoutMs: 140,
+          pollIntervalMs: 25,
+          preProbeAttempts: 3,
+          preProbeDelayMs: 10,
+          fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+          inspectService: async () => {
+            unknownPersistCalls += 1;
+            if (unknownPersistCalls <= 3) {
+              throw new Error("pre-restart inspect failed");
+            }
+            return { running: true, pid: 9002 };
+          },
+        }),
+      ).rejects.toThrow(/restart_baseline_unverified/i);
+
+      // Case D: Pre-restart probe fails transiently then recovers baseline on short retry, post-restart PID rotates -> succeeds!
+      let retryBaselineCalls = 0;
       await executeRestartCoreService("teamhub", localServer, {
         healthTimeoutMs: 1_000,
         pollIntervalMs: 25,
+        preProbeAttempts: 3,
+        preProbeDelayMs: 10,
         fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
         inspectService: async () => {
-          recoverCalls += 1;
-          if (recoverCalls === 1) {
-            throw new Error("pre-restart inspect failed");
+          retryBaselineCalls += 1;
+          if (retryBaselineCalls === 1) {
+            throw new Error("transient pre-restart inspect error");
+          }
+          if (retryBaselineCalls === 2) {
+            return { running: true, pid: 9001 };
           }
           return { running: true, pid: 9002 };
         },
       });
-      expect(recoverCalls).toBe(2);
+      expect(retryBaselineCalls).toBe(3);
+
+      // Case E: Pre-restart persistently unknown, but post-restart carries startedAtMs strictly after restartStartedAtMs -> succeeds!
+      let startedProofCalls = 0;
+      const futureServiceStartedAtMs = Date.now() + 60_000;
+      await executeRestartCoreService("teamhub", localServer, {
+        healthTimeoutMs: 1_000,
+        pollIntervalMs: 25,
+        preProbeAttempts: 2,
+        preProbeDelayMs: 10,
+        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+        inspectService: async () => {
+          startedProofCalls += 1;
+          if (startedProofCalls <= 2) {
+            throw new Error("pre-restart inspect failed");
+          }
+          return {
+            running: true,
+            pid: 9004,
+            startedAtMs: futureServiceStartedAtMs,
+          };
+        },
+      });
+
+      // Case F: Pre-restart persistently unknown, switchRelease returns credible launched PID matching post-restart -> succeeds!
+      let pidProofCalls = 0;
+      const hostWithPidProof = {
+        home,
+        hasLocalInstance: () => localServer.hasLocalInstance(),
+        suspendRecovery: (reason: string) =>
+          localServer.suspendRecovery(reason),
+        switchRelease: vi.fn(async () => ({ pid: 9005 })),
+      };
+      await executeRestartCoreService("node-services", hostWithPidProof, {
+        healthTimeoutMs: 1_000,
+        pollIntervalMs: 25,
+        preProbeAttempts: 2,
+        preProbeDelayMs: 10,
+        fetchImpl: vi.fn(async () => new Response("ok", { status: 200 })),
+        inspectService: async () => {
+          pidProofCalls += 1;
+          if (pidProofCalls <= 2) {
+            throw new Error("pre-restart inspect failed");
+          }
+          return { running: true, pid: 9005 };
+        },
+      });
     } finally {
       await rm(tmpRoot, { recursive: true, force: true });
     }

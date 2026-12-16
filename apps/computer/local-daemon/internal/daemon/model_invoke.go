@@ -208,9 +208,10 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 	localEngine := d.resolveLocalPiEngine(command.RuntimeType, request.Model)
 	if !wake {
 		// Take the use lease before checking health so an idle sweeper tick
-		// cannot start unloading the model between IsLoadedHealthy and Invoke.
-		releaseLocalModel := d.acquireLocalModelUse(command.RuntimeType, request.Model)
-		if !d.isLocalModelLoadedHealthy(ctx, command.RuntimeType, request.Model) {
+		// cannot start unloading the model between IsLoadedHealthy and Invoke,
+		// and never allow a known local model to invoke without a confirmed lease.
+		releaseLocalModel, healthy := d.acquireLocalModelUseForHealthyCheck(ctx, command.RuntimeType, request.Model)
+		if !healthy {
 			releaseLocalModel()
 			result = provider.ModelInvokeResult{Outcome: provider.ModelInvokeUnavailable, Reason: "Local model is on standby"}
 			invokeFailureCode = "local_model_standby"
@@ -224,28 +225,18 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 			result = d.invokeModelWithLease(ctx, stream, command, request, entry, releaseLocalModel)
 		}
 	} else {
-		// Take the local model use lease BEFORE waking/loading so an idle
-		// unload cannot race into the window between EnsureLoaded and Invoke.
-		releaseLocalModel := d.acquireLocalModelUse(command.RuntimeType, request.Model)
+		// Ensure model gateway first, then enforce the hard local-model lease
+		// invariant: wait for unloading/restarting transitions, ensure loaded,
+		// and confirm an active use lease before invoking.
 		if failureCode, err := d.ensureModelGateway(ctx, command.RuntimeType, request.Model, false); err != nil {
-			releaseLocalModel()
 			result = modelGatewayInvokeFailure(ctx, failureCode, err)
 			invokeFailureCode = modelGatewayFailureCode(ctx, failureCode)
-		} else if failureCode, err := d.ensureLocalModel(ctx, command.RuntimeType, request.Model); err != nil {
-			releaseLocalModel()
+		} else if releaseLocalModel, failureCode, err := d.ensureAndAcquireLocalModelUse(ctx, command.RuntimeType, request.Model); err != nil {
 			result = localModelInvokeFailure(ctx, failureCode, err)
 			invokeFailureCode = localModelLoadFailureCode(ctx)
 		} else {
 			gatewayMs = float64(max(time.Since(receivedAt).Milliseconds(), 0))
-			// Acquire an additional lease after EnsureLoaded in case the library
-			// snapshot was cold or request.Model was empty before waking; release
-			// both together once invocation finishes.
-			releasePostLoad := d.acquireLocalModelUse(command.RuntimeType, request.Model)
-			releaseCombined := func() {
-				releasePostLoad()
-				releaseLocalModel()
-			}
-			result = d.invokeModelWithLease(ctx, stream, command, request, entry, releaseCombined)
+			result = d.invokeModelWithLease(ctx, stream, command, request, entry, releaseLocalModel)
 		}
 	}
 	completedAt := time.Now()
@@ -450,6 +441,12 @@ func (d *Daemon) sendModelInvokeDelta(ctx context.Context, stream transport.Stre
 func localModelInvokeFailure(ctx context.Context, _ string, err error) provider.ModelInvokeResult {
 	if ctx.Err() != nil {
 		return provider.ModelInvokeResult{Outcome: provider.ModelInvokeCanceled, Reason: "Model invocation was canceled"}
+	}
+	if errors.Is(err, errLocalModelLeaseUnavailable) {
+		return provider.ModelInvokeResult{
+			Outcome: provider.ModelInvokeRuntimeUnavailable,
+			Reason:  "The local model is unloading or restarting",
+		}
 	}
 	reason := "The local model could not be loaded"
 	var loadErr *localmodels.LocalModelLoadError

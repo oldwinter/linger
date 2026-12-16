@@ -213,6 +213,32 @@ func isProtectedByLiveResident(pid int, opID string, ancestorPIDs []int) bool {
 	return (*ptr)(pid, opID, ancestorPIDs)
 }
 
+// ActiveOperationsProvider returns the set of currently active operation IDs
+// owned by the local daemon so lineage selection and pre-signal revalidation
+// never target a process belonging to another live operation.
+type ActiveOperationsProvider func() map[string]bool
+
+var activeOperationsProvider atomic.Pointer[ActiveOperationsProvider]
+
+// SetActiveOperationsProvider installs a process-wide live active-operation
+// lookup used during lineage selection and right before every termination
+// signal. Passing nil clears the provider.
+func SetActiveOperationsProvider(fn ActiveOperationsProvider) {
+	if fn == nil {
+		activeOperationsProvider.Store(nil)
+		return
+	}
+	activeOperationsProvider.Store(&fn)
+}
+
+func currentActiveOperationIDs() map[string]bool {
+	ptr := activeOperationsProvider.Load()
+	if ptr == nil || *ptr == nil {
+		return nil
+	}
+	return (*ptr)()
+}
+
 // ReapSurvivor identifies a target process that remained alive or could not be
 // confirmed exited after reaping.
 type ReapSurvivor struct {
