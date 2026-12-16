@@ -449,12 +449,26 @@ WITH target_runs AS (
      AND rem.tenant_id = rr_run.tenant_id
     WHERE rr_run.tenant_id = $1::text
       AND rr_run.status = 'running'
-      AND (rem.quiet_when_unchanged = true OR rem.results_to_mode = 'none')
+      AND coalesce(rr_run.results_to_mode, '') NOT IN ('external_channel', 'linear_issue')
+      AND (
+          rem.quiet_when_unchanged = true
+          OR rr_run.results_to_mode = 'none'
+          OR (rr_run.results_to_mode IS NULL AND rem.results_to_mode = 'none')
+      )
       AND (
         ($2::text <> '' AND rr_run.run_session_id = $2::text)
         OR (
           cardinality($3::text[]) > 0
-          AND rr_run.message_id = ANY($3::text[])
+          AND (
+            rr_run.message_id = ANY($3::text[])
+            OR EXISTS (
+              SELECT 1
+              FROM routine_run_messages rrm
+              WHERE rrm.routine_run_id = rr_run.id
+                AND rrm.tenant_id = rr_run.tenant_id
+                AND rrm.message_id = ANY($3::text[])
+            )
+          )
         )
       )
 ),
@@ -477,9 +491,18 @@ settled_runs AS (
 updated_reminders AS (
     UPDATE room_reminders rem
     SET last_quiet_run_at = sr.finished_at,
-        last_fire_status = 'skipped_quiet',
-        last_fire_at = sr.finished_at,
-        last_fire_detail = sr.summary,
+        last_fire_status = CASE
+            WHEN rem.last_fire_status IN ('rrule_completed', 'skipped_closed') THEN rem.last_fire_status
+            ELSE 'skipped_quiet'
+        END,
+        last_fire_at = CASE
+            WHEN rem.last_fire_status IN ('rrule_completed', 'skipped_closed') THEN rem.last_fire_at
+            ELSE sr.finished_at
+        END,
+        last_fire_detail = CASE
+            WHEN rem.last_fire_status IN ('rrule_completed', 'skipped_closed') THEN rem.last_fire_detail
+            ELSE sr.summary
+        END,
         updated_at = clock_timestamp()
     FROM settled_runs sr
     WHERE rem.id = sr.routine_id
@@ -505,8 +528,9 @@ type CompleteQuietRoutineRunsForLocalRunRow struct {
 }
 
 // Settles running routine_runs linked to a quiet succeeded Local Run where the
-// Agent intentionally posted no visible Room reply. Atomically updates each
-// parent room_reminders row with last_quiet_run_at and last_fire_status.
+// Agent intentionally posted no visible Room reply. External-delivery runs
+// (results_to_mode IN ('external_channel', 'linear_issue')) are excluded because
+// their terminal output is delivered externally rather than via a Room reply.
 func (q *Queries) CompleteQuietRoutineRunsForLocalRun(ctx context.Context, arg CompleteQuietRoutineRunsForLocalRunParams) ([]CompleteQuietRoutineRunsForLocalRunRow, error) {
 	rows, err := q.db.Query(ctx, completeQuietRoutineRunsForLocalRun,
 		arg.TenantID,
@@ -532,7 +556,7 @@ func (q *Queries) CompleteQuietRoutineRunsForLocalRun(ctx context.Context, arg C
 	return items, nil
 }
 
-const completeRoutineRunsForLocalRun = `-- name: CompleteRoutineRunsForLocalRun :exec
+const completeRoutineRunsForLocalRun = `-- name: CompleteRoutineRunsForLocalRun :many
 UPDATE routine_runs
 SET status = $1::text,
     finished_at = clock_timestamp(),
@@ -557,6 +581,7 @@ WHERE tenant_id = $4::text
       )
     )
   )
+RETURNING id, routine_id, tenant_id, status
 `
 
 type CompleteRoutineRunsForLocalRunParams struct {
@@ -568,8 +593,15 @@ type CompleteRoutineRunsForLocalRunParams struct {
 	MessageIds   []string `json:"message_ids"`
 }
 
-func (q *Queries) CompleteRoutineRunsForLocalRun(ctx context.Context, arg CompleteRoutineRunsForLocalRunParams) error {
-	_, err := q.db.Exec(ctx, completeRoutineRunsForLocalRun,
+type CompleteRoutineRunsForLocalRunRow struct {
+	ID        string `json:"id"`
+	RoutineID string `json:"routine_id"`
+	TenantID  string `json:"tenant_id"`
+	Status    string `json:"status"`
+}
+
+func (q *Queries) CompleteRoutineRunsForLocalRun(ctx context.Context, arg CompleteRoutineRunsForLocalRunParams) ([]CompleteRoutineRunsForLocalRunRow, error) {
+	rows, err := q.db.Query(ctx, completeRoutineRunsForLocalRun,
 		arg.Status,
 		arg.Summary,
 		arg.ErrorMessage,
@@ -577,7 +609,27 @@ func (q *Queries) CompleteRoutineRunsForLocalRun(ctx context.Context, arg Comple
 		arg.RunSessionID,
 		arg.MessageIds,
 	)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CompleteRoutineRunsForLocalRunRow{}
+	for rows.Next() {
+		var i CompleteRoutineRunsForLocalRunRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RoutineID,
+			&i.TenantID,
+			&i.Status,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const consumeAgentRuntimeLocalComputerEnrollment = `-- name: ConsumeAgentRuntimeLocalComputerEnrollment :one
@@ -2462,6 +2514,59 @@ func (q *Queries) IsAgentExecutionContextRoomAuthorized(ctx context.Context, arg
 	return exists, err
 }
 
+const isLocalRunServingExternalDeliveryRoutine = `-- name: IsLocalRunServingExternalDeliveryRoutine :one
+SELECT EXISTS (
+    SELECT 1
+    FROM routine_runs rr
+    WHERE rr.tenant_id = $1::text
+      AND rr.results_to_mode IN ('external_channel', 'linear_issue')
+      AND (
+        rr.run_session_id = $2::text
+        OR EXISTS (
+          SELECT 1
+          FROM agent_local_run_inputs rel
+          JOIN agent_runtime_inputs inp
+            ON inp.context_key = rel.context_key
+           AND inp.input_id = rel.input_id
+          WHERE rel.run_id = $2::text
+            AND (
+              rr.message_id = inp.source_message_id
+              OR (
+                jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+                AND rr.message_id IS NOT NULL
+                AND (inp.payload->'invocationMessageIds') ? rr.message_id
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM routine_run_messages rrm
+                WHERE rrm.routine_run_id = rr.id
+                  AND rrm.tenant_id = rr.tenant_id
+                  AND (
+                    rrm.message_id = inp.source_message_id
+                    OR (
+                      jsonb_typeof(inp.payload->'invocationMessageIds') = 'array'
+                      AND (inp.payload->'invocationMessageIds') ? rrm.message_id
+                    )
+                  )
+              )
+            )
+        )
+      )
+)::boolean
+`
+
+type IsLocalRunServingExternalDeliveryRoutineParams struct {
+	TenantID string `json:"tenant_id"`
+	RunID    string `json:"run_id"`
+}
+
+func (q *Queries) IsLocalRunServingExternalDeliveryRoutine(ctx context.Context, arg IsLocalRunServingExternalDeliveryRoutineParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isLocalRunServingExternalDeliveryRoutine, arg.TenantID, arg.RunID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const linkRoutineRunsToLocalRun = `-- name: LinkRoutineRunsToLocalRun :exec
 UPDATE routine_runs
 SET run_session_id = $1::text,
@@ -3233,6 +3338,56 @@ func (q *Queries) ListAgentRuntimeSteeringInputs(ctx context.Context, contextKey
 	return items, nil
 }
 
+const listExternalDeliveryRoutineRunsForMessages = `-- name: ListExternalDeliveryRoutineRunsForMessages :many
+SELECT DISTINCT
+       rr.id AS routine_run_id,
+       msg_id.val::text AS message_id
+FROM unnest($1::text[]) AS msg_id(val)
+JOIN routine_runs rr
+  ON rr.tenant_id = $2::text
+ AND rr.results_to_mode IN ('external_channel', 'linear_issue')
+ AND (
+   rr.message_id = msg_id.val
+   OR EXISTS (
+     SELECT 1
+     FROM routine_run_messages rrm
+     WHERE rrm.routine_run_id = rr.id
+       AND rrm.tenant_id = rr.tenant_id
+       AND rrm.message_id = msg_id.val
+   )
+ )
+`
+
+type ListExternalDeliveryRoutineRunsForMessagesParams struct {
+	MessageIds []string `json:"message_ids"`
+	TenantID   string   `json:"tenant_id"`
+}
+
+type ListExternalDeliveryRoutineRunsForMessagesRow struct {
+	RoutineRunID string `json:"routine_run_id"`
+	MessageID    string `json:"message_id"`
+}
+
+func (q *Queries) ListExternalDeliveryRoutineRunsForMessages(ctx context.Context, arg ListExternalDeliveryRoutineRunsForMessagesParams) ([]ListExternalDeliveryRoutineRunsForMessagesRow, error) {
+	rows, err := q.db.Query(ctx, listExternalDeliveryRoutineRunsForMessages, arg.MessageIds, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListExternalDeliveryRoutineRunsForMessagesRow{}
+	for rows.Next() {
+		var i ListExternalDeliveryRoutineRunsForMessagesRow
+		if err := rows.Scan(&i.RoutineRunID, &i.MessageID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLatestAgentRuntimeUsageUpdatedByRunIDs = `-- name: ListLatestAgentRuntimeUsageUpdatedByRunIDs :many
 SELECT DISTINCT ON (event.local_run_id)
        event.local_run_id,
@@ -3370,11 +3525,35 @@ SELECT m.id AS message_id,
        coalesce(rr.model_override, '')::text AS model_override,
        coalesce(rr.reasoning_effort_override, '')::text AS reasoning_effort_override,
        coalesce(rr.runs_in_mode, 'room')::text AS runs_in_mode,
-       coalesce(rr.results_to_mode, 'room')::text AS results_to_mode
+       coalesce(
+           run_snap.results_to_mode,
+           CASE
+               WHEN rr.results_to_mode IN ('room', 'thread', 'none') THEN rr.results_to_mode
+               ELSE 'room'
+           END,
+           'room'
+       )::text AS results_to_mode
 FROM messages m
 LEFT JOIN room_reminders rr
   ON rr.id = m.fired_routine_id
  AND rr.tenant_id = m.tenant_id
+LEFT JOIN LATERAL (
+  SELECT rrun.results_to_mode
+  FROM routine_runs rrun
+  WHERE rrun.tenant_id = m.tenant_id
+    AND (
+      rrun.message_id = m.id
+      OR EXISTS (
+        SELECT 1
+        FROM routine_run_messages rrm
+        WHERE rrm.routine_run_id = rrun.id
+          AND rrm.tenant_id = rrun.tenant_id
+          AND rrm.message_id = m.id
+      )
+    )
+  ORDER BY rrun.started_at DESC, rrun.id DESC
+  LIMIT 1
+) run_snap ON true
 WHERE m.tenant_id = $1::text
   AND m.id = ANY($2::text[])
 `
@@ -3865,6 +4044,61 @@ func (q *Queries) ListRoomChannelsByIDs(ctx context.Context, roomIds []string) (
 	return items, nil
 }
 
+const listRoutineRunsRequiringExternalDelivery = `-- name: ListRoutineRunsRequiringExternalDelivery :many
+SELECT run.routine_id,
+       run.id AS routine_run_id,
+       coalesce(run.results_to_mode, '')::text AS results_to_mode,
+       coalesce(run.results_to_target, '')::text AS results_to_target,
+       coalesce(run.results_to_owner_actor_id, '')::text AS results_to_owner_actor_id
+FROM routine_runs run
+WHERE run.tenant_id = $1::text
+  AND run.id = ANY($2::text[])
+  AND run.status = 'succeeded'
+  AND run.results_to_mode IN ('external_channel', 'linear_issue')
+  AND run.results_to_target IS NOT NULL
+  AND run.results_to_owner_actor_id IS NOT NULL
+  AND run.results_to_binding_snapshot IS NOT NULL
+`
+
+type ListRoutineRunsRequiringExternalDeliveryParams struct {
+	TenantID      string   `json:"tenant_id"`
+	RoutineRunIds []string `json:"routine_run_ids"`
+}
+
+type ListRoutineRunsRequiringExternalDeliveryRow struct {
+	RoutineID             string `json:"routine_id"`
+	RoutineRunID          string `json:"routine_run_id"`
+	ResultsToMode         string `json:"results_to_mode"`
+	ResultsToTarget       string `json:"results_to_target"`
+	ResultsToOwnerActorID string `json:"results_to_owner_actor_id"`
+}
+
+func (q *Queries) ListRoutineRunsRequiringExternalDelivery(ctx context.Context, arg ListRoutineRunsRequiringExternalDeliveryParams) ([]ListRoutineRunsRequiringExternalDeliveryRow, error) {
+	rows, err := q.db.Query(ctx, listRoutineRunsRequiringExternalDelivery, arg.TenantID, arg.RoutineRunIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRoutineRunsRequiringExternalDeliveryRow{}
+	for rows.Next() {
+		var i ListRoutineRunsRequiringExternalDeliveryRow
+		if err := rows.Scan(
+			&i.RoutineID,
+			&i.RoutineRunID,
+			&i.ResultsToMode,
+			&i.ResultsToTarget,
+			&i.ResultsToOwnerActorID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRuntimeAgentExecutionContexts = `-- name: ListRuntimeAgentExecutionContexts :many
 SELECT context.context_key, context.tenant_id, context.agent_actor_id,
     context.agent_management_id, context.context_kind, context.task_id,
@@ -4139,6 +4373,77 @@ func (q *Queries) ListRuntimePresentationRunsForAccountByRoom(ctx context.Contex
 			&i.VisibilityKind,
 			&i.QueueAhead,
 			&i.VisibilityTitle,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSucceededExternalDeliveryRunsForLocalRun = `-- name: ListSucceededExternalDeliveryRunsForLocalRun :many
+SELECT run.routine_id,
+       run.id AS routine_run_id,
+       coalesce(run.results_to_mode, '')::text AS results_to_mode,
+       coalesce(run.results_to_target, '')::text AS results_to_target,
+       coalesce(run.results_to_owner_actor_id, '')::text AS results_to_owner_actor_id
+FROM routine_runs run
+WHERE run.tenant_id = $1::text
+  AND run.status = 'succeeded'
+  AND run.results_to_mode IN ('external_channel', 'linear_issue')
+  AND run.results_to_target IS NOT NULL
+  AND run.results_to_owner_actor_id IS NOT NULL
+  AND run.results_to_binding_snapshot IS NOT NULL
+  AND (
+    run.run_session_id = $2::text
+    OR (
+      cardinality($3::text[]) > 0
+      AND (
+        run.message_id = ANY($3::text[])
+        OR EXISTS (
+          SELECT 1
+          FROM routine_run_messages rrm
+          WHERE rrm.routine_run_id = run.id
+            AND rrm.tenant_id = run.tenant_id
+            AND rrm.message_id = ANY($3::text[])
+        )
+      )
+    )
+  )
+`
+
+type ListSucceededExternalDeliveryRunsForLocalRunParams struct {
+	TenantID     string   `json:"tenant_id"`
+	RunSessionID string   `json:"run_session_id"`
+	MessageIds   []string `json:"message_ids"`
+}
+
+type ListSucceededExternalDeliveryRunsForLocalRunRow struct {
+	RoutineID             string `json:"routine_id"`
+	RoutineRunID          string `json:"routine_run_id"`
+	ResultsToMode         string `json:"results_to_mode"`
+	ResultsToTarget       string `json:"results_to_target"`
+	ResultsToOwnerActorID string `json:"results_to_owner_actor_id"`
+}
+
+func (q *Queries) ListSucceededExternalDeliveryRunsForLocalRun(ctx context.Context, arg ListSucceededExternalDeliveryRunsForLocalRunParams) ([]ListSucceededExternalDeliveryRunsForLocalRunRow, error) {
+	rows, err := q.db.Query(ctx, listSucceededExternalDeliveryRunsForLocalRun, arg.TenantID, arg.RunSessionID, arg.MessageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSucceededExternalDeliveryRunsForLocalRunRow{}
+	for rows.Next() {
+		var i ListSucceededExternalDeliveryRunsForLocalRunRow
+		if err := rows.Scan(
+			&i.RoutineID,
+			&i.RoutineRunID,
+			&i.ResultsToMode,
+			&i.ResultsToTarget,
+			&i.ResultsToOwnerActorID,
 		); err != nil {
 			return nil, err
 		}

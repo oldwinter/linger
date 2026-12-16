@@ -13,6 +13,9 @@
 // - precheck-command:write-side-lexical-policy-validation (#1539):
 //   * normalizePrecheckCommand (cadence.go) validates read-only lexical policy (rejecting double quotes,
 //     pipes, command substitution, etc.) at routine create/edit time instead of only length & \r\n\x00
+// - event-listener-edit:no-redacted-event-rules-overwrite (#1454):
+//   * routine-dialog-content.tsx never round-trips redacted event_rules in PATCH when editing event_listener
+//   * TeamHub reminder/event_rules.go or service.go rejects literal "[redacted]" sentinel rules at write time
 
 import fs from "node:fs";
 import path from "node:path";
@@ -25,12 +28,17 @@ import {
 import {
   evaluateMonotonicGaps as evalMonotonicG52,
   readBalancedBraces as readBracesG52,
+  stripCStyleComments as stripTsCommentsG52,
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
 import { extractSwitchCaseBodies as splitSwitchG52 } from "./wave2-taint-rbac-confinement-ratchet.mjs";
 import { stripStringLiterals as maskStringsG52 } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 import {
+  collectCalledGoHelperBodies as collectHelpersG52,
+  collectGoDirectAliases,
   escapeRegex as escapeRegexG52,
+  findGoIfOpenBrace as findGoIfG52,
   goStringLiteralPattern,
+  isAlwaysFalseExpr as isFalseG52,
   isAlwaysTrueExpr,
   loadGuardBaseline,
   propagateGoAssignedVars,
@@ -53,7 +61,9 @@ function loadGuard52Files(repoRoot, guardId, rels) {
       continue;
     }
     const raw = fs.readFileSync(abs, "utf8");
-    loaded[k] = rel.endsWith(".go") ? stripGoCommentsG52(raw) : raw;
+    if (rel.endsWith(".go")) loaded[k] = stripGoCommentsG52(raw);
+    else if (rel.endsWith(".sql")) loaded[k] = raw;
+    else loaded[k] = stripTsCommentsG52(raw);
   }
   return { missing, loaded };
 }
@@ -93,8 +103,9 @@ function reportSourceFailureAuthzAndIdempotencyHardened(
     if (!hasCheckedGoErrorCall(liveReport, guardFn)) return false;
   }
 
-  // 3. reportAgentRoutineSourceFailure must wire invocation_id / Idempotency-Key into a real call
-  // (defeating `_ = request.InvocationId` and `idem := request.InvocationId; _ = idem`, #1550).
+  // 3. reportAgentRoutineSourceFailure must wire invocation_id / Idempotency-Key into BOTH
+  // ReportSourceFailure and ReportSourceFailureForTargetAgent (when present), AND ReportSourceFailure
+  // must actually consume idempotency deduplication (defeating unused vars & fake params, #1550/#1613 G52-S1).
   const handlerFn = extractGoBlockG52(
     handlerGo,
     "reportAgentRoutineSourceFailure",
@@ -114,24 +125,58 @@ function reportSourceFailureAuthzAndIdempotencyHardened(
   const idemArgRe = new RegExp(
     `\\b(?:${idemTokens.map((t) => escapeRegexG52(t)).join("|")})\\b`,
   );
-  const targetCallRe =
-    /\b(?:ReportSourceFailureForTargetAgent|ReportSourceFailure|claimAgentIdempotency|withIdempotentAgentWrite|resolveAgentIdempotencyKey)\s*\(/g;
-  let passedIntoRealCall = false;
-  let cm;
-  while ((cm = targetCallRe.exec(liveHandler)) !== null) {
-    const args = readParensG52(liveHandler, cm.index + cm[0].length - 1);
-    if (args && idemArgRe.test(args)) {
-      passedIntoRealCall = true;
-      break;
-    }
-  }
+  const reportCalls = [
+    ...liveHandler.matchAll(
+      /\b(?:ReportSourceFailureForTargetAgent|ReportSourceFailure)\s*\(/g,
+    ),
+  ];
+  const allReportCallsCarryIdem =
+    reportCalls.length > 0 &&
+    reportCalls.every((cm) => {
+      const args = readParensG52(liveHandler, cm.index + cm[0].length - 1);
+      return Boolean(args && idemArgRe.test(args));
+    });
+  const handlerIdemWrapper =
+    /\b(?:claimAgentIdempotency|withIdempotentAgentWrite)\s*\(/.exec(
+      liveHandler,
+    );
+  const wrapperPassesIdem =
+    Boolean(handlerIdemWrapper) &&
+    Boolean(
+      readParensG52(
+        liveHandler,
+        handlerIdemWrapper.index + handlerIdemWrapper[0].length - 1,
+      )?.match(idemArgRe),
+    );
   const discardedIdem = idemTokens.some((tok) =>
     new RegExp(
       `(?:^|[\\n;{])[ \\t]*_\\s*=\\s*[^\\n;{}]*\\b${escapeRegexG52(tok)}\\b`,
       "m",
     ).test(liveHandler),
   );
-  return passedIntoRealCall && !discardedIdem;
+  // A named parameter, a discarded local, or a call with a different key
+  // does not demonstrate that the service used this invocation for deduplication.
+  const claims =
+    /\b(?:claimIdempotency|CheckIdempotency|RecordIdempotency)\s*\(/g;
+  const serviceConsumesIdem =
+    wrapperPassesIdem ||
+    [...liveReport.matchAll(claims)].some((call) => {
+      const args = readParensG52(liveReport, call.index + call[0].length - 1);
+      if (!args) return false;
+      const keys = collectGoDirectAliases(
+        liveReport.slice(0, call.index),
+        ["idempotencyKey", "invocationID", "InvocationID", "IdempotencyKey"],
+        { invalidateReassigned: true },
+      );
+      return [...keys].some((key) =>
+        new RegExp(`\\b${escapeRegexG52(key)}\\b`).test(args),
+      );
+    });
+  return (
+    (allReportCallsCarryIdem || wrapperPassesIdem) &&
+    !discardedIdem &&
+    serviceConsumesIdem
+  );
 }
 
 function failLoudDeletedSourceAndRecurringUpgradeHardened(
@@ -198,16 +243,41 @@ function failLoudDeletedSourceAndRecurringUpgradeHardened(
     return false;
   }
 
-  // 3. ApplyRoomReminderEventUpgrade SQL must NOT hardcode one-shot `cadence_kind = 'once_wait'` (#1551).
+  // 3. ApplyRoomReminderEventUpgrade SQL must NOT hardcode one-shot `cadence_kind = 'once_wait'`
+  // (including SQL string concatenation `'once_' || 'wait'` / `concat('once_', 'wait')`, #1551/#1613 G52-S2).
   const applySql = extractSqlQueryBlock(
     reminderSql,
     "ApplyRoomReminderEventUpgrade",
   );
   if (!applySql) return false;
-  if (/\bcadence_kind\s*=\s*'once_wait'/i.test(applySql)) {
+  let normalizedSql = applySql;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = normalizedSql
+      .replace(/'([^']*)'\s*\|\|\s*'([^']*)'/g, (_, a, b) => `'${a}${b}'`)
+      .replace(
+        /\bconcat\s*\(\s*('[a-z_]*'(?:\s*,\s*'[a-z_]*')+)\s*\)/gi,
+        (_, literals) => "'" + literals.replace(/['\s,]/g, "") + "'",
+      )
+      .replace(/\(\s*('[a-z_]*')\s*\)/gi, "$1");
+    if (next === normalizedSql) break;
+    normalizedSql = next;
+  }
+  if (/\bcadence_kind\s*=\s*'once_wait'/i.test(normalizedSql)) {
     return false;
   }
   return true;
+}
+
+function goBodyValidatesPrecheckLexicalSyntax(liveCode) {
+  const rejectsDoubleQuotes =
+    /(?:strings\.ContainsAny\s*\([^)]*\\"|strings\.Contains\s*\([^)]*\\"|ch\s*==\s*'\\"'|r\s*==\s*'"'|case\s+'"')/.test(
+      liveCode,
+    );
+  const rejectsShellMeta =
+    /(?:strings\.ContainsAny\s*\([^)]*\||strings\.Contains\s*\([^)]*"\$\("|strings\.Contains\s*\([^)]*"\|"|case\s+'\|'|r\s*==\s*'\|')/.test(
+      liveCode,
+    );
+  return rejectsDoubleQuotes && rejectsShellMeta;
 }
 
 function precheckCommandValidatesLexicalPolicyAtWriteTime(cadenceGo) {
@@ -215,31 +285,156 @@ function precheckCommandValidatesLexicalPolicyAtWriteTime(cadenceGo) {
   if (!normFn) return false;
   const liveNorm = stripDeadFalseBranches(normFn);
 
-  // Either delegates to a dedicated lexical/read-only policy validator helper with error checking,
-  // OR directly rejects double quotes (`"`) & shell metacharacters (`|`, `$(`, `` ` ``) in normalizePrecheckCommand (#1539).
-  const helperRe =
-    /\b(validate\w*Precheck\w*|parseAndValidate\w*Precheck\w*|check\w*Precheck\w*Policy|ValidatePrecheck\w*|ParseAndValidate)\s*\(/g;
-  let hm;
-  while ((hm = helperRe.exec(liveNorm)) !== null) {
-    if (hasCheckedGoErrorCall(liveNorm, hm[1])) return true;
+  // Direct inline double-quote + shell metacharacter validation inside normalizePrecheckCommand (#1539).
+  if (
+    goBodyValidatesPrecheckLexicalSyntax(liveNorm) &&
+    /\b(?:ErrPrecheckInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
+      liveNorm,
+    )
+  ) {
+    return true;
   }
 
-  const rejectsDoubleQuotes =
-    /(?:strings\.ContainsAny\s*\([^)]*\\"|strings\.Contains\s*\([^)]*\\"|ch\s*==\s*'\\"')/.test(
-      liveNorm,
-    ) && /\bErrPrecheckInvalid\b/.test(liveNorm);
-  const rejectsShellMeta =
-    /(?:strings\.ContainsAny\s*\([^)]*\||strings\.Contains\s*\([^)]*"\$\("|strings\.Contains\s*\([^)]*"\|")/.test(
-      liveNorm,
-    );
-  return rejectsDoubleQuotes && rejectsShellMeta;
+  // Delegating to a validator helper: MUST verify the helper body actually checks lexical syntax
+  // (defeating empty `func validatePrecheckPolicy(string) error { return nil }` shells, #1613 G52-S3a).
+  const helperRe =
+    /\b([A-Za-z_]\w*\.)?(validate\w*Precheck\w*|parseAndValidate\w*Precheck\w*|check\w*Precheck\w*Policy|ValidatePrecheck\w*|ParseAndValidate\w*)\s*\(/g;
+  let hm;
+  while ((hm = helperRe.exec(liveNorm)) !== null) {
+    const pkgPrefix = hm[1] ?? "";
+    const fnName = hm[2];
+    if (!hasCheckedGoErrorCall(liveNorm, fnName)) continue;
+    if (pkgPrefix) {
+      // Qualified external package call (e.g. `precheck.Validate(...)`) is valid only if imported.
+      const pkgName = pkgPrefix.slice(0, -1);
+      if (new RegExp(`["/]${escapeRegexG52(pkgName)}"`).test(cadenceGo)) {
+        return true;
+      }
+      continue;
+    }
+    const helpers = collectHelpersG52(cadenceGo, `${fnName}()`, 2);
+    const validator = helpers.find((h) => h.name === fnName);
+    if (!validator) continue;
+    for (const { name, body } of helpers) {
+      // Forwarding only counts if a helper's error reaches its caller.
+      if (
+        name !== fnName &&
+        !hasCheckedGoErrorCall(validator.body, name) &&
+        !new RegExp(`\\breturn\\s+${escapeRegexG52(name)}\\s*\\(`).test(
+          validator.body,
+        )
+      )
+        continue;
+      if (
+        goBodyValidatesPrecheckLexicalSyntax(body) &&
+        /\breturn\b[^\n]*\b(?:ErrPrecheckInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
+          body,
+        )
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
+function eventListenerEditPreservesRedactedRules(
+  routineDialogTsx,
+  eventRulesGo,
+  reminderServiceGo,
+) {
+  // 1. Web RoutineDialogContent must NOT send redacted event_rules in PATCH when editing an event_listener (#1454/#1631).
+  const liveDialog = stripDeadFalseBranches(routineDialogTsx);
+  const lastPatchIdx = liveDialog.lastIndexOf(
+    'PATCH("/v0/routines/{routineId}"',
+  );
+  if (lastPatchIdx < 0) return false;
+  const editSliceStart = Math.max(0, lastPatchIdx - 1600);
+  const editSlice = liveDialog.slice(editSliceStart, lastPatchIdx);
+  const eventListenerFlag = "(?:isEditingEventListener|isEventListenerMode)";
+  // Require the actual `nextCadence` initializer OR the `cadence:` property in `patchBody`
+  // to be directly gated by `!isEditingEventListener` (rejecting unrelated references elsewhere in editSlice).
+  const nextCadenceInit = /\bconst\s+nextCadence\s*=\s*([^;]+);/.exec(
+    editSlice,
+  );
+  const patchBodyMatch = /\bconst\s+patchBody\b[^=]*=\s*\{/.exec(editSlice);
+  const patchBodyObj = patchBodyMatch
+    ? readBracesG52(
+        editSlice,
+        patchBodyMatch.index + patchBodyMatch[0].length - 1,
+      )
+    : "";
+  const cadenceInitGated =
+    Boolean(nextCadenceInit) &&
+    new RegExp(
+      `(?:!\\s*${eventListenerFlag}\\b[\\s\\S]*&&|\\b${eventListenerFlag}\\s*\\?\\s*undefined\\s*:)`,
+    ).test(nextCadenceInit[1]);
+  const patchCadenceGated =
+    Boolean(patchBodyObj) &&
+    new RegExp(
+      `!\\s*${eventListenerFlag}\\b[^?:]*\\?\\s*\\{\\s*cadence\\b|\\b${eventListenerFlag}\\s*\\?\\s*\\{\\s*\\}\\s*:\\s*\\{\\s*cadence\\b`,
+    ).test(patchBodyObj);
+  const patchOmitsCadence =
+    Boolean(patchBodyObj) && !/\bcadence\s*:/.test(patchBodyObj);
+  if (!cadenceInitGated && !patchCadenceGated && !patchOmitsCadence) {
+    return false;
+  }
+
+  // 2. TeamHub NormalizeEventRule (singular), NormalizeEventRules (plural), or reminder Update
+  // must reject literal "[redacted]" sentinel values on actual redactable rule fields (#1454/#1631).
+  const normRuleFn = extractGoBlockG52(eventRulesGo, "NormalizeEventRule");
+  const normRulesFn = extractGoBlockG52(eventRulesGo, "NormalizeEventRules");
+  const updateFn = extractGoBlockG52(reminderServiceGo, "Update");
+  const redactedLitRe = new RegExp(goStringLiteralPattern("[redacted]"), "i");
+  const nonRedactableSourceOnlyRe =
+    /^\s*(?:strings\.\w+\s*\(\s*)*\b(?:r|rule)\.(?:Source|Event)\b(?:\s*\))*\s*==\s*["`]?\[redacted\]["`]?\s*$/i;
+  const rejectsSentinelInGo = (fnBody, fileSrc) => {
+    if (!fnBody) return false;
+    const bodies = [
+      stripDeadFalseBranches(fnBody),
+      ...collectHelpersG52(fileSrc, fnBody, 2).map((h) => h.body),
+    ];
+    for (const live of bodies) {
+      const ifRe = /\bif\b/g;
+      let im;
+      while ((im = ifRe.exec(live)) !== null) {
+        const bIdx = findGoIfG52(live, im.index + 2);
+        if (bIdx < 0) continue;
+        const cond = live.slice(im.index + 2, bIdx);
+        if (isFalseG52(cond)) continue;
+        const body = readBracesG52(live, bIdx);
+        if (!body || !/\breturn\b/.test(stripDeadFalseBranches(body))) continue;
+        if (nonRedactableSourceOnlyRe.test(cond)) continue;
+        const checksRedacted =
+          (redactedLitRe.test(cond) &&
+            !/\b(?:r|rule)\.(?:Source|Event)\b/.test(cond)) ||
+          /\b(?:containsRedacted|hasRedacted|isRedactedSentinel|redactedSentinel)\w*/i.test(
+            cond,
+          );
+        if (
+          checksRedacted &&
+          /\b(?:ErrEventRuleInvalid|ErrInvalid|fmt\.Errorf|errors\.New)\b/.test(
+            body,
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  return (
+    rejectsSentinelInGo(normRuleFn, eventRulesGo) ||
+    rejectsSentinelInGo(normRulesFn, eventRulesGo) ||
+    rejectsSentinelInGo(updateFn, reminderServiceGo)
+  );
 }
 
 /**
- * Guard 52 (Monotonic Subset, #1550 + #1551 + #1539):
- * Tracks remaining open P1 TeamHub routine security & fail-fast correctness boundaries:
- * report_routine_source_failure Stage1/authz/idempotency, fail_loud deleted-source &
- * recurring upgrade preservation, and write-side precheck_command lexical policy validation.
+ * Guard 52 (Monotonic Subset, #1550 + #1551 + #1539 + #1454):
+ * Tracks remaining open P1 TeamHub & Web Automation/Routine security and fail-fast
+ * correctness boundaries: report_routine_source_failure Stage1/authz/idempotency,
+ * fail_loud deleted-source & recurring upgrade preservation, write-side precheck_command
+ * lexical policy validation, and event_listener edit redacted-rule overwrite protection.
  */
 export function checkRoutineSourceFailureAndPrecheckPolicyBoundary(
   repoRoot = REPO_ROOT_DEFAULT,
@@ -254,6 +449,9 @@ export function checkRoutineSourceFailureAndPrecheckPolicyBoundary(
     reminderService: "apps/teamhub/internal/reminder/service.go",
     reminderSql: "apps/teamhub/internal/store/queries/reminder.sql",
     cadence: "apps/teamhub/internal/reminder/cadence.go",
+    eventRules: "apps/teamhub/internal/reminder/event_rules.go",
+    routineDialog:
+      "apps/web/src/features/rooms/task-sidebar/routine-dialog-content.tsx",
   };
   const { missing, loaded } = loadGuard52Files(repoRoot, guardId, rels);
   if (missing.length > 0) {
@@ -292,6 +490,15 @@ export function checkRoutineSourceFailureAndPrecheckPolicyBoundary(
   if (!precheckCommandValidatesLexicalPolicyAtWriteTime(loaded.cadence)) {
     observedGaps.push("precheck-command:write-side-lexical-policy-validation");
   }
+  if (
+    !eventListenerEditPreservesRedactedRules(
+      loaded.routineDialog,
+      loaded.eventRules,
+      loaded.reminderService,
+    )
+  ) {
+    observedGaps.push("event-listener-edit:no-redacted-event-rules-overwrite");
+  }
 
   observedGaps.sort();
   const effectiveBaseline = loadGuardBaseline(baseline);
@@ -302,12 +509,13 @@ export function checkRoutineSourceFailureAndPrecheckPolicyBoundary(
     allowedLegacyGaps:
       effectiveBaseline.routine_source_failure_and_precheck_legacy_gaps,
     violationMessages: {
+      "event-listener-edit:no-redacted-event-rules-overwrite": `[${guardId}] ${rels.routineDialog} must not round-trip redacted event_rules in PATCH when editing event_listener routines, and ${rels.eventRules}/${rels.reminderService} must reject literal "[redacted]" sentinel rules (#1454).`,
       "fail-loud-missing-source:deleted-source-and-recurring-upgrade": `[${guardId}] checkBoundSourceHealthTx (${rels.eventUpgrade}), applyRunNowTx (${rels.reminderService}), and ApplyRoomReminderEventUpgrade (${rels.reminderSql}) must report 0-row deleted sources, run health checks on manual RunNow, and preserve recurring cadence instead of hardcoding once_wait (#1551).`,
       "precheck-command:write-side-lexical-policy-validation": `[${guardId}] normalizePrecheckCommand (${rels.cadence}) must enforce read-only lexical policy validation (rejecting double quotes, pipes, command substitution) at write time (#1539).`,
       "report-source-failure:stage1-authz-guards-and-idempotency": `[${guardId}] report_routine_source_failure (${rels.actionPolicy}, ${rels.eventUpgrade}, ${rels.handler}) must require Stage1SensitiveWrite: true, enforce quota_reset & event_listener ownership guards, and deduplicate by invocation_id/Idempotency-Key (#1550).`,
     },
     ratchetReason: (gap) =>
-      `Routine source-failure / precheck gap "${gap}" is now fixed; tighten routine_source_failure_and_precheck_legacy_gaps in ratchet-baselines.json (#1550/#1551/#1539).`,
+      `Routine source-failure / precheck / event-listener gap "${gap}" is now fixed; tighten routine_source_failure_and_precheck_legacy_gaps in ratchet-baselines.json (#1550/#1551/#1539/#1454).`,
   });
 
   return {

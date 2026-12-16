@@ -72,7 +72,6 @@ export const computersMessages = defineMessages("computers", {
   lastSeenReady: "Last seen ready",
   notCheckedYet: "Not checked yet",
   signedOut: "Signed out",
-  couldNotCheck: "Couldn't check",
   updateNeeded: "Update needed",
   checkAgainOn: "Check again in Terminal on {computer}:",
   removeComputer: "Remove computer",
@@ -279,7 +278,6 @@ export const computersMessages = defineMessages("computers", {
   invalidRequestBody: "Return to the terminal and run setup again.",
   backToLingerX: "Back to LingerX",
   openComputersSettings: "Open Computers settings",
-  couldNotConnect: "Could not connect",
 
   // The gate shown until a Computer can run Another Me.
   gateTitle: "Connect your computer",

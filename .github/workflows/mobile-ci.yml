@@ -138,12 +138,12 @@ jobs:
             ~/.cache/go-build
           key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
 
-  mobile-android-hybrid-v2-build:
-    name: Mobile Android Compose Build & Unit Tests
+  mobile-android-debug:
+    name: Mobile Android Debug Unit Tests & APKs
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -161,15 +161,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - id: mobile-hybrid-gradle-cache
-        uses: actions/cache/restore@v6
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: mobile-hybrid-gradle-${{ runner.os }}-${{ hashFiles('mobile/android/gradle/libs.versions.toml', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/build.gradle.kts', 'mobile/android/app/build.gradle.kts') }}
-          restore-keys: |
-            mobile-hybrid-gradle-${{ runner.os }}-
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+          cache-cleanup: on-success
       - name: Install Android SDK platform, build-tools, NDK & CMake
         run: |
           set -euo pipefail
@@ -193,12 +188,13 @@ jobs:
           go -C mobile mod download
           bash mobile/scripts/build-android-core.sh arm64-v8a
           bash mobile/scripts/check-hybrid-v2.sh --verify-elf mobile/android/app/src/main/jniLibs/arm64-v8a/liblingercore.so
-      - name: Run Android Compose JVM unit tests & assemble debug and release APKs
+      - name: Run Android Compose JVM unit tests & assemble slim and full debug APKs
         working-directory: mobile/android
         run: |
           set -euo pipefail
           chmod +x gradlew
-          init_script="$(mktemp /tmp/linger-gradle-mirror.XXXXXX.gradle)"
+          # Deterministic path so Gradle configuration cache hits across runs.
+          init_script="/tmp/linger-gradle-mirror.gradle"
           trap 'rm -f "$init_script"' EXIT
           cat >"$init_script" <<'EOF'
           beforeSettings { settings ->
@@ -235,55 +231,199 @@ jobs:
             }
           }
           EOF
-          # Compiling both Compose variants at once can exhaust the Kotlin daemon heap.
-          ./gradlew --no-daemon --max-workers=1 --init-script "$init_script" \
-            -Dorg.gradle.internal.repository.max.retries=5 \
-            -Dorg.gradle.internal.repository.initial.backoff=2000 \
-            :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
-          # Package and verify the companion signed Voice Pack Split APK for the slim release APK.
-          bash ../scripts/build-android-voice-pack.sh \
-            --variant release \
-            --abi arm64-v8a \
-            --gradle-init-script "$init_script"
+          gradle_common=(
+            --daemon
+            --max-workers=2
+            --init-script "$init_script"
+            -Dorg.gradle.internal.repository.max.retries=5
+            -Dorg.gradle.internal.repository.initial.backoff=2000
+          )
+          ./gradlew "${gradle_common[@]}" :app:testDebugUnitTest :app:assembleDebug
           cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug-slim.apk
           # Verify the full offline bundle toggle (-Plinger.bundleVoiceNativeLibs=true) still packages
-          # all 3 LiveKit WebRTC native libraries cleanly.
-          ./gradlew --no-daemon --max-workers=1 --init-script "$init_script" \
-            -Dorg.gradle.internal.repository.max.retries=5 \
-            -Dorg.gradle.internal.repository.initial.backoff=2000 \
-            -Plinger.bundleVoiceNativeLibs=true \
-            :app:assembleDebug
+          # all 3 LiveKit WebRTC native libraries cleanly using the warm daemon.
+          ./gradlew "${gradle_common[@]}" -Plinger.bundleVoiceNativeLibs=true :app:assembleDebug
           cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/app-debug-full.apk
           mv app/build/outputs/apk/debug/app-debug-slim.apk app/build/outputs/apk/debug/app-debug.apk
-      - name: Verify slim & full APKs + Voice Pack Split APK (native libs, 16 KB zipalign, signature)
+          ./gradlew --stop
+      - name: Verify slim & full debug APKs (native libs, 16 KB zipalign, signature)
         run: |
           set -euo pipefail
-          for apk in \
-            mobile/android/app/build/outputs/apk/debug/app-debug.apk \
-            mobile/android/app/build/outputs/apk/release/app-release.apk; do
-            ls -lh "$apk"
-            bash mobile/scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a --expect-voice-excluded
-            "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
-            echo "OK: zipalign -c -P 16 4 passed ($apk)"
-            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
-          done
+          slim_debug_apk="mobile/android/app/build/outputs/apk/debug/app-debug.apk"
+          ls -lh "$slim_debug_apk"
+          bash mobile/scripts/check-hybrid-v2.sh --verify-apk "$slim_debug_apk" arm64-v8a --expect-voice-excluded
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$slim_debug_apk"
+          echo "OK: zipalign -c -P 16 4 passed ($slim_debug_apk)"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$slim_debug_apk"
+
           full_debug_apk="mobile/android/app/build/outputs/apk/debug/app-debug-full.apk"
           ls -lh "$full_debug_apk"
           bash mobile/scripts/check-hybrid-v2.sh --verify-apk "$full_debug_apk" arm64-v8a --expect-voice-bundled
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$full_debug_apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$full_debug_apk"
-          vp_apk="$(ls mobile/android/app/build/outputs/voice-pack/release/lingerx-android-voice-pack-arm64-v8a-*.apk)"
+
+  mobile-android-release:
+    name: Mobile Android Release APK & Voice Pack
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: mobile/go.mod
+          cache: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+          cache-cleanup: on-success
+      - name: Install Android SDK platform, build-tools, NDK & CMake
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
+          echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
+          echo "$sdk/platform-tools" >>"$GITHUB_PATH"
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+      - name: Build arm64-v8a liblingercore.so and verify 16 KB ELF alignment
+        run: |
+          set -euo pipefail
+          go -C mobile mod download
+          bash mobile/scripts/build-android-core.sh arm64-v8a
+          bash mobile/scripts/check-hybrid-v2.sh --verify-elf mobile/android/app/src/main/jniLibs/arm64-v8a/liblingercore.so
+      - name: Assemble slim release APK & package signed Voice Pack Split APK
+        working-directory: mobile/android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          # Deterministic path so Gradle configuration cache hits across runs.
+          init_script="/tmp/linger-gradle-mirror.gradle"
+          trap 'rm -f "$init_script"' EXIT
+          cat >"$init_script" <<'EOF'
+          beforeSettings { settings ->
+            settings.pluginManagement {
+              repositories {
+                google {
+                  content {
+                    includeGroupByRegex("com\\.android.*")
+                    includeGroupByRegex("com\\.google.*")
+                    includeGroupByRegex("androidx.*")
+                  }
+                }
+                maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+                }
+              }
+            }
+            settings.dependencyResolutionManagement {
+              repositories {
+                google()
+                maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+                }
+                maven {
+                  name = "JitPackLiveKitAudioSwitch"
+                  url = java.net.URI.create("https://jitpack.io")
+                  content {
+                    includeGroup("com.github.davidliu")
+                  }
+                }
+              }
+            }
+          }
+          EOF
+          ./gradlew --daemon --max-workers=2 --init-script "$init_script" \
+            -Dorg.gradle.internal.repository.max.retries=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            -Plinger.voicePackAbi=arm64-v8a \
+            :app:assembleRelease :app:extractVoicePackNativeLibs
+          ./gradlew --stop
+          # Package and verify the companion signed Voice Pack Split APK for the slim release APK.
+          bash ../scripts/build-android-voice-pack.sh \
+            --variant release \
+            --abi arm64-v8a \
+            --libs-dir app/build/intermediates/voice-pack-libs/arm64-v8a
+      - name: Verify slim release APK & Voice Pack Split APK (native libs, 16 KB zipalign, signature)
+        run: |
+          set -euo pipefail
+          release_apk="mobile/android/app/build/outputs/apk/release/app-release.apk"
+          ls -lh "$release_apk"
+          bash mobile/scripts/check-hybrid-v2.sh --verify-apk "$release_apk" arm64-v8a --expect-voice-excluded
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$release_apk"
+          echo "OK: zipalign -c -P 16 4 passed ($release_apk)"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$release_apk"
+
+          vp_apks=(mobile/android/app/build/outputs/voice-pack/release/lingerx-android-voice-pack-arm64-v8a-*.apk)
+          if [ "${#vp_apks[@]}" -ne 1 ] || [ ! -f "${vp_apks[0]}" ]; then
+            echo "ERROR: expected exactly one Voice Pack Split APK, found ${#vp_apks[@]}" >&2
+            exit 1
+          fi
+          vp_apk="${vp_apks[0]}"
           ls -lh "$vp_apk"
           bash mobile/scripts/check-hybrid-v2.sh --verify-voice-pack "$vp_apk" arm64-v8a
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$vp_apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$vp_apk"
-      - uses: actions/cache/save@v6
-        if: success() && github.event_name == 'push' && steps.mobile-hybrid-gradle-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ steps.mobile-hybrid-gradle-cache.outputs.cache-primary-key }}
+
+  # Reports the top-level Android build/test check name from the parallel debug
+  # and release jobs. When mobile paths changed, both must succeed; otherwise
+  # both must have been skipped.
+  mobile-android-hybrid-v2-build:
+    name: Mobile Android Compose Build & Unit Tests
+    needs: [changes, mobile-android-debug, mobile-android-release]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          MOBILE_CHANGED: ${{ needs.changes.outputs.mobile }}
+          ANDROID_DEBUG_RESULT: ${{ needs.mobile-android-debug.result }}
+          ANDROID_RELEASE_RESULT: ${{ needs.mobile-android-release.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "changes job result: $CHANGES_RESULT" >&2
+            exit 1
+          fi
+          status=0
+          for job in \
+            mobile-android-debug:"$ANDROID_DEBUG_RESULT" \
+            mobile-android-release:"$ANDROID_RELEASE_RESULT"; do
+            name=${job%%:*}
+            result=${job#*:}
+            if [ "$MOBILE_CHANGED" = true ]; then
+              [ "$result" = success ] && continue
+            else
+              [ "$result" = success ] || [ "$result" = skipped ] && continue
+            fi
+            echo "$name job result: $result (mobile changed: $MOBILE_CHANGED)" >&2
+            status=1
+          done
+          exit "$status"
 
   desktop-companion-check:
     name: Desktop Companion Gateway Tests & Typecheck
@@ -349,7 +489,8 @@ jobs:
   prune-caches:
     needs:
       - mobile-go-test
-      - mobile-android-hybrid-v2-build
+      - mobile-android-debug
+      - mobile-android-release
     if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-slim
     timeout-minutes: 5

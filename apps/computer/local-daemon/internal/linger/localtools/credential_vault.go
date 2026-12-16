@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
@@ -264,13 +265,16 @@ func normalizeGuardURL(rawURL string) string {
 	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + parsed.Path
 }
 
-func sameURLHost(a, b string) bool {
-	pa, errA := url.Parse(strings.TrimSpace(a))
-	pb, errB := url.Parse(strings.TrimSpace(b))
-	if errA != nil || errB != nil || pa.Hostname() == "" || pb.Hostname() == "" {
+// Recheck the evaluated URL against the snapshot origin. ResolveForFill
+// separately binds that snapshot to the vault entry's domain whitelist.
+func sameVaultOrigin(liveURL, evalURL string) bool {
+	live, err := url.Parse(strings.TrimSpace(liveURL))
+	if err != nil || live.User != nil || !credentialvault.MatchDomain(evalURL, live.Hostname()) {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSuffix(pa.Hostname(), "."), strings.TrimSuffix(pb.Hostname(), "."))
+	// A root expected URL checks scheme, canonical host and effective port
+	// without pinning the login flow to its original path.
+	return credentialvault.MatchExpectedPageURL(evalURL, live.Scheme+"://"+live.Host) == nil
 }
 
 func (op *operation) recordVaultSecretFilled(pageURL string) {
@@ -296,6 +300,22 @@ func (op *operation) maybeClearVaultScreenshotGuardOnNavigate(newURL string) {
 	op.vaultScreenGuardMu.Unlock()
 }
 
+// An idle pooled browser has no operation on which to set the page guard.
+// Keep a short-lived guard for its Agent until the next turn can take over.
+type pooledGuardKey struct {
+	manager *Manager
+	agentID string
+}
+
+var pooledVaultGuards sync.Map // pooledGuardKey -> expiration time.Time
+
+func (m *Manager) guardPooledVaultFill(agentID string) {
+	key := pooledGuardKey{m, agentID}
+	until := time.Now().Add(vaultScreenshotGuardTTL)
+	pooledVaultGuards.Store(key, until)
+	time.AfterFunc(vaultScreenshotGuardTTL, func() { pooledVaultGuards.CompareAndDelete(key, until) })
+}
+
 func (op *operation) isVaultScreenshotSuppressed() bool {
 	if op == nil {
 		return false
@@ -304,6 +324,9 @@ func (op *operation) isVaultScreenshotSuppressed() bool {
 		return true
 	}
 	if op.manager != nil && op.manager.vaultInjectionInFlight.Load() > 0 {
+		return true
+	}
+	if expiry, ok := pooledVaultGuards.Load(pooledGuardKey{op.manager, op.spec.AgentID}); ok && time.Now().Before(expiry.(time.Time)) {
 		return true
 	}
 	op.vaultScreenGuardMu.Lock()
@@ -507,8 +530,8 @@ func (op *operation) vaultFillCall(ctx context.Context, args json.RawMessage) (j
 		if verifyErr != nil {
 			return nil, verifyErr
 		}
-		if evalURL != "" && !sameURLHost(liveURL, evalURL) {
-			return nil, errors.New("VAULT_DOMAIN_MISMATCH: active browser page host changed during password target verification")
+		if !sameVaultOrigin(liveURL, evalURL) {
+			return nil, errors.New("VAULT_DOMAIN_MISMATCH: active browser page origin changed during password target verification")
 		}
 	}
 
@@ -728,8 +751,8 @@ func (op *operation) resolveVaultPlaceholders(ctx context.Context, name string, 
 				if verifyErr != nil {
 					return "", false, verifyErr
 				}
-				if evalURL != "" && !sameURLHost(liveURL, evalURL) {
-					return "", false, errors.New("VAULT_DOMAIN_MISMATCH: active browser page host changed during password target verification")
+				if !sameVaultOrigin(liveURL, evalURL) {
+					return "", false, errors.New("VAULT_DOMAIN_MISMATCH: active browser page origin changed during password target verification")
 				}
 			}
 			fill, resErr := svc.ResolveForFill(ref, liveURL, []string{field})
@@ -806,6 +829,12 @@ func (op *operation) resolveVaultPlaceholders(ctx context.Context, name string, 
 // DOM verification and injection (allowing clean unit tests without launching Chrome).
 type secureFormBrowserClient interface {
 	request(ctx context.Context, method string, params any) (json.RawMessage, error)
+}
+
+type secureFormTarget struct {
+	secureFormBrowserClient
+	op      *operation
+	agentID string
 }
 
 // ExecuteSecureFormFill performs direct, zero-plaintext local DOM injection for
@@ -895,10 +924,10 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 		if verifyErr != nil {
 			return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "non_password_input"}, nil
 		}
-		if evalURL != "" && !credentialvault.MatchDomain(evalURL, targetDomain) {
+		if !sameVaultOrigin(liveURL, evalURL) || !credentialvault.MatchDomain(evalURL, targetDomain) {
 			return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "domain_mismatch"}, nil
 		}
-		if evalURL != "" && expectedPageURL != "" {
+		if expectedPageURL != "" {
 			if err := credentialvault.MatchExpectedPageURL(evalURL, expectedPageURL); err != nil {
 				return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "expected_page_url_mismatch"}, nil
 			}
@@ -1025,6 +1054,15 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 		return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "no_fillable_fields"}, nil
 	}
 
+	// Secure form values are private by default, including visible OTPs and
+	// arbitrary text fields. Arm before dispatch because a fill can partially
+	// succeed even when the browser reports an error.
+	if op := client.op; op != nil {
+		op.recordVaultSecretFilled(liveURL)
+	} else {
+		m.guardPooledVaultFill(client.agentID)
+	}
+
 	// Step 3: Inject directly into DOM via Playwright.
 	var fillRes json.RawMessage
 	var fillErr error
@@ -1069,12 +1107,9 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 	}, nil
 }
 
-func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, operationID string) (secureFormBrowserClient, func(), error) {
+func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, operationID string) (*secureFormTarget, func(), error) {
 	if m == nil {
 		return nil, nil, errors.New("manager unavailable")
-	}
-	if m.secureFormClientFn != nil {
-		return m.secureFormClientFn(ctx, agentID, operationID)
 	}
 
 	// 1. Check active in-flight operations matching operationID and/or agentID.
@@ -1082,7 +1117,7 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 	m.mu.Lock()
 	var matchedOp *operation
 	for op := range m.operations {
-		if op.ended() || op.browser == nil {
+		if op.ended() || (m.secureFormClientFn == nil && op.browser == nil) {
 			continue
 		}
 		if agentID != "" && op.spec.AgentID != agentID {
@@ -1097,17 +1132,24 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 		}
 	}
 	m.mu.Unlock()
+	if m.secureFormClientFn != nil {
+		client, release, err := m.secureFormClientFn(ctx, agentID, operationID)
+		if err != nil || client == nil {
+			return nil, release, err
+		}
+		return &secureFormTarget{client, matchedOp, agentID}, release, nil
+	}
 	if matchedOp != nil {
 		releaseCalls, err := matchedOp.holdBrowserCalls(ctx)
 		if err == nil && matchedOp.browser != nil {
 			if matchedOp.nativeProxy != nil && matchedOp.userChromeSession == nil {
 				matchedOp.nativeProxy.resume()
-				return matchedOp.browser, func() {
+				return &secureFormTarget{matchedOp.browser, matchedOp, agentID}, func() {
 					_ = matchedOp.nativeProxy.pause()
 					releaseCalls()
 				}, nil
 			}
-			return matchedOp.browser, releaseCalls, nil
+			return &secureFormTarget{matchedOp.browser, matchedOp, agentID}, releaseCalls, nil
 		}
 	}
 	if agentID == "" && operationID != "" {
@@ -1146,7 +1188,7 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 			userSess.idle.Stop()
 		}
 		m.mu.Unlock()
-		return userSess.client, func() {
+		return &secureFormTarget{userSess.client, nil, userSess.agentID}, func() {
 			_ = m.releaseUserChrome(userSess, true)
 		}, nil
 	}
@@ -1185,7 +1227,7 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 		}
 		m.mu.Unlock()
 		agentSess.proxy.resume()
-		return agentSess.client, func() {
+		return &secureFormTarget{agentSess.client, nil, agentSess.agentID}, func() {
 			_ = agentSess.proxy.pause()
 			_ = m.releaseAgentBrowser(agentSess, true)
 		}, nil
@@ -1205,7 +1247,8 @@ func extractPageURLFromToolResult(result json.RawMessage) string {
 	if json.Unmarshal(result, &reply) != nil || reply.IsError {
 		return ""
 	}
-	for _, item := range reply.Content {
+	for i := len(reply.Content) - 1; i >= 0; i-- {
+		item := reply.Content[i]
 		if item.Type != "text" {
 			continue
 		}
@@ -1216,6 +1259,7 @@ func extractPageURLFromToolResult(result json.RawMessage) string {
 		if match := pageURL.FindStringSubmatch(pageSection); match != nil {
 			return strings.TrimSpace(match[1])
 		}
+		return ""
 	}
 	return ""
 }

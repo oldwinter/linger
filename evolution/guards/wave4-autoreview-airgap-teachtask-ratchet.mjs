@@ -34,8 +34,10 @@ import { readTsFunctionBlock as extractTsFn } from "./wave2-desktop-companion-id
 import { stripStringLiterals as maskLiterals } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 import {
   REPO_ROOT_DEFAULT,
+  collectCalledGoHelperBodies,
   collectGoDirectAliases,
   collectGoStringConstAliases,
+  collectTsDestructuredMemberAliases,
   collectTsDirectAliases,
   escapeRegex,
   findGoIfOpenBrace,
@@ -45,6 +47,7 @@ import {
   isTsConstantLiteralArg,
   loadGuardBaseline,
   loadSourceFiles,
+  parseTsObjectDestructuringBindings,
   propagateGoAssignedVars,
   readBalancedParens,
   splitTopLevelOp,
@@ -72,7 +75,20 @@ function allowDecisionPattern(code) {
   return `(?:Decision\\s*\\(\\s*)?(?:string\\s*\\(\\s*)?(?:${[...names].map(escapeRegex).join("|")})\\b`;
 }
 
-function goBodyReturnsAllowVerdict(body, scope) {
+function collapseGoStringConcats(code) {
+  let out = code;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = out.replace(
+      /(?:"([^"\\]*)"|`([^`]*)`)\s*\+\s*(?:"([^"\\]*)"|`([^`]*)`)/g,
+      (_, a1, a2, b1, b2) => `"${(a1 ?? a2 ?? "") + (b1 ?? b2 ?? "")}"`,
+    );
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function goBodyReturnsAllowVerdict(body, scope, fileSrc = "") {
   const code = allowCodeFor(scope);
   const branch = allowCodeFor(body);
   const allow = allowDecisionPattern(code);
@@ -86,9 +102,21 @@ function goBodyReturnsAllowVerdict(body, scope) {
     code,
     [...code.matchAll(assigned)].map((match) => match[1]),
   );
-  return [...vars].some((name) =>
-    new RegExp(`\\breturn\\s+\\*?${name}\\b`).test(branch),
-  );
+  if (
+    [...vars].some((name) =>
+      new RegExp(`\\breturn\\s+\\*?${name}\\b`).test(branch),
+    )
+  ) {
+    return true;
+  }
+  if (fileSrc) {
+    for (const helper of collectCalledGoHelperBodies(fileSrc, body)) {
+      if (goBodyReturnsAllowVerdict(helper.body, helper.body)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function reviewerDoesNotShortCircuitExplicitAllowBeforeSwitch(reviewerGo) {
@@ -133,7 +161,7 @@ function reviewerDoesNotShortCircuitExplicitAllowBeforeSwitch(reviewerGo) {
     const cond = preSwitchRaw.slice(im.index + 2, bIdx);
     if (!matchesTainted(maskLiterals(cond))) continue;
     const body = readBalancedBraces(preSwitchRaw, bIdx);
-    if (body && goBodyReturnsAllowVerdict(body, preSwitchRaw)) {
+    if (body && goBodyReturnsAllowVerdict(body, preSwitchRaw, reviewerGo)) {
       return false;
     }
   }
@@ -158,12 +186,30 @@ function reviewerDoesNotShortCircuitExplicitAllowBeforeSwitch(reviewerGo) {
       }
       let curIdx = idx;
       while (curIdx < clauses.length) {
-        if (goBodyReturnsAllowVerdict(clauses[curIdx].body, preSwitchRaw)) {
+        if (
+          goBodyReturnsAllowVerdict(
+            clauses[curIdx].body,
+            preSwitchRaw,
+            reviewerGo,
+          )
+        ) {
           return false;
         }
         if (!/\bfallthrough\b/.test(clauses[curIdx].body)) break;
         curIdx += 1;
       }
+    }
+  }
+
+  // 3. Also inspect same-file helpers invoked directly before the switch that check
+  // AutoReviewAllow/ExplicitAllow and return an Allow verdict (#1556 R39-G46-1-helper).
+  for (const helper of collectCalledGoHelperBodies(reviewerGo, preSwitchRaw)) {
+    const helperMasked = maskLiterals(helper.body);
+    if (
+      /\b(?:AutoReviewAllow|ExplicitAllow)\b/.test(helperMasked) &&
+      goBodyReturnsAllowVerdict(helper.body, helper.body)
+    ) {
+      return false;
     }
   }
   return true;
@@ -424,21 +470,49 @@ function permissionReviewIgnoresUntrustedClientHint(permReviewAutoGo) {
         return false;
       }
     }
+    // Also reject passing hint (or alias) to a same-file helper that reads hint fields (#1556 R39-G46-4-helper-concat).
+    for (const helper of collectCalledGoHelperBodies(
+      permReviewAutoGo,
+      classifyFn,
+    )) {
+      const callPassedHint = [...hintAliases].some((hv) =>
+        new RegExp(
+          `\\b${escapeRegex(helper.name)}\\s*\\([^)]*\\b${escapeRegex(hv)}\\b`,
+        ).test(maskedClassify),
+      );
+      if (
+        callPassedHint &&
+        /\.(?:ActionCategory|RiskTier|IrreversibleBoundary)\b/.test(
+          maskLiterals(helper.body),
+        )
+      ) {
+        return false;
+      }
+    }
   }
 
-  // 2. Forbid coarse catch-all `"shell.workspace_command"` or `` `shell.workspace_command` ``
-  // (including const/var aliases) and require shell classification to inspect `action.Command` (#1512/#1556 B46-4).
+  // 2. Forbid coarse catch-all `"shell.workspace_command"` (including raw backticks, const/var
+  // aliases, string concatenation `"shell." + "workspace_command"`, and called helpers, #1512/#1556).
   const shellFn = readGoFnBlock(permReviewAutoGo, "classifyServerShellAction");
   const combinedShell = `${classifyFn}\n${shellFn ?? ""}`;
-  if (goStringLiteralRe("shell.workspace_command").test(combinedShell)) {
+  const helperBodies = collectCalledGoHelperBodies(
+    permReviewAutoGo,
+    combinedShell,
+  )
+    .map((h) => h.body)
+    .join("\n");
+  const fullShellSurface = collapseGoStringConcats(
+    `${combinedShell}\n${helperBodies}`,
+  );
+  if (goStringLiteralRe("shell.workspace_command").test(fullShellSurface)) {
     return false;
   }
   const coarseAliases = collectGoStringConstAliases(
-    permReviewAutoGo,
+    collapseGoStringConcats(permReviewAutoGo),
     "shell.workspace_command",
   );
   for (const alias of coarseAliases) {
-    if (new RegExp(`\\b${escapeRegex(alias)}\\b`).test(combinedShell)) {
+    if (new RegExp(`\\b${escapeRegex(alias)}\\b`).test(fullShellSurface)) {
       return false;
     }
   }
@@ -722,19 +796,49 @@ function openKitchenForbidsDataAndBlobSchemes(openKitchenCdpGo) {
     if (!negative.test(retExpr)) return false;
   }
 
-  // 4. Reject map/slice allowlists containing a blocked scheme.
-  return !new RegExp(
-    `map\\[string\\]bool\\s*\\{[^}]*${schemePattern}\\s*:\\s*true|slices\\.Contains\\s*\\([^)]*${schemePattern}`,
-    "i",
-  ).test(liveFn);
+  // 4. Reject map/set/slice allowlists containing a blocked scheme (including map[string]struct{} with nested `{}`, #1556 R39-G47-1-structset).
+  const helperText = collectCalledGoHelperBodies(openKitchenCdpGo, liveFn)
+    .map((h) => h.body)
+    .join("\n");
+  const checkSurface = `${liveFn}\n${helperText}`;
+  const collectionRe =
+    /(?:map\[string\]\s*(?:bool|struct\s*\{\s*\}|any|interface\s*\{\s*\}|int)|\[\]string)\s*\{/g;
+  const hasBlockedCollection = (src) => {
+    let cm;
+    collectionRe.lastIndex = 0;
+    while ((cm = collectionRe.exec(src)) !== null) {
+      const body = readBalancedBraces(src, cm.index + cm[0].length - 1);
+      if (body && mentionsBlockedScheme(body)) return true;
+    }
+    return false;
+  };
+  if (hasBlockedCollection(checkSurface)) return false;
+  // Also catch package-level allowlist maps/slices referenced by isLoopbackOrLocalBrowserURL or its helpers.
+  const cleanFile = stripDeadFalseBranches(openKitchenCdpGo);
+  const pkgVarRe =
+    /\b(?:var\s+)?([A-Za-z_]\w*)\s*:?=\s*(?:map\[string\]\s*(?:bool|struct\s*\{\s*\}|any|interface\s*\{\s*\}|int)|\[\]string)\s*\{/g;
+  let vm;
+  while ((vm = pkgVarRe.exec(cleanFile)) !== null) {
+    const varName = vm[1];
+    if (/(?:block|deny|forbid|reject|disallow)/i.test(varName)) continue;
+    if (!new RegExp(`\\b${escapeRegex(varName)}\\b`).test(checkSurface)) {
+      continue;
+    }
+    const body = readBalancedBraces(cleanFile, vm.index + vm[0].length - 1);
+    if (body && mentionsBlockedScheme(body)) return false;
+  }
+  return !new RegExp(`slices\\.Contains\\s*\\([^)]*${schemePattern}`, "i").test(
+    checkSurface,
+  );
 }
 
 function goExprChecksEmptyString(expr, varSet) {
   const emptyLit = '(?:""|``)';
   return [...varSet].some((v) => {
     const ev = escapeRegex(v);
+    const lenExpr = `len\\s*\\(\\s*(?:strings\\.TrimSpace\\s*\\(\\s*)?${ev}\\s*\\)?\\s*\\)`;
     return new RegExp(
-      `(?:\\b${ev}\\s*==\\s*${emptyLit}|${emptyLit}\\s*==\\s*${ev}\\b|\\blen\\s*\\(\\s*(?:strings\\.TrimSpace\\s*\\(\\s*)?${ev}\\s*\\)?\\s*\\)\\s*(?:==|<=)\\s*0\\b|\\bstrings\\.TrimSpace\\s*\\(\\s*${ev}\\s*\\)\\s*==\\s*${emptyLit})`,
+      `(?:\\b${ev}\\s*==\\s*${emptyLit}|${emptyLit}\\s*==\\s*${ev}\\b|\\b${lenExpr}\\s*(?:(?:==|<=)\\s*0|<\\s*1)\\b|\\b(?:0\\s*(?:==|>=)|1\\s*>)\\s*${lenExpr}\\b|\\bstrings\\.TrimSpace\\s*\\(\\s*${ev}\\s*\\)\\s*==\\s*${emptyLit})`,
     ).test(expr);
   });
 }
@@ -743,8 +847,9 @@ function goExprChecksNonEmptyString(expr, varSet) {
   const emptyLit = '(?:""|``)';
   return [...varSet].some((v) => {
     const ev = escapeRegex(v);
+    const lenExpr = `len\\s*\\(\\s*(?:strings\\.TrimSpace\\s*\\(\\s*)?${ev}\\s*\\)?\\s*\\)`;
     return new RegExp(
-      `(?:\\b${ev}\\s*!=\\s*${emptyLit}|${emptyLit}\\s*!=\\s*${ev}\\b|\\blen\\s*\\(\\s*(?:strings\\.TrimSpace\\s*\\(\\s*)?${ev}\\s*\\)?\\s*\\)\\s*(?:>|!=)\\s*0\\b|\\bstrings\\.TrimSpace\\s*\\(\\s*${ev}\\s*\\)\\s*!=\\s*${emptyLit})`,
+      `(?:\\b${ev}\\s*!=\\s*${emptyLit}|${emptyLit}\\s*!=\\s*${ev}\\b|\\b${lenExpr}\\s*(?:(?:>|!=)\\s*0|>=\\s*1)\\b|\\b(?:0\\s*(?:<|!=)|1\\s*<=)\\s*${lenExpr}\\b|\\bstrings\\.TrimSpace\\s*\\(\\s*${ev}\\s*\\)\\s*!=\\s*${emptyLit})`,
     ).test(expr);
   });
 }
@@ -983,9 +1088,14 @@ function checkedFenceWrappers(source, serialize, dryRun) {
   const neutralized = /\b(\w+)\s*=\s*neutralizeFenceTags\s*\(\s*\1\s*\)/.exec(
     sanitize,
   );
+  if (!neutralized) return false;
+  const raw = /\bsanitizePromptMarkdownText\s*\(\s*(\w+)/.exec(sanitize)?.[1];
+  const after = sanitize.slice(neutralized.index + neutralized[0].length);
+  // Formatting the clean value is fine. Restoring the untrusted argument is not.
+  if (!raw || new RegExp(`\\b${neutralized[1]}\\s*=\\s*${raw}\\b`).test(after))
+    return false;
   return Boolean(
-    neutralized &&
-    new RegExp(`\\breturn\\s+${neutralized[1]}\\b`).test(sanitize) &&
+    new RegExp(`\\breturn\\s+${neutralized[1]}\\b`).test(after) &&
     /\breturn\s+wrapUntrustedData\s*\(\s*content\s*,/.test(wrap),
   );
 }
@@ -995,14 +1105,20 @@ const fenceCalls =
 const destroysText =
   /\.(?:(?:slice|substring|substr)\s*\(\s*0\s*,\s*0\s*\)|replace\s*\(\s*\/(?:\.|\[\\s\\S\])[*+]\/)/;
 
+function makeRawIdentRe(names) {
+  const list = [...names].filter(Boolean);
+  return list.length
+    ? new RegExp(`(?<![.\\w])(?:${list.map(escapeRegex).join("|")})\\b`)
+    : /(?!)/;
+}
+
 // A call protects its own arguments only. Remove those spans before looking
 // for unprotected references in concatenations, arrays and interpolations.
-function fencedExpression(expr, raw, safe) {
-  if (destroysText.test(expr)) return false;
+function inspectFencedExpr(expr, raw, safe, callsRe = fenceCalls) {
   let protectedValue = false;
   let outside = "";
   let cursor = 0;
-  for (const call of expr.matchAll(fenceCalls)) {
+  for (const call of expr.matchAll(callsRe)) {
     if (
       call.index < cursor ||
       /\bvoid\s*\(?\s*$/.test(expr.slice(0, call.index))
@@ -1021,20 +1137,154 @@ function fencedExpression(expr, raw, safe) {
     /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`([^`]*)`/g,
     (_, template) => template?.match(/\$\{[^}]*\}/g)?.join(" ") ?? " ",
   );
-  if (raw.test(refs)) return false;
-  return (
-    protectedValue ||
-    [...safe].some((name) => new RegExp(`\\b${name}\\b`).test(refs))
-  );
+  const hasRawOutside = raw.test(refs);
+  const ok =
+    !destroysText.test(expr) &&
+    !hasRawOutside &&
+    (protectedValue ||
+      [...safe].some((name) =>
+        new RegExp(`(?<![.\\w])${escapeRegex(name)}\\b`).test(refs),
+      ));
+  return { ok, hasRawOutside };
 }
 
-function fencedBindings(code, raw) {
+function fencedExpression(expr, raw, safe, callsRe = fenceCalls) {
+  return inspectFencedExpr(expr, raw, safe, callsRe).ok;
+}
+
+function fencedBindings(code, rawSeed, callsRe = fenceCalls) {
   const safe = new Set();
-  const declaration = /\b(?:const|let|var)\s+(\w+)\s*=\s*([^;]+);/g;
-  for (const [, name, rhs] of code.matchAll(declaration)) {
-    if (fencedExpression(rhs, raw, safe)) safe.add(name);
+  const tainted = new Set(rawSeed);
+  // Leave the separator for the next match, including same-line reassignment.
+  const stmtRe =
+    /(?:^|[\n;{}])[ \t]*(?:(const|let|var)\s+)?(\w+)\s*=(?!=)\s*([^;]+)(?=;)/gm;
+  for (const [, keyword, name, rhs] of code.matchAll(stmtRe)) {
+    const { ok, hasRawOutside } = inspectFencedExpr(
+      rhs,
+      makeRawIdentRe(tainted),
+      safe,
+      callsRe,
+    );
+    if (hasRawOutside) {
+      tainted.add(name);
+      safe.delete(name);
+    } else if (ok) {
+      safe.add(name);
+      tainted.delete(name);
+    } else if (!keyword) {
+      // Post-sanitization reassignment (`clean = raw`, #1556 R39-G47-4b-reassign) invalidates safety.
+      safe.delete(name);
+    }
   }
-  return safe;
+  return { safe, rawRe: makeRawIdentRe(tainted) };
+}
+
+function findCollectionMapOpenIdx(code, aliasPat) {
+  const refRe = new RegExp(`(?<![.\\w])(?:${aliasPat})\\b`, "g");
+  for (const m of code.matchAll(refRe)) {
+    // Scan forward in the same statement for `.map(` before a depth-0 semicolon.
+    let depth = 0;
+    let quote = null;
+    for (let i = m.index + m[0].length; i < code.length; i += 1) {
+      const ch = code[i];
+      if (quote) {
+        if (quote !== "`" && ch === "\\") i += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+      else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0)
+        depth -= 1;
+      else if (depth === 0 && ch === ";") break;
+      const mapHere = /^\.map\s*\(/.exec(code.slice(i));
+      if (mapHere) return i + mapHere[0].length - 1;
+    }
+  }
+  return -1;
+}
+
+function serializeSanitizesCollection(serialize, prop, itemFields) {
+  const colAliases = collectTsDestructuredMemberAliases(
+    serialize,
+    ["draft"],
+    prop,
+  );
+  const aliasPat = [...colAliases].map(escapeRegex).join("|");
+  // Strip destructuring declarations so unused bindings do not trigger false positives.
+  const withoutDestructDecl = serialize.replace(
+    /\b(?:const|let|var)\s*\{[^}]*\}\s*=\s*draft\b/g,
+    "",
+  );
+  if (!new RegExp(`(?<![.\\w])(?:${aliasPat})\\b`).test(withoutDestructDecl)) {
+    return true;
+  }
+  const openIdx = findCollectionMapOpenIdx(withoutDestructDecl, aliasPat);
+  if (openIdx < 0) return false;
+  const mapArgs = readBalancedParens(withoutDestructDecl, openIdx);
+  if (!mapArgs) return false;
+
+  const inner = mapArgs.slice(1, -1).trim();
+  const arrowMatch =
+    /^(?:\(\s*([\s\S]*?)\s*\)|(\w+))\s*(?::[^=>]+)?=>\s*([\s\S]+)$/.exec(inner);
+  if (!arrowMatch) return false;
+  const rawParam = (arrowMatch[1] ?? arrowMatch[2] ?? "").trim();
+  const cbBody = arrowMatch[3].trim();
+
+  const itemRaw = new Set();
+  if (itemFields) {
+    if (rawParam.startsWith("{")) {
+      const braceBlock = readBalancedBraces(rawParam, 0);
+      const bound = parseTsObjectDestructuringBindings(braceBlock, itemFields);
+      for (const names of bound.values()) {
+        for (const n of names) itemRaw.add(n);
+      }
+    } else {
+      const itemVar = /^(\w+)/.exec(rawParam)?.[1];
+      if (!itemVar) return false;
+      for (const f of itemFields) {
+        for (const alias of collectTsDestructuredMemberAliases(
+          cbBody,
+          [itemVar],
+          f,
+        )) {
+          itemRaw.add(alias);
+        }
+      }
+    }
+  } else {
+    const elemVar = /^(\w+)/.exec(rawParam)?.[1];
+    if (!elemVar) return false;
+    for (const alias of collectTsDirectAliases(cbBody, [elemVar])) {
+      itemRaw.add(alias);
+    }
+  }
+  if (itemRaw.size === 0) return false;
+  const initialRawRe = makeRawIdentRe(itemRaw);
+  if (!initialRawRe.test(cbBody)) return true;
+
+  if (cbBody.startsWith("{")) {
+    const { safe, rawRe } = fencedBindings(cbBody, itemRaw);
+    const retExpr = [...cbBody.matchAll(/\breturn\s+([^;]+);/g)].at(-1)?.[1];
+    return Boolean(retExpr && fencedExpression(retExpr, rawRe, safe));
+  }
+  return fencedExpression(cbBody, initialRawRe, new Set());
+}
+
+function serializeSanitizesStepFields(serialize) {
+  return (
+    serializeSanitizesCollection(serialize, "steps", ["title", "detail"]) &&
+    serializeSanitizesCollection(serialize, "requiredAccounts", [
+      "label",
+      "placeholder",
+      "note",
+    ]) &&
+    serializeSanitizesCollection(serialize, "successCriteria", null) &&
+    serializeSanitizesCollection(serialize, "fallbackHandling", null)
+  );
 }
 
 function teachTaskSkillAndDryRunSanitizeFences(
@@ -1055,20 +1305,33 @@ function teachTaskSkillAndDryRunSanitizeFences(
   )
     return false;
 
+  const slugHelper = extractTsFn(skillGenTs, "deriveValidSkillSlug") ?? "";
+  const serializeCallsRe = /\bnormalizeSkillSlug\s*\(/.test(slugHelper)
+    ? new RegExp(`${fenceCalls.source}|\\bderiveValidSkillSlug\\s*\\(`, "g")
+    : fenceCalls;
+
   // Only the serializer's result counts, not returns inside map callbacks.
-  const title = collectTsDirectAliases(serialize, [
-    "draft.title",
-    "draft.summary",
-    "draft.scenarioAndTriggers",
+  const titleSeed = new Set([
+    ...collectTsDestructuredMemberAliases(serialize, ["draft"], "title"),
+    ...collectTsDestructuredMemberAliases(serialize, ["draft"], "summary"),
+    ...collectTsDestructuredMemberAliases(
+      serialize,
+      ["draft"],
+      "scenarioAndTriggers",
+    ),
   ]);
-  const rawField = new RegExp(
-    `\\b(?:${[...title].map(escapeRegex).join("|")})\\b`,
-  );
+  const serializeFlow = fencedBindings(serialize, titleSeed, serializeCallsRe);
   const output = [...serialize.matchAll(/\breturn\s+([^;]+);/g)].at(-1)?.[1];
   if (
     !output ||
     destroysText.test(serialize) ||
-    !fencedExpression(output, rawField, fencedBindings(serialize, rawField))
+    !fencedExpression(
+      output,
+      serializeFlow.rawRe,
+      serializeFlow.safe,
+      serializeCallsRe,
+    ) ||
+    !serializeSanitizesStepFields(serialize)
   )
     return false;
 
@@ -1082,10 +1345,7 @@ function teachTaskSkillAndDryRunSanitizeFences(
     markdown.map((m) => m[1]),
   );
   rawNames.add("serializeDraftToSkillMarkdown");
-  const raw = new RegExp(
-    `\\b(?:${[...rawNames].map(escapeRegex).join("|")})\\b`,
-  );
-  const safe = fencedBindings(dryRun, raw);
+  const dryRunFlow = fencedBindings(dryRun, rawNames);
   const sinks = [
     ...dryRun.matchAll(
       /\b(?:return\s*|runTeachTaskSideChatPrompt\s*\(\s*)\{[^}]*?\bprompt\b(?:\s*:\s*([^,}]+))?(?=\s*[,}])/g,
@@ -1093,7 +1353,9 @@ function teachTaskSkillAndDryRunSanitizeFences(
   ];
   return (
     sinks.length > 0 &&
-    sinks.every((m) => fencedExpression(m[1] ?? "prompt", raw, safe))
+    sinks.every((m) =>
+      fencedExpression(m[1] ?? "prompt", dryRunFlow.rawRe, dryRunFlow.safe),
+    )
   );
 }
 

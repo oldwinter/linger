@@ -81,10 +81,12 @@ export default function AirgapSyncController({
     [onPatch],
   );
 
-  const refreshEnterpriseAirgapLock = useCallback(async () => {
-    if (!runtime) return;
+  const fetchEnterpriseAirgapLock = useCallback(async (): Promise<
+    boolean | undefined
+  > => {
+    if (!runtime) return undefined;
     const tenantId = readTenantIdFromLocation();
-    if (!tenantId) return;
+    if (!tenantId) return undefined;
     try {
       const policy = await teamHubData(
         runtime.client.api.GET(
@@ -96,58 +98,85 @@ export default function AirgapSyncController({
       );
       const parsed = parseEnterpriseCustomRules(policy);
       const lockedFields = policy.locked_fields ?? [];
-      const orgPolicyLocked =
+      return (
         policy.airgap_zero_egress ||
         parsed.network_mode === "strict_airgap" ||
         lockedFields.includes("airgap_zero_egress") ||
-        lockedFields.includes("network_mode");
-      onPatch({ orgPolicyLocked });
+        lockedFields.includes("network_mode")
+      );
     } catch {
-      onPatch({ orgPolicyLocked: false });
+      return false;
     }
-  }, [onPatch, runtime]);
+  }, [runtime]);
 
   const refresh = useCallback(async () => {
-    void refreshEnterpriseAirgapLock();
+    const lockPromise = fetchEnterpriseAirgapLock();
     if (desktopBridge) {
-      try {
-        applyDesktopPayload(await desktopBridge.getState());
-      } catch {
-        // Keep last known snapshot on transient IPC failure.
+      const [orgPolicyLocked, desktopResult] = await Promise.all([
+        lockPromise,
+        desktopBridge.getState().catch(() => undefined),
+      ]);
+      const patch: Partial<AirgapSyncHandlers> = {
+        ...(orgPolicyLocked !== undefined ? { orgPolicyLocked } : {}),
+        ...(desktopResult
+          ? {
+              available: true,
+              enabled: desktopResult.enabled,
+              updatedAt: desktopResult.updatedAt,
+              source: desktopResult.source,
+              blockedCount: desktopResult.blockedCount,
+              enforcement: desktopResult.enforcement,
+            }
+          : {}),
+      };
+      if (Object.keys(patch).length > 0) {
+        onPatch(patch);
       }
       return;
     }
-    if (!localHttpAvailable || !runtime) return;
-    try {
-      const data = await teamHubData(
-        runtime.client.api.GET("/v0/local/airgap"),
-      );
-      onPatch({
-        available: true,
-        enabled: data.enabled,
-        updatedAt: data.updated_at,
-        source: data.source,
-        blockedCount: data.blocked_count,
-        enforcement: {
-          ...(data.enforcement.desktop
-            ? { desktop: data.enforcement.desktop }
-            : {}),
-          ...(data.enforcement.daemon
-            ? { daemon: data.enforcement.daemon }
-            : {}),
-          teamhub: data.enforcement.teamhub,
-          nodeServices: data.enforcement.node_services,
-        },
-      });
-    } catch {
-      // Ignore transient poll errors when TeamHub is restarting.
+    if (!localHttpAvailable || !runtime) {
+      const orgPolicyLocked = await lockPromise;
+      if (orgPolicyLocked !== undefined) {
+        onPatch({ orgPolicyLocked });
+      }
+      return;
+    }
+    const [orgPolicyLocked, localResult] = await Promise.all([
+      lockPromise,
+      teamHubData(runtime.client.api.GET("/v0/local/airgap")).catch(
+        () => undefined,
+      ),
+    ]);
+    const patch: Partial<AirgapSyncHandlers> = {
+      ...(orgPolicyLocked !== undefined ? { orgPolicyLocked } : {}),
+      ...(localResult
+        ? {
+            available: true,
+            enabled: localResult.enabled,
+            updatedAt: localResult.updated_at,
+            source: localResult.source,
+            blockedCount: localResult.blocked_count,
+            enforcement: {
+              ...(localResult.enforcement.desktop
+                ? { desktop: localResult.enforcement.desktop }
+                : {}),
+              ...(localResult.enforcement.daemon
+                ? { daemon: localResult.enforcement.daemon }
+                : {}),
+              teamhub: localResult.enforcement.teamhub,
+              nodeServices: localResult.enforcement.node_services,
+            },
+          }
+        : {}),
+    };
+    if (Object.keys(patch).length > 0) {
+      onPatch(patch);
     }
   }, [
-    applyDesktopPayload,
     desktopBridge,
+    fetchEnterpriseAirgapLock,
     localHttpAvailable,
     onPatch,
-    refreshEnterpriseAirgapLock,
     runtime,
   ]);
 
@@ -216,15 +245,26 @@ export default function AirgapSyncController({
 
   useEffect(() => {
     if (!available) return;
-    void refresh();
     if (desktopBridge) {
+      void refresh();
       return desktopBridge.onState(applyDesktopPayload);
     }
+    if (!document.hidden) {
+      void refresh();
+    }
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void refresh();
     }, 5_000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [applyDesktopPayload, available, desktopBridge, refresh]);
 

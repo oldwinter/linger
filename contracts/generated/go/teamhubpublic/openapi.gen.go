@@ -4925,6 +4925,54 @@ func (e HelperSimilarMatchMatchReason) Valid() bool {
 	}
 }
 
+// Defines values for HerdrCoreConversationAgent.
+const (
+	HerdrCoreConversationAgentClaude HerdrCoreConversationAgent = "claude"
+	HerdrCoreConversationAgentCodex  HerdrCoreConversationAgent = "codex"
+	HerdrCoreConversationAgentPi     HerdrCoreConversationAgent = "pi"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationAgent enum.
+func (e HerdrCoreConversationAgent) Valid() bool {
+	switch e {
+	case HerdrCoreConversationAgentClaude:
+		return true
+	case HerdrCoreConversationAgentCodex:
+		return true
+	case HerdrCoreConversationAgentPi:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HerdrCoreConversationEntriesKind.
+const (
+	HerdrCoreConversationAssistant HerdrCoreConversationEntriesKind = "assistant"
+	HerdrCoreConversationCode      HerdrCoreConversationEntriesKind = "code"
+	HerdrCoreConversationDiff      HerdrCoreConversationEntriesKind = "diff"
+	HerdrCoreConversationTool      HerdrCoreConversationEntriesKind = "tool"
+	HerdrCoreConversationUser      HerdrCoreConversationEntriesKind = "user"
+)
+
+// Valid indicates whether the value is a known member of the HerdrCoreConversationEntriesKind enum.
+func (e HerdrCoreConversationEntriesKind) Valid() bool {
+	switch e {
+	case HerdrCoreConversationAssistant:
+		return true
+	case HerdrCoreConversationCode:
+		return true
+	case HerdrCoreConversationDiff:
+		return true
+	case HerdrCoreConversationTool:
+		return true
+	case HerdrCoreConversationUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HerdrCoreTerminalState.
 const (
 	HerdrCoreTerminalStateFinished HerdrCoreTerminalState = "finished"
@@ -11417,6 +11465,7 @@ const (
 	RoutineCadenceKindEveryNMinutes RoutineCadenceKind = "every_n_minutes"
 	RoutineCadenceKindOnce          RoutineCadenceKind = "once"
 	RoutineCadenceKindOnceWait      RoutineCadenceKind = "once_wait"
+	RoutineCadenceKindRrule         RoutineCadenceKind = "rrule"
 	RoutineCadenceKindWeekly        RoutineCadenceKind = "weekly"
 )
 
@@ -11436,6 +11485,8 @@ func (e RoutineCadenceKind) Valid() bool {
 	case RoutineCadenceKindOnce:
 		return true
 	case RoutineCadenceKindOnceWait:
+		return true
+	case RoutineCadenceKindRrule:
 		return true
 	case RoutineCadenceKindWeekly:
 		return true
@@ -11462,6 +11513,21 @@ func (e RoutineChangedPayloadChangeKind) Valid() bool {
 	case RoutineChangedPayloadChangeKindFired:
 		return true
 	case RoutineChangedPayloadChangeKindUpdated:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineEventRuleOn.
+const (
+	RoutineEventRuleOnMine RoutineEventRuleOn = "mine"
+)
+
+// Valid indicates whether the value is a known member of the RoutineEventRuleOn enum.
+func (e RoutineEventRuleOn) Valid() bool {
+	switch e {
+	case RoutineEventRuleOnMine:
 		return true
 	default:
 		return false
@@ -11558,12 +11624,40 @@ func (e RoutineEventUpgradeSuggestionSourceKind) Valid() bool {
 	}
 }
 
+// Defines values for RoutineExternalDeliveryStatus.
+const (
+	RoutineExternalDeliveryStatusBlockedAirgap    RoutineExternalDeliveryStatus = "blocked_airgap"
+	RoutineExternalDeliveryStatusBlockedForbidden RoutineExternalDeliveryStatus = "blocked_forbidden"
+	RoutineExternalDeliveryStatusDelivered        RoutineExternalDeliveryStatus = "delivered"
+	RoutineExternalDeliveryStatusFailed           RoutineExternalDeliveryStatus = "failed"
+	RoutineExternalDeliveryStatusPending          RoutineExternalDeliveryStatus = "pending"
+)
+
+// Valid indicates whether the value is a known member of the RoutineExternalDeliveryStatus enum.
+func (e RoutineExternalDeliveryStatus) Valid() bool {
+	switch e {
+	case RoutineExternalDeliveryStatusBlockedAirgap:
+		return true
+	case RoutineExternalDeliveryStatusBlockedForbidden:
+		return true
+	case RoutineExternalDeliveryStatusDelivered:
+		return true
+	case RoutineExternalDeliveryStatusFailed:
+		return true
+	case RoutineExternalDeliveryStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineFireStatus.
 const (
 	RoutineFireStatusDeadlineTriggered   RoutineFireStatus = "deadline_triggered"
 	RoutineFireStatusEventTriggered      RoutineFireStatus = "event_triggered"
 	RoutineFireStatusFailedMissingSource RoutineFireStatus = "failed_missing_source"
 	RoutineFireStatusFired               RoutineFireStatus = "fired"
+	RoutineFireStatusRruleCompleted      RoutineFireStatus = "rrule_completed"
 	RoutineFireStatusSkippedClosed       RoutineFireStatus = "skipped_closed"
 	RoutineFireStatusSkippedInactive     RoutineFireStatus = "skipped_inactive"
 	RoutineFireStatusSkippedMissedGrace  RoutineFireStatus = "skipped_missed_grace"
@@ -11582,6 +11676,8 @@ func (e RoutineFireStatus) Valid() bool {
 	case RoutineFireStatusFailedMissingSource:
 		return true
 	case RoutineFireStatusFired:
+		return true
+	case RoutineFireStatusRruleCompleted:
 		return true
 	case RoutineFireStatusSkippedClosed:
 		return true
@@ -11656,14 +11752,20 @@ func (e RoutineReasoningEffort) Valid() bool {
 
 // Defines values for RoutineResultsToMode.
 const (
-	RoutineResultsToModeNone   RoutineResultsToMode = "none"
-	RoutineResultsToModeRoom   RoutineResultsToMode = "room"
-	RoutineResultsToModeThread RoutineResultsToMode = "thread"
+	RoutineResultsToModeExternalChannel RoutineResultsToMode = "external_channel"
+	RoutineResultsToModeLinearIssue     RoutineResultsToMode = "linear_issue"
+	RoutineResultsToModeNone            RoutineResultsToMode = "none"
+	RoutineResultsToModeRoom            RoutineResultsToMode = "room"
+	RoutineResultsToModeThread          RoutineResultsToMode = "thread"
 )
 
 // Valid indicates whether the value is a known member of the RoutineResultsToMode enum.
 func (e RoutineResultsToMode) Valid() bool {
 	switch e {
+	case RoutineResultsToModeExternalChannel:
+		return true
+	case RoutineResultsToModeLinearIssue:
+		return true
 	case RoutineResultsToModeNone:
 		return true
 	case RoutineResultsToModeRoom:
@@ -11849,6 +11951,48 @@ func (e RoutineWatchPrStatePausedReason) Valid() bool {
 	case RoutineWatchPrStatePausedReasonReadyToMerge:
 		return true
 	case RoutineWatchPrStatePausedReasonStopped:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineWebhookProvisioningProvider.
+const (
+	RoutineWebhookProvisioningProviderGitHub RoutineWebhookProvisioningProvider = "github"
+	RoutineWebhookProvisioningProviderLinear RoutineWebhookProvisioningProvider = "linear"
+)
+
+// Valid indicates whether the value is a known member of the RoutineWebhookProvisioningProvider enum.
+func (e RoutineWebhookProvisioningProvider) Valid() bool {
+	switch e {
+	case RoutineWebhookProvisioningProviderGitHub:
+		return true
+	case RoutineWebhookProvisioningProviderLinear:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoutineWebhookProvisioningStatus.
+const (
+	RoutineWebhookProvisioningStatusActive           RoutineWebhookProvisioningStatus = "active"
+	RoutineWebhookProvisioningStatusAirGappedBlocked RoutineWebhookProvisioningStatus = "air_gapped_blocked"
+	RoutineWebhookProvisioningStatusManualRequired   RoutineWebhookProvisioningStatus = "manual_required"
+	RoutineWebhookProvisioningStatusReused           RoutineWebhookProvisioningStatus = "reused"
+)
+
+// Valid indicates whether the value is a known member of the RoutineWebhookProvisioningStatus enum.
+func (e RoutineWebhookProvisioningStatus) Valid() bool {
+	switch e {
+	case RoutineWebhookProvisioningStatusActive:
+		return true
+	case RoutineWebhookProvisioningStatusAirGappedBlocked:
+		return true
+	case RoutineWebhookProvisioningStatusManualRequired:
+		return true
+	case RoutineWebhookProvisioningStatusReused:
 		return true
 	default:
 		return false
@@ -14819,6 +14963,7 @@ const (
 	WorkItemActiveAutomationCadenceKindEveryNMinutes WorkItemActiveAutomationCadenceKind = "every_n_minutes"
 	WorkItemActiveAutomationCadenceKindOnce          WorkItemActiveAutomationCadenceKind = "once"
 	WorkItemActiveAutomationCadenceKindOnceWait      WorkItemActiveAutomationCadenceKind = "once_wait"
+	WorkItemActiveAutomationCadenceKindRrule         WorkItemActiveAutomationCadenceKind = "rrule"
 	WorkItemActiveAutomationCadenceKindWeekly        WorkItemActiveAutomationCadenceKind = "weekly"
 )
 
@@ -14839,6 +14984,8 @@ func (e WorkItemActiveAutomationCadenceKind) Valid() bool {
 		return true
 	case WorkItemActiveAutomationCadenceKindOnceWait:
 		return true
+	case WorkItemActiveAutomationCadenceKindRrule:
+		return true
 	case WorkItemActiveAutomationCadenceKindWeekly:
 		return true
 	default:
@@ -14851,6 +14998,7 @@ const (
 	WorkItemActiveAutomationLastFireStatusDeadlineTriggered  WorkItemActiveAutomationLastFireStatus = "deadline_triggered"
 	WorkItemActiveAutomationLastFireStatusEventTriggered     WorkItemActiveAutomationLastFireStatus = "event_triggered"
 	WorkItemActiveAutomationLastFireStatusFired              WorkItemActiveAutomationLastFireStatus = "fired"
+	WorkItemActiveAutomationLastFireStatusRruleCompleted     WorkItemActiveAutomationLastFireStatus = "rrule_completed"
 	WorkItemActiveAutomationLastFireStatusSkippedClosed      WorkItemActiveAutomationLastFireStatus = "skipped_closed"
 	WorkItemActiveAutomationLastFireStatusSkippedInactive    WorkItemActiveAutomationLastFireStatus = "skipped_inactive"
 	WorkItemActiveAutomationLastFireStatusSkippedMissedGrace WorkItemActiveAutomationLastFireStatus = "skipped_missed_grace"
@@ -14866,6 +15014,8 @@ func (e WorkItemActiveAutomationLastFireStatus) Valid() bool {
 	case WorkItemActiveAutomationLastFireStatusEventTriggered:
 		return true
 	case WorkItemActiveAutomationLastFireStatusFired:
+		return true
+	case WorkItemActiveAutomationLastFireStatusRruleCompleted:
 		return true
 	case WorkItemActiveAutomationLastFireStatusSkippedClosed:
 		return true
@@ -22037,6 +22187,34 @@ type HelperSimilarMatch struct {
 // HelperSimilarMatchMatchReason defines model for HelperSimilarMatch.MatchReason.
 type HelperSimilarMatchMatchReason string
 
+// HerdrCoreBlockedPrompt Verify this exact live blocked prompt immediately before sending input.
+type HerdrCoreBlockedPrompt struct {
+	CreatedMs int64 `json:"created_ms"`
+	StatusMs  int64 `json:"status_ms"`
+	Turn      int64 `json:"turn"`
+}
+
+// HerdrCoreConversation defines model for HerdrCoreConversation.
+type HerdrCoreConversation struct {
+	Agent   HerdrCoreConversationAgent `json:"agent"`
+	Entries []struct {
+		Id     string                           `json:"id"`
+		Kind   HerdrCoreConversationEntriesKind `json:"kind"`
+		Name   *string                          `json:"name,omitempty"`
+		Result *string                          `json:"result,omitempty"`
+		Text   string                           `json:"text"`
+
+		// Truncated Only the tail of the text or tool output is shown.
+		Truncated *bool `json:"truncated,omitempty"`
+	} `json:"entries"`
+}
+
+// HerdrCoreConversationAgent defines model for HerdrCoreConversation.Agent.
+type HerdrCoreConversationAgent string
+
+// HerdrCoreConversationEntriesKind defines model for HerdrCoreConversation.Entries.Kind.
+type HerdrCoreConversationEntriesKind string
+
 // HerdrCoreCreateTerminalRequest defines model for HerdrCoreCreateTerminalRequest.
 type HerdrCoreCreateTerminalRequest struct {
 	Argv     *[]string          `json:"argv,omitempty"`
@@ -22142,15 +22320,18 @@ type HerdrCoreTemplatesResponse struct {
 // HerdrCoreTerminal Canonical summary of one herdr-core terminal (local or remote machine). Standard Linger and Herdr label keys are linger.room, linger.work_item, linger.agent, linger.origin, herdr.space, and herdr.tab.
 type HerdrCoreTerminal struct {
 	// Address Local address (for example t7) or remote address (for example vps/t7).
-	Address       string            `json:"address"`
-	Cols          int               `json:"cols"`
-	CreatedMs     int64             `json:"created_ms"`
-	Cwd           string            `json:"cwd"`
-	ExitCode      *int              `json:"exit_code"`
-	FinishedMs    *int64            `json:"finished_ms"`
-	ForegroundCwd string            `json:"foreground_cwd"`
-	Keep          bool              `json:"keep"`
-	Labels        map[string]string `json:"labels"`
+	Address string `json:"address"`
+
+	// CodingAssistant Whether this terminal reports a supported coding assistant, without forwarding process arguments.
+	CodingAssistant *bool             `json:"coding_assistant,omitempty"`
+	Cols            int               `json:"cols"`
+	CreatedMs       int64             `json:"created_ms"`
+	Cwd             string            `json:"cwd"`
+	ExitCode        *int              `json:"exit_code"`
+	FinishedMs      *int64            `json:"finished_ms"`
+	ForegroundCwd   string            `json:"foreground_cwd"`
+	Keep            bool              `json:"keep"`
+	Labels          map[string]string `json:"labels"`
 
 	// Machine Remote machine name, or empty string for the local machine.
 	Machine  string                   `json:"machine"`
@@ -22187,8 +22368,11 @@ type HerdrCoreTerminalInterruptResponse struct {
 
 // HerdrCoreTerminalKeysRequest defines model for HerdrCoreTerminalKeysRequest.
 type HerdrCoreTerminalKeysRequest struct {
-	Address string   `json:"address"`
-	Keys    []string `json:"keys"`
+	Address string `json:"address"`
+
+	// Blocked Verify this exact live blocked prompt immediately before sending input.
+	Blocked *HerdrCoreBlockedPrompt `json:"blocked,omitempty"`
+	Keys    []string                `json:"keys"`
 }
 
 // HerdrCoreTerminalKeysResponse defines model for HerdrCoreTerminalKeysResponse.
@@ -22228,10 +22412,11 @@ type HerdrCoreTerminalPutResponse struct {
 
 // HerdrCoreTerminalReadResponse defines model for HerdrCoreTerminalReadResponse.
 type HerdrCoreTerminalReadResponse struct {
-	Complete bool   `json:"complete"`
-	How      string `json:"how"`
-	Text     string `json:"text"`
-	Why      string `json:"why"`
+	Complete     bool                   `json:"complete"`
+	Conversation *HerdrCoreConversation `json:"conversation,omitempty"`
+	How          string                 `json:"how"`
+	Text         string                 `json:"text"`
+	Why          string                 `json:"why"`
 }
 
 // HerdrCoreTerminalResponse defines model for HerdrCoreTerminalResponse.
@@ -22244,7 +22429,10 @@ type HerdrCoreTerminalResponse struct {
 // HerdrCoreTerminalSendRequest defines model for HerdrCoreTerminalSendRequest.
 type HerdrCoreTerminalSendRequest struct {
 	Address string `json:"address"`
-	Force   *bool  `json:"force,omitempty"`
+
+	// Blocked Verify this exact live blocked prompt immediately before sending input.
+	Blocked *HerdrCoreBlockedPrompt `json:"blocked,omitempty"`
+	Force   *bool                   `json:"force,omitempty"`
 
 	// If Optional precondition state guard. herdr-core v0.1.21 terminal.send accepts only "idle" and "working" directly; when "blocked" is requested, the Local Computer Daemon performs a terminal.get CAS check (state == "live", status.state == "blocked", and matching turn when provided) and calls terminal.send with force: true and no "if" field rather than forwarding if="blocked" to herdr-core.
 	If      *HerdrCoreTerminalSendRequestIf `json:"if,omitempty"`
@@ -29452,7 +29640,10 @@ type Routine struct {
 	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
-	Revision                int64                   `json:"revision"`
+
+	// ResultsToTarget External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123).
+	ResultsToTarget *string `json:"results_to_target,omitempty"`
+	Revision        int64   `json:"revision"`
 
 	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoomId     Id                 `json:"room_id"`
@@ -29461,6 +29652,9 @@ type Routine struct {
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt Timestamp            `json:"updated_at"`
 	WatchPr   *RoutineWatchPrState `json:"watch_pr,omitempty"`
+
+	// WebhookProvisioning Redacted status summaries for automatic GitHub/Linear OAuth webhook provisioning attempted on create or update.
+	WebhookProvisioning *[]RoutineWebhookProvisioningSummary `json:"webhook_provisioning,omitempty"`
 
 	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkItemId *Id `json:"work_item_id,omitempty"`
@@ -29486,6 +29680,9 @@ type RoutineCadence struct {
 
 	// Minute Local minute for daily and weekly cadences.
 	Minute *int `json:"minute,omitempty"`
+
+	// Rrule RFC 5545 RRULE recurrence rule evaluated in timezone (minimum 10-minute spacing; supports FREQ=HOURLY|DAILY|WEEKLY|MONTHLY, INTERVAL, BYDAY, BYHOUR, BYMINUTE, BYMONTHDAY, UNTIL, COUNT, WKST).
+	Rrule *string `json:"rrule,omitempty"`
 
 	// RunAt The one moment a once cadence fires, or the deadline of a once_wait cadence; the Routine is done (disabled) afterwards.
 	RunAt *time.Time `json:"run_at,omitempty"`
@@ -29551,7 +29748,10 @@ type RoutineCreateRequest struct {
 	QuietWhenUnchanged      *bool                   `json:"quiet_when_unchanged,omitempty"`
 	ReasoningEffortOverride *RoutineReasoningEffort `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode   `json:"results_to_mode,omitempty"`
-	RunsInMode              *RoutineRunsInMode      `json:"runs_in_mode,omitempty"`
+
+	// ResultsToTarget External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123).
+	ResultsToTarget *string            `json:"results_to_target,omitempty"`
+	RunsInMode      *RoutineRunsInMode `json:"runs_in_mode,omitempty"`
 
 	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkItemId *Id `json:"work_item_id,omitempty"`
@@ -29562,7 +29762,7 @@ type RoutineEventRule struct {
 	// Contains Optional case-insensitive substring match against event title, summary, or body.
 	Contains *string `json:"contains,omitempty"`
 
-	// Event Canonical event name within source (for example pr_opened, ci_failed, issue_created, call, mention, new_mail, updated).
+	// Event Canonical event name within source (for example pr_opened, ci_failed, assigned, mentioned, issue_created, issue_moved, call, mention, message, reaction, new_mail, updated).
 	Event string `json:"event"`
 
 	// Except Optional actor denylist (for example bots or service accounts).
@@ -29574,10 +29774,13 @@ type RoutineEventRule struct {
 	// In Optional allowlist of scopes (GitHub repositories, Slack channels, or Linear teams).
 	In *[]string `json:"in,omitempty"`
 
-	// Label Optional case-insensitive label filter for github.labeled.
+	// Label Optional case-insensitive label filter for github.labeled and linear.* rules.
 	Label *string `json:"label,omitempty"`
 
-	// Project Optional Linear project name or identifier filter.
+	// On Optional reaction target qualifier (`mine` is supported on slack.reaction to match only reactions to the owner's or bot's messages).
+	On *RoutineEventRuleOn `json:"on,omitempty"`
+
+	// Project Optional Linear project name, slug, or identifier filter.
 	Project *string                `json:"project,omitempty"`
 	Source  RoutineEventRuleSource `json:"source"`
 
@@ -29587,6 +29790,9 @@ type RoutineEventRule struct {
 	// WebhookId Optional webhook endpoint identifier for webhook.call rules (raw webhook ID for the listener owner in Public API, opaque handle for the owning Sponsor's Agent in Agent API, and "[redacted]" for other viewers).
 	WebhookId *string `json:"webhook_id,omitempty"`
 }
+
+// RoutineEventRuleOn Optional reaction target qualifier (`mine` is supported on slack.reaction to match only reactions to the owner's or bot's messages).
+type RoutineEventRuleOn string
 
 // RoutineEventRuleSource defines model for RoutineEventRuleSource.
 type RoutineEventRuleSource string
@@ -29626,6 +29832,9 @@ type RoutineEventUpgradeSuggestion struct {
 // RoutineEventUpgradeSuggestionSourceKind defines model for RoutineEventUpgradeSuggestion.SourceKind.
 type RoutineEventUpgradeSuggestionSourceKind string
 
+// RoutineExternalDeliveryStatus defines model for RoutineExternalDeliveryStatus.
+type RoutineExternalDeliveryStatus string
+
 // RoutineFireStatus defines model for RoutineFireStatus.
 type RoutineFireStatus string
 
@@ -29658,6 +29867,10 @@ type RoutineRun struct {
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt    Timestamp `json:"created_at"`
 	ErrorMessage *string   `json:"error_message,omitempty"`
+
+	// ExternalDeliveryDetail Optional sanitized outcome note for cross-channel external results delivery.
+	ExternalDeliveryDetail *string                        `json:"external_delivery_detail,omitempty"`
+	ExternalDeliveryStatus *RoutineExternalDeliveryStatus `json:"external_delivery_status,omitempty"`
 
 	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	FinishedAt *Timestamp `json:"finished_at,omitempty"`
@@ -29736,7 +29949,10 @@ type RoutineUpdateRequest struct {
 	// ReasoningEffortOverride Set a reasoning effort override, or null to clear it.
 	ReasoningEffortOverride *RoutineUpdateRequestReasoningEffortOverride `json:"reasoning_effort_override,omitempty"`
 	ResultsToMode           *RoutineResultsToMode                        `json:"results_to_mode,omitempty"`
-	RunsInMode              *RoutineRunsInMode                           `json:"runs_in_mode,omitempty"`
+
+	// ResultsToTarget Set external delivery target for external_channel or linear_issue, or null to clear when switching back to a local results_to_mode.
+	ResultsToTarget *string            `json:"results_to_target,omitempty"`
+	RunsInMode      *RoutineRunsInMode `json:"runs_in_mode,omitempty"`
 
 	// WorkItemId Set a linked same-Tenant Work Item ID, or null to clear it.
 	WorkItemId *string `json:"work_item_id,omitempty"`
@@ -29822,6 +30038,20 @@ type RoutineWatchPrStopResponse struct {
 	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RoutineId *Id  `json:"routine_id,omitempty"`
 	Stopped   bool `json:"stopped"`
+}
+
+// RoutineWebhookProvisioningProvider defines model for RoutineWebhookProvisioningProvider.
+type RoutineWebhookProvisioningProvider string
+
+// RoutineWebhookProvisioningStatus defines model for RoutineWebhookProvisioningStatus.
+type RoutineWebhookProvisioningStatus string
+
+// RoutineWebhookProvisioningSummary Redacted status summary of automatic GitHub/Linear OAuth webhook provisioning. Never exposes raw webhook IDs, ingest paths, secrets, or tokens.
+type RoutineWebhookProvisioningSummary struct {
+	Hint     string                             `json:"hint"`
+	Provider RoutineWebhookProvisioningProvider `json:"provider"`
+	Status   RoutineWebhookProvisioningStatus   `json:"status"`
+	Target   string                             `json:"target"`
 }
 
 // RoutineWeekday defines model for RoutineWeekday.
@@ -34340,6 +34570,9 @@ type GetHerdrCoreTerminalParams struct {
 type ReadHerdrCoreTerminalParams struct {
 	Address string `form:"address" json:"address"`
 	Lines   *int   `form:"lines,omitempty" json:"lines,omitempty"`
+
+	// ConversationFor Opt in to a coding assistant timeline for this terminal creation timestamp (created_ms).
+	ConversationFor *int64 `form:"conversation_for,omitempty" json:"conversation_for,omitempty"`
 }
 
 // ListHerdrCoreTerminalsParams defines parameters for ListHerdrCoreTerminals.

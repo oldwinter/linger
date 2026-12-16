@@ -77,6 +77,31 @@ export function OnboardingLxChecklistDrawer() {
   const keys = formatAcceleratorInline(accel, platform);
 
   useLayoutEffect(() => {
+    // The body portal sits outside Settings. The return bar can wrap, and
+    // its viewport position already includes the desktop window chrome.
+    const bar = document.querySelector(".olx-settings-return-bar");
+    const root = rootRef.current;
+    if (!bar || !root) return;
+    const measure = () => {
+      root.style.setProperty(
+        "--olx-settings-bar-bottom",
+        `${bar.getBoundingClientRect().bottom}px`,
+      );
+    };
+    measure();
+    const observer =
+      typeof ResizeObserver === "function"
+        ? new ResizeObserver(measure)
+        : undefined;
+    observer?.observe(bar);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
     const rootEl = rootRef.current;
     const drawerEl = drawerRef.current;
     const isolatedNodes: Array<{

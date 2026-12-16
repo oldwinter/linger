@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import type { components } from "@linger/wire-contracts/teamhub-agent-api/types";
 import type { CommandDefinition } from "./command-definition.js";
 import { assertPositionals, option } from "./command-input.js";
 import { displayText } from "./display-text.js";
 import { CliError } from "./errors.js";
+import { assertPublicPath } from "./files/protected-output.js";
 import { teamHubData } from "./http-client.js";
 import { invalidFlag, usageError } from "./input-issues.js";
 
@@ -392,11 +393,8 @@ const packageExportCommand: CommandDefinition = {
     return { input };
   },
   execute: async (input, context) => {
-    const outputPath = resolvePath(
-      context.cwd,
-      "--output",
-      String(input.output),
-    );
+    const output = await assertPublicPath(String(input.output), context.cwd);
+    const outputPath = output.path;
     const body: CliExportBody = {
       include_memory: input.include_memory !== false,
       include_skills: input.include_skills !== false,
@@ -460,10 +458,9 @@ const packageExportCommand: CommandDefinition = {
       : 0;
 
     try {
-      await writeFile(outputPath, bytes, {
-        flag: input.force === true ? "w" : "wx",
-      });
+      await output.writeFile(bytes, { force: input.force === true });
     } catch (error) {
+      if (error instanceof CliError) throw error;
       const errCode = (error as NodeJS.ErrnoException | null)?.code;
       if (errCode === "EEXIST") {
         throw new CliError(

@@ -15,6 +15,7 @@ import type {
   HerdrCoreInterruptResponse,
   HerdrCoreKeysRequest,
   HerdrCoreLaunchRequest,
+  HerdrCoreMachine,
   HerdrCoreMachinesResponse,
   HerdrCorePutRequest,
   HerdrCorePutResponse,
@@ -22,6 +23,7 @@ import type {
   HerdrCoreSendRequest,
   HerdrCoreSendResponse,
   HerdrCoreStatusResponse,
+  HerdrCoreTemplate,
   HerdrCoreTemplatesResponse,
   HerdrCoreTerminal,
   HerdrCoreTerminalResponse,
@@ -97,6 +99,7 @@ export interface HerdrCoreClient {
     address: string,
     lines?: number,
     signal?: AbortSignal,
+    conversationFor?: number,
   ): Promise<HerdrCoreReadResponse>;
   launchTerminal(
     input: HerdrCoreLaunchRequest,
@@ -271,6 +274,87 @@ function toWebSocketOrigin(origin: string): string {
   return parsed.origin;
 }
 
+function isNonNullObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidTerminalEntry(value: unknown): value is HerdrCoreTerminal {
+  return (
+    isNonNullObject(value) &&
+    typeof value.address === "string" &&
+    value.address.trim().length > 0 &&
+    typeof value.state === "string"
+  );
+}
+
+function isValidMachineEntry(value: unknown): value is HerdrCoreMachine {
+  return (
+    isNonNullObject(value) &&
+    typeof value.name === "string" &&
+    value.name.length > 0
+  );
+}
+
+function isValidTemplateEntry(value: unknown): value is HerdrCoreTemplate {
+  return (
+    isNonNullObject(value) &&
+    typeof value.name === "string" &&
+    value.name.length > 0
+  );
+}
+
+function normalizeTerminalsResponse(
+  raw: HerdrCoreTerminalsResponse | null | undefined,
+): HerdrCoreTerminalsResponse {
+  const terminals = Array.isArray(raw?.terminals)
+    ? raw.terminals.filter(isValidTerminalEntry)
+    : [];
+  const machines = Array.isArray(raw?.machines)
+    ? raw.machines.filter(isValidMachineEntry)
+    : [];
+  return {
+    ...(raw && typeof raw === "object" ? raw : {}),
+    terminals,
+    machines,
+    ...(typeof raw?.hidden_finished === "number" &&
+    Number.isFinite(raw.hidden_finished)
+      ? { hidden_finished: raw.hidden_finished }
+      : {}),
+  };
+}
+
+function normalizeStatusResponse(
+  raw: HerdrCoreStatusResponse,
+): HerdrCoreStatusResponse {
+  if (!raw || typeof raw !== "object") return raw;
+  return {
+    ...raw,
+    machines: Array.isArray(raw.machines)
+      ? raw.machines.filter(isValidMachineEntry)
+      : [],
+  };
+}
+
+function normalizeTemplatesResponse(
+  raw: HerdrCoreTemplatesResponse | null | undefined,
+): HerdrCoreTemplatesResponse {
+  return {
+    templates: Array.isArray(raw?.templates)
+      ? raw.templates.filter(isValidTemplateEntry)
+      : [],
+  };
+}
+
+function normalizeMachinesResponse(
+  raw: HerdrCoreMachinesResponse | null | undefined,
+): HerdrCoreMachinesResponse {
+  return {
+    machines: Array.isArray(raw?.machines)
+      ? raw.machines.filter(isValidMachineEntry)
+      : [],
+  };
+}
+
 export function createHerdrCoreClient(
   options: HerdrCoreClientOptions,
 ): HerdrCoreClient {
@@ -397,51 +481,58 @@ export function createHerdrCoreClient(
     computerId,
     transportMode,
     directBridge: direct,
-    getStatus: (signal) =>
-      teamHubApi
-        ? runTeamHub<HerdrCoreStatusResponse>(() =>
-            teamHubApi.GET("/api/v1/computers/{computerId}/herdr-core/status", {
-              params: { path: { computerId } },
-              signal,
-            }),
-          )
-        : requestJson<HerdrCoreStatusResponse>("/status", { signal }),
-    listTerminals: (query, signal) =>
-      teamHubApi
-        ? runTeamHub<HerdrCoreTerminalsResponse>(() =>
-            teamHubApi.GET(
-              "/api/v1/computers/{computerId}/herdr-core/terminals",
-              {
-                params: {
-                  path: { computerId },
-                  query: {
-                    all: query?.all ?? false,
-                    machine: query?.machine || undefined,
-                    room_id: query?.room_id || undefined,
-                    work_item_id: query?.work_item_id || undefined,
-                    status: query?.status as
-                      | "idle"
-                      | "working"
-                      | "done"
-                      | "blocked"
-                      | "error"
-                      | undefined,
-                  },
+    getStatus: async (signal) =>
+      normalizeStatusResponse(
+        await (teamHubApi
+          ? runTeamHub<HerdrCoreStatusResponse>(() =>
+              teamHubApi.GET(
+                "/api/v1/computers/{computerId}/herdr-core/status",
+                {
+                  params: { path: { computerId } },
+                  signal,
                 },
-                signal,
+              ),
+            )
+          : requestJson<HerdrCoreStatusResponse>("/status", { signal })),
+      ),
+    listTerminals: async (query, signal) =>
+      normalizeTerminalsResponse(
+        await (teamHubApi
+          ? runTeamHub<HerdrCoreTerminalsResponse>(() =>
+              teamHubApi.GET(
+                "/api/v1/computers/{computerId}/herdr-core/terminals",
+                {
+                  params: {
+                    path: { computerId },
+                    query: {
+                      all: query?.all ?? false,
+                      machine: query?.machine || undefined,
+                      room_id: query?.room_id || undefined,
+                      work_item_id: query?.work_item_id || undefined,
+                      status: query?.status as
+                        | "idle"
+                        | "working"
+                        | "done"
+                        | "blocked"
+                        | "error"
+                        | undefined,
+                    },
+                  },
+                  signal,
+                },
+              ),
+            )
+          : requestJson<HerdrCoreTerminalsResponse>("/terminals", {
+              query: {
+                all: query?.all ?? false,
+                machine: query?.machine,
+                room_id: query?.room_id,
+                work_item_id: query?.work_item_id,
+                status: query?.status,
               },
-            ),
-          )
-        : requestJson<HerdrCoreTerminalsResponse>("/terminals", {
-            query: {
-              all: query?.all ?? false,
-              machine: query?.machine,
-              room_id: query?.room_id,
-              work_item_id: query?.work_item_id,
-              status: query?.status,
-            },
-            signal,
-          }),
+              signal,
+            })),
+      ),
     getTerminal: (address, signal) =>
       teamHubApi
         ? runTeamHub<HerdrCoreTerminalResponse>(() =>
@@ -457,19 +548,22 @@ export function createHerdrCoreClient(
             query: { address },
             signal,
           }),
-    readTerminal: (address, lines = 120, signal) =>
+    readTerminal: (address, lines = 120, signal, conversationFor) =>
       teamHubApi
         ? runTeamHub<HerdrCoreReadResponse>(() =>
             teamHubApi.GET(
               "/api/v1/computers/{computerId}/herdr-core/terminal/read",
               {
-                params: { path: { computerId }, query: { address, lines } },
+                params: {
+                  path: { computerId },
+                  query: { address, lines, conversation_for: conversationFor },
+                },
                 signal,
               },
             ),
           )
         : requestJson<HerdrCoreReadResponse>("/terminal/read", {
-            query: { address, lines },
+            query: { address, lines, conversation_for: conversationFor },
             signal,
           }),
     launchTerminal: (input) =>
@@ -516,6 +610,7 @@ export function createHerdrCoreClient(
                       ? input.if
                       : undefined,
                   turn: input.turn,
+                  blocked: input.blocked,
                   force: input.force,
                   wait: input.wait,
                   timeout: input.timeout,
@@ -534,7 +629,11 @@ export function createHerdrCoreClient(
               "/api/v1/computers/{computerId}/herdr-core/terminal/keys",
               {
                 params: { path: { computerId } },
-                body: { address: input.address, keys: [...input.keys] },
+                body: {
+                  address: input.address,
+                  keys: [...input.keys],
+                  blocked: input.blocked,
+                },
               },
             ),
           )
@@ -619,30 +718,34 @@ export function createHerdrCoreClient(
             method: "POST",
             body: input,
           }),
-    listTemplates: (signal) =>
-      teamHubApi
-        ? runTeamHub<HerdrCoreTemplatesResponse>(() =>
-            teamHubApi.GET(
-              "/api/v1/computers/{computerId}/herdr-core/templates",
-              {
-                params: { path: { computerId } },
-                signal,
-              },
-            ),
-          )
-        : requestJson<HerdrCoreTemplatesResponse>("/templates", { signal }),
-    listMachines: (signal) =>
-      teamHubApi
-        ? runTeamHub<HerdrCoreMachinesResponse>(() =>
-            teamHubApi.GET(
-              "/api/v1/computers/{computerId}/herdr-core/machines",
-              {
-                params: { path: { computerId } },
-                signal,
-              },
-            ),
-          )
-        : requestJson<HerdrCoreMachinesResponse>("/machines", { signal }),
+    listTemplates: async (signal) =>
+      normalizeTemplatesResponse(
+        await (teamHubApi
+          ? runTeamHub<HerdrCoreTemplatesResponse>(() =>
+              teamHubApi.GET(
+                "/api/v1/computers/{computerId}/herdr-core/templates",
+                {
+                  params: { path: { computerId } },
+                  signal,
+                },
+              ),
+            )
+          : requestJson<HerdrCoreTemplatesResponse>("/templates", { signal })),
+      ),
+    listMachines: async (signal) =>
+      normalizeMachinesResponse(
+        await (teamHubApi
+          ? runTeamHub<HerdrCoreMachinesResponse>(() =>
+              teamHubApi.GET(
+                "/api/v1/computers/{computerId}/herdr-core/machines",
+                {
+                  params: { path: { computerId } },
+                  signal,
+                },
+              ),
+            )
+          : requestJson<HerdrCoreMachinesResponse>("/machines", { signal })),
+      ),
     getDoc: (name, on, signal) =>
       teamHubApi
         ? runTeamHub<HerdrCoreDocResponse>(() =>
@@ -1040,10 +1143,10 @@ function parseHerdrCoreSseEvent(
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object") {
+  if (!isNonNullObject(parsed)) {
     return null;
   }
-  const obj = parsed as Record<string, unknown>;
+  const obj = parsed;
   if (eventType === "heartbeat") return { kind: "heartbeat" };
   if (
     typeof obj.seq !== "number" ||
@@ -1057,12 +1160,7 @@ function parseHerdrCoreSseEvent(
   ) {
     if (
       !Array.isArray(obj.terminals) ||
-      !obj.terminals.every(
-        (term) =>
-          typeof term?.address === "string" &&
-          term.address.trim() &&
-          typeof term.state === "string",
-      )
+      !obj.terminals.every(isValidTerminalEntry)
     )
       return null;
   }

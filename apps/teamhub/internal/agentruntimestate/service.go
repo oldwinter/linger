@@ -21,13 +21,39 @@ import (
 // Service owns the durable Agent Runtime state in PostgreSQL: Contexts,
 // inputs, Local Runs, Sessions, and Local Computers.
 type Service struct {
-	pool             *pgxpool.Pool
-	memoryTidyDB     store.DBTX
-	hooksMu          sync.RWMutex
-	onlineHooks      []LocalComputerOnlineHook
-	workSettledHooks []AgentLocalWorkSettledHook
-	reconcileHooks   []AgentWorkReconcileHook
-	interruptedHooks []RunsInterruptedHook
+	pool                     *pgxpool.Pool
+	memoryTidyDB             store.DBTX
+	hooksMu                  sync.RWMutex
+	onlineHooks              []LocalComputerOnlineHook
+	workSettledHooks         []AgentLocalWorkSettledHook
+	reconcileHooks           []AgentWorkReconcileHook
+	interruptedHooks         []RunsInterruptedHook
+	externalDeliveryEnqueuer RoutineExternalDeliveryEnqueuer
+}
+
+// RoutineExternalDeliveryEnqueuer enqueues an asynchronous external delivery
+// job for a succeeded Routine Run inside the FinishLocalRun transaction.
+type RoutineExternalDeliveryEnqueuer func(ctx context.Context, tx pgx.Tx, tenantID, routineID, routineRunID string) error
+
+// SetRoutineExternalDeliveryEnqueuer registers the transactional callback that
+// schedules external results_to delivery jobs when a Routine Run succeeds.
+func (s *Service) SetRoutineExternalDeliveryEnqueuer(fn RoutineExternalDeliveryEnqueuer) {
+	if s == nil {
+		return
+	}
+	s.hooksMu.Lock()
+	s.externalDeliveryEnqueuer = fn
+	s.hooksMu.Unlock()
+}
+
+func (s *Service) getExternalDeliveryEnqueuer() RoutineExternalDeliveryEnqueuer {
+	if s == nil {
+		return nil
+	}
+	s.hooksMu.RLock()
+	fn := s.externalDeliveryEnqueuer
+	s.hooksMu.RUnlock()
+	return fn
 }
 
 var (

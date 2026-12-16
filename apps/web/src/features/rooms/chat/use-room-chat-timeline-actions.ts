@@ -1,7 +1,7 @@
-import { useMemo, useCallback, useEffect, useState } from "react";
+import { useMemo, useCallback, useEffect, useRef, useState } from "react";
 
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
-import { createRoomCardDecisionController } from "@/features/rooms/cards/room-card-decision-controller";
+import type { RoomCardDecision } from "@/features/rooms/cards/room-message-card-contract";
 import { createRoomChatMessageActions } from "@/features/rooms/chat/use-room-chat-message-actions";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 
@@ -76,18 +76,43 @@ export function useRoomChatTimelineActions(
   useEffect(() => {
     setArrivedTask(null);
   }, [roomId]);
-  const cardDecisionController = useMemo(
-    () =>
-      createRoomCardDecisionController({
-        client,
-        onResolved: async (message) => {
-          replaceLoadedRoomMessage(queryClient, tenantId, roomId, message);
-        },
-        roomId,
-        tenantId,
-      }),
-    [client, queryClient, roomId, tenantId],
-  );
+  const cardDecisionControllerRef = useRef<{
+    client: typeof client;
+    controller: { decide: (action: RoomCardDecision) => Promise<unknown> };
+    queryClient: typeof queryClient;
+    roomId: string;
+    tenantId: string;
+  } | null>(null);
+  const getCardDecisionController = useCallback(async () => {
+    const cached = cardDecisionControllerRef.current;
+    if (
+      cached &&
+      cached.client === client &&
+      cached.queryClient === queryClient &&
+      cached.roomId === roomId &&
+      cached.tenantId === tenantId
+    ) {
+      return cached.controller;
+    }
+    const { createRoomCardDecisionController } =
+      await import("@/features/rooms/cards/room-card-decision-controller");
+    const controller = createRoomCardDecisionController({
+      client,
+      onResolved: async (message) => {
+        replaceLoadedRoomMessage(queryClient, tenantId, roomId, message);
+      },
+      roomId,
+      tenantId,
+    });
+    cardDecisionControllerRef.current = {
+      client,
+      controller,
+      queryClient,
+      roomId,
+      tenantId,
+    };
+    return controller;
+  }, [client, queryClient, roomId, tenantId]);
   const presentationActors = useMemo(
     () =>
       mergePresentationActors(
@@ -158,10 +183,9 @@ export function useRoomChatTimelineActions(
   );
   const timelineActions = useMemo(
     () => ({
-      onCardDecision: async (
-        decision: Parameters<typeof cardDecisionController.decide>[0],
-      ) => {
-        await cardDecisionController.decide(decision);
+      onCardDecision: async (decision: RoomCardDecision) => {
+        const controller = await getCardDecisionController();
+        await controller.decide(decision);
         // The decision already stands. The task it was holding comes to this
         // person only after an acceptance, and a miss leaves the receipt.
         if (decision.decision !== "approve") return;
@@ -185,7 +209,7 @@ export function useRoomChatTimelineActions(
         });
       },
     }),
-    [cardDecisionController, client, openPanelTab, tenantId],
+    [client, getCardDecisionController, openPanelTab, tenantId],
   );
   const directPeerState = projectDirectPeerState(
     room,

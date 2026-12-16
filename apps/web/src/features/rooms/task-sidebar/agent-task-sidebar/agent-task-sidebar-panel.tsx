@@ -73,6 +73,7 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "../../room-queries";
+import { roomSurfaceMessages } from "../../room-surface.messages";
 import { AgentTaskAutomationsSection } from "./agent-task-automations-section";
 import {
   AgentTaskItemDetail,
@@ -460,6 +461,7 @@ export function AgentTaskSidebarPanel({
     : roomName || t(m.roomFallbackName);
 
   const headerSubtitle = useMemo(() => {
+    if (roomArchived) return t(roomSurfaceMessages.roomArchived);
     const builtInSummary = builtInAgentSummary(
       agentRegistration?.instructions,
       t,
@@ -489,6 +491,7 @@ export function AgentTaskSidebarPanel({
     grouped.groups.in_progress,
     grouped.groups.needs_you,
     grouped.unattachedDecisions,
+    roomArchived,
     t,
   ]);
 

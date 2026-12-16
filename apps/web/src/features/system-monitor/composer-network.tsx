@@ -14,6 +14,7 @@ import { Icon } from "@/components/ui/icon";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { onboardingLxMessages as trustMessages } from "@/features/onboarding-lx/onboarding-lx.messages";
 import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
+import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -30,6 +31,18 @@ import {
 import { Approval, label, Transfer } from "./network-activity-shared";
 import { networkMessages as m } from "./network-activity.messages";
 
+const IDLE_PENDING_SAFETY_POLL_MS = 15_000;
+
+function findLastOffDevice(
+  events: readonly ActivityEvent[],
+): ActivityEvent | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i];
+    if (event && offDevice(event)) return event;
+  }
+  return undefined;
+}
+
 export default function ComposerNetwork({
   client,
   tenantId,
@@ -44,8 +57,6 @@ export default function ComposerNetwork({
   localInference?: boolean;
 }) {
   const t = useT();
-  const activity = useActivity(client, tenantId);
-  const { data } = activity.query;
   const onboarding = useOptionalOnboardingLx();
   const toggle = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -53,6 +64,17 @@ export default function ComposerNetwork({
     useState<DesktopOnboardingLxInstallAudit | null>(null);
   const id = useId();
   const selection = { room, turn };
+  const activity = useActivity(client, tenantId, {
+    pollIntervalMs: (snapshot) => {
+      if (open || Boolean(turn)) return 1000;
+      const pendingApprovals = Array.isArray(snapshot?.server?.pending)
+        ? snapshot.server.pending
+        : [];
+      if (pendingApprovals.length > 0) return 1000;
+      return IDLE_PENDING_SAFETY_POLL_MS;
+    },
+  });
+  const { data } = activity.query;
   const events = Array.isArray(data?.events) ? data.events : [];
   const current = events.filter((e) => inTurn(e, selection));
   const background = events.filter(
@@ -66,8 +88,13 @@ export default function ComposerNetwork({
   const otherPending = pendingList.find((e) => e.room && e.room !== room);
   const path =
     "/t/" + encodeURIComponent(tenantId) + "/settings/system?tab=network";
-  const first = current.find(offDevice);
-  const recent = first && data && first.at > data.at - 2500;
+  const latestOffDevice = findLastOffDevice(current);
+  const observedAt = activity.observedAt || Date.now();
+  const recentOffDevice =
+    latestOffDevice && data && latestOffDevice.at > observedAt - 2500
+      ? latestOffDevice
+      : undefined;
+  const recent = Boolean(recentOffDevice);
   const isLocalZeroOutbound =
     Boolean(localInference) &&
     !pending &&
@@ -97,10 +124,10 @@ export default function ComposerNetwork({
 
   const status = pending
     ? t(m.waiting)
-    : recent
+    : recentOffDevice
       ? t(m.via, {
-          source: t(label(first.kind)),
-          destination: t(label(first.boundary)),
+          source: t(label(recentOffDevice.kind)),
+          destination: t(label(recentOffDevice.boundary)),
         })
       : isLocalZeroOutbound
         ? t(trustMessages.trustLocalPill)

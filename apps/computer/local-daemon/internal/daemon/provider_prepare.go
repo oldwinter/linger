@@ -112,6 +112,14 @@ func (d *Daemon) handleProviderPrepare(ctx context.Context, stream transport.Str
 		d.admissionMu.Unlock()
 		return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "already_ready", "Provider process is already parked for this Context", 0)
 	}
+	// A heartbeat would immediately evict a new idle resident under pressure.
+	// Leave the Context free for an on-demand operation.start instead.
+	pressure := strings.ToLower(strings.TrimSpace(d.CurrentHostMemoryPressure()))
+	if pressure != "" && pressure != "normal" {
+		d.providerPrepareMu.Unlock()
+		d.admissionMu.Unlock()
+		return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "not_eligible", "Skipped speculative provider prewarm under host memory pressure", 0)
+	}
 	prepareCtx, cancel := context.WithTimeout(ctx, providerPrepareTimeoutFor(command.RuntimeType))
 	entry := &providerPrepare{
 		id: request.PrepareID, agentID: command.AgentID, runtimeType: command.RuntimeType, contextKey: key, startedAt: time.Now(),

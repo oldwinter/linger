@@ -30,6 +30,8 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { helperOverviewQueryKey } from "./helper-overview";
+import { HelperRoomWorkspace } from "./helper-room-workspace";
 import { SidebarHelperDialogsHost } from "./helper-sidebar-sections";
 import { resolveHelperProfile } from "./profile";
 import { useSidebarHelpers } from "./use-sidebar-helpers";
@@ -282,6 +284,79 @@ describe("My Helpers QA interaction paths", () => {
     });
     expect(directRoomPostCalls).toHaveLength(0);
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("submits the newer direct agent revision and instructions while the room overview is stale", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = createAppQueryClient();
+    const room = makeDirectRoom("room-coach", "coach", "Coach");
+    const original = makeAgent("coach", "Coach", {
+      helper_purpose: "ongoing_help",
+    });
+    const direct = {
+      ...original,
+      configuration_revision: 2,
+      instructions: "Use the latest notes.",
+    };
+    queryClient.setQueryData(helperOverviewQueryKey("t-1", "coach"), {
+      agent: original,
+      routines: [],
+    });
+    const patches: unknown[] = [];
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}",
+      ({ body }) => {
+        patches.push(body);
+        return { configuration_revision: 3 };
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/helper-overview",
+      () => ({ agent: { ...direct, configuration_revision: 3 }, routines: [] }),
+    );
+    const closeEdit = vi.fn();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <HelperRoomWorkspace
+              accountId="acc-1"
+              agentActorId="coach"
+              archiveOpen={false}
+              currentActorId="actor-owner"
+              directAgent={direct}
+              editOpen
+              isRunning={false}
+              onCloseArchive={vi.fn()}
+              onCloseEdit={closeEdit}
+              onCloseRestore={vi.fn()}
+              onOpenRestore={vi.fn()}
+              onOpenRoutines={vi.fn()}
+              onOpenTaskPanel={vi.fn()}
+              restoreOpen={false}
+              room={room}
+              rooms={[room]}
+              tenantAgents={[direct]}
+              tenantId="t-1"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(screen.getByDisplayValue("Coach"), {
+      target: { value: "New coach" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(closeEdit).toHaveBeenCalledOnce());
+    expect(patches).toMatchObject([
+      {
+        expected_configuration_revision: 2,
+        instructions: direct.instructions,
+        name: "New coach",
+      },
+    ]);
   });
 
   it("sidebar edit purpose hydrates real enabledRoutines and preserves pause-reminders default and confirmation", async () => {

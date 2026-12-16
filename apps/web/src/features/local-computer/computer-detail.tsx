@@ -61,6 +61,7 @@ import { RowMark, StatusDot } from "./computer-row";
 import { isManagedSetupRuntime } from "./computer-runtime-setup-api";
 import { isUpgradeRecommended } from "./computer-version";
 import { computersMessages } from "./computers.messages";
+import { desktopComputerMessages } from "./desktop-computer.messages";
 import { type DesktopComputer, useDesktopComputer } from "./desktop-computer";
 import { localRuntimeMessage } from "./local-runtime-message";
 
@@ -995,10 +996,10 @@ type InstalledAppStatus = Exclude<
 
 const onlineAppStates: Record<InstalledAppStatus, Message<string>> = {
   authentication_required: computersMessages.signedOut,
-  error: computersMessages.couldNotCheck,
+  error: desktopComputerMessages.couldNotCheck,
   incompatible: computersMessages.updateNeeded,
   ready: computersMessages.ready,
-  unknown: computersMessages.couldNotCheck,
+  unknown: desktopComputerMessages.couldNotCheck,
 };
 
 /** What an offline Computer last reported about an app. */

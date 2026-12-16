@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -10,6 +11,37 @@ interface StatusPillProps {
   readonly compact?: boolean;
 }
 
+function trimOptionalString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function KeepBadge() {
+  const t = useT();
+  const id = useId();
+  return (
+    <>
+      <button
+        type="button"
+        className="shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground hover:bg-accent"
+        popoverTarget={id}
+        aria-describedby={id}
+        title={t(m.keepRecoveryHint)}
+      >
+        {t(m.keepRecovery)}
+      </button>
+      <div
+        id={id}
+        popover="auto"
+        className="app-popover-card m-auto max-w-xs p-3 text-xs"
+      >
+        {t(m.keepRecoveryHint)}
+      </div>
+    </>
+  );
+}
+
 export function HerdrCoreStatusPill({
   terminal,
   compact = false,
@@ -17,7 +49,9 @@ export function HerdrCoreStatusPill({
   const t = useT();
   const isLive = terminal.state === "live";
   const word = isLive ? terminalStatusWord(terminal) : "finished";
-  const msg = isLive ? terminal.status?.msg?.trim() : terminal.reason?.trim();
+  const msg = isLive
+    ? trimOptionalString(terminal.status?.msg)
+    : trimOptionalString(terminal.reason);
   const rawProgress = isLive ? terminal.status?.progress : null;
   const progress =
     typeof rawProgress === "number" && Number.isFinite(rawProgress)
@@ -25,17 +59,22 @@ export function HerdrCoreStatusPill({
       : null;
 
   const agent =
-    terminal.status?.app?.trim() ||
-    terminal.labels?.["linger.agent"]?.trim() ||
-    terminal.template?.trim();
+    trimOptionalString(terminal.status?.app) ||
+    trimOptionalString(terminal.labels?.["linger.agent"]) ||
+    trimOptionalString(terminal.template);
   const presentation = resolvePresentation(word, isLive, t);
 
   return (
-    <div className="flex min-w-0 flex-col gap-1">
+    <div
+      className={cn(
+        "flex min-w-0 flex-col gap-1",
+        compact && "max-w-full overflow-hidden",
+      )}
+    >
       <div className="flex min-w-0 items-center gap-1.5">
         <span
           className={cn(
-            "inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-medium leading-none",
+            "inline-flex max-w-full shrink-0 items-center gap-1 overflow-hidden rounded-full border px-1.5 py-0.5 text-[11px] font-medium leading-none",
             presentation.badgeClass,
           )}
           data-herdr-status={word ?? (isLive ? "live" : "finished")}

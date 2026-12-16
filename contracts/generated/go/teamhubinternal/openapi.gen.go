@@ -2851,14 +2851,20 @@ func (e RoomChannel) Valid() bool {
 
 // Defines values for RoutineResultsToMode.
 const (
-	RoutineResultsToModeNone   RoutineResultsToMode = "none"
-	RoutineResultsToModeRoom   RoutineResultsToMode = "room"
-	RoutineResultsToModeThread RoutineResultsToMode = "thread"
+	RoutineResultsToModeExternalChannel RoutineResultsToMode = "external_channel"
+	RoutineResultsToModeLinearIssue     RoutineResultsToMode = "linear_issue"
+	RoutineResultsToModeNone            RoutineResultsToMode = "none"
+	RoutineResultsToModeRoom            RoutineResultsToMode = "room"
+	RoutineResultsToModeThread          RoutineResultsToMode = "thread"
 )
 
 // Valid indicates whether the value is a known member of the RoutineResultsToMode enum.
 func (e RoutineResultsToMode) Valid() bool {
 	switch e {
+	case RoutineResultsToModeExternalChannel:
+		return true
+	case RoutineResultsToModeLinearIssue:
+		return true
 	case RoutineResultsToModeNone:
 		return true
 	case RoutineResultsToModeRoom:
@@ -3767,6 +3773,7 @@ const (
 	WorkItemActiveAutomationCadenceKindEveryNMinutes WorkItemActiveAutomationCadenceKind = "every_n_minutes"
 	WorkItemActiveAutomationCadenceKindOnce          WorkItemActiveAutomationCadenceKind = "once"
 	WorkItemActiveAutomationCadenceKindOnceWait      WorkItemActiveAutomationCadenceKind = "once_wait"
+	WorkItemActiveAutomationCadenceKindRrule         WorkItemActiveAutomationCadenceKind = "rrule"
 	WorkItemActiveAutomationCadenceKindWeekly        WorkItemActiveAutomationCadenceKind = "weekly"
 )
 
@@ -3787,6 +3794,8 @@ func (e WorkItemActiveAutomationCadenceKind) Valid() bool {
 		return true
 	case WorkItemActiveAutomationCadenceKindOnceWait:
 		return true
+	case WorkItemActiveAutomationCadenceKindRrule:
+		return true
 	case WorkItemActiveAutomationCadenceKindWeekly:
 		return true
 	default:
@@ -3799,6 +3808,7 @@ const (
 	WorkItemActiveAutomationLastFireStatusDeadlineTriggered  WorkItemActiveAutomationLastFireStatus = "deadline_triggered"
 	WorkItemActiveAutomationLastFireStatusEventTriggered     WorkItemActiveAutomationLastFireStatus = "event_triggered"
 	WorkItemActiveAutomationLastFireStatusFired              WorkItemActiveAutomationLastFireStatus = "fired"
+	WorkItemActiveAutomationLastFireStatusRruleCompleted     WorkItemActiveAutomationLastFireStatus = "rrule_completed"
 	WorkItemActiveAutomationLastFireStatusSkippedClosed      WorkItemActiveAutomationLastFireStatus = "skipped_closed"
 	WorkItemActiveAutomationLastFireStatusSkippedInactive    WorkItemActiveAutomationLastFireStatus = "skipped_inactive"
 	WorkItemActiveAutomationLastFireStatusSkippedMissedGrace WorkItemActiveAutomationLastFireStatus = "skipped_missed_grace"
@@ -3814,6 +3824,8 @@ func (e WorkItemActiveAutomationLastFireStatus) Valid() bool {
 	case WorkItemActiveAutomationLastFireStatusEventTriggered:
 		return true
 	case WorkItemActiveAutomationLastFireStatusFired:
+		return true
+	case WorkItemActiveAutomationLastFireStatusRruleCompleted:
 		return true
 	case WorkItemActiveAutomationLastFireStatusSkippedClosed:
 		return true

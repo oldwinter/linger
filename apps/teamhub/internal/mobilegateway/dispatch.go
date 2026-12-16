@@ -64,7 +64,7 @@ func (s *session) dispatchRequest(st *stream, raw []byte) {
 	}
 	method := strings.ToUpper(head.Method)
 	writer := &responseWriter{session: s, stream: st, header: http.Header{}}
-	if hasUnsafeGatewayPath(rawPathPart) || !allowed(method, target.Path) {
+	if hasUnsafeGatewayPath(rawPathPart) || !allowed(method, target.Path) || strings.Contains(rawQueryPart, "%00") {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(http.StatusNotFound)
 		_, _ = writer.Write([]byte(`{"error":{"code":"NOT_AVAILABLE_ON_MOBILE","message":"This operation is not available from a phone.","request_id":""}}`))

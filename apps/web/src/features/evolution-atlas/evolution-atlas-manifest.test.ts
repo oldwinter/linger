@@ -127,6 +127,13 @@ describe("evolution-atlas manifest invariants", () => {
       "v0.8.0",
     );
     expect(NODE_BY_ID["cross-platform-resilience-v08"]?.version).toBe("v0.8.0");
+    // Merged PR #1385 is promoted out of Horizon onto main in Era IV
+    expect(NODE_BY_ID["horizon-pluggable-im-channels"]?.status).toBe("on_main");
+    expect(NODE_BY_ID["horizon-pluggable-im-channels"]?.epochId).toBe("craft");
+    expect(NODE_BY_ID["horizon-pluggable-im-channels"]?.action).toEqual({
+      kind: "route",
+      pathSuffix: "/settings/channels",
+    });
 
     // Recent pulse highlights only v0.7.x and v0.8.0 milestones (not stale v0.5/v0.6)
     const recentVersions = EVOLUTION_NODES.filter((n) => n.recentDelta).map(
@@ -317,12 +324,14 @@ describe("evolution-atlas manifest invariants", () => {
       if (node.action.kind === "lab-route") {
         expect(validLabIds.has(node.action.featureId)).toBe(true);
       }
-      if (
-        node.action.kind === "desktop-shortcut" &&
-        node.action.fallbackPathSuffix
-      ) {
-        const basePath = node.action.fallbackPathSuffix.split("?")[0]!;
-        expect(validRoutes.has(basePath)).toBe(true);
+      if (node.action.kind === "desktop-shortcut") {
+        expect(
+          evolutionAtlasMessages[node.action.shortcutHintKey]?.source,
+        ).toBeTruthy();
+        if (node.action.fallbackPathSuffix) {
+          const basePath = node.action.fallbackPathSuffix.split("?")[0]!;
+          expect(validRoutes.has(basePath)).toBe(true);
+        }
       }
     }
 

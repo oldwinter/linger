@@ -1,3 +1,4 @@
+import "@/app/library-surface.css";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
 import { ActorAvatar } from "../members/actor-avatar";

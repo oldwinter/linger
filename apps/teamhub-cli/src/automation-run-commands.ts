@@ -151,6 +151,11 @@ export function buildAutomationRunCommands(
             run.folded_event_count > 0
               ? ` (+${run.folded_event_count} folded)`
               : "";
+          const delivery =
+            typeof run.external_delivery_status === "string" &&
+            run.external_delivery_status
+              ? ` [delivery=${singleLineText(run.external_delivery_status)}${typeof run.external_delivery_detail === "string" && run.external_delivery_detail ? `: ${singleLineText(run.external_delivery_detail)}` : ""}]`
+              : "";
           const detail =
             typeof run.error_message === "string" && run.error_message
               ? `error: ${singleLineText(run.error_message)}`
@@ -165,7 +170,7 @@ export function buildAutomationRunCommands(
             singleLineText(run.status),
             `${singleLineText(run.trigger_kind)}${folded}`,
             singleLineText(run.started_at),
-            detail,
+            `${detail}${delivery}`,
           ].join("  ");
         }),
       ];

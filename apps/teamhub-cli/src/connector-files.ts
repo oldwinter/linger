@@ -1,13 +1,9 @@
-import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { inferFileMetadata } from "@linger/document-files";
 import { readExactHostFile } from "./files/host-file-reader.js";
-import {
-  createHostFileExclusive,
-  syncHostDirectory,
-} from "./files/host-file-system.js";
+import { assertPublicPath } from "./files/protected-output.js";
 import type { CommandExecutionContext } from "./command-definition.js";
 import { CliError } from "./errors.js";
 import {
@@ -184,6 +180,14 @@ export async function assertNewOutput(
   cwd: string,
   flag = "--output",
 ): Promise<string> {
+  return (await newConnectorOutput(filename, cwd, flag)).path;
+}
+
+async function newConnectorOutput(
+  filename: string,
+  cwd: string,
+  flag = "--output",
+) {
   if (!filename || filename === "-" || /[\r\n\p{Cc}]/u.test(filename))
     throw invalidInput(`${flag} needs a local file path.`, [
       inputIssue(
@@ -192,12 +196,8 @@ export async function assertNewOutput(
         `expected a local file path, not stdout or a line break; got ${echo(filename)}.`,
       ),
     ]);
-  const output = path.resolve(cwd, filename);
-  const existing = await lstat(output).catch((e: NodeJS.ErrnoException) => {
-    if (e.code === "ENOENT") return null;
-    throw e;
-  });
-  if (existing)
+  const output = await assertPublicPath(filename, cwd);
+  if (output.exists)
     throw invalidInput(`The ${flag} file already exists.`, [
       inputIssue(
         flag,
@@ -217,37 +217,10 @@ export async function saveConnectorBytes(
       "file_transfer_failed",
       `The downloaded file is larger than ${mebibytes(maximumFileBytes)}.`,
     );
-  const output = await assertNewOutput(filename, context.cwd);
-  // Saving into a folder that does not exist yet, such as a conversation's
-  // playground folder before its first file, creates it.
-  await mkdir(path.dirname(output), { recursive: true, mode: 0o700 });
-  const temporary = path.join(
-    path.dirname(output),
-    `.teamhub-download-${randomUUID()}`,
-  );
-  const handle = await open(
-    temporary,
-    constants.O_CREAT |
-      constants.O_EXCL |
-      constants.O_WRONLY |
-      constants.O_NOFOLLOW,
-    0o600,
-  );
-  try {
-    try {
-      await handle.writeFile(bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    // Exclusive admission cannot replace an existing target.
-    await createHostFileExclusive(temporary, output);
-    await syncHostDirectory(path.dirname(output));
-  } finally {
-    await rm(temporary, { force: true });
-  }
+  const output = await newConnectorOutput(filename, context.cwd);
+  await output.writeFile(bytes, { createParents: true });
   return {
-    path: output,
+    path: output.path,
     sizeBytes: bytes.length,
     sha256: createHash("sha256").update(bytes).digest("hex"),
   };

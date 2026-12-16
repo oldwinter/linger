@@ -2,10 +2,6 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const globalsCss = readFileSync(
-  resolve(import.meta.dirname, "../../../app/globals.css"),
-  "utf8",
-);
 const roomChatSurfaceCss = readFileSync(
   resolve(import.meta.dirname, "../../../app/room-chat-surface.css"),
   "utf8",
@@ -17,14 +13,14 @@ const modelSwitchCss = readFileSync(
 
 describe("narrow chat column container query layout", () => {
   it("declares inline-size containment on the room chat column", () => {
-    const columnRule = findRuleBlock(globalsCss, ".room-chat-column");
+    const columnRule = findRuleBlock(roomChatSurfaceCss, ".room-chat-column");
     expect(columnRule).not.toBeNull();
     expect(columnRule).toMatch(/container-type:\s*inline-size;/u);
   });
 
   it("reclaims message action gutter and places actions below in narrow chat columns", () => {
     const narrowContainer = findAtRuleBlock(
-      globalsCss,
+      roomChatSurfaceCss,
       "@container (max-width: 560px)",
     );
     expect(narrowContainer).not.toBeNull();
@@ -68,15 +64,19 @@ describe("narrow chat column container query layout", () => {
   });
 
   it("orders the container query after wide desktop rules and before mobile touch overrides", () => {
-    const baseDesktopIndex = globalsCss.indexOf("\n.room-message-card {");
-    const baseActionsIndex = globalsCss.indexOf("\n.message-row-actions {");
-    const narrowContainerIndex = globalsCss.indexOf(
+    const baseDesktopIndex = roomChatSurfaceCss.indexOf(
+      "\n.room-message-card {",
+    );
+    const baseActionsIndex = roomChatSurfaceCss.indexOf(
+      "\n.message-row-actions {",
+    );
+    const narrowContainerIndex = roomChatSurfaceCss.indexOf(
       "\n@container (max-width: 560px)",
     );
-    const mobileCoarseIndex = globalsCss.indexOf(
+    const mobileCoarseIndex = roomChatSurfaceCss.indexOf(
       "\n@media (pointer: coarse), (max-width: 47.999rem)",
     );
-    const mobileAlwaysVisibleIndex = globalsCss.indexOf(
+    const mobileAlwaysVisibleIndex = roomChatSurfaceCss.indexOf(
       "\n@media (pointer: coarse), (max-width: 48rem)",
     );
 

@@ -36,9 +36,13 @@ export function MessageReactionBar({
   onToggle?: (reactionId: TeamHubMessageReactionId) => void;
 }) {
   const { language, t } = useTranslation();
-  const catalog = useReactionCatalog();
+  const hasReactions =
+    Array.isArray(message.reactions) && message.reactions.length > 0;
+  const catalog = useReactionCatalog({ enabled: hasReactions });
   const reactions =
-    catalog && Array.isArray(message.reactions) ? message.reactions : [];
+    catalog && hasReactions && Array.isArray(message.reactions)
+      ? message.reactions
+      : [];
   const tooltipBaseId = useId();
   const rowRef = useRef<HTMLDivElement>(null);
   // Reactions already shown; null until the first render with the catalog.

@@ -14,6 +14,7 @@ import { roomSurfaceMessages } from "./room-surface.messages";
 import { chatMessages } from "./chat/chat.messages";
 
 import { writeClipboardText } from "@/lib/clipboard";
+import { helperOverviewQueryKey } from "@/features/helpers/helper-overview";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
 import {
   TeamHubRuntimeProvider,
@@ -32,6 +33,7 @@ import {
 import { RoomHeaderMenu } from "./room-header-menu";
 import {
   AgentRowMenu,
+  invalidateAgentProfileQueries,
   type MarkAllRoomsReadResult,
   NavRowInlineRename,
   RoomMentionMenu,
@@ -428,6 +430,24 @@ describe("Inline rename & AgentRowMenu stability guards (#631)", () => {
     } finally {
       document.removeEventListener("keydown", parentKeyDown);
     }
+  });
+
+  it("invalidates every helper overview in the edited tenant only", async () => {
+    const client = new QueryClient();
+    const first = helperOverviewQueryKey(tenantId, "a");
+    const second = helperOverviewQueryKey(tenantId, "b");
+    const unrelated = helperOverviewQueryKey("other", "a");
+    const memory = ["teamhub", tenantId, "agent", "a", "memory"];
+    for (const key of [first, second, unrelated, memory]) {
+      client.setQueryData(key, {});
+    }
+
+    await invalidateAgentProfileQueries(client, tenantId);
+
+    expect(client.getQueryState(first)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(second)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(unrelated)?.isInvalidated).toBe(false);
+    expect(client.getQueryState(memory)?.isInvalidated).toBe(false);
   });
 
   it("refreshes configuration_revision after a 409 Conflict so retrying in place succeeds", async () => {

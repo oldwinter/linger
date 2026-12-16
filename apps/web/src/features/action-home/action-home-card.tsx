@@ -73,7 +73,7 @@ export function ActionHomeCard({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
 
-  const factText = formatActionHomeFact(item, t);
+  const factText = formatActionHomeFact(item, t, locale);
   const sourceLabel = actionHomeSourceLabel(item.source, t);
   const primaryVerbLabel = actionHomeVerbLabel(item.verb_kind, t);
   const secondaryVerbLabel = item.secondary_verb_kind

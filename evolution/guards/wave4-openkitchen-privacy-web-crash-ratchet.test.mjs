@@ -524,9 +524,12 @@ test("G49: non-null filters and checked label aliases pass", () => {
     "(site) => site !== null && typeof site === 'object'",
   ]) {
     const files = makeHardenedG49Fixtures();
-    files[G49_FILES.openKitchenSessions] = files[
-      G49_FILES.openKitchenSessions
-    ].replace(/data\.sites\.filter\([^\n]+/, `data.sites.filter(${predicate})`);
+    files[G49_FILES.openKitchenSessions] =
+      `function isValidSite(site: unknown) { return site !== null && typeof site === "object"; }\n` +
+      files[G49_FILES.openKitchenSessions].replace(
+        /data\.sites\.filter\([^\n]+/,
+        `data.sites.filter(${predicate})`,
+      );
     files[G49_FILES.actionHomeModel] = files[G49_FILES.actionHomeModel]
       .replaceAll("rule.label", "lbl")
       .replace("const cleanLabel", "const lbl = rule.label; const cleanLabel");
@@ -560,7 +563,7 @@ test("G49-M5: each live storage mapper must return the normalized actionItems", 
   }
 });
 
-describe("Round 38 #1590 — isolated zero-debt regressions", () => {
+describe("Rounds 38-39 #1590 — isolated zero-debt regressions", () => {
   function mutation(id, gap, file, from, replacements) {
     const is48 = id.startsWith("G48");
     const check = is48
@@ -592,6 +595,7 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     G48_FILES.browserGo,
     "if sess := op.takeAgentBrowserSession()",
     [
+      "_ = (*op).agentBrowserSession; $&",
       "_ = op.takeAgentBrowserSession(); o := op; o.agentBrowserSession = nil; $&",
       "o := op; other := o; _ = other.agentBrowserSession; $&",
     ],
@@ -606,6 +610,9 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
       "bg := context.Background(); ctx, cancel := context.WithCancel(bg); defer cancel(); _ = ctx; h.captureAndPublishFrame(bg,",
     ],
   );
+  mutation("G48-M1 dead lock", watcher, G48_FILES.openKitchen, "op.mu.Lock()", [
+    "if 1 + 1 == 3 { $& }",
+  ]);
   const states = "openkitchen-daemon:takeover-and-frame-state-machine";
   for (const [name, condition] of [
     [
@@ -736,6 +743,18 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
   );
 
   mutation(
+    "G48-M6 validator failure",
+    "openkitchen-web:frame-data-url-scheme-validation",
+    G48_FILES.shared,
+    "return url && SAFE_FRAME_RE.test(url) ? url : undefined;",
+    [
+      "const trimmed = url.trim(); SAFE_FRAME_RE.test(trimmed); return trimmed;",
+      "const trimmed = url.trim(); const ignored = SAFE_FRAME_RE.test(trimmed) ? trimmed : undefined; return trimmed;",
+      "const trimmed = url.trim(); return !SAFE_FRAME_RE.test(trimmed) ? trimmed : undefined;",
+      "if (1+1 === 3) { if (!SAFE_FRAME_RE.test(url)) return undefined; } return url;",
+    ],
+  );
+  mutation(
     "G49-M1",
     "autoreview-web:boundary-enum-default-fallback",
     G49_FILES.autoreviewConsole,
@@ -752,6 +771,9 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     G49_FILES.autoreviewConsole,
     "const cb = overview?.config?.circuit_breaker;",
     [
+      "const { config, personal_rules } = overview; const cb = config.circuit_breaker;",
+      "const { config = { circuit_breaker: {} }, personal_rules = [] } = overview; const cb = config.circuit_breaker; personal_rules.map(render);",
+      "const { personal_rules: rows }: Overview = overview; rows.map(render); $&",
       "const ov = overview; const cb = ov.config.circuit_breaker;",
       "const ov = overview; const rules2 = ov.personal_rules.map(render); $&",
     ],
@@ -769,7 +791,11 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     sites,
     G49_FILES.openKitchenStore,
     "const nextSessions = normalizeSessions(incoming?.sessions);",
-    ["const inc = incoming; const nextSessions = inc.sessions.map(copy);"],
+    [
+      "const inc = incoming; const nextSessions = inc.sessions.map(copy);",
+      "const { sessions } = incoming; const nextSessions = sessions.map(copy);",
+      "const { sessions = [] } = incoming; const nextSessions = sessions.map(copy);",
+    ],
   );
   mutation(
     "G49-M3 sites",
@@ -794,7 +820,11 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     mutes,
     G49_FILES.actionHomeModel,
     /const cleanLabel = [^;]+;/,
-    ["const lbl = rule.label; const cleanLabel = lbl.trim();"],
+    [
+      "const lbl = rule.label; const cleanLabel = lbl.trim();",
+      "const { label } = rule; const cleanLabel = label.trim();",
+      'const { label = "" } = rule; const cleanLabel = label.trim();',
+    ],
   );
   mutation(
     "G49-M4 muted_at",
@@ -810,6 +840,30 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     /raw\.items\.filter\([^\n]+/,
     ["raw.items.filter(() => true)"],
   );
+  for (const [id, gap, file, collection] of [
+    ["G49-M3", sites, G49_FILES.openKitchenSessions, "data.sites"],
+    ["G49-M4", mutes, G49_FILES.actionHomeQueries, "raw.items"],
+  ]) {
+    mutation(
+      id + " predicate",
+      gap,
+      file,
+      /^[\s\S]+$/,
+      [
+        "isAny",
+        "(s) => s !== null || s === null",
+        "(s) => Boolean(s) || 1 + 1 === 2",
+        "(s) => true || s !== null",
+      ].map((predicate) => (source) => {
+        const changed = source.replace(
+          /\b(?:data\.sites|raw\.items)\.filter\([^\n]+/,
+          collection + ".filter(" + predicate + ")",
+        );
+        assert.notEqual(changed, source);
+        return "const isAny = () => true;\n" + changed;
+      }),
+    );
+  }
   const hydration = "voice-recap-web:localstorage-array-field-hydration-guard";
   mutation(
     "G49-M5",
@@ -817,6 +871,7 @@ describe("Round 38 #1590 — isolated zero-debt regressions", () => {
     G49_FILES.voiceCallStore,
     /return parsed\.filter\([\s\S]*?\n {2}\);/,
     [
+      "return parsed.map((e) => ({ transcript: Array.isArray(e.transcript) ? e.transcript : [], actionItems: Array.isArray(e.actionItems) ? e.actionItems : [], ...e }));",
       "return parsed.map((entry) => { void Array.isArray(entry.transcript); void Array.isArray(entry.actionItems); return entry; });",
       "const ignored = parsed.filter((entry) => Array.isArray(entry.actionItems) && Array.isArray(entry.transcript)); return parsed;",
     ],

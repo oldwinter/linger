@@ -623,4 +623,100 @@ func (sv *Service) ListKnowledge(ctx context.Context, caller CallerContext, bid 
       },
     );
   });
+
+  test("Guard 45 (#1598) verifies delegated supervisor -> pending-card-reply.ts owner enforcement & 403 preservation", () => {
+    const PENDING_REPLY_REL =
+      "apps/node-services/src/channels/pending-card-reply.ts";
+    const delegatedSupervisor = `export class ChannelSupervisor {
+  async #tryHandlePendingCardReply(runner: any, senderExternalId: string) {
+    return await handlePendingCardReply(runner, { enforceOwnerMatch: true }, senderExternalId);
+  }
+}
+`;
+    const hardenedPendingReply = `export async function handlePendingCardReply(runner: any, ctx: any, senderExternalId: string) {
+  const ownerId = runner.ownerExternalId?.trim() ?? "";
+  const senderId = senderExternalId.trim();
+  if (!ownerId || !senderId || !constantTimeStringEqual(ownerId, senderId)) {
+    return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
+  }
+  const outcome = await ctx.teamHub.decideCard(runner.bindingId, "dec_1", {});
+  if (outcome === "forbidden") {
+    return { handled: true, patchPersisted: false, outcomeKind: "invalid" };
+  }
+  runner.pendingCard = undefined;
+  return { handled: true, patchPersisted: true };
+}
+`;
+    const hardenedReaction = `export class ChannelReactionApprovalHook {
+  async handleReaction(runner: any, reaction: any) {
+    if (trackedOutboundIds.length === 0) {
+      return { handled: false, patchPersisted: false, outcome: "rejected_target_mismatch" };
+    }
+    const submitOutcome = await this.#teamHub.decideCard(runner.bindingId, "dec_1", {});
+    if (submitOutcome === "forbidden") {
+      return { handled: true, patchPersisted: false, outcome: "forbidden" };
+    }
+    runner.pendingCard = undefined;
+    return { handled: true, patchPersisted: true, outcome: "approved" };
+  }
+}
+`;
+    // Passing delegated architecture
+    runInWave3Sandbox(
+      makeCleanGuard45Fixtures({
+        [SUPERVISOR_REL]: delegatedSupervisor,
+        [PENDING_REPLY_REL]: hardenedPendingReply,
+        [REACTION_REL]: hardenedReaction,
+      }),
+      (dir) => {
+        const res = checkGuard45(dir, {
+          im_approval_peerrelay_teambot_legacy_gaps: [],
+        });
+        assert.equal(res.ok, true, res.violations.join("\n"));
+        assert.deepEqual(res.measured.observedGaps, []);
+      },
+    );
+
+    // Dropping enforceOwnerMatch: true must fail
+    runInWave3Sandbox(
+      makeCleanGuard45Fixtures({
+        [SUPERVISOR_REL]: delegatedSupervisor.replace(
+          "enforceOwnerMatch: true",
+          "enforceOwnerMatch: false",
+        ),
+        [PENDING_REPLY_REL]: hardenedPendingReply,
+        [REACTION_REL]: hardenedReaction,
+      }),
+      (dir) => {
+        const res = checkGuard45(dir, {
+          im_approval_peerrelay_teambot_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "im-approval:supervisor-owner-check-and-no-403-wipe",
+        ]);
+      },
+    );
+
+    // Wiping runner.pendingCard BEFORE `if (submitOutcome === "forbidden")` in reaction hook must fail
+    runInWave3Sandbox(
+      makeCleanGuard45Fixtures({
+        [SUPERVISOR_REL]: delegatedSupervisor,
+        [PENDING_REPLY_REL]: hardenedPendingReply,
+        [REACTION_REL]: hardenedReaction.replace(
+          'if (submitOutcome === "forbidden") {\n      return { handled: true, patchPersisted: false, outcome: "forbidden" };\n    }\n    runner.pendingCard = undefined;',
+          'runner.pendingCard = undefined;\n    if (submitOutcome === "forbidden") {\n      return { handled: true, patchPersisted: false, outcome: "forbidden" };\n    }',
+        ),
+      }),
+      (dir) => {
+        const res = checkGuard45(dir, {
+          im_approval_peerrelay_teambot_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "im-approval:supervisor-owner-check-and-no-403-wipe",
+        ]);
+      },
+    );
+  });
 });

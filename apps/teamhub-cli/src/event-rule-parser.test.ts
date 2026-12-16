@@ -21,8 +21,13 @@ describe("event-rule-parser (--on DSL)", () => {
     const samples = [
       'github.pr_opened in=Acme/API,acme/web from=me,Alice except=dependabot[bot] contains="release note"',
       "github.labeled in=oldwinter/linger label='Priority: P0' subject=https://github.com/oldwinter/linger/pull/42",
-      'linear.issue.create in=ENG project="Platform Core" contains=OOM',
+      'linear.issue.create in=ENG project="Platform Core" label=Urgent contains=OOM',
+      'linear.assigned in=ENG project="Platform Core" from=alice',
+      'linear.mentioned in=ENG subject=ENG-123 contains="review"',
+      "linear.issue_moved in=ENG project=core-api label=release",
       'slack.mention in=#ops,C999 from=alice contains="deploy"',
+      'slack.message in=#ops subject=1700000000.000100 from=alice except=bot1 contains="incident"',
+      "slack.reaction in=#ops on=mine",
       'webhook.call webhook_id=wh_opaque_1234567890abcdef subject=deploy/prod contains="failed"',
       'calendar.updated contains="Design Review"',
       "gmail.new_mail from=boss@example.com except=noreply@example.com",
@@ -46,9 +51,9 @@ describe("event-rule-parser (--on DSL)", () => {
       "github.comment label=bug",
       "github.comment project=core",
       "slack.mention on=mine",
-      "slack.message in=#ops",
-      "slack.reaction in=#ops",
-      "slack.reaction on=mine",
+      "slack.message on=mine",
+      "slack.reaction on=other",
+      "slack.channel_topic in=#ops",
       "github.comment webhook_id=wh_123",
       "webhook.call from=alice",
       "gmail.new_mail in=inbox",
@@ -144,6 +149,207 @@ describe("automation create/update --on CLI & rendering", () => {
       },
     });
     expect(updated.warnings).toBeUndefined();
+  });
+
+  it("parses --rrule, external --results-to channel:/linear:, and renders redacted webhook_provisioning", async () => {
+    const rruleCreated = await normalize([
+      "automation",
+      "create",
+      "--name",
+      "Monthly First Monday",
+      "--content",
+      "Prepare monthly review",
+      "--rrule",
+      "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+      "--timezone",
+      "America/New_York",
+      "--results-to",
+      "channel:ext_chan_ops_1",
+      "--precheck",
+      "test -f .ready",
+    ]);
+    expect(rruleCreated.body.input).toMatchObject({
+      name: "Monthly First Monday",
+      instruction: "Prepare monthly review",
+      schedule: {
+        kind: "rrule",
+        rrule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+        timezone: "America/New_York",
+      },
+      results_to_mode: "external_channel",
+      results_to_target: "ext_chan_ops_1",
+      precheck_command: "test -f .ready",
+    });
+
+    const linearDelivery = await normalize([
+      "automation",
+      "update",
+      "routine_1",
+      "--results-to",
+      "linear:eng-42",
+    ]);
+    expect(linearDelivery.body.input).toMatchObject({
+      routine_id: "routine_1",
+      results_to_mode: "linear_issue",
+      results_to_target: "ENG-42",
+    });
+
+    const backToLocal = await normalize([
+      "automation",
+      "update",
+      "routine_1",
+      "--results-to",
+      "room",
+    ]);
+    expect(backToLocal.body.input).toMatchObject({
+      routine_id: "routine_1",
+      results_to_mode: "room",
+      results_to_target: null,
+    });
+
+    await expect(
+      normalize([
+        "automation",
+        "create",
+        "--name",
+        "Bad Mix",
+        "--content",
+        "Test",
+        "--rrule",
+        "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+        "--daily",
+        "09:00",
+      ]),
+    ).rejects.toThrow();
+
+    await expect(
+      normalize([
+        "automation",
+        "create",
+        "--name",
+        "Bad Target",
+        "--content",
+        "Test",
+        "--in",
+        "30m",
+        "--results-to",
+        "linear:not-an-issue",
+      ]),
+    ).rejects.toThrow();
+
+    const rendered = renderBusinessResult("automation create", {
+      routine: {
+        id: "routine_1",
+        name: "Monthly Review",
+        enabled: true,
+        schedule: {
+          kind: "rrule",
+          rrule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+          timezone: "America/New_York",
+        },
+        results_to_mode: "external_channel",
+        results_to_target: "ext_chan_ops_1",
+        webhook_provisioning: [
+          {
+            provider: "github",
+            target: "acme/linger",
+            status: "active",
+            hint: "Managed GitHub OAuth webhook registered for acme/linger.",
+          },
+        ],
+        instruction: "Prepare monthly review",
+      },
+    });
+    expect(rendered).toContain(
+      "rrule FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0 (America/New_York)",
+    );
+    expect(rendered).toContain("Results to: external_channel (ext_chan_ops_1)");
+    expect(rendered).toContain(
+      "Webhook provisioning: github acme/linger -> active",
+    );
+
+    // P2-8: Secret-shaped targets and hints are redacted in rendered output.
+    const redactedRender = renderBusinessResult("automation show", {
+      routine: {
+        id: "routine_2",
+        name: "Secret Guard",
+        enabled: true,
+        schedule: {
+          kind: "rrule",
+          rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+          timezone: "UTC",
+        },
+        results_to_mode: "external_channel",
+        results_to_target: "xoxb-1234567890-secretval",
+        webhook_provisioning: [
+          {
+            provider: "github",
+            target: "acme/linger",
+            status: "manual_required",
+            hint: "Fallback wh_0123456789abcdef /hooks/v1/secret/path",
+          },
+        ],
+        instruction: "Check status",
+      },
+    });
+    expect(redactedRender).not.toContain("xoxb-1234567890-secretval");
+    expect(redactedRender).not.toContain("wh_0123456789abcdef");
+    expect(redactedRender).not.toContain("/hooks/v1/secret/path");
+
+    // P2-9: CLI --results-to Linear issue key validation matches Go syntax strictly.
+    const scopedLinear = await normalize([
+      "automation",
+      "update",
+      "routine_1",
+      "--results-to",
+      "linear:org_alpha:eng-77",
+    ]);
+    expect(scopedLinear.body.input).toMatchObject({
+      routine_id: "routine_1",
+      results_to_mode: "linear_issue",
+      results_to_target: "org_alpha:ENG-77",
+    });
+
+    const urlLinear = await normalize([
+      "automation",
+      "update",
+      "routine_1",
+      "--results-to",
+      "linear:https://linear.app/acme/issue/eng-88/fix-bug",
+    ]);
+    expect(urlLinear.body.input).toMatchObject({
+      routine_id: "routine_1",
+      results_to_mode: "linear_issue",
+      results_to_target: "ENG-88",
+    });
+
+    for (const [badTarget, secretFragment] of [
+      ["linear:TEAM_BAD-1", "TEAM_BAD-1"],
+      ["linear:ABCDEFGHIJKLMNOPQ-1", "ABCDEFGHIJKLMNOPQ-1"],
+      ["linear:ENG-0", "ENG-0"],
+      ["channel:xoxb-1234567890-secret", "xoxb-1234567890"],
+      ["channel:foo/bar", "foo/bar"],
+      ["linear:lin_api_secret_token_987654", "lin_api_secret"],
+      ["linear:ws1:lin_api_secret_token_987654", "lin_api_secret"],
+      ["https://hooks.slack.com/services/T1/B2/SECRETTOKEN", "hooks.slack.com"],
+    ] as const) {
+      let caught: unknown;
+      try {
+        await normalize([
+          "automation",
+          "update",
+          "routine_1",
+          "--results-to",
+          badTarget,
+        ]);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeDefined();
+      const rendered = JSON.stringify(caught);
+      expect(rendered).toContain("[redacted]");
+      expect(rendered).not.toContain(secretFragment);
+    }
   });
 
   it("accepts 512 emoji in contains through Zod validation and rejects 513 emoji", async () => {

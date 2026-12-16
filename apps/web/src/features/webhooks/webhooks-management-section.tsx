@@ -1,3 +1,4 @@
+import "@/app/library-surface.css";
 import {
   Activity01Icon,
   Add01Icon,
@@ -97,7 +98,10 @@ export function WebhooksManagementSection({
     staleTime: 60_000,
   });
   const fallbackTenants = Array.isArray(tenantsQuery.data?.items)
-    ? tenantsQuery.data.items
+    ? tenantsQuery.data.items.filter(
+        (tenant): tenant is NonNullable<typeof tenant> =>
+          Boolean(tenant) && typeof tenant === "object",
+      )
     : [];
   const tenantId = routeTenantId ?? fallbackTenants[0]?.id ?? "";
 
@@ -133,24 +137,38 @@ export function WebhooksManagementSection({
 
   const rooms = useMemo<readonly WebhookRoomOption[]>(
     () =>
-      (Array.isArray(roomsQuery.data?.items) ? roomsQuery.data.items : []).map(
-        (room) => ({
+      (Array.isArray(roomsQuery.data?.items) ? roomsQuery.data.items : [])
+        .filter(
+          (room): room is NonNullable<typeof room> =>
+            Boolean(room) &&
+            typeof room === "object" &&
+            typeof room.id === "string",
+        )
+        .map((room) => ({
           id: room.id,
-          name: room.name,
-        }),
-      ),
+          name: typeof room.name === "string" ? room.name : room.id,
+        })),
     [roomsQuery.data?.items],
   );
 
   const agents = useMemo<readonly WebhookAgentOption[]>(
     () =>
-      (Array.isArray(agentsQuery.data?.items)
-        ? agentsQuery.data.items
-        : []
-      ).map((agent) => ({
-        displayName: agent.actor.display_name,
-        id: agent.actor.id,
-      })),
+      (Array.isArray(agentsQuery.data?.items) ? agentsQuery.data.items : [])
+        .filter(
+          (agent): agent is NonNullable<typeof agent> =>
+            Boolean(agent) &&
+            typeof agent === "object" &&
+            Boolean(agent.actor) &&
+            typeof agent.actor === "object" &&
+            typeof agent.actor.id === "string",
+        )
+        .map((agent) => ({
+          displayName:
+            typeof agent.actor.display_name === "string"
+              ? agent.actor.display_name
+              : agent.actor.id,
+          id: agent.actor.id,
+        })),
     [agentsQuery.data?.items],
   );
 
@@ -231,7 +249,10 @@ export function WebhooksManagementSection({
       webhooksQueryKey(tenantId),
       (current) => {
         const existingItems = Array.isArray(current?.items)
-          ? current.items
+          ? current.items.filter(
+              (item): item is WebhookEndpoint =>
+                Boolean(item) && typeof item === "object",
+            )
           : [];
         const exists = existingItems.some((item) => item.id === updated.id);
         return {
@@ -349,7 +370,10 @@ export function WebhooksManagementSection({
         webhooksQueryKey(tenantId),
         (current) => {
           const existingItems = Array.isArray(current?.items)
-            ? current.items
+            ? current.items.filter(
+                (item): item is WebhookEndpoint =>
+                  Boolean(item) && typeof item === "object",
+              )
             : [];
           return {
             items: existingItems.filter((item) => item.id !== deletedId),
@@ -420,9 +444,18 @@ export function WebhooksManagementSection({
     }
   }
 
-  const allEndpoints = Array.isArray(webhooksQuery.data?.items)
-    ? webhooksQuery.data.items
-    : EMPTY_WEBHOOK_ENDPOINTS;
+  const allEndpoints = useMemo(
+    () =>
+      Array.isArray(webhooksQuery.data?.items)
+        ? webhooksQuery.data.items.filter(
+            (endpoint): endpoint is WebhookEndpoint =>
+              Boolean(endpoint) &&
+              typeof endpoint === "object" &&
+              typeof endpoint.id === "string",
+          )
+        : EMPTY_WEBHOOK_ENDPOINTS,
+    [webhooksQuery.data?.items],
+  );
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const visibleEndpoints = useMemo(
     () =>
@@ -436,9 +469,15 @@ export function WebhooksManagementSection({
           ? (agentNameById.get(endpoint.target_agent_id) ?? "")
           : "";
         return (
-          endpoint.name.toLowerCase().includes(normalizedSearch) ||
-          endpoint.adapter.toLowerCase().includes(normalizedSearch) ||
-          endpoint.ingest_path.toLowerCase().includes(normalizedSearch) ||
+          (typeof endpoint.name === "string"
+            ? endpoint.name.toLowerCase().includes(normalizedSearch)
+            : false) ||
+          (typeof endpoint.adapter === "string"
+            ? endpoint.adapter.toLowerCase().includes(normalizedSearch)
+            : false) ||
+          (typeof endpoint.ingest_path === "string"
+            ? endpoint.ingest_path.toLowerCase().includes(normalizedSearch)
+            : false) ||
           roomName.toLowerCase().includes(normalizedSearch) ||
           agentName.toLowerCase().includes(normalizedSearch)
         );
@@ -734,10 +773,15 @@ export function WebhooksManagementSection({
             const callbackUrl = buildWebhookCallbackUrl(endpoint.ingest_path);
             const urlCopyKey = `url:${endpoint.id}`;
             const whereRules = Array.isArray(endpoint.filters?.where)
-              ? endpoint.filters.where
+              ? endpoint.filters.where.filter(
+                  (rule): rule is NonNullable<typeof rule> =>
+                    Boolean(rule) && typeof rule === "object",
+                )
               : [];
             const pickFields = Array.isArray(endpoint.filters?.pick)
-              ? endpoint.filters.pick
+              ? endpoint.filters.pick.filter(
+                  (field): field is string => typeof field === "string",
+                )
               : [];
             const subjectFrom = endpoint.filters?.subject_from;
             const containsFilter = endpoint.filters?.contains;

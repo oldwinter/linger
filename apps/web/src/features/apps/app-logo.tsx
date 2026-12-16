@@ -9,7 +9,7 @@ import {
   BuiltinConnectorIcon,
   resolveBuiltinConnectorKey,
 } from "./builtin-connector-icons";
-import { connectorMessages as m } from "./connectors.messages";
+import { appLogoMessages as m } from "./app-logo.messages";
 
 const SIZES = {
   md: { icon: 20, image: "size-6", text: "text-xs" },

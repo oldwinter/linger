@@ -430,10 +430,11 @@ func (a *App) readHerdrCoreTerminal(c *gin.Context) {
 		}
 		lines = *params.Lines
 	}
-	result, ok := a.callOwnerHerdrCore(c, "read", map[string]any{
-		"address": strings.TrimSpace(params.Address),
-		"lines":   lines,
-	}, 0)
+	args := map[string]any{"address": strings.TrimSpace(params.Address), "lines": lines}
+	if params.ConversationFor != nil && *params.ConversationFor > 0 {
+		args["conversation_for"] = *params.ConversationFor
+	}
+	result, ok := a.callOwnerHerdrCore(c, "read", args, 0)
 	if !ok {
 		return
 	}
@@ -511,9 +512,15 @@ func buildHerdrCoreSendArgs(request httpapi.HerdrCoreTerminalSendRequest) (map[s
 		}
 		// herdr-core v0.1.21 terminal.send accepts only "idle" and "working" in
 		// its own "if" parameter; passing "blocked" here routes to the Daemon,
-		// which performs terminal.get CAS (live + blocked + optional turn) and
+		// which checks the live prompt via terminal.get and
 		// invokes terminal.send with force=true and no "if" field.
 		args["if"] = string(*request.If)
+	}
+	if request.Blocked != nil {
+		if request.If == nil || *request.If != httpapi.HerdrCoreTerminalSendRequestIfBlocked {
+			return nil, 0, "blocked guard requires if=blocked"
+		}
+		args["blocked"] = request.Blocked
 	}
 	if request.Turn != nil {
 		if *request.Turn < 0 {
@@ -564,10 +571,11 @@ func (a *App) sendHerdrCoreTerminalKeys(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "address and 1 to 128 keys are required")
 		return
 	}
-	result, ok := a.callOwnerHerdrCore(c, "keys", map[string]any{
-		"address": strings.TrimSpace(request.Address),
-		"keys":    request.Keys,
-	}, 0)
+	args := map[string]any{"address": strings.TrimSpace(request.Address), "keys": request.Keys}
+	if request.Blocked != nil {
+		args["blocked"] = request.Blocked
+	}
+	result, ok := a.callOwnerHerdrCore(c, "keys", args, 0)
 	if !ok {
 		return
 	}

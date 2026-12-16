@@ -1,0 +1,216 @@
+import { setImmediate as flush } from "node:timers/promises";
+
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+
+import { createDesktopDeferredUpgradeCoordinator } from "./deferred-upgrade-wiring.js";
+import { EventBus } from "./modules.js";
+import { stubModule, tempDirectory, testHost } from "./test-support.js";
+import { WindowManagerModule } from "./window-manager.js";
+
+vi.mock("electron", async () => {
+  const { EventEmitter } = await import("node:events");
+  return {
+    BaseWindow: class extends EventEmitter {
+      contentView = { addChildView: vi.fn() };
+      getContentBounds = () => ({ width: 800, height: 600 });
+      isDestroyed = () => false;
+      isMaximized = () => false;
+      destroy = vi.fn();
+    },
+    WebContentsView: class {
+      url = "";
+      setBackgroundColor = vi.fn();
+      setBounds = vi.fn();
+      webContents = Object.assign(new EventEmitter(), {
+        close: vi.fn(),
+        setWindowOpenHandler: vi.fn(),
+        isDestroyed: () => false,
+        getURL: () => this.url,
+        loadURL: vi.fn(async (url: string) => {
+          this.url = url;
+        }),
+        reloadIgnoringCache: vi.fn(),
+        invalidate: vi.fn(),
+        session: { clearCache: vi.fn(async () => {}) },
+      });
+    },
+    nativeImage: { createFromBuffer: vi.fn() },
+    nativeTheme: undefined,
+    screen: undefined,
+    protocol: { handle: vi.fn(), unhandle: vi.fn() },
+    ipcMain: {
+      handle: vi.fn(),
+      on: vi.fn(),
+      removeHandler: vi.fn(),
+      removeListener: vi.fn(),
+    },
+    session: {
+      defaultSession: {
+        setPermissionRequestHandler: vi.fn(),
+        setPermissionCheckHandler: vi.fn(),
+        webRequest: { onBeforeRequest: vi.fn(), onHeadersReceived: vi.fn() },
+      },
+    },
+  };
+});
+
+vi.mock("../../resources/icon.png", () => ({ default: new Uint8Array() }));
+vi.mock("./shell-font.js", () => ({ shellGeistFontResponse: vi.fn() }));
+vi.mock("../shell/offline.html", () => ({ default: "" }));
+vi.mock("../shell/titlebar.html", () => ({ default: "" }));
+vi.mock("../shell/messages.html", () => ({ default: "" }));
+
+const origin = "http://localhost:3000";
+
+async function setup(target = origin) {
+  const windows = new WindowManagerModule({
+    preload: "/preload.cjs",
+    shellPreload: "/shell.cjs",
+    background: true,
+  });
+  const bus = new EventBus();
+  const moved = vi.fn();
+  bus.on("server.moved", moved);
+  const apply = vi.fn(async () => {
+    windows.showUpdating();
+    windows.setServer(target, origin, { reason: "resume_revived" });
+    // Let setServer's queued navigation fire before daemon and seed finish.
+    await flush();
+  });
+  const rotate = vi.fn(async () => {});
+  const commit = vi.fn(async () => undefined);
+  const daemon = {
+    ...stubModule("ComputerDaemon"),
+    running: () => 0,
+    modelInvokes: () => 0,
+    pendingBinaryRotation: () => false,
+    enterUpdateDrain: vi.fn(),
+    exitUpdateDrain: vi.fn(),
+    rotateToExpectedBinaryNow: rotate,
+    activeRuntimePaths: () => ({}),
+    currentExecutablePath: () => undefined,
+  };
+  const coordinator = createDesktopDeferredUpgradeCoordinator({
+    windows,
+    localServer: { home: tempDirectory(), applyDeferredSourceUpgrade: apply },
+    daemon,
+    bundleStore: { commitDeferredSeed: commit },
+    updater: { requestDeferredCleanup: vi.fn() },
+    stagedRuntime: {
+      daemonPath: "",
+      computerToolsDir: "",
+      teamhubCliDir: "",
+      installBundleRoots: [],
+    },
+  });
+  const host = testHost(
+    [
+      stubModule("Config"),
+      stubModule("Language"),
+      windows,
+      daemon,
+      coordinator,
+    ],
+    { serverUrl: origin, computerId: "computer-1" },
+    bus,
+  );
+  onTestFinished(() => host.stop("quit"));
+  await host.start();
+  windows.preloadAuthenticated(origin);
+  const contents = windows.webContents()!;
+  contents.emit("did-finish-load");
+  vi.mocked(contents.loadURL).mockClear();
+  return { windows, contents, coordinator, apply, rotate, commit, moved };
+}
+
+describe("deferred upgrade main window navigation", () => {
+  it("reloads the background view once, only after backend, daemon and seed switch", async () => {
+    const { coordinator, contents, apply, rotate, commit } = await setup();
+    for (const component of ["backend", "daemon", "seed"] as const) {
+      coordinator.registerPending({ component });
+    }
+    expect(await coordinator.forceSwitchNow()).toBe(true);
+    await flush();
+    expect(apply).toHaveBeenCalledBefore(rotate);
+    expect(rotate).toHaveBeenCalledBefore(commit);
+    expect(commit).toHaveBeenCalledBefore(
+      vi.mocked(contents.reloadIgnoringCache),
+    );
+    expect(contents.loadURL).not.toHaveBeenCalled();
+    expect(contents.reloadIgnoringCache).toHaveBeenCalledOnce();
+    expect(contents.invalidate).not.toHaveBeenCalled();
+    contents.emit("did-finish-load");
+    expect(contents.invalidate).toHaveBeenCalledOnce();
+  });
+
+  it("follows a moved backend once without reloading the old port", async () => {
+    const target = "http://localhost:3001";
+    const { coordinator, contents, moved, rotate } = await setup(target);
+    coordinator.registerPending({ component: "backend" });
+    coordinator.registerPending({ component: "daemon" });
+    expect(await coordinator.forceSwitchNow()).toBe(true);
+    await flush();
+    expect(moved).toHaveBeenCalledWith(origin, target);
+    expect(rotate).toHaveBeenCalledBefore(
+      vi.mocked(contents.session.clearCache),
+    );
+    expect(contents.session.clearCache).toHaveBeenCalledBefore(
+      vi.mocked(contents.loadURL),
+    );
+    expect(contents.loadURL).toHaveBeenCalledExactlyOnceWith(target);
+    expect(contents.reloadIgnoringCache).not.toHaveBeenCalled();
+  });
+
+  it("leaves the page alone for daemon-only upgrades", async () => {
+    const { coordinator, contents, rotate, apply } = await setup();
+    coordinator.registerPending({ component: "daemon" });
+    expect(await coordinator.forceSwitchNow()).toBe(true);
+    expect(rotate).toHaveBeenCalledOnce();
+    expect(apply).not.toHaveBeenCalled();
+    expect(contents.loadURL).not.toHaveBeenCalled();
+    expect(contents.reloadIgnoringCache).not.toHaveBeenCalled();
+  });
+
+  it("leaves ordinary revive navigation intact after a failed switch", async () => {
+    const { coordinator, contents, windows, apply } = await setup();
+    apply.mockRejectedValueOnce(new Error("upgrade failed"));
+    coordinator.registerPending({ component: "backend" });
+    expect(await coordinator.forceSwitchNow()).toBe(false);
+    expect(contents.reloadIgnoringCache).not.toHaveBeenCalled();
+    windows.setServer(origin, origin, { reason: "resume_revived" });
+    await flush();
+    expect(contents.loadURL).toHaveBeenCalledExactlyOnceWith(origin);
+  });
+
+  it("waits for a successful seed retry even if the backend is already ready", async () => {
+    const { coordinator, contents, windows, apply, commit } = await setup();
+    coordinator.registerPending({ component: "backend" });
+    coordinator.registerPending({ component: "seed" });
+    commit.mockRejectedValueOnce(new Error("seed failed"));
+    expect(await coordinator.forceSwitchNow()).toBe(false);
+    expect(contents.loadURL).not.toHaveBeenCalled();
+    expect(contents.reloadIgnoringCache).not.toHaveBeenCalled();
+
+    apply.mockImplementationOnce(async () => {
+      windows.setServer(origin, origin, { reason: "resume_ready" });
+    });
+    expect(await coordinator.forceSwitchNow()).toBe(true);
+    await flush();
+    expect(contents.loadURL).not.toHaveBeenCalled();
+    expect(contents.reloadIgnoringCache).toHaveBeenCalledOnce();
+  });
+
+  it("does not reload a different server selected during the switch", async () => {
+    const { coordinator, contents, windows, rotate } = await setup();
+    coordinator.registerPending({ component: "backend" });
+    coordinator.registerPending({ component: "daemon" });
+    const other = "https://other.example.com";
+    rotate.mockImplementationOnce(async () => {
+      windows.setServer(other);
+      await flush();
+    });
+    expect(await coordinator.forceSwitchNow()).toBe(true);
+    expect(contents.loadURL).toHaveBeenCalledExactlyOnceWith(other);
+    expect(contents.reloadIgnoringCache).not.toHaveBeenCalled();
+  });
+});

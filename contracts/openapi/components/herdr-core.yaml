@@ -89,6 +89,9 @@ components:
         cwd:
           type: string
           maxLength: 4096
+        coding_assistant:
+          type: boolean
+          description: Whether this terminal reports a supported coding assistant, without forwarding process arguments.
         foreground_cwd:
           type: string
           maxLength: 4096
@@ -266,6 +269,48 @@ components:
         why:
           type: string
           maxLength: 500
+        conversation:
+          $ref: "#/components/schemas/HerdrCoreConversation"
+    HerdrCoreConversation:
+      type: object
+      additionalProperties: false
+      required: [agent, entries]
+      properties:
+        agent:
+          type: string
+          enum: [claude, codex, pi]
+          x-enum-varnames:
+            - HerdrCoreConversationAgentClaude
+            - HerdrCoreConversationAgentCodex
+            - HerdrCoreConversationAgentPi
+        entries:
+          type: array
+          maxItems: 80
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, kind, text]
+            properties:
+              id:
+                type: string
+              kind:
+                type: string
+                enum: [user, assistant, tool, diff, code]
+                x-enum-varnames:
+                  - HerdrCoreConversationUser
+                  - HerdrCoreConversationAssistant
+                  - HerdrCoreConversationTool
+                  - HerdrCoreConversationDiff
+                  - HerdrCoreConversationCode
+              text:
+                type: string
+              name:
+                type: string
+              result:
+                type: string
+              truncated:
+                type: boolean
+                description: Only the tail of the text or tool output is shown.
     HerdrCoreCreateTerminalRequest:
       type: object
       additionalProperties: false
@@ -312,6 +357,24 @@ components:
           description: Initial PTY size, such as COLSxROWS string (for example 120x36) or {cols, rows}.
         worktree:
           $ref: "#/components/schemas/HerdrCoreWorktreeCreateSpec"
+    HerdrCoreBlockedPrompt:
+      type: object
+      description: Verify this exact live blocked prompt immediately before sending input.
+      additionalProperties: false
+      required: [created_ms, turn, status_ms]
+      properties:
+        created_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        turn:
+          type: integer
+          format: int64
+          minimum: 0
+        status_ms:
+          type: integer
+          format: int64
+          minimum: 0
     HerdrCoreTerminalSendRequest:
       type: object
       additionalProperties: false
@@ -339,6 +402,8 @@ components:
           format: int64
           minimum: 0
           description: Optional expected terminal turn checked by the Daemon when if="blocked".
+        blocked:
+          $ref: "#/components/schemas/HerdrCoreBlockedPrompt"
         force:
           type: boolean
         wait:
@@ -378,6 +443,8 @@ components:
             type: string
             minLength: 1
             maxLength: 64
+        blocked:
+          $ref: "#/components/schemas/HerdrCoreBlockedPrompt"
     HerdrCoreTerminalKeysResponse:
       type: object
       additionalProperties: false

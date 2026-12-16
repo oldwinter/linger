@@ -1484,6 +1484,7 @@ type ExternalChannelBinding struct {
 	CreatedByActorID       string             `json:"created_by_actor_id"`
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+	Revision               int64              `json:"revision"`
 }
 
 type ExternalChannelInboundDedupe struct {
@@ -1947,6 +1948,54 @@ type MailCanvasDelivery struct {
 	MessageID    string             `json:"message_id"`
 	ErrorMessage string             `json:"error_message"`
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ManagedOauthWebhook struct {
+	ID                   string             `json:"id"`
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	ExternalConnectionID string             `json:"external_connection_id"`
+	ConnectionRevision   int64              `json:"connection_revision"`
+	WebhookEndpointID    string             `json:"webhook_endpoint_id"`
+	Provider             string             `json:"provider"`
+	TargetScope          string             `json:"target_scope"`
+	RemoteWebhookID      string             `json:"remote_webhook_id"`
+	Status               string             `json:"status"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ManagedOauthWebhookCleanup struct {
+	ID                   string             `json:"id"`
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	ExternalConnectionID pgtype.Text        `json:"external_connection_id"`
+	UpstreamConnectionID string             `json:"upstream_connection_id"`
+	Provider             string             `json:"provider"`
+	TargetScope          string             `json:"target_scope"`
+	RemoteWebhookID      string             `json:"remote_webhook_id"`
+	Status               string             `json:"status"`
+	Attempts             int32              `json:"attempts"`
+	LastErrorCode        string             `json:"last_error_code"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ManagedOauthWebhookProvision struct {
+	ID                   string             `json:"id"`
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	ExternalConnectionID string             `json:"external_connection_id"`
+	ConnectionRevision   int64              `json:"connection_revision"`
+	UpstreamConnectionID string             `json:"upstream_connection_id"`
+	WebhookEndpointID    string             `json:"webhook_endpoint_id"`
+	Provider             string             `json:"provider"`
+	TargetScope          string             `json:"target_scope"`
+	CallbackUrl          string             `json:"callback_url"`
+	Status               string             `json:"status"`
+	CreatedAt            pgtype.Timestamptz `json:"created_at"`
+	ExpiresAt            pgtype.Timestamptz `json:"expires_at"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
 }
 
 type MemoryIndexChunk struct {
@@ -2897,6 +2946,12 @@ type RoomReminder struct {
 	LastQuietRunAt              pgtype.Timestamptz `json:"last_quiet_run_at"`
 	EventUpgradeDismissedAt     pgtype.Timestamptz `json:"event_upgrade_dismissed_at"`
 	EventUpgradeRollbackCadence []byte             `json:"event_upgrade_rollback_cadence"`
+	Rrule                       pgtype.Text        `json:"rrule"`
+	RruleDtstart                pgtype.Timestamptz `json:"rrule_dtstart"`
+	RruleFireCount              int32              `json:"rrule_fire_count"`
+	ResultsToTarget             pgtype.Text        `json:"results_to_target"`
+	ResultsToOwnerActorID       pgtype.Text        `json:"results_to_owner_actor_id"`
+	ResultsToBindingSnapshot    []byte             `json:"results_to_binding_snapshot"`
 }
 
 type RoomRoutineListener struct {
@@ -2939,26 +2994,56 @@ type RoutineEventListenerReceipt struct {
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 }
 
+type RoutineExternalDelivery struct {
+	ID                string             `json:"id"`
+	TenantID          string             `json:"tenant_id"`
+	RoutineID         string             `json:"routine_id"`
+	RoutineRunID      string             `json:"routine_run_id"`
+	OwnerActorID      string             `json:"owner_actor_id"`
+	DeliveryMode      string             `json:"delivery_mode"`
+	TargetRef         string             `json:"target_ref"`
+	Provider          string             `json:"provider"`
+	WorkspaceID       string             `json:"workspace_id"`
+	ExternalChannelID string             `json:"external_channel_id"`
+	ExternalMessageID string             `json:"external_message_id"`
+	BotActorID        string             `json:"bot_actor_id"`
+	BindingSnapshot   []byte             `json:"binding_snapshot"`
+	IdempotencyKey    string             `json:"idempotency_key"`
+	DispatchAttempts  int32              `json:"dispatch_attempts"`
+	DispatchedAt      pgtype.Timestamptz `json:"dispatched_at"`
+	Status            string             `json:"status"`
+	ErrorDetail       string             `json:"error_detail"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
 type RoutineRun struct {
-	ID                      string             `json:"id"`
-	TenantID                string             `json:"tenant_id"`
-	RoomID                  string             `json:"room_id"`
-	RoutineID               string             `json:"routine_id"`
-	TriggerKind             string             `json:"trigger_kind"`
-	Status                  string             `json:"status"`
-	StartedAt               pgtype.Timestamptz `json:"started_at"`
-	FinishedAt              pgtype.Timestamptz `json:"finished_at"`
-	CancellationRequestedAt pgtype.Timestamptz `json:"cancellation_requested_at"`
-	Summary                 string             `json:"summary"`
-	ErrorMessage            string             `json:"error_message"`
-	TriggerPayloadSummary   string             `json:"trigger_payload_summary"`
-	RunSessionID            pgtype.Text        `json:"run_session_id"`
-	MessageID               pgtype.Text        `json:"message_id"`
-	CreatedAt               pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
-	FoldedEventCount        int32              `json:"folded_event_count"`
-	FoldKey                 pgtype.Text        `json:"fold_key"`
-	RoutineRevision         pgtype.Int8        `json:"routine_revision"`
+	ID                       string             `json:"id"`
+	TenantID                 string             `json:"tenant_id"`
+	RoomID                   string             `json:"room_id"`
+	RoutineID                string             `json:"routine_id"`
+	TriggerKind              string             `json:"trigger_kind"`
+	Status                   string             `json:"status"`
+	StartedAt                pgtype.Timestamptz `json:"started_at"`
+	FinishedAt               pgtype.Timestamptz `json:"finished_at"`
+	CancellationRequestedAt  pgtype.Timestamptz `json:"cancellation_requested_at"`
+	Summary                  string             `json:"summary"`
+	ErrorMessage             string             `json:"error_message"`
+	TriggerPayloadSummary    string             `json:"trigger_payload_summary"`
+	RunSessionID             pgtype.Text        `json:"run_session_id"`
+	MessageID                pgtype.Text        `json:"message_id"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+	FoldedEventCount         int32              `json:"folded_event_count"`
+	FoldKey                  pgtype.Text        `json:"fold_key"`
+	RoutineRevision          pgtype.Int8        `json:"routine_revision"`
+	ResultsToMode            pgtype.Text        `json:"results_to_mode"`
+	ResultsToTarget          pgtype.Text        `json:"results_to_target"`
+	ResultsToOwnerActorID    pgtype.Text        `json:"results_to_owner_actor_id"`
+	ResultsToBindingSnapshot []byte             `json:"results_to_binding_snapshot"`
+	ExternalDeliveryStatus   pgtype.Text        `json:"external_delivery_status"`
+	ExternalDeliveryDetail   string             `json:"external_delivery_detail"`
+	WebhookEndpointID        pgtype.Text        `json:"webhook_endpoint_id"`
 }
 
 type RoutineRunMessage struct {
@@ -3680,6 +3765,7 @@ type WebhookEndpoint struct {
 	CreatedByActorID string             `json:"created_by_actor_id"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	Managed          bool               `json:"managed"`
 }
 
 type WikiCurrentSource struct {

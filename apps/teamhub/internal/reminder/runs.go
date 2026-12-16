@@ -46,6 +46,7 @@ type routineRunInsert struct {
 	RunSessionID          string
 	MessageID             string
 	FoldKey               string
+	WebhookEndpointID     string
 }
 
 func validateWorkItemForAuthorityTx(
@@ -103,22 +104,46 @@ func recordRoutineRunTx(ctx context.Context, queries *store.Queries, in routineR
 	if startedAt.IsZero() {
 		startedAt = time.Now().UTC()
 	}
+	resultsToMode := strings.TrimSpace(in.Record.ResultsToMode)
+	if resultsToMode == "" {
+		resultsToMode = ResultsToRoom
+	}
+	var resultsToTarget pgtype.Text
+	var resultsToOwner pgtype.Text
+	var resultsToBindingSnapshot []byte
+	if IsExternalResultsToMode(resultsToMode) &&
+		in.Record.ResultsToTarget.Valid &&
+		in.Record.ResultsToOwnerActorID.Valid &&
+		len(in.Record.ResultsToBindingSnapshot) > 0 {
+		resultsToTarget = in.Record.ResultsToTarget
+		resultsToOwner = in.Record.ResultsToOwnerActorID
+		resultsToBindingSnapshot = in.Record.ResultsToBindingSnapshot
+	} else if IsExternalResultsToMode(resultsToMode) {
+		// Defensive fallback if an external routine record lacks a complete
+		// snapshot (for example in legacy test fixtures): keep Run local.
+		resultsToMode = ResultsToRoom
+	}
 	return queries.InsertRoutineRun(ctx, store.InsertRoutineRunParams{
-		ID:                    ids.New("rrun"),
-		TenantID:              in.Record.TenantID,
-		RoomID:                in.Record.RoomID,
-		RoutineID:             in.Record.ID,
-		TriggerKind:           in.TriggerKind,
-		Status:                in.Status,
-		StartedAt:             requiredTimestamptz(startedAt),
-		FinishedAt:            optionalTimestamptz(in.FinishedAt),
-		Summary:               truncateRunText(redactRunTextSecrets(in.Summary), maxRunSummaryRunes),
-		ErrorMessage:          SanitizeRunText(in.ErrorMessage, maxRunErrorRunes),
-		TriggerPayloadSummary: SanitizeTriggerPayloadSummary(in.TriggerPayloadSummary),
-		RunSessionID:          optionalNonEmptyText(in.RunSessionID),
-		MessageID:             optionalNonEmptyText(in.MessageID),
-		FoldKey:               optionalNonEmptyText(in.FoldKey),
-		RoutineRevision:       pgtype.Int8{Int64: in.Record.Revision, Valid: in.Record.Revision > 0},
+		ID:                       ids.New("rrun"),
+		TenantID:                 in.Record.TenantID,
+		RoomID:                   in.Record.RoomID,
+		RoutineID:                in.Record.ID,
+		TriggerKind:              in.TriggerKind,
+		Status:                   in.Status,
+		StartedAt:                requiredTimestamptz(startedAt),
+		FinishedAt:               optionalTimestamptz(in.FinishedAt),
+		Summary:                  truncateRunText(redactRunTextSecrets(in.Summary), maxRunSummaryRunes),
+		ErrorMessage:             SanitizeRunText(in.ErrorMessage, maxRunErrorRunes),
+		TriggerPayloadSummary:    SanitizeTriggerPayloadSummary(in.TriggerPayloadSummary),
+		RunSessionID:             optionalNonEmptyText(in.RunSessionID),
+		MessageID:                optionalNonEmptyText(in.MessageID),
+		FoldKey:                  optionalNonEmptyText(in.FoldKey),
+		RoutineRevision:          pgtype.Int8{Int64: in.Record.Revision, Valid: in.Record.Revision > 0},
+		ResultsToMode:            resultsToMode,
+		ResultsToTarget:          resultsToTarget,
+		ResultsToOwnerActorID:    resultsToOwner,
+		ResultsToBindingSnapshot: resultsToBindingSnapshot,
+		WebhookEndpointID:        optionalNonEmptyText(in.WebhookEndpointID),
 	})
 }
 

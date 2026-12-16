@@ -614,7 +614,13 @@ export function EvolutionAtlasPage() {
     );
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) {
+      if (
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
         return;
       }
 
@@ -641,7 +647,7 @@ export function EvolutionAtlasPage() {
         }
         if (desktopInspectorOpen) {
           event.preventDefault();
-          setDesktopInspectorOpen(false);
+          handleCloseDesktopInspector();
           return;
         }
         if (hasActiveFilters) {
@@ -774,6 +780,7 @@ export function EvolutionAtlasPage() {
   }, [
     desktopInspectorOpen,
     effectiveSelectedId,
+    handleCloseDesktopInspector,
     handleResetFilters,
     handleToggleDesktopInspector,
     handleToggleLineage,

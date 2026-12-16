@@ -112,8 +112,19 @@ export function teamHubTenantsQueryOptions(
   options?: AuthProbeOptions,
 ) {
   return queryOptions({
-    queryFn: () =>
-      teamHubData(runAuthProbe(options, () => client.api.GET("/v0/tenants"))),
+    queryFn: async () => {
+      const tenants = await teamHubData(
+        runAuthProbe(options, () => client.api.GET("/v0/tenants")),
+      );
+      const rawItems = Array.isArray(tenants.items) ? tenants.items : [];
+      const items = rawItems.filter(
+        (tenant): tenant is (typeof rawItems)[number] =>
+          Boolean(tenant) && typeof tenant === "object",
+      );
+      return !Array.isArray(tenants.items) || items.length !== rawItems.length
+        ? { ...tenants, items }
+        : tenants;
+    },
     queryKey: teamHubTenantsQueryKey,
     staleTime: 30_000,
   });
@@ -189,10 +200,16 @@ export function tenantRoomsQueryOptions(
             }),
           ),
         );
-        const items = Array.isArray(rooms.items) ? rooms.items : [];
+        const rawItems = Array.isArray(rooms.items) ? rooms.items : [];
+        const items = rawItems.filter(
+          (room): room is (typeof rawItems)[number] =>
+            Boolean(room) && typeof room === "object",
+        );
         return requireScope(
           items.every((room) => room.tenant_id === tenantId),
-          items === rooms.items ? rooms : { ...rooms, items },
+          !Array.isArray(rooms.items) || items.length !== rawItems.length
+            ? { ...rooms, items }
+            : rooms,
         );
       }),
     queryKey: tenantRoomsQueryKey(tenantId),
@@ -331,13 +348,19 @@ function requireMemberPageScope(
   tenantId: string,
   roomId: string,
 ) {
-  const items = Array.isArray(page.items) ? page.items : [];
+  const rawItems = Array.isArray(page.items) ? page.items : [];
+  const items = rawItems.filter(
+    (member): member is (typeof rawItems)[number] =>
+      Boolean(member) && typeof member === "object",
+  );
   return requireScope(
     items.every(
       (member) =>
         member.room_id === roomId && member.actor?.tenant_id === tenantId,
     ),
-    items === page.items ? page : { ...page, items },
+    !Array.isArray(page.items) || items.length !== rawItems.length
+      ? { ...page, items }
+      : page,
   );
 }
 
@@ -345,14 +368,20 @@ function requireTenantAgentPageScope(
   page: TeamHubTenantAgentPage,
   tenantId: string,
 ) {
-  const items = Array.isArray(page.items) ? page.items : [];
+  const rawItems = Array.isArray(page.items) ? page.items : [];
+  const items = rawItems.filter(
+    (agent): agent is (typeof rawItems)[number] =>
+      Boolean(agent) && typeof agent === "object",
+  );
   return requireScope(
     items.every(
       (agent) =>
         agent.actor?.tenant_id === tenantId &&
         agent.created_by?.tenant_id === tenantId,
     ),
-    items === page.items ? page : { ...page, items },
+    !Array.isArray(page.items) || items.length !== rawItems.length
+      ? { ...page, items }
+      : page,
   );
 }
 

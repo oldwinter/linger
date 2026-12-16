@@ -57,6 +57,10 @@ import { ChatLinkContextMenu } from "./chat-link-context-menu";
 import type { CodeToken } from "./code-block-highlight";
 import { remarkAutolinkCjkBoundary } from "./remark-autolink-cjk-boundary";
 
+const LazyLocalVaultCitationsCard = lazy(
+  () => import("@/features/local-vaults/local-vault-citations-card"),
+);
+
 const InlineMermaidBlock = lazy(async () => ({
   default: (await import("./inline-mermaid-block")).InlineMermaidBlock,
 }));
@@ -121,10 +125,10 @@ interface MessageMarkdownProps {
   readOnlyReferences?: boolean;
   authorKind: "agent" | "human";
   body: string;
-  segments?: TeamHubMessageSegment[];
-  documentReferences?: TeamHubMessageDocumentSegment[];
+  segments?: readonly TeamHubMessageSegment[];
+  documentReferences?: readonly TeamHubMessageDocumentSegment[];
   documentTitles?: Readonly<Record<string, string>>;
-  mentions?: TeamHubActorRef[];
+  mentions?: readonly TeamHubActorRef[];
   mentionTokens?: Readonly<Record<string, string>>;
   onOpenActor?: (actorId: string) => void;
   onOpenDocument?: (document: TeamHubMessageDocumentSegment) => void;
@@ -288,7 +292,13 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
           {renderedMarkdown}
         </ReactMarkdown>
       </MarkdownLinksContext.Provider>
-      {vaultCites ? <div data-lv-cites={vaultCites} /> : null}
+      {vaultCites ? (
+        <div data-lv-cites={vaultCites}>
+          <Suspense fallback={null}>
+            <LazyLocalVaultCitationsCard markdown={vaultCites} />
+          </Suspense>
+        </div>
+      ) : null}
     </div>
   );
 });
@@ -641,8 +651,8 @@ interface SkillToken {
 
 function prepareMentionContent(
   body: string,
-  segments: TeamHubMessageSegment[] | undefined,
-  mentions: TeamHubActorRef[],
+  segments: readonly TeamHubMessageSegment[] | undefined,
+  mentions: readonly TeamHubActorRef[],
   mentionTokens?: Readonly<Record<string, string>>,
 ) {
   const tokens = new Map<string, MentionToken>();

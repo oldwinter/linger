@@ -42,7 +42,7 @@ func (a *App) upsertRoomWatchPrRoutine(c *gin.Context) {
 	if a.writeReminderError(c, "upsert watch-pr Routine", err) {
 		return
 	}
-	writeReminderResultForViewer(c, result, "")
+	a.finishPublicRoutineMutation(c, result, true, false)
 }
 
 func (a *App) stopRoomWatchPrRoutine(c *gin.Context) {
@@ -117,7 +117,7 @@ func (a *App) upsertAgentWatchPrRoutine(c *gin.Context) {
 		if a.writeAgentRoutineError(c, err) {
 			return
 		}
-		a.finishAgentRoutine(c, result)
+		a.finishAgentRoutineWithAutoProvisioning(c, authority, result)
 		return
 	}
 	room, ok := a.resolveAgentRoutineRoom(c, authority)
@@ -156,7 +156,7 @@ func (a *App) upsertAgentWatchPrRoutine(c *gin.Context) {
 	if a.writeAgentRoutineError(c, err) {
 		return
 	}
-	a.finishAgentRoutine(c, result)
+	a.finishAgentRoutineWithAutoProvisioning(c, authority, result)
 }
 
 func (a *App) stopAgentWatchPrRoutine(c *gin.Context) {

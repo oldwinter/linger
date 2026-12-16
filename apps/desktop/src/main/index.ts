@@ -690,6 +690,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   daemonRef.current = daemon;
   const power = new PowerGuardModule(electronPower());
   const herdrCoreBridge = new HerdrCoreBridgeModule({
+    daemonStateDirectory: path.join(daemonDirectory, "state"),
     stateDir: path.join(userData, "worktrees"),
     openPath: (directoryPath) => shell.openPath(directoryPath),
     ...(process.platform === "linux" ? { openWithXdg } : {}),

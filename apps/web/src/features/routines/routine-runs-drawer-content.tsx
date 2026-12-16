@@ -150,6 +150,28 @@ function runStatusPresentation(run: TeamHubRoutineRun): {
   }
 }
 
+function externalDeliveryPresentation(
+  status: NonNullable<TeamHubRoutineRun["external_delivery_status"]>,
+): {
+  label: Message<string>;
+  tone: "danger" | "info" | "neutral" | "success" | "warning";
+} {
+  switch (status) {
+    case "delivered":
+      return { label: m.externalDeliveryDelivered, tone: "success" };
+    case "pending":
+      return { label: m.externalDeliveryPending, tone: "info" };
+    case "failed":
+      return { label: m.externalDeliveryFailed, tone: "danger" };
+    case "blocked_airgap":
+      return { label: m.externalDeliveryBlockedAirgap, tone: "warning" };
+    case "blocked_forbidden":
+      return { label: m.externalDeliveryBlockedForbidden, tone: "warning" };
+    default:
+      return { label: m.statusUnknown, tone: "neutral" };
+  }
+}
+
 function formatDuration(
   startedAt: string,
   finishedAt: string | undefined,
@@ -493,6 +515,21 @@ export default function RoutineRunsDrawerContent({
                             })}
                           </StatusPill>
                         ) : null}
+                        {run.external_delivery_status ? (
+                          <StatusPill
+                            tone={
+                              externalDeliveryPresentation(
+                                run.external_delivery_status,
+                              ).tone
+                            }
+                          >
+                            {t(
+                              externalDeliveryPresentation(
+                                run.external_delivery_status,
+                              ).label,
+                            )}
+                          </StatusPill>
+                        ) : null}
                         <time
                           className="tabular-nums text-[11px] text-muted-foreground"
                           dateTime={run.started_at}
@@ -557,6 +594,17 @@ export default function RoutineRunsDrawerContent({
                         </span>
                         <p className="whitespace-pre-wrap leading-5 text-foreground [overflow-wrap:anywhere]">
                           {run.summary}
+                        </p>
+                      </div>
+                    ) : null}
+
+                    {run.external_delivery_detail ? (
+                      <div className="mt-2 flex flex-col gap-0.5">
+                        <span className="text-[11px] font-medium text-muted-foreground">
+                          {t(m.externalDeliveryDetailLabel)}
+                        </span>
+                        <p className="whitespace-pre-wrap leading-4 text-muted-foreground [overflow-wrap:anywhere]">
+                          {run.external_delivery_detail}
                         </p>
                       </div>
                     ) : null}

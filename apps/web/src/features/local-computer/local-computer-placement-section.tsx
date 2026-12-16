@@ -1,3 +1,4 @@
+import "@/app/library-surface.css";
 import { ArrowDown01Icon, ComputerIcon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
@@ -24,6 +25,10 @@ import {
   normalizeLocalPiModel,
   reasoningEffortLabel,
 } from "@/features/rooms/members/use-agent-model-selection";
+import {
+  anotherMeQueryOptions,
+  tenantAgentsQueryOptions,
+} from "@/features/rooms/room-queries";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubAgentReasoningEffort,
@@ -90,6 +95,23 @@ export function useLocalComputerPlacement({
 
   const desktop = useDesktopComputer();
   const desktopComputerId = desktop?.status?.computerId;
+  const anotherMe = useQuery({
+    ...anotherMeQueryOptions(client, tenantId),
+    enabled,
+    retry: false,
+  });
+  const agents = useQuery({
+    ...tenantAgentsQueryOptions(client, tenantId),
+    enabled,
+    retry: false,
+  });
+  const anotherMeId = anotherMe.data?.agent_actor_id;
+  const inherited =
+    enabled && anotherMeId
+      ? agents.data?.items.find((agent) => agent.actor.id === anotherMeId)
+          ?.runtime
+      : undefined;
+  const inheritedComputerId = inherited?.placement?.computer_id;
 
   const computers = useQuery({
     queryKey: localComputersQueryKey(tenantId),
@@ -120,16 +142,30 @@ export function useLocalComputerPlacement({
     [computers.data?.items],
   );
 
+  const preferredComputerId = computerItems.some(
+    (computer) =>
+      computer.computer_id === inheritedComputerId &&
+      !computer.upgrade_required &&
+      computer.workspace_grants.length > 0 &&
+      computer.runtimes.some(
+        (runtime) => runtime.status === "ready" && runtime.models.length > 0,
+      ),
+  )
+    ? inheritedComputerId
+    : desktopComputerId;
   const placement = useMemo(
     () =>
       chooseLocalAgentPlacement(
         computers.isFetchedAfterMount && !computers.error ? computerItems : [],
         {
           computerId,
-          preferredComputerId: desktopComputerId,
+          preferredComputerId,
           runtimeType,
+          preferredRuntimeType: inherited?.placement?.runtime_type,
           modelId,
+          preferredModelId: inherited?.model,
           effort,
+          preferredEffort: inherited?.reasoning_effort,
         },
       ),
     [
@@ -137,9 +173,10 @@ export function useLocalComputerPlacement({
       computerItems,
       computers.error,
       computers.isFetchedAfterMount,
-      desktopComputerId,
       effort,
+      inherited,
       modelId,
+      preferredComputerId,
       runtimeType,
     ],
   );
@@ -170,22 +207,36 @@ export function useLocalComputerPlacement({
     ),
   });
 
-  const firstGrant = selectedGrants[0];
+  const inheritedGrant =
+    selectedComputer?.computer_id === inheritedComputerId
+      ? selectedGrants.find(
+          (grant) =>
+            grant.grant_id === inherited?.placement?.workspace_grant_id,
+        )
+      : undefined;
+  const grant = inheritedGrant ?? selectedGrants[0];
+  // Do not submit a temporary host default while the initial preferences load.
+  const placementPending =
+    enabled &&
+    (anotherMe.isPending ||
+      (Boolean(anotherMeId) && agents.isPending) ||
+      computers.isPending ||
+      (!computers.isFetchedAfterMount && computers.isFetching));
   const resolvedPlacement: SelectedLocalPlacement | undefined =
-    selectedComputer && selectedRuntime && selectedModel && firstGrant
+    !placementPending &&
+    selectedComputer &&
+    selectedRuntime &&
+    selectedModel &&
+    grant
       ? {
           computerId: selectedComputer.computer_id,
           model: selectedModel.id,
           reasoningEffort: selectedEffort,
           runtimeType: selectedRuntime.type,
-          workspaceGrantId: firstGrant.grant_id,
+          workspaceGrantId: grant.grant_id,
         }
       : undefined;
 
-  const placementPending =
-    enabled &&
-    (computers.isPending ||
-      (!computers.isFetchedAfterMount && computers.isFetching));
   const placementReady = !enabled || Boolean(resolvedPlacement);
   const setupNeeded =
     enabled &&
@@ -197,6 +248,7 @@ export function useLocalComputerPlacement({
     allowedEfforts: selectedModel?.allowed_reasoning_effort ?? [],
     computers,
     desktop,
+    directoryAgents: agents.data?.items,
     localModels,
     localPiModels:
       selectedRuntime?.type === "pi"

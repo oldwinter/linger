@@ -131,12 +131,17 @@ type ListenerEvent struct {
 	EventKind      string          `json:"event_kind,omitempty"` // gcal/outlook_calendar: created|updated|cancelled; slack: message
 	Channel        string          `json:"channel,omitempty"`
 	ChannelID      string          `json:"channel_id,omitempty"`
+	WorkspaceID    string          `json:"workspace_id,omitempty"`
 	Sender         string          `json:"sender,omitempty"`
 	Text           string          `json:"text,omitempty"`
 	IsMention      bool            `json:"is_mention,omitempty"`
 	IsSelfActor    bool            `json:"is_self_actor,omitempty"`
+	IsBot          bool            `json:"is_bot,omitempty"`
+	BotID          string          `json:"bot_id,omitempty"`
 	Reaction       string          `json:"reaction,omitempty"`
 	IsOnMine       bool            `json:"is_on_mine,omitempty"`
+	TargetAuthorID string          `json:"target_author_id,omitempty"`
+	TargetBotID    string          `json:"target_bot_id,omitempty"`
 	From           string          `json:"from,omitempty"`
 	FromAddress    string          `json:"from_address,omitempty"`
 	FromName       string          `json:"from_name,omitempty"`

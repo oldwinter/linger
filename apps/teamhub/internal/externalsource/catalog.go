@@ -147,6 +147,33 @@ func (s *Service) identifyGoogleCalendar(ctx context.Context, upstreamID string)
 	return connectionIdentity{Label: strings.TrimSpace(identity.Label), PrincipalKey: "google_calendar:" + identity.CalendarID}, nil
 }
 
+func (s *Service) identifyLinear(ctx context.Context, upstreamID string) (connectionIdentity, error) {
+	if s.managed == nil || s.managed.client == nil {
+		return connectionIdentity{}, ErrUnavailable
+	}
+	identity, err := s.managed.client.IdentifyLinear(ctx, upstreamID)
+	if err != nil {
+		return connectionIdentity{}, err
+	}
+	if strings.TrimSpace(identity.UserID) == "" {
+		return connectionIdentity{}, ErrInvalid
+	}
+	label := strings.TrimSpace(identity.Email)
+	if label == "" {
+		label = strings.TrimSpace(identity.Name)
+	}
+	if label == "" {
+		label = "Linear account"
+	}
+	return connectionIdentity{
+		Label:          label,
+		PrincipalKey:   "linear:" + identity.UserID,
+		RemoteTeamID:   identity.OrganizationID,
+		RemoteTeamName: identity.OrganizationName,
+		UserID:         identity.UserID,
+	}, nil
+}
+
 // composioLogoBase serves each provider toolkit's logo by its slug.
 const composioLogoBase = "https://logos.composio.dev/api/"
 
@@ -283,6 +310,10 @@ func (s *Service) appIdentity(appKey string) func(context.Context, string) (conn
 	case "google_calendar":
 		if s.provider != nil {
 			return s.identifyGoogleCalendar
+		}
+	case "linear":
+		if s.managed != nil && s.managed.client != nil {
+			return s.identifyLinear
 		}
 	case FeishuMailAppKey:
 		if s.feishu != nil {

@@ -145,6 +145,7 @@ components:
               every_n_minutes,
               once,
               cron,
+              rrule,
               once_wait,
               event_listener,
             ]
@@ -155,6 +156,7 @@ components:
             - WorkItemActiveAutomationCadenceKindEveryNMinutes
             - WorkItemActiveAutomationCadenceKindOnce
             - WorkItemActiveAutomationCadenceKindCron
+            - WorkItemActiveAutomationCadenceKindRrule
             - WorkItemActiveAutomationCadenceKindOnceWait
             - WorkItemActiveAutomationCadenceKindEventListener
         enabled:
@@ -172,6 +174,7 @@ components:
             - skipped_closed
             - event_triggered
             - deadline_triggered
+            - rrule_completed
           x-enum-varnames:
             - WorkItemActiveAutomationLastFireStatusFired
             - WorkItemActiveAutomationLastFireStatusSkippedPrecheck
@@ -181,6 +184,7 @@ components:
             - WorkItemActiveAutomationLastFireStatusSkippedClosed
             - WorkItemActiveAutomationLastFireStatusEventTriggered
             - WorkItemActiveAutomationLastFireStatusDeadlineTriggered
+            - WorkItemActiveAutomationLastFireStatusRruleCompleted
     WorkItemTaskExecutionSummary:
       type: object
       additionalProperties: false

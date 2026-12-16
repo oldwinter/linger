@@ -424,12 +424,21 @@ export function startXtermAttachSession(
         return;
       }
       if (typeof event.data !== "string") return;
-      let parsed: HerdrCoreAttachServerMessage;
+      let rawParsed: unknown;
       try {
-        parsed = JSON.parse(event.data) as HerdrCoreAttachServerMessage;
+        rawParsed = JSON.parse(event.data);
       } catch {
         return;
       }
+      if (
+        !rawParsed ||
+        typeof rawParsed !== "object" ||
+        Array.isArray(rawParsed) ||
+        typeof (rawParsed as { readonly type?: unknown }).type !== "string"
+      ) {
+        return;
+      }
+      const parsed = rawParsed as HerdrCoreAttachServerMessage;
       onStatusRef.current?.(parsed);
       if (parsed.type === "attached") {
         const epoch = parsed.credit_epoch ?? 0;
@@ -504,7 +513,11 @@ export function startXtermAttachSession(
         }
       } else if (parsed.type === "error") {
         setUploading(false);
-        setErrorText(parsed.message);
+        setErrorText(
+          typeof parsed.message === "string"
+            ? parsed.message
+            : "Terminal connection error.",
+        );
       } else if (parsed.type === "closed") {
         output?.drain();
         terminalClosed =

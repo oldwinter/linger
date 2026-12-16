@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -18,10 +19,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // Agent API business actions owned by the webhook gateway.
@@ -58,6 +60,12 @@ type Service struct {
 	replayWindow  time.Duration
 	rejectMu      sync.Mutex
 	rejectBuckets map[string]rejectBucket
+
+	oauthMu                     sync.RWMutex
+	oauthProvider               OAuthWebhookProvider
+	publicWebURL                string
+	activityLedger              *networkactivity.Ledger
+	allowLoopbackCallbackForTst bool
 }
 
 // New constructs a webhook Service backed by pool, secret encryption box, and
@@ -176,9 +184,13 @@ func (s *Service) AgentAuthority(ctx context.Context, authz agentauth.Authorizer
 	}, nil
 }
 
-// Create creates a new webhook endpoint with a freshly generated signing secret
-// sealed in PostgreSQL via AES-256-GCM.
+// Create creates a new manual webhook endpoint with a freshly generated
+// signing secret sealed in PostgreSQL via AES-256-GCM.
 func (s *Service) Create(ctx context.Context, auth Authority, input CreateInput) (EndpointWithSecret, error) {
+	return s.createEndpoint(ctx, auth, input, false)
+}
+
+func (s *Service) createEndpoint(ctx context.Context, auth Authority, input CreateInput, managed bool) (EndpointWithSecret, error) {
 	if s.box == nil {
 		return EndpointWithSecret{}, ErrSecretStorageUnavailable
 	}
@@ -244,6 +256,7 @@ func (s *Service) Create(ctx context.Context, auth Authority, input CreateInput)
 		FiltersJson:      filtersBytes,
 		RateLimitPerHour: int32(rateLimit),
 		Enabled:          enabled,
+		Managed:          managed,
 		CreatedByActorID: auth.CreatedByActorID,
 	})
 	if err != nil {
@@ -298,6 +311,9 @@ func (s *Service) Get(ctx context.Context, auth Authority, hookID string) (Endpo
 	if err != nil {
 		return Endpoint{}, err
 	}
+	if row.Managed {
+		return Endpoint{}, ErrManagedWebhookForbidden
+	}
 	return endpointFromStore(row)
 }
 
@@ -323,6 +339,9 @@ func (s *Service) Update(ctx context.Context, auth Authority, hookID string, inp
 	}
 	if err != nil {
 		return Endpoint{}, err
+	}
+	if current.Managed {
+		return Endpoint{}, ErrManagedWebhookForbidden
 	}
 	ep, err := endpointFromStore(current)
 	if err != nil {
@@ -399,8 +418,10 @@ func webhookSecretAAD(tenantID, hookID string) ([]byte, error) {
 	return secretbox.BuildAAD("webhook_endpoints", tenantID, hookID, "secret")
 }
 
-// RotateSecret replaces the endpoint's signing secret, increments secret_epoch,
-// and returns the new secret once.
+// RotateSecret replaces a manual endpoint's signing secret, increments
+// secret_epoch, and returns the new secret once. Managed OAuth endpoints are
+// strictly rejected so manual rotation cannot leak secrets or desynchronize
+// provider signatures.
 func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID string) (EndpointWithSecret, error) {
 	if s.box == nil {
 		return EndpointWithSecret{}, ErrSecretStorageUnavailable
@@ -408,6 +429,26 @@ func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID strin
 	hookID = strings.TrimSpace(hookID)
 	if !hookIDPattern.MatchString(hookID) {
 		return EndpointWithSecret{}, ErrNotFound
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+	current, err := queries.LockWebhookEndpointForOwner(ctx, store.LockWebhookEndpointForOwnerParams{
+		ID:           hookID,
+		TenantID:     auth.TenantID,
+		OwnerActorID: auth.OwnerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return EndpointWithSecret{}, ErrNotFound
+	}
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	if current.Managed {
+		return EndpointWithSecret{}, ErrManagedWebhookForbidden
 	}
 	plaintextSecret, err := generateWebhookSecret()
 	if err != nil {
@@ -421,7 +462,7 @@ func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID strin
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
-	updated, err := store.New(s.pool).RotateWebhookEndpointSecret(ctx, store.RotateWebhookEndpointSecretParams{
+	updated, err := queries.RotateWebhookEndpointSecret(ctx, store.RotateWebhookEndpointSecretParams{
 		ID:               hookID,
 		TenantID:         auth.TenantID,
 		OwnerActorID:     auth.OwnerActorID,
@@ -433,6 +474,9 @@ func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID strin
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return EndpointWithSecret{}, err
+	}
 	ep, err := endpointFromStore(updated)
 	if err != nil {
 		return EndpointWithSecret{}, err
@@ -440,9 +484,10 @@ func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID strin
 	return EndpointWithSecret{Endpoint: ep, Secret: plaintextSecret}, nil
 }
 
-// Delete removes a webhook endpoint, its delivery logs, and atomically settles
-// any undelivered pending wakes (and their linked running routine_runs) inside
-// the same transaction before the endpoint deletion cascades.
+// Delete removes a webhook endpoint, its delivery logs, atomically settles
+// undelivered pending wakes and linked running routine_runs in canonical lock
+// order, and durably enqueues remote GitHub/Linear hook cleanup when deleting
+// a managed OAuth endpoint.
 func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) error {
 	hookID = strings.TrimSpace(hookID)
 	if !hookIDPattern.MatchString(hookID) {
@@ -458,33 +503,61 @@ func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) err
 	if err := queries.LockWebhookReceive(ctx, hookID); err != nil {
 		return err
 	}
-	if _, err := queries.LockWebhookEndpointForOwner(ctx, store.LockWebhookEndpointForOwnerParams{
+	current, err := queries.LockWebhookEndpointForOwner(ctx, store.LockWebhookEndpointForOwnerParams{
 		ID:           hookID,
 		TenantID:     auth.TenantID,
 		OwnerActorID: auth.OwnerActorID,
-	}); err != nil {
+	})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		return err
 	}
 
-	roomIDs, err := queries.ListUndeliveredWakeRoomIDsForWebhookEndpoint(ctx, store.ListUndeliveredWakeRoomIDsForWebhookEndpointParams{
+	hasUnreconciledProvision, provErr := queries.HasUnreconciledManagedOAuthWebhookProvisionByEndpoint(ctx, hookID)
+	if provErr != nil {
+		return provErr
+	}
+	if hasUnreconciledProvision {
+		return ErrManagedWebhookForbidden
+	}
+
+	managedRow, managedErr := queries.GetManagedOAuthWebhookByEndpoint(ctx, store.GetManagedOAuthWebhookByEndpointParams{
 		WebhookEndpointID: hookID,
 		TenantID:          auth.TenantID,
+		OwnerActorID:      auth.OwnerActorID,
 	})
-	if err != nil {
-		return err
+	if managedErr != nil && !errors.Is(managedErr, pgx.ErrNoRows) {
+		return managedErr
 	}
-	for _, roomID := range roomIDs {
-		if err := queries.LockRoomPendingWakes(ctx, roomID); err != nil {
-			return err
+	// Staged managed endpoints without a committed managed_oauth_webhooks row
+	// belong to OAuth provisioning/reconciliation and must never be deleted by ID.
+	if current.Managed && errors.Is(managedErr, pgx.ErrNoRows) {
+		return ErrManagedWebhookForbidden
+	}
+	var cleanupID string
+	if managedErr == nil && strings.TrimSpace(managedRow.UpstreamConnectionID) != "" && strings.TrimSpace(managedRow.RemoteWebhookID) != "" {
+		cleanupRow, cerr := queries.InsertManagedOAuthWebhookCleanup(ctx, store.InsertManagedOAuthWebhookCleanupParams{
+			ID:                   ids.New("mwhc"),
+			TenantID:             managedRow.TenantID,
+			OwnerActorID:         managedRow.OwnerActorID,
+			ExternalConnectionID: pgtype.Text{String: managedRow.ExternalConnectionID, Valid: strings.TrimSpace(managedRow.ExternalConnectionID) != ""},
+			UpstreamConnectionID: managedRow.UpstreamConnectionID,
+			Provider:             managedRow.Provider,
+			TargetScope:          managedRow.TargetScope,
+			RemoteWebhookID:      managedRow.RemoteWebhookID,
+		})
+		if cerr != nil {
+			return cerr
+		}
+		cleanupID = cleanupRow.ID
+		if jerr := jobs.InsertTx(ctx, tx, RemoteWebhookCleanupArgs{CleanupID: cleanupID}, nil); jerr != nil {
+			return jerr
 		}
 	}
-	if err := queries.CancelUndeliveredWakesForWebhookEndpoint(ctx, store.CancelUndeliveredWakesForWebhookEndpointParams{
-		WebhookEndpointID: hookID,
-		TenantID:          auth.TenantID,
-	}); err != nil {
+
+	if err := SettleEndpointsTx(ctx, tx, queries, []string{hookID}, false, "canceled: webhook endpoint deleted", "webhook endpoint removed"); err != nil {
 		return err
 	}
 	if _, err := queries.DeleteWebhookEndpoint(ctx, store.DeleteWebhookEndpointParams{
@@ -493,11 +566,20 @@ func (s *Service) Delete(ctx context.Context, auth Authority, hookID string) err
 		OwnerActorID: auth.OwnerActorID,
 	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+			return ErrManagedWebhookForbidden
 		}
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if cleanupID != "" {
+		// Immediate idempotent cleanup pass so callers without background
+		// River workers see remote deletion immediately; on error/crash the
+		// durable River job retries automatically.
+		_ = s.ProcessManagedWebhookCleanup(ctx, cleanupID)
+	}
+	return nil
 }
 
 // ListDeliveries returns recent delivery records (within the 7-day retention
@@ -843,6 +925,24 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
 	}
+	if ep.Managed {
+		authorized, authErr := admitQueries.IsWebhookEndpointAuthorized(ctx, store.IsWebhookEndpointAuthorizedParams{
+			ID:           ep.ID,
+			TenantID:     ep.TenantID,
+			OwnerActorID: ep.OwnerActorID,
+		})
+		if authErr != nil && !errors.Is(authErr, pgx.ErrNoRows) {
+			return ReceiveResult{}, authErr
+		}
+		if !authorized {
+			_ = admitTx.Rollback(ctx)
+			admitCommitted = true
+			if s.shouldRecordRejectedDelivery(ep.ID, "disabled", now) {
+				_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "disabled", http.StatusForbidden, map[string]any{}, nil, "managed_connection_inactive", now)
+			}
+			return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
+		}
+	}
 	if latestRow.SecretEpoch != row.SecretEpoch {
 		_ = admitTx.Rollback(ctx)
 		admitCommitted = true
@@ -901,6 +1001,36 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 			}
 		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "payload_invalid"}, ErrPayloadInvalid
+	}
+	// Anti-loop check: if this Linear Comment webhook echoes a comment posted by
+	// LingerX external results_to delivery, mark the actor as bot/self so it
+	// never triggers linear.* persistent event listeners or revives Tasks.
+	if ep.Adapter == AdapterLinear && parsed.Event.Linear != nil && strings.TrimSpace(parsed.Event.Linear.CommentID) != "" {
+		linearIssueChannel := ""
+		if strings.TrimSpace(parsed.Event.Linear.TeamKey) != "" && parsed.Event.Linear.Number > 0 {
+			linearIssueChannel = fmt.Sprintf("%s-%d", strings.ToUpper(strings.TrimSpace(parsed.Event.Linear.TeamKey)), parsed.Event.Linear.Number)
+		} else if ident := strings.ToUpper(strings.TrimSpace(stringAt(doc, "data.issue.identifier"))); ident != "" {
+			linearIssueChannel = ident
+		}
+		linearOrgID := strings.TrimSpace(stringAt(doc, "organizationId"))
+		ownDelivery, rerr := admitQueries.HasRoutineExternalDeliveryReceipt(ctx, store.HasRoutineExternalDeliveryReceiptParams{
+			TenantID:          ep.TenantID,
+			OwnerActorID:      ep.OwnerActorID,
+			Provider:          "linear",
+			WorkspaceID:       linearOrgID,
+			ExternalChannelID: linearIssueChannel,
+			ExternalMessageID: strings.TrimSpace(parsed.Event.Linear.CommentID),
+		})
+		if rerr != nil {
+			return ReceiveResult{}, rerr
+		}
+		if ownDelivery {
+			parsed.Event.Actor = &proactive.EventActor{
+				Kind:        proactive.EventActorBot,
+				IsSelf:      true,
+				DisplayName: "LingerX",
+			}
+		}
 	}
 
 	if parsed.DedupeKey != "" {
@@ -1043,6 +1173,10 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	if ep.TargetRoomID != nil && strings.TrimSpace(*ep.TargetRoomID) != "" {
 		msgID, err := s.deliverToTargetRoom(ctx, ep, deliveryID, parsed)
 		if err != nil {
+			if errors.Is(err, ErrDisabled) {
+				_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "disabled", http.StatusForbidden, "webhook_disabled")
+				return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
+			}
 			_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "room_delivery_failed")
 			return ReceiveResult{}, err
 		}
@@ -1056,7 +1190,8 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}
 
 	// Default path: enqueue into the proactive River event pipeline inside the
-	// same transaction that finalizes the delivery outcome.
+	// same transaction that finalizes the delivery outcome, holding FOR SHARE
+	// on webhook_endpoints so concurrent delete/disconnect serializes cleanly.
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "proactive_enqueue_failed")
@@ -1064,6 +1199,15 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	txQueries := store.New(tx)
+	if err := lockWebhookEndpointAuthorizedForShareTx(ctx, txQueries, ep); err != nil {
+		_ = tx.Rollback(ctx)
+		if errors.Is(err, ErrDisabled) {
+			_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "disabled", http.StatusForbidden, "webhook_disabled")
+			return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
+		}
+		_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "proactive_enqueue_failed")
+		return ReceiveResult{}, err
+	}
 	if err := proactive.EnqueueEventTx(ctx, tx, parsed.Event); err != nil {
 		_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "proactive_enqueue_failed")
 		return ReceiveResult{}, err
@@ -1081,76 +1225,6 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		EventType:  parsed.EventType,
 		SubjectKey: parsed.SubjectKey,
 	}, nil
-}
-
-func (s *Service) deliverToTargetRoom(ctx context.Context, ep Endpoint, deliveryID string, parsed parsedWebhook) (string, error) {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	queries := store.New(tx)
-
-	if _, err := queries.ValidateWebhookTargetRoom(ctx, store.ValidateWebhookTargetRoomParams{
-		RoomID:       *ep.TargetRoomID,
-		TenantID:     ep.TenantID,
-		OwnerActorID: ep.OwnerActorID,
-	}); err != nil {
-		return "", err
-	}
-	author, err := queries.GetActor(ctx, store.GetActorParams{ID: ep.OwnerActorID, TenantID: ep.TenantID})
-	if err != nil {
-		return "", err
-	}
-	segments := []messagecreation.Segment{}
-	kind := "conversation"
-	if ep.TargetAgentID != nil && strings.TrimSpace(*ep.TargetAgentID) != "" {
-		targetAgentID := strings.TrimSpace(*ep.TargetAgentID)
-		if _, memberErr := queries.ValidateWebhookTargetAgent(ctx, store.ValidateWebhookTargetAgentParams{
-			AgentActorID: targetAgentID,
-			TenantID:     ep.TenantID,
-			RoomID:       pgtype.Text{String: *ep.TargetRoomID, Valid: true},
-		}); memberErr != nil {
-			return "", memberErr
-		}
-		agent, agentErr := queries.GetActor(ctx, store.GetActorParams{ID: targetAgentID, TenantID: ep.TenantID})
-		if agentErr != nil || agent.Kind != "agent" {
-			return "", ErrInvalid
-		}
-		segments = append(segments,
-			messagecreation.Segment{Type: "reference", Content: "@" + agent.DisplayName, Target: agent.ID, TargetType: "agent"},
-			messagecreation.Segment{Type: "text", Content: " [Inbound webhook event]\n" + parsed.Event.Summary},
-		)
-		kind = "agent_runtime"
-	}
-	if len(segments) == 0 {
-		segments = []messagecreation.Segment{
-			{Type: "text", Content: "[Inbound webhook event]\n" + parsed.Event.Summary},
-		}
-	}
-	content, err := messagecreation.Normalize(segments)
-	if err != nil {
-		return "", err
-	}
-	created, err := messagecreation.Create(ctx, queries, messagecreation.Draft{
-		TenantID:        ep.TenantID,
-		RoomID:          *ep.TargetRoomID,
-		Author:          author,
-		Content:         content,
-		Kind:            kind,
-		DeliveryMode:    "queue",
-		ExternalTrigger: true,
-	})
-	if err != nil {
-		return "", err
-	}
-	if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "routed_room", http.StatusAccepted, ""); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", err
-	}
-	return created.Message.ID, nil
 }
 
 func (s *Service) updateDeliveryOutcome(
@@ -1296,6 +1370,7 @@ func endpointFromStore(row store.WebhookEndpoint) (Endpoint, error) {
 		Filters:          filters,
 		RateLimitPerHour: int(row.RateLimitPerHour),
 		Enabled:          row.Enabled,
+		Managed:          row.Managed,
 		CreatedByActorID: row.CreatedByActorID,
 		CreatedAt:        row.CreatedAt.Time.UTC(),
 		UpdatedAt:        row.UpdatedAt.Time.UTC(),

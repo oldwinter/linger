@@ -4,8 +4,8 @@ import { resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 
 // Only local rules are needed; jsdom cannot load Tailwind's CSS import.
-const globalStyles = readFileSync(
-  resolve(import.meta.dirname, "../../../app/globals.css"),
+const chatSurfaceStyles = readFileSync(
+  resolve(import.meta.dirname, "../../../app/room-chat-surface.css"),
   "utf8",
 ).replace(/^@import .*;$/gm, "");
 const blocknoteStyles = readFileSync(
@@ -13,20 +13,20 @@ const blocknoteStyles = readFileSync(
   "utf8",
 ).replace(/^@import .*;$/gm, "");
 
-let globalSheet: HTMLStyleElement;
+let chatSurfaceSheet: HTMLStyleElement;
 let blocknoteSheet: HTMLStyleElement;
 
 beforeEach(() => {
-  globalSheet = document.createElement("style");
-  globalSheet.textContent = globalStyles;
+  chatSurfaceSheet = document.createElement("style");
+  chatSurfaceSheet.textContent = chatSurfaceStyles;
   blocknoteSheet = document.createElement("style");
   blocknoteSheet.textContent = blocknoteStyles;
-  document.head.append(globalSheet, blocknoteSheet);
+  document.head.append(chatSurfaceSheet, blocknoteSheet);
 });
 
 describe("composer disabled send button styles", () => {
   it("switches disabled send tokens to the muted composer surface without breaking touch hit boxes", () => {
-    const disabledRule = styleRules(globalSheet.sheet!.cssRules).find(
+    const disabledRule = styleRules(chatSurfaceSheet.sheet!.cssRules).find(
       (rule) => rule.selectorText === ".message-composer-send:disabled",
     );
 

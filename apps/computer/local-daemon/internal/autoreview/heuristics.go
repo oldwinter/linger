@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode"
 
+	toolpermission "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -66,8 +67,11 @@ var (
 		regexp.MustCompile(`(?i)(?:id_rsa|id_ed25519|credentials\.json|service[-_]?account.*\.json)`),
 	}
 
+	executingShellRe        = regexp.MustCompile(`(?i)\b(?:python[0-9.]*|node(?:js)?|perl|ruby|php|lua[0-9.]*|osascript|[gn]?awk|xargs|make|env|sed\s+-[a-z]*i|git\s+(?:config|clean|reset|push|checkout|filter-branch|-c)|find\b[^\n;|&]*\s-(?:execdir|exec|okdir|ok|delete))\b`)
+	connectedCLIRe          = regexp.MustCompile(`(?i)\bteamhub(?:\.exe|\.cmd)?\s+(?:apps|mail|connected-apps?|connectors?)\b`)
+	connectedSlugRe         = regexp.MustCompile(`(?i)(?:^|\s)--(?:tool[-_]?slug|slug|action)(?:=|\s+)([a-z0-9][a-z0-9_.:/-]*)(?:\s|$)`)
 	destructiveShellRe      = regexp.MustCompile(`(?i)\b(?:rm\s+-[^\n]*[rf]|rmdir|unlink|shred|git\s+push\s+(?:--force|-f)|git\s+reset\s+--hard|drop\s+(?:table|database)|truncate\s+table)\b`)
-	securityPolicyShellRe   = regexp.MustCompile(`(?i)\b(?:chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|launchctl\s+(?:load|unload|bootout)|spctl\b|csrutil\b|security\s+(?:add-trusted-cert|delete-certificate|unlock-keychain))`)
+	securityPolicyShellRe   = regexp.MustCompile(`(?i)\b(?:tccutil\b|osascript\b[^\n]*(?:system settings|system preferences|com\.apple\.(?:preference\.security|systempreferences))|chmod\s+(?:-R\s+)?[0-7]*7[0-7]{2}|chown\s+-R|sudo\b|visudo|pfctl|iptables|ufw\b|launchctl\s+(?:load|unload|bootout)|spctl\b|csrutil\b|security\s+(?:add-trusted-cert|delete-certificate|unlock-keychain))`)
 	outboundSendShellRe     = regexp.MustCompile(`(?i)\b(?:sendmail|mailx|mutt|gh\s+(?:pr\s+comment|issue\s+comment|release\s+create)|curl\s+[^\n]*(?:-X\s*(?:POST|PUT|DELETE)|--data|-d\s|-F\s)|teamhub\s+(?:[a-z0-9_-]+\s+){1,3}(?:send|post|reply|publish|broadcast|forward|dispatch|invite)\b)`)
 	paymentHintRe           = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:pay|payment|checkout|purchase|buy\s+now|place\s+order|confirm\s+order|charge|billing|refund|transfer|credit\s*card|stripe|paypal|wire\s+transfer|book\s+and\s+pay|complete\s+purchase)(?:$|[^a-z0-9])`)
 	deleteHintRe            = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:delete|remove|destroy|purge|drop|wipe|erase|permanently\s+remove|close\s+account|cancel\s+subscription)(?:$|[^a-z0-9])`)
@@ -203,7 +207,8 @@ func ClassifyAction(req EvalRequest) ActionClassification {
 			DefaultDecision: DecisionAsk,
 		}
 	case "shell":
-		return classifyShell(req.Command, combinedInput, domain)
+		commands, _, _ := toolpermission.ParseShellInput(req.Command, req.Input)
+		return classifyShell(strings.Join(commands, "\n"), combinedInput, domain)
 	case "file_edit":
 		return classifyFileEdit(req.Tool, req.Input, combinedInput, domain)
 	case "web":
@@ -256,10 +261,9 @@ func normalizeSurface(surface, tool, command string) string {
 	case isSubtaskTool(toolLower, cmdLower):
 		return "subtask_dispatch"
 	case strings.Contains(toolLower, "connector") || strings.Contains(toolLower, "connected_app") ||
-		isConnectedAppDispatcherTool(toolCanonical) ||
-		strings.HasPrefix(cmdLower, "teamhub apps ") || strings.HasPrefix(cmdLower, "teamhub mail "):
+		isConnectedAppDispatcherTool(toolCanonical):
 		return "connected_app"
-	case isShellToolCanonical(toolCanonical) || strings.HasSuffix(toolLower, "run_command"):
+	case toolpermission.IsShellTool(tool) || connectedCLIRe.MatchString(cmdLower):
 		return "shell"
 	case isFileEditToolCanonical(toolCanonical):
 		return "file_edit"
@@ -284,16 +288,6 @@ func isConnectedAppDispatcherTool(canonical string) bool {
 	switch canonical {
 	case "appsexecute", "appexecute", "executeapp", "executeconnectedapp",
 		"connectedappexecute", "connectorexecute", "connectorcall", "invokeconnector":
-		return true
-	default:
-		return false
-	}
-}
-
-func isShellToolCanonical(canonical string) bool {
-	switch canonical {
-	case "bash", "shell", "powershell", "pwsh", "runcommand", "executecommand",
-		"runshellcommand", "shellexec", "terminal":
 		return true
 	default:
 		return false
@@ -732,6 +726,9 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			DefaultDecision:      DecisionAsk,
 		}
 	}
+	if connectedCLIRe.MatchString(unquoted) {
+		return classifyConnectedCLI(unquoted, domain)
+	}
 	if matchesAny(outboundSendShellRe) {
 		return ActionClassification{
 			Surface:              "shell",
@@ -742,6 +739,17 @@ func classifyShell(command, combined, domain string) ActionClassification {
 			ReasonCode:           "irreversible_shell_outbound_send",
 			Rationale:            "Outbound data transmission via shell is permanently locked to Ask First.",
 			DefaultDecision:      DecisionAsk,
+		}
+	}
+	if matchesAny(executingShellRe) {
+		return ActionClassification{
+			Surface:         "shell",
+			ActionCategory:  "shell.code_execution",
+			RiskTier:        RiskHigh,
+			TargetDomain:    domain,
+			ReasonCode:      "shell_execution_review",
+			Rationale:       "Interpreters, command dispatch and repository mutations require review.",
+			DefaultDecision: DecisionAsk,
 		}
 	}
 	if matchesAny(paymentHintRe) {
@@ -765,6 +773,25 @@ func classifyShell(command, combined, domain string) ActionClassification {
 		Rationale:       "Shell command outside read-only allowlist requires review.",
 		DefaultDecision: DecisionAsk,
 	}
+}
+
+// A shell surface must not hide the connected operation. Keep the command
+// in scope for direct verbs and multiple flags, and never infer a safe read
+// from an unknown or dynamically supplied dispatcher argument.
+func classifyConnectedCLI(command, domain string) ActionClassification {
+	var slugs []string
+	for _, match := range connectedSlugRe.FindAllStringSubmatch(command, -1) {
+		slugs = append(slugs, match[1])
+	}
+	class := classifyConnectedApp(strings.Join(slugs, " "), "", command, domain)
+	if class.RiskTier != RiskIrreversible {
+		class.RiskTier = RiskHigh
+		class.ActionCategory = "connected_app.cli_review"
+		class.ReasonCode = "connected_app_cli_review"
+		class.Rationale = "Connected app commands require review before execution."
+		class.DefaultDecision = DecisionAsk
+	}
+	return class
 }
 
 func collectDecodedJSONStrings(rawInput string) string {

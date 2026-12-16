@@ -21,7 +21,13 @@ func RedactSecrets(text string) string {
 // and private keys from terminal text, and bounds the retained tail to
 // maxTailBytes on a UTF-8 line boundary.
 func Redact(text string) string {
-	return redact.Tail(redact.Text(stripANSI(text)), maxTailBytes)
+	tail, _ := redactTail(text)
+	return tail
+}
+
+func redactTail(text string) (string, bool) {
+	clean := RedactSecrets(text)
+	return redact.Tail(clean, maxTailBytes), len(clean) > maxTailBytes
 }
 
 // stripANSI removes ANSI CSI/SGR, OSC, DCS/SOS/PM/APC, and 2-byte ESC sequences

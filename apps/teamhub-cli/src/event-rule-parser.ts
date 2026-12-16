@@ -20,6 +20,7 @@ export interface EventRule {
   readonly except?: readonly string[];
   readonly label?: string;
   readonly project?: string;
+  readonly on?: "mine";
   readonly webhook_id?: string;
 }
 
@@ -54,7 +55,10 @@ const ALLOWED_EVENTS_BY_SOURCE: Readonly<
     "workflow_finished",
   ]),
   linear: new Set([
+    "assigned",
+    "mentioned",
     "issue_created",
+    "issue_moved",
     "issue_updated",
     "issue_removed",
     "comment_created",
@@ -62,7 +66,7 @@ const ALLOWED_EVENTS_BY_SOURCE: Readonly<
     "comment_removed",
   ]),
   webhook: new Set(["call"]),
-  slack: new Set(["mention"]),
+  slack: new Set(["mention", "message", "reaction"]),
   gmail: new Set(["new_mail"]),
   outlook: new Set(["new_mail"]),
   feishu_mail: new Set(["new_mail"]),
@@ -336,6 +340,7 @@ export function parseEventRuleDsl(raw: string): EventRule {
   let exceptList: string[] | undefined;
   let label: string | undefined;
   let project: string | undefined;
+  let on: "mine" | undefined;
   let webhookId: string | undefined;
 
   for (const token of tokens.slice(1)) {
@@ -441,11 +446,14 @@ export function parseEventRuleDsl(raw: string): EventRule {
         break;
       }
       case "label": {
-        if (!(rawSource === "github" && event === "labeled")) {
+        if (
+          !(rawSource === "github" && event === "labeled") &&
+          rawSource !== "linear"
+        ) {
           throw invalidFlag(
             "--on",
             "invalid_value",
-            `filter "label" is only supported on github.labeled.`,
+            `filter "label" is only supported on github.labeled and linear.* rules.`,
           );
         }
         const trimmed = val.trim();
@@ -476,6 +484,25 @@ export function parseEventRuleDsl(raw: string): EventRule {
           );
         }
         project = trimmed;
+        break;
+      }
+      case "on": {
+        if (!(rawSource === "slack" && event === "reaction")) {
+          throw invalidFlag(
+            "--on",
+            "invalid_value",
+            `filter "on" is only supported on slack.reaction.`,
+          );
+        }
+        const normalized = val.trim().toLowerCase();
+        if (normalized !== "mine") {
+          throw invalidFlag(
+            "--on",
+            "invalid_value",
+            `filter "on" only supports "mine"; got ${echo(val)}.`,
+          );
+        }
+        on = "mine";
         break;
       }
       case "webhook_id": {
@@ -516,6 +543,7 @@ export function parseEventRuleDsl(raw: string): EventRule {
     ...(exceptList ? { except: exceptList } : {}),
     ...(label !== undefined ? { label } : {}),
     ...(project !== undefined ? { project } : {}),
+    ...(on !== undefined ? { on } : {}),
     ...(webhookId !== undefined ? { webhook_id: webhookId } : {}),
   };
 }
@@ -558,6 +586,9 @@ export function formatEventRuleDsl(rule: Record<string, unknown>): string {
   }
   if (typeof rule.project === "string" && rule.project) {
     parts.push(`project=${quoteIfNeeded(rule.project)}`);
+  }
+  if (typeof rule.on === "string" && rule.on) {
+    parts.push(`on=${quoteIfNeeded(rule.on)}`);
   }
   if (typeof rule.webhook_id === "string" && rule.webhook_id) {
     parts.push(`webhook_id=${quoteIfNeeded(rule.webhook_id)}`);

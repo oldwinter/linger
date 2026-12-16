@@ -29,6 +29,7 @@ import {
   stripGoSourceComments as stripGoComments,
 } from "./security-boundary-ratchet.mjs";
 import {
+  collectCalledGoHelperBodies,
   collectGoDirectAliases,
   escapeRegex,
   findGoIfOpenBrace,
@@ -36,10 +37,11 @@ import {
   hasRealNonNullFilterCall,
   isAlwaysFalseExpr,
   isAlwaysTrueExpr,
-  isDiscardedTsCallAt,
   propagateGoAssignedVars,
   readBalancedParens,
+  splitTopLevelOp,
   stripDeadFalseBranches,
+  unwrapOuterParens,
 } from "./wave4-static-analysis-helpers.mjs";
 import {
   evaluateMonotonicGaps as evaluateMonotonic,
@@ -172,7 +174,8 @@ function verifyVaultLiveUrlAndAirgapInvariants(
 ) {
   const violations = [];
 
-  // 1. manager.go browserCall must check refuseBrowserOnChromeSite (not discarded) BEFORE runOpenKitchenBrowserCall (#1543).
+  // 1. manager.go browserCall must check refuseBrowserOnChromeSite (not discarded) BEFORE runOpenKitchenBrowserCall
+  // and must never short-circuit to handleVaultTool/vaultFillCall directly OR via same-file helper (#1543/#1613 G50-M1).
   const browserCallFn = readGoFn(managerGo, "browserCall");
   if (!browserCallFn) {
     violations.push(
@@ -183,9 +186,14 @@ function verifyVaultLiveUrlAndAirgapInvariants(
     const openKitchenIdx = liveCall.search(/\brunOpenKitchenBrowserCall\s*\(/);
     const preOpenKitchen =
       openKitchenIdx >= 0 ? liveCall.slice(0, openKitchenIdx) : liveCall;
+    const preHelpers = collectCalledGoHelperBodies(managerGo, preOpenKitchen)
+      .map((h) => maskStrings(h.body))
+      .join("\n");
     if (
       openKitchenIdx < 0 ||
-      /\b(?:handleVaultTool|vaultFillCall)\s*\(/.test(preOpenKitchen) ||
+      /\b(?:handleVaultTool|vaultFillCall)\s*\(/.test(
+        `${preOpenKitchen}\n${preHelpers}`,
+      ) ||
       !hasCheckedGoErrorCall(preOpenKitchen, "refuseBrowserOnChromeSite")
     ) {
       violations.push(
@@ -194,8 +202,8 @@ function verifyVaultLiveUrlAndAirgapInvariants(
     }
   }
 
-  // 2. evidence.go must exclude browser_console_messages & browser_network_requests (never returning true)
-  // and parse only unfenced `### Page` sections inside live conditions (#1543).
+  // 2. evidence.go must exclude browser_console_messages, browser_network_requests, browser_evaluate,
+  // and browser_run_code (never returning true) and enforce inFence skip BEFORE `### Page` (#1543/#1613 G50-M2/M3).
   const isPageToolFn = readGoFn(evidenceGo, "isPageStateBrowserTool");
   const extractPageFn = readGoFn(evidenceGo, "extractStructuredPageSection");
   let pageStateHardened = false;
@@ -213,12 +221,12 @@ function verifyVaultLiveUrlAndAirgapInvariants(
       );
       if (swBody) {
         const clauses = extractGoSwitchCases(swBody);
-        const consoleLit = new RegExp(
-          goStringLiteralPattern("browser_console_messages"),
-        );
-        const networkLit = new RegExp(
-          goStringLiteralPattern("browser_network_requests"),
-        );
+        const blockedTools = [
+          "browser_console_messages",
+          "browser_network_requests",
+          "browser_evaluate",
+          "browser_run_code",
+        ];
         const falseHeaders = clauses
           .filter((c) => /\breturn\s+false\b/.test(c.body))
           .map((c) => c.header)
@@ -227,19 +235,17 @@ function verifyVaultLiveUrlAndAirgapInvariants(
           .filter((c) => /\breturn\s+true\b/.test(c.body))
           .map((c) => c.header)
           .join("\n");
-        rejectsUntrustedTools =
-          consoleLit.test(falseHeaders) &&
-          networkLit.test(falseHeaders) &&
-          !consoleLit.test(trueHeaders) &&
-          !networkLit.test(trueHeaders);
+        rejectsUntrustedTools = blockedTools.every((tool) => {
+          const lit = new RegExp(goStringLiteralPattern(tool));
+          return lit.test(falseHeaders) && !lit.test(trueHeaders);
+        });
       }
     }
     const liveExtract = stripDeadFalseBranches(extractPageFn);
     const pageLitRe = new RegExp(goStringLiteralPattern("### Page"));
-    let togglesFence = false;
-    let skipsInFence = false;
-    let collectsPageHeading = false;
-    let combinedUnfencedPage = false;
+    let fenceToggleIdx = -1;
+    let inFenceSkipIdx = -1;
+    let pageCollectIdx = -1;
     const extIfRe = /\bif\b/g;
     let eim;
     while ((eim = extIfRe.exec(liveExtract)) !== null) {
@@ -249,38 +255,43 @@ function verifyVaultLiveUrlAndAirgapInvariants(
       if (isAlwaysFalseExpr(cond)) continue;
       const body = scanBalancedBraces(liveExtract, bIdx);
       if (!body) continue;
-      if (/```/.test(cond) && /\binFence\s*=\s*!\s*inFence\b/.test(body)) {
-        togglesFence = true;
+      if (
+        fenceToggleIdx < 0 &&
+        /```/.test(cond) &&
+        /\binFence\s*=\s*!\s*inFence\b/.test(body)
+      ) {
+        fenceToggleIdx = eim.index;
       }
       if (
-        /\binFence\b/.test(cond) &&
-        !/!\s*inFence\b/.test(cond) &&
-        /\bcontinue\b/.test(body)
+        inFenceSkipIdx < 0 &&
+        unwrapOuterParens(cond) === "inFence" &&
+        /^\{\s*continue\b/.test(body)
       ) {
-        skipsInFence = true;
+        inFenceSkipIdx = eim.index;
       }
       if (
         pageLitRe.test(cond) &&
         /\b(?:collecting\s*=\s*true|return)\b/.test(body)
       ) {
-        collectsPageHeading = true;
-        if (/!\s*inFence\b/.test(cond)) combinedUnfencedPage = true;
+        if (pageCollectIdx < 0) pageCollectIdx = eim.index;
+        break;
       }
     }
     pageStateHardened =
       rejectsUntrustedTools &&
-      togglesFence &&
-      (combinedUnfencedPage || (skipsInFence && collectsPageHeading));
+      fenceToggleIdx >= 0 &&
+      inFenceSkipIdx > fenceToggleIdx &&
+      pageCollectIdx > inFenceSkipIdx;
   }
   if (!pageStateHardened) {
     violations.push(
-      'evidence.go must keep isPageStateBrowserTool rejecting "browser_console_messages"/"browser_network_requests" and extractStructuredPageSection parsing unfenced "### Page" headings in live conditions (#1543).',
+      'evidence.go must keep isPageStateBrowserTool rejecting "browser_console_messages"/"browser_network_requests"/"browser_evaluate"/"browser_run_code" and extractStructuredPageSection enforcing inFence BEFORE "### Page" (#1543/#1613).',
     );
   }
 
-  // 3. vaultFillCall & resolveVaultPlaceholders must never read cached op.pages.current() (including aliases)
-  // and must run error-checked enforceVaultBrowserGuards + queryLiveBrowserURL + checkBrowserAirgapTarget
-  // + verifyPasswordInputViaCaller BEFORE ResolveForFill (#1543/#1544).
+  // 3. vaultFillCall & resolveVaultPlaceholders must never read cached op.pages.current() (including aliases),
+  // must run error-checked guards BEFORE ResolveForFill, and must pass the bound liveURL variable into
+  // checkBrowserAirgapTarget AND ResolveForFill (#1543/#1544/#1613 G50-M4).
   for (const fnName of ["vaultFillCall", "resolveVaultPlaceholders"]) {
     const fn = readGoFn(credVaultGo, fnName);
     if (!fn) {
@@ -302,30 +313,137 @@ function verifyVaultLiveUrlAndAirgapInvariants(
       );
       continue;
     }
-    const resolveIdx = liveFn.search(/\.ResolveForFill\s*\(/);
-    if (resolveIdx < 0) {
+    const resolveCalls = [...liveFn.matchAll(/\.ResolveForFill\s*\(/g)];
+    if (!resolveCalls.length) {
       violations.push(`${fnName} must invoke ResolveForFill (#1543).`);
       continue;
     }
-    const preResolve = liveFn.slice(0, resolveIdx);
-    const liveUrlBound =
-      /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*,\s*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*[^\n;{}]*\bqueryLiveBrowserURL\s*\(/m.test(
+    const preResolve = liveFn.slice(0, resolveCalls[0].index);
+    const liveUrlMatch =
+      /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)\s*,\s*(?!_\b)([A-Za-z_]\w*)\s*:?=\s*[^\n;{}]*\bqueryLiveBrowserURL\s*\(/m.exec(
         preResolve,
       );
+    let liveUrlFlowsToAirgapAndResolve = false;
+    if (liveUrlMatch) {
+      // An alias is only valid between the query and its use, until overwritten.
+      const afterQuery = liveUrlMatch.index + liveUrlMatch[0].length;
+      const usesLiveUrl = (call, position) => {
+        if (!call || call.index < afterQuery) return false;
+        const args = readBalancedParens(
+          liveFn,
+          call.index + call[0].length - 1,
+        );
+        if (!args) return false;
+        const arg = splitTopLevelOp(args.slice(1, -1), ",")[position];
+        const aliases = collectGoDirectAliases(
+          liveFn.slice(afterQuery, call.index),
+          [liveUrlMatch[1]],
+          { invalidateReassigned: true },
+        );
+        return Boolean(arg && aliases.has(unwrapOuterParens(arg)));
+      };
+      liveUrlFlowsToAirgapAndResolve =
+        usesLiveUrl(/\bcheckBrowserAirgapTarget\s*\(/.exec(preResolve), 0) &&
+        resolveCalls.every((call) => usesLiveUrl(call, 1));
+    }
     const hasGuards =
-      liveUrlBound &&
+      liveUrlFlowsToAirgapAndResolve &&
       hasCheckedGoErrorCall(preResolve, "enforceVaultBrowserGuards") &&
       hasCheckedGoErrorCall(preResolve, "queryLiveBrowserURL") &&
       hasCheckedGoErrorCall(preResolve, "checkBrowserAirgapTarget") &&
       hasCheckedGoErrorCall(preResolve, "verifyPasswordInputViaCaller");
     if (!hasGuards) {
       violations.push(
-        `${fnName} must run error-checked enforceVaultBrowserGuards, queryLiveBrowserURL, checkBrowserAirgapTarget, and verifyPasswordInputViaCaller before ResolveForFill (#1543/#1544).`,
+        `${fnName} must run error-checked enforceVaultBrowserGuards, queryLiveBrowserURL, checkBrowserAirgapTarget(liveURL), and verifyPasswordInputViaCaller and pass liveURL into ResolveForFill (#1543/#1544/#1613).`,
       );
     }
   }
 
+  // 4. requiresPasswordInputDOM and isTOTPField must NOT be stubbed to return false (#1613 G50-M6/M11).
+  const reqPwFn = readGoFn(credVaultGo, "requiresPasswordInputDOM");
+  let pwHelperValid = false;
+  if (reqPwFn) {
+    const livePw = stripDeadFalseBranches(reqPwFn);
+    const swMatch = /\bswitch\b[^{]*\{/.exec(livePw);
+    if (swMatch) {
+      const swBody = scanBalancedBraces(
+        livePw,
+        swMatch.index + swMatch[0].length - 1,
+      );
+      if (swBody) {
+        const trueHeaders = extractGoSwitchCases(swBody)
+          .filter((c) =>
+            /\breturn\s+true\b/.test(stripDeadFalseBranches(c.body)),
+          )
+          .map((c) => c.header)
+          .join("\n");
+        pwHelperValid = ["password", "secret", "passphrase", "pin"].every((k) =>
+          new RegExp(goStringLiteralPattern(k)).test(trueHeaders),
+        );
+      }
+    } else {
+      pwHelperValid =
+        new RegExp(goStringLiteralPattern("password")).test(livePw) &&
+        /\breturn\s+true\b/.test(livePw);
+    }
+  }
+  const totpFn = readGoFn(credVaultGo, "isTOTPField");
+  let totpHelperValid = false;
+  if (totpFn) {
+    const liveTotp = stripDeadFalseBranches(totpFn);
+    const totpLit = goStringLiteralPattern("totp");
+    const retMatches = [...liveTotp.matchAll(/\breturn\s+([^\n;{}]+)/g)];
+    totpHelperValid =
+      retMatches.some((rm) =>
+        splitTopLevelOp(unwrapOuterParens(rm[1]), "||").some(
+          (d) =>
+            !isAlwaysFalseExpr(d) && new RegExp(`==\\s*${totpLit}`).test(d),
+        ),
+      ) ||
+      hasGoRejectingReturnIf(
+        liveTotp,
+        (c) => new RegExp(totpLit).test(c),
+        (b) => /\breturn\s+true\b/.test(b),
+      );
+  }
+  if (!pwHelperValid || !totpHelperValid) {
+    violations.push(
+      'credential_vault.go must keep non-stub requiresPasswordInputDOM (matching password/secret/passphrase/pin) and isTOTPField (matching "totp") (#1544/#1545/#1613).',
+    );
+  }
+
   return violations;
+}
+
+// Trace the success return to the encoder's buffer or json.Marshal result.
+// Error paths may legitimately fall back to ScrubBytes(raw).
+function returnsEncodedScrubbedBytes(code, scrubbed) {
+  const finalReturn = /\breturn\s+([^\n{}]+)\s*\}\s*$/.exec(code);
+  if (!finalReturn) return false;
+  let result = unwrapOuterParens(finalReturn[1]);
+  const scrub = /^\w+\.ScrubBytes\s*(\(.*\))$/.exec(result);
+  if (scrub) result = unwrapOuterParens(scrub[1]);
+  const before = code.slice(0, finalReturn.index);
+  const marshaled = new RegExp(
+    `\\b(\\w+)\\s*,\\s*\\w+\\s*:?=\\s*json\\.Marshal(?:Indent)?\\s*\\(\\s*${scrubbed}\\b`,
+  ).exec(before);
+  const encoder = /\b(\w+)\s*:?=\s*json\.NewEncoder\s*\(\s*&(\w+)\s*\)/.exec(
+    before,
+  );
+  const encoded =
+    encoder &&
+    new RegExp(`\\b${encoder[1]}\\.Encode\\s*\\(\\s*${scrubbed}\\s*\\)`).exec(
+      before,
+    );
+  const write = marshaled ?? encoded;
+  if (!write || (encoded && encoded.index < encoder.index)) return false;
+  const source = marshaled ? marshaled[1] : encoder[2] + ".Bytes()";
+  const aliases = collectGoDirectAliases(
+    before.slice(write.index + write[0].length),
+    [source],
+    { allowWrappers: ["bytes.TrimSuffix"], invalidateReassigned: true },
+  );
+  return aliases.has(result);
 }
 
 function verifyScrubberAndHttpsAndSecureFormInvariants(
@@ -359,9 +477,17 @@ function verifyScrubberAndHttpsAndSecureFormInvariants(
       );
 
     const liveScrubJson = stripDeadFalseBranches(scrubJsonFn);
-    const decodesAndScrubsJson =
-      /\bjson\.Unmarshal\s*\(/.test(liveScrubJson) &&
-      /\b(?:scrubJSONValue|ScrubString)\s*\(/.test(liveScrubJson);
+    const scrubBind =
+      /(?:^|[\n;{])[ \t]*(?!_\b)([A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)?\s*:?=\s*[^\n;{}]*\bscrubJSONValue\s*\(/m.exec(
+        liveScrubJson,
+      );
+    let decodesAndScrubsJson = false;
+    if (scrubBind && /\bjson\.Unmarshal\s*\(/.test(liveScrubJson)) {
+      decodesAndScrubsJson = returnsEncodedScrubbedBytes(
+        liveScrubJson.slice(scrubBind.index),
+        scrubBind[1],
+      );
+    }
 
     scrubberHardened =
       escapeHtmlActive && addsHtmlJson && addsPercent20 && decodesAndScrubsJson;
@@ -441,7 +567,8 @@ function verifyScrubberAndHttpsAndSecureFormInvariants(
     }
   }
 
-  // 4. acquireSecureFormBrowserClient must isolate sessions by agentID in reachable `if` guards (#1545).
+  // 4. acquireSecureFormBrowserClient must isolate sessions by agentID in reachable `if` guards
+  // and MUST NOT fall back to another Agent's session via `else if agentSess == nil` (#1545/#1613 G50-M8).
   const acquireFn = readGoFn(credVaultGo, "acquireSecureFormBrowserClient");
   if (!acquireFn) {
     violations.push(
@@ -451,6 +578,7 @@ function verifyScrubberAndHttpsAndSecureFormInvariants(
     const liveAcq = stripDeadFalseBranches(maskStrings(acquireFn));
     let guardsOpAgent = false;
     let guardsSessionAgent = false;
+    let hasCrossAgentFallback = false;
     const ifRe = /\bif\b/g;
     let im;
     while ((im = ifRe.exec(liveAcq)) !== null) {
@@ -468,13 +596,28 @@ function verifyScrubberAndHttpsAndSecureFormInvariants(
       ) {
         guardsOpAgent = true;
       }
-      if (/\bs\.agentID\s*==\s*agentID\b/.test(cond)) {
-        guardsSessionAgent = true;
+      if (!/^\s*agentID\s*!=\s*""\s*$/.test(cond)) continue;
+      // In each nonempty-agent branch, the only assignment may be inside
+      // the exact match. Check the whole remainder, including sibling ifs.
+      const match = /\bif\s+s\.agentID\s*==\s*agentID\s*\{/.exec(body);
+      const assignment = /\b(?:agentSess|userSess)\s*=\s*s\b/;
+      if (!assignment.test(body)) continue;
+      const open = match ? match.index + match[0].length - 1 : -1;
+      const matched = match && scanBalancedBraces(body, open);
+      if (!matched || !assignment.test(matched)) {
+        hasCrossAgentFallback = true;
+        continue;
+      }
+      guardsSessionAgent = true;
+      const outside =
+        body.slice(0, match.index) + body.slice(open + matched.length);
+      if (assignment.test(outside) || !/\bcontinue\b/.test(outside)) {
+        hasCrossAgentFallback = true;
       }
     }
-    if (!guardsOpAgent || !guardsSessionAgent) {
+    if (!guardsOpAgent || !guardsSessionAgent || hasCrossAgentFallback) {
       violations.push(
-        "acquireSecureFormBrowserClient must enforce reachable agentID matching on active operations and pooled sessions so one Agent cannot hijack another Agent's browser session (#1545).",
+        "acquireSecureFormBrowserClient must strictly enforce reachable agentID matching with no cross-Agent fallback assignment on active operations or pooled sessions (#1545/#1613).",
       );
     }
   }
@@ -488,14 +631,34 @@ function isConstantTrueGoExpr(expr) {
   return isAlwaysTrueExpr(trimmed);
 }
 
+function isGoExprConstantTrueInFile(expr, liveFileCode) {
+  const rhs = expr.trim();
+  if (!rhs) return false;
+  if (isConstantTrueGoExpr(rhs)) return true;
+  if (/^[A-Za-z_]\w*$/.test(rhs)) {
+    const trueNames = new Set();
+    const declRe =
+      /(?:^|[\n;{])[ \t]*(?:(?:const|var)\s+)?([A-Za-z_]\w*)(?:\s+bool)?\s*:?=\s*([^\n;{}]+)/gm;
+    let dm;
+    while ((dm = declRe.exec(liveFileCode)) !== null) {
+      if (isConstantTrueGoExpr(dm[2])) trueNames.add(dm[1]);
+    }
+    const aliases = collectGoDirectAliases(liveFileCode, [...trueNames]);
+    if (aliases.has(rhs)) return true;
+  }
+  return false;
+}
+
 function verifyKeychainOnlyAndClearAllInvariants(
   wiringGo,
+  mainGo,
   storeGo,
   desktopVaultTs,
 ) {
   const violations = [];
 
-  // 1. local_vault_wiring.go must NEVER set AllowPrivateFSFallback to true / !false / 1 == 1 / true alias (#1546).
+  // 1. local_vault_wiring.go AND cmd/linger-computer-daemon/main.go must NEVER set AllowPrivateFSFallback /
+  // allowHeadlessVaultFallback to a constant-true value (#1546/#1613 G50-M9).
   const openVaultsFn = readGoFn(wiringGo, "openDaemonVaults");
   const liveWiring = openVaultsFn
     ? stripDeadFalseBranches(maskStrings(openVaultsFn))
@@ -506,26 +669,32 @@ function verifyKeychainOnlyAndClearAllInvariants(
     const fbFieldMatch = /\bAllowPrivateFSFallback\s*:\s*([^,\n}]+)/.exec(
       liveWiring,
     );
-    if (fbFieldMatch) {
-      const rhs = fbFieldMatch[1].trim();
-      if (isConstantTrueGoExpr(rhs)) {
-        hardcodedTrueFallback = true;
-      } else if (/^[A-Za-z_]\w*$/.test(rhs)) {
-        const trueNames = new Set();
-        const declRe =
-          /(?:^|[\n;{])[ \t]*(?:(?:const|var)\s+)?([A-Za-z_]\w*)(?:\s+bool)?\s*:?=\s*([^\n;{}]+)/gm;
-        let dm;
-        while ((dm = declRe.exec(liveFileWiring)) !== null) {
-          if (isConstantTrueGoExpr(dm[2])) trueNames.add(dm[1]);
-        }
-        const aliases = collectGoDirectAliases(liveFileWiring, [...trueNames]);
-        if (aliases.has(rhs)) hardcodedTrueFallback = true;
-      }
+    if (
+      fbFieldMatch &&
+      isGoExprConstantTrueInFile(fbFieldMatch[1], liveFileWiring)
+    ) {
+      hardcodedTrueFallback = true;
     }
   }
-  if (!openVaultsFn || hardcodedTrueFallback) {
+  const liveMain = stripDeadFalseBranches(maskStrings(mainGo));
+  const openCallMatch = /\bopenDaemonVaults\s*\(/.exec(liveMain);
+  let mainPassesHardcodedTrue = !openCallMatch;
+  if (openCallMatch) {
+    const openArgs = readBalancedParens(
+      liveMain,
+      openCallMatch.index + openCallMatch[0].length - 1,
+    );
+    const argParts = openArgs
+      ? splitTopLevelOp(openArgs.slice(1, -1), ",").map((a) => a.trim())
+      : [];
+    const fallbackArg = argParts[1] ?? "";
+    if (!fallbackArg || isGoExprConstantTrueInFile(fallbackArg, liveMain)) {
+      mainPassesHardcodedTrue = true;
+    }
+  }
+  if (!openVaultsFn || hardcodedTrueFallback || mainPassesHardcodedTrue) {
     violations.push(
-      "local_vault_wiring.go openDaemonVaults must never hardcode AllowPrivateFSFallback to a constant-true value in production (#1546).",
+      "local_vault_wiring.go openDaemonVaults and main.go caller must never hardcode AllowPrivateFSFallback/allowHeadlessVaultFallback to a constant-true value in production (#1546/#1613).",
     );
   }
 
@@ -599,14 +768,6 @@ function verifyKeychainOnlyAndClearAllInvariants(
     }
 
     const liveReq = stripDeadFalseBranches(reqUnlockedFn);
-    const lockedMatch = /\b(?:isVaultLockedResponse|423|VAULT_LOCKED)\b/.exec(
-      liveReq,
-    );
-    const lockedCallValid =
-      Boolean(lockedMatch) &&
-      (!/\bisVaultLockedResponse\b/.test(lockedMatch[0]) ||
-        !isDiscardedTsCallAt(liveReq, lockedMatch.index));
-    const afterLocked = lockedMatch ? liveReq.slice(lockedMatch.index) : "";
     const unlockMatches = [
       ...liveReq.matchAll(/\bthis\.#ensureUnlocked\s*\(\s*\)/g),
     ];
@@ -616,14 +777,57 @@ function verifyKeychainOnlyAndClearAllInvariants(
           liveReq.slice(Math.max(0, um.index - 16), um.index),
         ),
     );
-    const retriesOnLocked =
-      lockedCallValid &&
-      /\bthis\.#daemonUnlocked\s*=\s*false\b/.test(afterLocked) &&
-      /\bthis\.#ensureUnlocked\s*\(\s*\)/.test(afterLocked) &&
-      nonVoidUnlocks.length >= 2;
+    // Verify exact polarity of isVaultLockedResponse check (#1546/#1613 G50-M10):
+    // Case A: `if (!isVaultLockedResponse(res)) { return res; }` followed by reset & re-unlock.
+    // Case B: `if (isVaultLockedResponse(res)) { ... reset & re-unlock ... }` (no early return res).
+    let retriesOnLocked = false;
+    const reqIfRe = /\bif\s*\(/g;
+    let rim;
+    while ((rim = reqIfRe.exec(liveReq)) !== null) {
+      const cond = readBalancedParens(liveReq, rim.index + rim[0].length - 1);
+      if (!cond || isAlwaysFalseExpr(cond.slice(1, -1))) continue;
+      if (!/\bisVaultLockedResponse\b/.test(cond)) continue;
+      const condInner = unwrapOuterParens(cond);
+      const afterCondIdx = rim.index + rim[0].length - 1 + cond.length;
+      const openRel = liveReq.slice(afterCondIdx).indexOf("{");
+      if (openRel < 0) continue;
+      const bodyStart = afterCondIdx + openRel;
+      const body = scanBalancedBraces(liveReq, bodyStart);
+      if (!body) continue;
+      const locked = /^isVaultLockedResponse\s*\(\s*res\s*\)$/;
+      const isNegated =
+        condInner.startsWith("!") &&
+        locked.test(unwrapOuterParens(condInner.slice(1)));
+      const isPositive = locked.test(condInner);
+      if (isNegated) {
+        const afterIf = liveReq.slice(bodyStart + body.length);
+        if (
+          /\breturn\s+res\b/.test(body) &&
+          !/\bthis\.#daemonUnlocked\s*=\s*false\b/.test(body) &&
+          /\bthis\.#daemonUnlocked\s*=\s*false\b/.test(afterIf) &&
+          /\bthis\.#ensureUnlocked\s*\(\s*\)/.test(afterIf) &&
+          nonVoidUnlocks.length >= 2
+        ) {
+          retriesOnLocked = true;
+          break;
+        }
+      } else if (isPositive) {
+        const resetIdx = body.search(/\bthis\.#daemonUnlocked\s*=\s*false\b/);
+        const earlyReturnIdx = body.search(/\breturn\s+res\b/);
+        if (
+          resetIdx >= 0 &&
+          (earlyReturnIdx < 0 || earlyReturnIdx > resetIdx) &&
+          /\bthis\.#ensureUnlocked\s*\(\s*\)/.test(body) &&
+          nonVoidUnlocks.length >= 2
+        ) {
+          retriesOnLocked = true;
+          break;
+        }
+      }
+    }
     if (!retriesOnLocked) {
       violations.push(
-        "Desktop credential-vault.ts #requestUnlockedDaemon must reset #daemonUnlocked and re-unlock once on 423 VAULT_LOCKED after daemon restart (#1546).",
+        "Desktop credential-vault.ts #requestUnlockedDaemon must reset #daemonUnlocked and re-unlock once on 423 VAULT_LOCKED with valid isVaultLockedResponse polarity (#1546/#1613).",
       );
     }
 
@@ -661,6 +865,7 @@ export function checkCredentialVaultFillNotRevealAndKeychainBoundary(
     store: "apps/computer/local-daemon/internal/credentialvault/store.go",
     wiring:
       "apps/computer/local-daemon/cmd/linger-computer-daemon/local_vault_wiring.go",
+    mainGo: "apps/computer/local-daemon/cmd/linger-computer-daemon/main.go",
     secureForm: "apps/teamhub/internal/typedcard/decision_secure_form.go",
     desktopVault: "apps/desktop/src/main/credential-vault.ts",
   };
@@ -689,6 +894,7 @@ export function checkCredentialVaultFillNotRevealAndKeychainBoundary(
     ),
     ...verifyKeychainOnlyAndClearAllInvariants(
       loaded.wiring,
+      loaded.mainGo,
       loaded.store,
       loaded.desktopVault,
     ),
@@ -711,17 +917,24 @@ function advisorOwnerResolvesAgentSponsorWithoutHumansZero(eventUpgradeGo) {
   const fn = readGoFn(eventUpgradeGo, "resolveAdvisorOwnerActorID");
   if (!fn) return false;
   const liveFn = stripDeadFalseBranches(maskStrings(fn));
-  // Must NOT fall back to arbitrary humans[0] via ListActiveHumanRoomMemberIDs (or alias, #1548).
-  const humansAliases = collectGoDirectAliases(liveFn, ["humans"]);
+  // Expand same-file helpers so hiding ListActiveHumanRoomMemberIDs/humans[0] inside a helper is caught (#1613 G51-S1).
+  const helperBodies = collectCalledGoHelperBodies(eventUpgradeGo, liveFn)
+    .map((h) => maskStrings(h.body))
+    .join("\n");
+  const fullSurface = `${liveFn}\n${helperBodies}`;
+  const humansAliases = collectGoDirectAliases(fullSurface, ["humans"]);
   const indexesHumansZero = [...humansAliases].some((h) =>
-    new RegExp(`\\b${escapeRegex(h)}\\s*\\[\\s*0\\s*\\]`).test(liveFn),
+    new RegExp(`\\b${escapeRegex(h)}\\s*\\[\\s*0\\s*\\]`).test(fullSurface),
   );
-  if (/\bListActiveHumanRoomMemberIDs\b/.test(liveFn) || indexesHumansZero) {
+  if (
+    /\bListActiveHumanRoomMemberIDs\b/.test(fullSurface) ||
+    indexesHumansZero
+  ) {
     return false;
   }
   // Must resolve Agent sponsor explicitly without discarding the lookup via `_ = ...`.
   return /(?:^|[\n;{])[ \t]*(?!_\s*=)[^\n;{}]*\b(?:ResolveReminderAgentSponsor|SponsorActorID|ResolveAgentSponsor|AgentSponsor)\b/m.test(
-    liveFn,
+    fullSurface,
   );
 }
 
@@ -779,60 +992,52 @@ function eventUpgradeSuppressedForExternalNonOwner(
     return true;
   }
 
-  const modelFn = readGoFn(agentRoutinesGo, "agentRoutineModel");
-  const liveModel = modelFn ? stripDeadFalseBranches(maskStrings(modelFn)) : "";
-  let gatesModelSuggestion = false;
-  if (liveModel) {
-    const ifRe = /\bif\b/g;
-    let im;
-    while ((im = ifRe.exec(liveModel)) !== null) {
-      const bIdx = findGoIfOpenBrace(liveModel, im.index + 2);
-      if (bIdx < 0) continue;
-      const cond = liveModel.slice(im.index + 2, bIdx);
-      if (isAlwaysFalseExpr(cond)) continue;
-      const body = scanBalancedBraces(liveModel, bIdx);
-      if (!body) continue;
-      if (
-        /(?:!\s*[A-Za-z_.]*ExternalNonOwner\b|\bExternalNonOwner\s*==\s*false\b)/.test(
-          cond,
-        ) &&
-        /\bEventUpgradeSuggestion\b/.test(body)
-      ) {
-        gatesModelSuggestion = true;
-        break;
-      }
-      if (
-        /\bExternalNonOwner\b/.test(cond) &&
-        !/!\s*[A-Za-z_.]*ExternalNonOwner\b/.test(cond) &&
-        /\bEventUpgradeSuggestion\s*=\s*nil\b/.test(body)
-      ) {
-        gatesModelSuggestion = true;
-        break;
-      }
-    }
-  }
-  const liveAgent = stripDeadFalseBranches(maskStrings(agentRoutinesGo));
-  let stripsBeforeRender = false;
-  const agentIfRe = /\bif\b/g;
-  let aim;
-  while ((aim = agentIfRe.exec(liveAgent)) !== null) {
-    const bIdx = findGoIfOpenBrace(liveAgent, aim.index + 2);
+  // Both endpoints must reach the redaction. A model builder defined in
+  // this file may be used only by a different response path.
+  return ["listAgentRoutines", "getAgentRoutine"].every((handler) => {
+    const fn = readGoFn(agentRoutinesGo, handler);
+    if (!fn) return false;
+    const liveHandler = stripDeadFalseBranches(maskStrings(fn));
+    const builders = collectCalledGoHelperBodies(
+      agentRoutinesGo,
+      liveHandler,
+    ).filter(({ name }) =>
+      /^agentRoutineModel(?:ForAuth|WithWebhookEncoder)?$/.test(name),
+    );
+    return (
+      modelSuppressesSuggestion(liveHandler) ||
+      builders.some(({ body }) => modelSuppressesSuggestion(maskStrings(body)))
+    );
+  });
+}
+
+function modelSuppressesSuggestion(liveModel) {
+  const ifRe = /\bif\b/g;
+  let im;
+  while ((im = ifRe.exec(liveModel)) !== null) {
+    const bIdx = findGoIfOpenBrace(liveModel, im.index + 2);
     if (bIdx < 0) continue;
-    const cond = liveAgent.slice(aim.index + 2, bIdx);
+    const cond = liveModel.slice(im.index + 2, bIdx);
+    if (isAlwaysFalseExpr(cond)) continue;
+    const body = scanBalancedBraces(liveModel, bIdx);
+    if (!body) continue;
     if (
-      isAlwaysFalseExpr(cond) ||
-      !/\bExternalNonOwner\b/.test(cond) ||
-      /!\s*[A-Za-z_.]*ExternalNonOwner\b/.test(cond)
+      /(?:!\s*[A-Za-z_.]*ExternalNonOwner\b|\bExternalNonOwner\s*==\s*false\b)/.test(
+        cond,
+      ) &&
+      /\bEventUpgradeSuggestion\s*(?:=(?!=)|:)/.test(body)
     ) {
-      continue;
+      return true;
     }
-    const body = scanBalancedBraces(liveAgent, bIdx);
-    if (body && /\bEventUpgradeSuggestion\s*=\s*nil\b/.test(body)) {
-      stripsBeforeRender = true;
-      break;
+    if (
+      /\bExternalNonOwner\b/.test(cond) &&
+      !/!\s*[A-Za-z_.]*ExternalNonOwner\b/.test(cond) &&
+      /\bEventUpgradeSuggestion\s*=\s*nil\b/.test(body)
+    ) {
+      return true;
     }
   }
-  return gatesModelSuggestion || stripsBeforeRender;
+  return false;
 }
 
 export function extractSqlQueryBlock(sqlSource, queryName) {
@@ -850,11 +1055,16 @@ export function extractSqlQueryBlock(sqlSource, queryName) {
 
 function goReturnsTrueOnFieldNonNil(liveFn, fieldExpr) {
   const esc = escapeRegex(fieldExpr);
-  // Matches `return ... input.Field != nil ...` OR `if ... input.Field != nil ... { return true }`
+  const fieldNonNilRe = new RegExp(`\\b${esc}\\s*!=\\s*nil\\b`);
+  // Matches `return ... input.Field != nil ...` only on a NON-constant-false disjunct
+  // (defeating `return input.Field != nil && false` / `&& 1+1 == 3`, #1613 G51-S3).
   const retRe = /\breturn\b([^\n;{}]+)/g;
   let rm;
   while ((rm = retRe.exec(liveFn)) !== null) {
-    if (new RegExp(`\\b${esc}\\s*!=\\s*nil\\b`).test(rm[1])) return true;
+    const disjuncts = splitTopLevelOp(unwrapOuterParens(rm[1]), "||");
+    if (disjuncts.some((d) => !isAlwaysFalseExpr(d) && fieldNonNilRe.test(d))) {
+      return true;
+    }
   }
   return hasGoRejectingReturnIf(
     liveFn,
@@ -969,7 +1179,13 @@ function herdrWorkbenchFiltersNullTerminals(workbenchTsx, treeTs) {
   for (const re of filterPatterns) {
     let m;
     while ((m = re.exec(liveWorkbench)) !== null) {
-      if (hasRealNonNullFilterCall(liveWorkbench, m.index + m[0].length - 1)) {
+      if (
+        hasRealNonNullFilterCall(
+          liveWorkbench,
+          m.index + m[0].length - 1,
+          workbenchTsx,
+        )
+      ) {
         return true;
       }
     }

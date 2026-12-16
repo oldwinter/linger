@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -571,5 +572,386 @@ func TestSlackPollAlignsSingleChannelAndRotatesMultiChannel(t *testing.T) {
 	}
 	if read.nextPoll != 200*time.Second {
 		t.Fatalf("multi-channel Slack should rotate at interval/channels (200s), got %v", read.nextPoll)
+	}
+}
+
+func TestSlackAuxPollDetectsDelayedReactionAndNormalThreadReply(t *testing.T) {
+	t.Parallel()
+
+	phase := 1
+	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
+		switch endpoint {
+		case "/auth.test":
+			return http.StatusOK, map[string]any{"ok": true, "team_id": "T_ACME", "user_id": "U_OWNER", "bot_id": "B_BOT"}
+		case "/conversations.list":
+			return http.StatusOK, map[string]any{"ok": true, "channels": []any{map[string]string{"id": "C_OPS", "name": "ops"}}}
+		case "/conversations.history":
+			if phase == 1 {
+				// Historical pre-checkpoint messages: one bot-authored message (no user field), one thread parent.
+				return http.StatusOK, map[string]any{
+					"ok": true,
+					"messages": []any{
+						map[string]any{"ts": "1700000000.000100", "bot_id": "B_BOT", "text": "Deploy summary"},
+						map[string]any{"ts": "1700000000.000200", "user": "U_ALICE", "text": "Incident thread", "reply_count": 1, "latest_reply": "1700000000.000250"},
+					},
+				}
+			}
+			// Phase 2+: delayed reaction added to old bot message, and normal (non-broadcast) thread reply arrives.
+			return http.StatusOK, map[string]any{
+				"ok": true,
+				"messages": []any{
+					map[string]any{
+						"ts": "1700000000.000100", "bot_id": "B_BOT", "text": "Deploy summary",
+						"reactions": []any{map[string]any{"name": "rocket", "users": []string{"U_BOB"}}},
+					},
+					map[string]any{
+						"ts": "1700000000.000200", "user": "U_ALICE", "text": "Incident thread",
+						"reply_count": 2, "latest_reply": "1700000000.000900",
+					},
+				},
+			}
+		case "/reactions.get":
+			if phase == 1 {
+				return http.StatusOK, map[string]any{"ok": true, "message": map[string]any{"ts": p["timestamp"], "bot_id": "B_BOT"}}
+			}
+			if p["timestamp"] == "1700000000.000100" {
+				return http.StatusOK, map[string]any{
+					"ok": true,
+					"message": map[string]any{
+						"ts": "1700000000.000100", "bot_id": "B_BOT",
+						"reactions": []any{map[string]any{"name": "rocket", "users": []string{"U_BOB"}}},
+					},
+				}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "message": map[string]any{"ts": p["timestamp"], "user": "U_ALICE"}}
+		case "/conversations.replies":
+			return http.StatusOK, map[string]any{
+				"ok": true,
+				"messages": []any{
+					map[string]any{"ts": "1700000000.000200", "thread_ts": "1700000000.000200", "user": "U_ALICE", "text": "Incident thread"},
+					map[string]any{"ts": "1700000000.000250", "thread_ts": "1700000000.000200", "user": "U_CAROL", "text": "Old reply before bootstrap"},
+					map[string]any{"ts": "1700000000.000900", "thread_ts": "1700000000.000200", "user": "U_BOB", "text": "New normal thread reply"},
+				},
+			}
+		default:
+			t.Errorf("unexpected endpoint %s %v", endpoint, p)
+			return http.StatusInternalServerError, nil
+		}
+	})
+
+	// Phase 1: Bootstrap records baselines without replaying historical messages or replies.
+	cursor := pollCursor{Channels: map[string]string{"C_OPS": "1700000000.000300"}}
+	bootEvents, bootAux, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("bootstrap fetchSlackReactionsAndThreads: %v", err)
+	}
+	if len(bootEvents) != 0 {
+		t.Fatalf("bootstrap must emit 0 events, got %+v", bootEvents)
+	}
+	cursor.SlackAux = bootAux
+	cursor = persistedPollCursor(t, cursor)
+
+	// Phase 2: Delayed reaction on old pure-bot message + normal thread reply both fire cleanly.
+	phase = 2
+	events, aux2, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("phase 2 fetchSlackReactionsAndThreads: %v", err)
+	}
+	var gotReaction, gotThreadReply *ListenerEvent
+	for i := range events {
+		if events[i].EventKind == "reaction" {
+			gotReaction = &events[i]
+		}
+		if events[i].EventKind == "message" && events[i].MessageID == "1700000000.000900" {
+			gotThreadReply = &events[i]
+		}
+	}
+	if gotReaction == nil {
+		t.Fatalf("expected delayed reaction event on pre-checkpoint message, got %+v", events)
+	}
+	if gotReaction.Reaction != "rocket" || gotReaction.TargetBotID != "B_BOT" || !gotReaction.IsOnMine || gotReaction.WorkspaceID != "T_ACME" {
+		t.Fatalf("delayed reaction metadata mismatch: %+v", gotReaction)
+	}
+	if gotThreadReply == nil {
+		t.Fatalf("expected normal non-broadcast thread reply 1700000000.000900, got %+v", events)
+	}
+	if gotThreadReply.ThreadID != "1700000000.000200" || gotThreadReply.Sender != "U_BOB" {
+		t.Fatalf("thread reply metadata mismatch: %+v", gotThreadReply)
+	}
+
+	// Phase 3: Re-polling same state must emit 0 duplicates.
+	cursor.SlackAux = aux2
+	cursor = persistedPollCursor(t, cursor)
+	events3, _, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("phase 3 fetchSlackReactionsAndThreads: %v", err)
+	}
+	if len(events3) != 0 {
+		t.Fatalf("re-poll must emit 0 duplicates, got %+v", events3)
+	}
+}
+
+func TestSlackAuxPollDetectsReactionsAndThreadRepliesPastRecentPage25(t *testing.T) {
+	t.Parallel()
+
+	// R2-P1-5: Older messages pushed past the newest 25 recent messages (position 26+)
+	// must NOT be evicted before reactions.get runs, and stored active thread roots
+	// outside the recent 25 must still be polled for normal (non-broadcast) replies.
+	phase := 1
+	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
+		switch endpoint {
+		case "/auth.test":
+			return http.StatusOK, map[string]any{"ok": true, "team_id": "T_ACME", "user_id": "U_OWNER", "bot_id": "B_BOT"}
+		case "/conversations.list":
+			return http.StatusOK, map[string]any{"ok": true, "channels": []any{map[string]string{"id": "C_OPS", "name": "ops"}}}
+		case "/conversations.history":
+			if phase == 1 {
+				return http.StatusOK, map[string]any{
+					"ok": true,
+					"messages": []any{
+						map[string]any{"ts": "1700000001.000000", "user": "U_OWNER", "text": "Old message #1"},
+						map[string]any{"ts": "1700000002.000000", "user": "U_ALICE", "text": "Old thread root #2", "reply_count": 1, "latest_reply": "1700000002.100000"},
+					},
+				}
+			}
+			// Phase 2+: 25 brand-new messages push #1 and #2 completely out of recentPage (positions #26 and #27).
+			msgs := make([]any, 0, 25)
+			start := 10
+			if phase == 3 {
+				start = 11 // push #10 out to position #26 on phase 3
+			}
+			for i := start; i < start+25; i++ {
+				msgs = append(msgs, map[string]any{
+					"ts":   fmt.Sprintf("17000000%02d.000000", i),
+					"user": "U_CAROL",
+					"text": fmt.Sprintf("Recent message #%d", i),
+				})
+			}
+			return http.StatusOK, map[string]any{"ok": true, "messages": msgs}
+		case "/reactions.get":
+			switch p["timestamp"] {
+			case "1700000001.000000":
+				if phase >= 2 {
+					return http.StatusOK, map[string]any{
+						"ok": true,
+						"message": map[string]any{
+							"ts": "1700000001.000000", "user": "U_OWNER", "text": "Old message #1",
+							"reactions": []any{map[string]any{"name": "eyes", "users": []string{"U_BOB"}}},
+						},
+					}
+				}
+			case "1700000010.000000":
+				if phase >= 3 {
+					return http.StatusOK, map[string]any{
+						"ok": true,
+						"message": map[string]any{
+							"ts": "1700000010.000000", "user": "U_OWNER", "text": "Recent message #10 scrolled to #26",
+							"reactions": []any{map[string]any{"name": "tada", "users": []string{"U_BOB"}}},
+						},
+					}
+				}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "message": map[string]any{"ts": p["timestamp"], "user": "U_CAROL"}}
+		case "/conversations.replies":
+			if p["ts"] == "1700000002.000000" && phase >= 2 {
+				return http.StatusOK, map[string]any{
+					"ok": true,
+					"messages": []any{
+						map[string]any{"ts": "1700000002.000000", "thread_ts": "1700000002.000000", "user": "U_ALICE", "text": "Old thread root #2"},
+						map[string]any{"ts": "1700000002.100000", "thread_ts": "1700000002.000000", "user": "U_CAROL", "text": "Pre-bootstrap reply"},
+						map[string]any{"ts": "1700000099.500000", "thread_ts": "1700000002.000000", "user": "U_BOB", "text": "Normal reply after scrolling past #25"},
+					},
+				}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "messages": []any{}}
+		default:
+			t.Errorf("unexpected endpoint %s %v", endpoint, p)
+			return http.StatusInternalServerError, nil
+		}
+	})
+
+	cursor := pollCursor{Channels: map[string]string{"C_OPS": "1700000002.500000"}}
+	bootEvents, bootAux, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("phase 1 bootstrap: %v", err)
+	}
+	if len(bootEvents) != 0 {
+		t.Fatalf("phase 1 bootstrap emitted events: %+v", bootEvents)
+	}
+
+	phase = 2
+	cursor.SlackAux = bootAux
+	cursor = persistedPollCursor(t, cursor)
+	events2, aux2, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("phase 2 fetchSlackReactionsAndThreads: %v", err)
+	}
+	var gotOldReaction, gotOldThreadReply bool
+	for _, ev := range events2 {
+		if ev.EventKind == "reaction" && ev.MessageID == "1700000001.000000" && ev.Reaction == "eyes" && ev.Sender == "U_BOB" {
+			gotOldReaction = true
+		}
+		if ev.EventKind == "message" && ev.ThreadID == "1700000002.000000" && ev.MessageID == "1700000099.500000" && ev.Sender == "U_BOB" {
+			gotOldThreadReply = true
+		}
+	}
+	if !gotOldReaction {
+		t.Fatalf("R2-P1-5 VIOLATION: missed delayed reaction on scrolled-off message #1; events=%+v", events2)
+	}
+	if !gotOldThreadReply {
+		t.Fatalf("R2-P1-5 VIOLATION: missed normal thread reply on scrolled-off thread root #2; events=%+v", events2)
+	}
+
+	// Phase 3: message #10 scrolled off to position #26 and gets a delayed reaction on the next poll.
+	phase = 3
+	cursor.SlackAux = aux2
+	cursor = persistedPollCursor(t, cursor)
+	events3, _, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("phase 3 fetchSlackReactionsAndThreads: %v", err)
+	}
+	foundScrolledReaction := false
+	for _, ev := range events3 {
+		if ev.EventKind == "reaction" && ev.MessageID == "1700000010.000000" && ev.Reaction == "tada" {
+			foundScrolledReaction = true
+		}
+	}
+	if !foundScrolledReaction {
+		t.Fatalf("R2-P1-5 VIOLATION: message #10 evicted before scrolling past recent page 25; events=%+v", events3)
+	}
+}
+
+func TestFetchSlackReactionsAndThreadsStagesOtherChannelAdditionsWithoutEvictingAt48(t *testing.T) {
+	t.Parallel()
+
+	provider := pollTestProvider(t, func(endpoint string, p map[string]string) (int, any) {
+		switch endpoint {
+		case "/auth.test":
+			return http.StatusOK, map[string]any{"ok": true, "user_id": "U_OWNER", "team_id": "T_1"}
+		case "/conversations.list":
+			return http.StatusOK, map[string]any{
+				"ok": true,
+				"channels": []any{
+					map[string]any{"id": "C_A", "name": "chan-a", "is_member": true},
+					map[string]any{"id": "C_B", "name": "chan-b", "is_member": true},
+				},
+			}
+		case "/conversations.history":
+			if p["channel"] == "C_B" {
+				return http.StatusOK, map[string]any{
+					"ok": true,
+					"messages": []any{
+						map[string]any{"ts": "1700000900.000000", "user": "U_CAROL", "text": "Channel B message"},
+					},
+				}
+			}
+			// Channel A recent 25 messages do NOT contain oldest tracked ts 1700000001.000000.
+			msgs := make([]any, 0, 25)
+			for i := 50; i < 75; i++ {
+				msgs = append(msgs, map[string]any{
+					"ts":   fmt.Sprintf("17000000%02d.000000", i),
+					"user": "U_CAROL",
+					"text": fmt.Sprintf("Recent A #%d", i),
+				})
+			}
+			return http.StatusOK, map[string]any{"ok": true, "messages": msgs}
+		case "/reactions.get":
+			if p["channel"] == "C_A" && p["timestamp"] == "1700000001.000000" {
+				return http.StatusOK, map[string]any{
+					"ok": true,
+					"message": map[string]any{
+						"ts":           "1700000001.000000",
+						"user":         "U_OWNER",
+						"text":         "Oldest tracked A message",
+						"reply_count":  1,
+						"latest_reply": "1700000099.100000",
+						"reactions":    []any{map[string]any{"name": "rocket", "users": []string{"U_BOB"}}},
+					},
+				}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "message": map[string]any{"ts": p["timestamp"], "user": "U_CAROL"}}
+		case "/conversations.replies":
+			if p["channel"] == "C_A" && p["ts"] == "1700000001.000000" {
+				return http.StatusOK, map[string]any{
+					"ok": true,
+					"messages": []any{
+						map[string]any{"ts": "1700000001.000000", "thread_ts": "1700000001.000000", "user": "U_OWNER", "text": "Oldest tracked A message"},
+						map[string]any{"ts": "1700000099.100000", "thread_ts": "1700000001.000000", "user": "U_BOB", "text": "Delayed reply on oldest tracked A message"},
+					},
+				}
+			}
+			return http.StatusOK, map[string]any{"ok": true, "messages": []any{}}
+		default:
+			t.Errorf("unexpected endpoint %s %v", endpoint, p)
+			return http.StatusInternalServerError, nil
+		}
+	})
+
+	// Seed channel A at the 48-entry tracking cap (1700000001..1700000048) with
+	// aux poll currently targeting channel B.
+	trackedA := make([]string, 0, slackAuxMaxTrackedPerChan)
+	for i := 1; i <= slackAuxMaxTrackedPerChan; i++ {
+		trackedA = append(trackedA, fmt.Sprintf("17000000%02d.000000", i))
+	}
+	cursor := pollCursor{
+		SlackAux: &slackAuxPollCursor{
+			ChannelID: "C_B",
+			BootstrappedChannels: map[string]bool{
+				"C_A": true,
+				"C_B": true,
+			},
+			TrackedMessages: map[string][]string{
+				"C_A": trackedA,
+			},
+		},
+	}
+
+	// While aux polls channel B, 10 new incremental messages arrive in channel A.
+	incrementalA := make([]ListenerEvent, 0, 10)
+	for i := 60; i < 70; i++ {
+		incrementalA = append(incrementalA, ListenerEvent{
+			Source:    ListenerSlack,
+			EventKind: "message",
+			ChannelID: "C_A",
+			MessageID: fmt.Sprintf("17000000%02d.000000", i),
+		})
+	}
+
+	_, auxAfterB, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, incrementalA)
+	if err != nil {
+		t.Fatalf("aux poll channel B: %v", err)
+	}
+	if !slices.Contains(auxAfterB.TrackedMessages["C_A"], "1700000001.000000") {
+		t.Fatalf("R3-P1-8 VIOLATION: polling channel B evicted oldest tracked timestamp in channel A before A was polled")
+	}
+	if len(auxAfterB.StagedTrackedMessages["C_A"]) != 10 {
+		t.Fatalf("expected 10 staged timestamps for channel A, got %d", len(auxAfterB.StagedTrackedMessages["C_A"]))
+	}
+
+	// Next aux poll visits channel A: oldest tracked timestamp MUST still be
+	// polled for both its delayed reaction and thread reply before pruning.
+	cursor.SlackAux = auxAfterB
+	cursor = persistedPollCursor(t, cursor)
+	eventsA, auxAfterA, err := fetchSlackReactionsAndThreads(context.Background(), provider, "ca", cursor, nil)
+	if err != nil {
+		t.Fatalf("aux poll channel A: %v", err)
+	}
+	var gotReaction, gotReply bool
+	for _, ev := range eventsA {
+		if ev.EventKind == "reaction" && ev.ChannelID == "C_A" && ev.MessageID == "1700000001.000000" && ev.Reaction == "rocket" {
+			gotReaction = true
+		}
+		if ev.EventKind == "message" && ev.ChannelID == "C_A" && ev.ThreadID == "1700000001.000000" && ev.MessageID == "1700000099.100000" {
+			gotReply = true
+		}
+	}
+	if !gotReaction || !gotReply {
+		t.Fatalf("R3-P1-8 VIOLATION: missed delayed reaction=%v or thread reply=%v on oldest channel A message; events=%+v", gotReaction, gotReply, eventsA)
+	}
+	if len(auxAfterA.StagedTrackedMessages["C_A"]) != 0 {
+		t.Fatalf("expected channel A staged timestamps to be cleared after A poll, got %v", auxAfterA.StagedTrackedMessages["C_A"])
+	}
+	if len(auxAfterA.TrackedMessages["C_A"]) != slackAuxMaxTrackedPerChan {
+		t.Fatalf("expected channel A tracked messages trimmed to %d after A poll, got %d", slackAuxMaxTrackedPerChan, len(auxAfterA.TrackedMessages["C_A"]))
 	}
 }

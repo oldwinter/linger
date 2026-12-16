@@ -134,7 +134,7 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
       uuid: options.uuid,
       onChange: (snapshot) => {
         if (snapshot.status === "stopped" || snapshot.status === "idle") {
-          void this.#detachPreview();
+          this.#detachPreview();
         }
         this.#ctx?.bus.emit("teach-task.changed", snapshot);
       },
@@ -146,7 +146,7 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
   }
 
   async stop(): Promise<void> {
-    await this.#detachPreview();
+    this.#detachPreview();
     this.#recorder.dispose();
     if (!this.#options.nativeBridge && this.#nativeBridge?.dispose) {
       await Promise.resolve(this.#nativeBridge.dispose()).catch(
@@ -181,7 +181,9 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
   async startSession(
     options: TeachTaskStartOptions = {},
   ): Promise<TeachTaskActionResult> {
-    await this.#detachPreview();
+    // Detach and start in the same turn so concurrent starts cannot both
+    // detach before the first preview has installed its listeners.
+    this.#detachPreview();
     this.#lastPreviewAnchorAtMs = 0;
     const snapshot = this.#recorder.start(options);
     const sessionId = snapshot.sessionId;
@@ -190,11 +192,18 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
         options.previewId,
         sessionId,
       );
-      if (!attached && options.previewId) {
+      if (
+        !attached &&
+        options.previewId &&
+        this.#isActiveRecordingSession(sessionId)
+      ) {
         this.#recorder.setAttachedPreview(null);
       }
     }
-    if (options.mode !== "isolated_browser") {
+    if (
+      options.mode !== "isolated_browser" &&
+      this.#isActiveRecordingSession(sessionId)
+    ) {
       const bridge = await this.#ensureNativeBridge();
       if (this.#isActiveRecordingSession(sessionId)) {
         void bridge?.warmup?.().catch(() => undefined);
@@ -224,13 +233,13 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
   }
 
   async stopSession(): Promise<TeachTaskActionResult> {
-    await this.#detachPreview();
+    this.#detachPreview();
     const snapshot = this.#recorder.stop("user");
     return { ok: true, snapshot };
   }
 
   async discardSession(): Promise<TeachTaskActionResult> {
-    await this.#detachPreview();
+    this.#detachPreview();
     const snapshot = this.#recorder.discard();
     return { ok: true, snapshot };
   }
@@ -238,7 +247,7 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
   async attachPreviewView(
     previewId: string | null,
   ): Promise<TeachTaskActionResult> {
-    await this.#detachPreview();
+    this.#detachPreview();
     const current = this.#recorder.getSnapshot();
     if (!previewId) {
       if (current.attachedPreviewId === null) {
@@ -529,7 +538,7 @@ export class TeachTaskController implements Module, TeachTaskDesktopHost {
     return true;
   }
 
-  async #detachPreview(): Promise<void> {
+  #detachPreview(): void {
     const binding = this.#attachedPreview;
     if (!binding) return;
     this.#attachedPreview = undefined;

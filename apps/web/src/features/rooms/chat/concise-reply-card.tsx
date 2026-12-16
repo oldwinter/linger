@@ -26,9 +26,9 @@ import { MessageMarkdown } from "./message-markdown";
 
 export interface ConciseReplyCardProps {
   readonly body: string;
-  readonly segments?: TeamHubMessageSegment[];
+  readonly segments?: readonly TeamHubMessageSegment[];
   readonly documentTitles?: Readonly<Record<string, string>>;
-  readonly mentions?: TeamHubActorRef[];
+  readonly mentions?: readonly TeamHubActorRef[];
   readonly onOpenActor?: (actorId: string) => void;
   readonly onOpenDocument?: (document: TeamHubMessageDocumentSegment) => void;
   readonly onOpenUrl?: (url: string) => void;
@@ -71,6 +71,34 @@ export function ConciseReplyCard({
     () => new Set(),
   );
 
+  const actionChips =
+    structure.actionChips.length > 0 && onQuickFollowUp ? (
+      <div
+        className={cn(
+          "flex min-w-0 max-w-full flex-wrap gap-1.5",
+          !structure.condensed && "mt-2.5",
+        )}
+        data-testid="concise-action-chips"
+      >
+        {structure.actionChips.map((chip) => (
+          <button
+            className="inline-flex min-w-0 max-w-full items-center gap-1 overflow-hidden rounded-full border border-app-border bg-app-surface px-2.5 py-1 text-xs font-medium text-app-ink transition-colors duration-150 hover:border-app-border-strong hover:bg-app-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+            data-voice-risk="never"
+            key={chip.id}
+            onClick={() => onQuickFollowUp(chip.prompt)}
+            type="button"
+          >
+            <Icon
+              className="shrink-0 text-app-muted"
+              icon={ArrowRight01Icon}
+              size={12}
+            />
+            <span className="min-w-0 truncate">{chip.label}</span>
+          </button>
+        ))}
+      </div>
+    ) : null;
+
   if (!structure.condensed) {
     return (
       <>
@@ -84,29 +112,7 @@ export function ConciseReplyCard({
           onOpenUrl={onOpenUrl}
           segments={segments}
         />
-        {structure.actionChips.length > 0 && onQuickFollowUp ? (
-          <div
-            className="mt-2.5 flex flex-wrap gap-1.5"
-            data-testid="concise-action-chips"
-          >
-            {structure.actionChips.map((chip) => (
-              <button
-                className="inline-flex max-w-full items-center gap-1 rounded-full border border-app-border bg-app-surface px-2.5 py-1 text-xs font-medium text-app-ink transition-colors duration-150 hover:border-app-border-strong hover:bg-app-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
-                data-voice-risk="never"
-                key={chip.id}
-                onClick={() => onQuickFollowUp(chip.prompt)}
-                type="button"
-              >
-                <Icon
-                  className="shrink-0 text-app-muted"
-                  icon={ArrowRight01Icon}
-                  size={12}
-                />
-                <span className="truncate">{chip.label}</span>
-              </button>
-            ))}
-          </div>
-        ) : null}
+        {actionChips}
       </>
     );
   }
@@ -161,7 +167,10 @@ export function ConciseReplyCard({
   };
 
   return (
-    <div className="space-y-2.5" data-testid="concise-reply-card">
+    <div
+      className="min-w-0 max-w-full space-y-2.5"
+      data-testid="concise-reply-card"
+    >
       {structure.leadMarkdown ? (
         <div className="leading-relaxed" data-testid="concise-reply-lead">
           <MessageMarkdown
@@ -244,29 +253,7 @@ export function ConciseReplyCard({
         </div>
       ) : null}
 
-      {structure.actionChips.length > 0 && onQuickFollowUp ? (
-        <div
-          className="flex flex-wrap gap-1.5"
-          data-testid="concise-action-chips"
-        >
-          {structure.actionChips.map((chip) => (
-            <button
-              className="inline-flex max-w-full items-center gap-1 rounded-full border border-app-border bg-app-surface px-2.5 py-1 text-xs font-medium text-app-ink transition-colors duration-150 hover:border-app-border-strong hover:bg-app-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
-              data-voice-risk="never"
-              key={chip.id}
-              onClick={() => onQuickFollowUp(chip.prompt)}
-              type="button"
-            >
-              <Icon
-                className="shrink-0 text-app-muted"
-                icon={ArrowRight01Icon}
-                size={12}
-              />
-              <span className="truncate">{chip.label}</span>
-            </button>
-          ))}
-        </div>
-      ) : null}
+      {actionChips}
 
       {structure.detailMarkdown ? (
         <div className="flex flex-wrap items-center gap-2 pt-0.5">

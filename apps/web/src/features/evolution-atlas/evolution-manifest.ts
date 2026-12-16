@@ -52,6 +52,13 @@ export type EvolutionNodeSecondaryAction =
       readonly labelKey: EvolutionActionLabelKey;
     };
 
+export type EvolutionShortcutHintKey =
+  | "shortcutHintDynamicIsland"
+  | "shortcutHintQuickPanel"
+  | "shortcutHintPointChat";
+
+export type EvolutionHorizonLabelKey = "horizonVersionSpan" | "horizonDateSpan";
+
 export type EvolutionNodeAction =
   | {
       readonly kind: "route";
@@ -76,7 +83,7 @@ export type EvolutionNodeAction =
     }
   | {
       readonly kind: "desktop-shortcut";
-      readonly shortcutHint: string;
+      readonly shortcutHintKey: EvolutionShortcutHintKey;
       readonly fallbackPathSuffix?: string;
     }
   | {
@@ -115,7 +122,9 @@ export interface EvolutionEpochDefinition {
   readonly id: EvolutionEpochId;
   readonly numeral: string;
   readonly versionSpan: string;
+  readonly versionSpanKey?: EvolutionHorizonLabelKey;
   readonly dateSpan: string;
+  readonly dateSpanKey?: EvolutionHorizonLabelKey;
   readonly isHorizon?: boolean;
 }
 
@@ -140,6 +149,7 @@ export interface EvolutionNodeDefinition {
   readonly status: EvolutionNodeStatus;
   readonly version: string;
   readonly date: string;
+  readonly dateKey?: EvolutionHorizonLabelKey;
   readonly prs: readonly number[];
   readonly commits: readonly string[];
   readonly parentIds?: readonly string[];
@@ -331,7 +341,9 @@ export const EVOLUTION_EPOCHS: readonly EvolutionEpochDefinition[] = [
     id: "horizon",
     numeral: "V",
     versionSpan: "Open PRs",
+    versionSpanKey: "horizonVersionSpan",
     dateSpan: "Upcoming",
+    dateSpanKey: "horizonDateSpan",
     isHorizon: true,
   },
 ];
@@ -552,7 +564,7 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     tier: "desktop",
     action: {
       kind: "desktop-shortcut",
-      shortcutHint: "Menu Bar · Dynamic Island HUD",
+      shortcutHintKey: "shortcutHintDynamicIsland",
       fallbackPathSuffix: "/settings/shortcuts",
     },
   },
@@ -872,7 +884,7 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     activityModule: "shortcuts",
     action: {
       kind: "desktop-shortcut",
-      shortcutHint: "Global Hotkey · Quick Panel & HUD",
+      shortcutHintKey: "shortcutHintQuickPanel",
       fallbackPathSuffix: "/settings/shortcuts",
     },
   },
@@ -1176,7 +1188,7 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     activityModule: "shortcuts",
     action: {
       kind: "desktop-shortcut",
-      shortcutHint: "Global Hotkey · Point & Chat",
+      shortcutHintKey: "shortcutHintPointChat",
       fallbackPathSuffix: "/settings/shortcuts",
     },
   },
@@ -1281,24 +1293,27 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     action: { kind: "route", pathSuffix: "/settings/companion" },
   },
 
-  // =========================================================================
-  // EPOCH V · HORIZON (OPEN PRS — STRICTLY SEPARATED FROM MERGED MAIN)
-  // =========================================================================
+  // --- Post-v0.8.0 Merged on Main ---
   {
     id: "horizon-pluggable-im-channels",
-    epochId: "horizon",
+    epochId: "craft",
     lineageId: "horizon",
     prominence: "anchor",
-    status: "horizon",
-    version: "PR #1385",
-    date: "Upcoming",
+    status: "on_main",
+    version: "main",
+    date: "2026-12-15",
     prs: [1385],
-    commits: ["82c8bab6"],
+    commits: ["79eb9354"],
     parentIds: ["cross-platform-resilience-v08"],
     platforms: ["web", "desktop", "android"],
     tier: "core",
-    action: { kind: "external-pr", prNumber: 1385 },
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/channels" },
   },
+
+  // =========================================================================
+  // EPOCH V · HORIZON (OPEN PRS — STRICTLY SEPARATED FROM MERGED MAIN)
+  // =========================================================================
   {
     id: "horizon-crew-async-diagnosis",
     epochId: "horizon",
@@ -1307,6 +1322,7 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     status: "horizon",
     version: "PR #1392",
     date: "Upcoming",
+    dateKey: "horizonDateSpan",
     prs: [1392],
     commits: ["edb34498"],
     parentIds: ["horizon-another-me-crew"],
@@ -1322,6 +1338,7 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     status: "horizon",
     version: "PR #1507",
     date: "Upcoming",
+    dateKey: "horizonDateSpan",
     prs: [1507],
     commits: ["25762b2c"],
     parentIds: ["voice-cloning-memory-hardening"],

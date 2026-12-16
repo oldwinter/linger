@@ -573,4 +573,62 @@ describe("RemindersPanel dialog and classification regressions", () => {
     expect(body).not.toHaveProperty("cadence");
     expect(body).not.toHaveProperty("precheck_command");
   });
+
+  it("allows lossless metadata-only edits on RRULE routines without overwriting cadence or external targets (P2-10)", async () => {
+    const rruleRoutine: TeamHubRoutine = {
+      ...createReminder(),
+      id: "routine_rrule_edit",
+      name: "Monthly Digest",
+      instruction: "Summarize key metrics",
+      mention_actor_id: "agent-1",
+      cadence: {
+        kind: "rrule",
+        timezone: "America/New_York",
+        rrule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+      },
+      results_to_mode: "external_channel",
+      results_to_target: "channel:T_ACME:C_OPS",
+      enabled: true,
+      revision: 9,
+    };
+    const updateRoutine = vi.fn<TestRouteHandler>(() => ({
+      ...rruleRoutine,
+      name: "Renamed Monthly Digest",
+      revision: 10,
+    }));
+
+    renderPanel(
+      { listRoomRoutines: list([rruleRoutine]), updateRoutine },
+      false,
+    );
+
+    const section = await screen.findByRole("region", { name: "Recurring" });
+    expect(within(section).getByText("RRULE")).toBeVisible();
+    fireEvent.click(
+      within(section).getByRole("button", { name: "Edit automation" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit automation",
+    });
+    expect(
+      within(dialog).getByTestId("routine-rrule-mode-locked"),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByTestId("routine-rrule-readonly"),
+    ).toHaveTextContent("FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0");
+
+    fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
+      target: { value: "Renamed Monthly Digest" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(updateRoutine).toHaveBeenCalledTimes(1));
+    const body = sentBody(updateRoutine, 0);
+    expect(body).toEqual({
+      expected_revision: 9,
+      name: "Renamed Monthly Digest",
+    });
+    expect(body).not.toHaveProperty("cadence");
+    expect(body).not.toHaveProperty("results_to_mode");
+    expect(body).not.toHaveProperty("results_to_target");
+  });
 });

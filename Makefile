@@ -1,8 +1,8 @@
 .PHONY: contracts-generate contracts-verify computer-release-local source-archive source-dependencies prune-go-cache
 .PHONY: check-teamhub-cli check-installer check-desktop check-chrome-extension
-.PHONY: check check-planned check-heavy-lane check-web check-web-static check-web-tests
-.PHONY: check-computer check-computer-go check-computer-release check-node-services check-node-services-static check-node-services-tests check-node-services-postgres check-voice-runtime
-.PHONY: check-teamhub check-teamhub-tooling check-teamhub-integration check-relay check-companion-cloud
+.PHONY: check check-planned check-heavy-lane check-web check-web-static check-web-lint check-web-typecheck-doctor check-web-tests
+.PHONY: check-computer check-computer-go check-computer-go-lint-race check-computer-go-unit check-computer-release check-node-services check-node-services-static check-node-services-tests check-node-services-postgres check-voice-runtime
+.PHONY: check-teamhub check-teamhub-static check-teamhub-test check-teamhub-tooling check-teamhub-integration check-relay check-companion-cloud
 .PHONY: check-teamhub-integration-process check-teamhub-integration-migrations
 .PHONY: check-contracts check-packages check-scripts check-scripts-fast check-scripts-heavy check-docs check-repository check-repository-gate check-tear
 .PHONY: check-web-build check-node-services-build check-build check-voice-runtime-build
@@ -103,7 +103,7 @@ DOCTOR_BASE = $(if $(filter-out 0000000000000000000000000000000000000000,$(BASE)
 WEB_TYPES = pnpm --filter @linger/web typecheck
 # Web ESLint exceeds the default 4 GiB heap on CI. Keep the extra headroom
 # local to lint so the other concurrent checks retain their own limits.
-WEB_LINT = node scripts/run-with-env.mjs NODE_OPTIONS=--max-old-space-size=6144 -- pnpm --filter @linger/web lint
+WEB_LINT = node scripts/run-with-env.mjs NODE_OPTIONS=--max-old-space-size=6144 -- pnpm --filter @linger/web $(if $(WEB_ESLINT_ARGS),run lint $(WEB_ESLINT_ARGS),lint)
 WEB_TESTS = pnpm --filter @linger/web test
 WEB_DOCTOR = pnpm react:doctor $(DOCTOR_BASE)
 
@@ -114,12 +114,20 @@ check-web:
 		"$(WEB_TESTS)" \
 		"$(WEB_DOCTOR)"
 
-# CI runs these as separate jobs (tests in shards, e.g. SHARD=2/2);
-# check-web stays the local entry point.
+# CI runs these as separate jobs (lint, typecheck+doctor, build, and sharded
+# tests); check-web and check-web-static stay the local entry points.
 check-web-static:
 	pnpm exec concurrently --success all --names types,lint,doctor \
 		"$(WEB_TYPES)" \
 		"$(WEB_LINT)" \
+		"$(WEB_DOCTOR)"
+
+check-web-lint:
+	$(WEB_LINT)
+
+check-web-typecheck-doctor:
+	pnpm exec concurrently --success all --names types,doctor \
+		"$(WEB_TYPES)" \
 		"$(WEB_DOCTOR)"
 
 check-web-tests:
@@ -182,22 +190,22 @@ check-installer:
 
 check-desktop:
 	@$(PRUNE_GO_CACHE_AUTO)
-	pnpm --filter @linger/desktop typecheck
-	pnpm --filter @linger/desktop lint
+	pnpm exec concurrently --success all --names types,lint,packaging,daemon \
+		"pnpm --filter @linger/desktop typecheck" \
+		"pnpm --filter @linger/desktop lint" \
+		"python3 -m unittest discover -s apps/desktop/packaging -p '*_test.py'" \
+		"cd apps/desktop && node scripts/build-daemon.mjs --all"
 	pnpm --filter @linger/desktop test
-	python3 -m unittest discover -s apps/desktop/packaging -p '*_test.py'
-	# The Go daemon that packaging bundles, for every platform the app ships on.
-	cd apps/desktop && node scripts/build-daemon.mjs --all
 
 # The Go format, lint, race, and unit checks plus Python unit tests of
-# check-computer, which CI runs on its own. Align non-race tests on
+# check-computer, which CI splits across parallel jobs. Align non-race tests on
 # CGO_ENABLED=0 -trimpath with build-daemon.mjs and release builds so test and
 # build invocations share one GOCACHE entry set across worktrees; -race
 # requires CGO_ENABLED=1 and still passes -trimpath.
 COMPUTER_GO_RACE_PACKAGES := ./internal/daemon ./cmd/linger-computer-daemon ./internal/linger/transport ./internal/linger/context ./internal/computerconfig
 COMPUTER_GO_LOCALMODELS_RACE_RUN := Test(ProgressPublish|LoadPhaseStarted|KitUpdaterRollbackRefresh|Concurrency|Race|Lock|Lease|Adopt)
 
-check-computer-go:
+check-computer-go-lint-race:
 	@$(PRUNE_GO_CACHE_AUTO)
 	@unformatted="$$(cd apps/computer/local-daemon && gofmt -l cmd internal)"; \
 	if [ -n "$$unformatted" ]; then \
@@ -206,13 +214,18 @@ check-computer-go:
 		exit 1; \
 	fi
 	$(MAKE) -C apps/teamhub lint-go-daemon
-	cd apps/computer/local-daemon && CGO_ENABLED=0 go test -trimpath ./... -run '^$$'
-	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath ./internal/platform/...
 	cd apps/computer/local-daemon && CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath $(COMPUTER_GO_RACE_PACKAGES)
 	cd apps/computer/local-daemon && CGO_ENABLED=1 $(COMPUTER_TEST_RUNNER) go test -race -trimpath ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'
+
+check-computer-go-unit:
+	@$(PRUNE_GO_CACHE_AUTO)
+	cd apps/computer/local-daemon && CGO_ENABLED=0 go test -trimpath ./... -run '^$$'
+	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath ./internal/platform/...
 	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$|/internal/localmodels$$)')
 	cd apps/computer/local-daemon && CGO_ENABLED=0 $(COMPUTER_TEST_RUNNER) go test -trimpath ./internal/localmodels ./internal/provider/native ./internal/uiruntime
 	python3 -m unittest discover -s apps/computer/local-daemon/internal/linger/localtools -p '*_test.py'
+
+check-computer-go: check-computer-go-lint-race check-computer-go-unit
 
 check-computer-release:
 	pnpm vitest run --no-file-parallelism $(SCRIPT_COMPUTER_RELEASE_TEST)
@@ -222,6 +235,15 @@ check-voice-runtime:
 
 check-tear:
 	pnpm test:tear
+
+check-teamhub-static:
+	@$(PRUNE_GO_CACHE_AUTO)
+	$(MAKE) -C apps/teamhub check-static
+
+check-teamhub-test:
+	@$(PRUNE_GO_CACHE_AUTO)
+	$(MAKE) -C apps/teamhub test
+	node scripts/ci/coverage-threshold.mjs --suite go-teamhub
 
 check-teamhub:
 	@$(PRUNE_GO_CACHE_AUTO)
@@ -256,9 +278,12 @@ check-contracts:
 
 check-packages:
 	pnpm --filter './packages/*' exec node -e 'const p = require("./package.json"); for (const gate of ["typecheck", "lint", "test"]) { if (!p.scripts?.[gate]) { console.error(`Package $${p.name ?? process.cwd()} must define scripts.$${gate}`); process.exitCode = 1; } }'
-	pnpm --filter './packages/*' typecheck
-	pnpm --filter './packages/*' lint
-	pnpm --workspace-concurrency=1 --filter './packages/*' test
+	pnpm exec concurrently --success all --names types,lint \
+		"pnpm --filter './packages/*' typecheck" \
+		"pnpm --filter './packages/*' lint"
+	pnpm exec concurrently --success all --names local-install,unit-pkgs \
+		"pnpm --filter @linger/local-installation test" \
+		"pnpm --workspace-concurrency=2 --filter './packages/*' --filter '!@linger/local-installation' test"
 
 check-scripts:
 	$(MAKE) check-scripts-fast
@@ -294,7 +319,7 @@ check-repository-gate:
 
 check-web-build:
 	pnpm --filter @linger/web test:build
-	pnpm --filter @linger/web run build:assets
+	pnpm --filter @linger/web run build:assets$(if $(WEB_BUILD_ASSETS_ARGS), $(WEB_BUILD_ASSETS_ARGS))
 
 check-node-services-build:
 	pnpm --filter @linger/node-services build

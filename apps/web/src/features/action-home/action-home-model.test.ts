@@ -48,6 +48,30 @@ describe("action-home model and terminology guards", () => {
     }
   });
 
+  it("formats only waiting work item system suffixes and keeps other facts verbatim", () => {
+    const fact =
+      "Task — Codex subscription quota resets at 2026-12-19T22:15:38Z";
+    const item: ActionHomeItem = {
+      can_mute: false,
+      category: "waiting_work_item",
+      created_at: "2026-12-15T09:10:00Z",
+      fact,
+      id: "waiting:a",
+      priority: "high",
+      source: "needs_you",
+      verb_kind: "resume",
+    };
+    const formatted = formatActionHomeFact(item, translate, "en-US");
+    expect(formatted).toContain("Task — Codex subscription quota resets at ");
+    expect(formatted).not.toContain("T22:15:38Z");
+    expect(
+      formatActionHomeFact({ ...item, category: "decision_email" }, translate),
+    ).toBe(fact);
+    expect(
+      formatActionHomeFact({ ...item, source: "look_around" }, translate),
+    ).toBe(fact);
+  });
+
   it("defensively normalizes Go-null slices and partial feed responses", () => {
     const normalized = normalizeActionHomeFeed({
       counts: {

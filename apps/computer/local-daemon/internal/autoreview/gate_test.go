@@ -722,3 +722,46 @@ func TestClassifyActionRound38CamelCaseConnectedAppAndNativeWriteHardening1510(t
 		t.Fatalf("ClassifyAction(githubListRepos) = %+v, want connected_app.read/low/allow", benignRead)
 	}
 }
+
+func TestShellRiskBoundaries1510(t *testing.T) {
+	for _, cmd := range []string{
+		"python3 -c 'pass'", "python -c 'pass'", "node -e '0'", "perl -e '0'", "ruby -e '0'",
+		"git config core.hooksPath hooks", "git clean -fdx", "find . -exec python3 script.py +",
+		"find . -execdir echo {} +", "find . -delete", "python3 outlink/script.py",
+		"teamhub apps execute", "teamhub apps execute --slug=UNKNOWN", "teamhub apps execute --toolSlug $action",
+	} {
+		c := ClassifyAction(EvalRequest{Surface: "shell", Tool: "Bash", Command: cmd})
+		if c.RiskTier != RiskHigh || c.DefaultDecision != DecisionAsk {
+			t.Errorf("%q: got %+v, want high risk and review", cmd, c)
+		}
+	}
+	for _, req := range []EvalRequest{
+		{Tool: "run_command", Input: `{"CommandLine":"tccutil reset All"}`},
+		{Tool: "shell", Command: "pwd", Input: `{"script":"tccutil reset All"}`},
+		{Surface: "shell", Tool: "PowerShell", Command: "/usr/bin/tccutil reset All"},
+	} {
+		c := ClassifyAction(req)
+		if c.RiskTier != RiskIrreversible || c.IrreversibleBoundary != BoundarySecurityPolicyMutation {
+			t.Errorf("%+v: got %+v, want security policy boundary", req, c)
+		}
+	}
+	for _, flag := range []string{"--toolSlug", "--tool-slug", "--action", "--slug"} {
+		for _, sep := range []string{" ", "="} {
+			for slug, boundary := range map[string]IrreversibleBoundary{
+				"OUTLOOK_SEND_MAIL": BoundaryOutboundSend, "GOOGLEDRIVE_DELETE_FILE": BoundaryDestructiveDelete,
+				"stripeCreateCharge": BoundaryPaymentSpend,
+			} {
+				cmd := "teamhub apps execute " + flag + sep + "'" + slug + "'"
+				for _, req := range []EvalRequest{
+					{Surface: "shell", Tool: "Bash", Command: cmd},
+					{Tool: "execute_command", Input: `{"command":"` + cmd + `"}`},
+				} {
+					c := ClassifyAction(req)
+					if c.Surface != "connected_app" || c.RiskTier != RiskIrreversible || c.IrreversibleBoundary != boundary || c.DefaultDecision != DecisionAsk {
+						t.Errorf("%+v: got %+v, want %s", req, c, boundary)
+					}
+				}
+			}
+		}
+	}
+}

@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 
-import type { Language, Translate } from "@/i18n/language";
+import { getLanguage, type Language, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { chatMessages } from "../chat.messages";
 
@@ -80,10 +81,23 @@ export function reactionCategoryLabel(categoryId: string, t: Translate) {
 // The emoji-mart dataset is English-only; CLDR Chinese annotations let
 // Chinese-speaking users search Reactions too and name them in Chinese. The
 // path stays a literal so the bundler emits one lazy chunk instead of one per
-// emojibase locale.
+// emojibase locale, and it is only fetched when the active language or search
+// query needs Chinese annotations.
+const loadEmojiMartData = () =>
+  import("@emoji-mart/data/sets/15/native.json").then(
+    (module) => (module as { default: EmojiMartData }).default,
+  );
 const loadReactionAnnotationLocale = () =>
-  import("emojibase-data/zh/compact.json");
+  import("emojibase-data/zh/compact.json").then(
+    (module) => (module as { default: readonly EmojiAnnotation[] }).default,
+  );
 const ANNOTATION_LANGUAGE: Language = "zh-CN";
+const CJK_QUERY_PATTERN =
+  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/u;
+
+export function reactionQueryNeedsAnnotations(query: string): boolean {
+  return CJK_QUERY_PATTERN.test(query);
+}
 
 /** A Reaction's name in the language on screen; English without an annotation. */
 export function reactionName(entry: ReactionCatalogEntry, language: Language) {
@@ -149,35 +163,106 @@ export function buildReactionCatalog(
   };
 }
 
-let catalogPromise: Promise<ReactionCatalog> | undefined;
-let loadedCatalog: ReactionCatalog | undefined;
+let baseDataPromise: Promise<EmojiMartData> | undefined;
+let annotationsPromise: Promise<readonly EmojiAnnotation[]> | undefined;
+let baseCatalogPromise: Promise<ReactionCatalog> | undefined;
+let annotatedCatalogPromise: Promise<ReactionCatalog> | undefined;
+let loadedBaseCatalog: ReactionCatalog | undefined;
+let loadedAnnotatedCatalog: ReactionCatalog | undefined;
 
-/** Loads the emoji data on first use so it never joins the initial bundle. */
-export function loadReactionCatalog(): Promise<ReactionCatalog> {
-  catalogPromise ??= Promise.all([
-    import("@emoji-mart/data/sets/15/native.json"),
-    loadReactionAnnotationLocale(),
-  ])
-    .then(([data, annotations]) => {
-      loadedCatalog = buildReactionCatalog(
-        (data as { default: EmojiMartData }).default,
-        (annotations as { default: readonly EmojiAnnotation[] }).default,
-      );
-      return loadedCatalog;
-    })
-    .catch((error: unknown) => {
-      catalogPromise = undefined;
-      throw error;
-    });
-  return catalogPromise;
+export interface LoadReactionCatalogOptions {
+  readonly includeAnnotations?: boolean;
 }
 
-export function useReactionCatalog(): ReactionCatalog | undefined {
-  const [catalog, setCatalog] = useState(loadedCatalog);
+function getEmojiMartData(): Promise<EmojiMartData> {
+  baseDataPromise ??= loadEmojiMartData().catch((error: unknown) => {
+    baseDataPromise = undefined;
+    throw error;
+  });
+  return baseDataPromise;
+}
+
+function getReactionAnnotations(): Promise<readonly EmojiAnnotation[]> {
+  annotationsPromise ??= loadReactionAnnotationLocale().catch(
+    (error: unknown) => {
+      annotationsPromise = undefined;
+      throw error;
+    },
+  );
+  return annotationsPromise;
+}
+
+/** Loads the emoji data on first use so it never joins the initial bundle. */
+export function loadReactionCatalog(
+  options?: LoadReactionCatalogOptions,
+): Promise<ReactionCatalog> {
+  const includeAnnotations =
+    options?.includeAnnotations ?? getLanguage() === ANNOTATION_LANGUAGE;
+  if (loadedAnnotatedCatalog) {
+    return Promise.resolve(loadedAnnotatedCatalog);
+  }
+  if (!includeAnnotations) {
+    if (loadedBaseCatalog) {
+      return Promise.resolve(loadedBaseCatalog);
+    }
+    baseCatalogPromise ??= getEmojiMartData()
+      .then((data) => {
+        loadedBaseCatalog = buildReactionCatalog(data, []);
+        return loadedAnnotatedCatalog ?? loadedBaseCatalog;
+      })
+      .catch((error: unknown) => {
+        baseCatalogPromise = undefined;
+        throw error;
+      });
+    return baseCatalogPromise;
+  }
+  annotatedCatalogPromise ??= Promise.all([
+    getEmojiMartData(),
+    getReactionAnnotations(),
+  ])
+    .then(([data, annotations]) => {
+      loadedAnnotatedCatalog = buildReactionCatalog(data, annotations);
+      return loadedAnnotatedCatalog;
+    })
+    .catch((error: unknown) => {
+      annotatedCatalogPromise = undefined;
+      throw error;
+    });
+  return annotatedCatalogPromise;
+}
+
+export function resetReactionCatalogForTest() {
+  baseDataPromise = undefined;
+  annotationsPromise = undefined;
+  baseCatalogPromise = undefined;
+  annotatedCatalogPromise = undefined;
+  loadedBaseCatalog = undefined;
+  loadedAnnotatedCatalog = undefined;
+}
+
+export function useReactionCatalog(options?: {
+  readonly enabled?: boolean;
+  readonly includeAnnotations?: boolean;
+}): ReactionCatalog | undefined {
+  const { language } = useTranslation();
+  const enabled = options?.enabled ?? true;
+  const includeAnnotations =
+    Boolean(options?.includeAnnotations) || language === ANNOTATION_LANGUAGE;
+  const [catalog, setCatalog] = useState<ReactionCatalog | undefined>(
+    () => loadedAnnotatedCatalog ?? loadedBaseCatalog,
+  );
   useEffect(() => {
-    if (catalog) return;
+    if (!enabled) return;
+    if (loadedAnnotatedCatalog) {
+      setCatalog(loadedAnnotatedCatalog);
+      return;
+    }
+    if (!includeAnnotations && loadedBaseCatalog) {
+      setCatalog(loadedBaseCatalog);
+      return;
+    }
     let active = true;
-    void loadReactionCatalog()
+    void loadReactionCatalog({ includeAnnotations })
       .then((loaded) => {
         if (active) setCatalog(loaded);
       })
@@ -185,7 +270,7 @@ export function useReactionCatalog(): ReactionCatalog | undefined {
     return () => {
       active = false;
     };
-  }, [catalog]);
+  }, [enabled, includeAnnotations]);
   return catalog;
 }
 

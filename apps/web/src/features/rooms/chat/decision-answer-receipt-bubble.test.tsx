@@ -346,7 +346,7 @@ describe("DecisionAnswerReceiptBubble timeline integration", () => {
     expect(receipts[1]).not.toHaveAttribute("data-receipt-merged");
   });
 
-  it("keeps expired question cards as standard centered CardNoticeRows", () => {
+  it("keeps expired question cards as standard centered CardNoticeRows", async () => {
     const expired = makeQuestionMessage(
       "m-exp",
       "2026-12-15T08:00:00Z",
@@ -358,6 +358,9 @@ describe("DecisionAnswerReceiptBubble timeline integration", () => {
     expect(
       container.querySelector('[data-message-kind="decision_answer_receipt"]'),
     ).toBeNull();
+    expect(await screen.findByRole("note")).toHaveTextContent(
+      "No one answered",
+    );
     expect(
       container.querySelector('[data-message-kind="card_notice"]'),
     ).toHaveTextContent("No one answered");

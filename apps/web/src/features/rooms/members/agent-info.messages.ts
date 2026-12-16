@@ -22,9 +22,6 @@ export const agentInfoMessages = defineMessages("agentInfo", {
     one: "{count} task in progress",
     other: "{count} tasks in progress",
   },
-  openStatus: "Open {name} status",
-  openProfile: "Open {name} profile",
-  viewActivity: "View activity",
 
   // Instructions.
   instructions: "Instructions",

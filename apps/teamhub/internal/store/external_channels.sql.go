@@ -437,7 +437,7 @@ const getExternalChannelBindingByID = `-- name: GetExternalChannelBindingByID :o
 SELECT id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
        external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
        relay_route_id, credentials_ciphertext, credential_metadata_json,
-       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at
+       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision
 FROM external_channel_bindings
 WHERE id = $1::text
   AND tenant_id = $2::text
@@ -472,6 +472,7 @@ func (q *Queries) GetExternalChannelBindingByID(ctx context.Context, arg GetExte
 		&i.CreatedByActorID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Revision,
 	)
 	return i, err
 }
@@ -480,7 +481,7 @@ const getExternalChannelBindingByRelayRoute = `-- name: GetExternalChannelBindin
 SELECT id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
        external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
        relay_route_id, credentials_ciphertext, credential_metadata_json,
-       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at
+       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision
 FROM external_channel_bindings
 WHERE relay_route_id = $1::text
 `
@@ -507,6 +508,7 @@ func (q *Queries) GetExternalChannelBindingByRelayRoute(ctx context.Context, rel
 		&i.CreatedByActorID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Revision,
 	)
 	return i, err
 }
@@ -665,7 +667,7 @@ VALUES (
 RETURNING id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
           external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
           relay_route_id, credentials_ciphertext, credential_metadata_json,
-          mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at
+          mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision
 `
 
 type InsertExternalChannelBindingParams struct {
@@ -726,6 +728,7 @@ func (q *Queries) InsertExternalChannelBinding(ctx context.Context, arg InsertEx
 		&i.CreatedByActorID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Revision,
 	)
 	return i, err
 }
@@ -868,7 +871,7 @@ const listExternalChannelBindingsForAgent = `-- name: ListExternalChannelBinding
 SELECT id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
        external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
        relay_route_id, credentials_ciphertext, credential_metadata_json,
-       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at
+       mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision
 FROM external_channel_bindings
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
@@ -908,6 +911,7 @@ func (q *Queries) ListExternalChannelBindingsForAgent(ctx context.Context, arg L
 			&i.CreatedByActorID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Revision,
 		); err != nil {
 			return nil, err
 		}
@@ -1287,14 +1291,15 @@ SET workspace_name = $1::text,
     credential_metadata_json = $7::jsonb,
     mirror_owner_replies = $8::boolean,
     enabled = $9::boolean,
-    updated_at = now()
+    revision = revision + 1,
+    updated_at = clock_timestamp()
 WHERE id = $10::text
   AND tenant_id = $11::text
   AND agent_actor_id = $12::text
 RETURNING id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
           external_bot_id, external_bot_handle, owner_external_user_id, default_room_id,
           relay_route_id, credentials_ciphertext, credential_metadata_json,
-          mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at
+          mirror_owner_replies, enabled, created_by_actor_id, created_at, updated_at, revision
 `
 
 type UpdateExternalChannelBindingParams struct {
@@ -1347,6 +1352,7 @@ func (q *Queries) UpdateExternalChannelBinding(ctx context.Context, arg UpdateEx
 		&i.CreatedByActorID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Revision,
 	)
 	return i, err
 }

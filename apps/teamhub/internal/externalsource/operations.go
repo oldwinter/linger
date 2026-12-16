@@ -454,6 +454,13 @@ func (s *Service) reconcileOneReauthorization(ctx context.Context, connectionID 
 	if result.RowsAffected() != 1 {
 		return ErrStaleRevision
 	}
+	// Retire managed OAuth webhooks bound to the previous revision BEFORE
+	// activating and revoking oldUpstream so old local endpoints are settled
+	// and old remote webhook IDs are durably queued for deletion instead of
+	// being overwritten and orphaned when the new revision provisions.
+	if err = retireManagedOAuthWebhooksTx(ctx, tx, connectionID, oldUpstream, "canceled: external OAuth connection reauthorized", "external OAuth connection reauthorized"); err != nil {
+		return err
+	}
 	if err = s.connectionActivatedTx(ctx, tx, accountID, connectionID, connectionStatus); err != nil {
 		return err
 	}

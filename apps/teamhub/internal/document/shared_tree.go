@@ -33,7 +33,7 @@ type MoveSharedDocumentInput struct {
 }
 
 func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string) ([]Placement, error) {
-	if accountID == "" || tenantID == "" {
+	if accountID == "" || tenantID == "" || invalidDocumentText(accountID) || invalidDocumentText(tenantID) {
 		return nil, ErrInvalidInput
 	}
 	rows, err := s.pool.Query(ctx, `
@@ -121,9 +121,15 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 	return items, rows.Err()
 }
 
+func invalidOptionalParentID(parentID *string) bool {
+	return parentID != nil && (*parentID == "" || invalidDocumentText(*parentID))
+}
+
 func (s *Service) CreateSharedFolder(ctx context.Context, input SharedFolderInput) (Placement, error) {
 	input.Name = strings.TrimSpace(input.Name)
-	if input.AccountID == "" || input.TenantID == "" || !validFolderName(input.Name) {
+	if input.AccountID == "" || input.TenantID == "" ||
+		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) ||
+		invalidOptionalParentID(input.ParentID) || !validFolderName(input.Name) {
 		return Placement{}, ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
@@ -164,7 +170,10 @@ func (s *Service) CreateSharedFolder(ctx context.Context, input SharedFolderInpu
 
 func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFolderInput) (Placement, error) {
 	input.Name = strings.TrimSpace(input.Name)
-	if input.AccountID == "" || input.TenantID == "" || input.FolderID == "" || !folderUpdateNameValid(input.Name) || (input.Name == "" && input.ParentID == nil && !input.MoveToRoot) || (input.ParentID != nil && input.MoveToRoot) {
+	if input.AccountID == "" || input.TenantID == "" || input.FolderID == "" ||
+		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.FolderID) ||
+		invalidOptionalParentID(input.ParentID) || !folderUpdateNameValid(input.Name) ||
+		(input.Name == "" && input.ParentID == nil && !input.MoveToRoot) || (input.ParentID != nil && input.MoveToRoot) {
 		return Placement{}, ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
@@ -216,7 +225,8 @@ func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFold
 }
 
 func (s *Service) DeleteSharedFolder(ctx context.Context, input DeleteSharedFolderInput) error {
-	if input.AccountID == "" || input.TenantID == "" || input.FolderID == "" {
+	if input.AccountID == "" || input.TenantID == "" || input.FolderID == "" ||
+		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.FolderID) {
 		return ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
@@ -248,7 +258,10 @@ func (s *Service) DeleteSharedFolder(ctx context.Context, input DeleteSharedFold
 }
 
 func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocumentInput) (Placement, error) {
-	if input.AccountID == "" || input.TenantID == "" || input.DocumentID == "" || (input.ParentID == nil && !input.MoveToRoot) || (input.ParentID != nil && input.MoveToRoot) {
+	if input.AccountID == "" || input.TenantID == "" || input.DocumentID == "" ||
+		invalidDocumentText(input.AccountID) || invalidDocumentText(input.TenantID) || invalidDocumentText(input.DocumentID) ||
+		invalidOptionalParentID(input.ParentID) ||
+		(input.ParentID == nil && !input.MoveToRoot) || (input.ParentID != nil && input.MoveToRoot) {
 		return Placement{}, ErrInvalidInput
 	}
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})

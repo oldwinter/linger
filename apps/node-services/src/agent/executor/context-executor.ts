@@ -2168,16 +2168,13 @@ export class ContextExecutor<TRuntimeSettings> {
         runtimeName: activated.runtimeName,
         durationMs,
       });
-    } catch (error) {
-      const modelFailure =
+    } catch (activationError) {
+      let error = activationError;
+      let failure =
         !signal.aborted && !this.#stopped
           ? localComputerRunFailure(error)
           : null;
-      if (!modelFailure) {
-        activationSettled = true;
-      }
-      if (error instanceof ContextRuntimeCleanupError)
-        this.#activationCleanupFailure = error;
+      if (!failure) activationSettled = true;
       if (activated) {
         if (this.#activatedRuntime === activated) {
           this.#providerReady = false;
@@ -2187,14 +2184,21 @@ export class ContextExecutor<TRuntimeSettings> {
         try {
           await activated.deactivate();
         } catch (cleanupError) {
-          this.#activationCleanupFailure = new ContextRuntimeCleanupError([
-            error,
+          error = new ContextRuntimeCleanupError([
+            activationError,
             cleanupError,
           ]);
-          throw this.#activationCleanupFailure;
+          activationSettled = true;
         }
       }
       this.#providerReady = false;
+      if (error instanceof ContextRuntimeCleanupError) {
+        this.#activationCleanupFailure = error;
+        failure = {
+          code: "cleanup_unconfirmed",
+          detail: "Runtime cleanup could not be confirmed.",
+        };
+      }
       const waitingForComputer = isLocalComputerOfflineError(error);
       // A cancelled activation is expected, not a failure to alert on.
       const quiet = waitingForComputer || signal.aborted;
@@ -2219,8 +2223,8 @@ export class ContextExecutor<TRuntimeSettings> {
       const preOpenedRunId = preOpenedSession
         ? preOpenedStatus.opening?.runId
         : undefined;
-      if (modelFailure) {
-        await this.#failQueuedRuns(modelFailure, activationId, preOpenedRunId);
+      if (failure) {
+        await this.#failQueuedRuns(failure, activationId, preOpenedRunId);
       } else if (preOpenedSession && !handedOffStatusToRunLoop) {
         await Promise.resolve(
           preOpenedSession.publish([
@@ -2237,10 +2241,9 @@ export class ContextExecutor<TRuntimeSettings> {
   }
 
   /**
-   * Activation cannot succeed until the Agent's configuration changes, so
-   * every queued Run would wait silently. Finish each one as failed with the
-   * public cause, so the Room shows it on the Human's message. A later input
-   * activates again and meets the current configuration.
+   * Invalid configuration or unconfirmed cleanup prevents activation from
+   * progressing. Finish each queued Run with the public cause so the Room
+   * shows it on the Human's message.
    */
   async #failQueuedRuns(
     failure: RuntimeExecutionFailure,

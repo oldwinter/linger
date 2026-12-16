@@ -526,8 +526,14 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 			} else {
 				return FinishLocalRunResult{}, ErrConflict
 			}
-			if err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, contextRow.ContextKey, run.RunID, run.Status, run.Terminal); err != nil {
+			completedRuns, err := completeRoutineRunsForTerminalLocalRunTx(ctx, queries, contextRow.TenantID, contextRow.ContextKey, run.RunID, run.Status, run.Terminal)
+			if err != nil {
 				return FinishLocalRunResult{}, err
+			}
+			if run.Status == "succeeded" {
+				if err := s.enqueueExternalDeliveriesTx(ctx, tx, queries, contextRow.TenantID, completedRuns); err != nil {
+					return FinishLocalRunResult{}, err
+				}
 			}
 			finishedAt = run.FinishedAt.Time
 			converted, err := localRunFromRow(ctx, queries, run)
@@ -554,6 +560,11 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 		terminated, err := TerminateLocalRuns(ctx, queries, []string{input.RunID}, input.Terminal)
 		if err != nil {
 			return FinishLocalRunResult{}, err
+		}
+		if stop.status == "succeeded" {
+			if err := s.enqueueExternalDeliveriesForLocalRunTx(ctx, tx, queries, contextRow.TenantID, input.RunID); err != nil {
+				return FinishLocalRunResult{}, err
+			}
 		}
 		if len(terminated) != 1 {
 			return FinishLocalRunResult{}, ErrConflict
@@ -696,11 +707,11 @@ func completeRoutineRunsForTerminalLocalRunTx(
 	tenantID, contextKey, runID, status string,
 	rawTerminal json.RawMessage,
 	extraMessageIDs ...string,
-) error {
+) ([]store.CompleteRoutineRunsForLocalRunRow, error) {
 	switch status {
 	case "succeeded", "failed", "canceled":
 	default:
-		return nil
+		return nil, nil
 	}
 	var payload struct {
 		Reason  string `json:"reason"`
@@ -756,7 +767,7 @@ func completeRoutineRunsForTerminalLocalRunTx(
 				MessageIds:   msgIDs,
 				Summary:      summary,
 			}); quietErr != nil {
-				return quietErr
+				return nil, quietErr
 			}
 		}
 	}
@@ -770,6 +781,81 @@ func completeRoutineRunsForTerminalLocalRunTx(
 	})
 }
 
+func (s *Service) enqueueExternalDeliveriesTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	tenantID string,
+	completed []store.CompleteRoutineRunsForLocalRunRow,
+) error {
+	enqueuer := s.getExternalDeliveryEnqueuer()
+	if enqueuer == nil || len(completed) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(completed))
+	for _, row := range completed {
+		if row.Status == "succeeded" {
+			ids = append(ids, row.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	targets, err := queries.ListRoutineRunsRequiringExternalDelivery(ctx, store.ListRoutineRunsRequiringExternalDeliveryParams{
+		TenantID:      tenantID,
+		RoutineRunIds: ids,
+	})
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if err := enqueuer(ctx, tx, tenantID, target.RoutineID, target.RoutineRunID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) enqueueExternalDeliveriesForLocalRunTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	tenantID, localRunID string,
+) error {
+	enqueuer := s.getExternalDeliveryEnqueuer()
+	if enqueuer == nil || strings.TrimSpace(localRunID) == "" {
+		return nil
+	}
+	rows, err := queries.ListAgentLocalRunInputs(ctx, localRunID)
+	if err != nil {
+		return err
+	}
+	initial := make([]StoredRuntimeInput, 0, len(rows))
+	for _, row := range rows {
+		if row.RunRelation != "initial" {
+			continue
+		}
+		if converted, convErr := storedInputFromRunRow(row); convErr == nil {
+			initial = append(initial, converted)
+		}
+	}
+	msgIDs := runInputMessageIDs(initial)
+	targets, err := queries.ListSucceededExternalDeliveryRunsForLocalRun(ctx, store.ListSucceededExternalDeliveryRunsForLocalRunParams{
+		TenantID:     tenantID,
+		RunSessionID: localRunID,
+		MessageIds:   msgIDs,
+	})
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if err := enqueuer(ctx, tx, tenantID, target.RoutineID, target.RoutineRunID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func completeCanceledRoutineRunsForMessagesTx(
 	ctx context.Context,
 	queries *store.Queries,
@@ -779,7 +865,7 @@ func completeCanceledRoutineRunsForMessagesTx(
 	if queries == nil || strings.TrimSpace(tenantID) == "" || len(messageIDs) == 0 {
 		return nil
 	}
-	return queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
+	_, err := queries.CompleteRoutineRunsForLocalRun(ctx, store.CompleteRoutineRunsForLocalRunParams{
 		Status:       "canceled",
 		Summary:      TruncateRoutineRunText(RedactRoutineRunText(summary), MaxRoutineRunTextRunes),
 		ErrorMessage: "",
@@ -787,6 +873,7 @@ func completeCanceledRoutineRunsForMessagesTx(
 		RunSessionID: "",
 		MessageIds:   messageIDs,
 	})
+	return err
 }
 
 func (s *Service) GetLocalRun(ctx context.Context, contextKey, runID string) (LocalRun, error) {

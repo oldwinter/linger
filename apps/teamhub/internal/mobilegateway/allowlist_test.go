@@ -178,6 +178,37 @@ func TestAllowedVoiceMediaPolicyReadOnly(t *testing.T) {
 	}
 }
 
+func TestDispatchMobileRouteParity(t *testing.T) {
+	g := newTestGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(r.URL.RequestURI()))
+	}), &fakePhones{known: map[string]Phone{}, invites: map[string]bool{"inv": true}})
+	phone, _ := startSession(t, g, helloPayload{Type: "pair", Invite: "inv"}, phoneKey(t))
+	for i, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/v0/routines/rt_1/runs/run_1/cancel/", http.StatusNotFound},
+		{"/v0/routines//rt_1/runs/run_1/cancel", http.StatusNotFound},
+		{"//v0/routines/rt_1/runs/run_1/cancel", http.StatusNotFound},
+		{"///v0/routines///rt_1///runs///run_1///cancel///", http.StatusNotFound},
+		{"/v0/routines/%20/runs/run_1/cancel", http.StatusNotFound},
+		{"/v0/routines/rt_1/runs/1/cancel?x=%00", http.StatusNotFound},
+		{"/v0/routines/rt_1/runs/run_1/cancel?x=a%20b", http.StatusAccepted},
+	} {
+		raw, err := json.Marshal(requestHead{Method: http.MethodPost, Path: tc.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := uint32(2*i + 1)
+		phone.write(frameRequest, id, raw)
+		head, body := phone.response(id)
+		if head.Status != tc.want || (tc.want == http.StatusAccepted && body != tc.path) {
+			t.Errorf("POST %s returned %d %q, want %d", tc.path, head.Status, body, tc.want)
+		}
+	}
+}
+
 func TestDispatchStripsXLingerHeadersAndRejectsEncodedPathTraversal(t *testing.T) {
 	var seenHeaders http.Header
 	g := newTestGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -272,5 +303,25 @@ func TestAllowedExternalConnectionDisconnects(t *testing.T) {
 	}
 	if allowed("DELETE", "/v0/external-connections/conn_1") {
 		t.Fatal("DELETE /v0/external-connections/:id must not be allowed on mobile")
+	}
+}
+
+func TestAllowedRoutineRunCancel(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		{"GET", "/v0/routines/rt_1/runs", true},
+		{"POST", "/v0/routines/rt_1/runs/run_1/cancel", true},
+		{"GET", "/v0/routines/rt_1/runs/run_1/cancel", false},
+		{"DELETE", "/v0/routines/rt_1/runs/run_1/cancel", false},
+		{"POST", "/v0/routines/rt_1/runs/run_1/cancel/extra", false},
+		{"POST", "/v0/routines/../runs/run_1/cancel", false},
+		{"POST", "/v0/routines/rt_1/runs/run_1%2fadmin/cancel", false},
+	} {
+		if got := allowed(tc.method, tc.path); got != tc.want {
+			t.Errorf("allowed(%q, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
 	}
 }

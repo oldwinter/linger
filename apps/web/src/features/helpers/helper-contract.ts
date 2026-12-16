@@ -42,6 +42,7 @@ import { agentMemoryQueryKey } from "@/features/rooms/members/agent-memory-panel
 import { translate, type Translate } from "@/i18n/language";
 
 import type { HelperPurpose, ReuseExperienceDraft } from "./helper-model";
+import { helperOverviewQueryKey } from "./helper-overview";
 import {
   appendPermanentRuleToInstructions,
   mergeNeverRedlinesIntoInstructions,
@@ -85,9 +86,7 @@ export function archivedHelpersQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "agents", "archived"] as const;
 }
 
-export function helperOverviewQueryKey(tenantId: string, agentId: string) {
-  return ["teamhub", tenantId, "agent", agentId, "helper-overview"] as const;
-}
+export { helperOverviewQueryKey };
 
 export function helperArchivePreviewQueryKey(
   tenantId: string,

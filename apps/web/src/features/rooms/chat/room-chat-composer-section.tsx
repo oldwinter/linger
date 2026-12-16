@@ -1237,7 +1237,7 @@ export function RoomChatComposerSection({
                       : t(m.unknown)}
             </span>
           </div>
-          {directAgentPeer &&
+          {initialChat &&
             !hasSent &&
             !liveDraftBody &&
             !agentWorking &&

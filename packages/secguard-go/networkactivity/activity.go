@@ -298,7 +298,7 @@ func isDiscordGatewayResumeHost(host string) bool {
 func target(host string) string {
 	host = strings.ToLower(host)
 	switch host {
-	case "localhost", "api.tavily.com", "api.search.brave.com", "api.firecrawl.dev", "api.you.com", "ydc-index.io", "html.duckduckgo.com", "api.exa.ai", "api.openai.com", "api.anthropic.com", "github.com", "huggingface.co", "api.telegram.org", "ilinkai.weixin.qq.com", "discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net":
+	case "localhost", "api.tavily.com", "api.search.brave.com", "api.firecrawl.dev", "api.you.com", "ydc-index.io", "html.duckduckgo.com", "api.exa.ai", "api.openai.com", "api.anthropic.com", "github.com", "api.github.com", "api.linear.app", "slack.com", "backend.composio.dev", "huggingface.co", "api.telegram.org", "ilinkai.weixin.qq.com", "discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net":
 		return host
 	}
 	if isDiscordGatewayResumeHost(host) {

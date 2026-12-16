@@ -45,9 +45,13 @@ const GUARD52_FILES = {
   reminderService: "apps/teamhub/internal/reminder/service.go",
   reminderSql: "apps/teamhub/internal/store/queries/reminder.sql",
   cadence: "apps/teamhub/internal/reminder/cadence.go",
+  eventRules: "apps/teamhub/internal/reminder/event_rules.go",
+  routineDialog:
+    "apps/web/src/features/rooms/task-sidebar/routine-dialog-content.tsx",
 };
 
 const GUARD52_ALL_GAPS = [
+  "event-listener-edit:no-redacted-event-rules-overwrite",
   "fail-loud-missing-source:deleted-source-and-recurring-upgrade",
   "precheck-command:write-side-lexical-policy-validation",
   "report-source-failure:stage1-authz-guards-and-idempotency",
@@ -63,10 +67,11 @@ var ActionPolicyTable = map[string]ActionPolicy{
 }
 `,
     [GUARD52_FILES.eventUpgrade]: `package reminder
-func (s *Service) ReportSourceFailure(ctx Context) error {
+func (s *Service) ReportSourceFailure(ctx Context, idempotencyKey string) error {
   if err := guardInternalQuotaResetMutationTx(ctx); err != nil { return err }
   if err := guardEventListenerAgentMutationTx(ctx); err != nil { return err }
   if err := authorizeEventListenerOwnerTx(ctx); err != nil { return err }
+  _ = claimIdempotency(ctx, idempotencyKey)
   return nil
 }
 func checkBoundSourceHealthTx(ctx Context, source string) (*boundSourceIssue, error) {
@@ -112,12 +117,39 @@ SET cadence_kind = $2
 WHERE id = $1;
 `,
     [GUARD52_FILES.cadence]: `package reminder
+func validatePrecheckPolicy(cmd string) error {
+  if strings.ContainsAny(cmd, "\\"|") {
+    return ErrPrecheckInvalid
+  }
+  return nil
+}
 func normalizePrecheckCommand(raw *string) (*string, error) {
   trimmed := strings.TrimSpace(*raw)
-  if err := validatePrecheckReadOnlyPolicy(trimmed); err != nil {
+  if err := validatePrecheckPolicy(trimmed); err != nil {
     return nil, ErrPrecheckInvalid
   }
   return &trimmed, nil
+}
+`,
+    [GUARD52_FILES.eventRules]: `package reminder
+func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
+  for _, r := range rules {
+    if strings.Contains(r.WebhookID, "[redacted]") {
+      return nil, ErrEventRuleInvalid
+    }
+  }
+  return rules, nil
+}
+`,
+    [GUARD52_FILES.routineDialog]: `export function RoutineDialogContent() {
+  if (routine) {
+    const nextCadence = !isEditingEventListener && cadenceChanged
+      ? cadenceFromDraft(draft)
+      : undefined;
+    return client.api.PATCH("/v0/routines/{routineId}", {
+      body: { ...(nextCadence ? { cadence: nextCadence } : {}) },
+    });
+  }
 }
 `,
     ...overrides,
@@ -156,7 +188,7 @@ describe("Guard 52 synthetic remediation & adversarial spoof proofs (#1550/#1551
         routine_source_failure_and_precheck_legacy_gaps: GUARD52_ALL_GAPS,
       });
       assert.equal(legacyRes.ok, true);
-      assert.equal(legacyRes.ratchetDownCandidates.length, 3);
+      assert.equal(legacyRes.ratchetDownCandidates.length, 4);
     });
   });
 
@@ -320,7 +352,7 @@ func normalizePrecheckCommand(raw *string) (*string, error) {
   if strings.ContainsAny(trimmed, "\\r\\n\\x00") {
     return nil, ErrPrecheckInvalid
   }
-  _ = validatePrecheckReadOnlyPolicy(trimmed)
+  _ = validatePrecheckPolicy(trimmed)
   return &trimmed, nil
 }
 `,
@@ -335,5 +367,194 @@ func normalizePrecheckCommand(raw *string) (*string, error) {
         ]);
       },
     );
+  });
+
+  test("rejects #1454 spoofs: unconditional event_listener PATCH cadence and uncalled or dead-branch redacted check", () => {
+    // 1. Web sends cadenceFromDraft without guarding isEditingEventListener
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.routineDialog]: mustReplace(
+          makeHardenedGuard52Fixture()[GUARD52_FILES.routineDialog],
+          "!isEditingEventListener && cadenceChanged",
+          "cadenceChanged",
+        ),
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "event-listener-edit:no-redacted-event-rules-overwrite",
+        ]);
+      },
+    );
+
+    // 2. Dead-false redacted sentinel check in NormalizeEventRules
+    withTempRepo(
+      makeHardenedGuard52Fixture({
+        [GUARD52_FILES.eventRules]: `package reminder
+func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
+  for _, r := range rules {
+    if !(1 == 1) && strings.Contains(r.WebhookID, "[redacted]") {
+      return nil, ErrEventRuleInvalid
+    }
+  }
+  return rules, nil
+}
+`,
+      }),
+      (dir) => {
+        const res = checkGuard52(dir, {
+          routine_source_failure_and_precheck_legacy_gaps: [],
+        });
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "event-listener-edit:no-redacted-event-rules-overwrite",
+        ]);
+      },
+    );
+  });
+});
+
+describe("Round 39 #1613 Guard 52 isolated mutations", () => {
+  function mutation(id, gap, file, from, replacements) {
+    test(id, () => {
+      for (const replacement of replacements) {
+        const files = makeHardenedGuard52Fixture();
+        const key = GUARD52_FILES[file];
+        files[key] = mustReplace(files[key], from, replacement);
+        withTempRepo(files, (dir) => {
+          const res = checkGuard52(dir, {
+            routine_source_failure_and_precheck_legacy_gaps: [],
+          });
+          assert.equal(res.ok, false, replacement);
+          assert.deepEqual(res.measured.observedGaps, [gap]);
+        });
+      }
+    });
+  }
+  const reporting = "report-source-failure:stage1-authz-guards-and-idempotency";
+  const missing =
+    "fail-loud-missing-source:deleted-source-and-recurring-upgrade";
+  const precheck = "precheck-command:write-side-lexical-policy-validation";
+  mutation(
+    "G52-S1 service must consume the key",
+    reporting,
+    "eventUpgrade",
+    "_ = claimIdempotency(ctx, idempotencyKey)",
+    [
+      "",
+      "_ = idempotencyKey",
+      "unused := idempotencyKey; _ = unused",
+      "_ = claimIdempotency(ctx, otherKey)",
+    ],
+  );
+  mutation(
+    "G52-S1 every handler branch must forward the key",
+    reporting,
+    "handler",
+    "_ = run",
+    [
+      "$&\n  a.reminders.ReportSourceFailureForTargetAgent(ctx, room, request.Source)",
+    ],
+  );
+  mutation(
+    "G52-S2 dead source health check",
+    missing,
+    "reminderService",
+    'issue, err := checkBoundSourceHealthTx(ctx, "webhook")\n  if err != nil { return err }\n  _ = issue',
+    ["if 1 + 1 == 3 { $& }"],
+  );
+  mutation(
+    "G52-S2 concatenated SQL cadence",
+    missing,
+    "reminderSql",
+    "cadence_kind = $2",
+    [
+      "cadence_kind = 'once_' || 'wait'",
+      "cadence_kind = ('once_' || 'wait')",
+      "cadence_kind = concat('once', '_', 'wait')",
+    ],
+  );
+  const lexicalCheck =
+    'if strings.ContainsAny(cmd, "\\"|") {\n    return ErrPrecheckInvalid\n  }';
+  mutation(
+    "G52-S3a validator must reject invalid input",
+    precheck,
+    "cadence",
+    lexicalCheck,
+    [
+      "",
+      "_ = checkSyntax(cmd)\n  return nil\n}\nfunc checkSyntax(cmd string) error {\n  $&",
+    ],
+  );
+  test("G52 accepts a validator that forwards the syntax error", () => {
+    const files = makeHardenedGuard52Fixture();
+    files[GUARD52_FILES.cadence] = mustReplace(
+      files[GUARD52_FILES.cadence],
+      lexicalCheck,
+      "return checkSyntax(cmd)\n}\nfunc checkSyntax(cmd string) error {\n  $&",
+    );
+    withTempRepo(files, (dir) => {
+      assert.deepEqual(checkGuard52(dir).measured.observedGaps, []);
+    });
+  });
+  mutation(
+    "G52-S3b dead lexical policy",
+    precheck,
+    "cadence",
+    "return ErrPrecheckInvalid",
+    ["if 1 + 1 == 3 { $& }"],
+  );
+
+  test("G52 #1454 (#1631) rejects unrelated !isEditingEventListener + rule.Source == '[redacted]' spoof and accepts singular NormalizeEventRule fix", () => {
+    const spoofFiles = makeHardenedGuard52Fixture({
+      [GUARD52_FILES.routineDialog]: `export function RoutineDialogContent() {
+  const _noop = !isEditingEventListener;
+  void _noop;
+  const nextCadence = cadenceChanged ? cadenceFromDraft(draft) : undefined;
+  const patchBody = { ...(nextCadence ? { cadence: nextCadence } : {}) };
+  return client.api.PATCH("/v0/routines/{routineId}", { body: patchBody });
+}
+`,
+      [GUARD52_FILES.eventRules]: `package reminder
+func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
+  for _, rule := range rules {
+    if rule.Source == "[redacted]" {
+      return nil, fmt.Errorf("%w: redacted", ErrEventRuleInvalid)
+    }
+  }
+  return rules, nil
+}
+`,
+    });
+    withTempRepo(spoofFiles, (dir) => {
+      assert.deepEqual(checkGuard52(dir).measured.observedGaps, [
+        "event-listener-edit:no-redacted-event-rules-overwrite",
+      ]);
+    });
+
+    const singularFixFiles = makeHardenedGuard52Fixture({
+      [GUARD52_FILES.eventRules]: `package reminder
+func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
+  for _, r := range rules {
+    if _, err := NormalizeEventRule(r); err != nil {
+      return nil, err
+    }
+  }
+  return rules, nil
+}
+func NormalizeEventRule(rule EventRule) (EventRule, error) {
+  if strings.TrimSpace(rule.Subject) == "[redacted]" {
+    return EventRule{}, fmt.Errorf("%w: redacted subject", ErrEventRuleInvalid)
+  }
+  return rule, nil
+}
+`,
+    });
+    withTempRepo(singularFixFiles, (dir) => {
+      assert.deepEqual(checkGuard52(dir).measured.observedGaps, []);
+    });
   });
 });

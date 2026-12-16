@@ -129,6 +129,24 @@ The Daemon watcher (`internal/linger/herdrcore/watch.go`) subscribes via `events
 - **`agent_finished`**: Terminal completed work (`turn` advanced into `done` or `idle`, or status entered `done` from a non-`done` state). Never fires for a fresh terminal starting `idle` at `turn == 0`.
 - **`agent_error`**: Root status entered `error` (new `turn`, `status_ms`, or `msg`).
 
+### 5.3 Terminal conversations and Room Chat
+
+The [Herdr-style conversation view](https://alma.now/docs/features/herdr) follows one terminal. The owner can read its recent messages, expand a tool call, inspect a patch, or return to the live Terminal in one click. Taking over enables input to that same process. Room Chat owns shared messages and their history. Opening this view, reading a file, and answering here never create Room messages, start a Linger agent turn, or change the separate Question Card delivery flow below.
+
+The owner opts in on a screen read with `conversation_for=<created_ms>`. TeamHub relays this to the Computer. The Desktop local bridge uses the authenticated Daemon control socket for the same projection. The Daemon checks the address and creation time against `terminal.get` and resolves a session locally:
+
+- Claude Code uses a session UUID from the launch command or its foreground PID registry entry with a matching working directory.
+- Pi uses a unique session file for the supplied UUID in its project directory. Local quick launches of Claude Code and Pi supply a fresh UUID when the client can generate one. For a CLI wrapper or older version without `--session-id`, use a custom command without the flag.
+- Codex uses a single open rollout file held by the foreground process on macOS or Linux.
+
+The relay passes a `coding_assistant` hint so the client can recognize the foreground process without receiving its arguments. Known shells skip conversation discovery. Background refreshes for an active Codex conversation are spaced five seconds apart to limit macOS file probes. Each probe verifies the open file again.
+
+The reader never selects the newest file in a folder. Remote core addresses, ambiguous identity, unavailable files, unsupported storage formats, and older bridges fall back to the existing plain transcript. The reader projects up to 80 entries and 96 KiB of display fields from the last 512 KiB of JSONL, redacts common secrets, and skips reasoning and configuration records. Entries use the record's absolute byte offset and part index to preserve expanded tools across appends. The view marks entries with text or tool output shortened to the last 6,000 bytes. Code and tool output remain untrusted text. The existing screen read stays available to show the current dialog.
+
+OSC 7501 identifies a blocked question or permission request but does not describe the assistant's menu items. The view shows the full screen snapshot on demand and offers previous, next, confirm, and cancel controls. Selection requires a direct gesture because voice control cannot read back a reliable option identifier. After a short delay the controls become available again if the same prompt remains open.
+
+The client rechecks the prompt before dispatch. Updated bridges also check the terminal creation time, turn, and status timestamp before sending a guarded key or text answer. The core still handles the check and the input as separate operations. For sign-in, unfamiliar prompts, or missing prompt timestamps, use the live Terminal.
+
 ## 6. Answer Card Delivery
 
 When an owner answers a blocked-agent Question Card in Linger Web, Desktop, or Mobile, TeamHub delivers the answer through the Local Computer Daemon with strict at-most-once semantics (never retried after dispatch).

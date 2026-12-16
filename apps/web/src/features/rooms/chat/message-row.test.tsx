@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -145,16 +151,16 @@ describe("MessageRow settled card CSS transition", () => {
     vi.useRealTimers();
   });
 
-  it("renders an already-settled card immediately as a visible notice", () => {
+  it("renders an already-settled card immediately as a visible notice", async () => {
     const { container } = renderCardRow("approved");
 
-    const notice = screen.getByRole("note");
+    const notice = await screen.findByRole("note");
     expect(notice).toBeVisible();
     expect(notice).toHaveTextContent(/Run production deploy/);
     expect(container.querySelector(".opacity-100")).not.toBeNull();
   });
 
-  it("eases out an unsettled card before fading in the settled notice", () => {
+  it("eases out an unsettled card before fading in the settled notice", async () => {
     vi.useFakeTimers();
     const { container, rerenderStatus } = renderCardRow("pending");
 
@@ -171,18 +177,21 @@ describe("MessageRow settled card CSS transition", () => {
     expect(exitingWrapper).toHaveClass("opacity-0", "scale-[0.98]");
     expect(screen.queryByRole("note")).toBeNull();
 
-    act(() => {
+    await act(async () => {
       vi.advanceTimersByTime(180);
     });
+    vi.useRealTimers();
 
     expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
     expect(
       container.querySelector('article[data-message-id="msg-card-1"]'),
     ).toBeNull();
-    expect(screen.getByRole("note")).toHaveTextContent(/Run production deploy/);
+    expect(await screen.findByRole("note")).toHaveTextContent(
+      /Run production deploy/,
+    );
   });
 
-  it("skips the exit delay immediately when prefers-reduced-motion is enabled", () => {
+  it("skips the exit delay immediately when prefers-reduced-motion is enabled", async () => {
     vi.spyOn(window, "matchMedia").mockImplementation(
       (query: string): MediaQueryList => ({
         addEventListener: () => undefined,
@@ -206,7 +215,7 @@ describe("MessageRow settled card CSS transition", () => {
 
     expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
     expect(container.querySelector(".opacity-100")).not.toBeNull();
-    const notice = screen.getByRole("note");
+    const notice = await screen.findByRole("note");
     expect(notice).toBeVisible();
     expect(notice).toHaveTextContent(/Run production deploy/);
   });
@@ -248,7 +257,7 @@ describe("ThreadReplyPreview hit target (#613)", () => {
 });
 
 describe("MessageRow nil segment and HTML payload guards (#612)", () => {
-  it("renders html_fragment segments with null html or null content without throwing", () => {
+  it("renders html_fragment segments with null html or null content without throwing", async () => {
     const queryClient = new QueryClient();
     const message: TeamHubMessage = {
       attachments: [],
@@ -296,11 +305,13 @@ describe("MessageRow nil segment and HTML payload guards (#612)", () => {
     expect(
       container.querySelector('article[data-message-id="msg-html-null"]'),
     ).not.toBeNull();
-    expect(
-      container.querySelectorAll(
-        "[data-html-fragment], [data-html-fragment-placeholder]",
-      ),
-    ).toHaveLength(2);
+    await waitFor(() => {
+      expect(
+        container.querySelectorAll(
+          "[data-html-fragment], [data-html-fragment-placeholder]",
+        ),
+      ).toHaveLength(2);
+    });
   });
 
   it("renders conversation messages with segments: null, reactions: null, and context_messages: null", () => {

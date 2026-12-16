@@ -65,6 +65,7 @@ func AddJobWorkers(workers *river.Workers, service *Service, onFired func(Schedu
 		logger = slog.Default()
 	}
 	river.AddWorker(workers, &fireWorker{service: service, onFired: onFired, logger: logger})
+	river.AddWorker(workers, &externalDeliveryWorker{service: service, logger: logger})
 }
 
 type fireWorker struct {

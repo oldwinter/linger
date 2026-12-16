@@ -134,6 +134,25 @@ const cronScheduleSchema = z
     "Repeat on a standard 5-field cron schedule evaluated in timezone (defaults to UTC).",
   );
 
+const rruleScheduleSchema = z
+  .object({
+    kind: z
+      .literal("rrule")
+      .describe("Repeat on an RFC 5545 RRULE recurrence rule."),
+    rrule: z
+      .string()
+      .min(1)
+      .max(512)
+      .describe(
+        'RFC 5545 RRULE expression (FREQ=HOURLY|DAILY|WEEKLY|MONTHLY, INTERVAL, BYDAY including 1MO/-1FR, BYHOUR, BYMINUTE, BYMONTHDAY, UNTIL, COUNT; minimum 10-minute spacing), for example "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0".',
+      ),
+    timezone: timezoneSchema.optional(),
+  })
+  .strict()
+  .describe(
+    "Repeat on an RFC 5545 RRULE evaluated in timezone (defaults to UTC).",
+  );
+
 const waitEventSourceSchema = z.enum([
   "github",
   "linear",
@@ -277,10 +296,18 @@ const eventRuleSchema = z
       ),
     label: maxUnicodeCodePoints(128, "label")
       .optional()
-      .describe("Optional case-insensitive label filter for github.labeled."),
+      .describe(
+        "Optional case-insensitive label filter for github.labeled and linear.* rules.",
+      ),
     project: maxUnicodeCodePoints(200, "project")
       .optional()
-      .describe("Optional Linear project name or ID filter."),
+      .describe("Optional Linear project name, slug, or ID filter."),
+    on: z
+      .enum(["mine"])
+      .optional()
+      .describe(
+        "Optional reaction target qualifier (`mine` on slack.reaction matches only reactions to the owner's or bot's messages).",
+      ),
     webhook_id: maxUnicodeCodePoints(128, "webhook_id")
       .optional()
       .describe("Optional opaque webhook handle for webhook.call rules."),
@@ -315,11 +342,12 @@ export const routineScheduleSchema = z
     hourlyIntervalScheduleSchema,
     onceScheduleSchema,
     cronScheduleSchema,
+    rruleScheduleSchema,
     onceWaitScheduleSchema,
     eventListenerScheduleSchema,
   ])
   .describe(
-    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. once_wait fires once on a matching event or at the run_at deadline. event_listener listens persistently for 1-8 --on event rules.",
+    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. rrule evaluates an RFC 5545 RRULE. once_wait fires once on a matching event or at the run_at deadline. event_listener listens persistently for 1-8 --on event rules.",
   );
 
 export const writableRoutineScheduleSchema = z
@@ -330,11 +358,12 @@ export const writableRoutineScheduleSchema = z
     hourlyIntervalScheduleSchema,
     onceScheduleSchema,
     cronScheduleSchema,
+    rruleScheduleSchema,
     creatableOnceWaitScheduleSchema,
     eventListenerScheduleSchema,
   ])
   .describe(
-    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. once_wait fires once on a matching external event (github, linear, or webhook) or at the run_at deadline. event_listener listens persistently for 1-8 --on event rules.",
+    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. rrule evaluates an RFC 5545 RRULE. once_wait fires once on a matching external event (github, linear, or webhook) or at the run_at deadline. event_listener listens persistently for 1-8 --on event rules.",
   );
 
 const modelOverrideSchema = z
@@ -365,8 +394,41 @@ const runsInModeSchema = z
   .describe("Execution context mode for this Routine.");
 
 const resultsToModeSchema = z
-  .enum(["room", "thread", "none"])
+  .enum(["room", "thread", "none", "external_channel", "linear_issue"])
   .describe("Result delivery mode for this Routine.");
+
+const resultsToTargetSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .describe(
+    "External delivery target when results_to_mode is external_channel (bound external channel ID) or linear_issue (Linear issue identifier such as ENG-123).",
+  );
+
+const webhookProvisioningSummarySchema = z
+  .object({
+    provider: z
+      .enum(["github", "linear"])
+      .describe("OAuth provider whose managed webhook was checked or created."),
+    target: z
+      .string()
+      .min(1)
+      .max(200)
+      .describe(
+        "Repository (owner/repo) or Linear team scope for automatic webhook provisioning.",
+      ),
+    status: z
+      .enum(["active", "reused", "manual_required", "air_gapped_blocked"])
+      .describe("Redacted provisioning outcome status."),
+    hint: z
+      .string()
+      .max(500)
+      .describe("Sanitized human-readable guidance for this webhook status."),
+  })
+  .strict()
+  .describe(
+    "Redacted status summary of automatic GitHub/Linear OAuth webhook provisioning.",
+  );
 
 const precheckCommandSchema = z
   .string()
@@ -392,6 +454,7 @@ const lastFireStatusSchema = z
     "failed_missing_source",
     "event_triggered",
     "deadline_triggered",
+    "rrule_completed",
   ])
   .describe("Outcome recorded on the most recent Routine evaluation.");
 
@@ -561,6 +624,7 @@ export const routineSchema = z
     missed_run_grace_minutes: missedRunGraceMinutesSchema.optional(),
     runs_in_mode: runsInModeSchema.optional(),
     results_to_mode: resultsToModeSchema.optional(),
+    results_to_target: resultsToTargetSchema.optional(),
     precheck_command: precheckCommandSchema.optional(),
     quiet_when_unchanged: z
       .boolean()
@@ -614,6 +678,12 @@ export const routineSchema = z
       .optional()
       .describe("Tracking Item this Routine serves, when it serves one."),
     watch_pr: watchPrStateSchema.optional(),
+    webhook_provisioning: z
+      .array(webhookProvisioningSummarySchema)
+      .optional()
+      .describe(
+        "Redacted status summaries for automatic GitHub/Linear OAuth webhook provisioning attempted on create or update.",
+      ),
     revision: z
       .number()
       .int()
@@ -650,6 +720,7 @@ export const createRoutineInputSchema = z
     missed_run_grace_minutes: missedRunGraceMinutesSchema.optional(),
     runs_in_mode: runsInModeSchema.optional(),
     results_to_mode: resultsToModeSchema.optional(),
+    results_to_target: resultsToTargetSchema.optional(),
     precheck_command: precheckCommandSchema.optional(),
     quiet_when_unchanged: z
       .boolean()
@@ -770,6 +841,15 @@ export const updateRoutineInputSchema = z
       ),
     runs_in_mode: runsInModeSchema.optional(),
     results_to_mode: resultsToModeSchema.optional(),
+    results_to_target: z
+      .union([
+        resultsToTargetSchema,
+        z.null().describe("Clear the external delivery target."),
+      ])
+      .optional()
+      .describe(
+        "Set external delivery target for external_channel or linear_issue, or null to clear when switching back to a local results_to_mode.",
+      ),
     precheck_command: z
       .union([
         precheckCommandSchema,
@@ -808,6 +888,7 @@ export const updateRoutineInputSchema = z
         input.missed_run_grace_minutes,
         input.runs_in_mode,
         input.results_to_mode,
+        input.results_to_target,
         input.precheck_command,
         input.quiet_when_unchanged,
         input.fail_loud_on_missing_source,

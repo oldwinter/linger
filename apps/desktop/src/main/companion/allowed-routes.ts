@@ -125,6 +125,7 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["POST", "/v0/tenants/:/direct-rooms"],
   ["PATCH", "/v0/routines/:"],
   ["GET", "/v0/routines/:/runs"],
+  ["POST", "/v0/routines/:/runs/:/cancel"],
   ["GET", "/v0/external-connections/:"],
   ["POST", "/v0/external-connections"],
   ["POST", "/v0/external-connections/:/reauthorizations"],

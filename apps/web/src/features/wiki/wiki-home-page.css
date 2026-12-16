@@ -926,3 +926,54 @@
   margin-top: 0;
   flex-shrink: 0;
 }
+
+.wiki-display-actions {
+  pointer-events: none;
+}
+
+.wiki-generated-row:is(:hover, :has(:focus-visible)) > .wiki-display-actions {
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .wiki-generated-row.group > .wiki-display-actions {
+    pointer-events: auto;
+    opacity: 1;
+    scale: 1;
+  }
+
+  .wiki-generated-row:has(> .wiki-display-actions) > a {
+    padding-right: 116px;
+  }
+}
+
+@keyframes wiki-directory-slide {
+  from {
+    opacity: 0;
+    transform: translateX(var(--wiki-directory-offset));
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.wiki-directory-forward {
+  --wiki-directory-offset: 24px;
+}
+
+.wiki-directory-back {
+  --wiki-directory-offset: -24px;
+}
+
+.wiki-directory-forward,
+.wiki-directory-back {
+  animation: wiki-directory-slide 220ms var(--app-out-quint) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wiki-directory-forward,
+  .wiki-directory-back {
+    animation: none;
+  }
+}

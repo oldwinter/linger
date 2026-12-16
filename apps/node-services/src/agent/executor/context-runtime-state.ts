@@ -61,7 +61,12 @@ export interface ClaimedLocalRun {
   /** When true, Routine runs in a clean fresh session without loading or overwriting the Room's checkpoint. */
   readonly freshSession?: boolean;
   /** Optional Routine result delivery mode (`room`, `thread`, or `none`). */
-  readonly resultsToMode?: "room" | "thread" | "none";
+  readonly resultsToMode?:
+    | "room"
+    | "thread"
+    | "none"
+    | "external_channel"
+    | "linear_issue";
   /** Structured L2 restart-resume metadata when TeamHub scheduled this Run as a recovery. */
   readonly recoveryContext?: RunRecoveryContext;
   runId: string;

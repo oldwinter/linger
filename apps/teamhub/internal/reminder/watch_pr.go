@@ -251,7 +251,14 @@ func (s *Service) upsertWatchPRTx(
 	if err != nil {
 		return Result{}, err
 	}
-	matching := matchingActiveWatchPRs(active, normalized.mentionID, true)
+	eventOwnerActorID, ownerErr := resolveRequiredEventOwnerTx(ctx, queries, authority)
+	if ownerErr != nil {
+		return Result{}, ownerErr
+	}
+	matching, matchErr := matchingActiveWatchPRsTx(ctx, queries, authority.TenantID, active, normalized.mentionID, eventOwnerActorID, true)
+	if matchErr != nil {
+		return Result{}, matchErr
+	}
 	if len(matching) > 0 {
 		primary := matching[0]
 		updated, err := queries.ReplaceWatchPRReminder(ctx, store.ReplaceWatchPRReminderParams{
@@ -265,6 +272,7 @@ func (s *Service) upsertWatchPRTx(
 			ReasoningEffortOverride: optionalText(normalized.reasoningEffortOverride),
 			WorkItemID:              optionalText(normalized.workItemID),
 			WaitEventKinds:          normalized.cadence.WaitEventKinds,
+			EventOwnerActorID:       optionalNonEmptyText(eventOwnerActorID),
 			QuietWhenUnchanged:      normalized.quietWhenUnchanged,
 			FailLoudOnMissingSource: normalized.failLoudOnMissingSource,
 			ID:                      primary.ID,
@@ -309,6 +317,7 @@ func (s *Service) upsertWatchPRTx(
 		WaitEventSource:         optionalNonEmptyText(normalized.cadence.WaitEventSource),
 		WaitEventKey:            optionalNonEmptyText(normalized.cadence.WaitEventKey),
 		WaitEventKinds:          normalized.cadence.WaitEventKinds,
+		EventOwnerActorID:       optionalNonEmptyText(eventOwnerActorID),
 		Enabled:                 true,
 		NextRunAt:               optionalTimestamptz(next),
 	})
@@ -375,7 +384,14 @@ func (s *Service) stopWatchPRTx(
 	if err != nil {
 		return Result{}, err
 	}
-	matching := matchingActiveWatchPRs(active, mention, mention != nil)
+	eventOwnerActorID, ownerErr := resolveRequiredEventOwnerTx(ctx, queries, authority)
+	if ownerErr != nil {
+		return Result{}, ownerErr
+	}
+	matching, matchErr := matchingActiveWatchPRsTx(ctx, queries, authority.TenantID, active, mention, eventOwnerActorID, mention != nil)
+	if matchErr != nil {
+		return Result{}, matchErr
+	}
 	if len(matching) == 0 {
 		return Result{Status: http.StatusOK}, nil
 	}
@@ -425,7 +441,15 @@ func watchPRStopResultFromReminderResult(prSubject string, res Result) WatchPRSt
 	return out
 }
 
-func matchingActiveWatchPRs(rows []store.RoomReminder, mention *string, requireExactMention bool) []store.RoomReminder {
+func matchingActiveWatchPRsTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	rows []store.RoomReminder,
+	mention *string,
+	ownerActorID string,
+	requireExactMention bool,
+) ([]store.RoomReminder, error) {
 	out := make([]store.RoomReminder, 0, len(rows))
 	for _, row := range rows {
 		if _, isWatchPR := ParseWatchPRState(row.Instruction); !isWatchPR {
@@ -434,9 +458,16 @@ func matchingActiveWatchPRs(rows []store.RoomReminder, mention *string, requireE
 		if requireExactMention && !sameMentionTarget(row.MentionActorID, mention) {
 			continue
 		}
+		rowOwnerID, err := resolveExistingEventOwnedRoutineOwnerTx(ctx, queries, tenantID, row)
+		if err != nil {
+			return nil, err
+		}
+		if ownerActorID != "" && rowOwnerID != ownerActorID {
+			continue
+		}
 		out = append(out, row)
 	}
-	return out
+	return out, nil
 }
 
 func sameMentionTarget(stored pgtype.Text, requested *string) bool {
@@ -522,8 +553,12 @@ func (s *Service) fireWatchPRByEvent(
 	}
 	if strings.ToLower(strings.TrimSpace(record.WaitEventSource.String)) != "github" ||
 		strings.ToLower(strings.TrimSpace(record.WaitEventKey.String)) != prSubject ||
+		!matchesEventOwner(record.EventOwnerActorID, event.OwnerActorID) ||
 		!matchesWaitEventKind(record.WaitEventKinds, eventKind) {
 		return OnceWaitTriggerResult{}, false, false, nil
+	}
+	if err := checkOptionalWebhookEndpointLocked(ctx, queries, event.TenantID, event.OwnerActorID, watchEv.WebhookEndpoint); err != nil {
+		return OnceWaitTriggerResult{}, false, false, err
 	}
 	state, ok := ParseWatchPRState(record.Instruction)
 	if !ok {
@@ -564,6 +599,7 @@ func (s *Service) fireWatchPRByEvent(
 				FinishedAt:            &now,
 				Summary:               "bound agent is inactive",
 				TriggerPayloadSummary: projectWatchPRTriggerPayloadSummary(watchEv, WatchPRTransition{NextState: state}),
+				WebhookEndpointID:     watchEv.WebhookEndpoint,
 			}); runErr != nil {
 				return OnceWaitTriggerResult{}, false, false, runErr
 			}
@@ -634,6 +670,7 @@ func (s *Service) fireWatchPRByEvent(
 			StartedAt:             now,
 			Summary:               runSummary,
 			TriggerPayloadSummary: payloadSummary,
+			WebhookEndpointID:     watchEv.WebhookEndpoint,
 		})
 		if runErr != nil {
 			return OnceWaitTriggerResult{}, false, false, runErr
@@ -662,6 +699,7 @@ func (s *Service) fireWatchPRByEvent(
 			FinishedAt:            &now,
 			Summary:               runSummary,
 			TriggerPayloadSummary: payloadSummary,
+			WebhookEndpointID:     watchEv.WebhookEndpoint,
 		}); runErr != nil {
 			return OnceWaitTriggerResult{}, false, false, runErr
 		}

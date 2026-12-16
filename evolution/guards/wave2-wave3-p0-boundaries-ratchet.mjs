@@ -33,6 +33,7 @@ import { readGoMapEntryBlock as readMapEntry } from "./wave2-taint-rbac-confinem
 import { readTsFunctionBlock as readTsFn } from "./wave2-desktop-companion-idor-ratchet.mjs";
 import { stripStringLiterals as stripQuotedLiterals } from "./wave2-routine-taint-dedupe-briefing-ratchet.mjs";
 import { collectReachableGoBodies as collectGoBodies } from "./wave2-worktree-sweep-offboarding-ratchet.mjs";
+import { stripDeadFalseBranches as stripDeadWave3 } from "./wave4-static-analysis-helpers.mjs";
 
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT_DEFAULT = path.resolve(GUARD_DIR, "../..");
@@ -518,6 +519,7 @@ function imApprovalAlwaysVerifiedWithNonEmptySender(imHandlersGo, imInboundGo) {
 function supervisorAndReactionApprovalAreFailClosed(
   supervisorTs,
   reactionApprovalTs,
+  pendingCardReplyTs = "",
 ) {
   const tryReplyFn = readTsMethodBlock(
     supervisorTs,
@@ -529,39 +531,52 @@ function supervisorAndReactionApprovalAreFailClosed(
   );
   if (!tryReplyFn || !handleReactionFn) return false;
 
-  // 1. #tryHandlePendingCardReply must verify senderExternalId !== runner.ownerExternalId
+  const liveTryReply = stripDeadWave3(tryReplyFn);
+  const delegatesToPendingCardReply = /\bhandlePendingCardReply\s*\(/.test(
+    liveTryReply,
+  );
+  let replyTargetFn = liveTryReply;
+  if (delegatesToPendingCardReply) {
+    if (
+      !pendingCardReplyTs ||
+      !/\benforceOwnerMatch\s*:\s*true\b/.test(liveTryReply)
+    ) {
+      return false;
+    }
+    const extracted = readTsFn(pendingCardReplyTs, "handlePendingCardReply");
+    if (!extracted) return false;
+    replyTargetFn = stripDeadWave3(extracted);
+  }
+
+  // 1. Pending-card reply handler must verify senderExternalId against runner.ownerExternalId
   // inside a rejecting `if` branch BEFORE calling decideCard.
-  const decideIdx = tryReplyFn.indexOf("decideCard(");
+  const decideIdx = replyTargetFn.indexOf("decideCard(");
   if (decideIdx < 0) return false;
-  const beforeDecide = tryReplyFn.slice(0, decideIdx);
+  const beforeDecide = replyTargetFn.slice(0, decideIdx);
   const checksOwnerBeforeDecide = hasTsIfMatching(
     beforeDecide,
     (cond) =>
       (/\bsenderExternalId\b/.test(cond) &&
         /\bownerExternalId\b/.test(cond) &&
         /(?:!==|!=)/.test(cond)) ||
+      (/!\s*constantTimeStringEqual\s*\(/.test(cond) &&
+        /\bownerExternalId\b/.test(beforeDecide) &&
+        /\bsenderExternalId\b/.test(beforeDecide)) ||
       /!\s*(?:this\.)?#?isChannelOwner\s*\(/.test(cond),
     (body) => /\breturn\b/.test(body),
   );
   if (!checksOwnerBeforeDecide) return false;
 
-  // 2. #tryHandlePendingCardReply must NOT clear runner.pendingCard ANYWHERE before `outcome === "ok"`
-  // (including before `decideCard()`, #1523), and must handle `outcome === "forbidden"` without clearing.
-  const okOutcomeIdx = tryReplyFn.search(
-    /\bif\s*\(\s*outcome\s*===\s*["']ok["']\s*\)/,
-  );
-  if (okOutcomeIdx < 0) return false;
-  const beforeOkOutcome = tryReplyFn.slice(0, okOutcomeIdx);
-  if (/\brunner\.pendingCard\s*=\s*undefined\b/.test(beforeOkOutcome)) {
-    return false;
-  }
+  // 2. Pending-card reply handler must handle `outcome === "forbidden"` without clearing
+  // runner.pendingCard (returning BEFORE any post-decideCard `runner.pendingCard = undefined`).
+  const postDecide = replyTargetFn.slice(decideIdx);
   const forbiddenIfMatch =
     /\bif\s*\([^)]*\boutcome\s*===\s*["']forbidden["'][^)]*\)\s*\{/.exec(
-      tryReplyFn,
+      postDecide,
     );
   if (!forbiddenIfMatch) return false;
   const forbiddenBody = readBalancedBraces(
-    tryReplyFn,
+    postDecide,
     forbiddenIfMatch.index + forbiddenIfMatch[0].length - 1,
   );
   if (
@@ -572,14 +587,34 @@ function supervisorAndReactionApprovalAreFailClosed(
   ) {
     return false;
   }
+  if (delegatesToPendingCardReply) {
+    const firstPostDecideWipe = postDecide.search(
+      /\brunner\.pendingCard\s*=\s*undefined\b/,
+    );
+    if (
+      firstPostDecideWipe >= 0 &&
+      firstPostDecideWipe < forbiddenIfMatch.index
+    ) {
+      return false;
+    }
+  } else {
+    const okOutcomeIdx = replyTargetFn.search(
+      /\bif\s*\(\s*outcome\s*===\s*["']ok["']\s*\)/,
+    );
+    if (okOutcomeIdx < 0) return false;
+    const beforeOkOutcome = replyTargetFn.slice(0, okOutcomeIdx);
+    if (/\brunner\.pendingCard\s*=\s*undefined\b/.test(beforeOkOutcome)) {
+      return false;
+    }
+  }
 
   // 3. reaction-approval-lingerx.ts Gate 3 must fail closed BEFORE calling decideCard whenever
-  // outboundExternalMessageId(s) is missing/empty (forbidding optional `meta.outboundExternalMessageId &&` guards, #1523).
-  const rxDecideIdx = handleReactionFn.indexOf("decideCard(");
+  // tracked outbound message IDs are missing/empty (forbidding optional `meta.outboundExternalMessageId &&`
+  // guards, #1523/#1484), and must preserve runner.pendingCard on 403/forbidden.
+  const liveReaction = stripDeadWave3(handleReactionFn);
+  const rxDecideIdx = liveReaction.indexOf("decideCard(");
   const gate3Surface =
-    rxDecideIdx >= 0
-      ? handleReactionFn.slice(0, rxDecideIdx)
-      : handleReactionFn;
+    rxDecideIdx >= 0 ? liveReaction.slice(0, rxDecideIdx) : liveReaction;
   if (
     hasTsIfMatching(
       gate3Surface,
@@ -596,12 +631,38 @@ function supervisorAndReactionApprovalAreFailClosed(
   const rejectsMissingTarget = hasTsIfMatching(
     gate3Surface,
     (cond) =>
-      /(?:!meta\.outboundExternalMessageId|outboundExternalMessageIds\.length\s*===\s*0|!allowedTargets\.length|!targetMsgId)/.test(
+      /(?:!meta\.outboundExternalMessageId|(?:outboundExternalMessageIds|trackedOutboundIds)\.length\s*===\s*0|!allowedTargets\.length|!targetMsgId)/.test(
         cond,
       ) && !/&&\s*meta\.outboundExternalMessageId\b/.test(cond),
     (body) => /\breturn\b[\s\S]{0,160}rejected_/.test(body),
   );
-  return rejectsMissingTarget;
+  if (!rejectsMissingTarget) return false;
+
+  if (rxDecideIdx >= 0) {
+    const rxPostDecide = liveReaction.slice(rxDecideIdx);
+    const rxWipeIdx = rxPostDecide.search(
+      /\brunner\.pendingCard\s*=\s*undefined\b/,
+    );
+    if (rxWipeIdx >= 0) {
+      const rxForbidMatch =
+        /\bif\s*\([^)]*\b(?:submitOutcome|outcome)\s*===\s*["']forbidden["'][^)]*\)\s*\{/.exec(
+          rxPostDecide,
+        );
+      if (!rxForbidMatch || rxWipeIdx < rxForbidMatch.index) return false;
+      const rxForbidBody = readBalancedBraces(
+        rxPostDecide,
+        rxForbidMatch.index + rxForbidMatch[0].length - 1,
+      );
+      if (
+        !rxForbidBody ||
+        !/\breturn\b/.test(rxForbidBody) ||
+        /\brunner\.pendingCard\s*=\s*undefined\b/.test(rxForbidBody)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function typedCardPayloadLockIsFailClosedAndComplete(
@@ -830,6 +891,14 @@ export function checkImApprovalPayloadLockPeerRelayAndTeamBotBoundary(
     path.join(repoRoot, "services/companion-cloud/internal/peerrelay"),
   );
 
+  const pendingReplyAbs = path.join(
+    repoRoot,
+    "apps/node-services/src/channels/pending-card-reply.ts",
+  );
+  const pendingCardReplyTs = fs.existsSync(pendingReplyAbs)
+    ? stripCStyleComments(fs.readFileSync(pendingReplyAbs, "utf8"))
+    : "";
+
   const observedGaps = [];
   if (
     !imApprovalAlwaysVerifiedWithNonEmptySender(
@@ -843,6 +912,7 @@ export function checkImApprovalPayloadLockPeerRelayAndTeamBotBoundary(
     !supervisorAndReactionApprovalAreFailClosed(
       loaded.supervisor,
       loaded.reactionApproval,
+      pendingCardReplyTs,
     )
   ) {
     observedGaps.push("im-approval:supervisor-owner-check-and-no-403-wipe");

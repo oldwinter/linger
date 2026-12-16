@@ -31,17 +31,23 @@ func reminderFromRecord(record store.RoomReminder) Reminder {
 	}
 	value := Reminder{
 		ID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID, CreatedByActorID: record.CreatedByActorID,
-		EventOwnerActorID:       record.EventOwnerActorID.String,
-		Name:                    record.Name,
-		Instruction:             record.Instruction,
-		Cadence:                 cadenceFromRecord(record),
-		Enabled:                 record.Enabled,
-		RunsInMode:              runsInMode,
-		ResultsToMode:           resultsToMode,
-		QuietWhenUnchanged:      record.QuietWhenUnchanged,
-		FailLoudOnMissingSource: record.FailLoudOnMissingSource,
-		LastFireDetail:          record.LastFireDetail,
-		Revision:                record.Revision, CreatedAt: record.CreatedAt.Time, UpdatedAt: record.UpdatedAt.Time,
+		EventOwnerActorID:        record.EventOwnerActorID.String,
+		Name:                     record.Name,
+		Instruction:              record.Instruction,
+		Cadence:                  cadenceFromRecord(record),
+		Enabled:                  record.Enabled,
+		RunsInMode:               runsInMode,
+		ResultsToMode:            resultsToMode,
+		ResultsToOwnerActorID:    record.ResultsToOwnerActorID.String,
+		ResultsToBindingSnapshot: append([]byte(nil), record.ResultsToBindingSnapshot...),
+		QuietWhenUnchanged:       record.QuietWhenUnchanged,
+		FailLoudOnMissingSource:  record.FailLoudOnMissingSource,
+		LastFireDetail:           record.LastFireDetail,
+		Revision:                 record.Revision, CreatedAt: record.CreatedAt.Time, UpdatedAt: record.UpdatedAt.Time,
+	}
+	if record.ResultsToTarget.Valid {
+		target := record.ResultsToTarget.String
+		value.ResultsToTarget = &target
 	}
 	if record.MentionActorID.Valid {
 		mention := record.MentionActorID.String
@@ -140,6 +146,14 @@ func cadenceFromRecord(record store.RoomReminder) Cadence {
 	if record.CronExpression.Valid {
 		cadence.CronExpression = record.CronExpression.String
 	}
+	if record.Rrule.Valid {
+		cadence.RRule = record.Rrule.String
+	}
+	if record.RruleDtstart.Valid {
+		dtstart := record.RruleDtstart.Time.UTC()
+		cadence.RRuleDTStart = &dtstart
+	}
+	cadence.RRuleFireCount = int(record.RruleFireCount)
 	if record.WaitEventSource.Valid {
 		cadence.WaitEventSource = record.WaitEventSource.String
 	}
@@ -188,6 +202,11 @@ func routineRunFromRecord(record store.RoutineRun) RoutineRun {
 	if record.FoldKey.Valid {
 		run.FoldKey = record.FoldKey.String
 	}
+	if record.ExternalDeliveryStatus.Valid {
+		status := record.ExternalDeliveryStatus.String
+		run.ExternalDeliveryStatus = &status
+	}
+	run.ExternalDeliveryDetail = record.ExternalDeliveryDetail
 	return run
 }
 

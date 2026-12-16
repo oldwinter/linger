@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
@@ -167,23 +167,90 @@ export function histogram(events: ActivityEvent[], end: number) {
   }
   return bins;
 }
-export function useActivity(client: TeamHubClient, tenantId: string) {
+export interface ActivitySnapshot {
+  readonly events: ActivityEvent[];
+  readonly server:
+    | components["schemas"]["NetworkActivitySnapshot"]
+    | null
+    | undefined;
+  readonly interrupted: boolean;
+  readonly shell: boolean;
+  readonly daemon: boolean;
+}
+
+export interface UseActivityOptions {
+  /** Polling interval in ms when visible, `false` when idle, or a predicate on the latest snapshot. */
+  readonly pollIntervalMs?:
+    | number
+    | false
+    | ((snapshot: ActivitySnapshot | undefined) => number | false);
+}
+
+function sameEventSlice(
+  left: readonly ActivityEvent[],
+  right: readonly ActivityEvent[],
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i];
+    const b = right[i];
+    if (
+      !a ||
+      !b ||
+      a.id !== b.id ||
+      a.at !== b.at ||
+      a.sent !== b.sent ||
+      a.received !== b.received ||
+      a.state !== b.state ||
+      a.boundary !== b.boundary
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function useActivity(
+  client: TeamHubClient,
+  tenantId: string,
+  options?: UseActivityOptions,
+) {
   const cache = useQueryClient();
   const local = isLocalClient(client.api);
   const desktop = (window as Desktop).lingerDesktop?.networkActivity;
   const queryKey = ["network-activity", tenantId, local] as const;
+  const pollIntervalOption = options?.pollIntervalMs ?? 1000;
+  const pollIntervalRef = useRef(pollIntervalOption);
+  useLayoutEffect(() => {
+    pollIntervalRef.current = pollIntervalOption;
+  }, [pollIntervalOption]);
+  const visibilityRefreshEnabled = pollIntervalOption !== false;
   // Preserve only prior observations through a transient disconnect. A
   // rejected session or a different client must never inherit a snapshot.
   const previous = useRef<{
     client: TeamHubClient;
     tenantId: string;
+    browser: ActivityEvent[];
     server: ActivityEvent[];
     daemon: ActivityEvent[];
     updates: ActivityEvent[];
+    mergedEvents: ActivityEvent[];
   } | null>(null);
-  const query = useQuery({
+  const query = useQuery<ActivitySnapshot>({
     queryKey,
-    refetchInterval: 1000,
+    refetchInterval: (activeQuery) => {
+      if (
+        typeof document !== "undefined" &&
+        (document.hidden || document.visibilityState === "hidden")
+      ) {
+        return false;
+      }
+      if (typeof pollIntervalOption === "function") {
+        return pollIntervalOption(activeQuery.state.data);
+      }
+      return pollIntervalOption;
+    },
     refetchIntervalInBackground: false,
     retry: false,
     gcTime: 0,
@@ -206,37 +273,44 @@ export function useActivity(client: TeamHubClient, tenantId: string) {
       const cutoff = Date.now() - 900_000;
       const keep = (events: ActivityEvent[] | undefined) =>
         events?.filter((e) => e.at > cutoff) ?? [];
-      const snapshot = {
+      const nextBrowser = browserRecords();
+      const nextServer = Array.isArray(server?.events)
+        ? server.events
+        : keep(prior?.server);
+      const nextUpdates =
+        server === null
+          ? []
+          : Array.isArray(shell?.updates)
+            ? shell.updates
+            : keep(prior?.updates);
+      const nextDaemon =
+        server === null
+          ? []
+          : Array.isArray(shell?.daemon)
+            ? shell.daemon
+            : keep(prior?.daemon);
+      const eventsUnchanged =
+        prior !== null &&
+        sameEventSlice(prior.browser, nextBrowser) &&
+        sameEventSlice(prior.server, nextServer) &&
+        sameEventSlice(prior.updates, nextUpdates) &&
+        sameEventSlice(prior.daemon, nextDaemon);
+      const events = eventsUnchanged
+        ? prior.mergedEvents
+        : [...nextBrowser, ...nextServer, ...nextUpdates, ...nextDaemon]
+            .sort((a, b) => a.at - b.at)
+            .slice(-2000);
+      previous.current = {
         client,
         tenantId,
-        server: Array.isArray(server?.events)
-          ? server.events
-          : keep(prior?.server),
-        updates:
-          server === null
-            ? []
-            : Array.isArray(shell?.updates)
-              ? shell.updates
-              : keep(prior?.updates),
-        daemon:
-          server === null
-            ? []
-            : Array.isArray(shell?.daemon)
-              ? shell.daemon
-              : keep(prior?.daemon),
+        browser: nextBrowser,
+        server: nextServer,
+        updates: nextUpdates,
+        daemon: nextDaemon,
+        mergedEvents: events,
       };
-      previous.current = snapshot;
-      const events = [
-        ...browserRecords(),
-        ...snapshot.server,
-        ...snapshot.updates,
-        ...snapshot.daemon,
-      ]
-        .sort((a, b) => a.at - b.at)
-        .slice(-2000);
       return {
         events,
-        at: Date.now(),
         server,
         interrupted: local && (!server || Boolean(desktop && !shell?.daemon)),
         shell: Boolean(server && shell),
@@ -244,6 +318,22 @@ export function useActivity(client: TeamHubClient, tenantId: string) {
       };
     },
   });
+  useEffect(() => {
+    if (typeof document === "undefined" || !visibilityRefreshEnabled) return;
+    const onVisibilityChange = () => {
+      if (document.hidden || document.visibilityState === "hidden") return;
+      if (pollIntervalRef.current === false) return;
+      // Always refresh once when returning to a visible tab so idle rooms pick
+      // up newly arriving server.pending approvals even if the cached snapshot
+      // had none.
+      void cache.invalidateQueries({ queryKey });
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- queryKey fields are listed directly
+  }, [cache, local, tenantId, visibilityRefreshEnabled]);
   const control = useMutation({
     mutationFn: async (input: Control) => {
       if (input.action === "clear") {
@@ -264,6 +354,6 @@ export function useActivity(client: TeamHubClient, tenantId: string) {
     },
     onSettled: () => cache.invalidateQueries({ queryKey }),
   });
-  return { query, control, local };
+  return { query, control, local, observedAt: query.dataUpdatedAt };
 }
 export type Activity = ReturnType<typeof useActivity>;

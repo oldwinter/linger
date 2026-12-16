@@ -2,6 +2,10 @@ import type {
   DesktopWorktreeOpenRequest,
   DesktopWorktreeOpenResult,
 } from "../../shared/api.js";
+import {
+  createDaemonControlRequester,
+  type DaemonControlRequester,
+} from "../local-vaults.js";
 import type { Module, ModuleContext } from "../modules.js";
 import type { HerdrCoreDetectorDeps } from "./detector.js";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
@@ -27,6 +31,7 @@ export interface HerdrCoreBridgeModuleOptions {
   readonly port?: number;
   readonly stateDir?: string;
   readonly detectorDeps?: HerdrCoreDetectorDeps;
+  readonly daemonStateDirectory?: string;
   readonly openPath?: (directoryPath: string) => Promise<string>;
   readonly openWithXdg?: (directoryPath: string) => Promise<void>;
   readonly runAppCommand?: (
@@ -45,6 +50,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
   readonly dependsOn = ["Config"];
 
   readonly #options: HerdrCoreBridgeModuleOptions;
+  readonly #requestDaemon?: DaemonControlRequester;
   #ctx: ModuleContext | undefined;
   #bridge: HerdrCoreLocalBridge | undefined;
   #worktreeService: HerdrCoreWorktreeService | undefined;
@@ -52,6 +58,9 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
 
   constructor(options: HerdrCoreBridgeModuleOptions = {}) {
     this.#options = options;
+    const directory = options.daemonStateDirectory;
+    if (directory)
+      this.#requestDaemon = createDaemonControlRequester(() => directory);
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -82,6 +91,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
       const bridge = new HerdrCoreLocalBridge({
         port: this.#options.port,
         detectorDeps: this.#options.detectorDeps,
+        requestDaemon: this.#requestDaemon,
         worktreeService,
         getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,
         log: ctx.log,
@@ -106,6 +116,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
       const bridge = new HerdrCoreLocalBridge({
         port: this.#options.port,
         detectorDeps: this.#options.detectorDeps,
+        requestDaemon: this.#requestDaemon,
         worktreeService: this.#worktreeService,
         getAllowedOrigin: () => this.#ctx?.config.get().serverUrl,
         log: this.#ctx.log,

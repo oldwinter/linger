@@ -2753,7 +2753,12 @@ export interface components {
       next_cursor?: string;
     };
     /** @enum {string} */
-    RoutineResultsToMode: "room" | "thread" | "none";
+    RoutineResultsToMode:
+      | "room"
+      | "thread"
+      | "none"
+      | "external_channel"
+      | "linear_issue";
     /** @description Structured L2 restart-resume recovery context attached atomically when Node Services claims a Run spawned by restart-resume recovery. */
     AgentLocalRunRecoveryContext: {
       /** @enum {string} */
@@ -4630,6 +4635,7 @@ export interface components {
         | "every_n_minutes"
         | "once"
         | "cron"
+        | "rrule"
         | "once_wait"
         | "event_listener";
       enabled: boolean;
@@ -4643,7 +4649,8 @@ export interface components {
         | "skipped_missed_grace"
         | "skipped_closed"
         | "event_triggered"
-        | "deadline_triggered";
+        | "deadline_triggered"
+        | "rrule_completed";
     };
     AgentWorkItemAssignment: {
       actor: components["schemas"]["AgentActorRef"];

@@ -1,3 +1,4 @@
+import "@/app/room-chat-surface.css";
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { useLocation } from "react-router";
 
@@ -10,14 +11,22 @@ import { useT } from "@/i18n/use-translation";
 import { useRoomOutletContext } from "../room-connectivity";
 import { composerMessages } from "./composer.messages";
 import { RoomReadStateSync } from "./room-read-state-sync";
-import { AnotherMeIntro } from "./another-me-intro";
-import { MessageVoiceSelectionControl } from "./voice-mode/message-voice-selection-control";
+import { useOptionalVoiceMaterials as readVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { useOptionalVoiceModeSession } from "./voice-mode/voice-mode-session";
 import { useRoomChatData } from "./use-room-chat-data";
 import { useRoomChatConversationState } from "./use-room-chat-conversation-state";
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { RoomChatTimelineSection } from "./room-chat-timeline-section";
 import { RoomChatComposerSection } from "./room-chat-composer-section";
+
+const LazyAnotherMeIntro = lazy(async () => ({
+  default: (await import("./another-me-intro")).AnotherMeIntro,
+}));
+
+const LazyMessageVoiceSelectionControl = lazy(async () => ({
+  default: (await import("./voice-mode/message-voice-selection-control"))
+    .MessageVoiceSelectionControl,
+}));
 
 const MessageForwardDialog = lazy(async () => {
   const module = await import("./message-forward-dialog");
@@ -68,17 +77,27 @@ export function RoomChatImpl() {
     registerComposerFocuser,
   } = useRoomOutletContext();
   const voiceModeSession = useOptionalVoiceModeSession();
+  const voiceMaterials = readVoiceMaterials();
   const voiceSelectionActive = Boolean(voiceModeSession?.session);
+  const voiceMaterialsActive = voiceMaterials?.voiceModeEntered === true;
   const location = useLocation();
   const mode = useInterfaceMode();
-  const initialChat = Boolean(
+  const simpleAgentChat = Boolean(
     mode?.simple &&
-    !data.linkedMessageId &&
     !room.archived_at &&
+    !room.direct_peer_archived &&
     !room.channel &&
     !room.side_chat_of_room_id &&
     room.kind === "direct" &&
-    room.direct_peer?.kind === "agent" &&
+    room.direct_peer?.kind === "agent",
+  );
+  const anotherMe = mode?.anotherMeRoomId
+    ? mode.anotherMeRoomId === room.id
+    : actions.directAgentRegistration?.agent_type === "anotherme";
+  const initialChat = Boolean(
+    simpleAgentChat &&
+    anotherMe &&
+    !data.linkedMessageId &&
     !state.agentStreaming.runStatuses.length &&
     (state.orderedMessages.length === 0 ||
       (state.orderedMessages.some(isProfileSetupCard) &&
@@ -129,13 +148,17 @@ export function RoomChatImpl() {
     performance.mark("room.chat_ready");
   }, [roomId]);
   return (
-    <div className="room-chat-layout flex min-h-0 flex-1">
+    <div
+      className={`room-chat-layout flex min-h-0 min-w-0 flex-1 ${initialChat ? "first-chat flex-col overflow-y-auto" : ""}`}
+    >
       {onboarding.introPlaying && onboarding.agent ? (
-        <AnotherMeIntro
-          agent={onboarding.agent}
-          humanName={currentActor?.display_name ?? ""}
-          onDone={onboarding.finishIntro}
-        />
+        <Suspense fallback={null}>
+          <LazyAnotherMeIntro
+            agent={onboarding.agent}
+            humanName={currentActor?.display_name ?? ""}
+            onDone={onboarding.finishIntro}
+          />
+        </Suspense>
       ) : null}
       {actions.arrivedTask ? (
         <Suspense fallback={null}>
@@ -152,7 +175,7 @@ export function RoomChatImpl() {
         canAccept={() =>
           interactions.composerRef.current?.canAcceptFiles() ?? false
         }
-        className={`room-chat-column relative flex min-h-0 min-w-0 flex-1 flex-col ${initialChat ? "first-chat" : ""}`}
+        className={`room-chat-column relative flex min-w-0 flex-col ${initialChat ? "my-auto w-full shrink-0 pt-5" : "min-h-0 flex-1"}`}
         key={`${tenantId}/${roomId}`}
         onFiles={(files) => {
           interactions.composerRef.current?.addFiles(files);
@@ -161,13 +184,7 @@ export function RoomChatImpl() {
         testId="room-chat-file-drop-target"
         title={t(composerMessages.dropFilesTitle)}
       >
-        {mode?.simple &&
-        !initialChat &&
-        !room.archived_at &&
-        !room.channel &&
-        !room.side_chat_of_room_id &&
-        room.kind === "direct" &&
-        room.direct_peer?.kind === "agent" ? (
+        {simpleAgentChat && !initialChat && state.orderedMessages.length > 0 ? (
           <Suspense fallback={null}>
             <LazySimpleChatActionStrip tenantId={tenantId} />
           </Suspense>
@@ -176,6 +193,7 @@ export function RoomChatImpl() {
           <RoomChatTimelineSection
             actions={actions}
             data={data}
+            showHelperIntro={simpleAgentChat && !anotherMe}
             state={state}
           />
         </div>
@@ -206,7 +224,11 @@ export function RoomChatImpl() {
             />
           </Suspense>
         ) : null}
-        <MessageVoiceSelectionControl root={timeline.timelineElement} />
+        {voiceMaterialsActive ? (
+          <Suspense fallback={null}>
+            <LazyMessageVoiceSelectionControl root={timeline.timelineElement} />
+          </Suspense>
+        ) : null}
         {!room.archived_at &&
         !room.direct_peer_archived &&
         onSaveHelperSnippet &&

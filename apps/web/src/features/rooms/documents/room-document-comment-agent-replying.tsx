@@ -1,3 +1,4 @@
+import "./room-document-blocknote.css";
 import type { ThreadData } from "@blocknote/core/comments";
 import { useEffect, useState } from "react";
 

@@ -12,8 +12,16 @@ import {
   StopIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 
+import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -24,8 +32,13 @@ import { cn } from "@/lib/cn";
 
 import { fileToBase64, HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
-import { terminalDisplayName, terminalStatusWord } from "./tree";
-import type { HerdrCoreTerminal } from "./types";
+import { TerminalConversation } from "./terminal-conversation";
+import {
+  reportsCodingAssistant,
+  terminalDisplayName,
+  terminalStatusWord,
+} from "./tree";
+import type { HerdrCoreConversation, HerdrCoreTerminal } from "./types";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
 
 const QUICK_KEYS = [
@@ -39,12 +52,61 @@ const QUICK_KEYS = [
 ] as const;
 
 const SCROLL_PIN_THRESHOLD_PX = 28;
+const MAX_READ_ERROR_BACKOFF_MS = 30_000;
+
+function readErrorStatus(error: unknown): number | undefined {
+  if (error instanceof HerdrCoreApiError) return error.status;
+  if (
+    error &&
+    typeof error === "object" &&
+    "status" in error &&
+    typeof (error as { status?: unknown }).status === "number"
+  ) {
+    return (error as { status: number }).status;
+  }
+  return undefined;
+}
+
+function readRetryAfterMs(error: unknown): number | undefined {
+  if (
+    error &&
+    typeof error === "object" &&
+    "retryAfterSeconds" in error &&
+    typeof (error as { retryAfterSeconds?: unknown }).retryAfterSeconds ===
+      "number"
+  ) {
+    const seconds = (error as { retryAfterSeconds: number }).retryAfterSeconds;
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(seconds * 1_000, MAX_READ_ERROR_BACKOFF_MS);
+    }
+  }
+  return undefined;
+}
+
+function getTranscriptSignature(
+  conversation: HerdrCoreConversation | null,
+  rawText: string | undefined,
+): string | undefined {
+  if (conversation) {
+    const entries = Array.isArray(conversation.entries)
+      ? conversation.entries
+      : [];
+    const parts = entries.map((entry, idx) => {
+      if (!entry || typeof entry !== "object") return `null:${idx}`;
+      const text = typeof entry.text === "string" ? entry.text : "";
+      const result = typeof entry.result === "string" ? entry.result : "";
+      return `${String(entry.id ?? idx)}:${String(entry.kind ?? "")}:${text.length}:${text.slice(-32)}:${result.length}:${result.slice(-32)}`;
+    });
+    return `conv:${String(conversation.agent ?? "")}:${parts.join("|")}`;
+  }
+  return rawText !== undefined ? `text:${rawText}` : undefined;
+}
 
 interface TerminalLightViewProps {
   readonly client: HerdrCoreClient;
   readonly terminal: HerdrCoreTerminal;
   readonly canWrite: boolean;
-  readonly onToggleWrite: () => void;
+  readonly onToggleWrite: (stayInConversation: boolean) => void;
   readonly onRefreshList: () => void;
 }
 
@@ -65,7 +127,12 @@ export function TerminalLightView({
   const transcriptRef = useRef<HTMLDivElement>(null);
   const isPinnedToBottomRef = useRef(true);
   const hasInitialScrollRef = useRef(false);
-  const prevTextRef = useRef<string | undefined>(undefined);
+  const prevTranscriptSignatureRef = useRef<string | undefined>(undefined);
+  const prevLayoutStateRef = useRef({ canWrite, isBlocked: false });
+  const consecutiveReadErrorsRef = useRef(0);
+  const promptDetailsRef = useRef<HTMLDetailsElement>(null);
+  const replyRef = useRef<HTMLInputElement>(null);
+  const [answered, setAnswered] = useState<string | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const busyActionRef = useRef<string | null>(null);
 
@@ -83,7 +150,46 @@ export function TerminalLightView({
   const isLive = terminal.state === "live";
   const isBlocked = isLive && terminalStatusWord(terminal) === "blocked";
   const displayName = terminalDisplayName(terminal);
+  const blockedIdentity = JSON.stringify([
+    terminal.created_ms,
+    terminal.turn,
+    terminal.status_ms,
+    terminal.status?.kind,
+  ]);
+  const alreadyAnswered = answered === blockedIdentity;
+  // Suppress double submits, but let the user try again if the CLI stays
+  // blocked (for example, Esc can dismiss just a submenu).
+  useEffect(() => {
+    if (answered === null) return;
+    const timer = window.setTimeout(() => setAnswered(null), 1_500);
+    return () => window.clearTimeout(timer);
+  }, [answered]);
+  const promptCheck = useRef<AbortSignal | null>(null);
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    promptCheck.current = controller.signal;
+    return () => controller.abort();
+  }, [
+    canWrite,
+    client.computerId,
+    client.transportMode,
+    terminal.address,
+    terminal.pid,
+    isBlocked,
+    blockedIdentity,
+  ]);
 
+  const assistant = reportsCodingAssistant(terminal);
+  // Older relays omit the foreground hint. Keep discovery available for them.
+  const conversationFor =
+    terminal.address.includes("/") ||
+    (!assistant &&
+      (terminal.coding_assistant === false ||
+        /^(?:bash|zsh|sh|fish|cmd|pwsh|powershell)(?:\.exe)?$/iu.test(
+          terminal.foreground?.name ?? "",
+        )))
+      ? undefined
+      : terminal.created_ms;
   const readQuery = useQuery({
     queryKey: [
       "herdr-core",
@@ -93,13 +199,64 @@ export function TerminalLightView({
       terminal.address,
       terminal.created_ms,
       terminal.pid,
+      conversationFor,
       lines,
     ],
-    queryFn: ({ signal }) =>
-      client.readTerminal(terminal.address, lines, signal),
-    refetchInterval: autoRefresh && isLive ? 2_500 : false,
+    queryFn: async ({ signal }) => {
+      try {
+        const res = await client.readTerminal(
+          terminal.address,
+          lines,
+          signal,
+          conversationFor,
+        );
+        consecutiveReadErrorsRef.current = 0;
+        return res;
+      } catch (error) {
+        if (!(error instanceof Error && error.name === "AbortError")) {
+          consecutiveReadErrorsRef.current += 1;
+        }
+        throw error;
+      }
+    },
+    refetchInterval: (query) => {
+      if (!autoRefresh || !isLive) return false;
+      if (query.state.status === "error") {
+        const status = readErrorStatus(query.state.error);
+        // Pause automatic polling on HTTP 429 rate limits and non-retryable
+        // auth/not-found errors; manual Refresh / Retry still works immediately.
+        if (
+          status === 429 ||
+          status === 401 ||
+          status === 403 ||
+          status === 404
+        ) {
+          return false;
+        }
+        const retryAfterMs = readRetryAfterMs(query.state.error);
+        if (retryAfterMs !== undefined) return retryAfterMs;
+        const step = Math.min(Math.max(consecutiveReadErrorsRef.current, 1), 4);
+        return Math.min(MAX_READ_ERROR_BACKOFF_MS, 2_500 * 2 ** step);
+      }
+      // Codex resolution can spawn lsof. Space out background probes instead
+      // of trusting a cached PID-to-file mapping after a session switch.
+      return query.state.data?.conversation?.agent === "codex" && !isBlocked
+        ? 5_000
+        : 2_500;
+    },
     retry: false,
   });
+
+  useEffect(() => {
+    consecutiveReadErrorsRef.current = 0;
+  }, [
+    client.computerId,
+    client.transportMode,
+    terminal.address,
+    terminal.created_ms,
+    terminal.pid,
+    lines,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -110,22 +267,53 @@ export function TerminalLightView({
   }, []);
 
   // Preserve scroll position during live refresh: auto-follow only when pinned
-  // to the bottom, and never pull the user down while reading earlier output.
-  const transcriptText = readQuery.data?.text;
-  useEffect(() => {
+  // to the bottom, and never pull the user down while reading earlier output
+  // or expanded tool cards.
+  const conversation =
+    Array.isArray(readQuery.data?.conversation?.entries) &&
+    readQuery.data.conversation.entries.length > 0
+      ? readQuery.data.conversation
+      : null;
+  const hasConversation = Boolean(conversation);
+  const assistantPrompt =
+    isBlocked &&
+    (conversation || assistant) &&
+    (terminal.status?.kind === "question" ||
+      terminal.status?.kind === "permission");
+  const replyLocked = Boolean(
+    (conversation || assistantPrompt) && isBlocked && alreadyAnswered,
+  );
+  const replyPlaceholder = conversation
+    ? t(m.conversationReply)
+    : isBlocked
+      ? t(m.replyBlockedPlaceholder, { target: displayName })
+      : t(m.promptPlaceholder, { target: displayName });
+  const transcriptSignature = getTranscriptSignature(
+    conversation,
+    readQuery.data?.text,
+  );
+  useLayoutEffect(() => {
     const el = transcriptRef.current;
-    if (!el || transcriptText === undefined) return;
-    const textChanged = prevTextRef.current !== transcriptText;
-    prevTextRef.current = transcriptText;
+    if (!el || transcriptSignature === undefined) return;
+
+    const contentChanged =
+      prevTranscriptSignatureRef.current !== transcriptSignature;
+    const layoutChanged =
+      prevLayoutStateRef.current.canWrite !== canWrite ||
+      prevLayoutStateRef.current.isBlocked !== isBlocked;
+    prevTranscriptSignatureRef.current = transcriptSignature;
+    prevLayoutStateRef.current = { canWrite, isBlocked };
+
+    if (!contentChanged && !layoutChanged) return;
 
     if (!hasInitialScrollRef.current || isPinnedToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
       hasInitialScrollRef.current = true;
       setShowJumpToLatest(false);
-    } else if (textChanged) {
+    } else if (contentChanged) {
       setShowJumpToLatest(true);
     }
-  }, [transcriptText]);
+  }, [transcriptSignature, canWrite, isBlocked]);
 
   function handleTranscriptScroll() {
     const el = transcriptRef.current;
@@ -137,6 +325,42 @@ export function TerminalLightView({
       setShowJumpToLatest(false);
     }
   }
+
+  const hasTranscriptElement = !readQuery.isPending && !readQuery.isError;
+  useEffect(() => {
+    const el = transcriptRef.current;
+    if (!el || !hasTranscriptElement) return;
+    const syncPinned = () => {
+      const container = transcriptRef.current;
+      if (!container) return;
+      const distanceFromBottom =
+        container.scrollHeight - container.scrollTop - container.clientHeight;
+      const pinned = distanceFromBottom <= SCROLL_PIN_THRESHOLD_PX;
+      isPinnedToBottomRef.current = pinned;
+      if (pinned) {
+        setShowJumpToLatest(false);
+      }
+    };
+    const handleSummaryClick = (event: MouseEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest("summary")) {
+        queueMicrotask(syncPinned);
+      }
+    };
+    el.addEventListener("toggle", syncPinned, true);
+    el.addEventListener("click", handleSummaryClick);
+    const contentChild = el.firstElementChild;
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver === "function" && contentChild) {
+      observer = new ResizeObserver(syncPinned);
+      observer.observe(contentChild);
+    }
+    return () => {
+      el.removeEventListener("toggle", syncPinned, true);
+      el.removeEventListener("click", handleSummaryClick);
+      observer?.disconnect();
+    };
+  }, [hasTranscriptElement, hasConversation]);
 
   function jumpToLatest() {
     const el = transcriptRef.current;
@@ -184,6 +408,7 @@ export function TerminalLightView({
         error instanceof HerdrCoreApiError &&
         (error.kind === "conflict" || error.kind === "blocked")
       ) {
+        if (error.kind === "conflict") onRefreshList();
         showTransientFeedback({
           tone: "warning",
           text:
@@ -201,6 +426,96 @@ export function TerminalLightView({
     }
   }
 
+  async function verifyPrompt() {
+    if (!conversation && !assistantPrompt) return;
+    // A second prompt can appear in the same turn. Recheck here even
+    // when a mixed-version bridge may not understand the full guard.
+    const signal = promptCheck.current;
+    const stale = new HerdrCoreApiError({
+      status: 409,
+      kind: "conflict",
+      message: t(m.staleTurnConflict),
+    });
+    if (!signal || signal.aborted) throw stale;
+    let current: HerdrCoreTerminal | null | undefined;
+    try {
+      const response = await client.getTerminal(terminal.address, signal);
+      current = response?.terminal;
+    } catch (error) {
+      if (
+        signal.aborted ||
+        (error instanceof Error && error.name === "AbortError")
+      )
+        throw stale;
+      throw error;
+    }
+    if (
+      signal.aborted ||
+      !current ||
+      typeof current !== "object" ||
+      current.state !== "live" ||
+      terminalStatusWord(current) !== "blocked" ||
+      current.address !== terminal.address ||
+      current.created_ms !== terminal.created_ms ||
+      current.pid !== terminal.pid ||
+      current.turn !== terminal.turn ||
+      current.status_ms !== terminal.status_ms ||
+      current.status?.kind !== terminal.status?.kind
+    )
+      throw stale;
+    if (
+      typeof terminal.status_ms !== "number" ||
+      terminal.status_ms <= 0 ||
+      typeof terminal.turn !== "number"
+    ) {
+      onRefreshList();
+      throw new HerdrCoreApiError({
+        status: 409,
+        kind: "blocked",
+        message: t(m.conversationUnverified),
+      });
+    }
+    return {
+      created_ms: terminal.created_ms,
+      turn: terminal.turn,
+      status_ms: terminal.status_ms,
+    };
+  }
+
+  function selectChoice(key: "up" | "down" | "enter" | "esc") {
+    if (!canWrite || !assistantPrompt || alreadyAnswered) return;
+    if ((key === "up" || key === "down") && promptDetailsRef.current)
+      promptDetailsRef.current.open = true;
+    const final = key === "enter" || key === "esc";
+    void runAction(
+      "choice",
+      async () => {
+        const blocked = await verifyPrompt();
+        await client.sendKeys({
+          address: terminal.address,
+          keys: [key],
+          blocked,
+        });
+        if (final) setAnswered(blockedIdentity);
+      },
+      final
+        ? { successText: t(m.sentFeedback, { target: displayName }) }
+        : undefined,
+    );
+  }
+
+  async function answerBlocked(text: string) {
+    const blocked = await verifyPrompt();
+    await client.sendPrompt({
+      address: terminal.address,
+      text,
+      if: "blocked",
+      blocked,
+      ...(typeof terminal.turn === "number" ? { turn: terminal.turn } : {}),
+    });
+    if (conversation || assistantPrompt) setAnswered(blockedIdentity);
+  }
+
   function handleSend(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = prompt.trim();
@@ -208,6 +523,7 @@ export function TerminalLightView({
       !canWrite ||
       !text ||
       !isLive ||
+      replyLocked ||
       busyActionRef.current !== null ||
       busyAction !== null
     ) {
@@ -217,21 +533,14 @@ export function TerminalLightView({
       "send",
       async () => {
         if (isBlocked) {
-          if (bypassTurnCheck) {
+          if (!conversation && !assistantPrompt && bypassTurnCheck) {
             await client.sendPrompt({
               address: terminal.address,
               text,
               force: true,
             });
           } else {
-            await client.sendPrompt({
-              address: terminal.address,
-              text,
-              if: "blocked",
-              ...(typeof terminal.turn === "number"
-                ? { turn: terminal.turn }
-                : {}),
-            });
+            await answerBlocked(text);
           }
         } else {
           await client.sendPrompt({
@@ -243,6 +552,28 @@ export function TerminalLightView({
       },
       { successText: t(m.sentFeedback, { target: displayName }) },
     );
+  }
+
+  function handleReplyKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    const isComposing = event.nativeEvent.isComposing || event.keyCode === 229;
+    if (isComposing) {
+      if (event.key === "Enter" || event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.currentTarget.blur();
+    }
+  }
+
+  function interrupt() {
+    void runAction("interrupt", async () => {
+      await client.interruptTerminal({ address: terminal.address });
+    });
   }
 
   function handleUpload(file: File) {
@@ -288,25 +619,27 @@ export function TerminalLightView({
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col gap-2"
+      className="flex min-h-0 min-w-0 flex-1 flex-col gap-2"
       data-testid="herdr-light-view"
     >
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Select
-            aria-label={t(m.transcriptTitle)}
-            className="min-h-0 h-7 shrink-0 rounded-lg border border-input px-2 py-0 text-xs hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
-            onValueChange={(next) => setLines(Number(next))}
-            value={String(lines)}
-            variant="field"
-          >
-            {[60, 120, 300].map((count) => (
-              <SelectItem key={count} value={String(count)}>
-                {t(m.linesLabel, { count })}
-              </SelectItem>
-            ))}
-          </Select>
+          {!conversation ? (
+            <Select
+              aria-label={t(m.transcriptTitle)}
+              className="min-h-0 h-7 shrink-0 rounded-lg border border-input px-2 py-0 text-xs hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+              onValueChange={(next) => setLines(Number(next))}
+              value={String(lines)}
+              variant="field"
+            >
+              {[60, 120, 300].map((count) => (
+                <SelectItem key={count} value={String(count)}>
+                  {t(m.linesLabel, { count })}
+                </SelectItem>
+              ))}
+            </Select>
+          ) : null}
 
           <button
             aria-pressed={autoRefresh}
@@ -349,7 +682,11 @@ export function TerminalLightView({
         <div className="flex flex-wrap items-center gap-1.5">
           <Button
             data-voice-risk="confirm"
-            onClick={onToggleWrite}
+            onClick={() =>
+              onToggleWrite(
+                Boolean(conversation || assistantPrompt || assistant),
+              )
+            }
             size="compact"
             tone={canWrite ? "secondary" : "primary"}
           >
@@ -368,33 +705,59 @@ export function TerminalLightView({
                 ref={fileInputRef}
                 type="file"
               />
-              <Button
-                disabled={busyAction !== null && busyAction !== "put"}
-                loading={busyAction === "put"}
-                onClick={() => fileInputRef.current?.click()}
-                size="compact"
-                tone="secondary"
-              >
-                <Icon icon={Attachment01Icon} size={13} />
-                <span>{t(m.uploadFileAction)}</span>
-              </Button>
-              <Button
-                data-voice-risk="confirm"
-                disabled={busyAction !== null && busyAction !== "interrupt"}
-                loading={busyAction === "interrupt"}
-                onClick={() =>
-                  void runAction("interrupt", async () => {
-                    await client.interruptTerminal({
-                      address: terminal.address,
-                    });
-                  })
-                }
-                size="compact"
-                tone="secondary"
-              >
-                <Icon icon={StopIcon} size={13} />
-                <span>{t(m.interruptAction)}</span>
-              </Button>
+              {conversation && !confirmingKill ? (
+                <ActionMenu
+                  label={t(m.conversationActions)}
+                  items={[
+                    {
+                      label: t(m.uploadFileAction),
+                      disabled: busyAction !== null,
+                      icon: <Icon icon={Attachment01Icon} size={14} />,
+                      onSelect: () => fileInputRef.current?.click(),
+                    },
+                    {
+                      label: t(m.interruptAction),
+                      disabled: busyAction !== null,
+                      voiceRisk: "confirm",
+                      icon: <Icon icon={StopIcon} size={14} />,
+                      onSelect: interrupt,
+                    },
+                    {
+                      label: t(m.killAction),
+                      disabled: busyAction !== null,
+                      voiceRisk: "never",
+                      danger: true,
+                      icon: <Icon icon={Delete02Icon} size={14} />,
+                      onSelect: () => setConfirmingKill(true),
+                    },
+                  ]}
+                />
+              ) : null}
+              {!conversation ? (
+                <>
+                  <Button
+                    disabled={busyAction !== null && busyAction !== "put"}
+                    loading={busyAction === "put"}
+                    onClick={() => fileInputRef.current?.click()}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon icon={Attachment01Icon} size={13} />
+                    <span>{t(m.uploadFileAction)}</span>
+                  </Button>
+                  <Button
+                    data-voice-risk="confirm"
+                    disabled={busyAction !== null && busyAction !== "interrupt"}
+                    loading={busyAction === "interrupt"}
+                    onClick={interrupt}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon icon={StopIcon} size={13} />
+                    <span>{t(m.interruptAction)}</span>
+                  </Button>
+                </>
+              ) : null}
               {confirmingKill ? (
                 <div className="inline-flex items-center gap-1">
                   <Button
@@ -421,7 +784,7 @@ export function TerminalLightView({
                     {t(m.launchCancel)}
                   </Button>
                 </div>
-              ) : (
+              ) : conversation ? null : (
                 <Button
                   data-voice-risk="never"
                   disabled={busyAction !== null}
@@ -454,33 +817,23 @@ export function TerminalLightView({
         </div>
       </div>
 
-      {/* Prominent Blocked Attention Banner */}
-      {isBlocked ? (
-        <div
-          className="flex flex-col gap-1 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs"
-          data-testid="herdr-blocked-banner"
-        >
-          <div className="flex items-center gap-1.5 font-semibold text-[var(--app-status-warning-text)]">
-            <Icon icon={Alert01Icon} size={13} />
-            <span>{blockedKindLabel}</span>
-          </div>
-          {terminal.status?.msg ? (
-            <p className="text-xs leading-snug text-foreground">
-              {terminal.status.msg}
-            </p>
-          ) : null}
-        </div>
-      ) : null}
-
       {/* Incomplete screen notice */}
-      {readQuery.data && !readQuery.data.complete && readQuery.data.why ? (
+      {!conversation &&
+      readQuery.data &&
+      !readQuery.data.complete &&
+      readQuery.data.why ? (
         <p className="rounded-lg bg-muted px-2.5 py-1 text-[11px] text-muted-foreground">
           {t(m.transcriptIncomplete, { why: readQuery.data.why })}
         </p>
       ) : null}
 
       {/* Transcript container with scroll preservation */}
-      <div className="relative flex min-h-[160px] flex-1 flex-col overflow-hidden rounded-lg border border-border bg-muted/35">
+      <div
+        className={cn(
+          "relative flex min-h-[120px] flex-1 flex-col overflow-hidden rounded-xl border border-border",
+          conversation ? "bg-background" : "bg-muted/35",
+        )}
+      >
         {readQuery.isPending ? (
           <div
             aria-busy="true"
@@ -521,17 +874,26 @@ export function TerminalLightView({
           </div>
         ) : (
           <div
-            aria-label={t(m.transcriptTitle)}
-            className="workspace-scrollbar flex-1 overflow-auto p-3 font-mono text-xs leading-relaxed text-foreground"
+            aria-label={t(
+              conversation ? m.conversationTitle : m.transcriptTitle,
+            )}
+            className={cn(
+              "workspace-scrollbar min-w-0 flex-1 overflow-auto p-3 text-foreground",
+              !conversation && "font-mono text-xs leading-relaxed",
+            )}
             data-testid="herdr-transcript"
             onScroll={handleTranscriptScroll}
             ref={transcriptRef}
           >
-            <pre className="m-0 whitespace-pre-wrap break-words">
-              {readQuery.data?.text?.trim()
-                ? readQuery.data.text
-                : t(m.transcriptEmpty)}
-            </pre>
+            {conversation ? (
+              <TerminalConversation conversation={conversation} />
+            ) : (
+              <pre className="m-0 whitespace-pre-wrap break-words">
+                {readQuery.data?.text?.trim()
+                  ? readQuery.data.text
+                  : t(m.transcriptEmpty)}
+              </pre>
+            )}
           </div>
         )}
 
@@ -548,6 +910,95 @@ export function TerminalLightView({
           </div>
         ) : null}
       </div>
+
+      {/* Prominent Blocked Attention Banner */}
+      {isBlocked ? (
+        <div
+          className="flex max-h-36 shrink flex-col gap-1 overflow-y-auto rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs sm:max-h-[40%]"
+          data-testid="herdr-blocked-banner"
+        >
+          <div className="flex items-center gap-1.5 font-semibold text-[var(--app-status-warning-text)]">
+            <Icon icon={Alert01Icon} size={13} />
+            <span>{blockedKindLabel}</span>
+          </div>
+          {terminal.status?.msg ? (
+            <p className="text-xs leading-snug text-foreground [overflow-wrap:anywhere]">
+              {terminal.status.msg}
+            </p>
+          ) : null}
+          {assistantPrompt && readQuery.data?.text ? (
+            <details
+              className="min-w-0"
+              key={blockedIdentity}
+              ref={promptDetailsRef}
+              onToggle={(event) => {
+                const preview = event.currentTarget.querySelector("pre");
+                if (event.currentTarget.open && preview)
+                  preview.scrollTop = preview.scrollHeight;
+              }}
+            >
+              <summary className="cursor-pointer rounded-sm py-1 font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                {t(m.conversationPrompt)}
+              </summary>
+              <pre className="max-h-24 overflow-auto whitespace-pre-wrap rounded-md bg-card p-2 font-mono leading-relaxed [overflow-wrap:anywhere]">
+                {readQuery.data.text.trimEnd()}
+              </pre>
+            </details>
+          ) : null}
+          {assistantPrompt && canWrite ? (
+            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+              {terminal.status?.kind === "question" ? (
+                <Button
+                  disabled={busyAction !== null || alreadyAnswered}
+                  onClick={() => replyRef.current?.focus()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(m.conversationAnswer)}
+                </Button>
+              ) : null}
+              {(["up", "down", "enter", "esc"] as const).map((key) => {
+                const label = t(
+                  {
+                    up: m.conversationUp,
+                    down: m.conversationDown,
+                    enter: m.conversationConfirm,
+                    esc: m.conversationCancel,
+                  }[key],
+                );
+                // OSC 7501 exposes no option IDs to read back for voice
+                // confirmation. Require a direct gesture on the visible prompt.
+                return (
+                  <Button
+                    aria-label={label}
+                    title={label}
+                    data-voice-risk="never"
+                    disabled={busyAction !== null || alreadyAnswered}
+                    key={key}
+                    onClick={() => selectChoice(key)}
+                    size={
+                      key === "up" || key === "down" ? "compactIcon" : "compact"
+                    }
+                    tone={key === "enter" ? "primary" : "secondary"}
+                    type="button"
+                  >
+                    {key === "up" || key === "down" ? (
+                      <Icon
+                        className={key === "up" ? "rotate-180" : undefined}
+                        icon={ArrowDown01Icon}
+                        size={15}
+                      />
+                    ) : (
+                      label
+                    )}
+                  </Button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Action delivery feedback / stale turn conflict / error */}
       {feedback ? (
@@ -626,60 +1077,60 @@ export function TerminalLightView({
 
       {/* Quick approval key bar + prompt/reply sender */}
       {canWrite && isLive ? (
-        <div className="flex flex-col gap-2">
-          <div
-            aria-label={t(m.quickKeysLabel)}
-            className="flex flex-wrap items-center gap-1"
-            role="group"
-          >
-            {QUICK_KEYS.map((item) => (
-              <Button
-                data-voice-risk="confirm"
-                disabled={busyAction !== null}
-                key={item.label}
-                loading={busyAction === `key:${item.label}`}
-                onClick={() =>
-                  void runAction(
-                    `key:${item.label}`,
-                    async () => {
-                      await client.sendKeys({
-                        address: terminal.address,
-                        keys: [...item.keys],
-                      });
-                    },
-                    { successText: t(m.sentFeedback, { target: displayName }) },
-                  )
-                }
-                size="compact"
-                tone={isBlocked && item.label === "y" ? "primary" : "secondary"}
-              >
-                <span className="font-mono">{item.label}</span>
-              </Button>
-            ))}
-          </div>
+        <div className="flex shrink-0 flex-col gap-2">
+          {!conversation && !assistantPrompt ? (
+            <div
+              aria-label={t(m.quickKeysLabel)}
+              className="flex flex-wrap items-center gap-1"
+              role="group"
+            >
+              {QUICK_KEYS.map((item) => (
+                <Button
+                  data-voice-risk="confirm"
+                  disabled={busyAction !== null}
+                  key={item.label}
+                  loading={busyAction === `key:${item.label}`}
+                  onClick={() =>
+                    void runAction(
+                      `key:${item.label}`,
+                      async () => {
+                        await client.sendKeys({
+                          address: terminal.address,
+                          keys: [...item.keys],
+                        });
+                      },
+                      {
+                        successText: t(m.sentFeedback, { target: displayName }),
+                      },
+                    )
+                  }
+                  size="compact"
+                  tone={
+                    isBlocked && item.label === "y" ? "primary" : "secondary"
+                  }
+                >
+                  <span className="font-mono">{item.label}</span>
+                </Button>
+              ))}
+            </div>
+          ) : null}
 
           <form className="flex flex-col gap-1.5" onSubmit={handleSend}>
             <div className="flex items-center gap-1.5">
               <input
-                aria-label={
-                  isBlocked
-                    ? t(m.replyBlockedPlaceholder, { target: displayName })
-                    : t(m.promptPlaceholder, { target: displayName })
-                }
+                ref={replyRef}
+                aria-label={replyPlaceholder}
                 className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-card px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                disabled={busyAction !== null}
+                disabled={busyAction !== null || replyLocked}
                 onChange={(event) => setPrompt(event.target.value)}
-                placeholder={
-                  isBlocked
-                    ? t(m.replyBlockedPlaceholder, { target: displayName })
-                    : t(m.promptPlaceholder, { target: displayName })
-                }
+                onKeyDown={handleReplyKeyDown}
+                placeholder={replyPlaceholder}
                 type="text"
                 value={prompt}
               />
               <Button
                 data-voice-risk="never"
-                disabled={!prompt.trim() || busyAction !== null}
+                disabled={!prompt.trim() || busyAction !== null || replyLocked}
                 loading={busyAction === "send"}
                 tone="primary"
                 type="submit"
@@ -688,7 +1139,11 @@ export function TerminalLightView({
                 <span>{isBlocked ? t(m.sendReply) : t(m.sendPrompt)}</span>
               </Button>
             </div>
-            {isBlocked ? (
+            {conversation || assistantPrompt ? (
+              <p className="px-0.5 text-[11px] text-muted-foreground">
+                {t(m.conversationScope)}
+              </p>
+            ) : isBlocked ? (
               <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
                 <input
                   checked={bypassTurnCheck}

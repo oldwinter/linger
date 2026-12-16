@@ -597,7 +597,7 @@ describe("Room Message timeline cards", () => {
     expect(screen.getAllByText("An ordinary Agent answer")).toHaveLength(2);
   });
 
-  it("shows a document card as a placeholder, not a guessed type, until its metadata loads", () => {
+  it("shows a document card as a placeholder, not a guessed type, until its metadata loads", async () => {
     const message = ordinaryAgentMessage();
     message.segments = [
       {
@@ -625,12 +625,12 @@ describe("Room Message timeline cards", () => {
         },
       }),
     );
+    expect(await screen.findByText("Online document")).toBeVisible();
     expect(
       screen.queryByRole("status", { name: "Loading Plan.md" }),
     ).toBeNull();
-    expect(screen.getByText("Online document")).toBeVisible();
   });
-  it("renders the same Document consistently across Human and Agent labels and metadata refreshes", () => {
+  it("renders the same Document consistently across Human and Agent labels and metadata refreshes", async () => {
     const human = ordinaryHumanMessage();
     const agent = ordinaryAgentMessage();
     human.segments = [
@@ -660,7 +660,7 @@ describe("Room Message timeline cards", () => {
       },
     });
     expect(
-      screen.getAllByRole("button", { name: "Open Current title" }),
+      await screen.findAllByRole("button", { name: "Open Current title" }),
     ).toHaveLength(2);
     expect(screen.getAllByText("Online document")).toHaveLength(2);
     expect(screen.queryByText("Markdown")).toBeNull();
@@ -680,7 +680,7 @@ describe("Room Message timeline cards", () => {
       screen.getAllByRole("button", { name: "Open Renamed" }),
     ).toHaveLength(2);
   });
-  it("shows a delivery card as its title bubble and its files as ordinary file items, without its text", () => {
+  it("shows a delivery card as its title bubble and its files as ordinary file items, without its text", async () => {
     const message = ordinaryAgentMessage();
     const onOpenMessageFile = vi.fn();
     message.card_title = "Last week competitor findings";
@@ -733,7 +733,7 @@ describe("Room Message timeline cards", () => {
       within(card).queryByText("Company A cut enterprise pricing 15%."),
     ).toBeNull();
     // The file is the same item every Message file uses, once.
-    const file = within(card).getByRole("button", {
+    const file = await within(card).findByRole("button", {
       name: "Preview competitor-comparison.xlsx",
     });
     expect(file.closest("[data-message-file-item]")).toHaveClass("rounded-xl");
@@ -1270,7 +1270,7 @@ describe("Room Message timeline cards", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows a file an Agent attached once, as an item after its text bubble", () => {
+  it("shows a file an Agent attached once, as an item after its text bubble", async () => {
     const message = ordinaryAgentMessage();
     const file = {
       content: "brief.md",
@@ -1302,17 +1302,17 @@ describe("Room Message timeline cards", () => {
       },
     });
 
+    expect(await screen.findByText("Markdown · 2 KB")).toBeVisible();
     expect(container.querySelectorAll("[data-message-file-item]")).toHaveLength(
       1,
     );
-    expect(screen.getByText("Markdown · 2 KB")).toBeVisible();
     const item = screen.getByRole("button", { name: "Preview brief.md" });
     expect(item.closest(".room-message-bubble")).toBeNull();
     fireEvent.click(item);
     expect(onOpenMessageFile).toHaveBeenCalledWith(file);
   });
 
-  it("shows a person's uploads after their text, on their side", () => {
+  it("shows a person's uploads after their text, on their side", async () => {
     const message = ordinaryHumanMessage();
     const onOpenArtifact = vi.fn();
     const attachment = {
@@ -1350,7 +1350,7 @@ describe("Room Message timeline cards", () => {
     expect(runs[0]).toHaveTextContent("Please handle this here");
     // A person's own files line up on their side, with the bubble.
     expect(runs[1]).toHaveClass("justify-end");
-    expect(screen.getByText("PDF · 3 MB")).toBeVisible();
+    expect(await screen.findByText("PDF · 3 MB")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Preview notes.pdf" }));
     expect(onOpenArtifact).toHaveBeenCalledWith(attachment.document);
     // An unavailable upload stays, greyed and without its action.
@@ -1363,7 +1363,7 @@ describe("Room Message timeline cards", () => {
     );
   });
 
-  it("splits an Agent's text, file, text into a bubble, an item, and a bubble", () => {
+  it("splits an Agent's text, file, text into a bubble, an item, and a bubble", async () => {
     const message = ordinaryAgentMessage();
     message.raw_message = "Before\nreport.csv\nAfter";
     message.segments = [
@@ -1380,6 +1380,7 @@ describe("Room Message timeline cards", () => {
     ];
     const { container } = renderTimeline(message);
 
+    expect(await screen.findByText("report.csv")).toBeVisible();
     const runs = [
       ...container.querySelector(".room-message-body-main")!.children,
     ];
@@ -1456,7 +1457,7 @@ describe("Room Message timeline cards", () => {
       id: "document-index",
       title: "deck",
     });
-    expect(screen.getByText("Online document")).toBeVisible();
+    expect(await screen.findByText("Online document")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Open Launch plan" }));
     expect(onOpenMessageFile).toHaveBeenCalledWith(message.segments[1]);
     // A folder without an HTML entry page is still interactive (expandable fan card).
@@ -1467,7 +1468,7 @@ describe("Room Message timeline cards", () => {
     expect(assetsTrigger).toHaveAttribute("data-legacy-fan", "true");
   });
 
-  it("renders a delivered Document as the shared attachment card", () => {
+  it("renders a delivered Document as the shared attachment card", async () => {
     const message = ordinaryAgentMessage();
     const delivered = {
       content: "teamhub-product-introduction.md",
@@ -1489,7 +1490,7 @@ describe("Room Message timeline cards", () => {
       },
     });
 
-    const card = screen.getByRole("button", {
+    const card = await screen.findByRole("button", {
       name: "Open Product introduction",
     });
     // The Document sits outside the text bubble, after it.
@@ -1506,7 +1507,7 @@ describe("Room Message timeline cards", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("uses current Document metadata for a legacy at-prefixed attachment", () => {
+  it("uses current Document metadata for a legacy at-prefixed attachment", async () => {
     const message = ordinaryAgentMessage();
     message.segments = [
       { content: message.raw_message, type: "text" },
@@ -1529,7 +1530,7 @@ describe("Room Message timeline cards", () => {
       },
     });
 
-    const attachmentCard = screen.getByRole("button", {
+    const attachmentCard = await screen.findByRole("button", {
       name: "Preview Signed agreement",
     });
     expect(attachmentCard.closest(".room-message-bubble")).toBeNull();
@@ -4920,7 +4921,7 @@ describe("Room Message timeline cards", () => {
     });
 
     fireEvent.click(
-      screen.getByRole("button", {
+      await screen.findByRole("button", {
         name: "Preview conversation-context.md",
       }),
     );
@@ -4930,7 +4931,7 @@ describe("Room Message timeline cards", () => {
     );
   });
 
-  it("keeps HTML fragments inline between surrounding text", () => {
+  it("keeps HTML fragments inline between surrounding text", async () => {
     const message = ordinaryAgentMessage();
     message.raw_message =
       "Pick a style\nVisual fragment\nTell me once you choose";
@@ -4946,7 +4947,7 @@ describe("Room Message timeline cards", () => {
     renderTimeline(message);
 
     const intro = screen.getByText("Pick a style");
-    const fragment = screen.getByTitle("Visual fragment");
+    const fragment = await screen.findByTitle("Visual fragment");
     const outro = screen.getByText("Tell me once you choose");
     expect(fragment).toHaveAttribute("sandbox", "allow-scripts");
     expect(fragment.getAttribute("srcdoc")).toContain("Pine Green Strategy");
@@ -4960,7 +4961,7 @@ describe("Room Message timeline cards", () => {
     ).toBeTruthy();
   });
 
-  it("keeps ordinary HTML file segments as downloadable file cards", () => {
+  it("keeps ordinary HTML file segments as downloadable file cards", async () => {
     const message = ordinaryAgentMessage();
     message.raw_message = "Download fragment-flowchart.svg";
     message.segments = [
@@ -4985,7 +4986,7 @@ describe("Room Message timeline cards", () => {
     });
 
     expect(
-      screen.getByRole("button", {
+      await screen.findByRole("button", {
         name: "Preview style-options.fragment.html",
       }),
     ).toBeVisible();
