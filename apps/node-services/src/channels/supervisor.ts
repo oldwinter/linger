@@ -1,5 +1,4 @@
 import { sleep } from "@linger/service-kit";
-import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
@@ -25,7 +24,11 @@ import {
   verifyRunnerAuthorized,
   type OutboundRunnerState,
 } from "./outbound-delivery.js";
-import { OutboundIntentRecoveryLedger } from "./outbound-intent-ledger.js";
+import {
+  OutboundIntentRecoveryLedger,
+  ShutdownFlushIncompleteError,
+} from "./outbound-intent-ledger.js";
+export { ShutdownFlushIncompleteError };
 import {
   cleanupZeroSendQuestionWal,
   handlePendingCardReply,
@@ -47,9 +50,12 @@ import {
   enqueueRunnerUnhydratedCardRefRefresh,
 } from "./supervisor-card-readback.js";
 import {
+  buildReactionApprovalRunnerView,
+  createDefaultSupervisorAdapterFactory,
   executeRunnerCardAction,
   executeRunnerInboundEmojiReaction,
   executeRunnerPairingClaim,
+  finalizeSupervisorShutdownFlush,
   handleRunnerAdapterStatus,
   readRunnerAdapterStateFromTeamHub,
   runSupervisorDrainLoop,
@@ -145,18 +151,6 @@ export interface ChannelSupervisorOptions {
 
 const defaultRegistrySingleton = createDefaultChannelProviderRegistry();
 
-function defaultAdapterFactory(
-  logger: JsonLogger,
-  registry: ChannelProviderRegistry,
-  fetchImpl?: typeof fetch,
-): AdapterFactory {
-  return (binding: InternalIMChannelBinding): ChannelAdapter | undefined =>
-    registry.createAdapter(binding, {
-      logger,
-      ...(fetchImpl ? { fetchImpl } : {}),
-    });
-}
-
 /**
  * Supervises one active protocol adapter per enabled IM channel binding.
  * Reconciles bindings from TeamHub, bridges inbound messages and interactive
@@ -202,7 +196,7 @@ export class ChannelSupervisor {
     this.#logger = options.logger;
     this.#createAdapter =
       options.createAdapter ??
-      defaultAdapterFactory(
+      createDefaultSupervisorAdapterFactory(
         options.logger,
         options.registry ?? defaultRegistrySingleton,
         options.fetchImpl,
@@ -411,6 +405,10 @@ export class ChannelSupervisor {
     return this.#runners.size;
   }
 
+  unpersistedPendingIntentCount(): number {
+    return this.#intentLedger.getUnpersistedPendingCount();
+  }
+
   #reconcileBestEffort(): void {
     void this.reconcile().catch((err) => {
       if (!this.#stopped) {
@@ -470,15 +468,19 @@ export class ChannelSupervisor {
     if (this.#reconcileInFlight) {
       pending.push(this.#reconcileInFlight);
     }
-    this.#stopPromise = Promise.allSettled(pending)
-      .then(() => this.#intentLedger.flushAll(this.#intentLedgerDeps()))
-      .catch(() => undefined)
-      .finally(() => {
-        this.#intentLedger.persistSnapshot();
-        this.#intentLedger.dispose();
-      })
-      .then(() => undefined);
-    return this.#stopPromise;
+    const stopRun = finalizeSupervisorShutdownFlush({
+      pending,
+      intentLedger: this.#intentLedger,
+      flushDeps: this.#intentLedgerDeps(),
+      logger: this.#logger,
+      onIncomplete: () => {
+        if (this.#stopPromise === stopRun) {
+          this.#stopPromise = undefined;
+        }
+      },
+    });
+    this.#stopPromise = stopRun;
+    return stopRun;
   }
 
   #isRunnerLive(runner: ActiveRunner, signal?: AbortSignal): boolean {
@@ -1066,23 +1068,9 @@ export class ChannelSupervisor {
   }
 
   #reactionRunnerView(runner: ActiveRunner) {
-    return {
-      bindingId: runner.bindingId,
-      provider: runner.adapter.provider,
-      get ownerExternalId() {
-        return runner.ownerExternalId;
-      },
-      get pendingCard() {
-        return runner.pendingCard;
-      },
-      set pendingCard(next: PendingCardState | undefined) {
-        runner.pendingCard = next;
-        runner.adapter.syncPendingCard?.(next);
-      },
-      sendNotice: (text: string) => this.#sendNotice(runner, text),
-      setTypingBestEffort: (active: boolean) =>
-        setRunnerTypingBestEffort(runner, active),
-    };
+    return buildReactionApprovalRunnerView(runner, (text) =>
+      this.#sendNotice(runner, text),
+    );
   }
 
   #enqueueClaimPairing(

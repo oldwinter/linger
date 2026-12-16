@@ -5,6 +5,7 @@ import {
   constants,
   fchmodSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -883,12 +884,73 @@ function cleanupOwnerClaimFilesByPrefixBestEffort(
 
 const MAX_OWNER_CLAIM_CHAIN_HOPS = 8;
 
+export interface OwnerClaimAtomicPublishIo {
+  readonly writeFileSync?: typeof writeFileSync;
+  readonly fsyncSync?: typeof fsyncSync;
+  readonly linkSync?: typeof linkSync;
+}
+
 /**
- * Attempts an atomic, exclusive (`O_CREAT | O_EXCL`) takeover of an
- * `owner_armed` orphan ONLY after `isOwnerProvablyDead` verifies the prior
- * owner ran on this host and is provably dead (e.g. `ESRCH` and not in the
- * process-local active instance registry). At most one contender wins per
- * dead owner generation; all losers or unproven owners fail closed.
+ * Atomically publishes an exclusive takeover claim file via temp-file + `0600`
+ * + full JSON write + `fsync` + POSIX `link(2)` + dir `fsync`, unlinking the
+ * temp path in `finally` regardless of outcome so a crash or `ENOSPC` mid-write
+ * can NEVER leave a 0-byte or truncated poison `.claim` file at `claimPath`.
+ */
+function publishExclusiveClaimFileAtomic(
+  dirPath: string,
+  claimPath: string,
+  payload: string,
+  io?: OwnerClaimAtomicPublishIo,
+): void {
+  const tmpPath = `${claimPath}.${String(process.pid)}.${randomUUID()}.tmp`;
+  const openFlags =
+    constants.O_WRONLY |
+    constants.O_CREAT |
+    constants.O_EXCL |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  const doWrite = io?.writeFileSync ?? writeFileSync;
+  const doFsync = io?.fsyncSync ?? fsyncSync;
+  const doLink = io?.linkSync ?? linkSync;
+  let fd: number | undefined;
+  let tmpCreated = false;
+  try {
+    fd = openSync(tmpPath, openFlags, 0o600);
+    tmpCreated = true;
+    try {
+      fchmodSync(fd, 0o600);
+    } catch {
+      // Best-effort on platforms without fchmod.
+    }
+    doWrite(fd, payload, "utf8");
+    doFsync(fd);
+    closeSync(fd);
+    fd = undefined;
+    doLink(tmpPath, claimPath);
+    fsyncDirectoryBestEffort(dirPath);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    if (tmpCreated) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore temp file cleanup errors.
+      }
+    }
+  }
+}
+
+/**
+ * Attempts an atomic, exclusive (temp-file + `fsync` + POSIX `link(2)`)
+ * takeover of an `owner_armed` orphan ONLY after `isOwnerProvablyDead` verifies
+ * the prior owner ran on this host and is provably dead (e.g. `ESRCH` and not
+ * in the process-local active instance registry). At most one contender wins
+ * per dead owner generation; all losers or unproven owners fail closed.
  */
 export function tryClaimDeadOwnerArmedEntry(
   persistPath: string,
@@ -904,6 +966,7 @@ export function tryClaimDeadOwnerArmedEntry(
     readonly host: string;
   }) => boolean,
   logger?: JsonLogger,
+  claimIo?: OwnerClaimAtomicPublishIo,
 ): OwnerArmedClaimResult {
   if (
     !onDisk.ownerInstanceId ||
@@ -931,11 +994,6 @@ export function tryClaimDeadOwnerArmedEntry(
     onDisk.roomEpoch,
     onDisk.intentId,
   );
-  const openFlags =
-    constants.O_WRONLY |
-    constants.O_CREAT |
-    constants.O_EXCL |
-    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
 
   let targetDeadOwnerId = onDisk.ownerInstanceId;
   for (let hop = 0; hop < MAX_OWNER_CLAIM_CHAIN_HOPS; hop += 1) {
@@ -947,14 +1005,7 @@ export function tryClaimDeadOwnerArmedEntry(
       targetDeadOwnerId,
     );
     const claimPath = path.join(ensured.dirPath, claimFilename);
-    let fd: number | undefined;
     try {
-      fd = openSync(claimPath, openFlags, 0o600);
-      try {
-        fchmodSync(fd, 0o600);
-      } catch {
-        // Best-effort on platforms without fchmod.
-      }
       const record: OwnerArmedClaimRecord = {
         claimedByInstanceId: claimant.instanceId,
         claimedByPid: claimant.pid,
@@ -968,11 +1019,12 @@ export function tryClaimDeadOwnerArmedEntry(
         intentId: onDisk.intentId,
         claimedAt: Date.now(),
       };
-      writeFileSync(fd, `${JSON.stringify(record, null, 2)}\n`, "utf8");
-      fsyncSync(fd);
-      closeSync(fd);
-      fd = undefined;
-      fsyncDirectoryBestEffort(ensured.dirPath);
+      publishExclusiveClaimFileAtomic(
+        ensured.dirPath,
+        claimPath,
+        `${JSON.stringify(record, null, 2)}\n`,
+        claimIo,
+      );
 
       const latest = readOutboundIntentLedgerEntryByFilename(
         persistPath,
@@ -1004,13 +1056,6 @@ export function tryClaimDeadOwnerArmedEntry(
       }
       return { status: "claimed", entry: claimedEntry };
     } catch (err) {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // Ignore close errors during cleanup.
-        }
-      }
       if ((err as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") {
         return { status: "not_claimed" };
       }

@@ -5,11 +5,14 @@ import type { JsonLogger } from "@linger/service-kit/node";
 
 import {
   buildOutboundIntentSettlementReport,
+  captureRunnerCardStateSnapshot,
   classifyDbCardForOwnConflictSettlement,
   CONFLICT_READBACK_KEY,
   extractActiveDbIntentFromBinding,
+  hasRunnerCardStateDrifted,
   readAuthoritativeBindingForIntentReconcile,
   reportStatusDetailedOrFallback,
+  ShutdownFlushIncompleteError,
   syncAuthoritativeBindingCooldown,
   syncAuthoritativePostSettlementCardState,
   applyAuthoritativeBindingReadback,
@@ -25,17 +28,24 @@ import {
   type PendingOutboundIntentSettlementKind,
   type PendingOutboundIntentState,
   type RecordPendingOutboundIntentInput,
+  type RunnerCardStateSnapshot,
   type SettlePendingIntentsDeps,
 } from "./outbound-intent-ledger-readback.js";
 import {
   clearUnmatchedOwnIntentForRoomEpochOnDisk,
   collectOwnedIntentIdsForBinding,
+  countUnpersistedPendingEntries,
   deleteOwnOwnerIntentFileOnDisk,
   persistLedgerSnapshotToDisk,
   reconcileStartupBindingSnapshotWithLedger,
+  resolveOwnedIntentStateWithLedger,
   runFlushBindingEntries,
   settlePendingEntriesForRunner,
-  verifyOrClaimOwnedIntentOnDisk,
+  shouldClearForeignWatchForNewerRoomEpoch,
+  syncPersistedSettlementWithLedger,
+  tryAdoptForeignIntentWithLedger,
+  type LedgerOwnershipOps,
+  type OwnedIntentResolutionState,
 } from "./outbound-intent-ledger-runner-settle.js";
 import {
   applyClearBindingOnDisk,
@@ -69,10 +79,13 @@ import type { InternalIMChannelBinding } from "./teamhub-client.js";
 export {
   applyAuthoritativeBindingReadback,
   buildOutboundIntentSettlementReport,
+  captureRunnerCardStateSnapshot,
   classifyDbCardForOwnConflictSettlement,
   extractActiveDbIntentFromBinding,
+  hasRunnerCardStateDrifted,
   readAuthoritativeBindingForIntentReconcile,
   reportStatusDetailedOrFallback,
+  ShutdownFlushIncompleteError,
   syncAuthoritativeBindingCooldown,
   syncAuthoritativePostSettlementCardState,
   type ActiveDbIntentSnapshot,
@@ -87,6 +100,7 @@ export {
   type PendingOutboundIntentSettlementKind,
   type PendingOutboundIntentState,
   type RecordPendingOutboundIntentInput,
+  type RunnerCardStateSnapshot,
   type SettlePendingIntentsDeps,
 };
 
@@ -303,10 +317,75 @@ export class OutboundIntentRecoveryLedger {
     return true;
   }
 
+  #ownershipOps(): LedgerOwnershipOps {
+    return {
+      persistPath: this.#persistPath,
+      logger: this.#logger,
+      claimer: {
+        instanceId: this.#instanceId,
+        pid: this.#ownerPid,
+        host: this.#ownerHost,
+      },
+      isOwnerProvablyDead: (owner) => this.#isOwnerProvablyDead(owner),
+      byBinding: this.#byBinding,
+      ownerArmedByBinding: this.#ownerArmedByBinding,
+      isEntryCurrent: (bindingId, expected) =>
+        this.isEntryCurrent(bindingId, expected),
+      clearEntryIfMatches: (bindingId, expected) =>
+        this.clearEntryIfMatches(bindingId, expected),
+      removeOwnerArmedFromMemory: (bindingId, intentId) => {
+        this.#removeOwnerArmedFromMemory(bindingId, intentId);
+      },
+      rememberOwnerArmedInMemory: (armedEntry) => {
+        this.#rememberOwnerArmedInMemory(armedEntry);
+      },
+      hydratePersistedEntries: (entries) => {
+        this.#hydratePersistedEntries(entries);
+      },
+    };
+  }
+
   /**
-   * Returns true ONLY when this host holds a verifiable owner record
-   * (`owner_armed`, `pending_write`, or own `needs_readback`) matching
-   * `(bindingId, intentId, roomId, roomEpoch)` in memory or on disk.
+   * Pure read-only live disk check: hydrates any confirmed settlement written
+   * after construction without claiming `owner_armed`.
+   */
+  syncPersistedSettlementForIntent(
+    bindingId: string,
+    intentId: string | undefined,
+    roomId: string,
+    roomEpoch: number | undefined,
+  ): boolean {
+    return syncPersistedSettlementWithLedger(
+      this.#ownershipOps(),
+      bindingId,
+      intentId,
+      roomId,
+      roomEpoch,
+    );
+  }
+
+  /**
+   * Live disk-first ownership check prioritizing confirmed settlements
+   * (`pending_settlement`) over `owner_armed` or `unowned`.
+   */
+  resolveOwnedIntentState(
+    bindingId: string,
+    intentId: string | undefined,
+    roomId: string,
+    roomEpoch: number | undefined,
+  ): OwnedIntentResolutionState {
+    return resolveOwnedIntentStateWithLedger(
+      this.#ownershipOps(),
+      bindingId,
+      intentId,
+      roomId,
+      roomEpoch,
+    );
+  }
+
+  /**
+   * Returns true ONLY when this host holds a verifiable owner record or live
+   * confirmed settlement matching `(bindingId, intentId, roomId, roomEpoch)`.
    */
   hasOwnedIntentProof(
     bindingId: string,
@@ -314,59 +393,10 @@ export class OutboundIntentRecoveryLedger {
     roomId: string,
     roomEpoch: number | undefined,
   ): boolean {
-    const cleanBindingId = bindingId.trim();
-    const cleanIntentId = intentId?.trim();
-    const cleanRoomId = roomId.trim();
-    if (!cleanBindingId || !cleanIntentId || !cleanRoomId) {
-      return false;
-    }
-    const armed = this.#ownerArmedByBinding
-      .get(cleanBindingId)
-      ?.get(cleanIntentId);
-    if (
-      armed &&
-      armed.roomId === cleanRoomId &&
-      (roomEpoch === undefined ||
-        armed.roomEpoch === undefined ||
-        armed.roomEpoch === roomEpoch)
-    ) {
-      return true;
-    }
-    const settlement = this.#byBinding.get(cleanBindingId)?.get(cleanIntentId);
-    if (
-      settlement &&
-      (settlement.state === "pending_write" ||
-        (settlement.state === "needs_readback" &&
-          settlement.intentId !== CONFLICT_READBACK_KEY)) &&
-      settlement.roomId === cleanRoomId &&
-      (roomEpoch === undefined ||
-        settlement.roomEpoch === undefined ||
-        settlement.roomEpoch === roomEpoch)
-    ) {
-      return true;
-    }
-    if (this.#persistPath) {
-      const diskProof = verifyOrClaimOwnedIntentOnDisk(this.#persistPath, {
-        bindingId: cleanBindingId,
-        intentId: cleanIntentId,
-        roomId: cleanRoomId,
-        roomEpoch,
-        claimer: {
-          instanceId: this.#instanceId,
-          pid: this.#ownerPid,
-          host: this.#ownerHost,
-        },
-        isOwnerProvablyDead: (owner) => this.#isOwnerProvablyDead(owner),
-        logger: this.#logger,
-      });
-      if (diskProof.rememberArmed) {
-        this.#rememberOwnerArmedInMemory(diskProof.rememberArmed);
-      }
-      if (diskProof.owned) {
-        return true;
-      }
-    }
-    return false;
+    return (
+      this.resolveOwnedIntentState(bindingId, intentId, roomId, roomEpoch) !==
+      "unowned"
+    );
   }
 
   recordPending(input: RecordPendingOutboundIntentInput): boolean {
@@ -844,26 +874,10 @@ export class OutboundIntentRecoveryLedger {
     newRoomEpoch: number | undefined,
   ): void {
     const watch = this.getForeignIntentWatch(bindingId);
-    if (!watch) return;
     if (
-      newRoomEpoch !== undefined &&
-      watch.roomEpoch !== undefined &&
-      watch.roomEpoch > newRoomEpoch
+      watch &&
+      shouldClearForeignWatchForNewerRoomEpoch(watch, newRoomId, newRoomEpoch)
     ) {
-      return;
-    }
-    const belongsToOlderEpoch =
-      newRoomEpoch !== undefined &&
-      watch.roomEpoch !== undefined &&
-      watch.roomEpoch < newRoomEpoch;
-    const belongsToOlderRoom = Boolean(
-      newRoomId &&
-      watch.roomId !== newRoomId &&
-      (newRoomEpoch === undefined ||
-        watch.roomEpoch === undefined ||
-        newRoomEpoch >= watch.roomEpoch),
-    );
-    if (belongsToOlderRoom || belongsToOlderEpoch) {
       this.clearEntryIfMatches(bindingId, watch);
     }
   }
@@ -989,6 +1003,12 @@ export class OutboundIntentRecoveryLedger {
       return false;
     }
     if (!inspected.matched) {
+      if (expected.state === "foreign_intent_watch") {
+        // Another co-resident observer sharing the same `watch__...` path may
+        // unlink it upon winning takeover while DB still holds the active intent;
+        // keep memory watch intact so authoritative DB readback decides cleanly.
+        return true;
+      }
       if (this.#isEntryUnpersisted(expected)) {
         // R15-P1-4: An in-memory entry whose disk write failed (e.g. disk still
         // holds an older `owner_armed` or no file) MUST NEVER be mistaken for a
@@ -1216,6 +1236,29 @@ export class OutboundIntentRecoveryLedger {
     return false;
   }
 
+  getUnpersistedPendingCount(): number {
+    return countUnpersistedPendingEntries(this.#byBinding, (entry) =>
+      this.#isEntryUnpersisted(entry),
+    );
+  }
+
+  #markEntryCommitted(
+    bindingId: string,
+    expected: PendingOutboundIntentSettlement,
+  ): void {
+    if (expected.entrySeq !== undefined) {
+      this.#unpersistedEntrySeqs.delete(expected.entrySeq);
+    }
+    const cur = this.#byBinding.get(bindingId)?.get(this.#entryKey(expected));
+    if (
+      cur &&
+      this.#matchesEntryIdentity(cur, expected) &&
+      cur.entrySeq !== undefined
+    ) {
+      this.#unpersistedEntrySeqs.delete(cur.entrySeq);
+    }
+  }
+
   /**
    * Returns all intent IDs currently proven owned by this instance for
    * `bindingId` (optionally scoped to `(roomId, roomEpoch)`).
@@ -1372,6 +1415,8 @@ export class OutboundIntentRecoveryLedger {
           this.collectOwnedIntentIds(bindingId),
         promoteOwnConflictToPendingWrite: (input, expectedEntry) =>
           this.promoteOwnConflictToPendingWrite(input, expectedEntry),
+        tryAdoptForeignIntentFromDisk: (params) =>
+          tryAdoptForeignIntentWithLedger(this.#ownershipOps(), params),
       },
       runner,
       deps,
@@ -1417,6 +1462,9 @@ export class OutboundIntentRecoveryLedger {
           this.clearEntryIfMatches(id, expected),
         markConflictNeedsReadback: (params) =>
           this.markConflictNeedsReadback(params),
+        markEntryCommitted: (id, expected) => {
+          this.#markEntryCommitted(id, expected);
+        },
         persistSnapshot: () => this.persistSnapshot(),
       },
       bindingId,

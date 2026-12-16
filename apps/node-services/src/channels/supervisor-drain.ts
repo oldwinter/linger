@@ -1,3 +1,4 @@
+import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
@@ -6,6 +7,7 @@ import type {
   AdapterStatusUpdate,
   AdapterStatusWriteOutcome,
   CardActionOutcome,
+  ChannelAdapter,
   InboundCardAction,
   InboundChannelMessage,
   PairingClaimInput,
@@ -25,6 +27,8 @@ import { reconcileForeignIntentWatchForRunner } from "./outbound-intent-conflict
 import {
   readAuthoritativeBindingForIntentReconcile,
   reportStatusDetailedOrFallback,
+  ShutdownFlushIncompleteError,
+  type IntentLedgerFlushDeps,
   type OutboundIntentRecoveryLedger,
 } from "./outbound-intent-ledger.js";
 import type {
@@ -40,6 +44,7 @@ import type {
   ChannelReactionApprovalHook,
   ReactionApprovalRunnerView,
 } from "./reaction-approval-lingerx.js";
+import type { ChannelProviderRegistry } from "./providers/registry.js";
 import {
   refreshUnhydratedActiveCardRefFromTeamHub,
   type UnhydratedActiveCardRefRefreshResult,
@@ -69,6 +74,7 @@ export {
 };
 import type {
   ChannelsTeamHubClient,
+  InternalIMChannelBinding,
   InternalIMChannelStatusReport,
 } from "./teamhub-client.js";
 
@@ -850,4 +856,74 @@ export async function readRunnerAdapterStateFromTeamHub(
   if (res.status === "error") return { status: "error" };
   if (res.status === "missing") return { status: "not_found" };
   return { status: "ok", adapterState: res.binding.adapter_state };
+}
+
+/**
+ * Runs bounded shutdown intent flush + disk snapshot persistence after all
+ * runners have stopped. On dual failure (TeamHub 503 + disk persist failure)
+ * leaving unpersisted confirmed settlements in memory (R16-P1-4), preserves
+ * the ledger WITHOUT disposing it and throws `ShutdownFlushIncompleteError`
+ * so callers can retry `stop()` or flush safely without silent loss.
+ */
+export async function finalizeSupervisorShutdownFlush(params: {
+  readonly pending: readonly Promise<unknown>[];
+  readonly intentLedger: OutboundIntentRecoveryLedger;
+  readonly flushDeps: IntentLedgerFlushDeps;
+  readonly logger: JsonLogger;
+  readonly onIncomplete: () => void;
+}): Promise<void> {
+  await Promise.allSettled(params.pending);
+  try {
+    await params.intentLedger.flushAll(params.flushDeps);
+  } catch {
+    // Bounded flush errors are reflected by remaining unpersisted ledger entries.
+  }
+  params.intentLedger.persistSnapshot();
+  const unpersistedCount = params.intentLedger.getUnpersistedPendingCount();
+  if (unpersistedCount > 0) {
+    params.logger.log("error", "channels.shutdown_flush_incomplete", {
+      unpersisted_pending_count: unpersistedCount,
+    });
+    params.onIncomplete();
+    throw new ShutdownFlushIncompleteError(unpersistedCount);
+  }
+  params.intentLedger.dispose();
+}
+
+/** Builds the default provider-registry adapter factory for `ChannelSupervisor`. */
+export function createDefaultSupervisorAdapterFactory(
+  logger: JsonLogger,
+  registry: ChannelProviderRegistry,
+  fetchImpl?: typeof fetch,
+): (binding: InternalIMChannelBinding) => ChannelAdapter | undefined {
+  return (binding: InternalIMChannelBinding): ChannelAdapter | undefined =>
+    registry.createAdapter(binding, {
+      logger,
+      ...(fetchImpl ? { fetchImpl } : {}),
+    });
+}
+
+/** Wraps a live runner in a `ReactionApprovalRunnerView` for inbound reaction hooks. */
+export function buildReactionApprovalRunnerView(
+  runner: OutboundRunnerState & { ownerExternalId: string | undefined },
+  sendNotice: (text: string) => Promise<void>,
+): ReactionApprovalRunnerView {
+  return {
+    bindingId: runner.bindingId,
+    provider: runner.adapter.provider,
+    get ownerExternalId() {
+      return runner.ownerExternalId;
+    },
+    get pendingCard() {
+      return runner.pendingCard;
+    },
+    set pendingCard(next: PendingCardState | undefined) {
+      runner.pendingCard = next;
+      runner.adapter.syncPendingCard?.(next);
+    },
+    sendNotice,
+    setTypingBestEffort: (active: boolean) => {
+      setRunnerTypingBestEffort(runner, active);
+    },
+  };
 }

@@ -2,8 +2,10 @@ import type { JsonLogger } from "@linger/service-kit/node";
 
 import {
   buildOutboundIntentSettlementReport,
+  captureRunnerCardStateSnapshot,
   classifyDbCardForOwnConflictSettlement,
   CONFLICT_READBACK_KEY,
+  hasRunnerCardStateDrifted,
   LEDGER_RETRY_DELAY_MS,
   reportStatusDetailedOrFallback,
   syncAuthoritativePostSettlementCardState,
@@ -14,14 +16,19 @@ import {
 } from "./outbound-intent-ledger-readback.js";
 import {
   buildOutboundIntentEntryFilename,
+  buildOwnerIntentEntryFilename,
   deleteOutboundIntentLedgerEntriesForBinding,
   deleteOutboundIntentLedgerEntry,
   deleteOutboundIntentLedgerEntryByFilename,
   loadOutboundIntentLedgerEntries,
+  readOutboundIntentLedgerEntryByFilename,
+  tryClaimDeadOwnerArmedEntry,
   writeOutboundIntentLedgerEntry,
   type LedgerEntryWriteResult,
+  type PersistedNeedsReadbackIntentEntry,
   type PersistedOutboundIntentEntry,
   type PersistedOwnerArmedIntentEntry,
+  type PersistedPendingWriteIntentEntry,
 } from "./outbound-intent-ledger-store.js";
 import {
   stripTransientOutboundProgressFields,
@@ -356,7 +363,9 @@ export function applyPendingWriteToDisk(
     );
     if (
       inspected.conflicting.length > 0 ||
-      (!inspected.matched && expectedEntry.diskPersisted !== false)
+      (!inspected.matched &&
+        expectedEntry.diskPersisted !== false &&
+        expectedEntry.state !== "foreign_intent_watch")
     ) {
       return {
         status: "conflict",
@@ -434,7 +443,9 @@ export function applyConflictReadbackToDisk(
     );
     if (
       inspected.conflicting.length > 0 ||
-      (!inspected.matched && expectedEntry.diskPersisted !== false)
+      (!inspected.matched &&
+        expectedEntry.diskPersisted !== false &&
+        expectedEntry.state !== "foreign_intent_watch")
     ) {
       return {
         status: "conflict",
@@ -498,7 +509,9 @@ export function applyForeignWatchToDisk(
     );
     if (
       inspected.conflicting.length > 0 ||
-      (!inspected.matched && expectedEntry.diskPersisted !== false)
+      (!inspected.matched &&
+        expectedEntry.diskPersisted !== false &&
+        expectedEntry.state !== "foreign_intent_watch")
     ) {
       return {
         status: "conflict",
@@ -1011,6 +1024,7 @@ export async function settleOwnConflictedIntentFromReadback(
     ...(entry.failureReport ? { failureReport: entry.failureReport } : {}),
   };
   const report = buildOutboundIntentSettlementReport(settlementInput);
+  const preWriteCardSnapshot = captureRunnerCardStateSnapshot(runner);
   const outcome = await reportStatusDetailedOrFallback(
     deps.teamHub,
     bindingId,
@@ -1036,14 +1050,24 @@ export async function settleOwnConflictedIntentFromReadback(
     ) {
       return false;
     }
+    const cardStateDrifted = hasRunnerCardStateDrifted(
+      runner,
+      preWriteCardSnapshot,
+    );
     if (settlementInput.clearOutboundProgress) {
       const targetSeq =
         settlementInput.advanceWatermarkSeq ?? ownIntent.roomSeq;
       if (targetSeq > runner.outboundSeq) {
         runner.outboundSeq = targetSeq;
       }
-      runner.outboundProgress = undefined;
-      runner.armedCardProgressKey = undefined;
+      if (
+        !runner.outboundProgress ||
+        runner.outboundProgress.roomId !== ownIntent.roomId ||
+        runner.outboundProgress.roomSeq <= targetSeq
+      ) {
+        runner.outboundProgress = undefined;
+        runner.armedCardProgressKey = undefined;
+      }
     } else if (runner.outboundSeq < ownIntent.roomSeq) {
       runner.outboundProgress = settlementInput.confirmedProgress;
     }
@@ -1055,25 +1079,29 @@ export async function settleOwnConflictedIntentFromReadback(
     ) {
       runner.pendingCardTransition = undefined;
     }
-    if (settlementInput.clearStaleQuestionDelivery) {
+    if (settlementInput.clearStaleQuestionDelivery && !cardStateDrifted) {
       runner.pendingQuestionDelivery = undefined;
     }
-    const clearedDecisionIds = new Set<string>();
-    if (fallback?.decisionId) clearedDecisionIds.add(fallback.decisionId);
-    if (closedDecisionId) clearedDecisionIds.add(closedDecisionId);
-    await syncAuthoritativePostSettlementCardState(runner, outcome, {
-      expectedRoomId: ownIntent.roomId,
-      expectedRoomEpoch: preEpoch,
-      isStillValid: () =>
-        runner.roomId === preRoomId &&
-        runner.outboundRoomEpoch === preEpoch &&
-        runner.roomId === ownIntent.roomId,
-      attemptedCardClear: Boolean(decisionClosed && !preserveDbCard),
-      clearedDecisionIds,
-      preserveFallbackCard: preserveDbCard,
-      fallbackBinding: binding,
-      teamHub: deps.teamHub,
-    });
+    if (!cardStateDrifted) {
+      const clearedDecisionIds = new Set<string>();
+      if (fallback?.decisionId) clearedDecisionIds.add(fallback.decisionId);
+      if (closedDecisionId) clearedDecisionIds.add(closedDecisionId);
+      await syncAuthoritativePostSettlementCardState(runner, outcome, {
+        expectedRoomId: ownIntent.roomId,
+        expectedRoomEpoch: preEpoch,
+        preRequestSnapshot: preWriteCardSnapshot,
+        postSettlementWatermark: runner.outboundSeq,
+        isStillValid: () =>
+          runner.roomId === preRoomId &&
+          runner.outboundRoomEpoch === preEpoch &&
+          runner.roomId === ownIntent.roomId,
+        attemptedCardClear: Boolean(decisionClosed && !preserveDbCard),
+        clearedDecisionIds,
+        preserveFallbackCard: preserveDbCard,
+        fallbackBinding: binding,
+        teamHub: deps.teamHub,
+      });
+    }
     return true;
   }
   if (outcome.reason === "not_found") {
@@ -1106,4 +1134,268 @@ export async function settleOwnConflictedIntentFromReadback(
   }
   deps.scheduleRetry?.(LEDGER_RETRY_DELAY_MS);
   return false;
+}
+
+export type PersistedSettlementDiskEntry =
+  | PersistedPendingWriteIntentEntry
+  | PersistedNeedsReadbackIntentEntry;
+
+export type DiskIntentOwnershipResolution =
+  | { readonly status: "unowned" }
+  | {
+      readonly status: "owned_armed";
+      readonly rememberArmed: PersistedOwnerArmedIntentEntry;
+    }
+  | {
+      readonly status: "pending_settlement";
+      readonly settlementEntry: PersistedSettlementDiskEntry;
+    };
+
+function isPersistedSettlementEntry(
+  entry: PersistedOutboundIntentEntry,
+): entry is PersistedSettlementDiskEntry {
+  return (
+    entry.kind === "post_2xx_checkpoint" ||
+    entry.kind === "zero_post_revoke" ||
+    entry.kind === "needs_readback"
+  );
+}
+
+function readMatchingOwnerEntryFromDisk(
+  persistPath: string,
+  params: {
+    readonly bindingId: string;
+    readonly intentId: string;
+    readonly roomId: string;
+    readonly roomEpoch: number | undefined;
+    readonly logger?: JsonLogger | undefined;
+  },
+): PersistedOutboundIntentEntry | undefined {
+  const exactFilename = buildOwnerIntentEntryFilename(
+    params.bindingId,
+    params.roomId,
+    params.roomEpoch,
+    params.intentId,
+  );
+  const direct = readOutboundIntentLedgerEntryByFilename(
+    persistPath,
+    exactFilename,
+    params.logger,
+  );
+  if (
+    direct &&
+    direct.bindingId === params.bindingId &&
+    direct.roomId === params.roomId &&
+    ownedIntentIdOfPersistedEntry(direct) === params.intentId &&
+    (params.roomEpoch === undefined ||
+      direct.roomEpoch === undefined ||
+      direct.roomEpoch === params.roomEpoch)
+  ) {
+    return direct;
+  }
+  if (params.roomEpoch !== undefined) {
+    return undefined;
+  }
+  const candidates = loadOutboundIntentLedgerEntries(persistPath, {
+    bindingIdFilter: params.bindingId,
+    includeLegacy: false,
+    logger: params.logger,
+  }).filter(
+    (entry) =>
+      entry.roomId === params.roomId &&
+      ownedIntentIdOfPersistedEntry(entry) === params.intentId,
+  );
+  if (candidates.length === 0) {
+    return undefined;
+  }
+  candidates.sort((a, b) => {
+    const epochDiff = (b.roomEpoch ?? -1) - (a.roomEpoch ?? -1);
+    if (epochDiff !== 0) return epochDiff;
+    return b.updatedAt - a.updatedAt;
+  });
+  return candidates[0];
+}
+
+/**
+ * Deletes an on-disk `owner__...` file ONLY when it is not owned by a
+ * different instance (R15-P1-2), returning `false` on refusal or disk error.
+ */
+export function deleteOwnOwnerIntentFileOnDisk(
+  persistPath: string,
+  params: {
+    readonly bindingId: string;
+    readonly roomId: string;
+    readonly roomEpoch: number | undefined;
+    readonly intentId: string;
+    readonly instanceId: string;
+    readonly logger?: JsonLogger | undefined;
+  },
+): boolean {
+  const filename = buildOwnerIntentEntryFilename(
+    params.bindingId,
+    params.roomId,
+    params.roomEpoch,
+    params.intentId,
+  );
+  const onDisk = readOutboundIntentLedgerEntryByFilename(
+    persistPath,
+    filename,
+    params.logger,
+  );
+  if (
+    onDisk?.kind === "owner_armed" &&
+    onDisk.ownerInstanceId &&
+    onDisk.ownerInstanceId !== params.instanceId
+  ) {
+    return false;
+  }
+  const delRes = deleteOutboundIntentLedgerEntryByFilename(
+    persistPath,
+    filename,
+    params.logger,
+  );
+  return delRes.status !== "failed";
+}
+
+/**
+ * Pure read-only check of `<persistPath>.d/` for an already-persisted
+ * confirmed settlement (`post_2xx_checkpoint`, `zero_post_revoke`, or own
+ * `needs_readback`) matching `(bindingId, roomId, roomEpoch, intentId)`.
+ * Never claims an `owner_armed` record.
+ */
+export function readPersistedSettlementOnDisk(
+  persistPath: string,
+  params: {
+    readonly bindingId: string;
+    readonly intentId: string;
+    readonly roomId: string;
+    readonly roomEpoch: number | undefined;
+    readonly logger?: JsonLogger | undefined;
+  },
+): PersistedSettlementDiskEntry | undefined {
+  const onDisk = readMatchingOwnerEntryFromDisk(persistPath, params);
+  if (onDisk && isPersistedSettlementEntry(onDisk)) {
+    return onDisk;
+  }
+  return undefined;
+}
+
+/**
+ * Checks whether `<persistPath>.d/` holds a live confirmed settlement
+ * (`post_2xx_checkpoint` / `zero_post_revoke` / `needs_readback`) or local
+ * ownership proof (`owner_armed`) for `(bindingId, intentId, roomId, roomEpoch)`,
+ * exclusively claiming provably dead local `owner_armed` orphans via atomic
+ * temp-file + `fsync` + POSIX `link(2)` claim files.
+ */
+export function verifyOrClaimOwnedIntentOnDisk(
+  persistPath: string,
+  params: {
+    readonly bindingId: string;
+    readonly intentId: string;
+    readonly roomId: string;
+    readonly roomEpoch: number | undefined;
+    readonly claimer: {
+      readonly instanceId: string;
+      readonly pid: number;
+      readonly host: string;
+    };
+    readonly isOwnerProvablyDead: (owner: {
+      readonly instanceId: string;
+      readonly pid: number;
+      readonly host: string;
+    }) => boolean;
+    readonly logger?: JsonLogger | undefined;
+  },
+): DiskIntentOwnershipResolution {
+  const onDisk = readMatchingOwnerEntryFromDisk(persistPath, params);
+  if (!onDisk) {
+    return { status: "unowned" };
+  }
+  if (isPersistedSettlementEntry(onDisk)) {
+    return { status: "pending_settlement", settlementEntry: onDisk };
+  }
+  if (onDisk.kind !== "owner_armed") {
+    return { status: "unowned" };
+  }
+  if (onDisk.ownerInstanceId === params.claimer.instanceId) {
+    return { status: "owned_armed", rememberArmed: onDisk };
+  }
+  const claimRes = tryClaimDeadOwnerArmedEntry(
+    persistPath,
+    onDisk,
+    params.claimer,
+    params.isOwnerProvablyDead,
+    params.logger,
+  );
+  if (claimRes.status === "claimed") {
+    return { status: "owned_armed", rememberArmed: claimRes.entry };
+  }
+  // Re-read once in case the prior owner upgraded `owner_armed` to
+  // `post_2xx_checkpoint` / `zero_post_revoke` concurrently before dying.
+  const latest = readMatchingOwnerEntryFromDisk(persistPath, params);
+  if (latest && isPersistedSettlementEntry(latest)) {
+    return { status: "pending_settlement", settlementEntry: latest };
+  }
+  return { status: "unowned" };
+}
+
+/**
+ * Deletes an unmatched `intentId` owner file on disk for `(roomId, roomEpoch)`
+ * only when no strictly newer room epoch exists on disk for `bindingId`.
+ */
+export function clearUnmatchedOwnIntentForRoomEpochOnDisk(
+  persistPath: string,
+  params: {
+    readonly bindingId: string;
+    readonly intentId: string;
+    readonly roomId: string;
+    readonly roomEpoch: number | undefined;
+    readonly instanceId: string;
+    readonly logger?: JsonLogger | undefined;
+  },
+):
+  | { readonly status: "done"; readonly ok: boolean }
+  | {
+      readonly status: "conflict";
+      readonly diskForBinding: readonly PersistedOutboundIntentEntry[];
+    } {
+  const diskForBinding = loadOutboundIntentLedgerEntries(persistPath, {
+    bindingIdFilter: params.bindingId,
+    includeLegacy: false,
+    logger: params.logger,
+  });
+  if (
+    isDiskEpochStrictlyNewer(
+      maxPersistedEntryEpoch(diskForBinding),
+      params.roomEpoch,
+    )
+  ) {
+    return { status: "conflict", diskForBinding };
+  }
+  return {
+    status: "done",
+    ok: deleteOwnOwnerIntentFileOnDisk(persistPath, params),
+  };
+}
+
+/** Counts unsettled owner entries whose disk write failed and are not yet committed. */
+export function countUnpersistedPendingEntries(
+  byBinding: ReadonlyMap<
+    string,
+    ReadonlyMap<string, PendingOutboundIntentSettlement>
+  >,
+  isEntryUnpersisted: (entry: PendingOutboundIntentSettlement) => boolean,
+): number {
+  let count = 0;
+  for (const perBinding of byBinding.values()) {
+    for (const entry of perBinding.values()) {
+      if (
+        (entry.state === "pending_write" || entry.state === "needs_readback") &&
+        isEntryUnpersisted(entry)
+      ) {
+        count += 1;
+      }
+    }
+  }
+  return count;
 }

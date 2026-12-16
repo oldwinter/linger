@@ -32,6 +32,124 @@ const DEFAULT_READBACK_TIMEOUT_MS = 2_500;
 export const LEDGER_RETRY_DELAY_MS = 250;
 export const CONFLICT_READBACK_KEY = "__conflict_readback__";
 
+/**
+ * Thrown by `ChannelSupervisor.stop()` when bounded shutdown flush exhausts
+ * while TeamHub and local ledger persistence both fail, leaving unpersisted
+ * confirmed settlements in memory that MUST NOT be silently disposed.
+ */
+export class ShutdownFlushIncompleteError extends Error {
+  readonly code = "SHUTDOWN_FLUSH_INCOMPLETE" as const;
+  readonly unpersistedPendingCount: number;
+
+  constructor(unpersistedPendingCount: number) {
+    super(
+      `ChannelSupervisor shutdown flush incomplete: ${String(unpersistedPendingCount)} unpersisted outbound intent settlement(s) remain in memory`,
+    );
+    this.name = "ShutdownFlushIncompleteError";
+    this.unpersistedPendingCount = unpersistedPendingCount;
+  }
+}
+
+export interface RunnerCardStateSnapshot {
+  readonly roomId: string | undefined;
+  readonly roomEpoch: number | undefined;
+  readonly watermark: number;
+  readonly pendingCardKey: string | undefined;
+  readonly activeCardRefKey: string | undefined;
+}
+
+function pendingCardIdentityKey(
+  card: PendingCardState | undefined,
+): string | undefined {
+  if (!card) return undefined;
+  return `${card.decisionId}\0${card.kind}\0${String(card.version)}\0${
+    card.kind === "question" ? String(card.currentIndex) : ""
+  }`;
+}
+
+function activeCardRefIdentityKey(
+  ref: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!ref) return undefined;
+  const decisionId =
+    typeof ref.decisionId === "string" && ref.decisionId.trim()
+      ? ref.decisionId.trim()
+      : undefined;
+  if (!decisionId) return undefined;
+  const kind = typeof ref.kind === "string" ? ref.kind : "";
+  const version =
+    typeof ref.version === "number" && Number.isSafeInteger(ref.version)
+      ? String(ref.version)
+      : "";
+  const rawStep = ref.stepIndex ?? ref.questionIndex;
+  const step =
+    typeof rawStep === "number" && Number.isSafeInteger(rawStep)
+      ? String(rawStep)
+      : "";
+  const msgId =
+    typeof ref.messageId === "string"
+      ? ref.messageId.trim()
+      : typeof ref.messageId === "number" && Number.isSafeInteger(ref.messageId)
+        ? String(ref.messageId)
+        : "";
+  return `${decisionId}\0${kind}\0${version}\0${step}\0${msgId}`;
+}
+
+/**
+ * Samples `(roomId, roomEpoch, watermark, pendingCardIdentity, activeCardRefIdentity)`
+ * right before an async card-clear/settlement write so a delayed 200 OK can
+ * NEVER clear or overwrite a newer Card D aligned concurrently in the same room/epoch.
+ */
+export function captureRunnerCardStateSnapshot(
+  runner: Pick<
+    IntentLedgerRunnerTarget,
+    | "roomId"
+    | "outboundRoomEpoch"
+    | "outboundSeq"
+    | "pendingCard"
+    | "initialActiveCardRef"
+  >,
+): RunnerCardStateSnapshot {
+  return {
+    roomId: runner.roomId,
+    roomEpoch: runner.outboundRoomEpoch,
+    watermark: runner.outboundSeq,
+    pendingCardKey: pendingCardIdentityKey(runner.pendingCard),
+    activeCardRefKey: activeCardRefIdentityKey(runner.initialActiveCardRef),
+  };
+}
+
+/**
+ * Returns true when `runner` has moved to a different room/epoch, advanced
+ * beyond `maxAllowedWatermark`, or changed its aligned `pendingCard` /
+ * `initialActiveCardRef` identity since `snapshot` was sampled.
+ */
+export function hasRunnerCardStateDrifted(
+  runner: Pick<
+    IntentLedgerRunnerTarget,
+    | "roomId"
+    | "outboundRoomEpoch"
+    | "outboundSeq"
+    | "pendingCard"
+    | "initialActiveCardRef"
+  >,
+  snapshot: RunnerCardStateSnapshot,
+  maxAllowedWatermark: number = snapshot.watermark,
+): boolean {
+  if (
+    runner.roomId !== snapshot.roomId ||
+    runner.outboundRoomEpoch !== snapshot.roomEpoch ||
+    runner.outboundSeq > maxAllowedWatermark
+  ) {
+    return true;
+  }
+  return (
+    pendingCardIdentityKey(runner.pendingCard) !== snapshot.pendingCardKey ||
+    activeCardRefIdentityKey(runner.initialActiveCardRef) !==
+      snapshot.activeCardRefKey
+  );
+}
+
 export type PendingOutboundIntentSettlementKind =
   | "zero_post_revoke"
   | "post_2xx_checkpoint";
@@ -371,6 +489,8 @@ export async function syncAuthoritativePostSettlementCardState(
   options: {
     readonly expectedRoomId: string | undefined;
     readonly expectedRoomEpoch: number | undefined;
+    readonly preRequestSnapshot?: RunnerCardStateSnapshot | undefined;
+    readonly postSettlementWatermark?: number | undefined;
     readonly isStillValid?: () => boolean;
     readonly attemptedCardClear: boolean;
     readonly clearedDecisionIds: ReadonlySet<string>;
@@ -382,7 +502,42 @@ export async function syncAuthoritativePostSettlementCardState(
     >;
   },
 ): Promise<void> {
-  if (options.isStillValid?.() === false) {
+  const isCardStateStillAligned = (): boolean => {
+    if (options.isStillValid?.() === false) {
+      return false;
+    }
+    if (
+      options.expectedRoomId !== undefined &&
+      runner.roomId !== options.expectedRoomId
+    ) {
+      return false;
+    }
+    if (
+      options.expectedRoomEpoch !== undefined &&
+      runner.outboundRoomEpoch !== undefined &&
+      runner.outboundRoomEpoch !== options.expectedRoomEpoch
+    ) {
+      return false;
+    }
+    if (options.preRequestSnapshot) {
+      const allowedWatermark = Math.max(
+        options.preRequestSnapshot.watermark,
+        options.postSettlementWatermark ?? options.preRequestSnapshot.watermark,
+      );
+      if (
+        hasRunnerCardStateDrifted(
+          runner,
+          options.preRequestSnapshot,
+          allowedWatermark,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (!isCardStateStillAligned()) {
     return;
   }
   if (outcome.cardStateAuthoritative) {
@@ -406,11 +561,22 @@ export async function syncAuthoritativePostSettlementCardState(
         : undefined;
     const localRefMatchesCleared =
       !localRefId || options.clearedDecisionIds.has(localRefId);
-    if (
-      options.attemptedCardClear ||
-      (localCardMatchesCleared && localRefMatchesCleared)
-    ) {
+    // R16-P1-5: Never blindly wipe a newer aligned Card D (or its active_card_ref)
+    // whose decisionId is not in `clearedDecisionIds`, even when `attemptedCardClear`
+    // was true on the older delayed request.
+    if (localCardMatchesCleared && localRefMatchesCleared) {
       applyAuthoritativeCardSnapshotToRunner(runner, undefined, undefined);
+    } else if (
+      localCardMatchesCleared &&
+      !localRefMatchesCleared &&
+      runner.pendingCard &&
+      runner.initialActiveCardRef
+    ) {
+      applyAuthoritativeCardSnapshotToRunner(
+        runner,
+        undefined,
+        runner.initialActiveCardRef,
+      );
     }
     return;
   }
@@ -429,12 +595,7 @@ export async function syncAuthoritativePostSettlementCardState(
     if (
       runner.roomId !== preRoomId ||
       runner.outboundRoomEpoch !== preEpoch ||
-      (options.expectedRoomId !== undefined &&
-        runner.roomId !== options.expectedRoomId) ||
-      (options.expectedRoomEpoch !== undefined &&
-        runner.outboundRoomEpoch !== undefined &&
-        runner.outboundRoomEpoch !== options.expectedRoomEpoch) ||
-      options.isStillValid?.() === false
+      !isCardStateStillAligned()
     ) {
       return;
     }

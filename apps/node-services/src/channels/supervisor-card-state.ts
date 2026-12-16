@@ -20,6 +20,7 @@ import {
   isQuestionDeliveryProtectedForEvent,
   readPendingCardOriginMeta,
   type ExpectedPendingCardTarget,
+  type PendingCardTransition,
   type PendingQuestionDeliveryProgress,
   type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
@@ -859,4 +860,237 @@ export function syncRunnerAdapterCardSnapshot(
   if (initialActiveCardRef && !refBelongsToSupersededCard) {
     runner.adapter.syncAdapterCardState?.(adapterState);
   }
+}
+
+/**
+ * Returns a provably superseded older card A decision ID ONLY when backed by
+ * either an explicitly pre-captured `supersededCardId` persisted on B's
+ * `pending_card_transition` (or passed directly from pre-send capture) OR
+ * explicit older/foreign room origin metadata (`origin.roomId !== eventRoomId`
+ * or `origin.roomSeq <= eventRoomSeq`).
+ *
+ * R14-P1-6 invariant: NEVER misclassify an unattributed or newer third-party
+ * Card C (in `pendingCard` or `initialActiveCardRef`) as superseded Card A,
+ * even when `cardPersisted === false` or B's transition is due after restart!
+ */
+export function resolveProvablySupersededOldCardId(
+  runner: OutboundRunnerState,
+  eventRoomId: string,
+  eventRoomSeq: number,
+  targetDecisionId: string,
+  _cardPreviouslyPersisted?: boolean,
+  explicitSupersededCardId?: string,
+): string | undefined {
+  const matchingTransition =
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === eventRoomId &&
+    runner.pendingCardTransition.decisionId === targetDecisionId &&
+    runner.pendingCardTransition.roomSeq <= eventRoomSeq
+      ? runner.pendingCardTransition
+      : undefined;
+  const capturedSupersededId =
+    explicitSupersededCardId?.trim() ||
+    matchingTransition?.supersededCardId?.trim() ||
+    undefined;
+  const localCard = runner.pendingCard;
+  if (
+    localCard &&
+    localCard.decisionId !== targetDecisionId &&
+    !isPendingCardNewerThanEventSeq(runner, eventRoomId, eventRoomSeq)
+  ) {
+    const origin = readPendingCardOriginMeta(localCard);
+    const provenOlderByOrigin = Boolean(
+      (origin.roomId && origin.roomId !== eventRoomId) ||
+      (origin.roomSeq !== undefined && origin.roomSeq <= eventRoomSeq),
+    );
+    const matchesCaptured = Boolean(
+      capturedSupersededId && localCard.decisionId === capturedSupersededId,
+    );
+    if (provenOlderByOrigin || matchesCaptured) {
+      return localCard.decisionId;
+    }
+    return undefined;
+  }
+  if (
+    capturedSupersededId &&
+    capturedSupersededId !== targetDecisionId &&
+    !localCard
+  ) {
+    const localRefDecisionId =
+      typeof runner.initialActiveCardRef?.decisionId === "string" &&
+      runner.initialActiveCardRef.decisionId.trim()
+        ? runner.initialActiveCardRef.decisionId.trim()
+        : undefined;
+    if (!localRefDecisionId || localRefDecisionId === capturedSupersededId) {
+      return capturedSupersededId;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Captures the expected `pending_card_transition` WAL record (including any
+ * pre-send `supersededCardId` captured ONLY before Card B is first sent, or
+ * preserved from an existing matching transition for B).
+ */
+export function buildExpectedPendingCardTransition(params: {
+  readonly runner: OutboundRunnerState;
+  readonly eventRoomId: string;
+  readonly roomSeq: number;
+  readonly messageId: string | undefined;
+  readonly deferredWatermark: boolean;
+  readonly nextPendingCard: PendingCardState | undefined;
+  readonly cardPreviouslySent: boolean;
+  readonly cardPreviouslyPersisted: boolean;
+}): {
+  readonly capturedSupersededCardId: string | undefined;
+  readonly expectedTransition: PendingCardTransition | undefined;
+} {
+  const {
+    runner,
+    eventRoomId,
+    roomSeq,
+    messageId,
+    deferredWatermark,
+    nextPendingCard,
+    cardPreviouslySent,
+    cardPreviouslyPersisted,
+  } = params;
+  const existingMatching =
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === eventRoomId &&
+    runner.pendingCardTransition.roomSeq === roomSeq &&
+    runner.pendingCardTransition.decisionId === nextPendingCard?.decisionId
+      ? runner.pendingCardTransition
+      : undefined;
+  const capturedSupersededCardId =
+    existingMatching?.supersededCardId ??
+    (!existingMatching &&
+    !cardPreviouslySent &&
+    !cardPreviouslyPersisted &&
+    nextPendingCard &&
+    runner.pendingCard &&
+    runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
+    !isPendingCardNewerThanEventSeq(runner, eventRoomId, roomSeq)
+      ? runner.pendingCard.decisionId
+      : undefined);
+  const expectedTransition: PendingCardTransition | undefined =
+    deferredWatermark && nextPendingCard
+      ? {
+          roomId: eventRoomId,
+          roomSeq,
+          decisionId: nextPendingCard.decisionId,
+          version: nextPendingCard.version,
+          cardKind: nextPendingCard.kind,
+          ...(nextPendingCard.kind === "question"
+            ? { stepIndex: nextPendingCard.currentIndex }
+            : {}),
+          ...(messageId ? { messageId } : {}),
+          ...(capturedSupersededCardId
+            ? { supersededCardId: capturedSupersededCardId }
+            : {}),
+        }
+      : undefined;
+  return { capturedSupersededCardId, expectedTransition };
+}
+
+/**
+ * Resolves whether the final watermark/card commit should clear a provably
+ * superseded card and the exact scoped `clear_pending_card_decision_id`,
+ * strictly protecting unattributed or newer third-party Card C.
+ */
+export function resolvePostCommitSupersededCardPlan(params: {
+  readonly runner: OutboundRunnerState;
+  readonly eventRoomId: string;
+  readonly roomSeq: number;
+  readonly nextPendingCard: PendingCardState | undefined;
+  readonly hasAtomicPendingCard: boolean;
+  readonly cardPersisted: boolean;
+  readonly cardPreviouslyPersisted: boolean;
+  readonly resumeClosedCardTrailingMedia: boolean;
+  readonly supersededPreCardDecisionId: string | undefined;
+  readonly capturedSupersededCardId: string | undefined;
+  readonly nonCardClearCard: boolean;
+}): {
+  readonly clearSupersededPreCard: boolean;
+  readonly clearClosedResumedCard: boolean;
+  readonly clearSupersededCard: boolean;
+  readonly clearScopedDecisionId: string | undefined;
+} {
+  const {
+    runner,
+    eventRoomId,
+    roomSeq,
+    nextPendingCard,
+    hasAtomicPendingCard,
+    cardPersisted,
+    cardPreviouslyPersisted,
+    resumeClosedCardTrailingMedia,
+    supersededPreCardDecisionId,
+    capturedSupersededCardId,
+    nonCardClearCard,
+  } = params;
+  const hasNewerActiveCard = Boolean(
+    nextPendingCard &&
+    runner.pendingCard &&
+    runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
+    isPendingCardNewerThanEventSeq(runner, eventRoomId, roomSeq),
+  );
+  const provenSupersededPreCardId =
+    nextPendingCard && !hasAtomicPendingCard && !hasNewerActiveCard
+      ? (supersededPreCardDecisionId ??
+        resolveProvablySupersededOldCardId(
+          runner,
+          eventRoomId,
+          roomSeq,
+          nextPendingCard.decisionId,
+          cardPreviouslyPersisted,
+          capturedSupersededCardId,
+        ))
+      : undefined;
+  const localRefDecisionId =
+    typeof runner.initialActiveCardRef?.decisionId === "string" &&
+    runner.initialActiveCardRef.decisionId.trim()
+      ? runner.initialActiveCardRef.decisionId.trim()
+      : undefined;
+  const localRefIsUnattributedThirdParty = Boolean(
+    nextPendingCard &&
+    localRefDecisionId &&
+    localRefDecisionId !== nextPendingCard.decisionId &&
+    localRefDecisionId !== provenSupersededPreCardId,
+  );
+  const clearSupersededPreCard = Boolean(
+    nextPendingCard &&
+    !hasAtomicPendingCard &&
+    !hasNewerActiveCard &&
+    !localRefIsUnattributedThirdParty &&
+    (provenSupersededPreCardId !== undefined ||
+      (runner.pendingCard === undefined && !cardPersisted)),
+  );
+  const clearClosedResumedCard = Boolean(
+    resumeClosedCardTrailingMedia &&
+    nextPendingCard &&
+    runner.pendingCard?.decisionId === nextPendingCard.decisionId,
+  );
+  const clearSupersededCard =
+    clearSupersededPreCard || clearClosedResumedCard || nonCardClearCard;
+  const nonCardClearDecisionId = nonCardClearCard
+    ? (runner.pendingCard?.decisionId ??
+      (runner.pendingCardTransition &&
+      runner.pendingCardTransition.roomId === eventRoomId &&
+      runner.pendingCardTransition.roomSeq <= roomSeq
+        ? runner.pendingCardTransition.supersededCardId
+        : undefined))
+    : undefined;
+  const clearScopedDecisionId = clearClosedResumedCard
+    ? nextPendingCard?.decisionId
+    : clearSupersededPreCard
+      ? (provenSupersededPreCardId ?? nextPendingCard?.decisionId)
+      : nonCardClearDecisionId;
+  return {
+    clearSupersededPreCard,
+    clearClosedResumedCard,
+    clearSupersededCard,
+    clearScopedDecisionId,
+  };
 }

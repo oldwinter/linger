@@ -52,7 +52,7 @@ export async function handlePausedAmbiguousOutbound(
   eventRoomId: string,
   progress: OutboundEventProgress,
   roomCas: OutboundRoomCasFields,
-): Promise<false> {
+): Promise<boolean> {
   if (
     runner.foreignIntentWatch ||
     ctx.intentLedger?.isReadOnlyWatching(runner.bindingId)
@@ -66,38 +66,70 @@ export async function handlePausedAmbiguousOutbound(
     const intent = current.inFlightIntent;
     const effectiveEpoch =
       intent.roomEpoch ?? roomCas.expected_outbound_room_epoch;
-    if (
-      ctx.intentLedger &&
-      !ctx.intentLedger.hasOwnedIntentProof(
+    if (ctx.intentLedger) {
+      const ownership = ctx.intentLedger.resolveOwnedIntentState(
         runner.bindingId,
         intent.intentId,
         intent.roomId,
         effectiveEpoch,
-      )
-    ) {
-      // R14-P1-4: Never CAS-promote an unproven active `inFlightIntent` to
-      // `ambiguousDelivery` (for example, on an empty-ledger cold start seeing
-      // another live instance's `tok2`). Enter strictly read-only watch instead.
-      ctx.intentLedger.markForeignIntentWatch({
-        bindingId: runner.bindingId,
-        foreignIntentId: intent.intentId,
-        roomId: intent.roomId,
-        roomSeq: intent.roomSeq,
-        roomEpoch: effectiveEpoch,
-      });
-      runner.foreignIntentWatch = {
-        ...(intent.intentId ? { intentId: intent.intentId } : {}),
-        roomId: intent.roomId,
-        roomSeq: intent.roomSeq,
-        ...(effectiveEpoch !== undefined ? { roomEpoch: effectiveEpoch } : {}),
-      };
-      runner.outboundProgress = undefined;
-      runner.armedCardProgressKey = undefined;
-      ctx.scheduleRetry?.(
-        runner,
-        ctx.intentLedger.nextForeignIntentWatchDelayMs(runner.bindingId),
       );
-      return false;
+      if (ownership === "pending_settlement") {
+        // R16-P1-2: Disk/ledger holds a confirmed settlement (e.g. written by B
+        // after this instance was constructed). Replay that confirmed 2xx/revoke
+        // settlement first and NEVER mark a confirmed delivery as ambiguous.
+        const settled = await ctx.intentLedger.settlePendingForRunner(runner, {
+          teamHub: ctx.teamHub,
+          logger: ctx.logger,
+          ...(ctx.reconcileBestEffort
+            ? { reconcileBestEffort: ctx.reconcileBestEffort }
+            : {}),
+          ...(ctx.scheduleRetry
+            ? {
+                scheduleRetry: (delayMs: number) => {
+                  ctx.scheduleRetry?.(runner, delayMs);
+                },
+              }
+            : {}),
+          onFailureReportCommitted: (failureReport) => {
+            recordRunnerSendFailureRateLimitState(runner, failureReport);
+          },
+        });
+        if (!settled || !isRunnerActive(runner, eventRoomId)) {
+          return false;
+        }
+        if (event.room_seq <= runner.outboundSeq) {
+          return true;
+        }
+        ctx.scheduleRetry?.(runner, 50);
+        return false;
+      }
+      if (ownership === "unowned") {
+        // R14-P1-4: Never CAS-promote an unproven active `inFlightIntent` to
+        // `ambiguousDelivery` (for example, on an empty-ledger cold start seeing
+        // another live instance's `tok2`). Enter strictly read-only watch instead.
+        ctx.intentLedger.markForeignIntentWatch({
+          bindingId: runner.bindingId,
+          foreignIntentId: intent.intentId,
+          roomId: intent.roomId,
+          roomSeq: intent.roomSeq,
+          roomEpoch: effectiveEpoch,
+        });
+        runner.foreignIntentWatch = {
+          ...(intent.intentId ? { intentId: intent.intentId } : {}),
+          roomId: intent.roomId,
+          roomSeq: intent.roomSeq,
+          ...(effectiveEpoch !== undefined
+            ? { roomEpoch: effectiveEpoch }
+            : {}),
+        };
+        runner.outboundProgress = undefined;
+        runner.armedCardProgressKey = undefined;
+        ctx.scheduleRetry?.(
+          runner,
+          ctx.intentLedger.nextForeignIntentWatchDelayMs(runner.bindingId),
+        );
+        return false;
+      }
     }
     const errorCode =
       runner.adapter.provider === "discord"

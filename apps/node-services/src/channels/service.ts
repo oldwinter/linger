@@ -539,7 +539,7 @@ export async function startChannelsService(
         clearInterval(airgapSyncTimer);
         airgapSyncTimer = undefined;
       }
-      void supervisor?.stop();
+      void supervisor?.stop().catch(() => undefined);
     },
     async stop() {
       serviceStopped = true;
