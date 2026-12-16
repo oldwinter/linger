@@ -395,6 +395,7 @@ export function extractDeepLinkFromArgv(
 export interface VaultFileResolution {
   readonly vault_id: string;
   readonly vault_name: string;
+  readonly label?: string;
   readonly is_obsidian_vault: boolean;
   readonly rel_path: string;
   readonly real_path: string;
@@ -520,6 +521,7 @@ export class DeepLinkRouter {
     // stripped fail-closed and surfaced as a warning in the prefill banner.
     let vaultId: string | undefined;
     let vaultName: string | undefined;
+    let vaultLabel: string | undefined;
     let relativePath: string | undefined;
     let isObsidianVault: boolean | undefined;
     let blockedFileReason: string | undefined;
@@ -541,6 +543,7 @@ export class DeepLinkRouter {
           if (resolved) {
             vaultId = resolved.vault_id;
             vaultName = resolved.vault_name;
+            vaultLabel = resolved.label?.trim();
             relativePath = resolved.rel_path;
             isObsidianVault = resolved.is_obsidian_vault;
           } else {
@@ -565,6 +568,7 @@ export class DeepLinkRouter {
       ...(parsed.prompt ? { prompt: parsed.prompt } : {}),
       ...(vaultId ? { vaultId } : {}),
       ...(vaultName ? { vaultName } : {}),
+      ...(vaultLabel ? { vaultLabel } : {}),
       ...(relativePath ? { relativePath } : {}),
       ...(isObsidianVault !== undefined ? { isObsidianVault } : {}),
       prefillOnly: true,

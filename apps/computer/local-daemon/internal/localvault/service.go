@@ -704,6 +704,7 @@ func (s *Service) ResolveFile(ctx context.Context, vaultSelector, relPath string
 	return ResolvedFileResult{
 		VaultID:         snap.record.VaultID,
 		VaultName:       snap.record.VaultName,
+		Label:           snap.record.Label,
 		IsObsidianVault: snap.record.IsObsidianVault,
 		RelPath:         normRel,
 		RealPath:        realTarget,
