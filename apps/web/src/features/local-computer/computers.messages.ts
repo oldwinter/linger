@@ -350,8 +350,8 @@ export const computersMessages = defineMessages("computers", {
   disconnecting: "Disconnecting…",
   confirmBrowserDisconnection: "Confirm browser disconnection",
   disconnectChrome: "Disconnect Chrome?",
-  noLingerExtensionYet:
-    "No extension yet? <link>Install LingerX Chrome Extension</link>",
+  installLingerExtensionFirst: "Install LingerX Extension first",
+  installExtensionAction: "Install",
   checkingBrowserStatus: "Checking browser status…",
   browserComputerOffline:
     "This Computer is offline. Make sure it's on and running LingerX Computer.",

@@ -512,7 +512,9 @@ function resolveAgentRuntimeStatusSegment({
               ? "Waiting for your input"
               : phase?.kind === "recovery"
                 ? "Recovering"
-                : phase?.kind === "response" && phase.title !== "awaiting_model"
+                : phase?.kind === "response" &&
+                    phase.title !== "awaiting_model" &&
+                    phase.title !== "prefilling_context"
                   ? "Responding"
                   : phase
                     ? "Working"
@@ -570,11 +572,18 @@ function resolveAgentRuntimeStatusSegment({
                   phase.kind,
                   phase.title,
                   phase.entries,
-                  { activityId: phase.activityId },
+                  {
+                    activityId: phase.activityId,
+                    progress: phase.progress,
+                  },
                 ).summary,
                 ...(isRuntimePhaseNotice(phase)
                   ? { indicator: "clock" as const }
                   : { iconKind: phase.kind }),
+                ...(phase.kind === "response" &&
+                phase.title === "prefilling_context"
+                  ? { progressKey: `prefilling_context:${phase.activityId}` }
+                  : {}),
                 activityId: phase.activityId,
                 phase: true,
               }
@@ -717,11 +726,6 @@ function statusLineQueue(
       activity.kind === "tool" && activity.activityId.startsWith("phase-");
     if (compose && activity.outcome === "succeeded" && mark !== lastActivity)
       continue;
-    const appearance = {
-      activityId: activity.activityId,
-      iconKind: activity.kind,
-      ...(compose ? { transient: "compose" as const } : {}),
-    };
     const phaseLabel = activityPhaseLabel(t, activity);
     const named = phaseLabel
       ? { steps: [phaseLabel] }
@@ -731,6 +735,11 @@ function statusLineQueue(
           toolInputFromEntries(activity.entries),
           activity.title,
         );
+    const appearance = {
+      activityId: activity.activityId,
+      iconKind: named.iconKind ?? activity.kind,
+      ...(compose ? { transient: "compose" as const } : {}),
+    };
     if (named.title) {
       items.push({
         key: `${activity.activityId}:title`,
@@ -2164,6 +2173,7 @@ function StatusLineText({
     <span
       className={cn(
         "block min-w-0 truncate leading-4",
+        content.progressKey && "tabular-nums",
         content.tone === "live" && !settled && "town-status-shimmer",
         content.tone === "muted" && "text-app-subtle",
         content.tone === "danger" && "text-app-ink",

@@ -383,9 +383,23 @@ func confineSweepPath(candidate, workspace string) string {
 		lexTarget = filepath.Clean(filepath.Join(absWS, trimmed))
 	}
 
+	resolvedWS, wsErr := filepath.EvalSymlinks(absWS)
+	if wsErr == nil {
+		resolvedWS = filepath.Clean(resolvedWS)
+	}
 	rel, err := filepath.Rel(absWS, lexTarget)
 	if err != nil || !isSweepWithinRel(rel) {
-		return fmt.Sprintf("path %q escapes workspace in read_only_sweep mode", candidate)
+		// On platforms where temp/home directories traverse a root symlink
+		// (e.g. macOS /var -> /private/var), an absolute path using the
+		// canonical workspace prefix is still lexically inside the workspace.
+		if wsErr != nil || !filepath.IsAbs(trimmed) {
+			return fmt.Sprintf("path %q escapes workspace in read_only_sweep mode", candidate)
+		}
+		resolvedRel, resolvedErr := filepath.Rel(resolvedWS, lexTarget)
+		if resolvedErr != nil || !isSweepWithinRel(resolvedRel) {
+			return fmt.Sprintf("path %q escapes workspace in read_only_sweep mode", candidate)
+		}
+		rel = resolvedRel
 	}
 	if isSensitiveHostPath(filepath.ToSlash(lexTarget)) || (rel != "." && IsProtectedWorkspacePath(rel)) {
 		return fmt.Sprintf("access to protected workspace path %q is forbidden in read_only_sweep mode", candidate)
@@ -394,8 +408,7 @@ func confineSweepPath(candidate, workspace string) string {
 	// Resolve symlinks along the deepest existing prefix when the workspace exists
 	// on disk so symlinks escaping the workspace or targeting protected dotfiles
 	// cannot bypass lexical path checks.
-	if resolvedWS, wsErr := filepath.EvalSymlinks(absWS); wsErr == nil {
-		resolvedWS = filepath.Clean(resolvedWS)
+	if wsErr == nil {
 		targetForEval := lexTarget
 		if !filepath.IsAbs(trimmed) && !isWindowsDrivePath(trimmed) {
 			targetForEval = filepath.Clean(filepath.Join(resolvedWS, trimmed))

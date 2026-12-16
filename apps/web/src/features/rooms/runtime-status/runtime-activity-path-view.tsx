@@ -74,6 +74,11 @@ import {
   toolPresentation,
 } from "./runtime-tool-presentation";
 import { TaskActivityBlock } from "./task-activity-block";
+import {
+  isTeamHubActivityEntries,
+  teamHubErrorBadgeKind,
+  teamHubOperationKey,
+} from "./teamhub-error";
 
 const EMPTY_MESSAGES: readonly TeamHubMessage[] = [];
 const RECENT_BLOCK_LIMIT = 8;
@@ -171,7 +176,14 @@ export function RuntimeActivityPath({
       (block.kind === "task" && isAbnormalActivityOutcome(block.outcome)) ||
       (block.kind === "action_cluster" &&
         (block.live ||
-          block.steps.some((step) => isAbnormalActivityOutcome(step.outcome)))),
+          block.steps.some(
+            (step) =>
+              isAbnormalActivityOutcome(step.outcome) &&
+              !(
+                step.outcome === "failed" &&
+                isTeamHubActivityEntries(step.entries)
+              ),
+          ))),
   );
   const omittedOlderBlocks = conciseBlocks.length - recentBlocks.length;
   const omittedIntermediateSteps = Math.max(
@@ -392,9 +404,11 @@ function ActivityElapsedBar({
 }
 
 function ActivityStatusNotice({
+  morphKey,
   text,
   thinking = false,
 }: {
+  morphKey?: string;
   text: string;
   thinking?: boolean;
 }) {
@@ -402,6 +416,7 @@ function ActivityStatusNotice({
     <li className="mb-5 last:mb-0">
       <ActivityMorphLine
         icon={thinking ? Loading03Icon : Clock01Icon}
+        morphKey={morphKey}
         text={text}
       />
     </li>
@@ -427,6 +442,12 @@ function RuntimeActivityDisplayRow({
   if (block.kind === "phase") {
     return (
       <ActivityStatusNotice
+        morphKey={
+          block.activity.kind === "response" &&
+          block.activity.title === "prefilling_context"
+            ? `prefilling_context:${block.activity.activityId}`
+            : undefined
+        }
         text={activityPhaseLabel(t, block.activity) ?? block.activity.title}
       />
     );
@@ -497,8 +518,29 @@ function ActionClusterRow({
     presentation: toolPresentation(t, step.kind, step.name, step.entries, {
       activityId: step.id,
       active: step.active,
+      outcome: step.outcome,
     }),
   }));
+
+  const isRetriedTeamHubStep = (index: number) => {
+    const current = block.steps[index];
+    if (
+      !current ||
+      current.outcome !== "failed" ||
+      !isTeamHubActivityEntries(current.entries)
+    ) {
+      return false;
+    }
+    const opKey = teamHubOperationKey(current.entries);
+    if (!opKey) return false;
+    return block.steps
+      .slice(index + 1)
+      .some(
+        (later) =>
+          later.outcome === "succeeded" &&
+          teamHubOperationKey(later.entries) === opKey,
+      );
+  };
 
   if (block.live) {
     const activeSteps = presentedSteps.filter((entry) => entry.step.active);
@@ -508,7 +550,11 @@ function ActionClusterRow({
     const canPeek =
       presentedSteps.length > 1 ||
       (singleStep !== undefined &&
-        hasActivityDetails(singleStep.step.entries, singleStep.step.kind));
+        hasActivityDetails(
+          singleStep.step.entries,
+          singleStep.step.kind,
+          singleStep.step.outcome,
+        ));
 
     return (
       <li className="mb-5 last:mb-0" data-activity-live="true">
@@ -550,10 +596,11 @@ function ActionClusterRow({
               />
             ) : (
               <ul className="flex flex-col gap-2 pt-1.5">
-                {presentedSteps.map(({ step, presentation }) => (
+                {presentedSteps.map(({ step, presentation }, index) => (
                   <SettledStepRow
                     key={step.id}
                     presentation={presentation}
+                    retried={isRetriedTeamHubStep(index)}
                     step={step}
                   />
                 ))}
@@ -578,9 +625,30 @@ function ActionClusterRow({
   }
 
   // Settled multi-step cluster: default-collapsed to one quiet summary row.
+  const firstStep = presentedSteps[0];
+  const leadStep =
+    firstStep && isAbnormalActivityOutcome(firstStep.step.outcome)
+      ? (presentedSteps.find(
+          (entry) =>
+            !isAbnormalActivityOutcome(entry.step.outcome) &&
+            entry.step.kind === firstStep.step.kind,
+        ) ??
+        presentedSteps.find(
+          (entry) => !isAbnormalActivityOutcome(entry.step.outcome),
+        ) ??
+        firstStep)
+      : firstStep;
+  const groupPresentations = leadStep
+    ? [
+        leadStep.presentation,
+        ...presentedSteps
+          .filter((entry) => entry !== leadStep)
+          .map((entry) => entry.presentation),
+      ]
+    : [];
   const { glyph: groupGlyph, label: groupLabel } = toolGroupPresentation(
     t,
-    presentedSteps.map((entry) => entry.presentation),
+    groupPresentations,
   );
 
   return (
@@ -609,10 +677,11 @@ function ActionClusterRow({
       </button>
       <ActivityAccordion id={panelId} open={open}>
         <ul className="flex flex-col gap-2 pt-1.5">
-          {presentedSteps.map(({ step, presentation }) => (
+          {presentedSteps.map(({ step, presentation }, index) => (
             <SettledStepRow
               key={step.id}
               presentation={presentation}
+              retried={isRetriedTeamHubStep(index)}
               step={step}
             />
           ))}
@@ -625,22 +694,34 @@ function ActionClusterRow({
 function SettledStepRow({
   className,
   presentation,
+  retried = false,
   step,
 }: {
   className?: string;
   presentation: ReturnType<typeof toolPresentation>;
+  retried?: boolean;
   step: ActivityClusterStep;
 }) {
   const t = useT();
   const panelId = useId();
   const [open, setOpen] = useState(false);
-  const expandable = hasActivityDetails(step.entries, step.kind);
+  const expandable = hasActivityDetails(step.entries, step.kind, step.outcome);
   const labeledName = t(m.labeled, {
     label: presentation.label,
     value: step.tool,
   });
-  const status = isAbnormalActivityOutcome(step.outcome) ? (
-    <ActivityStatusBadge label={runtimeActivityOutcomeLabel(t, step.outcome)} />
+  const outcomeLabel = (() => {
+    if (!isAbnormalActivityOutcome(step.outcome)) return undefined;
+    if (step.outcome === "failed" && isTeamHubActivityEntries(step.entries)) {
+      const badgeKind = teamHubErrorBadgeKind(step.entries);
+      if (badgeKind === "skipped") return t(m.outcomeSkipped);
+      if (badgeKind === "waiting") return t(m.outcomeWaiting);
+      if (retried) return t(m.outcomeRetried);
+    }
+    return runtimeActivityOutcomeLabel(t, step.outcome);
+  })();
+  const status = outcomeLabel ? (
+    <ActivityStatusBadge label={outcomeLabel} />
   ) : null;
 
   const messageDelivery = step.kind === "message";

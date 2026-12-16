@@ -314,6 +314,7 @@ type Daemon struct {
 	// serviceFeatureLocalModelLoadingStatus in its welcome.
 	localModelLoadingStatus atomic.Bool
 	prestartRuntimeStages   atomic.Bool
+	activityProgress        atomic.Bool
 	// modelInvokeOutcomes holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeOutcomes in its welcome.
 	modelInvokeOutcomes atomic.Bool
@@ -445,6 +446,7 @@ type Daemon struct {
 	modelInvokeMu       sync.Mutex
 	modelInvokes        map[string]*modelInvoke
 	localModels         LocalModelLibrary
+	piSessionCache      piSessionCache
 	localModelsStateDir string
 	basePiAgentDir      string
 	localModelsKit      LocalModelsKitUpdater
@@ -556,7 +558,7 @@ type Daemon struct {
 type activeOperation struct {
 	identity          OperationIdentity
 	ctx               context.Context
-	cancel            context.CancelFunc
+	cancel            context.CancelCauseFunc
 	execution         *provider.Execution
 	reason            string
 	mcpProxies        *mcpproxy.Set
@@ -1223,7 +1225,7 @@ func (d *Daemon) DrainWithReason(reason string) {
 		if active.reason == "" {
 			active.reason = reason
 		}
-		active.cancel()
+		active.cancel(nil)
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()
@@ -1257,7 +1259,7 @@ func (d *Daemon) InterruptForUpdate(ctx context.Context, reason string) {
 		if active.reason == "" {
 			active.reason = reason
 		}
-		active.cancel()
+		active.cancel(nil)
 	}
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()

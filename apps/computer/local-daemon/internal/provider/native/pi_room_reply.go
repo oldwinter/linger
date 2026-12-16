@@ -170,7 +170,7 @@ func (t *piTurn) draftRoomReply(ctx context.Context, question string, invoke fun
 		extension, err := writePiStructuredOutputExtension(scratch, json.RawMessage(roomReplySchema), []map[string]string{
 			{"role": "system", "content": instructions},
 			{"role": "user", "content": question},
-		})
+		}, 0)
 		if err != nil || ctx.Err() != nil {
 			return "", false
 		}

@@ -257,7 +257,7 @@ func (s *Service) normalizeCreateInput(input CreateInput) (normalizedCreateInput
 		dtstart := resolveDefaultRRuleDTStart(input.Cadence.RRule, input.Cadence.Timezone, now)
 		input.Cadence.RRuleDTStart = &dtstart
 	}
-	cadence, err := validateCadence(input.Cadence)
+	cadence, err := validateCadenceInput(input.Cadence)
 	if err != nil {
 		return normalizedCreateInput{}, err
 	}
@@ -381,7 +381,7 @@ func (s *Service) normalizeUpdateInput(input UpdateInput) (normalizedUpdateInput
 		// Do not fabricate RRuleDTStart before loading the existing Routine in
 		// applyUpdateTx: bounded RRULE min-interval validation must run against
 		// the actual preserved or newly resolved anchor and remaining COUNT.
-		if out.cadence, err = validateCadence(cadenceInput); err != nil {
+		if out.cadence, err = validateCadenceInput(cadenceInput); err != nil {
 			return normalizedUpdateInput{}, err
 		}
 	}

@@ -134,6 +134,9 @@ data: [DONE]
 			piCapturedMessageText(t, captured.Messages[1].Content) != "Fixture source." {
 			t.Fatalf("native json_schema call mutated static system or user prompt (wantSystem=%q): %s", wantSystem, payload)
 		}
+		if captured.Budget != nil {
+			t.Fatal("ordinary model call received a reasoning budget")
+		}
 		if captured.ResponseFormat == nil ||
 			captured.ResponseFormat.Type != "json_schema" ||
 			captured.ResponseFormat.JSONSchema == nil ||
@@ -191,6 +194,7 @@ type piCapturedMessage struct {
 }
 
 type piCapturedChatRequest struct {
+	Budget         *int                `json:"reasoning_budget_tokens"`
 	Model          string              `json:"model"`
 	Stream         bool                `json:"stream"`
 	Messages       []piCapturedMessage `json:"messages"`
@@ -573,7 +577,7 @@ func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
 		t.Fatalf("unexpected oMLX cache-off extension contents:\n%s", raw)
 	}
 
-	structuredExt, err := native.WritePiStructuredOutputExtension(scratch, json.RawMessage(`{"type":"object"}`))
+	structuredExt, err := native.WritePiStructuredOutputExtension(scratch, json.RawMessage(`{"type":"object"}`), 0)
 	if err != nil {
 		t.Fatalf("WritePiStructuredOutputExtension: %v", err)
 	}

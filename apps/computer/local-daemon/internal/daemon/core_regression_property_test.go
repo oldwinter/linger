@@ -1463,7 +1463,7 @@ func TestPropertyDrainReasonPreservationAndAckWait_4fc2b2e5b(t *testing.T) {
 				d.activeOperations[id] = &activeOperation{
 					identity: OperationIdentity{OperationID: id},
 					reason:   pre,
-					cancel:   func() { canceled.Store(true) },
+					cancel:   func(error) { canceled.Store(true) },
 				}
 				specs[i] = opSpec{id: id, pre: pre, canceled: canceled}
 			}
@@ -1546,7 +1546,7 @@ func TestPropertyDrainReasonPreservationAndAckWait_4fc2b2e5b(t *testing.T) {
 			}
 
 			// Simulate one active operation goroutine tracked by operationWG.
-			opCtx, opCancel := context.WithCancel(context.Background())
+			opCtx, opCancel := context.WithCancelCause(context.Background())
 			opFinished := atomic.Bool{}
 			d.activeOperations["op-worker"] = &activeOperation{
 				identity: OperationIdentity{OperationID: "op-worker"},
@@ -1658,7 +1658,7 @@ func TestPropertyStaleEpochGuardBeforeContextView_57696b25e(t *testing.T) {
 			d.activeMu.Lock()
 			d.activeOperations[id] = &activeOperation{
 				identity: OperationIdentity{OperationID: id, TenantID: "ten-other", ExecutionContextKey: "ctx-other"},
-				cancel:   func() {},
+				cancel:   func(error) {},
 			}
 			d.activeMu.Unlock()
 		}

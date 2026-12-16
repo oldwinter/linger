@@ -1,5 +1,9 @@
 import type { SpeechActivity } from "./voice-activity.js";
 
+/** Shared start thresholds for the live track and streaming local speech. */
+export const livePlaybackPrebufferMs = 200;
+export const livePlaybackMaxWaitMs = 180;
+
 /** Provider-independent events. Audio/turn boundaries may be locally observed. */
 export interface LiveAudioFrameMeta {
   /** Downsampled 16 kHz mono PCM already produced by the worker's resampler. */
@@ -36,13 +40,34 @@ export interface LiveFunctionCall {
   arguments: string;
 }
 
-export type LiveEvent =
-  | { type: "speech_started"; itemId: string }
+export type LiveTimeoutCode = "timeout_before_tool" | "timeout_after_tool";
+
+export type LiveEvent = LiveEventData & {
+  /** In-process cancellation of undelivered cascaded reply output. */
+  readonly replySignal?: AbortSignal;
+};
+
+type LiveEventData =
+  | {
+      type: "speech_started";
+      itemId: string;
+      source?: "shared_vad" | "recognized_input";
+    }
   | { type: "transcript_delta"; itemId: string; text: string }
-  | { type: "transcript_completed"; itemId: string; text: string }
+  | {
+      type: "transcript_completed";
+      itemId: string;
+      text: string;
+      /** Cascaded transcripts contain only the new words. Null starts a fresh turn. */
+      continuationOf?: string | null;
+    }
   | { type: "audio_started"; update: boolean }
   | { type: "audio_delta"; pcm: Int16Array }
-  | { type: "audio_done" }
+  | {
+      type: "audio_done";
+      /** Present on a synthesis cutoff. Only completed clauses of this audio round are safe to persist. */
+      completedText?: string;
+    }
   | {
       type: "text_delta";
       text: string;
@@ -67,13 +92,24 @@ export type LiveEvent =
   | {
       type: "response_finished";
       canceled: boolean;
+      /** Request a caption only if synthesis did not deliver the notice. */
+      timeoutCode?: LiveTimeoutCode;
       /** The update the response said, when it said one. */
       updateId?: string;
     }
   /** detail is the provider's own reason, bounded, for the log. */
   | { type: "provider_error"; code: string; detail: string };
 
+export interface LivePlaybackPosition {
+  readonly playing: boolean;
+  readonly playedMs: number;
+}
+
 export interface LiveSession {
+  /** Sample delivered audio without mutating the worker's ordered turn state. */
+  setPlaybackPositionReader?(
+    read: () => LivePlaybackPosition | undefined,
+  ): void;
   /** Await each append: a provider may pace buffered microphone frames. */
   appendAudio(
     frame: Int16Array,

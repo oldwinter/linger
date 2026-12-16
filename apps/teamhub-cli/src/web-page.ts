@@ -108,8 +108,8 @@ const droppedRoles = new Set([
   "dialog",
 ]);
 
-const unreadable = (message: string) =>
-  new CliError("page_unreadable", message);
+const unreadable = (message: string, details: Record<string, unknown> = {}) =>
+  new CliError("page_unreadable", message, details);
 
 const blockedTargetMessage =
   "This URL is blocked by outbound network policy (private, loopback, metadata, reserved, or credentialed targets are not allowed).";
@@ -222,6 +222,7 @@ async function resolvePublicHostIPs(
     if (error instanceof CliError) throw error;
     throw unreadable(
       "The page could not be reached from this computer. Check the URL, or try a provider backend with --backend (teamhub web list shows the ready ones).",
+      { reason: "unreachable" },
     );
   }
   if (addresses.length === 0) {
@@ -448,6 +449,7 @@ export async function openDirect(
     await response.body?.cancel().catch(() => undefined);
     throw unreadable(
       `The site answered HTTP ${response.status}. Try a provider backend with --backend (teamhub web list shows the ready ones).`,
+      { reason: "http_error", http_status: response.status },
     );
   }
   const contentType = (response.headers.get("content-type") ?? "")
@@ -465,6 +467,7 @@ export async function openDirect(
     await response.body?.cancel().catch(() => undefined);
     throw unreadable(
       `The page is ${mediaType}, not HTML or text. Try a provider backend with --backend; some read documents such as PDFs.`,
+      { reason: "unsupported_media_type", media_type: mediaType },
     );
   }
   const { bytes, cut } = await readPage(response);
@@ -478,6 +481,7 @@ export async function openDirect(
   if (!page.markdown)
     throw unreadable(
       "The page has no readable text; it may need JavaScript. Try a provider backend with --backend.",
+      { reason: "javascript_required" },
     );
   const characters = Array.from(page.markdown);
   return fenceDirectWebPage({
@@ -513,6 +517,7 @@ async function readPage(
   } catch {
     throw unreadable(
       "The page stopped loading before it finished. Run the command again, or try a provider backend with --backend.",
+      { reason: "load_interrupted" },
     );
   } finally {
     await reader.cancel().catch(() => undefined);

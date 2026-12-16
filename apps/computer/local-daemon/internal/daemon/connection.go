@@ -546,6 +546,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.localHealthTuning.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalHealthTuning))
 	d.localSpeechForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalSpeechForwardCompat))
 	d.prestartRuntimeStages.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePrestartRuntimeStages))
+	d.activityProgress.Store(slices.Contains(command.ServiceFeatures, serviceFeatureActivityProgress))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
 	d.modelInvokeFailureCode.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeFailureCode))
@@ -873,6 +874,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.modelInvokeDelta.Store(false)
 		d.sessionCompactUsage.Store(false)
 		d.prestartRuntimeStages.Store(false)
+		d.activityProgress.Store(false)
 		d.localModelLoadingStatus.Store(false)
 		d.browserPairing.Store(false)
 		d.localGatewayV1.Store(false)
@@ -1022,6 +1024,28 @@ func (d *Daemon) negotiatedPrestartStatus(event protocol.Event) protocol.Event {
 	return event
 }
 
+// negotiatedActivityProgress strips structured progress fields from activity
+// frames when replaying or delivering to an Agent Service without
+// serviceFeatureActivityProgress.
+func (d *Daemon) negotiatedActivityProgress(event protocol.Event) protocol.Event {
+	if d.activityProgress.Load() || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"progress"`)) {
+		return event
+	}
+	var body map[string]any
+	if json.Unmarshal(event.Payload, &body) != nil {
+		return event
+	}
+	kind, _ := body["type"].(string)
+	if (kind != "activity.started" && kind != "activity.updated") || body["progress"] == nil {
+		return event
+	}
+	delete(body, "progress")
+	if rewritten, err := json.Marshal(body); err == nil {
+		event.Payload = rewritten
+	}
+	return event
+}
+
 func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stream, operationIDs []string) error {
 	events, err := d.ledger.Replay(ctx, operationIDs)
 	if err != nil {
@@ -1037,6 +1061,7 @@ func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stre
 		event = downgradeUnsupportedUsageProviders(event, usageFeatures)
 		event = downgradeUnsupportedFailurePayload(event, failureFeatures)
 		event = d.negotiatedPrestartStatus(event)
+		event = d.negotiatedActivityProgress(event)
 		if err := stream.Send(ctx, event); err != nil {
 			return err
 		}
@@ -1274,6 +1299,7 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 	event = downgradeUnsupportedUsageProviders(event, d.usageProviderFeatures())
 	event = downgradeUnsupportedFailurePayload(event, d.failurePayloadFeatures())
 	event = d.negotiatedPrestartStatus(event)
+	event = d.negotiatedActivityProgress(event)
 	sendStartedAt := time.Now()
 	_ = d.operationStream.Send(ctx, event)
 	return connectionLockWait, time.Since(sendStartedAt)

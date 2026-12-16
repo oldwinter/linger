@@ -1831,7 +1831,7 @@ export class RunLoop {
   ): Promise<ActiveExecution> {
     const { runId, controller } = execution;
     if ((await this.#state.getLocalRun(runId))?.cancellationRequested) {
-      run.cancel();
+      run.cancel("user_stop");
       controller.abort(new LocalRunCancellationRequestedError());
     }
     if (
@@ -1877,7 +1877,11 @@ export class RunLoop {
     execution.intent.resolveActivation(active);
     const cancel = () => {
       try {
-        execution.run?.cancel();
+        execution.run?.cancel(
+          controller.signal.reason instanceof LocalRunCancellationRequestedError
+            ? "user_stop"
+            : undefined,
+        );
       } catch (error) {
         this.#logger.log("warn", "local_run.cancel_failed", {
           runId,

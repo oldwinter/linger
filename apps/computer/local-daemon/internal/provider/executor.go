@@ -48,6 +48,8 @@ type OperationSpec struct {
 	SupportsBackgroundWait bool
 	// SupportsPrestartRuntimeStages enables queued retry and compaction observations.
 	SupportsPrestartRuntimeStages bool
+	// SupportsActivityProgress enables structured progress metadata on activity events.
+	SupportsActivityProgress bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
 	TeamHubCLIBin                           string
@@ -78,6 +80,11 @@ type OperationSpec struct {
 	LocalVaultIDs                           []string
 	MCPReady                                func(context.Context) error
 	TrustedLocalMCPTools                    []string
+	// ColdCachePreviousContext applies only to a fresh retry requested by this Daemon.
+	ColdCachePreviousContext bool
+	// OnSessionStarted observes native turn starts and successful results, including
+	// session IDs assigned by the runtime. It may be called more than once.
+	OnSessionStarted func(sessionID string)
 	// LocalEvidence describes the target of a local browser or desktop
 	// call for the permission review.
 	LocalEvidence func(ctx context.Context, tool, input string) *permission.Evidence
@@ -694,6 +701,14 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			return nil, err
 		}
 		environment["LINGER_PI_SESSION_ROOT"] = filepath.Join(runtimeHome.Path, "sessions")
+		for k := range environment {
+			if strings.EqualFold(k, native.PiPrefillProgressEnvKey) {
+				delete(environment, k)
+			}
+		}
+		if (spec.OperationKind == "run.start" || spec.OperationKind == operationProviderPrepareKind) && spec.SupportsActivityProgress && native.IsPolyStrataLocalEngine(spec.LocalEngine) {
+			environment[native.PiPrefillProgressEnvKey] = "1"
+		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
 		antigravityHome, antigravityErr := localworkspace.PrepareAntigravityRuntimeHome(ctx, e.RuntimeHomeRoot, environment, localworkspace.RuntimeHomeIdentity{
@@ -890,6 +905,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		executionCtx, cancelExecution := context.WithCancel(ctx)
 		defer cancelExecution()
 		finish := func(result Result) {
+			if result.Status == "completed" && spec.OnSessionStarted != nil {
+				spec.OnSessionStarted(result.SessionID)
+			}
 			releaseGateway()
 			runSandboxCleanups()
 			logger.Info("runtime.readiness", append([]any{"kind", spec.OperationKind}, readiness.LogAttrs()...)...)
@@ -1014,7 +1032,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			exportCtx, cancelExport := context.WithTimeout(executionCtx, previousContextExportTimeout)
 			relPath, exported := exportPreviousContext(exportCtx, e.RuntimeHomeRoot, spec)
 			cancelExport()
-			if exported {
+			if spec.ColdCachePreviousContext {
+				prompt = injectColdCachePreviousContextHint(prompt, relPath)
+			} else if exported {
 				prompt = injectPreviousContextHint(prompt, relPath)
 			}
 		}
@@ -1074,6 +1094,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			canYield:                      spec.OperationKind == "run.start",
 			supportsBackgroundWait:        spec.SupportsBackgroundWait,
 			supportsPrestartRuntimeStages: spec.SupportsPrestartRuntimeStages,
+			supportsActivityProgress:      spec.SupportsActivityProgress,
 			requireRunStarted:             nativeRunStarted,
 		}
 		openActivities := make(map[string]bool)
@@ -1168,6 +1189,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 				if spec.OperationKind == "run.start" && message.Kind == native.EventStatus && message.Status == "running" && message.TurnID == "" {
 					continue
 				}
+				if spec.OnSessionStarted != nil && message.Kind == native.EventStatus && message.TurnID != "" {
+					spec.OnSessionStarted(message.SessionID)
+				}
 				if message.Kind == native.EventText && (message.Body != "" || message.Output != "") {
 					emittedResponseText = true
 				}
@@ -1204,11 +1228,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			finish(Result{Status: "failed", Error: "provider result channel closed without a result"})
 			return
 		}
+		// A stopped Pi turn can release its resources without exiting its process.
+		cleanupConfirmed := providerResult.ExitConfirmed || (providerResult.Parked && providerResult.Status == "cancelled")
 		if executionFailure != "" {
 			finish(Result{
 				Status:             "failed",
 				Error:              executionFailure,
-				CleanupConfirmed:   providerResult.ExitConfirmed,
+				CleanupConfirmed:   cleanupConfirmed,
 				CleanupUnconfirmed: providerResult.ExitUnconfirmed,
 			})
 			return
@@ -1237,7 +1263,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			FailureCode:        providerResult.FailureCode,
 			ModelRejected:      providerResult.ModelRejected,
 			OfferedModelsCount: providerResult.OfferedModelsCount,
-			CleanupConfirmed:   providerResult.ExitConfirmed,
+			CleanupConfirmed:   cleanupConfirmed,
 			CleanupUnconfirmed: providerResult.ExitUnconfirmed,
 			Status:             providerResult.Status,
 			Output:             providerResult.Output,
@@ -1249,7 +1275,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			NativeResume:       providerResult.NativeResume,
 			CompactionCount:    providerResult.CompactionCount,
 			TurnID:             providerResult.TurnID,
-			PreparedParked:     providerResult.Parked,
+			PreparedParked:     spec.OperationKind == operationProviderPrepareKind && providerResult.Parked,
 		}
 		applyCompletedOperationIdentityAndCooldown(e, spec, runtimeHomePath, pinned, &result)
 		appendV8HeapOOMDiagnosticHint(logger, environment, spec, &result)

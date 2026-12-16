@@ -312,6 +312,206 @@ it("registers the UTF-8 PowerShell override only on Windows", async () => {
   ]);
 });
 
+it.skipIf(process.platform === "win32")(
+  "routes Windows bash find commands to shell-text-hook with a find/path fast-path",
+  async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "linger-pi-win-find-hook-"));
+    try {
+      const hook = path.join(root, "daemon");
+      const logFile = path.join(root, "calls.jsonl");
+      const refusal =
+        "Searching / or /proc with find in Windows Git Bash traverses MSYS2 /proc/registry and can hang. Use find . or search an explicit workspace subdirectory.";
+      await writeFile(
+        hook,
+        `#!${process.execPath}
+const fs = require("node:fs");
+let input = "";
+process.stdin.on("data", (chunk) => (input += chunk));
+process.stdin.on("end", () => {
+  const payload = JSON.parse(input);
+  fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), payload }) + "\\n");
+  if (payload.tool_input.command.includes("$(pwd)/")) {
+    process.exit(0);
+  }
+  process.stderr.write(${JSON.stringify(refusal)} + "\\n");
+  process.exit(2);
+});
+`,
+        { mode: 0o700 },
+      );
+
+      const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+      const { refuseRewrittenShellText } = (await import(entry)) as {
+        refuseRewrittenShellText: (
+          event: { toolName: string; input?: { command?: string } },
+          hook?: string,
+          options?: { platform?: string },
+        ) => Promise<{ block: boolean; reason: string } | undefined>;
+      };
+
+      const bash = (command: string) => ({
+        toolName: "bash",
+        input: { command },
+      });
+
+      // Unrelated commands and find without path separators skip the hook on Windows.
+      for (const skipped of [
+        "ls -la /",
+        "echo hello",
+        'find . -name "*.ts"',
+        "myfind /",
+      ]) {
+        expect(
+          await refuseRewrittenShellText(bash(skipped), hook, {
+            platform: "win32",
+          }),
+        ).toBeUndefined();
+      }
+
+      // Non-Windows platforms skip the Windows root-find hook fast-path.
+      for (const platform of ["darwin", "linux"]) {
+        expect(
+          await refuseRewrittenShellText(
+            bash('find / -name "CHANGELOG*"'),
+            hook,
+            { platform },
+          ),
+        ).toBeUndefined();
+      }
+
+      // Windows find invocations with path separators invoke shell-text-hook.
+      const blockedCmds = [
+        'find / -name "CHANGELOG*"',
+        String.raw`"C:\Program Files\Git\usr\bin\find.exe" -L / -maxdepth 6`,
+        "env -u FOO find /.",
+      ];
+      for (const command of blockedCmds) {
+        expect(
+          await refuseRewrittenShellText(bash(command), hook, {
+            platform: "win32",
+          }),
+        ).toEqual({ block: true, reason: refusal });
+      }
+
+      // Valid workspace command-substitution suffix passes when hook exits 0.
+      const allowedCmd = "find $(pwd)/ -maxdepth 2";
+      expect(
+        await refuseRewrittenShellText(bash(allowedCmd), hook, {
+          platform: "win32",
+        }),
+      ).toBeUndefined();
+
+      const recorded = (await readFile(logFile, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(recorded).toEqual(
+        [...blockedCmds, allowedCmd].map((command) => ({
+          argv: ["shell-text-hook"],
+          payload: { tool_name: "bash", tool_input: { command } },
+        })),
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "refuses Windows root find in pi.on('tool_call') before reviewToolCall and enablePipefail",
+  async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "linger-pi-win-find-order-"),
+    );
+    try {
+      const hook = path.join(root, "daemon.mjs");
+      const recorded = path.join(root, "commands.jsonl");
+      const refusal =
+        "Searching / or /proc with find in Windows Git Bash traverses MSYS2 /proc/registry and can hang. Use find . or search an explicit workspace subdirectory.";
+      const blockedCmd = "find -L / -iname CHANGELOG*";
+      const allowedCmd = "find $(pwd)/ -maxdepth 2";
+      await writeFile(
+        hook,
+        `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+let input = "";
+process.stdin.on("data", (chunk) => (input += chunk));
+process.stdin.on("end", () => {
+  const { tool_input } = JSON.parse(input);
+  appendFileSync(${JSON.stringify(recorded)}, JSON.stringify(tool_input.command) + "\\n");
+  if (process.argv[2] !== "shell-text-hook" || tool_input.command !== ${JSON.stringify(blockedCmd)}) {
+    process.exit(0);
+  }
+  process.stderr.write(${JSON.stringify(refusal)} + "\\n");
+  process.exit(2);
+});
+`,
+        { mode: 0o700 },
+      );
+
+      const result = await run(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+      import assert from "node:assert/strict";
+      import managedExtension, { PIPEFAIL_PREFIX } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
+      let toolCall;
+      await managedExtension(
+        {
+          on: (event, handler) => {
+            if (event === "tool_call") toolCall = handler;
+          },
+        },
+        { platform: "win32" },
+      );
+      let uiCalls = 0;
+      const ui = {
+        input: async () => {
+          uiCalls += 1;
+          return JSON.stringify({ allow: true });
+        },
+      };
+
+      const blockedEvent = { toolName: "bash", input: { command: ${JSON.stringify(blockedCmd)} } };
+      const blocked = await toolCall(blockedEvent, { ui });
+      assert.deepEqual(blocked, { block: true, reason: ${JSON.stringify(refusal)} });
+      assert.equal(uiCalls, 0);
+      assert.equal(blockedEvent.input.command, ${JSON.stringify(blockedCmd)});
+
+      const allowedEvent = { toolName: "bash", input: { command: ${JSON.stringify(allowedCmd)} } };
+      const allowed = await toolCall(allowedEvent, { ui });
+      assert.equal(allowed, undefined);
+      assert.equal(uiCalls, 1);
+      assert.equal(allowedEvent.input.command, PIPEFAIL_PREFIX + ${JSON.stringify(allowedCmd)});
+      console.log("windows root find pre-review order verified");
+    `,
+        ],
+        {
+          timeout: 20_000,
+          env: {
+            ...process.env,
+            LINGER_PI_SHELL_TEXT_HOOK: hook,
+          },
+        },
+      );
+      expect(result.stdout).toContain(
+        "windows root find pre-review order verified",
+      );
+      const seen = (await readFile(recorded, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(seen).toEqual([blockedCmd, allowedCmd]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
 it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCONV", async () => {
   const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
   const {
@@ -342,6 +542,7 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
             options: {
               onData: (data: Buffer) => void;
               env?: Record<string, string>;
+              timeout?: number;
             },
           ) => Promise<{ exitCode: number }>;
         };
@@ -380,16 +581,23 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
     cwd: string;
     opts?: Record<string, unknown>;
   }> = [];
+  const metadata = {
+    name: "bash",
+    label: "Bash",
+    description: "Run a shell command",
+    parameters: { type: "object" },
+  };
   const stubOk = registerWindowsBashTool(fakePi, {
     platform: "win32",
     cwd: "C:\\workspace",
     shellPath: "  C:\\Linger\\resources\\runtime\\git-bash\\bin\\bash.exe  ",
     createToolDefinition: (cwd, opts) => {
       capturedCalls.push({ cwd, opts });
-      return { name: "bash", stub: true };
+      return metadata;
     },
   });
   expect(stubOk).toBe(true);
+  expect(registered[0]).toMatchObject(metadata);
   expect(capturedCalls).toHaveLength(1);
   expect(capturedCalls[0]?.cwd).toBe("C:\\workspace");
   expect(capturedCalls[0]?.opts?.shellPath).toBe(
@@ -442,14 +650,15 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
     command: string;
     cwd: string;
     env?: Record<string, string>;
+    timeout?: number;
   }> = [];
   const ok = registerWindowsBashTool(fakePi, {
     platform: "win32",
     cwd: "C:\\workspace",
     shellPath: envBashPath,
     operations: {
-      exec: async (command, cwd, { onData, env }) => {
-        executed.push({ command, cwd, env });
+      exec: async (command, cwd, { onData, env, timeout }) => {
+        executed.push({ command, cwd, env, timeout });
         onData(Buffer.from("ok\n", "utf8"));
         return { exitCode: 0 };
       },
@@ -461,7 +670,7 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
   expect(tool?.name).toBe("bash");
   const execute = tool?.execute as (
     toolCallId: string,
-    params: { command: string },
+    params: { command: string; timeout?: number | null },
   ) => Promise<unknown>;
   await execute("call_1", {
     command: 'teamhub message send --content "/plan"',
@@ -477,6 +686,11 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
     LC_ALL: WINDOWS_BASH_ENV.LC_ALL,
   });
   expect(executed[0]?.env?.LANG).toContain("UTF-8");
+
+  for (const timeout of [undefined, null, 240.5]) {
+    await execute("scoped-search", { command: "find .", timeout });
+  }
+  expect(executed.map((call) => call.timeout)).toEqual([120, 120, 120, 240.5]);
 });
 
 it("synchronizes managed MCP servers dynamically and reports structured verdicts", async () => {
@@ -2634,6 +2848,20 @@ it("injects strata_pin and Bifrost passthrough headers during prefix warm-up", a
       assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: true, resident: "ram", persist: true })), /Unsupported strata_pin field/);
       assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "../bad", prefill_only: true })), /Invalid strata_pin\\.name/);
       assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: "yes" })), /Invalid strata_pin\\.prefill_only/);
+      assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: true, resident: "spill" })), /Invalid strata_pin\\.resident/);
+
+      const parsedDisk = mod.parseStrataPinConfig(JSON.stringify({
+        name: "linger-meta-xhigh",
+        prefill_only: true,
+        resident: "disk",
+        anchor: "<!-- LINGER_STATIC_PREFIX_END -->",
+      }));
+      assert.deepEqual(parsedDisk, {
+        name: "linger-meta-xhigh",
+        prefill_only: true,
+        resident: "disk",
+        anchor: "<!-- LINGER_STATIC_PREFIX_END -->",
+      });
 
       const parsed = mod.parseStrataPinConfig(JSON.stringify({
         name: "meta",
@@ -9626,3 +9854,585 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
     });
   }
 }, 60_000);
+
+it("parses and forwards opt-in PolyStrata prefill progress without breaking OpenAI SSE streaming", async () => {
+  const result = await run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      import assert from "node:assert/strict";
+      import {
+        PROVIDER_REQUEST_STATUS_KEY,
+        PREFILL_PROGRESS_STATUS_KEY,
+        parseStrataProgressEvent,
+        registerPrefillProgressTelemetry,
+        registerProviderRequestTelemetry,
+      } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
+
+      assert.deepEqual(
+        parseStrataProgressEvent({ strata_progress: { stage: "queued" } }),
+        { stage: "queued" },
+      );
+      assert.deepEqual(
+        parseStrataProgressEvent({
+          strata_progress: {
+            stage: "prefilling",
+            prefill_done: 450,
+            prefill_total: 1000,
+            cached_tokens: 100,
+            percent: 45,
+          },
+        }),
+        {
+          stage: "prefilling",
+          prefillDone: 450,
+          prefillTotal: 1000,
+          cachedTokens: 100,
+          percent: 45,
+        },
+      );
+      assert.equal(
+        parseStrataProgressEvent({
+          strata_progress: {
+            stage: "prefilling",
+            prefill_done: 1000,
+            prefill_total: 1000,
+            percent: 100,
+          },
+        })?.percent,
+        99,
+      );
+      // Oversized counters beyond JS safe integer ceiling fall back to unquantified prefill.
+      assert.deepEqual(
+        parseStrataProgressEvent({
+          strata_progress: {
+            stage: "prefilling",
+            prefill_done: 5,
+            prefill_total: 1e16,
+          },
+        }),
+        {
+          stage: "prefilling",
+          prefillDone: 0,
+          prefillTotal: 0,
+          cachedTokens: 0,
+        },
+      );
+      assert.equal(parseStrataProgressEvent({ choices: [] }), undefined);
+      assert.equal(
+        parseStrataProgressEvent({ strata_progress: { stage: "unknown" } }),
+        undefined,
+      );
+
+      const handlers = new Map();
+      const pi = {
+        on(name, fn) {
+          const list = handlers.get(name) ?? [];
+          list.push(fn);
+          handlers.set(name, list);
+        },
+      };
+      let now = 1000;
+      registerProviderRequestTelemetry(pi);
+      registerPrefillProgressTelemetry(pi, { enabled: true, now: () => now });
+      const emit = (name, event, ctx) => {
+        for (const fn of handlers.get(name) ?? []) fn(event, ctx);
+      };
+      const statuses = [];
+      const localCtx = {
+        model: {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          id: "qwen-test",
+          baseUrl: "http://127.0.0.1:18080/v1",
+        },
+        ui: {
+          setStatus(key, text) {
+            statuses.push({ key, text: JSON.parse(text) });
+          },
+        },
+      };
+      const loopbackAltCtx = {
+        model: {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          id: "qwen-test",
+          baseUrl: "http://127.0.0.2:18080/v1",
+        },
+        ui: localCtx.ui,
+      };
+      const byokCtx = {
+        model: {
+          provider: "localmodels-byok",
+          api: "openai-completions",
+          id: "gpt-4o",
+          baseUrl: "http://127.0.0.1:18080/v1",
+        },
+        ui: localCtx.ui,
+      };
+      const remoteCtx = {
+        model: {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          id: "qwen-test",
+          baseUrl: "https://outside.invalid/v1",
+          headers: { "x-strata-progress": "1" },
+        },
+        ui: localCtx.ui,
+      };
+      const responsesApiCtx = {
+        model: {
+          provider: "localmodels-lib-qwen",
+          api: "openai-responses",
+          id: "qwen-test",
+          baseUrl: "http://127.0.0.1:18080/v1",
+          headers: { "X-Strata-Progress": "1" },
+        },
+        ui: localCtx.ui,
+      };
+      const strataRemoteCtx = {
+        model: {
+          provider: "strata-remote",
+          api: "openai-completions",
+          id: "qwen-test",
+        },
+        ui: localCtx.ui,
+      };
+
+      // Ignored before before_provider_request
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: { strata_progress: { stage: "queued" } },
+        },
+        localCtx,
+      );
+      assert.equal(statuses.length, 0);
+
+      // Pre-turn compaction on a fresh session (before any agent_start/turn_start)
+      // must NOT inject X-Strata-Progress or emit foreground request/prefill telemetry.
+      emit("session_start", {}, localCtx);
+      emit("session_before_compact", {}, localCtx);
+      const preCompactHeaders = { "X-Strata-Progress": "1" };
+      emit("before_provider_headers", { headers: preCompactHeaders }, localCtx);
+      assert.equal(preCompactHeaders["X-Strata-Progress"], null);
+      emit("before_provider_request", { payload: { max_tokens: 4096 } }, localCtx);
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: { strata_progress: { stage: "prefilling", prefill_done: 100, prefill_total: 1000, percent: 10 } },
+        },
+        localCtx,
+      );
+      assert.equal(statuses.length, 0);
+      emit("session_compact_failed", {}, localCtx);
+
+      // Manual compaction before any turn followed by session_compact also stays isolated.
+      emit("session_before_compact", {}, localCtx);
+      const manualCompactHeaders = {};
+      emit("before_provider_headers", { headers: manualCompactHeaders }, localCtx);
+      assert.equal(manualCompactHeaders["X-Strata-Progress"], undefined);
+      emit("before_provider_request", { payload: { max_tokens: 2048 } }, localCtx);
+      assert.equal(statuses.length, 0);
+      emit("session_compact", {}, localCtx);
+
+      // Header scoping: eligible loopback sets X-Strata-Progress: 1; ineligible strips case-insensitively.
+      emit("agent_start", {}, localCtx);
+      emit("turn_start", {}, localCtx);
+      const remoteHeaders = { "x-strata-progress": "1" };
+      emit("before_provider_headers", { headers: remoteHeaders }, remoteCtx);
+      assert.equal(remoteHeaders["x-strata-progress"], null);
+      assert.equal(remoteHeaders["X-Strata-Progress"], undefined);
+
+      emit("turn_start", {}, responsesApiCtx);
+      const responsesHeaders = { "X-Strata-Progress": "1" };
+      emit("before_provider_headers", { headers: responsesHeaders }, responsesApiCtx);
+      assert.equal(responsesHeaders["X-Strata-Progress"], null);
+
+      emit("turn_start", {}, loopbackAltCtx);
+      const altLoopbackHeaders = {};
+      emit("before_provider_headers", { headers: altLoopbackHeaders }, loopbackAltCtx);
+      assert.equal(altLoopbackHeaders["X-Strata-Progress"], "1");
+
+      // Foreground request + CacheWarmer interleaving test.
+      emit("turn_start", {}, localCtx);
+      const fgHeaders = {};
+      emit("before_provider_headers", { headers: fgHeaders }, localCtx);
+      assert.equal(fgHeaders["X-Strata-Progress"], "1");
+      emit("before_provider_request", { payload: { max_tokens: 8192 } }, localCtx);
+      // message_start & message_update type="start" must NOT suppress progress.
+      emit("message_start", { message: { role: "assistant" } }, localCtx);
+      emit("message_update", { assistantMessageEvent: { type: "start" } }, localCtx);
+
+      // BYOK, remote URL, openai-responses, and strata-remote without URL are rejected.
+      for (const [ev, ctx] of [
+        [{ provider: "localmodels-byok", api: "openai-completions", model: "gpt-4o" }, byokCtx],
+        [{ provider: "localmodels-lib-qwen", api: "openai-completions", model: "qwen-test" }, remoteCtx],
+        [{ provider: "localmodels-lib-qwen", api: "openai-responses", model: "qwen-test" }, responsesApiCtx],
+        [{ provider: "strata-remote", api: "openai-completions", model: "qwen-test" }, strataRemoteCtx],
+      ]) {
+        emit(
+          "provider_stream_event",
+          { ...ev, data: { strata_progress: { stage: "queued" } } },
+          ctx,
+        );
+      }
+      assert.equal(statuses.length, 1);
+      assert.equal(statuses[0].key, PROVIDER_REQUEST_STATUS_KEY);
+      assert.equal(statuses[0].text.requestMaxTokens, 8192);
+
+      // Managed local loopback emits queued -> prefilling with throttling and monotonicity.
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: { strata_progress: { stage: "queued" } },
+        },
+        localCtx,
+      );
+      now += 50;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 200,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 20,
+            },
+          },
+        },
+        localCtx,
+      );
+      // Sub-threshold delta within 400ms is throttled.
+      now += 100;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 220,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 22,
+            },
+          },
+        },
+        localCtx,
+      );
+      // >=5% delta passes immediately.
+      now += 50;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 550,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 55,
+            },
+          },
+        },
+        localCtx,
+      );
+
+      // Interleaved CacheWarmer background request BEFORE first output must NOT
+      // inject X-Strata-Progress, emit linger.provider_request, or reset progress.
+      const warmHeaders = { "X-Strata-Progress": "1" };
+      emit("before_provider_headers", { headers: warmHeaders }, localCtx);
+      assert.equal(warmHeaders["X-Strata-Progress"], null);
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx);
+      now += 500;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 50,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 5,
+            },
+          },
+        },
+        localCtx,
+      );
+
+      // First real output delta suppresses any further progress AND background
+      // CacheWarmer after first output must NOT reopen provider_request waiting.
+      emit("message_update", { assistantMessageEvent: { type: "thinking_start" } }, localCtx);
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx);
+      now += 1000;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 900,
+              prefill_total: 1000,
+              percent: 90,
+            },
+          },
+        },
+        localCtx,
+      );
+
+      const prefillStatuses = statuses.filter((s) => s.key === PREFILL_PROGRESS_STATUS_KEY);
+      const reqStatuses = statuses.filter((s) => s.key === PROVIDER_REQUEST_STATUS_KEY);
+      assert.equal(reqStatuses.length, 1);
+      assert.equal(prefillStatuses.length, 3);
+      assert.deepEqual(prefillStatuses[0].text, { stage: "queued" });
+      assert.equal(prefillStatuses[1].text.percent, 20);
+      assert.equal(prefillStatuses[2].text.percent, 55);
+
+      // CacheWarmer firing during tool execution (after assistant message_end
+      // and before turn_end) must NOT inject X-Strata-Progress or emit a bogus
+      // linger.provider_request wait.
+      emit("message_end", { message: { role: "assistant" } }, localCtx);
+      emit("cache_warming_decision", { action: "warm" }, localCtx);
+      const midToolWarmHeaders = { "X-Strata-Progress": "1" };
+      emit("before_provider_headers", { headers: midToolWarmHeaders }, localCtx);
+      assert.equal(midToolWarmHeaders["X-Strata-Progress"], null);
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx);
+      // Even a second refresh without cache_warming_decision before turn_end stays blocked.
+      const midToolWarmHeaders2 = {};
+      emit("before_provider_headers", { headers: midToolWarmHeaders2 }, localCtx);
+      assert.equal(midToolWarmHeaders2["X-Strata-Progress"], undefined);
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx);
+      assert.equal(
+        statuses.filter((s) => s.key === PROVIDER_REQUEST_STATUS_KEY).length,
+        1,
+      );
+
+      // The next turn_start reopens the foreground window cleanly.
+      emit("turn_end", {}, localCtx);
+      emit("turn_start", {}, localCtx);
+      const nextTurnHeaders = {};
+      emit("before_provider_headers", { headers: nextTurnHeaders }, localCtx);
+      assert.equal(nextTurnHeaders["X-Strata-Progress"], "1");
+      emit("before_provider_request", { payload: { max_tokens: 4096 } }, localCtx);
+      assert.equal(
+        statuses.filter((s) => s.key === PROVIDER_REQUEST_STATUS_KEY).length,
+        2,
+      );
+      console.log("prefill telemetry unit passed");
+    `,
+    ],
+    { timeout: 20_000 },
+  );
+  expect(result.stdout).toContain("prefill telemetry unit passed");
+
+  // Live loopback SSE test with real Pi ModelRuntime / OpenAI SDK streaming parser,
+  // verifying request-boundary before_provider_headers opt-in & stale-header stripping.
+  const seenHeaders: Array<string | undefined> = [];
+  const server: Server = createServer((req, res) => {
+    seenHeaders.push(
+      typeof req.headers["x-strata-progress"] === "string"
+        ? req.headers["x-strata-progress"]
+        : undefined,
+    );
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+    });
+    res.write(
+      `event: strata_progress\ndata: ${JSON.stringify({
+        strata_progress: { stage: "queued" },
+      })}\n\n`,
+    );
+    res.write(
+      `event: strata_progress\ndata: ${JSON.stringify({
+        strata_progress: {
+          stage: "prefilling",
+          prefill_done: 600,
+          prefill_total: 1000,
+          cached_tokens: 100,
+          percent: 60,
+        },
+      })}\n\n`,
+    );
+    res.write(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: 1700000000,
+        model: "qwen-test",
+        choices: [
+          {
+            index: 0,
+            delta: { role: "assistant", content: "" },
+            finish_reason: null,
+          },
+        ],
+      })}\n\n`,
+    );
+    res.write(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: 1700000000,
+        model: "qwen-test",
+        choices: [
+          { index: 0, delta: { content: "Ready" }, finish_reason: null },
+        ],
+      })}\n\n`,
+    );
+    res.write(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: 1700000000,
+        model: "qwen-test",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      })}\n\n`,
+    );
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const tmpRoot = await mkdtemp(path.join(tmpdir(), "linger-pi-strata-sse-"));
+  try {
+    const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+    const { registerPrefillProgressTelemetry } = (await import(entry)) as {
+      registerPrefillProgressTelemetry: (
+        pi: unknown,
+        options?: { enabled?: boolean },
+      ) => boolean;
+    };
+    const makeHeaderTransform = (enabled: boolean, modelObj: unknown) => {
+      const hooks = new Map<string, Array<(e: unknown, c: unknown) => void>>();
+      const fakePi = {
+        on(name: string, fn: (e: unknown, c: unknown) => void) {
+          const list = hooks.get(name) ?? [];
+          list.push(fn);
+          hooks.set(name, list);
+        },
+      };
+      registerPrefillProgressTelemetry(fakePi, { enabled });
+      return (headers: Record<string, string | null>) => {
+        for (const fn of hooks.get("before_provider_headers") ?? []) {
+          fn({ type: "before_provider_headers", headers }, { model: modelObj });
+        }
+        return headers;
+      };
+    };
+
+    const runtime = await ModelRuntime.create({
+      modelsPath: null,
+      authPath: path.join(tmpRoot, "auth.json"),
+      allowModelNetwork: false,
+    });
+    const modelRegistry = new ModelRegistry(runtime);
+    modelRegistry.registerProvider("localmodels-lib-qwen", {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: "local",
+      api: "openai-completions",
+      headers: { Connection: "close" },
+      models: [
+        {
+          id: "qwen-test",
+          name: "Qwen Test",
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32768,
+          maxTokens: 1024,
+        },
+      ],
+    });
+    const model = modelRegistry.find("localmodels-lib-qwen", "qwen-test")!;
+    expect(model).toBeTruthy();
+    const observedStreamEvents: unknown[] = [];
+    const stream = runtime.streamSimple(
+      model,
+      {
+        messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+      },
+      {
+        apiKey: "local",
+        transformHeaders: makeHeaderTransform(true, model),
+        onProviderStreamEvent: (chunk) => {
+          observedStreamEvents.push(chunk);
+        },
+      },
+    );
+    const finalMessage = await stream.result();
+    expect(seenHeaders[0]).toBe("1");
+    expect(observedStreamEvents).toEqual(
+      expect.arrayContaining([
+        { strata_progress: { stage: "queued" } },
+        {
+          strata_progress: {
+            stage: "prefilling",
+            prefill_done: 600,
+            prefill_total: 1000,
+            cached_tokens: 100,
+            percent: 60,
+          },
+        },
+      ]),
+    );
+    expect(finalMessage.stopReason).toBe("stop");
+    expect(
+      finalMessage.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join(""),
+    ).toBe("Ready");
+
+    // Disabled / pin run strips any stale model-level x-strata-progress header on the wire.
+    const staleModel = {
+      ...model,
+      headers: { ...(model.headers ?? {}), "x-strata-progress": "1" },
+    };
+    const disabledStream = runtime.streamSimple(
+      staleModel,
+      {
+        messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+      },
+      {
+        apiKey: "local",
+        transformHeaders: makeHeaderTransform(false, staleModel),
+      },
+    );
+    await disabledStream.result();
+    expect(seenHeaders[1]).toBeUndefined();
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+}, 30_000);

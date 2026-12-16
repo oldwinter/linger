@@ -244,11 +244,29 @@ func collectAntigravityProtectedPaths(workspaceDir, hookDir, realRuntimeHome str
 
 func canonicalAntigravityPath(path string) string {
 	clean := filepath.Clean(path)
-	resolved, err := filepath.EvalSymlinks(clean)
-	if err == nil && resolved != "" {
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
 		return filepath.Clean(resolved)
 	}
-	return clean
+	// Resolve the deepest existing ancestor so ephemeral paths deleted during
+	// cleanup still canonicalize platform symlink prefixes (e.g. /var -> /private/var).
+	cursor := clean
+	var tail []string
+	for {
+		parent := filepath.Dir(cursor)
+		if parent == cursor {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cursor))
+		cursor = parent
+		if resolved, err := filepath.EvalSymlinks(cursor); err == nil && resolved != "" {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
 }
 
 func antigravityPathContains(parent, child string) bool {

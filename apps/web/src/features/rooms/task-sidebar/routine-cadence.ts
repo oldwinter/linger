@@ -941,7 +941,11 @@ export function draftFromRoutine(
     kind,
     time: kind === "once" && runAt ? runAt.slice(11, 16) : `${hour}:${minute}`,
     weekdays,
-    timezone: routine.cadence.timezone || browserTimeZone(),
+    timezone:
+      !routine.cadence.timezone ||
+      /^local(time)?$/i.test(routine.cadence.timezone.trim())
+        ? browserTimeZone()
+        : routine.cadence.timezone,
     intervalHours,
     intervalMinutes,
     runAt,

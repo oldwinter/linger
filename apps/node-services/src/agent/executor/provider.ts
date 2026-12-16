@@ -293,6 +293,13 @@ export interface RunActivityContentBlock {
   label?: string;
 }
 
+export interface RunActivityProgress {
+  done?: number;
+  total?: number;
+  cached?: number;
+  percent?: number;
+}
+
 export type RunEvent =
   | { type: "run.started" }
   | {
@@ -312,11 +319,13 @@ export type RunEvent =
       kind: RunActivityKind;
       title: string;
       content?: readonly RunActivityContentBlock[];
+      progress?: RunActivityProgress;
     }
   | {
       type: "activity.updated";
       activityId: string;
       detail: string;
+      progress?: RunActivityProgress;
     }
   | {
       type: "activity.finished";
@@ -463,7 +472,7 @@ export interface AgentRun {
   /** Unix ms the Computer handed the turn to the model; absent when unreported. */
   readonly dispatchedAtUnixMs?: number;
   wait(): Promise<RunResult>;
-  cancel(): void;
+  cancel(reason?: "user_stop"): void;
 }
 
 export interface ProviderSessionOptions extends SessionSpec {
