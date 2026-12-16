@@ -724,36 +724,8 @@ var connectedChannelMatchers = []channelMatcher{
 func detectConnectedChannel(text string, dailyRuns int, sources ConnectedSources) *Suggestion {
 	lower := strings.ToLower(text)
 
-	// 1. Check active connected IM channel bindings (for example WeChat / Telegram).
-	for _, ch := range sources.IMChannels {
-		if !ch.IsConnected() {
-			continue
-		}
-		provider := strings.ToLower(strings.TrimSpace(ch.Provider))
-		if provider == "" {
-			continue
-		}
-		if matchesIMChannelToken(lower, provider) {
-			label := displayChannelProvider(provider)
-			return &Suggestion{
-				ReasonCode:              ReasonConnectedChannelPoller,
-				SourceKind:              SourceKindChannel,
-				SourceLabel:             label,
-				MatchedTarget:           provider,
-				WaitEventSource:         "channel",
-				WaitEventKey:            provider,
-				WaitEventKinds:          []string{"message"},
-				EstimatedDailyRunsSaved: dailyRuns,
-				RecommendedEventRule: RuleDescriptor{
-					Source:  "channel",
-					Event:   "message",
-					Subject: provider,
-				},
-			}
-		}
-	}
-
-	// 2. Check active connected external apps (Slack, Gmail, Outlook, Feishu Mail, Calendar).
+	// IM bindings support source health checks, but only connected apps
+	// below can route channel events to persistent listeners.
 	activeProviders := make(map[string]ConnectedExternalApp, len(sources.ExternalApps))
 	for _, app := range sources.ExternalApps {
 		if app.IsActive() {
@@ -797,40 +769,13 @@ func detectConnectedChannel(text string, dailyRuns int, sources ConnectedSources
 				WaitEventKinds:          append([]string(nil), matcher.kinds...),
 				EstimatedDailyRunsSaved: dailyRuns,
 				RecommendedEventRule: RuleDescriptor{
-					Source:  matcher.ruleSource,
-					Event:   matcher.ruleEvent,
-					Subject: matcher.provider,
+					Source: matcher.ruleSource,
+					Event:  matcher.ruleEvent,
 				},
 			}
 		}
 	}
 	return nil
-}
-
-func matchesIMChannelToken(lowerText, provider string) bool {
-	if containsWordToken(lowerText, provider) {
-		return true
-	}
-	if provider == "wechat" && (containsWordToken(lowerText, "weixin") || strings.Contains(lowerText, "im_channel")) {
-		return true
-	}
-	return false
-}
-
-func displayChannelProvider(provider string) string {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "wechat":
-		return "WeChat"
-	case "telegram":
-		return "Telegram"
-	case "discord":
-		return "Discord"
-	default:
-		if provider == "" {
-			return "Channel"
-		}
-		return strings.ToUpper(provider[:1]) + provider[1:]
-	}
 }
 
 func containsWordToken(lowerText, token string) bool {

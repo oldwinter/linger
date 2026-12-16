@@ -152,17 +152,19 @@ func TestAnalyzeConnectedExternalChannelAndApps(t *testing.T) {
 		t.Fatalf("expected nil suggestion for expired Gmail connection, got %+v", got)
 	}
 
-	// Active WeChat channel triggers connected channel suggestion.
-	wechatRoutine := RoutineSnapshot{
-		ID:          "rt_wx",
-		Name:        "WeChat check",
-		Instruction: "Poll new WeChat messages every 10 minutes",
-		Cadence:     CadenceSnapshot{Kind: "every_n_minutes", Timezone: "UTC", IntervalMinutes: intPtr(10)},
-		Enabled:     true,
+	if rule := gotSlack.RecommendedEventRule; rule.Source != "slack" || rule.Event != "mention" || rule.Subject != "" {
+		t.Fatalf("unexpected Slack listener rule: %+v", rule)
 	}
-	gotWechat := Analyze(wechatRoutine, sources)
-	if gotWechat == nil || gotWechat.WaitEventSource != "channel" || gotWechat.WaitEventKey != "wechat" {
-		t.Fatalf("expected wechat channel suggestion, got %+v", gotWechat)
+	for _, provider := range []string{"wechat", "telegram", "discord", "feishu"} {
+		sources.IMChannels[0].Provider = provider
+		routine := RoutineSnapshot{
+			Name: provider, Instruction: "Poll new " + provider + " messages every 10 minutes",
+			Cadence: CadenceSnapshot{Kind: "every_n_minutes", Timezone: "UTC", IntervalMinutes: intPtr(10)},
+			Enabled: true,
+		}
+		if got := Analyze(routine, sources); got != nil {
+			t.Errorf("unsupported %s listener suggested: %+v", provider, got)
+		}
 	}
 }
 

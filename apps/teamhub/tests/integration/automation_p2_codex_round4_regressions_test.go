@@ -260,6 +260,12 @@ func TestAutomationP2Round4WebhookSubscriptionAndDirectRoomForShareLockRace(t *t
 		t.Fatalf("R4-P1-1 VIOLATION: orphan task_subscription_deliveries=%d written after endpoint delete", deliveries)
 	}
 
+	// Retire the A1 account before seeding A2. Deleting the endpoint
+	// alone leaves two active accounts and requires manual provisioning.
+	if _, err := extSvc.Disconnect(ctx, aliceAccountID, connDet, 1); err != nil {
+		t.Fatal(err)
+	}
+
 	// --- Part A2: Concurrent -race loop racing subscription routing vs OAuth Disconnect ---
 	for iter := 0; iter < 5; iter++ {
 		tag := suffix + "_" + strconv.Itoa(iter)

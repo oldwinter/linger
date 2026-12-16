@@ -30,10 +30,23 @@ func TestValidatePublicWebhookOrigin(t *testing.T) {
 		"https://172.16.0.9",
 		"https://linger.local",
 		"ftp://example.com",
+		"https://100.64.0.1", "https://100.127.255.254", "https://0.0.0.1", "https://0.0.0.0",
+		"https://192.0.0.1", "https://192.0.2.1", "https://198.18.0.1", "https://198.19.255.255",
+		"https://198.51.100.1", "https://203.0.113.1", "https://240.0.0.1", "https://255.255.255.255",
+		"https://127.0.0.1", "https://10.0.0.1", "https://169.254.169.254", "https://224.0.0.1",
+		"https://[::]", "https://[fc00::1]", "https://[fe80::1]", "https://[ff02::1]", "https://[2001:db8::1]",
+		"https://[::ffff:100.64.0.1]", "https://[::ffff:0.0.0.1]", "https://[::ffff:192.0.2.1]",
+		"https://127.1", "https://100.64.0.1.", "https://localhost.",
 	}
 	for _, raw := range rejected {
 		if _, err := validatePublicWebhookOrigin(raw, false); err == nil {
 			t.Errorf("validatePublicWebhookOrigin(%q) = nil, want error", raw)
+		}
+	}
+
+	for _, raw := range []string{"https://8.8.8.8", "https://[2606:4700:4700::1111]", "https://[::ffff:8.8.8.8]"} {
+		if got, err := validatePublicWebhookOrigin(raw, false); err != nil || got != raw {
+			t.Errorf("public origin %q = %q, %v", raw, got, err)
 		}
 	}
 

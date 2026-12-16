@@ -117,6 +117,14 @@ export interface ParsedRRuleResult {
 const MAX_RRULE_LEN = 512;
 const MAX_RRULE_INTERVAL = 1000;
 const MAX_RRULE_COUNT = 100_000;
+// Mirror RRuleSchedule.validSpan. YEARLY is encoded in months.
+const MAX_RRULE_HOURS = 2_562_047;
+const MAX_RRULE_PERIODS: Readonly<Record<string, number>> = {
+  HOURLY: MAX_RRULE_HOURS,
+  DAILY: Math.floor(MAX_RRULE_HOURS / 24),
+  WEEKLY: Math.floor(MAX_RRULE_HOURS / (7 * 24)),
+  MONTHLY: 292 * 12,
+};
 const SUPPORTED_BACKEND_FREQS = new Set([
   "HOURLY",
   "DAILY",
@@ -581,7 +589,12 @@ function parseRawRRule(raw: string): {
   }
 
   if (!freq) return { error: "invalid" };
-  if (count !== null && untilRaw !== null) return { error: "invalid" };
+  if (
+    count !== null &&
+    (untilRaw !== null || interval * count > (MAX_RRULE_PERIODS[freq] ?? 0))
+  ) {
+    return { error: "invalid" };
+  }
   if (freq !== "MONTHLY" && byDay.some((item) => item.ordinal !== 0)) {
     return { error: "invalid" };
   }

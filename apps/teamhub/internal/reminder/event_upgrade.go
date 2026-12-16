@@ -201,8 +201,7 @@ type upgradeRollback struct {
 func persistentUpgradeRules(suggestion *eventupgrade.Suggestion, sources eventupgrade.ConnectedSources) ([]EventRule, error) {
 	d := suggestion.RecommendedEventRule
 	rule := EventRule{Source: d.Source, Event: d.Event, Subject: d.Subject, In: d.In, WebhookID: d.WebhookID}
-	switch suggestion.WaitEventSource {
-	case "webhook":
+	if suggestion.WaitEventSource == "webhook" {
 		rule.Subject = ""
 		for _, wh := range sources.Webhooks {
 			if !wh.Enabled {
@@ -221,11 +220,6 @@ func persistentUpgradeRules(suggestion *eventupgrade.Suggestion, sources eventup
 		}
 		if rule.WebhookID == "" {
 			return nil, ErrNoEventUpgradeAvailable
-		}
-	case "channel":
-		rule.Subject = ""
-		if d.Source == "channel" {
-			rule.Source = suggestion.WaitEventKey
 		}
 	}
 	return NormalizeEventRules([]EventRule{rule})
@@ -533,6 +527,21 @@ func (s *Service) ReportSourceFailure(
 	}
 	if authErr := guardInternalQuotaResetMutationTx(ctx, queries, authority, record); authErr != nil {
 		return RoutineRun{}, authErr
+	}
+	// A bound executor can report a failure without gaining edit privileges.
+	// Other callers need protected-update rights and, for bound routines,
+	// must be the creator or the authorized template sponsor.
+	bound := record.MentionActorID.Valid && record.MentionActorID.String != ""
+	if authority.ExternalNonOwner {
+		return RoutineRun{}, ErrForbidden
+	}
+	if !bound || authority.ActorID != record.MentionActorID.String {
+		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, record); err != nil {
+			return RoutineRun{}, err
+		}
+		if bound && authority.ActorID != record.CreatedByActorID && !record.TemplateRoutineKey.Valid {
+			return RoutineRun{}, ErrForbidden
+		}
 	}
 	if record.CadenceKind.String == "event_listener" {
 		if authErr := guardEventListenerAgentMutationTx(ctx, queries, authority); authErr != nil {

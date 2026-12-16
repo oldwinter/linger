@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -22,6 +21,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -305,6 +305,9 @@ func (s *Service) EnsureManagedOAuthWebhook(ctx context.Context, req ProvisionRe
 	}
 	if len(connections) == 0 {
 		return makeSummary(ProvisionStatusManualRequired, fmt.Sprintf("No active %s OAuth connection found for your account. Connect %s in Apps or configure a webhook manually.", providerDisplayName(provider), providerDisplayName(provider)))
+	}
+	if len(connections) > 1 {
+		return makeSummary(ProvisionStatusManualRequired, ambiguousOAuthHint(provider))
 	}
 	conn := connections[0]
 
@@ -1042,6 +1045,9 @@ func (s *Service) DescribeOwnerWebhookProvisioningCapability(ctx context.Context
 		}
 		return ProvisionStatusManualRequired, fmt.Sprintf("Connect %s OAuth for automatic webhook provisioning or configure a webhook manually.", providerDisplayName(provider))
 	}
+	if len(conns) > 1 {
+		return ProvisionStatusManualRequired, ambiguousOAuthHint(provider)
+	}
 	if scopes, serr := queries.ListOwnerActiveManagedOAuthWebhookScopes(ctx, store.ListOwnerActiveManagedOAuthWebhookScopesParams{
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
@@ -1075,28 +1081,14 @@ func validatePublicWebhookOrigin(raw string, allowLoopbackForTest bool) (string,
 	if scheme != "https" {
 		return "", errors.New("public webhook callback URL must use https")
 	}
-	if isLoopbackOrLocalHostname(host) {
-		return "", errors.New("loopback or local host cannot receive external webhooks")
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-			return "", errors.New("non-public IP address cannot receive external webhooks")
-		}
+	if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
+		return "", fmt.Errorf("public webhook callback host: %w", err)
 	}
 	return strings.TrimRight("https://"+parsed.Host, "/"), nil
 }
 
-func isLoopbackOrLocalHostname(host string) bool {
-	switch {
-	case host == "localhost":
-		return true
-	case strings.HasSuffix(host, ".localhost"):
-		return true
-	case strings.HasSuffix(host, ".local"):
-		return true
-	default:
-		return false
-	}
+func ambiguousOAuthHint(provider string) string {
+	return fmt.Sprintf("Multiple active %s accounts are connected. Keep one active account or configure the webhook manually in Settings.", providerDisplayName(provider))
 }
 
 func managedWebhookDisplayName(provider, targetScope string) string {

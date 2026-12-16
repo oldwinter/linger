@@ -1211,13 +1211,31 @@ func (a *App) resolveAgentEventRuleWebhooks(
 }
 
 func (a *App) agentRoutineModelForAuth(authority agentauth.Authorization, value reminder.Reminder) teamhubagentapi.AgentRoutine {
-	if authority.ExternalAttribution.ExternalNonOwner {
+	isOwner := authority.Principal != nil && canViewEventRuleWebhookID(value, authority.UserArtifactOwnerActorID)
+	isCreator := authority.Principal != nil && value.EventOwnerActorID == "" &&
+		value.CreatedByActorID != "" && value.CreatedByActorID == authority.AgentActorID
+	if authority.ExternalAttribution.ExternalNonOwner || (!isOwner && !isCreator) {
+		// Watch PR embeds its target in the generated name and instruction as well.
+		if value.WatchPR != nil {
+			value.Name = "[redacted]"
+		}
+		value.Instruction = "[redacted]"
+		value.LastFireDetail = ""
+		value.PrecheckCommand = nil
+		value.ResultsToTarget = nil
+		value.WatchPR = nil
+		value.Cadence.WaitEventKey = ""
+		value.Cadence.WaitEventKinds = nil
 		value.Cadence.EventRules = nil
 		value.EventUpgradeSuggestion = nil
 		return agentRoutineModelWithWebhookEncoder(value, nil)
 	}
+
+	if value.ResultsToOwnerActorID != "" && value.ResultsToOwnerActorID != authority.UserArtifactOwnerActorID {
+		value.ResultsToTarget = nil
+	}
 	var encodeWebhook func(realID string) string
-	if authority.Principal != nil && canViewEventRuleWebhookID(value, authority.UserArtifactOwnerActorID) {
+	if isOwner {
 		whAuth := webhook.Authority{
 			TenantID:         authority.TenantID,
 			OwnerActorID:     authority.UserArtifactOwnerActorID,

@@ -3,6 +3,7 @@ package reminder
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -72,6 +73,33 @@ type RRuleSchedule struct {
 	UntilMin      int
 	UntilSec      int
 	Wkst          time.Weekday
+}
+
+// Bound the nominal COUNT span independently of filters and DST. Keep the
+// same limits as routine-rrule.ts. Divide first so even a malformed schedule
+// cannot overflow an interval * count product.
+func (r RRuleSchedule) validSpan() bool {
+	if r.Interval < 1 || r.Interval > maxRRuleInterval {
+		return false
+	}
+	if r.Count == nil {
+		return true
+	}
+	const hours = int(math.MaxInt64 / int64(time.Hour))
+	var periods int
+	switch r.Freq {
+	case RRuleFreqHourly:
+		periods = hours
+	case RRuleFreqDaily:
+		periods = hours / 24
+	case RRuleFreqWeekly:
+		periods = hours / (7 * 24)
+	case RRuleFreqMonthly:
+		periods = 292 * 12
+	default:
+		return false
+	}
+	return *r.Count > 0 && *r.Count <= min(maxRRuleCount, periods/r.Interval)
 }
 
 // ParseRRule parses and strictly validates a practical RFC 5545 RRULE string.
@@ -182,6 +210,9 @@ func ParseRRule(raw string) (RRuleSchedule, error) {
 	if sched.Count != nil && sched.HasUntil {
 		return RRuleSchedule{}, fmt.Errorf("%w: COUNT and UNTIL cannot both be set", ErrRRuleInvalid)
 	}
+	if !sched.validSpan() {
+		return RRuleSchedule{}, fmt.Errorf("%w: COUNT and INTERVAL exceed the supported span", ErrRRuleInvalid)
+	}
 	if sched.Freq != RRuleFreqMonthly {
 		for _, spec := range sched.ByDay {
 			if spec.Ordinal != 0 {
@@ -241,6 +272,9 @@ func (r RRuleSchedule) ViolatesMinIntervalAfter(
 	loc *time.Location,
 	fireCount int,
 ) bool {
+	if !r.validSpan() || dtstart.Year() < 1 || dtstart.Year() > 9999 || after.Year() > 9999 {
+		return true
+	}
 	if minMinutes <= 1 {
 		return false
 	}
@@ -432,6 +466,9 @@ func (r RRuleSchedule) AdvanceThrough(
 	loc *time.Location,
 	currentFireCount int,
 ) (RRuleAdvanceResult, error) {
+	if !r.validSpan() || dueAt.Year() < 1 || now.Year() > 9999 || dtstart.Year() < 1 || dtstart.Year() > 9999 {
+		return RRuleAdvanceResult{}, ErrRRuleInvalid
+	}
 	if loc == nil {
 		loc = time.UTC
 	}
@@ -470,6 +507,9 @@ func (r RRuleSchedule) AdvanceThrough(
 // dtstart) evaluated in loc, returned in UTC. Returns ErrRRuleExhausted when
 // UNTIL is reached with no further occurrence.
 func (r RRuleSchedule) Next(after, dtstart time.Time, loc *time.Location) (time.Time, error) {
+	if !r.validSpan() || dtstart.Year() < 1 || dtstart.Year() > 9999 || after.Year() > 9999 {
+		return time.Time{}, ErrRRuleInvalid
+	}
 	if loc == nil {
 		loc = time.UTC
 	}
@@ -514,7 +554,7 @@ func (r RRuleSchedule) Next(after, dtstart time.Time, loc *time.Location) (time.
 	if err != nil {
 		return time.Time{}, err
 	}
-	if hasUntil && candidate.After(untilUTC) {
+	if candidate.Year() > 9999 || (hasUntil && candidate.After(untilUTC)) {
 		return time.Time{}, ErrRRuleExhausted
 	}
 	return candidate.UTC(), nil
@@ -563,20 +603,10 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 	// UTC offsets so no valid firing point is missed and no nonexistent wall-clock
 	// time is emitted, regardless of the anchor's seasonal UTC offset.
 	if len(r.ByHour) == 0 && len(r.ByDay) == 0 && len(r.ByMonthDay) == 0 {
-		step := time.Duration(r.Interval) * time.Hour
 		baseHour := localHourStart(dtstartUTC, loc)
-		var k int64
-		if afterUTC.After(baseHour) {
-			elapsed := afterUTC.Sub(baseHour)
-			k = int64(elapsed / step)
-			if k >= 2 {
-				k -= 2
-			} else {
-				k = 0
-			}
-		}
+		k := max(hourlyIndex(baseHour, afterUTC, r.Interval)-2, 0)
 		for {
-			hourUTC := baseHour.Add(time.Duration(k) * step)
+			hourUTC := hourlyAt(baseHour, k, r.Interval)
 			if hourUTC.After(horizon.Add(2 * time.Hour)) {
 				break
 			}
@@ -974,7 +1004,7 @@ func calendarDateOf(t time.Time) time.Time {
 }
 
 func calendarDaysBetween(from, to time.Time) int {
-	return int(to.Sub(from) / (24 * time.Hour))
+	return int((to.Unix() - from.Unix()) / 86400)
 }
 
 func startOfWeek(day time.Time, wkst time.Weekday) time.Time {
