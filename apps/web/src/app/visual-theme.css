@@ -167,7 +167,9 @@
     transparent
   );
   --composer-attachment-universal-text: #4e9ba2;
-  --app-scrollbar: hsl(var(--town-muted-foreground) / 0.4);
+  --app-scrollbar: hsl(var(--town-foreground) / 0.14);
+  --app-scrollbar-hover: hsl(var(--town-foreground) / 0.28);
+  --app-scrollbar-active: hsl(var(--town-foreground) / 0.4);
   /* Meeting calendar heatmap steps (0 = empty, 3 = busiest below full ink). */
   --app-heat-0: #f1f0ec;
   --app-heat-1: #dedcd1;
@@ -348,7 +350,9 @@
     transparent
   );
   --composer-attachment-universal-text: #7ec7ce;
-  --app-scrollbar: hsl(var(--town-muted-foreground) / 0.36);
+  --app-scrollbar: hsl(var(--town-foreground) / 0.16);
+  --app-scrollbar-hover: hsl(var(--town-foreground) / 0.3);
+  --app-scrollbar-active: hsl(var(--town-foreground) / 0.42);
   --app-heat-0: #1e2026;
   --app-heat-1: #393c46;
   --app-heat-2: #636876;

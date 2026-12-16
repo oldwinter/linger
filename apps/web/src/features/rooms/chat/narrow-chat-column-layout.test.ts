@@ -6,6 +6,14 @@ const roomChatSurfaceCss = readFileSync(
   resolve(import.meta.dirname, "../../../app/room-chat-surface.css"),
   "utf8",
 );
+const globalsCss = readFileSync(
+  resolve(import.meta.dirname, "../../../app/globals.css"),
+  "utf8",
+);
+const messageMarkdownCss = readFileSync(
+  resolve(import.meta.dirname, "./message-markdown.css"),
+  "utf8",
+);
 const modelSwitchCss = readFileSync(
   resolve(import.meta.dirname, "./direct-agent-model-switch.css"),
   "utf8",
@@ -39,27 +47,31 @@ describe("narrow chat column container query layout", () => {
       ".room-message-card.has-wide-card[data-current-actor] > .room-message-content",
     );
 
-    // Non-bubbled cards and files stack row actions statically below instead of negatively above.
+    // Non-bubbled cards and files stack row meta statically below instead of negatively above.
     expect(block).toMatch(
-      /\.room-message-body-line:has\(>\s*\.message-row-actions\)\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*flex-start;/u,
+      /\.room-message-body-line:has\(>\s*\.message-row-meta\)\s*\{[^}]*flex-direction:\s*column;[^}]*align-items:\s*flex-start;/u,
     );
     expect(block).toMatch(
-      /\.room-message-card\.has-wide-card\s+\.room-message-body-line\s*>\s*\.message-row-actions\s*\{[^}]*position:\s*static;[^}]*top:\s*auto;/u,
+      /\.room-message-card\.has-wide-card\s+\.room-message-body-line\s*>\s*\.message-row-meta\s*\{[^}]*position:\s*static;[^}]*top:\s*auto;/u,
     );
     expect(block).not.toMatch(/top:\s*-/u);
 
-    // Bubbled messages reserve space underneath and anchor actions below without overlapping reactions.
+    // Bubbled messages reserve space underneath and anchor meta below without overlapping reactions.
     expect(block).toMatch(
-      /\.room-message-bubble:has\(>\s*\.message-row-actions\)\s*\{[^}]*margin-bottom:\s*36px;/u,
+      /\.room-message-bubble:has\(>\s*\.message-row-meta\)\s*\{[^}]*margin-bottom:\s*36px;/u,
     );
     expect(block).toMatch(
-      /\.room-message-bubble\s*>\s*\.message-row-actions\s*\{[^}]*top:\s*calc\(100% \+ 2px\);[^}]*left:\s*0;/u,
+      /\.room-message-bubble\s*>\s*\.message-row-meta\s*\{[^}]*top:\s*calc\(100% \+ 2px\);[^}]*left:\s*0;/u,
     );
     expect(block).toMatch(
-      /\.room-message-card\[data-current-actor="true"\]\s+\.room-message-bubble\s*>\s*\.message-row-actions\s*\{[^}]*right:\s*0;[^}]*left:\s*auto;/u,
+      /\.room-message-card\[data-current-actor="true"\]\s+\.room-message-bubble\s*>\s*\.message-row-meta\s*\{[^}]*right:\s*0;[^}]*left:\s*auto;/u,
     );
     expect(block).toMatch(
       /\.room-message-bubble\[data-has-reactions="true"\]\s*\{[^}]*padding-bottom:\s*var\(--chat-bubble-padding-y\);/u,
+    );
+    // Guard against stale > .message-row-actions selectors that miss the .message-row-meta wrapper.
+    expect(block).not.toMatch(
+      /:is\(\.room-message-bubble,\s*\.room-message-body-line\)\s*>\s*\.message-row-actions|\.room-message-(?:bubble|body-line)\s*>\s*\.message-row-actions/u,
     );
   });
 
@@ -163,11 +175,55 @@ describe("narrow chat column container query layout", () => {
     expect(wideBody).toMatch(
       /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);[^}]*gap:\s*16px;/u,
     );
-    // Card-contained header actions reclaim --message-actions-room and never overflow into neighbor column.
+    // Card-contained header meta reclaims --message-actions-room and never overflows into neighbor column or past timeline.
     expect(wideBody).toMatch(/--message-actions-room:\s*0px;/u);
     expect(wideBody).toMatch(/--chat-avatar-size:\s*24px;/u);
+    expect(wideBody).toMatch(/padding-right:\s*144px;/u);
     expect(wideBody).toMatch(
-      /\.message-row-actions\s*\{[^}]*position:\s*absolute;[^}]*right:\s*0;[^}]*left:\s*auto;/u,
+      /:is\(\.room-message-bubble,\s*\.room-message-body-line\)\s*>\s*\.message-row-meta\s*\{[^}]*position:\s*absolute;[^}]*right:\s*0;[^}]*left:\s*auto;/u,
+    );
+    expect(wideBody).not.toMatch(
+      /:is\(\.room-message-bubble,\s*\.room-message-body-line\)\s*>\s*\.message-row-actions\s*\{/u,
+    );
+  });
+
+  it("reserves full 4-button side gutter, keeps idle tooltips out of overflow, and bounds markdown list/code blocks", () => {
+    const baseCard = findRuleBlock(roomChatSurfaceCss, ".room-message-card");
+    expect(baseCard).toMatch(/--message-actions-room:\s*142px;/u);
+    expect(
+      findRuleBlock(
+        roomChatSurfaceCss,
+        '.room-message-card[data-has-reply="true"]',
+      ),
+    ).toBeNull();
+
+    const tooltipRule = findRuleBlock(
+      roomChatSurfaceCss,
+      ".message-action-tooltip",
+    );
+    expect(tooltipRule).toMatch(/display:\s*none;/u);
+
+    const listItemRule = findRuleBlock(
+      messageMarkdownCss,
+      ".message-markdown li",
+    );
+    expect(listItemRule).toMatch(/min-width:\s*0;/u);
+
+    const codeBlockRule = findRuleBlock(
+      messageMarkdownCss,
+      ".message-code-block",
+    );
+    expect(codeBlockRule).toMatch(/min-width:\s*0;/u);
+    expect(codeBlockRule).toMatch(/max-width:\s*100%;/u);
+
+    expect(globalsCss).toMatch(
+      /::-webkit-scrollbar-button\s*\{[^}]*display:\s*none;/u,
+    );
+    expect(globalsCss).toMatch(
+      /\.workspace-scrollbar::-webkit-scrollbar-track:horizontal\s*\{[^}]*margin-inline:\s*8px;/u,
+    );
+    expect(globalsCss).toMatch(
+      /\.workspace-scrollbar::-webkit-scrollbar-thumb:horizontal\s*\{[^}]*min-width:\s*40px;/u,
     );
   });
 });

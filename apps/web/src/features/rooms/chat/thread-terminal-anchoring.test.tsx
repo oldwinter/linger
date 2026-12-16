@@ -159,5 +159,11 @@ describe("ThreadPanel terminal run anchoring", () => {
       pillWrapper.compareDocumentPosition(newerEl) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+    expect(screen.getByLabelText("Thread timeline")).toHaveClass(
+      "workspace-scrollbar",
+      "min-w-0",
+      "overflow-x-hidden",
+      "overflow-y-auto",
+    );
   });
 });

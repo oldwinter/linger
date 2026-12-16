@@ -306,7 +306,7 @@ button.question-choice:focus-visible {
     .room-message-header {
     min-height: 26px;
     margin-bottom: 8px;
-    padding-right: 112px;
+    padding-right: 144px;
     padding-left: 32px;
   }
 
@@ -345,15 +345,27 @@ button.question-choice:focus-visible {
     > .parallel-replies-items
     > .parallel-reply-item
     :is(.room-message-bubble, .room-message-body-line)
-    > .message-row-actions {
+    > .message-row-meta {
     position: absolute;
     top: -2px;
     right: 0;
     left: auto;
     z-index: 2;
+    flex-direction: row-reverse;
+    align-items: center;
+    gap: 4px;
+    max-width: none;
     margin: 0;
-    background: var(--app-surface);
     transform: none;
+  }
+
+  .parallel-replies-group[data-parallel-layout="columns"]
+    > .parallel-replies-items
+    > .parallel-reply-item
+    :is(.room-message-bubble, .room-message-body-line)
+    > .message-row-meta
+    > .message-row-actions {
+    background: var(--app-surface);
   }
 
   .parallel-replies-group[data-parallel-layout="columns"]
@@ -733,11 +745,6 @@ button.question-choice:focus-visible {
   /* No side inset: avatars line up with the composer's outer edges. */
   padding: var(--chat-row-padding-y) 0;
   transition: background-color var(--app-micro-duration) ease;
-}
-
-/* Four 24px targets, three 2px gaps, 4px padding and a 4px bubble gap. */
-.room-message-card[data-has-reply="true"] {
-  --message-actions-room: 112px;
 }
 
 .room-message-card:hover,
@@ -1509,6 +1516,7 @@ button.question-choice:focus-visible {
   top: calc(100% + 0.375rem);
   left: 50%;
   z-index: 20;
+  display: none;
   width: max-content;
   max-width: 16rem;
   padding: 4px 8px;
@@ -1536,6 +1544,24 @@ button.question-choice:focus-visible {
   transform: translateX(-50%) translateY(0.5rem) scale(0.95);
 }
 
+/* Anchor outer edge tooltips inward so hovered labels stay inside the lane. */
+.message-row-actions-beside
+  > .message-action-tooltip-trigger:last-child
+  .message-action-tooltip {
+  right: 0;
+  left: auto;
+  transform: translateY(0.5rem) scale(0.95);
+}
+
+.room-message-card[data-current-actor="true"]
+  .message-row-actions-beside
+  > .message-action-tooltip-trigger:first-child
+  .message-action-tooltip {
+  right: auto;
+  left: 0;
+  transform: translateY(0.5rem) scale(0.95);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .message-action-tooltip {
     transition: none;
@@ -1544,12 +1570,25 @@ button.question-choice:focus-visible {
 
 .message-action-tooltip-trigger:hover .message-action-tooltip,
 .message-action-tooltip-trigger:focus-within .message-action-tooltip {
+  display: block;
   opacity: 1;
   transform: translateX(-50%) translateY(0) scale(1);
 }
 
+.message-row-actions-beside
+  > .message-action-tooltip-trigger:last-child:is(:hover, :focus-within)
+  .message-action-tooltip,
+.room-message-card[data-current-actor="true"]
+  .message-row-actions-beside
+  > .message-action-tooltip-trigger:first-child:is(:hover, :focus-within)
+  .message-action-tooltip {
+  transform: translateY(0) scale(1);
+}
+
 /* The open Reaction picker replaces its trigger's hint. */
-[data-reaction-picker-open] .message-action-tooltip {
+[data-reaction-picker-open]
+  .message-action-tooltip-trigger
+  .message-action-tooltip {
   display: none;
 }
 
@@ -1572,55 +1611,71 @@ button.question-choice:focus-visible {
     max-width: calc(100% - 44px);
   }
 
-  .room-message-bubble:has(> .message-row-actions) {
+  .room-message-bubble:has(> .message-row-meta) {
     margin-bottom: 36px;
   }
 
-  .room-message-bubble > .message-row-actions {
+  .room-message-bubble > .message-row-meta {
     top: calc(100% + 2px);
     right: auto;
     left: 0;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    max-width: none;
     margin: 0;
-    padding: 0;
-    background: transparent;
     transform: none;
   }
 
   .room-message-card[data-current-actor="true"]
     .room-message-bubble
-    > .message-row-actions {
+    > .message-row-meta {
     right: 0;
     left: auto;
+    flex-direction: row-reverse;
+    align-items: center;
     margin: 0;
     transform: none;
   }
 
-  .room-message-body-line:has(> .message-row-actions) {
+  .room-message-body-line:has(> .message-row-meta) {
     flex-direction: column;
     align-items: flex-start;
     width: 100%;
   }
 
   .room-message-card[data-current-actor="true"]
-    .room-message-body-line:has(> .message-row-actions) {
+    .room-message-body-line:has(> .message-row-meta) {
     align-items: flex-end;
   }
 
-  .room-message-card .room-message-body-line > .message-row-actions,
+  .room-message-card .room-message-body-line > .message-row-meta,
   .room-message-card[data-current-actor="true"]
     .room-message-body-line
-    > .message-row-actions,
-  .room-message-card.has-wide-card
-    .room-message-body-line
-    > .message-row-actions {
+    > .message-row-meta,
+  .room-message-card.has-wide-card .room-message-body-line > .message-row-meta {
     position: static;
     top: auto;
     right: auto;
     left: auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
     margin: 2px 0 0;
+    transform: none;
+  }
+
+  .room-message-card[data-current-actor="true"]
+    .room-message-body-line
+    > .message-row-meta {
+    flex-direction: row-reverse;
+  }
+
+  .room-message-bubble > .message-row-meta > .message-row-actions,
+  .room-message-body-line > .message-row-meta > .message-row-actions {
     padding: 0;
     background: transparent;
-    transform: none;
   }
 
   .room-message-bubble[data-has-reactions="true"] {
@@ -2017,6 +2072,7 @@ button.question-choice:focus-visible {
 }
 
 .app-shell[data-interface="simple"] .room-chat-column.first-chat {
+  overflow-x: hidden;
   overflow-y: auto;
 }
 
