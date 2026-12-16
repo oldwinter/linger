@@ -35,6 +35,7 @@ import {
 import { NavLink, Outlet, useLocation, useParams } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
+import { useMobileViewport } from "@/components/ui/navigation-drawer";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   useSecondaryNavigationWidth,
@@ -54,6 +55,7 @@ import {
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { searchSettings, type SettingsNavItem } from "./settings-search";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -104,6 +106,7 @@ const ROUTES_WITH_OWN_MAIN = new Set([
 /** Settings is a page in the Space shell: its own grouped sections beside the rail. */
 export function SettingsLayout() {
   const { hash, pathname, search, key } = useLocation();
+  const compactNav = useMobileViewport("md");
   const [filter, setFilter] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const filterRef = useRef<HTMLInputElement>(null);
@@ -478,7 +481,9 @@ export function SettingsLayout() {
             type="search"
             value={filter}
             aria-label={t(settingsMessages.search)}
-            placeholder={t(settingsMessages.search)}
+            placeholder={t(
+              compactNav ? commonMessages.search : settingsMessages.search,
+            )}
             onChange={(event) => setFilter(event.target.value)}
             onKeyDown={(event) => {
               if (

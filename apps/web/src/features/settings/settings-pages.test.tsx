@@ -210,12 +210,35 @@ describe("Settings surfaces", () => {
     );
   });
 
+  it.each([
+    ["en", "Find settings", "Search"],
+    ["zh-CN", zhCN.settings.search, zhCN.common.search],
+  ] as const)(
+    "uses a compact settings search prompt without shortening its accessible name in %s",
+    async (language, label, prompt) => {
+      const matchMedia = window.matchMedia.bind(window);
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        ...matchMedia(query),
+        matches: query === "(width < 48rem)",
+      }));
+      await setLanguage(language);
+      try {
+        renderSettings(await testRuntime());
+        const box = await screen.findByRole("searchbox", { name: label });
+        expect(box).toHaveAttribute("placeholder", prompt);
+      } finally {
+        resetLanguageForTest();
+      }
+    },
+  );
+
   it("keeps a keyboard search selection focused after the result list unmounts", async () => {
     renderSettings(await testRuntime());
     const nav = await screen.findByRole("navigation", {
       name: "Settings sections",
     });
     const box = screen.getByRole("searchbox", { name: "Find settings" });
+    expect(box).toHaveAttribute("placeholder", "Find settings");
     for (const [query, target] of [
       ["Voice", "Voice"],
       ["Network activity", "System"],
