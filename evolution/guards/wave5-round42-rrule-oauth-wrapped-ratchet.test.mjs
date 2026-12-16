@@ -196,17 +196,13 @@ describe("stripDeadFalseBranches comparison-operator safety regression", () => {
 });
 
 describe("Guard 58 live repository checks (Round 42 RRULE / OAuth / Wrapped)", () => {
-  test("passes within monotonic baseline and observes known open gaps", () => {
+  test("passes live repo with zero debt across all 7 guarded files", () => {
     const res = checkGuard58(REPO_ROOT, LIVE_BASELINE);
     assert.equal(res.ok, true, res.violations.join("\n"));
     assert.equal(res.violations.length, 0);
     assert.equal(res.measured.checkedFiles.length, 7);
-    const allowed = new Set(
-      LIVE_BASELINE.round42_rrule_oauth_wrapped_legacy_gaps ?? [],
-    );
-    for (const gap of res.measured.observedGaps) {
-      assert.ok(allowed.has(gap), `Unexpected Guard 58 gap: ${gap}`);
-    }
+    assert.deepEqual(res.measured.observedGaps, []);
+    assert.deepEqual(res.ratchetDownCandidates, []);
   });
 
   test("standalone CLI exits 0 and emits structured JSON", () => {
@@ -225,18 +221,21 @@ describe("Guard 58 live repository checks (Round 42 RRULE / OAuth / Wrapped)", (
 describe("Guard 58 synthetic regression, spoof & ratchet-down proofs", () => {
   const zeroBaseline = { round42_rrule_oauth_wrapped_legacy_gaps: [] };
 
-  test("passes clean fixed fixture with zero debt and emits ratchet-down candidates against live baseline", () => {
+  test("passes clean fixed fixture with zero debt and emits ratchet-down candidates against legacy baseline", () => {
+    const legacyBaseline = {
+      round42_rrule_oauth_wrapped_legacy_gaps: [
+        "rrule-advance:hourly-duration-overflow-guard",
+        "wrapped:model-null-array-element-guard",
+      ],
+    };
     withTempRepo(makeCleanG58Fixture(), (dir) => {
       const clean = checkGuard58(dir, zeroBaseline);
       assert.equal(clean.ok, true, clean.violations.join("\n"));
       assert.deepEqual(clean.measured.observedGaps, []);
 
-      const ratcheted = checkGuard58(dir, LIVE_BASELINE);
+      const ratcheted = checkGuard58(dir, legacyBaseline);
       assert.equal(ratcheted.ok, true);
-      assert.equal(
-        ratcheted.ratchetDownCandidates.length,
-        (LIVE_BASELINE.round42_rrule_oauth_wrapped_legacy_gaps ?? []).length,
-      );
+      assert.equal(ratcheted.ratchetDownCandidates.length, 2);
     });
   });
 
@@ -371,6 +370,123 @@ func (s *Service) ReportSourceFailure(ctx context.Context, authority agentauth.A
       const files = { ...base, [rel]: mutated };
       withTempRepo(files, (dir) => {
         const res = checkGuard58(dir, zeroBaseline);
+        assert.equal(res.ok, false, `expected failure for: ${label}`);
+        assert.equal(
+          res.violations.length,
+          1,
+          `expected 1 violation for ${label}, got: ${res.violations.join(" | ")}`,
+        );
+        assert.ok(
+          res.violations[0].includes(expectedSubstr),
+          `expected "${expectedSubstr}" in "${res.violations[0]}"`,
+        );
+      });
+    });
+  }
+});
+
+describe("Guard 58 live-source Round 42 zero-debt regression proofs (8 mutations)", () => {
+  function mustReplace(src, needle, replacement) {
+    const next = src.replace(needle, replacement);
+    assert.notEqual(next, src, `expected needle to match: ${needle}`);
+    return next;
+  }
+
+  function loadLive() {
+    const out = {};
+    for (const rel of Object.values(G58_FILES)) {
+      out[rel] = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+    }
+    return out;
+  }
+
+  const liveCases = [
+    [
+      "#1686 live rrule_advance reintroduces baseHour.Add(time.Duration(k) * step)",
+      G58_FILES.rruleAdvance,
+      (s) =>
+        mustReplace(
+          s,
+          /hourUTC := hourlyAt\(baseHour, k, r\.Interval\)/g,
+          "step := time.Hour; hourUTC := baseHour.Add(time.Duration(k) * step)",
+        ),
+      "#1686",
+    ],
+    [
+      "#1687 live contract_server_agent_routines drops WaitEventKey redaction",
+      G58_FILES.agentRoutines,
+      (s) => mustReplace(s, 'value.Cadence.WaitEventKey = ""', ""),
+      "#1687",
+    ],
+    [
+      "#1688 live event_upgrade ReportSourceFailure drops authorizeProtectedRoutineUpdateTx",
+      G58_FILES.eventUpgrade,
+      (s) =>
+        mustReplace(
+          s,
+          /if err := authorizeProtectedRoutineUpdateTx\([\s\S]*?return RoutineRun\{\}, err\s*\}/,
+          "",
+        ),
+      "#1688",
+    ],
+    [
+      "#1689 live oauth_provision EnsureManagedOAuthWebhook drops len(connections) > 1 guard",
+      G58_FILES.oauthProvision,
+      (s) =>
+        mustReplace(
+          s,
+          /if len\(connections\) > 1 \{\s*return makeSummary\(ProvisionStatusManualRequired, ambiguousOAuthHint\(provider\)\)\s*\}/,
+          "",
+        ),
+      "connections[0]",
+    ],
+    [
+      "#1689 live oauth_provision validatePublicWebhookOrigin reverts to net.ParseIP",
+      G58_FILES.oauthProvision,
+      (s) =>
+        mustReplace(
+          s,
+          /if err := netaddr\.ValidatePublicHostSyntax\(host\); err != nil \{[\s\S]*?\}/,
+          'if ip := net.ParseIP(host); ip != nil && ip.IsPrivate() { return "", errors.New("priv") }',
+        ),
+      "100.64.0.0/10",
+    ],
+    [
+      "#1690 live wrapped-model reverts channelsUsed to bare .map()",
+      G58_FILES.wrappedModel,
+      (s) =>
+        mustReplace(
+          s,
+          "raw.localAutonomy.channelsUsed.filter(isRecord).map(",
+          "raw.localAutonomy.channelsUsed.map(",
+        ),
+      "wrapped-model.ts",
+    ],
+    [
+      "#1690 live wrapped-queries removes 429 from stopsTelemetryPolling",
+      G58_FILES.wrappedQueries,
+      (s) => mustReplace(s, "[401, 403, 429]", "[401, 403]"),
+      "429",
+    ],
+    [
+      "#1690 live wrapped-page drops copyInFlight ref lock",
+      G58_FILES.wrappedPage,
+      (s) =>
+        mustReplace(
+          s,
+          "if (!isReady || copyInFlight.current) return;",
+          "if (!isReady) return;",
+        ),
+      "useRef",
+    ],
+  ];
+
+  for (const [label, rel, mutate, expectedSubstr] of liveCases) {
+    test(`catches live regression: ${label}`, () => {
+      const live = loadLive();
+      live[rel] = mutate(live[rel]);
+      withTempRepo(live, (dir) => {
+        const res = checkGuard58(dir, LIVE_BASELINE);
         assert.equal(res.ok, false, `expected failure for: ${label}`);
         assert.equal(
           res.violations.length,
