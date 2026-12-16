@@ -513,18 +513,11 @@ export function DesktopMobileCompanionSection({
               </div>
 
               <div className="flex items-center gap-2.5">
-                <span
-                  className={cn(
-                    "text-xs font-medium",
-                    state.config.enabled
-                      ? "text-app-success"
-                      : "text-muted-foreground",
-                  )}
-                >
-                  {state.config.enabled
-                    ? t(m.companionToggleOn)
-                    : t(m.companionToggleOff)}
-                </span>
+                {state.config.enabled ? (
+                  <span className="text-xs font-medium text-app-success">
+                    {t(m.companionToggleOn)}
+                  </span>
+                ) : null}
                 <button
                   aria-checked={state.config.enabled}
                   aria-label={t(m.companionGatewayToggle)}

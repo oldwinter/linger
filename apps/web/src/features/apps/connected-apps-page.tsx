@@ -136,18 +136,18 @@ function matchesConnectorQuery(
 export function ConnectedAppsPage() {
   const { client } = useTeamHubRuntime();
   const t = useT();
-  const params = useParams<{ tenantId?: string }>();
+  const { tenantId } = useParams<{ tenantId?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedApp = searchParams.get("app");
-  const requestedTab = searchParams.get("tab");
+  const requestedTab = searchParams.get("tab") ?? searchParams.get("category");
   const connectedParam = searchParams.get("connected");
   const connectedOnly = connectedParam === "1" || connectedParam === "true";
   const [searchQuery, setSearchQuery] = useState("");
   const apps = useQuery(externalAppsQueryOptions(client));
   const connections = useQuery(externalConnectionsQueryOptions(client));
-  const webSearch = useQuery(webSearchBackendsQueryOptions(client));
+  const webSearch = useQuery(webSearchBackendsQueryOptions(client, tenantId));
   const tenantsQuery = useQuery({
-    enabled: !params.tenantId,
+    enabled: !tenantId,
     queryFn: () => teamHubData(client.api.GET("/v0/tenants")),
     queryKey: ["teamhub", "tenants", "direct-google-fallback"],
     retry: false,
@@ -156,7 +156,7 @@ export function ConnectedAppsPage() {
   const tenantItems = Array.isArray(tenantsQuery.data?.items)
     ? tenantsQuery.data.items
     : [];
-  const directGoogleTenantId = params.tenantId ?? tenantItems[0]?.id ?? "";
+  const directGoogleTenantId = tenantId ?? tenantItems[0]?.id ?? "";
   const directGoogleQuery = useQuery(
     googleDirectOAuthQueryOptions(client, directGoogleTenantId),
   );
@@ -309,6 +309,7 @@ export function ConnectedAppsPage() {
     setSearchParams(
       (current) => {
         const next = new URLSearchParams(current);
+        next.delete("category");
         if (nextTab === "all") next.delete("tab");
         else next.set("tab", nextTab);
         return next;
@@ -335,6 +336,7 @@ export function ConnectedAppsPage() {
       (current) => {
         const next = new URLSearchParams(current);
         next.delete("tab");
+        next.delete("category");
         next.delete("connected");
         return next;
       },
@@ -566,6 +568,7 @@ export function ConnectedAppsPage() {
                 className={showApps ? "mt-7" : undefined}
                 heading={!searchFilter}
                 list={webSearch}
+                tenantId={tenantId}
               />
             ) : null}
             {showDirectGoogle ? (

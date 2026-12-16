@@ -334,7 +334,7 @@ function UsageTelemetryContent({
           </section>
 
           {/* Per-Agent & Per-Model Breakdown Tables */}
-          <div className="grid grid-cols-1 gap-4 2xl:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4">
             <AgentBreakdownCard
               agents={byAgent}
               maxTokens={Math.max(
@@ -443,10 +443,10 @@ function AgentBreakdownCard({
                   : 0;
                 return (
                   <tr key={agent.agent_actor_id}>
-                    <td className="max-w-[180px] py-2 pr-3 font-medium text-foreground">
+                    <td className="py-2 pr-3 font-medium text-foreground">
                       <div className="flex min-w-0 items-center gap-1.5">
                         <span
-                          className="min-w-0 truncate"
+                          className="min-w-0 [overflow-wrap:anywhere]"
                           title={agent.agent_display_name}
                         >
                           {agent.agent_display_name}

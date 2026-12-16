@@ -298,6 +298,18 @@ export type TeamHubWebSearchSearchBackend =
   components["schemas"]["WebSearchSearchBackend"];
 export type TeamHubWebSearchBackendList =
   components["schemas"]["WebSearchBackendList"];
+export type TeamHubWebLocalSearchEngine =
+  components["schemas"]["WebLocalSearchEngine"];
+export type TeamHubWebFreeSearchSource =
+  components["schemas"]["WebFreeSearchSource"];
+export type TeamHubWebLocalSearchConfig =
+  components["schemas"]["WebLocalSearchConfig"];
+export type TeamHubUpdateWebLocalSearchConfigRequest =
+  components["schemas"]["UpdateWebLocalSearchConfigRequest"];
+export type TeamHubWebSiteAuthorization =
+  components["schemas"]["WebSiteAuthorization"];
+export type TeamHubWebSiteAuthorizationList =
+  components["schemas"]["WebSiteAuthorizationList"];
 export type TeamHubExternalAppKey = components["schemas"]["ExternalAppKey"];
 export type TeamHubExternalAppList = components["schemas"]["ExternalAppList"];
 export type TeamHubExternalProviderKeyStatus =
@@ -556,6 +568,10 @@ type TeamHubMessageReactionsChangedPayload = Omit<
   components["schemas"]["MessageReactionsChangedPayload"],
   "kind"
 > & { kind: "message.reactions.changed" };
+type TeamHubMessageNoticeUpdatedPayload = Omit<
+  components["schemas"]["MessageNoticeUpdatedPayload"],
+  "kind"
+> & { kind: "message.notice.updated" };
 type TeamHubCardChangedPayload = Omit<
   components["schemas"]["CardChangedPayload"],
   "kind"
@@ -610,6 +626,7 @@ export type TeamHubRoomEvent = Omit<TeamHubGeneratedRoomEvent, "payload"> & {
     | TeamHubMessageHiddenPayload
     | TeamHubMessageThreadSummaryUpdatedPayload
     | TeamHubMessageReactionsChangedPayload
+    | TeamHubMessageNoticeUpdatedPayload
     | TeamHubRoomHistoryCompactedPayload
     | TeamHubRoomMemberSnapshotPayload
     | TeamHubRoomDeletedPayload

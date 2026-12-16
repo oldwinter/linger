@@ -145,6 +145,7 @@ describe("route-aware window title resolution", () => {
     ["/t/tenant-northstar/apps", "Connectors"],
     ["/t/tenant-northstar/settings/general", "Settings"],
     ["/t/tenant-northstar/briefing", "Bot FM & Briefing"],
+    ["/t/tenant-northstar/radio", "World Radio"],
     ["/t/tenant-northstar/studio", "Live Studio"],
     ["/t/tenant-northstar", null],
   ])("maps %s to %s", (pathname, expected) => {

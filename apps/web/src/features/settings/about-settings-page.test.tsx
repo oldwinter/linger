@@ -201,6 +201,14 @@ describe("AboutSettingsPage", () => {
     expect(await screen.findByText("v0.3.12")).toBeVisible();
     expect(screen.getByText("macOS · arm64 · Desktop app")).toBeVisible();
 
+    const exportDiagnostics = screen.getByRole("button", {
+      name: "Save diagnostics",
+    });
+    expect(exportDiagnostics).toHaveClass("border-border");
+    expect(exportDiagnostics.querySelector("svg")).not.toBeNull();
+    fireEvent.click(exportDiagnostics);
+    await waitFor(() => expect(saveDiagnostics).toHaveBeenCalledTimes(1));
+
     // Switch channel from Stable -> Daily.
     const channelGroup = screen.getByRole("radiogroup", {
       name: "Update channel",

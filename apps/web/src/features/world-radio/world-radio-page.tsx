@@ -25,7 +25,15 @@ import {
   VolumeHighIcon,
   VolumeMute01Icon,
 } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
 import { useLiveAtmosphere } from "@/app/live-atmosphere";
@@ -84,6 +92,8 @@ import type {
   WorldRadioResolvedGlobeTheme,
   WorldRadioSolarPhase,
 } from "./types";
+import { radioControls } from "./world-radio-controls.messages";
+import { radioTelemetry } from "./world-radio-telemetry";
 import { worldRadioMessages as m } from "./world-radio.messages";
 import { WorldRadioFftBars } from "./world-radio-fft-bars";
 import { WorldRadioGlobe } from "./world-radio-globe";
@@ -175,6 +185,7 @@ export function WorldRadioPage({
     radio.currentStation?.lon ?? 139.69,
   );
   const [externalGlobeLon, setExternalGlobeLon] = useState<number | null>(null);
+  const playFirstId = useId();
   const [bufferFill, setBufferFill] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -403,6 +414,10 @@ export function WorldRadioPage({
     radio.sourceMode === "world-radio"
       ? radio.playbackStatus === "playing"
       : botFm.enabled;
+  const playFirst =
+    radio.playbackStatus !== "playing" && bufferFill === 0
+      ? t(m.translatePlayFirst)
+      : undefined;
   const isFavorite = station
     ? radio.favorites.some((f) => f.id === station.id)
     : false;
@@ -573,13 +588,7 @@ export function WorldRadioPage({
             to={networkHref}
           >
             <Icon icon={Activity01Icon} size={13} />
-            <span className="wr-mono-meta">
-              {radio.sourceMode === "world-radio" && station
-                ? t(m.telemetryStream, {
-                    kbps: radio.streamBitrateKbps ?? station.bitrate,
-                  })
-                : t(m.telemetryLocal)}
-            </span>
+            <span className="wr-mono-meta">{radioTelemetry(radio, t)}</span>
           </Link>
         </div>
 
@@ -1017,7 +1026,11 @@ export function WorldRadioPage({
           <div className="wr-dock-main">
             <div className="wr-masthead">
               <button
-                aria-label={isPlaying ? t(m.pauseStation) : t(m.playStation)}
+                aria-label={
+                  isPlaying
+                    ? t(radioControls.pauseStation)
+                    : t(radioControls.playStation)
+                }
                 className="wr-play-disc"
                 data-testid="world-radio-play-toggle"
                 onClick={() => void toggleWorldRadioPlayback()}
@@ -1042,7 +1055,7 @@ export function WorldRadioPage({
                   <h1 className="wr-masthead-city">
                     {radio.sourceMode === "local-ambient"
                       ? t(m.sourceLocalAmbient)
-                      : (station?.city ?? t(m.brandName))}
+                      : (station?.city ?? t(radioControls.brandName))}
                   </h1>
                   {station &&
                   radio.sourceMode === "world-radio" &&
@@ -1072,7 +1085,7 @@ export function WorldRadioPage({
                           ? t(m.telemetryLocal)
                           : station
                             ? `${station.name}${radio.icyTitle ? ` \u00b7 ${radio.icyTitle}` : ""}`
-                            : t(m.brandName)}
+                            : t(radioControls.brandName)}
                 </p>
 
                 {station && radio.sourceMode === "world-radio" ? (
@@ -1120,10 +1133,17 @@ export function WorldRadioPage({
 
             <div className="wr-dock-actions">
               {/* 15s On-Device Translate Trigger with live RAM fill ring */}
+              {playFirst ? (
+                <span className="sr-only" id={playFirstId}>
+                  {playFirst}
+                </span>
+              ) : null}
               <button
                 className="wr-translate-btn"
                 data-testid="world-radio-translate-15s"
-                disabled={radio.translationBusy}
+                aria-describedby={playFirst ? playFirstId : undefined}
+                disabled={radio.translationBusy || Boolean(playFirst)}
+                title={playFirst}
                 onClick={() => void translateWorldRadioRecent15s(language)}
                 type="button"
               >

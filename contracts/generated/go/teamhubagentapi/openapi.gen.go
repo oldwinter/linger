@@ -236,6 +236,8 @@ const (
 	AgentApiErrorCodeInvalidRequest             AgentApiErrorCode = "invalid_request"
 	AgentApiErrorCodeInvalidToolArguments       AgentApiErrorCode = "invalid_tool_arguments"
 	AgentApiErrorCodeJuryBusy                   AgentApiErrorCode = "jury_busy"
+	AgentApiErrorCodeLocalSearchDisabled        AgentApiErrorCode = "local_search_disabled"
+	AgentApiErrorCodeLoginSiteRequested         AgentApiErrorCode = "login_site_requested"
 	AgentApiErrorCodeMultiLocalModelBlocked     AgentApiErrorCode = "multi_local_model_blocked"
 	AgentApiErrorCodeNotFound                   AgentApiErrorCode = "not_found"
 	AgentApiErrorCodeOperationForbidden         AgentApiErrorCode = "operation_forbidden"
@@ -308,6 +310,10 @@ func (e AgentApiErrorCode) Valid() bool {
 	case AgentApiErrorCodeInvalidToolArguments:
 		return true
 	case AgentApiErrorCodeJuryBusy:
+		return true
+	case AgentApiErrorCodeLocalSearchDisabled:
+		return true
+	case AgentApiErrorCodeLoginSiteRequested:
 		return true
 	case AgentApiErrorCodeMultiLocalModelBlocked:
 		return true
@@ -5138,6 +5144,57 @@ func (e WebConnectResponseStatus) Valid() bool {
 	}
 }
 
+// Defines values for WebFreeSearchSource.
+const (
+	WebFreeSearchSourceDuckDuckGo WebFreeSearchSource = "duckduckgo"
+	WebFreeSearchSourceYou        WebFreeSearchSource = "you"
+)
+
+// Valid indicates whether the value is a known member of the WebFreeSearchSource enum.
+func (e WebFreeSearchSource) Valid() bool {
+	switch e {
+	case WebFreeSearchSourceDuckDuckGo:
+		return true
+	case WebFreeSearchSourceYou:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebLocalSearchEngine.
+const (
+	WebLocalSearchEngineBaidu    WebLocalSearchEngine = "baidu"
+	WebLocalSearchEngineBing     WebLocalSearchEngine = "bing"
+	WebLocalSearchEngineBraveWeb WebLocalSearchEngine = "brave_web"
+	WebLocalSearchEngineGoogle   WebLocalSearchEngine = "google"
+	WebLocalSearchEngineSogou    WebLocalSearchEngine = "sogou"
+	WebLocalSearchEngineYahoo    WebLocalSearchEngine = "yahoo"
+	WebLocalSearchEngineYandex   WebLocalSearchEngine = "yandex"
+)
+
+// Valid indicates whether the value is a known member of the WebLocalSearchEngine enum.
+func (e WebLocalSearchEngine) Valid() bool {
+	switch e {
+	case WebLocalSearchEngineBaidu:
+		return true
+	case WebLocalSearchEngineBing:
+		return true
+	case WebLocalSearchEngineBraveWeb:
+		return true
+	case WebLocalSearchEngineGoogle:
+		return true
+	case WebLocalSearchEngineSogou:
+		return true
+	case WebLocalSearchEngineYahoo:
+		return true
+	case WebLocalSearchEngineYandex:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebOpenRequestBackend.
 const (
 	WebOpenRequestBackendExa       WebOpenRequestBackend = "exa"
@@ -5324,6 +5381,24 @@ func (e WebSearchKeyBackend) Valid() bool {
 	}
 }
 
+// Defines values for WebSearchNoticeKind.
+const (
+	WebSearchNoticeKindQuotaTip WebSearchNoticeKind = "quota_tip"
+	WebSearchNoticeKindSetupTip WebSearchNoticeKind = "setup_tip"
+)
+
+// Valid indicates whether the value is a known member of the WebSearchNoticeKind enum.
+func (e WebSearchNoticeKind) Valid() bool {
+	switch e {
+	case WebSearchNoticeKindQuotaTip:
+		return true
+	case WebSearchNoticeKindSetupTip:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WebSearchQuotaFrom.
 const (
 	WebSearchQuotaFromLastResponse WebSearchQuotaFrom = "last_response"
@@ -5441,6 +5516,24 @@ func (e WebSearchSearchBackend) Valid() bool {
 	case WebSearchSearchBackendTavily:
 		return true
 	case WebSearchSearchBackendYou:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WebSiteAuthScope.
+const (
+	WebSiteAuthScopeAlways WebSiteAuthScope = "always"
+	WebSiteAuthScopeOnce   WebSiteAuthScope = "once"
+)
+
+// Valid indicates whether the value is a known member of the WebSiteAuthScope enum.
+func (e WebSiteAuthScope) Valid() bool {
+	switch e {
+	case WebSiteAuthScopeAlways:
+		return true
+	case WebSiteAuthScopeOnce:
 		return true
 	default:
 		return false
@@ -6282,9 +6375,10 @@ type AgentApiErrorDetails struct {
 	BlockingDecisionIds *[]string `json:"blocking_decision_ids,omitempty"`
 
 	// ExistingMessageId Identifier of the earlier visible Message in the same Run that matched a rejected duplicate_message send.
-	ExistingMessageId *string `json:"existing_message_id,omitempty"`
-	InteractionId     *string `json:"interaction_id,omitempty"`
-	MessageId         *string `json:"message_id,omitempty"`
+	ExistingMessageId *string               `json:"existing_message_id,omitempty"`
+	InteractionId     *string               `json:"interaction_id,omitempty"`
+	LocalSearch       *WebLocalSearchConfig `json:"local_search,omitempty"`
+	MessageId         *string               `json:"message_id,omitempty"`
 
 	// Next Ordered next actions the Agent or CLI may take after this failure.
 	Next *[]AgentApiErrorDetailsNext `json:"next,omitempty"`
@@ -6295,6 +6389,9 @@ type AgentApiErrorDetails struct {
 	Reason            *AgentApiErrorDetailsReason `json:"reason,omitempty"`
 	RetryAfterSeconds *int                        `json:"retry_after_seconds,omitempty"`
 	RoomId            *string                     `json:"room_id,omitempty"`
+
+	// SiteDomain Registrable domain (eTLD+1) named by a login_site_requested authorization card.
+	SiteDomain *string `json:"site_domain,omitempty"`
 
 	// TipPosted True when TeamHub posted a non-blocking search_key tip card for this failure so the Agent does not ask for a key in prose.
 	TipPosted *bool `json:"tip_posted,omitempty"`
@@ -12886,6 +12983,14 @@ type TrackingItemVersion struct {
 	Id               string `json:"id"`
 }
 
+// UpdateWebLocalSearchConfigRequest defines model for UpdateWebLocalSearchConfigRequest.
+type UpdateWebLocalSearchConfigRequest struct {
+	Enabled     *bool                   `json:"enabled,omitempty"`
+	FreeSources *[]WebFreeSearchSource  `json:"free_sources,omitempty"`
+	Limit       *int                    `json:"limit,omitempty"`
+	Sources     *[]WebLocalSearchEngine `json:"sources,omitempty"`
+}
+
 // VoiceCompanionBriefingAwayRecapItem defines model for VoiceCompanionBriefingAwayRecapItem.
 type VoiceCompanionBriefingAwayRecapItem struct {
 	HighlightedBy *string `json:"highlighted_by,omitempty"`
@@ -12970,6 +13075,36 @@ type WebConnectResponse struct {
 
 // WebConnectResponseStatus defines model for WebConnectResponse.Status.
 type WebConnectResponseStatus string
+
+// WebFreeSearchSource Built-in keyless free search source run locally in parallel.
+type WebFreeSearchSource string
+
+// WebLocalSearchConfig defines model for WebLocalSearchConfig.
+type WebLocalSearchConfig struct {
+	// AvailableEngines All local browser search engines supported by the product.
+	AvailableEngines []WebLocalSearchEngine `json:"available_engines"`
+
+	// AvailableFreeSources All built-in keyless parallel free search sources supported by the product.
+	AvailableFreeSources []WebFreeSearchSource `json:"available_free_sources"`
+
+	// Enabled Whether local and built-in free search fallback is enabled for this Human.
+	Enabled bool `json:"enabled"`
+
+	// FreeSources Built-in keyless free sources run concurrently with local browser engines.
+	FreeSources []WebFreeSearchSource `json:"free_sources"`
+
+	// Limit Default total merged results returned per search (1-20).
+	Limit int `json:"limit"`
+
+	// MaxEngines Maximum number of local browser engines allowed at once.
+	MaxEngines int `json:"max_engines"`
+
+	// Sources Selected local browser engines (at least 1).
+	Sources []WebLocalSearchEngine `json:"sources"`
+}
+
+// WebLocalSearchEngine Local anonymous headless browser search engine identifier.
+type WebLocalSearchEngine string
 
 // WebOpenRequest defines model for WebOpenRequest.
 type WebOpenRequest struct {
@@ -13064,6 +13199,7 @@ type WebSearchBackendList struct {
 
 	// DefaultSearch A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	DefaultSearch *WebSearchSearchBackend `json:"default_search,omitempty"`
+	LocalSearch   *WebLocalSearchConfig   `json:"local_search,omitempty"`
 }
 
 // WebSearchCommand defines model for WebSearchCommand.
@@ -13074,6 +13210,24 @@ type WebSearchFilter string
 
 // WebSearchKeyBackend A backend that takes an API key saved in the product. you is deprecated and removed; naming it fails with 400 invalid_input.
 type WebSearchKeyBackend string
+
+// WebSearchNoticeKind defines model for WebSearchNoticeKind.
+type WebSearchNoticeKind string
+
+// WebSearchNoticeRequest defines model for WebSearchNoticeRequest.
+type WebSearchNoticeRequest struct {
+	// Backend A backend that takes an API key saved in the product. you is deprecated and removed; naming it fails with 400 invalid_input.
+	Backend     *WebSearchKeyBackend `json:"backend,omitempty"`
+	EnginesUsed *[]string            `json:"engines_used,omitempty"`
+	Kind        WebSearchNoticeKind  `json:"kind"`
+}
+
+// WebSearchNoticeResponse defines model for WebSearchNoticeResponse.
+type WebSearchNoticeResponse struct {
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId *Id  `json:"message_id,omitempty"`
+	Posted    bool `json:"posted"`
+}
 
 // WebSearchQuota What is left on the backend's account. from says where the numbers came from: provider is the provider's official usage endpoint read for this response; last_response is the rate-limit headers of the last call (Brave), as of observed_at; unavailable carries no numbers and reason says why.
 type WebSearchQuota struct {
@@ -13112,6 +13266,9 @@ type WebSearchRequest struct {
 	// Backend A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 	Backend *WebSearchSearchBackend `json:"backend,omitempty"`
 
+	// ClientFallbackReceipt When true, the caller reports a lightweight Room notice only after local fallback search actually succeeds, so TeamHub suppresses pre-fallback tip cards on 503/402.
+	ClientFallbackReceipt *bool `json:"client_fallback_receipt,omitempty"`
+
 	// Limit Defaults to 10.
 	Limit   *int              `json:"limit,omitempty"`
 	Query   string            `json:"query"`
@@ -13139,6 +13296,49 @@ type WebSearchResult struct {
 
 // WebSearchSearchBackend A backend that runs searches. you and duckduckgo are deprecated and removed; naming them fails with 400 invalid_input.
 type WebSearchSearchBackend string
+
+// WebSiteAuthCheckRequest defines model for WebSiteAuthCheckRequest.
+type WebSiteAuthCheckRequest struct {
+	// RequestIfMissing When true (default), posts or reuses a blocking web_site_auth decision card and returns 409 login_site_requested when no active grant exists. When false (used by the Local Computer Daemon to re-verify a grant before opening a signed-in window), returns 200 with authorized=false without posting a card.
+	RequestIfMissing *bool  `json:"request_if_missing,omitempty"`
+	Url              string `json:"url"`
+}
+
+// WebSiteAuthCheckResponse defines model for WebSiteAuthCheckResponse.
+type WebSiteAuthCheckResponse struct {
+	AgentId    *string `json:"agent_id,omitempty"`
+	Authorized bool    `json:"authorized"`
+
+	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpiresAt *Timestamp `json:"expires_at,omitempty"`
+
+	// GrantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	GrantId *Id `json:"grant_id,omitempty"`
+
+	// Scope once grants signed-in local browser reads for 1 hour; always grants persistent access until revoked by the Human.
+	Scope      *WebSiteAuthScope `json:"scope,omitempty"`
+	SiteDomain string            `json:"site_domain"`
+	TenantId   *string           `json:"tenant_id,omitempty"`
+}
+
+// WebSiteAuthScope once grants signed-in local browser reads for 1 hour; always grants persistent access until revoked by the Human.
+type WebSiteAuthScope string
+
+// WebSiteReceiptRequest defines model for WebSiteReceiptRequest.
+type WebSiteReceiptRequest struct {
+	PagesIncrement *int    `json:"pages_increment,omitempty"`
+	RunId          *string `json:"run_id,omitempty"`
+	SiteDomain     string  `json:"site_domain"`
+	Url            *string `json:"url,omitempty"`
+}
+
+// WebSiteReceiptResponse defines model for WebSiteReceiptResponse.
+type WebSiteReceiptResponse struct {
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId  *Id    `json:"message_id,omitempty"`
+	PageCount  int    `json:"page_count"`
+	SiteDomain string `json:"site_domain"`
+}
 
 // WebhookAdapter Signature verification and payload adapter for an inbound webhook endpoint.
 type WebhookAdapter string
@@ -14303,11 +14503,23 @@ type ListAgentWebBackendsJSONRequestBody = WebBackendsQuery
 // ConnectAgentWebBackendJSONRequestBody defines body for ConnectAgentWebBackend for application/json ContentType.
 type ConnectAgentWebBackendJSONRequestBody = WebConnectRequest
 
+// ConfigureAgentWebLocalSearchJSONRequestBody defines body for ConfigureAgentWebLocalSearch for application/json ContentType.
+type ConfigureAgentWebLocalSearchJSONRequestBody = UpdateWebLocalSearchConfigRequest
+
 // OpenAgentWebPageJSONRequestBody defines body for OpenAgentWebPage for application/json ContentType.
 type OpenAgentWebPageJSONRequestBody = WebOpenRequest
 
 // SearchAgentWebJSONRequestBody defines body for SearchAgentWeb for application/json ContentType.
 type SearchAgentWebJSONRequestBody = WebSearchRequest
+
+// RecordAgentWebSearchNoticeJSONRequestBody defines body for RecordAgentWebSearchNotice for application/json ContentType.
+type RecordAgentWebSearchNoticeJSONRequestBody = WebSearchNoticeRequest
+
+// CheckAgentWebSiteAuthorizationJSONRequestBody defines body for CheckAgentWebSiteAuthorization for application/json ContentType.
+type CheckAgentWebSiteAuthorizationJSONRequestBody = WebSiteAuthCheckRequest
+
+// RecordAgentWebSiteReceiptJSONRequestBody defines body for RecordAgentWebSiteReceipt for application/json ContentType.
+type RecordAgentWebSiteReceiptJSONRequestBody = WebSiteReceiptRequest
 
 // CreateAgentWebhookJSONRequestBody defines body for CreateAgentWebhook for application/json ContentType.
 type CreateAgentWebhookJSONRequestBody = WebhookCreateRequest

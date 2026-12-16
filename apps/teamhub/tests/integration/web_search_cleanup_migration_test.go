@@ -11,7 +11,7 @@ import (
 	"github.com/pressly/goose/v3"
 )
 
-// Migration 00927 removes retired You.com and DuckDuckGo web search rows,
+// Migration 01020 removes retired You.com and DuckDuckGo web search rows,
 // clears retired defaults to NULL, adds allow_provider_open (default false),
 // and preserves active keyed backends.
 func TestWebAccessCleanupMigrationRemovesYouAndDuckDuckGo(t *testing.T) {
@@ -22,7 +22,7 @@ func TestWebAccessCleanupMigrationRemovesYouAndDuckDuckGo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.UpTo(ctx, 926); err != nil {
+	if _, err := provider.UpTo(ctx, 1019); err != nil {
 		t.Fatal(err)
 	}
 	pool, err := pgxpool.New(ctx, databaseURL)
@@ -40,7 +40,7 @@ func TestWebAccessCleanupMigrationRemovesYouAndDuckDuckGo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := provider.Up(ctx); err != nil {
+	if _, err := provider.UpTo(ctx, 1020); err != nil {
 		t.Fatal(err)
 	}
 
@@ -63,9 +63,9 @@ func TestWebAccessCleanupMigrationRemovesYouAndDuckDuckGo(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO web_search_keys (backend, api_key_ciphertext, state) VALUES ('you', '\x01'::bytea, 'verified')`); err == nil {
 		t.Fatal("expected CHECK constraint to reject retired 'you' backend")
 	}
-	// Verify DownTo 926 and re-Up cleanly.
-	if _, err := provider.DownTo(ctx, 926); err != nil {
-		t.Fatalf("DownTo 926: %v", err)
+	// Verify DownTo 1019 and re-Up cleanly.
+	if _, err := provider.DownTo(ctx, 1019); err != nil {
+		t.Fatalf("DownTo 1019: %v", err)
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("re-Up: %v", err)

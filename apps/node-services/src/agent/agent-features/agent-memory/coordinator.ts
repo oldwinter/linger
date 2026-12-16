@@ -14,6 +14,11 @@ import type { LocalRuntimeSettings } from "../../runtime-settings.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { AgentLogger } from "../../observability/agent-log.js";
 import { ModelCallError, type ModelCall } from "../../../runtime-model-call.js";
+import {
+  canSkipCheckpoint,
+  checkpointResetReason,
+  type ExhaustedCheckpoint,
+} from "./exhausted-checkpoint.js";
 import type { MemoryClient } from "./client.js";
 import { memoryInstructions, memoryOutputSchema } from "./prompts.js";
 import { InvalidMemoryOutputError, memorySectionHeadings } from "./sections.js";
@@ -456,6 +461,7 @@ export class AgentMemoryCoordinator {
   // context-overflow failure. Reset when contextWindow changes and gradually
   // relaxed after clean passes without shrinks.
   readonly #adaptiveInputBytes = new Map<string, AdaptiveInputCap>();
+  readonly #exhausted = new Map<string, ExhaustedCheckpoint>();
   // Meta Context input positions an Agent was last fully caught up to. A
   // scan skips the Agent until one of them receives new input.
   readonly #settled = new Map<string, string>();
@@ -547,7 +553,14 @@ export class AgentMemoryCoordinator {
 
   /** Extracts and consolidates now, without waiting for Runs or idleness. */
   wake(agentId: string): Promise<void> {
-    return this.#wake(agentId, undefined, true);
+    return this.#wake(agentId, undefined, "compact");
+  }
+
+  // A new activation may see a different Runtime, thread or edited memory
+  // without an input sequence change. Recheck only on the next maintenance pass.
+  onActivation(agentId: string): void {
+    const stopped = this.#exhausted.get(agentId);
+    if (stopped) stopped.recheck = true;
   }
 
   /** Manually triggers one Ops-Diff memory consolidation pass for agentId. */
@@ -560,7 +573,7 @@ export class AgentMemoryCoordinator {
       onStart: (trimmed) => {
         this.#backoff.delete(trimmed);
         this.#settled.delete(trimmed);
-        void this.#wake(trimmed, undefined, true);
+        void this.#wake(trimmed, undefined, "manual");
       },
     });
   }
@@ -577,14 +590,18 @@ export class AgentMemoryCoordinator {
     );
   }
 
-  #wake(agentId: string, signature?: string, force = false): Promise<void> {
+  #wake(
+    agentId: string,
+    signature?: string,
+    trigger?: "compact" | "manual",
+  ): Promise<void> {
     if (this.#stop.signal.aborted) return Promise.resolve();
     const backoff = this.#backoff.get(agentId);
     if (backoff && backoff.until > this.#now()) return Promise.resolve();
     const runs = this.#runs.get(agentId) ?? 0;
     const lastRunAt = this.#lastRunAt.get(agentId);
     const mode: PassMode =
-      force || this.#consolidationDue(agentId)
+      trigger || this.#consolidationDue(agentId)
         ? "consolidate"
         : runs >= RUNS_PER_EXTRACTION
           ? "extract"
@@ -599,9 +616,16 @@ export class AgentMemoryCoordinator {
         return running.work;
       // Re-enter after cleanup so overlapping upgrades share one follow-up
       // and still respect shutdown, failure backoff and the latest Run count.
-      return running.work.then(() => this.#wake(agentId, signature, force));
+      return running.work.then(() => this.#wake(agentId, signature, trigger));
     }
-    const work = this.#advance(agentId, mode)
+    const stopped = this.#exhausted.get(agentId);
+    if (
+      stopped &&
+      trigger !== "manual" &&
+      canSkipCheckpoint(stopped, signature)
+    )
+      return Promise.resolve();
+    const work = this.#advance(agentId, mode, trigger === "manual", signature)
       .then((settled) => {
         this.#backoff.delete(agentId);
         if (settled && signature !== undefined)
@@ -648,7 +672,14 @@ export class AgentMemoryCoordinator {
    * do. An extracting pass reads every batch its Contexts held when it began;
    * a consolidating pass then merges the waiting candidates once.
    */
-  async #advance(agentId: string, mode: PassMode): Promise<boolean> {
+  async #advance(
+    agentId: string,
+    mode: PassMode,
+    manual: boolean,
+    signature?: string,
+  ): Promise<boolean> {
+    const stopped = this.#exhausted.get(agentId);
+    this.#exhausted.delete(agentId);
     const { host, runtimeState, memory } = this.options;
     const signal = this.#stop.signal;
     const ghost = await host.getGhost(agentId);
@@ -716,7 +747,9 @@ export class AgentMemoryCoordinator {
       this.#lastRunAt.set(agentId, this.#now());
     // Reading history is not an execution demand: an offline or sleeping
     // Computer is skipped. Pending stages and consolidation need no Computer.
-    const readable = this.options.canReadHistory?.(computerId, runtime) ?? true;
+    const canRead = () =>
+      this.options.canReadHistory?.(computerId, runtime) ?? true;
+    const readable = canRead();
     let settled = true;
     let completedStages = 0;
     let hadInvalidRequestShrink = false;
@@ -1072,7 +1105,6 @@ export class AgentMemoryCoordinator {
         let blockedResurrections: readonly BlockedResurrection[];
         let explicitForgetLines: readonly string[];
         const { stage } = pending;
-        const currentBudget = await budgetOf();
         const previous = document.memory;
         const parsedConsolidatePrompt =
           stage === "consolidate"
@@ -1093,6 +1125,42 @@ export class AgentMemoryCoordinator {
             break;
           }
         }
+        if (attempt >= MAX_STAGE_ATTEMPTS) {
+          const reason = await checkpointResetReason({
+            pending,
+            targetKey,
+            readable,
+            manual,
+            host,
+            signal,
+          });
+          if (!reason) {
+            if (stopped?.revision !== document.revision)
+              this.options.logger.log("info", "agent_memory.stage_exhausted", {
+                agentId,
+                stage,
+                attempt,
+              });
+            this.#exhausted.set(agentId, {
+              signature,
+              revision: document.revision,
+              ...(!readable && stage === "extract"
+                ? { historyRestored: canRead }
+                : {}),
+            });
+            return false;
+          }
+          const { pending: _dropped, ...rest } = document;
+          document = await memory.commit(agentId, rest, signal);
+          this.options.logger.log("info", "agent_memory.pending_reset", {
+            agentId,
+            stage,
+            reason,
+          });
+          rebuildStage = stage;
+          break;
+        }
+        const currentBudget = await budgetOf();
         const memoryLimit =
           stage === "consolidate"
             ? consolidationMemoryLimit(currentBudget.memory, previous)
@@ -1128,56 +1196,6 @@ export class AgentMemoryCoordinator {
           document = await memory.commit(agentId, rest, signal);
           rebuildStage = stage;
           break;
-        }
-        if (attempt >= MAX_STAGE_ATTEMPTS) {
-          let resetReason:
-            | "runtime_changed"
-            | "legacy_target_unknown"
-            | "thread_changed"
-            | undefined;
-          if (
-            pending.target !== targetKey &&
-            (stage === "consolidate" || readable)
-          ) {
-            resetReason =
-              pending.target === undefined
-                ? "legacy_target_unknown"
-                : "runtime_changed";
-          } else if (stage === "extract" && readable && pending.thread_id) {
-            try {
-              const parsed = JSON.parse(pending.prompt) as {
-                source_context?: unknown;
-              };
-              if (typeof parsed.source_context === "string") {
-                const page = await host.inspectDebugContextHistory(
-                  decodeExecutionContextKey(parsed.source_context),
-                  { limit: 1, signal },
-                );
-                if (
-                  page.status === "available" &&
-                  page.snapshot.threadId !== pending.thread_id
-                ) {
-                  resetReason = "thread_changed";
-                }
-              }
-            } catch {
-              // Keep the exhausted checkpoint when its context key cannot be read.
-            }
-          }
-          if (resetReason) {
-            const { pending: _dropped, ...rest } = document;
-            this.options.logger.log("info", "agent_memory.pending_reset", {
-              agentId,
-              stage,
-              reason: resetReason,
-            });
-            document = await memory.commit(agentId, rest, signal);
-            rebuildStage = stage;
-            break;
-          }
-          throw new Error(
-            `Memory ${pending.stage} produced no valid output in ${MAX_STAGE_ATTEMPTS} attempts`,
-          );
         }
         const checked = (
           candidate: Record<string, unknown>,
@@ -1354,25 +1372,7 @@ export class AgentMemoryCoordinator {
               rebuildStage = "extract";
               break;
             }
-            await memory.commit(
-              agentId,
-              {
-                ...document,
-                pending: {
-                  ...pending,
-                  attempt: attempt + 1,
-                  target: targetKey,
-                },
-              },
-              signal,
-            );
-            throw error;
-          }
-          // Only an output the model produced, or a Runtime that ran out of
-          // time producing one, counts against the attempt budget; an offline
-          // Computer, a missing Runtime, or a generic failure backs off instead.
-          // Either way the stage backs off, so it never holds the model back to back.
-          if (
+          } else if (
             !(error instanceof InvalidMemoryOutputError) &&
             !(
               error instanceof ModelCallError &&

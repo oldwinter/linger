@@ -31,6 +31,7 @@ export const cardPromptsMessages = defineMessages("cardPrompts", {
   browserConnection: "Connect Chrome to continue",
   secureForm: "Fill secure form for {domain}",
   computerPermission: "System permission needed on your Mac",
+  webSiteAuth: "Allow signed-in browser access to {site}?",
   roomCreation: "Request to create a collaboration Room: {name}",
   agentCreate: "Create Agent “{name}”",
   agentChange: "Change Agent “{name}”",

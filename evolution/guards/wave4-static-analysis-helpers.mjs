@@ -367,7 +367,10 @@ function findBracelessStmtEnd(src, startIdx) {
       return i + 1;
     } else if (depth === 0 && ch === "\n") {
       const trimmedSoFar = src.slice(startIdx, i).trim();
-      if (trimmedSoFar.length > 0 && !/[.,([{?:+\-*/&|=]$/.test(trimmedSoFar)) {
+      if (
+        trimmedSoFar.length > 0 &&
+        !/(?:=>|[.,([{?:+\-*/&|=])$/.test(trimmedSoFar)
+      ) {
         return i;
       }
     }
@@ -379,7 +382,7 @@ function findBracelessStmtEnd(src, startIdx) {
 // conditions without recursively rescanning the entire enclosing function.
 export function stripDeadFalseBranches(src) {
   const control =
-    /\bif\b|(?:^|[;{}\n=]|\breturn\b)\s*(?=(?:false\b|!\s*true\b|0\b|\([^;\n]*\))\s*&&)/g;
+    /\bif\b|(?:^|[;{}\n]|(?<![=!<>])=(?![=>])|\breturn\b)\s*(?=(?:false\b|!\s*true\b|0\b|\([^;\n]*\))\s*&&)/g;
   let out = "";
   let cursor = 0;
   for (let m; (m = control.exec(src)); ) {

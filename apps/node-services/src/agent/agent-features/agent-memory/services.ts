@@ -82,7 +82,6 @@ export interface AgentMemoryServices {
 export const createAgentMemoryServices = (
   options: AgentMemoryServicesOptions,
 ): AgentMemoryServices => {
-  const projection = createMemoryProjection(options.memory);
   const memoryTurnGuard =
     options.memoryTurnGuard ?? new MemoryTurnGuard({ logger: options.logger });
   const pendingBackground = new Set<Promise<unknown>>();
@@ -93,6 +92,9 @@ export const createAgentMemoryServices = (
     });
   };
   let coordinator: AgentMemoryCoordinator | undefined;
+  const projection = createMemoryProjection(options.memory, (id) =>
+    coordinator?.onActivation(id),
+  );
   let started = false;
   let closed = false;
   let closePromise: Promise<void> | null = null;

@@ -46,7 +46,7 @@
     "apps/computer/local-daemon/internal/process/managed_service_unix.go": 1,
     "apps/computer/local-daemon/internal/telemetry/host_darwin.go": 1
   },
-  "daemon_spawn_allowlist_max_entries": 61,
+  "daemon_spawn_allowlist_max_entries": 60,
   "runtime_status_event_db_check_legacy_gaps": {
     "agent_runtime_status_events_metadata_check": [],
     "agent_runtime_status_events_type_check": []
@@ -83,5 +83,15 @@
   "wave4_web_null_and_enum_crash_legacy_gaps": [],
   "protected_routines_and_herdr_null_legacy_gaps": [],
   "routine_source_failure_and_precheck_legacy_gaps": [],
-  "daemon_desktop_stability_legacy_gaps": []
+  "daemon_desktop_stability_legacy_gaps": [],
+  "round42_rrule_oauth_wrapped_legacy_gaps": [
+    "agent-routines:external-non-owner-p2-fields-redaction",
+    "event-upgrade:report-source-failure-protected-auth",
+    "oauth-webhook:multi-connection-fail-closed",
+    "oauth-webhook:public-origin-cgnat-and-zero-cidr-ssrf",
+    "rrule-advance:hourly-duration-overflow-guard",
+    "wrapped:local-telemetry-429-poll-backoff",
+    "wrapped:model-null-array-element-guard",
+    "wrapped:wallpaper-and-copy-sync-inflight-lock"
+  ]
 }

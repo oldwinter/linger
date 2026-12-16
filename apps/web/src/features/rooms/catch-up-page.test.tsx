@@ -10,7 +10,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { CatchUpPage } from "./catch-up-page";
-import { readCatchUpWalk, writeCatchUpWalk } from "./catch-up";
+import { beginCatchUp, readCatchUpWalk, writeCatchUpWalk } from "./catch-up";
 
 afterEach(() => {
   window.sessionStorage.clear();
@@ -91,6 +91,26 @@ function renderPage(items: TeamHubRoomListItem[]) {
 }
 
 describe("Catch up", () => {
+  it.each([0, 1])(
+    "reconciles a stale queue at index %i before showing its first card",
+    async (index) => {
+      const old = room("old", "Old", 7);
+      const kept = room("kept", "Kept", 2);
+      writeCatchUpWalk("account-jenny", "tenant-northstar", {
+        ...beginCatchUp([old, kept]),
+        index,
+      });
+      renderPage([room("old", "Old", 0), kept, room("new", "New", 3)]);
+      expect(
+        await screen.findByRole("heading", { name: "Kept" }),
+      ).toBeVisible();
+      expect(screen.getByText("2 left")).toBeVisible();
+      expect(screen.getByRole("tab", { name: /All.*2/ })).toBeVisible();
+      expect(screen.getByText("1 of 2")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Next" }));
+      expect(screen.getByRole("heading", { name: "New" })).toBeVisible();
+    },
+  );
   it("walks the frozen chats and still has them after their badges would clear", async () => {
     const router = renderPage([
       room("room-notes", "Notes", 2, "Ship the brief"),
@@ -135,6 +155,7 @@ describe("Catch up", () => {
     expect(
       await screen.findByRole("heading", { name: "Launch" }),
     ).toBeVisible();
+    expect(screen.getByText("0 left")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Finish" }));
     expect(
       screen.getByRole("heading", { name: "You're caught up" }),
@@ -195,6 +216,7 @@ describe("Catch up", () => {
       </QueryClientProvider>,
     );
     expect(await screen.findByRole("heading", { name: "Notes" })).toBeVisible();
+    expect(screen.getByText("1 left")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Finish" }));
     fireEvent.click(
       screen.getByRole("button", { name: "Keep this in today's note" }),

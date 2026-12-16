@@ -144,7 +144,7 @@ describe("RoomNoticeRow", () => {
     expect(row).toHaveTextContent(zhCN.starterAgent.newAgentName);
   });
 
-  it("keeps the changes of an identity update folded until asked", () => {
+  it("keeps the changes of an identity update folded until asked", async () => {
     const onOpenProfile = vi.fn();
     const row = renderNotice(
       notice(nova, {
@@ -173,7 +173,9 @@ describe("RoomNoticeRow", () => {
     expect(
       screen.getByRole("button", { name: "Hide changes" }),
     ).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByText("Release & QA Reviewer").tagName).toBe("INS");
+    expect((await screen.findByText("Release & QA Reviewer")).tagName).toBe(
+      "INS",
+    );
     expect(screen.getByText("Instructions updated")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "View in Agent Info" }));
     expect(onOpenProfile).toHaveBeenCalledWith(reviewer.id);
@@ -189,6 +191,54 @@ describe("RoomNoticeRow", () => {
     };
     const ordered = orderRoomMessages([{ items: [message, admitted] }]);
     expect(ordered.map((item) => item.id)).toEqual([admitted.id, message.id]);
+  });
+
+  it("renders lightweight web search setup tip linking to Web search", () => {
+    const setupRow = renderNotice(
+      notice(nova, {
+        engines_used: ["bing", "duckduckgo"],
+        reason: "setup_tip",
+        type: "web_search_tip",
+      }),
+    );
+    expect(setupRow).toHaveTextContent("Searched via local and free sources");
+    expect(
+      screen.getByRole("link", { name: "Configure Web search" }),
+    ).toHaveAttribute("href", "/t/tenant-1/apps?category=web-search");
+  });
+
+  it("renders lightweight web search quota tip linking to Web search", () => {
+    const quotaRow = renderNotice(
+      notice(nova, {
+        backend: "Tavily",
+        reason: "quota_tip",
+        type: "web_search_tip",
+      }),
+    );
+    expect(quotaRow).toHaveTextContent(
+      "Tavily quota reached — switched to local and free search",
+    );
+    expect(
+      screen.getByRole("link", { name: "Manage Web search" }),
+    ).toHaveAttribute("href", "/t/tenant-1/apps?category=web-search");
+  });
+
+  it("renders local search updated notice linking to Web search", () => {
+    const updatedRow = renderNotice(
+      notice(nova, {
+        enabled: true,
+        free_sources: ["duckduckgo", "you"],
+        limit: 15,
+        sources: ["google", "bing", "baidu"],
+        type: "web_local_search_updated",
+      }),
+    );
+    expect(updatedRow).toHaveTextContent(
+      "Nova updated local search (google, bing, baidu · 15 results)",
+    );
+    expect(
+      screen.getByRole("link", { name: "Open Web search" }),
+    ).toHaveAttribute("href", "/t/tenant-1/apps?category=web-search");
   });
 
   it("shows the plain line for a notice it does not know", () => {

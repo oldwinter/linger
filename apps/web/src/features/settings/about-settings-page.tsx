@@ -1239,7 +1239,7 @@ export function AboutSettingsPage() {
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          <SaveDiagnosticsButton />
+          <SaveDiagnosticsButton tone="secondary" />
           <Button
             onClick={() => void handleCopySummary()}
             size="compact"

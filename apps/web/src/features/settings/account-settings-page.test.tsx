@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
@@ -46,6 +50,36 @@ afterEach(() => {
 });
 
 describe("AccountSettingsPage appearance", () => {
+  it("does not paint a pill combobox with its adjacent switch's checked or focus state", async () => {
+    renderAccountSettings();
+    const toggle = await screen.findByTestId("live-atmosphere-toggle");
+    expect(toggle).toBeChecked();
+    const phase = screen.getByRole("combobox", { name: "Sky phase" });
+    const location = screen.getByRole("combobox", { name: "Solar reference" });
+    expect(phase).toHaveClass("select-pill");
+    expect(location).toHaveClass("select-pill");
+    const globals = readFileSync(
+      path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../../app/globals.css",
+      ),
+      "utf8",
+    );
+    const selectors =
+      globals.match(/^input[^\n]+\+ \.select-pill[^,{\n]*/gmu) ?? [];
+    expect(selectors.some((selector) => selector.includes(":checked"))).toBe(
+      true,
+    );
+    expect(
+      selectors.some((selector) => selector.includes(":focus-visible")),
+    ).toBe(true);
+    toggle.focus();
+    for (const selector of selectors) {
+      expect(phase.matches(selector)).toBe(false);
+      expect(location.matches(selector)).toBe(false);
+    }
+  });
+
   it("switches between System, Light, Dark, and Black and persists to localStorage", async () => {
     renderAccountSettings();
 
