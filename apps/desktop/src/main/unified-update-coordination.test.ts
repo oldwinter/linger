@@ -5,6 +5,7 @@ import {
   type KeyObject,
 } from "node:crypto";
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -26,7 +27,9 @@ import { EventBus, ModuleHost } from "./modules.js";
 import { stubModule } from "./test-support.js";
 import {
   DEFAULT_FEED_URL,
+  RELEASE_TAG_PREFIX,
   compareVersions,
+  desktopFeedUrls,
   type AppManifestV3,
 } from "./update-manifest.js";
 import {
@@ -59,6 +62,29 @@ function signBytes(bytes: Buffer, privateKey: KeyObject): string {
   return sign(null, bytes, privateKey).toString("base64");
 }
 
+function writeValidMacApp(
+  appDir: string,
+  versionContent: string | Buffer,
+): void {
+  mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
+  writeFileSync(
+    path.join(appDir, "Contents", "Info.plist"),
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>LingerX</string>
+</dict>
+</plist>
+`,
+  );
+  const bin = path.join(appDir, "Contents", "MacOS", "LingerX");
+  writeFileSync(bin, "#!/bin/sh\necho lingerx\n", { mode: 0o755 });
+  if (process.platform !== "win32") chmodSync(bin, 0o755);
+  writeFileSync(path.join(appDir, "version"), versionContent);
+}
+
 describe("Unified Release single-source update coordination (UpdaterModule + BundleUpdaterModule)", () => {
   async function createHarness(options: {
     shellVersion: string;
@@ -88,8 +114,7 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
     const home = path.join(root, "home");
     const applications = path.join(root, "Applications");
     const appBundle = path.join(applications, "Linger.app");
-    mkdirSync(appBundle, { recursive: true });
-    writeFileSync(path.join(appBundle, "version"), options.shellVersion);
+    writeValidMacApp(appBundle, options.shellVersion);
 
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     const publicPem = publicKey
@@ -155,14 +180,15 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
           },
         }),
       );
-      files.set(`${feedBase}/latest/download/manifest.json`, v2Bytes);
+      const v2Urls = desktopFeedUrls(feedBase, "stable");
+      files.set(v2Urls.manifest.toString(), v2Bytes);
       files.set(
-        `${feedBase}/latest/download/manifest.json.sig`,
+        v2Urls.signature.toString(),
         Buffer.from(signBytes(v2Bytes, privateKey)),
       );
       if (!options.failShellDownload) {
         files.set(
-          `${feedBase}/download/desktop-v${ver}/${fileName}`,
+          `${feedBase}/download/${RELEASE_TAG_PREFIX}${ver}/${fileName}`,
           SHELL_ARCHIVE_BODY,
         );
       }
@@ -188,6 +214,7 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
 
     const config = new ConfigStore(path.join(root, "config.json"), {
       updateChannel: "stable",
+      autoInstallUpdatesWhenIdle: false,
       installId: "coord-test-install",
     });
     const bus = new EventBus();
@@ -220,9 +247,9 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
       downloadRetryDelayMs: 0,
       extract: async (archive, directory) => {
         const extracted = path.join(directory, "Linger.app");
-        mkdirSync(extracted, { recursive: true });
-        writeFileSync(path.join(extracted, "version"), readFileSync(archive));
+        writeValidMacApp(extracted, readFileSync(archive));
       },
+      verifyMacAppSignature: async () => {},
       isManagedByBundleUpdater: isManagedSpy,
     });
 
@@ -533,7 +560,7 @@ describe("Unified Release single-source update coordination (UpdaterModule + Bun
         `${DEFAULT_FEED_URL}/latest/download/app-manifest.json`,
       );
       expect(harness.requestedUrls).toContain(
-        `${DEFAULT_FEED_URL}/latest/download/manifest.json`,
+        desktopFeedUrls(DEFAULT_FEED_URL, "stable").manifest.toString(),
       );
     } finally {
       await harness.host.stop("quit");

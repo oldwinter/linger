@@ -148,15 +148,15 @@ describe("desktop-release.sh checksums", () => {
     // Website /download/latest/* lookup parses exact installer suffixes from SHA256SUMS.txt.
     const lines = sums.trim().split("\n");
     expect(
-      lines.filter((l) => l.endsWith(`Linger-${version}-macos-arm64.dmg`)),
+      lines.filter((l) => l.endsWith(`LingerX-${version}-macos-arm64.dmg`)),
     ).toHaveLength(1);
     expect(
       lines.filter((l) =>
-        l.endsWith(`Linger-${version}-windows-x64-setup.exe`),
+        l.endsWith(`LingerX-${version}-windows-x64-setup.exe`),
       ),
     ).toHaveLength(1);
     expect(
-      lines.filter((l) => l.endsWith(`Linger-${version}-linux-x64.tar.gz`)),
+      lines.filter((l) => l.endsWith(`LingerX-${version}-linux-x64.tar.gz`)),
     ).toHaveLength(1);
   });
 
@@ -1322,21 +1322,15 @@ describe("desktop-release.sh publish", () => {
 
   it("refuses --sync-channel-stable before publishing if app-manifest.json or .sig is missing", () => {
     const { bin, log, notes } = setupPublish([
-      "Linger-1.0.0-macos-arm64.dmg",
-      "Linger-1.0.0-linux-x64.tar.gz",
-      "Linger-1.0.0-windows-x64-setup.exe",
+      "LingerX-1.0.0-macos-arm64.dmg",
+      "LingerX-1.0.0-linux-x64.tar.gz",
+      "LingerX-1.0.0-windows-x64-setup.exe",
       "SHA256SUMS.txt",
       "app-manifest.json",
     ]);
 
     const result = run(
-      [
-        "publish",
-        "desktop-v1.0.0",
-        "--notes-file",
-        notes,
-        "--sync-channel-stable",
-      ],
+      ["publish", "v1.0.0", "--notes-file", notes, "--sync-channel-stable"],
       {
         PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
       },
@@ -1347,7 +1341,7 @@ describe("desktop-release.sh publish", () => {
     expect(readFileSync(log, "utf8")).not.toContain("release edit");
   });
 
-  it("syncs legacy channel-stable pointer AFTER publishing desktop-v* as latest when --sync-channel-stable is passed", () => {
+  it("syncs legacy channel-stable pointer AFTER publishing v* as latest when --sync-channel-stable is passed", () => {
     const dir = folder();
     const bin = folder();
     const log = join(dir, "gh.log");
@@ -1355,9 +1349,9 @@ describe("desktop-release.sh publish", () => {
     writeFileSync(
       assetsFile,
       [
-        "Linger-1.0.0-macos-arm64.dmg",
-        "Linger-1.0.0-linux-x64.tar.gz",
-        "Linger-1.0.0-windows-x64-setup.exe",
+        "LingerX-1.0.0-macos-arm64.dmg",
+        "LingerX-1.0.0-linux-x64.tar.gz",
+        "LingerX-1.0.0-windows-x64-setup.exe",
         "SHA256SUMS.txt",
         "app-manifest.json",
         "app-manifest.json.sig",
@@ -1370,7 +1364,7 @@ describe("desktop-release.sh publish", () => {
       [
         "#!/bin/sh",
         `echo "$*" >>"${log}"`,
-        'if [ "$2" = view ] && [ "$3" = desktop-v1.0.0 ]; then',
+        'if [ "$2" = view ] && [ "$3" = v1.0.0 ]; then',
         `  cat "${assetsFile}"`,
         "  exit 0",
         "fi",
@@ -1399,17 +1393,11 @@ describe("desktop-release.sh publish", () => {
     const notes = join(dir, "notes.md");
     writeFileSync(
       notes,
-      "Linger Desktop 1.0.0\n\n## Highlights\n\n- Unified.\n",
+      "LingerX Desktop 1.0.0\n\n## Highlights\n\n- Unified.\n",
     );
 
     const result = run(
-      [
-        "publish",
-        "desktop-v1.0.0",
-        "--notes-file",
-        notes,
-        "--sync-channel-stable",
-      ],
+      ["publish", "v1.0.0", "--notes-file", notes, "--sync-channel-stable"],
       {
         PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
       },
@@ -1419,11 +1407,11 @@ describe("desktop-release.sh publish", () => {
     const calls = readFileSync(log, "utf8").trim().split("\n");
     const publishIdx = calls.findIndex(
       (c) =>
-        c.includes("release edit desktop-v1.0.0") &&
+        c.includes("release edit v1.0.0") &&
         c.includes("--draft=false --latest"),
     );
     const downloadIdx = calls.findIndex((c) =>
-      c.includes("release download desktop-v1.0.0"),
+      c.includes("release download v1.0.0"),
     );
     const uploadIdx = calls.findIndex((c) =>
       c.includes("release upload channel-stable"),

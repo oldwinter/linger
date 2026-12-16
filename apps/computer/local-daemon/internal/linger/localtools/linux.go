@@ -878,7 +878,7 @@ func (op *operation) finishDesktopWithScreen(lease *localLinuxLease, err error, 
 			},
 			"structuredContent": structured,
 		})
-		return result, nil //nolint:nilerr // the failure is reported as a tool error result with the window
+		return result, nil // the failure is reported as a tool error result with the window
 	}
 	// Every input returns its effect, so the Agent needs no extra turn to
 	// look. Like OpenAI's computer use, the window is text by default; the

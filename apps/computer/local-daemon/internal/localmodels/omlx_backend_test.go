@@ -217,7 +217,7 @@ func TestOMLXBackendSnapshotMicroProbeWarmupAndLibraryIntegration(t *testing.T) 
 	if qwenRow.TokensPerSecond == nil || *qwenRow.TokensPerSecond != 58.4 {
 		t.Fatalf("TokensPerSecond = %v, want 58.4", qwenRow.TokensPerSecond)
 	}
-	if !library.SupportsNativeJSONSchema(qwenRow.PiModel) {
+	if !library.SupportsNativeJSONSchema(qwenRow.PiModel, false) {
 		t.Fatalf("SupportsNativeJSONSchema(%q) = false, want true for oMLX", qwenRow.PiModel)
 	}
 

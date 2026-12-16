@@ -8,6 +8,8 @@ import {
   tenantRoomActivityQueryKey,
 } from "../room-queries";
 
+export { roomBackgroundTasksQueryKey };
+
 const EMPTY_BACKGROUND_TASKS: readonly TeamHubRoomBackgroundTask[] = [];
 
 /**

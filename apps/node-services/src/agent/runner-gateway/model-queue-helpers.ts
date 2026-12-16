@@ -97,24 +97,26 @@ export function endpointLocality(
           .sort((a, b) => a.id.localeCompare(b.id));
   const constrained = rows.some((row) => {
     const pool = localModels.pools.find(({ id, kind }) =>
-      row.pool ? id === row.pool : kind === "gpu",
+      row.pool ? id === row.pool : kind === "gpu" || kind === "unified",
     );
+    // Match the unified pool's 80% RAM budget when its capacity is missing.
     const totalBytes =
       pool?.total_bytes ||
-      localModels.host?.gpus.find(
-        ({ index }) => !row.pool || row.pool === `gpu:${index}`,
-      )?.total_bytes ||
-      0;
+      (row.pool === "unified" || pool?.kind === "unified"
+        ? Math.floor((localModels.host?.ram_total_bytes ?? 0) * 0.8)
+        : (localModels.host?.gpus.find(
+            ({ index }) => !row.pool || row.pool === `gpu:${index}`,
+          )?.total_bytes ?? 0));
     return totalBytes > 0 && totalBytes <= CONSTRAINED_LOCAL_VRAM_MAX_BYTES;
   });
   return {
     foregroundHoldMs: resolveForegroundQuietMs(localModels, constrained),
     hasLoadedModel: rows.length > 0,
     modelIdentity: JSON.stringify([
-      modelId,
+      normalizeLocalPiModel(modelId),
       ...rows.map((row) => [
         row.id,
-        row.pi_model,
+        normalizeLocalPiModel(row.pi_model),
         row.pool,
         row.endpoint?.base_url,
       ]),

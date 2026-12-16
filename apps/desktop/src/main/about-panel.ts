@@ -1,16 +1,18 @@
-export interface AboutPanelOptionsInput {
-  readonly applicationVersion?: string;
-  readonly version?: string;
-}
+import type { AboutPanelOptionsOptions } from "electron";
+
+import { buildDesktopAboutPanelOptions } from "./upstream-attribution.js";
+
+export type AboutPanelOptionsInput = AboutPanelOptionsOptions;
 
 export interface AboutPanelTarget {
   setAboutPanelOptions?: (options: AboutPanelOptionsInput) => void;
 }
 
 /**
- * Synchronizes the OS native About panel (notably macOS `About Linger`) so the
+ * Synchronizes the OS native About panel (notably macOS `About LingerX`) so the
  * displayed version reflects the active 2+1 effective app version rather than
- * remaining frozen at the bundled Electron shell's `Info.plist` version.
+ * remaining frozen at the bundled Electron shell's `Info.plist` version, while
+ * preserving LingerX upstream attribution metadata.
  * The underlying shell version stays in the secondary build-version slot.
  */
 export function syncAboutPanelVersion(
@@ -24,7 +26,7 @@ export function syncAboutPanelVersion(
   const applicationVersion = trimmedAppVersion || trimmedShellVersion;
   if (!applicationVersion) return false;
   target.setAboutPanelOptions({
-    applicationVersion,
+    ...buildDesktopAboutPanelOptions(applicationVersion),
     ...(trimmedShellVersion ? { version: trimmedShellVersion } : {}),
   });
   return true;

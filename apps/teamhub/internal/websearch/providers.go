@@ -621,13 +621,6 @@ func appendResult(results []Result, title, link, snippet, published string) []Re
 	})
 }
 
-func limitResults(results []Result, limit int) []Result {
-	if len(results) > limit {
-		return results[:limit]
-	}
-	return results
-}
-
 // pageOutcome cuts a page at MaxMarkdown characters; an empty page is
 // unreadable.
 func pageOutcome(requested, final, title, markdown string) (Outcome, error) {

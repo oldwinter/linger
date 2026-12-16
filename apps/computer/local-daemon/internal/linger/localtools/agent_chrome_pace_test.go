@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -89,8 +90,12 @@ func TestAgentChromePaceKeepsEveryTaskOffARateLimitedSite(t *testing.T) {
 
 func TestTakeoverPacesOnlyTheRequestedOrObservedSite(t *testing.T) {
 	dir := t.TempDir()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	m := laneManager(t, dir)
-	m.options.StateDirectory = dir
+	m.options = Options{StateDirectory: dir, NodePath: executable, PlaywrightEntry: executable}
 	m.takeover = &takeoverBridge{}
 	if err := m.savePace(paceRecord{Day: time.Now().Format(time.DateOnly), Cooldowns: map[string]time.Time{"example.net": time.Now().Add(time.Minute)}}); err != nil {
 		t.Fatal(err)

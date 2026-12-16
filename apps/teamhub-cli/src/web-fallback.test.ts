@@ -400,16 +400,17 @@ describe("web open O0-O10 auto-fallback chain", () => {
   it("O3 intranet address NEVER enters browser or third-party provider", async () => {
     const f = await makeFixture(
       (url) => {
-        if (url === "http://192.168.1.50/admin") {
-          return new Response("forbidden", { status: 403 });
-        }
         throw new Error(`intranet URL leaked to ${url}`);
       },
       { withBridge: true },
     );
-    expect(await f.run(["web", "open", "http://192.168.1.50/admin"])).toBe(1);
-    expect(f.errors.join("")).toContain("Intranet and local network addresses");
-    expect(f.calls.map((c) => c.url)).toEqual(["http://192.168.1.50/admin"]);
+    // Fork #1186 SSRF guard rejects private/intranet literal hosts up front
+    // with exit code 2 before any HTTP, browser, or provider request runs.
+    expect(await f.run(["web", "open", "http://192.168.1.50/admin"])).toBe(2);
+    expect(f.errors.join("")).toContain(
+      "loopback, private, reserved, or metadata hosts",
+    );
+    expect(f.calls).toEqual([]);
   });
 
   it("O4 login signal stops with authorization_required and never calls third-party provider", async () => {

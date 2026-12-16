@@ -152,6 +152,14 @@ func (m *memPushStore) ClearPairedPhonePushGrant(_ context.Context, arg store.Cl
 	return nil
 }
 
+func (m *memPushStore) GetBrowserTakeoverAlertRoom(context.Context, string) (store.GetBrowserTakeoverAlertRoomRow, error) {
+	return store.GetBrowserTakeoverAlertRoomRow{}, nil
+}
+
+func (m *memPushStore) ListBrowserTakeoverRuns(context.Context, store.ListBrowserTakeoverRunsParams) ([]store.ListBrowserTakeoverRunsRow, error) {
+	return nil, nil
+}
+
 func handler(pushStore *memPushStore, relays []mobilegateway.Relay) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v0/me", func(w http.ResponseWriter, r *http.Request) {

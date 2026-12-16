@@ -49,6 +49,14 @@ func (f *fakePushStore) ClearPairedPhonePushGrant(_ context.Context, arg store.C
 	return nil
 }
 
+func (f *fakePushStore) GetBrowserTakeoverAlertRoom(context.Context, string) (store.GetBrowserTakeoverAlertRoomRow, error) {
+	return store.GetBrowserTakeoverAlertRoomRow{}, nil
+}
+
+func (f *fakePushStore) ListBrowserTakeoverRuns(context.Context, store.ListBrowserTakeoverRunsParams) ([]store.ListBrowserTakeoverRunsRow, error) {
+	return nil, nil
+}
+
 func TestClassify(t *testing.T) {
 	const human = "actor_human"
 	reply := store.GetMobilePushMessageRow{
