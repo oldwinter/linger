@@ -1,14 +1,12 @@
 import {
   channelText,
-  type PendingCardState,
   type PendingQuestionCardState,
 } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import type { OutboundBeforePhysicalSendHook } from "./adapter.js";
 import {
-  applyCommittedRoomTransition,
   captureOutboundRateLimitSnapshot,
-  cardRefMatchesPendingCard,
   commitConditionalRateLimitClear,
   extractActiveCardRef,
   isAbortedSendOutcome,
@@ -21,26 +19,44 @@ import {
   sendCardWithRetry,
   sendTextWithRetry,
   verifyRunnerAuthorized,
-  type OutboundEventProgress,
   type OutboundRunnerState,
   type OutboundSendAuth,
 } from "./outbound-delivery-helpers.js";
 import {
   findSupersedingQuestionDeliveryWal,
-  readPendingCardOriginMeta,
   serializePendingQuestionDeliveryProgress,
   type PendingQuestionDeliveryProgress,
   type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
 import {
-  isPendingCardSupersededByOutboundProgress,
-  resolveQuestionDeliveryTargetForRunner,
-} from "./supervisor-room-state.js";
-import type {
-  ChannelsTeamHubClient,
-  InternalIMChannelStatusReport,
-  StatusReportOutcome,
-} from "./teamhub-client.js";
+  buildQuestionWalCasFields,
+  buildRoomCasFields,
+  canMutateOwnQuestionWal,
+  isOwnQuestionWalActive,
+  isQuestionWalBlocked,
+  isWalSupersededByNewerState,
+  reconcileQuestionCommitDiscrepancy,
+  recordRoomCasSuccess,
+  reportQuestionWalStatus,
+  resolveCurrentCardRefPatch,
+  resolveEffectiveSignal,
+  resolveMatchingOutboundProgressForCard,
+} from "./pending-question-reconcile.js";
+import { resolveQuestionDeliveryTargetForRunner } from "./supervisor-room-state.js";
+import type { ChannelsTeamHubClient } from "./teamhub-client.js";
+
+export {
+  buildQuestionWalCasFields,
+  buildRoomCasFields,
+  canMutateOwnQuestionWal,
+  isOwnQuestionWalActive,
+  isQuestionWalBlocked,
+  recordRoomCasSuccess,
+  reportQuestionWalStatus,
+  resolveCurrentCardRefPatch,
+  resolveEffectiveSignal,
+  resolveMatchingOutboundProgressForCard,
+};
 
 export interface PendingCardReplyRunner extends OutboundRunnerState {
   ownerExternalId?: string | undefined;
@@ -64,242 +80,6 @@ export type QuestionWalRecoveryResult =
   | "closed"
   | "deferred"
   | "error";
-
-export function resolveEffectiveSignal(
-  runnerSignal: AbortSignal | undefined,
-  callSignal: AbortSignal | undefined,
-): AbortSignal | undefined {
-  if (runnerSignal && callSignal && runnerSignal !== callSignal) {
-    return AbortSignal.any([runnerSignal, callSignal]);
-  }
-  return callSignal ?? runnerSignal;
-}
-
-export function resolveMatchingOutboundProgressForCard(
-  runner: PendingCardReplyRunner,
-  card: PendingCardState,
-): OutboundEventProgress | undefined {
-  const progress = runner.outboundProgress;
-  if (!progress) return undefined;
-  const transitionMatches =
-    runner.pendingCardTransition !== undefined &&
-    runner.pendingCardTransition.decisionId === card.decisionId &&
-    runner.pendingCardTransition.version === card.version &&
-    runner.pendingCardTransition.roomId === progress.roomId &&
-    runner.pendingCardTransition.roomSeq === progress.roomSeq;
-  const armedKey = `${progress.roomId}:${String(progress.roomSeq)}:${card.decisionId}:${String(card.version)}`;
-  if (transitionMatches || runner.armedCardProgressKey === armedKey) {
-    return progress;
-  }
-  return undefined;
-}
-
-export function resolveCurrentCardRefPatch(
-  runner: PendingCardReplyRunner,
-  card: PendingCardState,
-): Record<string, unknown> | undefined {
-  const livePatch = runner.adapter.getPendingCardStatePatch?.(card);
-  if (
-    livePatch &&
-    cardRefMatchesPendingCard(extractActiveCardRef(livePatch), card)
-  ) {
-    return livePatch;
-  }
-  const progressRef = extractActiveCardRef(
-    runner.outboundProgress?.cardStatePatch,
-  );
-  if (progressRef && cardRefMatchesPendingCard(progressRef, card)) {
-    return { active_card_ref: progressRef };
-  }
-  return undefined;
-}
-
-export function buildRoomCasFields(
-  runner: OutboundRunnerState,
-  targetRoomId: string | undefined,
-): {
-  readonly fields: {
-    readonly outbound_room_id?: string;
-    readonly expected_outbound_room_id?: string;
-    readonly expected_outbound_room_epoch?: number;
-  };
-  readonly switchingRoom: boolean;
-  readonly committedEpoch: number | undefined;
-} {
-  const expectedEpoch = runner.outboundRoomEpoch;
-  if (!targetRoomId) {
-    return {
-      fields:
-        expectedEpoch !== undefined
-          ? { expected_outbound_room_epoch: expectedEpoch }
-          : {},
-      switchingRoom: false,
-      committedEpoch: expectedEpoch,
-    };
-  }
-  const currentPersisted = runner.persistedOutboundRoomId ?? "";
-  const switchingRoom =
-    currentPersisted !== targetRoomId &&
-    (!runner.roomId || runner.roomId === targetRoomId);
-  const casEpoch = switchingRoom ? (expectedEpoch ?? 0) : expectedEpoch;
-  const committedEpoch =
-    casEpoch !== undefined
-      ? switchingRoom
-        ? casEpoch + 1
-        : casEpoch
-      : undefined;
-  return {
-    fields: {
-      outbound_room_id: targetRoomId,
-      expected_outbound_room_id: switchingRoom
-        ? currentPersisted
-        : targetRoomId,
-      ...(casEpoch !== undefined
-        ? { expected_outbound_room_epoch: casEpoch }
-        : {}),
-    },
-    switchingRoom,
-    committedEpoch,
-  };
-}
-
-export function buildQuestionWalCasFields(
-  wal: Pick<
-    PendingQuestionDeliveryProgress,
-    "decisionId" | "sourceExternalId" | "stepIndex"
-  >,
-): {
-  readonly expected_question_wal_decision_id: string;
-  readonly expected_question_wal_source_external_id: string;
-  readonly expected_question_wal_step_index: number;
-} {
-  return {
-    expected_question_wal_decision_id: wal.decisionId,
-    expected_question_wal_source_external_id: wal.sourceExternalId,
-    expected_question_wal_step_index: wal.stepIndex,
-  };
-}
-
-export function isOwnQuestionWalActive(
-  runner: PendingCardReplyRunner,
-  wal: Pick<
-    PendingQuestionDeliveryProgress,
-    "decisionId" | "sourceExternalId" | "stepIndex"
-  >,
-): boolean {
-  const cur = runner.pendingQuestionDelivery;
-  return Boolean(
-    cur &&
-    cur.decisionId === wal.decisionId &&
-    cur.sourceExternalId === wal.sourceExternalId &&
-    cur.stepIndex === wal.stepIndex,
-  );
-}
-
-export async function reportQuestionWalStatus(
-  teamHub: ChannelsTeamHubClient,
-  bindingId: string,
-  report: InternalIMChannelStatusReport,
-): Promise<StatusReportOutcome> {
-  if (teamHub.reportStatusDetailed) {
-    return teamHub.reportStatusDetailed(bindingId, report);
-  }
-  const ok = await teamHub.reportStatus(bindingId, report);
-  return ok ? { ok: true } : { ok: false, reason: "uncertain", status: 0 };
-}
-
-export function isQuestionWalBlocked(
-  runner: PendingCardReplyRunner,
-  target: QuestionDeliveryWalTarget,
-): boolean {
-  return (
-    findSupersedingQuestionDeliveryWal(runner.pendingQuestionDelivery, target, {
-      initialOutboundSynced: runner.initialOutboundSynced,
-    }) !== undefined
-  );
-}
-
-export function canMutateOwnQuestionWal(
-  runner: PendingCardReplyRunner,
-  target: QuestionDeliveryWalTarget,
-  allowUnset = false,
-): boolean {
-  if (isQuestionWalBlocked(runner, target)) return false;
-  if (!runner.pendingQuestionDelivery) return allowUnset;
-  return runner.pendingQuestionDelivery.decisionId === target.decisionId;
-}
-
-export function recordRoomCasSuccess(
-  runner: OutboundRunnerState,
-  targetRoomId: string | undefined,
-  cas: {
-    readonly switchingRoom: boolean;
-    readonly committedEpoch: number | undefined;
-  },
-): void {
-  if (!targetRoomId) return;
-  if (cas.switchingRoom) {
-    if (
-      !applyCommittedRoomTransition(runner, targetRoomId, cas.committedEpoch)
-    ) {
-      return;
-    }
-  } else if (runner.persistedOutboundRoomId === undefined) {
-    runner.persistedOutboundRoomId = targetRoomId;
-  }
-  if (cas.switchingRoom || !runner.roomId) {
-    runner.roomId = targetRoomId;
-  }
-}
-
-function isWalSupersededByNewerState(
-  runner: PendingCardReplyRunner,
-  wal: PendingQuestionDeliveryProgress,
-  walRoomId: string | undefined,
-): boolean {
-  if (
-    runner.pendingCardTransition &&
-    runner.pendingCardTransition.decisionId !== wal.decisionId &&
-    (!walRoomId || runner.pendingCardTransition.roomId === walRoomId)
-  ) {
-    if (
-      wal.roomSeq === undefined ||
-      runner.pendingCardTransition.roomSeq > wal.roomSeq
-    ) {
-      return true;
-    }
-  }
-  const current = runner.pendingCard;
-  if (current && current.decisionId !== wal.decisionId) {
-    const currentOrigin = readPendingCardOriginMeta(current);
-    if (
-      wal.roomSeq === undefined &&
-      currentOrigin.roomSeq !== undefined &&
-      (!currentOrigin.roomId ||
-        !walRoomId ||
-        currentOrigin.roomId === walRoomId)
-    ) {
-      return true;
-    }
-    if (
-      currentOrigin.roomSeq !== undefined &&
-      wal.roomSeq !== undefined &&
-      (!currentOrigin.roomId ||
-        !walRoomId ||
-        currentOrigin.roomId === walRoomId) &&
-      currentOrigin.roomSeq > wal.roomSeq
-    ) {
-      return true;
-    }
-  }
-  if (
-    wal.nextState &&
-    isPendingCardSupersededByOutboundProgress(runner, wal.nextState)
-  ) {
-    return true;
-  }
-  return false;
-}
 
 /**
  * Replays and durably commits an uncommitted `sent_question` WAL using its
@@ -357,7 +137,14 @@ export async function reconcilePendingQuestionDeliveryCommit(
       },
     );
     if (!clearRes.ok) {
-      return clearRes.reason === "conflict" ? "noop" : "error";
+      return reconcileQuestionCommitDiscrepancy(
+        runner,
+        ctx,
+        wal,
+        walRoomId,
+        clearRes,
+        effectiveSignal,
+      );
     }
     recordRoomCasSuccess(runner, walRoomId, clearCas);
     if (runner.pendingQuestionDelivery === wal) {
@@ -403,7 +190,14 @@ export async function reconcilePendingQuestionDeliveryCommit(
         },
       );
       if (!closedRes.ok) {
-        return closedRes.reason === "conflict" ? "noop" : "error";
+        return reconcileQuestionCommitDiscrepancy(
+          runner,
+          ctx,
+          wal,
+          walRoomId,
+          closedRes,
+          effectiveSignal,
+        );
       }
       recordRoomCasSuccess(runner, walRoomId, closeCas);
       if (isOwnQuestionWalActive(runner, wal)) {
@@ -472,7 +266,14 @@ export async function reconcilePendingQuestionDeliveryCommit(
     },
   );
   if (!commitRes.ok) {
-    return commitRes.reason === "conflict" ? "noop" : "error";
+    return reconcileQuestionCommitDiscrepancy(
+      runner,
+      ctx,
+      wal,
+      walRoomId,
+      commitRes,
+      effectiveSignal,
+    );
   }
   recordRoomCasSuccess(runner, walRoomId, commitCas);
   if (isOwnQuestionWalActive(runner, wal)) {
@@ -763,10 +564,61 @@ export async function armNextQuestionChunkInFlight(
     return { status: "conflict" };
   }
   if (!isLocallyAliveForWalWrite(runner, questionRoomId, effectiveSignal)) {
+    if (isRunnerLocallyAliveForWalWrite(runner, questionRoomId)) {
+      await markResumableQuestionWalOnAbort(
+        runner,
+        ctx,
+        inFlightWal,
+        walTarget,
+        questionRoomId,
+        inFlightWal.sendPatch,
+      );
+    }
     return { status: "deferred" };
   }
   runner.pendingQuestionDelivery = inFlightWal;
   return { status: "ok", wal: inFlightWal };
+}
+
+export interface QuestionChunkArmer {
+  readonly beforePhysicalSend: OutboundBeforePhysicalSendHook;
+  readonly getResult: () => QuestionChunkTransitionResult | undefined;
+}
+
+/**
+ * Builds an idempotent post-preflight durability barrier that arms
+ * `inFlightChunk = nextChunkIndex` strictly AFTER all authorization/binding
+ * preflight GET checks pass, immediately before issuing the physical POST.
+ */
+export function createQuestionChunkArmer(
+  runner: PendingCardReplyRunner,
+  ctx: PendingCardReplyContext,
+  checkpointWal: PendingQuestionDeliveryProgress,
+  nextChunkIndex: number,
+  walTarget: QuestionDeliveryWalTarget,
+  questionRoomId: string | undefined,
+  effectiveSignal?: AbortSignal,
+): QuestionChunkArmer {
+  let result: QuestionChunkTransitionResult | undefined;
+  return {
+    beforePhysicalSend: async (callSignal?: AbortSignal): Promise<boolean> => {
+      if (result?.status === "ok") {
+        return true;
+      }
+      const armed = await armNextQuestionChunkInFlight(
+        runner,
+        ctx,
+        checkpointWal,
+        nextChunkIndex,
+        walTarget,
+        questionRoomId,
+        resolveEffectiveSignal(effectiveSignal, callSignal),
+      );
+      result = armed;
+      return armed.status === "ok";
+    },
+    getResult: () => result,
+  };
 }
 
 /**
@@ -871,7 +723,14 @@ export async function resumePendingQuestionDelivery(
       },
     );
     if (!clearRes.ok) {
-      return clearRes.reason === "conflict" ? "noop" : "error";
+      return reconcileQuestionCommitDiscrepancy(
+        runner,
+        ctx,
+        wal,
+        walRoomId,
+        clearRes,
+        effectiveSignal,
+      );
     }
     recordRoomCasSuccess(runner, walRoomId, clearCas);
     if (runner.pendingQuestionDelivery === wal) {
@@ -928,7 +787,14 @@ export async function resumePendingQuestionDelivery(
         },
       );
       if (!closedRes.ok) {
-        return closedRes.reason === "conflict" ? "noop" : "error";
+        return reconcileQuestionCommitDiscrepancy(
+          runner,
+          ctx,
+          wal,
+          walRoomId,
+          closedRes,
+          effectiveSignal,
+        );
       }
       recordRoomCasSuccess(runner, walRoomId, closeCas);
       if (isOwnQuestionWalActive(runner, wal)) {
@@ -999,48 +865,10 @@ export async function resumePendingQuestionDelivery(
           wal.decisionId,
           runner.pendingCard,
         );
-  const { resumePending: _clearedResume, ...inFlightWalBase } = wal;
-  let qProgress: PendingQuestionDeliveryProgress = {
-    ...inFlightWalBase,
-    inFlightChunk: wal.sentChunks,
-  };
-  // Pre-send durability barrier: transition WAL from clean checkpoint to
-  // `inFlightChunk = wal.sentChunks` (clearing `resumePending`) under atomic
-  // WAL-identity CAS BEFORE sending the next unsent chunk/card.
-  const preSendCas = buildRoomCasFields(runner, walRoomId);
-  const preSendRes = await reportQuestionWalStatus(
-    ctx.teamHub,
-    runner.bindingId,
-    {
-      ...preSendCas.fields,
-      ...buildQuestionWalCasFields(wal),
-      adapter_state_patch: {
-        pending_question_delivery:
-          serializePendingQuestionDeliveryProgress(qProgress),
-      },
-    },
-  );
-  if (!preSendRes.ok) {
-    if (preSendRes.reason === "conflict") {
-      return "noop";
-    }
-    ctx.scheduleRetry?.(500);
-    return "error";
-  }
-  recordRoomCasSuccess(runner, walRoomId, preSendCas);
-  if (
-    !isOwnQuestionWalActive(runner, wal) ||
-    isWalSupersededByNewerState(runner, wal, walRoomId)
-  ) {
-    return "noop";
-  }
-  if (
-    effectiveSignal?.aborted ||
-    !isRunnerActive(runner, runner.roomId ? walRoomId : undefined)
-  ) {
-    return "error";
-  }
-  runner.pendingQuestionDelivery = qProgress;
+  // Keep WAL at its clean checkpoint (`inFlightChunk === undefined`,
+  // `resumePending === true`) until ALL preflight checks (including the final
+  // authorization GET right before the physical POST) succeed.
+  let qProgress: PendingQuestionDeliveryProgress = wal;
 
   const sendAuth: OutboundSendAuth = {
     ctx: {
@@ -1221,13 +1049,32 @@ export async function resumePendingQuestionDelivery(
       allPromptChunks[allPromptChunks.length - 1] ?? wal.nextPrompt;
 
     for (let i = qProgress.sentChunks; i < leadingChunks.length; i += 1) {
+      const armer =
+        qProgress.inFlightChunk !== i
+          ? createQuestionChunkArmer(
+              runner,
+              ctx,
+              qProgress,
+              i,
+              walTarget,
+              walRoomId,
+              effectiveSignal,
+            )
+          : undefined;
       const outcome = await sendTextWithRetry(
         runnerForSend,
         leadingChunks[i]!,
         runner.outboundSeq,
         undefined,
         sendAuth,
+        armer?.beforePhysicalSend,
       );
+      const armResult = armer?.getResult();
+      if (armResult?.status === "conflict") return "noop";
+      if (armResult?.status === "deferred") return "deferred";
+      if (armResult?.status === "ok") {
+        qProgress = armResult.wal;
+      }
       if (!outcome.ok) {
         return handleResumeFailure(outcome);
       }
@@ -1247,20 +1094,21 @@ export async function resumePendingQuestionDelivery(
       );
       if (checkpoint.status === "conflict") return "noop";
       if (checkpoint.status === "deferred") return "deferred";
-      const armed = await armNextQuestionChunkInFlight(
-        runner,
-        ctx,
-        checkpoint.wal,
-        i + 1,
-        walTarget,
-        walRoomId,
-        effectiveSignal,
-      );
-      if (armed.status === "conflict") return "noop";
-      if (armed.status === "deferred") return "deferred";
-      qProgress = armed.wal;
+      qProgress = checkpoint.wal;
     }
 
+    const cardArmer =
+      qProgress.inFlightChunk !== leadingChunks.length
+        ? createQuestionChunkArmer(
+            runner,
+            ctx,
+            qProgress,
+            leadingChunks.length,
+            walTarget,
+            walRoomId,
+            effectiveSignal,
+          )
+        : undefined;
     const cardOutcome = await sendCardWithRetry(
       runnerForSend,
       {
@@ -1270,7 +1118,14 @@ export async function resumePendingQuestionDelivery(
         deferActivation: true,
       },
       sendAuth,
+      cardArmer?.beforePhysicalSend,
     );
+    const cardArmResult = cardArmer?.getResult();
+    if (cardArmResult?.status === "conflict") return "noop";
+    if (cardArmResult?.status === "deferred") return "deferred";
+    if (cardArmResult?.status === "ok") {
+      qProgress = cardArmResult.wal;
+    }
     if (!cardOutcome.ok) {
       return handleResumeFailure(cardOutcome);
     }
@@ -1307,13 +1162,32 @@ export async function resumePendingQuestionDelivery(
     let lastSentMessageId: string | number | undefined;
     let lastSentAtMs: number | undefined;
     for (let i = qProgress.sentChunks; i < promptChunks.length; i += 1) {
+      const armer =
+        qProgress.inFlightChunk !== i
+          ? createQuestionChunkArmer(
+              runner,
+              ctx,
+              qProgress,
+              i,
+              walTarget,
+              walRoomId,
+              effectiveSignal,
+            )
+          : undefined;
       const outcome = await sendTextWithRetry(
         runnerForSend,
         promptChunks[i]!,
         runner.outboundSeq,
         undefined,
         sendAuth,
+        armer?.beforePhysicalSend,
       );
+      const armResult = armer?.getResult();
+      if (armResult?.status === "conflict") return "noop";
+      if (armResult?.status === "deferred") return "deferred";
+      if (armResult?.status === "ok") {
+        qProgress = armResult.wal;
+      }
       if (!outcome.ok) {
         return handleResumeFailure(outcome);
       }
@@ -1340,18 +1214,7 @@ export async function resumePendingQuestionDelivery(
         );
         if (checkpoint.status === "conflict") return "noop";
         if (checkpoint.status === "deferred") return "deferred";
-        const armed = await armNextQuestionChunkInFlight(
-          runner,
-          ctx,
-          checkpoint.wal,
-          i + 1,
-          walTarget,
-          walRoomId,
-          effectiveSignal,
-        );
-        if (armed.status === "conflict") return "noop";
-        if (armed.status === "deferred") return "deferred";
-        qProgress = armed.wal;
+        qProgress = checkpoint.wal;
       }
     }
     const sentTextNextState: PendingQuestionCardState = {
@@ -1387,6 +1250,11 @@ export async function resumePendingQuestionDelivery(
     return "noop";
   }
 
+  // Immediately record delivered `sent_question` state in memory BEFORE
+  // persisting receipt/commit so dual TeamHub transient failures never trigger
+  // duplicate Q2 sends on subsequent retries.
+  runner.pendingQuestionDelivery = qProgress;
+
   const receiptCas = buildRoomCasFields(runner, walRoomId);
   const receiptRes = await reportQuestionWalStatus(
     ctx.teamHub,
@@ -1401,7 +1269,14 @@ export async function resumePendingQuestionDelivery(
     },
   );
   if (!receiptRes.ok && receiptRes.reason === "conflict") {
-    return "noop";
+    return reconcileQuestionCommitDiscrepancy(
+      runner,
+      ctx,
+      qProgress,
+      walRoomId,
+      receiptRes,
+      effectiveSignal,
+    );
   }
   if (receiptRes.ok) {
     recordRoomCasSuccess(runner, walRoomId, receiptCas);
@@ -1441,11 +1316,14 @@ export async function resumePendingQuestionDelivery(
     },
   );
   if (!commitRes.ok) {
-    if (commitRes.reason === "conflict") {
-      return "noop";
-    }
-    ctx.scheduleRetry?.(250);
-    return "error";
+    return reconcileQuestionCommitDiscrepancy(
+      runner,
+      ctx,
+      qProgress,
+      walRoomId,
+      commitRes,
+      effectiveSignal,
+    );
   }
   recordRoomCasSuccess(runner, walRoomId, commitCas);
   await commitConditionalRateLimitClear(

@@ -560,6 +560,41 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 		if !hitRes.RuntimeCleared || hitRes.RuntimeStatus != "connected" || hitRes.RuntimeErrorCode != "" || hitRes.CooldownUntil != nil {
 			t.Fatalf("PG conditional clear exact retry failed: %+v", hitRes)
 		}
+		// R5-P2-1 (Real PG): active future 429 cooldown T3 (> now()) MUST NOT be cleared or
+		// overwritten by a late DISCORD_NETWORK_ERROR (neither unconditional ClearCooldown=true
+		// nor stale conditional_runtime_clear).
+		t3Active := time.Now().UTC().Add(2 * time.Minute).Truncate(time.Microsecond)
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:    &cooldownStatus,
+			RuntimeErrorCode: &rateErr,
+			CooldownUntil:    &t3Active,
+		}); err != nil {
+			t.Fatalf("PG seed active T3: %v", err)
+		}
+		latePgUncond, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:    &errStatus,
+			RuntimeErrorCode: &netErr,
+			ClearCooldown:    true,
+		})
+		if err != nil {
+			t.Fatalf("PG late unconditional network error: %v", err)
+		}
+		if latePgUncond.RuntimeStatus != "cooldown" || latePgUncond.RuntimeErrorCode != rateErr || latePgUncond.CooldownUntil == nil || !latePgUncond.CooldownUntil.Equal(t3Active) {
+			t.Fatalf("PG late unconditional network error clobbered active T3: %+v", latePgUncond)
+		}
+		latePgCond, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:           &errStatus,
+			RuntimeErrorCode:        &netErr,
+			ClearCooldown:           true,
+			ConditionalRuntimeClear: true,
+			ExpectedCooldownAbsent:  true,
+		})
+		if err != nil {
+			t.Fatalf("PG late conditional network error: %v", err)
+		}
+		if latePgCond.RuntimeCleared || latePgCond.RuntimeStatus != "cooldown" || latePgCond.RuntimeErrorCode != rateErr || latePgCond.CooldownUntil == nil || !latePgCond.CooldownUntil.Equal(t3Active) {
+			t.Fatalf("PG late conditional network error clobbered active T3: %+v", latePgCond)
+		}
 	}
 
 	// 4. Round-6 P1-1 (Real PG): node == nil on SetEnabled(false) and Disconnect preserves im_channel_pending_revokes and returns 503.

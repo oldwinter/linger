@@ -6,8 +6,11 @@ const SENTENCE_BREAK_RE = /[.!?\u3002\uff01\uff1f]\s/g;
 const DISCORD_PAIRING_RE =
   /^(?:[!/]pair\s+)?([A-Za-z0-9][A-Za-z0-9\s_-]{4,14}[A-Za-z0-9])$/i;
 const CLEAN_PAIRING_RE = /^[A-Z0-9]{6}$/;
-const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,})([^`\n]*)$/;
-const FENCE_CLOSE_RE = /^[ \t]{0,3}(`{3,})[ \t]*$/;
+const FENCE_OPEN_RE = /^[ \t]{0,3}(?:(`{3,})([^`\n]*)|(~{3,})([^\n]*))$/;
+const FENCE_CLOSE_BACKTICK_RE = /^[ \t]{0,3}(`{3,})[ \t]*$/;
+const FENCE_CLOSE_TILDE_RE = /^[ \t]{0,3}(~{3,})[ \t]*$/;
+const FENCE_LIKE_LINE_RE = /^[ \t]{0,3}(?:`{3,}|~{3,})/;
+const SAFE_FENCE_BODY_INDENT = "    ";
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -109,6 +112,18 @@ function firstNonWhitespaceAfter(text: string, start: number): number {
   return pos;
 }
 
+function matchesClosingFence(line: string, openTicks: string): boolean {
+  const close = openTicks.startsWith("~")
+    ? FENCE_CLOSE_TILDE_RE.exec(line)?.[1]
+    : FENCE_CLOSE_BACKTICK_RE.exec(line)?.[1];
+  return Boolean(close && close.length >= openTicks.length);
+}
+
+function firstLineOf(text: string): string {
+  const nl = text.indexOf("\n");
+  return nl === -1 ? text : text.slice(0, nl);
+}
+
 /**
  * Inspects the remainder of an open fenced block right after `cut`.
  * Skips trailing whitespace-only content inside the fence; if that reaches a
@@ -117,7 +132,7 @@ function firstNonWhitespaceAfter(text: string, start: number): number {
  */
 function resolveFenceTailAfterCut(
   tailRaw: string,
-  openTicksLen: number,
+  openTicks: string,
   startsAtLineStart: boolean,
 ): { readonly closed: boolean; readonly remaining: string } {
   let pos = 0;
@@ -126,14 +141,11 @@ function resolveFenceTailAfterCut(
     const nl = tailRaw.indexOf("\n", pos);
     const lineEnd = nl === -1 ? tailRaw.length : nl;
     const line = tailRaw.slice(pos, lineEnd);
-    if (atLineStart) {
-      const closingMatch = FENCE_CLOSE_RE.exec(line)?.[1];
-      if (closingMatch && closingMatch.length >= openTicksLen) {
-        return {
-          closed: true,
-          remaining: nl === -1 ? "" : tailRaw.slice(nl + 1).trimStart(),
-        };
-      }
+    if (atLineStart && matchesClosingFence(line, openTicks)) {
+      return {
+        closed: true,
+        remaining: nl === -1 ? "" : tailRaw.slice(nl + 1).trimStart(),
+      };
     }
     if (line.trim().length > 0) {
       return {
@@ -160,15 +172,15 @@ function activeFenceAt(text: string, cutIndex: number): FenceState | undefined {
     const lineEnd = nl === -1 || nl > limit ? limit : nl;
     const line = text.slice(pos, lineEnd);
     if (open) {
-      const close = FENCE_CLOSE_RE.exec(line)?.[1];
-      if (close && close.length >= open.ticks.length) {
+      if (matchesClosingFence(line, open.ticks)) {
         open = undefined;
       }
     } else {
       const opened = FENCE_OPEN_RE.exec(line);
-      if (opened?.[1]) {
-        const ticks = opened[1];
-        const info = (opened[2] ?? "").trim().slice(0, 24);
+      const ticks = opened?.[1] ?? opened?.[3];
+      if (ticks) {
+        const rawInfo = opened?.[1] ? (opened[2] ?? "") : (opened?.[4] ?? "");
+        const info = rawInfo.trim().slice(0, 24);
         open = {
           ticks,
           header: `${ticks}${info}`,
@@ -191,8 +203,7 @@ function findFenceEnd(text: string, open: FenceState): number {
     const nl = text.indexOf("\n", pos);
     const lineEnd = nl === -1 ? text.length : nl;
     const line = text.slice(pos, lineEnd);
-    const close = FENCE_CLOSE_RE.exec(line)?.[1];
-    if (close && close.length >= open.ticks.length) {
+    if (matchesClosingFence(line, open.ticks)) {
       return lineEnd;
     }
     if (nl === -1) break;
@@ -323,13 +334,13 @@ export function splitDiscordText(
         (maxBodyLen <= openContentStart || maxSafeCut <= openContentStart)
       ) {
         // Excess leading blank/whitespace characters inside a chunk-leading
-        // fence exceed the remaining budget: collapse both leading blank lines
-        // and oversized horizontal indentation up to the first non-whitespace
-        // character so every iteration strictly consumes >= 1 input character,
-        // or swallow the fence completely if only whitespace precedes close/EOF.
+        // fence exceed the remaining budget: collapse leading blank lines and
+        // oversized horizontal indentation while preserving >=4 spaces of safe
+        // CommonMark indentation so indented ``` or ~~~ body lines are NEVER
+        // promoted into columns 0-3 as pseudo-closing fences.
         const leadingTail = resolveFenceTailAfterCut(
           rest.slice(openBodyStart),
-          openAtCut.ticks.length,
+          openAtCut.ticks,
           true,
         );
         if (leadingTail.closed) {
@@ -342,9 +353,21 @@ export function splitDiscordText(
             leadingTail.remaining,
             0,
           );
+          const firstNonWsSlice = leadingTail.remaining.slice(leadingInlineWs);
+          const isFenceLikeLine = FENCE_LIKE_LINE_RE.test(
+            firstLineOf(firstNonWsSlice),
+          );
+          const keepSafeIndent =
+            leadingInlineWs >= SAFE_FENCE_BODY_INDENT.length &&
+            (maxBodyLen - reopenPrefix.length > SAFE_FENCE_BODY_INDENT.length ||
+              isFenceLikeLine);
           const trimmedBody =
             leadingInlineWs > 0
-              ? leadingTail.remaining.slice(leadingInlineWs)
+              ? keepSafeIndent
+                ? `${SAFE_FENCE_BODY_INDENT}${firstNonWsSlice}`
+                : isFenceLikeLine
+                  ? leadingTail.remaining
+                  : firstNonWsSlice
               : leadingTail.remaining;
           const candidate = `${reopenPrefix}${trimmedBody}`.trim();
           if (candidate.length < prevRestLength) {
@@ -382,13 +405,20 @@ export function splitDiscordText(
             const tailResolution = tailRaw
               ? resolveFenceTailAfterCut(
                   tailRaw,
-                  openAtCut.ticks.length,
+                  openAtCut.ticks,
                   startsAtLineStart,
                 )
               : { closed: true, remaining: "" };
+            const needsContinuationIndent =
+              !tailResolution.closed &&
+              !startsAtLineStart &&
+              FENCE_LIKE_LINE_RE.test(firstLineOf(tailResolution.remaining));
+            const reopenedBody = needsContinuationIndent
+              ? `${SAFE_FENCE_BODY_INDENT}${tailResolution.remaining}`
+              : tailResolution.remaining;
             const candidateRest = tailResolution.closed
               ? tailResolution.remaining
-              : `${reopenPrefix}${tailResolution.remaining}`.trim();
+              : `${reopenPrefix}${reopenedBody}`.trim();
             if (candidateRest.length < prevRestLength) {
               chunks.push(`${headRaw}${closeSuffix}`);
               rest = candidateRest;

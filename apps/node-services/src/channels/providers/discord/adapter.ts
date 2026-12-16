@@ -15,6 +15,7 @@ import type {
   ChannelAdapter,
   InboundChannelMessage,
   OutboundBeforeAttemptCheck,
+  OutboundBeforePhysicalSendHook,
   OutboundChannelCard,
   OutboundChannelMedia,
   OutboundChannelMessage,
@@ -23,7 +24,6 @@ import type {
 } from "../../adapter.js";
 import { constantTimeStringEqual } from "../../reaction-approval-lingerx.js";
 import { buildDiscordCardComponents } from "./cards.js";
-import { writeAdapterStatusDetailed } from "./checkbox-sync.js";
 import {
   DiscordGatewayClient,
   type DiscordWebSocketFactory,
@@ -37,6 +37,7 @@ import {
   downloadDiscordInboundAttachments,
   sendDiscordOutboundMedia,
 } from "./media.js";
+import { DiscordRuntimeStatusController } from "./runtime-status.js";
 import {
   DISCORD_API_ORIGIN,
   DISCORD_CAPABILITIES,
@@ -142,6 +143,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
   readonly #inboundRetryBaseDelayMs: number;
   readonly #inboundRetryMaxDelayMs: number;
   readonly #cards: DiscordCardInteractionController;
+  readonly #runtime: DiscordRuntimeStatusController;
 
   #botId: string;
   #remoteUserId: string | undefined;
@@ -151,10 +153,6 @@ export class DiscordBotAdapter implements ChannelAdapter {
   #verifyBindingActive:
     | ((signal?: AbortSignal) => Promise<boolean>)
     | undefined;
-  #cooldownUntilMs: number;
-  #rateLimitGeneration: number;
-  #fatalErrorCode: string | undefined;
-  #fatalRuntimeStatus: "auth_expired" | "error" | undefined;
 
   readonly #quoteCache = new Map<string, string>();
   readonly #inboundQueue: QueuedDiscordInboundMessage[] = [];
@@ -221,8 +219,12 @@ export class DiscordBotAdapter implements ChannelAdapter {
       this.#dmChannelId = savedDmChannel.trim();
       this.#dmChannelOwnerId = this.#remoteUserId;
     }
-    this.#cooldownUntilMs = options.initialCooldownUntilMs ?? 0;
-    this.#rateLimitGeneration = this.#cooldownUntilMs > 0 ? 1 : 0;
+    this.#runtime = new DiscordRuntimeStatusController({
+      ...(options.initialCooldownUntilMs !== undefined
+        ? { initialCooldownUntilMs: options.initialCooldownUntilMs }
+        : {}),
+      nowMs: this.#nowMs,
+    });
 
     this.#hydrateQuotes(options.initialState?.quote_cache);
     this.#cards = new DiscordCardInteractionController({
@@ -284,22 +286,9 @@ export class DiscordBotAdapter implements ChannelAdapter {
   }
 
   canSend(): SendPreflight {
-    if (this.#fatalErrorCode && this.#fatalRuntimeStatus) {
-      return {
-        ok: false,
-        errorCode: this.#fatalErrorCode,
-        runtimeStatus: this.#fatalRuntimeStatus,
-      };
-    }
-    const remainingCooldown = this.#cooldownUntilMs - this.#nowMs();
-    if (remainingCooldown > 0) {
-      return {
-        ok: false,
-        errorCode: "DISCORD_RATE_LIMITED",
-        runtimeStatus: "cooldown",
-        cooldownSec: Math.ceil(remainingCooldown / 1000),
-        cooldownUntil: new Date(this.#cooldownUntilMs).toISOString(),
-      };
+    const runtimeBlocked = this.#runtime.preflight();
+    if (runtimeBlocked) {
+      return runtimeBlocked;
     }
     if (!this.#remoteUserId) {
       return {
@@ -311,20 +300,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
   }
 
   getRateLimitGeneration(): number {
-    return this.#rateLimitGeneration;
-  }
-
-  #recordRateLimitCooldown(nextUntilMs: number): void {
-    this.#rateLimitGeneration += 1;
-    if (nextUntilMs > this.#cooldownUntilMs) {
-      this.#cooldownUntilMs = nextUntilMs;
-    }
-  }
-
-  #clearCooldownIfUnchanged(capturedRateLimitGen: number): void {
-    if (this.#rateLimitGeneration === capturedRateLimitGen) {
-      this.#cooldownUntilMs = 0;
-    }
+    return this.#runtime.rateLimitGeneration;
   }
 
   recordInboundMessageId(
@@ -341,6 +317,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
   async start(ctx: AdapterRunContext): Promise<void> {
     const runController = new AbortController();
     const abortRun = () => {
+      this.#runtime.invalidateConnection();
       if (!runController.signal.aborted) {
         runController.abort();
       }
@@ -386,35 +363,10 @@ export class DiscordBotAdapter implements ChannelAdapter {
       await gateway.run(runController.signal, {
         onReady: async ({ botUserId }) => {
           if (botUserId) this.#botId = botUserId;
-          this.#fatalErrorCode = undefined;
-          this.#fatalRuntimeStatus = undefined;
-          const capturedRateLimitGen = this.#rateLimitGeneration;
-          const capturedCooldownUntilMs = this.#cooldownUntilMs;
-          if (capturedCooldownUntilMs <= this.#nowMs()) {
-            const res = await writeAdapterStatusDetailed(ctx, {
-              runtimeStatus: "connected",
-              errorCode: null,
-              cooldownUntil: null,
-              conditionalRuntimeClear: true,
-              ...(capturedCooldownUntilMs > 0
-                ? {
-                    expectedRuntimeStatus: "cooldown" as const,
-                    expectedRuntimeErrorCode: "DISCORD_RATE_LIMITED",
-                    expectedCooldownUntil: new Date(
-                      capturedCooldownUntilMs,
-                    ).toISOString(),
-                  }
-                : { expectedCooldownAbsent: true }),
-            });
-            if (res.ok && res.runtimeCleared !== false) {
-              this.#clearCooldownIfUnchanged(capturedRateLimitGen);
-            } else if (res.runtimeState?.cooldownUntil) {
-              const parsedUntil = Date.parse(res.runtimeState.cooldownUntil);
-              if (Number.isFinite(parsedUntil) && parsedUntil > this.#nowMs()) {
-                this.#recordRateLimitCooldown(parsedUntil);
-              }
-            }
-          }
+          await this.#runtime.handleReady(ctx, runController.signal);
+        },
+        onDisconnect: () => {
+          this.#runtime.invalidateConnection();
         },
         onDispatch: (eventType, data) => {
           if (eventType === "MESSAGE_CREATE" && isRecord(data)) {
@@ -426,49 +378,26 @@ export class DiscordBotAdapter implements ChannelAdapter {
           }
         },
         onFatalError: async ({ errorCode, runtimeStatus, diagnostic }) => {
-          this.#fatalErrorCode = errorCode;
-          this.#fatalRuntimeStatus = runtimeStatus;
           this.#logger.log("warn", "channels.discord_gateway_fatal", {
             binding_id: this.#bindingId,
             error_code: errorCode,
             diagnostic,
           });
-          const capturedRateLimitGen = this.#rateLimitGeneration;
-          await ctx.onStatus({
-            runtimeStatus,
+          await this.#runtime.handleFatalError(ctx, {
             errorCode,
-            cooldownUntil: null,
+            runtimeStatus,
           });
-          this.#clearCooldownIfUnchanged(capturedRateLimitGen);
         },
         onTransientError: async ({
           errorCode,
           runtimeStatus,
           cooldownUntil,
         }) => {
-          if (cooldownUntil) {
-            const parsed = Date.parse(cooldownUntil);
-            if (Number.isFinite(parsed)) {
-              this.#recordRateLimitCooldown(parsed);
-            }
-            await ctx.onStatus({
-              runtimeStatus,
-              errorCode,
-              cooldownUntil,
-            });
-            return;
-          }
-          const capturedRateLimitGen = this.#rateLimitGeneration;
-          const cooldownExpiredOrAbsent =
-            this.#cooldownUntilMs <= this.#nowMs();
-          await ctx.onStatus({
-            runtimeStatus,
+          await this.#runtime.handleTransientError(ctx, runController.signal, {
             errorCode,
-            ...(cooldownExpiredOrAbsent ? { cooldownUntil: null } : {}),
+            runtimeStatus,
+            ...(cooldownUntil ? { cooldownUntil } : {}),
           });
-          if (cooldownExpiredOrAbsent) {
-            this.#clearCooldownIfUnchanged(capturedRateLimitGen);
-          }
         },
       });
     } finally {
@@ -481,6 +410,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
       await Promise.allSettled([
         this.#inboundWorkerPromise ?? Promise.resolve(),
         this.#interactionWorkerPromise ?? Promise.resolve(),
+        this.#runtime.waitForPendingRecovery(),
         ...this.#inFlightInteractions,
         ...this.#inFlightOverflowReplies,
       ]);
@@ -726,6 +656,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         undefined,
         signal,
         beforeAttempt,
+        message.beforePhysicalSend,
       );
       if (!outcome.ok) {
         return i > 0 ? { ...outcome, confirmedNotSent: false } : outcome;
@@ -780,6 +711,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         isLast ? components : undefined,
         signal,
         beforeAttempt,
+        card.beforePhysicalSend,
       );
       if (!outcome.ok) {
         if (i > 0) this.#cards.recordSentChunkProgress(card.state, i);
@@ -819,7 +751,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
     const beforeAttempt = this.#resolveBeforeAttempt(media.beforeAttempt);
     const blocked = this.#preflightSend(signal);
     if (blocked) return blocked;
-    const capturedRateLimitGen = this.#rateLimitGeneration;
+    const capturedRateLimitGen = this.#runtime.rateLimitGeneration;
     let enteredNonIdempotentPost = false;
     try {
       const dm = await this.#ensureDmChannelId(signal, beforeAttempt);
@@ -842,7 +774,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           "Discord media upload 2xx response omitted message id",
         );
       }
-      this.#clearCooldownIfUnchanged(capturedRateLimitGen);
+      this.#runtime.clearCooldownIfUnchanged(capturedRateLimitGen);
       const quotePatch = media.teamHubMessageId
         ? this.recordInboundMessageId(
             this.#scopedMessageId(dm.channelId, sentMessageId),
@@ -877,7 +809,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
     if (
       !active ||
       !this.#dmChannelId ||
-      this.#fatalErrorCode ||
+      this.#runtime.hasFatalError ||
       signal?.aborted ||
       isNodeAirgapBlockingOutbound()
     ) {
@@ -904,11 +836,14 @@ export class DiscordBotAdapter implements ChannelAdapter {
     components?: readonly DiscordActionRowComponent[],
     signal?: AbortSignal,
     beforeAttempt?: OutboundBeforeAttemptCheck,
+    beforePhysicalSend?: OutboundBeforePhysicalSendHook,
   ): Promise<SendOutcome> {
-    const capturedRateLimitGen = this.#rateLimitGeneration;
+    const capturedRateLimitGen = this.#runtime.rateLimitGeneration;
     let enteredNonIdempotentPost = false;
     try {
       const dm = await this.#ensureDmChannelId(signal, beforeAttempt);
+      const afterDmBlocked = this.#preflightSend(signal);
+      if (afterDmBlocked) return afterDmBlocked;
       enteredNonIdempotentPost = true;
       const sent = await postDiscordChannelMessage({
         baseOrigin: this.#baseOrigin,
@@ -924,6 +859,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           ? { maxInlineRateLimitWaitMs: this.#maxInlineRateLimitWaitMs }
           : {}),
         ...(beforeAttempt ? { beforeAttempt } : {}),
+        ...(beforePhysicalSend ? { beforePhysicalSend } : {}),
       });
       const sentMessageId = typeof sent?.id === "string" ? sent.id.trim() : "";
       if (!sentMessageId) {
@@ -931,7 +867,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           "Discord /channels/.../messages 2xx response omitted message id",
         );
       }
-      this.#clearCooldownIfUnchanged(capturedRateLimitGen);
+      this.#runtime.clearCooldownIfUnchanged(capturedRateLimitGen);
       const parsedTs = sent.timestamp ? Date.parse(sent.timestamp) : NaN;
       const sentAtMs =
         Number.isFinite(parsedTs) && parsedTs > 0
@@ -1018,8 +954,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
     }
     if (err instanceof DiscordApiError) {
       if (err.httpStatus === 401) {
-        this.#fatalErrorCode = "DISCORD_UNAUTHORIZED";
-        this.#fatalRuntimeStatus = "auth_expired";
+        this.#runtime.setFatalError("DISCORD_UNAUTHORIZED", "auth_expired");
         return {
           ok: false,
           retryable: false,
@@ -1031,7 +966,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
       }
       if (err.httpStatus === 429) {
         const retrySec = Math.max(Math.ceil(err.retryAfterSec ?? 15), 1);
-        this.#recordRateLimitCooldown(this.#nowMs() + retrySec * 1000);
+        this.#runtime.recordRateLimitCooldown(this.#nowMs() + retrySec * 1000);
         return {
           ok: false,
           retryable: false,
@@ -1040,7 +975,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
           errorCode: "DISCORD_RATE_LIMITED",
           runtimeStatus: "cooldown",
           cooldownSec: retrySec,
-          cooldownUntil: new Date(this.#cooldownUntilMs).toISOString(),
+          cooldownUntil: new Date(this.#runtime.cooldownUntilMs).toISOString(),
         };
       }
       if (

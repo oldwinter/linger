@@ -58,6 +58,11 @@ export interface DiscordRestCallOptions {
    */
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
   /**
+   * Optional durability barrier invoked strictly AFTER `beforeAttempt` and all
+   * preflight checks pass, immediately before issuing the physical HTTP POST.
+   */
+  readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
+  /**
    * True for non-idempotent message/card creation POSTs: once an HTTP 2xx
    * status line arrives, ANY body read, abort, size-limit, or JSON failure
    * MUST classify as `DiscordAmbiguousDeliveryError` so callers never re-POST.
@@ -389,6 +394,27 @@ export async function discordRestCall<T>(
       options.abortSignal,
       options.beforeAttempt,
     );
+    if (options.beforePhysicalSend) {
+      const armed = await options
+        .beforePhysicalSend(options.abortSignal)
+        .catch(() => false);
+      if (isNodeAirgapBlockingOutbound()) {
+        recordNodeAirgapBlocked(
+          "channel",
+          options.activityKind,
+          DISCORD_API_HOST,
+        );
+        throw new AirgapBlockedError(
+          "Air-Gapped Mode is active: Discord API requests are blocked.",
+        );
+      }
+      if (!armed || options.abortSignal?.aborted) {
+        throw new DiscordRequestAbortedError(
+          "Discord pre-send durability barrier aborted",
+          true,
+        );
+      }
+    }
     try {
       return await discordRestCallOnce<T>(options);
     } catch (err) {
@@ -680,6 +706,7 @@ export async function postDiscordChannelMessage(params: {
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly maxInlineRateLimitWaitMs?: number;
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
+  readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
 }): Promise<DiscordMessage> {
   const res = await discordRestCall<DiscordMessage>({
     baseOrigin: params.baseOrigin,
@@ -700,6 +727,9 @@ export async function postDiscordChannelMessage(params: {
       ? { maxInlineRateLimitWaitMs: params.maxInlineRateLimitWaitMs }
       : {}),
     ...(params.beforeAttempt ? { beforeAttempt: params.beforeAttempt } : {}),
+    ...(params.beforePhysicalSend
+      ? { beforePhysicalSend: params.beforePhysicalSend }
+      : {}),
   });
   const id = isRecord(res) && typeof res.id === "string" ? res.id.trim() : "";
   if (!id) {

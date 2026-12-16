@@ -75,6 +75,7 @@ export const DISCORD_CAPABILITIES: ChannelCapabilities = Object.freeze({
   supportsTyping: true,
   commitWatermarkAfterDelivery: true,
   persistInFlightIntentBeforeSend: true,
+  invokesBeforePhysicalSend: true,
 });
 
 const DISCORD_TOKEN_MIN_LEN = 8;

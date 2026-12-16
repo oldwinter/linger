@@ -387,7 +387,21 @@ WITH target AS (
                         AND sqlc.narg(cooldown_until)::timestamptz > cooldown_until)
                 )
             )
-        ) AS monotonic_cooldown_allowed
+        ) AS monotonic_cooldown_allowed,
+        (
+            NOT (
+                NOT sqlc.arg(conditional_runtime_clear)::boolean
+                AND sqlc.narg(runtime_status)::text = 'error'
+                AND sqlc.narg(runtime_error_code)::text IN (
+                    'DISCORD_NETWORK_ERROR',
+                    'TELEGRAM_NETWORK_ERROR',
+                    'WECHAT_NETWORK_ERROR',
+                    'WECHAT_API_ERROR'
+                )
+                AND cooldown_until IS NOT NULL
+                AND cooldown_until > now()
+            )
+        ) AS transient_error_allowed
     FROM im_channel_bindings
     WHERE id = sqlc.arg(id)::text
       AND enabled = true
@@ -399,6 +413,7 @@ SET runtime_status = CASE
         WHEN sqlc.narg(runtime_status)::text IS NOT NULL
          AND (NOT sqlc.arg(conditional_runtime_clear)::boolean OR target.runtime_clear_matched)
          AND (NOT sqlc.arg(monotonic_cooldown_restore)::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
         THEN sqlc.narg(runtime_status)::text
         ELSE im_channel_bindings.runtime_status
     END,
@@ -406,12 +421,14 @@ SET runtime_status = CASE
         WHEN sqlc.arg(set_runtime_error_code)::boolean
          AND (NOT sqlc.arg(conditional_runtime_clear)::boolean OR target.runtime_clear_matched)
          AND (NOT sqlc.arg(monotonic_cooldown_restore)::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
         THEN sqlc.narg(runtime_error_code)::text
         ELSE im_channel_bindings.runtime_error_code
     END,
     cooldown_until = CASE
         WHEN (NOT sqlc.arg(conditional_runtime_clear)::boolean OR target.runtime_clear_matched)
          AND (NOT sqlc.arg(monotonic_cooldown_restore)::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
         THEN CASE
             WHEN sqlc.arg(clear_cooldown)::boolean THEN NULL
             WHEN sqlc.narg(cooldown_until)::timestamptz IS NOT NULL THEN

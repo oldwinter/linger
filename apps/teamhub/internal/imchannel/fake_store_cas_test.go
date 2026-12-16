@@ -281,7 +281,21 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	monotonicAllowed := (b.RuntimeStatus == "connected" && !b.CooldownUntil.Valid && curErrCode == "") ||
 		(b.RuntimeStatus == "cooldown" && (!b.CooldownUntil.Valid || (arg.CooldownUntil.Valid && arg.CooldownUntil.Time.After(b.CooldownUntil.Time))))
 
-	applyRuntimeFields := (!arg.ConditionalRuntimeClear || runtimeClearMatched) && (!arg.MonotonicCooldownRestore || monotonicAllowed)
+	isTransientNetworkErr := arg.RuntimeStatus.Valid &&
+		arg.RuntimeStatus.String == "error" &&
+		arg.RuntimeErrorCode.Valid &&
+		(arg.RuntimeErrorCode.String == "DISCORD_NETWORK_ERROR" ||
+			arg.RuntimeErrorCode.String == "TELEGRAM_NETWORK_ERROR" ||
+			arg.RuntimeErrorCode.String == "WECHAT_NETWORK_ERROR" ||
+			arg.RuntimeErrorCode.String == "WECHAT_API_ERROR")
+	transientErrorAllowed := !(!arg.ConditionalRuntimeClear &&
+		isTransientNetworkErr &&
+		b.CooldownUntil.Valid &&
+		b.CooldownUntil.Time.After(time.Now().UTC()))
+
+	applyRuntimeFields := (!arg.ConditionalRuntimeClear || runtimeClearMatched) &&
+		(!arg.MonotonicCooldownRestore || monotonicAllowed) &&
+		transientErrorAllowed
 	if applyRuntimeFields {
 		prevStatus := b.RuntimeStatus
 		if arg.RuntimeStatus.Valid {

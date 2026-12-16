@@ -4,6 +4,8 @@ import type {
   AdapterStatusUpdate,
   AdapterStatusWriteOutcome,
   AuthoritativeChannelRuntimeState,
+  ChannelRuntimeStatus,
+  SendPreflight,
 } from "./adapter.js";
 import {
   clearInFlightOutboundProgress,
@@ -507,9 +509,39 @@ const NON_CLEARABLE_RUNTIME_ERROR_CODES = new Set<string>([
   "TELEGRAM_UNAUTHORIZED",
 ]);
 
+function isAdapterPreflightBlockingRuntimeUpdate(
+  preflight: SendPreflight | undefined,
+  targetStatus: ChannelRuntimeStatus,
+): boolean {
+  if (!preflight || preflight.ok) return false;
+  if (
+    preflight.runtimeStatus === "cooldown" ||
+    isRateLimitErrorCode(preflight.errorCode) ||
+    preflight.cooldownUntil !== undefined ||
+    (preflight.cooldownSec !== undefined && preflight.cooldownSec > 0)
+  ) {
+    return true;
+  }
+  if (
+    preflight.errorCode === "DISCORD_NOT_PAIRED" ||
+    preflight.errorCode === "TELEGRAM_NOT_PAIRED"
+  ) {
+    return false;
+  }
+  if (
+    preflight.runtimeStatus === "auth_expired" ||
+    preflight.runtimeStatus === "conflict" ||
+    NON_CLEARABLE_RUNTIME_ERROR_CODES.has(preflight.errorCode)
+  ) {
+    return true;
+  }
+  return targetStatus === "connected" && preflight.runtimeStatus === "error";
+}
+
 function isClearableAuthoritativeRuntimeState(
   state: AuthoritativeChannelRuntimeState,
   nowMs: number,
+  targetStatus: ChannelRuntimeStatus,
 ): boolean {
   if (state.cooldownUntil) {
     const parsedUntil = Date.parse(state.cooldownUntil);
@@ -528,6 +560,9 @@ function isClearableAuthoritativeRuntimeState(
     NON_CLEARABLE_RUNTIME_ERROR_CODES.has(state.errorCode)
   ) {
     return false;
+  }
+  if (targetStatus !== "connected" && state.runtimeStatus === "connected") {
+    return true;
   }
   return (
     state.runtimeStatus === "starting" ||
@@ -594,7 +629,10 @@ export async function runConditionalAdapterStatusClear(
     ? Date.parse(runner.activeOutboundRateLimitCooldownUntil)
     : Number.NaN;
   const cooldownActive =
-    (runner.adapter.canSend && !runner.adapter.canSend().ok) ||
+    isAdapterPreflightBlockingRuntimeUpdate(
+      runner.adapter.canSend?.(),
+      update.runtimeStatus,
+    ) ||
     (Number.isFinite(cooldownMs) && cooldownMs > Date.now());
   const ambiguousPaused =
     runner.outboundProgress?.ambiguousDelivery !== undefined ||
@@ -653,7 +691,10 @@ export async function runConditionalAdapterStatusClear(
     (runner.outboundRateLimitGeneration ?? 0) !== capturedRunnerGen ||
     (capturedAdapterGen !== undefined &&
       runner.adapter.getRateLimitGeneration?.() !== capturedAdapterGen) ||
-    Boolean(runner.adapter.canSend && !runner.adapter.canSend().ok) ||
+    isAdapterPreflightBlockingRuntimeUpdate(
+      runner.adapter.canSend?.(),
+      update.runtimeStatus,
+    ) ||
     runner.outboundProgress?.ambiguousDelivery !== undefined ||
     runner.pendingQuestionDelivery?.ambiguousDelivery === true;
 
@@ -661,6 +702,7 @@ export async function runConditionalAdapterStatusClear(
     const snapshot = outcome.runtimeState;
     const nowMs = Date.now();
     if (
+      update.runtimeStatus === "connected" &&
       snapshot.runtimeStatus === "connected" &&
       !snapshot.errorCode &&
       !snapshot.cooldownUntil
@@ -668,7 +710,11 @@ export async function runConditionalAdapterStatusClear(
       outcome = { ...outcome, runtimeCleared: true };
     } else if (
       !hasConcurrentLocalTransition() &&
-      isClearableAuthoritativeRuntimeState(snapshot, nowMs)
+      isClearableAuthoritativeRuntimeState(
+        snapshot,
+        nowMs,
+        update.runtimeStatus,
+      )
     ) {
       const { adapterStatePatch: _alreadyApplied, ...retryUpdate } = baseUpdate;
       const retryReport = deps.buildReport({
@@ -723,7 +769,10 @@ export async function runConditionalAdapterStatusClear(
   );
   if (
     hadConcurrentTransition ||
-    (runner.adapter.canSend && !runner.adapter.canSend().ok)
+    isAdapterPreflightBlockingRuntimeUpdate(
+      runner.adapter.canSend?.(),
+      update.runtimeStatus,
+    )
   ) {
     return {
       ok: false,

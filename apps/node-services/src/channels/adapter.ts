@@ -28,6 +28,12 @@ export interface ChannelCapabilities {
    * a duplicate POST on restart or subsequent polls.
    */
   readonly persistInFlightIntentBeforeSend?: boolean;
+  /**
+   * When true, the adapter invokes `beforePhysicalSend` internally after ALL
+   * preflight checks (including DM channel setup and final `beforeAttempt`
+   * binding authorization GET) pass, immediately before the physical POST.
+   */
+  readonly invokesBeforePhysicalSend?: boolean;
 }
 
 export interface InboundChannelAttachment {
@@ -72,6 +78,10 @@ export type OutboundBeforeAttemptCheck = (
   signal?: AbortSignal,
 ) => Promise<boolean>;
 
+export type OutboundBeforePhysicalSendHook = (
+  signal?: AbortSignal,
+) => Promise<boolean>;
+
 export interface OutboundChannelMessage {
   readonly text: string;
   readonly roomSeq: number;
@@ -82,6 +92,12 @@ export interface OutboundChannelMessage {
    * before every physical network attempt (including post-429 retries).
    */
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
+  /**
+   * Optional durability barrier invoked strictly AFTER all preflight checks
+   * (including the final `beforeAttempt` authorization check) pass and
+   * immediately before issuing the non-idempotent network POST.
+   */
+  readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
 }
 
 export interface OutboundChannelMedia {
@@ -101,6 +117,12 @@ export interface OutboundChannelCard {
   readonly teamHubMessageId?: string;
   readonly signal?: AbortSignal;
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
+  /**
+   * Optional durability barrier invoked strictly AFTER all preflight checks
+   * (including the final `beforeAttempt` authorization check) pass and
+   * immediately before issuing the non-idempotent network POST.
+   */
+  readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   /**
    * When true, the adapter records the sent message reference without replacing
    * its active interactive card until the supervisor commits persistence and

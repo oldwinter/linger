@@ -27,12 +27,13 @@ import {
   type PendingQuestionDeliveryProgress,
   type QuestionDeliveryWalTarget,
 } from "./pending-card-codec.js";
+import { reconcileQuestionCommitDiscrepancy } from "./pending-question-reconcile.js";
 import {
-  armNextQuestionChunkInFlight,
   buildQuestionWalCasFields,
   buildRoomCasFields,
   canMutateOwnQuestionWal,
   clearZeroSendDispatchingQuestionWal,
+  createQuestionChunkArmer,
   isOwnQuestionWalActive,
   isQuestionWalBlocked,
   markResumableQuestionWalOnAbort,
@@ -347,7 +348,22 @@ export async function handleNextQuestionStep(options: {
       },
     );
     if (!priorRes.ok) {
-      if (priorRes.reason === "conflict") {
+      const reconciled = await reconcileQuestionCommitDiscrepancy(
+        runner,
+        ctx,
+        matchingStepWal,
+        priorRoomId,
+        priorRes,
+        effectiveSignal,
+      );
+      if (reconciled === "committed") {
+        return {
+          handled: false,
+          patchPersisted: true,
+          outcomeKind: "stale",
+        };
+      }
+      if (reconciled === "noop" || reconciled === "closed") {
         return {
           handled: false,
           patchPersisted: false,
@@ -420,55 +436,12 @@ export async function handleNextQuestionStep(options: {
 
   let qProgress: PendingQuestionDeliveryProgress;
   if (existingDelivery) {
-    const {
-      resumePending: existingResumePending,
-      confirmedNotSent: _existingConfirmedNotSent,
-      ...cleanExisting
-    } = existingDelivery;
-    qProgress = cleanExisting.cardSent
-      ? cleanExisting
-      : { ...cleanExisting, inFlightChunk: cleanExisting.sentChunks };
-    if (
-      !cleanExisting.cardSent &&
-      (existingResumePending ||
-        existingDelivery.inFlightChunk !== cleanExisting.sentChunks)
-    ) {
-      const resumeRoomId = qProgress.roomId ?? cardRoomId;
-      const preSendCas = buildRoomCasFields(runner, resumeRoomId);
-      const preSendRes = await reportQuestionWalStatus(
-        ctx.teamHub,
-        runner.bindingId,
-        {
-          ...preSendCas.fields,
-          ...buildQuestionWalCasFields(existingDelivery),
-          adapter_state_patch: {
-            pending_question_delivery:
-              serializePendingQuestionDeliveryProgress(qProgress),
-          },
-        },
-      );
-      if (!preSendRes.ok) {
-        if (preSendRes.reason === "conflict") {
-          return {
-            handled: false,
-            patchPersisted: false,
-            outcomeKind: "stale",
-          };
-        }
-        throw new Error(
-          "Could not clear resumePending barrier before resuming question delivery",
-        );
-      }
-      recordRoomCasSuccess(runner, resumeRoomId, preSendCas);
-      if (!isOwnQuestionWalActive(runner, existingDelivery)) {
-        return {
-          handled: false,
-          patchPersisted: false,
-          outcomeKind: "stale",
-        };
-      }
-      runner.pendingQuestionDelivery = qProgress;
-    }
+    const { confirmedNotSent: _existingConfirmedNotSent, ...cleanExisting } =
+      existingDelivery;
+    // Keep clean checkpoints (`inFlightChunk === undefined`, `resumePending === true`)
+    // intact until ALL preflight checks (including the final authorization GET)
+    // pass right before issuing the physical POST.
+    qProgress = cleanExisting;
   } else {
     const preservedSentChunks = 0;
     const matchingProgress = resolveMatchingOutboundProgressForCard(
@@ -973,13 +946,42 @@ export async function handleNextQuestionStep(options: {
         allPromptChunks[allPromptChunks.length - 1] ?? step.nextPrompt;
 
       for (let i = qProgress.sentChunks; i < leadingChunks.length; i += 1) {
+        const armer =
+          qProgress.inFlightChunk !== i
+            ? createQuestionChunkArmer(
+                runner,
+                ctx,
+                qProgress,
+                i,
+                questionWalTarget,
+                questionRoomId,
+                effectiveSignal,
+              )
+            : undefined;
         const outcome = await sendTextWithRetry(
           runner,
           leadingChunks[i]!,
           runner.outboundSeq,
           undefined,
           sendAuth,
+          armer?.beforePhysicalSend,
         );
+        const armResult = armer?.getResult();
+        if (armResult?.status === "conflict") {
+          return {
+            handled: false,
+            patchPersisted: false,
+            outcomeKind: "stale",
+          };
+        }
+        if (armResult?.status === "deferred") {
+          throw new Error(
+            "Could not persist next question chunk in-flight barrier",
+          );
+        }
+        if (armResult?.status === "ok") {
+          qProgress = armResult.wal;
+        }
         if (!outcome.ok) {
           if (isAbortedSendOutcome(outcome)) {
             await handleAbortedQuestionSend(outcome);
@@ -1013,30 +1015,21 @@ export async function handleNextQuestionStep(options: {
         if (checkpoint.status === "deferred") {
           throw new Error("Could not persist next question chunk progress");
         }
-        const armed = await armNextQuestionChunkInFlight(
-          runner,
-          ctx,
-          checkpoint.wal,
-          i + 1,
-          questionWalTarget,
-          questionRoomId,
-          effectiveSignal,
-        );
-        if (armed.status === "conflict") {
-          return {
-            handled: false,
-            patchPersisted: false,
-            outcomeKind: "stale",
-          };
-        }
-        if (armed.status === "deferred") {
-          throw new Error(
-            "Could not persist next question chunk in-flight barrier",
-          );
-        }
-        qProgress = armed.wal;
+        qProgress = checkpoint.wal;
       }
 
+      const cardArmer =
+        qProgress.inFlightChunk !== leadingChunks.length
+          ? createQuestionChunkArmer(
+              runner,
+              ctx,
+              qProgress,
+              leadingChunks.length,
+              questionWalTarget,
+              questionRoomId,
+              effectiveSignal,
+            )
+          : undefined;
       const outcome = await sendCardWithRetry(
         runner,
         {
@@ -1044,9 +1037,27 @@ export async function handleNextQuestionStep(options: {
           state: step.nextState,
           roomSeq: runner.outboundSeq,
           deferActivation: true,
+          ...(effectiveSignal ? { signal: effectiveSignal } : {}),
         },
         sendAuth,
+        cardArmer?.beforePhysicalSend,
       );
+      const cardArmResult = cardArmer?.getResult();
+      if (cardArmResult?.status === "conflict") {
+        return {
+          handled: false,
+          patchPersisted: false,
+          outcomeKind: "stale",
+        };
+      }
+      if (cardArmResult?.status === "deferred") {
+        throw new Error(
+          "Could not persist next question chunk in-flight barrier",
+        );
+      }
+      if (cardArmResult?.status === "ok") {
+        qProgress = cardArmResult.wal;
+      }
       if (!outcome.ok) {
         if (isAbortedSendOutcome(outcome)) {
           await handleAbortedQuestionSend(outcome);
@@ -1082,14 +1093,41 @@ export async function handleNextQuestionStep(options: {
           ? { sentAtMs: outcome.sentAtMs }
           : {}),
       };
+      // Immediately record delivered `sent_question` state in memory BEFORE
+      // persisting receipt/commit so dual TeamHub transient failures never cause
+      // Discord or Telegram same-source retries to re-POST Q2.
+      if (
+        isOwnQuestionWalActive(runner, qProgress) &&
+        canMutateOwnQuestionWal(runner, questionWalTarget)
+      ) {
+        runner.pendingQuestionDelivery = qProgress;
+      }
       if (isOwnQuestionWalActive(runner, qProgress)) {
         const receiptOutcome = await persistSentQuestionReceipt();
         if (receiptOutcome === "conflict") {
-          return {
-            handled: false,
-            patchPersisted: false,
-            outcomeKind: "stale",
-          };
+          const reconciled = await reconcileQuestionCommitDiscrepancy(
+            runner,
+            ctx,
+            qProgress,
+            questionRoomId,
+            { ok: false, reason: "conflict", status: 409 },
+            effectiveSignal,
+          );
+          if (reconciled === "committed") {
+            return {
+              handled: true,
+              patchPersisted: true,
+              outcomeKind: "next_question",
+            };
+          }
+          if (reconciled === "noop" || reconciled === "closed") {
+            return {
+              handled: false,
+              patchPersisted: false,
+              outcomeKind: "stale",
+            };
+          }
+          throw new Error("Could not reconcile pending question receipt state");
         }
       }
     } else {
@@ -1100,13 +1138,42 @@ export async function handleNextQuestionStep(options: {
       let lastSentMessageId: string | number | undefined;
       let lastSentAtMs: number | undefined;
       for (let i = qProgress.sentChunks; i < promptChunks.length; i += 1) {
+        const armer =
+          qProgress.inFlightChunk !== i
+            ? createQuestionChunkArmer(
+                runner,
+                ctx,
+                qProgress,
+                i,
+                questionWalTarget,
+                questionRoomId,
+                effectiveSignal,
+              )
+            : undefined;
         const outcome = await sendTextWithRetry(
           runner,
           promptChunks[i]!,
           runner.outboundSeq,
           undefined,
           sendAuth,
+          armer?.beforePhysicalSend,
         );
+        const armResult = armer?.getResult();
+        if (armResult?.status === "conflict") {
+          return {
+            handled: false,
+            patchPersisted: false,
+            outcomeKind: "stale",
+          };
+        }
+        if (armResult?.status === "deferred") {
+          throw new Error(
+            "Could not persist next question chunk in-flight barrier",
+          );
+        }
+        if (armResult?.status === "ok") {
+          qProgress = armResult.wal;
+        }
         if (!outcome.ok) {
           if (isAbortedSendOutcome(outcome)) {
             await handleAbortedQuestionSend(outcome);
@@ -1147,28 +1214,7 @@ export async function handleNextQuestionStep(options: {
           if (checkpoint.status === "deferred") {
             throw new Error("Could not persist next question chunk progress");
           }
-          const armed = await armNextQuestionChunkInFlight(
-            runner,
-            ctx,
-            checkpoint.wal,
-            i + 1,
-            questionWalTarget,
-            questionRoomId,
-            effectiveSignal,
-          );
-          if (armed.status === "conflict") {
-            return {
-              handled: false,
-              patchPersisted: false,
-              outcomeKind: "stale",
-            };
-          }
-          if (armed.status === "deferred") {
-            throw new Error(
-              "Could not persist next question chunk in-flight barrier",
-            );
-          }
-          qProgress = armed.wal;
+          qProgress = checkpoint.wal;
         } else if (isOwnQuestionWalActive(runner, qProgress)) {
           runner.pendingQuestionDelivery = qProgress;
         }
@@ -1194,14 +1240,38 @@ export async function handleNextQuestionStep(options: {
         ...(sendPatch ? { sendPatch } : {}),
         ...(lastSentAtMs !== undefined ? { sentAtMs: lastSentAtMs } : {}),
       };
+      if (
+        isOwnQuestionWalActive(runner, qProgress) &&
+        canMutateOwnQuestionWal(runner, questionWalTarget)
+      ) {
+        runner.pendingQuestionDelivery = qProgress;
+      }
       if (isOwnQuestionWalActive(runner, qProgress)) {
         const receiptOutcome = await persistSentQuestionReceipt();
         if (receiptOutcome === "conflict") {
-          return {
-            handled: false,
-            patchPersisted: false,
-            outcomeKind: "stale",
-          };
+          const reconciled = await reconcileQuestionCommitDiscrepancy(
+            runner,
+            ctx,
+            qProgress,
+            questionRoomId,
+            { ok: false, reason: "conflict", status: 409 },
+            effectiveSignal,
+          );
+          if (reconciled === "committed") {
+            return {
+              handled: true,
+              patchPersisted: true,
+              outcomeKind: "next_question",
+            };
+          }
+          if (reconciled === "noop" || reconciled === "closed") {
+            return {
+              handled: false,
+              patchPersisted: false,
+              outcomeKind: "stale",
+            };
+          }
+          throw new Error("Could not reconcile pending question receipt state");
         }
       }
     }
@@ -1273,7 +1343,22 @@ export async function handleNextQuestionStep(options: {
     },
   );
   if (!commitRes.ok) {
-    if (commitRes.reason === "conflict") {
+    const reconciled = await reconcileQuestionCommitDiscrepancy(
+      runner,
+      ctx,
+      qProgress,
+      questionRoomId,
+      commitRes,
+      effectiveSignal,
+    );
+    if (reconciled === "committed") {
+      return {
+        handled: true,
+        patchPersisted: true,
+        outcomeKind: "next_question",
+      };
+    }
+    if (reconciled === "noop" || reconciled === "closed") {
       return { handled: false, patchPersisted: false, outcomeKind: "stale" };
     }
     // Keep qProgress.cardSent = true so retrying the same update persists

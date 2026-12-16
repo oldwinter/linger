@@ -781,9 +781,23 @@ WITH target AS (
                         AND $5::timestamptz > cooldown_until)
                 )
             )
-        ) AS monotonic_cooldown_allowed
+        ) AS monotonic_cooldown_allowed,
+        (
+            NOT (
+                NOT $6::boolean
+                AND $7::text = 'error'
+                AND $8::text IN (
+                    'DISCORD_NETWORK_ERROR',
+                    'TELEGRAM_NETWORK_ERROR',
+                    'WECHAT_NETWORK_ERROR',
+                    'WECHAT_API_ERROR'
+                )
+                AND cooldown_until IS NOT NULL
+                AND cooldown_until > now()
+            )
+        ) AS transient_error_allowed
     FROM im_channel_bindings
-    WHERE id = $6::text
+    WHERE id = $9::text
       AND enabled = true
     FOR UPDATE
 ),
@@ -791,21 +805,24 @@ updated AS (
 UPDATE im_channel_bindings
 SET runtime_status = CASE
         WHEN $7::text IS NOT NULL
-         AND (NOT $8::boolean OR target.runtime_clear_matched)
-         AND (NOT $9::boolean OR target.monotonic_cooldown_allowed)
+         AND (NOT $6::boolean OR target.runtime_clear_matched)
+         AND (NOT $10::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
         THEN $7::text
         ELSE im_channel_bindings.runtime_status
     END,
     runtime_error_code = CASE
-        WHEN $10::boolean
-         AND (NOT $8::boolean OR target.runtime_clear_matched)
-         AND (NOT $9::boolean OR target.monotonic_cooldown_allowed)
-        THEN $11::text
+        WHEN $11::boolean
+         AND (NOT $6::boolean OR target.runtime_clear_matched)
+         AND (NOT $10::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
+        THEN $8::text
         ELSE im_channel_bindings.runtime_error_code
     END,
     cooldown_until = CASE
-        WHEN (NOT $8::boolean OR target.runtime_clear_matched)
-         AND (NOT $9::boolean OR target.monotonic_cooldown_allowed)
+        WHEN (NOT $6::boolean OR target.runtime_clear_matched)
+         AND (NOT $10::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
         THEN CASE
             WHEN $12::boolean THEN NULL
             WHEN $5::timestamptz IS NOT NULL THEN
@@ -1369,7 +1386,7 @@ RETURNING
     im_channel_bindings.runtime_status,
     im_channel_bindings.runtime_error_code,
     im_channel_bindings.cooldown_until,
-    ($8::boolean AND target.runtime_clear_matched)::boolean AS runtime_cleared
+    ($6::boolean AND target.runtime_clear_matched)::boolean AS runtime_cleared
 )
 SELECT
     runtime_status,
@@ -1385,12 +1402,12 @@ type UpdateIMChannelRuntimeStateParams struct {
 	ExpectedCooldownAbsent              bool               `json:"expected_cooldown_absent"`
 	ExpectedCooldownUntil               pgtype.Timestamptz `json:"expected_cooldown_until"`
 	CooldownUntil                       pgtype.Timestamptz `json:"cooldown_until"`
-	ID                                  string             `json:"id"`
-	RuntimeStatus                       pgtype.Text        `json:"runtime_status"`
 	ConditionalRuntimeClear             bool               `json:"conditional_runtime_clear"`
+	RuntimeStatus                       pgtype.Text        `json:"runtime_status"`
+	RuntimeErrorCode                    pgtype.Text        `json:"runtime_error_code"`
+	ID                                  string             `json:"id"`
 	MonotonicCooldownRestore            bool               `json:"monotonic_cooldown_restore"`
 	SetRuntimeErrorCode                 bool               `json:"set_runtime_error_code"`
-	RuntimeErrorCode                    pgtype.Text        `json:"runtime_error_code"`
 	ClearCooldown                       bool               `json:"clear_cooldown"`
 	OutboundRoomID                      pgtype.Text        `json:"outbound_room_id"`
 	AdapterStatePatch                   []byte             `json:"adapter_state_patch"`
@@ -1421,12 +1438,12 @@ func (q *Queries) UpdateIMChannelRuntimeState(ctx context.Context, arg UpdateIMC
 		arg.ExpectedCooldownAbsent,
 		arg.ExpectedCooldownUntil,
 		arg.CooldownUntil,
-		arg.ID,
-		arg.RuntimeStatus,
 		arg.ConditionalRuntimeClear,
+		arg.RuntimeStatus,
+		arg.RuntimeErrorCode,
+		arg.ID,
 		arg.MonotonicCooldownRestore,
 		arg.SetRuntimeErrorCode,
-		arg.RuntimeErrorCode,
 		arg.ClearCooldown,
 		arg.OutboundRoomID,
 		arg.AdapterStatePatch,

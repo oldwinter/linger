@@ -576,4 +576,41 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 	if !hitRes.RuntimeCleared || hitRes.RuntimeStatus != "connected" || hitRes.RuntimeErrorCode != "" || hitRes.CooldownUntil != nil {
 		t.Fatalf("expected clean connected clear, got %+v", hitRes)
 	}
+
+	// 4. R5-P2-1: Late DISCORD_NETWORK_ERROR (both unconditional ClearCooldown=true and stale conditional clear)
+	//    MUST NOT clear or overwrite a newer active future 429 cooldown T3 (> now()).
+	t3Future := time.Now().UTC().Add(2 * time.Minute).Truncate(time.Microsecond)
+	if err := svc.ReportStatus(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:    strPtr("cooldown"),
+		RuntimeErrorCode: strPtr("DISCORD_RATE_LIMITED"),
+		CooldownUntil:    &t3Future,
+	}); err != nil {
+		t.Fatalf("write active future T3: %v", err)
+	}
+	// Unconditional late network error with ClearCooldown=true MUST preserve active T3.
+	lateUncond, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:    strPtr("error"),
+		RuntimeErrorCode: strPtr("DISCORD_NETWORK_ERROR"),
+		ClearCooldown:    true,
+	})
+	if err != nil {
+		t.Fatalf("late unconditional network error: %v", err)
+	}
+	if lateUncond.RuntimeStatus != "cooldown" || lateUncond.RuntimeErrorCode != "DISCORD_RATE_LIMITED" || lateUncond.CooldownUntil == nil || !lateUncond.CooldownUntil.Equal(t3Future) {
+		t.Fatalf("late unconditional network error clobbered active T3: got %+v, want cooldown/%v", lateUncond, t3Future)
+	}
+	// Conditional late network error expecting absent cooldown MUST preserve active T3 and return RuntimeCleared=false.
+	lateCond, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:           strPtr("error"),
+		RuntimeErrorCode:        strPtr("DISCORD_NETWORK_ERROR"),
+		ClearCooldown:           true,
+		ConditionalRuntimeClear: true,
+		ExpectedCooldownAbsent:  true,
+	})
+	if err != nil {
+		t.Fatalf("late conditional network error: %v", err)
+	}
+	if lateCond.RuntimeCleared || lateCond.RuntimeStatus != "cooldown" || lateCond.RuntimeErrorCode != "DISCORD_RATE_LIMITED" || lateCond.CooldownUntil == nil || !lateCond.CooldownUntil.Equal(t3Future) {
+		t.Fatalf("late conditional network error clobbered active T3: got %+v, want cooldown/%v", lateCond, t3Future)
+	}
 }

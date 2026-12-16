@@ -51,6 +51,7 @@ export interface DiscordGatewayCallbacks {
     readonly sessionId: string;
     readonly resumed: boolean;
   }) => Promise<void>;
+  readonly onDisconnect?: () => void;
   readonly onDispatch: (eventType: string, data: unknown) => void;
   readonly onFatalError: (params: {
     readonly errorCode: string;
@@ -484,6 +485,7 @@ export class DiscordGatewayClient {
         ws.onmessage = null;
         ws.onclose = null;
         ws.onerror = null;
+        params.callbacks.onDisconnect?.();
         resolve(result);
       };
 
