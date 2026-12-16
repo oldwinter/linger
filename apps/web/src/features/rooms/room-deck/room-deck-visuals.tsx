@@ -323,7 +323,7 @@ export function OrbitalSurpriseDial({
         >
           {phase === "idle" ? t(dm.orbitalReady) : resolvedActiveTitle}
         </p>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border pt-1 text-xs text-muted-foreground">
           <span>{t(dm.orbitalLegend)}</span>
           <span className="inline-flex items-center gap-1.5">
             <span className="size-1.5 rounded-full bg-app-info" />
