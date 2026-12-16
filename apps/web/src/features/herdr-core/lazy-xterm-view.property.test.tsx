@@ -11,15 +11,25 @@ const MAX_RECONNECT_ATTEMPTS = 5;
 
 vi.mock("@xterm/xterm/css/xterm.css", () => ({}));
 
+const proposeDimensions =
+  vi.fn<() => { cols: number; rows: number } | undefined>();
+const resize = vi.fn();
+
 vi.mock("@xterm/xterm", () => ({
   Terminal: class MockTerminal {
     cols = 100;
     rows = 30;
     options: { theme?: unknown } = {};
     textarea: HTMLTextAreaElement | undefined = undefined;
-    open() {}
+    open(container: HTMLElement) {
+      Object.defineProperties(container, {
+        clientWidth: { value: 800 },
+        clientHeight: { value: 450 },
+      });
+    }
     write() {}
     resize(cols: number, rows: number) {
+      resize(cols, rows);
       this.cols = cols;
       this.rows = rows;
     }
@@ -35,6 +45,7 @@ vi.mock("@xterm/xterm", () => ({
 vi.mock("@xterm/addon-fit", () => ({
   FitAddon: class MockFitAddon {
     fit() {}
+    proposeDimensions = proposeDimensions;
   },
 }));
 
@@ -74,7 +85,7 @@ class FakeWebSocket {
     this.listeners.get(type)?.delete(listener);
   }
 
-  send() {}
+  send = vi.fn<(data: string) => void>();
 
   close() {
     this.readyState = FakeWebSocket.CLOSED;
@@ -137,13 +148,94 @@ type WsEventOp =
   | "close"
   | "tick";
 
-describe("LazyXtermView startXtermAttachSession reconnect termination [fd65469fe]", () => {
+describe("LazyXtermView attach session", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    proposeDimensions.mockReset();
+    resize.mockClear();
     FakeWebSocket.instances = [];
   });
+
+  it.each([false, true])(
+    "keeps observed output within the viewport on attach, remount and layout changes (size control %s)",
+    async (sizeControl) => {
+      vi.useFakeTimers();
+      vi.stubGlobal("WebSocket", FakeWebSocket);
+      let onResize: () => void;
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(callback: () => void) {
+            onResize = callback;
+          }
+          observe() {}
+          disconnect() {}
+        },
+      );
+      const client = makeStubClient();
+      for (const mount of [0, 1]) {
+        proposeDimensions.mockReturnValue({ cols: 90, rows: 22 });
+        const view = render(<LazyXtermView address="t1" client={client} />);
+        await act(async () => {
+          await vi.waitFor(() =>
+            expect(FakeWebSocket.instances).toHaveLength(mount + 1),
+          );
+        });
+        const ws = FakeWebSocket.instances[mount]!;
+        act(() => {
+          ws.emitOpen();
+          ws.emitMessage(
+            JSON.stringify({
+              type: "attached",
+              observe: true,
+              size_control: sizeControl,
+              cols: 100,
+              rows: 24,
+            }),
+          );
+        });
+        if (!sizeControl) expect(resize).toHaveBeenLastCalledWith(90, 22);
+        act(() => {
+          ws.emitMessage(
+            JSON.stringify({
+              type: sizeControl ? "size_control" : "resize",
+              leads: false,
+              cols: 80,
+              rows: 26,
+            }),
+          );
+        });
+        expect(resize).toHaveBeenLastCalledWith(80, 22);
+
+        for (const rows of [20, 30]) {
+          proposeDimensions.mockReturnValue({ cols: 90, rows });
+          act(() => {
+            onResize();
+            vi.advanceTimersByTime(100);
+          });
+          expect(resize).toHaveBeenLastCalledWith(80, Math.min(rows, 26));
+        }
+
+        const sent = ws.send.mock.calls.map(([data]) => JSON.parse(data));
+        expect(sent).not.toContainEqual(
+          expect.objectContaining({ type: "resize" }),
+        );
+        if (sizeControl) {
+          expect(sent).toContainEqual(
+            expect.objectContaining({
+              type: "facts",
+              size: { cols: 90, rows: 30 },
+            }),
+          );
+        }
+        expect(FakeWebSocket.instances).toHaveLength(mount + 1);
+        view.unmount();
+        resize.mockClear();
+      }
+    },
+  );
 
   it("stops reconnecting after MAX_RECONNECT_ATTEMPTS without attached, resets only on attached, terminates on closed message, and cleans up on unmount", async () => {
     const opArb: fc.Arbitrary<WsEventOp> = fc.constantFrom(

@@ -61,6 +61,7 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   filterWorkItemPlaceholder: "Filter work item ID…",
   moreFilters: "Filters",
   clearFilters: "Clear filters",
+  clearSearch: "Clear search",
   searchPlaceholder: "Search terminals…",
   showFinished: "Show finished",
   groupBySpace: "Group by Space",
@@ -240,6 +241,7 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   cockpitChecking: "Checking local terminals…",
   toggleSidebar: "Terminals",
   backToList: "All terminals",
+  collapseTerminalList: "Collapse all terminals",
   closePanel: "Close",
   viewModeLabel: "Terminal view mode",
   changesMode: "Changes",
@@ -269,6 +271,9 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   worktreeNoStagedChangesTitle: "No staged changes",
   worktreeNoStagedChangesBody:
     "Stage files with git add to review them here, or switch to Unstaged.",
+  worktreeForbiddenTitle: "Diff unavailable for this directory",
+  worktreeForbiddenBody:
+    "Open a terminal in a project directory to view its changes.",
   worktreeNotGitTitle: "Not a Git repository",
   worktreeNotGitBody:
     "This terminal's working directory is not inside a Git repository.",

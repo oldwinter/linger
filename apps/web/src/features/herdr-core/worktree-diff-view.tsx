@@ -34,7 +34,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import type { HerdrCoreClient } from "./api";
+import { HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import { terminalCurrentCwd, terminalDisplayName } from "./tree";
 import type {
@@ -52,6 +52,7 @@ import {
   type UnifiedDiffLine,
 } from "./unified-diff";
 import { useHerdrClipboard } from "./use-herdr-clipboard";
+import { WorktreeDiffNotice } from "./worktree-diff-view-notice";
 
 export interface WorktreeDiffStepInViewProps {
   readonly client: HerdrCoreClient;
@@ -656,25 +657,14 @@ export function WorktreeDiffStepInView({
     });
   }
 
-  if (isRemoteTerminal) {
-    return (
-      <div
-        className="@container flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-border bg-muted/25 px-4 py-8 text-center"
-        data-testid="worktree-diff-remote-unsupported"
-      >
-        <Icon
-          className="text-muted-foreground"
-          icon={GitBranchIcon}
-          size={20}
-        />
-        <h4 className="text-xs font-semibold text-foreground">
-          {t(m.worktreeRemoteUnsupportedTitle)}
-        </h4>
-        <p className="max-w-xs text-[11px] text-muted-foreground">
-          {t(m.worktreeRemoteUnsupportedBody)}
-        </p>
-      </div>
-    );
+  if (isRemoteTerminal) return <WorktreeDiffNotice reason="remote" />;
+
+  const error = statusQuery.error;
+  if (
+    error instanceof HerdrCoreApiError &&
+    (error.code === "FORBIDDEN_PATH" || error.status === 403)
+  ) {
+    return <WorktreeDiffNotice reason="forbidden" />;
   }
 
   if (removedWorktreePath) {
@@ -943,15 +933,13 @@ export function WorktreeDiffStepInView({
           <Skeleton className="h-8 w-full rounded-lg" />
           <Skeleton className="h-32 flex-1 rounded-lg" />
         </div>
-      ) : statusQuery.error ? (
+      ) : error ? (
         <div
           className="flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-center text-xs text-[var(--app-status-danger-text)]"
           role="alert"
         >
           <p className="max-w-sm break-words">
-            {statusQuery.error instanceof Error
-              ? statusQuery.error.message
-              : String(statusQuery.error)}
+            {error instanceof Error ? error.message : String(error)}
           </p>
           <Button
             onClick={() => void statusQuery.refetch()}
@@ -963,19 +951,7 @@ export function WorktreeDiffStepInView({
           </Button>
         </div>
       ) : !statusData?.is_git ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-1.5 rounded-lg border border-border bg-muted/20 px-4 py-8 text-center">
-          <Icon
-            className="text-muted-foreground"
-            icon={GitBranchIcon}
-            size={20}
-          />
-          <h4 className="text-xs font-semibold text-foreground">
-            {t(m.worktreeNotGitTitle)}
-          </h4>
-          <p className="max-w-xs text-[11px] text-muted-foreground">
-            {t(m.worktreeNotGitBody)}
-          </p>
-        </div>
+        <WorktreeDiffNotice reason="notGit" />
       ) : (
         <div
           className="flex min-h-0 flex-1 flex-col gap-2 @[680px]:flex-row"

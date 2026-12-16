@@ -1,0 +1,80 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, expect, it } from "vitest";
+
+import AutomationsWebhooksTab from "@/features/routines/automations-webhooks-tab";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import type { WebhookEndpoint } from "./webhook-queries";
+
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
+
+it("names the Connectors destination and distinguishes edit and create switches in Chinese", async () => {
+  await setLanguage("zh-CN");
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  const endpoint: WebhookEndpoint = {
+    id: "wh_0123456789abcdef",
+    tenant_id: tenantId,
+    name: "PR reviews",
+    owner_actor_id: "actor-1",
+    adapter: "github",
+    enabled: false,
+    filters: {},
+    secret_epoch: 1,
+    rate_limit_per_hour: 200,
+    created_by_actor_id: "actor-1",
+    created_at: "2026-12-04T10:00:00Z",
+    updated_at: "2026-12-04T11:00:00Z",
+    ingest_path: "/hooks/v1/wh_0123456789abcdef",
+  };
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+    items: [endpoint],
+  }));
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <AutomationsWebhooksTab tenantId={tenantId} />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  const link = screen.getByRole("link", {
+    name: zhCN.routinesHub.webhooksManageInApps,
+  });
+  expect(link).toHaveTextContent(zhCN.connectors.title);
+  expect(link).toHaveAttribute("href", `/t/${tenantId}/apps?tab=webhooks`);
+  const m = zhCN.webhooks;
+  fireEvent.click(await screen.findByRole("button", { name: m.editWebhook }));
+  const edit = within(
+    await screen.findByRole("dialog", { name: m.editDialogTitle }),
+  );
+  expect(
+    edit.getByRole("switch", { name: m.enabledFieldLabelEdit }),
+  ).not.toBeChecked();
+  expect(edit.queryByText(m.enabledFieldLabel)).toBeNull();
+  fireEvent.click(edit.getByRole("button", { name: zhCN.common.cancel }));
+
+  fireEvent.click(screen.getByRole("button", { name: m.newWebhook }));
+  const create = within(
+    await screen.findByRole("dialog", { name: m.createDialogTitle }),
+  );
+  expect(
+    create.getByRole("switch", { name: m.enabledFieldLabel }),
+  ).toBeChecked();
+});

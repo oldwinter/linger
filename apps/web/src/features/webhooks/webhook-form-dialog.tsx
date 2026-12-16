@@ -529,7 +529,9 @@ export function WebhookFormDialog({
                 role="switch"
                 type="checkbox"
               />
-              <span>{t(m.enabledFieldLabel)}</span>
+              <span>
+                {t(isEditing ? m.enabledFieldLabelEdit : m.enabledFieldLabel)}
+              </span>
             </label>
           </div>
 
