@@ -90,7 +90,6 @@ var frozenSpawnAllowlist = map[string]spawnAllowEntry{
 	"internal/linger/localtools/window_share_darwin.go#startLocked":                  {count: 1, reason: "macOS-only LingerWindowShare helper daemon"},
 	"internal/linger/localtools/cua_mac_query_darwin.go#startMacCGQueryProcess":      {count: 1, reason: "macOS-only CoreGraphics query helper daemon"},
 	"internal/linger/localtools/agent_browser.go#launchAgentSafari":                  {count: 3, reason: "macOS-only /usr/bin/open for Safari"},
-	"internal/linger/localtools/agent_browser.go#everydayChromePID":                  {count: 2, reason: "macOS-only /bin/ps Chrome discovery"},
 	"internal/linger/localtools/agent_browser_x11.go#inspectLinuxEverydayBrowserPID": {count: 1, reason: "Linux-only ps browser discovery"},
 	"internal/linger/localtools/agent_browser_x11.go#inspectLinuxBrowserWindows":     {count: 2, reason: "Linux-only wmctrl / xdotool window probe"},
 	"internal/linger/localtools/agent_chrome.go#agentChromeOpen":                     {count: 1, reason: "macOS-only /usr/bin/open for Chrome"},

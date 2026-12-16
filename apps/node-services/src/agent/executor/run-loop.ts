@@ -2284,7 +2284,12 @@ export class RunLoop {
     }
     try {
       await this.#settleRuntimeStatusEvents(execution);
-      terminal = failedRunTerminal(error, controller.signal, this.#runtimeType);
+      terminal = failedRunTerminal(
+        error,
+        controller.signal,
+        this.#runtimeType,
+        { providerStarted: execution.providerStarted },
+      );
       this.#logger.log("info", "local_run.finish_started", {
         runId,
         resultCode: terminal.type,

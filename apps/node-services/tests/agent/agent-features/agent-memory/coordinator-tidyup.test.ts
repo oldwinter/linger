@@ -164,7 +164,7 @@ describe("Agent memory coordinator tidy-up and concurrency", () => {
       });
       try {
         if (mode === "extract") {
-          for (let run = 0; run < 4; run += 1)
+          for (let run = 0; run < 9; run += 1)
             await f.coordinator.recordRun("A");
         }
         f.memory.read.mockImplementationOnce(async () => {

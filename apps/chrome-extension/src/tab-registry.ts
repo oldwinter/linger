@@ -31,7 +31,7 @@ export class TabRegistry {
   readonly ready: Promise<void>;
   readonly #api: ChromeApi;
   readonly #tabs = new Map<number, OwnedTab>();
-  readonly #disposingTabIds = new Set<number>();
+  readonly #disposingTabs = new Map<number, Promise<void>>();
   readonly #reservedTabIds = new Set<number>();
   readonly #managedTabGrants = new Map<number, string>();
   readonly #windowVisible = new Map<number, boolean>();
@@ -121,7 +121,7 @@ export class TabRegistry {
   }
 
   isDisposing(tabId: number): boolean {
-    return this.#disposingTabIds.has(tabId);
+    return this.#disposingTabs.has(tabId);
   }
 
   isManagedTab(tabId: number): boolean {
@@ -238,7 +238,7 @@ export class TabRegistry {
     if (owner) {
       throw new Error("This tab is already connected to another Agent session");
     }
-    if (this.#disposingTabIds.has(tabId)) {
+    if (this.#disposingTabs.has(tabId)) {
       throw new Error(
         "This tab is still detaching from a previous Agent session",
       );
@@ -274,15 +274,28 @@ export class TabRegistry {
   }
 
   async release(tabId: number): Promise<void> {
+    const existingDisposal = this.#disposingTabs.get(tabId);
     const tab = this.#tabs.get(tabId);
-    if (!tab) return;
-    this.#disposingTabIds.add(tabId);
+    if (!tab) {
+      if (existingDisposal) {
+        await existingDisposal;
+      }
+      return;
+    }
     this.#tabs.delete(tabId);
+    let resolveDisposal!: () => void;
+    const disposal = new Promise<void>((resolve) => {
+      resolveDisposal = resolve;
+    });
+    this.#disposingTabs.set(tabId, disposal);
     try {
       tab.session.tabReleased(tabId);
       await tab.dispose();
     } finally {
-      this.#disposingTabIds.delete(tabId);
+      if (this.#disposingTabs.get(tabId) === disposal) {
+        this.#disposingTabs.delete(tabId);
+      }
+      resolveDisposal();
     }
   }
 
@@ -310,6 +323,7 @@ export class TabRegistry {
       to.pausedForTakeover ||
       !isDebuggableTab(latest) ||
       this.#reservedTabIds.has(tab.id) ||
+      this.#disposingTabs.has(tab.id) ||
       (this.ownerOf(tab.id) !== undefined && this.ownerOf(tab.id) !== to)
     ) {
       return false;

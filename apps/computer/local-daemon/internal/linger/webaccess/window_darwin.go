@@ -3,8 +3,10 @@
 package webaccess
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"golang.org/x/sys/unix"
 )
 
 //go:embed read_window_darwin.jxa
@@ -26,6 +29,7 @@ func darwinAccessibilityTrusted(env []string) bool {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e",
 		`ObjC.import("ApplicationServices"); $.AXIsProcessTrusted() ? "1" : "0";`)
+	process.Prepare(cmd)
 	cmd.Env = stripProxyEnv(env)
 	out, err := cmd.Output()
 	return err == nil && strings.TrimSpace(string(out)) == "1"
@@ -49,25 +53,81 @@ func macAppBundlePath(executable string) string {
 	return executable[:idx+4]
 }
 
+const darwinProcZombie = 5
+
 func findBrowserPIDByProfile(ctx context.Context, profileDir string) int {
-	out, err := exec.CommandContext(ctx, "/bin/ps", "-axww", "-o", "pid=,args=").Output()
+	if ctx.Err() != nil || profileDir == "" {
+		return 0
+	}
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
 		return 0
 	}
+	ownUID := uint32(os.Getuid())
 	flag := "--user-data-dir=" + profileDir
-	for _, line := range strings.Split(string(out), "\n") {
-		pidText, args, ok := strings.Cut(strings.TrimSpace(line), " ")
-		if !ok {
+	for i := range procs {
+		if ctx.Err() != nil {
+			return 0
+		}
+		kp := &procs[i]
+		pid := int(kp.Proc.P_pid)
+		if pid <= 1 || kp.Proc.P_stat == darwinProcZombie || kp.Eproc.Ucred.Uid != ownUID {
 			continue
 		}
-		if !strings.Contains(args, flag) || strings.Contains(args, "--type=") {
+		raw, err := unix.SysctlRaw("kern.procargs2", pid)
+		if err != nil || len(raw) < 4 {
 			continue
 		}
-		if pid, parseErr := strconv.Atoi(strings.TrimSpace(pidText)); parseErr == nil && pid > 0 {
+		if matchesAnonymousBrowserProfile(parseDarwinProcArgs(raw), flag) {
 			return pid
 		}
 	}
 	return 0
+}
+
+// parseDarwinProcArgs extracts argv from a sysctl(kern.procargs2, pid) buffer:
+// [int32 argc][exec_path\0][\0 padding][argc NUL-terminated args][envp...]
+func parseDarwinProcArgs(raw []byte) []string {
+	if len(raw) < 4 {
+		return nil
+	}
+	argc := int(int32(binary.LittleEndian.Uint32(raw[:4])))
+	if argc <= 0 || argc > 1<<16 {
+		return nil
+	}
+	pos := 4
+	endExec := bytes.IndexByte(raw[pos:], 0)
+	if endExec < 0 {
+		return nil
+	}
+	pos += endExec + 1
+	for pos < len(raw) && raw[pos] == 0 {
+		pos++
+	}
+	args := make([]string, 0, argc)
+	for i := 0; i < argc && pos < len(raw); i++ {
+		idx := bytes.IndexByte(raw[pos:], 0)
+		if idx < 0 {
+			args = append(args, string(raw[pos:]))
+			break
+		}
+		args = append(args, string(raw[pos:pos+idx]))
+		pos += idx + 1
+	}
+	return args
+}
+
+func matchesAnonymousBrowserProfile(args []string, profileFlag string) bool {
+	matchedProfile := false
+	for _, arg := range args {
+		if strings.Contains(arg, "--type=") {
+			return false
+		}
+		if strings.Contains(arg, profileFlag) {
+			matchedProfile = true
+		}
+	}
+	return matchedProfile
 }
 
 func terminateDarwinPID(pid int) {
@@ -121,6 +181,7 @@ func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, tar
 
 		openArgs := append([]string{"-g", "-n", "-a", bundle, "--args"}, browserArgs...)
 		openCmd := exec.CommandContext(ctx, "/usr/bin/open", openArgs...)
+		process.Prepare(openCmd)
 		openCmd.Env = cleanEnv
 		if out, err := openCmd.CombinedOutput(); err != nil {
 			return windowSnapshot{}, fmt.Errorf("launch anonymous macOS browser: %s: %w", strings.TrimSpace(string(out)), err)
@@ -169,6 +230,7 @@ func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, tar
 	budgetStr, serpFlag := windowReaderBudget(ctx, isSERP)
 	readerCmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-",
 		strconv.Itoa(pid), budgetStr, serpFlag)
+	process.Prepare(readerCmd)
 	readerCmd.Env = cleanEnv
 	readerCmd.Stdin = strings.NewReader(readWindowDarwinScript)
 	output, err := readerCmd.Output()

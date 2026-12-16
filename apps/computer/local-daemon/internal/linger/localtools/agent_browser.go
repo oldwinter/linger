@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 type agentBrowserKind string
@@ -325,7 +327,9 @@ func lookupEverydayBrowserPID(ctx context.Context, executableSuffix string) (int
 	if executableSuffix == "" {
 		return 0, "", nil
 	}
-	paths, err := exec.CommandContext(ctx, "/bin/ps", "-axww", "-o", "pid=,comm=").Output()
+	pathsCmd := exec.CommandContext(ctx, "/bin/ps", "-axww", "-o", "pid=,comm=")
+	process.Prepare(pathsCmd)
+	paths, err := pathsCmd.Output()
 	if err != nil {
 		return 0, "", err
 	}
@@ -335,7 +339,9 @@ func lookupEverydayBrowserPID(ctx context.Context, executableSuffix string) (int
 			continue
 		}
 		// Only matching browser processes need their arguments read.
-		args, err := exec.CommandContext(ctx, "/bin/ps", "-ww", "-o", "args=", "-p", pidText).Output()
+		argsCmd := exec.CommandContext(ctx, "/bin/ps", "-ww", "-o", "args=", "-p", pidText)
+		process.Prepare(argsCmd)
+		args, err := argsCmd.Output()
 		if err != nil {
 			continue // it ended between the two reads
 		}
@@ -392,7 +398,9 @@ var sharedBrowserRunning = func(ctx context.Context, bundle string) (int, error)
 // --new-window reaches an already-running Firefox instance without /usr/bin/open
 // dropping --args or -n triggering Firefox's duplicate-instance modal.
 var agentFirefoxOpen = func(ctx context.Context, executable string, args []string) ([]byte, error) {
-	return exec.CommandContext(ctx, executable, args...).CombinedOutput()
+	cmd := exec.CommandContext(ctx, executable, args...)
+	process.PrepareForeground(cmd)
+	return cmd.CombinedOutput()
 }
 
 func everydayBrowserExecutable(b agentBrowser, command string) string {

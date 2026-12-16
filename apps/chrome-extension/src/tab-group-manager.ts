@@ -112,9 +112,11 @@ export class TabGroupManager {
     } else {
       this.#pausedSessions.delete(session);
     }
-    for (const groupId of config.groupIds) {
-      await this.#syncGroupAppearance(groupId, config);
-    }
+    await this.#changeGroups(async () => {
+      for (const groupId of config.groupIds) {
+        await this.#syncGroupAppearanceUnlocked(groupId, config);
+      }
+    }).catch(() => {});
   }
 
   knownGroupIds(): ReadonlySet<number> {
@@ -132,6 +134,7 @@ export class TabGroupManager {
     await this.ready;
     await this.#pendingGroupChanges;
     const { title, color } = normalizeGroupOptions(options);
+    const knownBeforeQuery = new Set(this.#knownGroupIds);
     const [queriedGroups, allWindows, lastFocused] = await Promise.all([
       this.#api.tabGroups.query({}).catch(() => undefined),
       this.#api.windows.getAll().catch(() => []),
@@ -141,8 +144,8 @@ export class TabGroupManager {
     if (queriedGroups !== undefined) {
       const liveGroupIds = new Set(queriedGroups.map((group) => group.id));
       let pruned = false;
-      for (const knownId of [...this.#knownGroupIds]) {
-        if (!liveGroupIds.has(knownId)) {
+      for (const knownId of knownBeforeQuery) {
+        if (this.#knownGroupIds.has(knownId) && !liveGroupIds.has(knownId)) {
           this.#forgetGroup(knownId);
           pruned = true;
         }
@@ -295,12 +298,7 @@ export class TabGroupManager {
       if (existingGroupId !== undefined && tab.groupId === existingGroupId) {
         assignedGroupId = existingGroupId;
         config.groupIds.add(existingGroupId);
-        await this.#api.tabGroups
-          .update(existingGroupId, {
-            color: config.color,
-            title: config.title,
-          })
-          .catch(() => {});
+        await this.#syncGroupAppearanceUnlocked(existingGroupId, config);
         return;
       }
       if (existingGroupId !== undefined) {
@@ -316,12 +314,7 @@ export class TabGroupManager {
           }
           config.groupIds.add(assignedGroupId);
           config.tabGroups.set(tabId, assignedGroupId);
-          await this.#api.tabGroups
-            .update(assignedGroupId, {
-              color: config.color,
-              title: config.title,
-            })
-            .catch(() => {});
+          await this.#syncGroupAppearanceUnlocked(assignedGroupId, config);
           return;
         } catch (groupError) {
           // Verify whether the group actually disappeared before forgetting it
@@ -354,10 +347,7 @@ export class TabGroupManager {
       this.#windowGroups.set(windowId, created);
       this.#knownGroupIds.add(created);
       config.groupIds.add(created);
-      await this.#api.tabGroups.update(created, {
-        color: config.color,
-        title: config.title,
-      });
+      await this.#syncGroupAppearanceUnlocked(created, config);
     }).catch(() => {});
 
     if (
@@ -433,15 +423,6 @@ export class TabGroupManager {
       }
       await this.#api.tabs.ungroup(tabId);
     }).catch(() => {});
-  }
-
-  async #syncGroupAppearance(
-    groupId: number,
-    fallback: SessionGroupConfig,
-  ): Promise<void> {
-    await this.#changeGroups(() =>
-      this.#syncGroupAppearanceUnlocked(groupId, fallback),
-    ).catch(() => {});
   }
 
   async #syncGroupAppearanceUnlocked(

@@ -22,6 +22,7 @@ func linuxPyAtspiAvailable(pythonBin string, env []string) bool {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, pythonBin, "-c",
 		`import gi; gi.require_version("Atspi", "2.0"); from gi.repository import Atspi; import pyatspi`)
+	process.Prepare(cmd)
 	cmd.Env = stripProxyEnv(env)
 	return cmd.Run() == nil
 }
@@ -97,6 +98,7 @@ func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, tar
 	// without racing on browserCmd.Process or missing launcher wrapper children.
 	readerCmd := exec.CommandContext(ctx, pythonBin, "-u", "-c", readWindowLinuxScript,
 		"0", profileDir, budgetStr, serpFlag)
+	process.Prepare(readerCmd)
 	readerCmd.Env = browserEnv
 	output, err := readerCmd.Output()
 	if err != nil {
