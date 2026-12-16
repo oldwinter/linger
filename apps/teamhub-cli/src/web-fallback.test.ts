@@ -1,4 +1,4 @@
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -22,6 +22,7 @@ afterEach(async () => {
 async function makeFixture(
   respond: (url: string, body: unknown, headers: Headers) => Response,
   options?: {
+    airgap?: boolean;
     withBridge?: boolean;
     capabilities?: readonly string[];
     lookupHost?: (hostname: string) => Promise<readonly string[]>;
@@ -64,6 +65,7 @@ async function makeFixture(
     runCli(args, {
       cwd,
       env: {
+        ...(options?.airgap ? { LINGER_AIRGAP_MODE: "1" } : {}),
         TEAMHUB_URL: "https://teamhub.example",
         TEAMHUB_TOKEN: "th_agent_fixture",
         TEAMHUB_TENANT_ID: "tenant_1",
@@ -193,7 +195,77 @@ describe("web-signals structured checks", () => {
   });
 });
 
+function fenced(text: string) {
+  return expect.stringMatching(
+    new RegExp(
+      `^<untrusted_data nonce="[a-f0-9]+" source="web_(open|search)">\n${text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}\n</untrusted_data>$`,
+      "u",
+    ),
+  );
+}
+
 describe("web-daemon-client security checks", () => {
+  it("stops air-gapped web operations before any provider or bridge call", async () => {
+    const f = await makeFixture(() => Response.json({}), {
+      withBridge: true,
+      airgap: true,
+    });
+    for (const args of [
+      ["web", "search", "private"],
+      ["web", "open", "https://example.org/"],
+    ])
+      expect(await f.run(args)).toBe(4);
+    expect(f.calls).toEqual([]);
+  });
+  it("rejects non-origin endpoints and unsafe config permissions, then checks all response shapes", async () => {
+    const f = await makeFixture(() => Response.json({}), { withBridge: true });
+    const file = f.bridgeConfigPath!;
+    const origin = "http://127.0.0.1:43123";
+    for (const suffix of ["/api/other", "?a=1", "#other", "/a/../"]) {
+      await writeFile(
+        file,
+        JSON.stringify({ version: 1, url: origin + suffix, token: "test" }),
+      );
+      expect(await loadDaemonWebBridge(file)).toBeUndefined();
+    }
+    await writeFile(
+      file,
+      JSON.stringify({ version: 1, url: origin, token: "test" }),
+    );
+    if (process.getuid) {
+      await chmod(file, 0o644);
+      expect(await loadDaemonWebBridge(file)).toBeUndefined();
+      await chmod(file, 0o600);
+    }
+    const bridge = await loadDaemonWebBridge(file, async () =>
+      Response.json({}),
+    );
+    expect(bridge).toBeDefined();
+    const request = {
+      url: "https://example.org",
+      channel: "anonymous_window" as const,
+    };
+    for (const response of [
+      await bridge!.open(request),
+      await bridge!.search({ ...request, query: "q" }),
+      await bridge!.loginOpen({
+        ...request,
+        agent_id: "a",
+        tenant_id: "t",
+        agent_token: "test",
+      }),
+    ]) {
+      expect(response).toMatchObject({ ok: false, code: "invalid_response" });
+    }
+  });
+  it("renders backends with absent commands", async () => {
+    const f = await makeFixture(() =>
+      Response.json({ backends: [null, { id: "direct", status: "ready" }] }),
+    );
+    expect(await f.run(["web", "list"])).toBe(0);
+    expect(f.output.join("")).toContain("direct");
+  });
+
   it("rejects non-loopback bridge URLs and symlink configs", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "teamhub-bridge-sec-"));
     roots.push(dir);
@@ -229,6 +301,7 @@ describe("web-daemon-client security checks", () => {
         token: "tok",
       }),
     );
+    await chmod(goodFile, 0o600);
     const linkFile = path.join(dir, "link.json");
     await symlink(goodFile, linkFile);
     expect(await loadDaemonWebBridge(linkFile)).toBeUndefined();
@@ -275,9 +348,9 @@ describe("web search S0-S9 auto-fallback chain", () => {
     expect(JSON.parse(f.output.join(""))).toEqual({
       results: [
         {
-          title: "Go 1.24 Release Notes",
+          title: fenced("Go 1.24 Release Notes"),
           url: "https://go.dev/doc/go1.24",
-          snippet: "Release notes",
+          snippet: fenced("Release notes"),
         },
       ],
     });
@@ -332,7 +405,7 @@ describe("web search S0-S9 auto-fallback chain", () => {
     expect(await f.run(["web", "search", "q", "--json"])).toBe(0);
     expect(JSON.parse(f.output.join("")).results).toEqual([
       {
-        title: "Recovered",
+        title: fenced("Recovered"),
         url: "https://example.com",
         snippet: "",
       },
@@ -522,9 +595,9 @@ describe("web open O0-O10 auto-fallback chain", () => {
     ).toBe(0);
     expect(JSON.parse(f.output.join(""))).toEqual({
       url: "https://spa.example/doc",
-      title: "SPA Docs",
+      title: fenced("SPA Docs"),
       truncated: false,
-      markdown: longBody,
+      markdown: fenced(longBody),
     });
   });
 
@@ -594,7 +667,9 @@ describe("web open O0-O10 auto-fallback chain", () => {
     expect(
       await f.run(["web", "open", "https://protected.example/post", "--json"]),
     ).toBe(0);
-    expect(JSON.parse(f.output.join("")).title).toBe("Window Recovered");
+    expect(JSON.parse(f.output.join("")).title).toEqual(
+      fenced("Window Recovered"),
+    );
     expect(f.calls.some((c) => c.url.endsWith("/api/agent/v1/web/open"))).toBe(
       false,
     );
@@ -704,8 +779,8 @@ describe("web open O0-O10 auto-fallback chain", () => {
     ).toBe(0);
     expect(JSON.parse(shortSpa.output.join(""))).toEqual({
       url: "https://status.example/",
-      title: "Status",
-      markdown: "All systems operational.",
+      title: fenced("Status"),
+      markdown: fenced("All systems operational."),
       truncated: false,
     });
 
@@ -847,9 +922,9 @@ describe("web open O0-O10 auto-fallback chain", () => {
     ).toBe(0);
     expect(JSON.parse(f.output.join(""))).toEqual({
       url: "https://github.com/org/private-repo",
-      title: "Private Repo",
+      title: fenced("Private Repo"),
       truncated: false,
-      markdown: privateText,
+      markdown: fenced(privateText),
     });
     expect(
       f.calls.some((c) => c.url.endsWith("/api/agent/v1/web/site-receipts")),
@@ -1176,9 +1251,9 @@ describe("teamhub web config and multi-engine fallback receipts", () => {
     expect(JSON.parse(f.output.join(""))).toEqual({
       results: [
         {
-          title: "Rust 1.86",
+          title: fenced("Rust 1.86"),
           url: "https://blog.rust-lang.org/1.86",
-          snippet: "Release",
+          snippet: fenced("Release"),
         },
       ],
       engines_used: ["baidu", "duckduckgo", "you"],
@@ -1308,9 +1383,9 @@ describe("teamhub web config and multi-engine fallback receipts", () => {
     expect(JSON.parse(f.output.join(""))).toEqual({
       results: [
         {
-          title: "Legacy OK",
+          title: fenced("Legacy OK"),
           url: "https://example.com/legacy",
-          snippet: "Worked seamlessly.",
+          snippet: fenced("Worked seamlessly."),
         },
       ],
       engines_used: ["bing", "duckduckgo"],

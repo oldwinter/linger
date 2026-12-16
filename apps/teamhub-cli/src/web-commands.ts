@@ -1,3 +1,14 @@
+import os from "node:os";
+import path from "node:path";
+import { isAirgapEnvEnabled } from "@linger/service-kit/airgap";
+import {
+  airgapStatePathForHome,
+  readAirgapStateFileSync,
+} from "@linger/service-kit/airgap-state";
+import {
+  generateFenceNonce,
+  wrapUntrustedData,
+} from "@linger/service-kit/prompt-fence";
 import type {
   CommandDefinition,
   CommandExecutionContext,
@@ -153,17 +164,56 @@ async function call<T extends Json>(request: Promise<{ data?: T }>) {
   }
 }
 
+function requireWebAccess({ env }: CommandExecutionContext): void {
+  const effective = env ?? process.env;
+  const home = env === undefined ? os.homedir() : effective.HOME?.trim();
+  const statePath = airgapStatePathForHome(
+    effective.LINGER_HOME?.trim() ||
+      (home ? path.join(home, ".linger") : undefined),
+  );
+  if (
+    isAirgapEnvEnabled(effective) ||
+    readAirgapStateFileSync(statePath)?.enabled
+  ) {
+    throw new CliError(
+      "forbidden",
+      "Web access is blocked while Air-Gapped Mode is enabled.",
+      { reason: "blocked_by_airgap" },
+    );
+  }
+}
+
+function browserPage(
+  data: { final_url: string; title?: string; text: string; truncated: boolean },
+  fallback: string,
+): Json {
+  const fence = { nonce: generateFenceNonce(), source: "web_open" };
+  return {
+    url: data.final_url || fallback,
+    ...(data.title ? { title: wrapUntrustedData(data.title, fence) } : {}),
+    markdown: wrapUntrustedData(data.text, fence),
+    truncated: data.truncated,
+  };
+}
+
 function normalizeFallbackSearchResults(raw: unknown): Json[] {
   if (!Array.isArray(raw)) return [];
   const results: Json[] = [];
+  const fence = { nonce: generateFenceNonce(), source: "web_search" };
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
     if (typeof rec.url !== "string" || !rec.url) continue;
     results.push({
-      title: typeof rec.title === "string" ? rec.title : rec.url,
+      title: wrapUntrustedData(
+        typeof rec.title === "string" ? rec.title : rec.url,
+        fence,
+      ),
       url: rec.url,
-      snippet: typeof rec.snippet === "string" ? rec.snippet : "",
+      snippet:
+        typeof rec.snippet === "string" && rec.snippet
+          ? wrapUntrustedData(rec.snippet, fence)
+          : "",
     });
   }
   return results;
@@ -243,6 +293,7 @@ async function runLocalSearchFallback(
   context: CommandExecutionContext,
   triggerError: CliError,
 ): Promise<Json> {
+  requireWebAccess(context);
   const localConfig = parseLocalSearchConfig(triggerError.details.local_search);
   if (localConfig && !localConfig.enabled) {
     throw new CliError(
@@ -285,6 +336,7 @@ async function runLocalSearchFallback(
 
   // S6: Local anonymous Headless search (multi-engine + parallel local free
   // sources when supported by the Daemon, or legacy Google 5s -> Bing).
+  requireWebAccess(context);
   const headless = await bridge.search({
     ...baseReq,
     channel: "anonymous_headless",
@@ -340,6 +392,7 @@ async function runLocalSearchFallback(
   }
 
   // S7 -> S8: Captcha encountered in headless mode -> retry in anonymous zero-CDP window.
+  requireWebAccess(context);
   const win = await bridge.search({
     ...baseReq,
     channel: "anonymous_window",
@@ -423,6 +476,7 @@ async function openLoggedInPage(
   context: CommandExecutionContext,
   existingBridge?: DaemonWebBridge,
 ): Promise<Json> {
+  requireWebAccess(context);
   // L1 -> L2: Check TeamHub site authorization; if missing, TeamHub posts a
   // blocking web_site_auth card and returns 409 login_site_requested.
   let checkResp: {
@@ -490,6 +544,7 @@ async function openLoggedInPage(
   // dedicated zero-CDP window of the user's everyday local browser, and
   // records the Room audit receipt from the Daemon enforcement boundary.
   // NEVER falls back to CDP.
+  requireWebAccess(context);
   const opened = await bridge.loginOpen({
     url: targetUrl,
     tenant_id: tenantId,
@@ -561,12 +616,7 @@ async function openLoggedInPage(
 
   // L7: Handle outcome. NEVER fall back to CDP with login!
   if (opened.data.signal === "ok") {
-    return {
-      url: opened.data.final_url || targetUrl,
-      ...(opened.data.title ? { title: opened.data.title } : {}),
-      markdown: opened.data.text,
-      truncated: opened.data.truncated,
-    };
+    return browserPage(opened.data, targetUrl);
   }
 
   if (opened.data.signal === "captcha") {
@@ -697,6 +747,7 @@ async function openAutoPage(
 
   // O5 -> O6: Local anonymous Headless render (CH2, public only, 15s).
   if (bridge) {
+    requireWebAccess(context);
     const headless = await bridge.open({
       url: direct.finalUrl,
       channel: "anonymous_headless",
@@ -704,12 +755,7 @@ async function openAutoPage(
     if (headless.ok) {
       const headlessHttpError = isBrowserHttpError(headless.data.http_status);
       if (headless.data.signal === "ok" && !headlessHttpError) {
-        return {
-          url: headless.data.final_url || direct.finalUrl,
-          ...(headless.data.title ? { title: headless.data.title } : {}),
-          markdown: headless.data.text,
-          truncated: headless.data.truncated,
-        };
+        return browserPage(headless.data, direct.finalUrl);
       }
       if (headless.data.signal === "login") {
         return openLoggedInPage(url, context, bridge);
@@ -724,12 +770,7 @@ async function openAutoPage(
         typeof headless.data.text === "string" &&
         headless.data.text.trim().length > 0
       ) {
-        bestRenderedShortPage = {
-          url: headless.data.final_url || direct.finalUrl,
-          ...(headless.data.title ? { title: headless.data.title } : {}),
-          markdown: headless.data.text,
-          truncated: headless.data.truncated,
-        };
+        bestRenderedShortPage = browserPage(headless.data, direct.finalUrl);
       }
     } else if (headless.code === "intranet_not_allowed") {
       throw new CliError(
@@ -746,6 +787,7 @@ async function openAutoPage(
   }
 
   // O7 -> O8: Optional third-party provider extract ONLY when user opted in (allow_provider_open === true).
+  requireWebAccess(context);
   const providerBackend = await queryOptionalProviderOpenBackend(context);
   if (providerBackend) {
     try {
@@ -767,6 +809,7 @@ async function openAutoPage(
 
   // O9 -> O10: Local anonymous zero-CDP real window retry (CH3, requires desktop).
   if (bridge && !skipWindowFallback) {
+    requireWebAccess(context);
     const win = await bridge.open({
       url: direct.finalUrl,
       channel: "anonymous_window",
@@ -774,12 +817,7 @@ async function openAutoPage(
     if (win.ok) {
       const winHttpError = isBrowserHttpError(win.data.http_status);
       if (win.data.signal === "ok" && !winHttpError) {
-        return {
-          url: win.data.final_url || direct.finalUrl,
-          ...(win.data.title ? { title: win.data.title } : {}),
-          markdown: win.data.text,
-          truncated: win.data.truncated,
-        };
+        return browserPage(win.data, direct.finalUrl);
       }
       if (win.data.signal === "login") {
         return openLoggedInPage(url, context, bridge);
@@ -794,12 +832,7 @@ async function openAutoPage(
         win.data.text.trim().length > 0 &&
         !bestRenderedShortPage
       ) {
-        bestRenderedShortPage = {
-          url: win.data.final_url || direct.finalUrl,
-          ...(win.data.title ? { title: win.data.title } : {}),
-          markdown: win.data.text,
-          truncated: win.data.truncated,
-        };
+        bestRenderedShortPage = browserPage(win.data, direct.finalUrl);
       }
     } else if (win.code === "intranet_not_allowed") {
       throw new CliError(
@@ -968,6 +1001,7 @@ const webSearch: CommandDefinition = {
     };
   },
   execute: async (input, context) => {
+    requireWebAccess(context);
     const namedBackend =
       typeof input.backend === "string" && input.backend.length > 0;
     const callSearch = async (body: Json) => {
@@ -1115,6 +1149,7 @@ const webOpen: CommandDefinition = {
     };
   },
   execute: async (input, context) => {
+    requireWebAccess(context);
     const output = input.output as string | undefined;
     const { assertNewOutput, saveConnectorBytes } =
       await import("./connector-files.js");
@@ -1219,12 +1254,14 @@ const webList: CommandDefinition = {
     ),
   render: (result) => {
     const backends = Array.isArray(result.backends)
-      ? (result.backends as Json[])
+      ? (result.backends as Json[]).filter(
+          (item) => item && typeof item === "object",
+        )
       : [];
     const rows = backends.map((item) => {
       const status = line(item.status);
       const parts = [
-        `${line(item.id).padEnd(10)} ${status.padEnd(13)} ${(item.commands as unknown[]).map(line).join(", ")}`,
+        `${line(item.id).padEnd(10)} ${status.padEnd(13)} ${(Array.isArray(item.commands) ? item.commands : []).map(line).join(", ")}`,
         Array.isArray(item.filters) && item.filters.length
           ? `filters: ${item.filters.map(line).join(", ")}${typeof item.max_sites === "number" && item.max_sites ? ` (up to ${item.max_sites} sites)` : ""}`
           : "",
