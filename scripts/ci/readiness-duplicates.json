@@ -256,7 +256,9 @@
       "apps/computer/local-daemon/internal/daemon/daemon.go",
       "apps/computer/local-daemon/internal/daemon/playground_tools.go",
       "apps/computer/local-daemon/internal/linger/context/cli_run_context.go",
-      "apps/computer/local-daemon/internal/linger/context/resolver.go"
+      "apps/computer/local-daemon/internal/linger/context/resolver.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/bridge.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/login_window.go"
     ],
     "\"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control\"": [
       "apps/computer/local-daemon/cmd/linger-computer-daemon/platform_windows.go",
@@ -498,6 +500,8 @@
       "apps/computer/local-daemon/internal/linger/transport/identity_store.go",
       "apps/computer/local-daemon/internal/linger/webaccess/bridge.go",
       "apps/computer/local-daemon/internal/linger/webaccess/browser_detect.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/budgets.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/login_window.go",
       "apps/computer/local-daemon/internal/localmodels/byok_probe.go",
       "apps/computer/local-daemon/internal/localmodels/external_gateway.go",
       "apps/computer/local-daemon/internal/localmodels/harness_install.go",
@@ -768,6 +772,10 @@
       "apps/web/src/features/rooms/cards/decision-connector-write-view.tsx",
       "apps/web/src/features/rooms/cards/decision-search-key-view.tsx",
       "apps/web/src/features/rooms/chat/message-mail-canvas.tsx"
+    ],
+    "\"shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none\",": [
+      "apps/web/src/features/apps/app-manage-dialog.tsx",
+      "apps/web/src/features/apps/web-search-connectors.tsx"
     ],
     "\"sort\": \"timestamp\", \"sort_dir\": \"desc\", \"highlight\": false, \"auto_paginate\": false,": [
       "apps/teamhub/internal/voice/voice_live_apps.go",
@@ -1138,6 +1146,7 @@
       "apps/web/src/features/local-jury/composer-privacy-shield.tsx"
     ],
     "<span className=\"rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground\">": [
+      "apps/web/src/features/apps/web-search-connectors.tsx",
       "apps/web/src/features/local-computer/computer-can-do-page.tsx",
       "apps/web/src/features/local-models/antigravity-accounts-card.tsx"
     ],
@@ -1554,6 +1563,10 @@
     "auth, err := a.agentAuth.Authorize(c.Request.Context(), strings.TrimPrefix(c.GetHeader(\"Authorization\"), \"Bearer \"), tool)": [
       "apps/teamhub/internal/app/contract_server_agent_cli_knowledge.go",
       "apps/teamhub/internal/app/contract_server_tracking_items.go"
+    ],
+    "author, err := queries.GetActor(ctx, store.GetActorParams{ID: agentActorID, TenantID: tenantID})": [
+      "apps/teamhub/internal/typedcard/decision_external_access.go",
+      "apps/teamhub/internal/typedcard/decision_web_site_auth.go"
     ],
     "Author: api.ActorRef{ID: \"act_human_1\", TenantID: f.TenantID, Kind: \"human\", DisplayName: \"Alex Rivera\"},": [
       "mobile/internal/testutil/fakeserver.go",
@@ -2367,7 +2380,8 @@
     ],
     "eligible, err := connectionAuthParticipants(ctx, tx, tenantID, roomID, humanID, agentID)": [
       "apps/teamhub/internal/typedcard/decision_connection.go",
-      "apps/teamhub/internal/typedcard/decision_search_key.go"
+      "apps/teamhub/internal/typedcard/decision_search_key.go",
+      "apps/teamhub/internal/typedcard/decision_web_site_auth.go"
     ],
     "emailPattern = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}`)": [
       "apps/computer/local-daemon/internal/benchmark/submission.go",
@@ -2604,6 +2618,15 @@
     ],
     "func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, targetURL, proxyURL string, env []string, isSERP bool) (windowSnapshot, error) {": [
       "apps/computer/local-daemon/internal/linger/webaccess/window_darwin.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/window_linux.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/window_windows.go"
+    ],
+    "func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {": [
+      "apps/computer/local-daemon/internal/linger/webaccess/window_darwin.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/window_linux.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/window_windows.go"
+    ],
+    "func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string, args, env []string, isSERP, keepExisting bool) (windowSnapshot, error) {": [
       "apps/computer/local-daemon/internal/linger/webaccess/window_linux.go",
       "apps/computer/local-daemon/internal/linger/webaccess/window_windows.go"
     ],
@@ -3237,8 +3260,10 @@
     "if err != nil || (parsed.Scheme != \"http\" && parsed.Scheme != \"https\") || parsed.Host == \"\" {": [
       "apps/computer/local-daemon/internal/daemon/local_ai_control.go",
       "apps/computer/local-daemon/internal/linger/clicredential/store.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/login_window.go",
       "apps/computer/local-daemon/internal/localmodels/byok_probe.go",
-      "apps/computer/local-daemon/internal/privacy/detector.go"
+      "apps/computer/local-daemon/internal/privacy/detector.go",
+      "apps/teamhub/internal/typedcard/decision_web_site_auth.go"
     ],
     "if err != nil || parsed.Scheme == \"\" || parsed.Host == \"\" || (parsed.Scheme != \"http\" && parsed.Scheme != \"https\") || parsed.User != nil || (parsed.Path != \"\" && parsed.Path != \"/\") || parsed.RawQuery != \"\" || parsed.Fragment != \"\" {": [
       "apps/teamhub/internal/config/config.go",
@@ -4220,6 +4245,10 @@
       "apps/web/src/features/apps/connected-apps-page.tsx",
       "apps/web/src/features/rooms/cards/decision-search-key-view.tsx"
     ],
+    "import { webSearchBackendFreeTier } from \"@/features/web-search/web-search-backend-text\";": [
+      "apps/web/src/features/apps/web-search-connectors.tsx",
+      "apps/web/src/features/rooms/cards/decision-profile-setup-view.tsx"
+    ],
     "import { webSearchBackendName } from \"@/features/web-search/web-search-backends\";": [
       "apps/web/src/features/rooms/cards/card-notice.ts",
       "apps/web/src/features/rooms/cards/card-prompts.ts"
@@ -4580,6 +4609,10 @@
     "last_editor_ids=(SELECT coalesce(array_agg(editor ORDER BY position),'{}'::text[])": [
       "apps/node-services/src/document/bodies.ts",
       "apps/teamhub/tests/integration/documents/fixture/collaboration.go"
+    ],
+    "LEFT JOIN actors agent ON agent.id=g.agent_actor_id AND agent.tenant_id=g.tenant_id": [
+      "apps/teamhub/internal/typedcard/decision_web_site_auth.go",
+      "apps/teamhub/internal/typedcard/local_computer_app_grants.go"
     ],
     "LEFT JOIN document_versions document_version ON document_version.id=source.value->>'input_version_id'": [
       "apps/teamhub/internal/personalprofile/service.go",
@@ -5229,6 +5262,15 @@
       "apps/teamhub/internal/wikisync/garden.go",
       "apps/teamhub/internal/wikisync/obsidian.go"
     ],
+    "return openAndReadZeroCDPWindow(ctx, executable, \"everyday:\"+strings.ToLower(filepath.Base(executable)), loggedInWindowBrowserArgs(targetURL), env, false, true)": [
+      "apps/computer/local-daemon/internal/linger/webaccess/window_linux.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/window_windows.go"
+    ],
+    "return openAndReadZeroCDPWindow(ctx, executable, profileDir, anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL), env, isSERP, false)": [
+      "apps/computer/local-daemon/internal/linger/webaccess/window_darwin.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/window_linux.go",
+      "apps/computer/local-daemon/internal/linger/webaccess/window_windows.go"
+    ],
     "return os.NewFile(uintptr(masterFD), \"/dev/ptmx\"), os.NewFile(uintptr(slaveFD), slaveName), nil": [
       "apps/computer/local-daemon/internal/runtimesetup/pty_darwin.go",
       "apps/computer/local-daemon/internal/runtimesetup/pty_linux.go"
@@ -5349,6 +5391,10 @@
       "apps/teamhub/internal/document/comment_service.go",
       "apps/teamhub/internal/document/comment_threads.go"
     ],
+    "roomID, err = a.collaboration.CurrentDirectRoom(c.Request.Context(), auth.TenantID, auth.SponsorActorID, auth.AgentActorID)": [
+      "apps/teamhub/internal/app/contract_server_agent_connector.go",
+      "apps/teamhub/internal/app/contract_server_agent_web_search.go"
+    ],
     "roomID: membership.RoomID, tenantID: membership.TenantID, actorID: membership.ActorID,": [
       "apps/teamhub/internal/collaboration/membership.go",
       "apps/teamhub/internal/collaboration/mentions.go"
@@ -5429,6 +5475,10 @@
       "apps/teamhub/internal/app/handlers_human_events.go",
       "apps/teamhub/internal/app/handlers_system_telemetry.go",
       "apps/teamhub/internal/app/handlers_voice_events.go"
+    ],
+    "SET status='revoked', revoked_at=clock_timestamp(), updated_at=clock_timestamp()": [
+      "apps/teamhub/internal/typedcard/decision_web_site_auth.go",
+      "apps/teamhub/internal/typedcard/local_computer_app_grants.go"
     ],
     "settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)": [
       "apps/teamhub/internal/app/voice_capture_completion.go",
@@ -5844,7 +5894,8 @@
     "WHERE tenant_id=$1 AND room_id=$2 AND requested_by_actor_id=$3 AND decider_actor_id=$4": [
       "apps/teamhub/internal/typedcard/decision_computer_permission.go",
       "apps/teamhub/internal/typedcard/decision_connection.go",
-      "apps/teamhub/internal/typedcard/decision_search_key.go"
+      "apps/teamhub/internal/typedcard/decision_search_key.go",
+      "apps/teamhub/internal/typedcard/decision_web_site_auth.go"
     ],
     "WHERE wiki_binding.document_id=document.id AND wiki_binding.tenant_id=document.tenant_id": [
       "apps/teamhub/internal/document/queries.go",

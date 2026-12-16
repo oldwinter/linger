@@ -1,12 +1,30 @@
-import { decodeExecutionContextKey } from "../../executor/context-ref.js";
-import type { MemoryDocument } from "./client.js";
-import type { AgentMemoryHost } from "./coordinator.js";
+import {
+  decodeExecutionContextKey,
+  type ExecutionContextRef,
+} from "../../executor/context-ref.js";
 
 export interface ExhaustedCheckpoint {
   signature: string | undefined;
   revision: number;
   historyRestored?: () => boolean;
   recheck?: boolean;
+}
+
+export interface CheckpointPending {
+  stage: string;
+  target?: string;
+  thread_id?: string;
+  prompt: string;
+}
+
+export interface CheckpointHistoryHost {
+  inspectDebugContextHistory(
+    ref: ExecutionContextRef,
+    options: { limit: number; signal: AbortSignal },
+  ): Promise<
+    | { status: "available"; snapshot: { threadId?: string } }
+    | { status: string; snapshot?: { threadId?: string } }
+  >;
 }
 
 export function canSkipCheckpoint(
@@ -30,11 +48,11 @@ export async function checkpointResetReason({
   host,
   signal,
 }: {
-  pending: NonNullable<MemoryDocument["pending"]>;
+  pending: CheckpointPending;
   targetKey: string;
   readable: boolean;
   manual: boolean;
-  host: AgentMemoryHost;
+  host: CheckpointHistoryHost;
   signal: AbortSignal;
 }) {
   // An extract checkpoint cannot be rebuilt without access to the source.
@@ -55,7 +73,7 @@ export async function checkpointResetReason({
     );
     if (
       page.status === "available" &&
-      page.snapshot.threadId !== pending.thread_id
+      page.snapshot?.threadId !== pending.thread_id
     ) {
       return "thread_changed";
     }
