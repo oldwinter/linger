@@ -56,6 +56,10 @@ function graphErrorText(error: Error, t: Translate) {
   return error.message || t(m.unavailable);
 }
 
+// srcDoc does not inherit the API response headers. Restrict the fallback
+// document before any markup from an older Memory service can load resources.
+const graphPolicy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src data:; base-uri 'none'; form-action 'none'">`;
+
 const noMoments = new Map<string, NodeMoment[]>();
 
 export function WikiGraphPage() {
@@ -290,7 +294,11 @@ export function WikiGraphPage() {
             className="block min-h-[480px] w-full flex-1 border border-app-border bg-app-surface"
             key={tenantId}
             sandbox="allow-scripts"
-            srcDoc={graph.data}
+            referrerPolicy="no-referrer"
+            srcDoc={graph.data?.replace(
+              /^(\s*<!doctype html>)?/iu,
+              `$&${graphPolicy}`,
+            )}
             title={t(m.graphFrame)}
           />
         )}

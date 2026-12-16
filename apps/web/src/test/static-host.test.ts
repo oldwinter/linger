@@ -684,6 +684,57 @@ describe("Web service proxy", () => {
     }
   });
 
+  it("preserves the remote chain and strips Companion headers from browser and Mesh requests", async () => {
+    const upstream = createServer((request, response) => {
+      response.end(JSON.stringify(request.headers));
+    });
+    const port = await listen(upstream);
+    const proxy = createServiceProxy({ "/v0": `http://127.0.0.1:${port}` });
+    const host = createServer((req, res) => {
+      proxy.request(req, res);
+    });
+    const hostPort = await listen(host);
+    try {
+      for (const client of ["", "192.168.1.50", "100.64.0.2, 127.0.0.1"]) {
+        const response = await fetch(
+          `http://127.0.0.1:${hostPort}/v0/me/phone/push-preferences`,
+          {
+            method: "PUT",
+            headers: {
+              ...(client
+                ? { "x-forwarded-for": client, "x-linger-mesh-forwarded": "1" }
+                : {}),
+              "X-Linger-Companion-Device-Id": "untrusted",
+              "X-Linger-Companion-Platform": "ios",
+              "X-Linger-Companion-Signature": "untrusted",
+              "X-Linger-Phone-Id": "untrusted",
+              "X-Linger-Latency-Id": "timing",
+            },
+          },
+        );
+        const seen = (await response.json()) as Record<string, string>;
+        expect(seen["x-linger-phone-id"]).toBeUndefined();
+        expect(seen["x-linger-latency-id"]).toBe("timing");
+        expect(seen["x-forwarded-for"]).toBe(
+          client ? client + ", 127.0.0.1" : "127.0.0.1",
+        );
+        expect(seen["x-linger-remote-forwarded"]).toBe(
+          client ? "1" : undefined,
+        );
+        expect(seen["x-linger-mesh-forwarded"]).toBe(client ? "1" : undefined);
+        expect(
+          Object.keys(seen).some((name) =>
+            name.startsWith("x-linger-companion-"),
+          ),
+        ).toBe(false);
+      }
+    } finally {
+      host.closeAllConnections();
+      upstream.closeAllConnections();
+      await Promise.all([close(host), close(upstream)]);
+    }
+  });
+
   it("preserves upstream x-forwarded-host and populates it from Host when absent", async () => {
     const seenHeaders: Array<{
       readonly kind: "http" | "upgrade";
