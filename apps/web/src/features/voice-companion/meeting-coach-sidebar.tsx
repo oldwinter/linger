@@ -123,7 +123,9 @@ export function MeetingCoachSidebar({
     { id: "commitment_or_risk", label: t(m.filterRisks) },
   ];
 
-  const cards = Array.isArray(state.cards) ? state.cards : [];
+  const cards: readonly CoachCard[] = Array.isArray(state.cards)
+    ? state.cards.filter((card) => typeof card?.id === "string")
+    : [];
   const visibleCards = cards.filter((card) => {
     if (filter !== "all" && card.category !== filter) return false;
     if (pinnedOnly && !card.pinned) return false;

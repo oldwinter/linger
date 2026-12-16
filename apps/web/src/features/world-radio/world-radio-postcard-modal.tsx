@@ -40,6 +40,7 @@ export function WorldRadioPostcardModal({
   const [format, setFormat] = useState<WorldRadioPostcardFormat>("landscape");
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -72,38 +73,9 @@ export function WorldRadioPostcardModal({
     weatherLabel,
   ]);
 
-  async function handleCopy() {
-    setBusy(true);
-    try {
-      const blob = await exportPostcardPngBlob({
-        station,
-        theme,
-        format,
-        exploredCountriesCount,
-        icyTitle,
-        weatherLabel,
-        locale: language,
-      });
-      if (
-        blob &&
-        typeof navigator !== "undefined" &&
-        typeof navigator.clipboard?.write === "function" &&
-        typeof ClipboardItem === "function"
-      ) {
-        await navigator.clipboard.write([
-          new ClipboardItem({ "image/png": blob }),
-        ]);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2_200);
-      }
-    } catch {
-      // Clipboard image write may be denied in insecure contexts.
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDownload() {
+  async function handleExport(action: "copy" | "download") {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const blob = await exportPostcardPngBlob({
@@ -116,13 +88,30 @@ export function WorldRadioPostcardModal({
         locale: language,
       });
       if (!blob) return;
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = postcardFilename(station, format);
-      anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1_000);
+      if (action === "download") {
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = postcardFilename(station, format);
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1_000);
+        return;
+      }
+      if (
+        typeof navigator !== "undefined" &&
+        typeof navigator.clipboard?.write === "function" &&
+        typeof ClipboardItem === "function"
+      ) {
+        await navigator.clipboard.write([
+          new ClipboardItem({ "image/png": blob }),
+        ]);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2_200);
+      }
+    } catch {
+      // Browser permissions may prevent exporting the image.
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }
@@ -180,7 +169,7 @@ export function WorldRadioPostcardModal({
         <div className="wr-postcard-actions">
           <Button
             disabled={busy}
-            onClick={() => void handleCopy()}
+            onClick={() => void handleExport("copy")}
             size="compact"
             tone="secondary"
           >
@@ -192,7 +181,7 @@ export function WorldRadioPostcardModal({
           </Button>
           <Button
             disabled={busy}
-            onClick={() => void handleDownload()}
+            onClick={() => void handleExport("download")}
             size="compact"
             tone="primary"
           >

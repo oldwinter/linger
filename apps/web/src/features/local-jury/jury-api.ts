@@ -1,3 +1,4 @@
+import { isRecord } from "@linger/service-kit";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
@@ -271,6 +272,42 @@ export type JuryDebateProgressEvent =
       readonly totalTokensUsed: number;
     };
 
+/** Reject malformed progress frames before they reach the live jury view. */
+export function isJuryProgressEvent(
+  value: unknown,
+): value is JuryDebateProgressEvent {
+  if (!isRecord(value) || typeof value.debateId !== "string") return false;
+  switch (value.kind) {
+    case "round_started":
+      return (
+        Number.isFinite(value.roundNumber) && Number.isFinite(value.totalRounds)
+      );
+    case "turn_completed": {
+      const turn = value.turn;
+      return (
+        Number.isFinite(value.totalTokensUsed) &&
+        isRecord(turn) &&
+        typeof turn.modelId === "string" &&
+        (turn.provider === undefined ||
+          turn.provider === "local" ||
+          turn.provider === "cloud") &&
+        typeof turn.personaId === "string" &&
+        typeof turn.personaName === "string" &&
+        Number.isFinite(turn.latencyMs)
+      );
+    }
+    case "synthesis_started":
+      return typeof value.moderatorModelId === "string";
+    case "debate_completed":
+      return (
+        typeof value.budgetExhausted === "boolean" &&
+        Number.isFinite(value.totalTokensUsed)
+      );
+    default:
+      return false;
+  }
+}
+
 export interface PostRoomJuryVerdictInput {
   readonly roomId: string;
   readonly verdictCard: JuryVerdictCard;
@@ -290,7 +327,7 @@ export class LocalJuryApiError extends Error {
 
   constructor(options: {
     readonly status: number;
-    readonly message: string;
+    readonly message?: string;
     readonly code?: string;
   }) {
     super(options.message);
@@ -654,7 +691,6 @@ export function createLocalJuryClient(
         throw new LocalJuryApiError({
           status: 502,
           code: "stream_empty",
-          message: "Jury stream closed without a response body.",
         });
       }
 
@@ -683,31 +719,26 @@ export function createLocalJuryClient(
         } catch {
           return;
         }
+        if (!isRecord(parsed)) return;
         if (eventName === "progress") {
-          streamOptions.onProgress?.(parsed as JuryDebateProgressEvent);
+          if (isJuryProgressEvent(parsed)) streamOptions.onProgress?.(parsed);
           return;
         }
         if (eventName === "result") {
-          finalResult = parsed as RunJuryDebateResponse;
+          if (isRecord(parsed.verdict_card)) {
+            finalResult = parsed as unknown as RunJuryDebateResponse;
+          }
           return;
         }
         if (eventName === "error") {
-          const errObj = parsed as {
-            readonly code?: string;
-            readonly message?: string;
-            readonly status?: number;
-          };
+          const { code, message, status } = parsed;
           throw new LocalJuryApiError({
-            status:
-              typeof errObj.status === "number" && errObj.status >= 400
-                ? errObj.status
-                : 500,
-            code:
-              typeof errObj.code === "string" ? errObj.code : "stream_error",
+            status: typeof status === "number" && status >= 400 ? status : 500,
+            code: typeof code === "string" ? code : "stream_error",
             message:
-              typeof errObj.message === "string" && errObj.message.trim()
-                ? errObj.message
-                : "Jury deliberation failed during stream.",
+              typeof message === "string" && message.trim()
+                ? message
+                : undefined,
           });
         }
       };
@@ -753,7 +784,6 @@ export function createLocalJuryClient(
         throw new LocalJuryApiError({
           status: 502,
           code: "stream_incomplete",
-          message: "Jury stream ended before returning a verdict.",
         });
       }
       return finalResult;

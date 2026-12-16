@@ -516,6 +516,8 @@ function VoiceCompanionPageContent({
     [localizedMorningRoutineName, routinesQuery.data],
   );
 
+  const schedulingRef = useRef(false);
+  const generatingRef = useRef(false);
   const scheduleMorningRoutineMutation = useMutation({
     mutationFn: async () => {
       if (!runtime || !anotherMeRoomId) {
@@ -852,7 +854,21 @@ function VoiceCompanionPageContent({
     }
   }
 
+  async function handleScheduleMorningRoutine() {
+    if (schedulingRef.current || existingMorningRoutine?.enabled) return;
+    schedulingRef.current = true;
+    try {
+      await scheduleMorningRoutineMutation.mutateAsync();
+    } catch {
+      // Surfaced via morningRoutine.errorMessage.
+    } finally {
+      schedulingRef.current = false;
+    }
+  }
+
   async function handleGenerateBriefing(style: BriefingPodcastStyle) {
+    if (generatingRef.current) return;
+    generatingRef.current = true;
     setHandoffError(null);
     setBargeInReceipt(null);
     try {
@@ -863,6 +879,8 @@ function VoiceCompanionPageContent({
       });
     } catch {
       // Surfaced via generateBriefing.error.
+    } finally {
+      generatingRef.current = false;
     }
   }
 
@@ -1147,15 +1165,7 @@ function VoiceCompanionPageContent({
                 onControlPlayback={handleControlPlayback}
                 onGenerateBriefing={handleGenerateBriefing}
                 onScheduleMorningRoutine={
-                  anotherMeRoomId
-                    ? async () => {
-                        try {
-                          await scheduleMorningRoutineMutation.mutateAsync();
-                        } catch {
-                          // Surfaced via morningRoutine.errorMessage.
-                        }
-                      }
-                    : undefined
+                  anotherMeRoomId ? handleScheduleMorningRoutine : undefined
                 }
                 onTranscribeAudio={handleTranscribeAudio}
                 session={briefingQuery.data?.briefing ?? null}

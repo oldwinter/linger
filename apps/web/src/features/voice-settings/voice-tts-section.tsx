@@ -290,6 +290,7 @@ function useLocalTtsLibrary({
           targetComputerId,
           request.model_id,
           context?.seq,
+          request.action,
         );
       }
       if (targetComputerId) {
@@ -301,6 +302,8 @@ function useLocalTtsLibrary({
   });
 
   function handleDownload(model: TeamHubLocalTtsModel) {
+    if (!computerId || !actionState.tryStartDownload(computerId, model.id))
+      return;
     actionMutation.mutate({
       computerId,
       request: {

@@ -8,6 +8,7 @@ import type {
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
+import { voiceInventoryItems } from "./voice-inventory";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
 import { fallbackReasonCopy } from "./voice-speech-copy";
 
@@ -102,7 +103,7 @@ function ttsVoiceLanguageRank(language: string | undefined): number {
 export function sortLocalTtsVoices(
   voices: readonly TeamHubLocalTtsVoice[],
 ): TeamHubLocalTtsVoice[] {
-  return [...voices].sort(
+  return voiceInventoryItems(voices).sort(
     (left, right) =>
       ttsVoiceLanguageRank(left.language) -
       ttsVoiceLanguageRank(right.language),
@@ -469,9 +470,10 @@ export function resolvePlayableSystemVoice<T extends SystemVoiceDescriptor>(
 }
 
 export function resolveSelectedTtsModel(
-  models: readonly TeamHubLocalTtsModel[],
+  entries: readonly TeamHubLocalTtsModel[],
   configuredModelId: string | null | undefined,
 ): TeamHubLocalTtsModel | undefined {
+  const models = voiceInventoryItems(entries);
   if (models.length === 0) return undefined;
   if (configuredModelId) {
     return models.find((item) => item.id === configuredModelId);

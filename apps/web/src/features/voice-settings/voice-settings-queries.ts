@@ -14,6 +14,7 @@ import type {
   TeamHubVoiceSettings,
 } from "@/features/teamhub/teamhub-types";
 
+import { voiceInventoryItems } from "./voice-inventory";
 import { legacySpeechModelId } from "./voice-model-choice";
 
 const voiceSettingsPath = "/v0/tenants/{tenantId}/voice-settings";
@@ -41,8 +42,9 @@ export const DEFAULT_VOICE_SETTINGS: TeamHubVoiceSettings = {
  * legacy model when it is absent, without changing the dispatch order.
  */
 export function visibleLocalSpeechModels(
-  models: readonly TeamHubLocalSpeechModel[],
+  entries: readonly TeamHubLocalSpeechModel[],
 ): TeamHubLocalSpeechModel[] {
+  const models = voiceInventoryItems(entries);
   const legacyId = legacySpeechModelId(models);
   function rank(model: TeamHubLocalSpeechModel): number {
     if (model.id === legacyId) return -1;

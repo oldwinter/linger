@@ -39,6 +39,17 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
     "Recording locally in browser memory — aim for 10 seconds (5–30s accepted).",
   recordingUnsupported:
     "Live microphone recording is unavailable in this browser; upload a local WAV file instead.",
+  wavInvalid: "Select a valid PCM WAV audio file.",
+  wavUnsupported: "Choose a WAV file in RIFF/WAVE format.",
+  wavTruncated: "WAV file appears truncated or corrupted.",
+  wavMissingData: "WAV file is missing required format or audio data chunks.",
+  wavFormat:
+    "Use mono or stereo 16-bit PCM (or 32-bit float) WAV at 8 kHz or higher.",
+  wavNoSamples: "WAV audio clip contains no samples.",
+  wavDuration: "Clip must be between {min}s and {max}s (detected {duration}s).",
+  wavQuiet: "Clip is too quiet. Record closer to your microphone.",
+  wavDistorted: "Clip is heavily distorted. Lower microphone gain.",
+  wavValidationFailed: "Unable to validate reference WAV clip.",
   qualityScoreLabel: "Clip quality score",
   qualityScoreValue: "{score}/100",
   qualityMetaSummary: "{duration}s · {sampleRate} kHz · SNR {snr} dB",

@@ -9,6 +9,7 @@ import type {
   TeamHubVoiceSettings,
 } from "@/features/teamhub/teamhub-types";
 
+import { voiceInventoryItems } from "./voice-inventory";
 import {
   DEFAULT_VOICE_SETTINGS,
   localTtsQueryKey,
@@ -32,7 +33,7 @@ const PREFERRED_LOCAL_TTS_MODEL_ID = "moss-tts-nano-100m";
 export function sortLocalTtsModels(
   models: readonly TeamHubLocalTtsModel[],
 ): TeamHubLocalTtsModel[] {
-  return [...models].sort(
+  return voiceInventoryItems(models).sort(
     (left, right) =>
       Number(right.id === PREFERRED_LOCAL_TTS_MODEL_ID) -
       Number(left.id === PREFERRED_LOCAL_TTS_MODEL_ID),

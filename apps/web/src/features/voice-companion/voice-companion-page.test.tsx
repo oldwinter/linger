@@ -1,6 +1,7 @@
 import { requestUrlText } from "@linger/service-kit";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -742,17 +743,29 @@ describe("VoiceCompanionPage", () => {
     const scheduleButton = await screen.findByRole("button", {
       name: "Schedule daily 07:30 morning briefing",
     });
-    fireEvent.click(scheduleButton);
+    act(() => {
+      scheduleButton.click();
+      scheduleButton.click();
+    });
     await screen.findByRole("button", {
       name: "Daily 07:30 briefing scheduled",
     });
     expect(createdRoutines).toHaveLength(1);
 
     // Generate briefing using hydrated briefing-context.
-    fireEvent.click(screen.getByRole("button", { name: "Generate briefing" }));
+    const generate = screen.getByRole("button", { name: "Generate briefing" });
+    act(() => {
+      generate.click();
+      generate.click();
+    });
     expect(
       await screen.findByText("Core Platform merged PR-C0 contracts."),
     ).toBeVisible();
+    expect(
+      companionFetch.mock.calls.filter(([input]) =>
+        requestUrlText(input).endsWith("/briefings/generate"),
+      ),
+    ).toHaveLength(1);
     expect(generatedInput).toMatchObject({
       dateLabel: "2026-12-05",
       awayRecap: [expect.objectContaining({ roomName: "Core Platform" })],

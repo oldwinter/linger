@@ -195,6 +195,11 @@ export const localJuryMessages = defineMessages("localJury", {
     "Local AI service is unavailable right now. Start Local AI services and try again.",
   juryErrorSensitiveBlocked:
     "Verdict card contained a potential secret and was blocked from posting. Redact credentials and rerun.",
+  juryErrorStreamEmpty:
+    "The jury service returned an empty response. Try again.",
+  juryErrorStreamFailed: "The jury session was interrupted. Try again.",
+  juryErrorStreamIncomplete:
+    "The jury session ended before returning a verdict. Try again.",
   juryErrorMissingCard:
     "Debate finished, but no structured verdict was returned.",
 

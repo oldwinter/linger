@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -8,7 +9,11 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import {
+  createLocalJuryClient,
   normalizeVerdictCardForRoom,
   type JuryVerdictCard,
   type LocalJuryClient,
@@ -17,6 +22,7 @@ import { JuryComposerDialog } from "./jury-composer-dialog";
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
   vi.restoreAllMocks();
 });
 
@@ -70,6 +76,90 @@ describe("Local Jury null-safety & double-post lock (#1280)", () => {
     expect(normalizedDiv.divergences).toEqual([
       { topic: "Caching strategy", positions: [] },
     ]);
+  });
+
+  it("starts a single jury stream, skips null turns and localizes a missing result", async () => {
+    await setLanguage("zh-CN");
+    const messages = zhCN.localJury;
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              stream = controller;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+    );
+    const client = createLocalJuryClient({ fetchImpl });
+    client.getGuardStatus = vi.fn().mockResolvedValue(null);
+    render(
+      <JuryComposerDialog
+        client={client}
+        initialTopic="Discuss the launch"
+        onClose={vi.fn()}
+        roomId="room-1"
+      />,
+    );
+    const run = await screen.findByRole("button", {
+      name: messages.juryRunAction,
+    });
+    await waitFor(() => expect(run).toBeEnabled());
+    act(() => {
+      run.click();
+      run.click();
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      expect.stringContaining("/v0/local-arena/debates/stream"),
+      expect.objectContaining({ method: "POST" }),
+    );
+    const progress = (turn: unknown) =>
+      "event: progress\ndata: " +
+      JSON.stringify({
+        kind: "turn_completed",
+        debateId: "deb_1",
+        totalTokensUsed: 4,
+        turn,
+      }) +
+      "\n\n";
+    stream.enqueue(
+      new TextEncoder().encode(
+        progress(null) +
+          progress({
+            personaId: "pm",
+            personaName: "PM",
+            modelId: "local",
+            latencyMs: 37,
+          }),
+      ),
+    );
+    expect(await screen.findByText("PM · 37 ms")).toBeVisible();
+    stream.close();
+    expect(
+      await screen.findByText(messages.juryErrorStreamIncomplete),
+    ).toBeVisible();
+    expect(run).toBeEnabled();
+
+    // Both kinds of failed retry should release the same synchronous lock.
+    fetchImpl.mockResolvedValueOnce(
+      new Response(null, { headers: { "content-type": "text/event-stream" } }),
+    );
+    fireEvent.click(run);
+    expect(
+      await screen.findByText(messages.juryErrorStreamEmpty),
+    ).toBeVisible();
+    fetchImpl.mockResolvedValueOnce(
+      new Response("event: error\ndata: {}\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      }),
+    );
+    fireEvent.click(run);
+    expect(
+      await screen.findByText(messages.juryErrorStreamFailed),
+    ).toBeVisible();
   });
 
   it("prevents duplicate POST /jury-verdicts on same-frame double-click in JuryComposerDialog", async () => {

@@ -63,7 +63,7 @@ export function requestedVoiceModelSnapshot(
   modelId: string | undefined,
 ): RequestedVoiceModelSnapshot {
   const models = Array.isArray(view?.models) ? view.models : [];
-  const model = models.find((item) => item.id === modelId);
+  const model = models.find((item) => item?.id === modelId);
   return {
     modelError: model?.error?.message ?? undefined,
     modelState: model?.state,
@@ -129,6 +129,17 @@ export function useVoiceModelActionState<
   // Monotonic per-row mutation sequence so out-of-order responses from an
   // earlier action never overwrite or fail a newer action on the same row.
   const latestRowSeqRef = useRef<Map<string, number>>(new Map());
+
+  // Reserve the row before React Query schedules onMutate. A cancel can still
+  // supersede an in-flight download without unlocking a second download.
+  const downloadingRef = useRef(new Set<string>());
+
+  function tryStartDownload(targetComputerId: string, modelId: string) {
+    const key = voiceModelRowKey(targetComputerId, modelId);
+    if (downloadingRef.current.has(key)) return false;
+    downloadingRef.current.add(key);
+    return true;
+  }
 
   const onExpiryTimer = useEffectEvent(
     (
@@ -247,8 +258,10 @@ export function useVoiceModelActionState<
     targetComputerId: string,
     modelId: string,
     seq: number | undefined,
+    action?: TPendingAction,
   ): void {
     const rowKey = voiceModelRowKey(targetComputerId, modelId);
+    if (action === "download") downloadingRef.current.delete(rowKey);
     setPendingByModel((pending) => {
       if (pending[rowKey]?.seq !== seq) return pending;
       const { [rowKey]: _settled, ...rest } = pending;
@@ -282,7 +295,7 @@ export function useVoiceModelActionState<
     if (
       Array.isArray(view?.models) &&
       view.models.some(
-        (model) => model.state === "downloading" || model.state === "loading",
+        (model) => model?.state === "downloading" || model?.state === "loading",
       )
     ) {
       return VOICE_MODEL_DOWNLOAD_POLL_MS;
@@ -319,5 +332,6 @@ export function useVoiceModelActionState<
     isLatestSeq,
     pollInterval,
     recordAccepted,
+    tryStartDownload,
   };
 }

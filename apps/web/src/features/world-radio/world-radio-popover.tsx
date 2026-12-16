@@ -111,6 +111,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
     if (!radio.popoverOpen) return;
     const timer = setInterval(() => setNowTick(new Date()), 30_000);
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
         setWorldRadioPopoverOpen(false);
       }

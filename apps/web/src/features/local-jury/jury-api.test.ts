@@ -273,9 +273,16 @@ describe("createLocalJuryClient", () => {
   it("parses chunked SSE progress and final result events in streamDebate", async () => {
     const encoder = new TextEncoder();
     const sseChunks = [
+      "event: progress\ndata: null\n\n",
+      'event: progress\ndata: {"kind":"turn_completed","debateId":"deb_1","totalTokensUsed":0,"turn":null}\n\n',
+      'event: progress\ndata: {"kind":"turn_completed","debateId":"deb_1","totalTokensUsed":0,"turn":{"personaName":{}}}\n\n',
+      'event: progress\ndata: {"kind":"round_started","debateId":"deb_1","totalRounds":2,"roundNumber":{}}\n\n',
+      "event: error\ndata: null\n\n",
+      "event: progress\ndata: {bad json}\n\n",
       'event: progress\ndata: {"kind":"round_started","debateId":"deb_1","roundNumber":1,"totalRounds":1}\n\n',
       'event: progress\ndata: {"kind":"turn_completed","debateId":"deb_1","turn":{"personaId":"sharp_pm","personaName":"Sharp PM","modelId":"qwen3","latencyMs":120},"totalTokensUsed":90}\n\n',
       `event: result\ndata: ${JSON.stringify({ debateId: "deb_1", topic: "Stream test", verdict_card: makeCard() })}\n\n`,
+      "event: result\ndata: null\n\n",
     ];
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {

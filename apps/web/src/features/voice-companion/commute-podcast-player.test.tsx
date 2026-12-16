@@ -77,6 +77,23 @@ afterEach(() => {
 });
 
 describe("CommutePodcastPlayer", () => {
+  it("keeps chapter identities when a briefing includes malformed entries", () => {
+    const { manifest, playback } = sampleSession;
+    const chapter = manifest.chapters[1]!;
+    const renderPlayer = (chapters: typeof manifest.chapters) => (
+      <CommutePodcastPlayer
+        onControlPlayback={vi.fn()}
+        onGenerateBriefing={vi.fn()}
+        session={{ manifest: { ...manifest, chapters }, playback }}
+      />
+    );
+    const { rerender } = render(renderPlayer([null as never]));
+    expect(screen.getByText("0 chapters")).toBeVisible();
+    rerender(renderPlayer([null as never, 42 as never, chapter]));
+    expect(screen.getByText("1 chapters")).toBeVisible();
+    expect(screen.getByText(chapter.text)).toBeVisible();
+  });
+
   it("supports solo/duo generation, playback controls, chapter scrubbing, speed, and barge-in handoff", async () => {
     const onGenerateBriefing = vi.fn();
     const handoffPayload: BargeInHandoffPayload = {

@@ -232,6 +232,23 @@ afterEach(() => {
 });
 
 describe("VoiceLocalModelsSection", () => {
+  it("skips invalid rows, handles future fallbacks and posts one download per double click", async () => {
+    const view = speechView(senseVoice(), "2026-11-28T10:00:00Z");
+    view.models = [null as never, 42 as never, senseVoice()];
+    view.runtime = { fallback_reason: "future_npu_oom_reason" } as never;
+    const { runtime } = setup(senseVoice(), view);
+    const row = await findSpeechRow("sensevoice-small");
+    expect(screen.getByText("Running on CPU.")).toBeVisible();
+    const download = within(row).getByRole("button", { name: /^Download /u });
+    act(() => {
+      download.click();
+      download.click();
+    });
+    expect(await within(row).findByRole("progressbar")).toBeVisible();
+    const posts = runtime.server.requestsTo("POST", localSpeechActionPath);
+    expect(posts).toHaveLength(1);
+  });
+
   it("keeps the first row following its download when a second row starts and finishes first", async () => {
     const second = senseVoice({
       id: "sensevoice-large",

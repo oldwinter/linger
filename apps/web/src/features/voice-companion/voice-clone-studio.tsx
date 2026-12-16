@@ -134,9 +134,18 @@ export function VoiceCloneStudio({
   onAssignRole,
   onDeleteVoice,
   onRegisterVoice,
-  profiles,
+  profiles: rawProfiles,
 }: VoiceCloneStudioProps) {
   const t = useT();
+  const profiles: readonly VoiceProfile[] = Array.isArray(rawProfiles)
+    ? rawProfiles.filter(
+        (profile) =>
+          typeof profile?.id === "string" &&
+          Number.isFinite(profile.durationSec),
+      )
+    : [];
+  const savingRef = useRef(false);
+  const deletingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const captureRef = useRef<ActiveCaptureSession | null>(null);
   const mountedRef = useRef(true);
@@ -163,12 +172,10 @@ export function VoiceCloneStudio({
   }, []);
 
   function applyClipBytes(bytes: Uint8Array, fileName: string) {
-    const inspection = inspectLocalWavBytes(bytes);
+    const inspection = inspectLocalWavBytes(bytes, t);
     if (!inspection.valid || !inspection.metrics) {
       setPendingClip(null);
-      setClipError(
-        inspection.errorMessage ?? "Unable to validate reference WAV clip.",
-      );
+      setClipError(inspection.errorMessage ?? t(m.wavValidationFailed));
       return;
     }
     setClipError(null);
@@ -300,8 +307,13 @@ export function VoiceCloneStudio({
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    const buffer = await file.arrayBuffer();
+    const buffer = await file.arrayBuffer().catch(() => null);
     if (!mountedRef.current) return;
+    if (!buffer) {
+      setPendingClip(null);
+      setClipError(t(m.wavValidationFailed));
+      return;
+    }
     applyClipBytes(new Uint8Array(buffer), file.name);
     if (!name.trim()) {
       const base = file.name.replace(/\.wav$/iu, "").trim();
@@ -311,7 +323,9 @@ export function VoiceCloneStudio({
 
   async function handleSaveProfile() {
     const trimmedName = name.trim();
-    if (!trimmedName || !pendingClip) return;
+    if (!trimmedName || !pendingClip || savingRef.current || isRegistering)
+      return;
+    savingRef.current = true;
     setClipError(null);
     try {
       await onRegisterVoice({
@@ -323,6 +337,8 @@ export function VoiceCloneStudio({
     } catch {
       // Preserve draft clip and profile name so the user can retry cleanly.
       return;
+    } finally {
+      savingRef.current = false;
     }
     if (!mountedRef.current) return;
     setName("");
@@ -330,13 +346,16 @@ export function VoiceCloneStudio({
   }
 
   async function handleConfirmDelete() {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deletingRef.current || isDeleting) return;
+    deletingRef.current = true;
     const targetId = deleteTarget.id;
     setDeleteTarget(null);
     try {
       await onDeleteVoice(targetId);
     } catch {
       // Error surfaced via parent errorMessage.
+    } finally {
+      deletingRef.current = false;
     }
   }
 
