@@ -10,11 +10,16 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { useLayoutEffect, useState } from "react";
+import { flushSync } from "react-dom";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, ToastViewport } from "@/components/ui/toast";
-import { getToastsSnapshot } from "@/components/ui/toast-store";
+import {
+  getToastsSnapshot,
+  type ToastRecord,
+} from "@/components/ui/toast-store";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import { useLogout } from "@/features/auth/use-logout";
 import { teamHubIdentityQueryKey } from "@/features/rooms/room-queries";
@@ -33,10 +38,12 @@ import { deleteRoomRoutine } from "./routine-mutations";
 import { RoutineProvisioningNoticeBoundary } from "./routine-provisioning-boundary";
 import { RoutineProvisioningNoticeHost } from "./routine-provisioning-notice";
 import {
+  type ActiveRoutineProvisioningScope,
   captureRoutineProvisioningScope,
   clearRoutineProvisioningNotices,
   deriveProvisioningTargetKey,
   getRoutineProvisioningNoticesSnapshot,
+  isActiveRoutineProvisioningScope,
   recordRoutineProvisioningNotice,
   setRoutineProvisioningScope,
   showScopedRoutineProvisioningToast,
@@ -407,6 +414,29 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
       revision: 1,
     });
 
+    let switchTenant!: (nextTenantId: string) => void;
+    let tenantAScope: ActiveRoutineProvisioningScope | null = null;
+    const layoutObservations: Array<{
+      readonly tenantId: string;
+      readonly toasts: readonly ToastRecord[];
+      readonly tenantAScopeActive: boolean;
+    }> = [];
+
+    function TenantFirstPaintProbe({
+      activeTenantId,
+    }: {
+      readonly activeTenantId: string;
+    }) {
+      useLayoutEffect(() => {
+        layoutObservations.push({
+          tenantId: activeTenantId,
+          toasts: [...getToastsSnapshot()],
+          tenantAScopeActive: isActiveRoutineProvisioningScope(tenantAScope),
+        });
+      }, [activeTenantId]);
+      return null;
+    }
+
     function TenantWorkspace({
       activeTenantId,
     }: {
@@ -431,10 +461,20 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
           />
           <RoutineProvisioningNoticeBoundary
             accountId={accountId}
+            key={`${accountId}:${activeTenantId}`}
             tenantId={activeTenantId}
           />
+          <TenantFirstPaintProbe activeTenantId={activeTenantId} />
         </div>
       );
+    }
+
+    function TenantSwitchHarness() {
+      const [activeTenantId, setActiveTenantId] = useState("tenant-a");
+      useLayoutEffect(() => {
+        switchTenant = setActiveTenantId;
+      }, []);
+      return <TenantWorkspace activeTenantId={activeTenantId} />;
     }
 
     const view = render(
@@ -443,10 +483,7 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
           <TeamHubRuntimeProvider runtime={runtime}>
             <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-1"]}>
               <Routes>
-                <Route
-                  element={<TenantWorkspace activeTenantId="tenant-a" />}
-                  path="/t/tenant-a/*"
-                />
+                <Route element={<TenantSwitchHarness />} path="/t/tenant-a/*" />
                 <Route element={<div>Login Screen</div>} path="/login" />
               </Routes>
             </MemoryRouter>
@@ -455,6 +492,13 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
         </AirgapProvider>
       </QueryClientProvider>,
     );
+
+    tenantAScope = captureRoutineProvisioningScope({
+      accountId,
+      tenantId: "tenant-a",
+    });
+    expect(tenantAScope).not.toBeNull();
+    expect(isActiveRoutineProvisioningScope(tenantAScope)).toBe(true);
 
     // 1. Trigger a save that returns two successful targets with private names.
     const dialog = screen.getByRole("dialog", { name: "Edit automation" });
@@ -473,30 +517,38 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
     // Even if hovered/paused so the 4s auto-dismiss timer will not fire, scope change MUST dismiss it.
     fireEvent.mouseEnter(toastEl);
 
-    // 2. Switch tenant immediately before 4s timer elapses -> toast MUST vanish from viewport DOM & store snapshot.
-    view.rerender(
-      <QueryClientProvider client={queryClient}>
-        <AirgapProvider initialState={{ available: true, enabled: false }}>
-          <TeamHubRuntimeProvider runtime={runtime}>
-            <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-1"]}>
-              <Routes>
-                <Route
-                  element={<TenantWorkspace activeTenantId="tenant-b" />}
-                  path="/t/tenant-a/*"
-                />
-                <Route element={<div>Login Screen</div>} path="/login" />
-              </Routes>
-            </MemoryRouter>
-            <ToastViewport />
-          </TeamHubRuntimeProvider>
-        </AirgapProvider>
-      </QueryClientProvider>,
-    );
+    // 2. Switch tenant synchronously before 4s timer elapses -> tenant-a toast MUST be dismissed
+    // and tenant-a scopeToken MUST be invalidated before tenant-b's first paint (first layout effect),
+    // and real ToastViewport DOM MUST clear synchronously without waiting for passive effects or 4s timer.
+    act(() => {
+      flushSync(() => {
+        switchTenant("tenant-b");
+      });
+      const firstTenantBLayout = layoutObservations.find(
+        (observation) => observation.tenantId === "tenant-b",
+      );
+      expect(firstTenantBLayout).toEqual({
+        tenantId: "tenant-b",
+        toasts: [],
+        tenantAScopeActive: false,
+      });
+      expect(getToastsSnapshot()).toHaveLength(0);
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(document.body.textContent).not.toContain(
+        "org-secret/alpha-private",
+      );
+      expect(document.body.textContent).not.toContain("FINANCE-PRIVATE");
+    });
 
-    await waitFor(() => expect(getToastsSnapshot()).toHaveLength(0));
+    expect(isActiveRoutineProvisioningScope(tenantAScope)).toBe(false);
+    expect(
+      showScopedRoutineProvisioningToast(
+        { message: "Stale tenant-a toast", tone: "neutral" },
+        tenantAScope,
+      ),
+    ).toBeNull();
+    expect(getToastsSnapshot()).toHaveLength(0);
     expect(screen.queryByRole("status")).toBeNull();
-    expect(document.body.textContent).not.toContain("org-secret/alpha-private");
-    expect(document.body.textContent).not.toContain("FINANCE-PRIVATE");
 
     // 3. Emit another multi-target success toast under tenant-b, then trigger real logout -> MUST vanish immediately.
     const tenantBScope = captureRoutineProvisioningScope({
@@ -536,6 +588,93 @@ describe("RoutineProvisioningStore [R3-04, R3-05, R4-01..R4-04]", () => {
       expect(id).toBeNull();
     });
     expect(getToastsSnapshot()).toHaveLength(0);
+
+    // 5. Standalone RoutineProvisioningNoticeHost (default syncScope=true) enforces
+    // the same pre-paint useLayoutEffect toast dismissal and scopeToken invalidation.
+    view.unmount();
+    let switchStandaloneTenant!: (nextTenantId: string) => void;
+    let standaloneTenantAScope: ActiveRoutineProvisioningScope | null = null;
+    const standaloneLayoutObservations: Array<{
+      readonly tenantId: string;
+      readonly toasts: readonly ToastRecord[];
+      readonly tenantAScopeActive: boolean;
+    }> = [];
+
+    function StandaloneFirstPaintProbe({
+      activeTenantId,
+    }: {
+      readonly activeTenantId: string;
+    }) {
+      useLayoutEffect(() => {
+        standaloneLayoutObservations.push({
+          tenantId: activeTenantId,
+          toasts: [...getToastsSnapshot()],
+          tenantAScopeActive: isActiveRoutineProvisioningScope(
+            standaloneTenantAScope,
+          ),
+        });
+      }, [activeTenantId]);
+      return null;
+    }
+
+    function StandaloneHostHarness() {
+      const [activeTenantId, setActiveTenantId] = useState("tenant-x");
+      useLayoutEffect(() => {
+        switchStandaloneTenant = setActiveTenantId;
+      }, []);
+      return (
+        <>
+          <RoutineProvisioningNoticeHost
+            accountId={accountId}
+            key={`standalone:${accountId}:${activeTenantId}`}
+            tenantId={activeTenantId}
+          />
+          <StandaloneFirstPaintProbe activeTenantId={activeTenantId} />
+          <ToastViewport />
+        </>
+      );
+    }
+
+    render(<StandaloneHostHarness />);
+    standaloneTenantAScope = captureRoutineProvisioningScope({
+      accountId,
+      tenantId: "tenant-x",
+    });
+    expect(standaloneTenantAScope).not.toBeNull();
+
+    act(() => {
+      showScopedRoutineProvisioningToast(
+        {
+          message: "GitHub (org-secret/standalone-private): Auto-connected",
+          tone: "neutral",
+        },
+        standaloneTenantAScope,
+      );
+    });
+    const standaloneToastEl = await screen.findByRole("status");
+    expect(standaloneToastEl).toHaveTextContent(
+      "org-secret/standalone-private",
+    );
+    fireEvent.mouseEnter(standaloneToastEl);
+
+    act(() => {
+      flushSync(() => {
+        switchStandaloneTenant("tenant-y");
+      });
+      const firstTenantYLayout = standaloneLayoutObservations.find(
+        (observation) => observation.tenantId === "tenant-y",
+      );
+      expect(firstTenantYLayout).toEqual({
+        tenantId: "tenant-y",
+        toasts: [],
+        tenantAScopeActive: false,
+      });
+      expect(getToastsSnapshot()).toHaveLength(0);
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(document.body.textContent).not.toContain(
+        "org-secret/standalone-private",
+      );
+    });
   });
 
   it("[R4-03] monotonic scopeToken rejects delayed save and delete completions after A -> B -> A and logout -> same-account re-login", async () => {

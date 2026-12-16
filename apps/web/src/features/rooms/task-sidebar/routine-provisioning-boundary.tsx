@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useLayoutEffect } from "react";
 
 import { setRoutineProvisioningScope } from "./routine-provisioning-store";
 
@@ -23,7 +23,7 @@ export function RoutineProvisioningNoticeBoundary({
   const cleanAccountId = accountId?.trim() ?? "";
   const cleanTenantId = tenantId?.trim() ?? "";
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (cleanAccountId && cleanTenantId) {
       setRoutineProvisioningScope({
         accountId: cleanAccountId,

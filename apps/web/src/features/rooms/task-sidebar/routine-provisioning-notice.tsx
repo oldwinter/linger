@@ -1,5 +1,5 @@
 import { Cancel01Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useSyncExternalStore } from "react";
+import { useLayoutEffect, useSyncExternalStore } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -120,7 +120,7 @@ export function RoutineProvisioningNoticeHost({
   const cleanAccountId = accountId?.trim() ?? "";
   const cleanTenantId = tenantId?.trim() ?? "";
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!syncScope) return;
     if (cleanAccountId && cleanTenantId) {
       setRoutineProvisioningScope({
