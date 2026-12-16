@@ -42,13 +42,13 @@ import {
   unwrapOuterParens,
 } from "./wave4-static-analysis-helpers.mjs";
 
-function hasTopLevelDisjunct(cond, pred) {
+export function hasTopLevelDisjunct(cond, pred) {
   return splitTopLevelOp(unwrapOuterParens(cond), "||").some(
     (d) => !isAlwaysFalseExpr(d) && pred(unwrapOuterParens(d)),
   );
 }
 
-function hasLiveGoIf(liveCode, condPred, bodyPred) {
+export function hasLiveGoIf(liveCode, condPred, bodyPred) {
   const ifRe = /\bif\b/g;
   let m;
   while ((m = ifRe.exec(liveCode)) !== null) {
@@ -63,7 +63,7 @@ function hasLiveGoIf(liveCode, condPred, bodyPred) {
   return false;
 }
 
-function hasLiveTsIf(liveCode, condPred, bodyPred) {
+export function hasLiveTsIf(liveCode, condPred, bodyPred) {
   const ifRe = /\bif\s*\(/g;
   let m;
   while ((m = ifRe.exec(liveCode)) !== null) {
