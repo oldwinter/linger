@@ -37,6 +37,7 @@ import {
 } from "@/features/rooms/task-sidebar/routine-cadence";
 import { routineP2Messages as pm } from "@/features/rooms/task-sidebar/routine-p2.messages";
 import { describeRRuleExpression } from "@/features/rooms/task-sidebar/routine-rrule";
+import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubRoomListItem,
@@ -257,6 +258,20 @@ function CompactRoomAvatar({ room }: { room?: TeamHubRoomListItem }) {
   );
 }
 
+function instructionPreview(instruction: string): string {
+  const [line = ""] = instruction.trim().split("\n", 1);
+  // Keep emphasis and links spanning code intact while preserving code literally.
+  const spans: string[] = [];
+  const masked = line.replace(
+    /(`+)(.+?)\1/gu,
+    (_, _ticks, code: string) => `\uE002${spans.push(code) - 1}\uE003`,
+  );
+  return markdownPlainText(masked).replace(
+    /\uE002(\d+)\uE003/gu,
+    (marker, index) => spans[Number(index)] ?? marker,
+  );
+}
+
 export interface RoutineListRowProps {
   readonly client?: TeamHubClient;
   readonly context: RoutineRoomContext;
@@ -341,8 +356,7 @@ export function RoutineListRow({
 
   const rawInstruction =
     typeof routine.instruction === "string" ? routine.instruction : "";
-  const instructionFirstLine =
-    rawInstruction.trim().split("\n")[0]?.trim() ?? "";
+  const instructionFirstLine = instructionPreview(rawInstruction);
   const displayName = routineDisplayName(routine, t(m.untitledAutomation));
   const showInstructionPreview =
     scheduled &&

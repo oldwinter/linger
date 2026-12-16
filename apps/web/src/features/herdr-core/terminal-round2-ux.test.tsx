@@ -672,6 +672,132 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
 });
 
 describe("Launcher and attach regressions", () => {
+  it("deduplicates Home across default and recent folders while retaining subfolders", () => {
+    const launch = vi.fn();
+    renderWithQuery(
+      <LaunchTerminalDialog
+        inline
+        defaultCwd="/Users/alice/"
+        recentCwds={["/Users/alice", "~", "/Users/alice/code", "/repos/alice"]}
+        machines={[]}
+        templates={[]}
+        onClose={vi.fn()}
+        onLaunch={launch}
+      />,
+    );
+    const strip = within(screen.getByTestId("launcher-folder-strip"));
+    expect(strip.getByRole("button", { name: "Home" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(strip.queryByTitle("/Users/alice/")).toBeNull();
+    expect(strip.queryByTitle("/Users/alice")).toBeNull();
+    expect(strip.queryByTitle("~")).toBeNull();
+    expect(strip.getByRole("button", { name: "alice" })).toHaveAttribute(
+      "title",
+      "/repos/alice",
+    );
+    fireEvent.click(strip.getByRole("button", { name: "code" }));
+    fireEvent.click(screen.getByTestId("launcher-open-terminal"));
+    expect(launch).toHaveBeenCalledWith(
+      { cwd: "/Users/alice/code" },
+      { interactive: true },
+    );
+  });
+
+  it("uses the core's home when history includes other accounts", async () => {
+    const client = createMockClient({
+      listTerminals: vi.fn(async () => ({
+        machines: [],
+        terminals: [
+          sampleTerminal({ address: "t1", cwd: "/Users/alice" }),
+          sampleTerminal({ address: "t2", cwd: "/Users/bob" }),
+          sampleTerminal({ address: "t3", cwd: "/Users/Shared" }),
+        ],
+      })),
+    });
+    const status = await client.getStatus();
+    vi.mocked(client.getStatus).mockResolvedValue({
+      ...status,
+      socket_path: "/Users/alice/.local/state/herdr-core/default/default.sock",
+    });
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-1"
+        directOpen
+        projectKey="test.home.1725"
+      />,
+    );
+    const strip = within(await screen.findByTestId("launcher-folder-strip"));
+    expect(strip.getByRole("button", { name: "Home" })).toBeVisible();
+    expect(strip.queryByTitle("/Users/alice")).toBeNull();
+    expect(strip.getByTitle("/Users/bob")).toBeVisible();
+    expect(strip.getByTitle("/Users/Shared")).toBeVisible();
+  });
+
+  it.each([
+    ["en", "Terminal space (optional)", "Recent directories:"],
+    [
+      "zh-CN",
+      "\u7ec8\u7aef\u7a7a\u95f4\uff08\u53ef\u9009\uff09",
+      "\u6700\u8fd1\u76ee\u5f55\uff1a",
+    ],
+  ] as const)(
+    "localizes the launch form and directory punctuation in %s",
+    async (language, space, recent) => {
+      await setLanguage(language);
+      renderWithQuery(
+        <LaunchTerminalDialog
+          expertMode
+          recentCwds={["/work/repo"]}
+          machines={[]}
+          templates={[]}
+          onClose={vi.fn()}
+          onLaunch={vi.fn()}
+        />,
+      );
+      expect(screen.getByRole("textbox", { name: space })).toBeVisible();
+      expect(screen.getByText(recent)).toBeVisible();
+    },
+  );
+
+  it("names nested resize sliders by axis and allows zooming a split", () => {
+    const shells = ["left", "top", "bottom"].map((address) =>
+      sampleTerminal({ address, state: "finished" }),
+    );
+    const [left, top, bottom] = shells.map((term) =>
+      paneFor("core-1", term, false),
+    );
+    const split = addPane(addPane(emptyLayout, left!), top!, "horizontal");
+    const layout = addPane(split, bottom!, "vertical");
+    localStorage.setItem("nested.layout", JSON.stringify(layout));
+    renderWithQuery(
+      <TerminalWorkspace
+        client={createMockClient()}
+        coreId="core-1"
+        error={false}
+        launchOpen={false}
+        onLaunchOpen={vi.fn()}
+        refresh={vi.fn()}
+        renderLaunch={() => null}
+        renderList={() => null}
+        storageKey="nested"
+        terminals={shells}
+        visible={[]}
+      />,
+    );
+    for (const axis of ["horizontal", "vertical"]) {
+      expect(
+        screen.getByRole("slider", { name: `Resize ${axis} split` }),
+      ).toHaveAttribute("aria-orientation", axis);
+    }
+    fireEvent.click(screen.getByRole("button", { name: /Zoom pane/ }));
+    expect(screen.queryByRole("slider")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Restore panes/ }));
+    expect(screen.getAllByRole("slider")).toHaveLength(2);
+  });
+
   it.each(["claude", "pi"])(
     "keeps the original %s command without randomUUID",
     (line) => {
