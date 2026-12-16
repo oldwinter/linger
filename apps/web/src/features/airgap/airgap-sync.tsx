@@ -1,3 +1,4 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useCallback, useEffect } from "react";
 
 import { parseEnterpriseCustomRules } from "@/features/enterprise/enterprise-discovery";
@@ -42,6 +43,26 @@ function getDesktopAirgapBridge(): DesktopAirgapBridge | undefined {
       lingerDesktop?: { airgap?: DesktopAirgapBridge };
     }
   ).lingerDesktop?.airgap;
+}
+
+function localAirgapPatch(
+  data: components["schemas"]["AirgapStatus"],
+): Partial<AirgapSyncHandlers> {
+  const enforcement = data.enforcement;
+  return {
+    available: true,
+    ...(typeof data.enabled === "boolean" ? { enabled: data.enabled } : {}),
+    updatedAt: data.updated_at,
+    source: data.source,
+    blockedCount: data.blocked_count ?? 0,
+    enforcement: {
+      ...(enforcement?.desktop ? { desktop: enforcement.desktop } : {}),
+      ...(enforcement?.daemon ? { daemon: enforcement.daemon } : {}),
+      // A legacy response cannot attest that a process is enforcing the policy.
+      teamhub: enforcement?.teamhub ?? "unreachable",
+      nodeServices: enforcement?.node_services ?? "unreachable",
+    },
+  };
 }
 
 function readTenantIdFromLocation(): string | undefined {
@@ -149,25 +170,7 @@ export default function AirgapSyncController({
     ]);
     const patch: Partial<AirgapSyncHandlers> = {
       ...(orgPolicyLocked !== undefined ? { orgPolicyLocked } : {}),
-      ...(localResult
-        ? {
-            available: true,
-            enabled: localResult.enabled,
-            updatedAt: localResult.updated_at,
-            source: localResult.source,
-            blockedCount: localResult.blocked_count,
-            enforcement: {
-              ...(localResult.enforcement.desktop
-                ? { desktop: localResult.enforcement.desktop }
-                : {}),
-              ...(localResult.enforcement.daemon
-                ? { daemon: localResult.enforcement.daemon }
-                : {}),
-              teamhub: localResult.enforcement.teamhub,
-              nodeServices: localResult.enforcement.node_services,
-            },
-          }
-        : {}),
+      ...(localResult ? localAirgapPatch(localResult) : {}),
     };
     if (Object.keys(patch).length > 0) {
       onPatch(patch);
@@ -206,23 +209,7 @@ export default function AirgapSyncController({
               body: { enabled: nextEnabled, source: wireSource },
             }),
           );
-          onPatch({
-            available: true,
-            enabled: data.enabled,
-            updatedAt: data.updated_at,
-            source: data.source,
-            blockedCount: data.blocked_count,
-            enforcement: {
-              ...(data.enforcement.desktop
-                ? { desktop: data.enforcement.desktop }
-                : {}),
-              ...(data.enforcement.daemon
-                ? { daemon: data.enforcement.daemon }
-                : {}),
-              teamhub: data.enforcement.teamhub,
-              nodeServices: data.enforcement.node_services,
-            },
-          });
+          if (data) onPatch(localAirgapPatch(data));
         }
       } catch (error) {
         if (

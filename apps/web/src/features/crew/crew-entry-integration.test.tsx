@@ -210,7 +210,7 @@ describe("Crew shared entry & My Rules integration", () => {
       await screen.findByTestId("crew-organizer-dialog"),
     ).toBeInTheDocument();
     expect(
-      screen.getAllByText("Let Mina wrap up the weekly newsletter.").length,
+      screen.getAllByText("Assign Mina in “Weekly Newsletter”").length,
     ).toBeGreaterThanOrEqual(2);
 
     // Close and open via proactive card -> still the same suggestion, then snooze hides card.

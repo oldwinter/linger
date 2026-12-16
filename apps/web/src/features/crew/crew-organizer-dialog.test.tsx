@@ -405,7 +405,9 @@ describe("CrewOrganizerDialog", () => {
 
     // First fold shows grounded headline + evidence toggle.
     expect(
-      await screen.findByText("Let Mina wrap up the next newsletter issue."),
+      await screen.findByRole("heading", {
+        name: "Save group “Newsletter Desk”",
+      }),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("crew-evidence-toggle"));
@@ -451,7 +453,7 @@ describe("CrewOrganizerDialog", () => {
       });
     });
     expect(await screen.findByTestId("crew-dry-run-result")).toHaveTextContent(
-      "Sora coordinates and wraps up the issue",
+      "Sora · Direct report",
     );
 
     // Confirm screen displays all unchanged guarantees and advisory follow-ups.

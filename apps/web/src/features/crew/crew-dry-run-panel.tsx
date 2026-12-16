@@ -12,12 +12,16 @@ import { useT } from "@/i18n/use-translation";
 
 import {
   formatDirectReportScope,
+  formatEffectiveSummary,
+  formatHandoffGate,
   formatHelperDisplayText,
+  formatRowUniqueConstraint,
 } from "./crew-effective-copy";
 import {
-  buildHelperRosterIndex,
+  resolveHelperDisplay,
   resolveRouteStepDirectReport,
-  type CrewHelperRosterIndex,
+  type EffectiveCrewOperationView,
+  type EffectiveCrewPlan,
 } from "./crew-effective-plan";
 import { lifeAreaMessage } from "./crew-life-wheel-model";
 import type {
@@ -34,7 +38,10 @@ import {
 } from "./crew-styles";
 import { crewMessages as m } from "./crew.messages";
 
-const EMPTY_ROSTER: CrewHelperRosterIndex = buildHelperRosterIndex([], false);
+type Route = CrewDryRunResponse["after_route"];
+type ExampleStep = NonNullable<
+  CrewSuggestion["dry_run_example"]
+>["after_steps"][number];
 
 function stepKey(prefix: string, step: CrewRouteStep): string {
   return `${prefix}:${step.actor_id ?? "none"}:${step.role_kind ?? "step"}:${step.handoff_mode ?? "none"}:${step.label}`;
@@ -51,12 +58,11 @@ export function CrewDryRunPanel({
   onRefresh,
   onRun,
   onToggle,
+  plan,
   prompt,
   result,
   resultStale,
-  roster = EMPTY_ROSTER,
   running,
-  selectedOperationIds,
 }: {
   readonly disabled?: boolean;
   readonly error: boolean;
@@ -68,12 +74,11 @@ export function CrewDryRunPanel({
   readonly onRefresh?: () => void;
   readonly onRun: () => void;
   readonly onToggle: () => void;
+  readonly plan: EffectiveCrewPlan;
   readonly prompt: string;
   readonly result: CrewDryRunResponse | null;
   readonly resultStale: boolean;
-  readonly roster?: CrewHelperRosterIndex;
   readonly running: boolean;
-  readonly selectedOperationIds: ReadonlySet<string>;
 }) {
   const t = useT();
 
@@ -84,12 +89,87 @@ export function CrewDryRunPanel({
     }
   }
 
-  const exampleSteps = example
-    ? example.after_steps.filter(
-        (step) =>
-          !step.operation_id || selectedOperationIds.has(step.operation_id),
-      )
-    : [];
+  const { roster } = plan;
+  const exampleSteps = (example?.after_steps ?? []).filter(
+    (step) =>
+      !step.operation_id || plan.itemsById.get(step.operation_id)?.checked,
+  );
+
+  function renderStep(
+    step: CrewRouteStep | ExampleStep,
+    item?: EffectiveCrewOperationView,
+    route?: Route,
+  ) {
+    if (item && item.operation.kind !== "set_scenario_role") {
+      return formatEffectiveSummary(item, t);
+    }
+    const actor =
+      item?.targetHelper ?? resolveHelperDisplay(step.actor_id, roster);
+    const displayName =
+      "display_name" in step ? step.display_name?.trim() : undefined;
+    const name =
+      actor?.label ?? (displayName !== step.actor_id ? displayName : undefined);
+    const mode = item?.effectiveHandoffMode ?? step.handoff_mode;
+    const constraint =
+      item && mode === item.effectiveHandoffMode
+        ? formatRowUniqueConstraint(item, t)
+        : undefined;
+    const handoff = constraint ?? formatHandoffGate(mode, t);
+    if (handoff) {
+      return (
+        <>
+          {name ? (
+            <>
+              {name}
+              {" · "}
+            </>
+          ) : null}
+          {handoff}
+          {mode === "direct_report" && item?.handoffRecipient ? (
+            <>
+              {" · "}
+              {t(m.diffDirectReportRecipient, {
+                name: formatHelperDisplayText(item.handoffRecipient, t),
+              })}
+            </>
+          ) : null}
+        </>
+      );
+    }
+    if (name) {
+      return step.role_kind ? name : t(m.diffFlowEntryPrefix, { name });
+    }
+    if (step.actor_id) return formatHelperDisplayText(actor, t);
+    if (route?.mode === "manual_handoff") {
+      return t(m.guaranteeSingleHelperPreserved);
+    }
+    return route ? t(m.diffGroupTarget) : t(m.diffFlowLabel);
+  }
+
+  function routeSummary(route: Route) {
+    if (route.mode !== "crew_scenario") return null;
+    return (
+      <>
+        {" · "}
+        {route.scenario_name
+          ? t(m.diffSectionScenarioTitle, { scenario: route.scenario_name })
+          : t(m.diffSectionScenarioFallbackTitle)}
+      </>
+    );
+  }
+
+  // Only borrow a recipient from the selected plan for the matching after-route.
+  // Before-route roles may have different handoffs for the same helper.
+  function matchingRole(step: CrewRouteStep, route: Route) {
+    if (!route.scenario_key || !step.actor_id) return undefined;
+    return plan.selectedItems.find(
+      (item) =>
+        item.operation.kind === "set_scenario_role" &&
+        item.operation.payload.scenario_key === route.scenario_key &&
+        item.actorId === step.actor_id &&
+        item.effectiveHandoffMode === step.handoff_mode,
+    );
+  }
 
   const errorMessage = (() => {
     if (!error && !errorInfo) return undefined;
@@ -276,8 +356,7 @@ export function CrewDryRunPanel({
               <div className="space-y-1">
                 <p className="text-muted-foreground">
                   <span className="font-medium">{t(m.dryRunBeforeLabel)}</span>
-                  {" · "}
-                  {result.before_route.summary}
+                  {routeSummary(result.before_route)}
                 </p>
                 {result.before_route.steps.length > 0 ? (
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -291,7 +370,7 @@ export function CrewDryRunPanel({
                           />
                         ) : null}
                         <span className="rounded-md border border-border bg-card px-2 py-0.5 text-muted-foreground">
-                          {step.label}
+                          {renderStep(step, undefined, result.before_route)}
                         </span>
                       </Fragment>
                     ))}
@@ -319,8 +398,7 @@ export function CrewDryRunPanel({
                       </span>
                     </>
                   ) : null}
-                  {" · "}
-                  {result.after_route.summary}
+                  {routeSummary(result.after_route)}
                 </p>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {result.after_route.steps.length > 0 ? (
@@ -335,7 +413,11 @@ export function CrewDryRunPanel({
                           className="rounded-md border bg-card px-2 py-0.5 font-medium"
                           style={CREW_JADE_NODE_STYLE}
                         >
-                          {step.label}
+                          {renderStep(
+                            step,
+                            matchingRole(step, result.after_route),
+                            result.after_route,
+                          )}
                         </span>
                       </Fragment>
                     ))
@@ -359,7 +441,7 @@ export function CrewDryRunPanel({
               <p className="text-muted-foreground">
                 <span className="font-medium">{t(m.dryRunBeforeLabel)}</span>
                 {" · "}
-                {example.before_summary}
+                {t(m.dryRunUnchangedPath)}
               </p>
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium" style={CREW_JADE_TEXT_STYLE}>
@@ -379,7 +461,12 @@ export function CrewDryRunPanel({
                         className="rounded-md border bg-card px-2 py-0.5 font-medium"
                         style={CREW_JADE_NODE_STYLE}
                       >
-                        {step.step_label}
+                        {renderStep(
+                          step,
+                          step.operation_id
+                            ? plan.itemsById.get(step.operation_id)
+                            : undefined,
+                        )}
                       </span>
                     </Fragment>
                   ))

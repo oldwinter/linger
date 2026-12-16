@@ -1,4 +1,4 @@
-import { act, render } from "@testing-library/react";
+import { act, render, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -137,6 +137,53 @@ describe("Wave 1D C-09 AirgapSync visibility gating & unchanged-state dedup", ()
       await vi.advanceTimersByTimeAsync(15_000);
     });
     expect(airgapPollCount()).toBe(callsBeforeUnmount);
+  });
+
+  it("keeps polling and applies toggles when local responses omit enforcement", async () => {
+    await import("./airgap-sync");
+    vi.useFakeTimers();
+    const fetchRequest = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ enabled: true, blocked_count: 3 }))
+      .mockResolvedValueOnce(Response.json({ enabled: false }))
+      .mockResolvedValueOnce(
+        Response.json({ enabled: true, enforcement: { teamhub: "active" } }),
+      );
+    const runtime = {
+      ...createTestTeamHubRuntime(),
+      client: createHttpTeamHubClient({
+        baseUrl: "http://127.0.0.1",
+        fetchRequest,
+      }),
+    };
+    const { result } = renderHook(useAirgap, {
+      wrapper: ({ children }) => (
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <AirgapProvider>{children}</AirgapProvider>
+        </TeamHubRuntimeProvider>
+      ),
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(result.current).toMatchObject({
+      enabled: true,
+      blockedCount: 3,
+      hasUnreachableProcess: true,
+      enforcement: { nodeServices: "unreachable", teamhub: "unreachable" },
+    });
+    await act(() => result.current.setEnabled(false));
+    expect(fetchRequest.mock.calls[1]?.[0].method).toBe("PUT");
+    expect(result.current).toMatchObject({ enabled: false, busy: false });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(fetchRequest.mock.calls[2]?.[0].method).toBe("GET");
+    expect(result.current.enabled).toBe(true);
+    expect(result.current.enforcement).toEqual({
+      nodeServices: "unreachable",
+      teamhub: "active",
+    });
   });
 
   it("avoids AirgapContext consumer re-renders on identical desktop bridge updates and unsubscribes on unmount", async () => {

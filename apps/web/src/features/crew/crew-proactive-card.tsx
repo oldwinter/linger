@@ -1,17 +1,20 @@
 import { SparklesIcon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useAnotherMeQuiet } from "@/features/rooms/another-me-quiet";
 import { useT } from "@/i18n/use-translation";
 
+import { formatSuggestionPreview } from "./crew-effective-copy";
+import { evaluateEffectiveCrewPlan } from "./crew-effective-plan";
 import { crewProactiveMessages as em } from "./crew-proactive.messages";
 import { CREW_CARD_SURFACE_STYLE, CREW_JADE_TEXT_STYLE } from "./crew-styles";
 import {
   crewScopeKey,
   resolveProactiveCrewBanner,
+  supportedCrewOperations,
   type CrewEffectiveTemplateKind,
   type CrewOverview,
 } from "./crew-model";
@@ -221,6 +224,24 @@ export function CrewProactiveCard({
     },
   });
 
+  const suggestion =
+    banner?.kind === "suggestion" ? banner.suggestion : undefined;
+  const overview = overviewQuery.data;
+  const preview = useMemo(() => {
+    if (!suggestion || !overview) return null;
+    const operations = supportedCrewOperations(suggestion.operations);
+    const plan = evaluateEffectiveCrewPlan({
+      existingGroups: overview.groups,
+      existingScenarios: overview.scenarios,
+      helpers: overview.helpers ?? [],
+      helpersLoaded: true,
+      operations,
+      overridesByOperationId: {},
+      selectedIds: new Set(operations.map((op) => op.operation_id)),
+    });
+    return formatSuggestionPreview(plan.items, t);
+  }, [overview, suggestion, t]);
+
   if (!banner) return null;
 
   const isReview = banner.kind === "review";
@@ -233,8 +254,10 @@ export function CrewProactiveCard({
           const template = t(
             reviewTemplateKindMessage(banner.revision.template_kind),
           );
-          const appliedCount = banner.revision.applied_operation_ids.length;
-          const afterTasks = banner.revision.review.after.comparable_task_count;
+          const appliedCount =
+            banner.revision.applied_operation_ids?.length ?? 0;
+          const afterTasks =
+            banner.revision.review.after?.comparable_task_count ?? 0;
           return {
             detail:
               afterTasks > 0
@@ -268,19 +291,11 @@ export function CrewProactiveCard({
             <span>{isReview ? t(em.reviewBadge) : t(em.proactiveBadge)}</span>
           </div>
           <p className="text-sm font-medium text-foreground [overflow-wrap:anywhere]">
-            {banner.kind === "suggestion"
-              ? banner.suggestion.headline
-              : reviewCopy?.headline}
+            {preview?.title ?? reviewCopy?.headline}
           </p>
-          {banner.kind === "suggestion" ? (
-            <p className="leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-              {banner.suggestion.summary}
-            </p>
-          ) : reviewCopy ? (
-            <p className="leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-              {reviewCopy.detail}
-            </p>
-          ) : null}
+          <p className="leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+            {preview?.description ?? reviewCopy?.detail}
+          </p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5 self-end sm:self-center">
           <Button

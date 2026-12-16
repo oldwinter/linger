@@ -6,6 +6,7 @@ import {
   type EffectiveCrewOperationView,
   type ResolvedHelperDisplay,
 } from "./crew-effective-plan";
+import type { CrewHandoffMode } from "./crew-model";
 import { crewMessages as m } from "./crew.messages";
 
 type Translator = ReturnType<typeof useT>;
@@ -129,6 +130,22 @@ export function formatEffectiveTargetTitle(
   return op.target_label;
 }
 
+export function formatHandoffGate(
+  mode: CrewHandoffMode | undefined,
+  t: Translator,
+): string | undefined {
+  switch (mode) {
+    case "ask_user_first":
+      return t(m.diffFlowGateAskFirst);
+    case "direct_report":
+      return t(m.diffFlowGateDirectReport);
+    case "on_demand":
+      return t(m.diffFlowGateOnDemand);
+    default:
+      return undefined;
+  }
+}
+
 /**
  * Formats ONLY the row-unique semantic constraint badge(s) for a change card,
  * avoiding repeating the global "affects new tasks only / keeps chats unchanged"
@@ -181,6 +198,7 @@ export function formatRowUniqueConstraint(
 export function formatEffectiveSummary(
   item: EffectiveCrewOperationView,
   t: Translator,
+  includeResponsibility = true,
 ): string {
   const op = item.operation;
   const helperLabel = formatHelperDisplayText(item.targetHelper, t);
@@ -224,7 +242,7 @@ export function formatEffectiveSummary(
         helper: helperLabel,
         scenario: scenarioLabel,
       });
-      return item.effectiveResponsibility
+      return includeResponsibility && item.effectiveResponsibility
         ? `${base} · ${item.effectiveResponsibility}`
         : base;
     }
@@ -352,7 +370,7 @@ export function formatEffectivePlanBrief(
   const joiner = t(m.planBriefJoiner);
   const shown = selectedItems
     .slice(0, visibleCount)
-    .map((item) => formatEffectiveSummary(item, t))
+    .map((item) => formatEffectiveSummary(item, t, false))
     .join(joiner);
   const overflow = selectedItems.length - visibleCount;
   const summary =
@@ -360,4 +378,24 @@ export function formatEffectivePlanBrief(
       ? t(m.planBriefMore, { count: overflow, items: shown })
       : t(m.planBriefSentence, { items: shown });
   return isPartial ? t(m.planBriefPartialTail, { summary }) : summary;
+}
+
+/** The first change is the heading. Keep the remaining changes in a short brief. */
+export function formatSuggestionPreview(
+  items: readonly EffectiveCrewOperationView[],
+  t: Translator,
+) {
+  const [first, ...remaining] = items;
+  if (!first) {
+    return {
+      title: t(m.preDiagnoseTitle),
+      description: t(m.diagnosisInvalidNotice),
+    };
+  }
+  return {
+    title: formatEffectiveSummary(first, t, false),
+    description: remaining.length
+      ? formatEffectivePlanBrief(remaining, false, t)
+      : formatEffectiveImpactScope(first, t),
+  };
 }

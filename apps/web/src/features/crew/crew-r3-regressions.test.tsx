@@ -112,6 +112,7 @@ function makeHelpers(): CrewHelperSummary[] {
 function makeSuggestion(
   id: string,
   overrides: Partial<CrewSuggestion> = {},
+  scenarioName = "Release Flow",
 ): CrewSuggestion {
   return {
     base_crew_version: 3,
@@ -134,13 +135,13 @@ function makeSuggestion(
         payload: {
           entry_agent_actor_id: "actor-a",
           scenario_key: "release_flow",
-          scenario_name: "Release Flow",
+          scenario_name: scenarioName,
           template_kind: "expert_panel",
         },
         selectable: true,
         target_actor_id: "actor-a",
         target_kind: "scenario",
-        target_label: "Release Flow",
+        target_label: scenarioName,
         template_lens: "expert_panel",
       },
       {
@@ -156,7 +157,7 @@ function makeSuggestion(
           responsibility: "Check release readiness",
           role_kind: "coordinator",
           scenario_key: "release_flow",
-          scenario_name: "Release Flow",
+          scenario_name: scenarioName,
           template_kind: "expert_panel",
         },
         selectable: true,
@@ -518,8 +519,8 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
   it("R3-P2-2: protects QueryClient cache from late focus queryFn GET returning running/S1 after completed/S2 AND caps cancel+focus concurrent GETs at 1", async () => {
     const scopeKey = crewScopeKey("acct-1", "tenant-1");
     const overviewKey = crewOverviewQueryKey("tenant-1", "acct-1");
-    const s1 = makeSuggestion("csug_p22_s1", { headline: "Stale S1 Headline" });
-    const s2 = makeSuggestion("csug_p22_s2", { headline: "Fresh S2 Headline" });
+    const s1 = makeSuggestion("csug_p22_s1", {}, "Old workflow");
+    const s2 = makeSuggestion("csug_p22_s2", {}, "Fresh workflow");
     const runningJob = makeJob("cjob_p22_1", {
       started_at: "2026-12-16T06:10:00Z",
       template_lens: "expert_panel",
@@ -590,7 +591,7 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
       });
     });
 
-    await screen.findByText("Fresh S2 Headline");
+    await screen.findByText(/Fresh workflow/u, { selector: "h2" });
 
     // Late focus GET resolves with stale running(J)/S1 -> MUST NOT overwrite cache!
     await act(async () => {
@@ -607,8 +608,12 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
       viewA.queryClient.getQueryData<CrewOverview>(overviewKey);
     expect(finalCached?.diagnosis_job?.status).toBe("completed");
     expect(finalCached?.active_suggestion?.id).toBe(s2.id);
-    expect(screen.getByText("Fresh S2 Headline")).toBeInTheDocument();
-    expect(screen.queryByText("Stale S1 Headline")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Fresh workflow/u, { selector: "h2" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Old workflow/u, { selector: "h2" }),
+    ).not.toBeInTheDocument();
     expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("idle");
     viewA.unmount();
 
@@ -803,23 +808,17 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
 
     for (const actionKind of ["snooze", "opt_out"] as const) {
       resetCrewDiagnosisStoreForTests();
-      const s1 = makeSuggestion(`csug_p24_s1_${actionKind}`, {
-        headline: `Old S1 ${actionKind}`,
-      });
-      const baseS2 = makeSuggestion(`csug_p24_s2_${actionKind}`);
+      const s1 = makeSuggestion(
+        `csug_p24_s1_${actionKind}`,
+        {},
+        "Old workflow",
+      );
       const s2ScenarioName = `S2 Distinct Flow ${actionKind}`;
-      const s2 = makeSuggestion(`csug_p24_s2_${actionKind}`, {
-        headline: `New S2 ${actionKind}`,
-        operations: baseS2.operations.map((op) => ({
-          ...op,
-          payload: {
-            ...op.payload,
-            scenario_name: s2ScenarioName,
-          },
-          target_label:
-            op.kind === "upsert_scenario" ? s2ScenarioName : op.target_label,
-        })),
-      });
+      const s2 = makeSuggestion(
+        `csug_p24_s2_${actionKind}`,
+        {},
+        s2ScenarioName,
+      );
       const actionDeferred = createDeferred<{
         readonly preferences: CrewOverview["preferences"];
         readonly suggestion: CrewSuggestion;
@@ -851,7 +850,7 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
         />,
       );
 
-      await screen.findByText(`Old S1 ${actionKind}`);
+      await screen.findByText(/Old workflow/u, { selector: "h2" });
 
       // Trigger snooze or dismiss on S1 (stays in flight).
       fireEvent.click(
@@ -865,7 +864,7 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
       await act(async () => {
         await view.queryClient.refetchQueries({ queryKey: overviewKey });
       });
-      await screen.findByText(`New S2 ${actionKind}`);
+      await screen.findByText(/S2 Distinct Flow/u, { selector: "h2" });
 
       // User unchecks op-role-b on S2 to verify S2's draft survives S1's late response.
       const s2RoleCheckbox = document.querySelector(
@@ -916,7 +915,9 @@ describe("PR #1392 R3 closure invariants (P1 + P2-1..P2-5)", () => {
           '[data-crew-checkbox="op-role-b"]',
         ) as HTMLInputElement,
       );
-      expect(screen.getByText(`New S2 ${actionKind}`)).toBeInTheDocument();
+      expect(
+        screen.getByText(/S2 Distinct Flow/u, { selector: "h2" }),
+      ).toBeInTheDocument();
 
       view.unmount();
     }

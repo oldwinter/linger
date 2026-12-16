@@ -58,6 +58,7 @@ import {
   findPendingReviewRevision,
   isDraftSelectionStaleForSuggestion,
   normalizeSelectedLifeAreas,
+  supportedCrewOperations,
   type CrewDialogStep,
   type CrewLifeWheelArea,
   type CrewRevisionSummary,
@@ -200,8 +201,15 @@ export function CrewOrganizerDialog({
     );
   }, [overview, snoozedSuggestionId]);
 
-  const activeSuggestion =
-    overview?.active_suggestion ?? recoveredPausedSuggestion;
+  const suggestion = overview?.active_suggestion ?? recoveredPausedSuggestion;
+  const activeSuggestion = useMemo(
+    () =>
+      suggestion && {
+        ...suggestion,
+        operations: supportedCrewOperations(suggestion.operations),
+      },
+    [suggestion],
+  );
   const recentRevisions = useMemo(
     () => overview?.recent_revisions ?? [],
     [overview?.recent_revisions],
@@ -688,6 +696,7 @@ export function CrewOrganizerDialog({
     isStaleSuggestion,
     isUnavailable,
     operationsCount: operations.length,
+    previewItems: effectivePlan.items,
     selectableOperationsCount,
     selectedItems: effectivePlan.selectedItems,
     selectedRevision,
@@ -1248,12 +1257,11 @@ export function CrewOrganizerDialog({
                   onRefresh={() => void handleRefresh()}
                   onRun={() => dryRunMutation.mutate()}
                   onToggle={() => dispatch({ type: "toggle_dry_run" })}
+                  plan={effectivePlan}
                   prompt={draft.dryRunPrompt}
                   result={draft.dryRunResult}
                   resultStale={dryRunResultStale}
-                  roster={effectivePlan.roster}
                   running={dryRunMutation.isPending}
-                  selectedOperationIds={draft.selectedIds}
                 />
               </>
             ) : (

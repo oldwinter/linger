@@ -144,6 +144,7 @@ function makeHelpers(): CrewHelperSummary[] {
 function makeSuggestion(
   id: string,
   overrides: Partial<CrewSuggestion> = {},
+  scenarioName = "Release Flow",
 ): CrewSuggestion {
   return {
     base_crew_version: 3,
@@ -166,13 +167,13 @@ function makeSuggestion(
         payload: {
           entry_agent_actor_id: "actor-a",
           scenario_key: "release_flow",
-          scenario_name: "Release Flow",
+          scenario_name: scenarioName,
           template_kind: "expert_panel",
         },
         selectable: true,
         target_actor_id: "actor-a",
         target_kind: "scenario",
-        target_label: "Release Flow",
+        target_label: scenarioName,
         template_lens: "expert_panel",
       },
       {
@@ -188,7 +189,7 @@ function makeSuggestion(
           responsibility: "Check release readiness",
           role_kind: "coordinator",
           scenario_key: "release_flow",
-          scenario_name: "Release Flow",
+          scenario_name: scenarioName,
           template_kind: "expert_panel",
         },
         selectable: true,
@@ -303,10 +304,8 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
   it("F1: blocks late running(J)/S1 poll from overwriting QueryClient cache completed(J)/S2, never promotes old needs_input when suggestion_id is omitted, and counts missing diagnosis_job once per poll response", async () => {
     const scopeKey = crewScopeKey("acct-1", "tenant-1");
     const overviewKey = crewOverviewQueryKey("tenant-1", "acct-1");
-    const s1 = makeSuggestion("csug_old_s1", { headline: "Old S1 Headline" });
-    const s2 = makeSuggestion("csug_fresh_s2", {
-      headline: "Fresh S2 Headline",
-    });
+    const s1 = makeSuggestion("csug_old_s1", {}, "Old workflow");
+    const s2 = makeSuggestion("csug_fresh_s2", {}, "Fresh workflow");
     const runningJob = makeJob("cjob_f1_1", {
       template_lens: "expert_panel",
       updated_at: "2026-12-16T01:00:02Z",
@@ -370,7 +369,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
       />,
     );
 
-    await screen.findByText("Old S1 Headline");
+    await screen.findByText(/Old workflow/u, { selector: "h2" });
     fireEvent.click(screen.getByTestId("crew-header-reanalyze"));
     await screen.findByTestId("crew-analysis-progress");
 
@@ -395,7 +394,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
       );
     });
 
-    await screen.findByText("Fresh S2 Headline");
+    await screen.findByText(/Fresh workflow/u, { selector: "h2" });
     expect(
       viewA.queryClient.getQueryData<CrewOverview>(overviewKey)
         ?.active_suggestion?.id,
@@ -415,8 +414,12 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
     expect(maxConcurrentA).toBe(1);
     expect(cachedA?.active_suggestion?.id).toBe(s2.id);
     expect(cachedA?.diagnosis_job?.status).toBe("completed");
-    expect(screen.getByText("Fresh S2 Headline")).toBeInTheDocument();
-    expect(screen.queryByText("Old S1 Headline")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Fresh workflow/u, { selector: "h2" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Old workflow/u, { selector: "h2" }),
+    ).not.toBeInTheDocument();
     expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("idle");
     viewA.unmount();
 
@@ -972,12 +975,16 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
     for (const actionKind of ["snooze", "apply"] as const) {
       resetCrewDiagnosisStoreForTests();
       setCrewDiagnosisPollIntervalForTests(20);
-      const sOld = makeSuggestion(`csug_f4_old_${actionKind}`, {
-        headline: `Old Proposal ${actionKind}`,
-      });
-      const sNew = makeSuggestion(`csug_f4_new_${actionKind}`, {
-        headline: `Fresh Proposal ${actionKind}`,
-      });
+      const sOld = makeSuggestion(
+        `csug_f4_old_${actionKind}`,
+        {},
+        "Old workflow",
+      );
+      const sNew = makeSuggestion(
+        `csug_f4_new_${actionKind}`,
+        {},
+        "Fresh workflow",
+      );
       const newRunningJob = makeJob(`cjob_f4_new_${actionKind}`, {
         started_at: "2026-12-16T04:10:00Z",
         template_lens: "expert_panel",
@@ -1040,7 +1047,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
           tenantId="tenant-1"
         />,
       );
-      await screen.findByText(`Old Proposal ${actionKind}`);
+      await screen.findByText(/Old workflow/u, { selector: "h2" });
 
       if (actionKind === "snooze") {
         fireEvent.click(screen.getByTestId("crew-dialog-snooze"));
@@ -1085,7 +1092,7 @@ describe("PR #1392 R2 invariants (F1..F7)", () => {
       });
 
       completeNew = true;
-      await screen.findByText(`Fresh Proposal ${actionKind}`);
+      await screen.findByText(/Fresh workflow/u, { selector: "h2" });
       expect(getCrewDiagnosisSnapshot(scopeKey).completedSuggestionId).toBe(
         sNew.id,
       );
