@@ -42,6 +42,7 @@ import { isInsideXterm } from "@/lib/modal-presence";
 import type { HerdrCoreClient } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
 import type { LazyXtermPaneControls } from "./lazy-xterm-view";
+import { RunningTerminalsPreview } from "./running-terminals-preview";
 import { HerdrCoreStatusPill, KeepBadge } from "./status-pill";
 import {
   addPane,
@@ -220,12 +221,15 @@ export function TerminalWorkspace({
       ? window.innerWidth
       : 1000,
   );
-  const visibleById = new Map(
-    visible.map((term) => [terminalIdentity(coreId, term), term]),
+  const terminalsById = new Map(
+    terminals.map((term) => [terminalIdentity(coreId, term), term]),
+  );
+  const visibleIds = new Set(
+    visible.map((term) => terminalIdentity(coreId, term)),
   );
   const shape = tab ? geometry(tab.tree) : { leaves: [], handles: [] };
   const active = shape.leaves.find((l) => l.pane.id === tab?.active)?.pane;
-  const current = active && visibleById.get(active.id);
+  const current = active && terminalsById.get(active.id);
   const zoom = tab?.zoom || narrow;
   const activeTabPaneKey = shape.leaves.map((l) => l.pane.id).join("\0");
   const allLayoutPanes = new Map<string, Pane>();
@@ -461,6 +465,7 @@ export function TerminalWorkspace({
     selectPane(items[(index + direction + items.length) % items.length]!.id);
   }
   function toggleZoom() {
+    if (!canToggleZoom) return;
     setLayout((prev) =>
       editTab(prev, (item) => ({ ...item, zoom: !item.zoom })),
     );
@@ -571,6 +576,9 @@ export function TerminalWorkspace({
     );
   }
   const wideListSplit = Boolean(tab) && workspaceWidth >= 1024;
+  const canToggleZoom =
+    (!list || wideListSplit) &&
+    (tab?.zoom || (!narrow && shape.leaves.length > 1));
   const gridPixelWidth =
     list && wideListSplit
       ? Math.max(240, workspaceWidth - 384)
@@ -731,7 +739,7 @@ export function TerminalWorkspace({
         >
           {project?.tabs.map((item, i) => {
             const name = panes(item.tree).find((p) => p.id === item.active)!;
-            const term = visibleById.get(name.id);
+            const term = terminalsById.get(name.id);
             return (
               <Button
                 className="shrink-0"
@@ -769,7 +777,7 @@ export function TerminalWorkspace({
             tab?.zoom ? MinimizeScreenIcon : MaximizeScreenIcon,
             t(tab?.zoom ? m.restorePane : m.zoomPane),
             toggleZoom,
-            !tab || (list && !wideListSplit),
+            !canToggleZoom,
           )}
           {tool(KeyboardIcon, t(m.workspaceShortcuts), () =>
             setHelp((v) => !v),
@@ -824,51 +832,30 @@ export function TerminalWorkspace({
           data-testid="terminal-grid"
         >
           {!tab ? (
-            <div className="workspace-scrollbar flex h-full w-full flex-col items-center justify-start gap-4 overflow-y-auto px-4 py-6 sm:justify-center">
-              {visible.length > 0 ? (
-                <section className="w-full max-w-xl rounded-xl border border-border bg-card p-4 shadow-xs">
-                  <h3 className="text-xs font-semibold text-foreground">
-                    {t(m.launchRunningTerminalsHeading)} ({visible.length})
-                  </h3>
-                  <ul className="mt-2.5 flex flex-col gap-1.5">
-                    {visible.slice(0, 5).map((term) => (
-                      <li
-                        className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-app-surface px-2.5 py-2"
-                        key={terminalIdentity(coreId, term)}
-                      >
-                        <div className="flex min-w-0 flex-1 items-center gap-2">
-                          <span className="truncate font-mono text-xs text-foreground">
-                            {terminalDisplayName(term)}
-                          </span>
-                          <HerdrCoreStatusPill terminal={term} compact />
-                        </div>
-                        <Button
-                          onClick={() => attach(term)}
-                          size="compact"
-                          tone="secondary"
-                          type="button"
-                        >
-                          {t(
-                            isSimpleMode
-                              ? m.launcherResumeAction
-                              : m.launchAttachAction,
-                          )}
-                        </Button>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              ) : null}
-              {!launchOpen
-                ? renderLaunch(
-                    project?.cwd ?? "",
-                    attach,
-                    () => onLaunchOpen(false),
-                    {
-                      inline: true,
-                    },
-                  )
-                : null}
+            <div className="workspace-scrollbar flex h-full w-full flex-col items-center overflow-y-auto px-4 py-6">
+              <div className="my-auto flex w-full shrink-0 flex-col items-center gap-4">
+                <RunningTerminalsPreview
+                  coreId={coreId}
+                  terminals={visible}
+                  attachLabel={t(
+                    isSimpleMode
+                      ? m.launcherResumeAction
+                      : m.launchAttachAction,
+                  )}
+                  onAttach={attach}
+                  onViewAll={() => setList(true)}
+                />
+                {!launchOpen
+                  ? renderLaunch(
+                      project?.cwd ?? "",
+                      attach,
+                      () => onLaunchOpen(false),
+                      {
+                        inline: true,
+                      },
+                    )
+                  : null}
+              </div>
             </div>
           ) : null}
           {[
@@ -885,16 +872,16 @@ export function TerminalWorkspace({
           ]
             .sort((a, b) => a.pane.id.localeCompare(b.pane.id))
             .map(({ pane, box, isActiveTab }) => {
-              const term = visibleById.get(pane.id);
-              const known = terminals.find(
-                (item) => terminalIdentity(coreId, item) === pane.id,
-              );
+              const term = terminalsById.get(pane.id);
               const workItem = term?.labels?.["linger.work_item"];
               const focused = isActiveTab && active === pane;
               const hidden = !isActiveTab || (zoom && !focused);
               const isLive = term?.state === "live";
-              const isFinished = term?.state === "finished";
-              const canInspectTerm = Boolean((isLive || isFinished) && !error);
+              const isFinished =
+                term?.state === "finished" || term?.state === "exited";
+              // A list filter can hide history without disconnecting an exited pane.
+              const canInspectTerm =
+                !error && (isFinished || (isLive && visibleIds.has(pane.id)));
               if (!isActiveTab && (!canInspectTerm || !isLive || !term)) {
                 return null;
               }
@@ -1204,8 +1191,10 @@ export function TerminalWorkspace({
                       )}
                     </Button>
                   ) : null}
-                  {tool(Cancel01Icon, t(m.detach), () =>
-                    detachPaneWithCleanup(pane.id),
+                  {tool(
+                    Cancel01Icon,
+                    t(isFinished ? m.closeExitedPane : m.detach),
+                    () => detachPaneWithCleanup(pane.id),
                   )}
                 </div>
               );
@@ -1358,17 +1347,14 @@ export function TerminalWorkspace({
                       >
                         <span>
                           {t(
-                            known && known.state !== "live"
+                            term && term.state !== "live"
                               ? m.statusFinished
-                              : known
+                              : term
                                 ? m.filteredPane
                                 : m.unreachablePane,
                           )}
                         </span>
-                        {known &&
-                        known.state === "live" &&
-                        roomFiltered &&
-                        onShowAllRooms ? (
+                        {isLive && roomFiltered && onShowAllRooms ? (
                           <Button
                             onClick={onShowAllRooms}
                             size="compact"
@@ -1388,7 +1374,9 @@ export function TerminalWorkspace({
             shape.handles.map(({ node, box, path }) => {
               const vertical = node.axis === "horizontal";
               const pos = position(box);
-              const label = t(vertical ? m.sideBySide : m.stacked);
+              const label = t(
+                vertical ? m.resizeHorizontalSplit : m.resizeVerticalSplit,
+              );
               return (
                 <div
                   key={path}

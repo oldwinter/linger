@@ -816,6 +816,10 @@ export function HerdrCoreWorkbench({
       terminals={filteredTerminals}
     />
   );
+  // The default core socket lives under the executing account's state directory.
+  const localHome = coerceTerminalCwd(statusQuery.data?.socket_path).match(
+    /^(.+)[\\/](?:\.local[\\/]state|AppData[\\/]Local)[\\/]herdr-core[\\/]/iu,
+  )?.[1];
   const renderLaunch = (
     cwd: string,
     onCreated?: (term: HerdrCoreTerminal, owned: boolean) => void,
@@ -825,6 +829,7 @@ export function HerdrCoreWorkbench({
     <LaunchTerminalDialog
       key={JSON.stringify([computerId, filters.machine, simple])}
       isDesktopLocalComputer={isDesktopLocalComputer}
+      localHome={localHome}
       defaultCwd={
         filters.machine === "all" || filters.machine === "local" ? cwd : ""
       }

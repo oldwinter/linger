@@ -51,6 +51,22 @@ type TeamHubWorkItemSummary = components["schemas"]["WorkItem"];
 
 const EMPTY_RECENT_CWDS: readonly string[] = [];
 
+// Relayed cores may omit the socket path. Only infer a conventional profile
+// directory when the folder history identifies a single account.
+function suggestedHomeKey(keys: Iterable<string>): string | undefined {
+  let home: string | undefined;
+  for (const key of keys) {
+    const root = key.match(
+      /^(?:\/(?:Users|home)\/[^/]+|[a-z]:\\users\\[^\\]+)/u,
+    )?.[0];
+    if (!root || root === "/Users/Shared" || root.endsWith("\\public"))
+      continue;
+    if (home && home !== root) return undefined;
+    home = root;
+  }
+  return home;
+}
+
 interface DesktopWorkspaceBridge {
   readonly list?: () => Promise<readonly { path: string }[]>;
   readonly pick?: () => Promise<{ path: string } | null>;
@@ -99,6 +115,7 @@ interface LaunchTerminalDialogProps {
   readonly defaultWorkItemId?: string;
   readonly defaultMachine?: string;
   readonly defaultCwd?: string;
+  readonly localHome?: string;
   readonly inline?: boolean;
   readonly projectLaunch?: boolean;
   /** Optional override for tests; defaults to `!useInterfaceMode().simple`. */
@@ -151,6 +168,7 @@ export function LaunchTerminalDialog({
   defaultWorkItemId = "",
   defaultMachine = "local",
   defaultCwd = "",
+  localHome,
   inline = false,
   expertMode,
   recentCwds = EMPTY_RECENT_CWDS,
@@ -233,17 +251,14 @@ export function LaunchTerminalDialog({
   const windowsPlatform = isWindowsLikePlatform();
   const normalizedCwd = normalizeLaunchCwdInput(cwd);
 
-  const directorySuggestions = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
+  const { directorySuggestions, homeKey } = useMemo(() => {
+    const folders = new Map<string, string>();
     const add = (candidate?: string | null) => {
       const cleaned = candidate ? normalizeLaunchCwdInput(candidate) : "";
       if (!cleaned) return;
       if (worktreeActive && isUncOrDevicePath(cleaned)) return;
       const key = normalizePathKey(cleaned);
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      out.push(cleaned);
+      if (key && !folders.has(key)) folders.set(key, cleaned);
     };
     if (machine === (defaultMachine === "all" ? "local" : defaultMachine))
       add(defaultCwd);
@@ -257,13 +272,26 @@ export function LaunchTerminalDialog({
         if (grant && typeof grant === "object") add(grant.path);
       }
     }
-    return out.slice(0, 6);
+    const homeKey = isLocalMachine
+      ? normalizePathKey(localHome) || suggestedHomeKey(folders.keys())
+      : undefined;
+    if (inline || !isExpert) {
+      folders.delete("~");
+      if (homeKey) folders.delete(homeKey);
+    }
+    return {
+      homeKey,
+      directorySuggestions: [...folders.values()].slice(0, 6),
+    };
   }, [
     defaultCwd,
     defaultMachine,
     desktopWorkspace,
     desktopWorkspacesQuery.data,
+    inline,
+    isExpert,
     isLocalMachine,
+    localHome,
     machine,
     machineFolders,
     recentCwds,
@@ -582,7 +610,9 @@ export function LaunchTerminalDialog({
   }
 
   const resolvedFormId = inline ? formId : "herdr-launch-form";
-  const activeFolderLabel = normalizedCwd
+  const cwdKey = normalizePathKey(cwd);
+  const homeSelected = !cwdKey || cwdKey === "~" || cwdKey === homeKey;
+  const activeFolderLabel = !homeSelected
     ? (friendlyChipLabels.get(normalizedCwd) ??
       formatFriendlyFolderLabel(normalizedCwd))
     : null;
@@ -637,10 +667,10 @@ export function LaunchTerminalDialog({
             {t(m.launcherFolderLabel)}
           </span>
           <button
-            aria-pressed={!normalizedCwd}
+            aria-pressed={homeSelected}
             className={cn(
               "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              !normalizedCwd
+              homeSelected
                 ? "border-foreground/50 bg-muted text-foreground"
                 : "border-border bg-muted/25 text-muted-foreground hover:bg-muted/70 hover:text-foreground",
             )}
@@ -883,7 +913,7 @@ export function LaunchTerminalDialog({
       {directorySuggestions.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1">
           <span className="text-[10px] font-medium text-muted-foreground">
-            {t(m.launchRecentDirectories)}:
+            {t(m.launchRecentDirectories)}
           </span>
           {directorySuggestions.map((dir) => (
             <button

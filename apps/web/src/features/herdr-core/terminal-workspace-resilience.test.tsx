@@ -731,6 +731,93 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     );
   });
 
+  it("keeps the named pane and its scrollback after Kill with Show finished off", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    const shell = sampleTerminal({
+      address: "t6",
+      name: "dogfood-slice05",
+      pid: 606,
+      argv: ["zsh"],
+    });
+    const projectKey = "test.kill.1724";
+    localStorage.setItem(
+      projectKey + ".layout",
+      JSON.stringify(addPane(emptyLayout, paneFor("core-1", shell, true))),
+    );
+    let terminal = shell;
+    const client = createMockClient({
+      listTerminals: vi.fn(async () => ({
+        terminals: [terminal],
+        machines: [],
+      })),
+      getTerminal: vi.fn(async () => ({ terminal })),
+      killTerminal: vi.fn(async () => {
+        terminal = { ...shell, state: "finished", exit_code: 137 };
+        return { killed: true };
+      }),
+      readTerminal: vi.fn(async () => ({
+        complete: true,
+        how: "scrollback",
+        text: "Last line before exit",
+      })),
+    });
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-1"
+        directOpen
+        projectKey={projectKey}
+      />,
+    );
+    const detach = "Detach pane and keep process running";
+    expect(await screen.findByRole("button", { name: detach })).toBeVisible();
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    act(() => {
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+      ws.emitMessage(
+        JSON.stringify({
+          type: "attached",
+          observe: false,
+          cols: 120,
+          rows: 36,
+        }),
+      );
+    });
+    const zoom = screen.getByRole("button", { name: /Zoom pane/ });
+    expect(zoom).toBeDisabled();
+    const workspace = screen.getByTestId("terminal-workspace");
+    fireEvent.keyDown(workspace, { ctrlKey: true, code: "KeyB", key: "b" });
+    fireEvent.keyDown(workspace, { key: "z" });
+    expect(zoom).toHaveAccessibleName(/Zoom pane/);
+    fireEvent.click(screen.getByRole("button", { name: "Kill" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm kill" }));
+    const transcript = await screen.findByTestId("herdr-light-view");
+    expect(
+      await within(transcript).findByText("Last line before exit"),
+    ).toBeVisible();
+    expect(client.killTerminal).toHaveBeenCalledWith("t6");
+    expect(screen.getByText("Finished")).toBeVisible();
+    for (const id of ["terminal-workspace-tabs", "terminal-grid"]) {
+      expect(
+        within(screen.getByTestId(id)).getByRole("button", {
+          name: shell.name!,
+        }),
+      ).toBeVisible();
+    }
+    expect(screen.queryByRole("button", { name: detach })).toBeNull();
+    expect(screen.getByRole("button", { name: /Zoom pane/ })).toBeDisabled();
+    const close = screen.getByRole("button", { name: "Close exited pane" });
+    expect(close).toHaveAttribute("title", "Close exited pane");
+    fireEvent.click(close);
+    expect(screen.queryByTestId("herdr-light-view")).toBeNull();
+    expect(screen.queryByText("dogfood-slice05")).toBeNull();
+    expect(client.removeTerminal).not.toHaveBeenCalled();
+  });
+
   it("allows finished terminals in TerminalWorkspace to inspect Transcript, reveal Remove, and view Changes (#1204)", async () => {
     const finishedTerm = sampleTerminal({
       address: "t-done",
@@ -871,6 +958,41 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     fireEvent.click(await list.findByRole("button", { name: "Clear filters" }));
     expect(list.getByRole("checkbox", { name: "Show finished" })).toBeChecked();
     expect(list.getByText("finished-task")).toBeVisible();
+  });
+
+  it("centers a short launcher safely and opens all seven terminals from its five-item preview", async () => {
+    const terminals = Array.from({ length: 7 }, (_, index) =>
+      sampleTerminal({ address: `t${index + 1}`, name: `shell-${index + 1}` }),
+    );
+    const client = createMockClient({
+      listTerminals: vi.fn(async () => ({ terminals, machines: [] })),
+    });
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-1"
+        directOpen
+        projectKey="test.empty.1724"
+      />,
+    );
+    const heading = await screen.findByRole("heading", {
+      name: "Running terminals (7)",
+    });
+    const scroller = heading.closest(".overflow-y-auto")!;
+    expect(scroller).not.toHaveClass("sm:justify-center");
+    expect(scroller.firstElementChild).toHaveClass("my-auto", "shrink-0");
+    expect(scroller.firstElementChild).toContainElement(heading);
+    expect(scroller.firstElementChild).toContainElement(
+      screen.getByTestId("project-terminal-onboarding"),
+    );
+    expect(screen.getAllByRole("button", { name: "Attach" })).toHaveLength(5);
+    expect(screen.queryByText("shell-6")).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "View all terminals (+2)" }),
+    );
+    const list = within(screen.getByTestId("herdr-terminal-list"));
+    expect(list.getByText("shell-6")).toBeVisible();
+    expect(list.getByText("shell-7")).toBeVisible();
   });
 
   it("loads inline empty-project launcher templates immediately and exits list overlay on toolbar Launch (#1204)", async () => {
