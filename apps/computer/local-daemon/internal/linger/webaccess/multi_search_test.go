@@ -280,7 +280,7 @@ func TestFreeSearchRunnerDuckDuckGoAndYou(t *testing.T) {
 	defer youSrv.Close()
 
 	runner := NewFreeSearchRunner(FreeSearchOptions{
-		Client:             &http.Client{Timeout: 3 * time.Second},
+		Client:             &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{}},
 		DuckDuckGoEndpoint: ddgSrv.URL,
 		YouMCPEndpoint:     youSrv.URL,
 		Timeout:            2 * time.Second,
@@ -477,7 +477,7 @@ func TestSearchMultiConcurrencyGraceAndOpenIsolation(t *testing.T) {
 	defer func() { _ = pool.Close() }()
 
 	free := NewFreeSearchRunner(FreeSearchOptions{
-		Client:             &http.Client{Timeout: 2 * time.Second},
+		Client:             &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}},
 		DuckDuckGoEndpoint: ddgSrv.URL,
 		Timeout:            2 * time.Second,
 	})
@@ -541,7 +541,7 @@ func TestBridgeCapabilitiesAdvertiseMultiEngineSearch(t *testing.T) {
 	bridge, err := StartBridge(BridgeOptions{
 		StateDirectory: stateDir,
 		FreeSearch: NewFreeSearchRunner(FreeSearchOptions{
-			Client:             &http.Client{Timeout: 2 * time.Second},
+			Client:             &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}},
 			DuckDuckGoEndpoint: ddgSrv.URL,
 		}),
 		Window: NewWindowRunner(WindowOptions{
@@ -616,7 +616,7 @@ func TestSearchMultiEmptyResultSignalPrecedence(t *testing.T) {
 
 	t.Run("all free sources error returns SignalError", func(t *testing.T) {
 		free := NewFreeSearchRunner(FreeSearchOptions{
-			Client:             &http.Client{Timeout: 2 * time.Second},
+			Client:             &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}},
 			DuckDuckGoEndpoint: failSrv.URL,
 			YouMCPEndpoint:     failSrv.URL,
 		})
@@ -635,7 +635,7 @@ func TestSearchMultiEmptyResultSignalPrecedence(t *testing.T) {
 
 	t.Run("mixed captcha and error returns SignalCaptcha", func(t *testing.T) {
 		free := NewFreeSearchRunner(FreeSearchOptions{
-			Client:             &http.Client{Timeout: 2 * time.Second},
+			Client:             &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}},
 			DuckDuckGoEndpoint: captchaSrv.URL,
 			YouMCPEndpoint:     failSrv.URL,
 		})
@@ -656,7 +656,7 @@ func TestSearchMultiEmptyResultSignalPrecedence(t *testing.T) {
 		withMockBrowserExec(t, "")
 		pool := NewHeadlessPool(HeadlessOptions{})
 		free := NewFreeSearchRunner(FreeSearchOptions{
-			Client:             &http.Client{Timeout: 2 * time.Second},
+			Client:             &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}},
 			DuckDuckGoEndpoint: failSrv.URL,
 		})
 		_, err := SearchMulti(context.Background(), pool, free, SearchRequest{
@@ -674,7 +674,7 @@ func TestSearchMultiEmptyResultSignalPrecedence(t *testing.T) {
 		withMockBrowserExec(t, "")
 		pool := NewHeadlessPool(HeadlessOptions{})
 		free := NewFreeSearchRunner(FreeSearchOptions{
-			Client:             &http.Client{Timeout: 2 * time.Second},
+			Client:             &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{}},
 			DuckDuckGoEndpoint: emptyOKSrv.URL,
 		})
 		resp, err := SearchMulti(context.Background(), pool, free, SearchRequest{

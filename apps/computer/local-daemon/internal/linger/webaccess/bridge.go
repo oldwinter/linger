@@ -18,6 +18,8 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -235,13 +237,13 @@ func (b *Bridge) Close() error {
 		if b.baseCancel != nil {
 			b.baseCancel()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
+		if b.proxy != nil {
+			closeErr = errors.Join(closeErr, b.proxy.Close())
+		}
 		if b.server != nil {
-			if err := b.server.Shutdown(ctx); err != nil {
-				_ = b.server.Close()
-				closeErr = errors.Join(closeErr, err)
-			}
+			// Requests have been cancelled. Close also interrupts sockets
+			// still waiting for their first header, which Shutdown treats as active.
+			closeErr = errors.Join(closeErr, b.server.Close())
 		}
 		if b.window != nil {
 			closeErr = errors.Join(closeErr, b.window.Close())
@@ -251,9 +253,6 @@ func (b *Bridge) Close() error {
 		}
 		if b.headless != nil {
 			closeErr = errors.Join(closeErr, b.headless.Close())
-		}
-		if b.proxy != nil {
-			closeErr = errors.Join(closeErr, b.proxy.Close())
 		}
 	})
 	return closeErr
@@ -286,6 +285,19 @@ func (b *Bridge) authenticate(next http.Handler) http.Handler {
 		if subtle.ConstantTimeCompare([]byte(provided), []byte(b.token)) != 1 {
 			writeBridgeError(w, http.StatusUnauthorized, "unauthorized", "invalid bearer token")
 			return
+		}
+		if r.Method == http.MethodPost {
+			source := networkactivity.SourceBrowser
+			if r.URL.Path == "/v1/web/search" {
+				source = networkactivity.SourceSearch
+			}
+			ctx, release, err := onlineContext(r.Context(), source, "")
+			if err != nil {
+				writeClassifiedBridgeError(w, err, "web_access_failed")
+				return
+			}
+			defer release()
+			r = r.WithContext(ctx)
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -367,6 +379,9 @@ func (b *Bridge) handleSearch(w http.ResponseWriter, r *http.Request) {
 		writeBridgeError(w, http.StatusBadRequest, "invalid_input", fmt.Sprintf("unsupported channel %q", req.Channel))
 		return
 	}
+	if resp.FinalURL != "" {
+		recordNavigation(resp.FinalURL, err)
+	}
 	if err != nil {
 		writeClassifiedBridgeError(w, err, "search_failed")
 		return
@@ -408,6 +423,7 @@ func (b *Bridge) handleOpen(w http.ResponseWriter, r *http.Request) {
 		writeBridgeError(w, http.StatusBadRequest, "invalid_input", fmt.Sprintf("unsupported channel %q", req.Channel))
 		return
 	}
+	recordNavigation(req.URL, err)
 	if err != nil {
 		writeClassifiedBridgeError(w, err, "open_failed")
 		return
@@ -432,6 +448,7 @@ func (b *Bridge) handleLoginOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := b.loginWindow.Open(r.Context(), req)
+	recordNavigation(req.URL, err)
 	if err != nil {
 		writeClassifiedBridgeError(w, err, "login_open_failed")
 		return
@@ -439,8 +456,18 @@ func (b *Bridge) handleLoginOpen(w http.ResponseWriter, r *http.Request) {
 	writeBridgeJSON(w, http.StatusOK, resp)
 }
 
+func recordNavigation(rawURL string, err error) {
+	state := "complete"
+	if err != nil {
+		state = "failed"
+	}
+	networkactivity.RecordBrowserNavigation(networkactivity.Scope{}, rawURL, state)
+}
+
 func writeClassifiedBridgeError(w http.ResponseWriter, err error, fallbackCode string) {
 	switch {
+	case errors.Is(err, airgap.ErrBlocked):
+		writeBridgeError(w, http.StatusForbidden, "airgap_blocked", "Web access is disabled in Air-Gapped Mode")
 	case errors.Is(err, ErrInvalidURL), errors.Is(err, ErrTooManyRedirects):
 		writeBridgeError(w, http.StatusBadRequest, "invalid_input", err.Error())
 	case errors.Is(err, ErrIntranetAddress):

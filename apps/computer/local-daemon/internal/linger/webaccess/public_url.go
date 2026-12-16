@@ -16,6 +16,9 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 var (
@@ -43,14 +46,7 @@ var lookupNetIP = func(ctx context.Context, host string) ([]netip.Addr, error) {
 // isPublicIP reports whether addr is a globally routable unicast address
 // (not disallowed, not private/loopback/CGNAT/ULA).
 func isPublicIP(addr netip.Addr) bool {
-	ip := addr.Unmap()
-	if !ip.IsValid() {
-		return false
-	}
-	if netguard.IsDisallowedIP(ip) || netguard.IsPrivateIP(ip) {
-		return false
-	}
-	return ip.IsGlobalUnicast()
+	return addr.Zone() == "" && netguard.IsPublicIP(addr.Unmap())
 }
 
 // ValidatePublicURL parses rawURL, verifies it is http(s) without embedded
@@ -86,11 +82,14 @@ func ValidatePublicURL(ctx context.Context, rawURL string) (*url.URL, error) {
 // IP (including RFC 6761 *.localhost) and returns the validated globally
 // routable IP addresses for host.
 func resolvePublicIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	if err := requireOnline(ctx, networkactivity.SourceBrowser, host); err != nil {
+		return nil, err
+	}
 	normalized := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if normalized == "" {
 		return nil, fmt.Errorf("%w: missing host", ErrInvalidURL)
 	}
-	if normalized == "localhost" || strings.HasSuffix(normalized, ".localhost") {
+	if netaddr.IsLocalOrInternalHostname(normalized) {
 		return nil, fmt.Errorf("%w: host %q is local or private", ErrIntranetAddress, host)
 	}
 	private, err := netguard.ClassifyHost(normalized)
@@ -167,7 +166,8 @@ func publicOnlyDialContext(timeout time.Duration) func(ctx context.Context, netw
 			}
 			attemptCtx, cancel := context.WithTimeout(ctx, perAttempt)
 			dialer := &net.Dialer{Timeout: perAttempt, KeepAlive: 15 * time.Second}
-			conn, dialErr := dialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+			dial := airgap.WrapDialContext(dialer.DialContext, nil, networkactivity.SourceBrowser, "url")
+			conn, dialErr := dial(attemptCtx, network, net.JoinHostPort(ip.String(), port))
 			cancel()
 			if dialErr == nil {
 				return conn, nil
@@ -190,6 +190,17 @@ func publicOnlyDialContext(timeout time.Duration) func(ctx context.Context, netw
 // browser window. Non-intranet network/TLS failures on the preflight probe are
 // non-fatal once rawURL itself has passed ValidatePublicURL.
 func PreflightPublicRedirects(ctx context.Context, rawURL string, maxRedirects int) (*url.URL, error) {
+	return preflightRedirects(ctx, rawURL, maxRedirects, http.MethodHead)
+}
+
+// The everyday browser does not use the anonymous proxy. Check a cookie-free
+// GET before launch and fail closed on transport errors. Only its headers
+// are needed, and the response body is never exposed to the caller.
+func preflightLogin(ctx context.Context, rawURL string, maxRedirects int) (*url.URL, error) {
+	return preflightRedirects(ctx, rawURL, maxRedirects, http.MethodGet)
+}
+
+func preflightRedirects(ctx context.Context, rawURL string, maxRedirects int, method string) (*url.URL, error) {
 	current, err := ValidatePublicURL(ctx, rawURL)
 	if err != nil {
 		return nil, err
@@ -204,23 +215,26 @@ func PreflightPublicRedirects(ctx context.Context, rawURL string, maxRedirects i
 	transport.Proxy = nil
 	transport.DialContext = publicOnlyDialContext(defaultPreflightTimeout)
 	client := &http.Client{
-		Transport: transport,
+		Transport: onlineTransport{base: networkactivity.DeviceTransport(transport, networkactivity.SourceBrowser, "url", false), source: networkactivity.SourceBrowser},
 		Timeout:   defaultPreflightTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	defer client.CloseIdleConnections()
+	defer transport.CloseIdleConnections()
 
 	for hop := 0; hop <= maxRedirects; hop++ {
-		req, reqErr := http.NewRequestWithContext(probeCtx, http.MethodHead, current.String(), nil)
+		if port := current.Port(); method == http.MethodGet && port != "" && port != "80" && port != "443" {
+			return nil, ErrInvalidURL
+		}
+		req, reqErr := http.NewRequestWithContext(probeCtx, method, current.String(), nil)
 		if reqErr != nil {
 			return nil, fmt.Errorf("%w: %w", ErrInvalidURL, reqErr)
 		}
 		req.Header.Set("User-Agent", defaultPreflightUserAgent)
 		resp, doErr := client.Do(req)
 		if doErr != nil {
-			if errors.Is(doErr, ErrIntranetAddress) {
+			if method == http.MethodGet || errors.Is(doErr, ErrIntranetAddress) || errors.Is(doErr, airgap.ErrBlocked) || ctx.Err() != nil {
 				return nil, doErr
 			}
 			// Public site rejected HEAD or timed out quickly; initial URL and
@@ -266,12 +280,12 @@ func probePublicReachable(ctx context.Context, rawURL string) error {
 	transport.Proxy = nil
 	transport.DialContext = publicOnlyDialContext(defaultPreflightTimeout)
 	client := &http.Client{
-		Transport: transport,
+		Transport: onlineTransport{base: networkactivity.DeviceTransport(transport, networkactivity.SourceBrowser, "url", false), source: networkactivity.SourceBrowser},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	defer client.CloseIdleConnections()
+	defer transport.CloseIdleConnections()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, validated.String(), nil)
 	if err != nil {

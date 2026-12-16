@@ -18,6 +18,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -202,6 +203,9 @@ func (p *HeadlessPool) expireIdle(target *headlessInstance) {
 }
 
 func (p *HeadlessPool) ensureBrowser(ctx context.Context) (*headlessInstance, error) {
+	if err := requireOnline(ctx, networkactivity.SourceBrowser, ""); err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -361,7 +365,7 @@ func headlessBrowserArgs(profileDir, proxyURL string) []string {
 }
 
 func startHeadlessBrowser(ctx context.Context, env []string, proxyURL string) (*headlessInstance, error) {
-	if err := ctx.Err(); err != nil {
+	if err := requireOnline(ctx, networkactivity.SourceBrowser, ""); err != nil {
 		return nil, err
 	}
 	executable := discoverBrowserExecutable(env)
@@ -386,6 +390,7 @@ func startHeadlessBrowser(ctx context.Context, env []string, proxyURL string) (*
 		done:       make(chan struct{}),
 	}
 	go func() {
+		defer registerBrowserProfile(profileDir, proxyURL)()
 		_ = process.RunWindowed(procCtx, cmd, time.Second)
 		close(inst.done)
 	}()
@@ -750,13 +755,10 @@ func (p *HeadlessPool) waitForLoadAndSettle(ctx context.Context, guard *cdpPageG
 }
 
 func evaluateDOMExtraction(ctx context.Context, client *cdpClient, sessionID, extractScript string) (rawDOMExtraction, error) {
-	evalCtx := ctx
-	if ctx.Err() != nil {
-		var cancel context.CancelFunc
-		evalCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
+	if err := ctx.Err(); err != nil {
+		return rawDOMExtraction{}, err
 	}
-	rawEval, err := client.call(evalCtx, sessionID, "Runtime.evaluate", map[string]any{
+	rawEval, err := client.call(ctx, sessionID, "Runtime.evaluate", map[string]any{
 		"expression":    extractScript,
 		"returnByValue": true,
 		"awaitPromise":  false,

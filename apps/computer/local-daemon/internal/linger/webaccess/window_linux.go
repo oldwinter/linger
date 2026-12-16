@@ -95,14 +95,14 @@ func snapshotLinuxFrames(ctx context.Context, pythonBin, profileDir string, env 
 }
 
 func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, targetURL, proxyURL string, env []string, isSERP bool) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, profileDir, anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL), env, isSERP, false)
+	return openAndReadZeroCDPWindow(ctx, executable, profileDir, targetURL, anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL), env, isSERP, false)
 }
 
 func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, "everyday:"+strings.ToLower(filepath.Base(executable)), loggedInWindowBrowserArgs(targetURL), env, false, true)
+	return openAndReadZeroCDPWindow(ctx, executable, "everyday:"+strings.ToLower(filepath.Base(executable)), targetURL, loggedInWindowBrowserArgs(targetURL), env, false, true)
 }
 
-func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string, args, env []string, isSERP, keepExisting bool) (windowSnapshot, error) {
+func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir, targetURL string, args, env []string, isSERP, keepExisting bool) (windowSnapshot, error) {
 	pythonBin := linuxPythonExecutable()
 	if pythonBin == "" {
 		return windowSnapshot{}, fmt.Errorf("%w: python3 is required to read Linux browser accessibility tree", ErrDesktopUnavailable)
@@ -164,7 +164,7 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 	// Pass pid=0 so read_window_linux.py matches solely by --user-data-dir=<profileDir>
 	// without racing on browserCmd.Process or missing launcher wrapper children.
 	readerCmd := exec.CommandContext(ctx, pythonBin, "-u", "-c", readWindowLinuxScript,
-		"0", profileDir, budgetStr, serpFlag, excludeFrames, closeFlag)
+		"0", profileDir, budgetStr, serpFlag, excludeFrames, closeFlag, windowTarget(targetURL))
 	process.Prepare(readerCmd)
 	readerCmd.Env = browserEnv
 	output, err := readerCmd.Output()

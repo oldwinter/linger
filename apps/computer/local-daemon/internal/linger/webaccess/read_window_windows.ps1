@@ -112,16 +112,8 @@ function Extract-Doc($doc, $winTitle) {
   }
 }
 
-function Test-ValidSnapshotUrl($u) {
-  if (-not $u) { return $false }
-  $lower = $u.ToLowerInvariant()
-  return (
-    $lower -ne "about:blank" -and
-    -not $lower.StartsWith("about:") -and
-    -not $lower.StartsWith("chrome:") -and
-    -not $lower.StartsWith("chrome-error:") -and
-    -not $lower.StartsWith("edge:")
-  )
+function Test-TargetUrl($url) {
+  return ($url -match '^https?://' -and ($CloseWindow -ne 1 -or $url -ceq $TargetUrl))
 }
 
 function Test-CaptchaIframe($urls) {
@@ -145,6 +137,8 @@ function Test-CaptchaIframe($urls) {
 
 function Close-UiaWindow($win) {
   if ($null -eq $win) { return }
+  $current = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
+  if ($null -eq $current -or (Get-ElementValue $current) -cne $TargetUrl) { return }
   try {
     $wp = $null
     if ($win.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) {
@@ -227,15 +221,15 @@ while ([DateTime]::UtcNow -lt $deadline) {
           if ($hwnd -eq 0 -or $excludeSet.Contains($hwnd)) { continue }
         }
         $doc = $win.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
-        if ($null -eq $doc) { continue }
+        if ($null -eq $doc -or -not (Test-TargetUrl (Get-ElementValue $doc))) { continue }
+        $snap = Extract-Doc $doc ([string]$win.Current.Name)
+        if (-not (Test-TargetUrl $snap.url) -or (Get-ElementValue $doc) -cne $snap.url) { continue }
         $matchedPid = [int]$candPid
         $foundWindow = $true
-        $snap = Extract-Doc $doc ([string]$win.Current.Name)
         $best = $snap
         $matchedWin = $win
-        $validUrl = Test-ValidSnapshotUrl $snap.url
         $ready = if ($IsSerp -eq 1) { $snap.links.Count -gt 0 } else { $snap.text.Length -ge 200 }
-        if ($validUrl -and ($ready -or $snap.has_password_input -or (Test-CaptchaIframe $snap.iframe_urls))) {
+        if (($ready -or $snap.has_password_input -or (Test-CaptchaIframe $snap.iframe_urls))) {
           if ($settledMode -ne "fast") {
             $settledMode = "fast"
             $settledSince = [DateTime]::UtcNow
@@ -244,7 +238,7 @@ while ([DateTime]::UtcNow -lt $deadline) {
             @{ ok = $true; data = $snap } | ConvertTo-Json -Depth 6 -Compress
             exit 0
           }
-        } elseif ($validUrl -and ($snap.text.Length -gt 0 -or $snap.links.Count -gt 0)) {
+        } elseif (($snap.text.Length -gt 0 -or $snap.links.Count -gt 0)) {
           if ($settledMode -ne "slow") {
             $settledMode = "slow"
             $settledSince = [DateTime]::UtcNow
@@ -269,7 +263,6 @@ while ([DateTime]::UtcNow -lt $deadline) {
 }
 
 if ($null -ne $best) {
-  if ($CloseWindow -eq 1) { Close-UiaWindow $matchedWin }
   @{ ok = $true; data = $best } | ConvertTo-Json -Depth 6 -Compress
   exit 0
 }

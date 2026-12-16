@@ -29,6 +29,7 @@ if len(sys.argv) > 5 and sys.argv[5]:
         pass
 CLOSE_AFTER_READ = (sys.argv[6] == "1") if len(sys.argv) > 6 else False
 
+TARGET_URL = sys.argv[7] if len(sys.argv) > 7 else ""
 DEADLINE = time.monotonic() + max(2.0, BUDGET_SECS)
 NODE_CAP = 3500
 DEPTH_CAP = 35
@@ -151,11 +152,17 @@ def normalize_omnibox_url(val):
     return "https://" + val
 
 
-def is_valid_snapshot_url(url):
-    if not url:
-        return False
-    lower = url.lower()
-    return not lower.startswith(NON_WEB_SCHEMES)
+def matches_target(url):
+    return url.lower().startswith(("https://", "http://")) and (
+        not CLOSE_AFTER_READ or url == TARGET_URL
+    )
+
+
+def close_if_still_matched(frame):
+    if CLOSE_AFTER_READ:
+        doc, _ = find_document_and_address(frame)
+        if doc is not None and safe_doc_url(doc) == TARGET_URL:
+            close_frame(frame)
 
 
 def has_captcha_iframe(urls):
@@ -446,28 +453,29 @@ def main():
                 doc_node, addr = find_document_and_address(frame)
                 if doc_node is None:
                     continue
+                if not matches_target(safe_doc_url(doc_node) or ("" if CLOSE_AFTER_READ else addr)):
+                    continue
                 busy = is_busy(doc_node)
                 snap = extract_document(doc_node, safe_name(frame), addr)
+                if not matches_target(snap["url"]) or (CLOSE_AFTER_READ and safe_doc_url(doc_node) != TARGET_URL):
+                    continue
                 best = snap
                 matched_frame = frame
-                valid_url = is_valid_snapshot_url(snap["url"])
                 has_content = (len(snap["links"]) > 0 if IS_SERP else len(snap["text"]) >= 200)
-                if not busy and valid_url and (has_content or snap["has_password_input"] or has_captcha_iframe(snap["iframe_urls"])):
+                if not busy and (has_content or snap["has_password_input"] or has_captcha_iframe(snap["iframe_urls"])):
                     if settled_mode != "fast":
                         settled_mode = "fast"
                         settled_since = time.monotonic()
                     elif time.monotonic() - settled_since >= 0.8:
-                        if CLOSE_AFTER_READ:
-                            close_frame(matched_frame)
+                        close_if_still_matched(matched_frame)
                         print(json.dumps({"ok": True, "data": snap}))
                         return
-                elif not busy and valid_url and (snap["text"] or snap["links"]):
+                elif not busy and (snap["text"] or snap["links"]):
                     if settled_mode != "slow":
                         settled_mode = "slow"
                         settled_since = time.monotonic()
                     elif time.monotonic() - settled_since >= 2.5:
-                        if CLOSE_AFTER_READ:
-                            close_frame(matched_frame)
+                        close_if_still_matched(matched_frame)
                         print(json.dumps({"ok": True, "data": snap}))
                         return
                 else:
@@ -477,8 +485,6 @@ def main():
         time.sleep(0.25)
 
     if best is not None:
-        if CLOSE_AFTER_READ:
-            close_frame(matched_frame)
         print(json.dumps({"ok": True, "data": best}))
         return
     print(json.dumps({"ok": False, "error": "browser window document did not appear in AT-SPI before timeout"}))

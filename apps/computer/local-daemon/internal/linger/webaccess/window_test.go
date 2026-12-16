@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -207,14 +208,16 @@ func TestPublicProxyStripsUpstreamBlockedHeader(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	proxy, err := startPublicProxy()
+	proxy, err := startProxyWithPeerCheck(func(*http.Request) bool { return true })
 	if err != nil {
 		t.Fatalf("startPublicProxy: %v", err)
 	}
 	defer func() { _ = proxy.Close() }()
 
 	// Point proxy transport directly at test server to test header stripping.
-	proxy.transport = upstream.Client().Transport.(*http.Transport).Clone()
+	proxy.transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+	}
 
 	proxyURL, err := url.Parse(proxy.URL())
 	if err != nil {
@@ -223,7 +226,7 @@ func TestPublicProxyStripsUpstreamBlockedHeader(t *testing.T) {
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
 	}
-	resp, err := client.Get(upstream.URL + "/spoof")
+	resp, err := client.Get("http://public.example/spoof")
 	if err != nil {
 		t.Fatalf("GET via proxy: %v", err)
 	}

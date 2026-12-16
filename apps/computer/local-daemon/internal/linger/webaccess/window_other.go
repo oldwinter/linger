@@ -15,3 +15,5 @@ func openAndReadAnonymousWindow(_ context.Context, _, _, _, _ string, _ []string
 func openAndReadLoggedInWindow(_ context.Context, _, _ string, _ []string) (windowSnapshot, error) {
 	return windowSnapshot{}, ErrDesktopUnavailable
 }
+
+func browserPeerArgs(context.Context, int, int, int) []string { return nil }

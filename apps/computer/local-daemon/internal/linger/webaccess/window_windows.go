@@ -64,14 +64,14 @@ func snapshotWindowsHandles(ctx context.Context, profileB64 string, env []string
 }
 
 func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, targetURL, proxyURL string, env []string, isSERP bool) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, profileDir, anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL), env, isSERP, false)
+	return openAndReadZeroCDPWindow(ctx, executable, profileDir, targetURL, anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL), env, isSERP, false)
 }
 
 func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, "everyday:"+strings.ToLower(filepath.Base(executable)), loggedInWindowBrowserArgs(targetURL), env, false, true)
+	return openAndReadZeroCDPWindow(ctx, executable, "everyday:"+strings.ToLower(filepath.Base(executable)), targetURL, loggedInWindowBrowserArgs(targetURL), env, false, true)
 }
 
-func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string, args, env []string, isSERP, keepExisting bool) (windowSnapshot, error) {
+func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir, targetURL string, args, env []string, isSERP, keepExisting bool) (windowSnapshot, error) {
 	cleanEnv := stripProxyEnv(env)
 	// Encode profileDir as ASCII base64 so PowerShell 5.1 stdin decoding
 	// (which uses the active OEM code page) never corrupts non-ASCII %TEMP%
@@ -137,8 +137,8 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 		closeFlag = "1"
 	}
 	script := fmt.Sprintf(
-		"$ProfileDir = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s')); $BudgetSecs = %s; $IsSerp = %s; $ListOnly = 0; $PreferredPid = %d; $ExcludeHandles = %s; $CloseWindow = %s;\n%s",
-		profileB64, budgetStr, serpFlag, preferredPID, excludeExpr, closeFlag, readWindowWindowsScript,
+		"$ProfileDir = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s')); $BudgetSecs = %s; $IsSerp = %s; $ListOnly = 0; $PreferredPid = %d; $ExcludeHandles = %s; $CloseWindow = %s; $TargetUrl = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));\n%s",
+		profileB64, budgetStr, serpFlag, preferredPID, excludeExpr, closeFlag, base64.StdEncoding.EncodeToString([]byte(windowTarget(targetURL))), readWindowWindowsScript,
 	)
 	readerCmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-")
 	process.Prepare(readerCmd)
