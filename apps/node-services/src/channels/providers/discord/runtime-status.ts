@@ -305,6 +305,8 @@ export class DiscordRuntimeStatusController {
         expectedConnectionGeneration: connGen,
         ...(capturedCooldownUntilMs > 0
           ? {
+              expectedRuntimeStatus: "cooldown" as const,
+              expectedRuntimeErrorCode: "DISCORD_RATE_LIMITED",
               expectedCooldownUntil: new Date(
                 capturedCooldownUntilMs,
               ).toISOString(),
@@ -568,7 +570,11 @@ export class DiscordRuntimeStatusController {
               capturedCooldownUntilMs,
             ).toISOString(),
           }
-        : { expectedCooldownAbsent: true }),
+        : {
+            expectedRuntimeStatus: "starting" as const,
+            expectedRuntimeErrorCode: "",
+            expectedCooldownAbsent: true,
+          }),
     });
     if (!res || !isStillCurrent()) {
       return;

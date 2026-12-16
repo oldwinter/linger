@@ -1,14 +1,16 @@
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 
 import type {
-  AdapterStatusUpdate,
   CardCallbackDeferralProbe,
   InboundCardAction,
 } from "./adapter.js";
 import {
   applyCommittedRoomTransition,
+  buildAdapterStatusReport,
   extractActiveCardRef,
   parseOutboundEventProgress,
+  pruneSupersededSameRoomOutboundProgress,
+  rememberBoundedSetEntry,
   sameRoomCasFields,
   type OutboundEventProgress,
   type OutboundRunnerState,
@@ -302,15 +304,27 @@ export function isPendingCardSupersededByOutboundProgress(
   const cardOrigin = readPendingCardOriginMeta(card);
   if (cardOrigin.roomId && progress.roomId !== cardOrigin.roomId) return false;
   if (runner.roomId && progress.roomId !== runner.roomId) return false;
+  if (
+    (cardOrigin.roomSeq !== undefined &&
+      progress.roomSeq <= cardOrigin.roomSeq) ||
+    progress.roomSeq < runner.outboundSeq
+  ) {
+    return false;
+  }
 
   const progressRef = extractActiveCardRef(progress.cardStatePatch);
-  if (
+  const progressRefDecisionId =
     progressRef &&
     typeof progressRef.decisionId === "string" &&
-    progressRef.decisionId.trim() !== "" &&
-    progressRef.decisionId !== card.decisionId
-  ) {
-    return true;
+    progressRef.decisionId.trim() !== ""
+      ? progressRef.decisionId.trim()
+      : undefined;
+  if (progressRefDecisionId && progressRefDecisionId !== card.decisionId) {
+    return (
+      cardOrigin.roomSeq !== undefined ||
+      progress.roomSeq > runner.outboundSeq ||
+      !progress.cardPersisted
+    );
   }
 
   const cardArmedKey = `${progress.roomId}:${String(progress.roomSeq)}:${card.decisionId}:${String(card.version)}`;
@@ -319,18 +333,13 @@ export function isPendingCardSupersededByOutboundProgress(
     (runner.pendingCardTransition?.decisionId === card.decisionId &&
       runner.pendingCardTransition.roomId === progress.roomId &&
       runner.pendingCardTransition.roomSeq === progress.roomSeq) ||
-    (cardOrigin.roomSeq !== undefined &&
-      cardOrigin.roomSeq === progress.roomSeq) ||
-    (progressRef !== undefined && progressRef.decisionId === card.decisionId) ||
+    progressRefDecisionId === card.decisionId ||
     (runner.pendingQuestionDelivery?.decisionId === card.decisionId &&
       runner.pendingQuestionDelivery.roomSeq === progress.roomSeq);
   if (progressMatchesCard) {
     return false;
   }
-  if (
-    cardOrigin.roomSeq !== undefined &&
-    progress.roomSeq > cardOrigin.roomSeq
-  ) {
+  if (cardOrigin.roomSeq !== undefined) {
     return true;
   }
   return !progress.cardPersisted && progress.roomSeq >= runner.outboundSeq;
@@ -860,6 +869,14 @@ export function applyReconciledBindingRoomUpdate(
     next.outbound_room_seq > runner.outboundSeq
   ) {
     runner.outboundSeq = next.outbound_room_seq;
+    pruneSupersededSameRoomOutboundProgress(runner, {
+      roomId: nextRoomId,
+      coveredSeq: next.outbound_room_seq,
+      nextCard: parsePendingCardState(next.pending_card),
+      dbProgress: parseOutboundEventProgress(
+        next.adapter_state?.outbound_progress,
+      ),
+    });
   }
   runner.roomId = nextRoomId;
   runner.anotherMeActorId = next.another_me_actor_id;
@@ -1405,48 +1422,7 @@ export function recordCommittedRoomSwitchOnRunner(
   return transitioned;
 }
 
-export function buildAdapterStatusReport(
-  update: AdapterStatusUpdate,
-): InternalIMChannelStatusReport {
-  if (update.preserveRuntimeStatus) {
-    return {
-      ...(update.adapterStatePatch
-        ? { adapter_state_patch: update.adapterStatePatch }
-        : {}),
-    };
-  }
-  return {
-    runtime_status: update.runtimeStatus,
-    ...(update.errorCode === null
-      ? { clear_error_code: true }
-      : update.errorCode !== undefined
-        ? { runtime_error_code: update.errorCode }
-        : {}),
-    ...(update.cooldownUntil === null
-      ? { clear_cooldown: true }
-      : update.cooldownUntil !== undefined
-        ? { cooldown_until: update.cooldownUntil }
-        : {}),
-    ...(update.conditionalRuntimeClear
-      ? { conditional_runtime_clear: true }
-      : {}),
-    ...(update.expectedRuntimeStatus
-      ? { expected_runtime_status: update.expectedRuntimeStatus }
-      : {}),
-    ...(update.expectedRuntimeErrorCode !== undefined
-      ? { expected_runtime_error_code: update.expectedRuntimeErrorCode }
-      : {}),
-    ...(update.expectedCooldownUntil
-      ? { expected_cooldown_until: update.expectedCooldownUntil }
-      : {}),
-    ...(update.expectedCooldownAbsent
-      ? { expected_cooldown_absent: true }
-      : {}),
-    ...(update.adapterStatePatch
-      ? { adapter_state_patch: update.adapterStatePatch }
-      : {}),
-  };
-}
+export { buildAdapterStatusReport, rememberBoundedSetEntry };
 
 export function buildExpectedCardTarget(
   action: Pick<
@@ -1478,18 +1454,4 @@ export function isTipEventCardPersisted(
     runner.outboundProgress.cardSent &&
     runner.outboundProgress.cardPersisted,
   );
-}
-
-export function rememberBoundedSetEntry(
-  set: Set<string>,
-  entry: string,
-  maxEntries: number,
-): void {
-  set.delete(entry);
-  set.add(entry);
-  while (set.size > maxEntries) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) break;
-    set.delete(oldest);
-  }
 }

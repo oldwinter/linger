@@ -644,4 +644,84 @@ func TestRound4QuestionWalIdentityCASAndMonotonicCooldownAndResult(t *testing.T)
 	if !strings.Contains(string(afterBlocked.AdapterStateJson), "msg_r2_B") {
 		t.Fatalf("cross-room decision-scoped clear wiped R2 active_card_ref: %s", string(afterBlocked.AdapterStateJson))
 	}
+
+	// 6. R7-P2-1: No-cooldown READY clear and its 503 retries (both exact starting/"" and legacy nil-predicate)
+	//    MUST atomically reject (RuntimeCleared=false) and preserve newly written DISCORD_DM_BLOCKED.
+	if _, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:    strPtr("error"),
+		RuntimeErrorCode: strPtr("DISCORD_DM_BLOCKED"),
+		ClearCooldown:    true,
+	}); err != nil {
+		t.Fatalf("seed DISCORD_DM_BLOCKED: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		update StatusUpdate
+	}{
+		{
+			name: "exact_starting_empty_error_ready_retry",
+			update: StatusUpdate{
+				RuntimeStatus:            strPtr("connected"),
+				ClearErrorCode:           true,
+				ClearCooldown:            true,
+				ConditionalRuntimeClear:  true,
+				ExpectedRuntimeStatus:    strPtr("starting"),
+				ExpectedRuntimeErrorCode: strPtr(""),
+				ExpectedCooldownAbsent:   true,
+			},
+		},
+		{
+			name: "legacy_cooldown_absent_only_ready_retry",
+			update: StatusUpdate{
+				RuntimeStatus:           strPtr("connected"),
+				ClearErrorCode:          true,
+				ClearCooldown:           true,
+				ConditionalRuntimeClear: true,
+				ExpectedCooldownAbsent:  true,
+			},
+		},
+		{
+			name: "stale_network_error_snapshot_ready_retry",
+			update: StatusUpdate{
+				RuntimeStatus:            strPtr("connected"),
+				ClearErrorCode:           true,
+				ClearCooldown:            true,
+				ConditionalRuntimeClear:  true,
+				ExpectedRuntimeStatus:    strPtr("error"),
+				ExpectedRuntimeErrorCode: strPtr("DISCORD_NETWORK_ERROR"),
+				ExpectedCooldownAbsent:   true,
+			},
+		},
+	} {
+		res, err := svc.ReportStatusWithResult(context.Background(), bindingID, tc.update)
+		if err != nil {
+			t.Fatalf("%s: ReportStatusWithResult error = %v", tc.name, err)
+		}
+		if res.RuntimeCleared || res.RuntimeStatus != "error" || res.RuntimeErrorCode != "DISCORD_DM_BLOCKED" || res.CooldownUntil != nil {
+			t.Fatalf("%s: READY clear clobbered DISCORD_DM_BLOCKED: %+v", tc.name, res)
+		}
+	}
+
+	// Even when runtime_status is still "starting", a non-empty DISCORD_DM_BLOCKED error code
+	// MUST NOT be swallowed by expected_runtime_error_code="" or nil.
+	b = fs.bindings[bindingID]
+	b.RuntimeStatus = "starting"
+	b.RuntimeErrorCode = pgtype.Text{String: "DISCORD_DM_BLOCKED", Valid: true}
+	b.CooldownUntil = pgtype.Timestamptz{}
+	fs.bindings[bindingID] = b
+	startBlockedRes, err := svc.ReportStatusWithResult(context.Background(), bindingID, StatusUpdate{
+		RuntimeStatus:            strPtr("connected"),
+		ClearErrorCode:           true,
+		ClearCooldown:            true,
+		ConditionalRuntimeClear:  true,
+		ExpectedRuntimeStatus:    strPtr("starting"),
+		ExpectedRuntimeErrorCode: strPtr(""),
+		ExpectedCooldownAbsent:   true,
+	})
+	if err != nil {
+		t.Fatalf("starting + DISCORD_DM_BLOCKED clear: %v", err)
+	}
+	if startBlockedRes.RuntimeCleared || startBlockedRes.RuntimeStatus != "starting" || startBlockedRes.RuntimeErrorCode != "DISCORD_DM_BLOCKED" {
+		t.Fatalf("starting + DISCORD_DM_BLOCKED was swallowed: %+v", startBlockedRes)
+	}
 }

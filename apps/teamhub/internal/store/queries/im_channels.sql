@@ -360,10 +360,13 @@ WITH target AS (
     SELECT
         id AS binding_id,
         (
-            (sqlc.narg(expected_runtime_status)::text IS NULL
-                OR runtime_status = sqlc.narg(expected_runtime_status)::text)
-            AND (sqlc.narg(expected_runtime_error_code)::text IS NULL
-                OR COALESCE(runtime_error_code, '') = sqlc.narg(expected_runtime_error_code)::text)
+            (
+                (sqlc.narg(expected_runtime_status)::text IS NOT NULL
+                    AND runtime_status = sqlc.narg(expected_runtime_status)::text)
+                OR (sqlc.narg(expected_runtime_status)::text IS NULL
+                    AND runtime_status NOT IN ('cooldown', 'error', 'auth_expired', 'conflict'))
+            )
+            AND COALESCE(runtime_error_code, '') = COALESCE(sqlc.narg(expected_runtime_error_code)::text, '')
             AND (
                 (NOT sqlc.arg(expected_cooldown_absent)::boolean
                     AND sqlc.narg(expected_cooldown_until)::timestamptz IS NULL)

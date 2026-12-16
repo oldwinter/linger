@@ -506,12 +506,30 @@ export async function discordUploadMultipart(options: {
   readonly abortSignal?: AbortSignal;
   readonly fetchImpl: typeof fetch;
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
+  readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
 }): Promise<DiscordMessage> {
   await assertBeforeDiscordAttempt(
     "media",
     options.abortSignal,
     options.beforeAttempt,
   );
+  if (options.beforePhysicalSend) {
+    const armed = await options
+      .beforePhysicalSend(options.abortSignal)
+      .catch(() => false);
+    if (isNodeAirgapBlockingOutbound()) {
+      recordNodeAirgapBlocked("channel", "media", DISCORD_API_HOST);
+      throw new AirgapBlockedError(
+        "Air-Gapped Mode is active: Discord media upload is blocked.",
+      );
+    }
+    if (!armed || options.abortSignal?.aborted) {
+      throw new DiscordRequestAbortedError(
+        "Discord pre-send durability barrier aborted",
+        true,
+      );
+    }
+  }
   const path = `/channels/${encodeURIComponent(options.channelId)}/messages`;
   const url = buildDiscordApiUrl(
     options.baseOrigin,

@@ -381,6 +381,7 @@ export async function sendDiscordOutboundMedia(params: {
   readonly abortSignal?: AbortSignal;
   readonly fetchImpl: typeof fetch;
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
+  readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
 }): Promise<DiscordMessage> {
   if (params.media.bytes.byteLength > DISCORD_MAX_OUTBOUND_MEDIA_BYTES) {
     throw new DiscordApiError({
@@ -421,5 +422,8 @@ export async function sendDiscordOutboundMedia(params: {
     ...(params.abortSignal ? { abortSignal: params.abortSignal } : {}),
     fetchImpl: params.fetchImpl,
     ...(params.beforeAttempt ? { beforeAttempt: params.beforeAttempt } : {}),
+    ...(params.beforePhysicalSend
+      ? { beforePhysicalSend: params.beforePhysicalSend }
+      : {}),
   });
 }

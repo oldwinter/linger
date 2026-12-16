@@ -754,10 +754,13 @@ WITH target AS (
     SELECT
         id AS binding_id,
         (
-            ($1::text IS NULL
-                OR runtime_status = $1::text)
-            AND ($2::text IS NULL
-                OR COALESCE(runtime_error_code, '') = $2::text)
+            (
+                ($1::text IS NOT NULL
+                    AND runtime_status = $1::text)
+                OR ($1::text IS NULL
+                    AND runtime_status NOT IN ('cooldown', 'error', 'auth_expired', 'conflict'))
+            )
+            AND COALESCE(runtime_error_code, '') = COALESCE($2::text, '')
             AND (
                 (NOT $3::boolean
                     AND $4::timestamptz IS NULL)

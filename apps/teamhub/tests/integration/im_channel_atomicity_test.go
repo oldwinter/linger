@@ -625,6 +625,65 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 		if err := json.Unmarshal(afterR6Row.PendingCardJson, &cardAfterR6); err != nil || cardAfterR6["decisionId"] != "dec_pg_r4_card_B" {
 			t.Fatalf("PG R6-P1-3 wiped Card B: %s", string(afterR6Row.PendingCardJson))
 		}
+
+		// R7-P2-1 (Real PG): no-cooldown READY clear and its 503 retries MUST atomically reject
+		// (runtime_cleared=false) and never wipe newly written DISCORD_DM_BLOCKED.
+		dmBlockedErr := "DISCORD_DM_BLOCKED"
+		emptyErr := ""
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:    &errStatus,
+			RuntimeErrorCode: &dmBlockedErr,
+			ClearCooldown:    true,
+		}); err != nil {
+			t.Fatalf("PG seed DISCORD_DM_BLOCKED: %v", err)
+		}
+		for _, tc := range []struct {
+			name   string
+			update imchannel.StatusUpdate
+		}{
+			{
+				name: "pg_exact_starting_empty_ready_retry",
+				update: imchannel.StatusUpdate{
+					RuntimeStatus:            &connStatus,
+					ClearErrorCode:           true,
+					ClearCooldown:            true,
+					ConditionalRuntimeClear:  true,
+					ExpectedRuntimeStatus:    &wrongStatus,
+					ExpectedRuntimeErrorCode: &emptyErr,
+					ExpectedCooldownAbsent:   true,
+				},
+			},
+			{
+				name: "pg_legacy_cooldown_absent_only_ready_retry",
+				update: imchannel.StatusUpdate{
+					RuntimeStatus:           &connStatus,
+					ClearErrorCode:          true,
+					ClearCooldown:           true,
+					ConditionalRuntimeClear: true,
+					ExpectedCooldownAbsent:  true,
+				},
+			},
+			{
+				name: "pg_stale_network_error_snapshot_ready_retry",
+				update: imchannel.StatusUpdate{
+					RuntimeStatus:            &connStatus,
+					ClearErrorCode:           true,
+					ClearCooldown:            true,
+					ConditionalRuntimeClear:  true,
+					ExpectedRuntimeStatus:    &errStatus,
+					ExpectedRuntimeErrorCode: &netErr,
+					ExpectedCooldownAbsent:   true,
+				},
+			},
+		} {
+			resR7, err := svc3.ReportStatusWithResult(ctx, pgCrossID, tc.update)
+			if err != nil {
+				t.Fatalf("%s: ReportStatusWithResult error = %v", tc.name, err)
+			}
+			if resR7.RuntimeCleared || resR7.RuntimeStatus != "error" || resR7.RuntimeErrorCode != dmBlockedErr || resR7.CooldownUntil != nil {
+				t.Fatalf("%s: PG READY clear clobbered DISCORD_DM_BLOCKED: %+v", tc.name, resR7)
+			}
+		}
 	}
 
 	// 4. Round-6 P1-1 (Real PG): node == nil on SetEnabled(false) and Disconnect preserves im_channel_pending_revokes and returns 503.

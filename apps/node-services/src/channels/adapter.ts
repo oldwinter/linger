@@ -118,6 +118,18 @@ export interface OutboundChannelMedia {
   readonly teamHubMessageId?: string;
   readonly signal?: AbortSignal;
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
+  /**
+   * Optional durability barrier invoked strictly AFTER all preflight checks
+   * (including the final `beforeAttempt` authorization check) pass and
+   * immediately before issuing the non-idempotent network POST.
+   */
+  readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
+  /**
+   * Optional disarm hook invoked after a confirmed-not-sent short HTTP 429
+   * (before sleeping for an inline retry) to clear in-flight WAL state back to
+   * a clean resumable checkpoint until the next physical POST attempt.
+   */
+  readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
 }
 
 export interface OutboundChannelCard {

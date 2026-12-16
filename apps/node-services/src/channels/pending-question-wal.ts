@@ -17,6 +17,7 @@ import {
   isConfirmedNotSentOutcome,
   isPermanentSendRejection,
   isRunnerActive,
+  pruneSupersededSameRoomOutboundProgress,
   recordRunnerSendFailureRateLimitState,
   resolveConditionalRateLimitClearFields,
   sendCardWithRetry,
@@ -316,6 +317,17 @@ export async function reconcilePendingQuestionDeliveryCommit(
         { initialOutboundSynced: runner.initialOutboundSynced },
       ) !== undefined);
   if (canInstallNext) {
+    if (
+      currentAfterCommit &&
+      currentAfterCommit.decisionId !== wal.decisionId
+    ) {
+      pruneSupersededSameRoomOutboundProgress(runner, {
+        roomId: walRoomId,
+        coveredSeq: Math.max(runner.outboundSeq, wal.roomSeq ?? 0),
+        supersededDecisionId: currentAfterCommit.decisionId,
+        nextCard: committedNextState,
+      });
+    }
     runner.pendingCard = committedNextState;
     runner.adapter.syncPendingCard?.(committedNextState);
   }

@@ -5,6 +5,8 @@ import type {
   AdapterStatusWriteOutcome,
   AuthoritativeChannelRuntimeState,
   ChannelRuntimeStatus,
+  OutboundBeforePhysicalSendHook,
+  OutboundDisarmPhysicalSendHook,
   SendPreflight,
 } from "./adapter.js";
 import {
@@ -19,6 +21,7 @@ import {
   stripActiveCardRef,
   withAmbiguousOutboundProgress,
   withInFlightOutboundProgress,
+  type AmbiguousOutboundStage,
   type ConditionalRateLimitClearResult,
   type OutboundDeliveryContext,
   type OutboundEventProgress,
@@ -170,6 +173,262 @@ export async function persistOutboundInFlightIntent(
     }
   }
   return nextProgress;
+}
+
+/**
+ * Persists a clean resumable `outbound_progress` checkpoint (`inFlightIntent`
+ * cleared) to TeamHub under same-room CAS. Used both after a confirmed 2xx
+ * intermediate chunk/attachment when further steps remain in the same event AND
+ * before sleeping for an inline HTTP 429 retry so a cold restart during a
+ * preflight auth `GET` or 429 wait never halts the channel as ambiguous.
+ */
+export async function persistCleanOutboundProgressCheckpoint(
+  runner: OutboundRunnerState,
+  ctx: OutboundDeliveryContext,
+  eventRoomId: string,
+  progress: OutboundEventProgress,
+  adapterStatePatch: Record<string, unknown> | undefined,
+  roomCas: OutboundRoomCasFields,
+): Promise<OutboundEventProgress | undefined> {
+  if (!isRunnerActive(runner, eventRoomId)) return undefined;
+  const cleaned = clearInFlightOutboundProgress(progress);
+  const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+    ...roomCas,
+    adapter_state_patch: {
+      ...adapterStatePatch,
+      outbound_progress: serializeOutboundEventProgress(cleaned),
+    },
+  });
+  if (!saved || !isRunnerActive(runner, eventRoomId)) {
+    return undefined;
+  }
+  runner.outboundProgress = cleaned;
+  return cleaned;
+}
+
+export interface OutboundPhysicalSendBarrier {
+  readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
+  readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
+}
+
+export interface OutboundDeliveryStepWal {
+  readonly makeStepBarrier: (
+    stage: AmbiguousOutboundStage,
+    index: number,
+    includePendingTransition?: boolean,
+  ) => OutboundPhysicalSendBarrier;
+  readonly checkpointCompletedStep: (hasMoreSteps: boolean) => Promise<boolean>;
+}
+
+/**
+ * Coordinates per-POST Write-Ahead `inFlightIntent` / `pending_card_transition`
+ * arming (strictly after auth `GET` + DM setup), short HTTP 429 disarming back
+ * to clean resumable checkpoints, and post-2xx intermediate step checkpoints.
+ */
+export function createOutboundDeliveryStepWal(params: {
+  readonly runner: OutboundRunnerState;
+  readonly ctx: OutboundDeliveryContext;
+  readonly eventRoomId: string;
+  readonly roomSeq: number;
+  readonly messageId: string | undefined;
+  readonly deferredWatermark: boolean;
+  readonly persistInFlightIntent: boolean;
+  readonly expectedTransition: PendingCardTransition | undefined;
+  readonly initialTransitionPersisted: boolean;
+  readonly getProgress: () => OutboundEventProgress | undefined;
+  readonly setProgress: (next: OutboundEventProgress | undefined) => void;
+  readonly getAdapterStatePatch: () => Record<string, unknown> | undefined;
+  readonly roomCas: () => OutboundRoomCasFields;
+}): OutboundDeliveryStepWal {
+  const {
+    runner,
+    ctx,
+    eventRoomId,
+    roomSeq,
+    messageId,
+    deferredWatermark,
+    persistInFlightIntent,
+    expectedTransition,
+    getProgress,
+    setProgress,
+    getAdapterStatePatch,
+    roomCas,
+  } = params;
+  let transitionPersisted = params.initialTransitionPersisted;
+
+  const persistIntent = async (
+    stage: AmbiguousOutboundStage,
+    index: number,
+    includePendingTransition = false,
+  ): Promise<boolean> => {
+    const progress = getProgress();
+    if (!deferredWatermark || !progress) return true;
+    let pendingTransition: PendingCardTransition | undefined;
+    if (
+      includePendingTransition &&
+      !transitionPersisted &&
+      expectedTransition
+    ) {
+      if (
+        runner.pendingCardTransition &&
+        runner.pendingCardTransition.roomId === eventRoomId &&
+        runner.pendingCardTransition.roomSeq > roomSeq
+      ) {
+        transitionPersisted = true;
+      } else {
+        pendingTransition = expectedTransition;
+      }
+    }
+    if (!persistInFlightIntent && !pendingTransition) {
+      return true;
+    }
+    const intent: OutboundInFlightIntent | undefined = persistInFlightIntent
+      ? {
+          stage,
+          index,
+          ...(messageId ? { messageId } : {}),
+          roomId: eventRoomId,
+          roomSeq,
+          ...(runner.outboundRoomEpoch !== undefined
+            ? { roomEpoch: runner.outboundRoomEpoch }
+            : {}),
+        }
+      : undefined;
+    const updated = await persistOutboundInFlightIntent(
+      runner,
+      ctx,
+      eventRoomId,
+      progress,
+      intent,
+      getAdapterStatePatch(),
+      roomCas(),
+      pendingTransition,
+    );
+    if (!updated) return false;
+    setProgress(updated);
+    if (pendingTransition) {
+      transitionPersisted = true;
+    }
+    return true;
+  };
+
+  const makeStepBarrier = (
+    stage: AmbiguousOutboundStage,
+    index: number,
+    includePendingTransition = false,
+  ): OutboundPhysicalSendBarrier => {
+    const hasPendingTransitionToWrite = (): boolean =>
+      Boolean(
+        includePendingTransition && !transitionPersisted && expectedTransition,
+      );
+    if (
+      !deferredWatermark ||
+      !getProgress() ||
+      (!persistInFlightIntent && !hasPendingTransitionToWrite())
+    ) {
+      return {};
+    }
+    let isArmed = false;
+    const beforePhysicalSend: OutboundBeforePhysicalSendHook = async (
+      callSignal?: AbortSignal,
+    ): Promise<boolean> => {
+      if (callSignal?.aborted || !isRunnerActive(runner, eventRoomId)) {
+        return false;
+      }
+      const cur = getProgress();
+      if (!cur) return false;
+      if (
+        isArmed &&
+        (!persistInFlightIntent ||
+          (cur.inFlightIntent?.stage === stage &&
+            cur.inFlightIntent.index === index)) &&
+        !hasPendingTransitionToWrite()
+      ) {
+        return true;
+      }
+      const ok = await persistIntent(stage, index, includePendingTransition);
+      if (!ok) {
+        isArmed = false;
+        return false;
+      }
+      if (callSignal?.aborted || !isRunnerActive(runner, eventRoomId)) {
+        const afterArm = getProgress();
+        if (persistInFlightIntent && afterArm?.inFlightIntent) {
+          setProgress(
+            await clearAbortedOutboundIntent(
+              runner,
+              ctx,
+              eventRoomId,
+              afterArm,
+              true,
+              getAdapterStatePatch(),
+              roomCas(),
+            ),
+          );
+        }
+        isArmed = false;
+        return false;
+      }
+      isArmed = persistInFlightIntent;
+      return true;
+    };
+    const disarmPhysicalSend: OutboundDisarmPhysicalSendHook | undefined =
+      persistInFlightIntent
+        ? async (callSignal?: AbortSignal): Promise<boolean> => {
+            if (callSignal?.aborted) {
+              return false;
+            }
+            const cur = getProgress();
+            if (!isArmed && !cur?.inFlightIntent) {
+              return true;
+            }
+            if (!cur?.inFlightIntent) {
+              isArmed = false;
+              return true;
+            }
+            const disarmed = await persistCleanOutboundProgressCheckpoint(
+              runner,
+              ctx,
+              eventRoomId,
+              cur,
+              getAdapterStatePatch(),
+              roomCas(),
+            );
+            if (!disarmed) {
+              return false;
+            }
+            setProgress(disarmed);
+            isArmed = false;
+            return true;
+          }
+        : undefined;
+    return {
+      beforePhysicalSend,
+      ...(disarmPhysicalSend ? { disarmPhysicalSend } : {}),
+    };
+  };
+
+  const checkpointCompletedStep = async (
+    hasMoreSteps: boolean,
+  ): Promise<boolean> => {
+    const progress = getProgress();
+    if (!persistInFlightIntent || !progress || !hasMoreSteps) {
+      return true;
+    }
+    const checkpointed = await persistCleanOutboundProgressCheckpoint(
+      runner,
+      ctx,
+      eventRoomId,
+      progress,
+      getAdapterStatePatch(),
+      roomCas(),
+    );
+    if (!checkpointed) return false;
+    setProgress(checkpointed);
+    return true;
+  };
+
+  return { makeStepBarrier, checkpointCompletedStep };
 }
 
 /**
@@ -505,6 +764,9 @@ const NON_CLEARABLE_RUNTIME_ERROR_CODES = new Set<string>([
   "DISCORD_DM_BLOCKED",
   "DISCORD_FORBIDDEN",
   "DISCORD_UNAUTHORIZED",
+  "DISCORD_DISALLOWED_INTENTS",
+  "DISCORD_INVALID_INTENTS",
+  "DISCORD_GATEWAY_FATAL",
   "TELEGRAM_BOT_BLOCKED",
   "TELEGRAM_UNAUTHORIZED",
 ]);
@@ -706,12 +968,10 @@ export async function runConditionalAdapterStatusClear(
             : { expectedCooldownAbsent: true }),
         }
       : {
-          ...(callerExpectedStatus !== undefined
-            ? { expectedRuntimeStatus: callerExpectedStatus }
-            : {}),
-          ...(callerExpectedErrorCode !== undefined
-            ? { expectedRuntimeErrorCode: callerExpectedErrorCode }
-            : {}),
+          expectedRuntimeStatus:
+            callerExpectedStatus ??
+            (update.runtimeStatus === "connected" ? "starting" : "connected"),
+          expectedRuntimeErrorCode: callerExpectedErrorCode ?? "",
           ...(callerExpectedCooldownUntil
             ? { expectedCooldownUntil: callerExpectedCooldownUntil }
             : { expectedCooldownAbsent: true }),

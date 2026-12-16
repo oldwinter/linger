@@ -53,7 +53,18 @@ async function confirmRoomSwitch(
   targetRoomId: string,
   nextSeq: number,
   clearStaleTransition = false,
+  pinnedExpected?: {
+    readonly persistedRoomId: string | undefined;
+    readonly roomEpoch: number | undefined;
+  },
 ): Promise<boolean> {
+  if (
+    pinnedExpected &&
+    (runner.persistedOutboundRoomId !== pinnedExpected.persistedRoomId ||
+      runner.outboundRoomEpoch !== pinnedExpected.roomEpoch)
+  ) {
+    return false;
+  }
   if (!targetRoomId || runner.persistedOutboundRoomId === targetRoomId) {
     return true;
   }
@@ -175,14 +186,29 @@ export async function runSupervisorDrainLoop(
     let hasMore = true;
     let drainedToTip = false;
     while (hasMore && !deps.isStopped() && !runner.controller.signal.aborted) {
+      const preFetchRoomId = runner.roomId;
+      const preFetchPersistedRoomId = runner.persistedOutboundRoomId;
+      const preFetchRoomEpoch = runner.outboundRoomEpoch;
       const previousSeq = runner.outboundSeq;
       const page = await deps.teamHub.listOutbound(
         runner.bindingId,
-        runner.outboundSeq,
+        previousSeq,
         50,
       );
-      if (!page) {
+      if (!page || deps.isStopped() || runner.controller.signal.aborted) {
         drainedToTip = false;
+        break;
+      }
+      // Discard any late outbound page if the runner's room or room epoch moved
+      // while listOutbound was in flight (including when previousSeq === 0), so
+      // an old R1 page can NEVER borrow R2's epoch to switch back or wipe Card B.
+      if (
+        runner.roomId !== preFetchRoomId ||
+        runner.persistedOutboundRoomId !== preFetchPersistedRoomId ||
+        runner.outboundRoomEpoch !== preFetchRoomEpoch
+      ) {
+        drainedToTip = false;
+        runner.drainQueued = true;
         break;
       }
       const eventRoomId = page.room_id;
@@ -203,6 +229,10 @@ export async function runSupervisorDrainLoop(
 
       const roomWatermarkNeedsSync =
         runner.persistedOutboundRoomId !== eventRoomId;
+      const pinnedSwitchExpected = {
+        persistedRoomId: preFetchPersistedRoomId,
+        roomEpoch: preFetchRoomEpoch,
+      };
 
       if (page.items.length === 0) {
         const { nextSeq, clearTransition, clearSupersededCard } =
@@ -218,6 +248,7 @@ export async function runSupervisorDrainLoop(
             eventRoomId,
             nextSeq,
             clearTransition,
+            pinnedSwitchExpected,
           );
           if (!switched) {
             drainedToTip = false;
@@ -255,6 +286,8 @@ export async function runSupervisorDrainLoop(
           deps,
           eventRoomId,
           runner.outboundSeq,
+          false,
+          pinnedSwitchExpected,
         );
         if (!switched) {
           drainedToTip = false;
@@ -262,11 +295,15 @@ export async function runSupervisorDrainLoop(
         }
       }
 
+      const pageEpoch = runner.outboundRoomEpoch;
       let blocked = false;
       let blockedAfterTipCardPersisted = false;
       for (let idx = 0; idx < page.items.length; idx += 1) {
         const event = page.items[idx]!;
-        if (runner.roomId !== eventRoomId) {
+        if (
+          runner.roomId !== eventRoomId ||
+          runner.outboundRoomEpoch !== pageEpoch
+        ) {
           blocked = true;
           break;
         }
@@ -283,6 +320,7 @@ export async function runSupervisorDrainLoop(
                 onTipCardPersisted: () => {
                   if (
                     runner.roomId === eventRoomId &&
+                    runner.outboundRoomEpoch === pageEpoch &&
                     isRunnerOutboundCardSettled(runner)
                   ) {
                     runner.initialOutboundSynced = true;
@@ -292,13 +330,18 @@ export async function runSupervisorDrainLoop(
             : deliveryCtx,
           eventRoomId,
         );
-        if (!ok || runner.roomId !== eventRoomId) {
+        if (
+          !ok ||
+          runner.roomId !== eventRoomId ||
+          runner.outboundRoomEpoch !== pageEpoch
+        ) {
           blocked = true;
           // If this is the tip event in the room and its card was already
           // durably persisted (only trailing media paused, e.g. 429), the
           // active card state is already caught up with TeamHub.
           if (
             isTipEvent &&
+            runner.outboundRoomEpoch === pageEpoch &&
             isTipEventCardPersisted(runner, eventRoomId, event.room_seq)
           ) {
             blockedAfterTipCardPersisted = true;
@@ -307,7 +350,11 @@ export async function runSupervisorDrainLoop(
         }
         runner.persistedOutboundRoomId = eventRoomId;
       }
-      if (blocked || runner.roomId !== eventRoomId) {
+      if (
+        blocked ||
+        runner.roomId !== eventRoomId ||
+        runner.outboundRoomEpoch !== pageEpoch
+      ) {
         drainedToTip = blockedAfterTipCardPersisted;
         break;
       }

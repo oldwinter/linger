@@ -1,4 +1,3 @@
-import { isRecord } from "@linger/service-kit";
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
@@ -15,6 +14,19 @@ import type {
   SendOutcome,
 } from "./adapter.js";
 import {
+  clearInFlightOutboundProgress,
+  extractActiveCardRef,
+  parseOutboundEventProgress,
+  pruneSupersededSameRoomOutboundProgress,
+  serializeOutboundEventProgress,
+  withAmbiguousOutboundProgress,
+  withInFlightOutboundProgress,
+  type AmbiguousOutboundStage,
+  type AmbiguousOutboundStep,
+  type OutboundEventProgress,
+  type OutboundInFlightIntent,
+} from "./outbound-progress.js";
+import {
   isMarkdownFile,
   isQuestionDeliveryProtectedForEvent,
   readableDocumentFilename,
@@ -24,273 +36,25 @@ import {
 import type {
   ChannelsTeamHubClient,
   InternalIMChannelOutboundEvent,
+  InternalIMChannelStatusReport,
 } from "./teamhub-client.js";
+
+export {
+  clearInFlightOutboundProgress,
+  extractActiveCardRef,
+  parseOutboundEventProgress,
+  pruneSupersededSameRoomOutboundProgress,
+  serializeOutboundEventProgress,
+  withAmbiguousOutboundProgress,
+  withInFlightOutboundProgress,
+  type AmbiguousOutboundStage,
+  type AmbiguousOutboundStep,
+  type OutboundEventProgress,
+  type OutboundInFlightIntent,
+};
 
 const MAX_SEND_ATTEMPTS = 2;
 const MAX_OUTBOUND_DOCUMENT_BYTES = 50 * 1024 * 1024;
-
-export type AmbiguousOutboundStage =
-  | "chunk"
-  | "card"
-  | "html_attachment"
-  | "html_fallback"
-  | "document"
-  | "document_fallback";
-
-export interface AmbiguousOutboundStep {
-  readonly stage: AmbiguousOutboundStage;
-  readonly index: number;
-  readonly errorCode: string;
-}
-
-export interface OutboundInFlightIntent {
-  readonly stage: AmbiguousOutboundStage;
-  readonly index: number;
-  readonly messageId?: string;
-  readonly roomId: string;
-  readonly roomSeq: number;
-  readonly roomEpoch?: number;
-}
-
-export interface OutboundEventProgress {
-  readonly roomId: string;
-  readonly roomSeq: number;
-  readonly sentChunks: number;
-  readonly cardSent: boolean;
-  readonly cardPersisted: boolean;
-  readonly cardPromptedAtMs?: number;
-  readonly cardStatePatch?: Record<string, unknown>;
-  readonly sentHtmlAttachments: number;
-  readonly sentDocuments: number;
-  readonly inFlightIntent?: OutboundInFlightIntent;
-  readonly ambiguousDelivery?: AmbiguousOutboundStep;
-  /**
-   * In-memory only (never serialized): true when `ambiguousDelivery` has been
-   * recorded locally after a 2xx missing-id/read-failure or hydrated intent
-   * crash, and TeamHub status write-back still needs confirmation.
-   */
-  readonly ambiguousPersistPending?: boolean;
-}
-
-const VALID_AMBIGUOUS_STAGES = new Set<string>([
-  "chunk",
-  "card",
-  "html_attachment",
-  "html_fallback",
-  "document",
-  "document_fallback",
-]);
-
-function parseAmbiguousOutboundStep(
-  raw: unknown,
-): AmbiguousOutboundStep | undefined {
-  if (!isRecord(raw)) return undefined;
-  const stage =
-    typeof raw.stage === "string" && VALID_AMBIGUOUS_STAGES.has(raw.stage)
-      ? (raw.stage as AmbiguousOutboundStage)
-      : undefined;
-  const index =
-    typeof raw.index === "number" &&
-    Number.isInteger(raw.index) &&
-    raw.index >= 0
-      ? raw.index
-      : undefined;
-  const errorCode =
-    typeof raw.errorCode === "string" ? raw.errorCode.trim() : "";
-  if (!stage || index === undefined || !errorCode) return undefined;
-  return { stage, index, errorCode };
-}
-
-function parseOutboundInFlightIntent(
-  raw: unknown,
-): OutboundInFlightIntent | undefined {
-  if (!isRecord(raw)) return undefined;
-  const stage =
-    typeof raw.stage === "string" && VALID_AMBIGUOUS_STAGES.has(raw.stage)
-      ? (raw.stage as AmbiguousOutboundStage)
-      : undefined;
-  const index =
-    typeof raw.index === "number" &&
-    Number.isInteger(raw.index) &&
-    raw.index >= 0
-      ? raw.index
-      : undefined;
-  const roomId = typeof raw.roomId === "string" ? raw.roomId.trim() : "";
-  const roomSeq =
-    typeof raw.roomSeq === "number" &&
-    Number.isSafeInteger(raw.roomSeq) &&
-    raw.roomSeq >= 1
-      ? raw.roomSeq
-      : undefined;
-  const messageId =
-    typeof raw.messageId === "string" && raw.messageId.trim()
-      ? raw.messageId.trim()
-      : undefined;
-  const roomEpoch =
-    typeof raw.roomEpoch === "number" &&
-    Number.isSafeInteger(raw.roomEpoch) &&
-    raw.roomEpoch >= 0
-      ? raw.roomEpoch
-      : undefined;
-  if (!stage || index === undefined || !roomId || roomSeq === undefined) {
-    return undefined;
-  }
-  return {
-    stage,
-    index,
-    ...(messageId ? { messageId } : {}),
-    roomId,
-    roomSeq,
-    ...(roomEpoch !== undefined ? { roomEpoch } : {}),
-  };
-}
-
-export function withInFlightOutboundProgress(
-  progress: OutboundEventProgress,
-  intent: OutboundInFlightIntent,
-): OutboundEventProgress {
-  const next: OutboundEventProgress = {
-    roomId: progress.roomId,
-    roomSeq: progress.roomSeq,
-    sentChunks: progress.sentChunks,
-    cardSent: progress.cardSent,
-    cardPersisted: progress.cardPersisted,
-    ...(progress.cardPromptedAtMs !== undefined
-      ? { cardPromptedAtMs: progress.cardPromptedAtMs }
-      : {}),
-    ...(progress.cardStatePatch
-      ? { cardStatePatch: progress.cardStatePatch }
-      : {}),
-    sentHtmlAttachments: progress.sentHtmlAttachments,
-    sentDocuments: progress.sentDocuments,
-    inFlightIntent: intent,
-    ...(progress.ambiguousDelivery
-      ? { ambiguousDelivery: progress.ambiguousDelivery }
-      : {}),
-  };
-  return next;
-}
-
-export function clearInFlightOutboundProgress(
-  progress: OutboundEventProgress,
-): OutboundEventProgress {
-  if (!progress.inFlightIntent) return progress;
-  return {
-    roomId: progress.roomId,
-    roomSeq: progress.roomSeq,
-    sentChunks: progress.sentChunks,
-    cardSent: progress.cardSent,
-    cardPersisted: progress.cardPersisted,
-    ...(progress.cardPromptedAtMs !== undefined
-      ? { cardPromptedAtMs: progress.cardPromptedAtMs }
-      : {}),
-    ...(progress.cardStatePatch
-      ? { cardStatePatch: progress.cardStatePatch }
-      : {}),
-    sentHtmlAttachments: progress.sentHtmlAttachments,
-    sentDocuments: progress.sentDocuments,
-    ...(progress.ambiguousDelivery
-      ? { ambiguousDelivery: progress.ambiguousDelivery }
-      : {}),
-    ...(progress.ambiguousPersistPending
-      ? { ambiguousPersistPending: true }
-      : {}),
-  };
-}
-
-export function serializeOutboundEventProgress(
-  progress: OutboundEventProgress,
-): Record<string, unknown> {
-  return {
-    roomId: progress.roomId,
-    roomSeq: progress.roomSeq,
-    sentChunks: progress.sentChunks,
-    cardSent: progress.cardSent,
-    cardPersisted: progress.cardPersisted,
-    ...(progress.cardPromptedAtMs !== undefined
-      ? { cardPromptedAtMs: progress.cardPromptedAtMs }
-      : {}),
-    ...(progress.cardStatePatch
-      ? { cardStatePatch: progress.cardStatePatch }
-      : {}),
-    sentHtmlAttachments: progress.sentHtmlAttachments,
-    sentDocuments: progress.sentDocuments,
-    ...(progress.inFlightIntent
-      ? { inFlightIntent: progress.inFlightIntent }
-      : {}),
-    ...(progress.ambiguousDelivery
-      ? { ambiguousDelivery: progress.ambiguousDelivery }
-      : {}),
-  };
-}
-
-export function withAmbiguousOutboundProgress(
-  progress: OutboundEventProgress | undefined,
-  stage: AmbiguousOutboundStage,
-  index: number,
-  errorCode: string,
-  ambiguousPersistPending = true,
-): OutboundEventProgress | undefined {
-  if (!progress) return undefined;
-  const cleaned = clearInFlightOutboundProgress(progress);
-  return {
-    ...cleaned,
-    ambiguousDelivery: { stage, index, errorCode },
-    ...(ambiguousPersistPending ? { ambiguousPersistPending: true } : {}),
-  };
-}
-
-export function parseOutboundEventProgress(
-  raw: unknown,
-): OutboundEventProgress | undefined {
-  if (!isRecord(raw)) return undefined;
-  const roomId = typeof raw.roomId === "string" ? raw.roomId.trim() : "";
-  const roomSeq = typeof raw.roomSeq === "number" ? raw.roomSeq : 0;
-  const sentChunks = typeof raw.sentChunks === "number" ? raw.sentChunks : 0;
-  const cardSent = raw.cardSent === true;
-  const cardPersisted = raw.cardPersisted === true;
-  const cardPromptedAtMs =
-    typeof raw.cardPromptedAtMs === "number" &&
-    Number.isFinite(raw.cardPromptedAtMs) &&
-    raw.cardPromptedAtMs > 0
-      ? raw.cardPromptedAtMs
-      : undefined;
-  const cardStatePatch = isRecord(raw.cardStatePatch)
-    ? raw.cardStatePatch
-    : undefined;
-  const sentHtmlAttachments =
-    typeof raw.sentHtmlAttachments === "number" ? raw.sentHtmlAttachments : 0;
-  const sentDocuments =
-    typeof raw.sentDocuments === "number" ? raw.sentDocuments : 0;
-  const inFlightIntent = parseOutboundInFlightIntent(raw.inFlightIntent);
-  const ambiguousDelivery = parseAmbiguousOutboundStep(raw.ambiguousDelivery);
-  if (
-    !roomId ||
-    !Number.isSafeInteger(roomSeq) ||
-    roomSeq < 1 ||
-    !Number.isInteger(sentChunks) ||
-    sentChunks < 0 ||
-    !Number.isInteger(sentHtmlAttachments) ||
-    sentHtmlAttachments < 0 ||
-    !Number.isInteger(sentDocuments) ||
-    sentDocuments < 0
-  ) {
-    return undefined;
-  }
-  return {
-    roomId,
-    roomSeq,
-    sentChunks,
-    cardSent,
-    cardPersisted,
-    ...(cardPromptedAtMs !== undefined ? { cardPromptedAtMs } : {}),
-    ...(cardStatePatch ? { cardStatePatch } : {}),
-    sentHtmlAttachments,
-    sentDocuments,
-    ...(inFlightIntent ? { inFlightIntent } : {}),
-    ...(ambiguousDelivery ? { ambiguousDelivery } : {}),
-  };
-}
 
 export interface OutboundRunnerState {
   readonly bindingId: string;
@@ -861,13 +625,6 @@ export function stripActiveCardRef(
   return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
-export function extractActiveCardRef(
-  patch: Record<string, unknown> | undefined,
-): Record<string, unknown> | undefined {
-  if (!patch || !isRecord(patch.active_card_ref)) return undefined;
-  return patch.active_card_ref;
-}
-
 export function cardRefMatchesPendingCard(
   rawRef: Record<string, unknown> | undefined,
   card: PendingCardState | undefined,
@@ -1113,6 +870,67 @@ function makeBeforeAttemptCheck(
     verifyBeforePhysicalAttempt(runner, auth, callSignal);
 }
 
+async function executeOutboundSendWithRetry(
+  runner: OutboundRunnerState,
+  sendOnce: () => Promise<SendOutcome>,
+  options: {
+    readonly auth?: OutboundSendAuth | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook | undefined;
+    readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook | undefined;
+  },
+): Promise<SendOutcome> {
+  const { auth, signal, beforePhysicalSend, disarmPhysicalSend } = options;
+  const forbidUncertainRetry = Boolean(
+    runner.adapter.capabilities.persistInFlightIntentBeforeSend,
+  );
+  const adapterHandlesPhysicalBarrier = Boolean(
+    runner.adapter.capabilities.invokesBeforePhysicalSend,
+  );
+  let allPriorAttemptsConfirmedNotSent = true;
+  let last: SendOutcome | undefined;
+  for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
+    if (!(await verifyBeforePhysicalAttempt(runner, auth, signal))) {
+      return abortedSendOutcome(allPriorAttemptsConfirmedNotSent);
+    }
+    if (beforePhysicalSend && !adapterHandlesPhysicalBarrier) {
+      if (runner.adapter.canSend) {
+        const preflight = runner.adapter.canSend();
+        if (!preflight.ok) {
+          return { ...preflight, retryable: false, confirmedNotSent: true };
+        }
+      }
+      if (!(await beforePhysicalSend(signal))) {
+        return abortedSendOutcome(allPriorAttemptsConfirmedNotSent);
+      }
+    }
+    last = await sendOnce();
+    if (
+      last.ok ||
+      !last.retryable ||
+      isAmbiguousDeliveryOutcome(last) ||
+      (forbidUncertainRetry && last.confirmedNotSent !== true)
+    ) {
+      return last;
+    }
+    if (last.confirmedNotSent !== true) {
+      allPriorAttemptsConfirmedNotSent = false;
+    }
+    if (
+      attempt + 1 < MAX_SEND_ATTEMPTS &&
+      last.confirmedNotSent === true &&
+      disarmPhysicalSend &&
+      !adapterHandlesPhysicalBarrier
+    ) {
+      const disarmed = await disarmPhysicalSend(signal).catch(() => false);
+      if (!disarmed) {
+        return last;
+      }
+    }
+  }
+  return last ?? abortedSendOutcome(allPriorAttemptsConfirmedNotSent);
+}
+
 export async function sendTextWithRetry(
   runner: OutboundRunnerState,
   text: string,
@@ -1132,52 +950,16 @@ export async function sendTextWithRetry(
     ...(beforePhysicalSend ? { beforePhysicalSend } : {}),
     ...(disarmPhysicalSend ? { disarmPhysicalSend } : {}),
   };
-  const forbidUncertainRetry = Boolean(
-    runner.adapter.capabilities.persistInFlightIntentBeforeSend,
+  return executeOutboundSendWithRetry(
+    runner,
+    () => runner.adapter.sendText(payload),
+    {
+      auth,
+      signal: runner.signal,
+      beforePhysicalSend,
+      disarmPhysicalSend,
+    },
   );
-  let last: SendOutcome | undefined;
-  for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
-    if (!(await verifyBeforePhysicalAttempt(runner, auth))) {
-      return abortedSendOutcome(attempt === 0);
-    }
-    if (
-      beforePhysicalSend &&
-      !runner.adapter.capabilities.invokesBeforePhysicalSend
-    ) {
-      if (runner.adapter.canSend) {
-        const preflight = runner.adapter.canSend();
-        if (!preflight.ok) {
-          return { ...preflight, retryable: false, confirmedNotSent: true };
-        }
-      }
-      if (!(await beforePhysicalSend(runner.signal))) {
-        return abortedSendOutcome(attempt === 0);
-      }
-    }
-    last = await runner.adapter.sendText(payload);
-    if (
-      last.ok ||
-      !last.retryable ||
-      isAmbiguousDeliveryOutcome(last) ||
-      (forbidUncertainRetry && last.confirmedNotSent !== true)
-    ) {
-      return last;
-    }
-    if (
-      attempt + 1 < MAX_SEND_ATTEMPTS &&
-      last.confirmedNotSent === true &&
-      disarmPhysicalSend &&
-      !runner.adapter.capabilities.invokesBeforePhysicalSend
-    ) {
-      const disarmed = await disarmPhysicalSend(runner.signal).catch(
-        () => false,
-      );
-      if (!disarmed) {
-        return last;
-      }
-    }
-  }
-  return last ?? abortedSendOutcome();
 }
 
 export async function sendCardWithRetry(
@@ -1219,58 +1001,24 @@ export async function sendCardWithRetry(
       ? { disarmPhysicalSend: effectiveDisarmPhysicalSend }
       : {}),
   };
-  const forbidUncertainRetry = Boolean(
-    runner.adapter.capabilities.persistInFlightIntentBeforeSend,
+  return executeOutboundSendWithRetry(
+    runner,
+    () => runner.adapter.sendCard!(payload),
+    {
+      auth,
+      signal: payload.signal,
+      beforePhysicalSend: effectiveBeforePhysicalSend,
+      disarmPhysicalSend: effectiveDisarmPhysicalSend,
+    },
   );
-  let last: SendOutcome | undefined;
-  for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
-    if (!(await verifyBeforePhysicalAttempt(runner, auth, payload.signal))) {
-      return abortedSendOutcome(attempt === 0);
-    }
-    if (
-      effectiveBeforePhysicalSend &&
-      !runner.adapter.capabilities.invokesBeforePhysicalSend
-    ) {
-      if (runner.adapter.canSend) {
-        const preflight = runner.adapter.canSend();
-        if (!preflight.ok) {
-          return { ...preflight, retryable: false, confirmedNotSent: true };
-        }
-      }
-      if (!(await effectiveBeforePhysicalSend(payload.signal))) {
-        return abortedSendOutcome(attempt === 0);
-      }
-    }
-    last = await runner.adapter.sendCard(payload);
-    if (
-      last.ok ||
-      !last.retryable ||
-      isAmbiguousDeliveryOutcome(last) ||
-      (forbidUncertainRetry && last.confirmedNotSent !== true)
-    ) {
-      return last;
-    }
-    if (
-      attempt + 1 < MAX_SEND_ATTEMPTS &&
-      last.confirmedNotSent === true &&
-      effectiveDisarmPhysicalSend &&
-      !runner.adapter.capabilities.invokesBeforePhysicalSend
-    ) {
-      const disarmed = await effectiveDisarmPhysicalSend(payload.signal).catch(
-        () => false,
-      );
-      if (!disarmed) {
-        return last;
-      }
-    }
-  }
-  return last ?? abortedSendOutcome();
 }
 
 export async function sendMediaWithRetry(
   runner: OutboundRunnerState,
   media: OutboundChannelMedia,
   auth?: OutboundSendAuth,
+  beforePhysicalSend?: OutboundBeforePhysicalSendHook,
+  disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
 ): Promise<SendOutcome> {
   if (!runner.adapter.sendMedia) {
     return {
@@ -1279,6 +1027,10 @@ export async function sendMediaWithRetry(
       errorCode: "MEDIA_UNSUPPORTED",
     };
   }
+  const effectiveBeforePhysicalSend =
+    beforePhysicalSend ?? media.beforePhysicalSend;
+  const effectiveDisarmPhysicalSend =
+    disarmPhysicalSend ?? media.disarmPhysicalSend;
   const beforeAttempt =
     media.beforeAttempt ?? makeBeforeAttemptCheck(runner, auth);
   const payload: OutboundChannelMedia = {
@@ -1289,26 +1041,23 @@ export async function sendMediaWithRetry(
         ? { signal: runner.signal }
         : {}),
     beforeAttempt,
+    ...(effectiveBeforePhysicalSend
+      ? { beforePhysicalSend: effectiveBeforePhysicalSend }
+      : {}),
+    ...(effectiveDisarmPhysicalSend
+      ? { disarmPhysicalSend: effectiveDisarmPhysicalSend }
+      : {}),
   };
-  const forbidUncertainRetry = Boolean(
-    runner.adapter.capabilities.persistInFlightIntentBeforeSend,
+  return executeOutboundSendWithRetry(
+    runner,
+    () => runner.adapter.sendMedia!(payload),
+    {
+      auth,
+      signal: payload.signal,
+      beforePhysicalSend: effectiveBeforePhysicalSend,
+      disarmPhysicalSend: effectiveDisarmPhysicalSend,
+    },
   );
-  let last: SendOutcome | undefined;
-  for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
-    if (!(await verifyBeforePhysicalAttempt(runner, auth, payload.signal))) {
-      return abortedSendOutcome(attempt === 0);
-    }
-    last = await runner.adapter.sendMedia(payload);
-    if (
-      last.ok ||
-      !last.retryable ||
-      isAmbiguousDeliveryOutcome(last) ||
-      (forbidUncertainRetry && last.confirmedNotSent !== true)
-    ) {
-      return last;
-    }
-  }
-  return last ?? abortedSendOutcome();
 }
 
 export async function deliverDocument(
@@ -1320,10 +1069,11 @@ export async function deliverDocument(
   fallbackMediaType: string | undefined,
   roomSeq: number,
   teamHubMessageId: string | undefined,
-  beforeMediaSend?: () => Promise<boolean>,
+  beforePhysicalSend?: OutboundBeforePhysicalSendHook,
+  disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
 ): Promise<DocumentDeliveryResult> {
   if (!(await verifyRunnerAuthorized(runner, ctx, eventRoomId))) {
-    return { delivered: false, aborted: true };
+    return { delivered: false, aborted: true, confirmedNotSent: true };
   }
   if (!ctx.teamHub.downloadDocument || !runner.adapter.sendMedia) {
     return { delivered: false };
@@ -1335,7 +1085,7 @@ export async function deliverDocument(
     runner.signal,
   );
   if (!(await verifyRunnerAuthorized(runner, ctx, eventRoomId))) {
-    return { delivered: false, aborted: true };
+    return { delivered: false, aborted: true, confirmedNotSent: true };
   }
   if (!downloaded) {
     ctx.logger.log("warn", "channels.outbound_document_download_failed", {
@@ -1355,10 +1105,6 @@ export async function deliverDocument(
   );
   const mediaType = rawMediaType || (markdown ? "text/markdown" : undefined);
 
-  if (beforeMediaSend && !(await beforeMediaSend())) {
-    return { delivered: false, aborted: true };
-  }
-
   const outcome = await sendMediaWithRetry(
     runner,
     {
@@ -1370,6 +1116,8 @@ export async function deliverDocument(
       ...(runner.signal ? { signal: runner.signal } : {}),
     },
     { ctx, eventRoomId },
+    beforePhysicalSend,
+    disarmPhysicalSend,
   );
   if (!isRunnerActive(runner, eventRoomId)) {
     return { delivered: false, aborted: true };
@@ -1459,6 +1207,63 @@ export async function advanceEmptyOutboundEvent(
     runner.adapter.syncPendingCard?.(undefined);
   }
   return true;
+}
+
+export function buildAdapterStatusReport(
+  update: AdapterStatusUpdate,
+): InternalIMChannelStatusReport {
+  if (update.preserveRuntimeStatus) {
+    return {
+      ...(update.adapterStatePatch
+        ? { adapter_state_patch: update.adapterStatePatch }
+        : {}),
+    };
+  }
+  return {
+    runtime_status: update.runtimeStatus,
+    ...(update.errorCode === null
+      ? { clear_error_code: true }
+      : update.errorCode !== undefined
+        ? { runtime_error_code: update.errorCode }
+        : {}),
+    ...(update.cooldownUntil === null
+      ? { clear_cooldown: true }
+      : update.cooldownUntil !== undefined
+        ? { cooldown_until: update.cooldownUntil }
+        : {}),
+    ...(update.conditionalRuntimeClear
+      ? { conditional_runtime_clear: true }
+      : {}),
+    ...(update.expectedRuntimeStatus
+      ? { expected_runtime_status: update.expectedRuntimeStatus }
+      : {}),
+    ...(update.expectedRuntimeErrorCode !== undefined
+      ? { expected_runtime_error_code: update.expectedRuntimeErrorCode }
+      : {}),
+    ...(update.expectedCooldownUntil
+      ? { expected_cooldown_until: update.expectedCooldownUntil }
+      : {}),
+    ...(update.expectedCooldownAbsent
+      ? { expected_cooldown_absent: true }
+      : {}),
+    ...(update.adapterStatePatch
+      ? { adapter_state_patch: update.adapterStatePatch }
+      : {}),
+  };
+}
+
+export function rememberBoundedSetEntry(
+  set: Set<string>,
+  entry: string,
+  maxEntries: number,
+): void {
+  set.delete(entry);
+  set.add(entry);
+  while (set.size > maxEntries) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
 }
 
 export async function reconcileConcurrentPendingCardChange(

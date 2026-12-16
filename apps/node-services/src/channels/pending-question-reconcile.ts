@@ -8,6 +8,7 @@ import {
   extractActiveCardRef,
   isRunnerActive,
   parseOutboundEventProgress,
+  pruneSupersededSameRoomOutboundProgress,
   type OutboundEventProgress,
   type OutboundRunnerState,
 } from "./outbound-delivery-helpers.js";
@@ -564,6 +565,15 @@ export async function reconcileQuestionCommitDiscrepancy(
       runner.pendingCard && runner.pendingCard.decisionId !== wal.decisionId,
     );
     if (!localMovedToOtherCard) {
+      pruneSupersededSameRoomOutboundProgress(runner, {
+        roomId: effectiveWalRoomId,
+        coveredSeq: Math.max(
+          runner.outboundSeq,
+          binding.outbound_room_seq ?? 0,
+        ),
+        nextCard: dbCommittedQuestionCard,
+        dbProgress,
+      });
       runner.initialActiveCardRef = dbActiveCardRef;
       runner.adapter.syncAdapterCardState?.(binding.adapter_state);
       runner.pendingCard = dbCommittedQuestionCard;
@@ -593,9 +603,28 @@ export async function reconcileQuestionCommitDiscrepancy(
       (dbWal && dbWal.decisionId !== wal.decisionId)),
   );
   if (dbSwitchedToOtherCard) {
-    // Clear Card A's proven-superseded local WAL and transition BEFORE checking
-    // whether dbPendingCard is superseded so stale local walA cannot block
-    // syncing to DB's authoritative Card B.
+    const dbCardOrigin = readPendingCardOriginMeta(dbPendingCard);
+    const coveredSeq = Math.max(
+      runner.outboundSeq,
+      typeof binding.outbound_room_seq === "number"
+        ? binding.outbound_room_seq
+        : 0,
+      dbCardOrigin.roomSeq !== undefined &&
+        (!dbCardOrigin.roomId ||
+          !effectiveWalRoomId ||
+          dbCardOrigin.roomId === effectiveWalRoomId)
+        ? dbCardOrigin.roomSeq
+        : 0,
+      dbWal?.roomSeq !== undefined &&
+        (!dbWal.roomId ||
+          !effectiveWalRoomId ||
+          dbWal.roomId === effectiveWalRoomId)
+        ? dbWal.roomSeq
+        : 0,
+    );
+    // Clear Card A's proven-superseded local WAL, transition, cardSent progress,
+    // and armed key BEFORE checking whether dbPendingCard is superseded so
+    // stale local A state can never block syncing DB's authoritative Card B.
     runner.pendingQuestionDelivery =
       dbWal &&
       dbWal.decisionId !== wal.decisionId &&
@@ -604,12 +633,25 @@ export async function reconcileQuestionCommitDiscrepancy(
         : undefined;
     if (dbTransition && (!walRoomId || dbTransition.roomId === walRoomId)) {
       runner.pendingCardTransition = dbTransition;
-    } else if (runner.pendingCardTransition?.decisionId === wal.decisionId) {
+    } else if (
+      runner.pendingCardTransition &&
+      (runner.pendingCardTransition.decisionId === wal.decisionId ||
+        ((!effectiveWalRoomId ||
+          runner.pendingCardTransition.roomId === effectiveWalRoomId) &&
+          runner.pendingCardTransition.roomSeq <= coveredSeq &&
+          runner.pendingCardTransition.decisionId !==
+            dbPendingCard?.decisionId))
+    ) {
       runner.pendingCardTransition = undefined;
     }
-    if (dbProgress && (!walRoomId || dbProgress.roomId === walRoomId)) {
-      runner.outboundProgress = dbProgress;
-    }
+    pruneSupersededSameRoomOutboundProgress(runner, {
+      roomId: effectiveWalRoomId,
+      coveredSeq,
+      supersededDecisionId: wal.decisionId,
+      supersededRoomSeq: wal.roomSeq,
+      nextCard: dbPendingCard,
+      dbProgress,
+    });
     if (dbPendingCard && !isPendingCardSuperseded(runner, dbPendingCard)) {
       runner.initialActiveCardRef = dbActiveCardRef;
       runner.adapter.syncAdapterCardState?.(binding.adapter_state);
@@ -652,6 +694,13 @@ export async function reconcileQuestionCommitDiscrepancy(
     } else if (runner.pendingCardTransition?.decisionId === wal.decisionId) {
       runner.pendingCardTransition = undefined;
     }
+    pruneSupersededSameRoomOutboundProgress(runner, {
+      roomId: effectiveWalRoomId,
+      coveredSeq: Math.max(runner.outboundSeq, binding.outbound_room_seq ?? 0),
+      supersededDecisionId: wal.decisionId,
+      supersededRoomSeq: wal.roomSeq,
+      dbProgress,
+    });
     return "closed";
   }
 

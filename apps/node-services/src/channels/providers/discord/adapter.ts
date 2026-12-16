@@ -680,7 +680,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         signal,
         beforeAttempt,
         message.beforePhysicalSend,
-        message.disarmPhysicalSend,
+        i === 0 ? message.disarmPhysicalSend : undefined,
       );
       if (!outcome.ok) {
         return i > 0 ? { ...outcome, confirmedNotSent: false } : outcome;
@@ -736,7 +736,7 @@ export class DiscordBotAdapter implements ChannelAdapter {
         signal,
         beforeAttempt,
         card.beforePhysicalSend,
-        card.disarmPhysicalSend,
+        i === 0 ? card.disarmPhysicalSend : undefined,
       );
       if (!outcome.ok) {
         if (i > 0) this.#cards.recordSentChunkProgress(card.state, i);
@@ -792,6 +792,9 @@ export class DiscordBotAdapter implements ChannelAdapter {
         ...(signal ? { abortSignal: signal } : {}),
         fetchImpl: this.#fetchImpl,
         ...(beforeAttempt ? { beforeAttempt } : {}),
+        ...(media.beforePhysicalSend
+          ? { beforePhysicalSend: media.beforePhysicalSend }
+          : {}),
       });
       const sentMessageId = typeof sent?.id === "string" ? sent.id.trim() : "";
       if (!sentMessageId) {

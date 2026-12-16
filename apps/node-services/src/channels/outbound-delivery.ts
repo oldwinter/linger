@@ -41,15 +41,14 @@ import {
   type AmbiguousOutboundStage,
   type OutboundDeliveryContext,
   type OutboundEventProgress,
-  type OutboundInFlightIntent,
   type OutboundRunnerState,
   type OutboundSendAuth,
   type OutboundSendFailure,
 } from "./outbound-delivery-helpers.js";
 import {
   clearAbortedOutboundIntent,
+  createOutboundDeliveryStepWal,
   handlePausedAmbiguousOutbound,
-  persistOutboundInFlightIntent,
   settleClosedOutboundDecisionCard,
   skipPermanentlyRejectedOutboundEvent,
   suspendUncertainOutboundQuestionWal,
@@ -233,21 +232,26 @@ export async function deliverChannelEvent(
   const deferredWatermark = Boolean(caps.commitWatermarkAfterDelivery);
   let progress: OutboundEventProgress | undefined;
   if (deferredWatermark) {
-    progress =
+    const reuseExistingProgress = Boolean(
       runner.outboundProgress &&
       runner.outboundProgress.roomId === eventRoomId &&
-      runner.outboundProgress.roomSeq === event.room_seq
-        ? runner.outboundProgress
-        : {
-            roomId: eventRoomId,
-            roomSeq: event.room_seq,
-            sentChunks: 0,
-            cardSent: false,
-            cardPersisted: false,
-            sentHtmlAttachments: 0,
-            sentDocuments: 0,
-          };
+      runner.outboundProgress.roomSeq === event.room_seq,
+    );
+    progress = reuseExistingProgress
+      ? runner.outboundProgress
+      : {
+          roomId: eventRoomId,
+          roomSeq: event.room_seq,
+          sentChunks: 0,
+          cardSent: false,
+          cardPersisted: false,
+          sentHtmlAttachments: 0,
+          sentDocuments: 0,
+        };
     runner.outboundProgress = progress;
+    if (!reuseExistingProgress) {
+      runner.armedCardProgressKey = undefined;
+    }
   }
 
   // Before sending or replaying a decision card (even if outbound_progress has
@@ -555,7 +559,7 @@ export async function deliverChannelEvent(
           ...(event.message_id ? { messageId: event.message_id } : {}),
         }
       : undefined;
-  let transitionPersisted =
+  const initialTransitionPersisted =
     !expectedTransition ||
     cardPreviouslySent ||
     isSamePendingCardTransition(
@@ -565,60 +569,24 @@ export async function deliverChannelEvent(
   const persistInFlightIntent = Boolean(
     deferredWatermark && caps.persistInFlightIntentBeforeSend,
   );
-  const persistIntentBeforeSend = async (
-    stage: AmbiguousOutboundStage,
-    index: number,
-    includePendingTransition = false,
-  ): Promise<boolean> => {
-    if (!deferredWatermark || !progress) return true;
-    let pendingTransition: PendingCardTransition | undefined;
-    if (
-      includePendingTransition &&
-      !transitionPersisted &&
-      expectedTransition
-    ) {
-      if (
-        runner.pendingCardTransition &&
-        runner.pendingCardTransition.roomId === eventRoomId &&
-        runner.pendingCardTransition.roomSeq > event.room_seq
-      ) {
-        transitionPersisted = true;
-      } else {
-        pendingTransition = expectedTransition;
-      }
-    }
-    if (!persistInFlightIntent && !pendingTransition) {
-      return true;
-    }
-    const intent: OutboundInFlightIntent | undefined = persistInFlightIntent
-      ? {
-          stage,
-          index,
-          ...(event.message_id ? { messageId: event.message_id } : {}),
-          roomId: eventRoomId,
-          roomSeq: event.room_seq,
-          ...(runner.outboundRoomEpoch !== undefined
-            ? { roomEpoch: runner.outboundRoomEpoch }
-            : {}),
-        }
-      : undefined;
-    const updated = await persistOutboundInFlightIntent(
+  const { makeStepBarrier, checkpointCompletedStep } =
+    createOutboundDeliveryStepWal({
       runner,
       ctx,
       eventRoomId,
-      progress,
-      intent,
-      adapterStatePatch,
-      roomCas(),
-      pendingTransition,
-    );
-    if (!updated) return false;
-    progress = updated;
-    if (pendingTransition) {
-      transitionPersisted = true;
-    }
-    return true;
-  };
+      roomSeq: event.room_seq,
+      messageId: event.message_id,
+      deferredWatermark,
+      persistInFlightIntent,
+      expectedTransition,
+      initialTransitionPersisted,
+      getProgress: () => progress,
+      setProgress: (next) => {
+        progress = next;
+      },
+      getAdapterStatePatch: () => adapterStatePatch,
+      roomCas,
+    });
 
   const sendAuth: OutboundSendAuth = { ctx, eventRoomId };
   const rateLimitSnapshot = captureOutboundRateLimitSnapshot(runner);
@@ -639,15 +607,15 @@ export async function deliverChannelEvent(
       const includeCardTransition = Boolean(
         nextPendingCard && (i >= firstCardChunkIndex || i === startChunk),
       );
-      if (!(await persistIntentBeforeSend("chunk", i, includeCardTransition))) {
-        return false;
-      }
+      const chunkBarrier = makeStepBarrier("chunk", i, includeCardTransition);
       const outcome = await sendTextWithRetry(
         runner,
         chunks[i]!,
         event.room_seq,
         event.message_id,
         sendAuth,
+        chunkBarrier.beforePhysicalSend,
+        chunkBarrier.disarmPhysicalSend,
       );
       if (!outcome.ok) {
         if (isAbortedSendOutcome(outcome)) {
@@ -678,6 +646,15 @@ export async function deliverChannelEvent(
           sentChunks: i + 1,
         });
         runner.outboundProgress = progress;
+        const hasMoreStepsAfterChunk =
+          i + 1 < chunks.length ||
+          Boolean(
+            interactiveCardPrompt && nextPendingCard && !progress.cardSent,
+          ) ||
+          hasTrailingMedia;
+        if (!(await checkpointCompletedStep(hasMoreStepsAfterChunk))) {
+          return false;
+        }
       }
     }
   }
@@ -708,9 +685,7 @@ export async function deliverChannelEvent(
     nextPendingCard &&
     !progress?.cardSent
   ) {
-    if (!(await persistIntentBeforeSend("card", 0, true))) {
-      return false;
-    }
+    const cardBarrier = makeStepBarrier("card", 0, true);
     const cardOutcome = await sendCardWithRetry(
       runner,
       {
@@ -720,6 +695,8 @@ export async function deliverChannelEvent(
         ...(event.message_id ? { teamHubMessageId: event.message_id } : {}),
       },
       sendAuth,
+      cardBarrier.beforePhysicalSend,
+      cardBarrier.disarmPhysicalSend,
     );
     if (!cardOutcome.ok) {
       if (isAbortedSendOutcome(cardOutcome)) {
@@ -1042,9 +1019,9 @@ export async function deliverChannelEvent(
   const startHtml = progress ? progress.sentHtmlAttachments : 0;
   for (let i = startHtml; i < htmlAttachments.length; i += 1) {
     const attachment = htmlAttachments[i]!;
-    if (!(await persistIntentBeforeSend("html_attachment", i))) {
-      return false;
-    }
+    const hasMoreAfterHtml =
+      i + 1 < htmlAttachments.length || documents.length > 0;
+    const htmlBarrier = makeStepBarrier("html_attachment", i);
     const outcome = await sendMediaWithRetry(
       runner,
       {
@@ -1055,6 +1032,8 @@ export async function deliverChannelEvent(
         ...(event.message_id ? { teamHubMessageId: event.message_id } : {}),
       },
       sendAuth,
+      htmlBarrier.beforePhysicalSend,
+      htmlBarrier.disarmPhysicalSend,
     );
     if (outcome.ok) {
       sentAnyOutbound = true;
@@ -1065,6 +1044,9 @@ export async function deliverChannelEvent(
           sentHtmlAttachments: i + 1,
         });
         runner.outboundProgress = progress;
+        if (!(await checkpointCompletedStep(hasMoreAfterHtml))) {
+          return false;
+        }
       }
       continue;
     }
@@ -1094,15 +1076,26 @@ export async function deliverChannelEvent(
         index: i,
       });
     }
-    if (!(await persistIntentBeforeSend("html_fallback", i))) {
-      return false;
+    if (progress?.inFlightIntent && isConfirmedNotSentOutcome(outcome)) {
+      progress = await clearAbortedOutboundIntent(
+        runner,
+        ctx,
+        eventRoomId,
+        progress,
+        true,
+        adapterStatePatch,
+        roomCas(),
+      );
     }
+    const htmlFallbackBarrier = makeStepBarrier("html_fallback", i);
     const fallback = await sendTextWithRetry(
       runner,
       `Open Linger to view HTML page: ${attachment.filename}`,
       event.room_seq,
       event.message_id,
       sendAuth,
+      htmlFallbackBarrier.beforePhysicalSend,
+      htmlFallbackBarrier.disarmPhysicalSend,
     );
     if (fallback.ok) {
       sentAnyOutbound = true;
@@ -1113,6 +1106,9 @@ export async function deliverChannelEvent(
           sentHtmlAttachments: i + 1,
         });
         runner.outboundProgress = progress;
+        if (!(await checkpointCompletedStep(hasMoreAfterHtml))) {
+          return false;
+        }
       }
     } else if (isAbortedSendOutcome(fallback)) {
       progress = await clearAbortedOutboundIntent(
@@ -1138,6 +1134,9 @@ export async function deliverChannelEvent(
           sentHtmlAttachments: i + 1,
         });
         runner.outboundProgress = progress;
+        if (!(await checkpointCompletedStep(hasMoreAfterHtml))) {
+          return false;
+        }
       }
     } else {
       return reportFailureAndPause(fallback, {
@@ -1150,6 +1149,8 @@ export async function deliverChannelEvent(
   const startDoc = progress ? progress.sentDocuments : 0;
   for (let i = startDoc; i < documents.length; i += 1) {
     const doc = documents[i]!;
+    const hasMoreAfterDoc = i + 1 < documents.length;
+    const docBarrier = makeStepBarrier("document", i);
     const delivery = await deliverDocument(
       runner,
       ctx,
@@ -1159,7 +1160,8 @@ export async function deliverChannelEvent(
       doc.media_type,
       event.room_seq,
       event.message_id,
-      () => persistIntentBeforeSend("document", i),
+      docBarrier.beforePhysicalSend,
+      docBarrier.disarmPhysicalSend,
     );
     mergeAdapterStatePatch(delivery.adapterStatePatch);
     if (delivery.aborted || !isRunnerActive(runner, eventRoomId)) {
@@ -1186,15 +1188,26 @@ export async function deliverChannelEvent(
       sentAnyOutbound = true;
     }
     if (!delivery.delivered) {
-      if (!(await persistIntentBeforeSend("document_fallback", i))) {
-        return false;
+      if (progress?.inFlightIntent) {
+        progress = await clearAbortedOutboundIntent(
+          runner,
+          ctx,
+          eventRoomId,
+          progress,
+          true,
+          adapterStatePatch,
+          roomCas(),
+        );
       }
+      const docFallbackBarrier = makeStepBarrier("document_fallback", i);
       const fallback = await sendTextWithRetry(
         runner,
         `Open Linger to view document: ${doc.filename}`,
         event.room_seq,
         event.message_id,
         sendAuth,
+        docFallbackBarrier.beforePhysicalSend,
+        docFallbackBarrier.disarmPhysicalSend,
       );
       if (fallback.ok) {
         sentAnyOutbound = true;
@@ -1231,6 +1244,9 @@ export async function deliverChannelEvent(
         sentDocuments: i + 1,
       });
       runner.outboundProgress = progress;
+      if (!(await checkpointCompletedStep(hasMoreAfterDoc))) {
+        return false;
+      }
     }
   }
 

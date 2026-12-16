@@ -265,10 +265,18 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	if b.RuntimeErrorCode.Valid {
 		curErrCode = b.RuntimeErrorCode.String
 	}
-	if arg.ExpectedRuntimeStatus.Valid && b.RuntimeStatus != arg.ExpectedRuntimeStatus.String {
+	if arg.ExpectedRuntimeStatus.Valid {
+		if b.RuntimeStatus != arg.ExpectedRuntimeStatus.String {
+			runtimeClearMatched = false
+		}
+	} else if b.RuntimeStatus == "cooldown" || b.RuntimeStatus == "error" || b.RuntimeStatus == "auth_expired" || b.RuntimeStatus == "conflict" {
 		runtimeClearMatched = false
 	}
-	if arg.ExpectedRuntimeErrorCode.Valid && curErrCode != arg.ExpectedRuntimeErrorCode.String {
+	expectedErrCode := ""
+	if arg.ExpectedRuntimeErrorCode.Valid {
+		expectedErrCode = arg.ExpectedRuntimeErrorCode.String
+	}
+	if curErrCode != expectedErrCode {
 		runtimeClearMatched = false
 	}
 	if arg.ExpectedCooldownAbsent {
