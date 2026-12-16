@@ -1,8 +1,4 @@
-import {
-  ArrowDown01Icon,
-  ArrowRight01Icon,
-  CommandLineIcon,
-} from "@hugeicons/core-free-icons";
+import { ArrowDown01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { type ReactNode, useId, useMemo, useRef, useState } from "react";
 
@@ -32,6 +28,8 @@ import { translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
+import { RoutinePrecheckField, validRoutinePrecheck } from "./routine-precheck";
+import { precheckMessages } from "./routine-precheck.messages";
 import { modeMessages } from "../interface-mode/mode.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import {
@@ -148,13 +146,19 @@ function countConfiguredAdvanced(
   },
 ): number {
   let count = 0;
-  if (draft.timezone && draft.timezone !== browserTimeZone()) count += 1;
+  if (
+    !options.isEventListener &&
+    draft.timezone &&
+    draft.timezone !== browserTimeZone()
+  )
+    count += 1;
   if (draft.modelOverride.trim()) count += 1;
   if (draft.reasoningEffortOverride) count += 1;
   if (draft.workItemId.trim()) count += 1;
   if (!options.isCreatingWatchPr) {
     if (!options.isEventListener && draft.precheckCommand.trim()) count += 1;
-    if (draft.missedRunGraceMinutes.trim()) count += 1;
+    if (!options.isEventListener && draft.missedRunGraceMinutes.trim())
+      count += 1;
     if (draft.runsInMode !== "room") count += 1;
     if (draft.resultsToMode !== "room") count += 1;
   }
@@ -398,9 +402,16 @@ export default function RoutineDialogContent({
         );
       }
 
-      const graceMinutes = parseOptionalGraceMinutes(
-        draft.missedRunGraceMinutes,
-      );
+      if (
+        !isEventListenerMode &&
+        trimmedPrecheck !== (routine?.precheck_command ?? "") &&
+        !validRoutinePrecheck(draft.precheckCommand)
+      ) {
+        throw new Error(t(precheckMessages.invalid));
+      }
+      const graceMinutes = isEventListenerMode
+        ? null
+        : parseOptionalGraceMinutes(draft.missedRunGraceMinutes);
       const orchestrationError = validateOrchestrationModes(
         draft.runsInMode,
         draft.resultsToMode,
@@ -432,7 +443,8 @@ export default function RoutineDialogContent({
             trimmedPrecheck !== (routine.precheck_command ?? "")
               ? { precheck_command: trimmedPrecheck || null }
               : {}),
-            ...(graceMinutes !== (routine.missed_run_grace_minutes ?? null)
+            ...(!isEventListenerMode &&
+            graceMinutes !== (routine.missed_run_grace_minutes ?? null)
               ? { missed_run_grace_minutes: graceMinutes }
               : {}),
             ...(draft.runsInMode !== initialRunsIn
@@ -525,9 +537,10 @@ export default function RoutineDialogContent({
           throw new Error(translate(m.instructionRequired));
         }
         const nextName = name.trim() || routineName(draft);
-        const nextCadence = cadenceChanged
-          ? cadenceFromDraft(draft)
-          : undefined;
+        const nextCadence =
+          !isEditingEventListener && cadenceChanged
+            ? cadenceFromDraft(draft)
+            : undefined;
         if (
           nextCadence &&
           nextCadence.kind === "once" &&
@@ -1181,61 +1194,62 @@ export default function RoutineDialogContent({
                 data-testid="routine-advanced-section"
                 id={advancedSectionId}
               >
-                {/* Timezone */}
-                <div className="flex flex-col gap-1.5 text-xs">
-                  <span className="font-medium text-foreground">
-                    {t(m.timezoneLabel)}
-                  </span>
-                  {customTimezoneMode ? (
-                    <div className="flex items-center gap-1.5">
-                      <input
+                {!isEventListenerMode ? (
+                  <div className="flex flex-col gap-1.5 text-xs">
+                    <span className="font-medium text-foreground">
+                      {t(m.timezoneLabel)}
+                    </span>
+                    {customTimezoneMode ? (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          aria-label={t(m.timezoneLabel)}
+                          className={`${SMALL_FIELD} h-8 flex-1 font-mono`}
+                          onChange={(event) => {
+                            setTimezoneEdited(true);
+                            update({ timezone: event.target.value });
+                          }}
+                          placeholder={t(m.timezoneCustomPlaceholder)}
+                          type="text"
+                          value={draft.timezone}
+                        />
+                        <Button
+                          onClick={() => setCustomTimezoneMode(false)}
+                          size="compact"
+                          tone="ghost"
+                          type="button"
+                        >
+                          {t(commonMessages.cancel)}
+                        </Button>
+                      </div>
+                    ) : (
+                      <Select
                         aria-label={t(m.timezoneLabel)}
-                        className={`${SMALL_FIELD} h-8 flex-1 font-mono`}
-                        onChange={(event) => {
+                        className="h-8 w-full text-xs font-normal"
+                        disabled={busy || isEditingRrule}
+                        onValueChange={(value) => {
+                          if (value === CUSTOM_TZ_OPTION) {
+                            setCustomTimezoneMode(true);
+                            return;
+                          }
                           setTimezoneEdited(true);
-                          update({ timezone: event.target.value });
+                          update({ timezone: value });
                         }}
-                        placeholder={t(m.timezoneCustomPlaceholder)}
-                        type="text"
-                        value={draft.timezone}
-                      />
-                      <Button
-                        onClick={() => setCustomTimezoneMode(false)}
-                        size="compact"
-                        tone="ghost"
-                        type="button"
+                        value={draft.timezone || browserTimeZone()}
                       >
-                        {t(commonMessages.cancel)}
-                      </Button>
-                    </div>
-                  ) : (
-                    <Select
-                      aria-label={t(m.timezoneLabel)}
-                      className="h-8 w-full text-xs font-normal"
-                      disabled={busy || isEditingRrule}
-                      onValueChange={(value) => {
-                        if (value === CUSTOM_TZ_OPTION) {
-                          setCustomTimezoneMode(true);
-                          return;
-                        }
-                        setTimezoneEdited(true);
-                        update({ timezone: value });
-                      }}
-                      value={draft.timezone || browserTimeZone()}
-                    >
-                      {timezoneOptions.map((tz) => (
-                        <SelectItem key={tz} value={tz}>
-                          {tz === browserTimeZone()
-                            ? t(m.timezoneLocal, { tz })
-                            : tz}
+                        {timezoneOptions.map((tz) => (
+                          <SelectItem key={tz} value={tz}>
+                            {tz === browserTimeZone()
+                              ? t(m.timezoneLocal, { tz })
+                              : tz}
+                          </SelectItem>
+                        ))}
+                        <SelectItem value={CUSTOM_TZ_OPTION}>
+                          {t(m.timezoneCustomPlaceholder)}
                         </SelectItem>
-                      ))}
-                      <SelectItem value={CUSTOM_TZ_OPTION}>
-                        {t(m.timezoneCustomPlaceholder)}
-                      </SelectItem>
-                    </Select>
-                  )}
-                </div>
+                      </Select>
+                    )}
+                  </div>
+                ) : null}
 
                 {/* Model override & Thinking effort */}
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -1292,74 +1306,57 @@ export default function RoutineDialogContent({
                   </p>
                 ) : (
                   <>
-                    {/* Precheck command */}
                     {!isEventListenerMode ? (
-                      <label className="flex flex-col gap-1 text-xs">
-                        <span className="inline-flex items-center gap-1 font-medium text-foreground">
-                          <Icon
-                            className="text-muted-foreground"
-                            icon={CommandLineIcon}
-                            size={12}
-                          />
-                          <span>{t(m.precheckCommandLabel)}</span>
-                        </span>
-                        <input
-                          className={`${SMALL_FIELD} h-8 w-full font-mono`}
-                          maxLength={1000}
-                          onChange={(event) =>
-                            update({ precheckCommand: event.target.value })
-                          }
-                          placeholder={t(m.precheckCommandPlaceholder)}
-                          type="text"
+                      <>
+                        <RoutinePrecheckField
+                          fieldClass={`${SMALL_FIELD} h-8 w-full font-mono`}
                           value={draft.precheckCommand}
-                        />
-                        <span className="text-[11px] font-normal leading-4 text-muted-foreground">
-                          {t(m.precheckSecurityHint)}
-                        </span>
-                      </label>
-                    ) : null}
-
-                    {/* Missed-run grace window */}
-                    <div className="flex flex-col gap-1.5 text-xs">
-                      <label
-                        className="font-medium text-foreground"
-                        htmlFor={`${formId}-grace`}
-                      >
-                        {t(m.missedRunGraceLabel)}
-                      </label>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <input
-                          className={`${SMALL_FIELD} h-8 w-36 tabular-nums`}
-                          id={`${formId}-grace`}
-                          max={10080}
-                          min={1}
-                          onChange={(event) =>
-                            update({
-                              missedRunGraceMinutes: event.target.value,
-                            })
+                          onChange={(precheckCommand) =>
+                            update({ precheckCommand })
                           }
-                          placeholder={t(m.missedRunGracePlaceholder)}
-                          type="number"
-                          value={draft.missedRunGraceMinutes}
                         />
-                        {GRACE_PRESETS.map(([presetValue, label]) => (
-                          <button
-                            aria-pressed={
-                              draft.missedRunGraceMinutes === presetValue
-                            }
-                            className="select-pill"
-                            key={presetValue || "none"}
-                            onClick={() =>
-                              update({ missedRunGraceMinutes: presetValue })
-                            }
-                            type="button"
+                        {/* Missed-run grace window */}
+                        <div className="flex flex-col gap-1.5 text-xs">
+                          <label
+                            className="font-medium text-foreground"
+                            htmlFor={`${formId}-grace`}
                           >
-                            {label || t(m.missedRunGraceNone)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
+                            {t(m.missedRunGraceLabel)}
+                          </label>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              className={`${SMALL_FIELD} h-8 w-36 tabular-nums`}
+                              id={`${formId}-grace`}
+                              max={10080}
+                              min={1}
+                              onChange={(event) =>
+                                update({
+                                  missedRunGraceMinutes: event.target.value,
+                                })
+                              }
+                              placeholder={t(m.missedRunGracePlaceholder)}
+                              type="number"
+                              value={draft.missedRunGraceMinutes}
+                            />
+                            {GRACE_PRESETS.map(([presetValue, label]) => (
+                              <button
+                                aria-pressed={
+                                  draft.missedRunGraceMinutes === presetValue
+                                }
+                                className="select-pill"
+                                key={presetValue || "none"}
+                                onClick={() =>
+                                  update({ missedRunGraceMinutes: presetValue })
+                                }
+                                type="button"
+                              >
+                                {label || t(m.missedRunGraceNone)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </>
+                    ) : null}
                     {/* Orchestration modes: runs_in_mode + results_to_mode */}
                     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                       <div className="flex flex-col gap-1 text-xs">

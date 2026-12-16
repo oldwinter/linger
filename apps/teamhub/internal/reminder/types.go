@@ -141,10 +141,11 @@ type Cadence struct {
 
 // PrecheckResult reports the outcome of running a Routine's precheck command.
 type PrecheckResult struct {
-	Passed   bool
-	ExitCode int
-	Detail   string
-	Output   string
+	RejectedByPolicy bool
+	Passed           bool
+	ExitCode         int
+	Detail           string
+	Output           string
 }
 
 // PrecheckRunner runs a Routine's optional precheck command before waking an

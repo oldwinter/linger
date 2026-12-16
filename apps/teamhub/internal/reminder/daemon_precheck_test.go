@@ -141,7 +141,7 @@ func TestDaemonPrecheckRunnerNonZeroAndPolicyRejectionSkipRun(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if res.Passed || !strings.Contains(res.Detail, tc.wantDetail) {
+			if res.Passed || res.RejectedByPolicy != tc.resp.RejectedByPolicy || !strings.Contains(res.Detail, tc.wantDetail) {
 				t.Fatalf("got %+v, want Passed=false with detail containing %q", res, tc.wantDetail)
 			}
 		})

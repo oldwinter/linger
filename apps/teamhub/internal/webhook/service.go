@@ -1276,7 +1276,7 @@ func (s *Service) recordDelivery(
 		Adapter:          string(ep.Adapter),
 		EventType:        truncateString(sanitizeWebhookString(eventType), 200),
 		SubjectKey:       truncateString(sanitizeWebhookString(subjectKey), 512),
-		DedupeKey:        truncateString(sanitizeWebhookString(dedupeKey), 256),
+		DedupeKey:        dedupeKey,
 		Status:           status,
 		HttpStatus:       int32(httpStatus),
 		PayloadSummary:   encoded,

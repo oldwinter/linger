@@ -326,12 +326,7 @@ describe("evolution/guards Guard 50 & Guard 51 live repository checks", () => {
     const res =
       checkProtectedRoutinesEventUpgradeAndHerdrNullBoundary(REPO_ROOT);
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.deepEqual(
-      res.measured.observedGaps,
-      GUARD51_ALL_GAPS.filter(
-        (gap) => gap !== "herdr-web:terminals-null-element-filter",
-      ),
-    );
+    assert.deepEqual(res.measured.observedGaps, []);
     assert.deepEqual(res.ratchetDownCandidates, []);
   });
 

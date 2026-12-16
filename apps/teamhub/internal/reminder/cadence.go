@@ -78,15 +78,176 @@ func normalizeModelOverride(value *string) (*string, error) {
 	return &trimmed, nil
 }
 
-func normalizePrecheckCommand(value *string) (*string, error) {
+// The optional shell runner also processes pre-existing server-side commands.
+func normalizeStoredPrecheckCommand(value *string) (*string, error) {
 	if value == nil {
 		return nil, nil
 	}
 	trimmed := strings.TrimSpace(*value)
-	if trimmed == "" || utf8.RuneCountInString(trimmed) > 1000 || strings.ContainsAny(trimmed, "\r\n\x00") {
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > 1000 || hasInvalidRoutineText(*value) || strings.ContainsAny(*value, "\r\n") {
 		return nil, ErrPrecheckInvalid
 	}
 	return &trimmed, nil
+}
+
+func normalizePrecheckCommand(value *string) (*string, error) {
+	trimmed, err := normalizeStoredPrecheckCommand(value)
+	if err != nil || trimmed == nil {
+		return nil, err
+	}
+	if len(*trimmed) > 1000 || strings.ContainsAny(*trimmed, "\u2018\u2019\u201c\u201d") {
+		return nil, ErrPrecheckInvalid
+	}
+	if err := validatePrecheckPolicy(*trimmed); err != nil {
+		return nil, err
+	}
+	return trimmed, nil
+}
+
+// Mirror the daemon's shell-free syntax before storing a precheck. Workspace
+// path resolution and executable-specific flag checks stay on the Computer.
+func validatePrecheckPolicy(raw string) error {
+	if strings.Contains(raw, "$(") || strings.ContainsRune(raw, '`') {
+		return ErrPrecheckInvalid
+	}
+	var args []string
+	clauses := 0
+	for len(raw) > 0 {
+		raw = strings.TrimLeft(raw, " \t")
+		if raw == "" {
+			break
+		}
+		switch raw[0] {
+		case ';', '&', '|':
+			if !readOnlyPrecheckClause(args) {
+				return ErrPrecheckInvalid
+			}
+			clauses++
+			if clauses >= 16 {
+				return ErrPrecheckInvalid
+			}
+			args = nil
+			if raw[0] == ';' {
+				raw = raw[1:]
+			} else if strings.HasPrefix(raw, "&&") || strings.HasPrefix(raw, "||") {
+				raw = raw[2:]
+			} else {
+				return ErrPrecheckInvalid
+			}
+			continue
+		}
+		var word strings.Builder
+		redirect := ""
+		for _, op := range []string{"2>&1", "2>/dev/null"} {
+			if strings.HasPrefix(raw, op) && (len(raw) == len(op) || strings.ContainsRune(" \t;|&", rune(raw[len(op)]))) {
+				redirect = op
+				break
+			}
+		}
+		if redirect != "" {
+			word.WriteString(redirect)
+			raw = raw[len(redirect):]
+		} else {
+			for len(raw) > 0 && !strings.ContainsRune(" \t;|&", rune(raw[0])) {
+				ch := raw[0]
+				raw = raw[1:]
+				switch ch {
+				case '\'':
+					literal, rest, ok := strings.Cut(raw, "'")
+					if !ok {
+						return ErrPrecheckInvalid
+					}
+					word.WriteString(literal)
+					raw = rest
+				case '"', '<', '>', '$', '(', ')', '{', '}', '\\', '*', '?', '#':
+					return ErrPrecheckInvalid
+				case '[', ']', '!':
+					if word.Len() != 0 {
+						return ErrPrecheckInvalid
+					}
+					word.WriteByte(ch)
+					if ch == '!' && strings.HasPrefix(raw, "=") {
+						word.WriteByte('=')
+						raw = raw[1:]
+					}
+					if len(raw) > 0 && !strings.ContainsRune(" \t;|&", rune(raw[0])) {
+						return ErrPrecheckInvalid
+					}
+				case '~':
+					if word.Len() == 0 || strings.HasSuffix(word.String(), "=") {
+						return ErrPrecheckInvalid
+					}
+					word.WriteByte(ch)
+				default:
+					if ch < 32 || ch == 127 {
+						return ErrPrecheckInvalid
+					}
+					word.WriteByte(ch)
+				}
+			}
+		}
+		args = append(args, word.String())
+	}
+	if !readOnlyPrecheckClause(args) {
+		return ErrPrecheckInvalid
+	}
+	return nil
+}
+
+func readOnlyPrecheckClause(argv []string) bool {
+	if len(argv) == 0 {
+		return false
+	}
+	program, args := argv[0], argv[1:]
+	if len(args) > 0 && (args[len(args)-1] == "2>&1" || args[len(args)-1] == "2>/dev/null") {
+		args = args[:len(args)-1]
+	}
+	for _, arg := range args {
+		if arg == "2>&1" || arg == "2>/dev/null" {
+			return false
+		}
+	}
+	switch program {
+	case "true", "false":
+		return len(args) == 0
+	case "ls", "stat", "test", "jq":
+		return true
+	case "[":
+		return len(args) > 0 && args[len(args)-1] == "]"
+	case "git":
+		for len(args) > 0 && args[0] == "-C" {
+			if len(args) < 3 {
+				return false
+			}
+			args = args[2:]
+		}
+		return len(args) > 0 && slices.Contains([]string{"status", "diff", "show", "log", "rev-parse", "ls-files", "ls-tree", "show-ref", "describe", "grep", "blame", "rev-list", "merge-base", "shortlog", "cat-file"}, args[0])
+	case "gh":
+		if len(args) < 2 {
+			return false
+		}
+		switch args[0] {
+		case "pr":
+			return slices.Contains([]string{"list", "view", "checks", "diff", "status"}, args[1])
+		case "issue":
+			return slices.Contains([]string{"list", "view", "status"}, args[1])
+		case "run", "workflow", "release", "repo":
+			return args[1] == "list" || args[1] == "view"
+		case "search":
+			return slices.Contains([]string{"prs", "issues", "repos", "code", "commits"}, args[1])
+		}
+	case "teamhub":
+		if len(args) < 2 {
+			return false
+		}
+		for _, verb := range args[1:min(3, len(args))] {
+			if verb == "suggest" {
+				return false
+			}
+		}
+		return slices.Contains([]string{"list", "get", "show", "view", "search", "read", "status", "history", "query", "peek", "inspect"}, args[1])
+	}
+	return false
 }
 
 func normalizeReasoningEffortOverride(value *string) (*string, error) {

@@ -631,31 +631,32 @@ func TestLegacySpoofedUntaintedRoomCannotBypassActiveTaintedRun1371(t *testing.T
 		})
 	}
 
-	// #1547: PlacementBound token with NO active run MUST be rejected on request_secure_form.
-	t.Run("placement_bound_request_secure_form_no_active_run_blocked_1547", func(t *testing.T) {
-		t.Parallel()
-		policy, ok := LookupActionPolicy("request_secure_form")
-		if !ok || !policy.Stage1SensitiveWrite {
-			t.Fatalf("expected request_secure_form Stage1SensitiveWrite=true, got %+v", policy)
-		}
-		tx := stubRunPolicyTx{
-			queryRowFn: func(_ context.Context, _ string, _ ...any) pgx.Row {
-				return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
-			},
-		}
-		auth := Authorization{
-			RoomID:     "room_1",
-			Target:     Target{Kind: "room", ID: "room_1"},
-			PolicyMode: agentcredential.PolicyModeDefault,
-			Principal: &agentcredential.Principal{
-				TenantID:       "tenant_1",
-				AgentActorID:   "actor_agent_1",
-				AgentType:      "anotherme",
-				PlacementBound: true,
-			},
-		}
-		if err := enforceStage1LegacyRunBinding(context.Background(), tx, &auth, "request_secure_form", policy); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("request_secure_form with placement-bound idle token err = %v, want ErrForbidden", err)
-		}
-	})
+	for _, action := range []string{"request_secure_form", "report_routine_source_failure"} {
+		t.Run("placement_bound_no_active_run_"+action, func(t *testing.T) {
+			t.Parallel()
+			policy, ok := LookupActionPolicy(action)
+			if !ok || !policy.Stage1SensitiveWrite {
+				t.Fatalf("expected %s Stage1SensitiveWrite=true, got %+v", action, policy)
+			}
+			tx := stubRunPolicyTx{
+				queryRowFn: func(_ context.Context, _ string, _ ...any) pgx.Row {
+					return stubRunPolicyRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+				},
+			}
+			auth := Authorization{
+				RoomID:     "room_1",
+				Target:     Target{Kind: "room", ID: "room_1"},
+				PolicyMode: agentcredential.PolicyModeDefault,
+				Principal: &agentcredential.Principal{
+					TenantID:       "tenant_1",
+					AgentActorID:   "actor_agent_1",
+					AgentType:      "anotherme",
+					PlacementBound: true,
+				},
+			}
+			if err := enforceStage1LegacyRunBinding(context.Background(), tx, &auth, action, policy); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s with placement-bound idle token err = %v, want ErrForbidden", action, err)
+			}
+		})
+	}
 }

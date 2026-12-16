@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/eventupgrade"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -129,33 +131,21 @@ func loadOwnerConnectedSources(
 	return sources, nil
 }
 
-func resolveAdvisorOwnerActorID(
-	ctx context.Context,
-	queries *store.Queries,
-	tenantID, roomID, actorID string,
-) string {
-	if queries == nil || strings.TrimSpace(tenantID) == "" {
+func resolveAdvisorOwnerActorID(ctx context.Context, queries *store.Queries, tenantID, actorID string) string {
+	if queries == nil || tenantID == "" || actorID == "" {
 		return ""
 	}
-	if strings.TrimSpace(actorID) != "" {
-		actorParams := store.GetActorParams{ID: actorID, TenantID: tenantID}
-		actor, err := queries.GetActor(ctx, actorParams)
-		if err == nil && actor.Kind == "human" {
-			return actor.ID
-		}
+	actor, err := queries.GetActor(ctx, store.GetActorParams{ID: actorID, TenantID: tenantID})
+	if err != nil {
+		return ""
 	}
-	if strings.TrimSpace(roomID) != "" {
-		direct, err := queries.GetDirectRoom(ctx, roomID)
-		if err == nil && direct.TenantID == tenantID && direct.HumanActorID != "" {
-			return direct.HumanActorID
-		}
-		memberParams := store.ListActiveHumanRoomMemberIDsParams{
-			RoomID:   roomID,
-			TenantID: tenantID,
-		}
-		humans, err := queries.ListActiveHumanRoomMemberIDs(ctx, memberParams)
-		if err == nil && len(humans) > 0 {
-			return humans[0]
+	switch actor.Kind {
+	case "human":
+		return actor.ID
+	case "agent":
+		sponsor, err := queries.ResolveReminderAgentSponsor(ctx, store.ResolveReminderAgentSponsorParams{TenantID: tenantID, AgentActorID: actorID})
+		if err == nil {
+			return sponsor.SponsorHumanActorID
 		}
 	}
 	return ""
@@ -184,13 +174,13 @@ func (s *Service) enrichRemindersWithUpgradeAdvice(
 func (s *Service) enrichSingleReminderWithUpgradeAdvice(
 	ctx context.Context,
 	queries *store.Queries,
-	tenantID, roomID, actorID string,
+	tenantID, actorID string,
 	item *Reminder,
 ) {
 	if item == nil || queries == nil {
 		return
 	}
-	ownerActorID := resolveAdvisorOwnerActorID(ctx, queries, tenantID, roomID, actorID)
+	ownerActorID := resolveAdvisorOwnerActorID(ctx, queries, tenantID, actorID)
 	if ownerActorID == "" {
 		return
 	}
@@ -199,6 +189,66 @@ func (s *Service) enrichSingleReminderWithUpgradeAdvice(
 		return
 	}
 	item.EventUpgradeSuggestion = eventupgrade.Analyze(snapshotFromReminder(*item), sources)
+}
+
+type upgradeRollback struct {
+	eventupgrade.RollbackRecord
+	PrecheckCommand *string `json:"precheck_command,omitempty"`
+}
+
+// Provider names and webhook slugs identify connections, not event subjects.
+func persistentUpgradeRules(suggestion *eventupgrade.Suggestion, sources eventupgrade.ConnectedSources) ([]EventRule, error) {
+	d := suggestion.RecommendedEventRule
+	rule := EventRule{Source: d.Source, Event: d.Event, Subject: d.Subject, In: d.In, WebhookID: d.WebhookID}
+	switch suggestion.WaitEventSource {
+	case "webhook":
+		rule.Subject = ""
+		for _, wh := range sources.Webhooks {
+			if !wh.Enabled {
+				continue
+			}
+			key := "hook:" + eventupgrade.NormalizeWebhookNameKey(wh.Name)
+			if key == "hook:" {
+				key = "adapter:" + nonEmptyReason(strings.ToLower(wh.Adapter), "standard")
+			}
+			if key == suggestion.WaitEventKey && nonEmptyReason(wh.Name, wh.Adapter) == suggestion.MatchedTarget {
+				if rule.WebhookID != "" && rule.WebhookID != wh.ID {
+					return nil, ErrNoEventUpgradeAvailable
+				}
+				rule.WebhookID = wh.ID
+			}
+		}
+		if rule.WebhookID == "" {
+			return nil, ErrNoEventUpgradeAvailable
+		}
+	case "channel":
+		rule.Subject = ""
+		if d.Source == "channel" {
+			rule.Source = suggestion.WaitEventKey
+		}
+	}
+	return NormalizeEventRules([]EventRule{rule})
+}
+
+func validateUpgradeTargetTx(ctx context.Context, queries *store.Queries, authority Authority, current store.RoomReminder, expectedRevision int64) error {
+	if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
+		return err
+	}
+	if len(current.Trigger) > 0 {
+		return ErrAppListener
+	}
+	if _, watch := ParseWatchPRState(current.Instruction); watch {
+		return ErrForbidden
+	}
+	if isOwnedOnceWaitRoutine(current) {
+		if _, err := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); err != nil {
+			return err
+		}
+	}
+	if current.Revision != expectedRevision {
+		return ErrConflict
+	}
+	return nil
 }
 
 // ApplyEventUpgrade atomically switches an eligible polling Automation to its
@@ -224,20 +274,17 @@ func (s *Service) ApplyEventUpgrade(
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
-		err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current)
-		if err != nil {
+		if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
 			return Result{}, err
 		}
-		if current.Revision != expectedRevision {
-			return Result{}, ErrConflict
+		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
 		}
-		if len(current.Trigger) > 0 {
-			return Result{}, ErrAppListener
+		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
 		}
-		if isOwnedOnceWaitRoutine(current) {
-			if _, ownerErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); ownerErr != nil {
-				return Result{}, ownerErr
-			}
+		if err := validateUpgradeTargetTx(ctx, queries, authority, current, expectedRevision); err != nil {
+			return Result{}, err
 		}
 		upgradeOwnerID, err := resolveRequiredEventOwnerTx(ctx, queries, authority)
 		if err != nil {
@@ -256,25 +303,27 @@ func (s *Service) ApplyEventUpgrade(
 			return Result{}, ErrNoEventUpgradeAvailable
 		}
 		now := s.currentTime()
-		compiled := eventupgrade.DefaultAdapter.Compile(*suggestion, now)
-		rollback := eventupgrade.RollbackRecord{
-			PreviousCadence: snapshotFromCadence(currentModel.Cadence),
-			UpgradedAt:      now,
-			ReasonCode:      suggestion.ReasonCode,
-			SourceLabel:     suggestion.SourceLabel,
-			MatchedTarget:   suggestion.MatchedTarget,
+		rules, err := persistentUpgradeRules(suggestion, sources)
+		if err != nil {
+			return Result{}, err
+		}
+		rollback := upgradeRollback{
+			PrecheckCommand: currentModel.PrecheckCommand,
+			RollbackRecord: eventupgrade.RollbackRecord{
+				PreviousCadence: snapshotFromCadence(currentModel.Cadence),
+				UpgradedAt:      now,
+				ReasonCode:      suggestion.ReasonCode,
+				SourceLabel:     suggestion.SourceLabel,
+				MatchedTarget:   suggestion.MatchedTarget,
+			},
 		}
 		rollbackJSON, err := json.Marshal(rollback)
 		if err != nil {
 			return Result{}, err
 		}
 		record, err := queries.ApplyRoomReminderEventUpgrade(ctx, store.ApplyRoomReminderEventUpgradeParams{
-			RunAt:             requiredTimestamptz(compiled.Deadline),
-			WaitEventSource:   compiled.WaitEventSource,
-			WaitEventKey:      compiled.WaitEventKey,
-			WaitEventKinds:    compiled.WaitEventKinds,
+			EventRules:        marshalEventRulesOrNil(rules),
 			EventOwnerActorID: upgradeOwnerID,
-			NextRunAt:         requiredTimestamptz(compiled.Deadline),
 			RollbackCadence:   rollbackJSON,
 			ID:                current.ID,
 			TenantID:          authority.TenantID,
@@ -285,10 +334,6 @@ func (s *Service) ApplyEventUpgrade(
 			return Result{}, ErrConflict
 		}
 		if err != nil {
-			return Result{}, err
-		}
-		deadline := compiled.Deadline
-		if err := scheduleTx(ctx, tx, record.ID, &deadline); err != nil {
 			return Result{}, err
 		}
 		return changed(ctx, queries, authority, record, "updated", http.StatusOK)
@@ -316,13 +361,17 @@ func (s *Service) DismissEventUpgrade(
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
-		if isOwnedOnceWaitRoutine(current) {
-			if _, ownerErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); ownerErr != nil {
-				return Result{}, ownerErr
-			}
+		if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
 		}
-		if current.Revision != expectedRevision {
-			return Result{}, ErrConflict
+		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
+		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
+		if err := validateUpgradeTargetTx(ctx, queries, authority, current, expectedRevision); err != nil {
+			return Result{}, err
 		}
 		record, err := queries.DismissRoomReminderEventUpgrade(ctx, store.DismissRoomReminderEventUpgradeParams{
 			ID:               current.ID,
@@ -361,18 +410,22 @@ func (s *Service) RollbackEventUpgrade(
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
-		if isOwnedOnceWaitRoutine(current) {
-			if _, ownerErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); ownerErr != nil {
-				return Result{}, ownerErr
-			}
+		if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
 		}
-		if current.Revision != expectedRevision {
-			return Result{}, ErrConflict
+		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
+		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
+		if err := validateUpgradeTargetTx(ctx, queries, authority, current, expectedRevision); err != nil {
+			return Result{}, err
 		}
 		if len(current.EventUpgradeRollbackCadence) == 0 {
 			return Result{}, ErrNoEventUpgradeRollback
 		}
-		var rollback eventupgrade.RollbackRecord
+		var rollback upgradeRollback
 		if err := json.Unmarshal(current.EventUpgradeRollbackCadence, &rollback); err != nil || rollback.PreviousCadence.Kind == "" {
 			return Result{}, ErrNoEventUpgradeRollback
 		}
@@ -380,12 +433,13 @@ func (s *Service) RollbackEventUpgrade(
 		if err != nil {
 			return Result{}, err
 		}
-		next, err := upcomingRun(restored, true, s.currentTime())
+		next, err := upcomingRun(restored, current.Enabled, s.currentTime())
 		if err != nil {
 			return Result{}, err
 		}
 		record, err := queries.RollbackRoomReminderEventUpgrade(ctx, store.RollbackRoomReminderEventUpgradeParams{
 			CadenceKind:      restored.Kind,
+			PrecheckCommand:  optionalText(rollback.PrecheckCommand),
 			Timezone:         routineTimezone(restored),
 			Hour:             optionalInt4(restored.Hour),
 			Minute:           optionalInt4(restored.Minute),
@@ -409,12 +463,11 @@ func (s *Service) RollbackEventUpgrade(
 			return Result{}, err
 		}
 		res, err := changed(ctx, queries, authority, record, "updated", http.StatusOK)
-		if err == nil {
+		if err == nil && !authority.ExternalNonOwner {
 			s.enrichSingleReminderWithUpgradeAdvice(
 				ctx,
 				queries,
 				authority.TenantID,
-				authority.RoomID,
 				authority.ActorID,
 				&res.Value,
 			)
@@ -423,18 +476,37 @@ func (s *Service) RollbackEventUpgrade(
 	})
 }
 
+func claimIdempotency(ctx context.Context, tx pgx.Tx, actorID, routineID, invocationID string, requestHash []byte) (idempotency.Key, *RoutineRun, error) {
+	key := idempotency.AgentKey(actorID, "reportRoutineSourceFailure:"+routineID, agentauth.IdempotencyKey("report_routine_source_failure", invocationID))
+	if err := idempotency.Lock(ctx, tx, key); err != nil {
+		return key, nil, err
+	}
+	stored, found, err := idempotency.Lookup(ctx, tx, key, requestHash)
+	if errors.Is(err, idempotency.ErrConflict) {
+		return key, nil, ErrIdempotencyConflict
+	}
+	if err != nil || !found {
+		return key, nil, err
+	}
+	var run RoutineRun
+	if err := json.Unmarshal(stored.Body, &run); err != nil {
+		return key, nil, err
+	}
+	return key, &run, nil
+}
+
 // ReportSourceFailure records a structured missing/disconnected/failed external
 // data source outcome on an in-flight or newly logged RoutineRun and updates the
 // Routine's last_fire_status to failed_missing_source.
 func (s *Service) ReportSourceFailure(
 	ctx context.Context,
 	authority Authority,
-	routineID, source, reason string,
+	routineID, source, reason, invocationID string, requestHash []byte,
 ) (RoutineRun, error) {
 	routineID = strings.TrimSpace(routineID)
 	source = strings.TrimSpace(source)
 	reason = strings.TrimSpace(reason)
-	if !isValidRoutineID(routineID) || source == "" || reason == "" {
+	if !isValidRoutineID(routineID) || source == "" || reason == "" || strings.TrimSpace(invocationID) == "" {
 		return RoutineRun{}, ErrInvalid
 	}
 	if authority.Archived {
@@ -454,6 +526,29 @@ func (s *Service) ReportSourceFailure(
 	})
 	if err != nil {
 		return RoutineRun{}, notFound(err)
+	}
+	if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, record); err != nil {
+		return RoutineRun{}, err
+	}
+	if record.CadenceKind.String == "event_listener" {
+		if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
+			return RoutineRun{}, err
+		}
+		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, record); err != nil {
+			return RoutineRun{}, err
+		}
+	}
+	if isOwnedOnceWaitRoutine(record) {
+		if _, err := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, record); err != nil {
+			return RoutineRun{}, err
+		}
+	}
+	key, replay, err := claimIdempotency(ctx, tx, authority.ActorID, routineID, invocationID, requestHash)
+	if err != nil {
+		return RoutineRun{}, err
+	}
+	if replay != nil {
+		return *replay, nil
 	}
 	now := s.currentTime()
 	detail := formatFireDetail(fmt.Sprintf("source %q failed: %s", source, reason))
@@ -505,10 +600,18 @@ func (s *Service) ReportSourceFailure(
 	if err != nil {
 		return RoutineRun{}, err
 	}
+	run := routineRunFromRecord(settled)
+	body, err := json.Marshal(run)
+	if err != nil {
+		return RoutineRun{}, err
+	}
+	if err := idempotency.Save(ctx, tx, key, requestHash, idempotency.Record{ResourceID: run.ID, Status: http.StatusOK, Body: body}); err != nil {
+		return RoutineRun{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return RoutineRun{}, err
 	}
-	return routineRunFromRecord(settled), nil
+	return run, nil
 }
 
 // ReportSourceFailureForTargetAgent records a missing-source failure for a
@@ -516,7 +619,7 @@ func (s *Service) ReportSourceFailure(
 func (s *Service) ReportSourceFailureForTargetAgent(
 	ctx context.Context,
 	auth agentauth.Authorization,
-	targetAgentActorID, routineID, source, reason string,
+	targetAgentActorID, routineID, source, reason, invocationID string, requestHash []byte,
 ) (RoutineRun, error) {
 	targetID, err := validateCrossAgentWriteContext(auth, targetAgentActorID)
 	if err != nil {
@@ -534,12 +637,13 @@ func (s *Service) ReportSourceFailureForTargetAgent(
 	}
 	_ = tx.Rollback(ctx)
 	return s.ReportSourceFailure(ctx, Authority{
-		TenantID:  auth.TenantID,
-		RoomID:    direct.ID,
-		ActorID:   auth.AgentActorID,
-		Archived:  direct.ArchivedAt.Valid,
-		Principal: auth.Principal,
-	}, routineID, source, reason)
+		TenantID:      auth.TenantID,
+		RoomID:        direct.ID,
+		ActorID:       auth.AgentActorID,
+		Archived:      direct.ArchivedAt.Valid,
+		Principal:     auth.Principal,
+		IsTaskContext: auth.ParticipantTaskID != "" || auth.Target.Kind == "task", ExternalNonOwner: auth.ExternalAttribution.ExternalNonOwner,
+	}, routineID, source, reason, invocationID, requestHash)
 }
 
 type boundSourceIssue struct {
@@ -561,75 +665,122 @@ func checkBoundSourceHealthTx(
 	}
 	source := strings.ToLower(strings.TrimSpace(record.WaitEventSource.String))
 	key := strings.ToLower(strings.TrimSpace(record.WaitEventKey.String))
+	if source == "" && record.CadenceKind.String == "event_listener" {
+		for _, rule := range unmarshalEventRules(record.EventRules) {
+			binding := record
+			switch rule.Source {
+			case "webhook":
+				if rule.WebhookID == "" {
+					continue
+				}
+				binding.WaitEventSource = optionalNonEmptyText("webhook")
+				binding.WaitEventKey = optionalNonEmptyText("id:" + rule.WebhookID)
+			case "github", "linear":
+				binding.WaitEventSource = optionalNonEmptyText(rule.Source)
+			case "slack", "gmail", "outlook", "feishu_mail", "calendar":
+				provider := rule.Source
+				if provider == "calendar" {
+					provider = "google_calendar"
+				}
+				binding.WaitEventSource = optionalNonEmptyText("channel")
+				binding.WaitEventKey = optionalNonEmptyText(provider)
+			default:
+				continue
+			}
+			if issue, err := checkBoundSourceHealthTx(ctx, queries, binding); err != nil || issue != nil {
+				return issue, err
+			}
+		}
+	}
 	if source == "" || source == QuotaWaitEventSource {
 		return nil, nil
 	}
-	ownerActorID := resolveAdvisorOwnerActorID(ctx, queries, record.TenantID, record.RoomID, record.CreatedByActorID)
-	if ownerActorID == "" {
-		return nil, nil
+	ownerActorID, err := resolveExistingEventOwnedRoutineOwnerTx(ctx, queries, record.TenantID, record)
+	if err != nil {
+		return nil, err
 	}
 	sources, err := loadOwnerConnectedSources(ctx, queries, record.TenantID, ownerActorID)
 	if err != nil {
 		return nil, err
 	}
+	const missing = "connected source was removed or disconnected"
 	switch source {
 	case "channel":
+		reason, hint := missing, "Settings > Channels"
 		for _, ch := range sources.IMChannels {
-			if strings.EqualFold(ch.Provider, key) {
-				if !ch.Enabled || ch.IsBroken() {
-					return &boundSourceIssue{
-						sourceLabel:   ch.Provider,
-						reason:        nonEmptyReason(ch.RuntimeErrorCode, "channel status is "+ch.RuntimeStatus),
-						reconnectHint: "Settings > Channels",
-					}, nil
-				}
+			if !strings.EqualFold(ch.Provider, key) {
+				continue
+			}
+			if ch.IsConnected() && !ch.IsBroken() {
 				return nil, nil
 			}
+			reason = nonEmptyReason(ch.RuntimeErrorCode, "channel status is "+ch.RuntimeStatus)
 		}
 		for _, app := range sources.ExternalApps {
 			provider := strings.ToLower(strings.TrimSpace(app.Provider))
 			if provider == "gcal" {
 				provider = "google_calendar"
 			}
-			if provider == key {
-				if app.IsBroken() {
-					return &boundSourceIssue{
-						sourceLabel:   provider,
-						reason:        nonEmptyReason(app.ReauthErrorCode, nonEmptyReason(app.StatusErrorCode, "connection status is "+app.Status)),
-						reconnectHint: "Settings > Connected Apps",
-					}, nil
-				}
+			if provider != key {
+				continue
+			}
+			if app.IsActive() && !app.IsBroken() {
 				return nil, nil
 			}
+			reason = nonEmptyReason(app.ReauthErrorCode, nonEmptyReason(app.StatusErrorCode, "connection status is "+app.Status))
+			hint = "Settings > Connected Apps"
 		}
+		return &boundSourceIssue{sourceLabel: key, reason: reason, reconnectHint: hint}, nil
 	case "webhook":
-		if strings.HasPrefix(key, "hook:") {
-			slug := strings.TrimPrefix(key, "hook:")
-			for _, wh := range sources.Webhooks {
-				if eventupgrade.NormalizeWebhookNameKey(wh.Name) == slug {
-					if !wh.Enabled {
-						return &boundSourceIssue{
-							sourceLabel:   "Webhook: " + wh.Name,
-							reason:        "webhook endpoint is disabled",
-							reconnectHint: "Automations > Webhooks",
-						}, nil
-					}
-					return nil, nil
-				}
-			}
+		if !strings.HasPrefix(key, "hook:") && !strings.HasPrefix(key, "id:") && !strings.HasPrefix(key, "adapter:") {
+			return nil, nil
 		}
+		reason := missing
+		for _, wh := range sources.Webhooks {
+			if key != "hook:"+eventupgrade.NormalizeWebhookNameKey(wh.Name) && key != "id:"+strings.ToLower(wh.ID) && key != "adapter:"+nonEmptyReason(strings.ToLower(wh.Adapter), "standard") {
+				continue
+			}
+			if wh.Enabled {
+				return nil, nil
+			}
+			reason = "webhook endpoint is disabled"
+		}
+		return &boundSourceIssue{sourceLabel: "Webhook", reason: reason, reconnectHint: "Automations > Webhooks"}, nil
 	case "github", "linear":
+		reason := missing
 		for _, app := range sources.ExternalApps {
-			if strings.EqualFold(app.Provider, source) && app.IsBroken() {
-				return &boundSourceIssue{
-					sourceLabel:   source,
-					reason:        nonEmptyReason(app.ReauthErrorCode, nonEmptyReason(app.StatusErrorCode, "connection status is "+app.Status)),
-					reconnectHint: "Settings > Connected Apps",
-				}, nil
+			if !strings.EqualFold(app.Provider, source) {
+				continue
 			}
+			if app.IsActive() && !app.IsBroken() {
+				return nil, nil
+			}
+			reason = nonEmptyReason(app.ReauthErrorCode, nonEmptyReason(app.StatusErrorCode, "connection status is "+app.Status))
 		}
+		return &boundSourceIssue{sourceLabel: source, reason: reason, reconnectHint: "Settings > Connected Apps"}, nil
 	}
 	return nil, nil
+}
+
+func recordMissingSourceTx(ctx context.Context, queries *store.Queries, record *store.RoomReminder, issue *boundSourceIssue, triggerKind string, now time.Time) (string, error) {
+	detail := formatFireDetail(fmt.Sprintf("source %q unavailable: %s", issue.sourceLabel, issue.reason))
+	record.LastFireStatus = optionalNonEmptyText(RunStatusFailedMissingSource)
+	record.LastFireAt = requiredTimestamptz(now)
+	record.LastFireDetail = detail
+	if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+		ID: record.ID, LastFireStatus: RunStatusFailedMissingSource, LastFireAt: record.LastFireAt, LastFireDetail: detail,
+	}); err != nil {
+		return "", err
+	}
+	alertID, err := postMissingSourceAlertTx(ctx, queries, *record, issue.sourceLabel, issue.reason, issue.reconnectHint)
+	if err != nil {
+		return "", err
+	}
+	_, err = recordRoutineRunTx(ctx, queries, routineRunInsert{
+		Record: *record, TriggerKind: triggerKind, Status: RunStatusFailedMissingSource, StartedAt: now, FinishedAt: &now,
+		Summary: detail, ErrorMessage: detail, MessageID: alertID,
+	})
+	return alertID, err
 }
 
 func nonEmptyReason(primary, fallback string) string {
@@ -712,7 +863,7 @@ func (s *Service) SweepEventUpgradeCandidates(ctx context.Context, limit int32) 
 	sourcesCache := make(map[string]eventupgrade.ConnectedSources)
 	eligible := make([]Reminder, 0)
 	for _, record := range records {
-		ownerActorID := resolveAdvisorOwnerActorID(ctx, queries, record.TenantID, record.RoomID, record.CreatedByActorID)
+		ownerActorID := resolveAdvisorOwnerActorID(ctx, queries, record.TenantID, record.CreatedByActorID)
 		if ownerActorID == "" {
 			continue
 		}

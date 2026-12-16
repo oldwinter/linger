@@ -228,6 +228,7 @@ func validateCreateInput(input CreateThreadInput) (string, []string, error) {
 	hasSelection := input.Anchor != nil
 	hasVersion := input.DocumentVersionID != ""
 	if input.AccountID == "" || input.DocumentID == "" || !validCurrentContextInput(input.CurrentContext) ||
+		invalidDocumentText(input.AccountID) || invalidDocumentText(input.DocumentID) || invalidDocumentText(input.DocumentVersionID) ||
 		hasSelection == hasVersion || (hasSelection && !validAnchorInput(*input.Anchor)) ||
 		(hasVersion && input.DurableHead != nil) {
 		return "", nil, ErrCommentInvalidInput

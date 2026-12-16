@@ -946,7 +946,7 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 	case errors.Is(err, reminder.ErrOrchestrationModeInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine runs_in_mode and results_to_mode combination is invalid")
 	case errors.Is(err, reminder.ErrPrecheckInvalid):
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine precheck command is invalid")
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Use a read-only precheck command with single-quoted arguments. Double quotes, pipes and shell expansion are not supported.")
 	case errors.Is(err, reminder.ErrWorkItemNotFound):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "Linked Work Item was not found")
 	case errors.Is(err, reminder.ErrInvalid):

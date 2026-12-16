@@ -91,7 +91,7 @@ func buildEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[
 	parsed.EventType = sanitizeWebhookString(parsed.EventType)
 	parsed.DeliveryID = sanitizeWebhookString(parsed.DeliveryID)
 	parsed.SubjectKey = sanitizeWebhookString(parsed.SubjectKey)
-	parsed.DedupeKey = sanitizeWebhookString(parsed.DedupeKey)
+	parsed.DedupeKey = webhookverify.NormalizeDedupeKey(parsed.DedupeKey)
 	parsed.Event.Source = sanitizeWebhookString(parsed.Event.Source)
 	parsed.Event.ExternalID = sanitizeWebhookString(parsed.Event.ExternalID)
 	parsed.Event.State = sanitizeWebhookString(parsed.Event.State)
