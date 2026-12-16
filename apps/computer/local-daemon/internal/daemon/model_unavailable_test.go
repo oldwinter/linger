@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -301,4 +302,108 @@ func TestDaemonPinsRejectionSnapshotAtStartAndIgnoresLateRefusalAfterAccountSwit
 	if len(filtered[0].Models) != 1 {
 		t.Fatalf("Account B lost model due to stale Account A refusal: %+v", filtered[0].Models)
 	}
+}
+
+type runtimeSpecificResolver struct{ fakeOperationResolver }
+
+func (r runtimeSpecificResolver) Resolve(ctx context.Context, command protocol.Command, request json.RawMessage) (provider.OperationSpec, error) {
+	spec, err := r.fakeOperationResolver.Resolve(ctx, command, request)
+	spec.Provider = command.RuntimeType
+	spec.Model = "default"
+	return spec, err
+}
+
+func TestOperationStartSlowAntigravityRejectionSnapshotDoesNotBlockCodexAdmission(t *testing.T) {
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	agySnapEntered := make(chan struct{})
+	releaseAgySnap := make(chan struct{})
+	var agySnapOnce sync.Once
+
+	stream := &fakeStream{}
+	daemon, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-1",
+		Runtimes:          []string{"antigravity", "codex"},
+		OperationResolver: runtimeSpecificResolver{},
+		ControlPlane:      fakeControlPlane{stream: stream},
+		IdentityStore:     fakeStore{value: device},
+		Executor: provider.Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {
+			messages := make(chan native.Event)
+			results := make(chan native.Outcome, 1)
+			close(messages)
+			results <- native.Outcome{Status: "completed", Output: "ok"}
+			close(results)
+			return fakeBackend{session: &native.Run{Events: messages, Outcome: results}}, nil
+		}},
+		CaptureModelRejectionSnapshot: func(runtimeType string) provider.RejectionSnapshot {
+			if runtimeType == "antigravity" {
+				agySnapOnce.Do(func() { close(agySnapEntered) })
+				<-releaseAgySnap
+			}
+			return provider.RejectionSnapshot{Fingerprint: "fp-" + runtimeType}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon.daemonID = device.DaemonID
+	daemon.recordWelcomedEpoch(7)
+
+	agyPayload := mustJSON(map[string]any{
+		"kind": "run.start", "runtime": map[string]any{"type": "antigravity"},
+		"input": map[string]any{"type": "text", "text": "hello-agy"},
+	})
+	codexPayload := mustJSON(map[string]any{
+		"kind": "run.start", "runtime": map[string]any{"type": "codex"},
+		"input": map[string]any{"type": "text", "text": "hello-codex"},
+	})
+
+	// 1. Start Antigravity operation: handleOperationStart MUST return immediately
+	// without holding admissionMu while CaptureModelRejectionSnapshot("antigravity")
+	// blocks asynchronously in the execution goroutine.
+	if err := daemon.handleOperationStart(context.Background(), stream, protocol.Command{
+		Type: protocol.CommandOperationStart, CommandID: "cmd-agy",
+		ProtocolVersion: "2", TenantID: "tenant-1", RunnerID: "computer-1", RegistrationID: "reg-1", AssignmentRevision: 1,
+		AgentID: "agent-agy", OperationID: "op-agy", ConnectionEpoch: 7, Payload: agyPayload,
+		RunnerRevision: 1, Generation: 1, ExecutionLeaseID: "lease-agy", WorkspaceGrantID: "grant-1", RuntimeType: "antigravity",
+		ExecutionContextKey: "ctx-agy", RuntimeInstanceID: "rt-agy", ContextViewRef: testContextViewRef,
+	}); err != nil {
+		t.Fatalf("handleOperationStart(antigravity): %v", err)
+	}
+
+	select {
+	case <-agySnapEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseAgySnap)
+		t.Fatal("timed out waiting for Antigravity rejection snapshot goroutine to start")
+	}
+
+	// 2. While Antigravity is still blocked inside CaptureModelRejectionSnapshot,
+	// Codex admission MUST complete immediately without waiting on admissionMu.
+	codexDone := make(chan error, 1)
+	go func() {
+		codexDone <- daemon.handleOperationStart(context.Background(), stream, protocol.Command{
+			Type: protocol.CommandOperationStart, CommandID: "cmd-codex",
+			ProtocolVersion: "2", TenantID: "tenant-1", RunnerID: "computer-1", RegistrationID: "reg-2", AssignmentRevision: 1,
+			AgentID: "agent-codex", OperationID: "op-codex", ConnectionEpoch: 7, Payload: codexPayload,
+			RunnerRevision: 1, Generation: 1, ExecutionLeaseID: "lease-codex", WorkspaceGrantID: "grant-1", RuntimeType: "codex",
+			ExecutionContextKey: "ctx-codex", RuntimeInstanceID: "rt-codex", ContextViewRef: testContextViewRef,
+		})
+	}()
+
+	select {
+	case codexErr := <-codexDone:
+		if codexErr != nil {
+			close(releaseAgySnap)
+			t.Fatalf("handleOperationStart(codex): %v", codexErr)
+		}
+	case <-time.After(1 * time.Second):
+		close(releaseAgySnap)
+		t.Fatal("Codex operation admission blocked on slow Antigravity rejection snapshot")
+	}
+
+	close(releaseAgySnap)
+	daemon.WaitForOperations()
 }

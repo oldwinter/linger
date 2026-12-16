@@ -46,3 +46,14 @@ func antigravityCredentialsChangedHandler(localDaemon *daemon.Daemon, inventory 
 		}
 	}
 }
+
+func antigravityCredentialSwitchHandler(localDaemon *daemon.Daemon, inventory *runtimeInventory) func(previousFingerprint, currentFingerprint string) {
+	return func(previousFingerprint, currentFingerprint string) {
+		if localDaemon != nil {
+			localDaemon.NotifyAntigravityCredentialSwitch(previousFingerprint, currentFingerprint)
+		}
+		if inventory != nil && inventory.rejected != nil && inventory.rejected.InvalidateRuntimeForCredentialSwitch("antigravity", previousFingerprint, currentFingerprint) {
+			go inventory.republish()
+		}
+	}
+}

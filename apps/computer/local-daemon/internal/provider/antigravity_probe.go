@@ -25,7 +25,7 @@ func probeAntigravityAuthentication(ctx context.Context, executable string, envi
 			TempBase:           options.tempBase,
 			SkipModelCatalog:   options.skipModelCatalog,
 			SkipContextWindows: options.skipAntigravityContextWindows,
-			ExecutableOverride: options.hasExecutableOverride,
+			CustomWrapper:      options.antigravityCustomWrapper,
 		},
 	)
 	return antigravityProbeOutcome(probeCtx, started, probe, err, options.skipModelCatalog)

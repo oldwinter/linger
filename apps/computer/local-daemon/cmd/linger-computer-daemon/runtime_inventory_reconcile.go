@@ -87,7 +87,7 @@ func (i *runtimeInventory) reconcileDiscovery(observedAt time.Time, diagnostics 
 	}
 	reconciled := false
 	for _, diagnostic := range diagnostics {
-		if diagnostic.Status != "ready" || diagnostic.ModelCatalogError != "" || len(diagnostic.Models) == 0 {
+		if diagnostic.Status != "ready" || diagnostic.AccountIdentityInconclusive || diagnostic.AccountObservationCached || diagnostic.ModelCatalogError != "" || len(diagnostic.Models) == 0 {
 			continue
 		}
 		if i.reconcileOffered(diagnostic.Type, observedAt, diagnostic.Models) {

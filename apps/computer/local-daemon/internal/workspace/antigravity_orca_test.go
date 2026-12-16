@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -984,9 +985,9 @@ func TestResolveAntigravityProbeIdentitySignalPreventsKeychainHijackOnIdenticalS
 		time.Now,
 	)
 
-	// 1. Explicit ExecutableOverride signal prevents Keychain Account B from hijacking identical-byte file Account A.
+	// 1. Explicit CustomWrapper signal prevents Keychain Account B from hijacking identical-byte file Account A.
 	gotOverride, state := ResolveAntigravityProbePublicIdentityState(context.Background(), probeAppData, AntigravityProbeIdentitySignal{
-		ExecutableOverride: true,
+		CustomWrapper: true,
 	}, env)
 	if state != AntigravityIdentityKnown || gotOverride.Email != "file-a@example.com" {
 		t.Fatalf("override probe identity = (%+v, state=%v), want file-a@example.com", gotOverride, state)
@@ -1011,5 +1012,374 @@ func TestResolveAntigravityProbeIdentitySignalPreventsKeychainHijackOnIdenticalS
 	}, env)
 	if state != AntigravityIdentityKnown || gotRewritten.Email != "file-a@example.com" {
 		t.Fatalf("rewritten identical-byte probe identity = (%+v, state=%v), want file-a@example.com", gotRewritten, state)
+	}
+}
+
+func TestParseOrcaAntigravityIdentityAccountsNullIsInconclusive(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"flat_accounts_null", `{"ok":true,"result":{"accounts":null}}`},
+		{"nested_accounts_null", `{"ok":true,"result":{"antigravity":{"accounts":null,"currentAccount":{"email":null,"identityKnown":false}}}}`},
+		{"accounts_non_array", `{"ok":true,"result":{"accounts":{}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parsed := ParseOrcaAntigravityIdentity([]byte(tc.raw))
+			if parsed.State != AntigravityIdentityInconclusive || parsed.SignedOut {
+				t.Fatalf("%s: ParseOrcaAntigravityIdentity = %+v, want Inconclusive (not SignedOut)", tc.name, parsed)
+			}
+			_, status := parseOrcaAntigravityActiveIdentity([]byte(tc.raw))
+			if status != antigravityOrcaIdentityInconclusive {
+				t.Fatalf("%s: status = %v, want antigravityOrcaIdentityInconclusive", tc.name, status)
+			}
+		})
+	}
+}
+
+func TestPrepareAntigravityRuntimeHomeProtectsAdoptedWrapperAcrossFilelessKeychainAndHostDigestChange(t *testing.T) {
+	root := t.TempDir()
+	userHome := t.TempDir()
+	env := map[string]string{"HOME": userHome}
+	userAppData := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(userAppData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapperB := []byte(`{"access_token":"tok-wb","refresh_token":"ref-wb","email":"wrapper-b@example.com","sub":"sub-wrapper-b"}`)
+	hostA1 := []byte(`{"access_token":"tok-a1","refresh_token":"ref-a1","email":"host-a1@example.com","sub":"sub-host-a1"}`)
+	hostA2 := []byte(`{"access_token":"tok-a2","refresh_token":"ref-a2","email":"host-a2@example.com","sub":"sub-host-a2"}`)
+	wrapperBID, ok := ParseAntigravityPublicIdentity(wrapperB)
+	if !ok {
+		t.Fatal("failed to parse wrapperB")
+	}
+
+	identity := antigravityTestIdentity()
+	retires := 0
+	retire := func(string) error {
+		retires++
+		return nil
+	}
+
+	// 1. Keychain fileless mode (no host antigravity-oauth-token file at all):
+	// seed an empty isolated home, then simulate wrapper B writing its token.
+	home, err := PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, retire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destTokenPath := filepath.Join(AntigravityAppDataDir(home.Path), antigravityOAuthTokenFile)
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(destTokenPath, wrapperB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-prepare in Keychain fileless mode with AdoptedAccountKeyHash == wrapperB:
+	// MUST preserve wrapper B with 0 retires and never delete it.
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(context.Background(), root, env, identity, retire, AntigravityRuntimeHomeOptions{
+		ExpectedAccountKeyHash: wrapperBID.AccountKeyHash,
+		AdoptedAccountKeyHash:  wrapperBID.AccountKeyHash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retires != 0 {
+		t.Fatalf("Keychain fileless adopted wrapper retires = %d, want 0", retires)
+	}
+	gotID, ok := ReadAntigravityRuntimeHomePublicIdentity(home.Path)
+	if !ok || gotID.Email != "wrapper-b@example.com" {
+		t.Fatalf("Keychain fileless adopted wrapper identity = (%+v, ok=%v), want wrapper-b@example.com", gotID, ok)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Host creates file A1 and later rotates/switches to host file A2 (source digest changes):
+	// while AdoptedAccountKeyHash matches wrapper B, wrapper B MUST NOT be overwritten.
+	hostTokenPath := filepath.Join(userAppData, antigravityOAuthTokenFile)
+	for _, hostPayload := range [][]byte{hostA1, hostA2} {
+		if err := os.WriteFile(hostTokenPath, hostPayload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		retires = 0
+		home, err = PrepareAntigravityRuntimeHomeWithOptions(context.Background(), root, env, identity, retire, AntigravityRuntimeHomeOptions{
+			ExpectedAccountKeyHash: wrapperBID.AccountKeyHash,
+			AdoptedAccountKeyHash:  wrapperBID.AccountKeyHash,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retires != 0 {
+			t.Fatalf("host digest change adopted wrapper retires = %d, want 0", retires)
+		}
+		gotID, ok = ReadAntigravityRuntimeHomePublicIdentity(home.Path)
+		if !ok || gotID.Email != "wrapper-b@example.com" {
+			t.Fatalf("host digest change adopted wrapper identity = (%+v, ok=%v), want wrapper-b@example.com", gotID, ok)
+		}
+		if err := home.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Once the wrapper is unlocked (AdoptedAccountKeyHash empty), host A2 replaces wrapper B.
+	retires = 0
+	home, err = PrepareAntigravityRuntimeHomeWithOptions(context.Background(), root, env, identity, retire, AntigravityRuntimeHomeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retires != 1 {
+		t.Fatalf("unlocked self-heal retires = %d, want 1", retires)
+	}
+	gotID, ok = ReadAntigravityRuntimeHomePublicIdentity(home.Path)
+	if !ok || gotID.Email != "host-a2@example.com" {
+		t.Fatalf("unlocked self-heal identity = (%+v, ok=%v), want host-a2@example.com", gotID, ok)
+	}
+	if err := home.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunBoundedOrcaCommandStripsSensitiveProviderAndControlPlaneEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell env-dump test requires POSIX sh")
+	}
+	dir := t.TempDir()
+	dumpScript := filepath.Join(dir, "orca")
+	if err := os.WriteFile(dumpScript, []byte("#!/bin/sh\n/usr/bin/env\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"PATH":                 os.Getenv("PATH"),
+		"HOME":                 dir,
+		"TMPDIR":               dir,
+		"XDG_CONFIG_HOME":      filepath.Join(dir, "xdg"),
+		"LANG":                 "en_US.UTF-8",
+		"LC_ALL":               "C",
+		"ORCA_CLI_COMMAND":     dumpScript,
+		"ORCA_SOCKET_PATH":     filepath.Join(dir, "orca.sock"),
+		"GEMINI_API_KEY":       "AIza-secret-gemini",
+		"GOOGLE_API_KEY":       "AIza-secret-google",
+		"ANTHROPIC_API_KEY":    "sk-ant-secret",
+		"OPENAI_API_KEY":       "sk-openai-secret",
+		"CURSOR_API_KEY":       "cur-secret",
+		"MY_CUSTOM_TOKEN":      "tok-secret",
+		"MY_APP_SECRET":        "app-secret",
+		"ORCA_SOCKET_TOKEN":    "orca-sock-secret",
+		"LINGER_SERVICE_TOKEN": "linger-secret",
+		"ANTIGRAVITY_API_KEY":  "agy-secret",
+	}
+
+	out, err := RunBoundedOrcaCommand(context.Background(), dumpScript, nil, env)
+	if err != nil {
+		t.Fatalf("RunBoundedOrcaCommand: %v", err)
+	}
+	rendered := string(out)
+	for _, forbidden := range []string{
+		"GEMINI_API_KEY", "AIza-secret-gemini",
+		"GOOGLE_API_KEY", "AIza-secret-google",
+		"ANTHROPIC_API_KEY", "sk-ant-secret",
+		"OPENAI_API_KEY", "sk-openai-secret",
+		"CURSOR_API_KEY", "cur-secret",
+		"MY_CUSTOM_TOKEN", "tok-secret",
+		"MY_APP_SECRET", "app-secret",
+		"ORCA_SOCKET_TOKEN", "orca-sock-secret",
+		"LINGER_SERVICE_TOKEN", "linger-secret",
+		"ANTIGRAVITY_API_KEY", "agy-secret",
+	} {
+		if strings.Contains(rendered, forbidden) {
+			t.Fatalf("orca subprocess env leaked forbidden entry %q:\n%s", forbidden, rendered)
+		}
+	}
+	for _, required := range []string{
+		"HOME=" + dir,
+		"XDG_CONFIG_HOME=" + filepath.Join(dir, "xdg"),
+		"ORCA_SOCKET_PATH=" + filepath.Join(dir, "orca.sock"),
+	} {
+		if !strings.Contains(rendered, required) {
+			t.Fatalf("orca subprocess env missing allowlisted entry %q:\n%s", required, rendered)
+		}
+	}
+
+	// Passing nil env must ALSO filter os.Environ() instead of inheriting secrets.
+	t.Setenv("GEMINI_API_KEY", "AIza-process-env-secret")
+	outNil, err := RunBoundedOrcaCommand(context.Background(), dumpScript, nil, nil)
+	if err != nil {
+		t.Fatalf("RunBoundedOrcaCommand(nil env): %v", err)
+	}
+	if strings.Contains(string(outNil), "GEMINI_API_KEY") || strings.Contains(string(outNil), "AIza-process-env-secret") {
+		t.Fatalf("orca subprocess with nil env inherited GEMINI_API_KEY:\n%s", string(outNil))
+	}
+}
+
+func TestAntigravityOrcaStaleGenerationCannotReturnOldAccountOrOverwriteFallbackSegment(t *testing.T) {
+	home := t.TempDir()
+	env := map[string]string{"HOME": home}
+	meta := AntigravityKeychainMetadata{
+		KeychainPath: "/Users/test/Library/Keychains/login.keychain-db",
+		Version:      "512",
+		Class:        "genp",
+		Service:      AntigravityKeychainService,
+		Account:      AntigravityKeychainAccount,
+		CreatedAt:    "20261215174214Z",
+		ModifiedAt:   "20261216130000Z",
+	}
+	withAntigravityKeychainHooks(
+		t,
+		"darwin",
+		func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+			return meta, AntigravityKeychainFound, nil
+		},
+		func() bool { return false },
+	)
+
+	gen1Entered := make(chan struct{})
+	releaseGen1 := make(chan struct{})
+	var callNum atomic.Int32
+	withAntigravityOrcaHooks(
+		t,
+		func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		func(ctx context.Context, _ string, _ map[string]string) ([]byte, error) {
+			switch callNum.Add(1) {
+			case 1:
+				close(gen1Entered)
+				<-releaseGen1
+				return testOrcaAntigravityJSON(t, "acct-a", "alice@example.com", "sub-alice", false), nil
+			case 2:
+				return testOrcaAntigravityJSON(t, "acct-b", "bob@example.com", "sub-bob", false), nil
+			default:
+				return nil, context.DeadlineExceeded
+			}
+		},
+		time.Now,
+	)
+
+	// Start gen-1 fingerprint/identity read (blocks inside Orca call 1).
+	type gen1Res struct {
+		id     AntigravityPublicIdentity
+		status antigravityOrcaIdentityStatus
+	}
+	gen1Done := make(chan gen1Res, 1)
+	go func() {
+		id, status := resolveAntigravityOrcaActiveIdentityContext(context.Background(), env, meta.Fingerprint())
+		gen1Done <- gen1Res{id: id, status: status}
+	}()
+	<-gen1Entered
+
+	// Invalidate cache (gen 1 -> gen 2) and resolve gen-2 Account B, populating fallback segment with B.
+	InvalidateAntigravityOrcaIdentityCache()
+	fpB := AntigravityAccountIdentityFingerprint(env)
+	if fpB == "" {
+		t.Fatal("expected non-empty gen-2 fingerprint for Account B")
+	}
+
+	// Release stale gen-1 flight (returning Account A): MUST NOT return Account A
+	// and MUST NOT overwrite the confirmed fallback segment from B back to A.
+	close(releaseGen1)
+	gotGen1 := <-gen1Done
+	if gotGen1.id.Email == "alice@example.com" {
+		t.Fatalf("stale gen-1 flight returned old Account A: %+v", gotGen1)
+	}
+	if gotGen1.status == antigravityOrcaIdentityFound && gotGen1.id.Email != "bob@example.com" {
+		t.Fatalf("stale gen-1 flight returned unexpected identity: %+v", gotGen1)
+	}
+
+	// Explicitly attempt a stale-generation segment write and verify fallback stays B.
+	sourceDir := AntigravityUserAppDataDir(env)
+	storeAntigravityConfirmedKeychainSegment(sourceDir, 0, "stale-segment-a\n")
+	InvalidateAntigravityOrcaIdentityCache()
+	// Next Orca call times out (inconclusive): fallback segment MUST still produce fpB!
+	fpFallback := AntigravityAccountIdentityFingerprint(env)
+	if fpFallback != fpB {
+		t.Fatalf("fallback fingerprint after stale gen-1 completion = %q, want gen-2 fpB %q", fpFallback, fpB)
+	}
+}
+
+func TestIsCustomAntigravityWrapperPathDistinguishesOfficialBinaryFromWrapper(t *testing.T) {
+	dir := t.TempDir()
+	// Create a synthetic native Mach-O binary named `agy` (official binary).
+	officialAgy := filepath.Join(dir, "agy")
+	if err := os.WriteFile(officialAgy, []byte{0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Create a synthetic shell wrapper named `agy` (`#!` header).
+	scriptDir := t.TempDir()
+	scriptAgy := filepath.Join(scriptDir, "agy")
+	if err := os.WriteFile(scriptAgy, []byte("#!/bin/sh\nexec agy \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Create a differently named wrapper `agy-locked`.
+	lockedWrapper := filepath.Join(dir, "agy-locked")
+	if err := os.WriteFile(lockedWrapper, []byte{0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x00}, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if IsCustomAntigravityWrapperPath(officialAgy, "") {
+		t.Fatal("standard non-override agy must not be classified as custom wrapper")
+	}
+	if IsCustomAntigravityWrapperPath(officialAgy, officialAgy) {
+		t.Fatal("explicitly configured official native agy binary was misclassified as custom wrapper")
+	}
+	if !IsCustomAntigravityWrapperPath(scriptAgy, scriptAgy) {
+		t.Fatal("shebang wrapper script named agy was not classified as custom wrapper")
+	}
+	if !IsCustomAntigravityWrapperPath(lockedWrapper, "~/.lingerx/tools/agy-locked") {
+		t.Fatal("custom agy-locked wrapper was not classified as custom wrapper")
+	}
+
+	// Verify probe identity resolution for an explicitly configured official `agy`
+	// binary (CustomWrapper=false) picks Keychain B over stale host file A.
+	home := t.TempDir()
+	env := map[string]string{"HOME": home}
+	userAppData := AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(userAppData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleFileA := []byte(`{"access_token":"tok-a","refresh_token":"ref-a","email":"stale-a@example.com","sub":"sub-a"}`)
+	if err := os.WriteFile(filepath.Join(userAppData, antigravityOAuthTokenFile), staleFileA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probeAppData := AntigravityAppDataDir(t.TempDir())
+	if err := os.MkdirAll(probeAppData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := SeedAntigravityAppDataDir(probeAppData, env); err != nil {
+		t.Fatal(err)
+	}
+	meta := AntigravityKeychainMetadata{
+		KeychainPath: "/Users/test/Library/Keychains/login.keychain-db",
+		Version:      "512",
+		Class:        "genp",
+		Service:      AntigravityKeychainService,
+		Account:      AntigravityKeychainAccount,
+		CreatedAt:    "20261215174214Z",
+		ModifiedAt:   "20261216130000Z",
+	}
+	withAntigravityKeychainHooks(
+		t,
+		"darwin",
+		func(context.Context) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, error) {
+			return meta, AntigravityKeychainFound, nil
+		},
+		func() bool { return false },
+	)
+	withAntigravityOrcaHooks(
+		t,
+		func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		func(context.Context, string, map[string]string) ([]byte, error) {
+			return testOrcaAntigravityJSON(t, "acct-b", "bob@example.com", "sub-bob", false), nil
+		},
+		time.Now,
+	)
+
+	gotOfficial, state := ResolveAntigravityProbePublicIdentityState(context.Background(), probeAppData, AntigravityProbeIdentitySignal{
+		CustomWrapper: IsCustomAntigravityWrapperPath(officialAgy, officialAgy),
+	}, env)
+	if state != AntigravityIdentityKnown || gotOfficial.Email != "bob@example.com" {
+		t.Fatalf("explicitly configured official agy identity = (%+v, state=%v), want bob@example.com", gotOfficial, state)
 	}
 }

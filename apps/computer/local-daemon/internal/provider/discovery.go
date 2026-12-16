@@ -56,10 +56,11 @@ type RuntimeDiagnostic struct {
 	// state across one or more inconclusive probe timeouts while retrying with
 	// exponential backoff.
 	authProbeDegraded bool
-	// accountIdentityInconclusive records that a ready probe could not verify
+	// AccountIdentityInconclusive records that a ready probe could not verify
 	// the active host account identity (for example during a transient Keychain
-	// or Orca IPC timeout) and retained the previous confirmed identity.
-	accountIdentityInconclusive bool
+	// or Orca IPC timeout) so callers preserve the previously confirmed identity
+	// and never clear rejected models or wipe Daemon identity state.
+	AccountIdentityInconclusive bool `json:"-"`
 	// searchPath is the PATH this observation searched and executable the
 	// file it probed, so the monitor can notice an install or upgrade
 	// without a full discovery (changedInstallations).
@@ -641,14 +642,14 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		tempBase:                      options.TempBase,
 		skipModelCatalog:              options.SkipModelCatalog,
 		skipAntigravityContextWindows: options.SkipModelCatalog,
-		hasExecutableOverride:         observation.ExecutableOverride != "",
+		antigravityCustomWrapper:      kind == "antigravity" && localworkspace.IsCustomAntigravityWrapperPath(candidate.canonical, observation.ExecutableOverride),
 	})
 	observation.Status = outcome.Status
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
 	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
 	if outcome.Status == "ready" {
 		if outcome.accountIdentityInconclusive {
-			observation.accountIdentityInconclusive = true
+			observation.AccountIdentityInconclusive = true
 		} else {
 			email, keyHash, known, inconclusive := resolveRuntimeAccountIdentityState(
 				kind,
@@ -658,14 +659,14 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 				environment,
 			)
 			if inconclusive {
-				observation.accountIdentityInconclusive = true
+				observation.AccountIdentityInconclusive = true
 			} else {
 				observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = email, keyHash, known
 			}
 		}
 	} else {
 		observation.AccountEmail, observation.AccountKeyHash, observation.AccountIdentityKnown = "", "", false
-		observation.accountIdentityInconclusive = false
+		observation.AccountIdentityInconclusive = false
 		observation.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 	}
 	// Catalogs use live protocol exchanges. Preserve a failed protocol/auth

@@ -16,6 +16,7 @@ type antigravityIdentityState struct {
 	accountKeyHash     string
 	executableOverride string
 	cached             bool
+	inconclusive       bool
 }
 
 func normalizeAntigravityIdentityState(present bool, status, version, accountEmail, accountKeyHash, executableOverride string) antigravityIdentityState {
@@ -46,6 +47,7 @@ func antigravityIdentityStateFromDiagnostics(diagnostics []provider.RuntimeDiagn
 		if diag.Type == "antigravity" {
 			state := normalizeAntigravityIdentityState(true, diag.Status, diag.Version, diag.AccountEmail, diag.AccountKeyHash, diag.ExecutableOverride)
 			state.cached = diag.AccountObservationCached
+			state.inconclusive = diag.AccountIdentityInconclusive
 			return state
 		}
 	}
@@ -82,9 +84,14 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 	}
 }
 
-func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, finalizeConfirm bool) string {
-	if next.cached {
-		return ""
+type antigravityReconcileAction struct {
+	reason              string
+	preserveAccountHash string
+}
+
+func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, finalizeConfirm bool) antigravityReconcileAction {
+	if next.cached || next.inconclusive {
+		return antigravityReconcileAction{}
 	}
 	prev := d.antigravityState
 	tr := antigravityIdentityTransition(prev, next)
@@ -95,6 +102,7 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 			d.antigravityLastProbedHostTarget = d.antigravityRefreshTarget
 		}
 		d.antigravityRefreshInFlight = false
+		d.antigravityRefreshInFlightSeq = 0
 		d.antigravityRefreshTarget = ""
 		d.antigravityRefreshRequestedAt = time.Time{}
 	}
@@ -108,17 +116,25 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 	d.hasAntigravityPendingCredGen = false
 	d.antigravityPendingCredGen = 0
 
+	pureVersionUpgrade := tr.readyToReady && tr.versionChanged && !tr.accountChanged && !tr.accountHashChanged
+	preserveHashForAccountSwitch := func() string {
+		if pureVersionUpgrade || !next.present || next.status != "ready" {
+			return ""
+		}
+		return next.accountKeyHash
+	}
+
 	if next.present && next.status == "ready" && tracker != nil {
 		if next.accountKeyHash != "" && tracker.MatchesObservedAccount("antigravity", next.accountKeyHash) {
 			if finalizeConfirm {
 				tracker.ConfirmObservedAccount("antigravity", next.accountKeyHash)
 			}
 			if !tr.changed || pendingCred {
-				return ""
+				return antigravityReconcileAction{}
 			}
 			if tr.readyToReady {
 				if !tr.versionChanged {
-					return ""
+					return antigravityReconcileAction{}
 				}
 				if tr.accountHashChanged {
 					// Incoming fresh ready-to-ready hash switch (e.g. B -> C)
@@ -126,24 +142,33 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 					// CLI version bump: stop stale parked residents from the
 					// previous CLI version while preserving the live-adopted
 					// account and its active cooldowns.
-					return "version_changed"
+					return antigravityReconcileAction{reason: "version_changed"}
 				}
 			}
-			return "credentials_changed"
+			return antigravityReconcileAction{
+				reason:              "credentials_changed",
+				preserveAccountHash: preserveHashForAccountSwitch(),
+			}
 		}
 		if tracker.HasConflictingObservedAccount("antigravity", next.accountKeyHash) {
-			return "credentials_changed"
+			return antigravityReconcileAction{
+				reason:              "credentials_changed",
+				preserveAccountHash: next.accountKeyHash,
+			}
 		}
 	}
 	if !tr.changed {
-		return ""
+		return antigravityReconcileAction{}
 	}
 	if pendingCred {
 		if tracker == nil || tracker.Generation("antigravity") == pendingGen {
-			return ""
+			return antigravityReconcileAction{}
 		}
 	}
-	return "credentials_changed"
+	return antigravityReconcileAction{
+		reason:              "credentials_changed",
+		preserveAccountHash: preserveHashForAccountSwitch(),
+	}
 }
 
 // HasPendingAntigravityCredentialNotification reports whether an external
@@ -158,12 +183,60 @@ func (d *Daemon) HasPendingAntigravityCredentialNotification() bool {
 	return d.hasAntigravityPendingCredGen
 }
 
+// AntigravityUrgentRefreshSeq returns the monotonic request generation of any
+// currently in-flight urgent Antigravity refresh (or 0 when none is in flight).
+func (d *Daemon) AntigravityUrgentRefreshSeq() uint64 {
+	if d == nil {
+		return 0
+	}
+	d.inventoryMu.RLock()
+	defer d.inventoryMu.RUnlock()
+	if !d.antigravityRefreshInFlight {
+		return 0
+	}
+	return d.antigravityRefreshInFlightSeq
+}
+
+// SettleAntigravityUrgentRefresh settles an in-flight urgent Antigravity
+// refresh request whose generation is <= seq after a fresh accepted probe
+// finishes, even when the monitor skipped OnChanged because public diagnostics
+// were unchanged. Requests queued after seq remain unsettled.
+func (d *Daemon) SettleAntigravityUrgentRefresh(seq uint64, freshReady bool) {
+	if d == nil || seq == 0 {
+		return
+	}
+	d.inventoryMu.Lock()
+	defer d.inventoryMu.Unlock()
+	if !d.antigravityRefreshInFlight || d.antigravityRefreshInFlightSeq == 0 || d.antigravityRefreshInFlightSeq > seq {
+		return
+	}
+	if freshReady && d.antigravityRefreshTarget != "" {
+		d.antigravityLastProbedHostTarget = d.antigravityRefreshTarget
+	}
+	d.antigravityRefreshInFlight = false
+	d.antigravityRefreshInFlightSeq = 0
+	d.antigravityRefreshTarget = ""
+	d.antigravityRefreshRequestedAt = time.Time{}
+}
+
 // NotifyAntigravityCredentialsChanged invalidates Antigravity residents and
 // cooldowns once for an external credential or account switch and records the
 // resulting cooldown generation so the immediately following discovery commit
 // does not double-invalidate the same transition.
 func (d *Daemon) NotifyAntigravityCredentialsChanged() {
 	d.InvalidateAntigravityResidents("credentials_changed")
+	d.recordAntigravityPendingCredentialNotification()
+}
+
+// NotifyAntigravityCredentialSwitch invalidates retired Antigravity credentials
+// (previousFingerprint) while preserving cooldowns and in-flight operations
+// already running under currentFingerprint.
+func (d *Daemon) NotifyAntigravityCredentialSwitch(previousFingerprint, currentFingerprint string) {
+	d.InvalidateAntigravityResidentsForCredentialSwitch("credentials_changed", previousFingerprint, currentFingerprint)
+	d.recordAntigravityPendingCredentialNotification()
+}
+
+func (d *Daemon) recordAntigravityPendingCredentialNotification() {
 	gen := uint64(0)
 	if d.executor.QuotaCooldown != nil {
 		gen = d.executor.QuotaCooldown.Generation("antigravity")
@@ -183,11 +256,19 @@ func (d *Daemon) NotifyAntigravityCredentialsChanged() {
 func (d *Daemon) ReconcileAntigravityDiscoveryBeforeCatalog(diagnostics []provider.RuntimeDiagnostic) {
 	next := antigravityIdentityStateFromDiagnostics(diagnostics)
 	d.inventoryMu.Lock()
-	invalidateReason := d.reconcileAntigravityStateLocked(next, false)
+	action := d.reconcileAntigravityStateLocked(next, false)
 	d.inventoryMu.Unlock()
-	if invalidateReason != "" {
-		d.InvalidateAntigravityResidents(invalidateReason)
+	if action.reason != "" {
+		d.invalidateAntigravityForReconcile(action)
 	}
+}
+
+func (d *Daemon) invalidateAntigravityForReconcile(action antigravityReconcileAction) {
+	if action.reason == "credentials_changed" && action.preserveAccountHash != "" {
+		d.InvalidateAntigravityResidentsForAccountSwitch(action.reason, action.preserveAccountHash)
+		return
+	}
+	d.InvalidateAntigravityResidents(action.reason)
 }
 
 // ConfirmAntigravityObservedAccount retires a matching pre-refresh observed
@@ -215,11 +296,12 @@ func (d *Daemon) SyncAntigravityAccountKeyHash(antigravityAccountKeyHash string)
 		next.accountKeyHash = ""
 	}
 	next.cached = false
-	invalidateReason := d.reconcileAntigravityStateLocked(next, true)
+	next.inconclusive = false
+	action := d.reconcileAntigravityStateLocked(next, true)
 	d.inventoryMu.Unlock()
 
-	if invalidateReason != "" {
-		d.InvalidateAntigravityResidents(invalidateReason)
+	if action.reason != "" {
+		d.invalidateAntigravityForReconcile(action)
 	}
 }
 

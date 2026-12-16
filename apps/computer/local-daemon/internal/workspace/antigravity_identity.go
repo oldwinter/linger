@@ -69,11 +69,62 @@ func (before AntigravityAppDataTokenState) KeyringMarkerCreatedComparedTo(after 
 
 // AntigravityProbeIdentitySignal carries structured credential-source signals
 // observed around an Antigravity probe so file-enforcing wrappers are never
-// hijacked by macOS Keychain even when the file bytes match the host seed.
+// hijacked by macOS Keychain even when the file bytes match the host seed,
+// while explicitly configured official `agy` binaries still follow live host
+// Keychain state.
 type AntigravityProbeIdentitySignal struct {
 	TokenModified             bool
 	KeyringUnavailableCreated bool
-	ExecutableOverride        bool
+	CustomWrapper             bool
+}
+
+// IsCustomAntigravityWrapperPath reports whether an explicitly configured
+// Antigravity executable represents a custom wrapper rather than the official
+// `agy` binary. Explicit paths pointing to the official native `agy` binary
+// (for example `--antigravity-path /opt/homebrew/bin/agy`) return false so
+// macOS Keychain remains authoritative unless the child actually mutates the
+// isolated token or keyring-unavailable marker.
+func IsCustomAntigravityWrapperPath(canonicalPath, overridePath string) bool {
+	trimmedOverride := strings.TrimSpace(overridePath)
+	if trimmedOverride == "" {
+		return false
+	}
+	if !isOfficialAntigravityExecutableName(trimmedOverride) {
+		return true
+	}
+	trimmedCanonical := strings.TrimSpace(canonicalPath)
+	if trimmedCanonical == "" {
+		return false
+	}
+	if !isOfficialAntigravityExecutableName(trimmedCanonical) {
+		return true
+	}
+	return isAntigravityScriptWrapperFile(trimmedCanonical)
+}
+
+func isOfficialAntigravityExecutableName(path string) bool {
+	// Normalize both POSIX and Windows separators so synthetic cross-platform
+	// paths (such as `~/.lingerx/tools/agy-locked`) resolve their basename cleanly.
+	normalized := strings.ReplaceAll(strings.TrimSpace(path), `\`, "/")
+	base := strings.ToLower(filepath.Base(normalized))
+	return base == "agy" || base == "agy.exe"
+}
+
+func isAntigravityScriptWrapperFile(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	var header [4]byte
+	n, err := file.Read(header[:])
+	if err != nil || n < 2 {
+		return false
+	}
+	// Shebang scripts (`#!`) wrapping `agy` under the same basename are custom
+	// wrappers, whereas compiled native binaries (Mach-O, ELF, PE) are treated
+	// as official `agy` binaries.
+	return header[0] == '#' && header[1] == '!'
 }
 
 // AntigravityPublicIdentity holds strictly non-secret identity metadata
@@ -327,7 +378,7 @@ func ResolveAntigravityProbePublicIdentityState(
 		}
 		return AntigravityPublicIdentity{}, AntigravityIdentityAbsent
 	}
-	if signal.ExecutableOverride && strings.TrimSpace(appDataDir) != "" {
+	if signal.CustomWrapper && strings.TrimSpace(appDataDir) != "" {
 		if _, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
 			if id, effOK := ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, environment); effOK {
 				return id, AntigravityIdentityKnown

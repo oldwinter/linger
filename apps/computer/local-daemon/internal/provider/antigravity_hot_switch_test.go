@@ -858,3 +858,289 @@ func TestRejectedModelsInconclusivePreservationAndStaleSnapshotFiltering(t *test
 		t.Fatal("stale generation refusal after InvalidateRuntime was erroneously recorded")
 	}
 }
+
+func TestObserveReadyCatalogsSkipsInconclusiveIdentity(t *testing.T) {
+	t.Parallel()
+
+	called := 0
+	obs := []RuntimeDiagnostic{{
+		Type:                        "antigravity",
+		Status:                      "ready",
+		AccountIdentityInconclusive: true,
+		Models:                      []RuntimeModel{{ID: "gemini-4-neon", Label: "Gemini 4 Neon"}},
+	}}
+	reconciled := observeReadyCatalogs(func(string, time.Time, []RuntimeModel) bool {
+		called++
+		return true
+	}, obs, []string{"antigravity"}, time.Now(), false)
+	if reconciled || called != 0 {
+		t.Fatalf("observeReadyCatalogs called=%d reconciled=%v for inconclusive diagnostic, want 0/false", called, reconciled)
+	}
+}
+
+func TestExecutorProtectsAdoptedWrapperTokenAcrossHostAuthChangeAndKeychainFilelessMode(t *testing.T) {
+	root := t.TempDir()
+	hostHome := t.TempDir()
+	env := map[string]string{"HOME": hostHome}
+	hostAppData := ws.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(hostAppData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostA1 := []byte(`{"access_token":"tok-a1","refresh_token":"ref-a1","email":"host-a1@example.com","sub":"sub-a1"}`)
+	hostA2 := []byte(`{"access_token":"tok-a2","refresh_token":"ref-a2","email":"host-a2@example.com","sub":"sub-a2"}`)
+	wrapperB := []byte(`{"access_token":"tok-b","refresh_token":"ref-b","email":"wrapper-b@example.com","sub":"sub-b"}`)
+	idA1, ok := ws.ParseAntigravityPublicIdentity(hostA1)
+	if !ok {
+		t.Fatal("parse hostA1 failed")
+	}
+	hostTokenPath := filepath.Join(hostAppData, "antigravity-oauth-token")
+	if err := os.WriteFile(hostTokenPath, hostA1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var fpMu sync.Mutex
+	hostFP := "host-fp-a1"
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	tracker := NewQuotaCooldownTracker(func() time.Time { return now })
+
+	var preRunEmails []string
+	executor := Executor{
+		RuntimeHomeRoot: filepath.Join(root, "runtime-homes"),
+		QuotaCooldown:   tracker,
+		Now:             func() time.Time { return now },
+		AntigravityCredentialFingerprint: func(map[string]string) string {
+			fpMu.Lock()
+			defer fpMu.Unlock()
+			return hostFP
+		},
+		NewBackend: func(_ string, _ native.Profile) (native.Runtime, error) {
+			return fakeFailoverRuntime{
+				onStart: func(_ context.Context, prompt string, runSpec native.RunSpec) (*native.Run, error) {
+					if pre, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runSpec.RuntimeHome); ok {
+						preRunEmails = append(preRunEmails, pre.Email)
+					} else {
+						preRunEmails = append(preRunEmails, "")
+					}
+					if prompt == "turn-1-adopt-wrapper-b" {
+						appData := ws.AntigravityAppDataDir(runSpec.RuntimeHome)
+						if err := os.WriteFile(filepath.Join(appData, "antigravity-oauth-token"), wrapperB, 0o600); err != nil {
+							return nil, err
+						}
+					}
+					events := make(chan native.Event)
+					outcome := make(chan native.Outcome, 1)
+					close(events)
+					outcome <- native.Outcome{Status: "completed", Output: "ok"}
+					close(outcome)
+					return &native.Run{Events: events, Outcome: outcome}, nil
+				},
+			}, nil
+		},
+	}
+
+	wrapperSpec := OperationSpec{
+		OperationKind:            "run.start",
+		Provider:                 "antigravity",
+		ExecutablePath:           "/usr/local/bin/agy-locked",
+		ExecutableOverride:       "~/.lingerx/tools/agy-locked",
+		ExecutableOverrideSource: "env",
+		WorkingDirectory:         root,
+		Environment:              env,
+		Model:                    "gemini-4-neon",
+		AccountEmail:             "host-a1@example.com",
+		AccountKeyHash:           idA1.AccountKeyHash,
+		AccountIdentityKnown:     true,
+		TenantID:                 "ten-1",
+		OwnerActorID:             "act-1",
+		AgentID:                  "agt-1",
+		ScopeID:                  "scope-p1-4",
+		TaskID:                   "op-1",
+		Prompt:                   "turn-1-adopt-wrapper-b",
+	}
+
+	// Turn 1: wrapper writes wrapperB and adopts it for /usr/local/bin/agy-locked.
+	exec1, err := executor.Start(context.Background(), wrapperSpec, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-exec1.Result
+
+	// Host A rotates/switches to A2 AND lagged credential switch fires.
+	if err := os.WriteFile(hostTokenPath, hostA2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fpMu.Lock()
+	hostFP = "host-fp-a2"
+	fpMu.Unlock()
+	tracker.ClearRuntimeForCredentialSwitch("antigravity", "host-fp-a1", "host-fp-a2")
+
+	// Turn 2: same wrapper executable MUST preserve wrapperB instead of overwriting with hostA2.
+	wrapperSpec.TaskID = "op-2"
+	wrapperSpec.Prompt = "turn-2-after-host-switch"
+	exec2, err := executor.Start(context.Background(), wrapperSpec, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-exec2.Result
+
+	// Host removes oauth file (Keychain fileless mode).
+	if err := os.Remove(hostTokenPath); err != nil {
+		t.Fatal(err)
+	}
+	// Turn 3: same wrapper executable in Keychain fileless mode MUST preserve wrapperB (never delete).
+	wrapperSpec.TaskID = "op-3"
+	wrapperSpec.Prompt = "turn-3-keychain-fileless"
+	exec3, err := executor.Start(context.Background(), wrapperSpec, func(context.Context, protocol.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-exec3.Result
+
+	if len(preRunEmails) != 3 || preRunEmails[1] != "wrapper-b@example.com" || preRunEmails[2] != "wrapper-b@example.com" {
+		t.Fatalf("preRunEmails = %v, want turn 2 & 3 preserved as wrapper-b@example.com", preRunEmails)
+	}
+}
+
+func TestLaggedCredentialSwitchPreservesAccountBCooldownAndInFlightB429(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	tracker := NewQuotaCooldownTracker(func() time.Time { return now })
+
+	specA := OperationSpec{Provider: "antigravity", Model: "gemini-4-neon"}
+	specB := OperationSpec{Provider: "antigravity", Model: "gemini-4-neon"}
+	keyA := quotaCooldownScopeKeyWithIdentity(specA, "fp-a", "hash-a", AntigravityQuotaBucketGemini)
+	keyB := quotaCooldownScopeKeyWithIdentity(specB, "fp-b", "hash-b", AntigravityQuotaBucketGemini)
+	keyB3P := quotaCooldownScopeKeyWithIdentity(specB, "fp-b", "hash-b", AntigravityQuotaBucket3P)
+
+	// 1. Account A had an active cooldown, then host switched to B and B got a 429
+	// BEFORE the lagged watcher fired ClearRuntimeForCredentialSwitch(fp-a -> fp-b).
+	tracker.Record(keyA, QuotaLimitEvent{
+		Runtime: "antigravity", ModelBucket: AntigravityQuotaBucketGemini,
+		AccountEmail: "a@example.com", ResetsAt: now.Add(time.Hour),
+	})
+	gen0 := tracker.Generation("antigravity")
+	if _, _, applied := tracker.RecordIfGeneration(keyB, QuotaLimitEvent{
+		Runtime: "antigravity", ModelBucket: AntigravityQuotaBucketGemini,
+		AccountEmail: "b@example.com", ResetsAt: now.Add(2 * time.Hour),
+	}, "antigravity", gen0); !applied {
+		t.Fatal("initial Account B 429 was not recorded")
+	}
+
+	// Lagged watcher now observes fp-a -> fp-b.
+	cleared := tracker.ClearRuntimeForCredentialSwitch("antigravity", "fp-a", "fp-b")
+	if cleared != 1 {
+		t.Fatalf("ClearRuntimeForCredentialSwitch cleared = %d, want 1 (only Account A)", cleared)
+	}
+	if _, active := tracker.Active(keyA); active {
+		t.Fatal("Account A cooldown survived credential switch")
+	}
+	if _, active := tracker.Active(keyB); !active {
+		t.Fatal("Account B cooldown was wiped by lagged watcher credential switch")
+	}
+
+	// 2. An in-flight Account B request started at gen0 (before lagged watcher) finishes with 429:
+	// MUST still be recorded instead of dropped!
+	if _, _, applied := tracker.RecordIfGeneration(keyB3P, QuotaLimitEvent{
+		Runtime: "antigravity", ModelBucket: AntigravityQuotaBucket3P,
+		AccountEmail: "b@example.com", ResetsAt: now.Add(2 * time.Hour),
+	}, "antigravity", gen0); !applied {
+		t.Fatal("in-flight Account B 429 started before lagged watcher was dropped")
+	}
+	if _, active := tracker.Active(keyB3P); !active {
+		t.Fatal("in-flight Account B 3p cooldown missing after completion")
+	}
+
+	// 3. A stale in-flight Account A request from gen0 MUST be rejected.
+	if _, _, applied := tracker.RecordIfGeneration(keyA, QuotaLimitEvent{
+		Runtime: "antigravity", ModelBucket: AntigravityQuotaBucketGemini,
+		AccountEmail: "a@example.com", ResetsAt: now.Add(time.Hour),
+	}, "antigravity", gen0); applied {
+		t.Fatal("stale in-flight Account A 429 was erroneously recorded after switch to B")
+	}
+
+	// 4. Subsequent switch fp-b -> fp-a MUST still reject ancient gen0 Account A.
+	tracker.ClearRuntimeForCredentialSwitch("antigravity", "fp-b", "fp-a")
+	if _, active := tracker.Active(keyB); active {
+		t.Fatal("Account B cooldown survived switch back to A")
+	}
+	if _, _, applied := tracker.RecordIfGeneration(keyA, QuotaLimitEvent{
+		Runtime: "antigravity", ModelBucket: AntigravityQuotaBucketGemini,
+		AccountEmail: "a@example.com", ResetsAt: now.Add(time.Hour),
+	}, "antigravity", gen0); applied {
+		t.Fatal("ancient gen0 Account A 429 was erroneously accepted after A -> B -> A")
+	}
+}
+
+func TestAuthProbeFlightKeyIncludesAntigravityCustomWrapperSignal(t *testing.T) {
+	t.Parallel()
+
+	env := map[string]string{"HOME": "/tmp/home"}
+	keyOfficial := authProbeFlightKey("antigravity", "/opt/homebrew/bin/agy", env, 5*time.Second, probeOptions{
+		antigravityCustomWrapper: false,
+	})
+	keyWrapper := authProbeFlightKey("antigravity", "/opt/homebrew/bin/agy", env, 5*time.Second, probeOptions{
+		antigravityCustomWrapper: true,
+	})
+	if keyOfficial == keyWrapper {
+		t.Fatalf("authProbeFlightKey collided between official and custom wrapper: %q", keyOfficial)
+	}
+}
+
+func TestRejectedModelsSlowAntigravityFingerprintDoesNotBlockCodex(t *testing.T) {
+	rejected := NewRejectedModels(nil)
+	agyEntered := make(chan struct{})
+	releaseAgy := make(chan struct{})
+	var agyOnce sync.Once
+	rejected.SetCheckedFingerprint("antigravity", func() (string, bool) {
+		agyOnce.Do(func() { close(agyEntered) })
+		<-releaseAgy
+		return "fp-agy", false
+	})
+	rejected.SetFingerprint("codex", func() string { return "fp-codex" })
+
+	agyDone := make(chan RejectionSnapshot, 1)
+	go func() {
+		agyDone <- rejected.Snapshot("antigravity")
+	}()
+	<-agyEntered
+
+	// While Antigravity is blocked inside Keychain/Orca IPC, Codex Snapshot,
+	// RejectIfCurrent, Filter, and InvalidateRuntime MUST all complete immediately.
+	codexDone := make(chan struct{})
+	go func() {
+		defer close(codexDone)
+		snap := rejected.Snapshot("codex")
+		if snap.Fingerprint != "fp-codex" || snap.Inconclusive {
+			t.Errorf("unexpected codex snapshot: %+v", snap)
+		}
+		if !rejected.RejectIfCurrent("codex", "gpt-5", snap) {
+			t.Errorf("codex RejectIfCurrent returned false")
+		}
+		filtered := rejected.Filter([]RuntimeDiagnostic{{
+			Type:   "codex",
+			Status: "ready",
+			Models: []RuntimeModel{{ID: "gpt-5"}, {ID: "gpt-5-mini"}},
+		}})
+		if len(filtered[0].Models) != 1 || filtered[0].Models[0].ID != "gpt-5-mini" {
+			t.Errorf("unexpected codex filtered models: %+v", filtered[0].Models)
+		}
+		if !rejected.InvalidateRuntime("codex") {
+			t.Errorf("codex InvalidateRuntime returned false")
+		}
+	}()
+
+	select {
+	case <-codexDone:
+	case <-time.After(1 * time.Second):
+		close(releaseAgy)
+		t.Fatal("Codex RejectedModels operations blocked on slow Antigravity fingerprint IPC")
+	}
+
+	// Also prove concurrent InvalidateRuntime("antigravity") while Antigravity
+	// is mid-Snapshot does not stall or return a stale mismatched generation.
+	rejected.InvalidateRuntime("antigravity")
+	close(releaseAgy)
+	gotAgy := <-agyDone
+	if !gotAgy.Inconclusive && gotAgy.Generation != 1 {
+		t.Fatalf("Antigravity snapshot after concurrent invalidation = %+v, want generation 1 or inconclusive", gotAgy)
+	}
+}

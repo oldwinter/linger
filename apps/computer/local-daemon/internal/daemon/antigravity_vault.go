@@ -100,7 +100,7 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 	defer cancel()
 
 	vaultEnv := d.antigravityVaultEnvironment()
-	refreshRequested := d.maybeRequestAntigravityRefreshBeforeInspect(vaultEnv)
+	preInspect := d.maybeRequestAntigravityRefreshBeforeInspect(callCtx, vaultEnv)
 
 	snapshot, execErr := d.antigravityInspector.Inspect(callCtx, vaultEnv)
 	if execErr != nil {
@@ -112,7 +112,7 @@ func (d *Daemon) handleAntigravityVaultCommand(ctx context.Context, stream trans
 		)
 		return sendFailed(code, message, retryable)
 	}
-	if !refreshRequested {
+	if preInspect == antigravityPreInspectUnknown {
 		d.maybeRequestAntigravityRefreshFromSnapshot(snapshot)
 	}
 
@@ -167,6 +167,14 @@ func antigravityHostTargetKey(subject, email, accountKeyHash string) string {
 	return ""
 }
 
+type antigravityPreInspectOutcome int
+
+const (
+	antigravityPreInspectUnknown antigravityPreInspectOutcome = iota
+	antigravityPreInspectMatched
+	antigravityPreInspectRefreshRequested
+)
+
 func (d *Daemon) requestAntigravityRefreshCoalesced(targetKey string) bool {
 	if d == nil || d.antigravityRefresh == nil {
 		return false
@@ -183,7 +191,9 @@ func (d *Daemon) requestAntigravityRefreshCoalesced(targetKey string) bool {
 		d.inventoryMu.Unlock()
 		return true
 	}
+	d.antigravityRefreshSeq++
 	d.antigravityRefreshInFlight = true
+	d.antigravityRefreshInFlightSeq = d.antigravityRefreshSeq
 	d.antigravityRefreshTarget = targetKey
 	d.antigravityRefreshRequestedAt = now
 	refreshFn := d.antigravityRefresh
@@ -193,35 +203,38 @@ func (d *Daemon) requestAntigravityRefreshCoalesced(targetKey string) bool {
 	return true
 }
 
-func (d *Daemon) maybeRequestAntigravityRefreshBeforeInspect(env map[string]string) bool {
+func (d *Daemon) maybeRequestAntigravityRefreshBeforeInspect(ctx context.Context, env map[string]string) antigravityPreInspectOutcome {
 	if d == nil || d.antigravityRefresh == nil {
-		return false
+		return antigravityPreInspectUnknown
 	}
 	d.inventoryMu.RLock()
 	state := d.antigravityState
 	lastProbedHost := d.antigravityLastProbedHostTarget
 	d.inventoryMu.RUnlock()
 
-	email, subject, accountKeyHash, known := provider.RefreshAndReadAntigravityHostActiveIdentity(env)
+	email, subject, accountKeyHash, known := provider.RefreshAndReadAntigravityHostActiveIdentity(ctx, env)
 	if !known {
-		return false
+		return antigravityPreInspectUnknown
 	}
 	targetKey := antigravityHostTargetKey(subject, email, accountKeyHash)
 	if state.present && state.status == "ready" {
-		// An explicit executable override (such as an account-locking wrapper)
+		// An explicit custom wrapper (such as an account-locking wrapper)
 		// has its own identity source distinct from the host Orca/Keychain
 		// account; never fire urgent host-vs-wrapper probes in steady state.
-		if state.executableOverride != "" {
-			return false
+		if provider.IsCustomAntigravityWrapperPath("", state.executableOverride) {
+			return antigravityPreInspectMatched
 		}
 		if !provider.AntigravityAccountIdentityChanged(state.accountEmail, state.accountKeyHash, email, accountKeyHash) {
-			return false
+			return antigravityPreInspectMatched
 		}
 		if targetKey != "" && lastProbedHost == targetKey {
-			return false
+			return antigravityPreInspectMatched
 		}
 	}
-	return d.requestAntigravityRefreshCoalesced(targetKey)
+	if d.requestAntigravityRefreshCoalesced(targetKey) {
+		return antigravityPreInspectRefreshRequested
+	}
+	return antigravityPreInspectUnknown
 }
 
 func (d *Daemon) maybeRequestAntigravityRefreshFromSnapshot(snapshot provider.AntigravityStatusSnapshot) bool {
@@ -235,7 +248,7 @@ func (d *Daemon) maybeRequestAntigravityRefreshFromSnapshot(snapshot provider.An
 
 	targetKey := antigravityHostTargetKey(snapshot.CurrentAccount.Subject, snapshot.CurrentAccount.Email, "")
 	if state.present && state.status == "ready" {
-		if state.executableOverride != "" {
+		if provider.IsCustomAntigravityWrapperPath("", state.executableOverride) {
 			return false
 		}
 		snapEmail := strings.TrimSpace(snapshot.CurrentAccount.Email)

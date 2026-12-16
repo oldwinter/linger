@@ -703,14 +703,36 @@ export class RunnerGateway
       signal: combinedSignal,
     }).then(
       (result) => {
-        const snapshotEmail =
-          result.snapshot.current_account.email?.trim().toLowerCase() ?? "";
+        const currentAccount = result.snapshot.current_account;
+        const snapshotEmail = currentAccount.present
+          ? (currentAccount.email?.trim().toLowerCase() ?? "")
+          : "";
+        const snapshotSubject = currentAccount.subject?.trim() ?? "";
+        const snapshotAccountId = currentAccount.account_id?.trim() ?? "";
+        const activeAccount =
+          result.snapshot.accounts.find((account) => account.is_active) ??
+          result.snapshot.accounts.find((account) => account.is_selected);
+        const activeEmail = activeAccount?.email?.trim().toLowerCase() ?? "";
+        const activeSubject = activeAccount?.subject?.trim() ?? "";
+        const activeId = activeAccount?.id?.trim() ?? "";
+        const snapshotConflictsWithActive =
+          activeAccount !== undefined &&
+          ((snapshotAccountId !== "" &&
+            activeId !== "" &&
+            snapshotAccountId !== activeId) ||
+            (snapshotSubject !== "" &&
+              activeSubject !== "" &&
+              snapshotSubject !== activeSubject) ||
+            (activeEmail !== "" && activeEmail !== snapshotEmail) ||
+            (activeEmail === "" &&
+              (snapshotSubject === "" || activeSubject === "")));
         const currentConnection = this.#connections.getConnection(
           options.computerId,
         );
         if (
           beforeEmail !== "" &&
           snapshotEmail !== "" &&
+          !snapshotConflictsWithActive &&
           snapshotEmail === beforeEmail &&
           currentConnection?.connectionEpoch === connectionEpoch &&
           currentConnection.runtimeDiagnosticsRevision === beforeRevision &&

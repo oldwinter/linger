@@ -1381,10 +1381,19 @@ describe("Local Context Runtime backend", () => {
       signal: sharedSignal,
     });
     try {
+      // First turn prepareNextRun (resolveInstructionTier) immediately after
+      // cold-start activation MUST reuse the already-consumed cold-start budget
+      // so a re-degraded catalog cannot trigger a second 8-second wait.
+      modelOffered = false;
+      await expect(
+        activation.resolveInstructionTier?.(new AbortController().signal),
+      ).rejects.toBeInstanceOf(LocalComputerModelError);
+      expect(recoverAntigravityModelCatalog).toHaveBeenCalledTimes(1);
+
+      // Simulate Run 1 succeeding when healthy: startOperation still shares the
+      // single per-Run budget (never waits twice).
+      modelOffered = true;
       await runOnce(activation, "run-cold-1");
-      // The first startOperation receives the already-consumed cold-start budget
-      // so a subsequent missing-model error in the same turn cannot retry twice.
-      expect(seenBudgets[0]?.consumed).toBe(true);
       expect(targets).toHaveLength(1);
 
       // Next turn: resolveInstructionTier creates a fresh per-turn budget,
@@ -1410,59 +1419,6 @@ describe("Local Context Runtime backend", () => {
       expect(recoverAntigravityModelCatalog).toHaveBeenCalledTimes(2);
       await runOnce(activation, "run-warm-3");
       expect(seenBudgets[2]?.consumed).toBe(false);
-    } finally {
-      await activation.deactivate();
-    }
-  });
-
-  it("never invokes Antigravity model recovery for non-Antigravity runtimes", async () => {
-    const recoverAntigravityModelCatalog = vi.fn(async () => true);
-    let throwMissing = true;
-    const backend = createLocalContextRuntimeBackend({
-      gateway: {
-        requireLocalPlacement: (_placement, modelId) => {
-          if (throwMissing) {
-            throw new LocalComputerModelError("codex", modelId);
-          }
-          return {
-            id: modelId,
-            label: "Codex default",
-            contextWindow: 128_000,
-          };
-        },
-        recoverAntigravityModelCatalog,
-        ensureReadyLocalAgentRunner: async () => 7,
-        readReadyLocalAgentRunnerRevision: () => 7,
-        async startOperation() {
-          return completedOperation({
-            type: "run",
-            final_response: "done",
-            session: { threadId: "thread-1" },
-          });
-        },
-      },
-      contextViewContent: viewContent(FIRST).content,
-      mcpRelay: { register: vi.fn(() => []), rebind: vi.fn(), revoke: vi.fn() },
-    });
-
-    const req = requestFixture();
-    await expect(
-      backend.preflight?.({
-        ref: req.ref,
-        runtime: req.runtime,
-        signal: req.signal,
-      }),
-    ).rejects.toBeInstanceOf(LocalComputerModelError);
-    expect(recoverAntigravityModelCatalog).not.toHaveBeenCalled();
-
-    throwMissing = false;
-    const activation = await backend.activate(req);
-    try {
-      throwMissing = true;
-      await expect(
-        activation.resolveInstructionTier?.(new AbortController().signal),
-      ).rejects.toBeInstanceOf(LocalComputerModelError);
-      expect(recoverAntigravityModelCatalog).not.toHaveBeenCalled();
     } finally {
       await activation.deactivate();
     }

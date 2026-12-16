@@ -111,10 +111,10 @@ type AntigravityProbeOptions struct {
 	// SkipContextWindows lets steady-state authentication refreshes carry
 	// previously resolved windows forward.
 	SkipContextWindows bool
-	// ExecutableOverride signals that the probe invoked an explicit user/env
-	// executable override (for example an account-locking wrapper) rather than
-	// the default host `agy` binary.
-	ExecutableOverride bool
+	// CustomWrapper signals that the probe invoked an explicit custom wrapper
+	// (for example an account-locking wrapper) rather than the official `agy`
+	// binary.
+	CustomWrapper bool
 }
 
 // ProbeAntigravity opens an empty ACP session inside a temporary isolated
@@ -239,7 +239,7 @@ func ProbeAntigravityWithOptions(ctx context.Context, inv Invocation, opts Antig
 		signal := localworkspace.AntigravityProbeIdentitySignal{
 			TokenModified:             preRunTokenState.ModifiedComparedTo(postRunTokenState),
 			KeyringUnavailableCreated: preRunTokenState.KeyringMarkerCreatedComparedTo(postRunTokenState),
-			ExecutableOverride:        opts.ExecutableOverride,
+			CustomWrapper:             opts.CustomWrapper,
 		}
 		identity, lookupState := localworkspace.ResolveAntigravityProbePublicIdentityState(ctx, appDataDir, signal, env)
 		switch lookupState {

@@ -530,6 +530,8 @@ type Daemon struct {
 	hasAntigravityPendingCredGen    bool
 	antigravityPendingCredGen       uint64
 	antigravityRefreshInFlight      bool
+	antigravityRefreshSeq           uint64
+	antigravityRefreshInFlightSeq   uint64
 	antigravityRefreshTarget        string
 	antigravityRefreshRequestedAt   time.Time
 	antigravityLastProbedHostTarget string

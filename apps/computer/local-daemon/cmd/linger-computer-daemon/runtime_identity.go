@@ -75,10 +75,60 @@ func antigravityAccountKeyHashFromDiagnostics(diagnostics []provider.RuntimeDiag
 func antigravityObservationCached(diagnostics []provider.RuntimeDiagnostic) bool {
 	for _, diagnostic := range diagnostics {
 		if diagnostic.Type == "antigravity" {
-			return diagnostic.AccountObservationCached
+			return diagnostic.AccountObservationCached || diagnostic.AccountIdentityInconclusive
 		}
 	}
 	return false
+}
+
+// preserveInconclusiveIdentities preserves the previously confirmed ready
+// account identity when a direct discovery call (such as model-source or
+// runtime-setup refresh) completes with Status="ready" but an inconclusive
+// host identity lookup, preventing empty identity fields from wiping Daemon
+// state, ProviderCatalog, or published Gateway diagnostics.
+func (i *runtimeInventory) preserveInconclusiveIdentities(next provider.DiscoveryResult) provider.DiscoveryResult {
+	if i == nil || len(next.Diagnostics) == 0 {
+		return next
+	}
+	hasInconclusive := false
+	for _, diagnostic := range next.Diagnostics {
+		if diagnostic.Status == "ready" && diagnostic.AccountIdentityInconclusive {
+			hasInconclusive = true
+			break
+		}
+	}
+	if !hasInconclusive {
+		return next
+	}
+	i.mu.Lock()
+	previousByType := make(map[string]provider.RuntimeDiagnostic, len(i.diagnostics))
+	for _, prev := range i.diagnostics {
+		previousByType[prev.Type] = prev
+	}
+	i.mu.Unlock()
+
+	diagnostics := make([]provider.RuntimeDiagnostic, len(next.Diagnostics))
+	copy(diagnostics, next.Diagnostics)
+	for idx := range diagnostics {
+		diag := &diagnostics[idx]
+		if diag.Status != "ready" || !diag.AccountIdentityInconclusive {
+			continue
+		}
+		if diag.Type == "antigravity" {
+			diag.AccountObservationCached = true
+		}
+		if prev, ok := previousByType[diag.Type]; ok && prev.Status == "ready" && prev.ExecutablePath == diag.ExecutablePath {
+			if diag.AccountEmail == "" && diag.AccountKeyHash == "" && !diag.AccountIdentityKnown {
+				diag.AccountEmail = prev.AccountEmail
+				diag.AccountKeyHash = prev.AccountKeyHash
+				diag.AccountIdentityKnown = prev.AccountIdentityKnown
+			}
+		}
+	}
+	return provider.DiscoveryResult{
+		Diagnostics:   diagnostics,
+		Installations: provider.InstallationsFromDiagnostics(diagnostics),
+	}
 }
 
 func (i *runtimeInventory) reconcileAntigravityBeforeCatalog(diagnostics []provider.RuntimeDiagnostic) {

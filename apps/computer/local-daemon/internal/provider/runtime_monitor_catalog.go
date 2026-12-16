@@ -24,7 +24,7 @@ func observeReadyCatalogs(
 		if len(onlyTypes) > 0 && !slices.Contains(onlyTypes, diagnostic.Type) {
 			continue
 		}
-		if diagnostic.Status != "ready" || diagnostic.authProbeDegraded || diagnostic.ModelCatalogError != "" || len(diagnostic.Models) == 0 {
+		if diagnostic.Status != "ready" || diagnostic.authProbeDegraded || diagnostic.AccountIdentityInconclusive || diagnostic.ModelCatalogError != "" || len(diagnostic.Models) == 0 {
 			continue
 		}
 		if callback(diagnostic.Type, startedAt, slices.Clone(diagnostic.Models)) {
@@ -61,4 +61,24 @@ func recordAuthCatalogObservation(
 	}
 	observed[runtimeType] = probeStarted
 	return observed
+}
+
+func captureAntigravityRefreshGeneration(read func() uint64) uint64 {
+	if read == nil {
+		return 0
+	}
+	return read()
+}
+
+func settleAntigravityUrgentRefresh(
+	settle func(seq uint64, freshReady bool),
+	fresh bool,
+	seq uint64,
+	diagnostics []RuntimeDiagnostic,
+) {
+	if !fresh || seq == 0 || settle == nil {
+		return
+	}
+	agy := findRuntimeDiagnostic(diagnostics, "antigravity")
+	settle(seq, agy != nil && agy.Status == "ready")
 }

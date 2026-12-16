@@ -201,10 +201,6 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		cancel:      cancel,
 		queueWaitMs: d.extractQueueWaitMs(command.Payload),
 	}
-	if d.captureModelRejectionSnapshot != nil {
-		active.rejectionSnapshot = d.captureModelRejectionSnapshot(spec.Provider)
-		active.hasRejectionSnapshot = true
-	}
 	emitEvent := d.operationEventEmitter(command, identity, active)
 	var preparedCLI lingercontext.PreparedRunCLI
 	if spec.OperationKind == "run.start" {
@@ -288,6 +284,14 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	}
 	go func() {
 		defer d.operationWG.Done()
+		// Capture the start-time rejection snapshot strictly outside admissionMu
+		// so slow Keychain / Orca IPC probes for one runtime never stall
+		// concurrent admission of unrelated runtimes (e.g. Codex or Claude).
+		if d.captureModelRejectionSnapshot != nil {
+			snapshot := d.captureModelRejectionSnapshot(spec.Provider)
+			active.rejectionSnapshot = snapshot
+			active.hasRejectionSnapshot = true
+		}
 		var stopRenew context.CancelFunc
 		if preparedCLI.CanRenew() && d.cliCredentials != nil {
 			var renewCtx context.Context

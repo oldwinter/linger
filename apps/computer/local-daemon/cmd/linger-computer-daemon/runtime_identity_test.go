@@ -685,3 +685,150 @@ func TestResolvedStaleASnapshotBeforeBConfirmationHitsBCooldownAfterConfirmation
 		t.Fatalf("after C switch, stale-A alias must be cleared: got %+v", resAfterC)
 	}
 }
+
+func TestApplyRuntimeDiscoveryPreservesIdentityAndRejectionsOnInconclusiveProbe(t *testing.T) {
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agyBin := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(agyBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agyCanonical, err := filepath.EvalSymlinks(agyBin)
+	if err != nil {
+		agyCanonical = agyBin
+	}
+	env := map[string]string{"HOME": root}
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+
+	initialDiag := provider.RuntimeDiagnostic{
+		Type:                 "antigravity",
+		Status:               "ready",
+		Protocol:             "acp",
+		Version:              "1.5.26",
+		CheckedAt:            now,
+		ExecutablePath:       agyCanonical,
+		EntryPath:            agyBin,
+		AccountEmail:         "confirmed-a@example.com",
+		AccountKeyHash:       "hash-confirmed-a",
+		AccountIdentityKnown: true,
+		Models: []provider.RuntimeModel{
+			{ID: "gemini-4-hydrogen", Label: "Gemini 4 Hydrogen"},
+			{ID: "gemini-4-neon", Label: "Gemini 4 Neon"},
+		},
+	}
+	initial := provider.DiscoveryResult{
+		Diagnostics:   []provider.RuntimeDiagnostic{initialDiag},
+		Installations: provider.InstallationsFromDiagnostics([]provider.RuntimeDiagnostic{initialDiag}),
+	}
+	initialProviders, initialRuntimes := providerInstallations(initial, env, "")
+	providerCatalog := lingercontext.NewProviderCatalog(initialProviders)
+	computer := computerconfig.Config{
+		ComputerID: "comp-1",
+		Owners:     []computerconfig.Owner{{TenantID: "ten-1", OwnerActorID: "act-1"}},
+	}
+	rejected := provider.NewRejectedModels(nil)
+	rejected.SetCheckedFingerprint("antigravity", func() (string, bool) { return "fp-a", false })
+	rejected.Reject("antigravity", "gemini-4-neon")
+
+	inventory, err := newRuntimeInventory(computer, rejected, initialRuntimes, initial.Diagnostics, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	identity, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	stream := &mainTestStream{
+		commands: []protocol.Command{{Type: "runner.welcome", ConnectionEpoch: 1}},
+		wait:     release,
+	}
+	initialDiagJSON, err := provider.DiagnosticsJSON(provider.GatewayDiagnostics(initial.Diagnostics))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := provider.NewQuotaCooldownTracker(func() time.Time { return now })
+	tracker.Record("antigravity:auth:aaa:acct:bbb:bucket:gemini", provider.QuotaLimitEvent{
+		Runtime:      "antigravity",
+		ModelBucket:  provider.AntigravityQuotaBucketGemini,
+		AccountEmail: "confirmed-a@example.com",
+		ResetsAt:     now.Add(time.Hour),
+	})
+	localDaemon, err := daemon.New(daemon.Options{
+		ComputerID:                computer.ComputerID,
+		ControlPlane:              mainTestControlPlane{stream: stream},
+		IdentityStore:             mainTestIdentityStore{value: identity},
+		OperationResolver:         mainTestResolver{},
+		Ledger:                    daemon.NewMemoryLedger(),
+		Registrations:             registration.NewMemoryStore(),
+		Assignments:               assignment.NewMemoryStore(),
+		Executor:                  provider.Executor{QuotaCooldown: tracker},
+		Runtimes:                  initialRuntimes,
+		RuntimeDiagnostics:        initialDiagJSON,
+		AntigravityAccountKeyHash: "hash-confirmed-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() { runDone <- localDaemon.Run(ctx) }()
+	inventory.start(ctx, localDaemon)
+	defer func() {
+		cancel()
+		localDaemon.Drain()
+		<-runDone
+	}()
+
+	// Direct discover() refresh (like onModelSourceApplied / runtimeSetup) returns
+	// ready with empty email/hash + AccountIdentityInconclusive=true.
+	inconclusiveDiag := provider.RuntimeDiagnostic{
+		Type:                        "antigravity",
+		Status:                      "ready",
+		Protocol:                    "acp",
+		Version:                     "1.5.26",
+		CheckedAt:                   now.Add(10 * time.Second),
+		ExecutablePath:              agyCanonical,
+		EntryPath:                   agyBin,
+		AccountEmail:                "",
+		AccountKeyHash:              "",
+		AccountIdentityKnown:        false,
+		AccountIdentityInconclusive: true,
+		Models: []provider.RuntimeModel{
+			{ID: "gemini-4-hydrogen", Label: "Gemini 4 Hydrogen"},
+			{ID: "gemini-4-neon", Label: "Gemini 4 Neon"},
+		},
+	}
+	inconclusiveRes := provider.DiscoveryResult{
+		Diagnostics:   []provider.RuntimeDiagnostic{inconclusiveDiag},
+		Installations: provider.InstallationsFromDiagnostics([]provider.RuntimeDiagnostic{inconclusiveDiag}),
+	}
+
+	// 1. reconcileDiscovery MUST NOT clear RejectedModels on an inconclusive observation.
+	if inventory.reconcileDiscovery(now.Add(10*time.Second), inconclusiveRes.Diagnostics) {
+		t.Fatal("reconcileDiscovery cleared rejected model on inconclusive observation")
+	}
+	filtered := rejected.Filter(inconclusiveRes.Diagnostics)
+	if len(filtered[0].Models) != 1 || filtered[0].Models[0].ID != "gemini-4-hydrogen" {
+		t.Fatalf("rejected model gemini-4-neon was cleared on inconclusive probe: %+v", filtered[0].Models)
+	}
+
+	// 2. applyRuntimeDiscovery MUST preserve confirmed identity in ProviderCatalog
+	// and MUST NOT wipe Daemon's identity or active cooldown.
+	if err := applyRuntimeDiscovery(ctx, inconclusiveRes, env, "", providerCatalog, nil, inventory); err != nil {
+		t.Fatalf("applyRuntimeDiscovery(inconclusive): %v", err)
+	}
+	if _, active := tracker.Active("antigravity:auth:aaa:acct:bbb:bucket:gemini"); !active {
+		t.Fatal("applyRuntimeDiscovery wiped active cooldown on inconclusive probe")
+	}
+	inst, ok, lookupErr := providerCatalog.Lookup(ctx, "antigravity")
+	if lookupErr != nil || !ok || inst.AccountEmail != "confirmed-a@example.com" || inst.AccountKeyHash != "hash-confirmed-a" {
+		t.Fatalf("ProviderCatalog identity lost on inconclusive probe: %+v (ok=%v err=%v)", inst, ok, lookupErr)
+	}
+}

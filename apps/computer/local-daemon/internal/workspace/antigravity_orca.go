@@ -69,6 +69,7 @@ type orcaInFlightCall struct {
 	waiters  int
 	identity AntigravityPublicIdentity
 	status   antigravityOrcaIdentityStatus
+	resGen   uint64
 }
 
 var (
@@ -118,11 +119,19 @@ func antigravityOrcaBackoffDuration(failures int) time.Duration {
 	return delay
 }
 
+func currentAntigravityOrcaCacheGen() uint64 {
+	antigravityOrcaCacheMu.Lock()
+	gen := antigravityOrcaCacheGen
+	antigravityOrcaCacheMu.Unlock()
+	return gen
+}
+
 func resolveAntigravityOrcaActiveIdentity(
 	environment map[string]string,
 	keychainFingerprint string,
 ) (AntigravityPublicIdentity, antigravityOrcaIdentityStatus) {
-	return resolveAntigravityOrcaActiveIdentityContext(context.Background(), environment, keychainFingerprint)
+	id, status, _ := resolveAntigravityOrcaActiveIdentityContextWithGen(context.Background(), environment, keychainFingerprint)
+	return id, status
 }
 
 func resolveAntigravityOrcaActiveIdentityContext(
@@ -130,6 +139,15 @@ func resolveAntigravityOrcaActiveIdentityContext(
 	environment map[string]string,
 	keychainFingerprint string,
 ) (AntigravityPublicIdentity, antigravityOrcaIdentityStatus) {
+	id, status, _ := resolveAntigravityOrcaActiveIdentityContextWithGen(ctx, environment, keychainFingerprint)
+	return id, status
+}
+
+func resolveAntigravityOrcaActiveIdentityContextWithGen(
+	ctx context.Context,
+	environment map[string]string,
+	keychainFingerprint string,
+) (AntigravityPublicIdentity, antigravityOrcaIdentityStatus, uint64) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -141,7 +159,7 @@ func resolveAntigravityOrcaActiveIdentityContext(
 	antigravityKeychainHooksMu.RUnlock()
 
 	if resolveExec == nil || runOrca == nil {
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable
+		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable, currentAntigravityOrcaCacheGen()
 	}
 	if nowFn == nil {
 		nowFn = time.Now
@@ -149,7 +167,7 @@ func resolveAntigravityOrcaActiveIdentityContext(
 
 	executable := strings.TrimSpace(resolveExec(goos, environment))
 	if executable == "" {
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable
+		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable, currentAntigravityOrcaCacheGen()
 	}
 
 	now := nowFn()
@@ -162,7 +180,7 @@ func resolveAntigravityOrcaActiveIdentityContext(
 		!cached.expiresAt.IsZero() &&
 		now.Before(cached.expiresAt) {
 		antigravityOrcaCacheMu.Unlock()
-		return cached.identity, cached.status
+		return cached.identity, cached.status, cached.gen
 	}
 	hadPriorOrca := cached.executable == executable && cached.everSucceeded
 	sameKeychainFP := cached.executable == executable &&
@@ -174,22 +192,22 @@ func resolveAntigravityOrcaActiveIdentityContext(
 		now.Before(antigravityOrcaBackoff.until) {
 		antigravityOrcaCacheMu.Unlock()
 		if sameKeychainFP {
-			return cached.identity, cached.status
+			return cached.identity, cached.status, cached.gen
 		}
 		if hadPriorOrca {
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, gen
 		}
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable
+		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable, gen
 	}
 	if ctx.Err() != nil {
 		antigravityOrcaCacheMu.Unlock()
 		if sameKeychainFP {
-			return cached.identity, cached.status
+			return cached.identity, cached.status, cached.gen
 		}
 		if hadPriorOrca {
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, gen
 		}
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable
+		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable, gen
 	}
 
 	flightKey := orcaFlightKey{
@@ -311,10 +329,10 @@ func resolveAntigravityOrcaActiveIdentityContext(
 				identity, status := parseOrcaAntigravityActiveIdentity(raw)
 				switch status {
 				case antigravityOrcaIdentityFound, antigravityOrcaIdentitySignedOut:
-					if antigravityOrcaBackoff.executable == executable {
-						antigravityOrcaBackoff = antigravityOrcaBackoffState{}
-					}
 					if sameGen {
+						if antigravityOrcaBackoff.executable == executable {
+							antigravityOrcaBackoff = antigravityOrcaBackoffState{}
+						}
 						antigravityOrcaCache = antigravityOrcaIdentityCacheEntry{
 							gen:                 gen,
 							executable:          executable,
@@ -324,10 +342,23 @@ func resolveAntigravityOrcaActiveIdentityContext(
 							expiresAt:           finishTime.Add(antigravityOrcaPositiveCacheTTL),
 							everSucceeded:       true,
 						}
-					} else if antigravityOrcaCache.executable == "" || antigravityOrcaCache.executable == executable {
-						antigravityOrcaCache.everSucceeded = true
+						resID, resStatus = identity, status
+					} else {
+						if antigravityOrcaCache.executable == "" || antigravityOrcaCache.executable == executable {
+							antigravityOrcaCache.everSucceeded = true
+						}
+						// A newer generation invalidated this flight while it was
+						// running: never return stale gen-A identity; prefer a
+						// confirmed newer generation entry if already cached,
+						// otherwise report inconclusive.
+						if antigravityOrcaCache.gen > gen &&
+							antigravityOrcaCache.executable == executable &&
+							(antigravityOrcaCache.status == antigravityOrcaIdentityFound || antigravityOrcaCache.status == antigravityOrcaIdentitySignedOut) {
+							resID, resStatus = antigravityOrcaCache.identity, antigravityOrcaCache.status
+						} else {
+							resStatus = antigravityOrcaIdentityInconclusive
+						}
 					}
-					resID, resStatus = identity, status
 				case antigravityOrcaIdentityInconclusive:
 					recordFailureBackoff(2)
 					if sameKeychainFP {
@@ -359,6 +390,15 @@ func resolveAntigravityOrcaActiveIdentityContext(
 
 			flight.identity = resID
 			flight.status = resStatus
+			if sameGen {
+				flight.resGen = gen
+			} else if antigravityOrcaCache.gen > gen &&
+				antigravityOrcaCache.executable == executable &&
+				(antigravityOrcaCache.status == antigravityOrcaIdentityFound || antigravityOrcaCache.status == antigravityOrcaIdentitySignedOut) {
+				flight.resGen = antigravityOrcaCache.gen
+			} else {
+				flight.resGen = antigravityOrcaCacheGen
+			}
 			close(flight.done)
 			antigravityOrcaCacheMu.Unlock()
 		}()
@@ -366,23 +406,46 @@ func resolveAntigravityOrcaActiveIdentityContext(
 
 	select {
 	case <-flight.done:
-		return flight.identity, flight.status
+		antigravityOrcaCacheMu.Lock()
+		latestGen := antigravityOrcaCacheGen
+		latestCache := antigravityOrcaCache
+		resID, resStatus, resGen := flight.identity, flight.status, flight.resGen
+		antigravityOrcaCacheMu.Unlock()
+		if latestGen > resGen {
+			if latestCache.gen > resGen &&
+				latestCache.executable == executable &&
+				(latestCache.status == antigravityOrcaIdentityFound || latestCache.status == antigravityOrcaIdentitySignedOut) {
+				return latestCache.identity, latestCache.status, latestCache.gen
+			}
+			if resStatus == antigravityOrcaIdentityFound || resStatus == antigravityOrcaIdentitySignedOut {
+				return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, latestGen
+			}
+			resGen = latestGen
+		}
+		return resID, resStatus, resGen
 	case <-ctx.Done():
 		antigravityOrcaCacheMu.Lock()
 		flight.waiters--
 		shouldCancel := flight.waiters <= 0
 		cancelFn := flight.cancel
+		latestGen := antigravityOrcaCacheGen
+		latestCache := antigravityOrcaCache
 		antigravityOrcaCacheMu.Unlock()
 		if shouldCancel && cancelFn != nil {
 			cancelFn()
 		}
-		if sameKeychainFP {
-			return cached.identity, cached.status
+		if sameKeychainFP && latestGen == gen {
+			return cached.identity, cached.status, cached.gen
+		}
+		if latestCache.gen > gen &&
+			latestCache.executable == executable &&
+			(latestCache.status == antigravityOrcaIdentityFound || latestCache.status == antigravityOrcaIdentitySignedOut) {
+			return latestCache.identity, latestCache.status, latestCache.gen
 		}
 		if hadPriorOrca {
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive, latestGen
 		}
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable
+		return AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable, latestGen
 	}
 }
 
@@ -409,24 +472,34 @@ func isAntigravityHostUserHome(environment map[string]string) bool {
 func probeAntigravityKeychainAndOrca(
 	environment map[string]string,
 ) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, AntigravityPublicIdentity, antigravityOrcaIdentityStatus) {
-	return probeAntigravityKeychainAndOrcaContext(context.Background(), environment)
+	meta, status, orcaID, orcaStatus, _ := probeAntigravityKeychainAndOrcaContextWithGen(context.Background(), environment)
+	return meta, status, orcaID, orcaStatus
 }
 
 func probeAntigravityKeychainAndOrcaContext(
 	ctx context.Context,
 	environment map[string]string,
 ) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, AntigravityPublicIdentity, antigravityOrcaIdentityStatus) {
+	meta, status, orcaID, orcaStatus, _ := probeAntigravityKeychainAndOrcaContextWithGen(ctx, environment)
+	return meta, status, orcaID, orcaStatus
+}
+
+func probeAntigravityKeychainAndOrcaContextWithGen(
+	ctx context.Context,
+	environment map[string]string,
+) (AntigravityKeychainMetadata, AntigravityKeychainProbeStatus, AntigravityPublicIdentity, antigravityOrcaIdentityStatus, uint64) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	probeGen := currentAntigravityOrcaCacheGen()
 	keychainCtx, cancel := context.WithTimeout(ctx, antigravityKeychainTimeout)
 	meta, status, _ := probeAntigravityKeychainMetadata(keychainCtx)
 	cancel()
 	if status != AntigravityKeychainFound {
-		return meta, status, AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable
+		return meta, status, AntigravityPublicIdentity{}, antigravityOrcaIdentityUnavailable, probeGen
 	}
-	orcaID, orcaStatus := resolveAntigravityOrcaActiveIdentityContext(ctx, environment, meta.Fingerprint())
-	return meta, status, orcaID, orcaStatus
+	orcaID, orcaStatus, observedGen := resolveAntigravityOrcaActiveIdentityContextWithGen(ctx, environment, meta.Fingerprint())
+	return meta, status, orcaID, orcaStatus, observedGen
 }
 
 func resolveAntigravityOrcaExecutable(goos string, env map[string]string) string {
@@ -591,28 +664,127 @@ func (w *boundedOutputWriter) Bytes() []byte {
 	return append([]byte(nil), w.buf.Bytes()...)
 }
 
+// orcaSubprocessEnvAllowlist enumerates the minimal non-secret OS, locale,
+// temp/XDG, and Orca local-IPC environment variables permitted when spawning
+// the external `orca` CLI subprocess. Provider API keys, runtime tokens, and
+// Linger control-plane variables are strictly excluded.
+var orcaSubprocessEnvAllowlist = map[string]struct{}{
+	"PATH":             {},
+	"PATHEXT":          {},
+	"LANG":             {},
+	"TZ":               {},
+	"NO_COLOR":         {},
+	"TERM":             {},
+	"HOME":             {},
+	"USER":             {},
+	"LOGNAME":          {},
+	"USERNAME":         {},
+	"USERPROFILE":      {},
+	"HOMEDRIVE":        {},
+	"HOMEPATH":         {},
+	"TMPDIR":           {},
+	"TMP":              {},
+	"TEMP":             {},
+	"XDG_CONFIG_HOME":  {},
+	"XDG_DATA_HOME":    {},
+	"XDG_STATE_HOME":   {},
+	"XDG_CACHE_HOME":   {},
+	"XDG_RUNTIME_DIR":  {},
+	"APPDATA":          {},
+	"LOCALAPPDATA":     {},
+	"SYSTEMROOT":       {},
+	"WINDIR":           {},
+	"SYSTEMDRIVE":      {},
+	"COMSPEC":          {},
+	"OS":               {},
+	"ORCA_CLI_COMMAND": {},
+}
+
+func isSensitiveOrcaEnvKey(upperKey string) bool {
+	if strings.HasPrefix(upperKey, "LINGER_") ||
+		strings.HasPrefix(upperKey, "RUNNER_GATEWAY_") ||
+		strings.HasPrefix(upperKey, "MIRROR_") ||
+		strings.HasPrefix(upperKey, "TEAMHUB_") {
+		return true
+	}
+	for _, marker := range []string{
+		"KEY",
+		"TOKEN",
+		"SECRET",
+		"PASSWORD",
+		"PASSWD",
+		"CREDENTIAL",
+		"AUTH",
+		"COOKIE",
+		"BEARER",
+		"PRIVATE",
+	} {
+		if strings.Contains(upperKey, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedOrcaEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" || isSensitiveOrcaEnvKey(upper) {
+		return false
+	}
+	if _, ok := orcaSubprocessEnvAllowlist[upper]; ok {
+		return true
+	}
+	if strings.HasPrefix(upper, "LC_") || strings.HasPrefix(upper, "ORCA_SOCKET") {
+		return true
+	}
+	return false
+}
+
+func buildOrcaSubprocessEnv(env map[string]string) []string {
+	if len(env) > 0 {
+		cmdEnv := make([]string, 0, len(env))
+		for k, v := range env {
+			if isAllowedOrcaEnvKey(k) {
+				cmdEnv = append(cmdEnv, k+"="+v)
+			}
+		}
+		return cmdEnv
+	}
+	raw := os.Environ()
+	cmdEnv := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			if isAllowedOrcaEnvKey(entry[:idx]) {
+				cmdEnv = append(cmdEnv, entry)
+			}
+		}
+	}
+	return cmdEnv
+}
+
 func defaultRunAntigravityOrcaAccountList(ctx context.Context, executable string, env map[string]string) ([]byte, error) {
+	// Strictly query the antigravity agent subset so Orca returns local IPC
+	// account state (~100ms) without polling remote rate-limit APIs across
+	// other agents or prompting OS Keychain.
+	return RunBoundedOrcaCommand(ctx, executable, []string{"account", "list", "--agent", "antigravity", "--json"}, env)
+}
+
+// RunBoundedOrcaCommand runs an Orca CLI subprocess with a strict minimal
+// non-secret environment allowlist, process-group isolation, streaming
+// stdout/stderr caps, SIGTERM -> SIGKILL teardown, and bounded pipe cleanup.
+func RunBoundedOrcaCommand(ctx context.Context, executable string, args []string, env map[string]string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Strictly query the antigravity agent subset so Orca returns local IPC
-	// account state (~100ms) without polling remote rate-limit APIs across
-	// other agents or prompting OS Keychain.
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	cmd := exec.Command(executable, "account", "list", "--agent", "antigravity", "--json")
+	cmd := exec.Command(executable, args...)
 	cmd.WaitDelay = antigravityOrcaPipeCleanupDelay
-	if len(env) > 0 {
-		cmdEnv := make([]string, 0, len(env))
-		for k, v := range env {
-			cmdEnv = append(cmdEnv, k+"="+v)
-		}
-		cmd.Env = cmdEnv
-	}
+	cmd.Env = buildOrcaSubprocessEnv(env)
 	stdout := &boundedOutputWriter{
 		limit:   antigravityOrcaMaxOutputBytes,
 		onLimit: cancelRun,
@@ -711,38 +883,92 @@ func hasRecognizedOrcaAntigravityField(fields map[string]json.RawMessage) bool {
 	return false
 }
 
-func parseOrcaAntigravityActiveIdentity(raw []byte) (AntigravityPublicIdentity, antigravityOrcaIdentityStatus) {
+// OrcaAntigravityParsedIdentity holds the strictly validated active-account
+// identity resolved from an Orca `account list --json` payload (either
+// `--agent antigravity` flat output or full nested `result.antigravity` output).
+type OrcaAntigravityParsedIdentity struct {
+	HasAntigravitySection bool
+	AccountsPresent       bool
+	AccountsValidArray    bool
+	AccountID             string
+	Identity              AntigravityPublicIdentity
+	State                 AntigravityIdentityLookupState
+	SignedOut             bool
+}
+
+// ParseOrcaAntigravityIdentity applies strict JSON structure validation and
+// same-account consistency checks shared between lightweight identity probing
+// (`antigravity_orca.go`) and full snapshot inspection (`antigravity_status.go`).
+// Missing structure, `"accounts": null`, dangling active/selected IDs, and
+// cross-account active-vs-current mismatches all return
+// AntigravityIdentityInconclusive and never splice fields across accounts.
+func ParseOrcaAntigravityIdentity(raw []byte) OrcaAntigravityParsedIdentity {
 	var env orcaAntigravityEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil || !env.OK || len(bytes.TrimSpace(env.Result)) == 0 {
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+		return OrcaAntigravityParsedIdentity{State: AntigravityIdentityInconclusive}
 	}
 
 	var resultFields map[string]json.RawMessage
 	if err := json.Unmarshal(env.Result, &resultFields); err != nil || resultFields == nil {
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+		return OrcaAntigravityParsedIdentity{State: AntigravityIdentityInconclusive}
 	}
 
 	payloadBytes := env.Result
 	payloadFields := resultFields
+	hasNestedSection := false
 	if nestedRaw, hasNested := resultFields["antigravity"]; hasNested {
 		var nestedFields map[string]json.RawMessage
 		if err := json.Unmarshal(nestedRaw, &nestedFields); err != nil || nestedFields == nil {
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+			return OrcaAntigravityParsedIdentity{State: AntigravityIdentityInconclusive}
 		}
 		payloadBytes = nestedRaw
 		payloadFields = nestedFields
+		hasNestedSection = true
 	}
 	if !hasRecognizedOrcaAntigravityField(payloadFields) {
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+		return OrcaAntigravityParsedIdentity{
+			HasAntigravitySection: hasNestedSection,
+			State:                 AntigravityIdentityInconclusive,
+		}
+	}
+
+	rawAccounts, hasAccounts := payloadFields["accounts"]
+	accountsValidArray := false
+	if hasAccounts {
+		trimmedAccounts := bytes.TrimSpace(rawAccounts)
+		if len(trimmedAccounts) == 0 || trimmedAccounts[0] != '[' {
+			// Treat `"accounts": null` or any non-array accounts value as
+			// inconclusive rather than signed out or valid.
+			return OrcaAntigravityParsedIdentity{
+				HasAntigravitySection: hasNestedSection,
+				AccountsPresent:       true,
+				AccountsValidArray:    false,
+				State:                 AntigravityIdentityInconclusive,
+			}
+		}
+		accountsValidArray = true
 	}
 
 	var payload orcaAntigravityPayload
 	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+		return OrcaAntigravityParsedIdentity{
+			HasAntigravitySection: hasNestedSection,
+			AccountsPresent:       hasAccounts,
+			AccountsValidArray:    false,
+			State:                 AntigravityIdentityInconclusive,
+		}
+	}
+
+	base := OrcaAntigravityParsedIdentity{
+		HasAntigravitySection: hasNestedSection,
+		AccountsPresent:       hasAccounts,
+		AccountsValidArray:    accountsValidArray,
 	}
 
 	if payload.ChatAgySignedOut {
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentitySignedOut
+		base.State = AntigravityIdentityAbsent
+		base.SignedOut = true
+		return base
 	}
 
 	activeID := strings.TrimSpace(payload.ActiveAccountID)
@@ -782,7 +1008,8 @@ func parseOrcaAntigravityActiveIdentity(raw []byte) (AntigravityPublicIdentity, 
 			// Active account entry and currentAccount section disagree or cannot
 			// be confirmed to describe the same account (for example mid-switch);
 			// never splice fields across accounts.
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+			base.State = AntigravityIdentityInconclusive
+			return base
 		}
 		accountID = strings.TrimSpace(activeAcct.ID)
 		email = strings.TrimSpace(activeAcct.Email)
@@ -797,10 +1024,12 @@ func parseOrcaAntigravityActiveIdentity(raw []byte) (AntigravityPublicIdentity, 
 	case activeID != "":
 		// Dangling activeAccountId missing from accounts cannot be safely
 		// reconciled against currentAccount.
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+		base.State = AntigravityIdentityInconclusive
+		return base
 	case selectedAcct != nil:
 		if hasCurrentIdentity && !orcaCurrentMatchesAccountStrict(currentSubject, currentEmail, selectedAcct) {
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+			base.State = AntigravityIdentityInconclusive
+			return base
 		}
 		accountID = strings.TrimSpace(selectedAcct.ID)
 		email = strings.TrimSpace(selectedAcct.Email)
@@ -813,25 +1042,30 @@ func parseOrcaAntigravityActiveIdentity(raw []byte) (AntigravityPublicIdentity, 
 			authMethod = firstNonEmptyString(selectedAcct.AuthMethod, "oauth")
 		}
 	case selectedID != "":
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+		base.State = AntigravityIdentityInconclusive
+		return base
 	case hasCurrentIdentity:
 		email = currentEmail
 		subject = currentSubject
 		authMethod = firstNonEmptyString(currentAuthMethod, "oauth")
 	default:
 		// Only classify as signed out when the payload explicitly reports an
-		// empty accounts list with no active or current account; partial or
-		// non-empty-vault snapshots without an active account stay inconclusive.
-		_, hasAccounts := payloadFields["accounts"]
-		if hasAccounts && len(payload.Accounts) == 0 &&
+		// empty JSON array `"accounts": []` with no active or current account;
+		// `"accounts": null`, partial payloads, or non-empty vaults without an
+		// active account stay inconclusive.
+		if hasAccounts && accountsValidArray && payload.Accounts != nil && len(payload.Accounts) == 0 &&
 			(payload.CurrentAccount == nil || !payload.CurrentAccount.IdentityKnown) {
-			return AntigravityPublicIdentity{}, antigravityOrcaIdentitySignedOut
+			base.State = AntigravityIdentityAbsent
+			base.SignedOut = true
+			return base
 		}
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+		base.State = AntigravityIdentityInconclusive
+		return base
 	}
 
 	if subject == "" && email == "" && accountID == "" {
-		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+		base.State = AntigravityIdentityInconclusive
+		return base
 	}
 
 	displayName := email
@@ -839,13 +1073,31 @@ func parseOrcaAntigravityActiveIdentity(raw []byte) (AntigravityPublicIdentity, 
 		displayName = accountID
 	}
 
-	return AntigravityPublicIdentity{
+	base.AccountID = accountID
+	base.State = AntigravityIdentityKnown
+	base.Identity = AntigravityPublicIdentity{
 		Email:          email,
 		DisplayName:    displayName,
 		Subject:        subject,
 		AuthMethod:     authMethod,
 		AccountKeyHash: computeAntigravityIdentityHash(subject, email, "", []byte("orca-account\x00"+accountID)),
-	}, antigravityOrcaIdentityFound
+	}
+	return base
+}
+
+func parseOrcaAntigravityActiveIdentity(raw []byte) (AntigravityPublicIdentity, antigravityOrcaIdentityStatus) {
+	parsed := ParseOrcaAntigravityIdentity(raw)
+	switch parsed.State {
+	case AntigravityIdentityKnown:
+		return parsed.Identity, antigravityOrcaIdentityFound
+	case AntigravityIdentityAbsent:
+		if parsed.SignedOut {
+			return AntigravityPublicIdentity{}, antigravityOrcaIdentitySignedOut
+		}
+		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+	default:
+		return AntigravityPublicIdentity{}, antigravityOrcaIdentityInconclusive
+	}
 }
 
 func orcaAccountsConflict(leftSubject, leftEmail, rightSubject, rightEmail string) bool {

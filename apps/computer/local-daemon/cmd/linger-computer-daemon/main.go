@@ -1193,11 +1193,14 @@ func run(args []string) (resultErr error) {
 			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
 			QuotaCooldown:  localDaemon.QuotaCooldown(),
 			HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
-			Refresh:              runtimeRefresh,
-			RefreshRuntime:       runtimeRefreshTarget,
-			CheckCredentials:     startAntigravityCredentialCheckChannel(ctx, currentProviderEnvironment),
-			OnCredentialsChanged: antigravityCredentialsChangedHandler(localDaemon, inventory),
-			OnCatalogObserved:    inventory.reconcileOffered,
+			Refresh:                       runtimeRefresh,
+			RefreshRuntime:                runtimeRefreshTarget,
+			CheckCredentials:              startAntigravityCredentialCheckChannel(ctx, currentProviderEnvironment),
+			OnCredentialsChanged:          antigravityCredentialsChangedHandler(localDaemon, inventory),
+			OnAntigravityCredentialSwitch: antigravityCredentialSwitchHandler(localDaemon, inventory),
+			AntigravityRefreshGeneration:  localDaemon.AntigravityUrgentRefreshSeq,
+			OnAntigravityRefreshSettled:   localDaemon.SettleAntigravityUrgentRefresh,
+			OnCatalogObserved:             inventory.reconcileOffered,
 			OnChanged: func(next provider.DiscoveryResult) error {
 				return applyDiscovered(ctx, next)
 			},
@@ -1673,6 +1676,7 @@ func applyRuntimeDiscovery(
 	controller *controlController,
 	inventory *runtimeInventory,
 ) error {
+	next = inventory.preserveInconclusiveIdentities(next)
 	nextProviders, nextRuntimes := providerInstallations(next, environment, localModelsStateDir)
 	inventory.reconcileAntigravityBeforeCatalog(next.Diagnostics)
 	providerCatalog.Replace(nextProviders)

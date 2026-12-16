@@ -57,7 +57,7 @@ type probeOptions struct {
 	tempBase                      string
 	skipModelCatalog              bool
 	skipAntigravityContextWindows bool
-	hasExecutableOverride         bool
+	antigravityCustomWrapper      bool
 	attempt                       int
 }
 

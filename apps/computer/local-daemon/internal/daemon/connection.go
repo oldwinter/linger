@@ -727,7 +727,7 @@ func (d *Daemon) updateRuntimeInventory(
 	}
 	nextState := antigravityIdentityStateFromJSON(diagnostics, nextAccountKeyHash)
 	nextState.cached = !freshAntigravityObservation
-	invalidateReason := d.reconcileAntigravityStateLocked(nextState, true)
+	reconcileAction := d.reconcileAntigravityStateLocked(nextState, true)
 	d.runtimes = append([]string(nil), runtimes...)
 	d.runtimeDiagnostics = append(json.RawMessage(nil), diagnostics...)
 	if observations != nil {
@@ -738,8 +738,8 @@ func (d *Daemon) updateRuntimeInventory(
 	payload := append(json.RawMessage(nil), d.runtimeDiagnostics...)
 	d.inventoryMu.Unlock()
 
-	if invalidateReason != "" {
-		d.InvalidateAntigravityResidents(invalidateReason)
+	if reconcileAction.reason != "" {
+		d.invalidateAntigravityForReconcile(reconcileAction)
 	}
 
 	d.connectionMu.Lock()
@@ -765,11 +765,35 @@ func (d *Daemon) updateRuntimeInventory(
 // clears single-account quota cooldowns and background model sessions when
 // credentials change.
 func (d *Daemon) InvalidateAntigravityResidents(reason string) {
+	d.invalidateAntigravityResidentsWithQuotaClear(reason, func(tracker *provider.QuotaCooldownTracker) {
+		tracker.ClearRuntime("antigravity")
+	})
+}
+
+// InvalidateAntigravityResidentsForCredentialSwitch stops parked Antigravity
+// residents and evicts retired cooldown entries while preserving cooldowns and
+// in-flight completions already belonging to currentCredFingerprint.
+func (d *Daemon) InvalidateAntigravityResidentsForCredentialSwitch(reason, previousCredFingerprint, currentCredFingerprint string) {
+	d.invalidateAntigravityResidentsWithQuotaClear(reason, func(tracker *provider.QuotaCooldownTracker) {
+		tracker.ClearRuntimeForCredentialSwitch("antigravity", previousCredFingerprint, currentCredFingerprint)
+	})
+}
+
+// InvalidateAntigravityResidentsForAccountSwitch stops parked Antigravity
+// residents and evicts cooldown entries not matching currentAccountKeyHash so
+// a newly switched account's cooldowns and in-flight completions survive.
+func (d *Daemon) InvalidateAntigravityResidentsForAccountSwitch(reason, currentAccountKeyHash string) {
+	d.invalidateAntigravityResidentsWithQuotaClear(reason, func(tracker *provider.QuotaCooldownTracker) {
+		tracker.ClearRuntimeExceptAccount("antigravity", currentAccountKeyHash)
+	})
+}
+
+func (d *Daemon) invalidateAntigravityResidentsWithQuotaClear(reason string, clearQuota func(*provider.QuotaCooldownTracker)) {
 	d.cancelProviderPrepares(providerPrepareForRuntime("antigravity"), reason)
 	d.cancelSessionCompacts(sessionCompactForRuntime("antigravity"), reason)
 	if reason == "credentials_changed" || reason == "account_switched" {
-		if d.executor.QuotaCooldown != nil {
-			d.executor.QuotaCooldown.ClearRuntime("antigravity")
+		if d.executor.QuotaCooldown != nil && clearQuota != nil {
+			clearQuota(d.executor.QuotaCooldown)
 		}
 		if closer, ok := d.modelInvoker.(interface{ CloseAntigravitySessions() }); ok {
 			closer.CloseAntigravitySessions()
