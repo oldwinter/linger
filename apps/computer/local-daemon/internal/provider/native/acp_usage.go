@@ -1,12 +1,8 @@
 package native
 
 import (
-	"bytes"
 	"encoding/json"
-	"io"
 	"time"
-
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/runtimehistory"
 )
 
 func tokenCountPrompt(c TokenCount) int64 {
@@ -48,118 +44,104 @@ func acpPromptUsageMatchesSingleStep(promptCount TokenCount, observedUsed int64,
 	return toolCalls == 0
 }
 
-type antigravityTranscriptStep struct {
-	Model     string
-	Usage     TokenCount
-	CreatedAt time.Time
-}
+func (t *antigravityTurn) recordPromptUsage(
+	model string,
+	raw json.RawMessage,
+	total, last map[string]TokenCount,
+	appDataDir, sessionID string,
+	stepTranscriptOffset *int64,
+) (string, bool, bool) {
+	var result struct {
+		StopReason string             `json:"stopReason"`
+		Usage      *antigravityTokens `json:"usage"`
+	}
+	_ = json.Unmarshal(raw, &result)
+	if result.Usage == nil {
+		return result.StopReason, false, false
+	}
+	count := result.Usage.count()
+	prev := total[model]
+	total[model] = TokenCount{
+		Input:      prev.Input + count.Input,
+		Output:     prev.Output + count.Output,
+		CacheRead:  prev.CacheRead + count.CacheRead,
+		CacheWrite: prev.CacheWrite + count.CacheWrite,
+		Reasoning:  prev.Reasoning + count.Reasoning,
+	}
 
-type antigravityTurnTranscriptScan struct {
-	Checkpoints int64
-	Steps       []antigravityTranscriptStep
-}
+	var steps []antigravityTranscriptStep
+	if stepTranscriptOffset != nil && appDataDir != "" && sessionID != "" {
+		scan, nextOffset := scanAntigravityTurnTranscript(appDataDir, sessionID, *stepTranscriptOffset)
+		if nextOffset > *stepTranscriptOffset {
+			*stepTranscriptOffset = nextOffset
+		}
+		steps = scan.Steps
+	}
 
-func mayContainAntigravityTurnMetric(line []byte) bool {
-	return bytes.Contains(line, []byte("CHECKPOINT")) || bytes.Contains(line, []byte("PLANNER_RESPONSE"))
-}
+	t.mu.Lock()
+	var observedUsed int64
+	if t.promptUsedTokens != nil && *t.promptUsedTokens > 0 {
+		observedUsed = *t.promptUsedTokens
+	}
+	contextSize := t.latestContextSize
+	toolCalls := t.promptToolCalls
+	firstItemAt := t.promptFirstItemAt
+	t.mu.Unlock()
 
-// scanAntigravityTurnTranscript reads the bounded delta of an Antigravity
-// session transcript since startOffset, collecting both CHECKPOINT compactions
-// and per-step PLANNER_RESPONSE token counts in a single pass.
-func scanAntigravityTurnTranscript(appDataDir, sessionID string, startOffset int64) (antigravityTurnTranscriptScan, int64) {
-	file, info, err := runtimehistory.OpenAntigravityTranscript(appDataDir, sessionID)
-	if err != nil {
-		return antigravityTurnTranscriptScan{}, startOffset
-	}
-	defer file.Close()
-	size := info.Size()
-	if size <= 0 {
-		return antigravityTurnTranscriptScan{}, 0
-	}
-	if startOffset < 0 || size < startOffset {
-		startOffset = 0
-	}
-	remaining := size - startOffset
-	if remaining <= 0 {
-		return antigravityTurnTranscriptScan{}, size
-	}
-	skipFirstPartialLine := false
-	if remaining > antigravityTranscriptMaxScanBytes {
-		startOffset = size - antigravityTranscriptMaxScanBytes
-		remaining = antigravityTranscriptMaxScanBytes
-		skipFirstPartialLine = true
-	}
-	if startOffset > 0 {
-		if _, err := file.Seek(startOffset, io.SeekStart); err != nil {
-			return antigravityTurnTranscriptScan{}, startOffset
-		}
-	}
-	var scan antigravityTurnTranscriptScan
-	firstLine := true
-	_ = forEachBoundedJSONLLine(io.LimitReader(file, remaining), maxBoundedJSONLLineBytes, func(trimmed []byte) bool {
-		if skipFirstPartialLine && firstLine {
-			firstLine = false
-			return true
-		}
-		firstLine = false
-		if !mayContainAntigravityTurnMetric(trimmed) {
-			return true
-		}
-		var entry struct {
-			Type             string `json:"type"`
-			Status           string `json:"status"`
-			Model            string `json:"model"`
-			CreatedAt        string `json:"created_at"`
-			InputTokens      int64  `json:"input_tokens"`
-			CacheReadTokens  int64  `json:"cache_read_tokens"`
-			CacheWriteTokens int64  `json:"cache_write_tokens"`
-			OutputTokens     int64  `json:"output_tokens"`
-			ThinkingTokens   *int64 `json:"thinking_tokens"`
-			ThoughtTokens    *int64 `json:"thought_tokens"`
-		}
-		if json.Unmarshal(trimmed, &entry) != nil {
-			return true
-		}
-		if entry.Status != "" && entry.Status != "DONE" && entry.Status != "CORTEX_STEP_STATUS_DONE" {
-			return true
-		}
-		switch entry.Type {
-		case "CHECKPOINT":
-			scan.Checkpoints++
-		case "PLANNER_RESPONSE":
-			out := max(entry.OutputTokens, 0)
-			var reasoning int64
-			switch {
-			case entry.ThinkingTokens != nil:
-				reasoning = min(max(*entry.ThinkingTokens, 0), out)
-			case entry.ThoughtTokens != nil:
-				thought := max(*entry.ThoughtTokens, 0)
-				out += thought
-				reasoning = thought
-			}
-			count := TokenCount{
-				Input:      max(entry.InputTokens, 0),
-				Output:     out,
-				CacheRead:  max(entry.CacheReadTokens, 0),
-				CacheWrite: max(entry.CacheWriteTokens, 0),
-				Reasoning:  reasoning,
-			}
-			if count == (TokenCount{}) {
-				return true
-			}
-			var createdAt time.Time
-			if entry.CreatedAt != "" {
-				if ts, parseErr := time.Parse(time.RFC3339Nano, entry.CreatedAt); parseErr == nil {
-					createdAt = ts
+	now := time.Now()
+	switch {
+	case len(steps) > 1:
+		// Multi-step turn with exact per-step PLANNER_RESPONSE records: keep
+		// PromptResponse.usage in total for billing, and emit each individual
+		// LLM request so LastUsage, RunTimeline, and system telemetry reflect
+		// single-step context occupancy rather than the turn-cumulative sum.
+		last[model] = steps[len(steps)-1].Usage
+		prevObserved := firstItemAt
+		for i, step := range steps {
+			observedAt := now
+			if i < len(steps)-1 && !step.CreatedAt.IsZero() && !step.CreatedAt.After(now) {
+				observedAt = step.CreatedAt
+				if !prevObserved.IsZero() && observedAt.Before(prevObserved) {
+					observedAt = prevObserved
 				}
+			} else if !prevObserved.IsZero() && observedAt.Before(prevObserved) {
+				observedAt = prevObserved
 			}
-			scan.Steps = append(scan.Steps, antigravityTranscriptStep{
-				Model:     entry.Model,
-				Usage:     count,
-				CreatedAt: createdAt,
-			})
+			prevObserved = observedAt
+			response := t.requests.respond(ModelResponse{Model: model, Usage: step.Usage}, observedAt)
+			t.emit(Event{Kind: EventModelResponse, ObservedAt: observedAt, Response: &response})
 		}
-		return true
-	})
-	return scan, size
+	case len(steps) == 1:
+		stepCount := steps[0].Usage
+		stepPrompt := tokenCountPrompt(stepCount)
+		rpcPrompt := tokenCountPrompt(count)
+		chosen := stepCount
+		if rpcPrompt <= stepPrompt+max(stepPrompt/5, 2048) && !tokenCountExceedsContextWindow(count, contextSize) {
+			// Single-step turn without subagent inflation: prefer ACP's count
+			// so thoughtTokens and cachedWriteTokens are preserved.
+			chosen = count
+		}
+		last[model] = chosen
+		response := t.requests.respond(ModelResponse{Model: model, Usage: chosen}, now)
+		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+	case acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
+		last[model] = count
+		response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
+		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+	case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextSize):
+		usedCount := TokenCount{Input: observedUsed}
+		last[model] = usedCount
+		response := t.requests.respond(ModelResponse{Model: model, Usage: usedCount}, now)
+		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+	default:
+		// Multi-step cumulative PromptResponse.usage without per-step transcript
+		// data or a usable usage_update.used count: omit LastUsage so cumulative
+		// turn tokens are never mistaken for current context window occupancy.
+		delete(last, model)
+		if !tokenCountExceedsContextWindow(count, contextSize) {
+			response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
+			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
+		}
+	}
+	return result.StopReason, true, result.Usage.nonzero()
 }

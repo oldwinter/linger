@@ -1,13 +1,16 @@
 package native
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/runtimehistory"
 )
@@ -305,4 +308,137 @@ func (s *ParkedSession) compactAntigravity(ctx context.Context, instructions str
 		antigravityResidents.retire(proc)
 	}
 	return compactResult
+}
+
+type antigravityTranscriptStep struct {
+	Model     string
+	Usage     TokenCount
+	CreatedAt time.Time
+}
+
+type antigravityTurnTranscriptScan struct {
+	Checkpoints int64
+	Steps       []antigravityTranscriptStep
+}
+
+func mayContainAntigravityTurnMetric(line []byte) bool {
+	return bytes.Contains(line, []byte("CHECKPOINT")) || bytes.Contains(line, []byte("PLANNER_RESPONSE"))
+}
+
+func antigravityTranscriptOffset(appDataDir, sessionID string) int64 {
+	file, info, err := runtimehistory.OpenAntigravityTranscript(appDataDir, sessionID)
+	if err != nil {
+		return 0
+	}
+	_ = file.Close()
+	if info.Size() < 0 {
+		return 0
+	}
+	return info.Size()
+}
+
+// scanAntigravityTurnTranscript reads the bounded delta of an Antigravity
+// session transcript since startOffset, collecting both CHECKPOINT compactions
+// and per-step PLANNER_RESPONSE token counts in a single pass.
+func scanAntigravityTurnTranscript(appDataDir, sessionID string, startOffset int64) (antigravityTurnTranscriptScan, int64) {
+	file, info, err := runtimehistory.OpenAntigravityTranscript(appDataDir, sessionID)
+	if err != nil {
+		return antigravityTurnTranscriptScan{}, startOffset
+	}
+	defer file.Close()
+	size := info.Size()
+	if size <= 0 {
+		return antigravityTurnTranscriptScan{}, 0
+	}
+	if startOffset < 0 || size < startOffset {
+		startOffset = 0
+	}
+	remaining := size - startOffset
+	if remaining <= 0 {
+		return antigravityTurnTranscriptScan{}, size
+	}
+	skipFirstPartialLine := false
+	if remaining > antigravityTranscriptMaxScanBytes {
+		startOffset = size - antigravityTranscriptMaxScanBytes
+		remaining = antigravityTranscriptMaxScanBytes
+		skipFirstPartialLine = true
+	}
+	if startOffset > 0 {
+		if _, err := file.Seek(startOffset, io.SeekStart); err != nil {
+			return antigravityTurnTranscriptScan{}, startOffset
+		}
+	}
+	var scan antigravityTurnTranscriptScan
+	firstLine := true
+	_ = forEachBoundedJSONLLine(io.LimitReader(file, remaining), maxBoundedJSONLLineBytes, func(trimmed []byte) bool {
+		if skipFirstPartialLine && firstLine {
+			firstLine = false
+			return true
+		}
+		firstLine = false
+		if !mayContainAntigravityTurnMetric(trimmed) {
+			return true
+		}
+		var entry struct {
+			Type             string `json:"type"`
+			Status           string `json:"status"`
+			Model            string `json:"model"`
+			CreatedAt        string `json:"created_at"`
+			InputTokens      int64  `json:"input_tokens"`
+			CacheReadTokens  int64  `json:"cache_read_tokens"`
+			CacheWriteTokens int64  `json:"cache_write_tokens"`
+			OutputTokens     int64  `json:"output_tokens"`
+			ThinkingTokens   *int64 `json:"thinking_tokens"`
+			ThoughtTokens    *int64 `json:"thought_tokens"`
+		}
+		if json.Unmarshal(trimmed, &entry) != nil {
+			return true
+		}
+		if entry.Status != "" && entry.Status != "DONE" && entry.Status != "CORTEX_STEP_STATUS_DONE" {
+			return true
+		}
+		switch entry.Type {
+		case "CHECKPOINT":
+			scan.Checkpoints++
+		case "PLANNER_RESPONSE":
+			out := max(entry.OutputTokens, 0)
+			var reasoning int64
+			switch {
+			case entry.ThinkingTokens != nil:
+				reasoning = min(max(*entry.ThinkingTokens, 0), out)
+			case entry.ThoughtTokens != nil:
+				thought := max(*entry.ThoughtTokens, 0)
+				out += thought
+				reasoning = thought
+			}
+			count := TokenCount{
+				Input:      max(entry.InputTokens, 0),
+				Output:     out,
+				CacheRead:  max(entry.CacheReadTokens, 0),
+				CacheWrite: max(entry.CacheWriteTokens, 0),
+				Reasoning:  reasoning,
+			}
+			if count == (TokenCount{}) {
+				return true
+			}
+			var createdAt time.Time
+			if entry.CreatedAt != "" {
+				if ts, parseErr := time.Parse(time.RFC3339Nano, entry.CreatedAt); parseErr == nil {
+					createdAt = ts
+				}
+			}
+			scan.Steps = append(scan.Steps, antigravityTranscriptStep{
+				Model:     entry.Model,
+				Usage:     count,
+				CreatedAt: createdAt,
+			})
+		}
+		return true
+	})
+	return scan, size
+}
+
+func countAntigravityTurnCheckpoints(appDataDir, sessionID string, startOffset int64) int64 {
+	scan, _ := scanAntigravityTurnTranscript(appDataDir, sessionID, startOffset)
+	return scan.Checkpoints
 }
