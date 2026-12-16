@@ -1,4 +1,5 @@
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
+import type { JsonLogger } from "@linger/service-kit/node";
 
 import {
   applyCommittedRoomTransition,
@@ -20,6 +21,7 @@ import {
   parsePendingCardTransition,
   parsePendingQuestionDeliveryProgress,
   readPendingCardOriginMeta,
+  resolveBindingBotKey,
   resolveInitialBindingRoomState,
   serializePendingQuestionDeliveryProgress,
   type PendingCardTransition,
@@ -36,6 +38,7 @@ import {
   shouldClearSupersededPendingCardAtWatermark,
 } from "./supervisor-card-state.js";
 import type {
+  EnabledBindingsSnapshot,
   InternalIMChannelBinding,
   InternalIMChannelStatusReport,
 } from "./teamhub-client.js";
@@ -928,6 +931,100 @@ export function recordCommittedRoomSwitchOnRunner(
     );
   }
   return transitioned;
+}
+
+export interface SnapshotEpochCursor {
+  instanceId: string | undefined;
+  epoch: number;
+  readonly retiredInstanceIds: Set<string>;
+}
+
+/**
+ * Validates and monotonically advances the supervisor's `(instanceId, epoch)`
+ * snapshot cursor, retiring superseded TeamHub boot instance IDs and rejecting
+ * stale or rolled-back snapshots.
+ */
+export function evaluateReconcileSnapshotHeader(
+  cursor: SnapshotEpochCursor,
+  snapshot: EnabledBindingsSnapshot,
+  maxRetiredInstances: number,
+  logger: JsonLogger,
+): "accept" | "stale_epoch" {
+  const incomingInstanceId = snapshot.instanceId?.trim() || undefined;
+  if (incomingInstanceId !== undefined) {
+    if (cursor.retiredInstanceIds.has(incomingInstanceId)) {
+      logger.log("warn", "channels.stale_reconcile_instance_ignored", {
+        snapshot_instance_id: incomingInstanceId,
+        current_instance_id: cursor.instanceId,
+      });
+      return "stale_epoch";
+    }
+    if (
+      cursor.instanceId !== undefined &&
+      incomingInstanceId !== cursor.instanceId
+    ) {
+      logger.log("info", "channels.reconcile_instance_changed", {
+        previous_instance_id: cursor.instanceId,
+        next_instance_id: incomingInstanceId,
+        previous_epoch: cursor.epoch,
+        next_epoch: snapshot.epoch ?? 0,
+      });
+      rememberBoundedSetEntry(
+        cursor.retiredInstanceIds,
+        cursor.instanceId,
+        maxRetiredInstances,
+      );
+      cursor.instanceId = incomingInstanceId;
+      cursor.epoch = snapshot.epoch ?? 0;
+    } else if (cursor.instanceId === undefined) {
+      cursor.instanceId = incomingInstanceId;
+    }
+  }
+  if (snapshot.epoch !== undefined && snapshot.epoch < cursor.epoch) {
+    logger.log("warn", "channels.stale_reconcile_snapshot_ignored", {
+      snapshot_epoch: snapshot.epoch,
+      current_epoch: cursor.epoch,
+      ...(incomingInstanceId ? { instance_id: incomingInstanceId } : {}),
+    });
+    return "stale_epoch";
+  }
+  if (snapshot.epoch !== undefined && snapshot.epoch > cursor.epoch) {
+    cursor.epoch = snapshot.epoch;
+  }
+  return "accept";
+}
+
+/** Filters enabled, non-revoked bindings and deduplicates conflicting bot keys. */
+export function collectWantedEnabledBindings(
+  bindings: readonly InternalIMChannelBinding[],
+  revokedBindings: ReadonlyMap<string, number>,
+  logger: JsonLogger,
+): Map<string, InternalIMChannelBinding> {
+  const wanted = new Map<string, InternalIMChannelBinding>();
+  const seenBotKeys = new Set<string>();
+  for (const binding of bindings) {
+    if (!binding.enabled) continue;
+    if (revokedBindings.has(binding.id)) {
+      logger.log("warn", "channels.revoked_binding_skipped_in_reconcile", {
+        binding_id: binding.id,
+        provider: binding.provider,
+      });
+      continue;
+    }
+    const botKey = resolveBindingBotKey(binding);
+    if (botKey) {
+      if (seenBotKeys.has(botKey)) {
+        logger.log("warn", "channels.duplicate_active_bot_skipped", {
+          binding_id: binding.id,
+          provider: binding.provider,
+        });
+        continue;
+      }
+      seenBotKeys.add(botKey);
+    }
+    wanted.set(binding.id, binding);
+  }
+  return wanted;
 }
 
 export { buildAdapterStatusReport, rememberBoundedSetEntry };

@@ -252,6 +252,13 @@ export class DiscordAmbiguousDeliveryError extends Error {
   }
 }
 
+export class DiscordIntentConflictError extends Error {
+  constructor(message = "Discord outbound intent CAS conflict") {
+    super(message);
+    this.name = "DiscordIntentConflictError";
+  }
+}
+
 /**
  * Validates a Discord Bot Token without over-constraining future token layouts:
  * rejects empty strings, control characters, whitespace, non-ASCII, and huge inputs.

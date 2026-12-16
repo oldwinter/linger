@@ -82,9 +82,15 @@ export type OutboundBeforePhysicalSendHook = (
   signal?: AbortSignal,
 ) => Promise<boolean>;
 
+export type OutboundDisarmPhysicalSendResult =
+  | boolean
+  | "disarmed"
+  | "conflict"
+  | "transient_failed";
+
 export type OutboundDisarmPhysicalSendHook = (
   signal?: AbortSignal,
-) => Promise<boolean>;
+) => Promise<OutboundDisarmPhysicalSendResult>;
 
 export interface OutboundChannelMessage {
   readonly text: string;
@@ -211,6 +217,13 @@ export type SendPreflight =
   | { readonly ok: true }
   | {
       readonly ok: false;
+      /**
+       * True when disarming an armed `inFlightIntent` received an authoritative
+       * HTTP 409 CAS conflict from TeamHub (proving a newer intent or state
+       * already replaced ours) so callers MUST stop writing immediately without
+       * falling through to failure/rate-limit persistence.
+       */
+      readonly intentCasConflict?: boolean;
       readonly errorCode: string;
       readonly runtimeStatus?: ChannelRuntimeStatus;
       readonly cooldownSec?: number;
@@ -247,6 +260,13 @@ export type SendOutcome =
        * a message ID) so the delivery state is unknown and auto-resends must pause.
        */
       readonly ambiguousDelivery?: boolean;
+      /**
+       * True when disarming an armed `inFlightIntent` received an authoritative
+       * HTTP 409 CAS conflict from TeamHub (proving a newer intent or state
+       * already replaced ours) so callers MUST stop writing immediately without
+       * falling through to failure/rate-limit persistence.
+       */
+      readonly intentCasConflict?: boolean;
       readonly errorCode: string;
       readonly runtimeStatus?: ChannelRuntimeStatus;
       readonly cooldownSec?: number;

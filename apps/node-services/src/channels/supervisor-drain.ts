@@ -1,9 +1,13 @@
 import type { JsonLogger } from "@linger/service-kit/node";
 
+import type { PairingClaimInput, PairingClaimOutcome } from "./adapter.js";
 import {
   deliverChannelEvent,
+  verifyRunnerAuthorized,
   type OutboundRunnerState,
 } from "./outbound-delivery.js";
+import { recordRunnerSendFailureRateLimitState } from "./outbound-delivery-helpers.js";
+import type { OutboundIntentRecoveryLedger } from "./outbound-intent-ledger.js";
 import {
   applyCommittedWatermarkCleanup,
   buildRoomSwitchStatusReport,
@@ -45,6 +49,7 @@ export interface SupervisorDrainDeps {
   ) => void;
   readonly onBindingRevoked: (bindingId: string) => void;
   readonly enqueueQuestionWalRecovery: (runner: SupervisorDrainRunner) => void;
+  readonly intentLedger?: OutboundIntentRecoveryLedger;
 }
 
 async function confirmRoomSwitch(
@@ -180,12 +185,32 @@ export async function runSupervisorDrainLoop(
       }
     },
     onBindingRevoked: deps.onBindingRevoked,
+    reconcileBestEffort: deps.reconcileBestEffort,
+    ...(deps.intentLedger ? { intentLedger: deps.intentLedger } : {}),
   };
   do {
     runner.drainQueued = false;
     let hasMore = true;
     let drainedToTip = false;
     while (hasMore && !deps.isStopped() && !runner.controller.signal.aborted) {
+      if (deps.intentLedger?.hasPendingForBinding(runner.bindingId)) {
+        const settled = await deps.intentLedger.settlePendingForRunner(runner, {
+          teamHub: deps.teamHub,
+          logger: deps.logger,
+          isRevoked: deps.isRevoked,
+          reconcileBestEffort: deps.reconcileBestEffort,
+          scheduleRetry: (delayMs) => {
+            deps.scheduleRetry(runner, delayMs);
+          },
+          onFailureReportCommitted: (failureReport) => {
+            recordRunnerSendFailureRateLimitState(runner, failureReport);
+          },
+        });
+        if (!settled || deps.isStopped() || runner.controller.signal.aborted) {
+          drainedToTip = false;
+          break;
+        }
+      }
       const preFetchRoomId = runner.roomId;
       const preFetchPersistedRoomId = runner.persistedOutboundRoomId;
       const preFetchRoomEpoch = runner.outboundRoomEpoch;
@@ -397,4 +422,91 @@ export async function runSupervisorDrainLoop(
     !deps.isStopped() &&
     !runner.controller.signal.aborted
   );
+}
+
+/** Redeems a one-time pairing claim code against TeamHub and triggers drain on success. */
+export async function executeRunnerPairingClaim(
+  runner: {
+    readonly bindingId: string;
+    ownerExternalId: string | undefined;
+  },
+  claim: PairingClaimInput,
+  deps: {
+    readonly teamHub: ChannelsTeamHubClient;
+    readonly onClaimed: () => void;
+  },
+): Promise<PairingClaimOutcome> {
+  if (!deps.teamHub.claimPairing) {
+    return { claimed: false, reason: "error" };
+  }
+  const result = await deps.teamHub.claimPairing(runner.bindingId, {
+    sender_external_id: claim.senderExternalId,
+    code: claim.code,
+    ...(claim.remoteDisplayName
+      ? { remote_display_name: claim.remoteDisplayName }
+      : {}),
+    ...(claim.adapterStatePatch
+      ? { adapter_state_patch: claim.adapterStatePatch }
+      : {}),
+  });
+  if (!result.ok) {
+    if (result.retryable) {
+      throw new Error(
+        `TeamHub pairing claim failed (HTTP ${String(result.status)})`,
+      );
+    }
+    return { claimed: false, reason: "error" };
+  }
+  if (result.value.claimed) {
+    if (result.value.remote_user_id) {
+      runner.ownerExternalId = result.value.remote_user_id;
+    }
+    deps.onClaimed();
+  }
+  return {
+    claimed: result.value.claimed,
+    ...(result.value.remote_user_id
+      ? { remoteUserId: result.value.remote_user_id }
+      : {}),
+    ...(result.value.reason ? { reason: result.value.reason } : {}),
+  };
+}
+
+/** Sends an authorized short notice through a live channel runner. */
+export async function sendAuthorizedRunnerNotice(
+  runner: OutboundRunnerState & { readonly controller: AbortController },
+  text: string,
+  deps: {
+    readonly teamHub: ChannelsTeamHubClient;
+    readonly isLive: () => boolean;
+    readonly onBindingRevoked: (bindingId: string) => void;
+  },
+): Promise<void> {
+  if (!deps.isLive()) return;
+  const authCtx = {
+    teamHub: deps.teamHub,
+    onBindingRevoked: deps.onBindingRevoked,
+  };
+  const checkNoticeAuth = (sig?: AbortSignal) =>
+    verifyRunnerAuthorized(
+      sig && sig !== runner.signal
+        ? {
+            ...runner,
+            signal: AbortSignal.any([runner.controller.signal, sig]),
+          }
+        : runner,
+      authCtx,
+    );
+  if (!(await checkNoticeAuth(runner.controller.signal))) return;
+  const notice = await runner.adapter.sendText({
+    text,
+    roomSeq: runner.outboundSeq,
+    signal: runner.controller.signal,
+    beforeAttempt: checkNoticeAuth,
+  });
+  if (notice.ok && notice.adapterStatePatch) {
+    await deps.teamHub.reportStatus(runner.bindingId, {
+      adapter_state_patch: notice.adapterStatePatch,
+    });
+  }
 }

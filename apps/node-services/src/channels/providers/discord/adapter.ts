@@ -48,6 +48,7 @@ import {
   DISCORD_MAX_TEXT_CHARS,
   DiscordAmbiguousDeliveryError,
   DiscordApiError,
+  DiscordIntentConflictError,
   DiscordPreSendAirgapError,
   DiscordRequestAbortedError,
   discordSnowflakeToTimestampMs,
@@ -957,6 +958,15 @@ export class DiscordBotAdapter implements ChannelAdapter {
         ambiguousDelivery: true,
         errorCode: "DISCORD_AMBIGUOUS_DELIVERY",
         runtimeStatus: "error",
+      };
+    }
+    if (err instanceof DiscordIntentConflictError) {
+      return {
+        ok: false,
+        retryable: false,
+        confirmedNotSent: false,
+        intentCasConflict: true,
+        errorCode: "CHANNEL_ABORTED",
       };
     }
     if (err instanceof DiscordPreSendAirgapError) {

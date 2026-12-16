@@ -15,17 +15,23 @@ import {
   type SendOutcome,
 } from "./adapter.js";
 import {
+  reportStatusDetailedOrFallback,
+  type OutboundIntentRecoveryLedger,
+} from "./outbound-intent-ledger.js";
+import {
   clearInFlightOutboundProgress,
   extractActiveCardRef,
   parseOutboundEventProgress,
   pruneSupersededSameRoomOutboundProgress,
   serializeOutboundEventProgress,
+  stripTransientOutboundProgressFields,
   withAmbiguousOutboundProgress,
   withInFlightOutboundProgress,
   type AmbiguousOutboundStage,
   type AmbiguousOutboundStep,
   type OutboundEventProgress,
   type OutboundInFlightIntent,
+  type PendingOutboundFailureReport,
 } from "./outbound-progress.js";
 import {
   isMarkdownFile,
@@ -38,6 +44,7 @@ import type {
   ChannelsTeamHubClient,
   InternalIMChannelOutboundEvent,
   InternalIMChannelStatusReport,
+  StatusReportOutcome,
 } from "./teamhub-client.js";
 
 export {
@@ -46,12 +53,14 @@ export {
   parseOutboundEventProgress,
   pruneSupersededSameRoomOutboundProgress,
   serializeOutboundEventProgress,
+  stripTransientOutboundProgressFields,
   withAmbiguousOutboundProgress,
   withInFlightOutboundProgress,
   type AmbiguousOutboundStage,
   type AmbiguousOutboundStep,
   type OutboundEventProgress,
   type OutboundInFlightIntent,
+  type PendingOutboundFailureReport,
 };
 
 const MAX_SEND_ATTEMPTS = 2;
@@ -409,6 +418,8 @@ export interface OutboundDeliveryContext {
   ) => void;
   readonly onBindingRevoked?: (bindingId: string) => void;
   readonly onTipCardPersisted?: () => void;
+  readonly intentLedger?: OutboundIntentRecoveryLedger;
+  readonly reconcileBestEffort?: () => void;
 }
 
 export interface OutboundSendFailure {
@@ -465,6 +476,7 @@ export interface DocumentDeliveryResult {
   readonly delivered: boolean;
   readonly aborted?: boolean;
   readonly confirmedNotSent?: boolean;
+  readonly intentCasConflict?: boolean;
   readonly adapterStatePatch?: Record<string, unknown>;
   readonly fatalFailure?: OutboundSendFailure;
 }
@@ -713,6 +725,30 @@ function abortedSendOutcome(confirmedNotSent = false): SendOutcome {
   };
 }
 
+export async function reportSendFailureDetailed(
+  ctx: OutboundDeliveryContext,
+  bindingId: string,
+  failure: OutboundSendFailure,
+  adapterStatePatch?: Record<string, unknown>,
+  roomCas?: {
+    readonly outbound_room_id?: string;
+    readonly expected_outbound_room_id?: string;
+    readonly expected_outbound_room_epoch?: number;
+    readonly expected_outbound_intent_id?: string;
+  },
+  canonicalCooldownUntil?: string,
+): Promise<StatusReportOutcome> {
+  const cooldownUntil =
+    canonicalCooldownUntil ?? resolveFailureCooldownUntil(failure);
+  return reportStatusDetailedOrFallback(ctx.teamHub, bindingId, {
+    ...roomCas,
+    ...(failure.runtimeStatus ? { runtime_status: failure.runtimeStatus } : {}),
+    runtime_error_code: failure.errorCode,
+    ...(cooldownUntil ? { cooldown_until: cooldownUntil } : {}),
+    ...(adapterStatePatch ? { adapter_state_patch: adapterStatePatch } : {}),
+  });
+}
+
 export async function reportSendFailure(
   ctx: OutboundDeliveryContext,
   bindingId: string,
@@ -722,18 +758,19 @@ export async function reportSendFailure(
     readonly outbound_room_id?: string;
     readonly expected_outbound_room_id?: string;
     readonly expected_outbound_room_epoch?: number;
+    readonly expected_outbound_intent_id?: string;
   },
   canonicalCooldownUntil?: string,
 ): Promise<boolean> {
-  const cooldownUntil =
-    canonicalCooldownUntil ?? resolveFailureCooldownUntil(failure);
-  return ctx.teamHub.reportStatus(bindingId, {
-    ...roomCas,
-    ...(failure.runtimeStatus ? { runtime_status: failure.runtimeStatus } : {}),
-    runtime_error_code: failure.errorCode,
-    ...(cooldownUntil ? { cooldown_until: cooldownUntil } : {}),
-    ...(adapterStatePatch ? { adapter_state_patch: adapterStatePatch } : {}),
-  });
+  const outcome = await reportSendFailureDetailed(
+    ctx,
+    bindingId,
+    failure,
+    adapterStatePatch,
+    roomCas,
+    canonicalCooldownUntil,
+  );
+  return outcome.ok;
 }
 
 export async function deliverCardChanged(
@@ -919,8 +956,19 @@ async function executeOutboundSendWithRetry(
       disarmPhysicalSend &&
       !adapterHandlesPhysicalBarrier
     ) {
-      const disarmed = await disarmPhysicalSend(signal).catch(() => false);
-      if (!disarmed) {
+      const disarmResult = await disarmPhysicalSend(signal).catch(
+        () => false as const,
+      );
+      if (disarmResult === "conflict") {
+        return {
+          ok: false,
+          retryable: false,
+          confirmedNotSent: false,
+          intentCasConflict: true,
+          errorCode: "CHANNEL_ABORTED",
+        };
+      }
+      if (disarmResult !== true && disarmResult !== "disarmed") {
         return last;
       }
     }
@@ -1116,33 +1164,45 @@ export async function deliverDocument(
     beforePhysicalSend,
     disarmPhysicalSend,
   );
-  if (!isRunnerActive(runner, eventRoomId)) {
-    return { delivered: false, aborted: true };
-  }
-  if (!outcome.ok) {
-    if (isAbortedSendOutcome(outcome)) {
-      return {
-        delivered: false,
-        aborted: true,
-        confirmedNotSent: isConfirmedNotSentOutcome(outcome),
-      };
-    }
-    ctx.logger.log("warn", "channels.outbound_document_send_failed", {
-      binding_id: runner.bindingId,
-      document_id: documentId,
-      error_code: outcome.errorCode,
-    });
-    const mustPause = shouldPauseOnSendFailure(outcome);
+  if (outcome.ok) {
     return {
-      delivered: false,
-      ...(mustPause ? { fatalFailure: outcome } : {}),
+      delivered: true,
+      ...(outcome.adapterStatePatch
+        ? { adapterStatePatch: outcome.adapterStatePatch }
+        : {}),
     };
   }
+  if (outcome.intentCasConflict) {
+    return {
+      delivered: false,
+      aborted: true,
+      confirmedNotSent: false,
+      intentCasConflict: true,
+    };
+  }
+  if (!isRunnerActive(runner, eventRoomId)) {
+    return {
+      delivered: false,
+      aborted: true,
+      confirmedNotSent: isConfirmedNotSentOutcome(outcome),
+    };
+  }
+  if (isAbortedSendOutcome(outcome)) {
+    return {
+      delivered: false,
+      aborted: true,
+      confirmedNotSent: isConfirmedNotSentOutcome(outcome),
+    };
+  }
+  ctx.logger.log("warn", "channels.outbound_document_send_failed", {
+    binding_id: runner.bindingId,
+    document_id: documentId,
+    error_code: outcome.errorCode,
+  });
+  const mustPause = shouldPauseOnSendFailure(outcome);
   return {
-    delivered: true,
-    ...(outcome.adapterStatePatch
-      ? { adapterStatePatch: outcome.adapterStatePatch }
-      : {}),
+    delivered: false,
+    ...(mustPause ? { fatalFailure: outcome } : {}),
   };
 }
 

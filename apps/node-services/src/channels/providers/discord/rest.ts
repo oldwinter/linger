@@ -8,6 +8,7 @@ import {
   recordNodeAirgapBlocked,
   recordNodeNetworkActivity,
 } from "../../../airgap-runtime.js";
+import type { OutboundDisarmPhysicalSendHook } from "../../adapter.js";
 import type { ChannelConnectivityTestResult } from "../../providers/types.js";
 import {
   assertSafeDiscordGatewayUrl,
@@ -23,6 +24,7 @@ import {
   DISCORD_USER_AGENT,
   DiscordAmbiguousDeliveryError,
   DiscordApiError,
+  DiscordIntentConflictError,
   DiscordPreSendAirgapError,
   DiscordRequestAbortedError,
   isValidDiscordBotToken,
@@ -68,7 +70,7 @@ export interface DiscordRestCallOptions {
    * strictly BEFORE sleeping for an inline retry, clearing in-flight WAL state
    * back to a clean resumable checkpoint until the next physical POST attempt.
    */
-  readonly disarmPhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
+  readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
   /**
    * True for non-idempotent message/card creation POSTs: once an HTTP 2xx
    * status line arrives, ANY body read, abort, size-limit, or JSON failure
@@ -439,9 +441,14 @@ export async function discordRestCall<T>(
         throw err;
       }
       if (options.disarmPhysicalSend) {
-        const disarmed = await options
+        const disarmResult = await options
           .disarmPhysicalSend(options.abortSignal)
-          .catch(() => false);
+          .catch(() => false as const);
+        if (disarmResult === "conflict") {
+          throw new DiscordIntentConflictError(
+            "Discord outbound intent CAS conflict during rate-limit disarm",
+          );
+        }
         if (isNodeAirgapBlockingOutbound()) {
           recordNodeAirgapBlocked(
             "channel",
@@ -452,7 +459,7 @@ export async function discordRestCall<T>(
             "Air-Gapped Mode is active: Discord API retry aborted.",
           );
         }
-        if (!disarmed) {
+        if (disarmResult !== true && disarmResult !== "disarmed") {
           if (options.abortSignal?.aborted) {
             throw new DiscordRequestAbortedError(
               "Discord request aborted before rate-limit wait",
@@ -764,7 +771,7 @@ export async function postDiscordChannelMessage(params: {
   readonly maxInlineRateLimitWaitMs?: number;
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
   readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
-  readonly disarmPhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
+  readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
 }): Promise<DiscordMessage> {
   const res = await discordRestCall<DiscordMessage>({
     baseOrigin: params.baseOrigin,

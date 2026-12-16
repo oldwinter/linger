@@ -1,7 +1,14 @@
 import { isRecord } from "@linger/service-kit";
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 
+import type { ChannelRuntimeStatus } from "./adapter.js";
 import { readPendingCardOriginMeta } from "./pending-card-codec.js";
+
+export interface PendingOutboundFailureReport {
+  readonly runtimeStatus?: ChannelRuntimeStatus;
+  readonly errorCode: string;
+  readonly cooldownUntil?: string;
+}
 
 export type AmbiguousOutboundStage =
   | "chunk"
@@ -59,6 +66,28 @@ export interface OutboundEventProgress {
    * with `outbound_progress`.
    */
   readonly pendingCheckpointPatch?: Record<string, unknown>;
+  /**
+   * In-memory only (never serialized): exact `intentId` of the armed
+   * `inFlightIntent` in TeamHub DB that this pending clean checkpoint MUST
+   * clear via `expected_outbound_intent_id` CAS.
+   */
+  readonly pendingCheckpointIntentId?: string;
+  /**
+   * In-memory only (never serialized): exact room epoch captured alongside
+   * `pendingCheckpointIntentId` so retries never borrow a newer room epoch.
+   */
+  readonly pendingCheckpointRoomEpoch?: number;
+  /**
+   * In-memory only (never serialized): optional confirmed-not-sent failure
+   * metadata (e.g. 429 cooldown) captured when a failure report hit 503 while
+   * clearing an armed `inFlightIntent`.
+   */
+  readonly pendingCheckpointFailure?: PendingOutboundFailureReport;
+  /**
+   * In-memory only (never serialized): exact `intentId` whose promotion to
+   * `ambiguousDelivery` is pending TeamHub write-back under intent CAS.
+   */
+  readonly ambiguousIntentId?: string;
 }
 
 const VALID_AMBIGUOUS_STAGES = new Set<string>([
@@ -194,6 +223,18 @@ export function clearInFlightOutboundProgress(
     ...(progress.pendingCheckpointPatch
       ? { pendingCheckpointPatch: progress.pendingCheckpointPatch }
       : {}),
+    ...(progress.pendingCheckpointIntentId
+      ? { pendingCheckpointIntentId: progress.pendingCheckpointIntentId }
+      : {}),
+    ...(progress.pendingCheckpointRoomEpoch !== undefined
+      ? { pendingCheckpointRoomEpoch: progress.pendingCheckpointRoomEpoch }
+      : {}),
+    ...(progress.pendingCheckpointFailure
+      ? { pendingCheckpointFailure: progress.pendingCheckpointFailure }
+      : {}),
+    ...(progress.ambiguousIntentId
+      ? { ambiguousIntentId: progress.ambiguousIntentId }
+      : {}),
   };
 }
 
@@ -231,16 +272,42 @@ export function withAmbiguousOutboundProgress(
   ambiguousPersistPending = true,
 ): OutboundEventProgress | undefined {
   if (!progress) return undefined;
+  const capturedIntentId =
+    progress.inFlightIntent?.intentId ?? progress.ambiguousIntentId;
   const {
     checkpointPersistPending: _cpPending,
     pendingCheckpointPatch: _cpPatch,
+    pendingCheckpointIntentId: _cpIntentId,
+    pendingCheckpointRoomEpoch: _cpRoomEpoch,
+    pendingCheckpointFailure: _cpFailure,
+    ambiguousIntentId: _prevAmbIntentId,
     ...cleaned
   } = clearInFlightOutboundProgress(progress);
   return {
     ...cleaned,
     ambiguousDelivery: { stage, index, errorCode },
     ...(ambiguousPersistPending ? { ambiguousPersistPending: true } : {}),
+    ...(ambiguousPersistPending && capturedIntentId
+      ? { ambiguousIntentId: capturedIntentId }
+      : {}),
   };
+}
+
+/** Strips all transient in-memory-only checkpoint/ambiguous persistence flags. */
+export function stripTransientOutboundProgressFields(
+  progress: OutboundEventProgress,
+): OutboundEventProgress {
+  const {
+    ambiguousPersistPending: _ambPending,
+    ambiguousIntentId: _ambIntent,
+    checkpointPersistPending: _cpPending,
+    pendingCheckpointPatch: _cpPatch,
+    pendingCheckpointIntentId: _cpIntentId,
+    pendingCheckpointRoomEpoch: _cpRoomEpoch,
+    pendingCheckpointFailure: _cpFailure,
+    ...durable
+  } = clearInFlightOutboundProgress(progress);
+  return durable;
 }
 
 export function parseOutboundEventProgress(
