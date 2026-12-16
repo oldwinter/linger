@@ -529,7 +529,7 @@ func (s *Service) ReportSourceFailure(
 		return RoutineRun{}, authErr
 	}
 	// A bound executor can report a failure without gaining edit privileges.
-	// Other callers need protected-update rights and, for bound routines,
+	// Other callers need protected-update rights and, even without a binding,
 	// must be the creator or the authorized template sponsor.
 	bound := record.MentionActorID.Valid && record.MentionActorID.String != ""
 	if authority.ExternalNonOwner {
@@ -539,7 +539,7 @@ func (s *Service) ReportSourceFailure(
 		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, record); err != nil {
 			return RoutineRun{}, err
 		}
-		if bound && authority.ActorID != record.CreatedByActorID && !record.TemplateRoutineKey.Valid {
+		if authority.ActorID != record.CreatedByActorID && !record.TemplateRoutineKey.Valid {
 			return RoutineRun{}, ErrForbidden
 		}
 	}

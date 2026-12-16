@@ -943,7 +943,7 @@ func (s *Service) runDefaultSearch(ctx context.Context, ring keyring, request Re
 }
 
 func (s *Service) runSingleBackend(ctx context.Context, ring keyring, b Backend, suggested bool, request Request) (Outcome, error) {
-	guardTarget := "service:websearch:" + string(b)
+	guardTarget := outboundguard.WebSearchTargetPrefix + string(b)
 	if request.Command == CommandOpen && strings.TrimSpace(request.URL) != "" {
 		if norm := outboundguard.NormalizeTarget(request.URL); norm != "" {
 			guardTarget = norm
@@ -968,8 +968,13 @@ func (s *Service) runSingleBackend(ctx context.Context, ring keyring, b Backend,
 	if s.outboundGuard != nil {
 		if err == nil {
 			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 200, 0)
-		} else if errors.As(err, &failure) && failure.Code == CodeRateLimited {
-			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 429, failure.RetryAfter)
+		} else if errors.As(err, &failure) {
+			switch failure.Code {
+			case CodeRateLimited:
+				s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 429, failure.RetryAfter)
+			case CodeQuotaExhausted:
+				s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 402, 0)
+			}
 		}
 	}
 	switch {

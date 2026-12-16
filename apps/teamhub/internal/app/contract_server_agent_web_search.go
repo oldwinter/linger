@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
@@ -18,8 +20,29 @@ import (
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
-// webSearchAction is the business action every web search command runs as.
 const webSearchAction = "web_search"
+
+// Select the policy after strict decoding, before accessing sponsor state.
+// Posting a missing site's decision card requires a separate write authorization.
+func webSearchCommandAction(input any) string {
+	switch req := input.(type) {
+	case *api.WebSearchRequest, *api.WebOpenRequest, *api.WebBackendsQuery, *api.WebConnectRequest:
+		return webSearchAction
+	case *api.WebSiteAuthCheckRequest:
+		return "check_web_site_authorization"
+	case *api.WebSiteReceiptRequest:
+		return "record_web_site_receipt"
+	case *api.WebSearchNoticeRequest:
+		return "record_web_search_notice"
+	case *api.UpdateWebLocalSearchConfigRequest:
+		if localSearchPatchFromAgentRequest(*req).Empty() {
+			return "read_web_local_search"
+		}
+		return "update_web_local_search"
+	default:
+		return ""
+	}
+}
 
 // authorizeWebSearch decodes a web search command and authorizes its Agent.
 func (a *App) authorizeWebSearch(c *gin.Context, input any, optional bool) (string, agentauth.Authorization, bool) {
@@ -32,8 +55,13 @@ func (a *App) authorizeWebSearch(c *gin.Context, input any, optional bool) (stri
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidInput, "Invalid web search request")
 		return "", agentauth.Authorization{}, false
 	}
-	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, webSearchAction)
+	action := webSearchCommandAction(input)
+	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, action)
 	if a.writeAgentAuthError(c, "authorize web search", err) {
+		return "", agentauth.Authorization{}, false
+	}
+	if action != webSearchAction && auth.SponsorActorID == "" {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "A Human sponsor is required")
 		return "", agentauth.Authorization{}, false
 	}
 	ctx := c.Request.Context()
@@ -124,9 +152,9 @@ func (a *App) runAgentWebRequest(c *gin.Context, token string, auth agentauth.Au
 	case !errors.As(err, &failure):
 		a.logger.Error("web_search.request_failed", "request_id", c.GetString("request_id"), "error_type", fmt.Sprintf("%T", err))
 		a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Web search could not complete the request")
-	case defaultSearchPath:
+	case defaultSearchPath && !auth.ExternalAttribution.ExternalNonOwner && !auth.IsReadOnlySweep():
 		a.writeDefaultSearchFailure(c, auth, failure, clientFallbackReceipt)
-	case failure.KeyFailure():
+	case !defaultSearchPath && failure.KeyFailure():
 		a.requestSearchKey(c, token, failure, &normalized)
 	default:
 		code, status := webSearchFailureStatus(failure)
@@ -373,10 +401,12 @@ func (a *App) listAgentWebBackends(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Web search backends could not be listed")
 		return
 	}
-	if localCfg, err := a.typedCards.GetWebLocalSearchConfig(c.Request.Context(), auth.TenantID, auth.SponsorActorID); err == nil {
-		list.LocalSearch = &localCfg
-	} else {
-		a.logger.Warn("web_search.load_local_config_failed", "request_id", c.GetString("request_id"), "error", err.Error())
+	if !auth.ExternalAttribution.ExternalNonOwner && !auth.IsReadOnlySweep() {
+		if localCfg, err := a.typedCards.GetWebLocalSearchConfig(c.Request.Context(), auth.TenantID, auth.SponsorActorID); err == nil {
+			list.LocalSearch = &localCfg
+		} else {
+			a.logger.Warn("web_search.load_local_config_failed", "request_id", c.GetString("request_id"), "error", err.Error())
+		}
 	}
 	if input.Backend != nil {
 		kept := []websearch.BackendView{}
@@ -446,13 +476,9 @@ func (a *App) checkAgentWebSiteAuthorization(c *gin.Context) {
 	if !ok {
 		return
 	}
-	siteDomain, err := typedcard.NormalizeSiteDomain(input.Url)
+	siteDomain, err := typedcard.WebSiteURLDomain(input.Url)
 	if err != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidInput, "URL must be a public http or https address with a registrable domain")
-		return
-	}
-	if auth.SponsorActorID == "" {
-		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Signed-in site authorization requires a Human sponsor")
 		return
 	}
 	grant, found, err := a.typedCards.CheckWebSiteAuthorization(c.Request.Context(), auth.TenantID, auth.SponsorActorID, auth.AgentActorID, siteDomain)
@@ -484,7 +510,7 @@ func (a *App) checkAgentWebSiteAuthorization(c *gin.Context) {
 		return
 	}
 	prompt := fmt.Sprintf("Allow me to read %s using your signed-in local browser?", siteDomain)
-	roomID, card, ok := a.postConnectorCard(c, token, webSearchAction, prompt, typedcard.DecisionCommand{
+	roomID, card, ok := a.postConnectorCard(c, token, "request_web_site_authorization", prompt, typedcard.DecisionCommand{
 		WebSiteAuth: &typedcard.WebSiteAuthDecision{
 			Prompt:     prompt,
 			SiteDomain: siteDomain,
@@ -516,10 +542,21 @@ func (a *App) recordAgentWebSiteReceipt(c *gin.Context) {
 	if !ok {
 		return
 	}
+	runKey := ""
+	if input.RunId != nil {
+		runKey = *input.RunId
+	}
 	siteDomain, err := typedcard.NormalizeSiteDomain(input.SiteDomain)
-	if err != nil {
-		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidInput, "Invalid site domain")
+	if err != nil || len(input.SiteDomain) > 253 || strings.IndexFunc(runKey, unicode.IsControl) >= 0 || (input.RunId != nil && strings.TrimSpace(runKey) == "") {
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Invalid site access receipt")
 		return
+	}
+	if input.Url != nil {
+		urlDomain, err := typedcard.WebSiteURLDomain(*input.Url)
+		if err != nil || urlDomain != siteDomain {
+			a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Invalid site receipt URL")
+			return
+		}
 	}
 	increment := 1
 	if input.PagesIncrement != nil {
@@ -539,13 +576,9 @@ func (a *App) recordAgentWebSiteReceipt(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Run this command from an eligible Room or Task chat to record a site access receipt")
 		return
 	}
-	runKey := ""
-	if input.RunId != nil {
-		runKey = *input.RunId
-	}
-	receipt, err := a.typedCards.RecordWebSiteAccessReceipt(c.Request.Context(), auth.TenantID, roomID, auth.AgentActorID, runKey, siteDomain, increment)
+	receipt, err := a.typedCards.RecordWebSiteAccessReceipt(c.Request.Context(), auth.TenantID, roomID, auth.SponsorActorID, auth.AgentActorID, runKey, siteDomain, increment)
 	if errors.Is(err, typedcard.ErrInvalid) {
-		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidInput, "Invalid site access receipt")
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Invalid site access receipt")
 		return
 	}
 	if errors.Is(err, typedcard.ErrForbidden) {
@@ -589,10 +622,6 @@ func (a *App) configureAgentWebLocalSearch(c *gin.Context) {
 		c.JSON(http.StatusOK, toAgentAPILocalSearchConfig(cfg))
 		return
 	}
-	if auth.SponsorActorID == "" {
-		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Updating local search preferences requires a Human sponsor")
-		return
-	}
 	directRoomID, err := a.collaboration.CurrentDirectRoom(ctx, auth.TenantID, auth.SponsorActorID, auth.AgentActorID)
 	if err != nil || directRoomID == "" || auth.RoomID != directRoomID {
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Local search preferences can only be updated from your direct chat with the Human")
@@ -629,10 +658,6 @@ func (a *App) recordAgentWebSearchNotice(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	if auth.SponsorActorID == "" {
-		c.JSON(http.StatusOK, api.WebSearchNoticeResponse{Posted: false})
-		return
-	}
 	roomID := auth.RoomID
 	var err error
 	if auth.ParticipantTaskID != "" {

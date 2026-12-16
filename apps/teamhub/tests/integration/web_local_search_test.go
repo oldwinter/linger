@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 )
 
 // TestWebLocalSearchPreferencesAndEventNotices verifies PR 5A end-to-end against
@@ -25,7 +27,8 @@ import (
 //     24h per Human+kind as a non-waking room_notice and throttle repeats.
 func TestWebLocalSearchPreferencesAndEventNotices(t *testing.T) {
 	allowParallelIntegrationTest(t)
-	env, alice, issued, roomID := newAgentCLIIdentity(t)
+	const signingKey = "0123456789abcdef0123456789abcdef"
+	env, alice, issued, roomID := newAgentCLIIdentity(t, withConfig(func(c *config.Config) { c.SigningKey = signingKey }))
 	bob := seedPeerHuman(t, env)
 
 	// 1. Default config returned on GET /v0/web-search/backends.
@@ -123,7 +126,7 @@ func TestWebLocalSearchPreferencesAndEventNotices(t *testing.T) {
 	const humanText = "Turn off parallel free sources for my local search."
 	msgCode, _, msgBody := env.request(alice, http.MethodPost, "/v0/rooms/"+direct.ID+"/messages", map[string]any{
 		"raw_message": humanText,
-		"segments":    []map[string]any{{"type": "text", "text": humanText}},
+		"segments":    []map[string]any{{"type": "text", "content": humanText}},
 	}, "msg-local-search-human")
 	if msgCode != http.StatusCreated {
 		t.Fatalf("post direct human message: %d %s", msgCode, msgBody)
@@ -184,6 +187,22 @@ func TestWebLocalSearchPreferencesAndEventNotices(t *testing.T) {
 		t.Fatalf("expected web_local_search_updated notice JSON to preserve empty free_sources, got %s", rawNotice)
 	}
 
+	// The same live Human-initiated turn must reject a tainted Run Token.
+	if _, err := env.pool.Exec(t.Context(), `UPDATE agent_local_runs SET external_taint='{"tainted":true,"provider":"slack"}' WHERE run_id=$1`, verifiedRunID); err != nil {
+		t.Fatal(err)
+	}
+	guest, err := agentcredential.NewWithSigningKey(env.pool, []byte(signingKey)).IssueRunToken(t.Context(), agentcredential.IssueRunTokenInput{
+		AgentID: acmeOfficialAgentManagementID, RunID: verifiedRunID, ContextKind: "room", ContextID: direct.ID,
+	})
+	if err != nil || !guest.ExternalNonOwner {
+		t.Fatalf("issue restricted direct-chat token: external=%v err=%v", guest.ExternalNonOwner, err)
+	}
+	status, body = doAgentHTTP(t, env, http.MethodPost, "/api/agent/v1/web/local-search/config", guest.AccessToken, nil, map[string]any{"enabled": false})
+	if status != http.StatusForbidden {
+		t.Fatalf("restricted direct-chat update: %d %s", status, body)
+	}
+	finishBoundaryRun(t, env, verifiedRunID)
+
 	// 4. Search with client_fallback_receipt=true returns 503 with details.local_search and NO heavy tip card.
 	status, body = postAgentInRoom(t, env, issued.AccessToken, roomID, "/api/agent/v1/web/search", map[string]any{
 		"query":                   "rust 1.86",
@@ -208,7 +227,7 @@ func TestWebLocalSearchPreferencesAndEventNotices(t *testing.T) {
 	}
 	decode(t, body, &searchErr)
 	if searchErr.Error.Details.TipPosted != nil || searchErr.Error.Details.LocalSearch == nil ||
-		searchErr.Error.Details.LocalSearch.Limit != 15 || len(searchErr.Error.Details.Next) != 1 || searchErr.Error.Details.Next[0] != "browser_search" {
+		!searchErr.Error.Details.LocalSearch.Enabled || searchErr.Error.Details.LocalSearch.Limit != 15 || len(searchErr.Error.Details.Next) != 1 || searchErr.Error.Details.Next[0] != "browser_search" {
 		t.Fatalf("unexpected 503 search details: %s", body)
 	}
 

@@ -143,3 +143,38 @@ func TestOutboundGuardTenantIsolationOverflowAndHardBucketCap1511(t *testing.T) 
 		}
 	})
 }
+
+func TestWebSearchRateLimitThresholdAndCooldown(t *testing.T) {
+	const target = "service:websearch:tavily"
+	for _, tc := range []struct {
+		name       string
+		wait, want time.Duration
+	}{
+		{"short", 12 * time.Second, 12 * time.Second},
+		{"capped", 24 * time.Hour, 2 * time.Hour},
+		{"unspecified", 0, 15 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			guard := New(func() time.Time { return now })
+			for _, status := range []int{429, 200, 429, 402, 429, 429} {
+				if alert := guard.RecordOutcome("tenant", target, status, tc.wait); alert != nil {
+					t.Fatalf("tripped before three consecutive rejections: %+v", alert)
+				}
+				if result := guard.CheckAndConsume("tenant", target); !result.Allowed {
+					t.Fatalf("unexpected rejection: %+v", result)
+				}
+			}
+			if alert := guard.RecordOutcome("tenant", target, 429, tc.wait); alert == nil {
+				t.Fatal("three consecutive rate limits did not trip the breaker")
+			}
+			if result := guard.CheckAndConsume("tenant", target); result.Allowed || result.RetryAfter != tc.want {
+				t.Fatalf("want cooldown %v, got %+v", tc.want, result)
+			}
+			now = now.Add(tc.want)
+			if result := guard.CheckAndConsume("tenant", target); !result.Allowed {
+				t.Fatalf("still blocked after cooldown: %+v", result)
+			}
+		})
+	}
+}

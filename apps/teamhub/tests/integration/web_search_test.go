@@ -3,8 +3,6 @@ package integration_test
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -58,14 +56,15 @@ type agentSearchFailure struct {
 	Error struct {
 		Code    string `json:"code"`
 		Details struct {
-			Backend       string   `json:"backend"`
-			Origin        string   `json:"origin"`
-			Reason        string   `json:"reason"`
-			MessageID     string   `json:"message_id"`
-			InteractionID string   `json:"interaction_id"`
-			Next          []string `json:"next"`
-			ReadyBackends []string `json:"ready_backends"`
-			TipPosted     bool     `json:"tip_posted"`
+			Backend           string   `json:"backend"`
+			Origin            string   `json:"origin"`
+			Reason            string   `json:"reason"`
+			MessageID         string   `json:"message_id"`
+			InteractionID     string   `json:"interaction_id"`
+			Next              []string `json:"next"`
+			ReadyBackends     []string `json:"ready_backends"`
+			RetryAfterSeconds int      `json:"retry_after_seconds"`
+			TipPosted         bool     `json:"tip_posted"`
 		} `json:"details"`
 	} `json:"error"`
 }
@@ -314,7 +313,7 @@ WHERE kind = 'search_key' AND view->>'reason' = 'setup_tip' AND status = 'pendin
 	status, body = search(map[string]any{"query": "postgres wal"})
 	fail = agentSearchFailure{}
 	decode(t, body, &fail)
-	if status != http.StatusTooManyRequests || fail.Error.Code != "provider_rate_limited" || fail.Error.Details.TipPosted ||
+	if status != http.StatusTooManyRequests || fail.Error.Code != "provider_rate_limited" || fail.Error.Details.RetryAfterSeconds != 12 || fail.Error.Details.TipPosted ||
 		len(fail.Error.Details.Next) != 1 || fail.Error.Details.Next[0] != "browser_search" {
 		t.Fatalf("default rate limit: %d %s", status, body)
 	}
@@ -343,6 +342,23 @@ WHERE kind = 'search_key' AND view->>'reason' = 'quota_tip' AND status = 'pendin
 	}
 	if got := countRows(t, env, `SELECT count(*) FROM messages WHERE card_context_message_id=$1 AND message_kind='agent_runtime'`, quotaTipMsgID); got != 0 {
 		t.Fatalf("settling quota_tip must not wake Agent, got %d handoff messages", got)
+	}
+
+	// The deployment's shared settings are writable only by the owner.
+	bob := seedPeerHuman(t, env)
+	for _, tc := range []struct {
+		method, path string
+		body         map[string]any
+	}{
+		{http.MethodPut, "/v0/web-search/settings", map[string]any{"allow_provider_open": true}},
+		{http.MethodPut, "/v0/web-search/default", map[string]any{"backend": "tavily"}},
+		{http.MethodDelete, "/v0/web-search/default", nil},
+		{http.MethodPut, "/v0/web-search/backends/tavily/key", map[string]any{"api_key": "test-key"}},
+		{http.MethodDelete, "/v0/web-search/backends/tavily/key", nil},
+	} {
+		if code, _, body := env.request(bob, tc.method, tc.path, tc.body, ""); code != http.StatusForbidden {
+			t.Fatalf("peer %s %s: %d %s", tc.method, tc.path, code, body)
+		}
 	}
 
 	// 8. allow_provider_open defaults false and updates via PUT /v0/web-search/settings.
@@ -435,25 +451,15 @@ func TestSearchTipCardDoesNotSatisfyRunReplyStatus(t *testing.T) {
 		t.Fatalf("claim run: %d %s", code, body)
 	}
 
-	reqBody, _ := json.Marshal(map[string]any{"query": "postgres vacuum"})
-	req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/agent/v1/web/search", bytes.NewReader(reqBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+issued.AccessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-TeamHub-Room-Id", roomID)
-	req.Header.Set("X-TeamHub-Run-Id", runID)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	status, raw := doAgentHTTP(t, env, http.MethodPost, "/api/agent/v1/web/search", issued.AccessToken, map[string]string{
+		"X-TeamHub-Context-Kind": "room",
+		"X-TeamHub-Context-Id":   roomID,
+		"X-TeamHub-Run-Id":       runID,
+	}, map[string]any{"query": "postgres vacuum"})
 	var fail agentSearchFailure
 	decode(t, raw, &fail)
-	if resp.StatusCode != http.StatusServiceUnavailable || !fail.Error.Details.TipPosted {
-		t.Fatalf("default search with X-TeamHub-Run-Id: %d %s", resp.StatusCode, raw)
+	if status != http.StatusServiceUnavailable || !fail.Error.Details.TipPosted {
+		t.Fatalf("default search with X-TeamHub-Run-Id: %d %s", status, raw)
 	}
 
 	var tipMsgID string

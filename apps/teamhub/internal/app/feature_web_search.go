@@ -57,8 +57,21 @@ func (a *App) listWebSearchBackends(c *gin.Context) {
 }
 
 func (a *App) enforceEnterpriseWebSearchPolicy(c *gin.Context) bool {
-	if !a.cfg.Enterprise.Mode || a.enterprise == nil {
+	// Provider keys, the default backend and provider-open are deployment-wide.
+	if !a.cfg.Enterprise.Mode {
+		owner, err := a.resolveDeploymentHostOwnerAccountID(c.Request.Context())
+		if err != nil {
+			a.internalError(c, "resolve web search settings owner", err)
+			return false
+		}
+		if owner == "" || owner != currentPrincipal(c).Session.AccountID {
+			a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only the deployment owner can change web search settings")
+			return false
+		}
 		return true
+	}
+	if !a.requireEnterpriseServiceReady(c) || !a.requireEnterpriseOrgAdmin(c, "web_search_settings_denied", "Only administrators can change web search settings") {
+		return false
 	}
 	if err := a.enterprise.EnforceExternalCapability(
 		c.Request.Context(),
@@ -227,6 +240,9 @@ func (a *App) updateWebSearchSettings(c *gin.Context) {
 	var request httpapi.UpdateWebSearchSettingsRequest
 	if decodeJSON(c, &request) != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search settings request is invalid")
+		return
+	}
+	if !a.enforceEnterpriseWebSearchPolicy(c) {
 		return
 	}
 	settings, err := a.webSearch.SetAllowProviderOpen(c.Request.Context(), request.AllowProviderOpen)
