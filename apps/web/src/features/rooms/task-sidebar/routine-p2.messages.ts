@@ -124,7 +124,7 @@ export const routineP2Messages = defineMessages("routineP2", {
   webhookProvisionManualHint:
     "{providers} is not connected yet. Connect it in Apps or configure a manual webhook.",
   webhookProvisionAirgapHint:
-    "Flight mode is active. Automatic webhook setup for {providers} is blocked while offline and will not activate automatically after reconnecting. Once online, save a change to applicable event listener rules to retry automatic setup, or configure a webhook manually in settings.",
+    "Flight mode is active. Automatic webhook setup for {providers} is blocked while offline and will not activate automatically after reconnecting. Once online, save a change to applicable event listener rules to retry automatic setup, or configure a webhook manually in Connectors → Inbound Webhooks.",
   webhookProvisionStatusActive: "Auto-connected",
   webhookProvisionStatusReused: "Auto-connected",
   webhookProvisionStatusManualRequired: "Manual setup needed",

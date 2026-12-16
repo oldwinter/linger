@@ -1174,8 +1174,9 @@ describe("RoutineDialog P2 visual editors", () => {
       /will not activate automatically after reconnecting/i,
     );
     expect(airgapHint).toHaveTextContent(
-      /save a change to applicable event listener rules to retry automatic setup, or configure a webhook manually/i,
+      /save a change to applicable event listener rules to retry automatic setup, or configure a webhook manually in Connectors \u2192 Inbound Webhooks/i,
     );
+    expect(airgapHint).not.toHaveTextContent(/\bin settings\b/i);
     expect(airgapHint).not.toHaveTextContent(/save again once online/i);
     airgapRender.renderResult.unmount();
 
@@ -1357,6 +1358,21 @@ describe("RoutineDialog P2 visual editors", () => {
     expect(
       within(editor).getByTestId("event-listener-github-scope-required"),
     ).toBeVisible();
+
+    // R4-06: `bearer-tools/alerts` is also excluded from automatic OAuth provisioning (matches TeamHub filter.go).
+    fireEvent.change(within(rule0).getByLabelText("Repositories"), {
+      target: { value: "bearer-tools/alerts" },
+    });
+    expect(
+      within(editor).queryByTestId("event-listener-auto-attempt-hint"),
+    ).toBeNull();
+    expect(
+      within(editor).getByTestId("event-listener-github-scope-required"),
+    ).toBeVisible();
+    // Restore org/.github for the sibling-rule save check below.
+    fireEvent.change(within(rule0).getByLabelText("Repositories"), {
+      target: { value: "org/.github" },
+    });
 
     // Add and configure a sibling rule in the same automation.
     fireEvent.click(within(editor).getByTestId("event-listener-add-rule"));

@@ -466,13 +466,45 @@ export function validateEventRulesClient(
   return null;
 }
 
-// Run-text / external-delivery secret patterns mirroring TeamHub
-// apps/teamhub/internal/reminder/runs_sanitize.go:22-35 and
-// apps/teamhub/internal/agentruntimestate/redact.go:77-97. Note that
-// Bearer tokens here require whitespace (never hyphenated identifiers such
-// as `channel:team:bearer-updates` or `linear:BEARER-123456789`).
-export const SENSITIVE_RULE_VALUE_RE =
-  /\/(?:hooks\/v1|webhooks|ingest)\/[^\s"'`<>)}\]]+|hooks\.slack\.com\/[^\s"'`<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key/iu;
+const SHARED_SENSITIVE_VALUE_PATTERNS = [
+  /\/(?:hooks\/v1|webhooks|ingest)\/[^\s"'`<>)}\]]+/.source,
+  /hooks\.slack\.com\/[^\s"'`<>)}\]]+/.source,
+  /\bwh_[A-Za-z0-9_-]{8,}\b/.source,
+  /whsec_/.source,
+  /github_pat_/.source,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}/.source,
+  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}/.source,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}/.source,
+  /\bxox[abprsec]-[A-Za-z0-9-]{8,}\b/.source,
+  /\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b/.source,
+  /\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b/.source,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/.source,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b/.source,
+  /\blin_api_[A-Za-z0-9_-]{8,}/.source,
+  /\bAKIA[A-Z0-9_-]{8,}/.source,
+  /\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/.source,
+  /\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}/.source,
+  /-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key/.source,
+] as const;
+
+// Shared secret guard for OAuth provisioning eligibility, rule-chip display,
+// and provisioning hints. Includes hyphenated `Bearer-` forms rejected by
+// TeamHub's `apps/teamhub/internal/webhook/filter.go:containsSecretMaterial`.
+export const SENSITIVE_RULE_VALUE_RE = new RegExp(
+  [
+    ...SHARED_SENSITIVE_VALUE_PATTERNS,
+    /\bbearer-[A-Za-z0-9._~+/=-]+/.source,
+  ].join("|"),
+  "iu",
+);
+
+// External-delivery-only secret guard where Bearer requires whitespace so
+// valid hyphenated identifiers (`channel:team:bearer-updates`,
+// `linear:BEARER-123456789`) pass validation without relaxing rule/OAuth guards.
+const EXTERNAL_DELIVERY_SENSITIVE_VALUE_RE = new RegExp(
+  SHARED_SENSITIVE_VALUE_PATTERNS.join("|"),
+  "iu",
+);
 
 // Dedicated webhook display-name guard mirroring TeamHub
 // apps/teamhub/internal/webhook/filter.go:32-42, 658-679 family-specific
@@ -607,11 +639,20 @@ export function sanitizeWebhookDisplayName(
   return trimmed;
 }
 
+function containsExternalDeliverySecret(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return (
+    EXTERNAL_DELIVERY_SENSITIVE_VALUE_RE.test(trimmed) ||
+    containsBasicAuthSecret(trimmed)
+  );
+}
+
 function isSafeExternalToken(token: string): boolean {
   return (
     EXTERNAL_TARGET_TOKEN_RE.test(token) &&
     !EXTERNAL_SECRET_PREFIX_RE.test(token) &&
-    !containsSensitiveRuleValue(token)
+    !containsExternalDeliverySecret(token)
   );
 }
 

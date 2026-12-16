@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -693,9 +694,11 @@ class WorkRoutineP2Tests {
             assertNull(RoutineCadenceCodec.buildCadence(introducedDraft))
         }
 
-        // F10: `org/.github` is valid for stored event filter & sibling edits, but ineligible for strict auto-provision.
+        // F10 & R4-06: `org/.github` and `bearer-tools/alerts` are ineligible for strict auto-provision.
         assertTrue(RoutineEventListenerCodec.isValidGitHubFilterRepoScope("org/.github"))
         assertFalse(RoutineEventListenerCodec.isValidGitHubRepoScope("org/.github"))
+        assertFalse(RoutineEventListenerCodec.isValidGitHubRepoScope("bearer-tools/alerts"))
+        assertTrue(RoutineEventListenerCodec.isValidGitHubRepoScope("oldwinter/linger"))
         assertFalse(RoutineEventListenerCodec.isValidGitHubFilterRepoScope("just-repo"))
         val dotGithubDraft = RoutineCadenceCodec.defaultDraft("room_1").copy(
             name = "Org dot github watcher",
@@ -1231,6 +1234,136 @@ class WorkRoutineP2Tests {
 
         // 6. Explicit per-routine dismiss clears Routine One.
         controller.dismissRoutineProvisioningAlert("rt_1")
+        assertTrue(controller.state.value.routineProvisioningAlerts.isEmpty())
+        assertNull(controller.state.value.routineProvisioningAlertState)
+    }
+
+    @Test
+    fun `R4-01 colliding redacted targets org wh_frontend and org wh_backend2 stay distinct via opaque SHA-256 keys`() = runBlocking {
+        // Prove the production display sanitizer genuinely collapses both repository names to the same display text.
+        assertEquals("org/[redacted]", RoutineExternalTargetCodec.sanitizeDeliveryDetail("org/wh_frontend"))
+        assertEquals("org/[redacted]", RoutineExternalTargetCodec.sanitizeDeliveryDetail("org/wh_backend2"))
+
+        val frontendKey = RoutineWebhookProvisioningFormatter.deriveTargetKey("GitHub", "ORG/wh_frontend")
+        val backendKey = RoutineWebhookProvisioningFormatter.deriveTargetKey("github", "org/wh_backend2")
+        assertEquals(64, frontendKey.length)
+        assertEquals(64, backendKey.length)
+        assertNotEquals(frontendKey, backendKey)
+        assertFalse(frontendKey.contains("wh_frontend"))
+        assertFalse(backendKey.contains("wh_backend2"))
+
+        var updateStep = 0
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "work.routine.create" -> ActionResponseDto(
+                    ok = true,
+                    data = CoreBridgeJson.parseToJsonElement(
+                        """{"routine":{"id":"rt_collide","room_id":"room_1","name":"Colliding repos","instruction":"Watch repos","revision":1,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_opened","in":["org/wh_frontend","org/wh_backend2"]}]},"webhook_provisioning":[{"provider":"github","target":"org/wh_frontend","status":"manual_required","hint":"Frontend hook required"},{"provider":"github","target":"org/wh_backend2","status":"forbidden","hint":"Backend2 permission denied"}]}}""",
+                    ),
+                )
+                "work.routine.list" -> ActionResponseDto(
+                    ok = true,
+                    data = CoreBridgeJson.parseToJsonElement(
+                        """{"items":[{"id":"rt_collide","room_id":"room_1","name":"Colliding repos","instruction":"Watch repos","revision":1,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_opened","in":["org/wh_frontend","org/wh_backend2"]}]}}],"offline":false}""",
+                    ),
+                )
+                "work.routine.update" -> {
+                    updateStep += 1
+                    if (updateStep == 1) {
+                        // Resolve ONLY org/wh_frontend; org/wh_backend2 must stay unresolved.
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(
+                                """{"routine":{"id":"rt_collide","room_id":"room_1","name":"Colliding repos","instruction":"Watch repos","revision":2,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_merged","in":["org/wh_frontend","org/wh_backend2"]}]},"webhook_provisioning":[{"provider":"github","target":"org/wh_frontend","status":"active","hint":"Auto-connected"}]}}""",
+                            ),
+                        )
+                    } else {
+                        // Resolve org/wh_backend2 -> alert clears cleanly.
+                        ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(
+                                """{"routine":{"id":"rt_collide","room_id":"room_1","name":"Colliding repos","instruction":"Watch repos","revision":3,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_closed","in":["org/wh_frontend","org/wh_backend2"]}]},"webhook_provisioning":[{"provider":"github","target":"org/wh_backend2","status":"reused","hint":"Reused"}]}}""",
+                            ),
+                        )
+                    }
+                }
+                else -> ActionResponseDto(ok = true)
+            }
+        }
+
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        val createDraft = RoutineCadenceCodec.defaultDraft("room_1").copy(
+            name = "Colliding repos",
+            instruction = "Watch repos",
+            kind = RoutineCadenceKind.EVENT_LISTENER,
+            eventRules = listOf(
+                RoutineEventRuleDraft(
+                    source = "github",
+                    event = "pr_opened",
+                    inItems = listOf("org/wh_frontend", "org/wh_backend2"),
+                ),
+            ),
+        )
+        val createDone = CompletableDeferred<Unit>()
+        controller.saveRoutine(createDraft, successToast = "Saved") { createDone.complete(Unit) }
+        withTimeout(2000) { createDone.await() }
+
+        val alertBoth = controller.state.value.routineProvisioningAlerts.single()
+        assertEquals(2, alertBoth.items.size)
+        assertEquals(listOf("org/[redacted]", "org/[redacted]"), alertBoth.items.map { it.target })
+        assertEquals(listOf(frontendKey, backendKey), alertBoth.items.map { it.targetKey })
+        assertFalse(alertBoth.summaryText.contains(frontendKey))
+        assertFalse(alertBoth.summaryText.contains(backendKey))
+        assertFalse(alertBoth.summaryText.contains("wh_frontend"))
+        assertFalse(alertBoth.summaryText.contains("wh_backend2"))
+        assertFalse(alertBoth.items.first().toString().contains(frontendKey))
+        assertFalse(alertBoth.items.last().toString().contains(backendKey))
+
+        // Resolve ONLY org/wh_frontend -> org/wh_backend2 alert remains intact.
+        val rt1 = controller.state.value.routines.first { it.id == "rt_collide" }
+        val resolveOneDraft = RoutineCadenceCodec.fromRoutine(rt1).copy(
+            eventRules = listOf(
+                RoutineEventRuleDraft(
+                    source = "github",
+                    event = "pr_merged",
+                    inItems = listOf("org/wh_frontend", "org/wh_backend2"),
+                ),
+            ),
+        )
+        val resolveOneDone = CompletableDeferred<Unit>()
+        controller.saveRoutine(resolveOneDraft, successToast = "Saved") { resolveOneDone.complete(Unit) }
+        withTimeout(2000) { resolveOneDone.await() }
+
+        val alertRemaining = controller.state.value.routineProvisioningAlerts.single()
+        assertEquals(1, alertRemaining.items.size)
+        val remainingItem = alertRemaining.items.single()
+        assertEquals(backendKey, remainingItem.targetKey)
+        assertEquals("org/[redacted]", remainingItem.target)
+        assertEquals("forbidden", remainingItem.status)
+        assertEquals("Backend2 permission denied", remainingItem.hint)
+
+        // Resolve org/wh_backend2 -> alert clears cleanly.
+        val rt2 = controller.state.value.routines.first { it.id == "rt_collide" }
+        val resolveTwoDraft = RoutineCadenceCodec.fromRoutine(rt2).copy(
+            eventRules = listOf(
+                RoutineEventRuleDraft(
+                    source = "github",
+                    event = "pr_closed",
+                    inItems = listOf("org/wh_frontend", "org/wh_backend2"),
+                ),
+            ),
+        )
+        val resolveTwoDone = CompletableDeferred<Unit>()
+        controller.saveRoutine(resolveTwoDraft, successToast = "Saved") { resolveTwoDone.complete(Unit) }
+        withTimeout(2000) { resolveTwoDone.await() }
+
         assertTrue(controller.state.value.routineProvisioningAlerts.isEmpty())
         assertNull(controller.state.value.routineProvisioningAlertState)
     }

@@ -10,7 +10,6 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Select, SelectItem } from "@/components/ui/select";
-import { showToast } from "@/components/ui/toast-store";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -90,8 +89,11 @@ import { RoutineExternalDeliveryField } from "./routine-external-delivery-field"
 import { deleteRoomRoutine } from "./routine-mutations";
 import { routineP2Messages as pm } from "./routine-p2.messages";
 import {
+  type ActiveRoutineProvisioningScope,
+  captureRoutineProvisioningScope,
   isActiveRoutineProvisioningScope,
   recordRoutineProvisioningNotice,
+  showScopedRoutineProvisioningToast,
 } from "./routine-provisioning-store";
 import { RoutineQuietAndUpgradeSection } from "./routine-quiet-contract-fields";
 import { RRULE_PRESET_EXPRESSIONS, stripRRulePrefix } from "./routine-rrule";
@@ -303,8 +305,8 @@ function RoutineDialogForm({
 
   const mutatingRef = useRef(false);
 
-  const save = useMutation({
-    onMutate: () => {
+  const captureDialogProvisioningScope =
+    (): ActiveRoutineProvisioningScope | null => {
       const resolvedAccountId =
         accountId?.trim() ||
         queryClient
@@ -312,10 +314,15 @@ function RoutineDialogForm({
           ?.account?.id?.trim() ||
         "";
       const resolvedTenantId = tenantId?.trim() || "";
-      return resolvedAccountId && resolvedTenantId
-        ? { accountId: resolvedAccountId, tenantId: resolvedTenantId }
-        : null;
-    },
+      if (!resolvedAccountId || !resolvedTenantId) return null;
+      return captureRoutineProvisioningScope({
+        accountId: resolvedAccountId,
+        tenantId: resolvedTenantId,
+      });
+    };
+
+  const save = useMutation({
+    onMutate: () => captureDialogProvisioningScope(),
     mutationFn: async () => {
       const trimmedModel = draft.modelOverride.trim();
       const trimmedPrecheck = draft.precheckCommand.trim();
@@ -598,7 +605,7 @@ function RoutineDialogForm({
       ) {
         const provisionToast = buildWebhookProvisioningToast(saved, t);
         if (provisionToast) {
-          showToast(provisionToast);
+          showScopedRoutineProvisioningToast(provisionToast, saveScope ?? null);
         }
       }
       return onSaved(saved);
@@ -610,9 +617,11 @@ function RoutineDialogForm({
   });
 
   const remove = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (
+      deleteScope: ActiveRoutineProvisioningScope | null = captureDialogProvisioningScope(),
+    ) => {
       if (!baselineRoutine) return;
-      await deleteRoomRoutine(client, baselineRoutine);
+      await deleteRoomRoutine(client, baselineRoutine, deleteScope);
     },
     onSuccess: () => {
       if (baselineRoutine) {
@@ -844,7 +853,7 @@ function RoutineDialogForm({
                     if (mutatingRef.current || busy) return;
                     mutatingRef.current = true;
                     setError(null);
-                    remove.mutate();
+                    remove.mutate(captureDialogProvisioningScope());
                   }}
                   size="compact"
                   tone="danger"

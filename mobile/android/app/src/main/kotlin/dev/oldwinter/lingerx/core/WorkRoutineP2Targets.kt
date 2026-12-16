@@ -1,6 +1,7 @@
 package dev.oldwinter.lingerx.core
 
 import dev.oldwinter.lingerx.R
+import java.security.MessageDigest
 import java.util.Base64
 
 // --- Cross-Channel External Delivery Target Codec (P2) ---
@@ -26,12 +27,23 @@ object RoutineExternalTargetCodec {
     private val webhookNameSecretPrefixRegex = Regex(
         """(?i)^(?:xox[abprsec]-|xapp-|th_(?:agent|run|sess|usr|api|pat)_|(?:sk|rk)_[a-z0-9]+_|gh[pousr]_|github_pat_|lin_api_|whsec_|hooks\.slack\.com|bearer[ \t]|bearer-|bearer_)""",
     )
-    // Run-text / external-delivery secret pattern mirroring TeamHub
-    // apps/teamhub/internal/reminder/runs_sanitize.go:22-35 and
-    // apps/teamhub/internal/agentruntimestate/redact.go:77-97. Note that
-    // Bearer requires whitespace (never hyphenated channel/Linear IDs).
+    // Base secret patterns shared by rule/OAuth checks and external delivery
+    // target validation, mirroring TeamHub runs_sanitize.go and redact.go.
+    private const val SHARED_SECRET_SHAPE_PATTERN =
+        """/(?:hooks/v1|webhooks|ingest)/[^\s"'`<>)}\]]+|hooks\.slack\.com/[^\s"'`<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key"""
+
+    // Shared guard for OAuth eligibility and delivery/provisioning detail
+    // redaction; retains hyphenated `Bearer-` detection matching TeamHub's
+    // `webhook/filter.go:containsSecretMaterial`.
     private val secretShapeRegex = Regex(
-        """(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'`<>)}\]]+|hooks\.slack\.com/[^\s"'`<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key)""",
+        """(?i)(?:$SHARED_SECRET_SHAPE_PATTERN|\bbearer-[A-Za-z0-9._~+/=-]+)""",
+    )
+
+    // Strictly scoped to external delivery target (`results_to_target`) token
+    // validation, where Bearer requires whitespace so valid hyphenated
+    // identifiers (`channel:team:bearer-updates`, `linear:BEARER-123456789`) pass.
+    private val externalDeliverySecretShapeRegex = Regex(
+        """(?i)(?:$SHARED_SECRET_SHAPE_PATTERN)""",
     )
     // Dedicated webhook display-name guard mirroring TeamHub
     // apps/teamhub/internal/webhook/filter.go:32-42, 658-679 family-specific
@@ -108,10 +120,16 @@ object RoutineExternalTargetCodec {
         return secretShapeRegex.containsMatchIn(trimmed) || containsBasicAuthSecret(trimmed)
     }
 
+    private fun containsExternalDeliverySecret(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return false
+        return externalDeliverySecretShapeRegex.containsMatchIn(trimmed) || containsBasicAuthSecret(trimmed)
+    }
+
     private fun isSafeExternalTargetToken(token: String): Boolean =
         externalTargetTokenRegex.matches(token) &&
             !externalSecretPrefixRegex.containsMatchIn(token) &&
-            !containsSensitiveValue(token)
+            !containsExternalDeliverySecret(token)
 
     fun normalize(mode: RoutineResultsToMode, raw: String): NormalizedExternalTarget? {
         val trimmed = raw.trim()
@@ -201,7 +219,7 @@ object RoutineExternalTargetCodec {
         if (mode != null && mode.isExternal) {
             return normalize(mode, trimmed)?.display
         }
-        if (containsSensitiveValue(trimmed)) return null
+        if (containsExternalDeliverySecret(trimmed)) return null
         return trimmed
             .removePrefix("channel:")
             .removePrefix("linear:")
@@ -257,7 +275,15 @@ data class RoutineProvisioningAlertItem(
     val status: String,
     val statusLabel: String,
     val hint: String,
-)
+    /**
+     * Stable, irreversible SHA-256 opaque key derived from normalized
+     * pre-sanitization `(provider, target)`. Never rendered or logged.
+     */
+    val targetKey: String = RoutineWebhookProvisioningFormatter.deriveTargetKey(provider, target),
+) {
+    override fun toString(): String =
+        "RoutineProvisioningAlertItem(provider=$provider, target=$target, status=$status, statusLabel=$statusLabel, hint=$hint)"
+}
 
 data class RoutineProvisioningAlertState(
     val routineId: String,
@@ -267,8 +293,29 @@ data class RoutineProvisioningAlertState(
 )
 
 object RoutineWebhookProvisioningFormatter {
-    private fun targetKey(provider: String, target: String): String =
-        "${provider.trim().lowercase()}::${target.trim().lowercase()}"
+    private val hexDigits = charArrayOf(
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    )
+
+    /**
+     * Derives a stable, irreversible opaque SHA-256 key from normalized
+     * pre-sanitization `(provider, rawTarget)` so distinct targets whose
+     * display text collapses after redaction never collide or clear each other.
+     */
+    fun deriveTargetKey(provider: String, rawTarget: String?): String {
+        val normProvider = provider.trim().lowercase().ifEmpty { "webhook" }
+        val normTarget = rawTarget?.trim()?.lowercase().orEmpty()
+        val payload = "${normProvider.length}:$normProvider\u0000${normTarget.length}:$normTarget"
+        val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
+        return buildString(digest.size * 2) {
+            for (byte in digest) {
+                val value = byte.toInt() and 0xff
+                append(hexDigits[value ushr 4])
+                append(hexDigits[value and 0x0f])
+            }
+        }
+    }
 
     private fun formatSummaryText(
         items: List<RoutineProvisioningAlertItem>,
@@ -298,6 +345,7 @@ object RoutineWebhookProvisioningFormatter {
         if (nonSuccess.isEmpty()) return null
         val items = nonSuccess.map { entry ->
             val provider = entry.provider.trim().ifEmpty { "webhook" }
+            val key = deriveTargetKey(provider, entry.target)
             val target = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.target).ifEmpty { "*" }
             val normStatus = entry.status.trim().lowercase().ifEmpty { "manual_required" }
             val stLabel = statusLabel(normStatus)
@@ -308,6 +356,7 @@ object RoutineWebhookProvisioningFormatter {
                 status = normStatus,
                 statusLabel = stLabel,
                 hint = hint,
+                targetKey = key,
             )
         }
         return RoutineProvisioningAlertState(
@@ -320,7 +369,7 @@ object RoutineWebhookProvisioningFormatter {
 
     /**
      * Reconciles unresolved provisioning alerts across multiple routines by
-     * `(routineId, provider, target)`:
+     * `(routineId, targetKey)` derived before display redaction:
      * - Absent/empty `entries` (e.g. metadata/rename PATCH without cadence) is a
      *   no-op on unresolved targets (only refreshing the stored routine name).
      * - Explicit success (`active` / `reused`) resolves only matching targets.
@@ -350,12 +399,12 @@ object RoutineWebhookProvisioningFormatter {
         val prevForRoutine = existing.firstOrNull { it.routineId == routineId }
         val mergedByKey = LinkedHashMap<String, RoutineProvisioningAlertItem>()
         prevForRoutine?.items?.forEach { item ->
-            mergedByKey[targetKey(item.provider, item.target)] = item
+            mergedByKey[item.targetKey] = item
         }
         for (entry in entries) {
             val provider = entry.provider.trim().ifEmpty { "webhook" }
+            val key = deriveTargetKey(provider, entry.target)
             val target = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.target).ifEmpty { "*" }
-            val key = targetKey(provider, target)
             val normStatus = entry.status.trim().lowercase()
             if (normStatus == "active" || normStatus == "reused") {
                 mergedByKey.remove(key)
@@ -367,6 +416,7 @@ object RoutineWebhookProvisioningFormatter {
                     status = resolvedStatus,
                     statusLabel = statusLabel(resolvedStatus),
                     hint = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.hint),
+                    targetKey = key,
                 )
             }
         }

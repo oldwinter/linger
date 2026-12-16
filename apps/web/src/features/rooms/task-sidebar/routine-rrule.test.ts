@@ -13,9 +13,11 @@ import {
   RRULE_PRESET_EXPRESSIONS,
   validateRRuleClient,
 } from "./routine-rrule";
+import { formatEventRuleChip } from "./routine-cadence";
 import {
   hasGitHubAutoProvisionScope,
   hasRedactedEventRules,
+  isValidGitHubRepoScope,
   normalizeExternalResultsTarget,
   sanitizeEventRulesForSubmit,
   sanitizeExternalTargetDisplay,
@@ -523,22 +525,74 @@ describe("Event listener rule codec & cross-channel target normalizer", () => {
     ).toBeNull();
   });
 
-  it("[R3-06] airgap webhook retry guidance in EN and zh-CN requires saving rule changes online or manual setup", async () => {
+  it("[R3-06 & R4-05] airgap webhook retry guidance in EN and zh-CN requires saving rule changes online or manual setup in Connectors -> Inbound Webhooks", async () => {
     const enHint = translate(routineP2Messages.webhookProvisionAirgapHint, {
       providers: "GitHub",
     });
+    expect(enHint).toContain("GitHub");
     expect(enHint).toMatch(/save a change to applicable event listener rules/i);
     expect(enHint).toMatch(/configure a webhook manually/i);
+    expect(enHint).toContain("Connectors \u2192 Inbound Webhooks");
+    expect(enHint).not.toMatch(/\bin settings\b/i);
     expect(enHint).not.toMatch(/save again once online/i);
 
     await setLanguage("zh-CN");
     const zhHint = translate(routineP2Messages.webhookProvisionAirgapHint, {
       providers: "GitHub",
     });
+    expect(zhHint).toContain("GitHub");
     expect(zhHint).toContain(
       "\u5bf9\u9002\u7528\u7684\u4e8b\u4ef6\u76d1\u542c\u89c4\u5219\u4fdd\u5b58\u53d8\u66f4",
     );
     expect(zhHint).toContain("\u624b\u52a8\u914d\u7f6e Webhook");
+    expect(zhHint).toContain("\u8fde\u63a5\u5668 \u2192 \u5165\u7ad9 Webhook");
+    expect(zhHint).not.toContain("\u524d\u5f80\u8bbe\u7f6e");
     expect(zhHint).not.toContain("\u91cd\u65b0\u4fdd\u5b58\u91cd\u8bd5");
+  });
+
+  it("[R4-06] keeps hyphenated Bearer- rejection active for OAuth eligibility and rule chips while allowing external delivery identifiers", () => {
+    // 1. GitHub auto-provisioning excludes `bearer-tools/alerts` to match TeamHub webhook/filter.go + oauth_provision.go.
+    expect(isValidGitHubRepoScope("bearer-tools/alerts")).toBe(false);
+    expect(
+      hasGitHubAutoProvisionScope({
+        source: "github",
+        event: "pr_opened",
+        in: ["bearer-tools/alerts"],
+      }),
+    ).toBe(false);
+    expect(
+      hasGitHubAutoProvisionScope({
+        source: "github",
+        event: "comment",
+        subject: "bearer-tools/alerts#pr:42",
+      }),
+    ).toBe(false);
+    expect(isValidGitHubRepoScope("oldwinter/linger")).toBe(true);
+
+    // 2. Hyphenated Bearer-shaped rule subject is redacted in rule summary chips.
+    const chip = formatEventRuleChip({
+      source: "github",
+      event: "comment",
+      subject: "bearer-synthetic-token-12345",
+    });
+    expect(chip).toBe("github.comment subject=\u2022\u2022\u2022");
+    expect(chip).not.toContain("bearer-synthetic");
+
+    // 3. External delivery target validation still permits valid hyphenated delivery identifiers.
+    expect(
+      normalizeExternalResultsTarget(
+        "external_channel",
+        "channel:team:bearer-updates",
+      ),
+    ).toEqual({
+      canonical: "channel:team:bearer-updates",
+      display: "team:bearer-updates",
+    });
+    expect(
+      normalizeExternalResultsTarget("linear_issue", "linear:BEARER-123456789"),
+    ).toEqual({
+      canonical: "linear:BEARER-123456789",
+      display: "BEARER-123456789",
+    });
   });
 });

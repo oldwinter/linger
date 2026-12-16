@@ -179,7 +179,10 @@ export function applyMentionGuardrails(
   return next;
 }
 
-import type { RoutineProvisioningOutcomeItem } from "./routine-provisioning-store";
+import {
+  deriveProvisioningTargetKey,
+  type RoutineProvisioningOutcomeItem,
+} from "./routine-provisioning-store";
 export type { RoutineProvisioningOutcomeItem };
 
 export function formatProvisioningProvider(
@@ -227,8 +230,10 @@ export function collectNonSuccessProvisioningItems(
   for (const entry of entries) {
     const status = entry.status?.trim().toLowerCase() ?? "";
     if (status === "active" || status === "reused") continue;
+    const provider = entry.provider?.trim() || "webhook";
     out.push({
-      provider: entry.provider?.trim() || "webhook",
+      targetKey: deriveProvisioningTargetKey(provider, entry.target),
+      provider,
       target: sanitizeProvisioningHint(entry.target),
       status: status || "manual_required",
       hint: sanitizeProvisioningHint(entry.hint),
@@ -290,7 +295,7 @@ export function buildWebhookProvisioningToast(
   const formatted = entries.map((entry) => {
     const provider = formatProvisioningProvider(entry.provider, t);
     const status = formatProvisioningStatus(entry.status, t);
-    const target = entry.target?.trim();
+    const target = sanitizeProvisioningHint(entry.target);
     return target
       ? t(pm.webhookProvisionTargetEntry, { provider, target, status })
       : t(pm.webhookProvisionToastSummary, { provider, status });
