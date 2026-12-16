@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
 import { renderGraphVisualization } from "../../src/memory/graph/visualize.js";
 import { wikiGraph, wikiNode } from "./wiki-graph-fixture.js";
@@ -27,10 +29,64 @@ describe("native Wiki graph visualization", () => {
     expect(html).not.toContain("Reset view");
     expect(html).not.toContain('id="reset"');
     expect(html).not.toContain("querySelector('#reset')");
-    expect(html).toContain("d3.zoom().scaleExtent([.15,4])");
-    expect(html).toContain("svg.call(zoom)");
+    expect(html).not.toContain("cdn.jsdelivr.net");
+    expect(html).toContain("connect-src 'none'");
     expect(html).toContain('aria-label="Search graph"');
     expect(html).toContain('aria-label="Node type filters"');
+  });
+  it("renders, filters, zooms and opens details using just the hashed inline script", () => {
+    const html = renderGraphVisualization(
+      wikiGraph(
+        [
+          wikiNode("topics/a", { title: "Alpha", body: "Local content" }),
+          wikiNode("projects/b", { title: "Beta" }),
+        ],
+        [{ source: "topics/a", target: "projects/b" }],
+      ),
+    );
+    const dom = new JSDOM(html, {
+      runScripts: "dangerously",
+      pretendToBeVisual: true,
+    });
+    try {
+      const { document } = dom.window;
+      expect(document.querySelectorAll("[src], [href]")).toHaveLength(0);
+      expect(document.scripts).toHaveLength(1);
+      const hash = createHash("sha256")
+        .update(document.scripts[0]!.textContent)
+        .digest("base64");
+      expect(
+        document.querySelector("meta[http-equiv]")?.getAttribute("content"),
+      ).toContain(`script-src 'sha256-${hash}';`);
+      expect(document.querySelectorAll("circle")).toHaveLength(2);
+      expect(document.querySelectorAll("line")).toHaveLength(1);
+      const svg = document.querySelector("svg")!;
+      svg.dispatchEvent(new dom.window.WheelEvent("wheel", { deltaY: -200 }));
+      expect(svg.querySelector("g")?.getAttribute("transform")).toContain(
+        "scale(1.",
+      );
+      svg
+        .querySelector("circle")!
+        .dispatchEvent(
+          new dom.window.KeyboardEvent("keydown", { key: "Enter" }),
+        );
+      expect(document.querySelector("#details pre")?.textContent).toBe(
+        "Local content",
+      );
+      const input = document.querySelector("input")!;
+      input.value = "beta";
+      input.dispatchEvent(new dom.window.Event("input"));
+      expect(document.querySelectorAll("circle")).toHaveLength(1);
+      expect(document.querySelectorAll("line")).toHaveLength(0);
+      document.getElementById("select-none")!.click();
+      expect(document.querySelectorAll("circle")).toHaveLength(0);
+      document.getElementById("select-all")!.click();
+      expect(document.querySelector("circle")?.getAttribute("aria-label")).toBe(
+        "Beta",
+      );
+    } finally {
+      dom.window.close();
+    }
   });
   it("embeds indexed timeline events with script-safe titles", () => {
     const html = renderGraphVisualization(wikiGraph([wikiNode("topics/a")]), {
