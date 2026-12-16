@@ -3376,15 +3376,15 @@ export class LocalServerModule implements Module {
       await this.#timed("enroll", () =>
         this.#ctx!.get<EnrollmentModule>("Enrollment").enroll(),
       );
-      this.#ctx
-        ?.get<WindowManagerModule>("WindowManager")
-        .preloadAuthenticated(job.origin);
       this.#advance("agents", 0, "Preparing your agents…");
       await this.#timed("await_agents", () =>
         this.#awaitAgents(job.origin, signal),
       );
       await prune;
       await installer.shutdown();
+      this.#ctx
+        ?.get<WindowManagerModule>("WindowManager")
+        .preloadAuthenticated(job.origin);
       this.#set("ready", "LingerX is running on this computer.");
       this.#scheduleBackgroundLocalmodelsTool(home);
     } catch (error) {

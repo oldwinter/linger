@@ -23,6 +23,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 func TestCleanAXTreeTextCollapsesNSImageDumps(t *testing.T) {
@@ -242,17 +244,7 @@ func TestMacBackgroundFocusGuardRestoresStolenFocusWithoutTakeover(t *testing.T)
 	}
 }
 
-func TestCancelledReadDrainFallbackAndMutatedSessionStrictness(t *testing.T) {
-	origCleanupTimeout := cleanupTimeout
-	cleanupTimeout = 150 * time.Millisecond
-	t.Cleanup(func() { cleanupTimeout = origCleanupTimeout })
-
-	// 1. Read-only cancelled get_window_state while stdio is still blocked must
-	// NOT poison the action journal, and drain() falls back cleanly via close().
-	journal, err := openJournal(filepath.Join(t.TempDir(), "journal"))
-	if err != nil {
-		t.Fatal(err)
-	}
+func testCancelledReadDrain(t *testing.T, manager *Manager, cause error) {
 	clientEnd, driverEnd := net.Pipe()
 	client := &mcpClient{stdin: clientEnd, stdout: clientEnd, stop: func() {}, done: make(chan struct{}), exited: make(chan struct{}), pending: map[uint64]chan rpcReply{}, writeSlot: make(chan struct{}, 1)}
 	close(client.exited)
@@ -292,7 +284,6 @@ func TestCancelledReadDrainFallbackAndMutatedSessionStrictness(t *testing.T) {
 			}
 		}
 	}()
-	manager := &Manager{options: Options{StateDirectory: t.TempDir()}, journal: journal}
 	c2 := &cuaSession{
 		op:           &operation{manager: manager},
 		client:       client,
@@ -301,7 +292,8 @@ func TestCancelledReadDrainFallbackAndMutatedSessionStrictness(t *testing.T) {
 		label:        "cancel-read",
 		desktopCheck: func() error { return nil },
 	}
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
 	done := make(chan error, 1)
 	go func() {
 		_, err := c2.call(ctx, "get_window_state", json.RawMessage(`{"pid":42,"window_id":7}`))
@@ -310,23 +302,48 @@ func TestCancelledReadDrainFallbackAndMutatedSessionStrictness(t *testing.T) {
 	select {
 	case <-startedRead:
 	case <-time.After(5 * time.Second):
-		cancel()
 		t.Fatal("get_window_state did not reach driver")
 	}
-	cancel()
-	if err := <-done; err == nil {
-		t.Fatal("expected cancelled get_window_state to return an error")
+	cancel(cause)
+	if err := <-done; !errors.Is(err, cause) {
+		t.Fatalf("get_window_state error = %v, want cause %v", err, cause)
 	}
-	if journal.blocked() {
-		t.Fatal("cancelled read-only get_window_state must not block the action journal")
+	if manager.journal.blocked() {
+		t.Error("cancelled read-only get_window_state must not block the action journal")
 	}
-	// Call drain() BEFORE releasing releaseRead to prove read-only fallback works while blocked.
+	// The driver is still busy, so cleanup must use the read-only close fallback.
 	if err := c2.drain(); err != nil {
-		t.Fatalf("drain after cancelled read-only get_window_state failed: %v", err)
+		t.Errorf("drain after cancelled read-only get_window_state failed: %v", err)
 	}
 	close(releaseRead)
 
-	// 2. A mutated session (even with unknown == nil) MUST NOT swallow end_session failure.
+	reopened, err := openJournal(manager.journal.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := reopened.beginRead(t.Context(), actionIdentity{OperationID: "next"})
+	if err != nil {
+		t.Fatalf("next read after reopening the journal: %v", err)
+	}
+	if err := next.finish(true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCancelledReadDrainFallbackAndMutatedSessionStrictness(t *testing.T) {
+	origCleanupTimeout := cleanupTimeout
+	cleanupTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { cleanupTimeout = origCleanupTimeout })
+
+	journal, err := openJournal(filepath.Join(t.TempDir(), "journal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{options: Options{StateDirectory: t.TempDir()}, journal: journal}
+	t.Run("ordinary_cancel", func(t *testing.T) { testCancelledReadDrain(t, manager, context.Canceled) })
+	t.Run("user_stop", func(t *testing.T) { testCancelledReadDrain(t, manager, native.ErrUserStop) })
+
+	// A mutated session (even with unknown == nil) MUST NOT swallow end_session failure.
 	mutClientEnd, mutDriverEnd := net.Pipe()
 	mutClient := &mcpClient{stdin: mutClientEnd, stdout: mutClientEnd, stop: func() {}, done: make(chan struct{}), exited: make(chan struct{}), pending: map[uint64]chan rpcReply{}, writeSlot: make(chan struct{}, 1)}
 	go mutClient.read()
@@ -361,7 +378,7 @@ func TestCancelledReadDrainFallbackAndMutatedSessionStrictness(t *testing.T) {
 		t.Fatal("expected mutated session c.ended to remain false when drain() fails")
 	}
 
-	// 3. Even on a read-only session, if client.close() fails, drain() must
+	// Even on a read-only session, if client.close() fails, drain() must
 	// propagate the error and keep c.ended == false.
 	errClientEnd, errDriverEnd := net.Pipe()
 	errClient := &mcpClient{
@@ -2481,14 +2498,12 @@ func TestMacMultiWindowAutoFillOwnedBrowserExemptionAndLeaseHygiene(t *testing.T
 		t.Fatalf("expected bring_to_front after focus tracking to resolve newer focused window 11291, got %v", gotFrontNewWid)
 	}
 
-	// 2. Self-owned Playwright Chrome and owned isolated Agent Chrome PIDs are
-	//    exempt from false COMPUTER_USER_TOOK_OVER, while user's everyday Chrome
-	//    and other Agents' browsers still trigger COMPUTER_USER_TOOK_OVER.
+	// 2. Self-owned Playwright Chrome PIDs are exempt from false
+	//    COMPUTER_USER_TOOK_OVER, while user's everyday Chrome and other
+	//    Agents' browsers still trigger COMPUTER_USER_TOOK_OVER.
 	origAgentChromePID := agentChromePID
-	origIsolated := isIsolatedAntiBotBrowserPID
 	t.Cleanup(func() {
 		agentChromePID = origAgentChromePID
-		isIsolatedAntiBotBrowserPID = origIsolated
 	})
 	stateDir := t.TempDir()
 	mgr := &Manager{
@@ -2505,18 +2520,11 @@ func TestMacMultiWindowAutoFillOwnedBrowserExemptionAndLeaseHygiene(t *testing.T
 		}
 		return 0, "", nil
 	}
-	isIsolatedAntiBotBrowserPID = func(_ context.Context, _ *operation, pid int) bool {
-		return pid == 7002
-	}
 
 	cOwn := &cuaSession{op: opA, leased: 42}
 	stubFront(t, 7001)
 	if front, err := cOwn.checkFront(t.Context(), 42); err != nil || front != 7001 {
 		t.Fatalf("self-owned Playwright Chrome pid 7001 must not trigger COMPUTER_USER_TOOK_OVER: front=%d err=%v", front, err)
-	}
-	stubFront(t, 7002)
-	if front, err := cOwn.checkFront(t.Context(), 42); err != nil || front != 7002 {
-		t.Fatalf("self-owned isolated Agent Chrome pid 7002 must not trigger COMPUTER_USER_TOOK_OVER: front=%d err=%v", front, err)
 	}
 	// Everyday user Chrome (pid 8001) MUST still trigger COMPUTER_USER_TOOK_OVER with actionable bring_to_front hint.
 	stubFront(t, 8001)
@@ -3700,22 +3708,26 @@ func TestMacMultiSpaceDiscoveryFocusAndBringToFront(t *testing.T) {
 		t.Fatalf("expected COMPUTER_WINDOW_OFF_SPACE when Space never switches, got %v", err)
 	}
 
-	// (i) Linger's own isolated browser (agentChrome) must NEVER emit window_other_space
-	// or switch Spaces automatically, even via finishInput or bring_to_front.
+	// (i) Linger's shared everyday browser window must NEVER emit window_other_space
+	// auto-surface or switch Spaces automatically, returning COMPUTER_WINDOW_OCCLUDED instead.
+	origOccDelay := windowOcclusionRecheckDelay
+	windowOcclusionRecheckDelay = time.Millisecond
+	t.Cleanup(func() { windowOcclusionRecheckDelay = origOccDelay })
 	mu.Lock()
 	isOwnBrowser = true
 	onSpace1 = false
 	mu.Unlock()
+	c.op.manager.setSharedWindowDetails("com.google.Chrome", "Chrome", 74756, 14084, "example.com", true, true)
 	c.recordMacVisibility(vis)
 	agentFin, agentFinErr := c.finishInput(t.Context(), "get_window_state", map[string]any{"pid": 74756.0, "window_id": 14084.0, "include_accessibility_tree": false}, false, false, "", otherRead, nil)
-	if agentFinErr != nil || strings.Contains(string(agentFin), `"window_other_space"`) {
-		t.Fatalf("expected agentChrome to omit window_other_space metadata, got %s err=%v", agentFin, agentFinErr)
+	if agentFinErr != nil || strings.Contains(string(agentFin), `"window_other_space"`) || !strings.Contains(string(agentFin), `"COMPUTER_WINDOW_OCCLUDED"`) {
+		t.Fatalf("expected shared browser to emit COMPUTER_WINDOW_OCCLUDED without window_other_space, got %s err=%v", agentFin, agentFinErr)
 	}
-	if _, _, _, agentBtfErr := c.sendInputDetailed(t.Context(), "bring_to_front", map[string]any{"pid": 74756.0, "window_id": 14084.0, "session": "s"}, false, true); !errors.Is(agentBtfErr, errAgentChromeOffSpace) {
-		t.Fatalf("expected errAgentChromeOffSpace on bring_to_front for off-Space agentChrome, got %v", agentBtfErr)
+	if _, _, _, agentBtfErr := c.sendInputDetailed(t.Context(), "bring_to_front", map[string]any{"pid": 74756.0, "window_id": 14084.0, "session": "s"}, false, true); agentBtfErr == nil || !strings.Contains(agentBtfErr.Error(), "COMPUTER_WINDOW_OCCLUDED") {
+		t.Fatalf("expected COMPUTER_WINDOW_OCCLUDED on bring_to_front for off-Space shared browser, got %v", agentBtfErr)
 	}
-	if err := c.bringOtherSpaceWindowOnScreen(t.Context(), 74756, 14084); !errors.Is(err, errAgentChromeOffSpace) {
-		t.Fatalf("expected errAgentChromeOffSpace for isolated browser, got %v", err)
+	if err := c.bringOtherSpaceWindowOnScreen(t.Context(), 74756, 14084); err == nil || !strings.Contains(err.Error(), "COMPUTER_WINDOW_OCCLUDED") {
+		t.Fatalf("expected COMPUTER_WINDOW_OCCLUDED for shared browser, got %v", err)
 	}
 }
 

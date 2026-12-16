@@ -26,6 +26,7 @@ import {
 } from "./connector-files.js";
 import { CliError } from "./errors.js";
 import { displayText } from "./display-text.js";
+import { assertPublicDirectory } from "./files/protected-output.js";
 const descriptions = {
   read: "Read a shallow design-file tree or a single node.",
   export:
@@ -384,7 +385,13 @@ async function executeFigma(
     );
   const images = record(rendered.images);
   for (const id of nodes) connectorTransferURL(images[id]);
-  if (nodes.length > 1) await mkdir(String(input.output), { mode: 0o700 });
+  if (nodes.length > 1) {
+    const targetDir = await assertPublicDirectory(
+      String(input.output),
+      runtime.context.cwd,
+    );
+    await mkdir(targetDir.canonicalPath, { mode: 0o700 });
+  }
   const files = [];
   for (const id of nodes) {
     const output =

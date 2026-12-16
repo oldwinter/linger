@@ -73,6 +73,9 @@ whitelist function that uses the resulting schema.
 | 00922            | 00970        | migrate_agent_avatars_to_music            |
 | 00923            | 00971        | mobile_relay_settings                     |
 | 00924            | 00973        | rerun_agent_avatar_music_migration        |
+| 00925            | 01018        | allow_detached_phone_sessions             |
+| 00926            | 01019        | openai_live_key                           |
+| 00927            | 01020        | web_access_cleanup_and_settings           |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

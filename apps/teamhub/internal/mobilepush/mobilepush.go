@@ -47,15 +47,19 @@ func (Args) InsertOpts() river.InsertOpts { return river.InsertOpts{Queue: Queue
 const (
 	KindMessage         = "message"
 	KindDecision        = "decision"
+	KindVerification    = "verification"
 	KindTerminalBlocked = "terminal_blocked"
 	KindLiveActivity    = "liveactivity"
 )
 
-// Store supplies the database queries used by Worker and TerminalBlockedWorker.
+// Store supplies the database queries used by Worker, TerminalBlockedWorker,
+// and VerificationAlerts.
 type Store interface {
 	GetMobilePushMessage(ctx context.Context, eventID string) (store.GetMobilePushMessageRow, error)
 	ListPushTargetsForRoom(ctx context.Context, arg store.ListPushTargetsForRoomParams) ([]store.ListPushTargetsForRoomRow, error)
 	ClearPairedPhonePushGrant(ctx context.Context, arg store.ClearPairedPhonePushGrantParams) error
+	GetBrowserTakeoverAlertRoom(ctx context.Context, runID string) (store.GetBrowserTakeoverAlertRoomRow, error)
+	ListBrowserTakeoverRuns(ctx context.Context, arg store.ListBrowserTakeoverRunsParams) ([]store.ListBrowserTakeoverRunsRow, error)
 }
 
 // BlockedTerminalEvent describes a herdr-core coding terminal waiting on Human input.
@@ -257,17 +261,20 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[Args]) error {
 			return river.JobSnooze(runRecheck)
 		}
 	}
+	roundKey := jobRoundKey
+	if roundKey == "" && job != nil && job.Args.EventID != "" {
+		roundKey = fmt.Sprintf("msg:evt:%s", job.Args.EventID)
+	}
+	return w.deliver(ctx, facts, roundKey, now)
+}
+
+func (w *Worker) deliver(ctx context.Context, facts store.GetMobilePushMessageRow, roundKey string, now time.Time) error {
 	targets, err := w.queries.ListPushTargetsForRoom(ctx, store.ListPushTargetsForRoomParams{TenantID: facts.TenantID, RoomID: facts.RoomID})
 	if err != nil {
 		return fmt.Errorf("list push targets: %w", err)
 	}
-	roundKey := jobRoundKey
-	if roundKey == "" {
-		if facts.EventID != "" {
-			roundKey = fmt.Sprintf("msg:evt:%s", facts.EventID)
-		} else if job != nil && job.Args.EventID != "" {
-			roundKey = fmt.Sprintf("msg:evt:%s", job.Args.EventID)
-		}
+	if roundKey == "" && facts.EventID != "" {
+		roundKey = fmt.Sprintf("msg:evt:%s", facts.EventID)
 	}
 	priorDone := w.retryDeliveredSnapshot(roundKey, now)
 	var newlyDone map[string]struct{}
@@ -297,12 +304,11 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[Args]) error {
 		case err != nil:
 			failed = errors.Join(failed, err)
 		case status == http.StatusGone || status == http.StatusUnauthorized:
-			if clearErr := w.queries.ClearPairedPhonePushGrant(ctx, store.ClearPairedPhonePushGrantParams{ID: target.ID, PushGrant: pgtype.Text{String: target.PushGrant, Valid: true}}); clearErr != nil {
+			if clearErr := w.dropGrant(ctx, target, status); clearErr != nil {
 				failed = errors.Join(failed, clearErr)
 			} else {
 				markDone(targetKey)
 			}
-			w.logger.Info("mobile.push_grant_dropped", "phone_id", target.ID, "status", status)
 		case status == http.StatusTooManyRequests:
 			// The phone's quota is spent; the alert is dropped, not retried.
 			markDone(targetKey)
@@ -395,15 +401,11 @@ func (w *Worker) notifyBlockedTerminal(ctx context.Context, ev BlockedTerminalEv
 		case err != nil:
 			failed = errors.Join(failed, err)
 		case status == http.StatusGone || status == http.StatusUnauthorized:
-			if clearErr := w.queries.ClearPairedPhonePushGrant(ctx, store.ClearPairedPhonePushGrantParams{
-				ID:        target.ID,
-				PushGrant: pgtype.Text{String: target.PushGrant, Valid: true},
-			}); clearErr != nil {
+			if clearErr := w.dropGrant(ctx, target, status); clearErr != nil {
 				failed = errors.Join(failed, clearErr)
 			} else {
 				markDone(targetKey)
 			}
-			w.logger.Info("mobile.push_grant_dropped", "phone_id", target.ID, "status", status)
 		case status == http.StatusTooManyRequests:
 			markDone(targetKey)
 			w.logger.Info("mobile.push_rate_limited", "phone_id", target.ID)
@@ -563,6 +565,12 @@ func SanitizeHandleID(raw, fallback string) string {
 		return fallback
 	}
 	return out
+}
+
+func (w *Worker) dropGrant(ctx context.Context, target store.ListPushTargetsForRoomRow, status int) error {
+	err := w.queries.ClearPairedPhonePushGrant(ctx, store.ClearPairedPhonePushGrantParams{ID: target.ID, PushGrant: pgtype.Text{String: target.PushGrant, Valid: true}})
+	w.logger.Info("mobile.push_grant_dropped", "phone_id", target.ID, "status", status)
+	return err
 }
 
 // Classify decides which alert, if any, one phone gets for a Message: a

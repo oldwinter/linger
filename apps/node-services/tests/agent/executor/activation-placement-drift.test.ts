@@ -23,6 +23,7 @@ import type { AgentLogger } from "../../../src/agent/observability/agent-log.js"
 import { AgentRunnerDesiredStateError } from "../../../src/agent/runner-gateway/agent-runner-desired-state.js";
 import { LocalRuntimeAdmissionUnavailableError } from "../../../src/agent/runner-gateway/local-computer-management.js";
 import { createTestFeatureAssembly } from "../test-support/executor-features.js";
+import { Deferred } from "../test-support/fake-activator.js";
 import { createStandaloneExecutor } from "../test-support/standalone-executor.js";
 import { createTeamHubRuntimeStateClientFake } from "../test-support/teamhub-runtime-state-client.js";
 
@@ -502,15 +503,65 @@ describe("ContextExecutor pre-claim hot-activation placement drift recovery", ()
           expect(JSON.stringify(run.terminal)).not.toContain("private");
           expect(onFinishRun).toHaveBeenCalledWith(run.run_id);
         }
+        harness.enqueue("late");
         await expect(harness.shell.start()).rejects.toBe(failure);
+        expect(harness.runs.get("late")).toMatchObject({
+          status: "failed",
+          attempt_count: 1,
+          terminal: { failure: { code: "cleanup_unconfirmed" } },
+        });
         expect(harness.activations).toHaveLength(activation);
-        expect(onFinishRun).toHaveBeenCalledTimes(2);
+        expect(onFinishRun).toHaveBeenCalledTimes(3);
         expect(harness.startRunCalls).toBe(0);
       } finally {
         await expect(harness.close()).rejects.toBeInstanceOf(
           ContextRuntimeCleanupError,
         );
       }
+    },
+  );
+
+  it.each(["during", "after"])(
+    "settles Runs arriving %s failed suspension and retains the handle for stop",
+    async (timing) => {
+      const cleanup = new Error("private suspension diagnostic");
+      const entered = new Deferred();
+      const release = new Deferred();
+      const harness = await createDriftExecutorHarness(() => true, {
+        async onDeactivate(_, attempt) {
+          if (attempt !== 1) return;
+          entered.resolve();
+          await release.promise;
+          throw cleanup;
+        },
+      });
+      try {
+        await harness.shell.start();
+        const suspended = expect(harness.shell.suspend()).rejects.toBe(cleanup);
+        await entered.promise;
+        if (timing === "after") {
+          release.resolve();
+          await suspended;
+        }
+        harness.enqueue("late");
+        const start = expect(harness.shell.start()).rejects.toBeInstanceOf(
+          ContextRuntimeCleanupError,
+        );
+        release.resolve();
+        await Promise.all([suspended, start]);
+        expect(harness.runs.get("late")).toMatchObject({
+          status: "failed",
+          attempt_count: 1,
+          terminal: { failure: { code: "cleanup_unconfirmed" } },
+        });
+        expect(harness.activations).toHaveLength(1);
+        expect(harness.startRunCalls).toBe(0);
+        expect(harness.releasedHandles.size).toBe(0);
+      } finally {
+        release.resolve();
+        await harness.close();
+      }
+      expect(harness.releasedHandles).toEqual(new Set([1]));
     },
   );
 

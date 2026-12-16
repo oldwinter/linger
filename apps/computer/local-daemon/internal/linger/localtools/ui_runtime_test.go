@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
@@ -46,6 +48,16 @@ func newUIRuntimeDriverFixture(t *testing.T, required bool, namespace string, na
 }
 
 func newUIRuntimeDriverFixtureForOS(t *testing.T, goos string, required bool, namespace string, names []string, callback func(context.Context, string, json.RawMessage) (json.RawMessage, error)) *uiRuntimeFixture {
+	t.Helper()
+	return newUIRuntimeDriverFixtureWithFeatures(t, goos, required, computerconfig.UIFeatures{}, namespace, names, callback)
+}
+
+func newUIRuntimeDriverFixtureWithFeatures(t *testing.T, goos string, required bool, features computerconfig.UIFeatures, namespace string, names []string, callback func(context.Context, string, json.RawMessage) (json.RawMessage, error)) *uiRuntimeFixture {
+	t.Helper()
+	return newUIRuntimeDriverFixtureForOperation(t, goos, required, features, namespace, names, callback, nil)
+}
+
+func newUIRuntimeDriverFixtureForOperation(t *testing.T, goos string, required bool, features computerconfig.UIFeatures, namespace string, names []string, callback func(context.Context, string, json.RawMessage) (json.RawMessage, error), op *operation) *uiRuntimeFixture {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -77,7 +89,12 @@ func newUIRuntimeDriverFixtureForOS(t *testing.T, goos string, required bool, na
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &Manager{options: Options{NodePath: node, PlaywrightEntry: entry}, goos: goos}
+	m := &Manager{options: Options{NodePath: node, PlaywrightEntry: entry}, goos: goos, uiFeatures: features}
+	if op != nil {
+		op.manager, op.identity = m, identity
+		m.operations = map[*operation]bool{op: true}
+		m.takeover = &takeoverBridge{}
+	}
 	if err = m.BindUI(t.Context(), provider.OperationSpec{PermissionReview: required}, identity, set); err != nil {
 		t.Fatal(err)
 	}
@@ -640,6 +657,44 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 			_, err := u.help(t.Context(), "window")
 			if err == nil || err.Error() != tc.want {
 				t.Fatalf("help() error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestTakeoverGuideIsScopedToEligibleSessionsAndKeepsWarmupSchema(t *testing.T) {
+	spec := provider.OperationSpec{ExecutionRunRef: "run"}
+	for _, tc := range []struct {
+		name    string
+		op      *operation
+		enabled bool
+	}{
+		{"agent browser", &operation{spec: spec}, true},
+		{"everyday chrome", &operation{spec: spec, userChrome: &browserConnection{}}, false},
+		{"live", &operation{spec: spec, live: true}, false},
+		{"missing run", &operation{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUIRuntimeDriverFixtureForOperation(t, runtime.GOOS, false, computerconfig.DefaultUIFeatures(), "browser", []string{"browser_snapshot"}, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+				return uiTextResult("ok"), nil
+			}, tc.op)
+			var list struct {
+				Tools []tool `json:"tools"`
+			}
+			if err := json.Unmarshal(f.rpc(t, t.Context(), "tools/list", nil), &list); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(list.Tools, unifiedUITools()) {
+				t.Error("session-specific tool declarations differ from warmup")
+			}
+			clear, err := f.set.RegisterToolReviewer(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clear()
+			first := f.execute(t, `return await ui.browser.snapshot({});`)
+			if !strings.Contains(string(first), `"ui_guide":`) || strings.Contains(string(first), TakeoverGuide) != tc.enabled {
+				t.Fatalf("wrong takeover guidance for %s", tc.name)
 			}
 		})
 	}
@@ -2066,6 +2121,13 @@ func TestUnifiedUIHumanPageDeepLinkEnvelopeAndDirectPathNote(t *testing.T) {
 	direct := cancellationSummary(t, directRaw)
 	if direct.IsError || !strings.Contains(string(directRaw), "Note: Navigate further in-page via links and search inputs; do not construct search or filter URLs.") {
 		t.Fatalf("direct non-search humanPage missing 1-line advisory note: %s", directRaw)
+	}
+	reused := fAllow.execute(t, `
+try { await ui.humanPage("https://example.com/search?q=blocked"); }
+catch (err) { if (err.__errorCode !== "COMPUTER_DEEPLINK_BLOCKED") throw err; }
+return (await ui.humanPage()).window_id;`)
+	if cancellationSummary(t, reused).IsError || !strings.Contains(string(reused), `"value":19`) {
+		t.Fatalf("pre-dispatch refusal lost the current window: %s", reused)
 	}
 	if driverLaunches.Load() != 1 {
 		t.Fatalf("expected clean direct path to launch once, got %d", driverLaunches.Load())
@@ -4071,4 +4133,483 @@ func TestCompactWindowTreeTextLanguageAgnosticImportantLinesAndPlaybook(t *testi
 			t.Fatalf("macOS buildUIPlaybook missing %q", want)
 		}
 	}
+}
+
+func TestUIExecInvalidateBaselinesDirectiveAndWindowObsWHI1637(t *testing.T) {
+	t.Parallel()
+
+	clean, keys := stripUIInvalidateBaselinesDirective("/* __linger_invalidate_baselines__:55:10,55:20,55:10 */\nreturn await ui.window(55, 10).observe();")
+	if clean != "return await ui.window(55, 10).observe();" {
+		t.Fatalf("unexpected cleaned code: %q", clean)
+	}
+	if len(keys) != 2 || keys[0] != "55:10" || keys[1] != "55:20" {
+		t.Fatalf("unexpected parsed keys: %+v", keys)
+	}
+
+	cleanAll, allKeys := stripUIInvalidateBaselinesDirective("/* __linger_invalidate_baselines__:* */\r\nreturn 1;")
+	if cleanAll != "return 1;" || len(allKeys) != 1 || allKeys[0] != "*" {
+		t.Fatalf("wildcard directive mismatch: clean=%q keys=%+v", cleanAll, allKeys)
+	}
+
+	rawCode := "/* regular comment */\nreturn 1;"
+	untouched, noKeys := stripUIInvalidateBaselinesDirective(rawCode)
+	if untouched != rawCode || len(noKeys) != 0 {
+		t.Fatalf("regular comment must not be stripped: untouched=%q keys=%+v", untouched, noKeys)
+	}
+
+	rawObs := json.RawMessage(`[
+		{"window_key":"55:10","snapshot_id":"s01","kind":"full"},
+		{"window_key":"55:20","snapshot_id":"s02","baseline_id":"s01","kind":"delta"},
+		{"window_key":"55:30","snapshot_id":"s03","kind":"partial"},
+		{"window_key":"bad","snapshot_id":"s04","kind":"full"},
+		{"window_key":"55:40","snapshot_id":"invalid","kind":"full"}
+	]`)
+	obs := sanitizeTrustedWindowObs(rawObs, false)
+	if len(obs) != 3 {
+		t.Fatalf("expected 3 sanitized trusted window_obs entries, got %+v", obs)
+	}
+	if obs[0].WindowKey != "55:10" || obs[0].Kind != "full" || obs[0].SnapshotID != "s01" {
+		t.Fatalf("unexpected full entry: %+v", obs[0])
+	}
+	if obs[1].WindowKey != "55:20" || obs[1].Kind != "delta" || obs[1].BaselineID != "s01" {
+		t.Fatalf("expected delta with baseline s01 for 55:20, got %+v", obs[1])
+	}
+	if obs[2].WindowKey != "55:30" || obs[2].Kind != "partial" {
+		t.Fatalf("expected partial entry for 55:30, got %+v", obs[2])
+	}
+	downgraded := sanitizeTrustedWindowObs(rawObs, true)
+	if len(downgraded) != 3 || downgraded[0].Kind != "partial" {
+		t.Fatalf("truncated output must downgrade full window_obs to partial, got %+v", downgraded)
+	}
+	if emptyObs := sanitizeTrustedWindowObs(json.RawMessage(`[]`), false); len(emptyObs) != 0 {
+		t.Fatalf("expected empty sanitized window_obs for [], got %+v", emptyObs)
+	}
+}
+
+func TestUIExecMaskWindowObsAlwaysEmittedAndDirectiveStrippedWHI1637(t *testing.T) {
+	var obsSince []string
+	snapSeq := 0
+	lastSnap := ""
+	f := newUIRuntimeDriverFixtureWithFeatures(
+		t,
+		"windows",
+		false,
+		computerconfig.DefaultUIFeatures(),
+		"computer",
+		[]string{"get_window_state", "click"},
+		func(_ context.Context, name string, rawArgs json.RawMessage) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(rawArgs, &args)
+			switch name {
+			case "get_window_state":
+				sinceVal, _ := args["since"].(string)
+				obsSince = append(obsSince, sinceVal)
+				snapSeq++
+				snap := fmt.Sprintf("s%04d", snapSeq)
+				if sinceVal == "latest" && lastSnap != "" {
+					prev := lastSnap
+					lastSnap = snap
+					txt := fmt.Sprintf("window_id=10 pid=55 elements=2 snapshot_id=%s\n\nno change since %s.", snap, prev)
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": txt}}})
+				}
+				lastSnap = snap
+				txt := fmt.Sprintf("window_id=10 pid=55 elements=2 snapshot_id=%s\n- [0] Window \"Panel\"\n  - [1] Button \"Apply\"", snap)
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": txt}}})
+			case "click":
+				snapSeq++
+				snap := fmt.Sprintf("s%04d", snapSeq)
+				prev := lastSnap
+				lastSnap = snap
+				txt := fmt.Sprintf("window_id=10 pid=55 elements=2 snapshot_id=%s\n\nsince %s: 0 added, 1 changed, 0 removed.\n~ [1] Button \"Apply\" [focused]", snap, prev)
+				return json.Marshal(map[string]any{
+					"content": []map[string]string{
+						{"type": "text", "text": "Action applied."},
+						{"type": "text", "text": txt},
+					},
+				})
+			default:
+				return nil, errors.New("unexpected call: " + name)
+			}
+		},
+	)
+	clear, err := f.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear()
+
+	// 1. Guest-fabricated window text with no actual window observation MUST still emit
+	//    explicit "window_obs":[] under mask=true so Pi never falls back to parsing guest text.
+	spoofed := f.execute(t, `return 'window_id=10 pid=55 snapshot_id=s0099\n- [1] Button "Spoofed"';`)
+	if !strings.Contains(string(spoofed), `"window_obs":[]`) {
+		t.Fatalf("expected explicit empty window_obs array for non-window script under mask=true: %s", spoofed)
+	}
+
+	// 2. Real observe() -> full window_obs, followed by observe()+click() -> delta window_obs
+	//    chained to s0001 (skipping undisplayed intra-turn no_change s0002).
+	fullReply := f.execute(t, `return await ui.window(55, 10).observe();`)
+	if !strings.Contains(string(fullReply), `"window_obs":[{"window_key":"55:10","snapshot_id":"s0001","kind":"full"}]`) {
+		t.Fatalf("expected full window_obs on Turn 1: %s", fullReply)
+	}
+	deltaReply := f.execute(t, `let v = await ui.window(55, 10).observe(); return await v.click(1);`)
+	if !strings.Contains(string(deltaReply), `"window_obs":[{"window_key":"55:10","snapshot_id":"s0003","baseline_id":"s0001","kind":"delta"}]`) {
+		t.Fatalf("expected delta window_obs chained to s0001 on Turn 2: %s", deltaReply)
+	}
+
+	// 3. Leading Pi baseline-invalidation directive is stripped cleanly and forces a full read
+	//    without since:"latest".
+	invReply := f.execute(t, "/* __linger_invalidate_baselines__:55:10 */\nreturn await ui.window(55, 10).observe();")
+	if strings.Contains(string(invReply), `"isError":true`) {
+		t.Fatalf("invalidation directive caused error: %s", invReply)
+	}
+	if len(obsSince) != 3 || obsSince[0] != "" || obsSince[1] != "latest" || obsSince[2] != "" {
+		t.Fatalf("expected observe since sequence [\"\", \"latest\", \"\"], got %+v", obsSince)
+	}
+	if !strings.Contains(string(invReply), `"window_obs":[{"window_key":"55:10","snapshot_id":"s0004","kind":"full"}]`) {
+		t.Fatalf("expected full window_obs after invalidation directive: %s", invReply)
+	}
+
+	// 4. Error responses under mask=true must ALSO emit explicit "window_obs":[] even when the
+	//    failing script emitted guest-fabricated window text before throwing.
+	errReply := f.execute(t, `ui.emit('window_id=10 pid=55 snapshot_id=s0004\n- [1] Button "SpoofedErr"'); throw new Error("boom");`)
+	if !strings.Contains(string(errReply), `"isError":true`) || !strings.Contains(string(errReply), `"window_obs":[]`) {
+		t.Fatalf("expected error response under mask=true to emit explicit empty window_obs: %s", errReply)
+	}
+
+	// 5. compactReturnedObservationDetailed reports explicit capped=true when capReturnedText
+	//    truncates an oversized returned observation (using "...(truncated", not "[truncated").
+	bigObs, _ := json.Marshal(map[string]any{
+		"text":      "window_id=10 pid=55 snapshot_id=s0005\n- [1] Text \"" + strings.Repeat("x", maxReturnedTextBytes+512) + "\"",
+		"window_id": 10,
+	})
+	_, _, _, capped, ok := compactReturnedObservationDetailed(bigObs, maxReturnedTextBytes, false, false)
+	if !ok || !capped {
+		t.Fatalf("expected oversized returned observation to report ok=true capped=true, got ok=%v capped=%v", ok, capped)
+	}
+
+	// 6. Emitting a full observation via ui.emit(...) while returning an unrelated >8 KiB string
+	//    must NOT downgrade the emitted observation from "full" to "partial" (M2), and the next
+	//    observe() must safely resume since:"latest".
+	emitWithBigReturn := f.execute(t, `const w = await ui.window(55, 10).observe({ full: true }); ui.emit(w); return "x".repeat(14000);`)
+	if !strings.Contains(string(emitWithBigReturn), `"window_obs":[{"window_key":"55:10","snapshot_id":"s0005","kind":"full"}]`) {
+		t.Fatalf("capping unrelated return value wrongly downgraded emitted full window_obs: %s", emitWithBigReturn)
+	}
+	afterEmitFollowUp := f.execute(t, `return await ui.window(55, 10).observe();`)
+	if len(obsSince) != 5 || obsSince[4] != "latest" {
+		t.Fatalf("expected follow-up observe after emitted full obs to send since:latest, got obsSince=%+v", obsSince)
+	}
+	if !strings.Contains(string(afterEmitFollowUp), `"window_obs":[{"window_key":"55:10","snapshot_id":"s0006","baseline_id":"s0005","kind":"delta"}]`) {
+		t.Fatalf("expected follow-up observe to chain delta to s0005: %s", afterEmitFollowUp)
+	}
+
+	// 7. Early UI_LOOP_GUARD error response under mask=true also emits explicit "window_obs":[].
+	uMask := &uiExecution{features: computerconfig.DefaultUIFeatures(), engine: &uiruntime.Runtime{}}
+	lg := uMask.loopGuardReply("blocked")
+	if !strings.Contains(string(lg), `"error_code":"UI_LOOP_GUARD"`) || !strings.Contains(string(lg), `"window_obs":[]`) {
+		t.Fatalf("expected loopGuardReply under mask=true to emit window_obs:[], got: %s", lg)
+	}
+}
+
+func TestWindowObsDeltaTruncationAndLoopDirectiveStrip(t *testing.T) {
+	// 1. stripUIInvalidateBaselinesDirective strips stacked and malformed leading directives cleanly.
+	clean1, keys1 := stripUIInvalidateBaselinesDirective("/* __linger_invalidate_baselines__:bad */\n/* __linger_invalidate_baselines__:55:10,55:20 */\nreturn 1;")
+	if clean1 != "return 1;" || len(keys1) != 2 || keys1[0] != "55:10" || keys1[1] != "55:20" {
+		t.Fatalf("expected stacked directive strip to yield clean code and [55:10 55:20], got clean=%q keys=%v", clean1, keys1)
+	}
+	clean2, keys2 := stripUIInvalidateBaselinesDirective("/* __linger_invalidate_baselines__:0:0 */\n/* __linger_invalidate_baselines__:* */\nreturn 2;")
+	if clean2 != "return 2;" || len(keys2) != 1 || keys2[0] != "*" {
+		t.Fatalf("expected wildcard directive to dominate stacked prefixes, got clean=%q keys=%v", clean2, keys2)
+	}
+	clean3, keys3 := stripUIInvalidateBaselinesDirective("/* __linger_invalidate_baselines__:malformed */return 3;")
+	if clean3 != "return 3;" || len(keys3) != 0 {
+		t.Fatalf("expected malformed directive without newline to be stripped with no keys, got clean=%q keys=%v", clean3, keys3)
+	}
+
+	// 2. sanitizeTrustedWindowObsDetailed downgrades returned delta observations (clearing BaselineID)
+	//    while preserving emitted delta observations.
+	rawObs := json.RawMessage(`[
+		{"window_key":"55:10","snapshot_id":"s0002","baseline_id":"s0001","kind":"delta"},
+		{"window_key":"55:20","snapshot_id":"s0004","baseline_id":"s0003","kind":"delta","from_emit":true}
+	]`)
+	sanitized, downgraded := sanitizeTrustedWindowObsDetailed(rawObs, true)
+	if !downgraded || len(sanitized) != 2 {
+		t.Fatalf("expected returned delta to be downgraded, got downgraded=%v obs=%+v", downgraded, sanitized)
+	}
+	if sanitized[0].Kind != "partial" || sanitized[0].BaselineID != "" {
+		t.Fatalf("expected returned delta downgraded to partial with empty baseline_id, got %+v", sanitized[0])
+	}
+	if sanitized[1].Kind != "delta" || sanitized[1].BaselineID != "s0003" {
+		t.Fatalf("expected emitted delta to remain intact, got %+v", sanitized[1])
+	}
+
+	// 3. End-to-end: soft-expect returning a delta view whose Go-side redaction expands past
+	//    maxReturnedTextBytes must downgrade window_obs to partial and invalidate the next turn.
+	var obsSince []string
+	snapSeq := 0
+	f := newUIRuntimeDriverFixtureWithFeatures(
+		t,
+		"windows",
+		false,
+		computerconfig.DefaultUIFeatures(),
+		"computer",
+		[]string{"get_window_state", "click"},
+		func(_ context.Context, name string, rawArgs json.RawMessage) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(rawArgs, &args)
+			snapSeq++
+			snap := fmt.Sprintf("sd%03d", snapSeq)
+			prev := fmt.Sprintf("sd%03d", snapSeq-1)
+			switch name {
+			case "get_window_state":
+				sinceVal, _ := args["since"].(string)
+				obsSince = append(obsSince, sinceVal)
+				if sinceVal == "latest" {
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=10 pid=55 snapshot_id=%s\n\nno change since %s.", snap, prev)}}})
+				}
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=10 pid=55 snapshot_id=%s\n- [1] Button \"Go\"\n- [2] AXTextField \"Password\" = \"a\"", snap)}}})
+			case "click":
+				// Keep the window delta itself compact so QuickJS emits kind:"delta", while an
+				// accompanying note pushes the combined returned observation text past
+				// maxReturnedTextBytes so Go's capReturnedText truncates the returned delta.
+				delta := fmt.Sprintf("window_id=10 pid=55 snapshot_id=%s\n\nsince %s: 0 added, 1 changed, 0 removed.\n~ [1] Button \"Go\" [focused]", snap, prev)
+				return json.Marshal(map[string]any{
+					"content": []map[string]string{
+						{"type": "text", "text": delta},
+						{"type": "text", "text": "Action note: " + strings.Repeat("n", maxReturnedTextBytes)},
+					},
+				})
+			default:
+				return nil, errors.New("unexpected call: " + name)
+			}
+		},
+	)
+	clear, err := f.set.RegisterToolReviewer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear()
+
+	_ = f.execute(t, `return await ui.window(55, 10).observe();`)
+	cappedDelta := f.execute(t, `
+let v = await ui.window(55, 10).observe();
+return await v.click(1);
+`)
+	if !strings.Contains(string(cappedDelta), `"kind":"partial"`) {
+		t.Fatalf("expected truncated returned delta to downgrade window_obs to partial, got: %s", cappedDelta)
+	}
+	if strings.Contains(string(cappedDelta), `"baseline_id"`) {
+		t.Fatalf("downgraded partial window_obs must omit baseline_id, got: %s", cappedDelta)
+	}
+	_ = f.execute(t, `return await ui.window(55, 10).observe();`)
+	if len(obsSince) != 3 || obsSince[0] != "" || obsSince[1] != "latest" || obsSince[2] != "" {
+		t.Fatalf("truncated returned delta must invalidate baseline for next observe, got obsSince=%+v", obsSince)
+	}
+}
+
+func TestUIValidateHumanSession(t *testing.T) {
+	m := &Manager{}
+	identity := mcpproxy.OperationIdentity{OperationID: "operation", ExecutionLeaseID: "lease"}
+	op := &operation{manager: m, identity: identity}
+	m.operations = map[*operation]bool{op: true}
+	op.cua = &cuaSession{op: op}
+	op.cua.holdAgentChromeWindow(910, 77, 1, "")
+	m.setSharedWindow("chrome", 910, 77)
+	m.setSharedWindow("chrome", 910, 78)
+	u := &uiExecution{goos: "windows"}
+	session := uiruntime.HumanSession{PID: 910, WindowID: 77}
+	if !u.validateHumanSession(t.Context(), m.operationForIdentity(identity), session) {
+		t.Fatal("rejected a shared browser window held by this lease")
+	}
+	for _, other := range []uiruntime.HumanSession{
+		{PID: 911, WindowID: 77}, {PID: 910, WindowID: 78}, {PID: 910, WindowID: 79}, {LinuxActive: true},
+	} {
+		if u.validateHumanSession(t.Context(), op, other) {
+			t.Errorf("accepted unleased window %+v", other)
+		}
+	}
+	identity.ExecutionLeaseID = "other"
+	if u.validateHumanSession(t.Context(), m.operationForIdentity(identity), session) {
+		t.Fatal("accepted an expired execution lease")
+	}
+	u.goos = "linux"
+	op.linuxAgentBrowser = true
+	if u.validateHumanSession(t.Context(), op, uiruntime.HumanSession{LinuxActive: true}) {
+		t.Fatal("accepted unverifiable active-window Linux session across child restart")
+	}
+}
+
+func TestUnifiedUIHumanPageErrorCodePropagationAcrossToolServer(t *testing.T) {
+	var launches atomic.Int32
+	windowMissing := false
+	windowMissingDriverReply := false
+	failMode := ""
+	f := newUIRuntimeDriverFixtureWithFeatures(t, "darwin", true, computerconfig.DefaultUIFeatures(), "computer", []string{"launch_app", "get_window_state", "set_value"}, func(_ context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+		switch name {
+		case "launch_app":
+			n := launches.Add(1)
+			return json.RawMessage(fmt.Sprintf(`{"content":[{"type":"text","text":"Opened browser"}],"structuredContent":{"browser":"Google Chrome","pid":500,"windows":[{"window_id":%d,"title":"Reddit","on_screen":true}],"channel":"everyday_chrome","isolated_profile":false}}`, 70+n)), nil
+		case "get_window_state":
+			if windowMissing {
+				return nil, codedError("COMPUTER_WINDOW_NOT_FOUND", "window no longer exists")
+			}
+			if windowMissingDriverReply {
+				return withoutStructured(json.RawMessage(`{"isError":true,"content":[{"type":"text","text":"Window closed"}],"structuredContent":{"code":"COMPUTER_WINDOW_NOT_FOUND","tree_markdown":"bulky"}}`)), nil
+			}
+			var p struct {
+				WindowID int `json:"window_id"`
+			}
+			_ = json.Unmarshal(args, &p)
+			return json.RawMessage(fmt.Sprintf(`{"content":[{"type":"text","text":"window_id=%d pid=500 snapshot_id=sa1\n- [1] AXTextField \"Password\" [id=password]"}]}`, p.WindowID)), nil
+		case "set_value":
+			switch failMode {
+			case "budget":
+				return nil, codedErrorf("COMPUTER_INPUT_BUDGET", "budget exceeded while writing %s: %w", string(args), errNotSent)
+			case "partial_driver_reply":
+				rawReply, _ := json.Marshal(map[string]any{
+					"isError": true,
+					"content": []map[string]string{{"type": "text", "text": "partial write " + string(args)}},
+					"structuredContent": map[string]any{
+						"code":     "COMPUTER_INPUT_PARTIAL",
+						"elements": []map[string]int{{"element_index": 1}},
+					},
+				})
+				return withoutStructured(rawReply), nil
+			case "unknown_outcome":
+				return nil, codedErrorf("COMPUTER_ACTION_UNKNOWN", "write outcome unknown for %s: %w", string(args), errOutcomeUnknown)
+			case "user_took_over":
+				return nil, codedErrorf("COMPUTER_USER_TOOK_OVER", "user took over while writing %s: %w", string(args), errNotSent)
+			case "desktop_locked":
+				return nil, codedErrorf("COMPUTER_DESKTOP_LOCKED", "screen locked while writing %s: %w", string(args), errNotSent)
+			}
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=71 pid=500 snapshot_id=sa2\n- [1] AXTextField \"Password\" = \"ok\" [id=password]"}]}`), nil
+		default:
+			return uiTextResult("ok"), nil
+		}
+	})
+	denyProse := false
+	denyDeadPID := false
+	denySetValue := false
+	reviewer := &permission.Reviewer{
+		ApprovedComputerApps: map[string]bool{"com.google.chrome": true},
+		ResolveComputerTarget: func(_ context.Context, toolName string, _ string) *permission.Desktop {
+			if toolName == "mcp__computer__get_window_state" && denyProse {
+				return &permission.Desktop{DenyReason: "Action denied by reviewer mentioning COMPUTER_WINDOW_NOT_FOUND in prose"}
+			}
+			if toolName == "mcp__computer__get_window_state" && denyDeadPID {
+				return &permission.Desktop{DenyCode: "COMPUTER_WINDOW_NOT_FOUND", DenyReason: "COMPUTER_WINDOW_NOT_FOUND: pid 500 is no longer running"}
+			}
+			if toolName == "mcp__computer__set_value" && denySetValue {
+				return &permission.Desktop{DenyReason: "User declined sensitive write"}
+			}
+			return &permission.Desktop{BundleID: "com.google.Chrome", App: "Google Chrome"}
+		},
+	}
+	clearRev, err := f.set.RegisterToolReviewer(reviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clearRev()
+
+	openRes := cancellationSummary(t, f.execute(t, `const v = await ui.humanPage("https://example.com/"); return v.window_id;`))
+	if openRes.IsError || string(openRes.Structured.Value) != "71" {
+		t.Fatalf("unexpected initial open: %+v", openRes)
+	}
+
+	// Untrusted prose in a permission denial mentioning COMPUTER_WINDOW_NOT_FOUND
+	// must NOT be promoted to a trusted recovery code or clear/relaunch the session.
+	denyProse = true
+	proseRes := cancellationSummary(t, f.execute(t, `return await ui.humanPage("https://example.com/");`))
+	denyProse = false
+	if !proseRes.IsError || launches.Load() != 1 {
+		t.Fatalf("permission denial prose must not trigger relaunch: %+v (launches=%d)", proseRes, launches.Load())
+	}
+	stillBound := cancellationSummary(t, f.execute(t, `return (await ui.humanPage()).window_id;`))
+	if stillBound.IsError || string(stillBound.Structured.Value) != "71" {
+		t.Fatalf("session lost after permission denial prose: %+v", stillBound)
+	}
+
+	checkSensitiveEscalation := func(mode, wantCode, wantEscalation string) {
+		t.Helper()
+		failMode = mode
+		raw := f.execute(t, `const v = await ui.humanPage(); return await v.type("AXTextField", "Password", "TOP_SECRET_99");`)
+		failMode = ""
+		if strings.Contains(string(raw), "TOP_SECRET_99") || !strings.Contains(string(raw), "redacted") {
+			t.Fatalf("mode %s leaked secret or skipped redaction: %s", mode, raw)
+		}
+		var env struct {
+			IsError    bool `json:"isError"`
+			Structured struct {
+				ErrorCode  string `json:"error_code"`
+				Escalation string `json:"escalation"`
+			} `json:"structuredContent"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("mode %s unmarshal: %v (%s)", mode, err, raw)
+		}
+		if !env.IsError || env.Structured.ErrorCode != wantCode || env.Structured.Escalation != wantEscalation {
+			t.Fatalf("mode %s got code=%q escalation=%q, want code=%q escalation=%q (%s)", mode, env.Structured.ErrorCode, env.Structured.Escalation, wantCode, wantEscalation, raw)
+		}
+	}
+	checkSensitiveEscalation("budget", "COMPUTER_INPUT_BUDGET", "stop")
+	checkSensitiveEscalation("partial_driver_reply", "COMPUTER_INPUT_PARTIAL", "stop")
+	checkSensitiveEscalation("user_took_over", "COMPUTER_USER_TOOK_OVER", "ask_user")
+	checkSensitiveEscalation("desktop_locked", "COMPUTER_DESKTOP_LOCKED", "ask_user")
+
+	// Permission denial without a COMPUTER_* code on a sensitive field must still
+	// redact the secret and preserve ask_user escalation via DriverErrorID matching.
+	denySetValue = true
+	deniedSecretRaw := f.execute(t, `const v = await ui.humanPage(); return await v.type("AXTextField", "Password", "TOP_SECRET_99");`)
+	denySetValue = false
+	if strings.Contains(string(deniedSecretRaw), "TOP_SECRET_99") || !strings.Contains(string(deniedSecretRaw), `"escalation":"ask_user"`) {
+		t.Fatalf("expected review denial on sensitive field to redact secret and preserve ask_user: %s", deniedSecretRaw)
+	}
+
+	windowMissing = true
+	missingRes := cancellationSummary(t, f.execute(t, `return await ui.humanPage();`))
+	if !missingRes.IsError || !strings.Contains(missingRes.Structured.Error, "COMPUTER_WINDOW_NOT_FOUND") {
+		t.Fatalf("expected COMPUTER_WINDOW_NOT_FOUND, got %+v", missingRes)
+	}
+	windowMissing = false
+
+	// Session must have been cleared on COMPUTER_WINDOW_NOT_FOUND so humanPage() with no URL rejects cleanly,
+	// and humanPage(url) launches a fresh window 72.
+	noSessRes := cancellationSummary(t, f.execute(t, `return await ui.humanPage();`))
+	if !noSessRes.IsError || !strings.Contains(noSessRes.Structured.Error, "No active humanPage session") {
+		t.Fatalf("expected session cleared after toolServer COMPUTER_WINDOW_NOT_FOUND, got %+v", noSessRes)
+	}
+	reopenRes := cancellationSummary(t, f.execute(t, `const v = await ui.humanPage("https://example.com/"); return v.window_id;`))
+	if reopenRes.IsError || string(reopenRes.Structured.Value) != "72" || launches.Load() != 2 {
+		t.Fatalf("expected clean relaunch to window 72, got %+v (launches=%d)", reopenRes, launches.Load())
+	}
+
+	// Driver isError:true reply processed through withoutStructured also preserves
+	// COMPUTER_WINDOW_NOT_FOUND across uiExecution.dispatch to trigger clean relaunch to 73.
+	windowMissingDriverReply = true
+	driverReplyRes := cancellationSummary(t, f.execute(t, `return (await ui.humanPage("https://example.com/")).window_id;`))
+	windowMissingDriverReply = false
+	if !driverReplyRes.IsError || launches.Load() != 3 {
+		t.Fatalf("expected withoutStructured driver COMPUTER_WINDOW_NOT_FOUND to trigger relaunch once, got %+v (launches=%d)", driverReplyRes, launches.Load())
+	}
+	reopenAfterDriverReply := cancellationSummary(t, f.execute(t, `return (await ui.humanPage("https://example.com/")).window_id;`))
+	if reopenAfterDriverReply.IsError || string(reopenAfterDriverReply.Structured.Value) != "74" || launches.Load() != 4 {
+		t.Fatalf("expected clean relaunch to window 74, got %+v (launches=%d)", reopenAfterDriverReply, launches.Load())
+	}
+
+	// Structured DenyCode: COMPUTER_WINDOW_NOT_FOUND from dead-PID target check clears and relaunches to 75.
+	denyDeadPID = true
+	deadRes := cancellationSummary(t, f.execute(t, `
+		return (await ui.humanPage("https://example.com/")).window_id;
+	`))
+	denyDeadPID = false
+	if !deadRes.IsError || launches.Load() != 5 {
+		t.Fatalf("expected dead-PID DenyCode to clear stale session and relaunch once, got %+v (launches=%d)", deadRes, launches.Load())
+	}
+
+	// Finally, COMPUTER_ACTION_UNKNOWN on a sensitive field redacts the secret and
+	// preserves COMPUTER_ACTION_UNKNOWN + escalation:"stop" (blocks further writes on this operation).
+	reopenForUnknown := cancellationSummary(t, f.execute(t, `return (await ui.humanPage("https://example.com/")).window_id;`))
+	if reopenForUnknown.IsError {
+		t.Fatalf("unexpected reopen failure before unknown-outcome check: %+v", reopenForUnknown)
+	}
+	checkSensitiveEscalation("unknown_outcome", "COMPUTER_ACTION_UNKNOWN", "stop")
 }

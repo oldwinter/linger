@@ -1,7 +1,10 @@
 import type { ModelLease } from "./model-tasks.js";
 import { Ajv, type ValidateFunction } from "ajv";
 import { isRecord, sleep } from "@linger/service-kit";
-import { findRuntimeModelMatch } from "@linger/service-kit/local-pi-model";
+import {
+  findRuntimeModelMatch,
+  managedPiModelSource,
+} from "@linger/service-kit/local-pi-model";
 import { sha256Hex, type JsonLogger } from "@linger/service-kit/node";
 import type {
   LocalModelsSnapshot,
@@ -548,6 +551,7 @@ const silentLogger: Pick<JsonLogger, "log"> = { log: () => undefined };
 const RESULT_TTL_MS = 60 * 60_000;
 /** Pause before another attempt after a timeout or a failed attempt. */
 const RETRY_DELAY_MS = 5_000;
+const LOCAL_RETRY_DELAY_MS = 300;
 
 /**
  * Resolves the wire reasoning effort for one model call. Background calls on
@@ -705,6 +709,8 @@ interface Entry {
   /** True when this call used an owner-configured per-workload override rather
    * than Another Me's own Runtime. */
   overridden?: boolean;
+  /** Only a transient failure from a managed local Pi model retries early. */
+  fastRetry?: boolean;
 }
 
 function targetOf(request: ModelTarget): ModelTarget {
@@ -1294,6 +1300,7 @@ async function invokeAttempt(
   const signal = entry.controller.signal;
   entry.placement = undefined;
   entry.overridden = undefined;
+  entry.fastRetry = false;
   const { placement: rawBasePlacement, key: resolvedKey } =
     await resolvePlacement(state, call.target, signal);
   const { placement, overridden: callOverridden } =
@@ -1536,6 +1543,11 @@ async function invokeAttempt(
         ...(outcome?.usage === undefined ? {} : { usage: outcome.usage }),
       });
     }
+    // Classify the wire outcome before rate limits and cancellations map to "failed".
+    entry.fastRetry =
+      (outcome.outcome === "timed_out" || outcome.outcome === "failed") &&
+      runtimeType === "pi" &&
+      managedPiModelSource(targetModel?.id ?? wireModel) === "local";
     const failure = outcomeFailure(outcome);
     if (
       failure?.kind === "local_model_standby" &&
@@ -1793,7 +1805,10 @@ async function executeCall(
       )
         throw error;
       attempt += 1;
-      await sleep(RETRY_DELAY_MS, signal);
+      await sleep(
+        entry.fastRetry ? LOCAL_RETRY_DELAY_MS : RETRY_DELAY_MS,
+        signal,
+      );
     }
   }
 }

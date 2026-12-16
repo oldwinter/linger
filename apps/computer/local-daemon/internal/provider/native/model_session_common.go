@@ -1,10 +1,13 @@
 package native
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -18,7 +21,8 @@ import (
 const (
 	defaultModelSessionIdle     = 10 * time.Minute
 	defaultModelSessionMaxInput = int64(150_000)
-	defaultModelSessionMaxProcs = 4
+	lowRAMModelSessionMaxProcs  = 4
+	highRAMModelSessionMaxProcs = 12
 
 	// ModelSessionMaxBuffer matches provider.ModelInvokeMaxTextBytes (1 MiB) so
 	// replies exceeding the wire text bound trigger output-limit retirement
@@ -26,9 +30,19 @@ const (
 	// leaving a dirty turn in a retained session.
 	ModelSessionMaxBuffer    = 1 << 20
 	modelSessionMaxBuffer    = ModelSessionMaxBuffer
+	modelStreamMaxLineBytes  = 4 << 20
 	modelSessionPartialBytes = 256 << 10
 	modelSessionBlankRun     = 2048
 )
+
+func defaultModelSessionMaxProcsForRAM(totalRAMBytes uint64) int {
+	if totalRAMBytes >= highRAMHostThresholdBytes {
+		return highRAMModelSessionMaxProcs
+	}
+	return lowRAMModelSessionMaxProcs
+}
+
+var defaultModelSessionMaxProcs = defaultModelSessionMaxProcsForRAM(hostTotalMemoryBytes())
 
 // ErrModelSessionMismatch reports that a call required a specific live
 // resident session instance via ExpectedSessionInstanceID, but that instance is
@@ -81,6 +95,38 @@ func (w *sessionCancelWatcher) disarm() bool {
 		}
 	})
 	return w.triggered
+}
+
+// The limit includes the newline. On overflow the caller retires the
+// process, so stop at the first excess byte even if the pipe stays open.
+func readModelStreamLine(reader *bufio.Reader, limit int) (line []byte, oversized bool, err error) {
+	for {
+		if limit-len(line) >= reader.Size() {
+			chunk, readErr := reader.ReadSlice('\n')
+			line = append(line, chunk...)
+			if errors.Is(readErr, bufio.ErrBufferFull) {
+				continue
+			}
+			err = readErr
+		} else {
+			// ReadSlice could wait for a full buffer past the first excess byte.
+			var b byte
+			b, err = reader.ReadByte()
+			if err == nil {
+				if len(line) >= limit {
+					return nil, true, nil
+				}
+				line = append(line, b)
+				if b != '\n' {
+					continue
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			err = nil
+		}
+		return bytes.TrimRight(line, "\r\n"), false, err
+	}
 }
 
 // outputLimitTracker enforces streamed reply byte buffer caps, rune caps, and

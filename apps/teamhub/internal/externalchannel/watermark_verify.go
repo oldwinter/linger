@@ -92,6 +92,50 @@ func parseHTMLWithScripting(raw string, scripting bool) (*xnethtml.Node, error) 
 	return xnethtml.ParseWithOptions(strings.NewReader(raw), xnethtml.ParseOptionEnableScripting(scripting))
 }
 
+// Inline !important declarations cannot make a hidden ancestor visible or
+// constrain arbitrary document CSS. Rebuild the body without either source of
+// styling instead of trying to interpret individual selectors or declarations.
+func hasSafeWatermarkContext(doc, body *xnethtml.Node) bool {
+	if body.Namespace != "" || body.Parent == nil || body.Parent.Data != "html" || body.Parent.Parent != doc {
+		return false
+	}
+	for _, root := range []*xnethtml.Node{body, body.Parent} {
+		for _, attr := range root.Attr {
+			switch attr.Key {
+			case "hidden", "style", "inert", "aria-hidden":
+				return false
+			}
+		}
+	}
+	for n := range doc.Descendants() {
+		if isDocumentStylesheet(n) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDocumentStylesheet(n *xnethtml.Node) bool {
+	if n.Type != xnethtml.ElementNode {
+		return false
+	}
+	if n.Data == "style" {
+		return true
+	}
+	if n.Data == "link" {
+		for _, attr := range n.Attr {
+			if attr.Key == "rel" {
+				for _, rel := range strings.Fields(attr.Val) {
+					if strings.EqualFold(rel, "stylesheet") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // verifyTopLevelHTMLWatermark verifies under BOTH scripting-disabled (email
 // client) and scripting-enabled WHATWG HTML5 parsers that candidate produces a
 // visible <body> element whose final non-whitespace direct child is the exact
@@ -105,7 +149,7 @@ func verifyTopLevelHTMLWatermark(candidate, _ string, footer string) bool {
 			return false
 		}
 		bodyNode := findFirstElement(doc, "body")
-		if bodyNode == nil {
+		if bodyNode == nil || !hasSafeWatermarkContext(doc, bodyNode) {
 			return false
 		}
 		if !isMatchingAttributionParagraph(lastNonWhitespaceChild(bodyNode), footer) {
@@ -122,7 +166,7 @@ func enforceVerifiedTopLevelHTMLWatermark(originalTrimmed, candidate, watermarkB
 	if verifyTopLevelHTMLWatermark(candidate, watermarkBlock, footer) {
 		return candidate
 	}
-	if repaired, ok := renderSanitizedHTMLBodyWithWatermark(originalTrimmed, watermarkBlock); ok &&
+	if repaired, ok := renderSanitizedHTMLBodyWithWatermark(originalTrimmed, watermarkBlock, footer); ok &&
 		verifyTopLevelHTMLWatermark(repaired, watermarkBlock, footer) {
 		return repaired
 	}
@@ -134,7 +178,7 @@ func enforceVerifiedTopLevelHTMLWatermark(originalTrimmed, candidate, watermarkB
 // renderSanitizedHTMLBodyWithWatermark parses originalTrimmed with the WHATWG
 // HTML5 parser, converts any <frameset> to <div> and <plaintext> to <pre>, and
 // serializes the resulting body children followed by watermarkBlock.
-func renderSanitizedHTMLBodyWithWatermark(originalTrimmed, watermarkBlock string) (string, bool) {
+func renderSanitizedHTMLBodyWithWatermark(originalTrimmed, watermarkBlock, footer string) (string, bool) {
 	doc, err := parseHTMLWithScripting(originalTrimmed, false)
 	if err != nil {
 		return "", false
@@ -151,8 +195,14 @@ func renderSanitizedHTMLBodyWithWatermark(originalTrimmed, watermarkBlock string
 				n.Attr = nil
 			}
 		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
+		for c := n.FirstChild; c != nil; {
+			next := c.NextSibling
+			if isDocumentStylesheet(c) {
+				n.RemoveChild(c)
+			} else {
+				walk(c)
+			}
+			c = next
 		}
 	}
 	walk(doc)
@@ -163,6 +213,9 @@ func renderSanitizedHTMLBodyWithWatermark(originalTrimmed, watermarkBlock string
 	}
 	if container == nil {
 		return "", false
+	}
+	if tail := lastNonWhitespaceChild(container); isMatchingAttributionParagraph(tail, footer) {
+		container.RemoveChild(tail)
 	}
 	var buf bytes.Buffer
 	for c := container.FirstChild; c != nil; c = c.NextSibling {

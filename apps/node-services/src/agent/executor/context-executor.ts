@@ -144,6 +144,8 @@ export interface ContextExecutorOptions<TRuntimeSettings> {
 const UNUSED_CONTEXT_PREPARATION_IDLE_MS = 30_000;
 // Native compaction normally takes seconds; this only bounds a stuck Runtime.
 const SESSION_COMPACTION_TIMEOUT_MS = 10 * 60_000;
+const MAX_SESSION_RECOVERY_ATTEMPTS_PER_RUN = 1;
+const MAX_CONTEXT_TOO_LONG_SESSION_RECOVERIES_PER_RUN = 3;
 
 /**
  * One Context instance: its residency and lifecycle transitions, its
@@ -268,8 +270,10 @@ export class ContextExecutor<TRuntimeSettings> {
   #steerRead: Promise<void> | null = null;
   #steerReadAgain = false;
   #inputEpoch = 0;
-  readonly #sessionRecoveredRunIds = new Set<string>();
+  readonly #sessionRecoveryCounts = new Map<string, number>();
+  readonly #sessionRecoveryExhaustedRunIds = new Set<string>();
   readonly #partialWorkRecoveredRunIds = new Set<string>();
+  readonly #recoveredSteerMessages = new Map<string, readonly Message[]>();
 
   constructor(options: ContextExecutorOptions<TRuntimeSettings>) {
     const { record, ghost } = options;
@@ -757,13 +761,17 @@ export class ContextExecutor<TRuntimeSettings> {
     // Management refresh and recovery are not input. Preserve an unused
     // preparation's existing expiry instead of restarting its 30-second clock.
     if (this.#preparation === null) this.clearIdleTimer();
+    // TeamHub activates the Context in the trusted turn transaction. Rewriting
+    // an already active target would publish a second revision for this input.
+    const alreadyActive =
+      reason === "trusted_turn" && this.#isReadyForQueuedInput();
     this.#targetResidency = "active";
     const activationKey = "activate";
     const current = this.#activeTransitions.get(activationKey);
     if (current) return current;
     const operation = this.#appendTransition(async () => {
       const transitionStartedAt = performance.now();
-      if (persistTarget) {
+      if (persistTarget && !(alreadyActive && this.#isReadyForQueuedInput())) {
         await this.#host.persistTargetResidency(this.ref, "active");
       }
       if (
@@ -1368,10 +1376,12 @@ export class ContextExecutor<TRuntimeSettings> {
       isStopped: () => this.#stopped || this.#activationAborted,
       createCancelledError: () => new ActivationCancelledError(),
       hasActivatedRuntime: () => this.#activatedRuntime !== null,
-      isProviderReady: () => this.#providerReady,
+      isProviderReady: () => this.isRuntimeReady(),
       getDeactivationPromise: () => this.#deactivationPromise,
       getActivationPromise: () => this.#activationPromise,
       getUnreleasedRuntimeError: () => this.#unreleasedRuntimeError(),
+      failBlockedRuns: () =>
+        this.#failQueuedRuns({ code: "cleanup_unconfirmed" }, randomUUID()),
       discardStaleRuntimeSession: () => this.#discardStaleRuntimeSession(),
       beginActivation: (mode) => this.#beginActivation(mode, options),
     });
@@ -1407,7 +1417,8 @@ export class ContextExecutor<TRuntimeSettings> {
     if (!Number.isSafeInteger(idleForMs) || idleForMs < 0) {
       throw new TypeError("idleForMs must be a non-negative safe integer");
     }
-    if (!this.#providerReady || !this.#isIdle()) {
+    const retry = this.#deactivationCleanupFailure && !this.isBusy();
+    if (!retry && !this.#isIdle()) {
       return { status: "not_idle" };
     }
     const now = Date.now();
@@ -1467,6 +1478,16 @@ export class ContextExecutor<TRuntimeSettings> {
     this.#assertNotStopped();
     this.#execution?.notifyWorkAvailable();
     this.#notifyActivityChanged();
+  }
+
+  // A revision hint can beat its own submit response. Let admission finish
+  // first, keeping the hint if the response failed and no input woke the loop.
+  notifyStoredWork(): Promise<void> {
+    const epoch = this.#inputEpoch;
+    return this.#admission.run(() => {
+      if (this.#stopped || this.#featureScope.signal.aborted) return;
+      if (this.#inputEpoch === epoch) this.notifyWorkAvailable();
+    });
   }
 
   /**
@@ -1724,14 +1745,18 @@ export class ContextExecutor<TRuntimeSettings> {
     messages: NonEmptyReadonlyArray<Message>,
   ): Promise<{ readonly runId: string }> {
     this.#assertNotStopped();
-    const runId = await this.#requireState().enqueueTrustedTurn(messages);
+    const state = this.#requireState();
+    const runId = await state.enqueueTrustedTurn(messages);
     this.#inputEpoch += 1;
-    this.#log("debug", "trusted_turn.persisted", {
+    this.#log("info", "trusted_turn.persisted", {
       runId,
       messageCount: messages.length,
       messageIds: messages.map(({ messageId }) => messageId),
     });
-    this.#execution?.notifyWorkAvailable();
+    // A fresh acceptance records queued work. A replay may still need a read.
+    this.#execution?.notifyWorkAvailable({
+      workStateAlreadyFresh: state.hasQueuedRuns(),
+    });
     this.#notifyActivityChanged();
     return { runId };
   }
@@ -2096,6 +2121,10 @@ export class ContextExecutor<TRuntimeSettings> {
         onRunTerminal: (runId, terminal) => {
           if (retainedExecutionRunId === runId)
             retainedExecutionRunId = undefined;
+          this.#sessionRecoveryCounts.delete(runId);
+          this.#sessionRecoveryExhaustedRunIds.delete(runId);
+          this.#partialWorkRecoveredRunIds.delete(runId);
+          this.#recoveredSteerMessages.delete(runId);
           this.#emitTurnTerminal(runId, terminal);
         },
         // Feature-aware canonical rebuild plus ordered input contributions run
@@ -2129,23 +2158,39 @@ export class ContextExecutor<TRuntimeSettings> {
             this.#observeInboxInput(message, { kind: "enqueue", runId });
         },
         onWorkStateRefreshed: () => this.#takeUpMessageSteers(),
-        canRecoverSession: (runId) => !this.#sessionRecoveredRunIds.has(runId),
+        canRecoverSession: (runId, reason, hadPriorProgress) => {
+          if (this.#sessionRecoveryExhaustedRunIds.has(runId)) return false;
+          const count = this.#sessionRecoveryCounts.get(runId) ?? 0;
+          const limit =
+            reason === "context_too_long" && hadPriorProgress
+              ? MAX_CONTEXT_TOO_LONG_SESSION_RECOVERIES_PER_RUN
+              : MAX_SESSION_RECOVERY_ATTEMPTS_PER_RUN;
+          return count < limit;
+        },
         consumePartialWorkRecovery: (runId) =>
           this.#partialWorkRecoveredRunIds.delete(runId),
+        peekRecoveredSteerMessages: (runId) =>
+          this.#recoveredSteerMessages.get(runId),
+        clearRecoveredSteerMessages: (runId) => {
+          this.#recoveredSteerMessages.delete(runId);
+        },
         onSessionRecoveryFailed: (runId) => {
-          if (this.#sessionRecoveredRunIds.size >= 256) {
-            this.#sessionRecoveredRunIds.clear();
-          }
-          this.#sessionRecoveredRunIds.add(runId);
+          this.#markSessionRecoveryExhausted(runId);
         },
         onBeforeSessionClear: () =>
           this.#features?.flush() ?? Promise.resolve(),
-        onSessionRecoveryRequested: (runId, reason, hadPriorProgress) =>
+        onSessionRecoveryRequested: (
+          runId,
+          reason,
+          hadPriorProgress,
+          recoveredSteerMessages,
+        ) =>
           this.#restartRuntimeForSessionRecovery(
             activeRuntime,
             runId,
             reason,
             hadPriorProgress,
+            recoveredSteerMessages,
           ),
       });
       this.#activatedRuntime = activated;
@@ -2305,6 +2350,26 @@ export class ContextExecutor<TRuntimeSettings> {
     }
   }
 
+  #recordSessionRecovery(runId: string): void {
+    const nextCount = (this.#sessionRecoveryCounts.get(runId) ?? 0) + 1;
+    this.#sessionRecoveryCounts.delete(runId);
+    if (this.#sessionRecoveryCounts.size >= 256) {
+      const oldest = this.#sessionRecoveryCounts.keys().next().value;
+      if (oldest !== undefined) this.#sessionRecoveryCounts.delete(oldest);
+    }
+    this.#sessionRecoveryCounts.set(runId, nextCount);
+  }
+
+  #markSessionRecoveryExhausted(runId: string): void {
+    this.#sessionRecoveryExhaustedRunIds.delete(runId);
+    if (this.#sessionRecoveryExhaustedRunIds.size >= 256) {
+      const oldest = this.#sessionRecoveryExhaustedRunIds.values().next().value;
+      if (oldest !== undefined)
+        this.#sessionRecoveryExhaustedRunIds.delete(oldest);
+    }
+    this.#sessionRecoveryExhaustedRunIds.add(runId);
+  }
+
   // The current native session is missing or exceeded its context window: drain
   // this Runtime and reactivate in a fresh native session so the requeued Run
   // resumes with recent product messages and an exported previous transcript.
@@ -2313,17 +2378,26 @@ export class ContextExecutor<TRuntimeSettings> {
     runId: string,
     reason: "session_not_found" | "context_too_long",
     hadPriorProgress: boolean,
+    recoveredSteerMessages?: readonly Message[],
   ): void {
     this.#features?.onSessionCleared();
-    if (this.#sessionRecoveredRunIds.size >= 256) {
-      this.#sessionRecoveredRunIds.clear();
-    }
-    this.#sessionRecoveredRunIds.add(runId);
+    this.#recordSessionRecovery(runId);
     if (hadPriorProgress) {
+      this.#partialWorkRecoveredRunIds.delete(runId);
       if (this.#partialWorkRecoveredRunIds.size >= 256) {
-        this.#partialWorkRecoveredRunIds.clear();
+        const oldest = this.#partialWorkRecoveredRunIds.values().next().value;
+        if (oldest !== undefined)
+          this.#partialWorkRecoveredRunIds.delete(oldest);
       }
       this.#partialWorkRecoveredRunIds.add(runId);
+    }
+    if (recoveredSteerMessages?.length) {
+      this.#recoveredSteerMessages.delete(runId);
+      if (this.#recoveredSteerMessages.size >= 256) {
+        const oldest = this.#recoveredSteerMessages.keys().next().value;
+        if (oldest !== undefined) this.#recoveredSteerMessages.delete(oldest);
+      }
+      this.#recoveredSteerMessages.set(runId, recoveredSteerMessages);
     }
     if (this.#activatedRuntime !== runtime || this.#stopped) return;
     this.#providerReady = false;
@@ -2407,23 +2481,19 @@ export class ContextExecutor<TRuntimeSettings> {
       return false;
     }
 
+    this.#providerReady = false;
     try {
       await activated.deactivate();
-      this.#providerReady = false;
       this.#execution = null;
       this.#activatedRuntime = null;
       this.#idleSince = null;
       this.#deactivationCleanupFailure = null;
     } catch (error) {
-      // A failed cleanup is not proof that the native writer stopped. Retain
-      // the handle so another stop cannot falsely report success and permit
-      // a replacement Context to start alongside it.
-      if (!this.#providerReady) {
-        this.#deactivationCleanupFailure =
-          error instanceof ContextRuntimeCleanupError
-            ? error
-            : new ContextRuntimeCleanupError([error]);
-      }
+      // Keep the handle for cleanup retries. A new writer must wait for release.
+      this.#deactivationCleanupFailure =
+        error instanceof ContextRuntimeCleanupError
+          ? error
+          : new ContextRuntimeCleanupError([error]);
       failures.push(error);
     }
     if (failures.length === 1) throw failures[0];

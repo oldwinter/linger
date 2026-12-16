@@ -274,7 +274,7 @@ func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot
 			}
 			if json.Unmarshal(rawModel, &extra) == nil && extra.PiSpec != nil {
 				spec := *extra.PiSpec
-				if strings.TrimSpace(spec.Engine) == "" && model.Engine != "" {
+				if model.Engine != "" {
 					spec.Engine = model.Engine
 				}
 				if strings.TrimSpace(spec.Family) == "" && model.Family != "" {

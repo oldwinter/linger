@@ -320,18 +320,21 @@ func sanitizeModelFilename(id string) string {
 	return sanitizeModelIDRegexp.ReplaceAllString(id, "_")
 }
 
-// lookupDeployAuth inspects <LOCALMODELS_STATE>/library/models/*.json for the
-// deployed model's endpoint model ID and <deploy_dir>/api-key bearer token.
-// Missing records or api-key files return empty credentials gracefully.
-func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
-	requestModel = modelID
+// lookupDeployRecord scans <LOCALMODELS_STATE>/library/models/*.json and
+// returns the highest-ranked matching deploy record. When requireEndpointMatch
+// is true, only records whose endpoint shares the same loopback root as baseURL
+// are considered so credentials from another server are never returned.
+func lookupDeployRecord(toolStateDir, modelID, baseURL string, requireEndpointMatch bool) *deployRecord {
 	if toolStateDir == "" {
-		return requestModel, ""
+		return nil
+	}
+	if requireEndpointMatch && strings.TrimSpace(baseURL) == "" {
+		return nil
 	}
 	modelsDir := filepath.Join(toolStateDir, "library", "models")
 	entries, err := os.ReadDir(modelsDir)
 	if err != nil {
-		return requestModel, ""
+		return nil
 	}
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
@@ -360,6 +363,11 @@ func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiK
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			continue
 		}
+		if requireEndpointMatch {
+			if rec.Plan == nil || rec.Plan.Endpoint == nil || !sameEndpointRoot(rec.Plan.Endpoint.BaseURL, baseURL) {
+				continue
+			}
+		}
 		rank := 0
 		fileBase := strings.TrimSuffix(name, ".json")
 		switch {
@@ -367,6 +375,8 @@ func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiK
 			rank = 3
 		case fileBase == sanitizedTarget || (rec.ID != "" && sanitizeModelFilename(rec.ID) == sanitizedTarget):
 			rank = 2
+		case requireEndpointMatch:
+			rank = 1
 		case normalizedTargetURL != "" && rec.Plan != nil && rec.Plan.Endpoint != nil &&
 			normalizeEndpointURL(rec.Plan.Endpoint.BaseURL) == normalizedTargetURL:
 			rank = 1
@@ -380,6 +390,26 @@ func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiK
 			}
 		}
 	}
+	return bestRecord
+}
+
+func readDeployRecordAPIKey(rec *deployRecord) string {
+	if rec == nil || rec.Plan == nil || rec.Plan.Service == nil {
+		return ""
+	}
+	deployDir := strings.TrimSpace(rec.Plan.Service.DeployDir)
+	if !isSafeAbsolutePath(deployDir) {
+		return ""
+	}
+	return readTelemetryAPIKey(filepath.Join(deployDir, "api-key"))
+}
+
+// lookupDeployAuth inspects <LOCALMODELS_STATE>/library/models/*.json for the
+// deployed model's endpoint model ID and <deploy_dir>/api-key bearer token.
+// Missing records or api-key files return empty credentials gracefully.
+func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiKey string) {
+	requestModel = modelID
+	bestRecord := lookupDeployRecord(toolStateDir, modelID, baseURL, false)
 	if bestRecord == nil || bestRecord.Plan == nil {
 		return requestModel, ""
 	}
@@ -388,17 +418,7 @@ func lookupDeployAuth(toolStateDir, modelID, baseURL string) (requestModel, apiK
 			requestModel = m
 		}
 	}
-	if bestRecord.Plan.Service != nil {
-		if deployDir := strings.TrimSpace(bestRecord.Plan.Service.DeployDir); deployDir != "" {
-			keyPath := filepath.Join(deployDir, "api-key")
-			if info, err := os.Lstat(keyPath); err == nil && info.Mode().IsRegular() {
-				if raw, err := readBounded(keyPath, maxDeployAPIKeyBytes); err == nil {
-					apiKey = strings.TrimSpace(string(raw))
-				}
-			}
-		}
-	}
-	return requestModel, apiKey
+	return requestModel, readDeployRecordAPIKey(bestRecord)
 }
 
 func normalizeEndpointURL(raw string) string {
@@ -427,7 +447,31 @@ func parseLoopbackBaseURL(raw string) (string, bool) {
 	return parsed.String(), true
 }
 
-func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, baseURL string) uint64 {
+type polyStatusProbeResult struct {
+	hasStatus           bool
+	hasStructuredOutput bool
+	constrainedDecoding bool
+	streamBuffered      *bool
+	thinkingControl     string
+}
+
+func parsePolyStrataStatusDoc(status map[string]any) polyStatusProbeResult {
+	serviceStr, _ := status["service"].(string)
+	isStrata := normalizeModelTelemetryEngine(serviceStr) == "polystrata"
+	if !isStrata {
+		return polyStatusProbeResult{}
+	}
+	info := polyStrataCapabilities(status)
+	return polyStatusProbeResult{
+		hasStatus:           true,
+		hasStructuredOutput: info.HasStructuredOutput,
+		constrainedDecoding: info.ConstrainedDecoding != nil && *info.ConstrainedDecoding,
+		streamBuffered:      info.StreamBuffered,
+		thinkingControl:     info.ThinkingControl,
+	}
+}
+
+func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, baseURL string) (uint64, polyStatusProbeResult) {
 	// The managed endpoint is the OpenAI API base, which can already end in /v1.
 	root := strings.TrimSuffix(baseURL, "/v1")
 	var apiKey string
@@ -443,44 +487,21 @@ func (p *concurrencyProber) readPolyStrataSlots(ctx context.Context, modelID, ba
 	ctx, cancel := context.WithTimeout(ctx, fastPathHealthTimeout)
 	defer cancel()
 	status, err := p.readSlotsJSON(ctx, root+"/v1/status", apiKey)
+	statusInfo := parsePolyStrataStatusDoc(status)
 	concurrency, _ := status["concurrency"].(map[string]any)
 	if slots, ok := parsePositiveUint64(concurrency["serving"], maxLocalModelConcurrency); ok {
-		return slots
+		return slots, statusInfo
 	}
 	var opErr *net.OpError
 	if ctx.Err() != nil || isConnectionRefused(err) || (errors.As(err, &opErr) && opErr.Op == "dial") {
-		return 0
+		return 0, statusInfo
 	}
 	props, _ := p.readSlotsJSON(ctx, root+"/props", apiKey)
-	return extractLlamaPropsSlots(props, maxLocalModelConcurrency)
+	return extractLlamaPropsSlots(props, maxLocalModelConcurrency), statusInfo
 }
 
 func (p *concurrencyProber) readSlotsJSON(ctx context.Context, targetURL, apiKey string) (map[string]any, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, nil
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeResponseBytes+1))
-	if err != nil || len(raw) > maxProbeResponseBytes {
-		return nil, err
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, err
-	}
-	return doc, nil
+	return readLoopbackJSON(ctx, p.client, targetURL, apiKey)
 }
 
 type probeChatRequest struct {
@@ -819,11 +840,24 @@ type activeProbe struct {
 	cancel context.CancelFunc
 }
 
-// PolyStrata slot counts belong to a loaded deployment. Zero records an
+// PolyStrata slots and capabilities belong to a loaded deployment. Zero records an
 // unavailable slot count so an older engine can use the generation fallback.
 type polySlotResult struct {
 	target probeTarget
 	slots  uint64
+	status polyStatusProbeResult
+}
+
+func polySlotMatchesRow(result polySlotResult, toolVersion string, row wire.LocalModel, baseURL string) bool {
+	if result.target.baseURL != baseURL {
+		return false
+	}
+	got := result.target.fp
+	want := probeFingerprintFor(toolVersion, row)
+	// Reconciliation replaces the configured concurrency with the serving slots.
+	got.ConfiguredConcurrency = 0
+	want.ConfiguredConcurrency = 0
+	return got == want
 }
 
 func discreteGPUTotalBytes(snapshot *wire.LocalModelsSnapshot, poolID string) (uint64, bool) {
@@ -886,6 +920,7 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 		target     probeTarget
 		generation uint64
 		slots      uint64
+		status     polyStatusProbeResult
 	}
 	var lookups []slotLookup
 	loadedPoly := make(map[string]probeTarget)
@@ -916,7 +951,7 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 			break
 		}
 		lookup := &lookups[i]
-		lookup.slots = l.prober.readPolyStrataSlots(ctx, lookup.modelID, lookup.target.baseURL)
+		lookup.slots, lookup.status = l.prober.readPolyStrataSlots(ctx, lookup.modelID, lookup.target.baseURL)
 	}
 
 	type pendingTarget struct {
@@ -934,7 +969,7 @@ func (l *Library) reconcileProbes(ctx context.Context, snapshot *wire.LocalModel
 	}
 	for _, lookup := range lookups {
 		if generation, ok := l.polySlotGenerations[lookup.modelID]; ok && generation == lookup.generation {
-			l.polySlots[lookup.modelID] = polySlotResult{target: lookup.target, slots: lookup.slots}
+			l.polySlots[lookup.modelID] = polySlotResult{target: lookup.target, slots: lookup.slots, status: lookup.status}
 		}
 	}
 	for i := range snapshot.Models {

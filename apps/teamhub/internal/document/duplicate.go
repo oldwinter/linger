@@ -30,7 +30,8 @@ type DuplicateDocumentResult struct {
 // Runtime import run outside any database transaction, and the new rows are
 // written in a short serializable commit transaction.
 func (s *Service) Duplicate(ctx context.Context, input DuplicateDocumentInput) (DuplicateDocumentResult, error) {
-	if input.AccountID == "" || input.DocumentID == "" {
+	if input.AccountID == "" || input.DocumentID == "" || invalidDocumentText(input.AccountID) || invalidDocumentText(input.DocumentID) ||
+		(input.TargetFolderID != nil && invalidDocumentText(*input.TargetFolderID)) {
 		return DuplicateDocumentResult{}, ErrInvalidInput
 	}
 	snapshot, err := s.loadDuplicateSnapshot(ctx, input)

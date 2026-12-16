@@ -18,9 +18,11 @@ import (
 	"net/http"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -85,23 +87,29 @@ type retainedImage struct {
 
 // uiExecution keeps script state for one Operation and execution lease.
 type uiExecution struct {
-	cancel    context.CancelFunc
-	set       *mcpproxy.Set
-	endpoints map[string]mcpproxy.ToolEndpoint
-	catalogs  map[string][]tool
-	engine    *uiruntime.Runtime
-	server    *toolServer
-	slot      chan struct{}
-	closeOnce sync.Once
-	closeErr  error
-	sequence  uint64
-	blocked   map[string]bool
-	receipts  []uiDispatchReceipt
+	phoneBrowser    bool
+	phoneOperation  *operation
+	waitingForPhone atomic.Bool
+	phoneCheck      json.RawMessage
+	cancel          context.CancelFunc
+	set             *mcpproxy.Set
+	endpoints       map[string]mcpproxy.ToolEndpoint
+	catalogs        map[string][]tool
+	engine          *uiruntime.Runtime
+	server          *toolServer
+	slot            chan struct{}
+	closeOnce       sync.Once
+	closeErr        error
+	sequence        uint64
+	blocked         map[string]bool
+	receipts        []uiDispatchReceipt
 	// driverFailed records that a driver call of this execution failed.
-	driverFailed       bool
-	lastDriverErr      error
-	lastDriverCode     string
-	lastDriverOccluder json.RawMessage
+	driverFailed              bool
+	lastDriverCallID          uint64
+	lastDriverErr             error
+	lastDriverCode            string
+	lastDriverOccluder        json.RawMessage
+	lastDriverWindowOcclusion json.RawMessage
 	// browserDispatched records whether this execution dispatched a browser call
 	// past token validation; pure pre-dispatch JS throws keep an already
 	// delivered viewportObservation valid for the next retry.
@@ -114,16 +122,17 @@ type uiExecution struct {
 	viewportDeliveredRects []image.Rectangle
 	// unknown keeps every unknown-outcome receipt for the Operation; a lost
 	// response or a reset must not hide which action may have applied.
-	unknown             []uiDispatchReceipt
-	lastResults         map[string]json.RawMessage
-	images              map[string]retainedImage
-	delivered           deliveredWindowFrame
-	imageBytes          int
-	zoomSourceBytes     int
-	zoomSourceOrder     []string
-	windowGeometries    map[string]windowGeometry
-	windowGeometryOrder []string
-	generation          uint64
+	unknown                     []uiDispatchReceipt
+	lastResults                 map[string]json.RawMessage
+	images                      map[string]retainedImage
+	delivered                   deliveredWindowFrame
+	pendingInvalidateAllWindows bool
+	imageBytes                  int
+	zoomSourceBytes             int
+	zoomSourceOrder             []string
+	windowGeometries            map[string]windowGeometry
+	windowGeometryOrder         []string
+	generation                  uint64
 	// Loop guard across ui_exec calls (intentionally NOT cleared by ui_reset).
 	lastFailCodeHash string
 	lastFailErrSig   string
@@ -163,7 +172,12 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), goos: m.goos}
-	if op := m.operationForIdentity(identity); op != nil && op.pauseGate != nil {
+	if op := m.operationForIdentity(identity); op != nil {
+		u.phoneBrowser = m.takeover != nil && op.userChrome == nil && !op.live && op.spec.ExecutionRunRef != ""
+		if u.phoneBrowser {
+			u.phoneOperation = op
+			op.phoneReports = true
+		}
 		u.pauseGate = op.pauseGate
 		u.onPauseResumed = op.invalidateCuaSnapshotsAfterPause
 	}
@@ -178,13 +192,34 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 	if u.pauseGate != nil {
 		maxWall = 9*time.Minute + defaultMaxPauseBudget
 	}
-	engine, err := uiruntime.New(ctx, uiruntime.Options{NodePath: m.options.NodePath, QuickJSDirectory: quickJSDir, Platform: u.targetOS(), Features: uiFeatureFlagMap(u.features), Dispatch: u.dispatch, Limits: uiruntime.Limits{MaxWallTime: maxWall, MaxReturnedTextBytes: maxReturnedTextBytes}})
+	flags := uiFeatureFlagMap(u.features)
+	flags["phone_browser"] = u.phoneBrowser
+	engine, err := uiruntime.New(ctx, uiruntime.Options{
+		NodePath:         m.options.NodePath,
+		QuickJSDirectory: quickJSDir,
+		Platform:         u.targetOS(),
+		Features:         flags,
+		Dispatch:         u.dispatch,
+		ValidateHumanSession: func(ctx context.Context, session uiruntime.HumanSession) bool {
+			return u.validateHumanSession(ctx, m.operationForIdentity(identity), session)
+		},
+		Limits: uiruntime.Limits{MaxWallTime: maxWall, MaxReturnedTextBytes: maxReturnedTextBytes},
+	})
 	if err != nil {
 		cancel()
 		return err
 	}
 	u.engine = engine
-	server, err := openToolServerWithOptions(ctx, identity, unifiedUIToolsForOSWithCompact(u.targetOS(), u.features.MicroPrefix), u.call, unifiedToolTimeout, u.pauseGate, m.resolveUIOutputGuard(spec, identity))
+	tools := unifiedUIToolsForOSWithCompact(u.targetOS(), u.features.MicroPrefix)
+	// Only the outer call may wait on the phone. The JS sandbox and all nested
+	// drivers still get their normal short execution budgets.
+	timeout := unifiedToolTimeout
+	call := u.call
+	if u.phoneBrowser {
+		timeout += phoneWaitLimit
+		call = u.phoneOperation.wrap(call)
+	}
+	server, err := openToolServerWithOptions(ctx, identity, tools, call, timeout, u.pauseGate, m.resolveUIOutputGuard(spec, identity))
 	if err != nil {
 		return errors.Join(err, u.close())
 	}
@@ -192,11 +227,11 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 	if err = set.PrivatizeComputerTools(identity, spec.PermissionReview); err != nil {
 		return errors.Join(err, u.close())
 	}
-	bindingTimeout := unifiedToolTimeout
+	bindingTimeout := timeout
 	if u.pauseGate != nil {
-		bindingTimeout = unifiedToolTimeout + defaultMaxPauseBudget
+		bindingTimeout += defaultMaxPauseBudget
 	}
-	if err = set.AddLocal(mcpproxy.LocalBinding{Name: "computer", URL: server.url, ToolNames: []string{"ui_exec", "ui_reset"}, WaitReady: server.waitReady, Close: u.close, Timeout: bindingTimeout}); err != nil {
+	if err = set.AddLocal(mcpproxy.LocalBinding{Name: "computer", URL: server.url, ToolNames: []string{"ui_exec", "ui_reset"}, WaitReady: server.waitReady, Close: u.close, Timeout: bindingTimeout, WaitingForHuman: u.waitingForPhone.Load}); err != nil {
 		return errors.Join(err, u.close())
 	}
 	return nil
@@ -230,11 +265,122 @@ func unifiedUIToolsForOSWithCompact(goos string, compact bool) []tool {
 }
 
 var (
-	leadingJSCommentsPattern = regexp.MustCompile(`^(?:\s*(?://[^\r\n\x{2028}\x{2029}]*|/\*[\s\S]*?\*/))+`)
-	pureUIHelpReturnPattern  = regexp.MustCompile(`^return\s+(?:await\s+)?ui\.help\((?:\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*")(?:\s*,\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*"))?\s*)?\)\s*;?$`)
-	pureUIHelpAwaitPattern   = regexp.MustCompile(`^await\s+ui\.help\((?:\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*")(?:\s*,\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*"))?\s*)?\)\s*;?(?:\s*return\s*;?)?$`)
-	pureUIHelpBindingPattern = regexp.MustCompile(`^(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*await\s+ui\.help\((?:\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*")(?:\s*,\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*"))?\s*)?\)\s*;?(?:\s*return\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*;?)?$`)
+	leadingJSCommentsPattern       = regexp.MustCompile(`^(?:\s*(?://[^\r\n\x{2028}\x{2029}]*|/\*[\s\S]*?\*/))+`)
+	invalidateBaselinesDirectiveRe = regexp.MustCompile(`(?s)^[ \t]*/\*\s*__linger_invalidate_baselines__:(.*?)\*/[ \t]*(?:\r?\n)?`)
+	invalidateWindowKeyRe          = regexp.MustCompile(`^\d+:\d+$`)
+	windowObsSnapshotIDRe          = regexp.MustCompile(`^s[0-9a-f]{1,32}$`)
+	pureUIHelpReturnPattern        = regexp.MustCompile(`^return\s+(?:await\s+)?ui\.help\((?:\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*")(?:\s*,\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*"))?\s*)?\)\s*;?$`)
+	pureUIHelpAwaitPattern         = regexp.MustCompile(`^await\s+ui\.help\((?:\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*")(?:\s*,\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*"))?\s*)?\)\s*;?(?:\s*return\s*;?)?$`)
+	pureUIHelpBindingPattern       = regexp.MustCompile(`^(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*await\s+ui\.help\((?:\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*")(?:\s*,\s*(?:'[A-Za-z0-9_.-]*'|"[A-Za-z0-9_.-]*"))?\s*)?\)\s*;?(?:\s*return\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*;?)?$`)
 )
+
+type uiWindowObsMeta struct {
+	WindowKey  string `json:"window_key"`
+	SnapshotID string `json:"snapshot_id"`
+	BaselineID string `json:"baseline_id,omitempty"`
+	Kind       string `json:"kind"`
+}
+
+func stripUIInvalidateBaselinesDirective(code string) (string, []string) {
+	clean := code
+	seen := make(map[string]bool)
+	keys := make([]string, 0, 4)
+	wildcard := false
+	for {
+		m := invalidateBaselinesDirectiveRe.FindStringSubmatchIndex(clean)
+		if m == nil {
+			break
+		}
+		rawCSV := clean[m[2]:m[3]]
+		clean = clean[m[1]:]
+		if wildcard {
+			continue
+		}
+		for _, tok := range strings.Split(rawCSV, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if tok == "*" {
+				wildcard = true
+				break
+			}
+			if !invalidateWindowKeyRe.MatchString(tok) || seen[tok] {
+				continue
+			}
+			seen[tok] = true
+			if len(keys) < 32 {
+				keys = append(keys, tok)
+			}
+		}
+	}
+	if wildcard {
+		return clean, []string{"*"}
+	}
+	if len(keys) == 0 {
+		return clean, nil
+	}
+	return clean, keys
+}
+
+func sanitizeTrustedWindowObs(raw json.RawMessage, downgradeReturnedFullToPartial bool) []uiWindowObsMeta {
+	obs, _ := sanitizeTrustedWindowObsDetailed(raw, downgradeReturnedFullToPartial)
+	return obs
+}
+
+func sanitizeTrustedWindowObsDetailed(raw json.RawMessage, downgradeReturnedFullToPartial bool) ([]uiWindowObsMeta, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	type rawUIWindowObsMeta struct {
+		WindowKey  string `json:"window_key"`
+		SnapshotID string `json:"snapshot_id"`
+		BaselineID string `json:"baseline_id,omitempty"`
+		Kind       string `json:"kind"`
+		FromEmit   bool   `json:"from_emit,omitempty"`
+	}
+	var parsed []rawUIWindowObsMeta
+	if json.Unmarshal(raw, &parsed) != nil || len(parsed) == 0 {
+		return nil, false
+	}
+	byKey := make(map[string]int)
+	obs := make([]uiWindowObsMeta, 0, min(len(parsed), 8))
+	downgradedAny := false
+	for _, rawItem := range parsed {
+		if !invalidateWindowKeyRe.MatchString(rawItem.WindowKey) || !windowObsSnapshotIDRe.MatchString(rawItem.SnapshotID) {
+			continue
+		}
+		switch rawItem.Kind {
+		case "full", "delta", "partial":
+		default:
+			continue
+		}
+		item := uiWindowObsMeta{
+			WindowKey:  rawItem.WindowKey,
+			SnapshotID: rawItem.SnapshotID,
+			BaselineID: rawItem.BaselineID,
+			Kind:       rawItem.Kind,
+		}
+		if item.BaselineID != "" && !windowObsSnapshotIDRe.MatchString(item.BaselineID) {
+			item.BaselineID = ""
+		}
+		if item.Kind != "delta" {
+			item.BaselineID = ""
+		}
+		if downgradeReturnedFullToPartial && !rawItem.FromEmit && (item.Kind == "full" || item.Kind == "delta") {
+			item.Kind = "partial"
+			item.BaselineID = ""
+			downgradedAny = true
+		}
+		if idx, exists := byKey[item.WindowKey]; exists {
+			obs[idx] = item
+		} else if len(obs) < 8 {
+			byKey[item.WindowKey] = len(obs)
+			obs = append(obs, item)
+		}
+	}
+	return obs, downgradedAny
+}
 
 func isPureUIHelpScript(code string) bool {
 	trimmed := strings.TrimSpace(leadingJSCommentsPattern.ReplaceAllString(code, ""))
@@ -263,18 +409,42 @@ func (u *uiExecution) targetOS() string {
 	return runtime.GOOS
 }
 
+func (u *uiExecution) validateHumanSession(ctx context.Context, op *operation, session uiruntime.HumanSession) bool {
+	if op == nil || op.ended() || session.LinuxActive || session.PID <= 0 || session.WindowID <= 0 {
+		return false
+	}
+	op.cuaMu.Lock()
+	c := op.cua
+	op.cuaMu.Unlock()
+	if c == nil || c.retired() {
+		return false
+	}
+	// Shared browser windows outlive an Operation. Only restore a window
+	// that this lease opened and the Computer still owns.
+	pid, window := float64(session.PID), float64(session.WindowID)
+	if _, _, _, held := c.agentChromeTabWindow(pid, window); !held {
+		return false
+	}
+	if shared, ok := op.manager.sharedWindowOf(session.PID); ok {
+		return slices.Contains(shared.Windows, window)
+	}
+	own, err := c.isAgentChrome(ctx, pid, window)
+	return err == nil && own
+}
+
 func uiFeatureFlagMap(f computerconfig.UIFeatures) map[string]bool {
 	return map[string]bool{
-		"guide_v2":     f.GuideV2,
-		"settle_v2":    f.SettleV2,
-		"save_v2":      f.SaveV2,
-		"ax_boost":     f.AXBoost,
-		"browser_fast": f.BrowserFast,
-		"mask":         f.Mask,
-		"think_gears":  f.ThinkGears,
-		"micro_prefix": f.MicroPrefix,
-		"app_hints":    f.AppHints,
-		"pip":          f.PiP,
+		"guide_v2":      f.GuideV2,
+		"settle_v2":     f.SettleV2,
+		"save_v2":       f.SaveV2,
+		"ax_boost":      f.AXBoost,
+		"browser_fast":  f.BrowserFast,
+		"mask":          f.Mask,
+		"think_gears":   f.ThinkGears,
+		"micro_prefix":  f.MicroPrefix,
+		"app_hints":     f.AppHints,
+		"pip":           f.PiP,
+		"human_page_bg": f.HumanPageBG,
 	}
 }
 
@@ -282,9 +452,9 @@ func (u *uiExecution) playbook() string {
 	_, hasBrowser := u.endpoints["browser"]
 	_, hasComputer := u.endpoints["computer"]
 	if u.features.GuideV2 {
-		return buildUIPlaybookV2WithAppHints(u.targetOS(), hasBrowser, hasComputer, u.features.AppHints)
+		return buildUIPlaybookV2WithAppHintsForSession(u.targetOS(), hasBrowser, hasComputer, u.features.AppHints, u.phoneBrowser)
 	}
-	return buildUIPlaybook(u.targetOS(), hasBrowser, hasComputer)
+	return buildUIPlaybookForSession(u.targetOS(), hasBrowser, hasComputer, u.phoneBrowser)
 }
 
 func (u *uiExecution) observeAppHint(ctx context.Context, callArgs, result json.RawMessage) {
@@ -342,6 +512,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		u.pendingAppHints = nil
 		u.saveReceipts.Reset()
 		u.ledger.Reset()
+		u.pendingInvalidateAllWindows = false
 		return uiTextResult(map[string]any{"reset": true, "generation": u.engine.Generation(), "unknown_actions": u.unknown}), nil
 	}
 	if name != "ui_exec" {
@@ -354,6 +525,8 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	if err := decodeUI(args, &input); err != nil {
 		return nil, err
 	}
+	cleanCode, invalidateWindows := stripUIInvalidateBaselinesDirective(input.Code)
+	input.Code = cleanCode
 	if len(input.Code) == 0 || len(input.Code) > 65536 {
 		return nil, errors.New("UI code must contain 1 to 65536 bytes")
 	}
@@ -365,6 +538,8 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	if !allowHelpLookup && ((!u.anyDriverAction && u.noActionStreak >= 3) || (u.noActionStreak >= 5) || (u.noActionStreak >= 2 && codeHash == u.lastNoActionHash)) {
 		return u.loopGuardReply("UI_LOOP_GUARD: ui_exec was called " + strconv.Itoa(u.noActionStreak) + " times in a row with zero browser or desktop actions. ui_exec cannot send chat messages, ask-user cards, or run shell/teamhub commands. Stop calling ui_exec; use bash/teamhub or reply directly to the user."), nil
 	}
+	outer := ctx
+	u.phoneCheck = nil
 	budget := 165 * time.Second
 	if input.TimeoutMS != nil {
 		if *input.TimeoutMS < minUIExecutionBudget.Milliseconds() || *input.TimeoutMS > (9*time.Minute).Milliseconds() {
@@ -382,19 +557,40 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	u.pendingAppHints = nil
 	u.helpCalled = false
 	u.driverFailed = false
+	u.lastDriverCallID = 0
 	u.lastDriverErr = nil
 	u.lastDriverCode = ""
 	u.lastDriverOccluder = nil
+	u.lastDriverWindowOcclusion = nil
 	u.browserDispatched = false
 	u.visualTransformed = false
 	u.lastResults = map[string]json.RawMessage{}
 	u.syncImageGeneration(u.engine.Generation(), false)
-	result, err := u.engine.Exec(ctx, scheduling, input.Code)
+	if u.pendingInvalidateAllWindows {
+		invalidateWindows = []string{"*"}
+		u.pendingInvalidateAllWindows = false
+	}
+	result, err := u.engine.ExecWithInvalidatedWindows(ctx, scheduling, input.Code, invalidateWindows)
 	defer func() {
 		u.syncImageGeneration(u.engine.Generation(), !u.browserDispatched && u.viewportDelivered)
 	}()
 	if len(u.receipts) > 0 {
 		u.anyDriverAction = true
+	}
+	if u.phoneCheck != nil {
+		check := u.phoneCheck
+		u.phoneCheck = nil
+		stop()
+		cancel()
+		if err != nil || schedulingError(outer) != nil {
+			return u.phoneOperation.reportBlocker(check)
+		}
+		u.waitingForPhone.Store(true)
+		defer u.waitingForPhone.Store(false)
+		if result, ok := u.phoneOperation.offerTakeover(outer, check); ok {
+			return result, nil
+		}
+		return u.phoneOperation.reportBlocker(check)
 	}
 	hasRetainedImage := outputHasRetainedImage(result.Output) || u.visualTransformed
 	isPureHelp := u.helpCalled && isPureUIHelpScript(input.Code)
@@ -409,9 +605,9 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		haltNoAction := (!u.anyDriverAction && u.noActionStreak >= 3) || u.noActionStreak >= 5
 		hardNoAction := (!u.anyDriverAction && u.noActionStreak >= 2) || u.noActionStreak >= 4 || sameNoAction
 		if haltNoAction {
-			err = errors.New("UI_LOOP_GUARD: ui_exec was called " + strconv.Itoa(u.noActionStreak) + " times in a row with zero browser or desktop actions. ui_exec cannot send chat messages, ask-user cards, or run shell/teamhub commands. Stop calling ui_exec; use bash/teamhub or reply directly to the user.")
+			err = codedError("UI_LOOP_GUARD", "ui_exec was called "+strconv.Itoa(u.noActionStreak)+" times in a row with zero browser or desktop actions. ui_exec cannot send chat messages, ask-user cards, or run shell/teamhub commands. Stop calling ui_exec; use bash/teamhub or reply directly to the user.")
 		} else if hardNoAction {
-			err = errors.New("UI_NO_ACTION: script ran 0 browser/desktop actions; ui_exec only automates live browsers (ui.page) or desktop windows (ui.app/ui.window/ui.computer) and cannot send chat messages, ask-user cards, or run shell/teamhub commands; use bash/teamhub or reply directly to the user")
+			err = codedError("UI_NO_ACTION", "script ran 0 browser/desktop actions; ui_exec only automates live browsers (ui.page) or desktop windows (ui.app/ui.window/ui.computer) and cannot send chat messages, ask-user cards, or run shell/teamhub commands; use bash/teamhub or reply directly to the user")
 		}
 	} else if len(u.receipts) > 0 || hasRetainedImage {
 		u.noActionStreak = 0
@@ -434,6 +630,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	stateReset := false
 	if current := u.engine.Generation(); current != result.Generation {
 		stateReset = true
+		u.pendingInvalidateAllWindows = true
 		summary["state_reset"] = true
 		summary["current_generation"] = current
 	}
@@ -460,6 +657,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		strippedErrMsg := stripAutoViewContext(err.Error())
 		errCode := ""
 		var errOccluder json.RawMessage
+		var errWindowOcclusion json.RawMessage
 		classErr := err
 		trustedExpectation := normalizeBoundedExpectation(result.Expectation)
 		hasTrustedExpectation := len(trustedExpectation) > 0
@@ -467,10 +665,11 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 			errCode = "COMPUTER_EXPECTATION_FAILED"
 		} else if u.driverFailed && u.lastDriverErr != nil {
 			driverMsg := strings.TrimSpace(u.lastDriverErr.Error())
-			if driverMsg != "" && strings.Contains(strippedErrMsg, driverMsg) {
+			if (result.DriverErrorID > 0 && result.DriverErrorID == u.lastDriverCallID) || (driverMsg != "" && strings.Contains(strippedErrMsg, driverMsg)) {
 				classErr = u.lastDriverErr
 				errCode = u.lastDriverCode
 				errOccluder = u.lastDriverOccluder
+				errWindowOcclusion = u.lastDriverWindowOcclusion
 			}
 		}
 		if errCode == "" {
@@ -491,6 +690,9 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		if errCode == "COMPUTER_TARGET_OCCLUDED" && len(errOccluder) > 0 {
 			summary["occluder"] = errOccluder
 		}
+		if errCode == "COMPUTER_WINDOW_OCCLUDED" && len(errWindowOcclusion) > 0 {
+			summary["window_occlusion"] = errWindowOcclusion
+		}
 		if hasTrustedExpectation {
 			summary["expectation"] = trustedExpectation
 		}
@@ -498,7 +700,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		// A failed driver call, catalog miss, expectation mismatch, UI_NO_ACTION, or
 		// UI_LOOP_GUARD carries its own guidance; only a JavaScript runtime throw gets
 		// the concise script-fix hint.
-		if !u.driverFailed && errCode != "UI_NO_ACTION" && errCode != "UI_LOOP_GUARD" && errCode != "COMPUTER_KEYS_REFUSED" && errCode != "COMPUTER_EXPECTATION_FAILED" && !strings.Contains(strippedErrMsg, uiMethodUnavailablePrefix) {
+		if !u.driverFailed && errCode != "UI_NO_ACTION" && errCode != "UI_LOOP_GUARD" && errCode != "COMPUTER_KEYS_REFUSED" && errCode != "COMPUTER_WINDOW_OCCLUDED" && errCode != "COMPUTER_EXPECTATION_FAILED" && !strings.Contains(strippedErrMsg, uiMethodUnavailablePrefix) {
 			if stateReset {
 				summary["hint"] = "The script threw a JS error (not an OS permission problem or site block), and state was already reset—do not call ui_reset. Helpers: ui.page(url?) for browsers; ui.app(name) or ui.window(pid,window_id).observe() for desktop apps; ui.help() for schemas. Confirmed receipts already ran."
 			} else {
@@ -549,8 +751,9 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	}
 	// Notes and emitted text do not stand in for a returned screenshot: when
 	// the script selected no image, the ones in its returned observation go.
-	if expand(result.Output) && !hasImage {
-		expand(u.returnedImages(result.Value))
+	expandOK := expand(result.Output)
+	if expandOK && !hasImage {
+		expandOK = expand(u.returnedImages(result.Value))
 	}
 	// A returned string or observation object reads poorly once escaped inside
 	// the summary JSON (and observation objects duplicate v.text inside content),
@@ -558,24 +761,28 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 	// are stripped from the JSON value.
 	shown := summary
 	var value string
+	returnedTextCapped := false
 	if bytes.HasPrefix(result.Value, []byte(`"`)) && json.Unmarshal(result.Value, &value) == nil {
 		capped := capReturnedText(value, maxReturnedTextBytes)
 		plain, _ := json.Marshal(map[string]string{"type": "text", "text": capped})
 		content = append(content, plain)
 		if capped != value {
+			returnedTextCapped = true
 			summary["value"] = capped
 		}
 		shown = maps.Clone(summary)
 		shown["value"] = "returned text shown above"
-	} else if obsText, dedupVal, shownVal, ok := compactReturnedObservation(result.Value); ok {
+	} else if obsText, dedupVal, shownVal, capped, ok := compactReturnedObservationDetailed(result.Value, maxReturnedTextBytes, false, false); ok {
 		plain, _ := json.Marshal(map[string]string{"type": "text", "text": obsText})
 		content = append(content, plain)
+		returnedTextCapped = capped
 		summary["value"] = dedupVal
 		shown = maps.Clone(summary)
 		shown["value"] = shownVal
-	} else if obsText, dedupVal, shownVal, ok := compactReturnedSoftExpect(result.Value); ok {
+	} else if obsText, dedupVal, shownVal, capped, ok := compactReturnedSoftExpect(result.Value); ok {
 		plain, _ := json.Marshal(map[string]string{"type": "text", "text": obsText})
 		content = append(content, plain)
+		returnedTextCapped = capped
 		summary["value"] = dedupVal
 		shown = maps.Clone(summary)
 		shown["value"] = shownVal
@@ -586,6 +793,21 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 			if shown != nil {
 				shown["ui_state_ledger"] = ledgerBlock
 			}
+		}
+		var windowObs []uiWindowObsMeta
+		var downgradedReturnObs bool
+		if err == nil && expandOK {
+			windowObs, downgradedReturnObs = sanitizeTrustedWindowObsDetailed(result.WindowObs, returnedTextCapped)
+		}
+		if windowObs == nil {
+			windowObs = []uiWindowObsMeta{}
+		}
+		if downgradedReturnObs {
+			u.pendingInvalidateAllWindows = true
+		}
+		summary["window_obs"] = windowObs
+		if shown != nil {
+			shown["window_obs"] = windowObs
 		}
 	}
 	encoded, _ := marshalJSONNoEscapeHTML(shown)
@@ -598,7 +820,7 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 		reply["structuredContent"] = summary
 	}
 	encodedReply, encodeErr := marshalJSONNoEscapeHTML(reply)
-	if encodeErr == nil && err == nil {
+	if encodeErr == nil && err == nil && expandOK {
 		u.delivered = lastWindow
 		if deliveredViewport {
 			u.viewportDelivered = true
@@ -606,6 +828,9 @@ func (u *uiExecution) call(ctx context.Context, name string, args json.RawMessag
 			u.viewportDeliveredRects = deliveredViewportRects
 		}
 	} else {
+		if u.features.Mask {
+			u.pendingInvalidateAllWindows = true
+		}
 		if u.browserDispatched {
 			u.viewportObservation = ""
 			u.viewportDelivered = false
@@ -642,23 +867,28 @@ func compactReturnedObservation(raw json.RawMessage) (obsText string, dedupVal, 
 }
 
 func compactReturnedObservationWithCap(raw json.RawMessage, limit int, strictCap, redactSensitive bool) (obsText string, dedupVal, shownVal json.RawMessage, ok bool) {
+	obsText, dedupVal, shownVal, _, ok = compactReturnedObservationDetailed(raw, limit, strictCap, redactSensitive)
+	return obsText, dedupVal, shownVal, ok
+}
+
+func compactReturnedObservationDetailed(raw json.RawMessage, limit int, strictCap, redactSensitive bool) (obsText string, dedupVal, shownVal json.RawMessage, capped, ok bool) {
 	if !bytes.HasPrefix(raw, []byte("{")) {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) != nil {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	rawText, hasText := obj["text"]
 	if !hasText || json.Unmarshal(rawText, &obsText) != nil || obsText == "" {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	rawContent, hasContent := obj["content"]
 	_, hasMeta := obj["_meta"]
 	_, hasWindow := obj["window_id"]
 	_, hasURL := obj["url"]
 	if !hasContent && !hasMeta && !hasWindow && !hasURL && len(obj) != 1 {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	forceFocused := redactSensitive && hasFocusedSensitiveDesktopRowText(obsText)
 	effectiveText := obsText
@@ -671,6 +901,7 @@ func compactReturnedObservationWithCap(raw json.RawMessage, limit int, strictCap
 	} else {
 		cappedText = capReturnedText(effectiveText, limit)
 	}
+	capped = cappedText != effectiveText
 	dedupObj := maps.Clone(obj)
 	if cappedText != obsText {
 		dedupObj["text"], _ = marshalJSONNoEscapeHTML(cappedText)
@@ -678,7 +909,7 @@ func compactReturnedObservationWithCap(raw json.RawMessage, limit int, strictCap
 	if hasContent {
 		var parts []json.RawMessage
 		if json.Unmarshal(rawContent, &parts) != nil {
-			return "", nil, nil, false
+			return "", nil, nil, false, false
 		}
 		kept := make([]json.RawMessage, 0, len(parts))
 		for _, part := range parts {
@@ -735,15 +966,15 @@ func compactReturnedObservationWithCap(raw json.RawMessage, limit int, strictCap
 	}
 	dedupEncoded, err := marshalJSONNoEscapeHTML(dedupObj)
 	if err != nil {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	shownObj := maps.Clone(dedupObj)
 	shownObj["text"] = json.RawMessage(`"returned text shown above"`)
 	shownEncoded, err := marshalJSONNoEscapeHTML(shownObj)
 	if err != nil {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
-	return cappedText, json.RawMessage(dedupEncoded), json.RawMessage(shownEncoded), true
+	return cappedText, json.RawMessage(dedupEncoded), json.RawMessage(shownEncoded), capped, true
 }
 
 func marshalJSONNoEscapeHTML(v any) ([]byte, error) {
@@ -791,38 +1022,38 @@ func normalizeBoundedExpectation(raw json.RawMessage) json.RawMessage {
 // compactReturnedSoftExpect detects a returned {ok, view, expected, ...} soft
 // expect result and applies the same 12 KiB output cap and text deduplication
 // to nested view.text that top-level returned views receive.
-func compactReturnedSoftExpect(raw json.RawMessage) (obsText string, dedupVal, shownVal json.RawMessage, ok bool) {
+func compactReturnedSoftExpect(raw json.RawMessage) (obsText string, dedupVal, shownVal json.RawMessage, capped, ok bool) {
 	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) != nil {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	var okFlag bool
 	rawOK, hasOK := obj["ok"]
 	rawView, hasView := obj["view"]
 	_, hasExpected := obj["expected"]
 	if !hasOK || !hasView || !hasExpected || json.Unmarshal(rawOK, &okFlag) != nil {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
-	viewText, dedupView, shownView, matched := compactReturnedObservationWithCap(rawView, maxReturnedTextBytes, true, !okFlag)
+	viewText, dedupView, shownView, viewCapped, matched := compactReturnedObservationDetailed(rawView, maxReturnedTextBytes, true, !okFlag)
 	if !matched {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	dedupObj := maps.Clone(obj)
 	dedupObj["view"] = dedupView
 	dedupEncoded, err := marshalJSONNoEscapeHTML(dedupObj)
 	if err != nil {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
 	shownObj := maps.Clone(obj)
 	shownObj["view"] = shownView
 	shownEncoded, err := marshalJSONNoEscapeHTML(shownObj)
 	if err != nil {
-		return "", nil, nil, false
+		return "", nil, nil, false, false
 	}
-	return viewText, json.RawMessage(dedupEncoded), json.RawMessage(shownEncoded), true
+	return viewText, json.RawMessage(dedupEncoded), json.RawMessage(shownEncoded), viewCapped, true
 }
 
 func isWindowTreeText(text string) bool {
@@ -1453,6 +1684,9 @@ func (u *uiExecution) loopGuardReply(message string) json.RawMessage {
 	if len(u.unknown) > 0 {
 		summary["unknown_actions"] = u.unknown
 	}
+	if u.features.Mask {
+		summary["window_obs"] = []uiWindowObsMeta{}
+	}
 	encoded, _ := json.Marshal(summary)
 	result, _ := json.Marshal(map[string]any{
 		"isError":           true,
@@ -1466,8 +1700,8 @@ var (
 	errViewportExpired       = errors.New("browser viewport observation expired; observe again")
 	errUIModalityUnsupported = errors.New("UI namespace is unavailable; call ui.help()")
 	errUIReviewDenied        = errors.New("UI action review denied")
-	errUnknownActionBlocked  = errors.New("COMPUTER_ACTION_UNKNOWN: UI action outcome is unknown; this Operation cannot send further writes to this server")
-	errUnknownActionOutcome  = errors.New("COMPUTER_ACTION_UNKNOWN: UI tool outcome is unknown")
+	errUnknownActionBlocked  = codedError("COMPUTER_ACTION_UNKNOWN", "UI action outcome is unknown; this Operation cannot send further writes to this server")
+	errUnknownActionOutcome  = codedError("COMPUTER_ACTION_UNKNOWN", "UI tool outcome is unknown")
 )
 
 type classifiedUIError struct {
@@ -1586,6 +1820,62 @@ func parseValidatedOccluder(raw json.RawMessage) json.RawMessage {
 	return encoded
 }
 
+func isValidWindowOcclusionBrowser(name string) bool {
+	switch name {
+	case "", "Chrome", "Edge", "Firefox", "Safari", "Chrome/Chromium":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseValidatedWindowOcclusion(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || len(trimmed) > 2048 || trimmed[0] != '{' {
+		return nil
+	}
+	var parsed windowOcclusionInfo
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return nil
+	}
+	parsed.State = strings.TrimSpace(parsed.State)
+	if !isValidWindowOcclusionState(parsed.State) {
+		return nil
+	}
+	parsed.Browser = strings.TrimSpace(parsed.Browser)
+	if !isValidWindowOcclusionBrowser(parsed.Browser) {
+		return nil
+	}
+	if parsed.WindowID < 0 {
+		return nil
+	}
+	if len(parsed.CoveringApps) > 0 {
+		cleaned := make([]string, 0, min(len(parsed.CoveringApps), maxCoveringApps))
+		seen := map[string]bool{}
+		for _, app := range parsed.CoveringApps {
+			name := sanitizeCoveringAppName(app)
+			if name == "" {
+				continue
+			}
+			key := strings.ToLower(name)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			cleaned = append(cleaned, name)
+			if len(cleaned) == maxCoveringApps {
+				break
+			}
+		}
+		parsed.CoveringApps = cleaned
+	}
+	encoded, err := json.Marshal(parsed)
+	if err != nil || len(encoded) > 2048 {
+		return nil
+	}
+	return encoded
+}
+
 func isUnknownActionError(err error) bool {
 	return errors.Is(err, mcpproxy.ErrCleanupUnconfirmed) ||
 		errors.Is(err, uiruntime.ErrCleanupUnconfirmed) ||
@@ -1619,6 +1909,7 @@ func classifyUIEscalation(err error, code string) string {
 			code == "COMPUTER_DESKTOP_LOCKED",
 			code == "COMPUTER_SESSION_NONINTERACTIVE",
 			code == "COMPUTER_USER_TOOK_OVER",
+			code == "COMPUTER_WINDOW_OCCLUDED",
 			code == "BROWSER_CONNECTION_REQUIRED",
 			code == "BROWSER_CONNECTION_INVALID",
 			code == "BROWSER_TOKEN_REJECTED",
@@ -1691,14 +1982,20 @@ func normalizeUIErrorSignature(message string) string {
 }
 
 func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output json.RawMessage, err error) {
+	if u.phoneCheck != nil {
+		return nil, fmt.Errorf("browser handoff requires a new observation: %w", errNotSent)
+	}
 	structuredCode := ""
 	var structuredOccluder json.RawMessage
+	var structuredWindowOcclusion json.RawMessage
 	skipDriverFailed := false
 	defer func() {
 		if err != nil && !skipDriverFailed {
 			u.driverFailed = true
+			u.lastDriverCallID = call.ID
 			u.lastDriverErr = err
 			u.lastDriverOccluder = structuredOccluder
+			u.lastDriverWindowOcclusion = structuredWindowOcclusion
 			if structuredCode != "" {
 				u.lastDriverCode = structuredCode
 			} else if code := extractUIErrorCode(err.Error()); code != "" {
@@ -1859,6 +2156,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		var launchArgs map[string]any
 		if json.Unmarshal(call.Arguments, &launchArgs) == nil {
 			if err = checkAgentBrowserLaunchArgs(launchArgs); err != nil {
+				structuredCode = uiruntime.ErrorCode(err)
 				return nil, classifiedUIError{err: err, sentinels: []error{uiruntime.ErrNoAutoContext}}
 			}
 		}
@@ -1866,6 +2164,7 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	fullName := "mcp__" + endpoint.Name + "__" + name
 	write := !permission.ReadOnlyLocalTool(fullName, string(call.Arguments)) || isBlockedOnUnknownDesktopTool(endpoint.Name, name)
 	if write && u.blocked[endpoint.Name] {
+		structuredCode = "COMPUTER_ACTION_UNKNOWN"
 		return nil, errUnknownActionBlocked
 	}
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= uiDispatchReserve {
@@ -1878,11 +2177,14 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	err = u.set.ReviewTool(wait, endpoint.Name, name, call.Arguments)
 	stop()
 	if err != nil {
-		code := extractUIErrorCode(err.Error())
+		code := uiruntime.ErrorCode(err)
+		if code != "" {
+			structuredCode = code
+		}
 		if code == "COMPUTER_WINDOW_NOT_FOUND" {
 			return nil, err
 		}
-		if ctx.Err() == nil && code == "" {
+		if ctx.Err() == nil && code == "" && extractUIErrorCode(err.Error()) == "" {
 			return nil, classifiedUIError{err: err, sentinels: []error{errUIReviewDenied, uiruntime.ErrNoAutoContext}}
 		}
 		return nil, classifiedUIError{err: err, sentinels: []error{uiruntime.ErrNoAutoContext}}
@@ -1919,7 +2221,8 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 			return nil, err
 		}
 		u.markUnknown(index, write)
-		return nil, classifiedUIError{err: fmt.Errorf("COMPUTER_ACTION_UNKNOWN: UI tool outcome is unknown; do not replay: %w", err), sentinels: []error{errUnknownActionOutcome}}
+		structuredCode = "COMPUTER_ACTION_UNKNOWN"
+		return nil, classifiedUIError{err: codedErrorf("COMPUTER_ACTION_UNKNOWN", "UI tool outcome is unknown; do not replay: %w", err), sentinels: []error{errUnknownActionOutcome}}
 	}
 	var envelope struct {
 		IsError bool `json:"isError"`
@@ -1934,20 +2237,25 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 	}
 	if json.Unmarshal(result, &envelope) != nil || envelope.Content == nil {
 		u.markUnknown(index, write)
-		return nil, classifiedUIError{err: errors.New("COMPUTER_ACTION_UNKNOWN: UI tool returned an invalid result; outcome unknown"), sentinels: []error{errUnknownActionOutcome}}
+		structuredCode = "COMPUTER_ACTION_UNKNOWN"
+		return nil, classifiedUIError{err: codedError("COMPUTER_ACTION_UNKNOWN", "UI tool returned an invalid result; outcome unknown"), sentinels: []error{errUnknownActionOutcome}}
 	}
 	var structured struct {
-		Outcome     string          `json:"outcome"`
-		Code        string          `json:"code"`
-		Occluder    json.RawMessage `json:"occluder"`
-		Snapshot    string          `json:"snapshot"`
-		ErrorReason string          `json:"error_reason"`
+		Takeover        string             `json:"takeover"`
+		Outcome         string             `json:"outcome"`
+		Code            string             `json:"code"`
+		Error           cuaStructuredError `json:"error"`
+		Occluder        json.RawMessage    `json:"occluder"`
+		WindowOcclusion json.RawMessage    `json:"window_occlusion"`
+		Snapshot        string             `json:"snapshot"`
+		ErrorReason     string             `json:"error_reason"`
 	}
 	_ = json.Unmarshal(envelope.Structured, &structured)
 	coordinate := name == "browser_mouse_click_xy"
 	if structured.Outcome == "unknown" || (coordinate && structured.Outcome != "confirmed" && structured.Outcome != "not_dispatched") {
 		u.markUnknown(index, write)
-		return nil, classifiedUIError{err: errors.New("COMPUTER_ACTION_UNKNOWN: UI tool outcome is unknown; inspect the current state"), sentinels: []error{errUnknownActionOutcome}}
+		structuredCode = "COMPUTER_ACTION_UNKNOWN"
+		return nil, classifiedUIError{err: codedError("COMPUTER_ACTION_UNKNOWN", "UI tool outcome is unknown; inspect the current state"), sentinels: []error{errUnknownActionOutcome}}
 	}
 	if coordinate && structured.Outcome == "confirmed" && envelope.IsError {
 		// The driver finished input before the post-action observation failed.
@@ -1970,9 +2278,14 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		}
 		if code := exactUIErrorCode(structured.Code); code != "" {
 			structuredCode = code
+		} else if call.Namespace == "computer" {
+			structuredCode = exactUIErrorCode(structured.Error.Code)
 		}
 		if call.Namespace == "browser" && name == "browser_click" && structuredCode == "COMPUTER_TARGET_OCCLUDED" {
 			structuredOccluder = parseValidatedOccluder(structured.Occluder)
+		}
+		if call.Namespace == "computer" && structuredCode == "COMPUTER_WINDOW_OCCLUDED" {
+			structuredWindowOcclusion = parseValidatedWindowOcclusion(structured.WindowOcclusion)
 		}
 		callErr := fmt.Errorf("UI tool failed: %s", text)
 		if structured.ErrorReason == "front_window_blocked" {
@@ -1991,6 +2304,9 @@ func (u *uiExecution) dispatch(ctx context.Context, call uiruntime.Call) (output
 		return nil, callErr
 	}
 	u.receipts[index].Status = "confirmed"
+	if u.phoneOperation != nil && endpoint.Name == "computer" && name == "report_blocker" && structured.Takeover == "pending" {
+		u.phoneCheck = bytes.Clone(call.Arguments)
+	}
 	delete(u.lastResults, endpoint.Name)
 	retained, err := u.retainImages(result, call)
 	if err == nil && call.Namespace == "browser" {

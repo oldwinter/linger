@@ -144,7 +144,7 @@ export function VoiceKeyDialog({
     providers.includes("soniox") &&
     localAvailable &&
     (preferLocal || policy?.voice_media_supported === false);
-  const wantsLive = providers.includes("xai");
+  const wantsLive = providers.includes("xai") || providers.includes("openai");
   const sonioxStatus = policy?.soniox_key;
   const canActivateConfiguredSoniox =
     providers.includes("soniox") &&
@@ -400,8 +400,7 @@ function CloudProvidersPanel({
       <div className="divide-y divide-border/50 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
         {providers.map((provider) => {
           const details = VOICE_PROVIDER_DETAILS[provider];
-          const status =
-            provider === "xai" ? policy?.xai_key : policy?.soniox_key;
+          const status = policy?.[`${provider}_key`];
           const activateNow =
             provider === "soniox" && canActivateConfiguredSoniox;
           const settingsPath = voiceProviderSettingsPath(tenantId, provider);
@@ -609,7 +608,7 @@ function LocalQuickSetupPanel({
   }, [effectivePolicy]);
 
   const selectedSpeech = resolveSelectedSpeechModel(
-    speechModels,
+    speechQuery.data?.available ? speechQuery.data.models : [],
     settings.local_model_id,
     speechQuery.data?.config?.model_id,
   );
@@ -1006,8 +1005,9 @@ function LocalQuickSetupPanel({
     },
   });
 
+  // A cancelled Legacy retry returns to absent and disappears from the picker.
   const watchedSpeech = enablingSpeechId
-    ? speechModels.find((model) => model.id === enablingSpeechId)
+    ? speechQuery.data?.models.find((model) => model.id === enablingSpeechId)
     : undefined;
   const watchedSpeechObservedAt = speechQuery.data?.observed_at;
   const watchedSpeechPendingAction = enablingSpeechId

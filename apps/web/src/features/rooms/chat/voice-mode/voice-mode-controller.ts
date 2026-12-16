@@ -13,8 +13,14 @@ import { voiceSessionMessages as m } from "./voice-session.messages";
 
 export type VoiceModeEvent =
   | { kind: "loading"; loading: boolean }
-  | { kind: "partial"; text: string; endOffsetMs: number }
-  | { kind: "speech" | "turn"; id: string; text: string; endOffsetMs: number };
+  | { kind: "partial"; id?: string; text: string; endOffsetMs: number }
+  | {
+      kind: "speech" | "turn";
+      id: string;
+      text: string;
+      endOffsetMs: number;
+      continuationOf?: string | null;
+    };
 
 export interface VoiceModeHeardTurn {
   readonly id: string;
@@ -35,6 +41,8 @@ export interface VoiceModeState {
   sendingMessageId?: string;
   /** What the Human is saying now. */
   speakingText?: string;
+  /** Stable ID of an in-progress Live transcript, before user_turn. */
+  speakingTurnId?: string;
   sending: boolean;
   flushing: boolean;
   microphoneActive?: boolean;
@@ -85,10 +93,13 @@ type TurnSend = ((
   sendingImmediately?: boolean;
   /** True once a newer continuation turn supersedes this turn before save. */
   isContinued?: () => boolean;
+  /** The exact words prepared for the outbox, including any unsent prefix. */
+  heardText?: string;
 };
 interface Turn {
   id: string;
   text: string;
+  continuationOf?: string | null;
   send?: TurnSend;
   /** The outbox shows this turn now, so its words are no longer shown here. */
   queued?: boolean;
@@ -124,7 +135,10 @@ export class VoiceModeController {
     string,
     { text: string; endOffsetMs: number }
   >();
-  private partial = { text: "", endOffsetMs: -1 };
+  private partial: { text: string; endOffsetMs: number; id?: string } = {
+    text: "",
+    endOffsetMs: -1,
+  };
   private carriedText = "";
   private inFlightId?: string;
   /** A delivery pump is running; only one runs at a time. */
@@ -318,7 +332,7 @@ export class VoiceModeController {
         event.endOffsetMs > this.finalizedThrough &&
         event.endOffsetMs >= this.partial.endOffsetMs
       )
-        this.partial = { text: event.text, endOffsetMs: event.endOffsetMs };
+        this.partial = event;
     } else {
       if (this.seen.has(event.id)) return;
       // IDs are bounded by the lifetime of this explicitly opened session.
@@ -345,11 +359,15 @@ export class VoiceModeController {
           const turn: Turn = {
             id: event.id,
             text: joinSpoken([this.carriedText, event.text.trim()]),
+            ...(event.continuationOf !== undefined
+              ? { continuationOf: event.continuationOf }
+              : {}),
           };
           // Freeze explicit reference context at acceptance, not when a slow
           // previous message finally releases the sending queue.
           if (this.options.prepareSend)
             turn.send = this.options.prepareSend(turn);
+          if (turn.send?.heardText) turn.text = turn.send.heardText;
           this.queue.push(turn);
           this.carriedText = "";
         }
@@ -532,6 +550,7 @@ export class VoiceModeController {
       sendingText,
       sendingMessageId,
       speakingText,
+      speakingTurnId: this.partial.text.trim() ? this.partial.id : undefined,
       canRetry:
         this.deliveryFailed &&
         Boolean(update.error ?? this.state.error) &&

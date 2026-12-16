@@ -70,7 +70,7 @@ import {
   flattenTerminalTree,
   formatSpaceDisplayLabel,
   parseHerdrAppDoc,
-  reportsCodingAssistant,
+  supportsConversationView,
   terminalCurrentCwd,
   terminalDisplayName,
   terminalStatusWord,
@@ -1223,8 +1223,7 @@ export function HerdrCoreWorkbench({
                         type="button"
                       >
                         {t(
-                          reportsCodingAssistant(selectedTerminal) &&
-                            !selectedTerminal.address.includes("/")
+                          supportsConversationView(selectedTerminal)
                             ? m.conversationTitle
                             : m.lightMode,
                         )}
@@ -1242,8 +1241,7 @@ export function HerdrCoreWorkbench({
                           type="button"
                         >
                           {t(
-                            reportsCodingAssistant(selectedTerminal) &&
-                              !selectedTerminal.address.includes("/")
+                            supportsConversationView(selectedTerminal)
                               ? m.paneViewTerminal
                               : m.interactiveMode,
                           )}

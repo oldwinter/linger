@@ -106,3 +106,13 @@ it("renders answered and unanswered replies in the same body text color", () => 
     "text-app-muted",
   );
 });
+
+it("keeps primary tone and compact icon button classes on the question send button", () => {
+  render(<RecordingAskBox busy={false} onAsk={vi.fn()} />);
+  const sendButton = screen.getByRole("button", { name: "Send question" });
+  expect(sendButton).toHaveClass(
+    "ui-button-icon-compact",
+    "bg-primary",
+    "text-primary-foreground",
+  );
+});

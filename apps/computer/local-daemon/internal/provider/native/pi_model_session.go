@@ -23,7 +23,6 @@ import (
 const (
 	piModelSessionIdle     = defaultModelSessionIdle
 	piModelSessionMaxInput = defaultModelSessionMaxInput
-	piModelSessionMaxProcs = defaultModelSessionMaxProcs
 
 	piModelSessionMaxBuffer    = modelSessionMaxBuffer
 	piModelSessionPartialBytes = modelSessionPartialBytes
@@ -75,6 +74,7 @@ type PiModelCall struct {
 	Input                     string
 	OutputSchema              json.RawMessage
 	PiNativeJSONSchema        bool
+	PiReasoningBudgetTokens   int
 	Effort                    string
 	MaxOutputChars            int
 	// OnDelta, when non-nil, receives streamed reply chunks as Pi emits them.
@@ -107,7 +107,8 @@ type PiModelSessions struct {
 	// MaxInputTokens retires a session once a turn's total input reaches it;
 	// zero uses 150,000 capped at 75% of the model's reported context window.
 	MaxInputTokens int64
-	// MaxProcs caps concurrent resident sessions; zero uses 4.
+	// MaxProcs caps concurrent resident sessions. Zero selects the host RAM
+	// default of 4 below 44 GiB or 12 at 44 GiB and above.
 	MaxProcs int
 
 	pool modelSessionPool[*piModelSession]
@@ -149,6 +150,7 @@ func piModelSessionSignature(runtime PiModelRuntime, call PiModelCall) string {
 		modePart,
 		call.Instructions,
 		string(call.OutputSchema),
+		fmt.Sprint(call.PiReasoningBudgetTokens),
 		strings.TrimSpace(call.Effort),
 	}
 	for _, part := range parts {
@@ -262,7 +264,7 @@ func startPiModelSession(
 	}
 	extensionFile := ""
 	if call.PiNativeJSONSchema && len(bytes.TrimSpace(call.OutputSchema)) > 0 {
-		extensionFile, err = WritePiStructuredOutputExtension(opTemp.Path, call.OutputSchema)
+		extensionFile, err = WritePiStructuredOutputExtension(opTemp.Path, call.OutputSchema, call.PiReasoningBudgetTokens)
 		if err != nil {
 			_ = opTemp.Close()
 			return nil, fmt.Errorf("write Pi structured output extension: %w", err)
@@ -506,6 +508,7 @@ func (s *piModelSession) runTurn(ctx context.Context, call PiModelCall) (answer 
 	diagnostics := turn.diagnostics.clone()
 	aborted := turn.aborted
 	sawAssistant := turn.sawAssistant
+	stopReason := turn.assistantStopReason
 	usageMap := maps.Clone(turn.usage)
 	turn.mu.Unlock()
 
@@ -560,6 +563,11 @@ func (s *piModelSession) runTurn(ctx context.Context, call PiModelCall) (answer 
 			"settled", outcome.settled,
 			"aborted", aborted,
 			"saw_assistant", sawAssistant,
+			"stop_reason", stopReason,
+			"input_tokens", input,
+			"output_tokens", outputTokens,
+			"reasoning_tokens", reasoning,
+			"session_reused", s.turns > 0,
 			"failure_code", failureCode,
 			"has_prompt_err", outcome.promptErr != nil,
 		}

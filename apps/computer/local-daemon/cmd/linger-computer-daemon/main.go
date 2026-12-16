@@ -34,6 +34,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/webaccess"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -83,7 +84,7 @@ func main() {
 	}
 	// Antigravity runs this for managed PreInvocation, PreToolUse, and Stop hooks.
 	if len(os.Args) == 3 && os.Args[1] == "antigravity-hook" {
-		os.Exit(native.AntigravityRunHook(os.Stdin, os.Stdout, os.Stderr, os.Args[2]))
+		os.Exit(native.AntigravityRunHook(os.Stdin, os.Stdout, os.Args[2], computerconfig.ProcessEnvironment()))
 	}
 	// Linux Landlock LSM re-exec helper for OS-level child process sandboxing.
 	if len(os.Args) >= 2 && os.Args[1] == "sandbox-exec" {
@@ -283,12 +284,17 @@ func run(args []string) (resultErr error) {
 	}
 	localModelsStateDir := resolveLocalModelsStateDir(computer, environment)
 	currentProviderEnvironment := func() map[string]string {
-		return localmodels.OverlayEnvironment(baseProviderEnvironment, localModelsStateDir)
+		return agentRuntimeEnvironment(baseProviderEnvironment, localModelsStateDir)
 	}
-	// A load or unload changes Pi's model list: the library asks for a
-	// full Runtime discovery.
+	// Coalesce changes to Pi's model list into a full Runtime discovery.
 	runtimeRefresh := make(chan struct{}, 1)
 	runtimeRefreshTarget := make(chan string, 8)
+	requestRuntimeRefresh := func() {
+		select {
+		case runtimeRefresh <- struct{}{}:
+		default:
+		}
+	}
 	var localDaemon *daemon.Daemon
 	var controller *controlController
 	var localModelsTool *localmodels.Tool
@@ -346,19 +352,9 @@ func run(args []string) (resultErr error) {
 		WithPiSettingsSync:       withPiSettingsSync,
 		// The library publishes only from Act and Refresh, which the Daemon
 		// calls once it runs.
-		Publish: func(snapshot wire.LocalModelsSnapshot) { localDaemon.PublishLocalModels(snapshot) },
-		RuntimeChanged: func() {
-			select {
-			case runtimeRefresh <- struct{}{}:
-			default:
-			}
-		},
-		CatalogChanged: func() {
-			select {
-			case runtimeRefresh <- struct{}{}:
-			default:
-			}
-		},
+		Publish:        func(snapshot wire.LocalModelsSnapshot) { localDaemon.PublishLocalModels(snapshot) },
+		RuntimeChanged: requestRuntimeRefresh,
+		CatalogChanged: requestRuntimeRefresh,
 		OnModelUnloaded: func(modelID string) {
 			if fn := onLocalModelUnloaded.Load(); fn != nil {
 				(*fn)(modelID)
@@ -426,15 +422,16 @@ func run(args []string) (resultErr error) {
 			pinnedVersions = activeTool.PinnedRuntimeVersions()
 		}
 		return provider.DiscoveryOptions{
-			ConfiguredPaths:  configuredPaths,
-			ManagedPaths:     managedPaths,
-			BundledPaths:     bundledPaths,
-			PinnedVersions:   pinnedVersions,
-			Runtimes:         computer.EnabledRuntimes,
-			PreferredRuntime: computer.PreferredRuntime,
-			RuntimeHomeRoot:  filepath.Join(computer.StateDirectory, "runtime-homes"),
-			TempBase:         operationTempBase,
-			Environment:      currentProviderEnvironment(),
+			ConfiguredPaths:       configuredPaths,
+			ConfiguredPathSources: daemonConfiguredPathSources(configuredPaths, environment),
+			ManagedPaths:          managedPaths,
+			BundledPaths:          bundledPaths,
+			PinnedVersions:        pinnedVersions,
+			Runtimes:              computer.EnabledRuntimes,
+			PreferredRuntime:      computer.PreferredRuntime,
+			RuntimeHomeRoot:       filepath.Join(computer.StateDirectory, "runtime-homes"),
+			TempBase:              operationTempBase,
+			Environment:           currentProviderEnvironment(),
 		}
 	}
 	shapeDiscovered := func(result provider.DiscoveryResult) provider.DiscoveryResult {
@@ -449,9 +446,10 @@ func run(args []string) (resultErr error) {
 		}
 		return result, err
 	}
-	providerEnvironment := currentProviderEnvironment()
+	hostEnvironment := localmodels.OverlayEnvironment(baseProviderEnvironment, localModelsStateDir)
 	initialRuntimes, backfillRuntimes := startupDiscoverySplit(computer.PreferredRuntime, computer.EnabledRuntimes)
 	initialOptions := currentDiscoveryOptions()
+	providerEnvironment := initialOptions.Environment
 	if len(backfillRuntimes) > 0 {
 		initialOptions.Runtimes = initialRuntimes
 	}
@@ -499,7 +497,7 @@ func run(args []string) (resultErr error) {
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, closeVaults()) }()
-	managedServices, err := localprocess.NewManagedServiceRegistry(computer.StateDirectory, providerEnvironment)
+	managedServices, err := localprocess.NewManagedServiceRegistry(computer.StateDirectory, hostEnvironment)
 	if err != nil {
 		return err
 	}
@@ -541,11 +539,20 @@ func run(args []string) (resultErr error) {
 		return localDaemon != nil && localDaemon.WindowsGitBashActive()
 	}
 	sharedWorktrees := daemon.NewSharedWorktreeManager(computer.StateDirectory)
+	webAccessBridge, err := webaccess.StartBridge(webaccess.BridgeOptions{
+		StateDirectory: computer.StateDirectory,
+		Environment:    providerEnvironment,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, webAccessBridge.Close()) }()
 	resolver := lingercontext.ExecutionResolver{
 		ServiceCommand:        serviceCommand,
 		TeamHubCLIBin:         teamhubBin,
 		TeamHubCLINodePath:    teamhubCLINodePath,
 		ToolsNodePath:         toolsNodePath,
+		WebAccessConfigPath:   webAccessBridge.ConfigPath(),
 		HostEnvironmentGuide:  hostEnvironmentGuide(runtime.GOOS),
 		WindowsGitBashEnabled: windowsGitBashEnabled,
 		ProviderLookup:        providerCatalog.Lookup, WorkspaceGrants: workspaceGrants, Views: views,
@@ -582,7 +589,8 @@ func run(args []string) (resultErr error) {
 		}
 		uiFeatures := computer.UIFeatures
 		toolManager, err = localtools.New(localtools.Options{
-			StateDirectory: computer.StateDirectory, Environment: providerEnvironment,
+			TakeoverPath: os.Getenv("LINGER_BROWSER_TAKEOVER_SOCKET"), TakeoverSecret: os.Getenv("LINGER_BROWSER_TAKEOVER_SECRET"),
+			StateDirectory: computer.StateDirectory, Environment: hostEnvironment,
 			NodePath: toolInstallation.NodePath, PlaywrightEntry: toolInstallation.PlaywrightEntry, CuaPath: cuaPath,
 			ComputerID: computer.ComputerID, DisplayName: computer.DisplayName,
 			NativeHostExecutable: localtools.ResolveNativeHostExecutable(executable),
@@ -907,12 +915,13 @@ func run(args []string) (resultErr error) {
 		Runtimes:           runtimes,
 		EnabledRuntimes:    computer.EnabledRuntimes,
 		RuntimeDiagnostics: diagnostics, WorkspaceGrants: encodedGrants,
-		WorkspaceGrantRoots: workspaceGrants,
-		StateDirectory:      computer.StateDirectory,
-		RuntimeHomeRoot:     filepath.Join(computer.StateDirectory, "runtime-homes"),
-		AntigravityHome:     antigravityHome,
-		RuntimeObservations: runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
-		OnModelUnavailable:  inventory.reject,
+		WorkspaceGrantRoots:       workspaceGrants,
+		StateDirectory:            computer.StateDirectory,
+		RuntimeHomeRoot:           filepath.Join(computer.StateDirectory, "runtime-homes"),
+		AntigravityHome:           antigravityHome,
+		AntigravityAccountKeyHash: antigravityAccountKeyHashFromDiagnostics(discovered.Diagnostics),
+		RuntimeObservations:       runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
+		OnModelUnavailable:        inventory.reject,
 		OnRuntimeAuthFailure: func(runtimeType string) {
 			if runtimeType == "" {
 				return
@@ -1151,6 +1160,7 @@ func run(args []string) (resultErr error) {
 		}()
 	}
 	localModels.StartStartupRestore(ctx, localmodels.RestoreOptions{ModelSource: modelSource})
+	modelSource.StartStartupByokMetadataRefresh(ctx, requestRuntimeRefresh)
 	kitUpdater.Start(ctx)
 	startPeriodicRuntimeHomePrune(ctx, runtimeHomeRoot, defaultRuntimeHomePruneInterval, slog.Default())
 	monitorDone := make(chan error, 1)
@@ -1166,6 +1176,7 @@ func run(args []string) (resultErr error) {
 			RefreshInterval:       runtimeMonitorRefreshInterval,
 			FullRefreshEveryTicks: runtimeMonitorFullRefreshEveryTicks,
 			ReadyRefreshInterval:  runtimeMonitorReadyRefreshInterval,
+			BeforePeriodicRefresh: modelSource.RefreshAutomaticByokWindow,
 			RefreshAllowed: func() bool {
 				return runtimeRefreshAllowed(localDaemon.GatewayState())
 			},
@@ -1176,6 +1187,8 @@ func run(args []string) (resultErr error) {
 				return localDaemon.ActiveOperationCount() > 0
 			},
 			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
+			QuotaCooldown:  localDaemon.QuotaCooldown(),
+			HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
 			Refresh:        runtimeRefresh,
 			RefreshRuntime: runtimeRefreshTarget,
 			OnCredentialsChanged: func(runtimeType string) {
@@ -1183,7 +1196,7 @@ func run(args []string) (resultErr error) {
 					return
 				}
 				if localDaemon != nil {
-					localDaemon.InvalidateAntigravityResidents("credentials_changed")
+					localDaemon.NotifyAntigravityCredentialsChanged()
 				}
 				if inventory.rejected != nil && inventory.rejected.Expire() {
 					go inventory.republish()
@@ -1656,25 +1669,6 @@ func runtimeRefreshAllowed(gatewayState string) bool {
 	}
 }
 
-// antigravityExecutableTracker detects changes to Antigravity's discovered
-// executable path across refreshes so parked residents are invalidated even
-// when status and version stay identical.
-type antigravityExecutableTracker struct {
-	mu   sync.Mutex
-	path string
-}
-
-func (t *antigravityExecutableTracker) changed(next provider.DiscoveryResult) bool {
-	nextPath := next.Installations["antigravity"].ExecutablePath
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.path == nextPath {
-		return false
-	}
-	t.path = nextPath
-	return true
-}
-
 func applyRuntimeDiscovery(
 	publishCtx context.Context,
 	next provider.DiscoveryResult,
@@ -1685,7 +1679,9 @@ func applyRuntimeDiscovery(
 	inventory *runtimeInventory,
 ) error {
 	nextProviders, nextRuntimes := providerInstallations(next, environment, localModelsStateDir)
+	inventory.reconcileAntigravityBeforeCatalog(next.Diagnostics)
 	providerCatalog.Replace(nextProviders)
+	inventory.confirmAntigravityAfterCatalog(next.Diagnostics)
 	if controller != nil {
 		controller.UpdateDiagnostics(next.Diagnostics)
 	}
@@ -1699,19 +1695,21 @@ func applyRuntimeDiscovery(
 // runtimeInventory publishes the discovered Runtimes to the Gateway without
 // the models their current login refused.
 type runtimeInventory struct {
-	mu                   sync.Mutex
-	daemon               *daemon.Daemon
-	ctx                  context.Context
-	computer             computerconfig.Config
-	rejected             *provider.RejectedModels
-	onRejected           func(runtimeType string)
-	runtimes             []string
-	diagnostics          []provider.RuntimeDiagnostic
-	revision             uint64
-	hasPublished         bool
-	publishedRuntimes    []string
-	publishedGateway     []byte
-	publishedDiagnostics []provider.RuntimeDiagnostic
+	mu                          sync.Mutex
+	daemon                      *daemon.Daemon
+	ctx                         context.Context
+	computer                    computerconfig.Config
+	rejected                    *provider.RejectedModels
+	onRejected                  func(runtimeType string)
+	runtimes                    []string
+	diagnostics                 []provider.RuntimeDiagnostic
+	revision                    uint64
+	hasPublished                bool
+	hasDirtyDaemonInventory     bool
+	publishedRuntimes           []string
+	publishedGateway            []byte
+	publishedDiagnostics        []provider.RuntimeDiagnostic
+	publishedAntigravityKeyHash string
 }
 
 func newRuntimeInventory(computer computerconfig.Config, rejected *provider.RejectedModels, runtimes []string, diagnostics []provider.RuntimeDiagnostic, revision uint64) (*runtimeInventory, error) {
@@ -1730,6 +1728,7 @@ func newRuntimeInventory(computer computerconfig.Config, rejected *provider.Reje
 	inventory.publishedRuntimes = slices.Clone(runtimes)
 	inventory.publishedGateway = payload
 	inventory.publishedDiagnostics = slices.Clone(diagnostics)
+	inventory.publishedAntigravityKeyHash = antigravityAccountKeyHashFromDiagnostics(diagnostics)
 	return inventory, nil
 }
 
@@ -1769,13 +1768,13 @@ func (i *runtimeInventory) publishIfChangedWithPrevious(ctx context.Context, run
 	}
 	clonedRuntimes := slices.Clone(runtimes)
 	clonedDiagnostics := slices.Clone(diagnostics)
-	if i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) {
-		i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
+	if !i.hasDirtyDaemonInventory && i.hasPublished && slices.Equal(i.publishedRuntimes, clonedRuntimes) && bytes.Equal(i.publishedGateway, nextGateway) {
+		i.syncUnchangedGatewayAntigravityIdentityLocked(clonedRuntimes, clonedDiagnostics)
 		return nil, false, nil
 	}
 	previousDiagnostics := slices.Clone(i.publishedDiagnostics)
 	i.runtimes, i.diagnostics = clonedRuntimes, clonedDiagnostics
-	if err := i.publishLocked(ctx); err != nil {
+	if err := i.publishLocked(ctx, !antigravityObservationCached(clonedDiagnostics)); err != nil {
 		return nil, false, err
 	}
 	return previousDiagnostics, true, nil
@@ -1802,26 +1801,30 @@ func gatewayDiagnosticsPayload(visible []provider.RuntimeDiagnostic) ([]byte, er
 	return provider.DiagnosticsJSON(normalized)
 }
 
-func (i *runtimeInventory) publishLocked(ctx context.Context) error {
+func (i *runtimeInventory) publishLocked(ctx context.Context, antigravityFresh bool) error {
 	visible := i.visibleDiagnosticsLocked(i.diagnostics)
 	gatewayPayload, err := gatewayDiagnosticsPayload(visible)
 	if err != nil {
 		return err
 	}
+	nextAntigravityKeyHash := antigravityAccountKeyHashFromDiagnostics(i.diagnostics)
 	if i.daemon != nil {
 		encoded, err := provider.DiagnosticsJSON(visible)
 		if err != nil {
 			return err
 		}
 		i.revision++
-		if err := i.daemon.UpdateRuntimeInventory(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision)); err != nil {
+		if err := i.daemon.UpdateRuntimeInventoryWithAntigravityObservation(ctx, i.runtimes, encoded, runtimeObservations(i.computer, visible, i.revision), nextAntigravityKeyHash, antigravityFresh); err != nil {
+			i.hasDirtyDaemonInventory = true
 			return err
 		}
 	}
+	i.hasDirtyDaemonInventory = false
 	i.hasPublished = true
 	i.publishedRuntimes = slices.Clone(i.runtimes)
 	i.publishedGateway = gatewayPayload
 	i.publishedDiagnostics = slices.Clone(i.diagnostics)
+	i.publishedAntigravityKeyHash = nextAntigravityKeyHash
 	return nil
 }
 
@@ -1855,14 +1858,13 @@ func runtimeCredentialFiles(environment map[string]string) map[string]string {
 }
 
 func runtimeObservations(computer computerconfig.Config, diagnostics []provider.RuntimeDiagnostic, revision uint64) []transport.RegistrationObservation {
-	result := make([]transport.RegistrationObservation, 0, len(computer.Owners)*len(diagnostics))
+	helloDiagnostics, _ := provider.StripRuntimeIdentityDiagnostics(diagnostics)
+	result := make([]transport.RegistrationObservation, 0, len(computer.Owners)*len(helloDiagnostics))
 	for _, owner := range computer.Owners {
-		for _, diagnostic := range diagnostics {
-			status := "unavailable"
-			capabilities := []string{}
+		for _, diagnostic := range helloDiagnostics {
+			status, capabilities := "unavailable", []string{}
 			if diagnostic.Status == "ready" || diagnostic.Status == "authentication_required" {
-				status = "online"
-				capabilities = []string{"turn"}
+				status, capabilities = "online", []string{"turn"}
 			}
 			encoded, _ := json.Marshal(diagnostic)
 			result = append(result, transport.RegistrationObservation{
@@ -1897,6 +1899,8 @@ func providerInstallations(discovered provider.DiscoveryResult, environment map[
 		gateway := localmodels.GatewayRuntime(environment, localModelsStateDir, runtimeType)
 		providers[runtimeType] = lingercontext.ProviderInstallation{
 			Type: runtimeType, ExecutablePath: diagnostic.ExecutablePath, EntryPath: diagnostic.EntryPath,
+			AccountEmail: diagnostic.AccountEmail, AccountKeyHash: diagnostic.AccountKeyHash, AccountIdentityKnown: diagnostic.AccountIdentityKnown,
+			ExecutableOverride: diagnostic.ExecutableOverride, ExecutableOverrideSource: diagnostic.ExecutableOverrideSource,
 			Environment: runtimeEnvironment, Version: diagnostic.Version, ContextWindows: contextWindows,
 			DefaultModel: defaultModel, Models: slices.Clone(diagnostic.Models), ModelGateway: gateway,
 			APILink: gateway || slices.ContainsFunc(diagnostic.Models, provider.RuntimeModel.OnAPILink),
@@ -2065,6 +2069,17 @@ func withBundledWindowsRuntimeDir(env map[string]string, executablePath, goos st
 	return cloned
 }
 
+// Each discovery or source refresh gets its own map. The shared host
+// environment also starts detached jobs that can outlive Desktop's relay.
+func agentRuntimeEnvironment(base map[string]string, stateDir string) map[string]string {
+	env := localmodels.OverlayEnvironment(base, stateDir)
+	// Some clients prefer lowercase variables even when their value is empty.
+	for name, proxy := range computerconfig.RuntimeProxyEnvironment() {
+		setEnvFold(env, name, proxy)
+	}
+	return env
+}
+
 func runtimeProviderEnvironment(source map[string]string, gatewayToken, codexAuthFile string) map[string]string {
 	result := computerconfig.RuntimeEnvironment(source, gatewayToken)
 	if codexAuthFile != "" {
@@ -2118,8 +2133,8 @@ func regularFile(path string) bool {
 }
 
 func runtimeDiagnosticLogAttrs(diagnostic provider.RuntimeDiagnostic) []any {
-	attributes := []any{"type", diagnostic.Type, "status", diagnostic.Status, "version", diagnostic.Version,
-		"executable", diagnostic.ExecutablePath, "models", len(diagnostic.Models)}
+	attributes := appendRuntimeIdentityLogAttrs([]any{"type", diagnostic.Type, "status", diagnostic.Status, "version", diagnostic.Version,
+		"executable", diagnostic.ExecutablePath, "models", len(diagnostic.Models)}, diagnostic)
 	if diagnostic.Error != nil {
 		attributes = append(attributes, "code", diagnostic.Error.Code, "error", redact.Text(diagnostic.Error.Message))
 	}
@@ -2333,7 +2348,7 @@ func reconcilePiProviderAfterUnload(providerCatalog *lingercontext.ProviderCatal
 }
 
 // byokRuntimeCatalogs shapes Pi's BYOK catalog entries across every source mode
-// (display label, default reasoning effort disabled until explicitly chosen,
+// (display label, lowest available reasoning effort,
 // and effective manual or probed concurrency) so coexisting BYOK entries in
 // local or subscription modes never inherit an unsupported reasoning level and
 // carry their configured or probed concurrency. In BYOK mode it also marks the
@@ -2352,7 +2367,7 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 			if i := slices.IndexFunc(diagnostic.Models, func(model provider.RuntimeModel) bool { return model.ID == source.RuntimeModel }); i >= 0 {
 				byokModel := diagnostic.Models[i]
 				byokModel.Label, byokModel.IsDefault = source.ModelLabel, true
-				byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort = byokReasoningEfforts(byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort)
+				byokModel.AllowedReasoningEffort, byokModel.DefaultReasoningEffort = byokReasoningEfforts(byokModel, byokCreds)
 				byokModel.Concurrency = byokConcurrency
 				models := make([]provider.RuntimeModel, 0, len(diagnostic.Models))
 				models = append(models, byokModel)
@@ -2385,7 +2400,7 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 			} else if suffix, ok := strings.CutPrefix(model.ID, "localmodels-byok/"); ok && suffix != "" {
 				updated.Label = suffix
 			}
-			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated.AllowedReasoningEffort, updated.DefaultReasoningEffort)
+			updated.AllowedReasoningEffort, updated.DefaultReasoningEffort = byokReasoningEfforts(updated, byokCreds)
 			updated.Concurrency = byokConcurrency
 			models[idx] = updated
 		}
@@ -2400,13 +2415,15 @@ func byokRuntimeCatalogs(diagnostics []provider.RuntimeDiagnostic, source *local
 	return shaped
 }
 
-// byokReasoningEfforts starts a BYOK model without reasoning. The Runtime
-// lists efforts for the gateway route whatever model sits behind it, and many
-// endpoints reject a request that carries a reasoning effort, so one is only
-// sent once the person picks a level.
-func byokReasoningEfforts(allowed []string, defaultEffort string) ([]string, string) {
+// Keep the legacy implicit off option only when the endpoint did not
+// declare its own levels. Explicit profiles already disable unsupported levels.
+func byokReasoningEfforts(model provider.RuntimeModel, creds *localmodels.ByokCredentials) ([]string, string) {
+	allowed := model.AllowedReasoningEffort
 	if len(allowed) == 0 {
-		return allowed, defaultEffort
+		return allowed, model.DefaultReasoningEffort
+	}
+	if creds != nil && len(creds.SupportedEfforts) != 0 && model.ID == "localmodels-byok/"+creds.ModelID {
+		return allowed, native.NormalizeReasoningEffort("none", allowed, "")
 	}
 	i := slices.IndexFunc(allowed, func(effort string) bool {
 		effort = strings.ToLower(strings.TrimSpace(effort))

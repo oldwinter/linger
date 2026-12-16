@@ -15,8 +15,12 @@
   "unlisted": {
     "agent": {
       "owner": "docs",
-      "description": "Logging configuration read by the agent role. Code defaults apply, so it is not listed in .env.example.",
-      "names": ["AGENT_LOG_DIRECTORY", "AGENT_LOG_LEVEL"]
+      "description": "The agent role uses default logging settings and enables Agent Memory maintenance unless LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE is set to 1 or true.",
+      "names": [
+        "AGENT_LOG_DIRECTORY",
+        "AGENT_LOG_LEVEL",
+        "LINGER_DISABLE_AGENT_MEMORY_MAINTENANCE"
+      ]
     },
     "listeners": {
       "owner": "code-default",
@@ -82,6 +86,7 @@
       "owner": "out-of-env",
       "description": "Variables injected by the runtime environment: image build info, the teamhub-cli runtime, Computer on user machines (including Antigravity's AGY_CLI_FORCE_FILE_TOKEN_STORAGE, GEMINI_API_KEY, and GOOGLE_API_KEY, optional Orca CLI executable override ORCA_CLI_COMMAND, per-runtime config/home overrides such as ANTIGRAVITY_APP_DATA_DIR, ANTIGRAVITY_HOME, CLAUDE_CONFIG_DIR, CODEX_HOME, CURSOR_CONFIG_DIR, GEMINI_CLI_HOME, HERMES_HOME, OPENCODE_CONFIG, and OPENCODE_CONFIG_DIR, and headless SSH/WSL session markers SSH_CLIENT, SSH_CONNECTION, SSH_TTY, and WSL_INTEROP), deployment platforms, and the Room Document E2E harness. On Linux the Computer reads the desktop session's DISPLAY and WAYLAND_DISPLAY before it opens a browser window. The Desktop tray probe uses DBUS_SESSION_BUS_ADDRESS or the user bus socket in XDG_RUNTIME_DIR. The Computer and Desktop find the user's herdr socket through HERDR_SOCKET_PATH and herdr-core (hc) install/session/socket through HC_INSTALL_DIR, HC_SESSION, and HC_SOCKET. The Desktop WSL launcher and Windows Local Computer Daemon use WSLENV and WSL_DISTRO_NAME to forward TeamHub CLI configuration and resolve local attachment paths across the Windows/WSL boundary, and set MSYS_NO_PATHCONV and MSYS2_ARG_CONV_EXCL to prevent Git Bash MSYS2 path mangling. Not part of .env.",
       "names": [
+        "ACCESSIBILITY_ENABLED",
         "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
         "ANTIGRAVITY_APP_DATA_DIR",
         "ANTIGRAVITY_HOME",
@@ -95,12 +100,13 @@
         "GEMINI_API_KEY",
         "GEMINI_CLI_HOME",
         "GOOGLE_API_KEY",
+        "GTK_MODULES",
         "HC_INSTALL_DIR",
         "HC_SESSION",
         "HC_SOCKET",
-        "HERMES_HOME",
-        "PI_CODING_AGENT_DIR",
         "HERDR_SOCKET_PATH",
+        "HERMES_HOME",
+        "LINGER_ANTIGRAVITY_HOOK_PROCESS",
         "LINGER_ANTIGRAVITY_PATH",
         "LINGER_CLI_NODE_PATH",
         "LINGER_CLI_RELEASE_ID",
@@ -137,13 +143,16 @@
         "LINGER_PI_PATH",
         "LINGER_PI_SESSION_ROOT",
         "LINGER_TOOLS_NODE_PATH",
+        "LINGER_WEB_ACCESS_CONFIG",
         "LINGER_WEB_URL",
         "LINGER_WINDOWS_RUNTIME_DIR",
         "MSYS2_ARG_CONV_EXCL",
         "MSYS_NO_PATHCONV",
+        "NO_AT_BRIDGE",
         "OPENCODE_CONFIG",
         "OPENCODE_CONFIG_DIR",
         "ORCA_CLI_COMMAND",
+        "PI_CODING_AGENT_DIR",
         "SSH_CLIENT",
         "SSH_CONNECTION",
         "SSH_TTY",
@@ -228,6 +237,8 @@
         "LINGER_LOCALMODELS_TOOL_JSON",
         "LINGER_NATIVE_DEPENDENCIES_JSON",
         "LINGER_NATIVE_VOICE_TOOLS_JSON",
+        "LINGER_RUNTIME_HTTP_PROXY",
+        "LINGER_RUNTIME_HTTPS_PROXY",
         "LINGER_SYSTEM_HTTPS_PROXY",
         "LINGER_SYSTEM_NO_PROXY",
         "LINGER_VOICE_RUNTIME_DIR",
@@ -238,7 +249,7 @@
     },
     "voice-workers": {
       "owner": "runtime",
-      "description": "Private port, internal local-ASR and local-TTS relay URL/tokens, NODE_PATH and the random per-process Bridge socket token assigned by the node-services voice supervisor to its ASR, recorder, Live, Bridge and Companion child processes; never user configuration settings.",
+      "description": "The local launcher selects idle-only job prewarming. The voice supervisor assigns the private port, internal local-ASR and local-TTS relay URL/tokens, NODE_PATH and the random per-process Bridge socket token to its ASR, recorder, Live, Bridge and Companion child processes; never user configuration settings.",
       "names": [
         "NODE_PATH",
         "NODE_SERVICES_INTERNAL_TOKEN",
@@ -250,6 +261,7 @@
         "VOICE_LOCAL_LLM_URL",
         "VOICE_LOCAL_TTS_TOKEN",
         "VOICE_LOCAL_TTS_URL",
+        "VOICE_WARM_ONLY_WHEN_IDLE",
         "VOICE_WORKER_PORT"
       ]
     },
@@ -262,6 +274,15 @@
       "owner": "out-of-env",
       "description": "Per-instance key the local installer generates into the instance's private local-identity.key and passes to the TeamHub process only (not native.env, which every service and Compose load), which proves with it (POST /v0/local/identity) that it is the installation's server before the desktop app sends the owner password. Unset everywhere else, which turns the endpoint off. Not part of .env.",
       "names": ["TEAMHUB_LOCAL_IDENTITY_KEY"]
+    },
+    "mobile-review": {
+      "owner": "out-of-env",
+      "description": "Optional time-bounded, reusable, auto-approving mobile pairing invite configured only on a dedicated App Store / Google Play review demo computer. Unset everywhere else, keeping standard single-use 10-minute pairing invites with desktop approval. Not part of .env.",
+      "names": [
+        "TEAMHUB_MOBILE_REVIEW_ACCOUNT_EMAIL",
+        "TEAMHUB_MOBILE_REVIEW_INVITE_EXPIRES_AT",
+        "TEAMHUB_MOBILE_REVIEW_INVITE_TOKEN"
+      ]
     },
     "relay": {
       "owner": "docs",

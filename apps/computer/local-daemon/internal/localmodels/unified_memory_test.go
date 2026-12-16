@@ -275,16 +275,16 @@ func TestEngineSupportsNativeJSONSchemaCapability(t *testing.T) {
 			},
 		},
 	}
-	if !lib.SupportsNativeJSONSchema("localmodels-lib-mlx/qwen") {
+	if !lib.SupportsNativeJSONSchema("localmodels-lib-mlx/qwen", false) {
 		t.Fatal("expected mlx model to support native JSON schema")
 	}
-	if !lib.SupportsNativeJSONSchema("localmodels-lib-omlx/qwen") {
+	if !lib.SupportsNativeJSONSchema("localmodels-lib-omlx/qwen", false) {
 		t.Fatal("expected omlx model to support native JSON schema")
 	}
-	if !lib.SupportsNativeJSONSchema("localmodels-lib-llama/qwen") {
+	if !lib.SupportsNativeJSONSchema("localmodels-lib-llama/qwen", false) {
 		t.Fatal("expected llama.cpp model to support native JSON schema")
 	}
-	if lib.SupportsNativeJSONSchema("localmodels-lib-poly/qwen") {
+	if lib.SupportsNativeJSONSchema("localmodels-lib-poly/qwen", false) {
 		t.Fatal("expected polystrata model not to advertise native JSON schema by default")
 	}
 }

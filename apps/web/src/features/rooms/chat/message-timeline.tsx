@@ -86,8 +86,13 @@ import {
   isLiveAgentRunStatus,
   TerminalRunNoticeRows,
   timelineTerminalRunStatuses,
+  type AgentRunStatusView,
   type RuntimeTimelineViewCache,
 } from "./agent-streaming-status-dock";
+import {
+  anchorTerminalRunNotices,
+  type AnchoredTerminalRunNotice,
+} from "./terminal-run-anchoring";
 
 const EMPTY_LABELS: Readonly<Record<string, string>> = {};
 const EMPTY_ACTOR_KINDS: Readonly<Record<string, "human" | "agent">> = {};
@@ -409,14 +414,17 @@ export function MessageTimeline({
       waitingDecisionSince,
     ],
   );
-  const hasTimelineContent = Boolean(
-    candidateMessages.length ||
-    safePendingMessages.length ||
-    voiceLiveDraft ||
-    safeVoiceLiveReplies.length ||
-    terminalRunNotices.length ||
-    terminalNotice,
-  );
+  const [expandedTerminalRunIds, setExpandedTerminalRunIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const toggleTerminalRunExpanded = useCallback((runId: string) => {
+    setExpandedTerminalRunIds((current) => {
+      const next = new Set(current);
+      if (next.has(runId)) next.delete(runId);
+      else next.add(runId);
+      return next;
+    });
+  }, []);
   const pendingTurnIds = useMemo(
     () => collectPendingVoiceTurnIds(safePendingMessages),
     [safePendingMessages],
@@ -424,14 +432,89 @@ export function MessageTimeline({
   const {
     entries: voiceLiveEntries,
     hasLeadingReplies: hasLeadingLiveReplies,
-  } = useMemo(
-    () =>
-      buildVoiceLiveTimelineEntries({
+    repliesBefore,
+  } = useMemo(() => {
+    const repliesBefore = new Map<string, VoiceLiveReply[]>();
+    const tail: VoiceLiveReply[] = [];
+    for (const reply of safeVoiceLiveReplies) {
+      const id = reply.beforeMessageId;
+      if (!id) tail.push(reply);
+      else {
+        const group = repliesBefore.get(id);
+        if (group) group.push(reply);
+        else repliesBefore.set(id, [reply]);
+      }
+    }
+    return {
+      repliesBefore,
+      ...buildVoiceLiveTimelineEntries({
         draft: voiceLiveDraft,
         pendingTurnIds,
-        replies: safeVoiceLiveReplies,
+        replies: tail,
       }),
-    [pendingTurnIds, safeVoiceLiveReplies, voiceLiveDraft],
+    };
+  }, [pendingTurnIds, safeVoiceLiveReplies, voiceLiveDraft]);
+  const anchoredTerminalRuns = useMemo(() => {
+    if (terminalRunNotices.length === 0) {
+      return anchorTerminalRunNotices<AgentRunStatusView>({
+        blocks: [],
+        pendingMessages: [],
+        rows: terminalRunNotices,
+        voiceDrafts: [],
+      });
+    }
+    const visibleBlocks = candidateMessages.flatMap((message, index) => {
+      if (
+        answerPairAt.covered.has(index) ||
+        momentStarts.has(index - 1) ||
+        answerReceiptAt.covered.has(index)
+      ) {
+        return [];
+      }
+      return [{ createdAt: message.created_at, index }];
+    });
+    const timestampedVoiceDrafts = voiceLiveEntries.flatMap((entry) =>
+      entry.kind === "draft" && entry.draft.startedAt !== undefined
+        ? [{ createdAt: entry.draft.startedAt, key: entry.key }]
+        : [],
+    );
+    return anchorTerminalRunNotices({
+      blocks: visibleBlocks,
+      pendingMessages: safePendingMessages,
+      rows: terminalRunNotices,
+      voiceDrafts: timestampedVoiceDrafts,
+    });
+  }, [
+    answerPairAt.covered,
+    answerReceiptAt.covered,
+    candidateMessages,
+    momentStarts,
+    safePendingMessages,
+    terminalRunNotices,
+    voiceLiveEntries,
+  ]);
+  const renderTerminalNoticeSlot = (
+    slot: readonly AnchoredTerminalRunNotice<AgentRunStatusView>[] | undefined,
+  ) =>
+    slot && slot.length > 0 ? (
+      <TerminalRunNoticeRows
+        anchoredRows={slot}
+        expandedRunIds={expandedTerminalRunIds}
+        onOpenAgentActivity={onOpenAgentActivity}
+        onToggleExpanded={toggleTerminalRunExpanded}
+        redeliverRoomRun={redeliverRoomRun}
+        resumeRoomRun={resumeRoomRun}
+        scopeKey={scopeKey}
+        t={t}
+      />
+    ) : null;
+  const hasTimelineContent = Boolean(
+    candidateMessages.length ||
+    safePendingMessages.length ||
+    voiceLiveDraft ||
+    safeVoiceLiveReplies.length ||
+    terminalRunNotices.length ||
+    terminalNotice,
   );
   const draftStartsConversation = Boolean(
     voiceLiveDraft &&
@@ -487,6 +570,21 @@ export function MessageTimeline({
     }),
     [avatarStatusStore, onOpenActivityLog, onOpenProfile],
   );
+  const renderReplies = (
+    replies: readonly VoiceLiveReply[] | undefined,
+    previousAuthor?: string,
+  ) =>
+    replies?.map((reply, index) => (
+      <VoiceLiveReplyRow
+        key={reply.id}
+        hasReply={hasReplyAction}
+        reply={reply}
+        startsGroup={
+          (index ? replies[index - 1]!.actor.id : previousAuthor) !==
+          reply.actor.id
+        }
+      />
+    ));
   const renderMessageDividers = (
     message: TeamHubMessage,
     index: number,
@@ -535,6 +633,9 @@ export function MessageTimeline({
     options?: { forceShowAuthor?: boolean; startsConversation?: boolean },
   ) => {
     const previous = candidateMessages[index - 1];
+    const before = repliesBefore.get(message.id);
+    const previousAuthor =
+      previous && !isRoomNotice(previous) ? previous.author.id : undefined;
     return (
       <MessageRow
         entering={
@@ -544,8 +645,7 @@ export function MessageTimeline({
         showAuthor={
           options?.forceShowAuthor ||
           Boolean(options?.startsConversation) ||
-          previous?.author.id !== message.author.id ||
-          isRoomNotice(previous)
+          (before?.at(-1)?.actor.id ?? previousAuthor) !== message.author.id
         }
         actorDisplayNames={actorDisplayNames}
         authorComputerIdentity={agentComputerByActorId?.get(message.author.id)}
@@ -601,14 +701,22 @@ export function MessageTimeline({
     message: TeamHubMessage,
     index: number,
     hideTime = false,
+    forceShowAuthor = false,
   ) => {
     const previous = candidateMessages[index - 1];
     const startsConversation =
       !hideTime && messageStartsConversation(message, previous);
+    const before = repliesBefore.get(message.id);
+    const previousAuthor =
+      previous && !isRoomNotice(previous) ? previous.author.id : undefined;
     return (
       <Fragment key={message.id}>
+        {renderReplies(before, previousAuthor)}
         {renderMessageDividers(message, index, hideTime)}
-        {renderMessageRow(message, index, { startsConversation })}
+        {renderMessageRow(message, index, {
+          forceShowAuthor,
+          startsConversation,
+        })}
       </Fragment>
     );
   };
@@ -671,6 +779,9 @@ export function MessageTimeline({
                 answerReceiptAt.covered.has(index)
               )
                 return null;
+              const leadingNotices =
+                anchoredTerminalRuns.beforeBlock.get(index);
+              const hasLeadingNotices = Boolean(leadingNotices?.length);
               const receiptRun = answerReceiptAt.starts.get(index);
               if (receiptRun) {
                 const receiptFocused = Boolean(
@@ -679,6 +790,7 @@ export function MessageTimeline({
                 );
                 return (
                   <Fragment key={message.id}>
+                    {renderTerminalNoticeSlot(leadingNotices)}
                     {renderMessageDividers(message, index)}
                     <DecisionAnswerReceiptBubble
                       focused={receiptFocused}
@@ -698,6 +810,7 @@ export function MessageTimeline({
                 );
                 return (
                   <Fragment key={message.id}>
+                    {renderTerminalNoticeSlot(leadingNotices)}
                     {renderMessageDividers(message, index)}
                     <ParallelRepliesGroup
                       items={groupMessages.map((answer, offset) => ({
@@ -719,10 +832,16 @@ export function MessageTimeline({
               }
               const next = candidateMessages[index + 1];
               if (!momentStarts.has(index) || !next) {
-                return renderMessage(message, index);
+                return (
+                  <Fragment key={message.id}>
+                    {renderTerminalNoticeSlot(leadingNotices)}
+                    {renderMessage(message, index, false, hasLeadingNotices)}
+                  </Fragment>
+                );
               }
               return (
                 <Fragment key={message.id}>
+                  {renderTerminalNoticeSlot(leadingNotices)}
                   {renderMessageDividers(message, index)}
                   <ParallelRepliesGroup
                     ariaLabel={t(chatMessages.saidAtTheSameMoment)}
@@ -745,14 +864,29 @@ export function MessageTimeline({
             {safePendingMessages.map((message, index) => {
               // A sending Message shows the time line its committed row
               // will show, so the commit does not insert one above it.
+              const leadingNotices = anchoredTerminalRuns.beforePending.get(
+                message.clientId,
+              );
+              const hasLeadingNotices = Boolean(leadingNotices?.length);
               const startsConversation = timeStartsConversation(
                 message.createdAt,
                 index > 0
                   ? safePendingMessages[index - 1]!.createdAt
                   : candidateMessages.at(-1)?.created_at,
               );
+              const before = repliesBefore.get(message.clientId);
+              const last = candidateMessages.at(-1);
               return (
                 <Fragment key={message.clientId}>
+                  {renderTerminalNoticeSlot(leadingNotices)}
+                  {renderReplies(
+                    before,
+                    index > 0
+                      ? currentActorId
+                      : last && !isRoomNotice(last)
+                        ? last.author.id
+                        : undefined,
+                  )}
                   {startsConversation ? (
                     <div className="room-conversation-time text-center text-xs text-app-subtle">
                       <time
@@ -774,7 +908,10 @@ export function MessageTimeline({
                     directAgentPeer={directAgentPeer}
                     hasReply={hasReplyAction}
                     startsGroup={
-                      startsConversation || (index === 0 && startsOwnGroup)
+                      hasLeadingNotices ||
+                      startsConversation ||
+                      !!before ||
+                      (index === 0 && startsOwnGroup)
                     }
                     message={message}
                     onCancel={onCancel}
@@ -812,11 +949,15 @@ export function MessageTimeline({
                     />
                   );
                 }
+                const leadingNotices =
+                  anchoredTerminalRuns.beforeVoiceDraft.get(entry.key);
+                const hasLeadingNotices = Boolean(leadingNotices?.length);
                 const showDivider =
                   entry.isFirstDraft &&
                   draftStartsConversation &&
                   entry.draft.startedAt !== undefined;
                 const startsGroup =
+                  hasLeadingNotices ||
                   showDivider ||
                   previousAuthorId !== entry.draft.actor.id ||
                   previousIsNotice;
@@ -824,6 +965,7 @@ export function MessageTimeline({
                 previousIsNotice = false;
                 return (
                   <Fragment key={entry.key}>
+                    {renderTerminalNoticeSlot(leadingNotices)}
                     {showDivider && entry.draft.startedAt !== undefined ? (
                       <div className="room-conversation-time text-center text-xs text-app-subtle">
                         <time
@@ -850,14 +992,7 @@ export function MessageTimeline({
                 );
               });
             })()}
-            <TerminalRunNoticeRows
-              onOpenAgentActivity={onOpenAgentActivity}
-              redeliverRoomRun={redeliverRoomRun}
-              resumeRoomRun={resumeRoomRun}
-              rows={terminalRunNotices}
-              scopeKey={scopeKey}
-              t={t}
-            />
+            {renderTerminalNoticeSlot(anchoredTerminalRuns.trailing)}
             {terminalNotice ? (
               <ChatTimelineNotice role="status">
                 {terminalNotice}

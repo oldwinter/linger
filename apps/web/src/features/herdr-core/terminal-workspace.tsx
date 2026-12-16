@@ -75,7 +75,7 @@ import {
   isTerminalControl,
   writePreference,
 } from "./terminal-project";
-import { reportsCodingAssistant, terminalDisplayName } from "./tree";
+import { supportsConversationView, terminalDisplayName } from "./tree";
 import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 import type { DesktopHerdrCoreApi, HerdrCoreTerminal } from "./types";
 import { recoverKept, useWorkbenchLayout } from "./workbench-layout";
@@ -672,8 +672,10 @@ export function TerminalWorkspace({
         className="flex min-w-0 shrink-0 flex-wrap items-center gap-1 border-b border-border py-1"
         data-testid="terminal-workspace-toolbar"
       >
-        {tool(PanelLeftIcon, t(list ? m.closePanel : m.backToList), () =>
-          setList((v) => !v),
+        {tool(
+          PanelLeftIcon,
+          t(list ? m.collapseTerminalList : m.backToList),
+          () => setList((v) => !v),
         )}
         {project ? (
           <Select
@@ -957,7 +959,7 @@ export function TerminalWorkspace({
                   items.push({
                     id: "view-transcript",
                     label: t(
-                      reportsCodingAssistant(term)
+                      supportsConversationView(term)
                         ? m.conversationTitle
                         : m.paneViewTranscript,
                     ),
@@ -1146,7 +1148,7 @@ export function TerminalWorkspace({
                         type="button"
                       >
                         {t(
-                          reportsCodingAssistant(term)
+                          supportsConversationView(term)
                             ? m.conversationTitle
                             : m.paneViewTranscript,
                         )}

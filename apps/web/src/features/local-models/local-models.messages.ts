@@ -231,6 +231,11 @@ export const localModelsMessages = defineMessages("localModels", {
   subscriptionRuntimeGroupDirect: "Direct runtimes (not managed by Magpie)",
   subscriptionRuntimeMagpieBadge: "Magpie",
   subscriptionRuntimeDirectBadge: "Direct",
+  subscriptionRuntimeCustomCliBadge: "Custom CLI",
+  subscriptionRuntimeAccount: "Account: {email}",
+  subscriptionRuntimeOverridePath: "Path: {path}",
+  subscriptionRuntimeOverrideEnvPath: "Override via {envVar}: {path}",
+  subscriptionRuntimeOverrideConfigPath: "Configured path: {path}",
   subscriptionModelMagpieHint:
     "Upstream routing, quotas, and failover for {runtime} are managed in Magpie. Pick a model or route group exposed by Magpie here.",
   subscriptionModelDirectHint:
@@ -321,6 +326,16 @@ export const localModelsMessages = defineMessages("localModels", {
   antigravityAccountsLoadFailed: "Couldn't load Antigravity account status.",
   antigravitySourceOrca: "Orca",
   antigravitySourceAgyCli: "agy CLI",
+  antigravityRuntimeOverrideWithAccount:
+    "LingerX is running Antigravity via a custom CLI ({path}) with account {email}.",
+  antigravityRuntimeOverrideOnly:
+    "LingerX is running Antigravity via a custom CLI ({path}) instead of the default agy CLI.",
+  antigravityRuntimeOverrideEnvNote:
+    "Set via {envVar}. Host Orca or default agy CLI accounts below may differ from the account LingerX actually uses.",
+  antigravityRuntimeOverrideConfigNote:
+    "Set in LingerX runtime config. Host Orca or default agy CLI accounts below may differ from the account LingerX actually uses.",
+  antigravityRuntimeActiveMismatch:
+    "LingerX last detected active Antigravity account {email}, which differs from the host account highlighted below.",
   antigravityActiveBadge: "Active",
   antigravitySignedInBadge: "Signed in",
   antigravityCurrentLabel: "Current agy CLI login",

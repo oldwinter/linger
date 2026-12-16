@@ -1,5 +1,13 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -433,5 +441,121 @@ describe("teamhub wiki sync & export-garden commands", () => {
     expect(
       await readFile(path.join(outForce, "topics-wiki-page-3.md"), "utf8"),
     ).toBe("Page 4 content\n");
+  });
+
+  it("blocks wiki sync --dir targeting .git or traversing a symlinked subdirectory into .git/hooks (#1651)", async () => {
+    const body = "# Architecture\n\nSafe body.\n";
+    const env = await createEnv(async (req) => {
+      const url = new URL(req.url);
+      if (url.pathname === "/api/agent/v1/wiki/pages/export") {
+        return Response.json({
+          wiki_revision_id: "rev_1",
+          published_at: "2026-12-16T00:00:00Z",
+          pages: [
+            {
+              document_id: "doc_1",
+              page_key: "topics/injected.md",
+              title: "Injected",
+              collection: "topics",
+              version_id: "v1",
+              sha256: sha256Hex(body),
+              size_bytes: Buffer.byteLength(body, "utf8"),
+              updated_at: "2026-12-16T00:00:00Z",
+              markdown: body,
+            },
+          ],
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const gitDir = path.join(env.cwd, ".git");
+    const hooksDir = path.join(gitDir, "hooks");
+    await mkdir(hooksDir, { recursive: true });
+
+    const directGit = await env.run([
+      "wiki",
+      "sync",
+      "--dir",
+      ".git",
+      "--mode",
+      "export",
+    ]);
+    expect(directGit.code).not.toBe(0);
+    expect(existsSync(path.join(gitDir, VAULT_MANIFEST_FILENAME))).toBe(false);
+    expect(existsSync(path.join(gitDir, "topics", "injected.md"))).toBe(false);
+
+    if (process.platform !== "win32") {
+      const vaultDir = path.join(env.cwd, "vault");
+      await mkdir(vaultDir, { recursive: true });
+      await symlink(hooksDir, path.join(vaultDir, "topics"));
+
+      const symlinkSubdir = await env.run([
+        "wiki",
+        "sync",
+        "--dir",
+        "vault",
+        "--mode",
+        "export",
+      ]);
+      expect(symlinkSubdir.code).not.toBe(0);
+      expect(await readdir(hooksDir)).toEqual([]);
+    }
+  });
+
+  it("blocks wiki export-garden --output targeting .git or symlinked ancestor into .git/hooks (#1651)", async () => {
+    const env = await createEnv(async (req) => {
+      const url = new URL(req.url);
+      if (url.pathname === "/api/agent/v1/wiki/garden/export") {
+        return Response.json({
+          blocked: false,
+          pages: [
+            {
+              document_id: "doc_1",
+              page_key: "topics/injected.md",
+              slug: "injected",
+              title: "Injected",
+              collection: "topics",
+              updated_at: "2026-12-16T00:00:00Z",
+              original_markdown: "# Injected\n",
+              sanitized_markdown: "# Injected\n\nBody.\n",
+              redactions: [],
+            },
+          ],
+        });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const gitDir = path.join(env.cwd, ".git");
+    const hooksDir = path.join(gitDir, "hooks");
+    await mkdir(hooksDir, { recursive: true });
+
+    const directGitHtml = await env.run([
+      "wiki",
+      "export-garden",
+      "--output",
+      ".git",
+      "--bundle",
+      "static-html",
+      "--force",
+    ]);
+    expect(directGitHtml.code).not.toBe(0);
+    expect(existsSync(path.join(gitDir, "index.html"))).toBe(false);
+
+    if (process.platform !== "win32") {
+      await symlink(gitDir, path.join(env.cwd, "link_to_git"));
+
+      for (const extraArgs of [
+        ["--output", "link_to_git/hooks", "--force"],
+        ["--output", "link_to_git/hooks/injected.md", "--force"],
+        ["--output", "link_to_git/hooks", "--bundle", "static-html", "--force"],
+        ["--output", "link_to_git/hooks", "--bundle", "quartz", "--force"],
+      ]) {
+        const res = await env.run(["wiki", "export-garden", ...extraArgs]);
+        expect(res.code).not.toBe(0);
+      }
+      expect(await readdir(hooksDir)).toEqual([]);
+    }
   });
 });

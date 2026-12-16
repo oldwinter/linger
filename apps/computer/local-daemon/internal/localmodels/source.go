@@ -1180,62 +1180,76 @@ func (m *ModelSource) ManagedPiDirFor(piModel string) string {
 // under response_format ("supported_streaming") qualify, so buffered servers
 // do not stall streaming voice turns until EOS.
 func (m *ModelSource) SupportsByokNativeJSONSchema(piModel string, streaming bool) bool {
-	if m == nil || m.stateDir == "" {
+	creds := m.byokChatCredentials(piModel)
+	if creds == nil {
 		return false
+	}
+	if creds.NativeJSONSchema == piNativeJSONSchemaSupportedStreaming {
+		return true
+	}
+	return !streaming && (creds.NativeJSONSchema == piNativeJSONSchemaSupportedBuffered ||
+		creds.NativeJSONSchema == piNativeJSONSchemaLegacySupported)
+}
+
+// SupportsByokReasoningBudget reports whether the selected private model
+// accepted a bounded reasoning prelude while streaming a structured response.
+func (m *ModelSource) SupportsByokReasoningBudget(piModel string) bool {
+	creds := m.byokChatCredentials(piModel)
+	return creds != nil && creds.ReasoningBudgetSupported
+}
+
+// ByokEngineForModel returns the detected engine for the saved BYOK model.
+// An empty selector uses the configured default.
+func (m *ModelSource) ByokEngineForModel(piModel string) string {
+	if creds := m.byokCredentialsForModel(piModel); creds != nil {
+		return creds.Engine
+	}
+	return ""
+}
+
+func (m *ModelSource) byokChatCredentials(piModel string) *ByokCredentials {
+	creds := m.byokCredentialsForModel(piModel)
+	if creds == nil || creds.Protocol != "openai-chat" {
+		return nil
+	}
+	return creds
+}
+
+func (m *ModelSource) byokCredentialsForModel(piModel string) *ByokCredentials {
+	if m == nil || m.stateDir == "" {
+		return nil
 	}
 	trimmed := strings.TrimSpace(piModel)
 	if trimmed != "" && !IsByokRuntimeModel(trimmed) {
-		return false
+		return nil
 	}
 	creds, err := LoadByokCredentials(m.stateDir)
 	if err != nil || creds == nil {
-		return false
-	}
-	if creds.Protocol != "openai-chat" {
-		return false
-	}
-	if streaming {
-		if creds.NativeJSONSchema != piNativeJSONSchemaSupportedStreaming {
-			return false
-		}
-	} else {
-		if creds.NativeJSONSchema != piNativeJSONSchemaSupportedStreaming &&
-			creds.NativeJSONSchema != piNativeJSONSchemaSupportedBuffered &&
-			creds.NativeJSONSchema != piNativeJSONSchemaLegacySupported {
-			return false
-		}
-	}
-	if trimmed == "" || trimmed == byokPiProviderID || strings.HasSuffix(trimmed, "/"+byokPiProviderID) {
-		return true
-	}
-	return trimmed == byokPiProviderID+"/"+creds.ModelID
-}
-
-func (m *ModelSource) byokThinkingControl(piModel string) string {
-	if m == nil || m.stateDir == "" {
-		return ""
-	}
-	trimmed := strings.TrimSpace(piModel)
-	if trimmed != "" && !IsByokRuntimeModel(trimmed) {
-		return ""
-	}
-	creds, err := LoadByokCredentials(m.stateDir)
-	if err != nil || creds == nil || creds.Protocol != "openai-chat" {
-		return ""
+		return nil
 	}
 	if trimmed != "" && trimmed != byokPiProviderID && !strings.HasSuffix(trimmed, "/"+byokPiProviderID) && trimmed != byokPiProviderID+"/"+creds.ModelID {
-		return ""
+		return nil
 	}
-	return normalizePiThinkingControl(creds.ThinkingControl)
+	return creds
 }
 
-// SupportsByokReasoningEffortControl reports whether the saved BYOK credentials
-// for piModel (or the active BYOK model when piModel is empty) target an
-// openai-chat endpoint verified to support graduated top-level reasoning_effort
-// levels ("none", "low", "medium", "high") rather than binary chat-template
-// toggles or untyped endpoints.
-func (m *ModelSource) SupportsByokReasoningEffortControl(piModel string) bool {
-	return m.byokThinkingControl(piModel) == piThinkingControlReasoningEffortNone
+// SupportsByokReasoningEffortControl reports whether streaming calls may
+// request low effort on an endpoint with graduated reasoning control.
+func (m *ModelSource) SupportsByokReasoningEffortControl(piModel string, nativeStructured bool) bool {
+	creds := m.byokChatCredentials(piModel)
+	if creds == nil {
+		return false
+	}
+	thinking := creds.schemaThinking()
+	if !thinking.budget || (nativeStructured && thinking.verifyLow && !creds.StreamingLowSupported) {
+		return false
+	}
+	if creds.ThinkingControl == piThinkingControlReasoningEffortNone {
+		return true
+	}
+	// A public model listing alone must not opt callers into extra reasoning.
+	_, private, err := ValidateByokURL(creds.BaseURL)
+	return err == nil && private
 }
 
 // SupportsByokThinkingDisable reports whether the saved BYOK credentials for
@@ -1243,7 +1257,11 @@ func (m *ModelSource) SupportsByokReasoningEffortControl(piModel string) bool {
 // llama.cpp-compatible openai-chat endpoint whose thinking mode can be disabled
 // explicitly via reasoning_effort="none" or Qwen chat-template kwargs.
 func (m *ModelSource) SupportsByokThinkingDisable(piModel string) bool {
-	switch m.byokThinkingControl(piModel) {
+	creds := m.byokChatCredentials(piModel)
+	if creds == nil || !byokAllowsEffort(creds.SupportedEfforts, "none") {
+		return false
+	}
+	switch creds.ThinkingControl {
 	case piThinkingControlReasoningEffortNone, piThinkingControlQwenChatTemplate:
 		return true
 	default:
@@ -1553,6 +1571,15 @@ func (m *ModelSource) applyByokLocked(ctx context.Context, input *wire.ByokConfi
 			Code:      "MODEL_SOURCE_TIMEOUT",
 			Message:   "The model source request timed out before saving BYOK.",
 			Retryable: true,
+		}
+	}
+	// A timeout during the optional budget check should not erase a working
+	// stream when saving the same endpoint. Leave the probe pending.
+	if endpoint.Private && creds.Protocol == "openai-chat" && creds.NativeJSONSchema == "" {
+		previous, _ := LoadByokCredentials(m.stateDir)
+		if endpoint.matches(previous) && previous.NativeJSONSchema == piNativeJSONSchemaSupportedStreaming &&
+			previous.schemaThinking() == creds.schemaThinking() {
+			creds.NativeJSONSchema = previous.NativeJSONSchema
 		}
 	}
 	return m.withSettingsSyncWriteLocked(func() (wire.ModelSourceStatus, error) {
@@ -1930,6 +1957,9 @@ func agentRuntimeModel(mode, runtime, target string, catalog []RuntimeModelOptio
 		index = max(0, slices.IndexFunc(candidates, func(model RuntimeModelOption) bool { return model.IsDefault }))
 	}
 	model := candidates[index]
+	if mode == "byok" && isByokRuntimeModel(model.ID) && strings.TrimSpace(model.DefaultReasoningEffort) == "" {
+		model.DefaultReasoningEffort = "none"
+	}
 	return model.ID, ResolveLocalDefaultEffort(model.AllowedReasoningEffort, model.DefaultReasoningEffort)
 }
 

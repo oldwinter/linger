@@ -1,3 +1,4 @@
+import { cloudLiveSelection } from "@/features/rooms/voice-control/voice-control-storage";
 import type {
   TeamHubVoiceMediaPolicy,
   TeamHubVoiceSpeechProvider,
@@ -8,20 +9,25 @@ export interface VoiceModeModes {
   dictation: boolean;
   live: boolean;
   /** Selected live backend engine when `live` is enabled; omitted uses xAI. */
-  liveEngine?: "xai" | "cascaded";
+  liveEngine?: "xai" | "openai" | "cascaded";
 }
 
-/** The Voice Mode kinds a policy offers: dictation, or live (xAI or cascaded). */
+/** Local speech takes precedence over both cloud Live engines. */
 export function voiceModes(
   policy: TeamHubVoiceMediaPolicy | undefined,
   savedSpeechProvider?: TeamHubVoiceSpeechProvider,
+  preferred: "xai" | "openai" = "xai",
 ): VoiceModeModes {
   const dictation = policy?.voice_media_supported === true;
   const speechProvider = policy?.speech_provider ?? savedSpeechProvider;
   const localSource =
     speechProvider === "local" || policy?.active_speech_provider === "local";
-  const xaiLive = !localSource && policy?.live_supported === true;
-  if (xaiLive) {
+  if (!localSource && policy?.live_supported === true) {
+    const { canChoose, selected } = cloudLiveSelection(policy, preferred);
+    if (selected && (canChoose || selected === "openai")) {
+      return { dictation, live: true, liveEngine: selected };
+    }
+    // Older TeamHub releases advertise only a boolean. Keep their default.
     return { dictation, live: true };
   }
   if (policy?.cascaded_live_supported === true) {

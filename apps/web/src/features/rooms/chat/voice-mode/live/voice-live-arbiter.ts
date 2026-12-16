@@ -4,6 +4,9 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { VoiceCommandContext } from "../commands/voice-command";
 import type { VoiceModeTurnSend } from "../voice-mode-session";
+import { translate } from "@/i18n/language";
+import { spokenSeparator } from "../spoken-text";
+import { voiceSessionMessages as m } from "../voice-session.messages";
 import {
   pageReady,
   readPageTargets,
@@ -21,6 +24,8 @@ export interface VoiceLiveLine {
   id: string;
   speaker: "you" | "live";
   text: string;
+  /** The saved Room message for this caller turn, once the outbox commits it. */
+  messageId?: string;
   /** Still being said. */
   pending?: boolean;
 }
@@ -304,7 +309,7 @@ export function createVoiceLiveArbiter(options: {
 
   return {
     /** Shows a turn as soon as it is heard; returns its one-time save. */
-    prepareTurn(turnId: string, text: string) {
+    prepareTurn(turnId: string, text: string, continuationOf?: string | null) {
       const previousId = latestTurnId;
       const previous =
         previousId && previousId !== turnId ? turns.get(previousId) : undefined;
@@ -312,9 +317,15 @@ export function createVoiceLiveArbiter(options: {
         previous &&
         !previous.posted &&
         previous.text !== undefined &&
-        (continuesTurn(previous.text, text) ||
-          (!previous.shown && repeatsUnansweredTurn(previous.text, text)))
+        (continuationOf === undefined
+          ? continuesTurn(previous.text, text) ||
+            (!previous.shown && repeatsUnansweredTurn(previous.text, text))
+          : continuationOf === previousId && !previous.shown)
       ) {
+        // Older providers send a cumulative transcript. Cascaded turns name
+        // their parent and carry only the words spoken since that turn.
+        if (continuationOf)
+          text = previous.text + spokenSeparator(previous.text, text) + text;
         previous.continued = true;
         previous.settle();
         // Replace the un-replied bubble in the voice window too so merged
@@ -340,7 +351,10 @@ export function createVoiceLiveArbiter(options: {
       turn.text = text;
       syncThinking();
       const heardBy = options.active() ? options.voiceSessionId() : undefined;
-      const sendHeardTurn = (onQueued?: () => void) =>
+      const sendHeardTurn = (
+        onQueued?: () => void,
+        onCommitted?: (messageId: string) => void,
+      ) =>
         track(
           (async () => {
             // Saved once the whole reply ended, so TeamHub already knows
@@ -370,6 +384,13 @@ export function createVoiceLiveArbiter(options: {
                 ? { voice_session_id: heardBy, turn_id: turnId }
                 : undefined,
               onQueued,
+              (messageId) => {
+                const line = transcript.find(
+                  (item) => item.id === turnId && item.speaker === "you",
+                );
+                if (line) writeLine({ ...line, messageId });
+                onCommitted?.(messageId);
+              },
             );
           })(),
         );
@@ -377,6 +398,7 @@ export function createVoiceLiveArbiter(options: {
       // turn has already superseded it.
       return Object.assign(sendHeardTurn, {
         keepsText: true,
+        heardText: text,
         isContinued: () => Boolean(turn.continued),
       });
     },
@@ -457,6 +479,18 @@ export function createVoiceLiveArbiter(options: {
       if (event.type === "reply_done") {
         turn.settle();
         if (!turn.interrupted && event.text) turn.reply = event.text;
+        if (
+          !turn.interrupted &&
+          (event.code === "timeout_before_tool" ||
+            event.code === "timeout_after_tool")
+        ) {
+          const notice = translate(
+            event.code === "timeout_after_tool"
+              ? m.liveTimeoutAfterTool
+              : m.liveTimeoutBeforeTool,
+          );
+          turn.reply = [event.text, notice].filter(Boolean).join(" ");
+        }
         showReply(event.turn_id, turn, false);
         return;
       }

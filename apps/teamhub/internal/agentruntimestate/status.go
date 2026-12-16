@@ -48,7 +48,13 @@ func (s *Service) OpenRuntimeStatus(ctx context.Context, input OpenStatusInput) 
 			return OpenStatusResult{}, err
 		}
 		provenance, err := runtimeStatusProvenance(inputs)
-		if err != nil || (input.InitialSourceIDs != nil && !sameStringSet(input.InitialSourceIDs, provenance.SourceInboxIDs)) {
+		if err != nil {
+			return OpenStatusResult{}, ErrConflict
+		}
+		// Reject clearly mismatched source sets before locking, while deferring
+		// the attempt_count > 1 rolling-deploy check until GetAgentLocalRun
+		// runs after lockInboxContext (preserving lock order).
+		if !openRuntimeStatusInitialSourcesCandidate(input.InitialSourceIDs, inputs, provenance) {
 			return OpenStatusResult{}, ErrConflict
 		}
 		contextRow, authority, err := lockInboxContext(ctx, queries, input.ContextKey, provenance.SourceInboxIDs, false)
@@ -63,6 +69,9 @@ func (s *Service) OpenRuntimeStatus(ctx context.Context, input OpenStatusInput) 
 		}
 		if err != nil {
 			return OpenStatusResult{}, err
+		}
+		if !openRuntimeStatusInitialSourcesMatch(input.InitialSourceIDs, inputs, provenance, run.AttemptCount) {
+			return OpenStatusResult{}, ErrConflict
 		}
 		if run.Status == "running" {
 			if run.Epoch.String != input.Epoch {
@@ -203,6 +212,7 @@ func (s *Service) OfferRuntimePresentationEvents(ctx context.Context, input Offe
 	}
 	var last int64
 	appended := false
+	notifyTaskOrigins := false
 	for index, event := range events {
 		commandID := input.Events[index].CommandID
 		if log.taskRun() {
@@ -240,10 +250,13 @@ func (s *Service) OfferRuntimePresentationEvents(ctx context.Context, input Offe
 				return OfferPresentationEventResult{}, err
 			}
 		}
+		if event.EventType == "status.changed" || event.EventType == "activity.started" || event.EventType == "activity.finished" || event.EventType == "plan.updated" {
+			notifyTaskOrigins = true
+		}
 		last, appended = inserted.EventOrdinal, true
 	}
 	if appended {
-		if err := log.publish(ctx, queries); err != nil {
+		if err := log.publishWithTaskOrigins(ctx, queries, notifyTaskOrigins); err != nil {
 			return OfferPresentationEventResult{}, err
 		}
 	}
@@ -258,10 +271,15 @@ type statusProvenance struct {
 }
 
 func runtimeStatusProvenance(rows []store.ListAgentLocalRunInputsRow) (statusProvenance, error) {
+	return runtimeStatusProvenanceRows(rows, false)
+}
+
+func runtimeStatusProvenanceRows(rows []store.ListAgentLocalRunInputsRow, includeAppliedSteers bool) (statusProvenance, error) {
 	result := statusProvenance{}
 	sources := map[string]struct{}{}
 	for _, row := range rows {
-		if row.RunRelation != "initial" {
+		if row.RunRelation != "initial" &&
+			!(includeAppliedSteers && row.RunRelation == "steer" && row.SteerOutcome.Valid && row.SteerOutcome.String == "applied") {
 			continue
 		}
 		var payload struct {
@@ -281,6 +299,40 @@ func runtimeStatusProvenance(rows []store.ListAgentLocalRunInputsRow) (statusPro
 		}
 	}
 	return result, nil
+}
+
+func openRuntimeStatusInitialSourcesCandidate(
+	requested []string,
+	rows []store.ListAgentLocalRunInputsRow,
+	initialProvenance statusProvenance,
+) bool {
+	if requested == nil || sameStringSet(requested, initialProvenance.SourceInboxIDs) {
+		return true
+	}
+	claimedProvenance, err := runtimeStatusProvenanceRows(rows, true)
+	if err != nil {
+		return false
+	}
+	return sameStringSet(requested, claimedProvenance.SourceInboxIDs)
+}
+
+func openRuntimeStatusInitialSourcesMatch(
+	requested []string,
+	rows []store.ListAgentLocalRunInputsRow,
+	initialProvenance statusProvenance,
+	attemptCount int32,
+) bool {
+	if requested == nil || sameStringSet(requested, initialProvenance.SourceInboxIDs) {
+		return true
+	}
+	if attemptCount <= 1 {
+		return false
+	}
+	// TeamHub-first rolling deploy compatibility: older Agent Services send
+	// sourceInboxIds from every claimed input, which on retried fresh-session
+	// claims includes confirmed applied steers. Accept that set on retries while
+	// still resolving and locking status against initial provenance only.
+	return openRuntimeStatusInitialSourcesCandidate(requested, rows, initialProvenance)
 }
 
 // resolveRuntimeStatusRoom returns the Room that shows a Run's status and the
@@ -463,18 +515,27 @@ type planStep struct {
 	Status  string `json:"status"`
 }
 
+type activityProgress struct {
+	Done    *int64 `json:"done,omitempty"`
+	Total   *int64 `json:"total,omitempty"`
+	Cached  *int64 `json:"cached,omitempty"`
+	Percent *int   `json:"percent,omitempty"`
+}
+
 type activityStartedEvent struct {
 	Type       string                 `json:"type"`
 	ActivityID string                 `json:"activity_id"`
 	Kind       string                 `json:"kind"`
 	Title      string                 `json:"title"`
 	Content    []activityContentBlock `json:"content,omitempty"`
+	Progress   *activityProgress      `json:"progress,omitempty"`
 }
 
 type activityUpdatedEvent struct {
-	Type       string `json:"type"`
-	ActivityID string `json:"activity_id"`
-	Detail     string `json:"detail"`
+	Type       string            `json:"type"`
+	ActivityID string            `json:"activity_id"`
+	Detail     string            `json:"detail"`
+	Progress   *activityProgress `json:"progress,omitempty"`
 }
 
 type activityFinishedEvent struct {
@@ -547,7 +608,7 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 		var event workingStatusEvent
 		if strictJSON(raw, &event) != nil || event.Type != "status.changed" ||
 			event.Status != "queued" && event.Status != "working" && event.Status != "thinking" && event.Status != "waiting_background" ||
-			event.Stage != nil && (event.Status != "queued" || *event.Stage != "loading_local_model") ||
+			event.Stage != nil && (event.Status != "queued" || (*event.Stage != "loading_local_model" && *event.Stage != "yielded")) ||
 			event.QueueAhead != nil && (event.Status != "queued" || *event.QueueAhead < 0) ||
 			event.Title != nil && ((event.Status != "thinking" && event.Status != "queued") || strings.TrimSpace(*event.Title) == "" || len([]rune(*event.Title)) > 50000) {
 			return normalizedPresentationEvent{}, ErrInvalid
@@ -571,7 +632,8 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 		var event activityStartedEvent
 		if strictJSON(raw, &event) != nil || event.Type != "activity.started" ||
 			!activityIDPattern.MatchString(event.ActivityID) || !validActivityKind(event.Kind) ||
-			strings.TrimSpace(event.Title) == "" || len([]rune(event.Title)) > 200 || !validActivityContent(event.Content) {
+			strings.TrimSpace(event.Title) == "" || len([]rune(event.Title)) > 200 || !validActivityContent(event.Content) ||
+			!validActivityProgress(event.Progress) {
 			return normalizedPresentationEvent{}, ErrInvalid
 		}
 		normalized, err := normalizedEvent(event.Type, event)
@@ -580,7 +642,8 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 	case "activity.updated":
 		var event activityUpdatedEvent
 		if strictJSON(raw, &event) != nil || event.Type != "activity.updated" ||
-			!activityIDPattern.MatchString(event.ActivityID) || strings.TrimSpace(event.Detail) == "" || len([]rune(event.Detail)) > 200 {
+			!activityIDPattern.MatchString(event.ActivityID) || strings.TrimSpace(event.Detail) == "" || len([]rune(event.Detail)) > 200 ||
+			!validActivityProgress(event.Progress) {
 			return normalizedPresentationEvent{}, ErrInvalid
 		}
 		normalized, err := normalizedEvent(event.Type, event)
@@ -695,6 +758,25 @@ func validActivityContent(blocks []activityContentBlock) bool {
 			block.Label != nil && (strings.TrimSpace(*block.Label) == "" || len([]rune(*block.Label)) > 80) {
 			return false
 		}
+	}
+	return true
+}
+
+func validActivityProgress(progress *activityProgress) bool {
+	if progress == nil {
+		return true
+	}
+	if progress.Done != nil && *progress.Done < 0 {
+		return false
+	}
+	if progress.Total != nil && *progress.Total < 0 {
+		return false
+	}
+	if progress.Cached != nil && *progress.Cached < 0 {
+		return false
+	}
+	if progress.Percent != nil && (*progress.Percent < 0 || *progress.Percent > 100) {
+		return false
 	}
 	return true
 }

@@ -491,6 +491,47 @@ describe("Room Message timeline cards", () => {
     }
   });
 
+  it("leaves an earlier Live caption in order as subsequent messages are queued and saved", () => {
+    const question = ordinaryHumanMessage();
+    const answer = ordinaryAgentMessage();
+    const caption = {
+      actor: answer.author,
+      id: "early:reply",
+      text: "Early interrupted words",
+      pending: false,
+    };
+    const view = renderTimeline([], {
+      pendingMessages: [
+        {
+          attachments: [],
+          body: question.raw_message,
+          clientId: "queued",
+          contextMessages: [],
+          createdAt: Date.now(),
+          mentions: [],
+          status: "sending",
+        },
+      ],
+      voiceLiveReplies: [{ ...caption, beforeMessageId: "queued" }],
+    });
+    const rows = () => screen.getAllByRole("article");
+    expect(rows()[0]).toHaveTextContent(caption.text);
+    expect(rows()[1]).toHaveTextContent(question.raw_message);
+    const saved = {
+      voiceLiveReplies: [{ ...caption, beforeMessageId: question.id }],
+    };
+    view.rerender(timelineElement([question, answer], saved));
+    expect(rows()).toHaveLength(3);
+    expect(rows()[0]).toHaveTextContent(caption.text);
+    expect(rows()[1]).toHaveTextContent(question.raw_message);
+    expect(rows()[2]).toHaveTextContent(answer.raw_message);
+    view.rerender(
+      timelineElement([question, answer, { ...question, id: "newest" }], saved),
+    );
+    expect(rows()[0]).toHaveTextContent(caption.text);
+    expect(rows().at(-1)).toHaveTextContent(question.raw_message);
+  });
+
   it("reuses unchanged history during outgoing updates but renders edits and current actions", () => {
     const renderMarkdown = vi.spyOn(markdown, "MessageMarkdown");
     const first = ordinaryHumanMessage();
@@ -2226,6 +2267,7 @@ describe("Room Message timeline cards", () => {
     ["compaction", "recovery", "context_compaction", "Compacting context"],
     ["permission", "review", "permission_review", "Reviewing permission"],
     ["response", "response", "awaiting_model", "Waiting for model"],
+    ["prefill", "response", "prefilling_context", "Prefilling your context"],
   ] as const)(
     "labels %s in the Dock with stripped content",
     (id, kind, title, label) => {
@@ -2332,7 +2374,7 @@ describe("Room Message timeline cards", () => {
     },
   );
 
-  it.each(["awaiting_model", "responding"] as const)(
+  it.each(["awaiting_model", "prefilling_context", "responding"] as const)(
     "uses the same notice glyph for the %s phase",
     (title) => {
       const records = [
@@ -2358,6 +2400,170 @@ describe("Room Message timeline cards", () => {
       );
     },
   );
+
+  it("renders Waiting for model -> Prefilling your context (XX%) in place -> Typing without roll jitter or cross-talk", () => {
+    vi.useFakeTimers();
+    try {
+      let records: TeamHubRuntimePresentationEventRecord[] = [
+        runtimeStatusRecord("1", "working"),
+        runtimeActivityStartedRecord(
+          "2",
+          "phase-wait",
+          "response",
+          "awaiting_model",
+        ),
+      ];
+      const renderDock = (
+        statuses = [runStatus()],
+        eventsByRun: Record<
+          string,
+          readonly TeamHubRuntimePresentationEventRecord[]
+        > = { "run-status-1": records },
+      ) => (
+        <MemoryRouter>
+          <AgentStreamingStatusDock
+            runStatuses={statuses}
+            runtimePresentationEventsByRunStatusId={eventsByRun}
+          />
+        </MemoryRouter>
+      );
+
+      const view = render(renderDock());
+      expect(shownStatus()).toBe("Codex: Waiting for model");
+
+      // Enter prefilling_context with initial 25% progress.
+      records = [
+        ...records,
+        runtimeActivityFinishedRecord("3", "phase-wait", "succeeded"),
+        runtimeActivityStartedRecord(
+          "4",
+          "phase-prefill",
+          "response",
+          "prefilling_context",
+          "segment-1",
+          undefined,
+          { done: 2500, total: 10000, cached: 500, percent: 25 },
+        ),
+      ];
+      view.rerender(renderDock());
+      expect(shownStatus()).toBe("Codex: Prefilling your context (25%)");
+      const dock = screen.getByTestId("agent-streaming-status-dock");
+      expect(dock.querySelector(".tabular-nums")).toHaveTextContent(
+        "Prefilling your context (25%)",
+      );
+
+      // Advance past the initial roll window, then push a percentage update.
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      records = [
+        ...records,
+        runtimeActivityUpdatedRecord(
+          "5",
+          "phase-prefill",
+          "Working",
+          "segment-1",
+          { done: 6800, total: 10000, cached: 500, percent: 68 },
+        ),
+      ];
+      view.rerender(renderDock());
+      expect(shownStatus()).toBe("Codex: Prefilling your context (68%)");
+      // In-place update must NOT mount a roll-out layer for the previous percentage.
+      expect(dock.querySelector(".town-status-roll-out")).toBeNull();
+
+      // First output token closes prefilling_context and transitions to Typing immediately.
+      records = [
+        ...records,
+        runtimeActivityFinishedRecord("6", "phase-prefill", "succeeded"),
+        runtimeActivityStartedRecord(
+          "7",
+          "phase-resp",
+          "response",
+          "responding",
+        ),
+      ];
+      view.rerender(renderDock());
+      expect(shownStatus()).toBe("Codex: Typing");
+      expect(
+        dock.querySelector(".town-status-roll-out")?.textContent,
+      ).toContain("Prefilling your context (68%)");
+
+      // Long prefill finishing directly into Thinking also transitions immediately without stalling.
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      records = [
+        ...records,
+        runtimeActivityFinishedRecord("8", "phase-resp", "succeeded"),
+        runtimeActivityStartedRecord(
+          "9",
+          "phase-prefill-2",
+          "response",
+          "prefilling_context",
+          "segment-1",
+          undefined,
+          { done: 3000, total: 10000, percent: 30 },
+        ),
+      ];
+      view.rerender(renderDock());
+      expect(shownStatus()).toBe("Codex: Prefilling your context (30%)");
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      records = [
+        ...records,
+        runtimeActivityFinishedRecord("10", "phase-prefill-2", "succeeded"),
+        runtimeStatusRecord("11", "thinking"),
+      ];
+      view.rerender(renderDock());
+      expect(shownStatus()).toBe("Codex: Thinking");
+      expect(
+        dock.querySelector(".town-status-roll-out")?.textContent,
+      ).toContain("Prefilling your context (30%)");
+
+      // Concurrent dual Agents keep independent queued vs prefilling states with zero cross-talk.
+      const agentA = runStatus({
+        id: "run-a",
+        agent: { display_name: "Alpha", id: "agent-a", kind: "agent" },
+      });
+      const agentB = runStatus({
+        id: "run-b",
+        agent: { display_name: "Beta", id: "agent-b", kind: "agent" },
+      });
+      const dualEvents = {
+        "run-a": [
+          runtimeStatusRecord("1", "working"),
+          runtimeActivityStartedRecord(
+            "2",
+            "phase-a",
+            "response",
+            "prefilling_context",
+            "segment-1",
+            undefined,
+            { done: 4500, total: 10000, percent: 45 },
+          ),
+        ],
+        "run-b": [
+          runtimeStatusRecord("1", "working"),
+          runtimeActivityStartedRecord(
+            "2",
+            "phase-b",
+            "response",
+            "awaiting_model",
+          ),
+        ],
+      };
+      view.unmount();
+      render(renderDock([agentA, agentB], dualEvents));
+      expect(shownStatus()).toBe("Alpha: Prefilling your context (45%)");
+      act(() => {
+        vi.advanceTimersByTime(2100);
+      });
+      expect(shownStatus()).toBe("Beta: Waiting for model");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("prefers a live input wait over typing and lets a new tool displace a queue notice", () => {
     const records = [
@@ -5035,6 +5241,10 @@ function openMessageActions() {
 function renderTimeline(
   message: TeamHubMessage | TeamHubMessage[],
   interactions: {
+    pendingMessages?: ComponentProps<typeof MessageTimeline>["pendingMessages"];
+    voiceLiveReplies?: ComponentProps<
+      typeof MessageTimeline
+    >["voiceLiveReplies"];
     directPeerId?: string;
     documentMetadata?: ComponentProps<
       typeof MessageTimeline
@@ -5113,7 +5323,7 @@ function timelineElement(
           onOpenThread={vi.fn()}
           {...interactions}
           onRetry={vi.fn()}
-          pendingMessages={[]}
+          pendingMessages={interactions.pendingMessages ?? []}
           presentations={interactions.presentations ?? {}}
           tenantId="tenant-1"
         />
@@ -5226,11 +5436,18 @@ function runtimeActivityStartedRecord(
       { type: "activity.started" }
     >["content"]
   >,
+  progress?: NonNullable<
+    Extract<
+      TeamHubRuntimePresentationEventRecord["event"],
+      { type: "activity.started" }
+    >["progress"]
+  >,
 ): TeamHubRuntimePresentationEventRecord {
   return {
     event: {
       activity_id: activityId,
       ...(content === undefined ? {} : { content }),
+      ...(progress === undefined ? {} : { progress }),
       kind,
       title,
       type: "activity.started",
@@ -5245,11 +5462,18 @@ function runtimeActivityUpdatedRecord(
   activityId: string,
   detail: string,
   segmentId = "segment-1",
+  progress?: NonNullable<
+    Extract<
+      TeamHubRuntimePresentationEventRecord["event"],
+      { type: "activity.updated" }
+    >["progress"]
+  >,
 ): TeamHubRuntimePresentationEventRecord {
   return {
     event: {
       activity_id: activityId,
       detail,
+      ...(progress === undefined ? {} : { progress }),
       type: "activity.updated",
     },
     event_ordinal: eventOrdinal,
@@ -5471,6 +5695,39 @@ describe("Runtime timeline projection reuse", () => {
       phase: true,
       transient: "fallback",
       text: "Loading local model…",
+      tone: "live",
+    });
+  });
+
+  it("preserves Queued label for yielded stage on background Meta Runs instead of visibility override", () => {
+    const status = runStatus({
+      id: "run-yielded-bg",
+      visibility_kind: "background_routine",
+      queue_ahead: 0,
+    });
+    const yieldedEvent: TeamHubRuntimePresentationEventRecord = {
+      event: {
+        stage: "yielded",
+        status: "queued",
+        queue_ahead: 1,
+        type: "status.changed",
+      },
+      event_ordinal: "1",
+      segment_id: "segment-1",
+    };
+    const [view] = buildRuntimeTimelineViews({
+      cache: new Map(),
+      runStatuses: [status],
+      runtimePresentationEventsByRunStatusId: {
+        "run-yielded-bg": [yieldedEvent],
+      },
+      t: translate,
+    });
+    expect(view?.line).toEqual({
+      indicator: "clock",
+      phase: true,
+      transient: "fallback",
+      text: "Queued · 1 ahead",
       tone: "live",
     });
   });

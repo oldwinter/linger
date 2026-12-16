@@ -27,6 +27,7 @@ afterEach(() => {
 });
 
 function fixture(page?: VoicePageSource, isActive: () => boolean = () => true) {
+  let commit: ((messageId: string) => void) | undefined;
   const sent: TeamHubVoiceLiveClientEvent[] = [];
   const posts: Array<{ text: string; eventId: string; marker?: unknown }> = [];
   const exits: number[] = [];
@@ -40,7 +41,8 @@ function fixture(page?: VoicePageSource, isActive: () => boolean = () => true) {
       roomId: "agent-room",
       exitVoiceMode: () => exits.push(1),
     } as unknown as VoiceCommandContext,
-    prepare: (text, eventId) => async (marker) => {
+    prepare: (text, eventId) => async (marker, _onQueued, onCommitted) => {
+      commit = onCommitted;
       posts.push({ text, eventId, ...(marker ? { marker } : {}) });
     },
     onTranscript: (lines) => {
@@ -54,6 +56,7 @@ function fixture(page?: VoicePageSource, isActive: () => boolean = () => true) {
   });
   return {
     arbiter,
+    commit: (id: string) => commit?.(id),
     posts,
     sent,
     exits,
@@ -70,6 +73,88 @@ function fixture(page?: VoicePageSource, isActive: () => boolean = () => true) {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("voice live arbiter", () => {
+  it("links a delayed commit to the original transcript line without moving it", async () => {
+    const f = fixture();
+    const onCommitted = vi.fn();
+    const sent = f.arbiter.prepareTurn(
+      "first",
+      "Hello",
+      null,
+    )(undefined, onCommitted);
+    f.arbiter.receive({ type: "reply_done", turn_id: "first", text: "Hi." });
+    await sent;
+    f.arbiter.prepareTurn("second", "More", null);
+    f.commit("saved-first");
+    expect(f.transcript().map((line) => line.id)).toEqual([
+      "first",
+      "first:reply",
+      "second",
+    ]);
+    expect(f.transcript()[0]).toMatchObject({
+      messageId: "saved-first",
+      text: "Hello",
+    });
+    expect(onCommitted).toHaveBeenCalledExactlyOnceWith("saved-first");
+  });
+
+  it.each([19_999, 20_001, 24_500])(
+    "saves only unposted words across continued turns at %i ms",
+    async (delay) => {
+      vi.useFakeTimers();
+      const f = fixture();
+      void f.arbiter.prepareTurn("a", "Check", null)();
+      await vi.advanceTimersByTimeAsync(delay);
+      void f.arbiter.prepareTurn("b", "the weather", "a")();
+      void f.arbiter.prepareTurn("c", "tomorrow", "b")();
+      f.arbiter.receive({ type: "reply_done", turn_id: "c", text: "Sunny." });
+      await vi.advanceTimersByTimeAsync(0);
+      const expected =
+        delay < voiceLiveTurnSettleMs
+          ? ["Check the weather tomorrow"]
+          : ["Check", "the weather tomorrow"];
+      expect(f.posts.map((p) => p.text)).toEqual(expected);
+      expect(f.posts.at(-1)?.eventId).toBe("c");
+      expect(f.transcript().map((line) => line.text)).toEqual([
+        ...expected,
+        "Sunny.",
+      ]);
+    },
+  );
+
+  it("joins unspaced continuations without adding a word boundary", async () => {
+    const f = fixture();
+    void f.arbiter.prepareTurn("a", "\u660e", null)();
+    void f.arbiter.prepareTurn("b", "\u5929", "a")();
+    await f.arbiter.settle();
+    expect(f.posts.map((p) => p.text)).toEqual(["\u660e\u5929"]);
+  });
+
+  it("keeps independent cascaded turns with identical words", async () => {
+    const f = fixture();
+    void f.arbiter.prepareTurn("a", "Again", null)();
+    void f.arbiter.prepareTurn("b", "Again", null)();
+    await f.arbiter.settle();
+    expect(f.posts.map((post) => post.eventId)).toEqual(["a", "b"]);
+  });
+
+  it("shows one warning after a tool timeout without losing the spoken prefix", async () => {
+    const f = fixture();
+    const save = f.arbiter.prepareTurn("a", "Set a reminder", null)();
+    const done = {
+      type: "reply_done",
+      turn_id: "a",
+      text: "Checking.",
+      code: "timeout_after_tool",
+    } as const;
+    f.arbiter.receive(done);
+    f.arbiter.receive(done);
+    await save;
+    expect(f.liveTexts()).toEqual([
+      "Checking. My reply timed out. Please check the result before trying again.",
+    ]);
+    expect(f.posts).toHaveLength(1);
+  });
+
   it("saves a turn as the Human's own words once its whole reply ended", async () => {
     const f = fixture();
     const save = f.arbiter.prepareTurn("lt_1", "Research the pricing for me");

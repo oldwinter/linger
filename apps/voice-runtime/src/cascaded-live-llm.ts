@@ -31,6 +31,8 @@ import type { LiveFunctionCall, LiveSetup } from "./live-session.js";
 const MAX_HISTORY_MESSAGES = 40;
 const MAX_PENDING_NOTES = 32;
 const DEFAULT_LLM_WARMUP_JOIN_TIMEOUT_MS = 15_000;
+// The full-history recovery is the retry. It shares the original model deadline.
+const LIVE_MODEL_BUDGET_MS = 25_000;
 const COMPACTION_FAILURE_COOLDOWN_TURNS = 3;
 const COMPACTION_SUCCESS_COOLDOWN_TURNS = 3;
 
@@ -42,7 +44,7 @@ export type { CascadedContextCompactionConfig } from "./cascaded-context-summari
  * seen enough" without ever telling the result the user is waiting for.
  */
 const AFTER_TOOL_RULE =
-  "The user is waiting for the outcome. If another tool can advance the remaining work, return only its tool_calls now, with no spoken words. This includes switching sources and completing the next requested action. Do not repeat a successful action to recover from a later failure. Otherwise tell the user, in their language, the final result itself: the facts these results hold (for news, the two or three items that matter), never only that you found, read or looked at them. If you need the user to choose or confirm, ask that one question. For partial completion, include what is already done.";
+  "The user is waiting for the outcome. If another tool can advance the remaining work, return only its tool_calls now, with no spoken words. This includes switching sources and completing the next requested action. Do not repeat a successful action to recover from a later failure. Otherwise give the final result itself in the requested language: the facts these results hold (for news, the two or three items that matter), never only that you found, read or looked at them. If you need the user to choose or confirm, ask that one question. For partial completion, include what is already done. A speed change only adjusts the rate. For a pending reading, put the passage itself in speech now. Follow the original USER request for the text and its language, even if the conversation is in a different language. Do not translate unless explicitly requested. Never report that it played.";
 
 export interface ConversationMessage {
   readonly role: "user" | "assistant" | "system";
@@ -95,12 +97,18 @@ interface ContextCompactionState {
 }
 
 export interface OpenedLlmTurnStream {
+  readonly deadlineMs: number;
   readonly streamSource: AsyncIterable<CascadedLlmStreamEvent>;
   readonly sentDeltaTurn: boolean;
   readonly sentInputTokens: number;
   readonly consumedNoteUpToId: number;
   readonly consumedSeededDeltaUpToId: number;
 }
+
+export const toolRecognitionTimeout = {
+  code: "cascaded_asr_timeout",
+  detail: "Tool call withheld because speech recognition timed out.",
+} as const;
 
 export interface ConsumeTurnLlmParams {
   readonly prepared: OpenedLlmTurnStream;
@@ -113,13 +121,15 @@ export interface ConsumeTurnLlmParams {
   readonly canStartCompaction?: () => boolean;
   readonly onFirstToken: (atMs: number) => void;
   readonly onSpeechDelta: (text: string) => void;
+  readonly toolHold?: () => Promise<void> | undefined;
+  readonly toolsBlocked?: () => boolean;
   readonly onToolCalls: (
     calls: readonly LiveFunctionCall[],
     plannedSpeech: string,
   ) => void;
   readonly onProviderError: (code: string, detail: string) => void;
   readonly onLlmCompleted: () => void;
-  readonly onFlushSpeech: () => void;
+  readonly onFlushSpeech: (notice?: "timed_out" | "failed") => void;
   readonly onFinally: () => void;
 }
 
@@ -150,10 +160,10 @@ export function formatToolResultSummary(
     .join("\n\n");
 }
 
-export function formatInterruptionNote(heardText: string): string {
-  return heardText
-    ? `SYSTEM: Your previous spoken reply was interrupted by the user; they only heard: "${heardText}" [interrupted]`
-    : "SYSTEM: Your previous spoken reply was interrupted by the user before any audio was heard [interrupted].";
+export function formatInterruptionNote(playbackPrefix: string): string {
+  return playbackPrefix
+    ? `Your previous reply was interrupted. Recorded playback prefix: "${playbackPrefix}" [interrupted]. The exact last word is unknown.`
+    : "Your previous reply was interrupted. No transcript prefix is confirmed. Some audio may have played [interrupted].";
 }
 
 export function truncateSpokenRounds(
@@ -296,10 +306,16 @@ export class CascadedLlmController {
     }
   }
 
-  removeUserHistoryEntry(
+  rollbackUserTurn(
     entry: ConversationMessage | undefined,
     fallbackText: string,
+    failureEntry?: ConversationMessage,
   ): void {
+    // Remove only this turn's notice before looking for a trailing user entry.
+    if (failureEntry) {
+      const index = this.#history.indexOf(failureEntry);
+      if (index >= 0) this.#history.splice(index, 1);
+    }
     const entryIdx = entry ? this.#history.indexOf(entry) : -1;
     if (entryIdx >= 0) {
       this.#history.splice(entryIdx, 1);
@@ -491,8 +507,16 @@ export class CascadedLlmController {
     this.#compaction = undefined;
   }
 
-  resetSession(): void {
+  resetSession(reason = "session_invalidated"): void {
     this.abortWarmup();
+    safeLogInfo(
+      {
+        voice_session_id: this.#sessionId,
+        reason,
+        session_epoch: this.#sessionEpoch + 1,
+      },
+      "voice.live.session_reset",
+    );
     this.#sessionEpoch += 1;
     this.#localTimeRule = this.#resolveLocalTimeRule?.();
     this.#sessionSeeded = false;
@@ -776,9 +800,23 @@ export class CascadedLlmController {
   #openTurnStream(params: {
     readonly buildInput: () => FormattedTurnInput;
     readonly turnId: string;
-    readonly turnKeySuffix: string;
+    readonly recoveryDeadlineMs?: number;
     readonly signal: AbortSignal;
-  }): OpenedLlmTurnStream {
+  }): OpenedLlmTurnStream | undefined {
+    const now = performance.now();
+    const deadlineMs = params.recoveryDeadlineMs ?? now + LIVE_MODEL_BUDGET_MS;
+    const recovering = params.recoveryDeadlineMs !== undefined;
+    // Closing the stale stream can consume the remaining budget. Use the
+    // same clock reading for admission and for the timeout sent to the server.
+    const timeoutMs = Math.floor(deadlineMs - now);
+    if (recovering) {
+      if (timeoutMs < 2_000) return undefined;
+      safeLogInfo(
+        { voiceSessionId: this.#sessionId, turnId: params.turnId },
+        "Voice cascaded live LLM session stale; re-seeding with full history",
+      );
+      this.resetSession();
+    }
     const sentDeltaTurn = this.#sessionSeeded;
     const expectedSessionInstanceId = sentDeltaTurn
       ? this.#sessionInstanceId
@@ -794,7 +832,9 @@ export class CascadedLlmController {
       agentActorId: this.#setup.agentActorId,
       sessionKey: this.#currentSessionKey(),
       ...(expectedSessionInstanceId ? { expectedSessionInstanceId } : {}),
-      turnKey: `${this.#sessionId}:${this.#connectionId}:${params.turnId}${params.turnKeySuffix}`,
+      turnKey: `${this.#sessionId}:${this.#connectionId}:${params.turnId}${recovering ? ":reseed" : ""}`,
+      timeoutMs,
+      ...(recovering ? { allowRetry: false } : {}),
       instructions: this.#instructions,
       input: built.input,
       tools: this.#setup.tools,
@@ -802,6 +842,7 @@ export class CascadedLlmController {
     });
     return {
       streamSource,
+      deadlineMs,
       sentDeltaTurn,
       sentInputTokens: estimateTextTokens(built.input),
       consumedNoteUpToId: built.maxConsumedNoteId,
@@ -827,7 +868,6 @@ export class CascadedLlmController {
     return this.#openTurnStream({
       buildInput: params.buildInput,
       turnId: params.turnId,
-      turnKeySuffix: "",
       signal: params.signal,
     });
   }
@@ -850,6 +890,7 @@ export class CascadedLlmController {
     let emittedAnyOutput = false;
     let emittedToolCalls = false;
     let llmErrored = false;
+    let notice: "timed_out" | "failed" | undefined;
     let suppressedAfterToolChars = 0;
     let emittedOutputTokens = 0;
     const deferredAfterToolDeltas: string[] = [];
@@ -891,6 +932,17 @@ export class CascadedLlmController {
             }
           } else if (ev.type === "tool_calls" && ev.calls.length > 0) {
             if (!params.allowTools) continue;
+            let hold;
+            while ((hold = params.toolHold?.())) await hold;
+            if (params.signal.aborted || !params.isActive()) break;
+            if (params.toolsBlocked?.()) {
+              llmErrored = true;
+              params.onProviderError(
+                toolRecognitionTimeout.code,
+                toolRecognitionTimeout.detail,
+              );
+              break;
+            }
             for (const call of ev.calls) {
               emittedOutputTokens +=
                 estimateTextTokens(call.name) +
@@ -928,20 +980,23 @@ export class CascadedLlmController {
               !retriedAfterStale &&
               !emittedAnyOutput
             ) {
-              retriedAfterStale = true;
               retryStaleSession = true;
-              safeLogInfo(
-                {
-                  voiceSessionId: this.#sessionId,
-                  turnId: params.turnId,
-                },
-                "Voice cascaded live LLM session stale; re-seeding with full history",
-              );
-              this.resetSession();
               break;
             }
             llmErrored = true;
+            if (ev.code === "timed_out") notice = "timed_out";
+            else if (
+              !emittedAnyOutput &&
+              [
+                "failed",
+                "model_call_failed",
+                "invalid_output",
+                "session_stale",
+              ].includes(ev.code)
+            )
+              notice = "failed";
             params.onProviderError(ev.code, ev.message.slice(0, 200));
+            break;
           }
         }
         if (retryStaleSession && !params.signal.aborted && params.isActive()) {
@@ -955,9 +1010,19 @@ export class CascadedLlmController {
           const reopened = this.#openTurnStream({
             buildInput: params.buildInput,
             turnId: params.turnId,
-            turnKeySuffix: ":reseed",
+            recoveryDeadlineMs: params.prepared.deadlineMs,
             signal: params.signal,
           });
+          if (!reopened) {
+            llmErrored = true;
+            notice = "timed_out";
+            params.onProviderError(
+              "timed_out",
+              "No time left for session recovery",
+            );
+            break;
+          }
+          retriedAfterStale = true;
           sentDeltaTurn = reopened.sentDeltaTurn;
           sentInputTokens = reopened.sentInputTokens;
           consumedNoteUpToId = reopened.consumedNoteUpToId;
@@ -1000,7 +1065,7 @@ export class CascadedLlmController {
           sessionInstanceId,
           llmErrored,
         });
-        params.onFlushSpeech();
+        params.onFlushSpeech(emittedToolCalls ? undefined : notice);
         if (params.afterTool) {
           this.compactToolResultsInHistory();
         }
@@ -1018,6 +1083,8 @@ export class CascadedLlmController {
             ? error.message.slice(0, 200)
             : "LLM stream failed",
         );
+        if (!emittedAnyOutput && !emittedToolCalls)
+          params.onFlushSpeech("failed");
       }
     } finally {
       if (params.afterTool) {

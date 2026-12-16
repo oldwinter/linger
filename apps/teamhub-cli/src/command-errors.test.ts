@@ -261,3 +261,49 @@ it("keeps 'see the issues' for remote invalid_request and invalid_input when str
     );
   }
 });
+
+it("renders structured backend, reason, media_type, and page_unreadable HTTP status lines", () => {
+  const rateLimited = formatCommandError(
+    new CliError(
+      "provider_rate_limited",
+      "DuckDuckGo is rate limiting web search.",
+      { backend: "duckduckgo", http_status: 429, request_id: "req_rl" },
+      "local",
+    ),
+    { command: "web search" },
+  );
+  const rateText = renderCommandError(rateLimited);
+  expect(rateText).toContain("Command: teamhub web search");
+  expect(rateText).toContain("Backend: duckduckgo");
+  expect(rateText).not.toContain("HTTP status: 429");
+
+  const unreadable = formatCommandError(
+    new CliError(
+      "page_unreadable",
+      "The page is application/pdf, not HTML or text.",
+      { reason: "unsupported_media_type", media_type: "application/pdf" },
+      "local",
+    ),
+    { command: "web open" },
+  );
+  expect(unreadable.details).toEqual({
+    reason: "unsupported_media_type",
+    media_type: "application/pdf",
+  });
+  const unreadableText = renderCommandError(unreadable);
+  expect(unreadableText).toContain("Reason: unsupported_media_type");
+  expect(unreadableText).toContain("Media type: application/pdf");
+
+  const httpBlocked = formatCommandError(
+    new CliError(
+      "page_unreadable",
+      "The site answered HTTP 403.",
+      { reason: "http_error", http_status: 403 },
+      "local",
+    ),
+    { command: "web open" },
+  );
+  const httpText = renderCommandError(httpBlocked);
+  expect(httpText).toContain("Reason: http_error");
+  expect(httpText).toContain("HTTP status: 403");
+});

@@ -312,6 +312,206 @@ it("registers the UTF-8 PowerShell override only on Windows", async () => {
   ]);
 });
 
+it.skipIf(process.platform === "win32")(
+  "routes Windows bash find commands to shell-text-hook with a find/path fast-path",
+  async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "linger-pi-win-find-hook-"));
+    try {
+      const hook = path.join(root, "daemon");
+      const logFile = path.join(root, "calls.jsonl");
+      const refusal =
+        "Searching / or /proc with find in Windows Git Bash traverses MSYS2 /proc/registry and can hang. Use find . or search an explicit workspace subdirectory.";
+      await writeFile(
+        hook,
+        `#!${process.execPath}
+const fs = require("node:fs");
+let input = "";
+process.stdin.on("data", (chunk) => (input += chunk));
+process.stdin.on("end", () => {
+  const payload = JSON.parse(input);
+  fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), payload }) + "\\n");
+  if (payload.tool_input.command.includes("$(pwd)/")) {
+    process.exit(0);
+  }
+  process.stderr.write(${JSON.stringify(refusal)} + "\\n");
+  process.exit(2);
+});
+`,
+        { mode: 0o700 },
+      );
+
+      const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+      const { refuseRewrittenShellText } = (await import(entry)) as {
+        refuseRewrittenShellText: (
+          event: { toolName: string; input?: { command?: string } },
+          hook?: string,
+          options?: { platform?: string },
+        ) => Promise<{ block: boolean; reason: string } | undefined>;
+      };
+
+      const bash = (command: string) => ({
+        toolName: "bash",
+        input: { command },
+      });
+
+      // Unrelated commands and find without path separators skip the hook on Windows.
+      for (const skipped of [
+        "ls -la /",
+        "echo hello",
+        'find . -name "*.ts"',
+        "myfind /",
+      ]) {
+        expect(
+          await refuseRewrittenShellText(bash(skipped), hook, {
+            platform: "win32",
+          }),
+        ).toBeUndefined();
+      }
+
+      // Non-Windows platforms skip the Windows root-find hook fast-path.
+      for (const platform of ["darwin", "linux"]) {
+        expect(
+          await refuseRewrittenShellText(
+            bash('find / -name "CHANGELOG*"'),
+            hook,
+            { platform },
+          ),
+        ).toBeUndefined();
+      }
+
+      // Windows find invocations with path separators invoke shell-text-hook.
+      const blockedCmds = [
+        'find / -name "CHANGELOG*"',
+        String.raw`"C:\Program Files\Git\usr\bin\find.exe" -L / -maxdepth 6`,
+        "env -u FOO find /.",
+      ];
+      for (const command of blockedCmds) {
+        expect(
+          await refuseRewrittenShellText(bash(command), hook, {
+            platform: "win32",
+          }),
+        ).toEqual({ block: true, reason: refusal });
+      }
+
+      // Valid workspace command-substitution suffix passes when hook exits 0.
+      const allowedCmd = "find $(pwd)/ -maxdepth 2";
+      expect(
+        await refuseRewrittenShellText(bash(allowedCmd), hook, {
+          platform: "win32",
+        }),
+      ).toBeUndefined();
+
+      const recorded = (await readFile(logFile, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(recorded).toEqual(
+        [...blockedCmds, allowedCmd].map((command) => ({
+          argv: ["shell-text-hook"],
+          payload: { tool_name: "bash", tool_input: { command } },
+        })),
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "refuses Windows root find in pi.on('tool_call') before reviewToolCall and enablePipefail",
+  async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "linger-pi-win-find-order-"),
+    );
+    try {
+      const hook = path.join(root, "daemon.mjs");
+      const recorded = path.join(root, "commands.jsonl");
+      const refusal =
+        "Searching / or /proc with find in Windows Git Bash traverses MSYS2 /proc/registry and can hang. Use find . or search an explicit workspace subdirectory.";
+      const blockedCmd = "find -L / -iname CHANGELOG*";
+      const allowedCmd = "find $(pwd)/ -maxdepth 2";
+      await writeFile(
+        hook,
+        `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+let input = "";
+process.stdin.on("data", (chunk) => (input += chunk));
+process.stdin.on("end", () => {
+  const { tool_input } = JSON.parse(input);
+  appendFileSync(${JSON.stringify(recorded)}, JSON.stringify(tool_input.command) + "\\n");
+  if (process.argv[2] !== "shell-text-hook" || tool_input.command !== ${JSON.stringify(blockedCmd)}) {
+    process.exit(0);
+  }
+  process.stderr.write(${JSON.stringify(refusal)} + "\\n");
+  process.exit(2);
+});
+`,
+        { mode: 0o700 },
+      );
+
+      const result = await run(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          `
+      import assert from "node:assert/strict";
+      import managedExtension, { PIPEFAIL_PREFIX } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
+      let toolCall;
+      await managedExtension(
+        {
+          on: (event, handler) => {
+            if (event === "tool_call") toolCall = handler;
+          },
+        },
+        { platform: "win32" },
+      );
+      let uiCalls = 0;
+      const ui = {
+        input: async () => {
+          uiCalls += 1;
+          return JSON.stringify({ allow: true });
+        },
+      };
+
+      const blockedEvent = { toolName: "bash", input: { command: ${JSON.stringify(blockedCmd)} } };
+      const blocked = await toolCall(blockedEvent, { ui });
+      assert.deepEqual(blocked, { block: true, reason: ${JSON.stringify(refusal)} });
+      assert.equal(uiCalls, 0);
+      assert.equal(blockedEvent.input.command, ${JSON.stringify(blockedCmd)});
+
+      const allowedEvent = { toolName: "bash", input: { command: ${JSON.stringify(allowedCmd)} } };
+      const allowed = await toolCall(allowedEvent, { ui });
+      assert.equal(allowed, undefined);
+      assert.equal(uiCalls, 1);
+      assert.equal(allowedEvent.input.command, PIPEFAIL_PREFIX + ${JSON.stringify(allowedCmd)});
+      console.log("windows root find pre-review order verified");
+    `,
+        ],
+        {
+          timeout: 20_000,
+          env: {
+            ...process.env,
+            LINGER_PI_SHELL_TEXT_HOOK: hook,
+          },
+        },
+      );
+      expect(result.stdout).toContain(
+        "windows root find pre-review order verified",
+      );
+      const seen = (await readFile(recorded, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(seen).toEqual([blockedCmd, allowedCmd]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
 it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCONV", async () => {
   const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
   const {
@@ -342,6 +542,7 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
             options: {
               onData: (data: Buffer) => void;
               env?: Record<string, string>;
+              timeout?: number;
             },
           ) => Promise<{ exitCode: number }>;
         };
@@ -380,16 +581,23 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
     cwd: string;
     opts?: Record<string, unknown>;
   }> = [];
+  const metadata = {
+    name: "bash",
+    label: "Bash",
+    description: "Run a shell command",
+    parameters: { type: "object" },
+  };
   const stubOk = registerWindowsBashTool(fakePi, {
     platform: "win32",
     cwd: "C:\\workspace",
     shellPath: "  C:\\Linger\\resources\\runtime\\git-bash\\bin\\bash.exe  ",
     createToolDefinition: (cwd, opts) => {
       capturedCalls.push({ cwd, opts });
-      return { name: "bash", stub: true };
+      return metadata;
     },
   });
   expect(stubOk).toBe(true);
+  expect(registered[0]).toMatchObject(metadata);
   expect(capturedCalls).toHaveLength(1);
   expect(capturedCalls[0]?.cwd).toBe("C:\\workspace");
   expect(capturedCalls[0]?.opts?.shellPath).toBe(
@@ -442,14 +650,15 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
     command: string;
     cwd: string;
     env?: Record<string, string>;
+    timeout?: number;
   }> = [];
   const ok = registerWindowsBashTool(fakePi, {
     platform: "win32",
     cwd: "C:\\workspace",
     shellPath: envBashPath,
     operations: {
-      exec: async (command, cwd, { onData, env }) => {
-        executed.push({ command, cwd, env });
+      exec: async (command, cwd, { onData, env, timeout }) => {
+        executed.push({ command, cwd, env, timeout });
         onData(Buffer.from("ok\n", "utf8"));
         return { exitCode: 0 };
       },
@@ -461,7 +670,7 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
   expect(tool?.name).toBe("bash");
   const execute = tool?.execute as (
     toolCallId: string,
-    params: { command: string },
+    params: { command: string; timeout?: number | null },
   ) => Promise<unknown>;
   await execute("call_1", {
     command: 'teamhub message send --content "/plan"',
@@ -477,6 +686,11 @@ it("registers the Windows Git Bash override only on Windows with MSYS_NO_PATHCON
     LC_ALL: WINDOWS_BASH_ENV.LC_ALL,
   });
   expect(executed[0]?.env?.LANG).toContain("UTF-8");
+
+  for (const timeout of [undefined, null, 240.5]) {
+    await execute("scoped-search", { command: "find .", timeout });
+  }
+  expect(executed.map((call) => call.timeout)).toEqual([120, 120, 120, 240.5]);
 });
 
 it("synchronizes managed MCP servers dynamically and reports structured verdicts", async () => {
@@ -2634,6 +2848,20 @@ it("injects strata_pin and Bifrost passthrough headers during prefix warm-up", a
       assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: true, resident: "ram", persist: true })), /Unsupported strata_pin field/);
       assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "../bad", prefill_only: true })), /Invalid strata_pin\\.name/);
       assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: "yes" })), /Invalid strata_pin\\.prefill_only/);
+      assert.throws(() => mod.parseStrataPinConfig(JSON.stringify({ name: "meta", prefill_only: true, resident: "spill" })), /Invalid strata_pin\\.resident/);
+
+      const parsedDisk = mod.parseStrataPinConfig(JSON.stringify({
+        name: "linger-meta-xhigh",
+        prefill_only: true,
+        resident: "disk",
+        anchor: "<!-- LINGER_STATIC_PREFIX_END -->",
+      }));
+      assert.deepEqual(parsedDisk, {
+        name: "linger-meta-xhigh",
+        prefill_only: true,
+        resident: "disk",
+        anchor: "<!-- LINGER_STATIC_PREFIX_END -->",
+      });
 
       const parsed = mod.parseStrataPinConfig(JSON.stringify({
         name: "meta",
@@ -6233,7 +6461,7 @@ it("captures real SSE overflow, plain-text HTTP 503/400, and socket resets throu
   }
 });
 
-it("stops and omits length-truncated Pi responses without executing tool calls", async () => {
+it("recovers or stops and omits length-truncated Pi responses without executing truncated tool calls", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "linger-pi-incomplete-"));
   try {
     const result = await run(
@@ -6252,8 +6480,11 @@ it("stops and omits length-truncated Pi responses without executing tool calls",
         SettingsManager,
       } from "@earendil-works/pi-coding-agent";
       import managedExtension, {
+        DEFAULT_INCOMPLETE_RESPONSE_MAX_RETRIES,
         INCOMPLETE_OVERFLOW_RESPONSE_ERROR,
         INCOMPLETE_RESPONSE_ERROR,
+        INCOMPLETE_RESPONSE_RETRY_CUSTOM_TYPE,
+        INCOMPLETE_RESPONSE_RETRY_STATUS_KEY,
       } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
 
       const cwd = ${JSON.stringify(root)};
@@ -6325,37 +6556,44 @@ it("stops and omits length-truncated Pi responses without executing tool calls",
         settingsManager,
       });
 
-      const scripted = [
-        // 1. Output-cap length stop with truncated tool call + leaked text and a
-        //    mid-stream CacheWarmer (max_tokens: 1) request.
-        {
-          payload: { max_tokens: 16384 },
-          midStreamPayload: { max_tokens: 1 },
-          message: {
-            role: "assistant",
-            api: model.api,
-            provider: model.provider,
-            model: model.id,
-            stopReason: "length",
-            usage: {
-              input: 18,
-              output: 16384,
-              cacheRead: 22481,
-              cacheWrite: 0,
-              totalTokens: 38883,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            content: [
-              { type: "text", text: "leaked truncated tool payload" },
-              { type: "toolCall", id: "call_truncated", name: "powershell", arguments: {} },
-            ],
-            timestamp: Date.now(),
+      const makeTruncatedToolStep = (label) => ({
+        payload: { max_tokens: 16384 },
+        midStreamPayload: { max_tokens: 1 },
+        message: {
+          role: "assistant",
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          stopReason: "length",
+          usage: {
+            input: 18,
+            output: 16384,
+            cacheRead: 22481,
+            cacheWrite: 0,
+            totalTokens: 38883,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
           },
+          content: [
+            { type: "text", text: "leaked truncated tool payload " + label },
+            { type: "toolCall", id: "call_truncated_" + label, name: "powershell", arguments: {} },
+          ],
+          timestamp: Date.now(),
         },
-        // 2. Output-cap length stop with plain text below modelMaxTokens plus a
+      });
+
+      const scripted = [
+        // 1a-1c. Output-cap length stops with truncated tool call + leaked text and
+        //    mid-stream CacheWarmer (max_tokens: 1): exhausts the 2 internal
+        //    self-healing retries (3 total requests) and fails cleanly without
+        //    running any tool or leaving dirty messages in projected context.
+        makeTruncatedToolStep("attempt1"),
+        makeTruncatedToolStep("retry1"),
+        makeTruncatedToolStep("retry2"),
+        // 2a-2b. Output-cap length stop with plain text below modelMaxTokens plus a
         //    mid-stream CacheWarmer (max_tokens: 1) request. Ignoring mid-stream
         //    before_provider_request keeps requestMaxTokens=16384 so this stays
-        //    an output-cap failure instead of being misclassified as overflow.
+        //    an output-cap truncation and self-heals on retry 1 instead of
+        //    failing or being misclassified as overflow.
         {
           payload: { max_tokens: 16384 },
           midStreamPayload: { max_tokens: 1 },
@@ -6377,9 +6615,30 @@ it("stops and omits length-truncated Pi responses without executing tool calls",
             timestamp: Date.now(),
           },
         },
+        {
+          payload: { max_tokens: 16384 },
+          message: {
+            role: "assistant",
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            stopReason: "stop",
+            usage: {
+              input: 160,
+              output: 24,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 184,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            content: [{ type: "text", text: "concise recovered answer" }],
+            timestamp: Date.now(),
+          },
+        },
         // 3. Context-clamped requestMaxTokens < modelMaxTokens (totalTokens still
         //    below contextWindow) with truncated tool call -> classified via
-        //    before_provider_request as overflow and omitted without running tools.
+        //    before_provider_request as overflow and omitted without running tools
+        //    or entering the max_output_tokens self-healing retry loop.
         {
           payload: { max_tokens: 4096 },
           message: {
@@ -6469,6 +6728,16 @@ it("stops and omits length-truncated Pi responses without executing tool calls",
         };
       };
 
+      const statusUpdates = [];
+      await session.bindExtensions({
+        mode: "rpc",
+        uiContext: {
+          setStatus(key, text) {
+            statusUpdates.push({ key, text });
+          },
+        },
+      });
+
       const assistantEnds = [];
       const toolEvents = [];
       session.subscribe((event) => {
@@ -6480,16 +6749,50 @@ it("stops and omits length-truncated Pi responses without executing tool calls",
         }
       });
 
-      // Turn 1: output-cap truncated tool call with mid-stream CacheWarmer.
+      // Turn 1: output-cap truncated tool call with mid-stream CacheWarmer retries
+      // up to DEFAULT_INCOMPLETE_RESPONSE_MAX_RETRIES (2) times and then fails cleanly.
       await session.prompt("check lines");
-      assert.equal(observedContexts.length, 1);
-      assert.equal(observedBeforeProviderPayloads.length, 2);
+      assert.equal(DEFAULT_INCOMPLETE_RESPONSE_MAX_RETRIES, 2);
+      assert.equal(observedContexts.length, 3);
+      assert.equal(observedBeforeProviderPayloads.length, 6);
       assert.equal(toolEvents.length, 0);
-      assert.equal(assistantEnds[0].stopReason, "error");
-      assert.equal(assistantEnds[0].errorMessage, INCOMPLETE_RESPONSE_ERROR);
-      assert.equal(assistantEnds[0].usage.output, 16384);
+      assert.equal(assistantEnds.length, 3);
+      for (const endMsg of assistantEnds) {
+        assert.equal(endMsg.stopReason, "error");
+        assert.equal(endMsg.errorMessage, INCOMPLETE_RESPONSE_ERROR);
+        assert.equal(endMsg.usage.output, 16384);
+      }
+      // Retry 1 and retry 2 saw clean feedback (no leaked truncated assistant messages,
+      // and retry 2 replaced retry 1's guidance instead of stacking duplicate prompts).
+      const retry1UserTexts = observedContexts[1]
+        .filter((m) => m.role === "user" || m.role === "custom")
+        .map((m) => (typeof m.content === "string" ? m.content : m.content.map((b) => b.text ?? "").join("")));
+      assert.equal(observedContexts[1].some((m) => m.role === "assistant"), false);
+      assert.ok(retry1UserTexts.some((t) => t.includes("max_output_tokens") && t.includes("powershell")));
+      const retry2UserTexts = observedContexts[2]
+        .filter((m) => m.role === "user" || m.role === "custom")
+        .map((m) => (typeof m.content === "string" ? m.content : m.content.map((b) => b.text ?? "").join("")));
+      assert.equal(observedContexts[2].some((m) => m.role === "assistant"), false);
+      assert.equal(retry2UserTexts.filter((t) => t.includes("max_output_tokens")).length, 1);
+      assert.ok(retry2UserTexts.some((t) => t.includes("final automatic retry")));
+      const retryStatusesAfterFirst = statusUpdates.filter(
+        (u) => u.key === INCOMPLETE_RESPONSE_RETRY_STATUS_KEY,
+      );
+      assert.equal(retryStatusesAfterFirst.length, 2);
+      assert.deepEqual(
+        retryStatusesAfterFirst.map((u) => JSON.parse(u.text).attempt),
+        [1, 2],
+      );
+      // On exhaustion, both truncated assistant messages and trailing retry prompts
+      // are omitted from projected context while raw assistant entries remain as trace.
       assert.equal(
         sessionManager.buildSessionContext().messages.some((m) => m.role === "assistant"),
+        false,
+      );
+      assert.equal(
+        sessionManager
+          .buildSessionContext()
+          .messages.some((m) => m.role === "custom" && m.customType === INCOMPLETE_RESPONSE_RETRY_CUSTOM_TYPE),
         false,
       );
       assert.equal(
@@ -6511,41 +6814,54 @@ it("stops and omits length-truncated Pi responses without executing tool calls",
         "context_edit omits truncated message from future context",
       );
 
-      // Turn 2: output-cap truncated plain text with mid-stream CacheWarmer.
+      // Turn 2: output-cap truncated plain text with mid-stream CacheWarmer
+      // self-heals on retry 1 and completes cleanly without leaking truncated text.
       await session.prompt("try again");
-      assert.equal(observedContexts.length, 2);
-      assert.equal(observedBeforeProviderPayloads.length, 4);
-      assert.equal(observedContexts[1].some((m) => m.role === "assistant"), false);
-      assert.equal(assistantEnds[1].stopReason, "error");
-      assert.equal(assistantEnds[1].errorMessage, INCOMPLETE_RESPONSE_ERROR);
+      assert.equal(observedContexts.length, 5);
+      assert.equal(observedBeforeProviderPayloads.length, 9);
+      assert.equal(observedContexts[3].some((m) => m.role === "assistant"), false);
+      assert.equal(observedContexts[4].some((m) => m.role === "assistant"), false);
+      assert.equal(assistantEnds[3].stopReason, "error");
+      assert.equal(assistantEnds[3].errorMessage, INCOMPLETE_RESPONSE_ERROR);
+      assert.equal(assistantEnds[4].stopReason, "stop");
       assert.equal(
-        sessionManager.buildSessionContext().messages.some((m) => m.role === "assistant"),
-        false,
+        sessionManager
+          .buildSessionContext()
+          .messages.some(
+            (m) =>
+              m.role === "assistant" &&
+              m.content.some((b) => b.type === "text" && b.text === "concise recovered answer"),
+          ),
+        true,
       );
 
       // Turn 3: context-clamped truncated tool call emits structured overflow error
-      // and is omitted without dispatching the tool call.
+      // immediately in 1 request (zero max_output_tokens retries, zero tool calls).
       await session.prompt("check lines again");
-      assert.equal(observedContexts.length, 3);
+      assert.equal(observedContexts.length, 6);
       assert.equal(toolEvents.length, 0);
-      assert.equal(observedContexts[2].some((m) => m.role === "assistant"), false);
-      assert.equal(assistantEnds[2].stopReason, "error");
-      assert.equal(assistantEnds[2].errorMessage, INCOMPLETE_OVERFLOW_RESPONSE_ERROR);
+      assert.equal(assistantEnds[5].stopReason, "error");
+      assert.equal(assistantEnds[5].errorMessage, INCOMPLETE_OVERFLOW_RESPONSE_ERROR);
       assert.equal(
-        sessionManager.buildSessionContext().messages.some((m) => m.role === "assistant"),
+        sessionManager
+          .buildSessionContext()
+          .messages.some(
+            (m) =>
+              m.role === "assistant" &&
+              m.content.some((b) => b.type === "text" && b.text.includes("overflow truncated")),
+          ),
         false,
       );
 
       // Turn 4: context-clamped non-tool-call length stop stays stopReason="length".
       await session.prompt("near window");
-      assert.equal(observedContexts.length, 4);
-      assert.equal(observedContexts[3].some((m) => m.role === "assistant"), false);
-      assert.equal(assistantEnds[3].stopReason, "length");
+      assert.equal(observedContexts.length, 7);
+      assert.equal(assistantEnds[6].stopReason, "length");
 
-      // Turn 5: normal completion sees none of the three omitted truncated payloads.
+      // Turn 5: normal completion sees none of the omitted truncated payloads.
       await session.prompt("short reply");
-      assert.equal(observedContexts.length, 5);
-      const leakedInFifth = observedContexts[4].some(
+      assert.equal(observedContexts.length, 8);
+      const leakedInFifth = observedContexts[7].some(
         (m) =>
           m.role === "assistant" &&
           m.content.some(
@@ -6553,7 +6869,7 @@ it("stops and omits length-truncated Pi responses without executing tool calls",
           ),
       );
       assert.equal(leakedInFifth, false);
-      assert.equal(assistantEnds[4].stopReason, "stop");
+      assert.equal(assistantEnds[7].stopReason, "stop");
 
       session.dispose();
 
@@ -7150,6 +7466,595 @@ it("supports oMLX prefix warmup, cache-store-off compaction headers, deferred ex
       },
     );
     expect(result.stdout).toContain("omlx co-optimization checks passed");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);
+
+it("self-heals max_output_tokens truncated write calls, resets consecutive retries on progress, and enforces per-run cap", async () => {
+  const root = await mkdtemp(
+    path.join(tmpdir(), "linger-pi-incomplete-retry-"),
+  );
+  try {
+    const result = await run(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        `
+      import assert from "node:assert/strict";
+      import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+      import path from "node:path";
+      import {
+        createAgentSession,
+        DefaultResourceLoader,
+        SessionManager,
+        SettingsManager,
+      } from "@earendil-works/pi-coding-agent";
+      import {
+        INCOMPLETE_OVERFLOW_RESPONSE_ERROR,
+        INCOMPLETE_RESPONSE_ERROR,
+        INCOMPLETE_RESPONSE_RETRY_BUDGET_DIALOG,
+        INCOMPLETE_RESPONSE_RETRY_CUSTOM_TYPE,
+        lengthIndicatesContextOverflow,
+        registerIncompleteResponseGuard,
+      } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
+
+      // Verify overflow vs output-cap boundary parity (shared H3 matrix).
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        false,
+      );
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            usage: { input: 27224, output: 4978, cacheRead: 0, cacheWrite: 0, totalTokens: 32202 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 4978 },
+        ),
+        true,
+      );
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            diagnostics: [{ type: "provider_error", error: { code: "context_length_exceeded" } }],
+            usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        true,
+      );
+      // H3 matrix: request_too_large, details.type, earlier overflow diagnostic before
+      // a generic trailing diagnostic, usage.totalTokens exceeding window, and HTTP 413.
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            diagnostics: [{ type: "provider_error", error: { code: "request_too_large" } }],
+            usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        true,
+      );
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            diagnostics: [{ type: "provider_error", details: { type: "context_length_exceeded" } }],
+            usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        true,
+      );
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            diagnostics: [
+              { type: "provider_error", error: { code: "context_length_exceeded" } },
+              { type: "provider_error", details: { statusCode: 500, code: "server_error" } },
+            ],
+            usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        true,
+      );
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            usage: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, totalTokens: 32768 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        true,
+      );
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            diagnostics: [{ type: "provider_error", details: { statusCode: 413 } }],
+            usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        true,
+      );
+      // Both [500, 413] and [413, 500] diagnostic orders + embedded JSON {"error":{"status":413}}
+      // must classify as overflow in both JS and Go.
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            diagnostics: [
+              { type: "provider_error", details: { statusCode: 500 } },
+              { type: "provider_error", details: { statusCode: 413 } },
+            ],
+            usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        true,
+      );
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            diagnostics: [
+              { type: "provider_error", details: { statusCode: 413 } },
+              { type: "provider_error", details: { statusCode: 500 } },
+            ],
+            usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        true,
+      );
+      assert.equal(
+        lengthIndicatesContextOverflow(
+          {
+            stopReason: "length",
+            errorMessage: JSON.stringify({ error: { status: 413 } }),
+            usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+          },
+          { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+        ),
+        true,
+      );
+      for (const mixed413 of [
+        JSON.stringify({ status: 413, error: { type: "invalid_request_error" } }),
+        "500: " + JSON.stringify({ status: 413 }),
+        JSON.stringify({ error: { status: 413, code: "server_error" } }),
+        JSON.stringify({ status: 500, statusCode: 413 }),
+      ]) {
+        assert.equal(
+          lengthIndicatesContextOverflow(
+            {
+              stopReason: "length",
+              errorMessage: mixed413,
+              usage: { input: 5000, output: 8192, cacheRead: 0, cacheWrite: 0, totalTokens: 13192 },
+            },
+            { contextWindow: 32768, modelMaxTokens: 8192, requestMaxTokens: 8192 },
+          ),
+          true,
+        );
+      }
+
+      const cwd = ${JSON.stringify(root)};
+      const agentDir = path.join(cwd, "agent");
+      const sessionDir = path.join(cwd, "sessions");
+      mkdirSync(agentDir, { recursive: true });
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(
+        path.join(agentDir, "models.json"),
+        JSON.stringify({
+          providers: {
+            localmodels: {
+              baseUrl: "http://127.0.0.1:1/v1",
+              api: "openai-completions",
+              apiKey: "fixture",
+              models: [{ id: "local-qwen", contextWindow: 32768, maxTokens: 8192 }],
+            },
+          },
+        }),
+      );
+
+      const model = {
+        id: "local-qwen",
+        name: "local-qwen",
+        api: "openai-completions",
+        provider: "localmodels",
+        baseUrl: "http://127.0.0.1:1/v1",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 32768,
+        maxTokens: 8192,
+      };
+
+      const guardExtension = (pi) => {
+        registerIncompleteResponseGuard(pi, {
+          maxConsecutiveRetries: 1,
+          maxRetriesPerRun: 2,
+        });
+      };
+
+      const resourceLoader = new DefaultResourceLoader({
+        cwd,
+        agentDir,
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        extensionFactories: [guardExtension],
+      });
+      await resourceLoader.reload();
+
+      const sessionManager = SessionManager.create(cwd, sessionDir);
+      const settingsManager = SettingsManager.inMemory({
+        retry: { enabled: false, maxRetries: 0, baseDelayMs: 1 },
+        compaction: { enabled: false },
+      });
+
+      const { session } = await createAgentSession({
+        cwd,
+        agentDir,
+        model,
+        thinkingLevel: "medium",
+        resourceLoader,
+        sessionManager,
+        settingsManager,
+      });
+
+      const makeMsg = (stopReason, content, output = 8192, input = 4000) => ({
+        role: "assistant",
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        stopReason,
+        usage: {
+          input,
+          output,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: input + output,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        content,
+        timestamp: Date.now(),
+      });
+
+      const outFile = path.join(cwd, "plot.py");
+      // Run 1:
+      // 1. Truncated write call -> omitted, NOT executed, self-healing retry #1 (runRetries=1)
+      // 2. Clean chunked write call -> executes tool, resets consecutiveRetries=0
+      // 3. Truncated second write call -> omitted, NOT executed, self-healing retry #2 (runRetries=2)
+      // 4. Clean final answer -> succeeds in one prompt!
+      const run1Steps = [
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "thinking", thinking: "long thinking..." },
+            { type: "toolCall", id: "call_bad_1", name: "write", arguments: { path: outFile, content: "BAD_TRUNCATED" } },
+          ]),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("toolUse", [
+            { type: "toolCall", id: "call_good_1", name: "write", arguments: { path: outFile, content: "print('part1')\\n" } },
+          ], 120),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_bad_2", name: "write", arguments: { path: outFile, content: "BAD_TRUNCATED_2" } },
+          ]),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("stop", [{ type: "text", text: "finished plot.py" }], 40),
+        },
+        // Run 2 (maxRetriesPerRun=2 ceiling test):
+        // 1. Truncated -> retry 1 (runRetries=1)
+        // 2. Clean toolUse -> resets consecutiveRetries=0
+        // 3. Truncated -> retry 2 (runRetries=2)
+        // 4. Clean toolUse -> resets consecutiveRetries=0
+        // 5. Truncated -> runRetries === 2 reached -> MUST stop without a 3rd retry!
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_cap_bad_1", name: "write", arguments: { path: outFile, content: "BAD" } },
+          ]),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("toolUse", [
+            { type: "toolCall", id: "call_cap_good_1", name: "write", arguments: { path: outFile, content: "step1" } },
+          ], 50),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_cap_bad_2", name: "write", arguments: { path: outFile, content: "BAD" } },
+          ]),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("toolUse", [
+            { type: "toolCall", id: "call_cap_good_2", name: "write", arguments: { path: outFile, content: "step2" } },
+          ], 50),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_cap_bad_3", name: "write", arguments: { path: outFile, content: "BAD" } },
+          ]),
+        },
+        // Run 3: attempt 1 hits max_output_tokens -> retry 1 hits true context overflow ->
+        // MUST immediately stop with INCOMPLETE_OVERFLOW_RESPONSE_ERROR without retrying overflow.
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_ov_1", name: "write", arguments: { path: outFile, content: "BAD" } },
+          ]),
+        },
+        {
+          payload: { max_tokens: 4978 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_ov_2", name: "write", arguments: { path: outFile, content: "BAD" } },
+          ], 4978, 27224),
+        },
+        // Run 4: attempt 1 hits max_output_tokens -> retry 1 hits unrelated stopReason="error"
+        // (not omitted by turn_end) -> trailing unrecovered retry custom_message is still omitted.
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_err_1", name: "write", arguments: { path: outFile, content: "BAD" } },
+          ]),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: {
+            ...makeMsg("error", [], 0, 2000),
+            errorMessage: "Provider disconnected",
+          },
+        },
+        // Run 5 (M3): attempt 1 hits max_output_tokens -> retry 1 is aborted via session.abort()
+        // -> subsequent unrelated Run 6 must NOT see the aborted retry reminder in LLM context.
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_abort_1", name: "write", arguments: { path: outFile, content: "BAD" } },
+          ]),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          abortSession: true,
+          message: {
+            ...makeMsg("aborted", [], 0, 2000),
+            errorMessage: "Request was aborted",
+          },
+        },
+        // Run 6 (follow-up after abort): completes cleanly; verify no leaked retry reminder.
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("stop", [{ type: "text", text: "fresh prompt clean" }], 20),
+        },
+        // Run 7 (H3): HTTP 413 without error code with length + toolCall -> immediate overflow, no retry.
+        {
+          payload: { max_tokens: 8192 },
+          message: {
+            ...makeMsg("length", [
+              { type: "toolCall", id: "call_413", name: "write", arguments: { path: outFile, content: "BAD" } },
+            ]),
+            diagnostics: [{ type: "provider_error", details: { statusCode: 413 } }],
+          },
+        },
+        // Run 8 (M4): Daemon budget dialog denies retry (e.g. exhausted across stop-hook continuation),
+        // and once daemon support latches, a subsequent timeout/undefined verdict fails closed.
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_denied_1", name: "write", arguments: { path: outFile, content: "BAD" } },
+          ]),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "toolCall", id: "call_timeout_1", name: "write", arguments: { path: outFile, content: "BAD" } },
+          ]),
+        },
+        // Run 9 (M3): output-limit retry followed by non-tool text-only length overflow ->
+        // unrecovered retry reminder is omitted so Run 10 does not see stale retry guidance.
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("length", [
+            { type: "text", text: "partial text..." },
+          ]),
+        },
+        {
+          payload: { max_tokens: 4978 },
+          message: makeMsg("length", [
+            { type: "text", text: "overflow text..." },
+          ], 4978, 27224),
+        },
+        {
+          payload: { max_tokens: 8192 },
+          message: makeMsg("stop", [{ type: "text", text: "clean after text overflow" }], 20),
+        },
+      ];
+
+      let requestCount = 0;
+      const seenContextRetryCounts = [];
+      session.agent.streamFunction = (reqModel, context, options) => {
+        requestCount += 1;
+        seenContextRetryCounts.push(
+          (context?.messages ?? []).filter(
+            (m) =>
+              m?.role === "user" &&
+              typeof m.content === "string" &&
+              m.content.includes("max_output_tokens limit") ||
+              (Array.isArray(m?.content) &&
+                m.content.some((b) => typeof b?.text === "string" && b.text.includes("max_output_tokens limit"))),
+          ).length,
+        );
+        const step = run1Steps.shift();
+        assert.ok(step, "unexpected extra request #" + requestCount);
+        const finalMessage = step.message;
+        return {
+          async *[Symbol.asyncIterator]() {
+            await options?.onPayload?.(step.payload, reqModel);
+            yield { type: "start", partial: { ...finalMessage, content: [] } };
+            if (step.abortSession) {
+              void session.abort();
+            }
+            yield { type: "done", reason: finalMessage.stopReason, message: finalMessage };
+          },
+          result: async () => finalMessage,
+        };
+      };
+
+      const executedToolCallIds = [];
+      const assistantEnds = [];
+      session.subscribe((event) => {
+        if (event.type === "tool_execution_start") {
+          executedToolCallIds.push(event.toolCallId);
+        }
+        if (event.type === "message_end" && event.message.role === "assistant") {
+          assistantEnds.push(event.message);
+        }
+      });
+
+      await session.prompt("generate plot.py");
+      assert.equal(requestCount, 4);
+      assert.deepEqual(executedToolCallIds, ["call_good_1"]);
+      assert.equal(readFileSync(outFile, "utf8"), "print('part1')\\n");
+      assert.equal(assistantEnds.at(-1).stopReason, "stop");
+
+      // Run 2 hits per-run cap after 2 retries even though clean tool calls reset consecutiveRetries.
+      await session.prompt("keep writing");
+      assert.equal(requestCount, 9);
+      assert.deepEqual(executedToolCallIds, ["call_good_1", "call_cap_good_1", "call_cap_good_2"]);
+      assert.equal(assistantEnds.at(-1).stopReason, "error");
+      assert.equal(assistantEnds.at(-1).errorMessage, INCOMPLETE_RESPONSE_ERROR);
+
+      // Run 3 transitions from max_output_tokens retry into true context overflow -> fails immediately.
+      await session.prompt("overflow on retry");
+      assert.equal(requestCount, 11);
+      assert.equal(assistantEnds.at(-1).stopReason, "error");
+      assert.equal(assistantEnds.at(-1).errorMessage, INCOMPLETE_OVERFLOW_RESPONSE_ERROR);
+
+      // Run 4 fails on retry 1 with an unrelated non-length error -> unrecovered retry reminder is omitted.
+      const retryCountBeforeRun4 = session.sessionManager
+        .buildSessionContext()
+        .messages.filter(
+          (m) => m.role === "custom" && m.customType === INCOMPLETE_RESPONSE_RETRY_CUSTOM_TYPE,
+        ).length;
+      await session.prompt("unrelated error on retry");
+      assert.equal(requestCount, 13);
+      assert.equal(assistantEnds.at(-1).stopReason, "error");
+      assert.equal(assistantEnds.at(-1).errorMessage, "Provider disconnected");
+      const retryCountAfterRun4 = session.sessionManager
+        .buildSessionContext()
+        .messages.filter(
+          (m) => m.role === "custom" && m.customType === INCOMPLETE_RESPONSE_RETRY_CUSTOM_TYPE,
+        ).length;
+      assert.equal(retryCountAfterRun4, retryCountBeforeRun4);
+
+      // Run 5 (M3): retry 1 is aborted -> turn_end omits the retry reminder so Run 6
+      // sees the exact same count of historical (succeeded) retry reminders as before Run 5.
+      const retryCountBeforeRun5 = session.sessionManager
+        .buildSessionContext()
+        .messages.filter(
+          (m) => m.role === "custom" && m.customType === INCOMPLETE_RESPONSE_RETRY_CUSTOM_TYPE,
+        ).length;
+      await session.prompt("abort during retry");
+      assert.equal(requestCount, 15);
+      await session.prompt("unrelated next prompt");
+      assert.equal(requestCount, 16);
+      assert.equal(assistantEnds.at(-1).stopReason, "stop");
+      assert.equal(seenContextRetryCounts.at(-1), retryCountBeforeRun5);
+      const retryCountAfterRun6 = session.sessionManager
+        .buildSessionContext()
+        .messages.filter(
+          (m) => m.role === "custom" && m.customType === INCOMPLETE_RESPONSE_RETRY_CUSTOM_TYPE,
+        ).length;
+      assert.equal(retryCountAfterRun6, retryCountBeforeRun5);
+
+      // Run 7 (H3): HTTP 413 length truncation terminates immediately as overflow without retrying.
+      await session.prompt("http 413 overflow");
+      assert.equal(requestCount, 17);
+      assert.equal(assistantEnds.at(-1).stopReason, "error");
+      assert.equal(assistantEnds.at(-1).errorMessage, INCOMPLETE_OVERFLOW_RESPONSE_ERROR);
+
+      // Run 8 (M4): Daemon budget dialog denial prevents retry across continuation prompts,
+      // and once daemon budget support has latched, a timeout/undefined verdict fails closed.
+      const budgetCalls = [];
+      let budgetResponse = JSON.stringify({ allow: false, runAttempt: 6 });
+      await session.bindExtensions({
+        uiContext: {
+          setStatus() {},
+          async input(title, placeholder) {
+            if (title === INCOMPLETE_RESPONSE_RETRY_BUDGET_DIALOG) {
+              budgetCalls.push(JSON.parse(placeholder));
+              return budgetResponse;
+            }
+            return undefined;
+          },
+        },
+      });
+      await session.prompt("continuation budget exhausted");
+      assert.equal(requestCount, 18);
+      assert.equal(budgetCalls.length, 1);
+      assert.equal(assistantEnds.at(-1).stopReason, "error");
+      assert.equal(assistantEnds.at(-1).errorMessage, INCOMPLETE_RESPONSE_ERROR);
+
+      budgetResponse = undefined;
+      await session.prompt("continuation budget timeout fails closed");
+      assert.equal(requestCount, 19);
+      assert.equal(budgetCalls.length, 2);
+      assert.equal(assistantEnds.at(-1).stopReason, "error");
+      assert.equal(assistantEnds.at(-1).errorMessage, INCOMPLETE_RESPONSE_ERROR);
+
+      // Run 9 (M3): retry 1 hits non-tool text-only length overflow -> unrecovered retry reminder
+      // is omitted so subsequent Run 10 does not receive the stale hidden retry prompt.
+      budgetResponse = JSON.stringify({ allow: true, runAttempt: 1 });
+      const retryCountBeforeRun9 = session.sessionManager
+        .buildSessionContext()
+        .messages.filter(
+          (m) => m.role === "custom" && m.customType === INCOMPLETE_RESPONSE_RETRY_CUSTOM_TYPE,
+        ).length;
+      await session.prompt("retry into text-only length overflow");
+      assert.equal(requestCount, 21);
+      assert.equal(assistantEnds.at(-1).stopReason, "length");
+      await session.prompt("follow-up after text-only overflow");
+      assert.equal(requestCount, 22);
+      assert.equal(assistantEnds.at(-1).stopReason, "stop");
+      assert.equal(seenContextRetryCounts.at(-1), retryCountBeforeRun9);
+      assert.equal(run1Steps.length, 0);
+
+      session.dispose();
+      console.log("incomplete response self-heal passed");
+    `,
+      ],
+      {
+        cwd: path.resolve(import.meta.dirname, ".."),
+        env: { ...process.env, LINGER_PI_MANAGED_MCP_CONFIG: "" },
+        timeout: 30_000,
+      },
+    );
+    expect(result.stdout).toContain("incomplete response self-heal passed");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -9626,3 +10531,760 @@ it("prunes viewport snapshots CSS-safely in-page and preserves fixed overlays, d
     });
   }
 }, 60_000);
+
+it("parses and forwards opt-in PolyStrata prefill progress without breaking OpenAI SSE streaming", async () => {
+  const result = await run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      import assert from "node:assert/strict";
+      import {
+        PROVIDER_REQUEST_STATUS_KEY,
+        PREFILL_PROGRESS_STATUS_KEY,
+        parseStrataProgressEvent,
+        registerPrefillProgressTelemetry,
+        registerProviderRequestTelemetry,
+      } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
+
+      assert.deepEqual(
+        parseStrataProgressEvent({ strata_progress: { stage: "queued" } }),
+        { stage: "queued" },
+      );
+      assert.deepEqual(
+        parseStrataProgressEvent({
+          strata_progress: {
+            stage: "prefilling",
+            prefill_done: 450,
+            prefill_total: 1000,
+            cached_tokens: 100,
+            percent: 45,
+          },
+        }),
+        {
+          stage: "prefilling",
+          prefillDone: 450,
+          prefillTotal: 1000,
+          cachedTokens: 100,
+          percent: 45,
+        },
+      );
+      assert.equal(
+        parseStrataProgressEvent({
+          strata_progress: {
+            stage: "prefilling",
+            prefill_done: 1000,
+            prefill_total: 1000,
+            percent: 100,
+          },
+        })?.percent,
+        99,
+      );
+      // Oversized counters beyond JS safe integer ceiling fall back to unquantified prefill.
+      assert.deepEqual(
+        parseStrataProgressEvent({
+          strata_progress: {
+            stage: "prefilling",
+            prefill_done: 5,
+            prefill_total: 1e16,
+          },
+        }),
+        {
+          stage: "prefilling",
+          prefillDone: 0,
+          prefillTotal: 0,
+          cachedTokens: 0,
+        },
+      );
+      assert.equal(parseStrataProgressEvent({ choices: [] }), undefined);
+      assert.equal(
+        parseStrataProgressEvent({ strata_progress: { stage: "unknown" } }),
+        undefined,
+      );
+
+      const handlers = new Map();
+      const pi = {
+        on(name, fn) {
+          const list = handlers.get(name) ?? [];
+          list.push(fn);
+          handlers.set(name, list);
+        },
+      };
+      let now = 1000;
+      registerProviderRequestTelemetry(pi);
+      registerPrefillProgressTelemetry(pi, { enabled: true, now: () => now });
+      const emit = (name, event, ctx) => {
+        for (const fn of handlers.get(name) ?? []) fn(event, ctx);
+      };
+      const statuses = [];
+      const localCtx = {
+        model: {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          id: "qwen-test",
+          baseUrl: "http://127.0.0.1:18080/v1",
+        },
+        ui: {
+          setStatus(key, text) {
+            statuses.push({ key, text: JSON.parse(text) });
+          },
+        },
+      };
+      const loopbackAltCtx = {
+        model: {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          id: "qwen-test",
+          baseUrl: "http://127.0.0.2:18080/v1",
+        },
+        ui: localCtx.ui,
+      };
+      const byokCtx = {
+        model: {
+          provider: "localmodels-byok",
+          api: "openai-completions",
+          id: "gpt-4o",
+          baseUrl: "http://127.0.0.1:18080/v1",
+        },
+        ui: localCtx.ui,
+      };
+      const remoteCtx = {
+        model: {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          id: "qwen-test",
+          baseUrl: "https://outside.invalid/v1",
+          headers: { "x-strata-progress": "1" },
+        },
+        ui: localCtx.ui,
+      };
+      const responsesApiCtx = {
+        model: {
+          provider: "localmodels-lib-qwen",
+          api: "openai-responses",
+          id: "qwen-test",
+          baseUrl: "http://127.0.0.1:18080/v1",
+          headers: { "X-Strata-Progress": "1" },
+        },
+        ui: localCtx.ui,
+      };
+      const strataRemoteCtx = {
+        model: {
+          provider: "strata-remote",
+          api: "openai-completions",
+          id: "qwen-test",
+        },
+        ui: localCtx.ui,
+      };
+
+      // Ignored before before_provider_request
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: { strata_progress: { stage: "queued" } },
+        },
+        localCtx,
+      );
+      assert.equal(statuses.length, 0);
+
+      // Pre-turn compaction on a fresh session (before any agent_start/turn_start)
+      // must NOT inject X-Strata-Progress or emit foreground request/prefill telemetry.
+      emit("session_start", {}, localCtx);
+      emit("session_before_compact", {}, localCtx);
+      const preCompactHeaders = { "X-Strata-Progress": "1" };
+      emit("before_provider_headers", { headers: preCompactHeaders }, localCtx);
+      assert.equal(preCompactHeaders["X-Strata-Progress"], null);
+      emit("before_provider_request", { payload: { max_tokens: 4096 } }, localCtx);
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: { strata_progress: { stage: "prefilling", prefill_done: 100, prefill_total: 1000, percent: 10 } },
+        },
+        localCtx,
+      );
+      assert.equal(statuses.length, 0);
+      emit("session_compact_failed", {}, localCtx);
+
+      // Manual compaction before any turn followed by session_compact also stays isolated.
+      emit("session_before_compact", {}, localCtx);
+      const manualCompactHeaders = {};
+      emit("before_provider_headers", { headers: manualCompactHeaders }, localCtx);
+      assert.equal(manualCompactHeaders["X-Strata-Progress"], undefined);
+      emit("before_provider_request", { payload: { max_tokens: 2048 } }, localCtx);
+      assert.equal(statuses.length, 0);
+      emit("session_compact", {}, localCtx);
+
+      // Header scoping: eligible loopback sets X-Strata-Progress: 1; ineligible strips case-insensitively.
+      emit("agent_start", {}, localCtx);
+      emit("turn_start", {}, localCtx);
+      const remoteHeaders = { "x-strata-progress": "1" };
+      emit("before_provider_headers", { headers: remoteHeaders }, remoteCtx);
+      assert.equal(remoteHeaders["x-strata-progress"], null);
+      assert.equal(remoteHeaders["X-Strata-Progress"], undefined);
+
+      emit("turn_start", {}, responsesApiCtx);
+      const responsesHeaders = { "X-Strata-Progress": "1" };
+      emit("before_provider_headers", { headers: responsesHeaders }, responsesApiCtx);
+      assert.equal(responsesHeaders["X-Strata-Progress"], null);
+
+      emit("turn_start", {}, loopbackAltCtx);
+      const altLoopbackHeaders = {};
+      emit("before_provider_headers", { headers: altLoopbackHeaders }, loopbackAltCtx);
+      assert.equal(altLoopbackHeaders["X-Strata-Progress"], "1");
+
+      // Foreground request + CacheWarmer interleaving test.
+      emit("turn_start", {}, localCtx);
+      const fgHeaders = {};
+      emit("before_provider_headers", { headers: fgHeaders }, localCtx);
+      assert.equal(fgHeaders["X-Strata-Progress"], "1");
+      emit("before_provider_request", { payload: { max_tokens: 8192 } }, localCtx);
+      // message_start & message_update type="start" must NOT suppress progress.
+      emit("message_start", { message: { role: "assistant" } }, localCtx);
+      emit("message_update", { assistantMessageEvent: { type: "start" } }, localCtx);
+
+      // BYOK, remote URL, openai-responses, and strata-remote without URL are rejected.
+      for (const [ev, ctx] of [
+        [{ provider: "localmodels-byok", api: "openai-completions", model: "gpt-4o" }, byokCtx],
+        [{ provider: "localmodels-lib-qwen", api: "openai-completions", model: "qwen-test" }, remoteCtx],
+        [{ provider: "localmodels-lib-qwen", api: "openai-responses", model: "qwen-test" }, responsesApiCtx],
+        [{ provider: "strata-remote", api: "openai-completions", model: "qwen-test" }, strataRemoteCtx],
+      ]) {
+        emit(
+          "provider_stream_event",
+          { ...ev, data: { strata_progress: { stage: "queued" } } },
+          ctx,
+        );
+      }
+      assert.equal(statuses.length, 1);
+      assert.equal(statuses[0].key, PROVIDER_REQUEST_STATUS_KEY);
+      assert.equal(statuses[0].text.requestMaxTokens, 8192);
+
+      // Managed local loopback emits queued -> prefilling with percent-level forwarding,
+      // prefillDone-only throttling within minIntervalMs, and same-total monotonicity.
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: { strata_progress: { stage: "queued" } },
+        },
+        localCtx,
+      );
+      now += 50;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 200,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 20,
+            },
+          },
+        },
+        localCtx,
+      );
+      // Same percent with prefillDone motion inside 250ms is throttled.
+      now += 100;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 204,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 20,
+            },
+          },
+        },
+        localCtx,
+      );
+      // Same percent with prefillDone motion after >=250ms forwards for Daemon ETA accuracy.
+      now += 200;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 208,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 20,
+            },
+          },
+        },
+        localCtx,
+      );
+      // Identical frame even after >=250ms is suppressed.
+      now += 300;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 208,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 20,
+            },
+          },
+        },
+        localCtx,
+      );
+      // Any >=1% delta forwards immediately over the local pipe so Daemon never misses decisive frames.
+      now += 50;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 215,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 21,
+            },
+          },
+        },
+        localCtx,
+      );
+      now += 50;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 550,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 55,
+            },
+          },
+        },
+        localCtx,
+      );
+
+      // Interleaved CacheWarmer background request BEFORE first output must NOT
+      // inject X-Strata-Progress, emit linger.provider_request, or reset progress.
+      const warmHeaders = { "X-Strata-Progress": "1" };
+      emit("before_provider_headers", { headers: warmHeaders }, localCtx);
+      assert.equal(warmHeaders["X-Strata-Progress"], null);
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx);
+      now += 500;
+      // Backward percent/done on the same total is clamped monotonically to 550/55% (no duplicate emit).
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 50,
+              prefill_total: 1000,
+              cached_tokens: 50,
+              percent: 5,
+            },
+          },
+        },
+        localCtx,
+      );
+
+      // First real output delta suppresses any further progress AND background
+      // CacheWarmer after first output must NOT reopen provider_request waiting.
+      emit("message_update", { assistantMessageEvent: { type: "thinking_start" } }, localCtx);
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx);
+      now += 1000;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 900,
+              prefill_total: 1000,
+              percent: 90,
+            },
+          },
+        },
+        localCtx,
+      );
+
+      const prefillStatuses = statuses.filter((s) => s.key === PREFILL_PROGRESS_STATUS_KEY);
+      const reqStatuses = statuses.filter((s) => s.key === PROVIDER_REQUEST_STATUS_KEY);
+      assert.equal(reqStatuses.length, 1);
+      assert.equal(prefillStatuses.length, 5);
+      assert.deepEqual(prefillStatuses[0].text, { stage: "queued" });
+      assert.equal(prefillStatuses[1].text.percent, 20);
+      assert.equal(prefillStatuses[1].text.prefillDone, 200);
+      assert.equal(prefillStatuses[2].text.percent, 20);
+      assert.equal(prefillStatuses[2].text.prefillDone, 208);
+      assert.equal(prefillStatuses[3].text.percent, 21);
+      assert.equal(prefillStatuses[4].text.percent, 55);
+
+      // CacheWarmer firing during tool execution (after assistant message_end
+      // and before turn_end) must NOT inject X-Strata-Progress or emit a bogus
+      // linger.provider_request wait.
+      emit("message_end", { message: { role: "assistant" } }, localCtx);
+      emit("cache_warming_decision", { action: "warm" }, localCtx);
+      const midToolWarmHeaders = { "X-Strata-Progress": "1" };
+      emit("before_provider_headers", { headers: midToolWarmHeaders }, localCtx);
+      assert.equal(midToolWarmHeaders["X-Strata-Progress"], null);
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx);
+      // Even a second refresh without cache_warming_decision before turn_end stays blocked.
+      const midToolWarmHeaders2 = {};
+      emit("before_provider_headers", { headers: midToolWarmHeaders2 }, localCtx);
+      assert.equal(midToolWarmHeaders2["X-Strata-Progress"], undefined);
+      emit("before_provider_request", { payload: { max_tokens: 1 } }, localCtx);
+      assert.equal(
+        statuses.filter((s) => s.key === PROVIDER_REQUEST_STATUS_KEY).length,
+        1,
+      );
+
+      // The next turn_start reopens the foreground window cleanly.
+      emit("turn_end", {}, localCtx);
+      emit("turn_start", {}, localCtx);
+      const nextTurnHeaders = {};
+      emit("before_provider_headers", { headers: nextTurnHeaders }, localCtx);
+      assert.equal(nextTurnHeaders["X-Strata-Progress"], "1");
+      emit("before_provider_request", { payload: { max_tokens: 4096 } }, localCtx);
+      assert.equal(
+        statuses.filter((s) => s.key === PROVIDER_REQUEST_STATUS_KEY).length,
+        2,
+      );
+
+      // Total change on cold retry (e.g. small 400 -> 20000 at 0%, or 0/0 -> 0/10000)
+      // forwards immediately without clamping prefillDone/percent against the old total.
+      now += 100;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 300,
+              prefill_total: 400,
+              cached_tokens: 19600,
+              percent: 75,
+            },
+          },
+        },
+        localCtx,
+      );
+      now += 50;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 0,
+              prefill_total: 20000,
+              cached_tokens: 0,
+              percent: 0,
+            },
+          },
+        },
+        localCtx,
+      );
+      // Fine-grained percent steps (80 -> 81 -> 85) and requeues forward immediately
+      // so the Daemon remains the sole source of truth for grace/ETA suppression.
+      now += 50;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 16000,
+              prefill_total: 20000,
+              percent: 80,
+            },
+          },
+        },
+        localCtx,
+      );
+      now += 50;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 16200,
+              prefill_total: 20000,
+              percent: 81,
+            },
+          },
+        },
+        localCtx,
+      );
+      now += 50;
+      emit(
+        "provider_stream_event",
+        {
+          provider: "localmodels-lib-qwen",
+          api: "openai-completions",
+          model: "qwen-test",
+          data: {
+            strata_progress: {
+              stage: "prefilling",
+              prefill_done: 17000,
+              prefill_total: 20000,
+              percent: 85,
+            },
+          },
+        },
+        localCtx,
+      );
+      const nextTurnPrefill = statuses
+        .filter((s) => s.key === PREFILL_PROGRESS_STATUS_KEY)
+        .slice(5);
+      assert.equal(nextTurnPrefill.length, 5);
+      assert.equal(nextTurnPrefill[0].text.prefillTotal, 400);
+      assert.equal(nextTurnPrefill[0].text.prefillDone, 300);
+      assert.equal(nextTurnPrefill[1].text.prefillTotal, 20000);
+      assert.equal(nextTurnPrefill[1].text.prefillDone, 0);
+      assert.equal(nextTurnPrefill[1].text.percent, 0);
+      assert.deepEqual(
+        nextTurnPrefill.slice(2).map((s) => s.text.percent),
+        [80, 81, 85],
+      );
+      console.log("prefill telemetry unit passed");
+    `,
+    ],
+    { timeout: 20_000 },
+  );
+  expect(result.stdout).toContain("prefill telemetry unit passed");
+
+  // Live loopback SSE test with real Pi ModelRuntime / OpenAI SDK streaming parser,
+  // verifying request-boundary before_provider_headers opt-in & stale-header stripping.
+  const seenHeaders: Array<string | undefined> = [];
+  const server: Server = createServer((req, res) => {
+    seenHeaders.push(
+      typeof req.headers["x-strata-progress"] === "string"
+        ? req.headers["x-strata-progress"]
+        : undefined,
+    );
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+    });
+    res.write(
+      `event: strata_progress\ndata: ${JSON.stringify({
+        strata_progress: { stage: "queued" },
+      })}\n\n`,
+    );
+    res.write(
+      `event: strata_progress\ndata: ${JSON.stringify({
+        strata_progress: {
+          stage: "prefilling",
+          prefill_done: 600,
+          prefill_total: 1000,
+          cached_tokens: 100,
+          percent: 60,
+        },
+      })}\n\n`,
+    );
+    res.write(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: 1700000000,
+        model: "qwen-test",
+        choices: [
+          {
+            index: 0,
+            delta: { role: "assistant", content: "" },
+            finish_reason: null,
+          },
+        ],
+      })}\n\n`,
+    );
+    res.write(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: 1700000000,
+        model: "qwen-test",
+        choices: [
+          { index: 0, delta: { content: "Ready" }, finish_reason: null },
+        ],
+      })}\n\n`,
+    );
+    res.write(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-test",
+        object: "chat.completion.chunk",
+        created: 1700000000,
+        model: "qwen-test",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      })}\n\n`,
+    );
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  const tmpRoot = await mkdtemp(path.join(tmpdir(), "linger-pi-strata-sse-"));
+  try {
+    const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+    const { registerPrefillProgressTelemetry } = (await import(entry)) as {
+      registerPrefillProgressTelemetry: (
+        pi: unknown,
+        options?: { enabled?: boolean },
+      ) => boolean;
+    };
+    const makeHeaderTransform = (enabled: boolean, modelObj: unknown) => {
+      const hooks = new Map<string, Array<(e: unknown, c: unknown) => void>>();
+      const fakePi = {
+        on(name: string, fn: (e: unknown, c: unknown) => void) {
+          const list = hooks.get(name) ?? [];
+          list.push(fn);
+          hooks.set(name, list);
+        },
+      };
+      registerPrefillProgressTelemetry(fakePi, { enabled });
+      return (headers: Record<string, string | null>) => {
+        for (const fn of hooks.get("before_provider_headers") ?? []) {
+          fn({ type: "before_provider_headers", headers }, { model: modelObj });
+        }
+        return headers;
+      };
+    };
+
+    const runtime = await ModelRuntime.create({
+      modelsPath: null,
+      authPath: path.join(tmpRoot, "auth.json"),
+      allowModelNetwork: false,
+    });
+    const modelRegistry = new ModelRegistry(runtime);
+    modelRegistry.registerProvider("localmodels-lib-qwen", {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      apiKey: "local",
+      api: "openai-completions",
+      headers: { Connection: "close" },
+      models: [
+        {
+          id: "qwen-test",
+          name: "Qwen Test",
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 32768,
+          maxTokens: 1024,
+        },
+      ],
+    });
+    const model = modelRegistry.find("localmodels-lib-qwen", "qwen-test")!;
+    expect(model).toBeTruthy();
+    const observedStreamEvents: unknown[] = [];
+    const stream = runtime.streamSimple(
+      model,
+      {
+        messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+      },
+      {
+        apiKey: "local",
+        transformHeaders: makeHeaderTransform(true, model),
+        onProviderStreamEvent: (chunk) => {
+          observedStreamEvents.push(chunk);
+        },
+      },
+    );
+    const finalMessage = await stream.result();
+    expect(seenHeaders[0]).toBe("1");
+    expect(observedStreamEvents).toEqual(
+      expect.arrayContaining([
+        { strata_progress: { stage: "queued" } },
+        {
+          strata_progress: {
+            stage: "prefilling",
+            prefill_done: 600,
+            prefill_total: 1000,
+            cached_tokens: 100,
+            percent: 60,
+          },
+        },
+      ]),
+    );
+    expect(finalMessage.stopReason).toBe("stop");
+    expect(
+      finalMessage.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join(""),
+    ).toBe("Ready");
+
+    // Disabled / pin run strips any stale model-level x-strata-progress header on the wire.
+    const staleModel = {
+      ...model,
+      headers: { ...(model.headers ?? {}), "x-strata-progress": "1" },
+    };
+    const disabledStream = runtime.streamSimple(
+      staleModel,
+      {
+        messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+      },
+      {
+        apiKey: "local",
+        transformHeaders: makeHeaderTransform(false, staleModel),
+      },
+    );
+    await disabledStream.result();
+    expect(seenHeaders[1]).toBeUndefined();
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(tmpRoot, { recursive: true, force: true });
+  }
+}, 30_000);

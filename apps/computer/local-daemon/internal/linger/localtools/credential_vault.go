@@ -283,7 +283,7 @@ func (op *operation) recordVaultSecretFilled(pageURL string) {
 	}
 	op.vaultScreenGuardMu.Lock()
 	op.vaultScreenGuardURL = normalizeGuardURL(pageURL)
-	op.vaultScreenGuardUntil = time.Now().Add(vaultScreenshotGuardTTL)
+	op.vaultScreenGuardUntil = op.manager.guardPooledVaultFill(op.spec.AgentID)
 	op.vaultScreenGuardMu.Unlock()
 }
 
@@ -294,14 +294,16 @@ func (op *operation) maybeClearVaultScreenshotGuardOnNavigate(newURL string) {
 	norm := normalizeGuardURL(newURL)
 	op.vaultScreenGuardMu.Lock()
 	if op.vaultScreenGuardURL != "" && norm != op.vaultScreenGuardURL {
+		// A previous operation must never clear a newer fill's guard.
+		pooledVaultGuards.CompareAndDelete(pooledGuardKey{op.manager, op.spec.AgentID}, op.vaultScreenGuardUntil)
 		op.vaultScreenGuardURL = ""
 		op.vaultScreenGuardUntil = time.Time{}
 	}
 	op.vaultScreenGuardMu.Unlock()
 }
 
-// An idle pooled browser has no operation on which to set the page guard.
-// Keep a short-lived guard for its Agent until the next turn can take over.
+// Browsers can outlive their active operation. Share the guard across
+// turns for the same Agent, including fills performed while already pooled.
 type pooledGuardKey struct {
 	manager *Manager
 	agentID string
@@ -309,11 +311,15 @@ type pooledGuardKey struct {
 
 var pooledVaultGuards sync.Map // pooledGuardKey -> expiration time.Time
 
-func (m *Manager) guardPooledVaultFill(agentID string) {
+func (m *Manager) guardPooledVaultFill(agentID string) time.Time {
 	key := pooledGuardKey{m, agentID}
 	until := time.Now().Add(vaultScreenshotGuardTTL)
+	if m == nil {
+		return until
+	}
 	pooledVaultGuards.Store(key, until)
 	time.AfterFunc(vaultScreenshotGuardTTL, func() { pooledVaultGuards.CompareAndDelete(key, until) })
+	return until
 }
 
 func (op *operation) isVaultScreenshotSuppressed() bool {
@@ -402,52 +408,30 @@ type vaultTargetDOMCheck struct {
 }
 
 func parseVaultTargetDOMCheck(result json.RawMessage) (vaultTargetDOMCheck, bool) {
-	var reply struct {
-		IsError bool `json:"isError"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if json.Unmarshal(result, &reply) != nil || reply.IsError {
+	// Read only the evaluation result, never a marker embedded in logs or page text.
+	text := strings.TrimSpace(browserResultText(result))
+	text = strings.TrimPrefix(text, "### Result\n")
+	var check vaultTargetDOMCheck
+	if err := json.NewDecoder(strings.NewReader(text)).Decode(&check); err != nil || !check.Marker || check.URL == "" {
 		return vaultTargetDOMCheck{}, false
 	}
-	for _, item := range reply.Content {
-		if item.Type != "text" || !strings.Contains(item.Text, "__lingerVaultTargetCheck") {
-			continue
-		}
-		text := item.Text
-		// Scan for the JSON object containing our check marker inside Playwright's
-		// `### Result` output (or direct JSON response).
-		markerIdx := strings.Index(text, "__lingerVaultTargetCheck")
-		if markerIdx < 0 {
-			continue
-		}
-		start := strings.LastIndex(text[:markerIdx], "{")
-		if start < 0 {
-			continue
-		}
-		dec := json.NewDecoder(strings.NewReader(text[start:]))
-		var check vaultTargetDOMCheck
-		if err := dec.Decode(&check); err == nil && check.Marker {
-			return check, true
-		}
-	}
-	return vaultTargetDOMCheck{}, false
+	return check, true
 }
 
+// Every target must report its live origin. Password-like fields additionally
+// require a masked input, even if the caller supplied a different field label.
 func verifyPasswordInputViaCaller(
 	ctx context.Context,
 	call func(ctx context.Context, name string, args json.RawMessage) (json.RawMessage, error),
-	ref, elementLabel string,
+	ref, elementLabel string, requirePassword bool,
 ) (string, error) {
 	trimmedRef := strings.TrimSpace(ref)
 	if trimmedRef == "" {
-		return "", errors.New("VAULT_TARGET_NOT_PASSWORD: password field requires a valid target element ref")
+		return "", errors.New("VAULT_PAGE_UNKNOWN: vault field requires a valid target element ref")
 	}
 	label := strings.TrimSpace(elementLabel)
 	if label == "" {
-		label = "password"
+		label = "form field"
 	}
 	evalArgs, err := json.Marshal(map[string]any{
 		"element":  label,
@@ -460,10 +444,13 @@ func verifyPasswordInputViaCaller(
 	}
 	res, callErr := call(ctx, "browser_evaluate", evalArgs)
 	if callErr != nil {
-		return "", fmt.Errorf("VAULT_TARGET_NOT_PASSWORD: failed to verify target DOM element is <input type=\"password\">: %w", callErr)
+		return "", fmt.Errorf("VAULT_PAGE_UNKNOWN: failed to verify target origin: %w", callErr)
 	}
 	check, ok := parseVaultTargetDOMCheck(res)
-	if !ok || !check.IsPassword || check.Tag != "input" || check.Type != "password" {
+	if !ok {
+		return "", errors.New("VAULT_PAGE_UNKNOWN: missing live target origin")
+	}
+	if requirePassword && (!check.IsPassword || check.Tag != "input" || check.Type != "password") {
 		return "", fmt.Errorf("VAULT_TARGET_NOT_PASSWORD: refused to inject password into non-password DOM element (tag=%q type=%q); target must be <input type=\"password\">", check.Tag, check.Type)
 	}
 	return strings.TrimSpace(check.URL), nil
@@ -521,17 +508,13 @@ func (op *operation) vaultFillCall(ctx context.Context, args json.RawMessage) (j
 		return nil, err
 	}
 
-	// Verify target DOM input type === "password" BEFORE resolving any password secret.
 	for _, f := range params.Fields {
-		if !requiresPasswordInputDOM(f.Field) {
-			continue
-		}
-		evalURL, verifyErr := verifyPasswordInputViaCaller(ctx, op.callBrowserForVault, f.Ref, f.Element)
+		evalURL, verifyErr := verifyPasswordInputViaCaller(ctx, op.callBrowserForVault, f.Ref, f.Element, requiresPasswordInputDOM(f.Field))
 		if verifyErr != nil {
 			return nil, verifyErr
 		}
 		if !sameVaultOrigin(liveURL, evalURL) {
-			return nil, errors.New("VAULT_DOMAIN_MISMATCH: active browser page origin changed during password target verification")
+			return nil, errors.New("VAULT_DOMAIN_MISMATCH: active browser page origin changed during target verification")
 		}
 	}
 
@@ -746,14 +729,12 @@ func (op *operation) resolveVaultPlaceholders(ctx context.Context, name string, 
 		out := s
 		for _, m := range matches {
 			token, ref, field := m[0], m[1], m[2]
-			if requiresPasswordInputDOM(field) {
-				evalURL, verifyErr := verifyPasswordInputViaCaller(ctx, op.callBrowserForVault, targetRef, targetLabel)
-				if verifyErr != nil {
-					return "", false, verifyErr
-				}
-				if !sameVaultOrigin(liveURL, evalURL) {
-					return "", false, errors.New("VAULT_DOMAIN_MISMATCH: active browser page origin changed during password target verification")
-				}
+			evalURL, verifyErr := verifyPasswordInputViaCaller(ctx, op.callBrowserForVault, targetRef, targetLabel, requiresPasswordInputDOM(field))
+			if verifyErr != nil {
+				return "", false, verifyErr
+			}
+			if !sameVaultOrigin(liveURL, evalURL) {
+				return "", false, errors.New("VAULT_DOMAIN_MISMATCH: active browser page origin changed during target verification")
 			}
 			fill, resErr := svc.ResolveForFill(ref, liveURL, []string{field})
 			if resErr != nil {
@@ -905,7 +886,7 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 		}
 	}
 
-	// Step 1b: Verify any password/secret target DOM node is a real <input type="password">.
+	// Step 1b: Independently verify every target origin before resolving values.
 	clientCaller := func(callCtx context.Context, toolName string, toolArgs json.RawMessage) (json.RawMessage, error) {
 		return client.request(callCtx, "tools/call", map[string]any{
 			"name":      toolName,
@@ -913,16 +894,18 @@ func (m *Manager) ExecuteSecureFormFill(req credentialvault.SecureFormFillReques
 		})
 	}
 	for _, field := range req.Fields {
-		if !requiresPasswordInputDOM(field.FieldType) && !requiresPasswordInputDOM(field.VaultField) {
-			continue
-		}
+		requirePassword := requiresPasswordInputDOM(field.FieldType) || requiresPasswordInputDOM(field.VaultField)
 		ref := strings.TrimSpace(field.BrowserRef)
 		if ref == "" {
 			ref = strings.TrimSpace(field.ID)
 		}
-		evalURL, verifyErr := verifyPasswordInputViaCaller(ctx, clientCaller, ref, field.Label)
+		evalURL, verifyErr := verifyPasswordInputViaCaller(ctx, clientCaller, ref, field.Label, requirePassword)
 		if verifyErr != nil {
-			return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "non_password_input"}, nil
+			reason := "page_url_unavailable"
+			if requirePassword {
+				reason = "non_password_input"
+			}
+			return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: reason}, nil
 		}
 		if !sameVaultOrigin(liveURL, evalURL) || !credentialvault.MatchDomain(evalURL, targetDomain) {
 			return credentialvault.SecureFormFillResult{Status: "page_changed_retry", Reason: "domain_mismatch"}, nil
@@ -1237,29 +1220,9 @@ func (m *Manager) acquireSecureFormBrowserClient(ctx context.Context, agentID, o
 }
 
 func extractPageURLFromToolResult(result json.RawMessage) string {
-	var reply struct {
-		IsError bool `json:"isError"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if json.Unmarshal(result, &reply) != nil || reply.IsError {
-		return ""
-	}
-	for i := len(reply.Content) - 1; i >= 0; i-- {
-		item := reply.Content[i]
-		if item.Type != "text" {
-			continue
-		}
-		pageSection := extractStructuredPageSection(item.Text)
-		if pageSection == "" {
-			continue
-		}
-		if match := pageURL.FindStringSubmatch(pageSection); match != nil {
-			return strings.TrimSpace(match[1])
-		}
-		return ""
+	section := extractStructuredPageSection(browserResultText(result))
+	if match := pageURL.FindStringSubmatch(section); match != nil {
+		return strings.TrimSpace(match[1])
 	}
 	return ""
 }

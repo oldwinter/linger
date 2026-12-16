@@ -282,9 +282,12 @@ export function formatCommandError(
       "backend",
       "origin",
       "reason",
+      "media_type",
       "ready_backends",
       "unknown_skills",
       "available_skills",
+      "next",
+      "tip_posted",
       "retry_after_seconds",
       "blocked",
       "findings",
@@ -344,6 +347,19 @@ export function renderCommandError(error: CommandError): string {
   return [
     `teamhub: ${singleLine(error.code)}: ${error.message}`,
     error.command ? `Command: teamhub ${error.command}` : "",
+    typeof error.details?.backend === "string"
+      ? `Backend: ${singleLine(error.details.backend)}`
+      : "",
+    typeof error.details?.reason === "string"
+      ? `Reason: ${singleLine(error.details.reason)}`
+      : "",
+    error.code === "page_unreadable" &&
+    typeof error.details?.http_status === "number"
+      ? `HTTP status: ${error.details.http_status}`
+      : "",
+    typeof error.details?.media_type === "string"
+      ? `Media type: ${singleLine(error.details.media_type)}`
+      : "",
     error.target
       ? ["thread", "inbox"].includes(error.target.type)
         ? `Target: --${error.target.type} ${singleLine(error.target.id)}`
@@ -377,6 +393,10 @@ export function renderCommandError(error: CommandError): string {
     error.details.ready_backends.length
       ? `Ready backends: ${error.details.ready_backends.map((item) => singleLine(displayText(item))).join(", ")}`
       : "",
+    Array.isArray(error.details?.next) && error.details.next.length
+      ? `Next: ${error.details.next.map((item) => singleLine(displayText(item))).join(", ")}`
+      : "",
+    error.details?.tip_posted === true ? "Tip posted: yes" : "",
     Array.isArray(error.details?.unknown_skills)
       ? `Unknown or unavailable Skills: ${error.details.unknown_skills.map((item) => singleLine(displayText(item))).join(", ")}`
       : "",

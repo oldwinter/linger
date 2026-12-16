@@ -202,6 +202,7 @@ export function startXtermAttachSession(
   let lastTypedAt = 0;
   let output: ReturnType<typeof terminalOutput> | undefined;
   let sizeControl: boolean | undefined;
+  let remoteGrid: { cols: number; rows: number } | undefined;
   let lastFacts = "";
   const textEncoder = new TextEncoder();
   const isMac = isApplePlatform();
@@ -262,10 +263,24 @@ export function startXtermAttachSession(
   let lastSentCols = 0;
   let lastSentRows = 0;
 
+  // Keep the PTY grid as an upper bound. A smaller viewport must still show
+  // the bottom line, and growing the viewport can restore the original grid.
+  function renderRemoteGrid({ cols, rows }: { cols: number; rows: number }) {
+    const viewport =
+      hostEl?.clientWidth && hostEl.clientHeight
+        ? fitAddon?.proposeDimensions?.()
+        : undefined;
+    term?.resize(
+      viewport?.cols ? Math.min(cols, viewport.cols) : cols,
+      viewport?.rows ? Math.min(rows, viewport.rows) : rows,
+    );
+  }
+
   function runFitAndSync() {
     if (disposed || !fitAddon || !term) return;
     if (!hostEl?.clientWidth || !hostEl.clientHeight) return;
-    if (sizeControl) {
+    if (sizeControl || (observeRef.current && remoteGrid)) {
+      if (remoteGrid) renderRemoteGrid(remoteGrid);
       sendFacts();
       return;
     }
@@ -368,6 +383,7 @@ export function startXtermAttachSession(
 
   const connect = (resumed: boolean) => {
     sizeControl = undefined;
+    remoteGrid = undefined;
     const { cols, rows } =
       preferredGrid(fitAddon, term) ?? initialSizeRef.current;
     const url = client.buildAttachWsUrl({
@@ -465,6 +481,7 @@ export function startXtermAttachSession(
               : undefined;
         }
         sizeControl = parsed.size_control === true;
+        if (!sizeControl && parsed.observe === false) remoteGrid = undefined;
         lastFacts = "";
         attempt = 0;
         setPhase("connected");
@@ -854,7 +871,18 @@ export function startXtermAttachSession(
 
       term = instance;
       output = terminalOutput(
-        instance,
+        {
+          write: (data, parsed) => instance.write(data, parsed),
+          // Only apply validated size markers after earlier writes have parsed.
+          resize(cols, rows) {
+            if (sizeControl || observeRef.current) {
+              remoteGrid = { cols, rows };
+              renderRemoteGrid(remoteGrid);
+            } else {
+              instance.resize(cols, rows);
+            }
+          },
+        },
         () => performance.now() - lastTypedAt < 150,
       );
       if (hostEl)

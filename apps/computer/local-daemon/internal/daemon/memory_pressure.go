@@ -10,7 +10,8 @@ const (
 )
 
 // CurrentHostMemoryPressure returns the latest sampled host memory pressure
-// level ("normal", "warning", or "critical"), defaulting to "normal".
+// level ("normal", "warning", or "critical"), sampling once on cold start
+// before the first heartbeat has run.
 func (d *Daemon) CurrentHostMemoryPressure() string {
 	if d == nil {
 		return "normal"
@@ -18,7 +19,9 @@ func (d *Daemon) CurrentHostMemoryPressure() string {
 	if v, ok := d.lastHostMemoryPressure.Load().(string); ok && v != "" {
 		return v
 	}
-	return "normal"
+	_, _, _, _, effectivePressure := d.sampleHostMemorySnapshot()
+	d.lastHostMemoryPressure.Store(effectivePressure)
+	return effectivePressure
 }
 
 func (d *Daemon) sampleHostMemorySnapshot() (pressure string, swapUsed, ramTotal, ramAvail *uint64, effectivePressure string) {

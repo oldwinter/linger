@@ -183,7 +183,7 @@ describe("CrewProactiveCard & CrewMyRulesSection", () => {
       await screen.findByTestId("crew-proactive-card"),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("Let Mina wrap up the weekly issue."),
+      screen.getByText("Review how your helpers work together"),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("crew-proactive-open"));
@@ -239,7 +239,12 @@ describe("CrewProactiveCard & CrewMyRulesSection", () => {
       },
       suggestion: createTestSuggestion({ status: "snoozed" }),
     });
-    const adapter = createMockAdapter({ actOnSuggestion });
+    const overview = createTestOverview();
+    Reflect.deleteProperty(overview, "preferences");
+    const adapter = createMockAdapter({
+      actOnSuggestion,
+      getOverview: vi.fn().mockResolvedValue(overview),
+    });
 
     renderWithProviders(
       <CrewProactiveCard
@@ -487,16 +492,18 @@ describe("CrewProactiveCard & CrewMyRulesSection", () => {
         crewOverviewQueryKey("tenant-1", "acct-1"),
         createTestOverview({
           active_suggestion: createTestSuggestion({
-            headline: "Fresh recommendation #2",
             id: "csug-proactive-2",
           }),
         }),
       );
     });
 
-    expect(
-      await screen.findByText("Fresh recommendation #2"),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("crew-proactive-card")).toHaveAttribute(
+        "data-crew-suggestion-id",
+        "csug-proactive-2",
+      );
+    });
 
     // Late resolve for csug-proactive-1 must NOT overwrite csug-proactive-2.
     await act(async () => {
@@ -520,15 +527,17 @@ describe("CrewProactiveCard & CrewMyRulesSection", () => {
         crewOverviewQueryKey("tenant-1", "acct-1"),
         createTestOverview({
           active_suggestion: createTestSuggestion({
-            headline: "Fresh recommendation #3",
             id: "csug-proactive-3",
           }),
         }),
       );
     });
-    expect(
-      await screen.findByText("Fresh recommendation #3"),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("crew-proactive-card")).toHaveAttribute(
+        "data-crew-suggestion-id",
+        "csug-proactive-3",
+      );
+    });
 
     await act(async () => {
       rejectSecond?.(new TeamHubTransportError("Network timeout"));

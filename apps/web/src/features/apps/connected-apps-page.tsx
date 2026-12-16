@@ -242,12 +242,15 @@ export function ConnectedAppsPage() {
           (backend.description ?? "").toLowerCase().includes(normalizedQuery),
       )
     : baseSearchBackends;
-  // DuckDuckGo needs no key, so Connected only always keeps the section;
-  // when searching across All, hide Web search if no backend matches.
   const showSearch =
     !webhooksFilter &&
     (searchFilter ||
-      (effectiveFilter === "all" && (!hasSearch || searchBackends.length > 0)));
+      (effectiveFilter === "all" &&
+        (!hasSearch || searchBackends.length > 0) &&
+        (!connectedOnly ||
+          searchBackends.length > 0 ||
+          webSearch.isPending ||
+          Boolean(webSearch.error))));
   const directGoogleConnected = isDirectGoogleOAuthConnected(
     directGoogleQuery.data,
   );

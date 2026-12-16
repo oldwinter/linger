@@ -116,6 +116,11 @@ const serviceFeatureDynamicReasoningEfforts = "dynamic_reasoning_efforts"
 // Older services enforce additionalProperties: false and close the connection.
 const serviceFeatureRuntimeAvailableVersion = "runtime_available_version"
 
+// serviceFeatureRuntimeIdentityDiagnostics in runner.welcome's service_features
+// says the Agent Service accepts non-secret account_email, executable_override,
+// and executable_override_source on RuntimeDiagnostic and RuntimeExecutionFailure.
+const serviceFeatureRuntimeIdentityDiagnostics = "runtime_identity_diagnostics"
+
 // serviceFeatureLocalModelsAdmissionV2 in runner.welcome's service_features
 // says the Agent Service accepts elastic admission metadata on LocalModel,
 // LocalModelError, and LocalModelActionRefusal rows. Older services close the
@@ -166,6 +171,11 @@ const legacyLocalModelsSnapshotMaxItems = 256
 const serviceFeatureLocalModelLoadingStatus = "local_model_loading_status"
 
 const serviceFeaturePrestartRuntimeStages = "prestart_runtime_stages"
+
+// serviceFeatureActivityProgress in runner.welcome's service_features says the
+// Agent Service accepts structured progress objects on activity.started and
+// activity.updated events (including the prefilling_context response phase).
+const serviceFeatureActivityProgress = "activity_progress"
 
 // serviceFeatureWindowsGitBash in runner.welcome's service_features says the
 // Agent Service accepts windows_git_bash on post-welcome
@@ -323,7 +333,7 @@ type localModelPiProfileProvider interface {
 }
 
 type localModelNativeSchemaProvider interface {
-	SupportsNativeJSONSchema(piModel string) bool
+	SupportsNativeJSONSchema(piModel string, streaming bool) bool
 }
 
 type byokNativeSchemaProvider interface {
@@ -331,7 +341,8 @@ type byokNativeSchemaProvider interface {
 }
 
 type byokReasoningEffortProvider interface {
-	SupportsByokReasoningEffortControl(piModel string) bool
+	SupportsByokReasoningEffortControl(piModel string, nativeStructured bool) bool
+	SupportsByokReasoningBudget(piModel string) bool
 }
 
 type byokThinkingDisableProvider interface {
@@ -340,6 +351,10 @@ type byokThinkingDisableProvider interface {
 
 type localModelEngineProvider interface {
 	EngineForModel(piModel string) string
+}
+
+type byokEngineProvider interface {
+	ByokEngineForModel(piModel string) string
 }
 
 type localModelPiSpecProvider interface {
@@ -365,23 +380,30 @@ func (d *Daemon) resolveLocalPiThinkingLevel(runtimeType, model, requested strin
 	return localmodels.ResolveLocalSpecThinkingLevel(piSpec, requested)
 }
 
-func (d *Daemon) byokSupportsReasoningEffortControl(model string) bool {
+func (d *Daemon) byokStreamingEffort(model string, nativeStructured bool) (string, int) {
+	source, ok := d.modelSource.(byokReasoningEffortProvider)
+	if !ok {
+		return "none", 0
+	}
 	if model == "" {
-		if d.modelSource != nil && d.modelSource.GatewayMode("pi") == "byok" {
-			if byokProvider, ok := d.modelSource.(byokReasoningEffortProvider); ok {
-				return byokProvider.SupportsByokReasoningEffortControl("")
-			}
+		if d.modelSource.GatewayMode("pi") != "byok" {
+			return "none", 0
 		}
-		return false
+	} else {
+		model = localmodels.NormalizeLocalPiModel(model)
+		if !localmodels.IsByokRuntimeModel(model) {
+			return "none", 0
+		}
 	}
-	normalized := localmodels.NormalizeLocalPiModel(model)
-	if !localmodels.IsByokRuntimeModel(normalized) {
-		return false
+	if !source.SupportsByokReasoningEffortControl(model, nativeStructured) {
+		return "none", 0
 	}
-	if byokProvider, ok := d.modelSource.(byokReasoningEffortProvider); ok {
-		return byokProvider.SupportsByokReasoningEffortControl(normalized)
+	// Keep reasoning separate from speech without blocking the first
+	// spoken token indefinitely. Only send a budget the server accepted.
+	if nativeStructured && source.SupportsByokReasoningBudget(model) {
+		return "low", localmodels.StreamingReasoningBudgetTokens
 	}
-	return false
+	return "low", 0
 }
 
 func (d *Daemon) piSupportsNativeJSONSchemaThinkingDisable(model string) bool {
@@ -408,9 +430,9 @@ func (d *Daemon) piSupportsNativeJSONSchemaThinkingDisable(model string) bool {
 	return false
 }
 
-// resolveModelInvokeThinkingLevel resolves the effective thinking level for a
+// resolveModelInvokeThinkingLevel returns the effort and token budget for a
 // model_invoke call. For streaming voice calls (streamDeltas) targeting a Pi
-// openai-chat BYOK model whose template supports graduated reasoning_effort,
+// openai-chat BYOK model with verified or privately listed low effort,
 // "none" is promoted to "low" so compact reasoning stays in reasoning_content
 // instead of leaking into content or violating silent tool-chaining rules.
 // For non-streaming structured calls where Pi injects native response_format
@@ -418,24 +440,24 @@ func (d *Daemon) piSupportsNativeJSONSchemaThinkingDisable(model string) bool {
 // condition probeByokNativeJSONSchema probes with thinking off), thinking is
 // disabled so reasoning tokens do not collide with server-side grammar
 // enforcement, while leaving cloud BYOK endpoints untouched.
-func (d *Daemon) resolveModelInvokeThinkingLevel(runtimeType, model, mode, requested string, streamDeltas, piNativeJSONSchema bool) string {
+func (d *Daemon) resolveModelInvokeThinkingLevel(runtimeType, model, mode, requested string, streamDeltas, piNativeJSONSchema bool) (string, int) {
 	resolved := d.resolveLocalPiThinkingLevel(runtimeType, model, requested)
 	if runtimeType != "pi" {
-		return resolved
+		return resolved, 0
 	}
-	if streamDeltas && resolved == "none" && d.byokSupportsReasoningEffortControl(model) {
-		return "low"
+	if streamDeltas && resolved == "none" {
+		return d.byokStreamingEffort(model, mode == provider.ModelInvokeStructured && piNativeJSONSchema)
 	}
 	if !streamDeltas && mode == provider.ModelInvokeStructured && piNativeJSONSchema && resolved != "none" && resolved != "off" && d.piSupportsNativeJSONSchemaThinkingDisable(model) {
-		return "none"
+		return "none", 0
 	}
-	return resolved
+	return resolved, 0
 }
 
 // piSupportsNativeJSONSchema reports whether runtimeType and model target a
-// managed local model (llama.cpp, oMLX, or MLX) or a probed openai-chat BYOK
-// model that enforces response_format json_schema (and streams incremental
-// deltas when streaming is true).
+// managed local model (llama.cpp, PolyStrata, oMLX, or MLX) or a probed
+// openai-chat BYOK model that enforces response_format json_schema (and
+// streams incremental deltas when streaming is true).
 func (d *Daemon) piSupportsNativeJSONSchema(runtimeType, model string, streaming bool) bool {
 	if runtimeType != "pi" {
 		return false
@@ -456,17 +478,20 @@ func (d *Daemon) piSupportsNativeJSONSchema(runtimeType, model string, streaming
 		return false
 	}
 	if schemaProvider, ok := d.localModels.(localModelNativeSchemaProvider); ok {
-		return schemaProvider.SupportsNativeJSONSchema(normalized)
+		return schemaProvider.SupportsNativeJSONSchema(normalized, streaming)
 	}
 	return false
 }
 
 func (d *Daemon) resolveLocalPiEngine(runtimeType, model string) string {
-	if runtimeType != "pi" || model == "" {
+	if runtimeType != "pi" {
 		return ""
 	}
 	normalized := localmodels.NormalizeLocalPiModel(model)
-	if localmodels.IsByokRuntimeModel(normalized) {
+	if normalized == "" || localmodels.IsByokRuntimeModel(normalized) {
+		if source, ok := d.modelSource.(byokEngineProvider); ok && (normalized != "" || d.modelSource.GatewayMode(runtimeType) == "byok") {
+			return source.ByokEngineForModel(normalized)
+		}
 		return ""
 	}
 	if engineProvider, ok := d.localModels.(localModelEngineProvider); ok {
@@ -560,9 +585,7 @@ func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
 			spec.LocalEngine = ""
 			spec.WithoutNativeWebTools = false
 		}
-		if spec.DefaultModel != "" {
-			spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, spec.DefaultModel)
-		}
+		spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, spec.DefaultModel)
 		return
 	}
 	piDir, normalized := d.managedPiDirForModel(spec.Provider, spec.Model)

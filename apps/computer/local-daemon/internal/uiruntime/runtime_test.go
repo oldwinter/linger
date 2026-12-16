@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-func nodeRuntime(t *testing.T, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
+func nodeRuntimeWithOptions(t *testing.T, platform string, features map[string]bool, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -29,7 +29,14 @@ func nodeRuntime(t *testing.T, dispatch func(context.Context, Call) (json.RawMes
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := New(t.Context(), Options{NodePath: node, QuickJSDirectory: engineDir, Dispatch: dispatch, Limits: limits})
+	r, err := New(t.Context(), Options{
+		NodePath:         node,
+		QuickJSDirectory: engineDir,
+		Platform:         platform,
+		Features:         features,
+		Dispatch:         dispatch,
+		Limits:           limits,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,11 +50,19 @@ func nodeRuntime(t *testing.T, dispatch func(context.Context, Call) (json.RawMes
 	return r
 }
 
+func nodeRuntime(t *testing.T, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
+	t.Helper()
+	return nodeRuntimeWithOptions(t, "", nil, dispatch, limits)
+}
+
 func nodeRuntimeForPlatform(t *testing.T, platform string, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
 	t.Helper()
-	r := nodeRuntime(t, dispatch, limits)
-	r.platform = platform
-	return r
+	return nodeRuntimeWithOptions(t, platform, nil, dispatch, limits)
+}
+
+func nodeRuntimeForPlatformWithFeatures(t *testing.T, platform string, features map[string]bool, dispatch func(context.Context, Call) (json.RawMessage, error), limits Limits) *Runtime {
+	t.Helper()
+	return nodeRuntimeWithOptions(t, platform, features, dispatch, limits)
 }
 func noCalls(t *testing.T) func(context.Context, Call) (json.RawMessage, error) {
 	return func(context.Context, Call) (json.RawMessage, error) {
@@ -5688,6 +5703,187 @@ func TestMacOpenAndSaveSheetDiffReindexSpoofingAndMultiAttrFocused(t *testing.T)
 	}
 }
 
+func TestHumanPageWindowsBackgroundInputAndScroll(t *testing.T) {
+	var writes, scrolls []string
+	r := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+		var args map[string]any
+		if err := json.Unmarshal(c.Arguments, &args); err != nil {
+			return nil, err
+		}
+		tree := `- [1] Edit "Search" = "abc"
+- [2] Edit "Unreadable"
+- [3] Edit "Password" = "hidden"
+- [4] Document "Editor"
+- [5] Edit = "abc123"
+- AXRow
+  - StaticText "Password"
+  - [6] Edit = "rowSecret"`
+		switch c.Method {
+		case "launch_app":
+			return json.RawMessage(`{"structuredContent":{"pid":800,"window_id":88}}`), nil
+		case "get_window_state":
+		case "set_value":
+			writes = append(writes, fmt.Sprintf("set:%s:%s", args["element_token"], args["value"]))
+		case "type_text":
+			writes = append(writes, fmt.Sprintf("type:%s:%s", args["element_token"], args["text"]))
+		case "scroll":
+			scrolls = append(scrolls, fmt.Sprintf("%s:%v:%v", args["direction"], args["amount"], args["element_token"]))
+			switch len(scrolls) {
+			case 1:
+				tree = `- [1] Pane "Sidebar"
+- [2] Pane "actions=[scroll]"
+- [3] Document "Unavailable" [disabled]`
+			case 2:
+				tree = `- [1] ToolBar
+  - [2] Pane [actions=[scroll]]
+- [3] Pane [actions=[press,scroll]]`
+			case 3:
+				tree = `- [1] Pane [actions=[scroll]]
+- [2] Pane [actions=[scroll]]`
+			case 5:
+				return nil, WithErrorCode(errors.New("scroll refused"), "COMPUTER_BACKGROUND_UNAVAILABLE")
+			}
+		default:
+			return nil, fmt.Errorf("unexpected method %s", c.Method)
+		}
+		return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=88 pid=800 snapshot_id=sa1\n" + tree}}})
+	}, Limits{})
+	out := execute(t, r, `
+let v = await ui.humanPage("https://example.com/");
+const errors = [];
+for (const target of [2, 3, 5, 6, 99]) {
+  try { await v.type(target, "private", {append: true}); }
+  catch (e) { errors.push(e.message); }
+}
+v = await v.type({role: "Edit", name: "Search", text: "d", append: true});
+v = await v.type(["Edit", "Search"], "e", {append: true});
+v = await v.type("sa1:1", "f", {append: true});
+v = await v.type("Edit", "Search", "g", {append: true});
+v = await v.setValue({role: "Edit", name: "Search", text: "h", append: true});
+v = await v.type(4, "rich");
+v = await v.scroll({direction: "left", amount: 3, element_token: "sa1:1"});
+v = await v.scroll("right", 4);
+v = await v.scroll("up", 6);
+v = await v.scroll("down", 7);
+try { await v.scroll("down", 2); } catch (e) { errors.push(e.__errorCode); }
+return errors;`)
+	if strings.Count(string(out.Value), "COMPUTER_APPEND_UNAVAILABLE") != 5 || strings.Contains(string(out.Value), "private") || strings.Contains(string(out.Value), "abc123") || strings.Contains(string(out.Value), "rowSecret") || !strings.Contains(string(out.Value), "COMPUTER_BACKGROUND_UNAVAILABLE") {
+		t.Fatalf("unexpected refusal results %s", out.Value)
+	}
+	if got := strings.Join(writes, ","); got != "set:sa1:1:abcd,set:sa1:1:abce,set:sa1:1:abcf,set:sa1:1:abcg,set:sa1:1:h,type:sa1:4:rich" {
+		t.Fatalf("unexpected writes %s", got)
+	}
+	if got := strings.Join(scrolls, ","); got != "left:3:sa1:1,right:4:<nil>,up:6:sa1:3,down:7:<nil>,down:2:sa1:4" {
+		t.Fatalf("unexpected scrolls %s", got)
+	}
+}
+
+func TestHumanPageWindowsPreSubmitReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, submitVal, value, fullOverride, failure string
+		reindexed                                             bool
+	}{
+		{"stale", `["Edit","Search"]`, "jepa", ` = "abc"`, "", "did not match", false},
+		{"unreadable", "1", "jepa", "", "", "could not be verified", false},
+		{"empty", `"sa1:1"`, "jepa", ` = ""`, "", "remained empty", false},
+		{"reindexed mismatch", `"sa1:1"`, "jepa", ` = "abc"`, "", "did not match", true},
+		{"reindexed reordered index", `1`, "jepa", ` = "abc"`, "snapshot_id=sa3\n- [1] Edit \"Other\" = \"jepa\"\n- [2] Button \"Go\"\n- [3] Edit \"Search\" = \"abc\"", "did not match", true},
+		{"empty clear missing target", `1`, "", "", "snapshot_id=sa2\n- [2] Button \"Go\"", "could not be verified", false},
+		{"reindexed match", `{role:"Edit",name:"Search"}`, "jepa", ` = " jepa "`, "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads, clicks := 0, 0
+			r := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+				tree := "snapshot_id=sa2\n- [1] Edit \"Search\"" + tc.value + "\n- [2] Button \"Go\""
+				if !tc.reindexed && tc.fullOverride != "" {
+					tree = tc.fullOverride
+				}
+				switch c.Method {
+				case "launch_app":
+					return json.RawMessage(`{"structuredContent":{"pid":800,"window_id":88}}`), nil
+				case "get_window_state":
+					reads++
+					if reads == 1 {
+						tree = "snapshot_id=sa1\n- [1] Edit \"Search\" = \"abc\"\n- [2] Button \"Go\""
+					} else if strings.Contains(string(c.Arguments), `"since"`) {
+						return nil, fmt.Errorf("expected full read, got %s", c.Arguments)
+					} else if tc.fullOverride != "" {
+						tree = tc.fullOverride
+					}
+				case "set_value":
+					if !strings.Contains(string(c.Arguments), fmt.Sprintf(`"value":%q`, tc.submitVal)) {
+						return nil, fmt.Errorf("expected replacement, got %s", c.Arguments)
+					}
+					if tc.reindexed {
+						tree = "snapshot_id=sab since=sa1 since_status=reindexed\n+ [1] Edit \"Other\" = \"jepa\"\n+ [2] Button \"Go\""
+					}
+				case "click":
+					clicks++
+				default:
+					return nil, fmt.Errorf("unexpected method %s", c.Method)
+				}
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=88 pid=800 " + tree}}})
+			}, Limits{})
+			_, err := r.Exec(t.Context(), t.Context(), fmt.Sprintf(`
+const v = await ui.humanPage("https://example.com/");
+return await v.fillAndSubmit(%s, %q, ["Button", "Go"]);`, tc.target, tc.submitVal))
+			if tc.failure == "" {
+				if err != nil || clicks != 1 {
+					t.Fatalf("verified submit clicks=%d err=%v", clicks, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "Pre-submit check failed") || !strings.Contains(err.Error(), tc.failure) || clicks != 0 {
+				t.Fatalf("unverified submit clicks=%d err=%v", clicks, err)
+			}
+			if (tc.reindexed && reads != 2) || (!tc.reindexed && reads != 1) {
+				t.Fatalf("unexpected reads %d", reads)
+			}
+		})
+	}
+
+	// Rich-text Document controls on Windows lack UIA ValuePattern, so fillAndSubmit
+	// must route both role/name and numeric-index Document targets through type_text
+	// rather than set_value while still using set_value for ordinary Edit controls.
+	t.Run("windows document fillAndSubmit uses type_text", func(t *testing.T) {
+		var methods []string
+		docVal := ""
+		editVal := ""
+		r := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			switch c.Method {
+			case "launch_app":
+				return json.RawMessage(`{"structuredContent":{"pid":800,"window_id":88}}`), nil
+			case "get_window_state":
+			case "type_text":
+				docVal, _ = args["text"].(string)
+				methods = append(methods, fmt.Sprintf("type_text:%v:%s", args["element_token"], docVal))
+			case "set_value":
+				editVal, _ = args["value"].(string)
+				methods = append(methods, fmt.Sprintf("set_value:%v:%s", args["element_token"], editVal))
+			case "click":
+				methods = append(methods, fmt.Sprintf("click:%v", args["element_token"]))
+			default:
+				return nil, fmt.Errorf("unexpected method %s", c.Method)
+			}
+			tree := fmt.Sprintf("window_id=88 pid=800 snapshot_id=sa1\n- [1] Edit \"Title\" = %q\n- [2] Button \"Save\"\n- [4] Document \"Editor\" = %q", editVal, docVal)
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": tree}}})
+		}, Limits{})
+		_, err := r.Exec(t.Context(), t.Context(), `
+let v = await ui.humanPage("https://example.com/");
+v = await v.fillAndSubmit(["Document", "Editor"], "first draft", ["Button", "Save"]);
+v = await v.fillAndSubmit(4, "second draft", ["Button", "Save"]);
+v = await v.fillAndSubmit(["Edit", "Title"], "Doc Title", ["Button", "Save"]);
+return v.window_id;`)
+		if err != nil {
+			t.Fatalf("fillAndSubmit on Windows Document failed: %v", err)
+		}
+		want := "type_text:sa1:4:first draft,click:sa1:2,type_text:sa1:4:second draft,click:sa1:2,set_value:sa1:1:Doc Title,click:sa1:2"
+		if got := strings.Join(methods, ","); got != want {
+			t.Fatalf("fillAndSubmit methods = %q, want %q", got, want)
+		}
+	})
+}
+
 func TestHumanPageCrossOSAndEverydayChromeAutoLower(t *testing.T) {
 	// 1. macOS everyday_chrome: launches once per origin, reuses across turns
 	//    without state.pid/window_id, routes type/setValue directly through set_value
@@ -5739,7 +5935,7 @@ func TestHumanPageCrossOSAndEverydayChromeAutoLower(t *testing.T) {
 			return json.RawMessage(`{"structuredContent":{"browser":"Google Chrome","pid":500,"windows":[{"window_id":77,"title":"Reddit","on_screen":true}],"channel":"everyday_chrome","isolated_profile":false}}`), nil
 		case "get_window_state":
 			if macWindowNotFound {
-				return nil, errors.New("COMPUTER_WINDOW_NOT_FOUND: window 77 no longer exists")
+				return nil, WithErrorCode(errors.New("COMPUTER_WINDOW_NOT_FOUND: window 77 no longer exists"), "COMPUTER_WINDOW_NOT_FOUND")
 			}
 			if macTransientErr {
 				return nil, errors.New("COMPUTER_WINDOW_OFF_SPACE: on another desktop")
@@ -5750,7 +5946,7 @@ func TestHumanPageCrossOSAndEverydayChromeAutoLower(t *testing.T) {
 			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": makeTree(fmt.Sprintf("s%x", len(macCalls)))}}})
 		case "set_value":
 			if macFailSecret {
-				return nil, errors.New("COMPUTER_INPUT_BUDGET: driver rejected secret SUPER_SECRET_42")
+				return nil, WithErrorCode(errors.New("driver rejected secret SUPER_SECRET_42"), "COMPUTER_INPUT_BUDGET")
 			}
 			if val, ok := args["value"].(string); ok {
 				macSearchVal = val
@@ -5908,7 +6104,7 @@ return await v.type("AXTextField", "Password", "SUPER_SECRET_42");
 		t.Fatalf("expected explicit Reset to clear humanPageSession, got %v", err)
 	}
 
-	// 2. Windows background UIA: direct type/click (no run_script), PageDown scroll, reportBlocker.
+	// 2. Windows background UIA: background replacement, native scroll, reportBlocker.
 	var winCalls []string
 	rWin := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
 		winCalls = append(winCalls, c.Method+":"+string(c.Arguments))
@@ -5917,11 +6113,11 @@ return await v.type("AXTextField", "Password", "SUPER_SECRET_42");
 			return json.RawMessage(`{"structuredContent":{"browser":"Chrome","pid":800,"windows":[{"window_id":88,"title":"Shop","on_screen":true}],"channel":"isolated","isolated_profile":true}}`), nil
 		case "get_window_state":
 			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=88 pid=800 snapshot_id=sa1\n- [1] Edit \"Search\"\n- [2] Button \"Go\""}]}`), nil
-		case "type_text":
+		case "set_value":
 			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=88 pid=800 snapshot_id=sa2\n- [1] Edit \"Search\" = \"kettle\"\n- [2] Button \"Go\""}]}`), nil
 		case "click":
-			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=88 pid=800 snapshot_id=sa3\n- [1] Text \"Found 3 kettles\""}]}`), nil
-		case "press_key":
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=88 pid=800 snapshot_id=sa3\n- [1] Text \"Found 3 kettles\"\n- [2] Pane \"Sidebar\"\n- [3] Document \"Results\""}]}`), nil
+		case "scroll":
 			return json.RawMessage(`{"content":[{"type":"text","text":"paged"}]}`), nil
 		case "report_blocker":
 			return json.RawMessage(`{"content":[{"type":"text","text":"blocked"}]}`), nil
@@ -5933,7 +6129,7 @@ return await v.type("AXTextField", "Password", "SUPER_SECRET_42");
 let v = await ui.humanPage("https://shop.example.com/");
 v = await v.type("Edit", "Search", "kettle");
 v = await v.click("Button", "Go");
-v = await v.scroll({direction: "down", element_token: "   "});
+v = await v.scroll({direction: "down", amount: 7, element_token: "   "});
 await v.reportBlocker("rate_limited");
 return v.text;
 `)
@@ -5941,7 +6137,9 @@ return v.text;
 		t.Fatalf("unexpected Windows humanPage result: %s", winOut.Value)
 	}
 	joinedWin := strings.Join(winCalls, "\n")
-	if strings.Contains(joinedWin, "run_script:") || !strings.Contains(joinedWin, `press_key:{"pid":800,"window_id":88,"key":"pagedown"}`) || !strings.Contains(joinedWin, `report_blocker:{"kind":"rate_limited","url":"https://shop.example.com/"}`) {
+	if strings.Contains(joinedWin, "run_script:") || strings.Contains(joinedWin, "press_key:") || strings.Contains(joinedWin, "type_text:") ||
+		!strings.Contains(joinedWin, `set_value:{"pid":800,"window_id":88,"element_token":"sa1:1","value":"kettle"}`) ||
+		!strings.Contains(joinedWin, `scroll:{"pid":800,"window_id":88,"direction":"down","amount":7,"element_token":"sa3:3"}`) || !strings.Contains(joinedWin, `report_blocker:{"kind":"rate_limited","url":"https://shop.example.com/"}`) {
 		t.Fatalf("unexpected Windows humanPage calls:\n%s", joinedWin)
 	}
 
@@ -7544,7 +7742,7 @@ func TestHumanPageDeepLinkGuardAndDirectPathAdvisoryNote(t *testing.T) {
 			}
 			_ = json.Unmarshal(c.Arguments, &args)
 			if !args.AllowDeepLink && len(args.URLs) == 1 && strings.Contains(args.URLs[0], "/search") {
-				return nil, fmt.Errorf("COMPUTER_DEEPLINK_BLOCKED: constructed search or filter URL %s is blocked", args.URLs[0])
+				return nil, WithErrorCode(fmt.Errorf("COMPUTER_DEEPLINK_BLOCKED: constructed search or filter URL %s is blocked", args.URLs[0]), "COMPUTER_DEEPLINK_BLOCKED")
 			}
 			launchCalls = append(launchCalls, string(c.Arguments))
 			return json.RawMessage(`{"content":[{"type":"text","text":"Opened browser"}],"structuredContent":{"pid":555,"windows":[{"window_id":42,"title":"Page","on_screen":true}],"channel":"everyday_chrome","isolated_profile":false}}`), nil
@@ -13436,4 +13634,1918 @@ return "\u00e9".repeat(60);
 			t.Fatalf("RegExp.prototype.test tampering bypassed UTF-8 byte limit: err=%v", err)
 		}
 	})
+}
+
+func TestHumanPageWindowOcclusionSessionPreservationAndWaitForAbort(t *testing.T) {
+	launches := 0
+	occludedRead := true
+	occludedWait := false
+	var sawSetValue bool
+	r := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+		switch c.Method {
+		case "launch_app":
+			launches++
+			return json.RawMessage(`{"structuredContent":{"browser":"Edge","pid":600,"windows":[{"window_id":88,"title":"Site","on_screen":true}],"channel":"everyday_browser","isolated_profile":false,"keys_refused":true,"occlusion_sensitive":true}}`), nil
+		case "get_window_state":
+			if occludedRead {
+				return nil, WithErrorCode(errors.New("COMPUTER_WINDOW_OCCLUDED: browser window is completely covered by Linger"), "COMPUTER_WINDOW_OCCLUDED")
+			}
+			if occludedWait {
+				return json.RawMessage(`{"_meta":{"window_occlusion":{"state":"fully_covered","blocked":true,"occlusion_sensitive":true}},"content":[{"type":"text","text":"window_id=88 pid=600 snapshot_id=s01\n- [1] AXTextField \"Search\"\n- [2] AXButton \"Go\""}]}`), nil
+			}
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=88 pid=600 snapshot_id=s02\n- [1] AXTextField \"Search\"\n- [2] AXButton \"Go\""}]}`), nil
+		case "set_value":
+			sawSetValue = true
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=88 pid=600 snapshot_id=s03\n- [1] AXTextField \"Search\" = \"kettle\"\n- [2] AXButton \"Go\""}]}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected method %s", c.Method)
+		}
+	}, Limits{})
+
+	// 1. Initial humanPage(url) saves humanPageSession before openSessionView;
+	//    COMPUTER_WINDOW_OCCLUDED during openSessionView preserves session across hotReset.
+	if _, err := r.Exec(t.Context(), t.Context(), `return await ui.humanPage("https://example.com/");`); err == nil || !strings.Contains(err.Error(), "COMPUTER_WINDOW_OCCLUDED") {
+		t.Fatalf("expected COMPUTER_WINDOW_OCCLUDED on initial occluded read, got %v", err)
+	}
+	if launches != 1 {
+		t.Fatalf("launches=%d, want 1", launches)
+	}
+
+	// 2. Next turn after user uncovers window: await ui.humanPage() reuses window 88 with 0 relaunches,
+	//    and keys_refused=true drives v.type via set_value while refusing v.press even on everyday_browser.
+	occludedRead = false
+	out := execute(t, r, `
+let v = await ui.humanPage();
+v = await v.type("AXTextField", "Search", "kettle");
+let pressErr = "";
+try { await v.press("Return"); } catch (e) { pressErr = String(e.message || e); }
+return { wid: v.window_id, keysRefused: v.keysRefused, pressErr };
+`)
+	if launches != 1 || !sawSetValue || !strings.Contains(string(out.Value), `"wid":88`) || !strings.Contains(string(out.Value), `"keysRefused":true`) || !strings.Contains(string(out.Value), "COMPUTER_KEYS_REFUSED") {
+		t.Fatalf("unexpected resumed humanPage result: launches=%d sawSetValue=%v out=%s", launches, sawSetValue, out.Value)
+	}
+
+	// 3. waitFor aborts early (~1s) with COMPUTER_WINDOW_OCCLUDED when consecutive polls report window_occlusion.blocked.
+	occludedWait = true
+	started := time.Now()
+	_, waitErr := r.Exec(t.Context(), t.Context(), `
+const v = await ui.humanPage();
+return await v.waitFor("NeverAppears", { timeoutMs: 12000, intervalMs: 250 });
+`)
+	elapsed := time.Since(started)
+	if waitErr == nil || !strings.Contains(waitErr.Error(), "COMPUTER_WINDOW_OCCLUDED") {
+		t.Fatalf("expected early COMPUTER_WINDOW_OCCLUDED abort in waitFor, got %v", waitErr)
+	}
+	if elapsed > 4*time.Second {
+		t.Fatalf("waitFor took %s to abort on occlusion, want early abort (~1s)", elapsed)
+	}
+
+	// 4. v.expect() MUST reject stale AX content when window_occlusion.blocked is true
+	//    on both ui.humanPage() and ui.window(pid, wid), reporting window_occluded.
+	expectOut := execute(t, r, `
+const v = await ui.humanPage();
+let hpErr = "";
+try { await v.expect("Search", { timeoutMs: 300, intervalMs: 100 }); } catch (e) { hpErr = String(e.message || e); }
+const w = await ui.window(600, 88).observe();
+let winErr = "";
+try { await w.expect("Search", { timeoutMs: 300, intervalMs: 100 }); } catch (e) { winErr = String(e.message || e); }
+return { hpErr, winErr };
+`)
+	if !strings.Contains(string(expectOut.Value), "COMPUTER_EXPECTATION_FAILED") ||
+		strings.Count(string(expectOut.Value), "window_occluded") < 2 {
+		t.Fatalf("expected v.expect to reject stale content with window_occluded on both humanPage and window, got %s", expectOut.Value)
+	}
+}
+
+func buildRealisticWindowsUIATree(snapID string, step int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "window_id=10 pid=55 size=1280x800 elements=42 snapshot_id=%s\n", snapID)
+	fmt.Fprintf(&b, "element_token for row [N] = %s:N (e.g. %s:1).\n\n", snapID, snapID)
+	b.WriteString("- [0] Window \"Settings\" [id=SettingsMainWindow actions=[raise]]\n")
+	b.WriteString("  - [1] Pane [actions=[scroll]]\n")
+	b.WriteString("    - [2] Pane\n")
+	b.WriteString("      - [3] Text \"System_Anchor_Label\" [id=SystemSettings_PCSystem_AnchorHeader_ValueTextBlock help=\"System_Anchor_Label\" value=\"System_Anchor_Label\"]\n")
+	b.WriteString("      - [4] Edit \"Search\" = \"Search\" [id=PathTextField focused value=\"Search\" actions=[set_value]]\n")
+	fmt.Fprintf(&b, "      - [5] Button \"Apply\" [id=SystemSettings_PCSystem_ApplyActionButton_Primary help=\"Apply\" actions=[invoke,expand]]\n")
+	fmt.Fprintf(&b, "      - [6] CheckBox \"AutoSync\" [id=SystemSettings_PCSystem_AutoSyncToggle_CheckBox checked=%v actions=[toggle]]\n", step%2 == 1)
+	b.WriteString("      - [7] Button \"DisabledAction\" [id=SystemSettings_PCSystem_DisabledAction_Button disabled actions=[invoke]]\n")
+	b.WriteString("      - [8] ListItem \"Network\" [id=1008 selected actions=[select,invoke]]\n")
+	b.WriteString("      - [9] Button [id=btn_unlabeled_ok actions=[invoke]]\n")
+	b.WriteString("      - [10] Pane [id=FileNameControlHost]\n")
+	b.WriteString("      - [11] Edit = \"\" [id=EmptySearchInputControl_Primary actions=[set_value]]\n")
+	for i := 12; i <= 38; i++ {
+		if i%5 == 0 {
+			fmt.Fprintf(&b, "    - [%d] Pane\n", i)
+			continue
+		}
+		fmt.Fprintf(
+			&b,
+			"      - [%d] Button \"SettingOption_%02d\" [id=SystemSettings_PCSystem_OptionControl_%02d_ValueButton help=\"SettingOption_%02d\" actions=[invoke,expand]]\n",
+			i, i, i, i,
+		)
+	}
+	fmt.Fprintf(&b, "      - [39] Text \"StepCounter\" = \"step=%d\" [id=SystemSettings_PCSystem_StepCounter_TextBlock]\n", step)
+	b.WriteString("      - [40] Button \"Save\" [id=SaveButton default actions=[invoke]]\n")
+	b.WriteString("      - [41] Button \"Cancel\" [id=CancelButton actions=[invoke]]")
+	return b.String()
+}
+
+func TestWindowAutoDiffAcrossActionsAndKeyframeBudgetWHI1637(t *testing.T) {
+	type obsCall struct {
+		HasSince bool
+		Since    string
+		FullOut  bool
+	}
+	var obsCalls []obsCall
+	snapSeq := 0
+	lastSnap := ""
+
+	// Daemon-shaped mock: withoutStructured strips structuredContent and actions
+	// append the window state after the action receipt text part (cua.go:4305).
+	newMockDispatch := func() func(context.Context, Call) (json.RawMessage, error) {
+		return func(_ context.Context, c Call) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			switch c.Method {
+			case "get_window_state":
+				sinceVal, _ := args["since"].(string)
+				fullOut, _ := args["full_output"].(bool)
+				obsCalls = append(obsCalls, obsCall{HasSince: sinceVal != "", Since: sinceVal, FullOut: fullOut})
+				snapSeq++
+				snap := fmt.Sprintf("s%04d", snapSeq)
+				if sinceVal == "latest" && lastSnap != "" {
+					prev := lastSnap
+					lastSnap = snap
+					txt := fmt.Sprintf(
+						"window_id=10 pid=55 size=1280x800 elements=42 snapshot_id=%s\nelement_token for row [N] = %s:N (e.g. %s:1).\n\nno change since %s. Rows and indices are as before; use snapshot_id %s in element_tokens (%s:N).",
+						snap, snap, snap, prev, snap, snap,
+					)
+					return json.Marshal(map[string]any{
+						"content": []map[string]string{{"type": "text", "text": txt}},
+					})
+				}
+				lastSnap = snap
+				txt := buildRealisticWindowsUIATree(snap, snapSeq)
+				return json.Marshal(map[string]any{
+					"content": []map[string]string{{"type": "text", "text": txt}},
+				})
+			case "click", "press_key", "type_text":
+				snapSeq++
+				snap := fmt.Sprintf("s%04d", snapSeq)
+				prev := lastSnap
+				lastSnap = snap
+				txt := fmt.Sprintf(
+					"window_id=10 pid=55 size=1280x800 elements=42 snapshot_id=%s\nelement_token for row [N] = %s:N (e.g. %s:1).\n\nsince %s: 1 added, 2 changed, 0 removed.\n+ [42] Custom [id=ChooseFile actions=[invoke]]\n~ [5] Button \"Apply\" [id=SystemSettings_PCSystem_ApplyActionButton_Primary focused actions=[invoke,expand]]\n~ [39] Text \"StepCounter\" = \"step=%d\" [id=SystemSettings_PCSystem_StepCounter_TextBlock]",
+					snap, snap, snap, prev, snapSeq,
+				)
+				return json.Marshal(map[string]any{
+					"content": []map[string]string{
+						{"type": "text", "text": "Action applied."},
+						{"type": "text", "text": txt},
+					},
+				})
+			default:
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+		}
+	}
+
+	r := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"windows",
+		map[string]bool{"mask": true},
+		newMockDispatch(),
+		Limits{},
+	)
+
+	type windowObsEntry struct {
+		WindowKey  string `json:"window_key"`
+		SnapshotID string `json:"snapshot_id"`
+		BaselineID string `json:"baseline_id"`
+		Kind       string `json:"kind"`
+	}
+	parseWindowObs := func(raw json.RawMessage) []windowObsEntry {
+		t.Helper()
+		var obs []windowObsEntry
+		if err := json.Unmarshal(raw, &obs); err != nil {
+			t.Fatalf("failed to parse WindowObs %q: %v", string(raw), err)
+		}
+		return obs
+	}
+
+	// Turn 1: full observe delivers slimmed keyframe while preserving grounding semantics.
+	res1 := execute(t, r, `return await ui.window(55, 10).observe();`)
+	obs1 := parseWindowObs(res1.WindowObs)
+	if len(obs1) != 1 || obs1[0].WindowKey != "55:10" || obs1[0].SnapshotID != "s0001" || obs1[0].BaselineID != "" || obs1[0].Kind != "full" {
+		t.Fatalf("Turn 1 unexpected WindowObs: %+v (raw=%s)", obs1, string(res1.WindowObs))
+	}
+	var turn1View struct {
+		Text    string `json:"text"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(res1.Value, &turn1View); err != nil {
+		t.Fatal(err)
+	}
+	rawTurn1 := buildRealisticWindowsUIATree("s0001", 1)
+	if len(obsCalls) != 1 || obsCalls[0].HasSince {
+		t.Fatalf("Turn 1 must issue full read without since, got %+v", obsCalls)
+	}
+	if len(turn1View.Text) >= len(rawTurn1)*75/100 {
+		t.Fatalf("expected Turn 1 wire slimming >=25%% savings: raw=%d slim=%d", len(rawTurn1), len(turn1View.Text))
+	}
+	for _, forbidden := range []string{
+		"actions=[invoke,expand]",
+		"element_token for row [N]",
+		"SystemSettings_PCSystem_OptionControl_12_ValueButton",
+		`help="Apply"`,
+		`value="System_Anchor_Label"`,
+		`id=1008`,
+	} {
+		if strings.Contains(turn1View.Text, forbidden) {
+			t.Fatalf("Turn 1 slimmed tree retained redundant token %q:\n%s", forbidden, turn1View.Text)
+		}
+	}
+	for _, required := range []string{
+		`[3] Text "System_Anchor_Label"`,
+		`[4] Edit "Search" = "Search" [id=PathTextField focused value="Search"]`,
+		`[7] Button "DisabledAction" [disabled]`,
+		`[8] ListItem "Network" [selected]`,
+		`[9] Button [id=btn_unlabeled_ok]`,
+		`[10] Pane [id=FileNameControlHost]`,
+		`[11] Edit = "" [id=EmptySearchInputControl_Primary]`,
+		`[40] Button "Save" [id=SaveButton default]`,
+	} {
+		if !strings.Contains(turn1View.Text, required) {
+			t.Fatalf("Turn 1 slimmed tree dropped required grounding fragment %q:\n%s", required, turn1View.Text)
+		}
+	}
+
+	// Turns 2..8 (7 consecutive single-action turns): observe() auto-injects since:"latest",
+	// action returns slimmed diff on wire while guest v.text keeps the full merged tree,
+	// and WindowObs chains baseline_id to the last model-visible snapshot (skipping undisplayed
+	// intra-turn no_change snapshots like s0002).
+	prevVisibleSnap := "s0001"
+	for turn := 2; turn <= 8; turn++ {
+		beforeObs := len(obsCalls)
+		res := execute(t, r, `
+let v = await ui.window(55, 10).observe();
+if (!v.text.includes("System_Anchor_Label")) throw new Error("observe lost merged full text");
+v = await v.click(5);
+if (!v.text.includes("System_Anchor_Label") || !v.text.includes("StepCounter")) {
+  throw new Error("post-click guest v.text lost merged full tree: " + v.text.slice(0, 200));
+}
+return v;
+`)
+		if len(obsCalls) != beforeObs+1 || obsCalls[beforeObs].Since != "latest" {
+			t.Fatalf("Turn %d observe() did not auto-pass since:latest: %+v", turn, obsCalls[beforeObs:])
+		}
+		turnObs := parseWindowObs(res.WindowObs)
+		wantSnap := fmt.Sprintf("s%04d", 1+(turn-1)*2)
+		if len(turnObs) != 1 || turnObs[0].WindowKey != "55:10" || turnObs[0].SnapshotID != wantSnap || turnObs[0].BaselineID != prevVisibleSnap || turnObs[0].Kind != "delta" {
+			t.Fatalf("Turn %d unexpected WindowObs (want snap=%s baseline=%s kind=delta): %+v (raw=%s)", turn, wantSnap, prevVisibleSnap, turnObs, string(res.WindowObs))
+		}
+		prevVisibleSnap = turnObs[0].SnapshotID
+		var outView struct {
+			Text    string `json:"text"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(res.Value, &outView); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(outView.Text, "since s") || strings.Contains(outView.Text, "System_Anchor_Label") {
+			t.Fatalf("Turn %d expected compact diff on wire, got len=%d:\n%s", turn, len(outView.Text), outView.Text)
+		}
+		if !strings.Contains(outView.Text, `+ [42] Custom [id=ChooseFile actions=[invoke]]`) {
+			t.Fatalf("Turn %d diff dropped actionable unnamed Custom wrapper:\n%s", turn, outView.Text)
+		}
+		if strings.Contains(outView.Text, "actions=[invoke,expand]") || strings.Contains(outView.Text, "element_token for row") {
+			t.Fatalf("Turn %d diff was not slimmed:\n%s", turn, outView.Text)
+		}
+		if len(outView.Text) > 550 {
+			t.Fatalf("Turn %d slimmed diff unexpectedly large (%d bytes):\n%s", turn, len(outView.Text), outView.Text)
+		}
+		if len(outView.Content) != 2 || outView.Content[1].Text != outView.Text {
+			t.Fatalf("Turn %d daemon-shaped content[1].text must equal wire text (avoiding raw diff leak): parts=%+v text=%q", turn, outView.Content, outView.Text)
+		}
+	}
+
+	// Turn 9 (8th consecutive delta): hits MAX_CONSECUTIVE_WINDOW_DELTAS=8 -> emits fresh
+	// compact keyframe with clean header (no since_status=diff) and resets chain depth.
+	beforeTurn9 := len(obsCalls)
+	res9 := execute(t, r, `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
+	if len(obsCalls) != beforeTurn9+1 || obsCalls[beforeTurn9].Since != "latest" {
+		t.Fatalf("Turn 9 observe() should still pass since:latest before keyframe refresh: %+v", obsCalls[beforeTurn9:])
+	}
+	var view9 struct {
+		Text    string `json:"text"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(res9.Value, &view9); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view9.Text, "System_Anchor_Label") || strings.Contains(view9.Text, "since_status=diff") {
+		t.Fatalf("Turn 9 must emit clean compact keyframe on delta budget exhaustion:\n%s", view9.Text)
+	}
+	if len(view9.Content) != 2 || view9.Content[1].Text != view9.Text {
+		t.Fatalf("Turn 9 keyframe content[1] must match wire text to avoid raw diff duplication: parts=%+v", view9.Content)
+	}
+	obs9 := parseWindowObs(res9.WindowObs)
+	if len(obs9) != 1 || obs9[0].WindowKey != "55:10" || obs9[0].SnapshotID != "s0017" || obs9[0].BaselineID != "" || obs9[0].Kind != "full" {
+		t.Fatalf("Turn 9 keyframe refresh unexpected WindowObs: %+v (raw=%s)", obs9, string(res9.WindowObs))
+	}
+
+	// Turn 10: resumes since:"latest" diff immediately after the Turn 9 keyframe refresh,
+	// including through a successful soft expectation envelope ({ok, view, expected}).
+	beforeTurn10 := len(obsCalls)
+	res10 := execute(t, r, `
+let v = await ui.window(55, 10).observe();
+v = await v.click(5);
+return await v.expect("System_Anchor_Label", { timeout: 0, soft: true });
+`)
+	if len(obsCalls) != beforeTurn10+1 || obsCalls[beforeTurn10].Since != "latest" {
+		t.Fatalf("Turn 10 observe() must resume since:latest after keyframe refresh: %+v", obsCalls[beforeTurn10:])
+	}
+	obs10 := parseWindowObs(res10.WindowObs)
+	if len(obs10) != 1 || obs10[0].WindowKey != "55:10" || obs10[0].SnapshotID != "s0019" || obs10[0].BaselineID != "s0017" || obs10[0].Kind != "delta" {
+		t.Fatalf("Turn 10 soft expect unexpected WindowObs: %+v (raw=%s)", obs10, string(res10.WindowObs))
+	}
+	var softView10 struct {
+		OK   bool `json:"ok"`
+		View struct {
+			Text    string `json:"text"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"view"`
+	}
+	if err := json.Unmarshal(res10.Value, &softView10); err != nil {
+		t.Fatal(err)
+	}
+	if !softView10.OK || !strings.Contains(softView10.View.Text, "since s") || strings.Contains(softView10.View.Text, "System_Anchor_Label") {
+		t.Fatalf("Turn 10 soft expect must materialize nested wire diff, got:\n%s", res10.Value)
+	}
+	if len(softView10.View.Content) != 2 || softView10.View.Content[1].Text != softView10.View.Text {
+		t.Fatalf("Turn 10 soft expect nested content[1] must match materialized view.text: parts=%+v text=%q", softView10.View.Content, softView10.View.Text)
+	}
+
+	// Turn 11: chained 2-action script must NOT return an orphaned diff against unseen
+	// intermediate snapshot; instead emits a compact keyframe so Turn 12 resumes since:"latest".
+	res11 := execute(t, r, `let v = await ui.window(55, 10).observe(); v = await v.click(5); v = await v.click(6); return v;`)
+	var view11 struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(res11.Value, &view11); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(view11.Text, "System_Anchor_Label") || strings.Contains(view11.Text, "since_status=diff") {
+		t.Fatalf("Turn 11 chained actions must emit compact keyframe, got:\n%s", view11.Text)
+	}
+	beforeTurn12 := len(obsCalls)
+	_ = execute(t, r, `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
+	if len(obsCalls) != beforeTurn12+1 || obsCalls[beforeTurn12].Since != "latest" {
+		t.Fatalf("Turn 12 observe() must resume since:latest after Turn 11 delivered compact keyframe: %+v", obsCalls[beforeTurn12:])
+	}
+
+	// Explicit baseline invalidation (M3: triggered after Pi emergency masking / compaction)
+	// immediately clears deliveredToModel for 55:10 so the next observe() does a full read,
+	// and mixed pure-observe no_change + action diff turns share the unified 8-delta budget.
+	beforeInv := len(obsCalls)
+	invRes, invErr := r.ExecWithInvalidatedWindows(t.Context(), t.Context(), `return await ui.window(55, 10).observe();`, []string{"55:10"})
+	if invErr != nil {
+		t.Fatal(invErr)
+	}
+	if len(obsCalls) != beforeInv+1 || obsCalls[beforeInv].HasSince {
+		t.Fatalf("ExecWithInvalidatedWindows must force full read without since, got %+v", obsCalls[beforeInv:])
+	}
+	if !strings.Contains(string(invRes.Value), "System_Anchor_Label") {
+		t.Fatalf("post-invalidation observe must return full keyframe: %s", invRes.Value)
+	}
+	invObs := parseWindowObs(invRes.WindowObs)
+	if len(invObs) != 1 || invObs[0].Kind != "full" {
+		t.Fatalf("post-invalidation observe expected full WindowObs, got %+v", invObs)
+	}
+	mixedPrev := invObs[0].SnapshotID
+	for stepIdx := 1; stepIdx <= 7; stepIdx++ {
+		var mixedRes Result
+		if stepIdx%2 == 1 {
+			mixedRes = execute(t, r, `return await ui.window(55, 10).observe();`)
+		} else {
+			mixedRes = execute(t, r, `let v = await ui.window(55, 10).observe(); return await v.click(5);`)
+		}
+		mObs := parseWindowObs(mixedRes.WindowObs)
+		if len(mObs) != 1 || mObs[0].Kind != "delta" || mObs[0].BaselineID != mixedPrev {
+			t.Fatalf("mixed delta step %d expected delta chained to %s, got %+v", stepIdx, mixedPrev, mObs)
+		}
+		mixedPrev = mObs[0].SnapshotID
+	}
+	// 8th mixed delta (a pure observe() no_change) must trigger unified keyframe refresh.
+	mixedRefreshRes := execute(t, r, `return await ui.window(55, 10).observe();`)
+	mixedRefreshObs := parseWindowObs(mixedRefreshRes.WindowObs)
+	if len(mixedRefreshObs) != 1 || mixedRefreshObs[0].Kind != "full" || mixedRefreshObs[0].BaselineID != "" {
+		t.Fatalf("8th mixed no_change/diff delta must trigger unified keyframe refresh, got %+v", mixedRefreshObs)
+	}
+	if !strings.Contains(string(mixedRefreshRes.Value), "System_Anchor_Label") || strings.Contains(string(mixedRefreshRes.Value), "no change since") {
+		t.Fatalf("8th mixed refresh must emit full keyframe text, got: %s", mixedRefreshRes.Value)
+	}
+
+	// Explicit v.full() and observe({compact: false}) bypass auto-diff and return raw attributes.
+	beforeFull := len(obsCalls)
+	resFull := execute(t, r, `const v = await ui.window(55, 10).observe(); return await v.full();`)
+	if len(obsCalls) < beforeFull+2 || obsCalls[len(obsCalls)-1].HasSince {
+		t.Fatalf("v.full() must issue full read without since, got %+v", obsCalls[beforeFull:])
+	}
+	if !strings.Contains(string(resFull.Value), "actions=[invoke,expand]") {
+		t.Fatalf("v.full() must keep raw uncompacted attributes: %s", resFull.Value)
+	}
+	beforeNoCompact := len(obsCalls)
+	resNoCompact := execute(t, r, `return await ui.window(55, 10).observe({ compact: false });`)
+	if len(obsCalls) != beforeNoCompact+1 || obsCalls[beforeNoCompact].HasSince {
+		t.Fatalf("observe({compact:false}) under mask=true must opt out of auto-diff: %+v", obsCalls[beforeNoCompact:])
+	}
+	if !strings.Contains(string(resNoCompact.Value), "actions=[invoke,expand]") {
+		t.Fatalf("observe({compact:false}) must keep raw attributes: %s", resNoCompact.Value)
+	}
+
+	// Raw ui.computer.get_window_state() is wire-slimmed under mask=true unless full_output:true is set.
+	rawSlimRes := execute(t, r, `return await ui.computer.get_window_state({pid: 55, window_id: 10});`)
+	if strings.Contains(string(rawSlimRes.Value), "actions=[invoke,expand]") {
+		t.Fatalf("raw ui.computer.get_window_state should be wire-slimmed under mask=true: %s", rawSlimRes.Value)
+	}
+	rawFullRes := execute(t, r, `return await ui.computer.get_window_state({pid: 55, window_id: 10, full_output: true});`)
+	if !strings.Contains(string(rawFullRes.Value), "actions=[invoke,expand]") {
+		t.Fatalf("raw ui.computer.get_window_state({full_output:true}) must bypass slimming: %s", rawFullRes.Value)
+	}
+
+	// Rollback parity (mask=false): keeps legacy raw attributes, return v.text, ui.emit, and full action expansion.
+	obsCalls = nil
+	snapSeq = 0
+	lastSnap = ""
+	rLegacy := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"windows",
+		map[string]bool{"mask": false},
+		newMockDispatch(),
+		Limits{},
+	)
+	legacyTurn1 := execute(t, rLegacy, `return await ui.window(55, 10).observe();`)
+	if !strings.Contains(string(legacyTurn1.Value), "actions=[invoke,expand]") {
+		t.Fatalf("mask=false rollback must retain raw attributes: %s", legacyTurn1.Value)
+	}
+	legacyTurn2 := execute(t, rLegacy, `let v = await ui.window(55, 10).observe(); v = await v.click(5); ui.emit(v); return v.text;`)
+	if !strings.Contains(string(legacyTurn2.Value), "System_Anchor_Label") || !strings.Contains(string(legacyTurn2.Value), "actions=[invoke,expand]") {
+		t.Fatalf("mask=false rollback must keep legacy full expansion on action: %s", legacyTurn2.Value)
+	}
+	beforeLegacy3 := len(obsCalls)
+	_ = execute(t, rLegacy, `return await ui.window(55, 10).observe();`)
+	if len(obsCalls) != beforeLegacy3+1 || obsCalls[beforeLegacy3].HasSince {
+		t.Fatalf("mask=false rollback must NOT auto-diff after undelivered action diff: %+v", obsCalls[beforeLegacy3:])
+	}
+}
+
+func TestWindowSessionVolumeBenchmarkWHI1637(t *testing.T) {
+	const totalTurns = 65
+
+	runSession := func(maskEnabled bool) (totalChars int, totalWireJSONBytes int, medianChars int, maxChars int, sinceHits int, totalObsAfterFirst int) {
+		snapSeq := 0
+		lastSnap := ""
+		r := nodeRuntimeForPlatformWithFeatures(
+			t,
+			"windows",
+			map[string]bool{"mask": maskEnabled},
+			func(_ context.Context, c Call) (json.RawMessage, error) {
+				var args map[string]any
+				_ = json.Unmarshal(c.Arguments, &args)
+				switch c.Method {
+				case "get_window_state":
+					sinceVal, _ := args["since"].(string)
+					if snapSeq > 0 {
+						totalObsAfterFirst++
+						if sinceVal == "latest" {
+							sinceHits++
+						}
+					}
+					snapSeq++
+					snap := fmt.Sprintf("s%04d", snapSeq)
+					if sinceVal == "latest" && lastSnap != "" {
+						prev := lastSnap
+						lastSnap = snap
+						txt := fmt.Sprintf(
+							"window_id=10 pid=55 size=1280x800 elements=42 snapshot_id=%s\nelement_token for row [N] = %s:N (e.g. %s:1).\n\nno change since %s. Rows and indices are as before; use snapshot_id %s in element_tokens (%s:N).",
+							snap, snap, snap, prev, snap, snap,
+						)
+						return json.Marshal(map[string]any{
+							"content": []map[string]string{{"type": "text", "text": txt}},
+						})
+					}
+					lastSnap = snap
+					return json.Marshal(map[string]any{
+						"content": []map[string]string{{"type": "text", "text": buildRealisticWindowsUIATree(snap, snapSeq)}},
+					})
+				case "click", "press_key", "type_text":
+					snapSeq++
+					snap := fmt.Sprintf("s%04d", snapSeq)
+					prev := lastSnap
+					lastSnap = snap
+					txt := fmt.Sprintf(
+						"window_id=10 pid=55 size=1280x800 elements=42 snapshot_id=%s\nelement_token for row [N] = %s:N (e.g. %s:1).\n\nsince %s: 0 added, 2 changed, 0 removed.\n~ [5] Button \"Apply\" [id=SystemSettings_PCSystem_ApplyActionButton_Primary focused actions=[invoke,expand]]\n~ [39] Text \"StepCounter\" = \"step=%d\" [id=SystemSettings_PCSystem_StepCounter_TextBlock]",
+						snap, snap, snap, prev, snapSeq,
+					)
+					return json.Marshal(map[string]any{
+						"content": []map[string]string{
+							{"type": "text", "text": "Action applied."},
+							{"type": "text", "text": txt},
+						},
+					})
+				default:
+					return nil, errors.New("unexpected call: " + c.Method)
+				}
+			},
+			Limits{},
+		)
+
+		perTurn := make([]int, 0, totalTurns)
+		for turn := 1; turn <= totalTurns; turn++ {
+			var code string
+			if turn == 1 {
+				code = `return await ui.window(55, 10).observe();`
+			} else if turn%3 == 0 {
+				code = `let v = await ui.window(55, 10).observe(); return await v.press("tab");`
+			} else {
+				code = `let v = await ui.window(55, 10).observe(); return await v.click("Button", "Apply");`
+			}
+			res := execute(t, r, code)
+			totalWireJSONBytes += len(res.Value)
+			var out struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal(res.Value, &out); err != nil {
+				t.Fatal(err)
+			}
+			n := len(out.Text)
+			perTurn = append(perTurn, n)
+			totalChars += n
+			if n > maxChars {
+				maxChars = n
+			}
+		}
+		slices.Sort(perTurn)
+		medianChars = perTurn[len(perTurn)/2]
+		return totalChars, totalWireJSONBytes, medianChars, maxChars, sinceHits, totalObsAfterFirst
+	}
+
+	baseTotal, baseJSON, baseMed, baseMax, baseSince, baseObs := runSession(false)
+	optTotal, optJSON, optMed, optMax, optSince, optObs := runSession(true)
+	reductionPct := 100.0 * float64(baseTotal-optTotal) / float64(baseTotal)
+	jsonReductionPct := 100.0 * float64(baseJSON-optJSON) / float64(baseJSON)
+
+	t.Logf(
+		"WHI-1637 65-turn Windows CUA benchmark: baseline=%d chars / %d wireJSON (~%d tok, med=%d, max=%d, since=%d/%d) -> optimized=%d chars / %d wireJSON (~%d tok, med=%d, max=%d, since=%d/%d), text_reduction=%.1f%%, wireJSON_reduction=%.1f%%",
+		baseTotal, baseJSON, baseTotal/4, baseMed, baseMax, baseSince, baseObs,
+		optTotal, optJSON, optTotal/4, optMed, optMax, optSince, optObs,
+		reductionPct, jsonReductionPct,
+	)
+
+	// Turn 1 is a pure observe() (<8 KiB) so legacy hits since:latest once on Turn 2,
+	// then Turn 2's click invalidates delivery and leaves Turns 3..65 stuck at since=false (1/64).
+	if baseObs != totalTurns-1 || baseSince != 1 {
+		t.Fatalf("expected legacy baseline to hit since:latest only once on Turn 2 (1/%d), got %d/%d", totalTurns-1, baseSince, baseObs)
+	}
+	if optObs != totalTurns-1 || optSince != optObs {
+		t.Fatalf("expected optimized 65-turn loop to hit since:latest on all %d turns after Turn 1, got %d/%d", totalTurns-1, optSince, optObs)
+	}
+	if reductionPct < 75.0 || jsonReductionPct < 75.0 {
+		t.Fatalf("expected >=75%% reduction across 65 turns, got text=%.1f%% wireJSON=%.1f%% (base=%d opt=%d)", reductionPct, jsonReductionPct, baseTotal, optTotal)
+	}
+	if optMed >= 500 {
+		t.Fatalf("expected optimized median wire chars <500, got %d (baseline=%d)", optMed, baseMed)
+	}
+}
+
+func TestWindowMaskPreservesSecurityAndMacChromeWHI1637(t *testing.T) {
+	// 1. macOS chrome safety annotations (untitled button), dialog IDs, nested-paren
+	//    descriptions, sensitive password/subline/unnamed-cell/trailing-sibling/sibling redaction
+	//    survive slimming and small-tree/delta paths.
+	var b strings.Builder
+	b.WriteString("window_id=77 pid=42 size=900x600 elements=26 snapshot_id=sa001\n")
+	b.WriteString("element_token for row [N] = sa001:N (e.g. sa001:1).\n\n")
+	b.WriteString("- [0] AXWindow \"Inbox\" [id=FinderWindow actions=[raise]]\n")
+	b.WriteString("  - [1] AXButton [window close button (AXCloseButton)] [id=_NS:12 actions=[press]]\n")
+	b.WriteString("  - [2] AXTextField \"Password\" = \"SuperSecret123!\" [subrole=AXSecureTextField focused actions=[confirm]]\n")
+	b.WriteString("  - [3] AXTextField \"Rename\" = \"Rename\" [id=ShrinkToFit Text Field value=\"Rename\" actions=[confirm]]\n")
+	b.WriteString("  - [4] AXTable\n")
+	b.WriteString("    - [5] AXRow [selected]\n")
+	b.WriteString("      - [6] AXCell \"API token\"\n")
+	b.WriteString("        - AXStaticText = \"sk-subline-initial-01\"\n")
+	b.WriteString("      - [7] AXCell = \"sk-sibling-initial-02\"\n")
+	b.WriteString("    - [8] AXRow\n")
+	b.WriteString("      - [9] AXCell\n")
+	b.WriteString("        - AXStaticText \"Password\" = \"sk-unnamed-cell-initial-03\"\n")
+	b.WriteString("      - [10] AXCell\n")
+	b.WriteString("        - AXStaticText \"Secret\"\n")
+	b.WriteString("        - AXStaticText = \"sk-unnamed-cell-sibling-init-04\"\n")
+	b.WriteString("        - AXStaticText \"Password\" [value=\"bracket-val-init-07\"]\n")
+	b.WriteString("        - AXStaticText \"dummy-init-888\" [id=pw_init_id]\n")
+	for i := 11; i <= 25; i++ {
+		fmt.Fprintf(&b, "  - [%d] AXButton \"Action_%02d\" [id=_NS:%d help=\"Action_%02d\" actions=[press]]\n", i, i, 100+i, i)
+	}
+	b.WriteString("  - AXStaticText \"Client Secret\"\n")
+	b.WriteString("  - AXStaticText = \"sk-trailing-unnumbered-04\"")
+	tree := strings.TrimRight(b.String(), "\n")
+
+	step := 0
+	r := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"darwin",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			step++
+			curSnap := fmt.Sprintf("sa%03x", step)
+			prevSnap := fmt.Sprintf("sa%03x", step-1)
+			switch c.Method {
+			case "get_window_state":
+				if step == 1 {
+					return json.Marshal(map[string]any{
+						"content": []map[string]string{{"type": "text", "text": tree}},
+					})
+				}
+				return json.Marshal(map[string]any{
+					"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=77 pid=42 elements=26 snapshot_id=%s\n\nno change since %s.", curSnap, prevSnap)}},
+				})
+			case "click":
+				// Delta updates sibling cell [7], nested-paren description-before-equals sensitive
+				// field [2], and unnumbered sublines (including unnamed cell label+value [9] and
+				// standalone label followed by sibling value + [id=...] [10]).
+				diffTxt := fmt.Sprintf(
+					"window_id=77 pid=42 elements=26 snapshot_id=%s\n\nsince %s: 0 added, 5 changed, 0 removed.\n~ [2] AXSecureTextField (Password (required)) = \"desc-before-eq-secret-99\" [focused actions=[confirm]]\n~ [6] AXCell \"API token\"\n  - AXStaticText = \"sk-subline-delta-secret-77\"\n  - AXStaticText \"Password\" = \"sk-subline-labeled-secret-66\"\n~ [7] AXCell = \"sk-sibling-delta-secret-88\"\n~ [9] AXCell\n  - AXStaticText \"Password\" = \"sk-unnamed-cell-delta-05\"\n~ [10] AXCell\n  - AXStaticText \"Password\"\n  - AXStaticText = \"sk-unnamed-cell-sibling-delta-06\"\n  - AXStaticText \"Password\" [value=\"bracket-val-delta-08\"]\n  - AXStaticText \"dummy-delta-888\" [id=pw_delta_id]",
+					curSnap, prevSnap,
+				)
+				return json.Marshal(map[string]any{
+					"content": []map[string]string{
+						{"type": "text", "text": "Clicked."},
+						{"type": "text", "text": diffTxt},
+					},
+				})
+			default:
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+		},
+		Limits{},
+	)
+	res := execute(t, r, `return await ui.window(42, 77).observe();`)
+	var out struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(res.Value, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, mustKeep := range []string{
+		`[1] AXButton [window close button (AXCloseButton)]`,
+		`[id=FinderWindow]`,
+		`[id=ShrinkToFit Text Field value="Rename"]`,
+		`[id=pw_init_id]`,
+		`"[REDACTED]"`,
+	} {
+		if !strings.Contains(out.Text, mustKeep) {
+			t.Fatalf("mask=true dropped critical safety/dialog fragment %q:\n%s", mustKeep, out.Text)
+		}
+	}
+	for _, mustStrip := range []string{
+		"SuperSecret123!",
+		"sk-subline-initial-01",
+		"sk-sibling-initial-02",
+		"sk-unnamed-cell-initial-03",
+		"sk-unnamed-cell-sibling-init-04",
+		"bracket-val-init-07",
+		"dummy-init-888",
+		"sk-trailing-unnumbered-04",
+		"actions=[press]",
+		"id=_NS:111",
+		`help="Action_11"`,
+	} {
+		if strings.Contains(out.Text, mustStrip) {
+			t.Fatalf("mask=true failed to strip/redact %q:\n%s", mustStrip, out.Text)
+		}
+	}
+
+	// Turn 2 delta (checked via both return v and ui.emit(v)) must NEVER leak
+	// sibling-row secrets, nested-paren description-before-equals secrets, or unnumbered subline secrets,
+	// and must redact quoted values rather than [id=...] attributes.
+	deltaRes := execute(t, r, `let v = await ui.window(42, 77).observe(); v = await v.click(11); ui.emit(v); return v;`)
+	combinedDelta := string(deltaRes.Value)
+	for _, o := range deltaRes.Output {
+		combinedDelta += "\n" + string(o)
+	}
+	for _, leak := range []string{
+		"desc-before-eq-secret-99",
+		"sk-subline-delta-secret-77",
+		"sk-subline-labeled-secret-66",
+		"sk-sibling-delta-secret-88",
+		"sk-unnamed-cell-delta-05",
+		"sk-unnamed-cell-sibling-delta-06",
+		"bracket-val-delta-08",
+		"dummy-delta-888",
+	} {
+		if strings.Contains(combinedDelta, leak) {
+			t.Fatalf("slimmed action delta leaked sensitive value %q:\n%s", leak, combinedDelta)
+		}
+	}
+	if !strings.Contains(combinedDelta, "[REDACTED]") || !strings.Contains(combinedDelta, `AXStaticText \"Password\"`) || !strings.Contains(combinedDelta, `[id=pw_delta_id]`) {
+		t.Fatalf("slimmed action delta expected [REDACTED] markers, pure Password label, and intact [id=pw_delta_id]:\n%s", combinedDelta)
+	}
+
+	// Turn 3 chained 2-action script forces a reconstructed kind:"full" view from the
+	// post-delta tree; relative subLine indentation must be preserved so sibling Password
+	// values stay redacted in the reconstructed full keyframe too (C4a).
+	reconRes := execute(t, r, `let v = await ui.window(42, 77).observe(); v = await v.click(11); v = await v.click(12); return v;`)
+	for _, leak := range []string{"sk-unnamed-cell-sibling-delta-06", "bracket-val-delta-08", "dummy-delta-888", "sk-unnamed-cell-delta-05"} {
+		if strings.Contains(string(reconRes.Value), leak) {
+			t.Fatalf("reconstructed full view leaked unnumbered sibling secret %q:\n%s", leak, reconRes.Value)
+		}
+	}
+	if !strings.Contains(string(reconRes.Value), `[id=pw_delta_id]`) {
+		t.Fatalf("reconstructed full view corrupted [id=pw_delta_id]:\n%s", reconRes.Value)
+	}
+
+	// 1b. Short flat Linux AT-SPI multi-column table (including dual quoted+[value=...] cell,
+	//     truncated 3-cell final row, post-no_change delta, and all-removed delta) must keep
+	//     pure labels and redact every secret representation independently (C1 + C2).
+	linuxStep := 0
+	rLinuxFlat := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"linux",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			wid := int(args["window_id"].(float64))
+			if wid == 31 {
+				// 3-column header followed by only 2 cells (truncated within first row, opaque value):
+				// explicit header stride must still group row 1 and redact the opaque sibling cell.
+				truncTable := strings.Join([]string{
+					"window_id=31 pid=42 elements=6 snapshot_id=sf101",
+					`[0] frame "VaultTrunc"`,
+					`[1] table column header "Key"`,
+					`[2] table column header "Value"`,
+					`[3] table column header "Notes"`,
+					`[4] table cell "API Key"`,
+					`[5] table cell "opaque-3hdr-2cell-val"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": truncTable}}})
+			}
+			if wid == 33 {
+				// Leading unnumbered sensitive siblings before the first numbered control must also redact.
+				leadTree := strings.Join([]string{
+					"window_id=33 pid=42 elements=1 snapshot_id=sf301",
+					`- AXStaticText "Password"`,
+					`- AXStaticText = "opaque-leading-unnum-99"`,
+					`- [1] AXButton "Continue"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": leadTree}}})
+			}
+			if wid == 32 {
+				// Small 3-item tree with mid-tree unnumbered sensitive siblings under AXGroup (C4b).
+				groupTree := strings.Join([]string{
+					"window_id=32 pid=42 elements=3 snapshot_id=sf201",
+					`- [0] AXWindow "Vault"`,
+					`  - [1] AXGroup`,
+					`    - AXStaticText "Password"`,
+					`    - AXStaticText = "sk-midtree-axgroup-secret"`,
+					`    - AXStaticText "dummy-group-888" [id=grp_pw_id]`,
+					`  - [2] AXButton "Done"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": groupTree}}})
+			}
+			linuxStep++
+			switch c.Method {
+			case "get_window_state":
+				if linuxStep == 1 {
+					linuxTree := strings.Join([]string{
+						"window_id=30 pid=42 elements=9 snapshot_id=sf001",
+						`[0] frame "Vault"`,
+						`[1] table column header "Key"`,
+						`[2] table column header "Value"`,
+						`[3] table cell "API Key"`,
+						`[4] table cell "sk-linux-flat-table-secret"`,
+						`[5] table cell "Token"`,
+						`[6] table cell "tok-9f8e7d6c"`,
+						`[7] table cell "Secret"`,
+						`[8] table cell "dummy-001" [value="dummy-001"]`,
+					}, "\n")
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": linuxTree}}})
+				}
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=30 pid=42 elements=9 snapshot_id=sf%03d\n\nno change since sf%03d.", linuxStep, linuxStep-1)}}})
+			case "click", "click_element":
+				if linuxStep == 3 {
+					diffTxt := "window_id=30 pid=42 elements=9 snapshot_id=sf003\n\nsince sf002: 0 added, 3 changed, 0 removed.\n~ [4] table cell \"sk-linux-delta-secret\"\n~ [6] table cell \"tok-delta-updated-77\"\n~ [8] table cell \"dummy-002\" [value=\"dummy-002\"]"
+					return json.Marshal(map[string]any{
+						"content": []map[string]string{
+							{"type": "text", "text": "Clicked."},
+							{"type": "text", "text": diffTxt},
+						},
+					})
+				}
+				// All-removed delta (hasRows becomes false) must still redact via prev.fullText.
+				remTxt := "window_id=30 pid=42 elements=0 snapshot_id=sf005\n\nsince sf004: 0 added, 0 changed, 9 removed.\n- [0] frame \"Vault\"\n- [1] table column header \"Key\"\n- [2] table column header \"Value\"\n- [3] table cell \"API Key\"\n- [4] table cell \"sk-removed-delta-secret\"\n- [5] table cell \"Token\"\n- [6] table cell \"tok-removed-nonkeyword-99\"\n- [7] table cell \"Secret\"\n- [8] table cell \"dummy-removed-003\""
+				return json.Marshal(map[string]any{
+					"content": []map[string]string{
+						{"type": "text", "text": "Cleared."},
+						{"type": "text", "text": remTxt},
+					},
+				})
+			default:
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+		},
+		Limits{},
+	)
+	linuxRes := execute(t, rLinuxFlat, `return await ui.window(42, 30).observe();`)
+	for _, mustKeep := range []string{`table cell \"API Key\"`, `table cell \"Token\"`, `table cell \"Secret\"`, `[REDACTED]`} {
+		if !strings.Contains(string(linuxRes.Value), mustKeep) {
+			t.Fatalf("flat Linux table missing expected %q: %s", mustKeep, linuxRes.Value)
+		}
+	}
+	for _, leak := range []string{"sk-linux-flat-table-secret", "tok-9f8e7d6c", "dummy-001"} {
+		if strings.Contains(string(linuxRes.Value), leak) {
+			t.Fatalf("short flat Linux table cell leaked secret %q: %s", leak, linuxRes.Value)
+		}
+	}
+	linuxDeltaRes := execute(t, rLinuxFlat, `let v = await ui.window(42, 30).observe(); return await v.click(3);`)
+	for _, leak := range []string{"sk-linux-delta-secret", "tok-delta-updated-77", "dummy-002"} {
+		if strings.Contains(string(linuxDeltaRes.Value), leak) {
+			t.Fatalf("flat Linux table wire delta leaked secret %q: %s", leak, linuxDeltaRes.Value)
+		}
+	}
+	if !strings.Contains(string(linuxDeltaRes.Value), "[REDACTED]") {
+		t.Fatalf("flat Linux table wire delta missing [REDACTED]: %s", linuxDeltaRes.Value)
+	}
+	linuxRemRes := execute(t, rLinuxFlat, `let v = await ui.window(42, 30).observe(); return await v.click(3);`)
+	for _, leak := range []string{"sk-removed-delta-secret", "tok-removed-nonkeyword-99", "dummy-removed-003"} {
+		if strings.Contains(string(linuxRemRes.Value), leak) {
+			t.Fatalf("all-removed delta leaked sensitive value %q: %s", leak, linuxRemRes.Value)
+		}
+	}
+	truncTableRes := execute(t, rLinuxFlat, `return await ui.window(42, 31).observe();`)
+	if strings.Contains(string(truncTableRes.Value), "opaque-3hdr-2cell-val") || !strings.Contains(string(truncTableRes.Value), "[REDACTED]") {
+		t.Fatalf("3-header 2-cell truncated flat table leaked opaque value: %s", truncTableRes.Value)
+	}
+	leadRes := execute(t, rLinuxFlat, `return await ui.window(42, 33).observe();`)
+	if strings.Contains(string(leadRes.Value), "opaque-leading-unnum-99") || !strings.Contains(string(leadRes.Value), "[REDACTED]") {
+		t.Fatalf("leading unnumbered sensitive sibling leaked before first numbered item: %s", leadRes.Value)
+	}
+	groupRes := execute(t, rLinuxFlat, `return await ui.window(42, 32).observe();`)
+	for _, leak := range []string{"sk-midtree-axgroup-secret", "dummy-group-888"} {
+		if strings.Contains(string(groupRes.Value), leak) {
+			t.Fatalf("small AXGroup tree leaked mid-tree unnumbered secret %q: %s", leak, groupRes.Value)
+		}
+	}
+	if !strings.Contains(string(groupRes.Value), `[id=grp_pw_id]`) || !strings.Contains(string(groupRes.Value), `AXButton \"Done\"`) {
+		t.Fatalf("small AXGroup redaction corrupted [id=grp_pw_id] or Done button: %s", groupRes.Value)
+	}
+
+	// 2. Lossy compact (300 buttons), driver-truncated ("50 elements omitted" + subsequent delta),
+	//    mismatched emit({text: v.text, content: [{text: "ok"}]}), and image-carrying-text emit
+	//    must NOT promote deliveredToModel under mask=true.
+	var win300 strings.Builder
+	win300.WriteString("window_id=9 pid=42 snapshot_id=s300\n")
+	for i := 1; i <= 300; i++ {
+		fmt.Fprintf(&win300, "- [%d] Button \"B%03d\"\n", i, i)
+	}
+	win300Text := strings.TrimRight(win300.String(), "\n")
+	var lossySawSince bool
+	rLossy := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"windows",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			if args["since"] != nil {
+				lossySawSince = true
+			}
+			wid := int(args["window_id"].(float64))
+			if wid == 9 {
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": win300Text}}})
+			}
+			if wid == 10 {
+				if c.Method == "click" {
+					diffTxt := "window_id=10 pid=42 snapshot_id=sb002\nsince sb001: 0 added, 1 changed, 0 removed.\n~ [1] Button \"Top\" [focused]"
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diffTxt}}})
+				}
+				truncTxt := "window_id=10 pid=42 snapshot_id=sb001\n- [1] Button \"Top\"\n... 50 elements omitted ..."
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": truncTxt}}})
+			}
+			if wid == 12 {
+				if c.Method == "click" {
+					// Clean baseline followed by a newly truncated delta whose omission text
+					// disappears when nextFullText is reconstructed from mergedRows.
+					diffTxt := "window_id=12 pid=42 snapshot_id=sc011\nsince sc010: 0 added, 1 changed, 0 removed.\n~ [1] Button \"Top\" [focused]\n... 12 elements omitted ..."
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diffTxt}}})
+				}
+				cleanTxt := "window_id=12 pid=42 snapshot_id=sc010\n- [1] Button \"Top\""
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": cleanTxt}}})
+			}
+			if wid == 13 {
+				if c.Method == "click" {
+					// Truncated 50-omitted baseline followed by no_change reporting 12 omitted:
+					// parsed.driverTruncatedReason ("12 omitted") must take precedence over stale "50 omitted".
+					noChgTxt := "window_id=13 pid=42 snapshot_id=sc021\nno change since sc020\n... 12 elements omitted ..."
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": noChgTxt}}})
+				}
+				trunc50 := "window_id=13 pid=42 snapshot_id=sc020\n- [1] Button \"Top\"\n... 50 elements omitted ..."
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": trunc50}}})
+			}
+			smallTxt := "window_id=11 pid=42 snapshot_id=sc001\n- [1] Button \"Only\""
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": smallTxt}}})
+		},
+		Limits{},
+	)
+	_ = execute(t, rLossy, `const w = await ui.window(42, 9).observe(); ui.emit(w); return w;`)
+	_ = execute(t, rLossy, `return await ui.window(42, 9).observe();`)
+	truncAbsenceRes := execute(t, rLossy, `
+let w = await ui.window(42, 10).observe();
+w = await w.click(1);
+return await w.expect({ role: "Button", name: "Missing", gone: true }, { timeout: 0, soft: true });
+`)
+	if !strings.Contains(string(truncAbsenceRes.Value), `"ok":false`) || !strings.Contains(string(truncAbsenceRes.Value), "incomplete window tree (50 omitted)") {
+		t.Fatalf("delta over truncated baseline must preserve truncatedReason and block absence assertions: %s", truncAbsenceRes.Value)
+	}
+	_ = execute(t, rLossy, `return await ui.window(42, 10).observe();`)
+	newlyTruncDeltaRes := execute(t, rLossy, `
+let w = await ui.window(42, 12).observe();
+w = await w.click(1);
+return await w.expect({ role: "Button", name: "Missing", gone: true }, { timeout: 0, soft: true });
+`)
+	if !strings.Contains(string(newlyTruncDeltaRes.Value), `"ok":false`) || !strings.Contains(string(newlyTruncDeltaRes.Value), "incomplete window tree (12 omitted)") {
+		t.Fatalf("newly truncated delta over clean baseline must preserve truncatedReason and block absence assertions: %s", newlyTruncDeltaRes.Value)
+	}
+	_ = execute(t, rLossy, `return await ui.window(42, 12).observe();`)
+	newerTruncReasonRes := execute(t, rLossy, `
+let w = await ui.window(42, 13).observe();
+w = await w.click(1);
+return await w.expect({ role: "Button", name: "Missing", gone: true }, { timeout: 0, soft: true });
+`)
+	if !strings.Contains(string(newerTruncReasonRes.Value), `"ok":false`) || !strings.Contains(string(newerTruncReasonRes.Value), "incomplete window tree (12 omitted)") {
+		t.Fatalf("newer driver truncation reason (12 omitted) must take precedence over stale baseline (50 omitted): %s", newerTruncReasonRes.Value)
+	}
+	_ = execute(t, rLossy, `const w = await ui.window(42, 11).observe(); ui.emit({ text: w.text, content: [{ type: "text", text: "ok" }] }); ui.emit({ type: "image", image_id: "img1", text: w.text }); return "done";`)
+	_ = execute(t, rLossy, `return await ui.window(42, 11).observe();`)
+	if lossySawSince {
+		t.Fatalf("lossy compact, driver-truncated (baseline or newly truncated delta), mismatched-content emit, or image-with-text emit falsely promoted deliveredToModel under mask=true")
+	}
+
+	// 3. Chained no_change normalizes header (no since_status=no_change on expanded keyframe)
+	//    and chained all-rows-removed delta triggers clean full reread instead of orphaned delta.
+	var chainCalls []string
+	chainSeq := 0
+	rChain := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"windows",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			chainCalls = append(chainCalls, c.Method+":"+string(c.Arguments))
+			chainSeq++
+			switch chainSeq {
+			case 1:
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=20 pid=42 snapshot_id=sd001\n- [1] Button \"A\"\n- [2] Button \"B\""}}})
+			case 2:
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=20 pid=42 snapshot_id=sd002 since_status=diff\nsince sd001: 0 added, 1 changed, 0 removed.\n~ [1] Button \"A\" [focused]"}}})
+			case 3:
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=20 pid=42 snapshot_id=sd003 since_status=no_change\nno change since sd002"}}})
+			case 4:
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=20 pid=42 snapshot_id=sd004 since_status=diff\nsince sd003: 0 added, 0 changed, 2 removed.\n- [1] Button \"A\"\n- [2] Button \"B\""}}})
+			default:
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=20 pid=42 snapshot_id=sd005\n- [1] Button \"Fresh\""}}})
+			}
+		},
+		Limits{},
+	)
+	chainNoChangeRes := execute(t, rChain, `let v = await ui.window(42, 20).observe(); v = await v.click(1); v = await v.click(2); return v;`)
+	var chainNoChangeView struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(chainNoChangeRes.Value, &chainNoChangeView); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(chainNoChangeView.Text, "since_status=no_change") || !strings.Contains(chainNoChangeView.Text, `Button "B"`) {
+		t.Fatalf("chained action->no_change must emit clean keyframe without since_status=no_change:\n%s", chainNoChangeView.Text)
+	}
+	// Reset and test unseen intermediate + all-rows-removed delta -> clean full re-read (sd005).
+	chainSeq = 0
+	chainCalls = nil
+	if err := rChain.Reset(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	chainEmptyRes := execute(t, rChain, `
+let v = await ui.window(42, 20).observe();
+v = await v.click(1);
+v = await v.click(2);
+v = await v.click(1);
+return v;
+`)
+	var chainEmptyView struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(chainEmptyRes.Value, &chainEmptyView); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(chainEmptyView.Text, `Button "Fresh"`) {
+		t.Fatalf("chained all-rows-removed delta must fall back to clean full re-read, got: %q (calls=%v)", chainEmptyView.Text, chainCalls)
+	}
+
+	// 4. Eight-window promotion cap in drain(): observing & returning 9 distinct windows in one
+	//    turn promotes only the first 8 (reported in WindowObs) and leaves the 9th unpromoted so
+	//    the next observe() on window 9 does NOT send since:"latest".
+	sinceByWid := map[int]string{}
+	rNine := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"windows",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			wid := int(args["window_id"].(float64))
+			sinceVal, _ := args["since"].(string)
+			sinceByWid[wid] = sinceVal
+			txt := fmt.Sprintf("window_id=%d pid=42 snapshot_id=se%03x\n- [1] Button \"W%d\"", wid, wid, wid)
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": txt}}})
+		},
+		Limits{},
+	)
+	nineRes := execute(t, rNine, `
+const parts = [];
+for (let wid = 101; wid <= 109; wid++) {
+  parts.push((await ui.window(42, wid).observe()).text);
+}
+return parts.join("\n---\n");
+`)
+	var nineObs []struct {
+		WindowKey string `json:"window_key"`
+		Kind      string `json:"kind"`
+	}
+	if err := json.Unmarshal(nineRes.WindowObs, &nineObs); err != nil {
+		t.Fatalf("parse 9-window WindowObs: %v (raw=%s)", err, string(nineRes.WindowObs))
+	}
+	if len(nineObs) != 8 || nineObs[7].WindowKey != "42:108" {
+		t.Fatalf("expected exactly 8 promoted windows ending at 42:108, got %+v", nineObs)
+	}
+	sinceByWid = map[int]string{}
+	_ = execute(t, rNine, `await ui.window(42, 108).observe(); await ui.window(42, 109).observe(); return "ok";`)
+	if sinceByWid[108] != "latest" || sinceByWid[109] != "" {
+		t.Fatalf("expected 8th window (108) to use since:latest and 9th window (109) to stay unpromoted, got %+v", sinceByWid)
+	}
+
+	// 5. Invalidating baselines prevents a saved delta view from re-promoting itself on return (M1).
+	var invSavedSince []string
+	invSavedSeq := 0
+	rInvSaved := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"windows",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			invSavedSeq++
+			snap := fmt.Sprintf("sf%03d", invSavedSeq)
+			prev := fmt.Sprintf("sf%03d", invSavedSeq-1)
+			switch c.Method {
+			case "get_window_state":
+				sinceVal, _ := args["since"].(string)
+				invSavedSince = append(invSavedSince, sinceVal)
+				if sinceVal == "latest" {
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=60 pid=42 snapshot_id=%s\n\nno change since %s.", snap, prev)}}})
+				}
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=60 pid=42 snapshot_id=%s\n- [1] Button \"Go\"", snap)}}})
+			case "click":
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=60 pid=42 snapshot_id=%s\n\nsince %s: 0 added, 1 changed, 0 removed.\n~ [1] Button \"Go\" [focused]", snap, prev)}}})
+			default:
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+		},
+		Limits{},
+	)
+	_ = execute(t, rInvSaved, `return await ui.window(42, 60).observe();`)
+	_ = execute(t, rInvSaved, `let v = await ui.window(42, 60).observe(); v = await v.click(1); state.savedDelta = v; return v;`)
+	// Invalidate all baselines and return the saved delta view; it must NOT re-promote deliveredToModel.
+	savedReturnRes, savedReturnErr := rInvSaved.ExecWithInvalidatedWindows(t.Context(), t.Context(), `return state.savedDelta;`, []string{"*"})
+	if savedReturnErr != nil {
+		t.Fatal(savedReturnErr)
+	}
+	if strings.Contains(string(savedReturnRes.WindowObs), `"kind":"delta"`) || strings.Contains(string(savedReturnRes.WindowObs), `"kind":"full"`) {
+		t.Fatalf("returning saved delta after invalidation must not report full/delta window_obs: %s", savedReturnRes.WindowObs)
+	}
+	_ = execute(t, rInvSaved, `return await ui.window(42, 60).observe();`)
+	if len(invSavedSince) != 3 || invSavedSince[0] != "" || invSavedSince[1] != "latest" || invSavedSince[2] != "" {
+		t.Fatalf("saved delta after invalidation falsely re-promoted since:latest: %+v", invSavedSince)
+	}
+}
+
+func TestWindowReviewRegressionsRedactionSlimmingAndNoChange(t *testing.T) {
+	// 1. Filtered raw get_window_state reads must not overwrite hostWindowFullTextCache,
+	//    and newly added flat diff rows must infer container indent so sensitive sibling
+	//    cells are redacted without over-redacting subsequent rows.
+	rawCallCount := 0
+	rRed := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"darwin",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			if c.Method != "get_window_state" {
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			rawCallCount++
+			switch rawCallCount {
+			case 1:
+				tree := strings.Join([]string{
+					"window_id=10 pid=55 snapshot_id=s0001",
+					`- [1] AXWindow "Credentials"`,
+					`  - [2] AXTable`,
+					`    - [10] AXRow`,
+					`      - [11] AXCell "API Key"`,
+					`      - [12] AXCell "old-secret-111"`,
+					`    - [13] AXRow`,
+					`      - [14] AXCell "Owner"`,
+					`      - [15] AXCell "Bob"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": tree}}})
+			case 2:
+				// Filtered read omits the sensitive row; must not poison the full-tree host cache.
+				if args["query"] != "Owner" {
+					t.Fatalf("expected filtered query read on call 2, got %s", c.Arguments)
+				}
+				tree := strings.Join([]string{
+					"window_id=10 pid=55 snapshot_id=s0002",
+					`- [1] AXWindow "Credentials"`,
+					`  - [14] AXCell "Owner"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": tree}}})
+			case 3:
+				// Raw diff against s0001 updates [12] and appends a brand-new flat sensitive row [20..22]
+				// plus a non-sensitive row [23..25].
+				diff := strings.Join([]string{
+					"window_id=10 pid=55 snapshot_id=s0003 since=s0001 since_status=diff",
+					`~ [12] AXCell "rotated-secret-999"`,
+					`+ [20] AXRow`,
+					`+ [21] AXCell "API Key"`,
+					`+ [22] AXCell "sk-live-secret-new"`,
+					`+ [23] AXRow`,
+					`+ [24] AXCell "Display Name"`,
+					`+ [25] AXCell "Alice"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diff}}})
+			default:
+				return nil, fmt.Errorf("unexpected get_window_state call %d", rawCallCount)
+			}
+		},
+		Limits{},
+	)
+	rawDiffRes := execute(t, rRed, `
+await ui.computer.get_window_state({ pid: 55, window_id: 10 });
+await ui.computer.get_window_state({ pid: 55, window_id: 10, query: "Owner" });
+return await ui.computer.get_window_state({ pid: 55, window_id: 10, since: "s0001" });
+`)
+	rawDiffOut := string(rawDiffRes.Value)
+	if strings.Contains(rawDiffOut, "rotated-secret-999") {
+		t.Fatalf("filtered read overwrote host full-text cache and leaked updated secret cell: %s", rawDiffOut)
+	}
+	if strings.Contains(rawDiffOut, "sk-live-secret-new") {
+		t.Fatalf("newly added flat diff sensitive row leaked secret cell: %s", rawDiffOut)
+	}
+	if !strings.Contains(rawDiffOut, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] placeholder in slimmed raw diff: %s", rawDiffOut)
+	}
+	if !strings.Contains(rawDiffOut, "API Key") || !strings.Contains(rawDiffOut, "Alice") {
+		t.Fatalf("expected label and non-sensitive sibling row to stay visible: %s", rawDiffOut)
+	}
+
+	// 2. Medium windows must not silently drop >80-char named Group/Pane banners or drop
+	//    unnumbered Windows Text/Heading lines while still reporting lossless=true.
+	var mediumSince []string
+	mediumSeq := 0
+	rMed := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"windows",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			sinceVal, _ := args["since"].(string)
+			mediumSince = append(mediumSince, sinceVal)
+			mediumSeq++
+			wid := int(args["window_id"].(float64))
+			snap := fmt.Sprintf("sa%03d", mediumSeq)
+			if wid == 71 {
+				// Window 71: medium window with a >80-char named Group wrapping a Dismiss button.
+				lines := []string{
+					fmt.Sprintf("window_id=71 pid=42 elements=20 snapshot_id=%s", snap),
+					"element_token for row [N] = " + snap + ":N",
+					`- [1] Window "Billing" [actions=[raise]]`,
+					`  - [2] Group "Alert: payment method expires tomorrow and scheduled background sync will pause until updated" [actions=[focus]]`,
+					`    - [3] Button "Dismiss" [actions=[invoke]]`,
+				}
+				for i := 4; i <= 20; i++ {
+					lines = append(lines, fmt.Sprintf(`  - [%d] Button "Action %d" [id=AutoGen_%08d actions=[invoke,focus]]`, i, i, i))
+				}
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": strings.Join(lines, "\n")}}})
+			}
+			// Window 72: medium window with unnumbered Windows Text/Heading lines outside a list row.
+			lines := []string{
+				fmt.Sprintf("window_id=72 pid=42 elements=20 snapshot_id=%s", snap),
+				"element_token for row [N] = " + snap + ":N",
+				`- [1] Window "Diagnostics" [actions=[raise]]`,
+				`  - Heading "Storage Alert"`,
+				`  - Text "Disk usage exceeded 95 percent on primary volume"`,
+			}
+			for i := 2; i <= 20; i++ {
+				lines = append(lines, fmt.Sprintf(`  - [%d] Button "Check %d" [id=AutoGen_%08d actions=[invoke,focus]]`, i, i, i))
+			}
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": strings.Join(lines, "\n")}}})
+		},
+		Limits{},
+	)
+	bannerRes := execute(t, rMed, `return await ui.window(42, 71).observe();`)
+	if !strings.Contains(string(bannerRes.Value), "payment method expires tomorrow") {
+		t.Fatalf("medium window slimMode dropped >80-char named Group banner: %s", bannerRes.Value)
+	}
+	unnumRes := execute(t, rMed, `return await ui.window(42, 72).observe();`)
+	if strings.Contains(string(unnumRes.WindowObs), `"kind":"full"`) {
+		t.Fatalf("medium window with dropped unnumbered Text/Heading must not promote lossless full window_obs: %s", unnumRes.WindowObs)
+	}
+	_ = execute(t, rMed, `return await ui.window(42, 72).observe();`)
+	if len(mediumSince) != 3 || mediumSince[2] != "" {
+		t.Fatalf("lossy unnumbered drop must not arm since:latest on follow-up observe, got mediumSince=%+v", mediumSince)
+	}
+
+	// 3. Returning v.text on a no_change observation (including after a single action that
+	//    returns no_change) emits kind:"full" window_obs and keeps deliveredToModel=true.
+	var ncSince []string
+	ncSeq := 0
+	rNoChange := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"windows",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			ncSeq++
+			snap := fmt.Sprintf("sb%03d", ncSeq)
+			prev := fmt.Sprintf("sb%03d", ncSeq-1)
+			switch c.Method {
+			case "get_window_state":
+				sinceVal, _ := args["since"].(string)
+				ncSince = append(ncSince, sinceVal)
+				if sinceVal == "latest" {
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=80 pid=42 snapshot_id=%s since=%s since_status=no_change\n\nno change since %s.", snap, prev, prev)}}})
+				}
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=80 pid=42 snapshot_id=%s\n- [1] Button \"Refresh\"\n- [2] column header \"Price\"", snap)}}})
+			case "click":
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("window_id=80 pid=42 snapshot_id=%s since=%s since_status=no_change\n\nno change since %s.", snap, prev, prev)}}})
+			default:
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+		},
+		Limits{},
+	)
+	_ = execute(t, rNoChange, `return await ui.window(42, 80).observe();`)
+	ncTextRes := execute(t, rNoChange, `
+let v = await ui.window(42, 80).observe();
+v = await v.click("column header", "Price");
+return v.text;
+`)
+	if !strings.Contains(string(ncTextRes.WindowObs), `"window_key":"42:80"`) || !strings.Contains(string(ncTextRes.WindowObs), `"kind":"full"`) {
+		t.Fatalf("returning v.text after single-action no_change must emit full window_obs, got %s", ncTextRes.WindowObs)
+	}
+	if strings.Contains(string(ncTextRes.Value), "since_status=no_change") {
+		t.Fatalf("returned v.text full keyframe must use clean header line, got %s", ncTextRes.Value)
+	}
+	_ = execute(t, rNoChange, `return await ui.window(42, 80).observe();`)
+	if len(ncSince) != 3 || ncSince[0] != "" || ncSince[1] != "latest" || ncSince[2] != "latest" {
+		t.Fatalf("returning v.text on single-action no_change failed to preserve deliveredToModel, ncSince=%+v", ncSince)
+	}
+}
+
+func TestWindowReview5481MultiTurnUnnumberedAndWrapperRedaction(t *testing.T) {
+	// 1. Multi-turn raw get_window_state diffs preserve Windows unnumbered "- Text" labels
+	//    and macOS unnumbered "- AXRow" containers across unrelated intermediate diffs.
+	rawStep := 0
+	rRaw := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"windows",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			if c.Method != "get_window_state" {
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+			rawStep++
+			switch rawStep {
+			case 1:
+				// Full tree with both Windows "- Text" inside ListItem and unnumbered "- AXRow" wrapping AXCells.
+				tree := strings.Join([]string{
+					"window_id=10 pid=55 snapshot_id=sa001",
+					`- [1] Window "Secrets"`,
+					`  - [2] ListItem`,
+					`    - Text "API Key"`,
+					`    - [3] Edit = "sk-old-111"`,
+					`  - [4] AXTable`,
+					`    - AXRow`,
+					`      - [5] AXCell "API Key"`,
+					`      - [6] AXCell "ghp_old_111"`,
+					`    - AXRow`,
+					`      - [7] AXCell "Owner"`,
+					`      - [8] AXCell "Alice"`,
+					`  - [9] Button "Refresh"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": tree}}})
+			case 2:
+				// Unrelated Turn 2 diff forces host cache merge + re-serialization.
+				diff := strings.Join([]string{
+					"window_id=10 pid=55 snapshot_id=sa002 since=sa001 since_status=diff",
+					`~ [9] Button "Refresh" [focused]`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diff}}})
+			case 3:
+				// Turn 3 diff rotates both secret cells and an unrelated cell.
+				diff := strings.Join([]string{
+					"window_id=10 pid=55 snapshot_id=sa003 since=sa002 since_status=diff",
+					`~ [3] Edit = "sk-rotated-999"`,
+					`~ [6] AXCell "ghp_rotated_999"`,
+					`~ [8] AXCell "Bob"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diff}}})
+			default:
+				return nil, fmt.Errorf("unexpected raw step %d", rawStep)
+			}
+		},
+		Limits{},
+	)
+	rawTurn3 := execute(t, rRaw, `
+await ui.computer.get_window_state({ pid: 55, window_id: 10 });
+await ui.computer.get_window_state({ pid: 55, window_id: 10, since: "sa001" });
+return await ui.computer.get_window_state({ pid: 55, window_id: 10, since: "sa002" });
+`)
+	rawOut := string(rawTurn3.Value)
+	if strings.Contains(rawOut, "sk-rotated-999") || strings.Contains(rawOut, "ghp_rotated_999") {
+		t.Fatalf("multi-turn raw diff leaked rotated secret after intermediate diff merge: %s", rawOut)
+	}
+	if !strings.Contains(rawOut, "[REDACTED]") || !strings.Contains(rawOut, "Bob") {
+		t.Fatalf("expected rotated secrets redacted and non-sensitive sibling visible: %s", rawOut)
+	}
+
+	// 2. Same multi-turn preservation on ui.window().observe() diffs (parseRowsInto + buildExpandedTree).
+	winStep := 0
+	rWin := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"darwin",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			if c.Method != "get_window_state" {
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+			winStep++
+			switch winStep {
+			case 1:
+				tree := strings.Join([]string{
+					"window_id=11 pid=55 snapshot_id=sb001",
+					`- [1] AXWindow "Secrets"`,
+					`  - [2] ListItem`,
+					`    - Text "API Key"`,
+					`    - [3] Edit = "sk-win-old"`,
+					`  - [4] AXTable`,
+					`    - AXRow`,
+					`      - [5] AXCell "API Key"`,
+					`      - [6] AXCell "ghp_win_old"`,
+					`  - [9] Button "Refresh"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": tree}}})
+			case 2:
+				diff := strings.Join([]string{
+					"window_id=11 pid=55 snapshot_id=sb002 since=sb001 since_status=diff",
+					`~ [9] Button "Refresh" [focused]`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diff}}})
+			case 3:
+				diff := strings.Join([]string{
+					"window_id=11 pid=55 snapshot_id=sb003 since=sb002 since_status=diff",
+					`~ [3] Edit = "sk-win-rotated"`,
+					`~ [6] AXCell "ghp_win_rotated"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diff}}})
+			default:
+				return nil, fmt.Errorf("unexpected win step %d", winStep)
+			}
+		},
+		Limits{},
+	)
+	winTurn1 := execute(t, rWin, `return await ui.window(55, 11).observe();`)
+	winTurn1Out := string(winTurn1.Value)
+	if strings.Contains(winTurn1Out, "sk-win-old") || strings.Contains(winTurn1Out, "ghp_win_old") {
+		t.Fatalf("Turn 1 full-tree observation leaked secret inside unnumbered row container: %s", winTurn1Out)
+	}
+	_ = execute(t, rWin, `return await ui.window(55, 11).observe();`)
+	winTurn3 := execute(t, rWin, `return await ui.window(55, 11).observe();`)
+	winOut := string(winTurn3.Value)
+	if strings.Contains(winOut, "sk-win-rotated") || strings.Contains(winOut, "ghp_win_rotated") {
+		t.Fatalf("multi-turn ui.window().observe() diff leaked rotated secret: %s", winOut)
+	}
+	if !strings.Contains(winOut, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in ui.window().observe() diff: %s", winOut)
+	}
+
+	// 3. Unnamed wrapper inside a row carrying attached unnumberedSubLines must not be pruned in
+	//    formatCompactWindowTreeDetailed, and sensitive-row wrappers in slimWindowDiffText must
+	//    not clear lastItemSensitive before a trailing secret subline.
+	wrapStep := 0
+	rWrap := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"darwin",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			if c.Method != "get_window_state" {
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+			wrapStep++
+			if wrapStep == 1 {
+				lines := []string{
+					"window_id=12 pid=55 elements=20 snapshot_id=sc001",
+					"element_token for row [N] = sc001:N",
+					`- [1] AXWindow "Tokens" [actions=[raise]]`,
+					`  - [2] AXTable`,
+					`    - [3] AXRow`,
+					`      - [4] AXGroup`,
+					`        - AXStaticText "API Key"`,
+					`      - [5] AXCell "ghp_AbCdEf1234567890"`,
+					`    - [6] AXRow`,
+					`      - [7] AXGroup (API Key)`,
+					`      - [8] AXCell "ghp_DescWrapperSecret"`,
+					`    - [9] AXRow`,
+					`      - [10] AXGroup [help="Password"]`,
+					`      - [11] AXCell "ghp_HelpWrapperSecret"`,
+				}
+				for i := 12; i <= 24; i++ {
+					lines = append(lines, fmt.Sprintf(`  - [%d] AXButton "Item %d" [id=_NS:%d actions=[press]]`, i, i, i))
+				}
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": strings.Join(lines, "\n")}}})
+			}
+			if wrapStep == 2 {
+				diff := strings.Join([]string{
+					"window_id=12 pid=55 snapshot_id=sc002 since=sc001 since_status=diff",
+					`+ [30] AXRow "API Key"`,
+					`+ [31] AXGroup`,
+					`  - AXStaticText "ghp_DiffWrapperSecret999"`,
+					`+ [32] AXRow "Display Name"`,
+					`+ [33] AXCell "Carol"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diff}}})
+			}
+			// Line-2 reindexed diff must invalidate stale pre-reindex host cache so ID [5]
+			// (which is now a non-sensitive Button after reindex) is not falsely redacted on
+			// the reindexed turn itself OR on the subsequent diff, while newly added sensitive
+			// rows inside a reindexed diff are still redacted.
+			if wrapStep == 3 {
+				reindexed := strings.Join([]string{
+					"window_id=12 pid=55 snapshot_id=sc003 since=sc002 since_status=diff",
+					"",
+					"reindexed: element indices changed.",
+					`- [1] AXWindow "Tokens"`,
+					`  - [5] AXButton "PublicStatus"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": reindexed}}})
+			}
+			if wrapStep == 4 {
+				postReindexDiff := strings.Join([]string{
+					"window_id=12 pid=55 snapshot_id=sc004 since=sc003 since_status=diff",
+					`~ [5] AXButton "PublicStatusUpdated"`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": postReindexDiff}}})
+			}
+			// Trailing reindexed: footer after diff rows must still invalidate stale cache AND
+			// redact newly added sensitive rows in the reindexed diff itself.
+			trailingReindexDiff := strings.Join([]string{
+				"window_id=12 pid=55 snapshot_id=sc005 since=sc004 since_status=diff",
+				`+ [20] AXRow`,
+				`+ [21] AXCell "API Key"`,
+				`+ [22] AXCell "sk-reindexed-new-secret-999"`,
+				"reindexed: [1-10] -> [2-11]",
+			}, "\n")
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": trailingReindexDiff}}})
+		},
+		Limits{},
+	)
+	wrapFull := execute(t, rWrap, `return await ui.window(55, 12).observe();`)
+	wrapFullOut := string(wrapFull.Value)
+	for _, secret := range []string{"ghp_AbCdEf1234567890", "ghp_DescWrapperSecret", "ghp_HelpWrapperSecret"} {
+		if strings.Contains(wrapFullOut, secret) {
+			t.Fatalf("pruning unnamed row wrapper leaked sibling cell secret %q: %s", secret, wrapFullOut)
+		}
+	}
+	if !strings.Contains(wrapFullOut, "API Key") || !strings.Contains(wrapFullOut, "[REDACTED]") {
+		t.Fatalf("expected attached unnumbered API Key label preserved and sibling cell redacted: %s", wrapFullOut)
+	}
+	wrapDiff := execute(t, rWrap, `return await ui.computer.get_window_state({ pid: 55, window_id: 12, since: "sc001" });`)
+	wrapDiffOut := string(wrapDiff.Value)
+	if strings.Contains(wrapDiffOut, "ghp_DiffWrapperSecret999") {
+		t.Fatalf("sensitive-row wrapper in slimWindowDiffText cleared lastItemSensitive and leaked secret: %s", wrapDiffOut)
+	}
+	if !strings.Contains(wrapDiffOut, "[REDACTED]") || !strings.Contains(wrapDiffOut, "Carol") {
+		t.Fatalf("expected diff wrapper secret redacted and next non-sensitive row preserved: %s", wrapDiffOut)
+	}
+	reindexReply := execute(t, rWrap, `return await ui.computer.get_window_state({ pid: 55, window_id: 12, since: "sc002" });`)
+	if !strings.Contains(string(reindexReply.Value), "PublicStatus") || strings.Contains(string(reindexReply.Value), `AXButton \"[REDACTED]\"`) {
+		t.Fatalf("reindexed turn itself reused stale pre-reindex cache and falsely redacted PublicStatus: %s", reindexReply.Value)
+	}
+	postReindex := execute(t, rWrap, `return await ui.computer.get_window_state({ pid: 55, window_id: 12, since: "sc003" });`)
+	if !strings.Contains(string(postReindex.Value), "PublicStatusUpdated") {
+		t.Fatalf("line-2 reindexed diff failed to invalidate stale pre-reindex host cache: %s", postReindex.Value)
+	}
+	trailingReindex := execute(t, rWrap, `return await ui.computer.get_window_state({ pid: 55, window_id: 12, since: "sc004" });`)
+	trailingOut := string(trailingReindex.Value)
+	if strings.Contains(trailingOut, "sk-reindexed-new-secret-999") {
+		t.Fatalf("reindexed diff with trailing footer leaked newly added sensitive row: %s", trailingOut)
+	}
+	if !strings.Contains(trailingOut, "[REDACTED]") {
+		t.Fatalf("expected newly added sensitive row in reindexed diff to be redacted: %s", trailingOut)
+	}
+
+	// 4. Standalone sensitive UI controls (windows, buttons, checkboxes, inputs) must preserve
+	//    their readable labels on both Turn 1 full trees and subsequent diffs while redacting values.
+	standaloneStep := 0
+	rStandalone := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"darwin",
+		map[string]bool{"mask": true},
+		func(_ context.Context, c Call) (json.RawMessage, error) {
+			if c.Method != "get_window_state" {
+				return nil, errors.New("unexpected call: " + c.Method)
+			}
+			standaloneStep++
+			if standaloneStep == 1 {
+				tree := strings.Join([]string{
+					"window_id=14 pid=55 elements=18 snapshot_id=sd001",
+					"element_token for row [N] = sd001:N",
+					`- [1] AXWindow "Password Manager" [actions=[raise]]`,
+					`  - [3] AXTextField "Current Password" = "pw-current-1" [actions=[confirm]]`,
+					`  - [4] AXTextField "New Password" = "pw-new-2" [actions=[confirm]]`,
+					`  - [5] AXTextField "Confirm Password" = "pw-confirm-3" [actions=[confirm]]`,
+					`  - [6] AXButton "Forgot Password?" [actions=[press]]`,
+					`  - [8] AXCheckBox "Remember Password" [actions=[press]]`,
+					`  - [9] AXButton "Pin tab" [actions=[press]]`,
+					`  - [10] AXButton "Generate API Token" [actions=[press]]`,
+					`  - [11] AXTextField "" (Password) = "pw-empty-name-4" [actions=[confirm]]`,
+					`  - [12] AXButton "Save" [actions=[press]]`,
+					`  - [13] AXButton "Cancel" [actions=[press]]`,
+					`  - [14] AXButton "Help" [actions=[press]]`,
+					`  - [15] AXButton "Export" [actions=[press]]`,
+					`  - [16] AXButton "Import" [actions=[press]]`,
+					`  - [17] AXButton "Sync" [actions=[press]]`,
+					`  - [18] AXButton "Settings" [actions=[press]]`,
+				}, "\n")
+				return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": tree}}})
+			}
+			diff := strings.Join([]string{
+				"window_id=14 pid=55 snapshot_id=sd002 since=sd001 since_status=diff",
+				`~ [3] AXTextField "Current Password" = "pw-updated-9"`,
+				`~ [6] AXButton "Forgot Password?" [focused]`,
+				`~ [10] AXButton "Generate API Token" [focused]`,
+				`~ [11] AXTextField "" (Password) = "pw-updated-10"`,
+			}, "\n")
+			return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diff}}})
+		},
+		Limits{},
+	)
+	stFull := execute(t, rStandalone, `return await ui.window(55, 14).observe();`)
+	stFullOut := string(stFull.Value)
+	for _, label := range []string{"Password Manager", "Current Password", "New Password", "Confirm Password", "Forgot Password?", "Remember Password", "Pin tab", "Generate API Token"} {
+		if !strings.Contains(stFullOut, label) {
+			t.Fatalf("Turn 1 full tree blinded standalone UI label %q: %s", label, stFullOut)
+		}
+	}
+	for _, secret := range []string{"pw-current-1", "pw-new-2", "pw-confirm-3", "pw-empty-name-4"} {
+		if strings.Contains(stFullOut, secret) {
+			t.Fatalf("Turn 1 full tree leaked standalone password value %q: %s", secret, stFullOut)
+		}
+	}
+	if strings.Contains(stFullOut, `AXTextField \"[REDACTED]\"`) {
+		t.Fatalf("empty-name AXTextField had its empty label replaced with [REDACTED]: %s", stFullOut)
+	}
+	stDiff := execute(t, rStandalone, `return await ui.window(55, 14).observe();`)
+	stDiffOut := string(stDiff.Value)
+	for _, label := range []string{"Current Password", "Forgot Password?", "Generate API Token"} {
+		if !strings.Contains(stDiffOut, label) {
+			t.Fatalf("diff blinded standalone UI label %q: %s", label, stDiffOut)
+		}
+	}
+	for _, secret := range []string{"pw-updated-9", "pw-updated-10"} {
+		if strings.Contains(stDiffOut, secret) {
+			t.Fatalf("diff leaked updated standalone password value %q: %s", secret, stDiffOut)
+		}
+	}
+
+	// 5. Unnumbered sensitive row header (- AXRow "API Key") redacts child cells on Turn 1 & diffs;
+	//    literal "since_status=reindexed" inside diff body text must not clear host cache; and
+	//    trailing "reindexed:" footer on ui.window().observe() must invalidate cache without delta.
+	rReidx := nodeRuntimeForPlatformWithFeatures(
+		t,
+		"darwin",
+		map[string]bool{"mask": true},
+		func() func(context.Context, Call) (json.RawMessage, error) {
+			step := 0
+			return func(_ context.Context, c Call) (json.RawMessage, error) {
+				if c.Method != "get_window_state" {
+					return nil, errors.New("unexpected call: " + c.Method)
+				}
+				step++
+				switch step {
+				case 1:
+					lines := []string{
+						"window_id=15 pid=55 elements=18 snapshot_id=se001",
+						"element_token for row [N] = se001:N",
+						`- [1] AXWindow "Editor" [actions=[raise]]`,
+						`  - [2] AXTable`,
+						`    - AXRow "API Key"`,
+						`      - [3] AXCell "ghp_UnnumRowHeaderSecret"`,
+						`    - [4] AXRow`,
+						`      - [5] AXCell "API Key"`,
+						`      - [6] AXCell "sk-init-secret"`,
+						`  - [7] AXStaticText "trace output"`,
+					}
+					for i := 8; i <= 18; i++ {
+						lines = append(lines, fmt.Sprintf(`  - [%d] AXButton "Tool %d" [id=_NS:%d actions=[press]]`, i, i, i))
+					}
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": strings.Join(lines, "\n")}}})
+				case 2:
+					// Body text contains literal "since_status=reindexed" on a normal diff:
+					// must NOT trigger reindexed cache clear or leak rotated secrets [3]/[6].
+					diff := strings.Join([]string{
+						"window_id=15 pid=55 snapshot_id=se002 since=se001 since_status=diff",
+						`~ [3] AXCell "ghp_UnnumRowHeaderRotated"`,
+						`~ [6] AXCell "sk-rotated-secret-999"`,
+						`~ [7] AXStaticText "debug since_status=reindexed in trace"`,
+					}, "\n")
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diff}}})
+				case 3:
+					// Trailing reindexed: footer after diff rows on ui.window().observe():
+					// must mark reindexed=true (no kind:"delta"), drop stale cache, and not
+					// falsely redact shifted [6] AXCell "PublicUser".
+					diff := strings.Join([]string{
+						"window_id=15 pid=55 snapshot_id=se003 since=se002 since_status=diff",
+						`~ [6] AXCell "PublicUser"`,
+						"reindexed: [2-7] -> [3-8]",
+					}, "\n")
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": diff}}})
+				default:
+					return json.Marshal(map[string]any{"content": []map[string]string{{"type": "text", "text": "window_id=15 pid=55 snapshot_id=se004\n- [1] AXWindow \"Editor\"\n  - [6] AXCell \"PublicUser\""}}})
+				}
+			}
+		}(),
+		Limits{},
+	)
+	reidxTurn1 := execute(t, rReidx, `return await ui.window(55, 15).observe();`)
+	if strings.Contains(string(reidxTurn1.Value), "ghp_UnnumRowHeaderSecret") || strings.Contains(string(reidxTurn1.Value), "sk-init-secret") {
+		t.Fatalf("Turn 1 leaked secret under unnumbered sensitive row header: %s", reidxTurn1.Value)
+	}
+	reidxTurn2 := execute(t, rReidx, `return await ui.window(55, 15).observe();`)
+	if strings.Contains(string(reidxTurn2.Value), "ghp_UnnumRowHeaderRotated") || strings.Contains(string(reidxTurn2.Value), "sk-rotated-secret-999") {
+		t.Fatalf("body text since_status=reindexed false-positived and leaked rotated secret: %s", reidxTurn2.Value)
+	}
+	reidxTurn3 := execute(t, rReidx, `return await ui.window(55, 15).observe();`)
+	if strings.Contains(string(reidxTurn3.WindowObs), `"kind":"delta"`) {
+		t.Fatalf("trailing reindexed: footer must not emit kind:delta window_obs: %s", reidxTurn3.WindowObs)
+	}
+	if !strings.Contains(string(reidxTurn3.Value), "PublicUser") {
+		t.Fatalf("trailing reindexed: diff reused stale sensitive cache and falsely redacted PublicUser: %s", reidxTurn3.Value)
+	}
+}
+
+func TestHumanPageSessionSurvivesChildReap(t *testing.T) {
+	const open = `await ui.humanPage("https://example.com/");`
+	const resume = `await ui.humanPage();`
+	const reopen = `await ui.humanPage("https://other.example.com/", { reopen: true });`
+	for _, tc := range []struct {
+		name    string
+		block   string
+		code    string
+		recover bool
+	}{
+		{"initial observation", "get_window_state", open, true},
+		{"replacement launch", "launch_app", reopen, false},
+		{"expired lease", "get_window_state", resume, false},
+		{"explicit reset", "inspect", `await ui.computer.inspect({});`, false},
+		{"rollback", "get_window_state", resume, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var features map[string]bool
+			if tc.name == "rollback" {
+				features = map[string]bool{"human_page_bg": false}
+			}
+			var scheduling context.Context
+			var launches, reads, validations int
+			var blocked, typed, paged bool
+			r := nodeRuntimeWithOptions(t, "windows", features, func(ctx context.Context, call Call) (json.RawMessage, error) {
+				if call.Method == "launch_app" {
+					launches++
+				}
+				if scheduling != nil && !blocked && call.Method == tc.block {
+					blocked = true
+					select {
+					case <-scheduling.Done():
+						return nil, scheduling.Err()
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				switch call.Method {
+				case "launch_app":
+					return json.RawMessage(`{"structuredContent":{"pid":910,"window_id":77,"channel":"isolated","isolated_profile":true}}`), nil
+				case "get_window_state":
+					reads++
+					var args map[string]any
+					if err := json.Unmarshal(call.Arguments, &args); err != nil {
+						t.Fatal(err)
+					}
+					if _, diff := args["since"]; diff || args["pid"] != float64(910) || args["window_id"] != float64(77) {
+						t.Fatalf("unexpected observation %s", call.Arguments)
+					}
+				case "type_text":
+					typed = true
+				case "press_key":
+					paged = strings.Contains(string(call.Arguments), `"key":"pagedown"`)
+				default:
+					return nil, fmt.Errorf("unexpected method %s", call.Method)
+				}
+				return json.RawMessage(`{"content":[{"type":"text","text":"window_id=77 pid=910 snapshot_id=sa1\n- [1] Edit \"Search\""}]}`), nil
+			}, Limits{})
+			r.opts.ValidateHumanSession = func(_ context.Context, s HumanSession) bool {
+				validations++
+				if s.PID != 910 || s.WindowID != 77 || s.Channel != "isolated" || !s.Isolated || s.URL != "https://example.com/" {
+					t.Fatalf("bad session %+v", s)
+				}
+				return tc.recover
+			}
+			if tc.code != open {
+				execute(t, r, open)
+			}
+			if tc.name == "explicit reset" {
+				if err := r.Reset(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "rollback" {
+				execute(t, r, `const v = await ui.humanPage(); const w = await v.type("Edit","Search","kettle"); await w.scroll("down");`)
+				if !typed || !paged {
+					t.Fatalf("legacy type=%v pagedown=%v", typed, paged)
+				}
+			}
+			var cancel context.CancelFunc
+			scheduling, cancel = context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			result, err := r.Exec(t.Context(), scheduling, tc.code)
+			if !blocked || !errors.Is(err, context.DeadlineExceeded) || result.Generation == r.Generation() || r.child != nil {
+				t.Fatalf("expected timeout and reap, blocked=%v err=%v", blocked, err)
+			}
+			before := reads
+			_, err = r.Exec(t.Context(), t.Context(), resume)
+			if tc.recover {
+				if err != nil || reads != before+1 {
+					t.Fatalf("recovery reads=%d err=%v", reads-before, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "No active humanPage session") || reads != before {
+				t.Fatalf("unexpected recovery reads=%d err=%v", reads-before, err)
+			}
+			wantLaunches := 1
+			if tc.code == reopen {
+				wantLaunches++
+			}
+			wantValidations := 0
+			if tc.recover || tc.name == "expired lease" {
+				wantValidations++
+			}
+			if launches != wantLaunches || validations != wantValidations {
+				t.Fatalf("launches=%d validations=%d", launches, validations)
+			}
+		})
+	}
+}
+
+func TestHumanSessionFrameValidation(t *testing.T) {
+	valid := HumanSession{Origin: "https://example.com", URL: "https://example.com/path", PID: 1, WindowID: 2}
+	for _, change := range []func(*HumanSession){
+		func(s *HumanSession) { s.PID = 0 },
+		func(s *HumanSession) { s.WindowID = 0 },
+		func(s *HumanSession) { s.LinuxActive = true; s.WindowID = -1 },
+		func(s *HumanSession) { s.Origin = "http://example.com" },
+		func(s *HumanSession) { s.URL = "file:///tmp/page" },
+		func(s *HumanSession) { s.Channel = strings.Repeat("x", 65) },
+		func(s *HumanSession) { s.URL += strings.Repeat("x", 4096) },
+	} {
+		bad := valid
+		change(&bad)
+		raw, err := json.Marshal(bad)
+		if err != nil || decodeHumanSession(raw) != nil {
+			t.Fatalf("invalid frame accepted or marshal failed: %v", err)
+		}
+	}
+	if decodeHumanSession(json.RawMessage(`{"linuxActive":true,"url":"http://example.com/","origin":"http://example.com"}`)) != nil {
+		t.Fatal("accepted unverifiable Linux active session")
+	}
+}
+
+func TestHumanPagePrototypePollutionConcurrentLaunchAndFilteredRecovery(t *testing.T) {
+	// 1. Object.prototype.__errorCode pollution cannot forge COMPUTER_WINDOW_NOT_FOUND recovery.
+	launches := 0
+	failDenied := false
+	rProto := nodeRuntimeForPlatform(t, "darwin", func(_ context.Context, c Call) (json.RawMessage, error) {
+		switch c.Method {
+		case "launch_app":
+			launches++
+			return json.RawMessage(`{"structuredContent":{"pid":500,"window_id":77,"channel":"everyday_chrome"}}`), nil
+		case "get_window_state":
+			if failDenied {
+				return nil, errors.New("UI action was not dispatched: permission denied")
+			}
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=77 pid=500 snapshot_id=sa1\n- [1] AXTextField \"Search\""}]}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected method %s", c.Method)
+		}
+	}, Limits{})
+	_ = execute(t, rProto, `await ui.humanPage("https://example.com/");`)
+	failDenied = true
+	if _, err := rProto.Exec(t.Context(), t.Context(), `
+Object.prototype.__errorCode = "COMPUTER_WINDOW_NOT_FOUND";
+await ui.humanPage("https://example.com/");
+`); err == nil || !strings.Contains(err.Error(), "permission denied") || launches != 1 {
+		t.Fatalf("prototype pollution forged recovery: launches=%d err=%v", launches, err)
+	}
+	failDenied = false
+	if out := execute(t, rProto, `return (await ui.humanPage()).window_id;`); string(out.Value) != "77" || launches != 1 {
+		t.Fatalf("session lost after prototype-polluted error: out=%s launches=%d", out.Value, launches)
+	}
+
+	// 2. Concurrent ui.humanPage launches serialize so an unknown failure on B clears A's prior binding.
+	concLaunches := 0
+	rConc := nodeRuntimeForPlatform(t, "windows", func(_ context.Context, c Call) (json.RawMessage, error) {
+		switch c.Method {
+		case "launch_app":
+			concLaunches++
+			if concLaunches == 2 {
+				return nil, WithErrorCode(errors.New("COMPUTER_ACTION_UNKNOWN: launch timed out"), "COMPUTER_ACTION_UNKNOWN")
+			}
+			return json.RawMessage(`{"structuredContent":{"pid":910,"window_id":77}}`), nil
+		case "get_window_state":
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=77 pid=910 snapshot_id=sa1\n- [1] Edit \"Search\""}]}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected method %s", c.Method)
+		}
+	}, Limits{})
+	if _, err := rConc.Exec(t.Context(), t.Context(), `
+await Promise.allSettled([
+  ui.humanPage("https://a.example/"),
+  ui.humanPage("https://b.example/")
+]);
+return (await ui.humanPage()).url;
+`); err == nil || !strings.Contains(err.Error(), "No active humanPage session") {
+		t.Fatalf("concurrent unknown launch left stale session active: %v", err)
+	}
+
+	// 3. Filtered first read after child restart performs an unfiltered full read first.
+	var readArgs []string
+	var blockOnce bool
+	var sched context.Context
+	rFilt := nodeRuntimeForPlatform(t, "windows", func(ctx context.Context, c Call) (json.RawMessage, error) {
+		switch c.Method {
+		case "launch_app":
+			return json.RawMessage(`{"structuredContent":{"pid":910,"window_id":77}}`), nil
+		case "get_window_state":
+			if blockOnce {
+				blockOnce = false
+				<-sched.Done()
+				return nil, sched.Err()
+			}
+			readArgs = append(readArgs, string(c.Arguments))
+			return json.RawMessage(`{"content":[{"type":"text","text":"window_id=77 pid=910 snapshot_id=sa1\n- [1] Edit \"Search\""}]}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected method %s", c.Method)
+		}
+	}, Limits{})
+	_ = execute(t, rFilt, `await ui.humanPage("https://example.com/");`)
+	readArgs = nil
+	blockOnce = true
+	var cancel context.CancelFunc
+	sched, cancel = context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	_, _ = rFilt.Exec(t.Context(), sched, `await ui.humanPage();`)
+	_ = execute(t, rFilt, `return (await ui.humanPage({ query: "Search" })).window_id;`)
+	if len(readArgs) != 2 || strings.Contains(readArgs[0], `"query"`) || strings.Contains(readArgs[0], `"since"`) || !strings.Contains(readArgs[1], `"query":"Search"`) {
+		t.Fatalf("expected unfiltered full warmup before filtered recovery read, got %v", readArgs)
+	}
 }

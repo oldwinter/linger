@@ -148,7 +148,7 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 			perAppComputerGate = true
 			computerTarget = r.ResolveComputerTarget(ctx, request.Action.Tool, request.Action.Input)
 			if computerTarget != nil && computerTarget.DenyReason != "" {
-				return Verdict{Decision: Deny, Message: computerTarget.DenyReason}
+				return Verdict{Decision: Deny, Code: computerTarget.DenyCode, Message: computerTarget.DenyReason}
 			}
 			if computerTarget != nil && strings.TrimSpace(computerTarget.BundleID) != "" {
 				if IsProtectedMacApp(computerTarget.BundleID) {
@@ -196,7 +196,7 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 		// Inspect every source before any local allow, including conflicting
 		// aliases and the text actually sent to a pane or remote machine.
 		for _, command := range commands {
-			if protectedPrivacyCommand(command) {
+			if SystemPrivacyUI(command) {
 				return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
 			}
 			h, unread := herdr(command)
@@ -206,7 +206,7 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 			herdrUnread = herdrUnread || unread
 			hcUnread = hcUnread || coreUnread
 		}
-		if slices.ContainsFunc(delegations, func(d Delegation) bool { return protectedPrivacyCommand(d.Text) }) {
+		if slices.ContainsFunc(delegations, func(d Delegation) bool { return SystemPrivacyUI(d.Text) }) {
 			return Verdict{Decision: Deny, Message: SystemPrivacyUIMessage}
 		}
 	}
@@ -223,15 +223,9 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 			return Verdict{Decision: Deny, Message: msg}
 		}
 	}
-	autoReviewForcesAsk := hasAutoReview && autoReviewOutcome.Decision == AutoReviewAsk &&
-		autoReviewOutcome.Hint != nil &&
-		(autoReviewOutcome.Hint.InjectionDetected ||
-			autoReviewOutcome.Hint.EnterpriseLocked ||
-			autoReviewOutcome.Hint.RiskTier == "high" ||
-			autoReviewOutcome.Hint.RiskTier == "irreversible" ||
-			autoReviewOutcome.Hint.IrreversibleBoundary != "" ||
-			autoReviewOutcome.Hint.ReasonCode == "personal_rule_ask_first" ||
-			autoReviewOutcome.Hint.ReasonCode == "local_model_rule_ask_first")
+	// Ask is a decision in its own right. Risk and reason are optional
+	// presentation metadata and must not unlock any local shortcut.
+	autoReviewForcesAsk := hasAutoReview && autoReviewOutcome.Decision == AutoReviewAsk
 	if !perAppComputerGate && !autoReviewForcesAsk {
 		if ReadOnlyLocalTool(request.Action.Tool, request.Action.Input) ||
 			r.LocalAllowed != nil && r.LocalAllowed(request.Action.Tool, request.Action.Input) {
@@ -264,7 +258,7 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 	}
 	request.Evidence = withDelegations(request.Evidence, delegations, herdrUnread, hcUnread)
 	reuseKey, reusable := GUIReuseKey(request.Action.Tool, request.Action.Input)
-	if !perAppComputerGate && reusable && r.reused(reuseKey) {
+	if !perAppComputerGate && !autoReviewForcesAsk && reusable && r.reused(reuseKey) {
 		return Verdict{Decision: Allow}
 	}
 	if !perAppComputerGate && hasAutoReview && canHonorAutoReviewExplicitAllow(request, r.Environment.Workspace, autoReviewOutcome) {
@@ -359,11 +353,6 @@ func (r *Reviewer) Review(ctx context.Context, request Request) Verdict {
 	}
 	r.Requester.Forget(id)
 	return unavailable()
-}
-
-func protectedPrivacyCommand(command string) bool {
-	// macOS resolves program names case-insensitively on the default volume.
-	return SystemPrivacyUI(command) || tccutilCommand.MatchString(strings.ToLower(command))
 }
 
 // withDelegations adds what a herdr or herdr-core (hc) command hands to panes

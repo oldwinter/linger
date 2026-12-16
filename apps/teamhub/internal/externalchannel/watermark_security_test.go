@@ -113,13 +113,22 @@ func TestHTMLAttributionWatermarkUnicodeCasefoldSafety(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			out := AppendHTMLAttributionWatermark(tc.input, "Alice", "Assistant")
+			// Check byte-accurate raw-text closure before document stylesheets
+			// are removed from the outbound HTML.
+			closed := out
+			if strings.Contains(strings.ToLower(tc.input), "<style") {
+				closed = closeOpenHTMLContexts(tc.input)
+				if strings.Contains(strings.ToLower(out), "<style") {
+					t.Fatalf("active stylesheet in output: %s", out)
+				}
+			}
 			for _, want := range tc.mustContain {
-				if !strings.Contains(out, want) {
-					t.Fatalf("expected output to contain %q, got:\n%s", want, out)
+				if !strings.Contains(closed, want) {
+					t.Fatalf("expected closed fragment to contain %q, got:\n%s", want, closed)
 				}
 			}
 			for _, bad := range tc.mustNotContain {
-				if strings.Contains(out, bad) {
+				if strings.Contains(closed, bad) || strings.Contains(out, bad) {
 					t.Fatalf("output unexpectedly contained malformed sequence %q:\n%s", bad, out)
 				}
 			}

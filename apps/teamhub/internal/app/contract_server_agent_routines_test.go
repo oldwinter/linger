@@ -15,6 +15,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/eventupgrade"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
@@ -158,6 +159,41 @@ func TestCrossAgentRoutineTargetSelection(t *testing.T) {
 	}
 	if target, ok := crossAgentRoutineTarget(auth, str("actor_specialist")); !ok || target != "actor_specialist" {
 		t.Fatalf("specialist target = (%q, %v), want (actor_specialist, true)", target, ok)
+	}
+}
+
+func TestAgentRoutineExternalNonOwnerOmitsPrivateEventMetadata(t *testing.T) {
+	value := reminder.Reminder{ID: "routine", CreatedByActorID: "alice", EventOwnerActorID: "alice",
+		Cadence: reminder.Cadence{Kind: "event_listener", Timezone: "UTC", EventRules: []reminder.EventRule{
+			{Source: "webhook", Event: "call", WebhookID: "wh_0123456789abcdef", Contains: "private"},
+			{Source: "gmail", Event: "new_mail", From: []string{"private@example.com"}, Subject: "confidential"},
+		}}, EventUpgradeSuggestion: &eventupgrade.Suggestion{SourceLabel: "private", WaitEventKey: "hook:private"}}
+	auth := agentauth.Authorization{Principal: &agentcredential.Principal{UserArtifactOwnerActorID: "alice"}}
+	auth.ExternalAttribution.ExternalNonOwner = true
+	model := (&App{}).agentRoutineModelForAuth(auth, value)
+	raw, err := json.Marshal(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"event_rules", "event_upgrade_suggestion", "wh_", "private", "confidential"} {
+		if strings.Contains(string(raw), key) {
+			t.Fatalf("unexpected %s in response %s", key, raw)
+		}
+	}
+	if len(value.Cadence.EventRules) != 2 || value.EventUpgradeSuggestion == nil {
+		t.Fatal("projection mutated source")
+	}
+}
+
+func TestRoutineInvalidPrecheckReturnsBadRequest(t *testing.T) {
+	for _, action := range []string{"create", "update"} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Set("request_id", "precheck-test")
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		if !(&App{}).writeReminderError(c, action, reminder.ErrPrecheckInvalid) || recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "single-quoted") {
+			t.Fatalf("%s: %d %s", action, recorder.Code, recorder.Body.String())
+		}
 	}
 }
 

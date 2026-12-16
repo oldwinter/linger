@@ -19,6 +19,7 @@ import (
 	"github.com/flynn/noise"
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/retention"
 )
 
 // mobilePhone is a test phone speaking the Mobile App session protocol of
@@ -402,11 +403,45 @@ func TestMobilePhonePairsActsAndIsRemoved(t *testing.T) {
 		t.Fatalf("mobile.push jobs = %d", jobs)
 	}
 
-	// A paired phone resumes on its key alone.
-	resumed := dialMobilePhone(t, code.LAN[0], hostKey, static, map[string]any{"type": "resume"})
-	if resumed.hello["type"] != "welcome" || resumed.hello["phone_id"] != phoneID {
-		t.Fatalf("resume = %v", resumed.hello)
+	sweep := func() {
+		t.Helper()
+		if err := retention.Sweep(t.Context(), env.pool, retention.Core); err != nil {
+			t.Fatal(err)
+		}
 	}
+	resume := func() *mobilePhone {
+		t.Helper()
+		p := dialMobilePhone(t, code.LAN[0], hostKey, static, map[string]any{"type": "resume"})
+		if p.hello["type"] != "welcome" || p.hello["phone_id"] != phoneID {
+			t.Fatalf("resume = %v", p.hello)
+		}
+		if status, body, _ := p.do(http.MethodGet, "/v0/me", nil); status != 200 || !strings.Contains(string(body), "alice@example.com") {
+			t.Fatalf("resumed phone /v0/me = %d %s", status, body)
+		}
+		return p
+	}
+
+	// A brief disconnect must preserve the Session that owns the phone's work.
+	var original string
+	if err := env.pool.QueryRow(t.Context(), "SELECT session_id FROM paired_phones WHERE id=$1", phoneID).Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	_ = phone.conn.Close()
+	sweep()
+	resumed := resume()
+	_ = resumed.conn.Close()
+	tag, err := env.pool.Exec(t.Context(), `UPDATE auth_sessions SET created_at=now()-interval '91 days', expires_at=now()-interval '1 day'
+		WHERE id=$1 AND id=(SELECT session_id FROM paired_phones WHERE id=$2)`, original, phoneID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("expected the original Session after reconnect: %v %v", tag, err)
+	}
+
+	// The same key must work even after retention reclaimed the expired Session.
+	sweep()
+	if countRows(t, env, "SELECT count(*) FROM auth_sessions WHERE id=$1", original) != 0 {
+		t.Fatal("expired phone Session survived retention")
+	}
+	resumed = resume()
 
 	if status, _, body := env.request(alice, http.MethodDelete, "/v0/me/phones/"+phoneID, nil, ""); status != http.StatusNoContent {
 		t.Fatalf("remove = %d %s", status, body)
@@ -424,6 +459,7 @@ func TestMobilePhonePairsActsAndIsRemoved(t *testing.T) {
 	if revoked != 1 {
 		t.Fatalf("revoked device sessions = %d", revoked)
 	}
+	sweep()
 	again := dialMobilePhone(t, code.LAN[0], hostKey, static, map[string]any{"type": "resume"})
 	if again.hello["code"] != "PHONE_REMOVED" {
 		t.Fatalf("removed phone resume = %v", again.hello)
@@ -466,5 +502,128 @@ func TestMobileWithoutSecretSeedReportsGatewayUnavailable(t *testing.T) {
 		if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "MOBILE_UNAVAILABLE") {
 			t.Fatalf("%s %s = %d %s, want 503 MOBILE_UNAVAILABLE", check.method, check.path, status, body)
 		}
+	}
+}
+
+func waitForPairingCode(t *testing.T, env *testEnv, session *http.Client) pairingCode {
+	t.Helper()
+	var code pairingCode
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, _, body := env.request(session, http.MethodPost, "/v0/me/phone-pairings", nil, "")
+		if status != http.StatusCreated {
+			t.Fatalf("pairing code status=%d body=%s", status, body)
+		}
+		var response struct {
+			PairingURI string `json:"pairing_uri"`
+		}
+		decode(t, body, &response)
+		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(response.PairingURI, "linger://pair?d="))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decode(t, raw, &code)
+		if len(code.LAN) > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if code.Version != 1 || len(code.LAN) != 1 || code.Invite == "" {
+		t.Fatalf("pairing code = %+v", code)
+	}
+	return code
+}
+
+func TestMobileReviewInviteAutoApprovesAndReuses(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	settings := config.ForTest()
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	reviewRaw := make([]byte, 32)
+	_, _ = rand.Read(reviewRaw)
+	reviewToken := base64.RawURLEncoding.EncodeToString(reviewRaw)
+	expiresAt := time.Now().UTC().Add(14 * 24 * time.Hour).Truncate(time.Second)
+	settings.Mobile = config.MobileConfig{
+		StaticKeySecret: secret,
+		LANAddress:      "127.0.0.1:0",
+		PushServiceURL:  "https://push.example.com",
+		ReviewInvite: config.MobileReviewInviteConfig{
+			Token:        reviewToken,
+			AccountEmail: "alice@example.com",
+			ExpiresAt:    expiresAt,
+		},
+	}
+	env := newPersistentSessionEnvWithConfig(t, settings)
+	alice := env.login("alice", alicePassword)
+
+	code := waitForPairingCode(t, env, alice)
+	if code.Invite != reviewToken {
+		t.Fatalf("review account pairing invite = %q, want configured review token", code.Invite)
+	}
+	if code.ExpiresAt != expiresAt.Format(time.RFC3339) {
+		t.Fatalf("review account pairing expires_at = %q, want %q", code.ExpiresAt, expiresAt.Format(time.RFC3339))
+	}
+	hostKey, err := base64.RawURLEncoding.DecodeString(code.HostKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two distinct reviewer devices pair with the same invite and immediately
+	// act as the review Account without desktop approval.
+	for i, platform := range []string{"ios", "android"} {
+		static, err := noise.DH25519.GenerateKeypair(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		phone := dialMobilePhone(t, code.LAN[0], hostKey, static, map[string]any{
+			"type": "pair", "invite": reviewToken, "name": fmt.Sprintf("Review Device %d", i+1), "platform": platform,
+		})
+		if phone.hello["type"] != "welcome" {
+			t.Fatalf("review device %d hello = %v, want immediate welcome", i+1, phone.hello)
+		}
+		if status, body, _ := phone.do(http.MethodGet, "/v0/me", nil); status != http.StatusOK || !strings.Contains(string(body), "alice@example.com") {
+			t.Fatalf("review device %d /v0/me = %d %s", i+1, status, body)
+		}
+	}
+}
+
+func TestMobileReviewInviteExpiredFallsBackToStandardInvite(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	settings := config.ForTest()
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	reviewRaw := make([]byte, 32)
+	_, _ = rand.Read(reviewRaw)
+	reviewToken := base64.RawURLEncoding.EncodeToString(reviewRaw)
+	settings.Mobile = config.MobileConfig{
+		StaticKeySecret: secret,
+		LANAddress:      "127.0.0.1:0",
+		PushServiceURL:  "https://push.example.com",
+		ReviewInvite: config.MobileReviewInviteConfig{
+			Token:        reviewToken,
+			AccountEmail: "alice@example.com",
+			ExpiresAt:    time.Now().UTC().Add(-time.Minute),
+		},
+	}
+	env := newPersistentSessionEnvWithConfig(t, settings)
+	alice := env.login("alice", alicePassword)
+
+	code := waitForPairingCode(t, env, alice)
+	if code.Invite == reviewToken {
+		t.Fatal("expired review invite must not be returned by /v0/me/phone-pairings")
+	}
+	hostKey, err := base64.RawURLEncoding.DecodeString(code.HostKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	static, err := noise.DH25519.GenerateKeypair(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := dialMobilePhone(t, code.LAN[0], hostKey, static, map[string]any{
+		"type": "pair", "invite": reviewToken, "name": "Late Reviewer", "platform": "ios",
+	})
+	if refused.hello["code"] != "INVITE_INVALID" {
+		t.Fatalf("expired review token hello = %v, want INVITE_INVALID", refused.hello)
 	}
 }

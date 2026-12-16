@@ -105,7 +105,10 @@ import {
   releasePageUrl,
   resolveDesktopReleaseChannel,
   resolvePackageUrl,
+  shellArchivePackageFor,
+  shellPackageFor,
   verifyManifest,
+  type AppManifestV3,
   type DesktopReleaseChannel,
   type UpdatePackage,
 } from "./update-manifest.js";
@@ -328,6 +331,10 @@ export interface UpdaterOptions {
   readonly now?: () => number;
   // Verified 1-click previous-version rollback hooks wired from the desktop host.
   readonly rollback?: UpdateRollbackHooks;
+  // When true, BundleUpdaterModule is the single decision source via signed
+  // Schema 3 `app-manifest.json`; background Shell polling skips independent
+  // `manifest.json` checks so compatible shells never trigger full downloads.
+  readonly isManagedByBundleUpdater?: () => Promise<boolean> | boolean;
 }
 
 export interface SetupProcess {
@@ -1400,6 +1407,28 @@ function isPermissionDenied(error: unknown): boolean {
 // Release (or a feed with the same layout), a sha256-checked package from
 // that same release, and an install that waits for running tasks. Sign-in and
 // the computer identity live outside the installed app, so they carry over.
+function resolveShellReleasePageUrl(
+  selectedPkgUrl: string | undefined,
+  feed: string,
+  shellVersion: string,
+  releaseNotesUrl?: string,
+): string {
+  if (selectedPkgUrl) {
+    try {
+      const parsed = new URL(selectedPkgUrl);
+      const match = /^(.*\/releases)\/download\/([^/]+)\/[^/]+$/.exec(
+        parsed.pathname,
+      );
+      if (match) {
+        return `${parsed.origin}${match[1]}/tag/${match[2]}`;
+      }
+    } catch {
+      // Fall back to explicit releaseNotesUrl or feed release page.
+    }
+  }
+  return releaseNotesUrl ?? releasePageUrl(feed, shellVersion);
+}
+
 export class UpdaterModule implements Module {
   readonly name = "Updater";
   readonly dependsOn = ["Config", "ComputerDaemon"];
@@ -1549,7 +1578,7 @@ export class UpdaterModule implements Module {
       if (!this.#ctx || !isAutoCheckUpdatesEnabled(this.#ctx.config.get())) {
         return;
       }
-      void this.#runCheck(true).finally(() => {
+      void this.#runScheduledCheck(generation).finally(() => {
         if (this.#generation !== generation || this.#stopped) return;
         this.#scheduleNextCheck(
           generation,
@@ -1560,6 +1589,16 @@ export class UpdaterModule implements Module {
       });
     }, delay);
     this.#timer.unref?.();
+  }
+
+  async #runScheduledCheck(generation: number): Promise<void> {
+    if (this.#options.isManagedByBundleUpdater) {
+      const managed = await Promise.resolve(
+        this.#options.isManagedByBundleUpdater(),
+      ).catch(() => false);
+      if (this.#generation !== generation || this.#stopped || managed) return;
+    }
+    await this.#runCheck(true, false);
   }
 
   async stop(): Promise<void> {
@@ -2139,7 +2178,189 @@ export class UpdaterModule implements Module {
     return this.#runCheck(false, true);
   }
 
+  // Downloads and stages (or marks available for download-only installs) a
+  // full Shell package directly from a verified Schema 3 `app-manifest.json`
+  // `shell` block when `BundleUpdaterModule` decides a Shell upgrade is needed.
+  applyVerifiedShell(
+    shell: NonNullable<AppManifestV3["shell"]>,
+    options: {
+      readonly releaseNotesUrl?: string;
+      readonly background?: boolean;
+    } = {},
+  ): Promise<void> {
+    return this.#enqueueCheck(() =>
+      this.#runSingleCheck(options.background ?? false, async (scope) => {
+        const { feed, install, mirror } = scope;
+        const pkg = shellPackageFor(
+          shell,
+          this.#options.platform,
+          this.#options.arch,
+        );
+        const archivePkg =
+          install.kind === "windows-setup" && install.installDir
+            ? shellArchivePackageFor(
+                shell,
+                this.#options.platform,
+                this.#options.arch,
+              )
+            : undefined;
+        const selectedPkg = archivePkg ?? pkg;
+        const allowLoopback = allowLoopbackUpdateFeed();
+        const downloadUrls: URL[] = [];
+        if (selectedPkg) {
+          for (const rawUrl of [
+            selectedPkg.url,
+            ...(selectedPkg.mirrors ?? []),
+          ]) {
+            const parsed = new URL(rawUrl);
+            if (!isAllowedUpdateFeedUrl(parsed, { allowLoopback })) {
+              throw new UpdateError("The update package URL must use https");
+            }
+            downloadUrls.push(applyUpdateMirrorUrl(parsed, mirror));
+          }
+        }
+        await this.#applyResolvedPackage({
+          ...scope,
+          version: shell.version,
+          selectedPkg: selectedPkg
+            ? {
+                file: selectedPkg.file,
+                sha256: selectedPkg.sha256,
+                size: selectedPkg.size,
+              }
+            : undefined,
+          useWindowsArchive: Boolean(
+            archivePkg &&
+            install.kind === "windows-setup" &&
+            install.installDir,
+          ),
+          downloadUrls,
+          releasePage: resolveShellReleasePageUrl(
+            selectedPkg?.url,
+            feed,
+            shell.version,
+            options.releaseNotesUrl,
+          ),
+          manifestCompat: {},
+          forceDownload: false,
+        });
+      }),
+    );
+  }
+
   #runCheck(background: boolean, forceDownload = false): Promise<void> {
+    return this.#enqueueCheck(() =>
+      this.#runSingleCheck(background, async (scope) => {
+        const {
+          ctx,
+          feed,
+          channel,
+          mirror,
+          install,
+          signal,
+          priorStagedRef,
+          keepPriorReady,
+          keepPriorAvailable,
+          checkStopped,
+          setManifestTargetUrl,
+        } = scope;
+        const feedUrl = new URL(feed);
+        if (
+          !isAllowedUpdateFeedUrl(feedUrl, {
+            allowLoopback: allowLoopbackUpdateFeed(),
+          })
+        ) {
+          throw new UpdateError("The update feed must use https");
+        }
+        const rawUrls = desktopFeedUrls(feed, channel);
+        const urls = {
+          manifest: applyUpdateMirrorUrl(rawUrls.manifest, mirror),
+          signature: applyUpdateMirrorUrl(rawUrls.signature, mirror),
+        };
+        setManifestTargetUrl(urls.manifest);
+        this.#lastManifestUrl =
+          sanitizeDiagnosticUrl(urls.manifest)?.url ?? urls.manifest.toString();
+        const [bytes, signature] = await Promise.all([
+          this.#get(urls.manifest, MAX_MANIFEST_BYTES, signal),
+          this.#get(urls.signature, MAX_SIGNATURE_BYTES, signal),
+        ]);
+        if (checkStopped()) return;
+        // The channel pointer or release was published without a manifest:
+        // nothing to offer until one is. Keep an already verified staged update
+        // intact so a transient upload gap does not discard a ready restart.
+        if (!bytes || !signature) {
+          this.#clearCheckFailures();
+          this.#lastSucceededAt = new Date(this.#now()).toISOString();
+          ctx.log.info("update.no_manifest", { feed, channel });
+          if (
+            keepPriorReady() &&
+            (await this.#stagedExists(priorStagedRef.current!))
+          ) {
+            return;
+          }
+          if (keepPriorAvailable()) {
+            return;
+          }
+          if (checkStopped()) return;
+          this.#staged = undefined;
+          this.#setState({ kind: "idle" });
+          return;
+        }
+        const manifest = verifyManifest(
+          bytes,
+          signature.toString("utf8"),
+          this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+        );
+        const { selectedPkg, archivePkg } = selectUpdatePackage(
+          manifest,
+          install.kind,
+          this.#options.platform,
+          this.#options.arch,
+          install.kind === "windows-setup" && Boolean(install.installDir),
+        );
+        const manifestCompat: StagedCompatMetadata = {
+          ...(manifest.requiresCleanRestart !== undefined
+            ? { requiresCleanRestart: manifest.requiresCleanRestart }
+            : {}),
+          ...(manifest.minCompatibleBridgeProtocol !== undefined
+            ? {
+                minCompatibleBridgeProtocol:
+                  manifest.minCompatibleBridgeProtocol,
+              }
+            : {}),
+          ...(manifest.minCompatibleBackendVersion !== undefined
+            ? {
+                minCompatibleBackendVersion:
+                  manifest.minCompatibleBackendVersion,
+              }
+            : {}),
+        };
+        await this.#applyResolvedPackage({
+          ...scope,
+          version: manifest.version,
+          selectedPkg,
+          useWindowsArchive: Boolean(
+            archivePkg &&
+            install.kind === "windows-setup" &&
+            install.installDir,
+          ),
+          downloadUrls: selectedPkg
+            ? [
+                applyUpdateMirrorUrl(
+                  resolvePackageUrl(feed, manifest.version, selectedPkg),
+                  mirror,
+                ),
+              ]
+            : [],
+          releasePage: releasePageUrl(feed, manifest.version),
+          manifestCompat,
+          forceDownload,
+        });
+      }),
+    );
+  }
+
+  #enqueueCheck(run: () => Promise<void>): Promise<void> {
     if (!this.#options.install || this.#stopped) return Promise.resolve();
     if (this.#checking) return this.#checking;
     const state = this.#state;
@@ -2149,11 +2370,19 @@ export class UpdaterModule implements Module {
       state.kind === "available" ||
       state.kind === "ready";
     if (!settled) return Promise.resolve();
-    const pending = this.#check(background, forceDownload).finally(() => {
+    const pending = run().finally(() => {
       if (this.#checking === pending) this.#checking = undefined;
     });
     this.#checking = pending;
     return pending;
+  }
+
+  // Clears a prior check/download failure once a coordinated V2 check succeeds
+  // with a compatible manifest (never discards an active or ready shell update).
+  clearFailure(): void {
+    if (this.#state.kind !== "failed") return;
+    this.#clearCheckFailures();
+    this.#setState({ kind: "idle" });
   }
 
   // Opens the Shell download page for `minShellVersion` (or the active / last
@@ -2629,7 +2858,31 @@ export class UpdaterModule implements Module {
     }
   }
 
-  async #check(background: boolean, forceDownload = false): Promise<void> {
+  async #runSingleCheck(
+    background: boolean,
+    fn: (scope: {
+      readonly generation: number;
+      readonly runId: number;
+      readonly ctx: ModuleContext;
+      readonly cfg: ReturnType<ModuleContext["config"]["get"]>;
+      readonly install: UpdateInstall;
+      readonly feed: string;
+      readonly channel: DesktopReleaseChannel;
+      readonly mirror: string | undefined;
+      readonly signal: AbortSignal;
+      readonly priorStagedRef: { current: StagedUpdate | undefined };
+      readonly isCurrent: () => boolean;
+      readonly installTookOver: () => boolean;
+      readonly keepPriorReady: () => boolean;
+      readonly keepPriorAvailable: () => boolean;
+      readonly checkStopped: () => boolean;
+      readonly setManifestTargetUrl: (url: URL | undefined) => void;
+      readonly setFailureContext: (
+        phase: DesktopUpdateFailurePhase,
+        version?: string,
+      ) => void;
+    }) => Promise<void>,
+  ): Promise<void> {
     const generation = this.#generation;
     const runId = ++this.#checkRunId;
     const parentSignal = this.#checkAbort?.signal;
@@ -2660,379 +2913,54 @@ export class UpdaterModule implements Module {
       channel,
       current_version: this.#options.version,
     });
-    let priorStaged = this.#state.kind === "ready" ? this.#staged : undefined;
+    const priorStagedRef: { current: StagedUpdate | undefined } = {
+      current: this.#state.kind === "ready" ? this.#staged : undefined,
+    };
     const priorAvailable =
       background && this.#state.kind === "available" ? this.#state : undefined;
     const installTookOver = (): boolean =>
-      priorStaged !== undefined &&
-      (this.#state.kind !== "ready" || this.#staged !== priorStaged);
+      priorStagedRef.current !== undefined &&
+      (this.#state.kind !== "ready" || this.#staged !== priorStagedRef.current);
     const keepPriorReady = (): boolean =>
-      priorStaged !== undefined &&
+      priorStagedRef.current !== undefined &&
       this.#state.kind === "ready" &&
-      this.#staged === priorStaged;
+      this.#staged === priorStagedRef.current;
     const keepPriorAvailable = (): boolean =>
       priorAvailable !== undefined && this.#state === priorAvailable;
+    const checkStopped = (): boolean => !isCurrent() || installTookOver();
     // Periodic polls keep an available shell update steady instead of
     // flickering through transient `checking` while refreshing the manifest.
-    if (!priorStaged && !priorAvailable) {
+    if (!priorStagedRef.current && !priorAvailable) {
       this.#setState({ kind: "checking" });
     }
     let manifestTargetUrl: URL | undefined;
     let failurePhase: DesktopUpdateFailurePhase = "check";
     let targetVersion: string | undefined;
     try {
-      const feedUrl = new URL(feed);
-      if (
-        !isAllowedUpdateFeedUrl(feedUrl, {
-          allowLoopback: allowLoopbackUpdateFeed(),
-        })
-      )
-        throw new UpdateError("The update feed must use https");
-      const rawUrls = desktopFeedUrls(feed, channel);
-      const urls = {
-        manifest: applyUpdateMirrorUrl(rawUrls.manifest, mirror),
-        signature: applyUpdateMirrorUrl(rawUrls.signature, mirror),
-      };
-      manifestTargetUrl = urls.manifest;
-      this.#lastManifestUrl =
-        sanitizeDiagnosticUrl(urls.manifest)?.url ?? urls.manifest.toString();
-      const [bytes, signature] = await Promise.all([
-        this.#get(urls.manifest, MAX_MANIFEST_BYTES, signal),
-        this.#get(urls.signature, MAX_SIGNATURE_BYTES, signal),
-      ]);
-      if (!isCurrent() || installTookOver()) return;
-      // The channel pointer or release was published without a manifest:
-      // nothing to offer until one is. Keep an already verified staged update
-      // intact so a transient upload gap does not discard a ready restart.
-      if (!bytes || !signature) {
-        this.#clearCheckFailures();
-        this.#lastSucceededAt = new Date(this.#now()).toISOString();
-        ctx.log.info("update.no_manifest", { feed, channel });
-        if (keepPriorReady() && (await this.#stagedExists(priorStaged!))) {
-          return;
-        }
-        if (keepPriorAvailable()) {
-          return;
-        }
-        if (!isCurrent() || installTookOver()) return;
-        this.#staged = undefined;
-        this.#setState({ kind: "idle" });
-        return;
-      }
-      const manifest = verifyManifest(
-        bytes,
-        signature.toString("utf8"),
-        this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
-      );
-      const { selectedPkg, archivePkg } = selectUpdatePackage(
-        manifest,
-        install.kind,
-        this.#options.platform,
-        this.#options.arch,
-        install.kind === "windows-setup" && Boolean(install.installDir),
-      );
-      if (priorStaged) {
-        const stillPresent = await this.#stagedExists(priorStaged);
-        if (!isCurrent() || installTookOver()) return;
-        if (!stillPresent) {
-          this.#staged = undefined;
-          priorStaged = undefined;
-          this.#setState({ kind: "checking" });
-        } else if (
-          !selectedPkg ||
-          compareVersions(manifest.version, priorStaged.version) <= 0
-        ) {
-          this.#clearCheckFailures();
-          this.#lastSucceededAt = new Date(this.#now()).toISOString();
-          return;
-        }
-      }
-      if (
-        compareVersions(manifest.version, this.#options.version) <= 0 ||
-        !selectedPkg
-      ) {
-        this.#lastKnownVersion = undefined;
-        this.#allowPreserveStaged = false;
-        this.#clearCheckFailures();
-        this.#lastSucceededAt = new Date(this.#now()).toISOString();
-        this.#setState({ kind: "idle" });
-        if (this.#preservedStaged) {
-          this.#preservedStaged = false;
-          void this.#cleanupWithOptions({ preserveVerifiedNewer: false });
-        }
-        return;
-      }
-      const version = manifest.version;
-      failurePhase = "download";
-      targetVersion = version;
-      this.#lastKnownVersion = version;
-      if (install.kind === "download") {
-        this.#clearCheckFailures();
-        this.#lastSucceededAt = new Date(this.#now()).toISOString();
-        const url = releasePageUrl(feed, version);
-        if (
-          this.#state.kind === "available" &&
-          this.#state.version === version &&
-          this.#state.url === url &&
-          !this.#state.downloadPending
-        ) {
-          return;
-        }
-        ctx.log.info("update.available", { version, channel });
-        this.#announce({
-          kind: "available",
-          version,
-          url,
-        });
-        return;
-      }
-      if (!isCurrent() || installTookOver()) return;
-      if (install.kind === "app-bundle") {
-        await access(path.dirname(install.appBundle), fsConstants.W_OK);
-        if (!isCurrent() || installTookOver()) return;
-      }
-      const checkActiveUntrackers: (() => void)[] = [];
-      const trackCheckPath = (target: string): void => {
-        checkActiveUntrackers.push(this.#trackActivePath(target));
-      };
-      let staged: StagedUpdate | undefined;
-      let replaced: StagedUpdate | undefined;
-      let committed = false;
-      try {
-        const manifestCompat: StagedCompatMetadata = {
-          ...(manifest.requiresCleanRestart !== undefined
-            ? { requiresCleanRestart: manifest.requiresCleanRestart }
-            : {}),
-          ...(manifest.minCompatibleBridgeProtocol !== undefined
-            ? {
-                minCompatibleBridgeProtocol:
-                  manifest.minCompatibleBridgeProtocol,
-              }
-            : {}),
-          ...(manifest.minCompatibleBackendVersion !== undefined
-            ? {
-                minCompatibleBackendVersion:
-                  manifest.minCompatibleBackendVersion,
-              }
-            : {}),
-        };
-        if (install.kind === "app-bundle") {
-          const reusedPath = await this.#findReusableStagedAppBundle(
-            install.appBundle,
-            version,
-            selectedPkg,
-          );
-          if (!isCurrent() || installTookOver()) return;
-          if (reusedPath) {
-            trackCheckPath(path.dirname(reusedPath));
-            await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
-            if (!isCurrent() || installTookOver()) return;
-            ctx.log.info("update.reused_staged", { version });
-            staged = {
-              mode: "app-bundle",
-              path: reusedPath,
-              version,
-              pkg: selectedPkg,
-              ...manifestCompat,
-            };
-          }
-        }
-        if (!staged && !forceDownload && !isAutoDownloadUpdatesEnabled(cfg)) {
-          this.#clearCheckFailures();
-          this.#lastSucceededAt = new Date(this.#now()).toISOString();
-          const url = releasePageUrl(feed, version);
-          if (
-            this.#state.kind === "available" &&
-            this.#state.version === version &&
-            this.#state.downloadPending === true &&
-            this.#state.packageSize === selectedPkg.size
-          ) {
-            return;
-          }
-          ctx.log.info("update.available_manual_download", {
-            version,
-            channel,
-            bytes_total: selectedPkg.size,
-          });
-          this.#announce({
-            kind: "available",
-            version,
-            url,
-            downloadPending: true,
-            packageSize: selectedPkg.size,
-          });
-          return;
-        }
-        if (!staged) {
-          let file = path.join(
-            this.#options.downloadDirectory,
-            selectedPkg.file,
-          );
-          if (
-            priorStaged &&
-            this.#normalizeCleanupPath(file) ===
-              this.#normalizeCleanupPath(priorStaged.path)
-          ) {
-            file = path.join(
-              this.#options.downloadDirectory,
-              `${version}-${selectedPkg.file}`,
-            );
-          }
-          const partFile = resumablePartPath(file, selectedPkg);
-          // Track the deterministic .part before cleanup so a resumable partial
-          // download for this exact checksum survives while stale releases'
-          // partial files are swept.
-          trackCheckPath(file);
-          trackCheckPath(partFile);
-          const pkgDownloadUrl = applyUpdateMirrorUrl(
-            resolvePackageUrl(feed, version, selectedPkg),
-            mirror,
-          );
-          const sanitizedPkgUrl = sanitizeDiagnosticUrl(pkgDownloadUrl);
-          const downloadStartedAt = this.#now();
-          ctx.log.info("update.download_started", {
-            version,
-            ...(sanitizedPkgUrl
-              ? { url: sanitizedPkgUrl.url, host: sanitizedPkgUrl.host }
-              : {}),
-            bytes_total: selectedPkg.size,
-          });
-          if (!priorStaged) {
-            this.#setState({ kind: "downloading", version });
-          }
-          await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
-          if (!isCurrent() || installTookOver()) return;
-          await this.#download(
-            pkgDownloadUrl,
-            file,
-            partFile,
-            selectedPkg,
-            version,
-            generation,
-            runId,
-            signal,
-            !priorStaged,
-          );
-          ctx.log.info("update.download_completed", {
-            version,
-            bytes_total: selectedPkg.size,
-            duration_ms: Math.max(0, this.#now() - downloadStartedAt),
-          });
-          if (!isCurrent() || installTookOver()) {
-            await rm(file, this.#rmOptions()).catch(() => undefined);
-            return;
-          }
-          if (install.kind === "app-bundle") {
-            let stagedPath: string;
-            try {
-              stagedPath = await this.#extract(
-                file,
-                version,
-                selectedPkg,
-                trackCheckPath,
-              );
-            } finally {
-              await rm(file, { force: true });
-            }
-            staged = {
-              mode: "app-bundle",
-              path: stagedPath,
-              version,
-              pkg: selectedPkg,
-              ...manifestCompat,
-            };
-          } else if (archivePkg && install.installDir) {
-            let extractedWin: {
-              readonly path: string;
-              readonly helperSha256: string;
-              readonly exeSha256: string;
-            };
-            try {
-              extractedWin = await this.#extractWindowsArchive(
-                file,
-                version,
-                install.installDir,
-                trackCheckPath,
-              );
-            } finally {
-              await rm(file, this.#rmOptions()).catch((error) => {
-                ctx.log.warn("update.cleanup_failed", { error: String(error) });
-              });
-            }
-            staged = {
-              mode: "windows-archive",
-              path: extractedWin.path,
-              installDir: install.installDir,
-              version,
-              pkg: selectedPkg,
-              helperSha256: extractedWin.helperSha256,
-              exeSha256: extractedWin.exeSha256,
-              ...manifestCompat,
-            };
-          } else {
-            staged = {
-              mode: "windows-setup",
-              path: file,
-              version,
-              pkg: selectedPkg,
-              ...manifestCompat,
-            };
-          }
-        }
-        if (!isCurrent() || installTookOver()) return;
-        if (
-          (staged.mode === "app-bundle" || staged.mode === "windows-archive") &&
-          this.#options.prepareUpdate
-        ) {
-          this.#prepareAbort?.abort();
-          const prepareAbort = new AbortController();
-          this.#prepareAbort = prepareAbort;
-          try {
-            await this.#options.prepareUpdate(staged.path, prepareAbort.signal);
-          } catch (error) {
-            if (!prepareAbort.signal.aborted)
-              ctx.log.warn("update.prepare_failed", {
-                version,
-                error: String(error),
-              });
-          } finally {
-            if (this.#prepareAbort === prepareAbort)
-              this.#prepareAbort = undefined;
-          }
-          if (!isCurrent() || prepareAbort.signal.aborted || installTookOver())
-            return;
-        }
-        replaced = priorStaged;
-        this.#staged = staged;
-        committed = true;
-      } finally {
-        if (staged && !committed) {
-          await this.#removeStaged(staged, this.#staged);
-        }
-        for (const untrack of checkActiveUntrackers) untrack();
-      }
-      this.#clearCheckFailures();
-      this.#lastSucceededAt = new Date(this.#now()).toISOString();
-      ctx.log.info(
-        "update.ready",
-        replaced
-          ? { version, replaced_version: replaced.version }
-          : { version },
-      );
-      this.#announce({ kind: "ready", version });
-      if (replaced) {
-        await this.#removeStaged(replaced, staged);
-      }
-      if (
-        !this.#stopped &&
-        this.#generation === generation &&
-        this.#state.kind === "ready" &&
-        this.#state.version === version &&
-        this.#isAutoInstallEnabled() &&
-        !this.#autoInstallDismissedVersions.has(version)
-      ) {
-        await this.#enterAutoInstallWaiting(version, generation);
-      }
+      await fn({
+        generation,
+        runId,
+        ctx,
+        cfg,
+        install,
+        feed,
+        channel,
+        mirror,
+        signal,
+        priorStagedRef,
+        isCurrent,
+        installTookOver,
+        keepPriorReady,
+        keepPriorAvailable,
+        checkStopped,
+        setManifestTargetUrl: (url) => {
+          manifestTargetUrl = url;
+        },
+        setFailureContext: (phase, version) => {
+          failurePhase = phase;
+          targetVersion = version;
+        },
+      });
     } catch (error) {
       if (installTookOver()) return;
       if (!isCurrent()) {
@@ -3058,6 +2986,344 @@ export class UpdaterModule implements Module {
       if (this.#activeCheckAbort === runAbort) {
         this.#activeCheckAbort = undefined;
       }
+    }
+  }
+
+  async #applyResolvedPackage({
+    generation,
+    runId,
+    ctx,
+    cfg,
+    install,
+    channel,
+    signal,
+    version,
+    selectedPkg,
+    useWindowsArchive,
+    downloadUrls,
+    releasePage,
+    manifestCompat,
+    forceDownload,
+    priorStagedRef,
+    checkStopped,
+    setFailureContext,
+  }: {
+    readonly generation: number;
+    readonly runId: number;
+    readonly ctx: ModuleContext;
+    readonly cfg: ReturnType<ModuleContext["config"]["get"]>;
+    readonly install: UpdateInstall;
+    readonly channel: DesktopReleaseChannel;
+    readonly signal: AbortSignal;
+    readonly version: string;
+    readonly selectedPkg: UpdatePackage | undefined;
+    readonly useWindowsArchive: boolean;
+    readonly downloadUrls: readonly URL[];
+    readonly releasePage: string;
+    readonly manifestCompat: StagedCompatMetadata;
+    readonly forceDownload: boolean;
+    readonly priorStagedRef: { current: StagedUpdate | undefined };
+    readonly checkStopped: () => boolean;
+    readonly setFailureContext: (
+      phase: DesktopUpdateFailurePhase,
+      version?: string,
+    ) => void;
+  }): Promise<void> {
+    if (priorStagedRef.current) {
+      const stillPresent = await this.#stagedExists(priorStagedRef.current);
+      if (checkStopped()) return;
+      if (!stillPresent) {
+        this.#staged = undefined;
+        priorStagedRef.current = undefined;
+        this.#setState({ kind: "checking" });
+      } else if (
+        !selectedPkg ||
+        compareVersions(version, priorStagedRef.current.version) <= 0
+      ) {
+        this.#clearCheckFailures();
+        this.#lastSucceededAt = new Date(this.#now()).toISOString();
+        return;
+      }
+    }
+    const priorStaged = priorStagedRef.current;
+    if (compareVersions(version, this.#options.version) <= 0 || !selectedPkg) {
+      this.#lastKnownVersion = undefined;
+      this.#allowPreserveStaged = false;
+      this.#clearCheckFailures();
+      this.#lastSucceededAt = new Date(this.#now()).toISOString();
+      this.#setState({ kind: "idle" });
+      if (this.#preservedStaged) {
+        this.#preservedStaged = false;
+        void this.#cleanupWithOptions({ preserveVerifiedNewer: false });
+      }
+      return;
+    }
+    setFailureContext("download", version);
+    this.#lastKnownVersion = version;
+    if (install.kind === "download") {
+      this.#clearCheckFailures();
+      this.#lastSucceededAt = new Date(this.#now()).toISOString();
+      if (
+        this.#state.kind === "available" &&
+        this.#state.version === version &&
+        this.#state.url === releasePage &&
+        !this.#state.downloadPending
+      ) {
+        return;
+      }
+      ctx.log.info("update.available", { version, channel });
+      this.#announce({
+        kind: "available",
+        version,
+        url: releasePage,
+      });
+      return;
+    }
+    if (checkStopped()) return;
+    if (install.kind === "app-bundle") {
+      await access(path.dirname(install.appBundle), fsConstants.W_OK);
+      if (checkStopped()) return;
+    }
+    const checkActiveUntrackers: (() => void)[] = [];
+    const trackCheckPath = (target: string): void => {
+      checkActiveUntrackers.push(this.#trackActivePath(target));
+    };
+    let staged: StagedUpdate | undefined;
+    let replaced: StagedUpdate | undefined;
+    let committed = false;
+    try {
+      if (install.kind === "app-bundle") {
+        const reusedPath = await this.#findReusableStagedAppBundle(
+          install.appBundle,
+          version,
+          selectedPkg,
+        );
+        if (checkStopped()) return;
+        if (reusedPath) {
+          trackCheckPath(path.dirname(reusedPath));
+          await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
+          if (checkStopped()) return;
+          ctx.log.info("update.reused_staged", { version });
+          staged = {
+            mode: "app-bundle",
+            path: reusedPath,
+            version,
+            pkg: selectedPkg,
+            ...manifestCompat,
+          };
+        }
+      }
+      if (!staged && !forceDownload && !isAutoDownloadUpdatesEnabled(cfg)) {
+        this.#clearCheckFailures();
+        this.#lastSucceededAt = new Date(this.#now()).toISOString();
+        if (
+          this.#state.kind === "available" &&
+          this.#state.version === version &&
+          this.#state.downloadPending === true &&
+          this.#state.packageSize === selectedPkg.size
+        ) {
+          return;
+        }
+        ctx.log.info("update.available_manual_download", {
+          version,
+          channel,
+          bytes_total: selectedPkg.size,
+        });
+        this.#announce({
+          kind: "available",
+          version,
+          url: releasePage,
+          downloadPending: true,
+          packageSize: selectedPkg.size,
+        });
+        return;
+      }
+      if (!staged) {
+        let file = path.join(this.#options.downloadDirectory, selectedPkg.file);
+        if (
+          priorStaged &&
+          this.#normalizeCleanupPath(file) ===
+            this.#normalizeCleanupPath(priorStaged.path)
+        ) {
+          file = path.join(
+            this.#options.downloadDirectory,
+            `${version}-${selectedPkg.file}`,
+          );
+        }
+        const partFile = resumablePartPath(file, selectedPkg);
+        // Track the deterministic .part before cleanup so a resumable partial
+        // download for this exact checksum survives while stale releases'
+        // partial files are swept.
+        trackCheckPath(file);
+        trackCheckPath(partFile);
+        const primaryUrl = downloadUrls[0];
+        const sanitizedPkgUrl = primaryUrl
+          ? sanitizeDiagnosticUrl(primaryUrl)
+          : undefined;
+        const downloadStartedAt = this.#now();
+        ctx.log.info("update.download_started", {
+          version,
+          ...(sanitizedPkgUrl
+            ? { url: sanitizedPkgUrl.url, host: sanitizedPkgUrl.host }
+            : {}),
+          bytes_total: selectedPkg.size,
+        });
+        if (!priorStaged) {
+          this.#setState({ kind: "downloading", version });
+        }
+        await this.#cleanupWithOptions({ preserveVerifiedNewer: false });
+        if (checkStopped()) return;
+        let lastDownloadError: unknown;
+        let downloaded = false;
+        for (const candidateUrl of downloadUrls) {
+          try {
+            await this.#download(
+              candidateUrl,
+              file,
+              partFile,
+              selectedPkg,
+              version,
+              generation,
+              runId,
+              signal,
+              !priorStaged,
+            );
+            downloaded = true;
+            break;
+          } catch (error) {
+            lastDownloadError = error;
+            if (checkStopped()) return;
+          }
+        }
+        if (!downloaded) {
+          throw lastDownloadError instanceof Error
+            ? lastDownloadError
+            : new UpdateError(
+                typeof lastDownloadError === "string"
+                  ? lastDownloadError
+                  : "No update package URL",
+              );
+        }
+        ctx.log.info("update.download_completed", {
+          version,
+          bytes_total: selectedPkg.size,
+          duration_ms: Math.max(0, this.#now() - downloadStartedAt),
+        });
+        if (checkStopped()) {
+          await rm(file, this.#rmOptions()).catch(() => undefined);
+          return;
+        }
+        if (install.kind === "app-bundle") {
+          let stagedPath: string;
+          try {
+            stagedPath = await this.#extract(
+              file,
+              version,
+              selectedPkg,
+              trackCheckPath,
+            );
+          } finally {
+            await rm(file, { force: true });
+          }
+          staged = {
+            mode: "app-bundle",
+            path: stagedPath,
+            version,
+            pkg: selectedPkg,
+            ...manifestCompat,
+          };
+        } else if (
+          useWindowsArchive &&
+          install.kind === "windows-setup" &&
+          install.installDir
+        ) {
+          let extractedWin: {
+            readonly path: string;
+            readonly helperSha256: string;
+            readonly exeSha256: string;
+          };
+          try {
+            extractedWin = await this.#extractWindowsArchive(
+              file,
+              version,
+              install.installDir,
+              trackCheckPath,
+            );
+          } finally {
+            await rm(file, this.#rmOptions()).catch((error) => {
+              ctx.log.warn("update.cleanup_failed", { error: String(error) });
+            });
+          }
+          staged = {
+            mode: "windows-archive",
+            path: extractedWin.path,
+            installDir: install.installDir,
+            version,
+            pkg: selectedPkg,
+            helperSha256: extractedWin.helperSha256,
+            exeSha256: extractedWin.exeSha256,
+            ...manifestCompat,
+          };
+        } else {
+          staged = {
+            mode: "windows-setup",
+            path: file,
+            version,
+            pkg: selectedPkg,
+            ...manifestCompat,
+          };
+        }
+      }
+      if (checkStopped()) return;
+      if (
+        (staged.mode === "app-bundle" || staged.mode === "windows-archive") &&
+        this.#options.prepareUpdate
+      ) {
+        this.#prepareAbort?.abort();
+        const prepareAbort = new AbortController();
+        this.#prepareAbort = prepareAbort;
+        try {
+          await this.#options.prepareUpdate(staged.path, prepareAbort.signal);
+        } catch (error) {
+          if (!prepareAbort.signal.aborted)
+            ctx.log.warn("update.prepare_failed", {
+              version,
+              error: String(error),
+            });
+        } finally {
+          if (this.#prepareAbort === prepareAbort)
+            this.#prepareAbort = undefined;
+        }
+        if (checkStopped() || prepareAbort.signal.aborted) return;
+      }
+      replaced = priorStaged;
+      this.#staged = staged;
+      committed = true;
+    } finally {
+      if (staged && !committed) {
+        await this.#removeStaged(staged, this.#staged);
+      }
+      for (const untrack of checkActiveUntrackers) untrack();
+    }
+    this.#clearCheckFailures();
+    this.#lastSucceededAt = new Date(this.#now()).toISOString();
+    ctx.log.info(
+      "update.ready",
+      replaced ? { version, replaced_version: replaced.version } : { version },
+    );
+    this.#announce({ kind: "ready", version });
+    if (replaced) {
+      await this.#removeStaged(replaced, staged);
+    }
+    if (
+      !this.#stopped &&
+      this.#generation === generation &&
+      this.#state.kind === "ready" &&
+      this.#state.version === version &&
+      this.#isAutoInstallEnabled() &&
+      !this.#autoInstallDismissedVersions.has(version)
+    ) {
+      await this.#enterAutoInstallWaiting(version, generation);
     }
   }
 

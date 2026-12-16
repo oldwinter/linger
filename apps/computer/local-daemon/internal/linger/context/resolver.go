@@ -23,11 +23,16 @@ import (
 )
 
 type ProviderInstallation struct {
-	Type           string
-	ExecutablePath string
-	EntryPath      string
-	Environment    map[string]string
-	Version        string
+	Type                     string
+	ExecutablePath           string
+	EntryPath                string
+	AccountEmail             string
+	AccountKeyHash           string `json:"-"`
+	AccountIdentityKnown     bool   `json:"-"`
+	ExecutableOverride       string
+	ExecutableOverrideSource string
+	Environment              map[string]string
+	Version                  string
 	// ContextWindows maps a model ID to its discovered context length in
 	// tokens.
 	ContextWindows map[string]int
@@ -89,6 +94,8 @@ const teamHubWebOverOwnTools = "Use them instead of your built-in web search and
 // only PowerShell is available) to quote TeamHub text safely in PowerShell.
 const piWindowsPowerShellGuide = "Shell on Windows: your `powershell` tool runs PowerShell (not bash) with UTF-8 stdin/stdout. Never use `<<'EOF'` or bash `\\$` escapes (backslash is not an escape character and double-quoted `$<digits>` expands to empty). Use single quotes `'...'` for short args (e.g. `teamhub message send --content 'ARR is $6.4M'`). For multi-line text, JSON, or text with quotes/backticks/`$`, pipe a single-quoted here-string (`@'` on its own line, the text, then `'@` at column 0 `| teamhub message send --file -`) or write a UTF-8 file with `write` and pass `--file <path>` / `--message-file <path>` / `--questions-file <path>` (never `>`, `Out-File`, or `Set-Content` without `-Encoding utf8`). Quote commas or repeat flags like `--message-id`."
 
+const windowsGitBashFindGuide = "Never run `find /` or `find -L /` in Git Bash. Searching from root traverses MSYS2 `/proc/registry` and can hang. Scope searches to `.` or an explicit workspace subdirectory, for example `find -L .`."
+
 // piWindowsDualShellGuide tells Windows Pi Agents how to choose between the
 // primary bash tool (Git Bash) and the secondary powershell tool (pwsh)
 // without mixing dialects.
@@ -110,8 +117,8 @@ const codexWindowsPowerShellGuide = "Shell on Windows: your shell runs PowerShel
 const WindowsHostEnvironmentGuide = "Windows environment: prefer `python` or `py -3` over `python3`, because Windows Python and Miniconda installs often lack `python3.exe` and `python3` may hit the Microsoft Store stub (`Python was not found`). If Python is not on PATH, check `py -3` or common Miniconda/Anaconda paths such as `$env:USERPROFILE\\miniconda3\\python.exe`. Do not run `find -L`; list Task or symlinked directories directly with `Get-ChildItem -LiteralPath './playground/<task-id>/'` rather than bare `Get-ChildItem -Recurse` over `./playground/` (which skips NTFS junctions by default). Use `Get-Command <name>` instead of `command -v`, set `$env:NODE_PATH = \"$PWD\\agent\\node_modules\"` in PowerShell rather than inline `VAR=val cmd`, and avoid piping commands whose failure matters through `| head` or `| tail`, because pipes can mask non-zero exit codes."
 
 // windowsBashHostEnvironmentGuide describes Windows Python and Bash
-// conventions for Claude Operations running in Bash on a Windows Local Computer.
-const windowsBashHostEnvironmentGuide = "Windows environment: prefer `python` or `py -3` over `python3`, because Windows Python and Miniconda installs often lack `python3.exe` and `python3` may hit the Microsoft Store stub (`Python was not found`). If Python is not on PATH, check `py -3` or common Miniconda/Anaconda paths such as `\"$USERPROFILE/miniconda3/python.exe\"` (`%USERPROFILE%\\miniconda3\\python.exe`, e.g. `/c/Users/<user>/miniconda3/python.exe`). Your shell runs Bash on Windows (use POSIX commands such as `command -v`, `find -L`, and `NODE_PATH=\"$(pwd)/agent/node_modules\"`), and avoid piping commands whose failure matters through `| head` or `| tail`, because pipes can mask non-zero exit codes."
+// conventions for Claude and Pi Operations running in Git Bash on a Windows Local Computer.
+const windowsBashHostEnvironmentGuide = "Windows environment: prefer `python` or `py -3` over `python3`, because Windows Python and Miniconda installs often lack `python3.exe` and `python3` may hit the Microsoft Store stub (`Python was not found`). If Python is not on PATH, check `py -3` or common Miniconda/Anaconda paths such as `\"$USERPROFILE/miniconda3/python.exe\"` (`%USERPROFILE%\\miniconda3\\python.exe`, e.g. `/c/Users/<user>/miniconda3/python.exe`). Your shell runs Bash on Windows (use POSIX commands such as `command -v` and `NODE_PATH=\"$(pwd)/agent/node_modules\"`), and avoid piping commands whose failure matters through `| head` or `| tail`, because pipes can mask non-zero exit codes. " + windowsGitBashFindGuide
 
 // StaticPrefixEndMarker is the internal insertion slot emitted between the
 // static prefix and volatile context sections by node-services. It is consumed
@@ -212,6 +219,7 @@ type ExecutionResolver struct {
 	TeamHubCLIBin        string
 	TeamHubCLINodePath   string
 	ToolsNodePath        string
+	WebAccessConfigPath  string
 	ToolGuide            string // describes the Computer's local tools to every Operation
 	CodexDirectGuide     string // injected from localtools.CodexUIExecDirectGuide when guide_v2 is enabled
 	HostEnvironmentGuide string // describes host OS environment caveats to every Operation
@@ -385,10 +393,16 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	}
 	spec := provider.OperationSpec{
 		OperationKind: request.Kind, Provider: command.RuntimeType,
-		ExecutablePath: installation.ExecutablePath, WorkingDirectory: workingDirectory,
-		CLIWorkspaceDirectory: view.WorkspacePath,
-		WorktreeIsolation:     worktreeBinding,
-		Model:                 request.Runtime.Model, DefaultModel: installation.DefaultModel,
+		ExecutablePath:           installation.ExecutablePath,
+		AccountEmail:             installation.AccountEmail,
+		AccountKeyHash:           installation.AccountKeyHash,
+		AccountIdentityKnown:     installation.AccountIdentityKnown,
+		ExecutableOverride:       installation.ExecutableOverride,
+		ExecutableOverrideSource: installation.ExecutableOverrideSource,
+		WorkingDirectory:         workingDirectory,
+		CLIWorkspaceDirectory:    view.WorkspacePath,
+		WorktreeIsolation:        worktreeBinding,
+		Model:                    request.Runtime.Model, DefaultModel: installation.DefaultModel,
 		OfferedModels:     offeredModels,
 		Prompt:            request.Input.Text,
 		ExecutionRunRef:   strings.TrimSpace(request.RunContext.ExecutionRunRef),
@@ -436,10 +450,10 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 			}
 		}
 	}
-	// Strip any untrusted LINGER_CLI_NODE_PATH / LINGER_TOOLS_NODE_PATH before
-	// binding the locally validated Node executables for installed CLI wrappers.
+	// Strip any untrusted LINGER_CLI_NODE_PATH, LINGER_TOOLS_NODE_PATH, or
+	// LINGER_WEB_ACCESS_CONFIG before binding locally configured Daemon paths.
 	for name := range spec.Environment {
-		if strings.EqualFold(name, "LINGER_CLI_NODE_PATH") || strings.EqualFold(name, "LINGER_TOOLS_NODE_PATH") {
+		if strings.EqualFold(name, "LINGER_CLI_NODE_PATH") || strings.EqualFold(name, "LINGER_TOOLS_NODE_PATH") || strings.EqualFold(name, "LINGER_WEB_ACCESS_CONFIG") {
 			delete(spec.Environment, name)
 		}
 	}
@@ -483,12 +497,20 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		}
 		spec.Environment["TEAMHUB_CONFIG"] = configuration
 		spec.Environment["TEAMHUB_PROFILE"] = "runtime"
+		webAccessConfig := strings.TrimSpace(r.WebAccessConfigPath)
+		if webAccessConfig != "" && filepath.IsAbs(webAccessConfig) {
+			spec.Environment["LINGER_WEB_ACCESS_CONFIG"] = webAccessConfig
+		}
 		if r.targetOS() == "windows" {
 			existing, ok := lookupEnvFold(spec.Environment, "WSLENV")
 			if !ok {
 				existing = os.Getenv("WSLENV")
 			}
-			setEnvFold(spec.Environment, "WSLENV", setWSLENV(existing, "TEAMHUB_CONFIG/p", "TEAMHUB_PROFILE"))
+			wslEntries := []string{"TEAMHUB_CONFIG/p", "TEAMHUB_PROFILE"}
+			if webAccessConfig != "" && filepath.IsAbs(webAccessConfig) {
+				wslEntries = append(wslEntries, "LINGER_WEB_ACCESS_CONFIG/p")
+			}
+			setEnvFold(spec.Environment, "WSLENV", setWSLENV(existing, wslEntries...))
 		}
 		searchPath := spec.Environment["PATH"]
 		if searchPath == "" {

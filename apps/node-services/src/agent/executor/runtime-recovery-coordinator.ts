@@ -89,12 +89,17 @@ export class RuntimeRecoveryCoordinator {
     readonly getDeactivationPromise: () => Promise<boolean> | null;
     readonly getActivationPromise: () => Promise<void> | null;
     readonly getUnreleasedRuntimeError: () => ContextRuntimeCleanupError | null;
+    readonly failBlockedRuns: () => Promise<void>;
     readonly discardStaleRuntimeSession: () => Promise<void>;
     readonly beginActivation: (mode: "start" | "resume") => Promise<void>;
   }): Promise<void> {
     const checkPreconditions = (): void => {
       if (params.isStopped()) throw params.createCancelledError();
       this.assertNotTerminatedSince(params.observedTerminalFailureSeq);
+    };
+    const rejectUnreleased = async (error: ContextRuntimeCleanupError) => {
+      await params.failBlockedRuns();
+      throw error;
     };
     const hasPendingTransition = (): boolean =>
       this.isBusy() ||
@@ -113,7 +118,14 @@ export class RuntimeRecoveryCoordinator {
       if (params.isProviderReady()) return;
       const deactivation = params.getDeactivationPromise();
       if (deactivation) {
-        await deactivation;
+        try {
+          await deactivation;
+        } catch (error) {
+          checkPreconditions();
+          const unreleased = params.getUnreleasedRuntimeError();
+          if (unreleased) return rejectUnreleased(unreleased);
+          throw error;
+        }
         continue;
       }
       const activation = params.getActivationPromise();
@@ -124,7 +136,8 @@ export class RuntimeRecoveryCoordinator {
       }
       if (this.isBusy()) continue;
       const unreleasedBeforePrepare = params.getUnreleasedRuntimeError();
-      if (unreleasedBeforePrepare) throw unreleasedBeforePrepare;
+      if (unreleasedBeforePrepare)
+        return rejectUnreleased(unreleasedBeforePrepare);
       await params.discardStaleRuntimeSession();
       checkPreconditions();
       if (hasPendingTransition()) continue;
@@ -132,7 +145,7 @@ export class RuntimeRecoveryCoordinator {
       checkPreconditions();
       if (hasPendingTransition()) continue;
       const unreleased = params.getUnreleasedRuntimeError();
-      if (unreleased) throw unreleased;
+      if (unreleased) return rejectUnreleased(unreleased);
       await params.beginActivation(mode);
       return;
     }

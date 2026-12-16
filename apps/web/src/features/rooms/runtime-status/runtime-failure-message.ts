@@ -137,6 +137,82 @@ export function formatFailureTimestamp(
   );
 }
 
+/**
+ * Formats the remaining wait until a future quota reset ISO timestamp in
+ * friendly localized units (e.g. "4d 21h", "2h 15m", "18m", "< 1m").
+ * Returns undefined when the timestamp is missing, invalid, or already passed.
+ */
+export function formatQuotaResetRemaining(
+  iso: string | undefined,
+  t: Translate,
+  nowMs: number = Date.now(),
+): string | undefined {
+  if (!iso) return undefined;
+  const targetMs = Date.parse(iso);
+  if (!Number.isFinite(targetMs) || targetMs <= nowMs) return undefined;
+  const diffMs = targetMs - nowMs;
+  if (diffMs < 60_000) {
+    return t(m.failureQuotaResetLessThanMinute);
+  }
+  const totalMinutes = Math.round(diffMs / 60_000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) {
+    return hours > 0
+      ? t(m.failureQuotaResetDaysHours, { days, hours })
+      : t(m.failureQuotaResetDays, { days });
+  }
+  if (hours > 0) {
+    return minutes > 0
+      ? t(m.failureQuotaResetHoursMinutes, { hours, minutes })
+      : t(m.failureQuotaResetHours, { hours });
+  }
+  return t(m.failureQuotaResetMinutes, { minutes });
+}
+
+const executableOverrideEnvVars: Readonly<Record<string, string>> = {
+  antigravity: "LINGER_ANTIGRAVITY_PATH",
+  claude: "LINGER_CLAUDE_PATH",
+  codex: "LINGER_CODEX_PATH",
+  cursor: "LINGER_CURSOR_PATH",
+  gemini: "LINGER_GEMINI_PATH",
+  hermes: "LINGER_HERMES_PATH",
+  opencode: "LINGER_OPENCODE_PATH",
+  pi: "LINGER_PI_PATH",
+};
+
+/** Environment variable that overrides a local runtime's executable path. */
+export function runtimeExecutableOverrideEnvVar(
+  runtimeType?: string,
+): string | undefined {
+  if (!runtimeType) return undefined;
+  return Object.hasOwn(executableOverrideEnvVars, runtimeType)
+    ? executableOverrideEnvVars[runtimeType]
+    : undefined;
+}
+
+/** Concise localized explanation when a runtime failed while running through a custom CLI override. */
+export function runtimeExecutableOverrideHint(
+  t: Translate,
+  failure?: Pick<
+    RuntimeExecutionFailure,
+    "executable_override" | "executable_override_source" | "runtime_type"
+  >,
+): string | undefined {
+  if (!failure?.executable_override?.trim()) return undefined;
+  if (failure.executable_override_source === "env") {
+    const envVar = runtimeExecutableOverrideEnvVar(failure.runtime_type);
+    if (envVar) {
+      return t(m.failureExecutableOverrideEnvHint, { envVar });
+    }
+  }
+  if (failure.executable_override_source === "config") {
+    return t(m.failureExecutableOverrideConfigHint);
+  }
+  return t(m.failureExecutableOverrideHint);
+}
+
 /** Human-readable trigger/source label for a failed Run's visibility kind. */
 export function runtimeRunTriggerLabel(
   t: Translate,
@@ -229,8 +305,28 @@ export function formatRuntimeFailureDiagnostics(
   if (input.stopReason?.trim()) {
     lines.push(`Stop reason: ${input.stopReason.trim()}`);
   }
+  if (input.failure?.account_email?.trim()) {
+    lines.push(`Account: ${input.failure.account_email.trim()}`);
+  }
   if (input.failure?.quota_resets_at) {
     lines.push(`Quota resets at: ${input.failure.quota_resets_at}`);
+  }
+  if (input.failure?.executable_override?.trim()) {
+    const envVar =
+      input.failure.executable_override_source === "env"
+        ? runtimeExecutableOverrideEnvVar(input.failure.runtime_type)
+        : undefined;
+    const sourceTag =
+      input.failure.executable_override_source === "env"
+        ? envVar
+          ? ` (env: ${envVar})`
+          : " (env)"
+        : input.failure.executable_override_source === "config"
+          ? " (config)"
+          : "";
+    lines.push(
+      `Executable override: ${input.failure.executable_override.trim()}${sourceTag}`,
+    );
   }
   if (input.failure?.profile_id) {
     lines.push(`Profile ID: ${input.failure.profile_id}`);

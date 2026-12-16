@@ -24,6 +24,7 @@ import {
   projectRuntimeActivityPath,
   type RuntimeActivityPathItem,
 } from "./runtime-activity-path";
+import { ActivityMorphText } from "./runtime-activity-morph";
 import {
   hasActivityDetails,
   displayActivityPath,
@@ -892,6 +893,7 @@ describe("Runtime activity path", () => {
   it.each([
     ["response", "responding", "Typing"],
     ["response", "awaiting_model", "Waiting for model"],
+    ["response", "prefilling_context", "Prefilling your context"],
     ["review", "permission_review", "Reviewing permission"],
     ["review", "stop_review", "Checking completion"],
     ["recovery", "context_compaction", "Compacting context"],
@@ -979,6 +981,7 @@ describe("Runtime activity path", () => {
 
   it.each([
     ["awaiting_model", "Waiting for model"],
+    ["prefilling_context", "Prefilling your context"],
     ["responding", "Typing"],
   ] as const)(
     "renders adverse %s outcomes in Sidebar history",
@@ -1022,6 +1025,428 @@ describe("Runtime activity path", () => {
       }
     },
   );
+
+  it("updates prefilling_context percentage in place without blur-morphing even after morph cleanup", () => {
+    vi.useFakeTimers();
+    try {
+      const waiting = [
+        record("1", {
+          type: "activity.started",
+          activity_id: "phase-wait",
+          kind: "response",
+          title: "awaiting_model",
+        }),
+      ];
+      const prefillStart = [
+        ...waiting,
+        record("2", {
+          type: "activity.finished",
+          activity_id: "phase-wait",
+          outcome: "succeeded",
+        }),
+        record("3", {
+          type: "activity.started",
+          activity_id: "phase-prefill",
+          kind: "response",
+          title: "prefilling_context",
+          progress: { done: 200, total: 1000, cached: 50, percent: 20 },
+        }),
+      ];
+      const { container, rerender } = render(
+        <RuntimeActivityPath records={waiting} embedded />,
+      );
+      expect(screen.getByText("Waiting for model")).toBeVisible();
+
+      rerender(<RuntimeActivityPath records={prefillStart} embedded />);
+      expect(screen.getByText("Prefilling your context (20%)")).toBeVisible();
+      expect(container.querySelector(".tabular-nums")).not.toBeNull();
+      // Transition from Waiting for model into prefilling_context blur-morphs in place.
+      expect(container.querySelector(".activity-morph-out")?.textContent).toBe(
+        "Waiting for model",
+      );
+      expect(container.querySelector(".activity-morph-in")?.textContent).toBe(
+        "Prefilling your context (20%)",
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(container.querySelector(".activity-morph-out")).toBeNull();
+
+      const prefillUpdated = [
+        ...prefillStart,
+        record("4", {
+          type: "activity.updated",
+          activity_id: "phase-prefill",
+          detail: "Working",
+          progress: { done: 720, total: 1000, cached: 50, percent: 72 },
+        }),
+      ];
+      rerender(<RuntimeActivityPath records={prefillUpdated} embedded />);
+      expect(screen.getByText("Prefilling your context (72%)")).toBeVisible();
+      expect(container.querySelector(".activity-morph-out")).toBeNull();
+      expect(container.querySelector(".activity-morph-in")).toBeNull();
+
+      // Finishing prefilling_context into Thinking blur-morphs cleanly without hard swap.
+      const thinkingRecords = [
+        ...prefillUpdated,
+        record("5", {
+          type: "activity.finished",
+          activity_id: "phase-prefill",
+          outcome: "succeeded",
+        }),
+        record("6", {
+          type: "status.changed",
+          status: "thinking",
+        }),
+      ];
+      rerender(<RuntimeActivityPath records={thinkingRecords} embedded />);
+      expect(screen.getByText("Thinking")).toBeVisible();
+      expect(container.querySelector(".activity-morph-out")?.textContent).toBe(
+        "Prefilling your context (72%)",
+      );
+      expect(container.querySelector(".activity-morph-in")?.textContent).toBe(
+        "Thinking",
+      );
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(container.querySelector(".activity-morph-out")).toBeNull();
+
+      // Transitioning into Responding also blur-morphs cleanly.
+      const respondingRecords = [
+        ...thinkingRecords,
+        record("7", {
+          type: "activity.started",
+          activity_id: "phase-responding",
+          kind: "response",
+          title: "responding",
+        }),
+      ];
+      rerender(<RuntimeActivityPath records={respondingRecords} embedded />);
+      expect(screen.getByText("Typing")).toBeVisible();
+      expect(container.querySelector(".activity-morph-out")?.textContent).toBe(
+        "Thinking",
+      );
+      expect(container.querySelector(".activity-morph-in")?.textContent).toBe(
+        "Typing",
+      );
+
+      // Directly verify ActivityMorphText preserves morphKey across the 340ms
+      // cleanup timer after morphing from awaiting_model into prefilling_context.
+      const morph = render(
+        <ActivityMorphText shimmer text="Waiting for model" />,
+      );
+      morph.rerender(
+        <ActivityMorphText
+          morphKey="prefilling_context:phase-prefill"
+          shimmer
+          text="Prefilling your context (20%)"
+        />,
+      );
+      expect(
+        morph.container.querySelector(".activity-morph-out"),
+      ).not.toBeNull();
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(morph.container.querySelector(".activity-morph-out")).toBeNull();
+
+      morph.rerender(
+        <ActivityMorphText
+          morphKey="prefilling_context:phase-prefill"
+          shimmer
+          text="Prefilling your context (72%)"
+        />,
+      );
+      expect(morph.container.textContent).toBe("Prefilling your context (72%)");
+      expect(morph.container.querySelector(".activity-morph-out")).toBeNull();
+      expect(morph.container.querySelector(".activity-morph-in")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the live status row mounted across split snapshots and earlier-history toggles", () => {
+    vi.useFakeTimers();
+    try {
+      const priorThoughts = Array.from({ length: 11 }, (_, idx) =>
+        record(String(idx + 1), {
+          type: "status.changed",
+          status: "thinking",
+          title: `Step ${idx + 1}`,
+        }),
+      );
+      const baseWait = [
+        ...priorThoughts,
+        record("12", {
+          type: "activity.started",
+          activity_id: "phase-wait",
+          kind: "response",
+          title: "awaiting_model",
+        }),
+      ];
+      const { container, rerender } = render(
+        <RuntimeActivityPath
+          records={baseWait}
+          emptyLiveStatus="Working"
+          embedded
+        />,
+      );
+      const list = screen.getByRole("list", { name: "Activity log" });
+      const liveRow = list.lastElementChild;
+      expect(liveRow).toHaveTextContent("Waiting for model");
+      // 1 Show-all button + 7 recent thoughts + 1 trailing live row = 9 list items, 4 hidden.
+      expect(list.children).toHaveLength(9);
+      expect(
+        screen.getByRole("button", { name: "Show all activity (4 more)" }),
+      ).toBeVisible();
+
+      // Split snapshot 1: awaiting_model finishes before prefilling_context arrives.
+      // History budget stays identical (no extra visible thought, no hidden-count churn).
+      const splitBeforePrefill = [
+        ...baseWait,
+        record("13", {
+          type: "activity.finished",
+          activity_id: "phase-wait",
+          outcome: "succeeded",
+        }),
+      ];
+      rerender(
+        <RuntimeActivityPath
+          records={splitBeforePrefill}
+          emptyLiveStatus="Working"
+          embedded
+        />,
+      );
+      expect(list.lastElementChild).toBe(liveRow);
+      expect(screen.getByText("Working")).toBeVisible();
+      expect(list.children).toHaveLength(9);
+      expect(
+        screen.getByRole("button", { name: "Show all activity (4 more)" }),
+      ).toBeVisible();
+
+      // Prefilling arrives in the next snapshot: same live row morphs cleanly.
+      const prefillStart = [
+        ...splitBeforePrefill,
+        record("14", {
+          type: "activity.started",
+          activity_id: "phase-prefill",
+          kind: "response",
+          title: "prefilling_context",
+          progress: { done: 2000, total: 10000, percent: 20 },
+        }),
+      ];
+      rerender(
+        <RuntimeActivityPath
+          records={prefillStart}
+          emptyLiveStatus="Working"
+          embedded
+        />,
+      );
+      expect(list.lastElementChild).toBe(liveRow);
+      expect(screen.getByText("Prefilling your context (20%)")).toBeVisible();
+      expect(list.children).toHaveLength(9);
+      expect(
+        screen.getByRole("button", { name: "Show all activity (4 more)" }),
+      ).toBeVisible();
+      act(() => {
+        vi.advanceTimersByTime(400);
+      });
+
+      // Expanding earlier activity shifts visible block count from 8 to 12+,
+      // yet the live prefill row must stay mounted without interrupting in-place updates.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show all activity (4 more)" }),
+      );
+      expect(list.lastElementChild).toBe(liveRow);
+
+      const prefillTick = [
+        ...prefillStart,
+        record("15", {
+          type: "activity.updated",
+          activity_id: "phase-prefill",
+          detail: "Working",
+          progress: { done: 6500, total: 10000, percent: 65 },
+        }),
+      ];
+      rerender(
+        <RuntimeActivityPath
+          records={prefillTick}
+          emptyLiveStatus="Working"
+          embedded
+        />,
+      );
+      expect(list.lastElementChild).toBe(liveRow);
+      expect(screen.getByText("Prefilling your context (65%)")).toBeVisible();
+      expect(container.querySelector(".activity-morph-out")).toBeNull();
+
+      // Split snapshot 2: prefilling_context finishes before Thinking arrives.
+      const splitAfterPrefill = [
+        ...prefillTick,
+        record("16", {
+          type: "activity.finished",
+          activity_id: "phase-prefill",
+          outcome: "succeeded",
+        }),
+      ];
+      rerender(
+        <RuntimeActivityPath
+          records={splitAfterPrefill}
+          emptyLiveStatus="Working"
+          embedded
+        />,
+      );
+      expect(list.lastElementChild).toBe(liveRow);
+      expect(screen.getByText("Working")).toBeVisible();
+
+      rerender(
+        <RuntimeActivityPath
+          records={[
+            ...splitAfterPrefill,
+            record("17", { type: "status.changed", status: "thinking" }),
+          ]}
+          emptyLiveStatus="Working"
+          embedded
+        />,
+      );
+      expect(list.lastElementChild).toBe(liveRow);
+      expect(screen.getByText("Thinking")).toBeVisible();
+
+      // Boundary check: with exactly 8 prior thoughts, Show all activity (1 more)
+      // stays visible across Waiting -> Working fallback -> Prefilling without flickering.
+      const exactEight = Array.from({ length: 8 }, (_, idx) =>
+        record(String(idx + 1), {
+          type: "status.changed",
+          status: "thinking",
+          title: `Boundary ${idx + 1}`,
+        }),
+      );
+      const boundaryWait = [
+        ...exactEight,
+        record("9", {
+          type: "activity.started",
+          activity_id: "phase-b-wait",
+          kind: "response",
+          title: "awaiting_model",
+        }),
+      ];
+      const boundary = render(
+        <RuntimeActivityPath
+          records={boundaryWait}
+          emptyLiveStatus="Working"
+          embedded
+        />,
+      );
+      expect(
+        within(boundary.container).getByRole("button", {
+          name: "Show all activity (1 more)",
+        }),
+      ).toBeVisible();
+      boundary.rerender(
+        <RuntimeActivityPath
+          records={[
+            ...boundaryWait,
+            record("10", {
+              type: "activity.finished",
+              activity_id: "phase-b-wait",
+              outcome: "succeeded",
+            }),
+          ]}
+          emptyLiveStatus="Working"
+          embedded
+        />,
+      );
+      expect(
+        within(boundary.container).getByRole("button", {
+          name: "Show all activity (1 more)",
+        }),
+      ).toBeVisible();
+      boundary.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("omits fallback Working notice when expanding earlier history reveals an active message activity", () => {
+    const records: TeamHubRuntimePresentationEventRecord[] = [
+      record("1", {
+        type: "activity.started",
+        activity_id: "msg-live",
+        kind: "message",
+        title: "teamhub_post_message",
+      }),
+    ];
+
+    render(
+      <RuntimeActivityPath
+        lifecycle="active"
+        records={records}
+        emptyLiveStatus="Working"
+        embedded
+      />,
+    );
+
+    // Concise view hides intermediate message steps and displays the fallback live notice.
+    expect(screen.getByText("Working")).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show all activity (1 more)" }),
+    );
+    // Expanded view shows the live message step itself without duplicating Working.
+    expect(screen.getByText("Sending update")).toBeVisible();
+    expect(screen.queryByText("Working")).toBeNull();
+  });
+
+  it("keeps failed and canceled prefilling_context histories free of intermediate percentage messages in en and zh-CN", async () => {
+    for (const locale of ["en", "zh-CN"] as const) {
+      await setLanguage(locale);
+      for (const outcome of ["failed", "canceled"] as const) {
+        const records = [
+          record("1", {
+            type: "activity.started",
+            activity_id: "phase-prefill",
+            kind: "response",
+            title: "prefilling_context",
+            progress: { done: 450, total: 1000, percent: 45 },
+          }),
+          record("2", {
+            type: "activity.updated",
+            activity_id: "phase-prefill",
+            detail: "Working",
+            progress: { done: 650, total: 1000, percent: 65 },
+          }),
+          record("3", {
+            type: "activity.updated",
+            activity_id: "phase-prefill",
+            detail: "Prefilling context (79%)",
+            progress: { done: 790, total: 1000, percent: 79 },
+          }),
+          record("4", {
+            type: "activity.finished",
+            activity_id: "phase-prefill",
+            outcome,
+          }),
+        ];
+        const items = projectRuntimeActivityPath(records, new Map(), "ended");
+        const call = items
+          .flatMap((item) => (item.kind === "tool_calls" ? item.calls : []))
+          .find((entry) => entry.id === "phase-prefill");
+        expect(call).toBeDefined();
+        expect(call?.entries).toEqual([]);
+        const { unmount } = render(
+          <RuntimeActivityPath records={records} lifecycle="ended" embedded />,
+        );
+        const expectedLabel =
+          locale === "zh-CN"
+            ? zhCN.runtimeStatus.prefillingContext
+            : "Prefilling your context";
+        expect(screen.getByText(expectedLabel)).toBeVisible();
+        expect(screen.queryByRole("button")).toBeNull();
+        expect(screen.queryByText(/Prefilling context \(/)).toBeNull();
+        unmount();
+      }
+    }
+  });
 
   it("shows each public thinking title and skips response composition", () => {
     const items = projectRuntimeActivityPath([
@@ -2971,6 +3396,15 @@ describe("Runtime activity path", () => {
           localized("Loading local model…", m.loadingLocalModel),
         ],
         [
+          {
+            type: "status.changed",
+            status: "queued",
+            stage: "yielded",
+            queue_ahead: 2,
+          },
+          localized("Queued · 2 ahead", m.queuedAhead.replace("{count}", "2")),
+        ],
+        [
           { type: "status.changed", status: "waiting_background" },
           localized("Waiting for background task", m.stateWaitingBackground),
         ],
@@ -3089,6 +3523,141 @@ describe("Runtime activity path", () => {
         value: originalClipboard,
       });
     }
+  });
+
+  it("marks unfinished work unconfirmed, pauses plan spinners, and renders a yielded notice when a run yields", () => {
+    const records = [
+      record("1", {
+        type: "activity.started",
+        activity_id: "cmd-1",
+        kind: "command",
+        title: "Running tests",
+      }),
+      record("2", {
+        type: "activity.started",
+        activity_id: "edit-1",
+        kind: "file_change",
+        title: "Editing app.ts",
+      }),
+      record("3", {
+        type: "plan.updated",
+        steps: [{ content: "Finish edits", status: "in_progress" }],
+      }),
+      record("4", {
+        type: "status.changed",
+        status: "queued",
+        stage: "yielded",
+      }),
+    ];
+    expect(projectRuntimeActivityPath(records)).toEqual([
+      expect.objectContaining({
+        key: "cmd-1",
+        active: false,
+        unconfirmed: true,
+      }),
+      expect.objectContaining({
+        kind: "tool_calls",
+        calls: [
+          expect.objectContaining({
+            id: "edit-1",
+            active: false,
+            unconfirmed: true,
+          }),
+        ],
+      }),
+      expect.objectContaining({
+        kind: "plan",
+        steps: [{ content: "Finish edits", status: "pending" }],
+      }),
+      expect.objectContaining({
+        kind: "status_notice",
+        stateKind: "yielded",
+        active: true,
+      }),
+    ]);
+    const { container, rerender } = render(
+      <RuntimeActivityPath records={records} queueAhead={3} embedded />,
+    );
+    // Yielded status without an event-level queue_ahead must not inherit stale runStatus.queue_ahead.
+    expect(screen.getByText("Queued")).toBeVisible();
+    expect(screen.queryByText("Queued · 3 ahead")).toBeNull();
+    expect(screen.queryByLabelText("In progress")).toBeNull();
+    expect(container.querySelector(".animate-spin")).toBeNull();
+    expect(screen.getAllByText("Unconfirmed")).toHaveLength(2);
+
+    // Embedded task activity renders Queued (never Starting) in soft warning tone when queued without count.
+    rerender(
+      <RuntimeActivityPath
+        records={[record("1", { type: "status.changed", status: "queued" })]}
+        embedded
+        useTaskQueueStatus
+      />,
+    );
+    const taskQueuedNotice = screen.getByText("Queued");
+    expect(taskQueuedNotice).toBeVisible();
+    expect(screen.queryByText("Starting")).toBeNull();
+    expect(taskQueuedNotice.closest("span.text-app-warning")).not.toBeNull();
+
+    // Empty-event queued runs suppress the elapsed Working timer above the warning notice.
+    rerender(
+      <RuntimeActivityPath
+        records={[]}
+        emptyLiveStatus="Queued"
+        emptyLiveStatusWarning
+        startedAt="2026-10-09T09:00:00Z"
+        embedded
+        useTaskQueueStatus
+      />,
+    );
+    expect(screen.getByText("Queued")).toBeVisible();
+    expect(screen.queryByTestId("activity-elapsed-bar")).toBeNull();
+
+    // hideWaitingStatusNotice suppresses duplicate queued/loading notices while keeping prior steps paused.
+    rerender(
+      <RuntimeActivityPath
+        records={records}
+        embedded
+        hideWaitingStatusNotice
+        useTaskQueueStatus
+      />,
+    );
+    expect(screen.queryByText("Queued")).toBeNull();
+    expect(screen.getAllByText("Unconfirmed")).toHaveLength(2);
+    expect(screen.queryByLabelText("In progress")).toBeNull();
+
+    // hideWaitingStatusNotice filters hidden waiting notices before slicing the 8-block recent window
+    // and suppresses fallback emptyLiveStatus while waiting.
+    const eightDistinctBlocks: TeamHubRuntimePresentationEventRecord[] = [
+      ...Array.from({ length: 8 }, (_, index) =>
+        record(String(index + 1), {
+          type: "status.changed",
+          status: "thinking",
+          title: `Step thought ${index + 1}`,
+        }),
+      ),
+      record("9", {
+        type: "status.changed",
+        status: "queued",
+        stage: "yielded",
+        queue_ahead: 1,
+      }),
+    ];
+    rerender(
+      <RuntimeActivityPath
+        records={eightDistinctBlocks}
+        emptyLiveStatus="Running command"
+        embedded
+        hideWaitingStatusNotice
+        useTaskQueueStatus
+      />,
+    );
+    expect(screen.getByText("Step thought 1")).toBeVisible();
+    expect(screen.getByText("Step thought 8")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /Show all activity/ }),
+    ).toBeNull();
+    expect(screen.queryByText("Queued · 1 ahead")).toBeNull();
+    expect(screen.queryByText("Running command")).toBeNull();
   });
 
   it("keeps an explicitly titled queue status at the live frontier", () => {
@@ -3222,6 +3791,613 @@ describe("Runtime activity path", () => {
       }
     },
   );
+
+  it("folds recovered TeamHub failures into their cluster, simplifies CLI errors, hides settled ephemeral progress, and upgrades legacy web open", () => {
+    const records: TeamHubRuntimePresentationEventRecord[] = [
+      record("1", {
+        type: "activity.started",
+        activity_id: "search-1",
+        kind: "search",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command:
+                'teamhub web search "ModelScope DevCon 2026" 2>&1 | head -50',
+              status_actions: [{ id: "search_web" }],
+            }),
+          },
+        ],
+      }),
+      record("2", {
+        type: "activity.updated",
+        activity_id: "search-1",
+        detail: "Receiving output",
+      }),
+      record("3", {
+        type: "activity.finished",
+        activity_id: "search-1",
+        outcome: "failed",
+        content: [
+          {
+            label: "Error",
+            format: "text",
+            content: [
+              "teamhub: search_quota_exhausted: The Brave Search account has no credit or quota left. Run again with --backend set to a ready backend (you), or tell the user.",
+              "Command: teamhub web search",
+              "Backend: brave",
+              "Request ID: request_83db299769baf0f04de21d3d9d07786a",
+              "Ready backends: you",
+              "",
+              "Command exited with code 1",
+            ].join("\n"),
+          },
+        ],
+      }),
+      record("4", {
+        type: "activity.started",
+        activity_id: "search-2",
+        kind: "search",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command:
+                'teamhub web search "ModelScope DevCon 2026" --backend you',
+              status_actions: [{ id: "search_web" }],
+            }),
+          },
+        ],
+      }),
+      record("5", {
+        type: "activity.updated",
+        activity_id: "search-2",
+        detail: "Receiving output",
+      }),
+      record("6", {
+        type: "activity.finished",
+        activity_id: "search-2",
+        outcome: "succeeded",
+      }),
+      record("7", {
+        type: "activity.started",
+        activity_id: "open-1",
+        kind: "read",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command:
+                'teamhub web open "https://www.modelscope.cn/posts/439687" 2>&1 | head -200',
+              status_actions: [{ id: "teamhub_open_web" }],
+              status_steps: ["Reading a page"],
+            }),
+          },
+        ],
+      }),
+      record("8", {
+        type: "activity.updated",
+        activity_id: "open-1",
+        detail: "Receiving output",
+      }),
+      record("9", {
+        type: "activity.finished",
+        activity_id: "open-1",
+        outcome: "failed",
+        content: [
+          {
+            label: "Error",
+            format: "text",
+            content: [
+              "teamhub: page_unreadable: The page has no readable text; it may need JavaScript. Try a provider backend with --backend.",
+              "Command: teamhub web open",
+              "Reason: javascript_required",
+              "",
+              "Command exited with code 1",
+            ].join("\n"),
+          },
+        ],
+      }),
+    ];
+
+    render(
+      <RuntimeActivityPath embedded lifecycle="ended" records={records} />,
+    );
+
+    // Collapsed by default under the succeeded lead summary, never "Read a page".
+    const clusterButton = screen.getByRole("button", {
+      name: /Searched the web · 3 steps/,
+    });
+    expect(clusterButton).toBeVisible();
+    expect(clusterButton).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getAllByRole("button")).toEqual([clusterButton]);
+    expect(screen.queryByText(/Read a page/i)).toBeNull();
+    expect(within(clusterButton).queryByText("Failed")).toBeNull();
+    expect(
+      document.getElementById(clusterButton.getAttribute("aria-controls")!),
+    ).toHaveAttribute("data-open", "false");
+
+    // Expand cluster: first search shows Retried, second search is quiet (settled ephemeral progress ignored),
+    // and web open shows Fetch modelscope.cn [Failed] with browse label.
+    fireEvent.click(clusterButton);
+    const retriedSearch = screen.getByRole("button", {
+      name: /Search the web.*Retried/,
+    });
+    expect(retriedSearch).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /^Searched the web$/ }),
+    ).toBeNull();
+    const failedOpen = screen.getByRole("button", {
+      name: /Fetch modelscope\.cn.*Failed/,
+    });
+    expect(failedOpen).toBeVisible();
+
+    // Expand both cards: concise single-line localized reasons, zero CLI metadata or stale Receiving output.
+    fireEvent.click(retriedSearch);
+    fireEvent.click(failedOpen);
+    expect(screen.getByText("Brave Search quota reached.")).toBeVisible();
+    expect(screen.getByText("Page requires JavaScript to read.")).toBeVisible();
+    expect(
+      screen.queryByText(
+        /Request ID|Ready backends|Command exited|Receiving output/,
+      ),
+    ).toBeNull();
+  });
+
+  it("keeps unrecovered TeamHub failures visible individually, labels skipped duplicates, and does not pin old TeamHub errors beyond the recent limit", () => {
+    const records: TeamHubRuntimePresentationEventRecord[] = [
+      record("1", {
+        type: "activity.started",
+        activity_id: "gmail-1",
+        kind: "tool",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command:
+                'teamhub gmail send --to team@example.com --subject "Hi"',
+              status_actions: [{ id: "connector_post", target: "Gmail" }],
+            }),
+          },
+        ],
+      }),
+      record("2", {
+        type: "activity.finished",
+        activity_id: "gmail-1",
+        outcome: "failed",
+        content: [
+          {
+            label: "Error",
+            format: "text",
+            content:
+              "teamhub: provider_auth_failed: The application rejected the account's authorization.\nCommand: teamhub gmail send\nRequest ID: req_9",
+          },
+        ],
+      }),
+      record("3", {
+        type: "activity.started",
+        activity_id: "dup-1",
+        kind: "message",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command: 'teamhub message send --content "Done"',
+            }),
+          },
+        ],
+      }),
+      record("4", {
+        type: "activity.finished",
+        activity_id: "dup-1",
+        outcome: "failed",
+        content: [
+          {
+            label: "Error",
+            format: "text",
+            content:
+              "teamhub: duplicate_message: You already sent a matching visible message.\nCommand: teamhub message send",
+          },
+        ],
+      }),
+    ];
+
+    const { rerender } = render(
+      <RuntimeActivityPath embedded lifecycle="ended" records={records} />,
+    );
+    expect(
+      screen.getByRole("button", { name: /Post in Gmail.*Failed/ }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: /Send update.*Skipped/ }),
+    ).toBeVisible();
+
+    // Once 10 newer narrative blocks arrive, old TeamHub failures fold behind "Show all activity".
+    const padded = [
+      ...records,
+      ...Array.from({ length: 10 }, (_, index) =>
+        record(String(10 + index), {
+          type: "status.changed",
+          status: "thinking",
+          title: `Later thought ${index}`,
+        }),
+      ),
+    ];
+    rerender(
+      <RuntimeActivityPath embedded lifecycle="ended" records={padded} />,
+    );
+    expect(screen.queryByText(/Post in Gmail/)).toBeNull();
+    expect(screen.queryByText(/Send update/)).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /Show all activity/ }),
+    ).toBeVisible();
+  });
+
+  it("does not mark unrelated TeamHub commands as Retried and keeps failure-only sub-segments visible", () => {
+    const records: TeamHubRuntimePresentationEventRecord[] = [
+      record("1", {
+        type: "activity.started",
+        activity_id: "gmail-fail",
+        kind: "tool",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command: "teamhub gmail send --to a@example.com",
+              status_actions: [{ id: "connector_post", target: "Gmail" }],
+            }),
+          },
+        ],
+      }),
+      record("2", {
+        type: "activity.finished",
+        activity_id: "gmail-fail",
+        outcome: "failed",
+        content: [
+          {
+            label: "Error",
+            format: "text",
+            content: "teamhub: provider_auth_failed: Reconnect Gmail.",
+          },
+        ],
+      }),
+      record("3", {
+        type: "activity.started",
+        activity_id: "apps-ok",
+        kind: "tool",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command: "teamhub apps list",
+              status_actions: [{ id: "teamhub_list_apps" }],
+            }),
+          },
+        ],
+      }),
+      record("4", {
+        type: "activity.finished",
+        activity_id: "apps-ok",
+        outcome: "succeeded",
+      }),
+      record("5", {
+        type: "activity.started",
+        activity_id: "ordinary-fail",
+        kind: "command",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({ command: "npm test" }),
+          },
+        ],
+      }),
+      record("6", {
+        type: "activity.finished",
+        activity_id: "ordinary-fail",
+        outcome: "failed",
+      }),
+      record("7", {
+        type: "activity.started",
+        activity_id: "th-fail-a",
+        kind: "search",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command: 'teamhub web search "q1"',
+              status_actions: [{ id: "search_web" }],
+            }),
+          },
+        ],
+      }),
+      record("8", {
+        type: "activity.finished",
+        activity_id: "th-fail-a",
+        outcome: "failed",
+      }),
+      record("9", {
+        type: "activity.started",
+        activity_id: "th-fail-b",
+        kind: "browse",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command: "teamhub web open https://example.com",
+              status_actions: [{ id: "fetch_web", target: "example.com" }],
+            }),
+          },
+        ],
+      }),
+      record("10", {
+        type: "activity.finished",
+        activity_id: "th-fail-b",
+        outcome: "failed",
+      }),
+    ];
+
+    render(
+      <RuntimeActivityPath embedded lifecycle="ended" records={records} />,
+    );
+
+    // First cluster folded `[gmail-fail, apps-ok]`; expanding shows Gmail as Failed, NOT Retried.
+    const firstCluster = screen.getByRole("button", {
+      name: /Checked connected apps · 2 steps/,
+    });
+    fireEvent.click(firstCluster);
+    expect(
+      screen.getByRole("button", { name: /Post in Gmail.*Failed/ }),
+    ).toBeVisible();
+    expect(screen.queryByText("Retried")).toBeNull();
+
+    // After the ordinary failure split, the trailing two failed TeamHub steps have no
+    // forward progress of their own and must stay visible individually (not collapsed).
+    expect(screen.getByText("Search the web")).toBeVisible();
+    expect(screen.getByText("Fetch example.com")).toBeVisible();
+  });
+
+  it("keeps live shimmer on an active phase composition after a failed TeamHub step without duplicating Working", () => {
+    const records: TeamHubRuntimePresentationEventRecord[] = [
+      record("1", {
+        type: "activity.started",
+        activity_id: "search-fail",
+        kind: "search",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command: 'teamhub web search "rust"',
+              status_actions: [{ id: "search_web" }],
+            }),
+          },
+        ],
+      }),
+      record("2", {
+        type: "activity.finished",
+        activity_id: "search-fail",
+        outcome: "failed",
+        content: [
+          {
+            label: "Error",
+            format: "text",
+            content:
+              "teamhub: provider_rate_limited: DuckDuckGo is rate limiting web search.\nCommand: teamhub web search\nBackend: duckduckgo",
+          },
+        ],
+      }),
+      record("3", {
+        type: "activity.started",
+        activity_id: "phase-2",
+        kind: "tool",
+        title: "Preparing command",
+      }),
+    ];
+
+    const { container } = render(
+      <RuntimeActivityPath embedded lifecycle="active" records={records} />,
+    );
+    expect(
+      container.querySelector('[data-activity-live="true"]'),
+    ).not.toBeNull();
+    expect(screen.getByText("Preparing command")).toBeVisible();
+    expect(screen.queryByText("Working")).toBeNull();
+  });
+
+  it("marks single-word positional web search retries as Retried", () => {
+    const records: TeamHubRuntimePresentationEventRecord[] = [
+      record("1", {
+        type: "activity.started",
+        activity_id: "s1",
+        kind: "search",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command: 'teamhub web search "rust"',
+              status_actions: [{ id: "search_web" }],
+            }),
+          },
+        ],
+      }),
+      record("2", {
+        type: "activity.finished",
+        activity_id: "s1",
+        outcome: "failed",
+        content: [
+          {
+            label: "Error",
+            format: "text",
+            content:
+              "teamhub: provider_rate_limited: DuckDuckGo is rate limiting web search.\nCommand: teamhub web search\nBackend: duckduckgo",
+          },
+        ],
+      }),
+      record("3", {
+        type: "activity.started",
+        activity_id: "s2",
+        kind: "search",
+        title: "bash",
+        content: [
+          {
+            label: "Input",
+            format: "json",
+            content: JSON.stringify({
+              command: 'teamhub web search --backend you "rust"',
+              status_actions: [{ id: "search_web" }],
+            }),
+          },
+        ],
+      }),
+      record("4", {
+        type: "activity.finished",
+        activity_id: "s2",
+        outcome: "succeeded",
+      }),
+    ];
+
+    render(
+      <RuntimeActivityPath embedded lifecycle="ended" records={records} />,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /Searched the web · 2 steps/ }),
+    );
+    expect(
+      screen.getByRole("button", { name: /Search the web.*Retried/ }),
+    ).toBeVisible();
+  });
+
+  it("pauses in-progress plan steps while yielded and restores them on resume without re-emitting the plan", () => {
+    const yieldedRecords: TeamHubRuntimePresentationEventRecord[] = [
+      record("1", {
+        type: "plan.updated",
+        steps: [
+          { content: "Collect logs", status: "completed" },
+          { content: "Run diagnostics", status: "in_progress" },
+        ],
+      }),
+      record("2", {
+        type: "activity.started",
+        activity_id: "cmd-1",
+        kind: "command",
+        title: "bash",
+      }),
+      record("3", {
+        type: "status.changed",
+        status: "queued",
+        stage: "yielded",
+        queue_ahead: 1,
+      }),
+    ];
+
+    const whileYielded = projectRuntimeActivityPath(yieldedRecords);
+    expect(whileYielded).toMatchObject([
+      {
+        kind: "plan",
+        steps: [
+          { content: "Collect logs", status: "completed" },
+          { content: "Run diagnostics", status: "pending" },
+        ],
+      },
+      {
+        kind: "command",
+        active: false,
+        unconfirmed: true,
+      },
+      {
+        kind: "status_notice",
+        stateKind: "yielded",
+        queueAhead: 1,
+      },
+    ]);
+
+    const resumedRecords: TeamHubRuntimePresentationEventRecord[] = [
+      ...yieldedRecords,
+      record("4", { type: "status.changed", status: "working" }),
+      record("5", {
+        type: "activity.started",
+        activity_id: "read-2",
+        kind: "read",
+        title: "Read summary",
+      }),
+    ];
+    const afterResume = projectRuntimeActivityPath(resumedRecords);
+    expect(afterResume).toMatchObject([
+      {
+        kind: "plan",
+        steps: [
+          { content: "Collect logs", status: "completed" },
+          { content: "Run diagnostics", status: "in_progress" },
+        ],
+      },
+      {
+        kind: "command",
+        active: false,
+        unconfirmed: true,
+      },
+      {
+        kind: "tool_calls",
+        calls: [{ active: true, kind: "read" }],
+      },
+    ]);
+  });
+
+  it("pauses in-progress plan steps during waiting_background without settling live background commands", () => {
+    const waitingRecords: TeamHubRuntimePresentationEventRecord[] = [
+      record("1", {
+        type: "plan.updated",
+        steps: [{ content: "Wait for build", status: "in_progress" }],
+      }),
+      record("2", {
+        type: "activity.started",
+        activity_id: "bg-1",
+        kind: "command",
+        title: "make build",
+      }),
+      record("3", {
+        type: "status.changed",
+        status: "waiting_background",
+      }),
+    ];
+    const projected = projectRuntimeActivityPath(waitingRecords);
+    expect(projected).toMatchObject([
+      {
+        kind: "plan",
+        steps: [{ content: "Wait for build", status: "pending" }],
+      },
+      {
+        kind: "command",
+        active: true,
+      },
+      {
+        kind: "status_notice",
+        stateKind: "waiting_background",
+      },
+    ]);
+  });
 });
 
 function record(

@@ -1,13 +1,7 @@
 import { createHash } from "node:crypto";
-import {
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { writeProtectedFileNoFollow } from "./files/protected-output.js";
 
 export const VAULT_MANIFEST_FILENAME = ".linger-wiki-sync.json";
 export const VAULT_MANIFEST_SCHEMA_VERSION = 1 as const;
@@ -718,25 +712,28 @@ export async function readVaultManifest(
 export async function writeFileAtomic(
   targetPath: string,
   content: string,
+  options?: { readonly rootDir?: string; readonly cwd?: string },
 ): Promise<void> {
-  const dir = path.dirname(targetPath);
-  await mkdir(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `.linger-tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`,
-  );
-  await writeFile(tmpPath, content, "utf8");
-  await rename(tmpPath, targetPath);
+  const resolvedTarget = path.resolve(targetPath);
+  const rootDir = options?.rootDir ?? path.dirname(resolvedTarget);
+  await writeProtectedFileNoFollow({
+    rootDir,
+    targetPath: resolvedTarget,
+    ...(options?.cwd ? { cwd: options.cwd } : {}),
+    content,
+    force: true,
+    rejectSymlinkAncestors: true,
+    writeErrorMessage: (file) => `Could not write Wiki vault file to ${file}.`,
+  });
 }
 
 export async function writeVaultManifest(
   rootDir: string,
   manifest: VaultManifest,
+  options?: { readonly cwd?: string },
 ): Promise<void> {
-  const manifestPath = path.join(
-    path.resolve(rootDir),
-    VAULT_MANIFEST_FILENAME,
-  );
+  const resolvedRoot = path.resolve(rootDir);
+  const manifestPath = path.join(resolvedRoot, VAULT_MANIFEST_FILENAME);
   const sortedPages: Record<string, VaultManifestEntry> = {};
   for (const key of Object.keys(manifest.pages).sort()) {
     sortedPages[key] = manifest.pages[key]!;
@@ -748,7 +745,10 @@ export async function writeVaultManifest(
     updated_at: manifest.updated_at,
     pages: sortedPages,
   };
-  await writeFileAtomic(manifestPath, `${JSON.stringify(ordered, null, 2)}\n`);
+  await writeFileAtomic(manifestPath, `${JSON.stringify(ordered, null, 2)}\n`, {
+    rootDir: resolvedRoot,
+    ...(options?.cwd ? { cwd: options.cwd } : {}),
+  });
 }
 
 /**

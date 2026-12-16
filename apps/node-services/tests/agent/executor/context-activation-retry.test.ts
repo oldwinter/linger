@@ -379,8 +379,8 @@ describe("Context activation with the TeamHub Store and executor", () => {
     ]);
     const f = await createFixture(failure, 6);
     await expect(f.manager.restore()).rejects.toThrow(AggregateError);
-    // The first failure checks for queued Runs to settle. The fence then
-    // prevents later activation attempts from claiming or starting work.
+    // Every blocked start checks the durable queue for newly arrived Runs.
+    // The fence still prevents activating a writer or running any work.
     expect(f.claim).toHaveBeenCalledTimes(1);
     await expect(f.manager.startContext(ref)).rejects.toBe(failure);
     await f.manager.suspendContext(ref);
@@ -388,7 +388,7 @@ describe("Context activation with the TeamHub Store and executor", () => {
     await nextTurn();
 
     expect(f.activate).toHaveBeenCalledTimes(1);
-    expect(f.claim).toHaveBeenCalledTimes(1);
+    expect(f.claim).toHaveBeenCalledTimes(3);
     expect(f.startRun).not.toHaveBeenCalled();
     await expect(f.manager.close()).rejects.toThrow();
   });

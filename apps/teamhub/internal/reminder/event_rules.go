@@ -308,6 +308,17 @@ func NormalizeEventRules(rules []EventRule) ([]EventRule, error) {
 
 // NormalizeEventRule validates and canonicalizes one EventRule.
 func NormalizeEventRule(rule EventRule) (EventRule, error) {
+	if strings.Contains(rule.WebhookID, "[redacted]") || strings.Contains(rule.Subject, "[redacted]") || strings.Contains(rule.Contains, "[redacted]") ||
+		strings.Contains(rule.Label, "[redacted]") || strings.Contains(rule.Project, "[redacted]") || strings.Contains(rule.On, "[redacted]") {
+		return EventRule{}, fmt.Errorf("%w: redacted event filters cannot be saved", ErrEventRuleInvalid)
+	}
+	for _, list := range [][]string{rule.In, rule.From, rule.Except} {
+		for _, filter := range list {
+			if strings.Contains(filter, "[redacted]") {
+				return EventRule{}, fmt.Errorf("%w: redacted event filters cannot be saved", ErrEventRuleInvalid)
+			}
+		}
+	}
 	source := strings.ToLower(strings.TrimSpace(rule.Source))
 	allowedEvents, ok := eventListenerAllowedEventsBySource[source]
 	if !ok {

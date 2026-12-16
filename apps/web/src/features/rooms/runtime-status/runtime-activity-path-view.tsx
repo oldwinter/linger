@@ -27,7 +27,10 @@ import { cn } from "@/lib/cn";
 
 import { ActivityMessageOutput } from "./activity-message-output";
 import { ActivityThoughtBlock } from "./activity-thought-block";
-import { CopyDiagnosticsButton } from "./failure-diagnostics-card";
+import {
+  CopyDiagnosticsButton,
+  useQuotaResetRemaining,
+} from "./failure-diagnostics-card";
 import {
   activityStepTooltip,
   hasActivityDetails,
@@ -49,6 +52,7 @@ import {
 import {
   formatFailureTimestamp,
   formatRuntimeFailureDiagnostics,
+  runtimeExecutableOverrideHint,
   runtimeFailureDiagnostic,
   runtimeFailureMessage,
   runtimeRunTriggerLabel,
@@ -58,6 +62,7 @@ import {
   runtimeActivityOutcomeLabel,
   runtimeFollowUpWarning,
   runtimeQueueLabel,
+  runtimeQueuedStatusLabel,
 } from "./runtime-live-status";
 import {
   runtimeStoppedEvent,
@@ -70,6 +75,11 @@ import {
   toolPresentation,
 } from "./runtime-tool-presentation";
 import { TaskActivityBlock } from "./task-activity-block";
+import {
+  isTeamHubActivityEntries,
+  teamHubErrorBadgeKind,
+  teamHubOperationKey,
+} from "./teamhub-error";
 
 const EMPTY_MESSAGES: readonly TeamHubMessage[] = [];
 const RECENT_BLOCK_LIMIT = 8;
@@ -88,17 +98,31 @@ export interface RuntimeActivityRunMetadata {
   visibilityTitle?: string;
 }
 
+function stripHiddenWaitingNotices(
+  blocks: RuntimeActivityDisplayBlock[],
+  hideWaitingStatusNotice: boolean,
+): RuntimeActivityDisplayBlock[] {
+  if (!hideWaitingStatusNotice) return blocks;
+  return blocks.filter(
+    (block) =>
+      !(block.kind === "status_notice" && block.stateKind !== "thinking"),
+  );
+}
+
 export function RuntimeActivityPath({
   messages = EMPTY_MESSAGES,
   records,
   lifecycle = "active",
   embedded = false,
   emptyLiveStatus,
+  emptyLiveStatusWarning = false,
+  hideWaitingStatusNotice = false,
   queueAhead,
   roomId,
   runMetadata,
   startedAt,
   updatedAt,
+  useTaskQueueStatus = false,
   waitingForDecision = false,
   onSelectMessage,
 }: {
@@ -106,12 +130,15 @@ export function RuntimeActivityPath({
   lifecycle?: RuntimeActivityLifecycle;
   embedded?: boolean;
   emptyLiveStatus?: string;
+  emptyLiveStatusWarning?: boolean;
+  hideWaitingStatusNotice?: boolean;
   queueAhead?: number;
   roomId?: string;
   records: readonly TeamHubRuntimePresentationEventRecord[];
   runMetadata?: RuntimeActivityRunMetadata;
   startedAt?: string;
   updatedAt?: string;
+  useTaskQueueStatus?: boolean;
   waitingForDecision?: boolean;
   onSelectMessage?: (messageId: string, roomId?: string) => void;
 }) {
@@ -137,6 +164,17 @@ export function RuntimeActivityPath({
   }, [messages, records, lifecycle, waitingForDecision]);
   const stopped = useMemo(() => runtimeStoppedEvent(records), [records]);
   const isRunActive = lifecycle === "active" && !waitingForDecision && !stopped;
+  const frontierWaiting = useMemo(
+    () =>
+      isRunActive &&
+      items.some(
+        (item) =>
+          item.kind === "status_notice" &&
+          item.active &&
+          item.stateKind !== "thinking",
+      ),
+    [isRunActive, items],
+  );
 
   const containerRef = useRef<HTMLOListElement>(null);
   const shouldFollowLatestRef = useRef(true);
@@ -145,29 +183,62 @@ export function RuntimeActivityPath({
 
   const conciseBlocks = useMemo(
     () =>
-      buildActivityDisplayBlocks(items, {
-        includeIntermediate: false,
-        isRunActive,
-      }),
-    [items, isRunActive],
+      stripHiddenWaitingNotices(
+        buildActivityDisplayBlocks(items, {
+          includeIntermediate: false,
+          isRunActive,
+        }),
+        hideWaitingStatusNotice,
+      ),
+    [items, isRunActive, hideWaitingStatusNotice],
   );
   const fullBlocks = useMemo(
     () =>
-      buildActivityDisplayBlocks(items, {
-        includeIntermediate: true,
-        isRunActive,
-      }),
-    [items, isRunActive],
+      stripHiddenWaitingNotices(
+        buildActivityDisplayBlocks(items, {
+          includeIntermediate: true,
+          isRunActive,
+        }),
+        hideWaitingStatusNotice,
+      ),
+    [items, isRunActive, hideWaitingStatusNotice],
   );
   const blocks = showEarlier ? fullBlocks : conciseBlocks;
+  const conciseTrailing = conciseBlocks.at(-1);
+  const hasConciseTrailingLiveBlock =
+    conciseTrailing?.kind === "phase" ||
+    conciseTrailing?.kind === "status_notice";
+  // Reserve one slot in the recent-history window when the fallback live notice
+  // stands in for a trailing phase across split snapshots so row count and
+  // "Show all activity" never jump during phase handoffs.
+  const reserveFallbackSlot =
+    isRunActive &&
+    !frontierWaiting &&
+    Boolean(emptyLiveStatus) &&
+    !hasConciseTrailingLiveBlock &&
+    !conciseBlocks.some(
+      (block) =>
+        (block.kind === "action_cluster" && block.live) ||
+        ((block.kind === "thinking" || block.kind === "task") && block.active),
+    );
+  const recentLimit = reserveFallbackSlot
+    ? RECENT_BLOCK_LIMIT - 1
+    : RECENT_BLOCK_LIMIT;
   const recentBlocks = conciseBlocks.filter(
     (block, index) =>
-      index >= conciseBlocks.length - RECENT_BLOCK_LIMIT ||
+      index >= conciseBlocks.length - recentLimit ||
       block.kind === "plan" ||
       (block.kind === "task" && isAbnormalActivityOutcome(block.outcome)) ||
       (block.kind === "action_cluster" &&
         (block.live ||
-          block.steps.some((step) => isAbnormalActivityOutcome(step.outcome)))),
+          block.steps.some(
+            (step) =>
+              isAbnormalActivityOutcome(step.outcome) &&
+              !(
+                step.outcome === "failed" &&
+                isTeamHubActivityEntries(step.entries)
+              ),
+          ))),
   );
   const omittedOlderBlocks = conciseBlocks.length - recentBlocks.length;
   const omittedIntermediateSteps = Math.max(
@@ -178,7 +249,8 @@ export function RuntimeActivityPath({
   const visibleBlocks = showEarlier ? fullBlocks : recentBlocks;
   const showLiveNotice =
     isRunActive &&
-    emptyLiveStatus &&
+    !frontierWaiting &&
+    Boolean(emptyLiveStatus) &&
     !visibleBlocks.some(
       (block) =>
         block.kind === "phase" ||
@@ -186,6 +258,22 @@ export function RuntimeActivityPath({
         (block.kind === "action_cluster" && block.live) ||
         ((block.kind === "thinking" || block.kind === "task") && block.active),
     );
+  const trailingBlock = visibleBlocks.at(-1);
+  const hasTrailingLiveBlock =
+    trailingBlock?.kind === "phase" || trailingBlock?.kind === "status_notice";
+  const bodyBlocks = hasTrailingLiveBlock
+    ? visibleBlocks.slice(0, -1)
+    : visibleBlocks;
+  const trailingLiveNotice =
+    trailingBlock?.kind === "phase" || trailingBlock?.kind === "status_notice"
+      ? liveNoticePresentation(t, trailingBlock, queueAhead, useTaskQueueStatus)
+      : showLiveNotice && emptyLiveStatus
+        ? {
+            text: emptyLiveStatus,
+            thinking: false,
+            warning: emptyLiveStatusWarning,
+          }
+        : undefined;
   const latestKey = blocks.at(-1)?.key;
 
   const updateScrollState = useCallback(() => {
@@ -260,7 +348,9 @@ export function RuntimeActivityPath({
       onScroll={updateScrollState}
       ref={containerRef}
     >
-      {startedAt ? (
+      {startedAt &&
+      !frontierWaiting &&
+      !(showLiveNotice && emptyLiveStatusWarning) ? (
         <ActivityElapsedBar
           isRunActive={isRunActive}
           startedAt={startedAt}
@@ -284,7 +374,7 @@ export function RuntimeActivityPath({
           </button>
         </li>
       ) : null}
-      {visibleBlocks.map((block) => (
+      {bodyBlocks.map((block) => (
         <RuntimeActivityDisplayRow
           block={block}
           key={block.key}
@@ -297,6 +387,7 @@ export function RuntimeActivityPath({
           queueAhead={queueAhead}
           roomId={roomId}
           runMetadata={runMetadata}
+          useTaskQueueStatus={useTaskQueueStatus}
         />
       ))}
       {waitingForDecision ? (
@@ -308,7 +399,15 @@ export function RuntimeActivityPath({
           {t(m.waitingForDecision)}
         </li>
       ) : null}
-      {showLiveNotice ? <ActivityStatusNotice text={emptyLiveStatus} /> : null}
+      {trailingLiveNotice ? (
+        <ActivityStatusNotice
+          key="live-status-notice"
+          morphKey={trailingLiveNotice.morphKey}
+          text={trailingLiveNotice.text}
+          thinking={trailingLiveNotice.thinking}
+          warning={trailingLiveNotice.warning}
+        />
+      ) : null}
     </ol>
   );
 
@@ -388,20 +487,73 @@ function ActivityElapsedBar({
 }
 
 function ActivityStatusNotice({
+  morphKey,
   text,
   thinking = false,
+  warning = false,
 }: {
+  morphKey?: string;
   text: string;
   thinking?: boolean;
+  warning?: boolean;
 }) {
   return (
     <li className="mb-5 last:mb-0">
       <ActivityMorphLine
+        className={warning ? "text-app-warning" : undefined}
         icon={thinking ? Loading03Icon : Clock01Icon}
+        morphKey={morphKey}
+        shimmer={!warning}
         text={text}
       />
     </li>
   );
+}
+
+function liveNoticePresentation(
+  t: ReturnType<typeof useT>,
+  block: Extract<
+    RuntimeActivityDisplayBlock,
+    { kind: "phase" | "status_notice" }
+  >,
+  queueAhead?: number,
+  useTaskQueueStatus = false,
+): { morphKey?: string; text: string; thinking: boolean; warning: boolean } {
+  if (block.kind === "phase") {
+    return {
+      morphKey:
+        block.activity.kind === "response" &&
+        block.activity.title === "prefilling_context"
+          ? `prefilling_context:${block.activity.activityId}`
+          : undefined,
+      text: activityPhaseLabel(t, block.activity) ?? block.activity.title,
+      thinking: false,
+      warning: false,
+    };
+  }
+  const state = block.stateKind;
+  return {
+    text:
+      state === "queued"
+        ? useTaskQueueStatus
+          ? runtimeQueuedStatusLabel(t, block.queueAhead ?? queueAhead)
+          : runtimeQueueLabel(t, block.queueAhead ?? queueAhead)
+        : state === "yielded"
+          ? runtimeQueuedStatusLabel(t, block.queueAhead)
+          : t(
+              state === "thinking"
+                ? m.stateThinking
+                : state === "loading_local_model"
+                  ? m.loadingLocalModel
+                  : m.stateWaitingBackground,
+            ),
+    thinking: state === "thinking",
+    warning:
+      useTaskQueueStatus &&
+      (state === "queued" ||
+        state === "yielded" ||
+        state === "loading_local_model"),
+  };
 }
 
 function RuntimeActivityDisplayRow({
@@ -411,6 +563,7 @@ function RuntimeActivityDisplayRow({
   queueAhead,
   roomId,
   runMetadata,
+  useTaskQueueStatus = false,
 }: {
   block: RuntimeActivityDisplayBlock;
   message?: TeamHubMessage;
@@ -418,28 +571,24 @@ function RuntimeActivityDisplayRow({
   queueAhead?: number;
   roomId?: string;
   runMetadata?: RuntimeActivityRunMetadata;
+  useTaskQueueStatus?: boolean;
 }) {
   const t = useT();
-  if (block.kind === "phase") {
+  if (block.kind === "phase" || block.kind === "status_notice") {
+    const notice = liveNoticePresentation(
+      t,
+      block,
+      queueAhead,
+      useTaskQueueStatus,
+    );
     return (
       <ActivityStatusNotice
-        text={activityPhaseLabel(t, block.activity) ?? block.activity.title}
+        morphKey={notice.morphKey}
+        text={notice.text}
+        thinking={notice.thinking}
+        warning={notice.warning}
       />
     );
-  }
-  if (block.kind === "status_notice") {
-    const state = block.stateKind;
-    const text =
-      state === "queued"
-        ? runtimeQueueLabel(t, block.queueAhead ?? queueAhead)
-        : t(
-            state === "thinking"
-              ? m.stateThinking
-              : state === "loading_local_model"
-                ? m.loadingLocalModel
-                : m.stateWaitingBackground,
-          );
-    return <ActivityStatusNotice text={text} thinking={state === "thinking"} />;
   }
   if (block.kind === "thinking") {
     return (
@@ -493,8 +642,29 @@ function ActionClusterRow({
     presentation: toolPresentation(t, step.kind, step.name, step.entries, {
       activityId: step.id,
       active: step.active,
+      outcome: step.outcome,
     }),
   }));
+
+  const isRetriedTeamHubStep = (index: number) => {
+    const current = block.steps[index];
+    if (
+      !current ||
+      current.outcome !== "failed" ||
+      !isTeamHubActivityEntries(current.entries)
+    ) {
+      return false;
+    }
+    const opKey = teamHubOperationKey(current.entries);
+    if (!opKey) return false;
+    return block.steps
+      .slice(index + 1)
+      .some(
+        (later) =>
+          later.outcome === "succeeded" &&
+          teamHubOperationKey(later.entries) === opKey,
+      );
+  };
 
   if (block.live) {
     const activeSteps = presentedSteps.filter((entry) => entry.step.active);
@@ -504,7 +674,11 @@ function ActionClusterRow({
     const canPeek =
       presentedSteps.length > 1 ||
       (singleStep !== undefined &&
-        hasActivityDetails(singleStep.step.entries, singleStep.step.kind));
+        hasActivityDetails(
+          singleStep.step.entries,
+          singleStep.step.kind,
+          singleStep.step.outcome,
+        ));
 
     return (
       <li className="mb-5 last:mb-0" data-activity-live="true">
@@ -546,10 +720,11 @@ function ActionClusterRow({
               />
             ) : (
               <ul className="flex flex-col gap-2 pt-1.5">
-                {presentedSteps.map(({ step, presentation }) => (
+                {presentedSteps.map(({ step, presentation }, index) => (
                   <SettledStepRow
                     key={step.id}
                     presentation={presentation}
+                    retried={isRetriedTeamHubStep(index)}
                     step={step}
                   />
                 ))}
@@ -574,9 +749,30 @@ function ActionClusterRow({
   }
 
   // Settled multi-step cluster: default-collapsed to one quiet summary row.
+  const firstStep = presentedSteps[0];
+  const leadStep =
+    firstStep && isAbnormalActivityOutcome(firstStep.step.outcome)
+      ? (presentedSteps.find(
+          (entry) =>
+            !isAbnormalActivityOutcome(entry.step.outcome) &&
+            entry.step.kind === firstStep.step.kind,
+        ) ??
+        presentedSteps.find(
+          (entry) => !isAbnormalActivityOutcome(entry.step.outcome),
+        ) ??
+        firstStep)
+      : firstStep;
+  const groupPresentations = leadStep
+    ? [
+        leadStep.presentation,
+        ...presentedSteps
+          .filter((entry) => entry !== leadStep)
+          .map((entry) => entry.presentation),
+      ]
+    : [];
   const { glyph: groupGlyph, label: groupLabel } = toolGroupPresentation(
     t,
-    presentedSteps.map((entry) => entry.presentation),
+    groupPresentations,
   );
 
   return (
@@ -605,10 +801,11 @@ function ActionClusterRow({
       </button>
       <ActivityAccordion id={panelId} open={open}>
         <ul className="flex flex-col gap-2 pt-1.5">
-          {presentedSteps.map(({ step, presentation }) => (
+          {presentedSteps.map(({ step, presentation }, index) => (
             <SettledStepRow
               key={step.id}
               presentation={presentation}
+              retried={isRetriedTeamHubStep(index)}
               step={step}
             />
           ))}
@@ -621,22 +818,34 @@ function ActionClusterRow({
 function SettledStepRow({
   className,
   presentation,
+  retried = false,
   step,
 }: {
   className?: string;
   presentation: ReturnType<typeof toolPresentation>;
+  retried?: boolean;
   step: ActivityClusterStep;
 }) {
   const t = useT();
   const panelId = useId();
   const [open, setOpen] = useState(false);
-  const expandable = hasActivityDetails(step.entries, step.kind);
+  const expandable = hasActivityDetails(step.entries, step.kind, step.outcome);
   const labeledName = t(m.labeled, {
     label: presentation.label,
     value: step.tool,
   });
-  const status = isAbnormalActivityOutcome(step.outcome) ? (
-    <ActivityStatusBadge label={runtimeActivityOutcomeLabel(t, step.outcome)} />
+  const outcomeLabel = (() => {
+    if (!isAbnormalActivityOutcome(step.outcome)) return undefined;
+    if (step.outcome === "failed" && isTeamHubActivityEntries(step.entries)) {
+      const badgeKind = teamHubErrorBadgeKind(step.entries);
+      if (badgeKind === "skipped") return t(m.outcomeSkipped);
+      if (badgeKind === "waiting") return t(m.outcomeWaiting);
+      if (retried) return t(m.outcomeRetried);
+    }
+    return runtimeActivityOutcomeLabel(t, step.outcome);
+  })();
+  const status = outcomeLabel ? (
+    <ActivityStatusBadge label={outcomeLabel} />
   ) : null;
 
   const messageDelivery = step.kind === "message";
@@ -885,10 +1094,29 @@ function OutcomeRow({
     effectiveFailure?.quota_resets_at,
     locale,
   );
+  const quotaResetRemaining = useQuotaResetRemaining(
+    effectiveFailure?.quota_resets_at,
+    t,
+  );
+  const quotaResetLine = formattedQuotaReset
+    ? quotaResetRemaining
+      ? t(m.failureQuotaResetsAtWithRemaining, {
+          remaining: quotaResetRemaining,
+          time: formattedQuotaReset,
+        })
+      : t(m.failureQuotaResetsAt, { time: formattedQuotaReset })
+    : undefined;
   const triggerLabel = runtimeRunTriggerLabel(
     t,
     runMetadata?.visibilityKind,
     runMetadata?.visibilityTitle,
+  );
+  const trimmedAccountEmail = effectiveFailure?.account_email?.trim();
+  const trimmedExecutableOverride =
+    effectiveFailure?.executable_override?.trim();
+  const executableOverrideHint = runtimeExecutableOverrideHint(
+    t,
+    effectiveFailure,
   );
   const trimmedProfile = effectiveFailure?.profile_id?.trim();
   const diagnosticsText = isFailureOutcome
@@ -908,7 +1136,9 @@ function OutcomeRow({
   const hasMetadata = Boolean(
     formattedFailedAt ||
     (runMetadata?.attemptCount !== undefined && runMetadata.attemptCount > 1) ||
-    formattedQuotaReset ||
+    trimmedAccountEmail ||
+    quotaResetLine ||
+    trimmedExecutableOverride ||
     trimmedProfile ||
     triggerLabel ||
     runMetadata?.runId,
@@ -986,9 +1216,53 @@ function OutcomeRow({
                   {t(m.failureAttempts, { count: runMetadata.attemptCount })}
                 </div>
               ) : null}
-              {formattedQuotaReset ? (
-                <div className="text-(--app-status-warning-text)">
-                  {t(m.failureQuotaResetsAt, { time: formattedQuotaReset })}
+              {trimmedAccountEmail ? (
+                <div className="flex items-baseline justify-between gap-2">
+                  <dt className="shrink-0 text-app-subtle">
+                    {t(
+                      effectiveFailure?.code === "rate_limited"
+                        ? m.failureRateLimitAccountLabel
+                        : m.failureAccountLabel,
+                    )}
+                  </dt>
+                  <dd
+                    className="min-w-0 truncate text-right font-mono font-medium text-foreground select-text"
+                    data-runtime-failure-account=""
+                    title={trimmedAccountEmail}
+                  >
+                    {trimmedAccountEmail}
+                  </dd>
+                </div>
+              ) : null}
+              {quotaResetLine ? (
+                <div
+                  className="text-(--app-status-warning-text)"
+                  data-runtime-failure-quota-reset=""
+                >
+                  {quotaResetLine}
+                </div>
+              ) : null}
+              {trimmedExecutableOverride ? (
+                <div
+                  className="space-y-0.5 pt-0.5"
+                  data-runtime-failure-executable-override=""
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <dt className="shrink-0 text-app-subtle">
+                      {t(m.failureExecutableOverrideLabel)}
+                    </dt>
+                    <dd
+                      className="min-w-0 truncate text-right font-mono text-foreground select-text"
+                      title={trimmedExecutableOverride}
+                    >
+                      {trimmedExecutableOverride}
+                    </dd>
+                  </div>
+                  {executableOverrideHint ? (
+                    <p className="text-[10.5px] leading-4 text-app-subtle">
+                      {executableOverrideHint}
+                    </p>
+                  ) : null}
                 </div>
               ) : null}
               {trimmedProfile ? (

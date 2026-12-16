@@ -92,7 +92,7 @@ func NewPrecheckRunner(cfg PrecheckRunnerConfig) PrecheckRunner {
 				Detail:   "precheck command is empty",
 			}, nil
 		}
-		normalized, err := normalizePrecheckCommand(routine.PrecheckCommand)
+		normalized, err := normalizeStoredPrecheckCommand(routine.PrecheckCommand)
 		if err != nil || normalized == nil {
 			//nolint:nilerr // invalid precheck commands record skipped_precheck instead of returning a scheduler error
 			return PrecheckResult{

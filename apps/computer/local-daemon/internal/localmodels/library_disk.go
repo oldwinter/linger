@@ -696,6 +696,9 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 	}
 	if rec.PiSpec != nil {
 		spec := *rec.PiSpec
+		if rec.Engine != "" {
+			spec.Engine = rec.Engine
+		}
 		spec.BaseURL = strings.TrimSpace(spec.BaseURL)
 		if spec.BaseURL == "" {
 			spec.BaseURL = strings.TrimSpace(rec.BaseURL)

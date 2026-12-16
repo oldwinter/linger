@@ -47,6 +47,12 @@ crewDiagnose:
           application/json:
             schema:
               $ref: "../components/crew.yaml#/components/schemas/CrewDiagnoseResponse"
+      "202":
+        description: Background crew diagnosis started or joined; poll GET /crew/overview for live stage progress and result.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewDiagnoseAcceptedResponse"
       "400":
         $ref: "../components/common.yaml#/components/responses/BadRequest"
       "401":
@@ -55,10 +61,45 @@ crewDiagnose:
         $ref: "../components/common.yaml#/components/responses/Forbidden"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
       "502":
         $ref: "../components/common.yaml#/components/responses/BadGateway"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+crewDiagnoseCancel:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Crew]
+    operationId: cancelCrewDiagnosis
+    summary: Cancel an in-flight background crew diagnosis job for the caller and prevent stale results from persisting.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/crew.yaml#/components/schemas/CrewDiagnoseCancelRequest"
+    responses:
+      "200":
+        description: Cancellation state for the caller's current diagnosis job.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/crew.yaml#/components/schemas/CrewDiagnoseCancelResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
 
 crewDryRun:
   parameters:

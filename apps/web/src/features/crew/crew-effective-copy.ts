@@ -6,6 +6,7 @@ import {
   type EffectiveCrewOperationView,
   type ResolvedHelperDisplay,
 } from "./crew-effective-plan";
+import type { CrewHandoffMode } from "./crew-model";
 import { crewMessages as m } from "./crew.messages";
 
 type Translator = ReturnType<typeof useT>;
@@ -87,6 +88,22 @@ export function formatPlanIssue(issue: CrewPlanIssue, t: Translator): string {
 }
 
 /**
+ * Resolves the effective scenario entry helper for `upsert_scenario` rows so
+ * title, summary, impact scope, and avatar stay 100% aligned with explicit
+ * role-level entry overrides (matching `planner.go` and the flow strip).
+ */
+export function resolveScenarioEntryHelper(
+  item: EffectiveCrewOperationView,
+): ResolvedHelperDisplay | undefined {
+  return (
+    (item.checked ? item.effectiveScenarioEntryHelper : undefined) ??
+    item.entryHelper ??
+    item.effectiveScenarioEntryHelper ??
+    item.targetHelper
+  );
+}
+
+/**
  * Formats the primary target heading of an effective row without leaking raw
  * IDs or stale pre-override helper names.
  */
@@ -95,10 +112,82 @@ export function formatEffectiveTargetTitle(
   t: Translator,
 ): string {
   const op = item.operation;
-  if (op.target_kind === "group") return t(m.diffGroupTarget);
-  if (op.target_kind === "scenario") return t(m.diffScenarioTarget);
+  if (op.target_kind === "group") {
+    return (
+      item.effectiveGroupName ?? op.payload.group_name ?? t(m.diffGroupTarget)
+    );
+  }
+  if (op.target_kind === "scenario") {
+    const entry = resolveScenarioEntryHelper(item);
+    if (entry?.label) return entry.label;
+    return (
+      item.effectiveScenarioName ??
+      op.payload.scenario_name ??
+      t(m.diffScenarioTarget)
+    );
+  }
   if (item.targetHelper) return formatHelperDisplayText(item.targetHelper, t);
   return op.target_label;
+}
+
+export function formatHandoffGate(
+  mode: CrewHandoffMode | undefined,
+  t: Translator,
+): string | undefined {
+  switch (mode) {
+    case "ask_user_first":
+      return t(m.diffFlowGateAskFirst);
+    case "direct_report":
+      return t(m.diffFlowGateDirectReport);
+    case "on_demand":
+      return t(m.diffFlowGateOnDemand);
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Formats ONLY the row-unique semantic constraint badge(s) for a change card,
+ * avoiding repeating the global "affects new tasks only / keeps chats unchanged"
+ * disclaimer that lives once in the dialog footer.
+ */
+export function formatRowUniqueConstraint(
+  item: EffectiveCrewOperationView,
+  t: Translator,
+): string | undefined {
+  const op = item.operation;
+  switch (op.kind) {
+    case "upsert_scenario":
+      return item.scenarioHasActiveRoles
+        ? undefined
+        : t(m.diffConstraintEntryOnly);
+    case "set_scenario_role": {
+      if (item.effectiveHandoffMode === "direct_report") {
+        // Direct report renders its own structured disclosure box right below.
+        return undefined;
+      }
+      if (item.effectiveHandoffMode === "on_demand") {
+        if (item.handoffRecipient) {
+          return t(m.diffConstraintOnDemandTarget, {
+            recipient: formatHelperDisplayText(item.handoffRecipient, t),
+          });
+        }
+        return t(m.diffConstraintOnDemand);
+      }
+      if (item.handoffRecipient) {
+        return t(m.diffConstraintNextAskFirst, {
+          recipient: formatHelperDisplayText(item.handoffRecipient, t),
+        });
+      }
+      return t(m.diffConstraintAskFirst);
+    }
+    case "remove_group_member":
+    case "remove_scenario_role":
+      return t(m.diffConstraintRemovalSafe);
+    case "upsert_group":
+    case "assign_group_member":
+      return undefined;
+  }
 }
 
 /**
@@ -109,6 +198,7 @@ export function formatEffectiveTargetTitle(
 export function formatEffectiveSummary(
   item: EffectiveCrewOperationView,
   t: Translator,
+  includeResponsibility = true,
 ): string {
   const op = item.operation;
   const helperLabel = formatHelperDisplayText(item.targetHelper, t);
@@ -144,10 +234,7 @@ export function formatEffectiveSummary(
       });
     case "upsert_scenario":
       return t(m.diffUpsertScenarioSummary, {
-        helper: formatHelperDisplayText(
-          item.entryHelper ?? item.targetHelper,
-          t,
-        ),
+        helper: formatHelperDisplayText(resolveScenarioEntryHelper(item), t),
         scenario: scenarioLabel,
       });
     case "set_scenario_role": {
@@ -155,7 +242,7 @@ export function formatEffectiveSummary(
         helper: helperLabel,
         scenario: scenarioLabel,
       });
-      return item.effectiveResponsibility
+      return includeResponsibility && item.effectiveResponsibility
         ? `${base} · ${item.effectiveResponsibility}`
         : base;
     }
@@ -211,7 +298,7 @@ export function formatEffectiveImpactScope(
           });
     case "upsert_scenario": {
       const entryLabel = formatHelperDisplayText(
-        item.entryHelper ?? item.targetHelper,
+        resolveScenarioEntryHelper(item),
         t,
       );
       return item.scenarioHasActiveRoles
@@ -283,7 +370,7 @@ export function formatEffectivePlanBrief(
   const joiner = t(m.planBriefJoiner);
   const shown = selectedItems
     .slice(0, visibleCount)
-    .map((item) => formatEffectiveSummary(item, t))
+    .map((item) => formatEffectiveSummary(item, t, false))
     .join(joiner);
   const overflow = selectedItems.length - visibleCount;
   const summary =
@@ -291,4 +378,24 @@ export function formatEffectivePlanBrief(
       ? t(m.planBriefMore, { count: overflow, items: shown })
       : t(m.planBriefSentence, { items: shown });
   return isPartial ? t(m.planBriefPartialTail, { summary }) : summary;
+}
+
+/** The first change is the heading. Keep the remaining changes in a short brief. */
+export function formatSuggestionPreview(
+  items: readonly EffectiveCrewOperationView[],
+  t: Translator,
+) {
+  const [first, ...remaining] = items;
+  if (!first) {
+    return {
+      title: t(m.preDiagnoseTitle),
+      description: t(m.diagnosisInvalidNotice),
+    };
+  }
+  return {
+    title: formatEffectiveSummary(first, t, false),
+    description: remaining.length
+      ? formatEffectivePlanBrief(remaining, false, t)
+      : formatEffectiveImpactScope(first, t),
+  };
 }

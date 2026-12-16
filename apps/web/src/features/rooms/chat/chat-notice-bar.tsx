@@ -127,7 +127,7 @@ export function ChatTimelineNotice({
   tone?: ChatNoticeTone;
 }) {
   const pillClass =
-    "inline-flex max-w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 rounded-xl bg-muted px-3 py-1 text-center text-xs leading-[18px] text-muted-foreground [overflow-wrap:anywhere]";
+    "inline-flex max-w-full items-center justify-center gap-x-1.5 rounded-xl bg-muted px-3 py-1 text-center text-xs leading-[18px] text-muted-foreground [overflow-wrap:anywhere]";
   const inner = (
     <>
       {tone ? (
@@ -136,7 +136,7 @@ export function ChatTimelineNotice({
           className={cn("size-1.5 shrink-0 rounded-full", dotClassByTone[tone])}
         />
       ) : null}
-      <span>{children}</span>
+      <span className="min-w-0">{children}</span>
     </>
   );
   return (

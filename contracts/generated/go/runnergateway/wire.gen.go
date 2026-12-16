@@ -289,17 +289,20 @@ func (ManagedService) RequiredFields() []string {
 
 // RuntimeDiagnostic mirrors the RuntimeDiagnostic schema shape.
 type RuntimeDiagnostic struct {
-	Type              string                  `json:"type"`
-	Status            string                  `json:"status"`
-	Protocol          string                  `json:"protocol"`
-	CheckedAt         string                  `json:"checked_at"`
-	Version           string                  `json:"version,omitempty"`
-	AvailableVersion  string                  `json:"available_version,omitempty"`
-	Models            []RuntimeModel          `json:"models"`
-	ModelCatalogError string                  `json:"model_catalog_error,omitempty"`
-	Preferred         *bool                   `json:"preferred,omitempty"`
-	Error             *RuntimeDiagnosticError `json:"error,omitempty"`
-	ManagedServices   []ManagedService        `json:"managed_services,omitempty"`
+	Type                     string                  `json:"type"`
+	Status                   string                  `json:"status"`
+	Protocol                 string                  `json:"protocol"`
+	CheckedAt                string                  `json:"checked_at"`
+	Version                  string                  `json:"version,omitempty"`
+	AvailableVersion         string                  `json:"available_version,omitempty"`
+	AccountEmail             string                  `json:"account_email,omitempty"`
+	ExecutableOverride       string                  `json:"executable_override,omitempty"`
+	ExecutableOverrideSource string                  `json:"executable_override_source,omitempty"`
+	Models                   []RuntimeModel          `json:"models"`
+	ModelCatalogError        string                  `json:"model_catalog_error,omitempty"`
+	Preferred                *bool                   `json:"preferred,omitempty"`
+	Error                    *RuntimeDiagnosticError `json:"error,omitempty"`
+	ManagedServices          []ManagedService        `json:"managed_services,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RuntimeDiagnostic.
@@ -5316,6 +5319,20 @@ func (RunPlanStep) FixedFields() map[string]string { return nil }
 // RequiredFields lists the keys a RunPlanStep must carry.
 func (RunPlanStep) RequiredFields() []string { return []string{"content", "status"} }
 
+// RunActivityProgress mirrors the RunActivityProgress schema shape.
+type RunActivityProgress struct {
+	Done    *uint64 `json:"done,omitempty"`
+	Total   *uint64 `json:"total,omitempty"`
+	Cached  *uint64 `json:"cached,omitempty"`
+	Percent *uint64 `json:"percent,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a RunActivityProgress.
+func (RunActivityProgress) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a RunActivityProgress must carry.
+func (RunActivityProgress) RequiredFields() []string { return nil }
+
 // RunActivityContentBlock mirrors the RunActivityContentBlock schema shape.
 type RunActivityContentBlock struct {
 	Format  string `json:"format"`
@@ -5549,12 +5566,15 @@ func (OperationCompleted) RequiredFields() []string {
 
 // RuntimeExecutionFailure mirrors the RuntimeExecutionFailure schema shape.
 type RuntimeExecutionFailure struct {
-	Code           string `json:"code"`
-	RuntimeType    string `json:"runtime_type"`
-	RuntimeVersion string `json:"runtime_version,omitempty"`
-	Detail         string `json:"detail,omitempty"`
-	QuotaResetsAt  string `json:"quota_resets_at,omitempty"`
-	ProfileID      string `json:"profile_id,omitempty"`
+	Code                     string `json:"code"`
+	RuntimeType              string `json:"runtime_type"`
+	RuntimeVersion           string `json:"runtime_version,omitempty"`
+	Detail                   string `json:"detail,omitempty"`
+	QuotaResetsAt            string `json:"quota_resets_at,omitempty"`
+	ProfileID                string `json:"profile_id,omitempty"`
+	AccountEmail             string `json:"account_email,omitempty"`
+	ExecutableOverride       string `json:"executable_override,omitempty"`
+	ExecutableOverrideSource string `json:"executable_override_source,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RuntimeExecutionFailure.

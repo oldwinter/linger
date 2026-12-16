@@ -28,6 +28,7 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants/:/another-me"},
 	{"GET", "/v0/tenants/:/crew/overview"},
 	{"POST", "/v0/tenants/:/crew/diagnose"},
+	{"POST", "/v0/tenants/:/crew/diagnose/cancel"},
 	{"POST", "/v0/tenants/:/crew/dry-run"},
 	{"POST", "/v0/tenants/:/crew/suggestions/:/apply"},
 	{"POST", "/v0/tenants/:/crew/suggestions/:/action"},
@@ -72,6 +73,8 @@ var mobileRoutes = []struct {
 	{"PUT", "/v0/rooms/:/read-state"},
 	{"POST", "/v0/rooms/:/message-attachment-uploads"},
 	{"DELETE", "/v0/rooms/:/message-attachment-uploads/:"},
+	{"GET", "/v0/rooms/:/browser-takeover"},
+	{"POST", "/v0/rooms/:/browser-takeover/:"},
 	{"GET", "/v0/rooms/:/run-statuses"},
 	{"GET", "/v0/rooms/:/context-telemetry"},
 	{"GET", "/v0/rooms/:/runtime-presentation-runs"},
@@ -189,6 +192,10 @@ var mobileRoutes = []struct {
 	{"PATCH", "/v0/work-items/:/comments/:"},
 	{"DELETE", "/v0/work-items/:/comments/:"},
 	{"GET", "/v0/work-items/:/timeline"},
+	// Native Markdown editing, Feishu Mail setup check, and meeting hiding.
+	{"PUT", "/v0/documents/:/markdown"},
+	{"GET", "/v0/external-apps/feishu-mail/setup"},
+	{"DELETE", "/v0/tenants/:/me/meetings/:"},
 	// Needs You inbox: pending decision cards, waiting work items, and blocked herdr-core terminals.
 	{"GET", "/v0/tenants/:/inbox/needs-you"},
 	{"POST", "/v0/tenants/:/inbox/needs-you/snooze"},

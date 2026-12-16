@@ -72,6 +72,8 @@ export interface ClaimedLocalRun {
   runId: string;
   attemptCount: number;
   messages: NonEmptyReadonlyArray<Message>;
+  /** Confirmed applied steers returned by TeamHub on fresh-session recovery, separate from initial inputs so status provenance stays aligned with initial_source_ids. */
+  readonly appliedSteerMessages?: readonly Message[];
 }
 
 export interface ProfileUpdate {
@@ -201,6 +203,8 @@ export interface ContextRuntimeStatePort {
   ): RuntimeStateAwaitable<void>;
   clearRuntimeSession(options?: {
     readonly recoveryReason?: SessionRecoveryReason;
+    /** True when the caller knows the native session already wrote transcript history on disk (e.g. first-run progress before completion/yield). */
+    readonly sessionMaterialized?: boolean;
   }): RuntimeStateAwaitable<boolean>;
   /**
    * Returns and clears the native session identity last discarded on this state
@@ -653,9 +657,28 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
             ),
           }
         : {}),
-      messages: asNonEmpty(
-        result.run.inputs.map((input) => toMessage(input.payload)),
-      ),
+      ...(() => {
+        const initialInputs = result.run.inputs.filter(
+          (input) => input.steer_outcome !== "applied",
+        );
+        const appliedSteerInputs = result.run.inputs.filter(
+          (input) => input.steer_outcome === "applied",
+        );
+        const baseInputs =
+          initialInputs.length > 0 ? initialInputs : result.run.inputs;
+        return {
+          messages: asNonEmpty(
+            baseInputs.map((input) => toMessage(input.payload)),
+          ),
+          ...(appliedSteerInputs.length > 0
+            ? {
+                appliedSteerMessages: appliedSteerInputs.map((input) =>
+                  toMessage(input.payload),
+                ),
+              }
+            : {}),
+        };
+      })(),
     };
   }
 
@@ -773,9 +796,41 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
           };
           continue;
         }
-        // An older TeamHub rejects unknown properties on terminal.failure.
-        // Drop optional detail and quota metadata once and retry so rolling
-        // upgrades keep settling failed Runs.
+        // An older TeamHub rejects newly added identity/override fields on
+        // terminal.failure with HTTP 400. Strip only those additive fields
+        // first so pre-existing detail, quota_resets_at, and profile_id stay
+        // intact during rolling upgrades.
+        if (
+          body?.terminal.type === "failed" &&
+          (body.terminal.failure?.account_email !== undefined ||
+            body.terminal.failure?.executable_override !== undefined ||
+            body.terminal.failure?.executable_override_source !== undefined) &&
+          error instanceof TeamHubRuntimeStateError &&
+          error.status === 400
+        ) {
+          logAgentEvent("warn", "local_run.failure_identity_rejected", {
+            runId,
+            writeAttempt,
+            error,
+          });
+          const {
+            account_email: _rejectedAccountEmail,
+            executable_override: _rejectedExecutableOverride,
+            executable_override_source: _rejectedExecutableOverrideSource,
+            ...failureWithoutIdentityFields
+          } = body.terminal.failure;
+          body = {
+            ...body,
+            terminal: {
+              ...body.terminal,
+              failure: failureWithoutIdentityFields,
+            },
+          };
+          continue;
+        }
+        // An even older TeamHub rejects pre-existing optional detail and quota
+        // metadata on terminal.failure. Drop those once and retry if stripping
+        // identity/override fields alone still returned HTTP 400.
         if (
           body?.terminal.type === "failed" &&
           (body.terminal.failure?.detail !== undefined ||
@@ -1025,12 +1080,17 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
 
   async clearRuntimeSession(options?: {
     readonly recoveryReason?: SessionRecoveryReason;
+    readonly sessionMaterialized?: boolean;
   }): Promise<boolean> {
     if (options?.recoveryReason && !this.#session) {
       const current = await this.#client.getSession(this.#contextKey);
       this.#setSession(current.available ? (current.session ?? null) : null);
     }
-    return this.#clearRuntimeSession(undefined, options?.recoveryReason);
+    return this.#clearRuntimeSession(
+      undefined,
+      options?.recoveryReason,
+      options?.sessionMaterialized,
+    );
   }
 
   consumeClearedSession(): PreviousRuntimeSession | null {
@@ -1042,6 +1102,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   async #clearRuntimeSession(
     expectedCurrentConfigurationRevision?: string,
     recoveryReason?: SessionRecoveryReason,
+    sessionMaterialized = false,
   ): Promise<boolean> {
     this.#assertOpen();
     this.#pendingResources = undefined;
@@ -1049,6 +1110,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
     const identity = extractPersistedSessionIdentity(
       this.#session,
       this.#nativeProviderType,
+      { assumeMaterialized: sessionMaterialized },
     );
     const result = await this.#client.clearSession({
       context_key: this.#contextKey,
@@ -1266,6 +1328,7 @@ const stringValue = (value: unknown): string | undefined =>
 const extractPersistedSessionIdentity = (
   session: TeamHubRuntimeSession,
   fallbackProviderType?: PreviousRuntimeSession["providerType"],
+  options?: { readonly assumeMaterialized?: boolean },
 ): PreviousRuntimeSession | null => {
   let native: Record<string, unknown> | null;
   try {
@@ -1273,7 +1336,7 @@ const extractPersistedSessionIdentity = (
   } catch {
     return null;
   }
-  if (native?.lingerMaterialized === false) {
+  if (native?.lingerMaterialized === false && !options?.assumeMaterialized) {
     return null;
   }
   const directThreadId = stringValue(session.thread_id);

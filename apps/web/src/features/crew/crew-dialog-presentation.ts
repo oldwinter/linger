@@ -1,6 +1,9 @@
 import type { useT } from "@/i18n/use-translation";
 
-import { formatEffectivePlanBrief } from "./crew-effective-copy";
+import {
+  formatEffectivePlanBrief,
+  formatSuggestionPreview,
+} from "./crew-effective-copy";
 import type { EffectiveCrewOperationView } from "./crew-effective-plan";
 import type { CrewHeroTone } from "./crew-hero-header";
 import type {
@@ -82,6 +85,21 @@ export function resolveCrewActionErrorText(
   fallbackMessage: string,
   t: Translate,
 ): string {
+  if (error.code === "CREW_OVERVIEW_SYNC_MISMATCH") {
+    return t(m.diagnosisSyncMismatchNotice);
+  }
+  if (error.code === "CREW_CANCEL_UNSUPPORTED") {
+    return t(m.diagnosisCancelUnsupportedNotice);
+  }
+  if (error.code === "CREW_CANCEL_UNCONFIRMED") {
+    return t(m.diagnosisCancelUnconfirmedNotice);
+  }
+  if (error.code === "CREW_CANCEL_FAILED") {
+    return t(m.diagnosisCancelFailedNotice);
+  }
+  if (error.kind === "diagnosis_timeout") {
+    return t(m.diagnosisTimeoutNotice);
+  }
   if (error.kind === "diagnosis_invalid") {
     return t(m.diagnosisInvalidNotice);
   }
@@ -108,6 +126,7 @@ export function resolveCrewHeroContent({
   isStaleSuggestion,
   isUnavailable,
   operationsCount,
+  previewItems,
   selectableOperationsCount = operationsCount,
   selectedItems = [],
   selectedRevision,
@@ -127,6 +146,7 @@ export function resolveCrewHeroContent({
   readonly isStaleSuggestion: boolean;
   readonly isUnavailable: boolean;
   readonly operationsCount: number;
+  readonly previewItems: readonly EffectiveCrewOperationView[];
   readonly selectableOperationsCount?: number;
   readonly selectedItems?: readonly EffectiveCrewOperationView[];
   readonly selectedRevision: CrewRevisionSummary | undefined;
@@ -201,20 +221,17 @@ export function resolveCrewHeroContent({
   }
   if (isColdStart) {
     return {
-      description: activeSuggestion.summary || t(m.coldStartDescription),
+      description: t(m.coldStartDescription),
       stamp: t(m.stampColdStart),
-      title:
-        activeSuggestion.clarifying_question ||
-        activeSuggestion.headline ||
-        t(m.coldStartTitle),
+      title: activeSuggestion.clarifying_question || t(m.coldStartTitle),
       tone: "default",
     };
   }
   if (isNoChangeNeeded) {
     return {
-      description: activeSuggestion.summary || t(m.noChangeDescription),
+      description: t(m.noChangeDescription),
       stamp: t(m.stampQuiet),
-      title: activeSuggestion.headline || t(m.noChangeTitle),
+      title: t(m.noChangeTitle),
       tone: "success",
     };
   }
@@ -277,13 +294,12 @@ export function resolveCrewHeroContent({
   }
 
   return {
-    description: activeSuggestion.summary,
+    ...formatSuggestionPreview(previewItems, t),
     stamp: isStaleSuggestion
       ? t(m.stampStale)
       : activeSuggestion.origin === "proactive"
         ? t(m.stampProactive)
         : t(m.stampManual),
-    title: activeSuggestion.headline,
     tone: isStaleSuggestion ? "conflict" : "default",
   };
 }

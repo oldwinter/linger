@@ -1,5 +1,6 @@
 import {
   Alert01Icon,
+  Cancel01Icon,
   ClipboardCopyIcon,
   CloudServerIcon,
   ComputerTerminal01Icon,
@@ -10,7 +11,7 @@ import {
   Search01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -109,6 +110,7 @@ export function TerminalSidebarList({
   const t = useT();
   const [adoptingAddress, setAdoptingAddress] = useState<string | null>(null);
   const [spaceInput, setSpaceInput] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
   const [showExtraFilters, setShowExtraFilters] = useState(
     Boolean(filters.workItemId.trim()),
   );
@@ -174,7 +176,15 @@ export function TerminalSidebarList({
     addressCopy.copy(address);
   }
 
+  const onlyFinished = sourceList.length > 0 && statusCounts.liveTotal === 0;
+  const hasFilters =
+    (onlyFinished && !filters.showFinished) ||
+    filters.search !== "" ||
+    filters.workItemId !== "" ||
+    filters.machine !== "all" ||
+    filters.status !== "all";
   const hasRoomHiddenLive =
+    !hasFilters &&
     Boolean(roomId) &&
     filters.roomOnly &&
     flatNodes.length === 0 &&
@@ -228,14 +238,28 @@ export function TerminalSidebarList({
             />
             <input
               aria-label={t(m.searchPlaceholder)}
-              className="h-8 w-full rounded-lg border border-border bg-card pl-7 pr-2 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="h-8 w-full rounded-lg border border-border bg-card pl-7 pr-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
               onChange={(event) =>
                 onFiltersChange({ search: event.target.value })
               }
               placeholder={t(m.searchPlaceholder)}
+              ref={searchRef}
               type="search"
               value={filters.search}
             />
+            {filters.search ? (
+              <button
+                aria-label={t(m.clearSearch)}
+                className="absolute inset-y-0 right-0 inline-flex w-8 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                onClick={() => {
+                  onFiltersChange({ search: "" });
+                  searchRef.current?.focus();
+                }}
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={14} />
+              </button>
+            ) : null}
           </div>
           <button
             aria-expanded={showExtraFilters}
@@ -449,13 +473,23 @@ export function TerminalSidebarList({
                 ? t(m.outsideRoomHint, { count: statusCounts.liveTotal })
                 : t(m.emptyListBody)}
             </p>
-            {hasRoomHiddenLive ? (
+            {hasFilters || filters.roomOnly ? (
               <Button
-                onClick={() => onFiltersChange({ roomOnly: false })}
+                onClick={() => {
+                  onFiltersChange({
+                    search: "",
+                    workItemId: "",
+                    machine: "all",
+                    status: "all",
+                    roomOnly: false,
+                    showFinished: onlyFinished || filters.showFinished,
+                  });
+                  searchRef.current?.focus();
+                }}
                 size="compact"
                 tone="secondary"
               >
-                {t(m.showAllTerminals)}
+                {t(hasRoomHiddenLive ? m.showAllTerminals : m.clearFilters)}
               </Button>
             ) : null}
           </div>

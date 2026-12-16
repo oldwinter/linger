@@ -1857,6 +1857,7 @@ export interface components {
     VoiceRuntimeProviderKeys: {
       soniox_api_key?: string;
       xai_api_key?: string;
+      openai_api_key?: string;
       /** @description True when local speech transcription is enabled for at least one enrolled Computer or via deployment override, so node-services starts ASR and recorder workers without a Soniox key. */
       local_asr_enabled?: boolean;
       /** @description Optional direct OpenAI-compatible speech transcription base URL for headless deployments without an enrolled Computer. */
@@ -1919,7 +1920,7 @@ export interface components {
        * @description Live voice backend engine selected for this session; absent means xai.
        * @enum {string}
        */
-      live_engine?: "xai" | "cascaded";
+      live_engine?: "xai" | "cascaded" | "openai";
       tenant_id?: components["schemas"]["VoiceId"];
       owner_actor_id?: components["schemas"]["VoiceId"];
       agent_actor_id?: components["schemas"]["VoiceId"];
@@ -2018,6 +2019,8 @@ export interface components {
         | "playout_done"
         | "session_failure";
       turn_id?: components["schemas"]["Id"];
+      /** @description On a cascaded user_turn, text contains only newly spoken words. This is the preceding unheard turn ID for a continuation, or null for an independent turn. When absent, the provider may send a cumulative transcript. */
+      continuation_of?: string | null;
       /** @description Identifies one background update the runtime said, for its own subtitle bubble. */
       speech_id?: string;
       call_id?: string;
@@ -2025,6 +2028,7 @@ export interface components {
       tool?: "read_page" | "page_action" | "end_voice_mode";
       text?: string;
       interrupted?: boolean;
+      /** @description On reply_done, timeout_before_tool or timeout_after_tool asks the client to append a localized notice that speech could not deliver. A timeout after a tool call does not imply the action failed. */
       code?: string;
     };
     /** @description Reliable LiveKit data packet on topic linger.voice.live sent by the VoiceSession publisher to Voice Runtime. tool_result answers one tool_request; context silently tells the live model where the Human is, such as the page they opened; audio_stats reports how the browser received the reply audio and sent the microphone since its previous report, only for Voice Runtime to log. These packets only steer the conversation and never authorize writes. */
@@ -2802,6 +2806,11 @@ export interface components {
       epoch: components["schemas"]["AgentServiceEpoch"];
       run_id: string;
     };
+    /**
+     * @description Where an explicit custom executable override originated (environment variable or Computer config).
+     * @enum {string}
+     */
+    ExecutableOverrideSource: "env" | "config";
     /** @description Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. airgap_cloud_model_blocked means local Air-Gapped Mode refused a cloud model or external gateway before starting the Runtime, so the person can switch to a local model or disable Air-Gapped Mode. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one. */
     AgentRuntimeExecutionFailure: {
       /** @enum {string} */
@@ -2840,6 +2849,11 @@ export interface components {
       quota_resets_at?: string;
       /** @description Optional subscription account profile identifier associated with the failure. */
       profile_id?: string;
+      /** @description Optional non-secret active login email associated with the Runtime failure. */
+      account_email?: string;
+      /** @description Optional home-redacted executable path when the failing Runtime used an explicit custom override. */
+      executable_override?: string;
+      executable_override_source?: components["schemas"]["ExecutableOverrideSource"];
     };
     AgentRuntimeSessionCheckpoint: {
       expected_revision: components["schemas"]["AgentRuntimeInt64"];
@@ -3024,13 +3038,13 @@ export interface components {
       /** @enum {string} */
       status: "queued" | "working" | "thinking" | "waiting_background";
       /**
-       * @description Optional structured stage for queued status (for example loading_local_model while a standby local model loads before the Runtime starts). Clients branch on stage, never title prose.
+       * @description Optional structured stage for queued status (loading_local_model while a standby local model loads before the Runtime starts, or yielded after a background Task yielded its model slot to higher- priority work and is waiting to resume). Clients branch on stage, never title prose.
        * @enum {string}
        */
-      stage?: "loading_local_model";
+      stage?: "loading_local_model" | "yielded";
       /**
        * Format: int32
-       * @description Optional count of active or queued runs ahead when status is queued.
+       * @description Optional 1-indexed position in the model or capacity wait queue when status is queued (0 when admitted).
        */
       queue_ahead?: number;
       /** @description Optional public queue label for queued, or the full provider-visible reasoning summary title for thinking. Omit for working and waiting_background; raw reasoning is never allowed. */
@@ -3078,6 +3092,15 @@ export interface components {
       label?: string;
       content: string;
     };
+    AgentRuntimeActivityProgress: {
+      /** Format: int64 */
+      done?: number;
+      /** Format: int64 */
+      total?: number;
+      /** Format: int64 */
+      cached?: number;
+      percent?: number;
+    };
     AgentRuntimeActivityStartedEvent: {
       /**
        * @description discriminator enum property added by openapi-typescript
@@ -3088,6 +3111,7 @@ export interface components {
       kind: components["schemas"]["AgentRuntimeActivityKind"];
       title: string;
       content?: components["schemas"]["AgentRuntimeActivityContentBlock"][];
+      progress?: components["schemas"]["AgentRuntimeActivityProgress"];
     };
     AgentRuntimeActivityUpdatedEvent: {
       /**
@@ -3097,6 +3121,7 @@ export interface components {
       type: "activity.updated";
       activity_id: components["schemas"]["AgentRuntimeActivityId"];
       detail: string;
+      progress?: components["schemas"]["AgentRuntimeActivityProgress"];
     };
     /** @enum {string} */
     AgentRuntimeActivityOutcome:
@@ -4409,6 +4434,11 @@ export interface components {
       helper_rule?: string;
       knowledge_sources?: components["schemas"]["AgentIdentityKnowledgeSource"][];
     };
+    /**
+     * @description A backend that takes an API key saved in the product. you is deprecated and removed; naming it fails with 400 invalid_input.
+     * @enum {string}
+     */
+    WebSearchKeyBackend: "tavily" | "brave" | "firecrawl" | "exa" | "you";
     /** @description Immutable, case-sensitive Skill Manifest identifier. */
     SkillManifestIdentifier: string;
     /**
@@ -4437,6 +4467,8 @@ export interface components {
       connected_app_keys: string[];
       /** @description Sorted keys of every catalog app a Human can connect for Agents, such as linear, with or without a Composio key, so the Agent asks for authorization with teamhub apps connect instead of reaching the app another way. A fixed catalog, so the digest leaves it out; Agent Service renders it again on every Run. */
       connectable_app_keys: string[];
+      /** @description Sorted IDs of web search backends that currently have a usable saved API key (non-rejected). Folded into effective_sha256 so warm sessions rebuild dynamic instructions when keys are added or removed. */
+      web_search_key_backends?: components["schemas"]["WebSearchKeyBackend"][];
       skills: components["schemas"]["AgentEffectiveSkill"][];
     };
     ProactiveWindowMessage: {

@@ -67,6 +67,7 @@ describe("LocalVaultsBridge security and native interop", () => {
               body: {
                 vault_id: "lvlt_12345678abcd",
                 vault_name: "Team Vault",
+                label: "Display name only",
                 is_obsidian_vault: true,
                 rel_path: "Notes/Architecture.md",
                 real_path: "/Users/demo/Team Vault/Notes/Architecture.md",

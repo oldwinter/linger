@@ -167,6 +167,7 @@ describe("deep-link parser and anti-injection security invariants", () => {
           return {
             vault_id: "lvlt_12345678abcd",
             vault_name: "MyVault",
+            label: "Team Library",
             is_obsidian_vault: true,
             rel_path: "Notes/Design.md",
             real_path: "/tmp/MyVault/Notes/Design.md",
@@ -209,6 +210,10 @@ describe("deep-link parser and anti-injection security invariants", () => {
       expect(validEvt.prefillOnly).toBe(true);
       expect(validEvt.ignoredAutoSend).toBe(true);
       expect(validEvt.vaultId).toBe("lvlt_12345678abcd");
+      expect(validEvt).toMatchObject({
+        vaultName: "MyVault",
+        vaultLabel: "Team Library",
+      });
       expect(validEvt.relativePath).toBe("Notes/Design.md");
       expect(validEvt.blockedFileReason).toBeUndefined();
     }
@@ -224,6 +229,7 @@ describe("deep-link parser and anti-injection security invariants", () => {
     if (traversalEvt?.kind === "ask") {
       expect(traversalEvt.prefillOnly).toBe(true);
       expect(traversalEvt.relativePath).toBeUndefined();
+      expect(traversalEvt).not.toHaveProperty("vaultLabel");
       expect(traversalEvt.blockedFileReason).toBe("file_not_in_mounted_vault");
     }
   });

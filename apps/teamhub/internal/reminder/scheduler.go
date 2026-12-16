@@ -36,7 +36,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	// Evaluate an optional precheck command outside the row lock so slow
 	// external checks never hold PostgreSQL locks.
 	var precheckRan bool
-	var precheckPassed bool
+	var precheckPassed, precheckRejected bool
 	var precheckDetail string
 	var precheckOutput string
 	var precheckCmd string
@@ -65,6 +65,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 				return ScheduleResult{}, false, runErr
 			}
 			precheckPassed = res.Passed
+			precheckRejected = res.RejectedByPolicy
 			if res.Passed {
 				precheckOutput = res.Output
 			} else {
@@ -212,57 +213,15 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		}
 		return ScheduleResult{}, false, tx.Commit(ctx)
 	}
-	if record.PrecheckCommand.Valid && strings.TrimSpace(record.PrecheckCommand.String) != "" {
-		if !precheckRan || record.PrecheckCommand.String != precheckCmd || !precheckPassed {
-			detail := formatFireDetail(precheckDetail)
-			if detail == "" {
-				detail = "precheck did not pass"
-			}
-			outStatus, outDetail := recordOutcome("skipped_precheck", detail)
-			if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-				ID: record.ID, LastFireStatus: outStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: outDetail,
-			}); err != nil {
-				return ScheduleResult{}, false, err
-			}
-			if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
-				Record:      record,
-				TriggerKind: triggerKind,
-				Status:      RunStatusSkippedPrecheck,
-				StartedAt:   now,
-				FinishedAt:  &now,
-				Summary:     detail,
-			}); err != nil {
-				return ScheduleResult{}, false, err
-			}
-			return ScheduleResult{
-				ReminderID: record.ID, ScheduledFor: dueAt, NextRunAt: nextRunAtTime,
-				RoomID: record.RoomID, FireStatus: outStatus,
-			}, false, tx.Commit(ctx)
-		}
-	}
 	// Fail loud before waking the Agent when a structured bound source is known
 	// to be disconnected, expired, or disabled so stale context is never reused.
-	if sourceIssue, checkErr := checkBoundSourceHealthTx(ctx, queries, record); checkErr == nil && sourceIssue != nil {
-		detail := formatFireDetail(fmt.Sprintf("source %q unavailable: %s", sourceIssue.sourceLabel, sourceIssue.reason))
-		if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
-			ID: record.ID, LastFireStatus: RunStatusFailedMissingSource, LastFireAt: requiredTimestamptz(now), LastFireDetail: detail,
-		}); err != nil {
-			return ScheduleResult{}, false, err
-		}
-		alertMsgID, alertErr := postMissingSourceAlertTx(ctx, queries, record, sourceIssue.sourceLabel, sourceIssue.reason, sourceIssue.reconnectHint)
-		if alertErr != nil {
-			return ScheduleResult{}, false, alertErr
-		}
-		if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
-			Record:       record,
-			TriggerKind:  triggerKind,
-			Status:       RunStatusFailedMissingSource,
-			StartedAt:    now,
-			FinishedAt:   &now,
-			Summary:      detail,
-			ErrorMessage: detail,
-			MessageID:    alertMsgID,
-		}); err != nil {
+	sourceIssue, checkErr := checkBoundSourceHealthTx(ctx, queries, record)
+	if checkErr != nil {
+		return ScheduleResult{}, false, checkErr
+	}
+	if sourceIssue != nil {
+		alertMsgID, err := recordMissingSourceTx(ctx, queries, &record, sourceIssue, triggerKind, now)
+		if err != nil {
 			return ScheduleResult{}, false, err
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -272,6 +231,42 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 			ReminderID: record.ID, MessageID: alertMsgID, ScheduledFor: dueAt, NextRunAt: nextRunAtTime,
 			RoomID: record.RoomID, FireStatus: RunStatusFailedMissingSource,
 		}, false, nil
+	}
+	if record.PrecheckCommand.Valid && strings.TrimSpace(record.PrecheckCommand.String) != "" {
+		if !precheckRan || record.PrecheckCommand.String != precheckCmd || !precheckPassed {
+			detail := formatFireDetail(precheckDetail)
+			if detail == "" {
+				detail = "precheck did not pass"
+			}
+			runStatus := RunStatusSkippedPrecheck
+			var policyError string
+			if precheckRejected && record.PrecheckCommand.String == precheckCmd {
+				runStatus = RunStatusFailed
+				detail = formatFireDetail("Precheck policy error: " + detail)
+				policyError = detail
+			}
+			outStatus, outDetail := recordOutcome("skipped_precheck", detail)
+			if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+				ID: record.ID, LastFireStatus: outStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: outDetail,
+			}); err != nil {
+				return ScheduleResult{}, false, err
+			}
+			if _, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
+				Record:       record,
+				TriggerKind:  triggerKind,
+				Status:       runStatus,
+				ErrorMessage: policyError,
+				StartedAt:    now,
+				FinishedAt:   &now,
+				Summary:      detail,
+			}); err != nil {
+				return ScheduleResult{}, false, err
+			}
+			return ScheduleResult{
+				ReminderID: record.ID, ScheduledFor: dueAt, NextRunAt: nextRunAtTime,
+				RoomID: record.RoomID, FireStatus: outStatus,
+			}, false, tx.Commit(ctx)
+		}
 	}
 	// Automated quota_reset once_wait Routines directly resume their waiting
 	// Task atomically instead of posting a duplicate chat message.

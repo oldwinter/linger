@@ -109,7 +109,7 @@ func TestCustomHTTPClientBlocksRedirectsAndNeverLeaksAPIKeys(t *testing.T) {
 	// fake.server.Client() has CheckRedirect == nil by default; newProviders must
 	// clone it and enforce noRedirect anyway.
 	s, keys := newTestService(t, fake)
-	for _, b := range []Backend{Tavily, Brave, Firecrawl, Exa, You} {
+	for _, b := range []Backend{Tavily, Brave, Firecrawl, Exa} {
 		saveRaw(t, s, keys, b, string(b)+"-super-secret-key", "verified")
 		req := search("security")
 		req.Backend = b
@@ -138,14 +138,16 @@ func TestDefaultClientEnforcesHTTPSAndPublicOnlySSRFPolicy(t *testing.T) {
 	// Without a test Client override, default production transport must reject
 	// loopback/private/metadata endpoints and non-HTTPS endpoints before sending keys.
 	svc := New(newMemoryStore(), testBox(t), Endpoints{
-		Tavily:     localServer.URL,
-		Brave:      "https://169.254.169.254",
-		Exa:        "https://127.0.0.1:443",
-		YouMCP:     localServer.URL,
-		DuckDuckGo: "http://localhost:8080",
+		Tavily:    localServer.URL,
+		Brave:     "https://169.254.169.254",
+		Exa:       "https://127.0.0.1:443",
+		Firecrawl: "http://localhost:8080",
 	}, nil)
 	if _, err := svc.SaveKey(t.Context(), Tavily, "tvly-secret-do-not-leak"); !errors.Is(err, ErrProviderUnavailable) {
 		t.Fatalf("SaveKey to http loopback = %v, want ErrProviderUnavailable", err)
+	}
+	if _, err := svc.SaveKey(t.Context(), Firecrawl, "fc-secret-do-not-leak"); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("SaveKey to http localhost = %v, want ErrProviderUnavailable", err)
 	}
 	if _, err := svc.providers.call(t.Context(), http.MethodGet, "https://169.254.169.254/latest/meta-data/", bearer("secret"), nil); err == nil {
 		t.Fatal("expected metadata IP endpoint to fail closed")
@@ -153,26 +155,8 @@ func TestDefaultClientEnforcesHTTPSAndPublicOnlySSRFPolicy(t *testing.T) {
 	if _, err := svc.providers.call(t.Context(), http.MethodGet, "https://127.0.0.1:443/search", bearer("secret"), nil); err == nil {
 		t.Fatal("expected loopback IP endpoint to fail closed")
 	}
-	if _, err := svc.providers.duckDuckGoSearch(t.Context(), search("q")); err == nil {
-		t.Fatal("expected http localhost duckduckgo endpoint to fail closed")
-	}
-	if _, err := svc.providers.runKeyless(t.Context(), search("q")); err == nil {
-		t.Fatal("expected http loopback mcp endpoint to fail closed")
-	}
 	if localHits.Load() != 0 {
 		t.Fatalf("local loopback server received %d hits, want 0", localHits.Load())
-	}
-}
-
-func TestDuckDuckGoLinkRejectsSpoofedDomainSuffix(t *testing.T) {
-	if got := duckDuckGoLink("https://evilduckduckgo.com/l/?uddg=https%3A%2F%2Fphish.example"); got != "https://evilduckduckgo.com/l/?uddg=https%3A%2F%2Fphish.example" {
-		t.Fatalf("spoofed suffix unwrapped redirect: %q", got)
-	}
-	if got := duckDuckGoLink("https://html.duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example%2Fpage"); got != "https://docs.example/page" {
-		t.Fatalf("subdomain duckduckgo unwrap = %q, want https://docs.example/page", got)
-	}
-	if got := duckDuckGoLink("//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example%2Fpage"); got != "https://docs.example/page" {
-		t.Fatalf("apex duckduckgo unwrap = %q, want https://docs.example/page", got)
 	}
 }
 
@@ -191,12 +175,6 @@ func TestOversizedResponsesFailClosed(t *testing.T) {
 	var failure *Failure
 	if !errors.As(err, &failure) || failure.Code != CodeProviderUnavailable {
 		t.Fatalf("oversized JSON err = %#v, want CodeProviderUnavailable", err)
-	}
-
-	req.Backend = DuckDuckGo
-	_, err = s.Run(t.Context(), req)
-	if !errors.As(err, &failure) || failure.Code != CodeProviderUnavailable {
-		t.Fatalf("oversized DDG err = %#v, want CodeProviderUnavailable", err)
 	}
 }
 
@@ -241,9 +219,13 @@ func TestSaveReplayedAndRunEnforceNormalization(t *testing.T) {
 	}
 }
 
+type testRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
 func TestListClonesDefinitionSlicesAndRecoversQuotaPanic(t *testing.T) {
 	panicClient := &http.Client{
-		Transport: mcpRoundTripper(func(*http.Request) (*http.Response, error) {
+		Transport: testRoundTripper(func(*http.Request) (*http.Response, error) {
 			panic("simulated transport panic")
 		}),
 	}
@@ -274,11 +256,11 @@ func TestListClonesDefinitionSlicesAndRecoversQuotaPanic(t *testing.T) {
 	}
 }
 
-func TestMCPDrainsErrorBodyValidatesSessionAndStripsNUL(t *testing.T) {
+func TestProviderDrainsErrorBodyAndStripsNULAndSSRF(t *testing.T) {
 	var bodyClosed, bodyDrained atomic.Bool
 	provider := newProviders(Endpoints{
-		YouMCP: "http://mcp.example",
-		Client: &http.Client{Transport: mcpRoundTripper(func(req *http.Request) (*http.Response, error) {
+		Tavily: "https://tavily.example",
+		Client: &http.Client{Transport: testRoundTripper(func(req *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: http.StatusTooManyRequests,
 				Header:     http.Header{"Retry-After": {"999999999"}},
@@ -291,21 +273,13 @@ func TestMCPDrainsErrorBodyValidatesSessionAndStripsNUL(t *testing.T) {
 			}, nil
 		})},
 	})
-	_, _, err := provider.mcpPost(t.Context(), "", map[string]any{"jsonrpc": "2.0"}, 1)
+	_, _, err := provider.run(t.Context(), Tavily, "tvly-secret", search("rate limit"))
 	var failure *Failure
-	if !errors.As(err, &failure) || failure.Code != CodeFreeLimit || failure.RetryAfter != maxRetryAfterSeconds*time.Second {
-		t.Fatalf("mcpPost 429 = %#v", err)
+	if !errors.As(err, &failure) || failure.Code != CodeRateLimited || failure.RetryAfter != maxRetryAfterSeconds*time.Second {
+		t.Fatalf("tavily 429 = %#v", err)
 	}
 	if !bodyDrained.Load() || !bodyClosed.Load() {
 		t.Fatalf("expected error body drained=%v closed=%v", bodyDrained.Load(), bodyClosed.Load())
-	}
-
-	// Reject malformed session IDs containing control chars or exceeding cap.
-	if validMCPSessionID("ok-session_1") != true ||
-		validMCPSessionID("bad\r\nX-Injected: 1") ||
-		validMCPSessionID("has space") ||
-		validMCPSessionID(strings.Repeat("s", maxMCPSessionIDBytes+1)) {
-		t.Fatal("validMCPSessionID failed boundary check")
 	}
 
 	// NUL bytes are stripped from plainText and pageOutcome.

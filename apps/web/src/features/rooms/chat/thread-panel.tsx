@@ -65,16 +65,16 @@ import {
 } from "./direct-room-message";
 import { chatMessages } from "./chat.messages";
 import { isTimelineMessage } from "./message-grouping";
-import {
-  MessageRow,
-  PendingMessageRow,
-  type PendingRoomMessage,
-} from "./message-row";
+import { MessageRow, PendingMessageRow } from "./message-row";
 import { ChatComposerNotice, ChatTimelineNotice } from "./chat-notice-bar";
 import {
   AgentStreamingStatusDock,
-  AgentTerminalRunNotices,
+  type RuntimeTimelineViewCache,
 } from "./message-timeline";
+import {
+  EMPTY_AGENT_RUNTIME_UPDATED_AT,
+  timelineTerminalRunStatuses,
+} from "./agent-streaming-status-dock";
 import { QueuedMessagesBar } from "./queued-messages-bar";
 import { useRoomQueuedMessages } from "./use-room-queued-messages";
 import {
@@ -427,6 +427,92 @@ function ThreadPanelContent({
     );
   }
 
+  const threadRuntimeViewCache = useRef<RuntimeTimelineViewCache>(new Map());
+  const threadTerminalRunNotices = useMemo(
+    () =>
+      threadRoomId
+        ? timelineTerminalRunStatuses(
+            conversation.streamingRunStatuses,
+            conversation.agentStreaming.runtimePresentationEventsByRunStatusId,
+            threadRuntimeViewCache.current,
+            t,
+            conversation.dock.agentRuntimeUpdatedAtByActorId ??
+              EMPTY_AGENT_RUNTIME_UPDATED_AT,
+            conversation.dock.waitingDecisionSince,
+          )
+        : [],
+    [
+      conversation.agentStreaming.runtimePresentationEventsByRunStatusId,
+      conversation.dock.agentRuntimeUpdatedAtByActorId,
+      conversation.dock.waitingDecisionSince,
+      conversation.streamingRunStatuses,
+      t,
+      threadRoomId,
+    ],
+  );
+  const handleRestorePendingReply = useCallback(
+    async (clientId: string) => {
+      const pending = conversation.pendingMessages.find(
+        (item) => item.clientId === clientId,
+      );
+      if (!pending || !composerRef.current) return;
+      composerRef.current.restoreDraft({
+        body: pending.body,
+        mentions: pending.mentions,
+        mentionTokens: pending.mentionTokens,
+      });
+      await conversation.delivery.cancelMessage(clientId);
+    },
+    [conversation.delivery, conversation.pendingMessages],
+  );
+  const {
+    onViewActivity: openThreadActivity,
+    redeliverRoomRun: redeliverThreadRun,
+    resumeRoomRun: resumeThreadRun,
+    scopeKey: threadDockScopeKey,
+  } = conversation.dock;
+  const threadTerminalRunConfig = useMemo(
+    () =>
+      threadRoomId
+        ? {
+            onOpenAgentActivity: (
+              _actorId: string,
+              runStatusId?: string,
+              runId?: string,
+            ) => {
+              const target = conversation.streamingRunStatuses.find(
+                (item) => item.id === runStatusId,
+              );
+              if (target && runStatusId) {
+                openThreadActivity?.(runStatusId, target.agent, runId);
+              }
+            },
+            redeliverRoomRun: redeliverThreadRun,
+            resumeRoomRun: resumeThreadRun,
+            rows: threadTerminalRunNotices,
+            scopeKey: threadDockScopeKey,
+          }
+        : undefined,
+    [
+      conversation.streamingRunStatuses,
+      openThreadActivity,
+      redeliverThreadRun,
+      resumeThreadRun,
+      threadDockScopeKey,
+      threadRoomId,
+      threadTerminalRunNotices,
+    ],
+  );
+  const pendingRepliesById = useMemo(
+    () =>
+      new Map(
+        conversation.pendingMessages.map((pending) => [
+          pending.clientId,
+          pending,
+        ]),
+      ),
+    [conversation.pendingMessages],
+  );
   const threadAgentWorking =
     conversation.streamingRunStatuses.some(isRunWorking);
   const queuedMessages = useRoomQueuedMessages({
@@ -582,63 +668,36 @@ function ThreadPanelContent({
         onRetryOpen={retryOpenThread}
         openError={threadOpenError}
         opening={threadOpening}
+        pendingAnchors={conversation.pendingMessages}
         renderMessage={renderMessage}
+        renderPendingMessage={(clientId, index, hasLeadingNotice) => {
+          const message = pendingRepliesById.get(clientId);
+          if (!message) return null;
+          return (
+            <PendingMessageRow
+              actorId={currentActorId}
+              actorName={
+                rowContext.actorDisplayNames[currentActorId ?? ""] ??
+                t(commonMessages.you)
+              }
+              directAgentPeer={directPeer}
+              message={message}
+              onCancel={conversation.delivery.cancelMessage}
+              onOpenProfile={onOpenProfile}
+              onRestoreToDraft={handleRestorePendingReply}
+              onRetry={conversation.delivery.retryMessage}
+              startsGroup={
+                hasLeadingNotice ||
+                (index === 0 && replies.at(-1)?.author.id !== currentActorId)
+              }
+            />
+          );
+        }}
         replies={presentedReplies}
         rootMessage={presentedRoot}
+        terminalRunNotices={threadTerminalRunConfig}
         timeline={timeline}
       >
-        <ThreadPendingReplies
-          actorId={currentActorId}
-          actorName={
-            rowContext.actorDisplayNames[currentActorId ?? ""] ??
-            t(commonMessages.you)
-          }
-          directAgentPeer={directPeer}
-          lastAuthorId={replies.at(-1)?.author.id}
-          messages={conversation.pendingMessages}
-          onCancel={conversation.delivery.cancelMessage}
-          onOpenProfile={onOpenProfile}
-          onRestoreToDraft={async (clientId) => {
-            const pending = conversation.pendingMessages.find(
-              (item) => item.clientId === clientId,
-            );
-            if (!pending || !composerRef.current) return;
-            composerRef.current.restoreDraft({
-              body: pending.body,
-              mentions: pending.mentions,
-              mentionTokens: pending.mentionTokens,
-            });
-            await conversation.delivery.cancelMessage(clientId);
-          }}
-          onRetry={conversation.delivery.retryMessage}
-        />
-        {threadRoomId ? (
-          <AgentTerminalRunNotices
-            agentRuntimeUpdatedAtByActorId={
-              conversation.dock.agentRuntimeUpdatedAtByActorId
-            }
-            onOpenAgentActivity={(_actorId, runStatusId, runId) => {
-              const target = conversation.streamingRunStatuses.find(
-                (item) => item.id === runStatusId,
-              );
-              if (target && runStatusId) {
-                conversation.dock.onViewActivity?.(
-                  runStatusId,
-                  target.agent,
-                  runId,
-                );
-              }
-            }}
-            redeliverRoomRun={conversation.dock.redeliverRoomRun}
-            resumeRoomRun={conversation.dock.resumeRoomRun}
-            runStatuses={conversation.streamingRunStatuses}
-            runtimePresentationEventsByRunStatusId={
-              conversation.agentStreaming.runtimePresentationEventsByRunStatusId
-            }
-            scopeKey={conversation.dock.scopeKey}
-            waitingDecisionSince={conversation.dock.waitingDecisionSince}
-          />
-        ) : null}
         {parentRoom.data?.participation === "left" ? (
           <ChatTimelineNotice role="status">
             {t(chatMessages.leftRoom)}
@@ -861,6 +920,7 @@ function useThreadRoom(
       applyEvent: (event) => projection.applyEvent(event),
       getLastAppliedRoomSeq: projection.getLastAppliedRoomSeq,
       onRoomInvalidated: () => undefined,
+      onRoomResync: (roomSeq) => projection.resync(roomSeq),
       roomId: threadRoomId,
     });
   }, [events, participating, projection, threadRoomId]);
@@ -905,43 +965,6 @@ function useThreadCardDecision(
       throw new Error(translate(chatMessages.threadStillOpening));
     await controller.decide(decision);
   };
-}
-
-function ThreadPendingReplies({
-  actorId,
-  actorName,
-  directAgentPeer,
-  lastAuthorId,
-  messages,
-  onCancel,
-  onOpenProfile,
-  onRestoreToDraft,
-  onRetry,
-}: {
-  actorId?: string;
-  actorName: string;
-  directAgentPeer?: TeamHubActorRef;
-  lastAuthorId?: string;
-  messages: PendingRoomMessage[];
-  onCancel: (clientId: string) => Promise<void> | void;
-  onOpenProfile: (actorId: string) => void;
-  onRestoreToDraft?: (clientId: string) => Promise<void> | void;
-  onRetry: (clientId: string) => void;
-}) {
-  return messages.map((message, index) => (
-    <PendingMessageRow
-      actorId={actorId}
-      actorName={actorName}
-      directAgentPeer={directAgentPeer}
-      key={message.clientId}
-      message={message}
-      onCancel={onCancel}
-      onOpenProfile={onOpenProfile}
-      onRestoreToDraft={onRestoreToDraft}
-      onRetry={onRetry}
-      startsGroup={index === 0 && lastAuthorId !== actorId}
-    />
-  ));
 }
 
 /** Thread rows read the parent Room's actors, members, and Agents. */

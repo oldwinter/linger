@@ -1,3 +1,4 @@
+import { ServerOptions } from "@livekit/agents";
 import { describe, expect, it, vi } from "vitest";
 import { createJsonLogger } from "@linger/service-kit/node";
 
@@ -22,6 +23,60 @@ const proxyEnv: NodeJS.ProcessEnv = {
 };
 
 describe("runWorkerMain", () => {
+  it.each([
+    ["--live", "linger-live-runtime"],
+    ["--openai-live", "linger-openai-live-runtime"],
+  ])(
+    "registers %s on its own LiveKit dispatch name",
+    async (flag, agentName) => {
+      const runApp = vi.fn<(options: ServerOptions) => void>();
+      await runWorkerMain({
+        argv: ["node", "main.js", "start", flag],
+        env: { ...agentBaseEnv },
+        registerProcessHandlers: false,
+        runApp,
+      });
+      expect(runApp.mock.calls[0]![0]).toMatchObject({
+        agentName,
+        agent: expect.stringMatching(/live-agent\.[jt]s$/),
+      });
+    },
+  );
+
+  it.each([
+    ["asr", [], "ws://127.0.0.1:17880", "1", true],
+    ["recorder", ["--recorder"], "ws://localhost:17880", "1", true],
+    ["live", ["--live"], "ws://[::1]:17880", "1", true],
+    ["direct server", [], "ws://127.0.0.1:17880", undefined, false],
+    ["container", [], "ws://livekit:7880", undefined, false],
+    ["remote", ["--live"], "wss://livekit.example.com", "1", false],
+  ] as const)(
+    "selects standby policy for %s",
+    async (_, flags, url, local, expected) => {
+      const runApp = vi.fn<(options: ServerOptions) => void>();
+      await runWorkerMain({
+        argv: ["node", "main.js", "start", ...flags],
+        env: {
+          ...agentBaseEnv,
+          LIVEKIT_API_KEY: "test-livekit-api-key",
+          LIVEKIT_API_SECRET: "test-livekit-api-secret-0123456789",
+          LIVEKIT_URL: url,
+          VOICE_WARM_ONLY_WHEN_IDLE: local,
+        },
+        registerProcessHandlers: false,
+        runApp,
+      });
+      // The LiveKit start command reconstructs the options in production mode.
+      const [options] = runApp.mock.calls[0]!;
+      expect(new ServerOptions({ ...options, production: true })).toMatchObject(
+        {
+          numIdleProcesses: 1,
+          warmOnlyWhenIdle: expected,
+        },
+      );
+    },
+  );
+
   it.each([
     { label: "asr with default loopback LIVEKIT_URL", extraArgs: [] },
     {

@@ -22,6 +22,7 @@ import {
   str,
 } from "./connector-schemas.js";
 import { CliError } from "./errors.js";
+import { assertPublicDirectory } from "./files/protected-output.js";
 import { inputIssue, invalidFlag, invalidInput } from "./input-issues.js";
 
 // Shared by the generative media connectors (fal, Higgsfield): model
@@ -230,9 +231,13 @@ export async function saveRemoteFiles(
   output: string,
   context: CommandExecutionContext,
 ): Promise<Json[]> {
-  if (files.length > 1)
-    await mkdir(path.dirname(output), { recursive: true, mode: 0o700 })
-      .then(() => mkdir(output, { mode: 0o700 }))
+  if (files.length > 1) {
+    const targetDir = await assertPublicDirectory(output, context.cwd);
+    await mkdir(path.dirname(targetDir.canonicalPath), {
+      recursive: true,
+      mode: 0o700,
+    })
+      .then(() => mkdir(targetDir.canonicalPath, { mode: 0o700 }))
       .catch(() => {
         throw invalidFlag(
           "--output",
@@ -240,6 +245,7 @@ export async function saveRemoteFiles(
           `${output}: the directory could not be created; choose a new path.`,
         );
       });
+  }
   const saved: Json[] = [];
   for (const file of files) {
     try {

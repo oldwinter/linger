@@ -160,6 +160,19 @@ func injectPreviousContextHint(prompt, relPath string) string {
 	return block + "\n\n" + prompt
 }
 
+func injectColdCachePreviousContextHint(prompt, relPath string) string {
+	reminder := "You MUST check <recent_messages> and the recent conversation history before answering or acting. Do NOT load too much history at once."
+	if relPath != "" {
+		prompt = injectPreviousContextHint(prompt, relPath)
+		reminder = "You MUST check the previous conversation history before answering or acting so you preserve context and avoid losing or repeating prior work. Start with <recent_messages> and the end of " + relPath + ".\n" +
+			"Do NOT load the full transcript into context. Read only the last 80-120 lines or search for targeted keywords."
+	}
+	if before, after, ok := strings.Cut(prompt, "</system-reminder>"); ok {
+		return strings.TrimRight(before, "\n") + "\n" + reminder + "\n</system-reminder>" + after
+	}
+	return "<system-reminder>\n" + reminder + "\n</system-reminder>\n\n" + prompt
+}
+
 func openRealWorkspaceRoot(workspace string) (*os.Root, error) {
 	named, err := os.Lstat(workspace)
 	if err != nil {
@@ -367,10 +380,50 @@ func writePreviousContextFile(ctx context.Context, workspace, content string) (s
 	return "", fmt.Errorf("previous context filename conflict")
 }
 
+type piContextEditEntry struct {
+	omit        bool
+	replacement map[string]any
+}
+
+func collectPiContextEdits(records []runtimehistory.Record) map[string]piContextEditEntry {
+	var edits map[string]piContextEditEntry
+	for _, record := range records {
+		raw, ok := record.NativeRecord.(map[string]any)
+		if !ok || raw == nil {
+			continue
+		}
+		if kind, _ := raw["type"].(string); kind != "context_edit" {
+			continue
+		}
+		targetID, _ := raw["targetId"].(string)
+		targetID = strings.TrimSpace(targetID)
+		if targetID == "" {
+			continue
+		}
+		if edits == nil {
+			edits = map[string]piContextEditEntry{}
+		}
+		if raw["replacement"] == nil {
+			edits[targetID] = piContextEditEntry{omit: true}
+			continue
+		}
+		if repl, ok := raw["replacement"].(map[string]any); ok {
+			edits[targetID] = piContextEditEntry{omit: false, replacement: repl}
+		} else {
+			edits[targetID] = piContextEditEntry{omit: false}
+		}
+	}
+	return edits
+}
+
 func formatPreviousContextMarkdown(providerType, sessionID string, records []runtimehistory.Record) (string, bool) {
+	var piEdits map[string]piContextEditEntry
+	if providerType == "pi" {
+		piEdits = collectPiContextEdits(records)
+	}
 	var sections []string
 	for _, record := range records {
-		sections = append(sections, renderHistoryRecordSections(providerType, record)...)
+		sections = append(sections, renderHistoryRecordSections(providerType, record, piEdits)...)
 	}
 	if len(sections) == 0 {
 		return "", false
@@ -419,7 +472,7 @@ func formatPreviousContextMarkdown(providerType, sessionID string, records []run
 	return b.String(), true
 }
 
-func renderHistoryRecordSections(providerType string, record runtimehistory.Record) []string {
+func renderHistoryRecordSections(providerType string, record runtimehistory.Record, piEdits map[string]piContextEditEntry) []string {
 	raw, ok := record.NativeRecord.(map[string]any)
 	if !ok || raw == nil {
 		return nil
@@ -434,7 +487,7 @@ func renderHistoryRecordSections(providerType string, record runtimehistory.Reco
 	case "claude":
 		return renderClaudeRecordSections(record, raw, ts)
 	case "pi":
-		return renderPiRecordSections(record, raw, ts)
+		return renderPiRecordSections(record, raw, ts, piEdits)
 	case "antigravity":
 		return renderAntigravityRecordSections(record, raw, ts)
 	default:
@@ -517,7 +570,16 @@ func renderClaudeRecordSections(record runtimehistory.Record, raw map[string]any
 	return renderContentBlocksSections(kind, message["content"], ts)
 }
 
-func renderPiRecordSections(record runtimehistory.Record, raw map[string]any, ts string) []string {
+func renderPiRecordSections(record runtimehistory.Record, raw map[string]any, ts string, piEdits map[string]piContextEditEntry) []string {
+	entryID, _ := raw["id"].(string)
+	var edit piContextEditEntry
+	hasEdit := false
+	if entryID != "" && len(piEdits) > 0 {
+		edit, hasEdit = piEdits[entryID]
+		if hasEdit && edit.omit {
+			return nil
+		}
+	}
 	kind, _ := raw["type"].(string)
 	if kind == "compaction" {
 		summary, _ := raw["summary"].(string)
@@ -534,12 +596,26 @@ func renderPiRecordSections(record runtimehistory.Record, raw map[string]any, ts
 		return nil
 	}
 	role, _ := message["role"].(string)
+	content := message["content"]
+	if hasEdit && edit.replacement != nil {
+		if replaced, ok := edit.replacement["content"]; ok {
+			content = replaced
+		}
+	}
 	switch role {
-	case "user", "assistant":
-		return renderContentBlocksSections(role, message["content"], ts)
+	case "user":
+		return renderContentBlocksSections(role, content, ts)
+	case "assistant":
+		// Discarded, truncated, or aborted assistant turns never executed
+		// their tool calls and must not appear as completed work in the export.
+		switch stopReason, _ := message["stopReason"].(string); stopReason {
+		case "error", "length", "aborted":
+			return nil
+		}
+		return renderContentBlocksSections(role, content, ts)
 	case "toolResult":
 		name, _ := message["toolName"].(string)
-		text := extractContentBlocksText(message["content"])
+		text := extractContentBlocksText(content)
 		if text == "" {
 			return nil
 		}

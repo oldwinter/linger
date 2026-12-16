@@ -45,7 +45,7 @@ export interface VoiceTtsDispatchMetadata {
 
 export interface VoiceSpeechDispatchMetadata {
   readonly provider: "local" | "cloud";
-  readonly liveEngine?: "xai" | "cascaded";
+  readonly liveEngine?: "xai" | "openai" | "cascaded";
   readonly computerId?: string;
   readonly modelId?: string;
   readonly language?: string;
@@ -126,10 +126,14 @@ export function voiceSpeechFromMetadata(
       };
     }
   }
-  const liveEngine =
-    record.live_engine === "xai" || record.live_engine === "cascaded"
-      ? record.live_engine
-      : undefined;
+  const liveEngine = record.live_engine;
+  if (
+    liveEngine !== undefined &&
+    liveEngine !== "xai" &&
+    liveEngine !== "openai" &&
+    liveEngine !== "cascaded"
+  )
+    throw new Error("Voice Runtime dispatch Live engine is invalid");
   const meetingCoachEnabled =
     typeof record.meeting_coach_enabled === "boolean"
       ? record.meeting_coach_enabled

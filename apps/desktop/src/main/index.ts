@@ -23,6 +23,7 @@ import { lingerHome } from "@linger/local-installation/home";
 import { isValidSemver } from "@linger/local-installation/localmodels-active";
 
 import { matchLanguage, translator } from "../i18n/language.js";
+import { syncAboutPanelVersion } from "./about-panel.js";
 import { createWindowAgentPackages } from "./agent-packages.js";
 import {
   bootstrapDesktopAirgapColdBoot,
@@ -145,6 +146,7 @@ import type {
   BundleModuleId,
   LocalReleaseDescriptor,
 } from "@linger/local-installation/release-descriptor";
+import { compareVersions } from "./update-manifest.js";
 import {
   inspectMacAppSigning,
   UpdaterModule,
@@ -596,6 +598,8 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         }
       },
     },
+    isManagedByBundleUpdater: () =>
+      bundleUpdaterRef.current?.shouldManageUpdates() ?? false,
   });
   let cachedSigningInfoPromise:
     | Promise<Awaited<ReturnType<typeof inspectMacAppSigning>>>
@@ -637,6 +641,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       execPath: process.execPath,
       log,
     });
+  syncAboutPanelVersion(
+    app,
+    initialDaemon.appVersion || shellVersion,
+    shellVersion,
+  );
   effectiveRuntimeRefs.toolsNodePath = initialDaemon.toolsNodePath;
   const bundlePublicKey =
     !app.isPackaged && process.env.LINGER_UPDATE_PUBLIC_KEY_FILE
@@ -752,6 +761,33 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     enabled: app.isPackaged || process.env.LINGER_ENABLE_BUNDLE_UPDATER === "1",
     isLocalMode: isLocalServerMode,
     fetch: observeDesktop(bundleUpdateFetch),
+    onShellUpgradeRequired: async ({ manifest, background }) => {
+      if (
+        manifest.shell &&
+        compareVersions(manifest.shell.version, shellVersion) > 0
+      ) {
+        await updater.applyVerifiedShell(manifest.shell, {
+          releaseNotesUrl:
+            compareVersions(manifest.shell.version, manifest.appVersion) === 0
+              ? manifest.releaseNotesUrl
+              : undefined,
+          background,
+        });
+        return { failed: updater.state().kind === "failed" };
+      }
+      await updater.check();
+      return { failed: updater.state().kind === "failed" };
+    },
+    onManifestMissing: async ({ channel }) => {
+      if (channel === "stable") {
+        await updater.check();
+        return { failed: updater.state().kind === "failed" };
+      }
+      return { failed: false };
+    },
+    onCompatibleManifest: () => {
+      updater.clearFailure();
+    },
     ...(bundlePublicKey ? { publicKey: bundlePublicKey } : {}),
     ...(bundleCheckDelayMs !== undefined
       ? { checkDelayMs: bundleCheckDelayMs }
@@ -948,6 +984,14 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     suspendAutoRecovery: (reason) => localServer.suspendRecovery(reason),
   });
   releaseOrchestratorRef.current = releaseOrchestrator;
+  bus.on("release.committed", (appVersion) => {
+    syncAboutPanelVersion(app, appVersion, shellVersion);
+  });
+  bus.on("release.rolled_back", () => {
+    void activeAppVersion().then((effectiveVersion) => {
+      syncAboutPanelVersion(app, effectiveVersion, shellVersion);
+    });
+  });
   bus.on("computer.failed", (reason) => {
     if (reason && healthWatchdog.isObserving()) {
       void healthWatchdog.recordCrash("computer-daemon", reason);
@@ -1423,9 +1467,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     await host.start();
     if (lifecycle.shouldAbortStart()) return;
     localVaultsHost.markDaemonReady?.();
+    const effectiveAppVersion = await activeAppVersion();
+    syncAboutPanelVersion(app, effectiveAppVersion, shellVersion);
     // Uptime since process start, to see where launch time goes.
     log.info("desktop.started", {
       version: VERSION,
+      appVersion: effectiveAppVersion,
       background,
       readyMs: readyAt,
       startedMs: Math.round(process.uptime() * 1000),

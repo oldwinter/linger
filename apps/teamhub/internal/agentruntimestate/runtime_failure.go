@@ -15,12 +15,15 @@ const maxRuntimeFailureDetailRunes = 500
 // PublicRuntimeFailure carries the structured public failure classification and
 // an optional redacted, single-line diagnostic detail for Activity display.
 type PublicRuntimeFailure struct {
-	Code           string `json:"code"`
-	RuntimeType    string `json:"runtime_type,omitempty"`
-	RuntimeVersion string `json:"runtime_version,omitempty"`
-	Detail         string `json:"detail,omitempty"`
-	QuotaResetsAt  string `json:"quota_resets_at,omitempty"`
-	ProfileID      string `json:"profile_id,omitempty"`
+	Code                     string `json:"code"`
+	RuntimeType              string `json:"runtime_type,omitempty"`
+	RuntimeVersion           string `json:"runtime_version,omitempty"`
+	Detail                   string `json:"detail,omitempty"`
+	QuotaResetsAt            string `json:"quota_resets_at,omitempty"`
+	ProfileID                string `json:"profile_id,omitempty"`
+	AccountEmail             string `json:"account_email,omitempty"`
+	ExecutableOverride       string `json:"executable_override,omitempty"`
+	ExecutableOverrideSource string `json:"executable_override_source,omitempty"`
 }
 
 var runtimeVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$`)
@@ -75,7 +78,33 @@ func terminalRuntimeFailure(raw json.RawMessage) (*PublicRuntimeFailure, error) 
 			return nil, ErrInvalid
 		}
 	}
+	if failure.AccountEmail != "" {
+		if !isValidPublicRuntimeEmail(failure.AccountEmail) {
+			return nil, ErrInvalid
+		}
+	}
+	if failure.ExecutableOverride != "" {
+		if strings.TrimSpace(failure.ExecutableOverride) == "" || utf8.RuneCountInString(failure.ExecutableOverride) > 240 || hasControlChar(failure.ExecutableOverride) {
+			return nil, ErrInvalid
+		}
+	}
+	switch failure.ExecutableOverrideSource {
+	case "", "env", "config":
+	default:
+		return nil, ErrInvalid
+	}
 	return &failure, nil
+}
+
+func isValidPublicRuntimeEmail(value string) bool {
+	if len(value) == 0 || len(value) > 254 || strings.TrimSpace(value) != value || hasControlChar(value) {
+		return false
+	}
+	if strings.ContainsAny(value, " \t\r\n") {
+		return false
+	}
+	at := strings.IndexByte(value, '@')
+	return at > 0 && at < len(value)-1 && strings.LastIndexByte(value, '@') == at
 }
 
 func hasControlChar(value string) bool {
@@ -130,6 +159,20 @@ func PublicRuntimeFailureModel(failure *PublicRuntimeFailure) *httpapi.AgentRunt
 	if failure.ProfileID != "" {
 		p := failure.ProfileID
 		model.ProfileId = &p
+	}
+	if failure.AccountEmail != "" {
+		e := failure.AccountEmail
+		model.AccountEmail = &e
+	}
+	if failure.ExecutableOverride != "" {
+		o := failure.ExecutableOverride
+		model.ExecutableOverride = &o
+		if failure.ExecutableOverrideSource != "" {
+			src := httpapi.ExecutableOverrideSource(failure.ExecutableOverrideSource)
+			if src.Valid() {
+				model.ExecutableOverrideSource = &src
+			}
+		}
 	}
 	return model
 }

@@ -677,6 +677,192 @@ describe("advanceAgentStatusLine", () => {
     });
     expect(updated.previous).toBeUndefined();
   });
+
+  it("updates prefill percentages in place without rolling or stealing another Agent's turn", () => {
+    const prefill = (
+      text: string,
+      activityId = "phase-2",
+    ): AgentStatusLineContent => ({
+      tone: "live",
+      indicator: "clock",
+      text,
+      activityId,
+      progressKey: `prefilling_context:${activityId}`,
+      phase: true,
+    });
+
+    // Single Agent: percentage ticks update text in place without setting `previous` or bumping `changedAt`.
+    const s0 = advanceAgentStatusLine(start, {
+      now: 0,
+      paused: false,
+      targets: [
+        {
+          id: "mira",
+          runKey: "r1",
+          content: prefill("Prefilling your context (15%)"),
+          activeActivityIds: ["phase-2"],
+        },
+      ],
+    });
+    const s1 = advanceAgentStatusLine(s0, {
+      now: 400,
+      paused: false,
+      targets: [
+        {
+          id: "mira",
+          runKey: "r1",
+          content: prefill("Prefilling your context (45%)"),
+          activeActivityIds: ["phase-2"],
+        },
+      ],
+    });
+    expect(s1.current?.content.tone === "live" && s1.current.content.text).toBe(
+      "Prefilling your context (45%)",
+    );
+    expect(s1.current?.key).toBe(s0.current?.key);
+    expect(s1.previous).toBeUndefined();
+    expect(s1.changedAt).toBe(s0.changedAt);
+
+    // First token finishes prefilling_context and transitions immediately despite < minShowMs.
+    const s2 = advanceAgentStatusLine(s1, {
+      now: 500,
+      paused: false,
+      targets: [
+        {
+          id: "mira",
+          runKey: "r1",
+          content: {
+            tone: "live",
+            indicator: "clock",
+            text: "Typing",
+            activityId: "phase-3",
+            phase: true,
+          },
+          activeActivityIds: ["phase-3"],
+        },
+      ],
+    });
+    expect(s2.current?.content.tone === "live" && s2.current.content.text).toBe(
+      "Typing",
+    );
+    expect(
+      s2.previous?.content.tone === "live" && s2.previous.content.text,
+    ).toBe("Prefilling your context (45%)");
+
+    // Dual Agents: Agent B holding the line is not interrupted by Agent A's prefill percentage ticks.
+    const dual0 = advanceAgentStatusLine(start, {
+      now: 0,
+      paused: false,
+      targets: [
+        {
+          id: "pax",
+          runKey: "r-pax",
+          content: live("Thinking"),
+        },
+        {
+          id: "mira",
+          runKey: "r-mira",
+          content: prefill("Prefilling your context (20%)"),
+          activeActivityIds: ["phase-2"],
+        },
+      ],
+    });
+    expect(dual0.current?.id).toBe("pax");
+    const dual1 = advanceAgentStatusLine(dual0, {
+      now: 500,
+      paused: false,
+      targets: [
+        {
+          id: "pax",
+          runKey: "r-pax",
+          content: live("Thinking"),
+        },
+        {
+          id: "mira",
+          runKey: "r-mira",
+          content: prefill("Prefilling your context (60%)"),
+          activeActivityIds: ["phase-2"],
+        },
+      ],
+    });
+    expect(dual1.current?.id).toBe("pax");
+    expect(dual1.lines["mira"]?.fresh).toBeUndefined();
+    const dual2 = advanceAgentStatusLine(dual1, {
+      now: timing.turnMs,
+      paused: false,
+      targets: [
+        {
+          id: "pax",
+          runKey: "r-pax",
+          content: live("Thinking"),
+        },
+        {
+          id: "mira",
+          runKey: "r-mira",
+          content: prefill("Prefilling your context (85%)"),
+          activeActivityIds: ["phase-2"],
+        },
+      ],
+    });
+    expect(dual2.current?.id).toBe("mira");
+    expect(
+      dual2.current?.content.tone === "live" && dual2.current.content.text,
+    ).toBe("Prefilling your context (85%)");
+
+    // Unquantified prefill -> quantified percentage updates in place, then finishing into
+    // Thinking (without phase: true) still transitions immediately despite < minShowMs.
+    const unquant0 = advanceAgentStatusLine(start, {
+      now: 0,
+      paused: false,
+      targets: [
+        {
+          id: "mira",
+          runKey: "r2",
+          content: prefill("Prefilling your context", "phase-9"),
+          activeActivityIds: ["phase-9"],
+        },
+      ],
+    });
+    const unquant1 = advanceAgentStatusLine(unquant0, {
+      now: 350,
+      paused: false,
+      targets: [
+        {
+          id: "mira",
+          runKey: "r2",
+          content: prefill("Prefilling your context (30%)", "phase-9"),
+          activeActivityIds: ["phase-9"],
+        },
+      ],
+    });
+    expect(
+      unquant1.current?.content.tone === "live" &&
+        unquant1.current.content.text,
+    ).toBe("Prefilling your context (30%)");
+    expect(unquant1.previous).toBeUndefined();
+    expect(unquant1.changedAt).toBe(unquant0.changedAt);
+
+    const toThinking = advanceAgentStatusLine(unquant1, {
+      now: 500,
+      paused: false,
+      targets: [
+        {
+          id: "mira",
+          runKey: "r2",
+          content: live("Thinking"),
+          activeActivityIds: [],
+        },
+      ],
+    });
+    expect(
+      toThinking.current?.content.tone === "live" &&
+        toThinking.current.content.text,
+    ).toBe("Thinking");
+    expect(
+      toThinking.previous?.content.tone === "live" &&
+        toThinking.previous.content.text,
+    ).toBe("Prefilling your context (30%)");
+  });
 });
 
 describe("useAgentStatusLine", () => {

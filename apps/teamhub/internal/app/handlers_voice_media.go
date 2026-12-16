@@ -68,11 +68,12 @@ func (a *App) createVoiceSession(c *gin.Context) {
 	}
 	roomID := c.Param("roomId")
 	var speechConfig json.RawMessage
+	var preload *voicemedia.SpeechDispatchConfig
 	if purpose == voicemedia.PurposeChatLive {
 		requestedEngine := ""
 		if request.LiveEngine != nil {
 			requestedEngine = string(*request.LiveEngine)
-			if requestedEngine != voicemedia.LiveEngineXAI && requestedEngine != voicemedia.LiveEngineCascaded {
+			if requestedEngine != voicemedia.LiveEngineXAI && requestedEngine != voicemedia.LiveEngineOpenAI && requestedEngine != voicemedia.LiveEngineCascaded {
 				a.writeError(c, http.StatusBadRequest, "INVALID_VOICE_LIVE_ENGINE", "Voice live engine is invalid")
 				return
 			}
@@ -99,8 +100,7 @@ func (a *App) createVoiceSession(c *gin.Context) {
 			}
 			speechConfig = encoded
 		} else {
-			// Live runs on xAI when requested or by default; the key is read now so a recent save counts.
-			// Local voice settings (explicit local or auto resolving to local) never stream microphone audio to Cloud xAI.
+			// A local source never streams microphone audio to either cloud provider.
 			if a.resolveRoomSpeech != nil || a.voice != nil {
 				sonioxKey, err := a.voiceKeys.Effective(c.Request.Context(), voicekey.Soniox)
 				if a.writeVoiceMediaError(c, "resolve Soniox key", err) {
@@ -116,12 +116,28 @@ func (a *App) createVoiceSession(c *gin.Context) {
 					return
 				}
 			}
-			key, err := a.voiceKeys.Effective(c.Request.Context(), voicekey.XAI)
+			// Legacy clients omit the engine. Keep xAI first, but never silently
+			// switch an explicit choice to another provider.
+			provider := voicekey.XAI
+			if requestedEngine == voicemedia.LiveEngineOpenAI {
+				provider = voicekey.OpenAI
+			}
+			key, err := a.voiceKeys.Effective(c.Request.Context(), provider)
+			if err == nil && key == "" && requestedEngine == "" {
+				provider = voicekey.OpenAI
+				key, err = a.voiceKeys.Effective(c.Request.Context(), provider)
+			}
 			if err == nil && key == "" {
 				err = voicemedia.ErrProviderUnavailable
 			}
 			if a.writeVoiceMediaError(c, "resolve voice provider key", err) {
 				return
+			}
+			if provider == voicekey.OpenAI {
+				speechConfig, err = json.Marshal(voicemedia.SpeechDispatchConfig{Provider: "cloud", LiveEngine: voicemedia.LiveEngineOpenAI})
+				if a.writeVoiceMediaError(c, "encode cloud live speech dispatch config", err) {
+					return
+				}
 			}
 		}
 	} else {
@@ -140,6 +156,9 @@ func (a *App) createVoiceSession(c *gin.Context) {
 			a.writeVoiceMediaError(c, "resolve voice speech provider", voicemedia.ErrProviderUnavailable)
 			return
 		}
+		if purpose == voicemedia.PurposeHardwareControl && client == voicemedia.ClientWeb && speech.PreloadLocalSpeech {
+			preload = speech.Dispatch
+		}
 		encoded, err := json.Marshal(a.buildVoiceSpeechDispatchPayload(c, purpose, accountID, *speech.Dispatch))
 		if a.writeVoiceMediaError(c, "encode voice speech dispatch config", err) {
 			return
@@ -153,6 +172,9 @@ func (a *App) createVoiceSession(c *gin.Context) {
 	})
 	if a.writeVoiceMediaError(c, "create VoiceSession", err) {
 		return
+	}
+	if preload != nil && c.Request.Context().Err() == nil {
+		a.preloadMeetingSpeech(*preload)
 	}
 	c.JSON(http.StatusCreated, voice.VoiceSessionModel(session))
 }

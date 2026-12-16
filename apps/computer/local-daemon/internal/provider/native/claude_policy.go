@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,15 @@ type ClaudeToolPolicy struct {
 	// ReadOnlySweep enforces deterministic code-level read-only restrictions
 	// for Look Around sweeps across both CLI flags and inline tool hooks.
 	ReadOnlySweep bool
+	// goos overrides runtime.GOOS in tests.
+	goos string
+}
+
+func (p *ClaudeToolPolicy) targetOS() string {
+	if p != nil && p.goos != "" {
+		return p.goos
+	}
+	return runtime.GOOS
 }
 
 // claudeBuiltinTools are the only tools --tools names. MCP tools are not
@@ -125,8 +135,13 @@ func (p *ClaudeToolPolicy) denyReason(tool string, input map[string]any, agentID
 	if (tool == "Agent" || tool == "Bash") && (input["run_in_background"] == true || input["background"] == true) {
 		return "background execution disabled"
 	}
-	if command, _ := input["command"].(string); tool == "Bash" && permission.ShellTextRewritten(command) {
-		return permission.ShellTextMessage
+	if command, _ := input["command"].(string); tool == "Bash" {
+		if permission.ShellTextRewritten(command) {
+			return permission.ShellTextMessage
+		}
+		if p.targetOS() == "windows" && permission.WindowsGitBashRootFind(command) {
+			return permission.WindowsGitBashRootFindMessage
+		}
 	}
 	if tool == "Skill" {
 		name, _ := input["skill"].(string)

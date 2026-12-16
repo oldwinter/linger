@@ -111,6 +111,7 @@ import {
   resolveLiveCenterTargetForTab,
 } from "./live-center-model";
 import { LiveCenterNetworkStrip } from "./live-center-network-strip";
+import { LiveCenterScheduleView } from "./live-center-panel-schedule";
 import {
   LiveCenterFilterChip,
   LiveCenterWorkItemRow,
@@ -1406,23 +1407,19 @@ export function LiveCenterPanel({
                 </Suspense>
               </div>
             ) : (
-              <div className="flex flex-col gap-4">
-                <LiveCenterAutomationsSection
-                  agentActorId={filter.agentActorId}
-                  nowMs={nowMs}
-                  onJumpToRoom={handleJumpToRoom}
-                  query={filter.query}
-                  rooms={rooms}
-                  tenantId={tenantId}
-                />
-                <LiveCenterUpNextSection
-                  agentActorId={filter.agentActorId}
-                  agentOptions={upNextAgentOptions}
-                  onPromoted={handleOpenItem}
-                  query={filter.query}
-                  tenantId={tenantId}
-                />
-              </div>
+              <LiveCenterScheduleView
+                agentActorId={filter.agentActorId}
+                agentOptions={upNextAgentOptions}
+                nowMs={nowMs}
+                onClearFilter={() => setFilter(DEFAULT_LIVE_CENTER_FILTER)}
+                onJumpToRoom={handleJumpToRoom}
+                onPromoted={handleOpenItem}
+                query={filter.query}
+                rooms={rooms}
+                routines={routinesQuery.data?.items}
+                routinesLoading={routinesQuery.isLoading && !routinesQuery.data}
+                tenantId={tenantId}
+              />
             )}
           </div>
         </div>

@@ -72,6 +72,30 @@ func snapshotDirEntries(t *testing.T, root string) []string {
 	return entries
 }
 
+func TestResolveFileKeepsDisplayLabelSeparateFromObsidianName(t *testing.T) {
+	ctx := context.Background()
+	root := createTestVault(t, true)
+	if err := os.WriteFile(filepath.Join(root, "Plan.md"), []byte("# Plan"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(ServiceOptions{StateDirectory: t.TempDir(), DisableWatcher: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	mounted, err := svc.Mount(ctx, MountRequest{RootPath: root, Label: cjkKnowledgeBase})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := svc.ResolveFile(ctx, mounted.VaultID, "Plan.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if file.Label != cjkKnowledgeBase || file.VaultName != "SecondBrain" || !file.IsObsidianVault {
+		t.Fatalf("unexpected resolved file metadata: %+v", file)
+	}
+}
+
 func TestVaultCJKAndEnglishSearchFrontmatterWikilinks(t *testing.T) {
 	ctx := context.Background()
 	vaultDir := createTestVault(t, true)

@@ -147,6 +147,7 @@ LIMIT sqlc.arg(list_limit)::int;
 -- name: UpdateRoomReminder :one
 UPDATE room_reminders
 SET name=sqlc.arg(name),
+    event_upgrade_rollback_cadence=CASE WHEN sqlc.arg(cadence_changed)::boolean THEN NULL ELSE event_upgrade_rollback_cadence END,
     instruction=sqlc.arg(instruction),
     mention_actor_id=sqlc.narg(mention_actor_id),
     cadence_kind=sqlc.arg(cadence_kind),
@@ -1730,7 +1731,7 @@ RETURNING *;
 
 -- name: ApplyRoomReminderEventUpgrade :one
 UPDATE room_reminders
-SET cadence_kind = 'once_wait',
+SET cadence_kind = 'event_listener',
     hour = NULL,
     minute = NULL,
     weekdays = NULL,
@@ -1739,16 +1740,16 @@ SET cadence_kind = 'once_wait',
     rrule = NULL,
     rrule_dtstart = NULL,
     rrule_fire_count = 0,
-    run_at = sqlc.arg(run_at)::timestamptz,
-    wait_event_source = sqlc.arg(wait_event_source)::text,
-    wait_event_key = sqlc.arg(wait_event_key)::text,
-    wait_event_kinds = sqlc.narg(wait_event_kinds)::text[],
-    event_rules = NULL,
+    run_at = NULL,
+    precheck_command = NULL,
+    wait_event_source = NULL,
+    wait_event_key = NULL,
+    wait_event_kinds = NULL,
+    event_rules = sqlc.arg(event_rules)::jsonb,
     event_owner_actor_id = sqlc.arg(event_owner_actor_id)::text,
-    next_run_at = sqlc.arg(next_run_at)::timestamptz,
+    next_run_at = NULL,
     event_upgrade_rollback_cadence = sqlc.arg(rollback_cadence)::jsonb,
     event_upgrade_dismissed_at = NULL,
-    enabled = true,
     revision = revision + 1,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text
@@ -1773,8 +1774,8 @@ SET cadence_kind = sqlc.arg(cadence_kind)::text,
     event_rules = NULL,
     event_owner_actor_id = NULL,
     next_run_at = sqlc.narg(next_run_at),
+    precheck_command = sqlc.narg(precheck_command),
     event_upgrade_rollback_cadence = NULL,
-    enabled = true,
     revision = revision + 1,
     updated_at = clock_timestamp()
 WHERE id = sqlc.arg(id)::text

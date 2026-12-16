@@ -2260,6 +2260,9 @@ func TestTestByokSkipsExtraBilledSchemaProbeOnPublicOpenAIChat(t *testing.T) {
 				chatCalls.Add(1)
 				var body map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&body)
+				if _, hasBudget := body["reasoning_budget_tokens"]; hasBudget {
+					t.Error("public requests must not include a private reasoning budget")
+				}
 				if _, hasSchema := body["response_format"]; hasSchema {
 					schemaProbeCalls.Add(1)
 					sse := "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true}\"}}]}\n\ndata: [DONE]\n\n"
@@ -2349,7 +2352,7 @@ func TestModelSourceHotPathFileCacheHitAndInvalidation(t *testing.T) {
 		t.Fatalf("warm EnsureGatewayForModel: %v", err)
 	}
 	if ms.ManagedPiDirFor(runtimeModel) != piDir ||
-		!ms.SupportsByokReasoningEffortControl(runtimeModel) ||
+		!ms.SupportsByokReasoningEffortControl(runtimeModel, false) ||
 		!ms.SupportsByokNativeJSONSchema(runtimeModel, true) ||
 		ms.GatewayMode("pi") != "byok" {
 		t.Fatal("warm hot-path checks returned unexpected results")
@@ -2373,7 +2376,7 @@ func TestModelSourceHotPathFileCacheHitAndInvalidation(t *testing.T) {
 				if gotDir := ms.ManagedPiDirFor(runtimeModel); gotDir != piDir {
 					t.Errorf("ManagedPiDirFor = %q, want %q", gotDir, piDir)
 				}
-				if !ms.SupportsByokReasoningEffortControl(runtimeModel) {
+				if !ms.SupportsByokReasoningEffortControl(runtimeModel, false) {
 					t.Error("SupportsByokReasoningEffortControl = false, want true")
 				}
 				if !ms.SupportsByokNativeJSONSchema(runtimeModel, true) {

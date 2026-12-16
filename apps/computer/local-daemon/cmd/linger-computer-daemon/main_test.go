@@ -192,6 +192,41 @@ func TestPausedRunnerResultUsesLifecycleState(t *testing.T) {
 	}
 }
 
+func TestDesktopProxyIsScopedToRuntimeChildren(t *testing.T) {
+	const relay = "http://linger:test@127.0.0.1:1234"
+	t.Setenv("LINGER_RUNTIME_HTTPS_PROXY", relay)
+	t.Setenv("LINGER_RUNTIME_HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("HTTP_PROXY", "http://explicit.example:8080")
+	t.Setenv("NO_PROXY", "localhost,private.example")
+	base := runtimeProviderEnvironment(computerconfig.ProcessEnvironment(), "", "")
+	state := t.TempDir()
+	for range 2 {
+		child := agentRuntimeEnvironment(base, state)
+		if child["HTTPS_PROXY"] != relay || child["HTTP_PROXY"] != "http://explicit.example:8080" || child["NO_PROXY"] != "localhost,private.example" {
+			t.Fatal("runtime did not receive the relay and user overrides")
+		}
+		if child["LINGER_RUNTIME_HTTPS_PROXY"] != "" {
+			t.Fatal("runtime received a private Desktop variable")
+		}
+	}
+	host := localmodels.OverlayEnvironment(base, state)
+	if base["HTTPS_PROXY"] != "" || host["HTTPS_PROXY"] != "" || host["LINGER_RUNTIME_HTTPS_PROXY"] != "" {
+		t.Fatal("runtime relay leaked to detached jobs or managed services")
+	}
+}
+
+func TestRuntimeProxyReplacesEmptyLowercaseAliases(t *testing.T) {
+	const relay = "http://linger:test@127.0.0.1:1234"
+	t.Setenv("LINGER_RUNTIME_HTTPS_PROXY", relay)
+	t.Setenv("LINGER_RUNTIME_HTTP_PROXY", relay)
+	base := map[string]string{"https_proxy": "", "http_proxy": ""}
+	child := agentRuntimeEnvironment(base, "")
+	if !maps.Equal(child, map[string]string{"HTTPS_PROXY": relay, "HTTP_PROXY": relay}) {
+		t.Fatal("empty lowercase proxy variables can shadow the runtime relay")
+	}
+}
+
 func TestRuntimeProviderEnvironmentUsesConfiguredCodexAuthHome(t *testing.T) {
 	authHome := filepath.Join(t.TempDir(), ".codex")
 	got := runtimeProviderEnvironment(map[string]string{
@@ -495,6 +530,20 @@ func TestByokRuntimeCatalogsStartTheEnteredModelWithoutReasoning(t *testing.T) {
 		t.Fatalf("a model without efforts gained one: %+v", got)
 	}
 }
+
+func TestByokRuntimeCatalogsRespectExplicitEfforts(t *testing.T) {
+	creds := &localmodels.ByokCredentials{ModelID: "demo", SupportedEfforts: []string{"high", "low"}}
+	model := provider.RuntimeModel{ID: "localmodels-byok/demo", AllowedReasoningEffort: []string{"low", "high"}}
+	diagnostics := []provider.RuntimeDiagnostic{{Type: "pi", Models: []provider.RuntimeModel{model}}}
+	for _, mode := range []string{"byok", "local", "subscription"} {
+		source := &localmodels.OverlayState{Mode: mode, RuntimeModel: model.ID, ModelLabel: "demo"}
+		got := byokRuntimeCatalogs(diagnostics, source, creds)[0].Models[0]
+		if got.DefaultReasoningEffort != "low" || !slices.Equal(got.AllowedReasoningEffort, model.AllowedReasoningEffort) {
+			t.Errorf("%s efforts %v default %q", mode, got.AllowedReasoningEffort, got.DefaultReasoningEffort)
+		}
+	}
+}
+
 func TestByokRuntimeCatalogsRepeatedShapingPreservesRouteAndDoesNotMutate(t *testing.T) {
 	input := []provider.RuntimeDiagnostic{
 		{

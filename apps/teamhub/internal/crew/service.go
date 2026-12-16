@@ -7,12 +7,12 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -21,12 +21,24 @@ import (
 // Service orchestrates private Another Me crew diagnosis, dry-run simulation,
 // human-confirmed apply/undo, proactive checks, runtime routing, and review comparisons.
 type Service struct {
-	pool        *pgxpool.Pool
-	workItems   *workitem.Service
-	diagnoser   Diagnoser
-	logger      *slog.Logger
-	now         func() time.Time
-	customClock bool
+	pool            *pgxpool.Pool
+	workItems       *workitem.Service
+	diagnoser       Diagnoser
+	logger          *slog.Logger
+	now             func() time.Time
+	customClock     bool
+	lifecycleMu     sync.Mutex
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
+	jobsMu          sync.Mutex
+	closed          bool
+	diagnosisJobs   map[diagnosisOwnerKey]*diagnosisJobRecord
+	jobsWG          sync.WaitGroup
+	jobRetentionTTL time.Duration
+	jobHardTimeout  time.Duration
+	maxActiveJobs   int
+	pruneTimer      *time.Timer
+	detachSyncJobs  bool
 }
 
 // New builds a Crew Service backed by PostgreSQL, Work Items, and a Diagnoser.
@@ -34,13 +46,118 @@ func New(pool *pgxpool.Pool, workItems *workitem.Service, diagnoser Diagnoser, l
 	if logger == nil {
 		logger = slog.Default()
 	}
+	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 	return &Service{
-		pool:      pool,
-		workItems: workItems,
-		diagnoser: diagnoser,
-		logger:    logger,
-		now:       time.Now,
+		pool:            pool,
+		workItems:       workItems,
+		diagnoser:       diagnoser,
+		logger:          logger,
+		now:             time.Now,
+		lifecycleCtx:    lifecycleCtx,
+		lifecycleCancel: lifecycleCancel,
+		diagnosisJobs:   make(map[diagnosisOwnerKey]*diagnosisJobRecord),
+		jobRetentionTTL: defaultDiagnosisJobRetentionTTL,
+		jobHardTimeout:  defaultDiagnosisJobHardTimeout,
+		maxActiveJobs:   defaultMaxActiveDiagnosisJobs,
 	}
+}
+
+// SetParentContext binds background diagnosis jobs to the host server's shutdown context.
+func (s *Service) SetParentContext(parent context.Context) {
+	if s == nil || parent == nil {
+		return
+	}
+	s.lifecycleMu.Lock()
+	oldCancel := s.lifecycleCancel
+	s.lifecycleCtx, s.lifecycleCancel = context.WithCancel(parent)
+	s.lifecycleMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+}
+
+// EnableDetachedSyncDiagnosis decouples synchronous DiagnoseForOwner calls from
+// individual HTTP disconnects so closing a dialog never wastes in-flight model work.
+func (s *Service) EnableDetachedSyncDiagnosis() {
+	if s != nil {
+		s.detachSyncJobs = true
+	}
+}
+
+// SetDiagnosisJobTTL overrides how long terminal diagnosis job snapshots stay readable in memory.
+func (s *Service) SetDiagnosisJobTTL(ttl time.Duration) {
+	if s != nil && ttl > 0 {
+		s.jobsMu.Lock()
+		s.jobRetentionTTL = ttl
+		s.jobsMu.Unlock()
+	}
+}
+
+// SetDiagnosisJobTimeout overrides the hard execution timeout for tracked diagnosis jobs.
+func (s *Service) SetDiagnosisJobTimeout(timeout time.Duration) {
+	if s != nil && timeout > 0 {
+		s.jobsMu.Lock()
+		s.jobHardTimeout = timeout
+		s.jobsMu.Unlock()
+	}
+}
+
+// SetMaxActiveDiagnosisJobs overrides the maximum number of concurrent running diagnosis jobs.
+func (s *Service) SetMaxActiveDiagnosisJobs(limit int) {
+	if s != nil && limit > 0 {
+		s.jobsMu.Lock()
+		s.maxActiveJobs = limit
+		s.jobsMu.Unlock()
+	}
+}
+
+func (s *Service) baseLifecycleContext() context.Context {
+	if s == nil {
+		return context.Background()
+	}
+	s.lifecycleMu.Lock()
+	ctx := s.lifecycleCtx
+	s.lifecycleMu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// Close cancels any in-flight background crew diagnosis jobs and waits for them to exit.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.jobsMu.Lock()
+	if s.closed {
+		s.jobsMu.Unlock()
+		s.jobsWG.Wait()
+		return
+	}
+	s.closed = true
+	if s.pruneTimer != nil {
+		s.pruneTimer.Stop()
+		s.pruneTimer = nil
+	}
+	var cancels []context.CancelFunc
+	for _, rec := range s.diagnosisJobs {
+		if rec != nil && rec.job.Status == httpapi.CrewDiagnosisJobStatusRunning && rec.cancel != nil {
+			cancels = append(cancels, rec.cancel)
+		}
+	}
+	s.jobsMu.Unlock()
+
+	s.lifecycleMu.Lock()
+	cancel := s.lifecycleCancel
+	s.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	for _, cancelFn := range cancels {
+		cancelFn()
+	}
+	s.jobsWG.Wait()
 }
 
 // SetClock overrides the service clock for deterministic testing.
@@ -82,6 +199,11 @@ func (s *Service) GetOverviewForOwner(ctx context.Context, tenantID, ownerActorI
 	}); err != nil {
 		return httpapi.CrewOverview{}, err
 	}
+	// Snapshot the in-memory diagnosis job BEFORE reading PostgreSQL suggestions so a
+	// job that commits mid-request can never appear as completed(S2) alongside an older
+	// active_suggestion(S1) read earlier.
+	diagnosisJob := s.currentDiagnosisJob(tenantID, ownerActorID)
+
 	ownerState, err := getOwnerState(ctx, queries, tenantID, ownerActorID)
 	if err != nil {
 		return httpapi.CrewOverview{}, err
@@ -153,25 +275,56 @@ func (s *Service) GetOverviewForOwner(ctx context.Context, tenantID, ownerActorI
 	}
 
 	now := s.clockNow()
-	sugRows, err := queries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID,
-	})
+	loadSuggestions := func(stateVersion int64) (*httpapi.CrewSuggestion, []httpapi.CrewSuggestion, error) {
+		sugRows, listErr := queries.ListCrewSuggestionsByOwner(ctx, store.ListCrewSuggestionsByOwnerParams{
+			TenantID: tenantID, OwnerActorID: ownerActorID,
+		})
+		if listErr != nil {
+			return nil, nil, listErr
+		}
+		var active *httpapi.CrewSuggestion
+		recent := make([]httpapi.CrewSuggestion, 0, len(sugRows))
+		for _, row := range sugRows {
+			sug, decErr := decodeSuggestionRow(row, stateVersion, helperMap, now)
+			if decErr != nil {
+				continue
+			}
+			markSuggestionStaleFromScenarios(&sug, groups, scenarios, helperMap)
+			if active == nil && sug.Status == httpapi.CrewSuggestionStatusProposed {
+				cp := sug
+				active = &cp
+			}
+			recent = append(recent, sug)
+		}
+		return active, recent, nil
+	}
+	activeSuggestion, recentSuggestions, err := loadSuggestions(ownerState.StateVersion)
 	if err != nil {
 		return httpapi.CrewOverview{}, err
 	}
-	var activeSuggestion *httpapi.CrewSuggestion
-	recentSuggestions := make([]httpapi.CrewSuggestion, 0, len(sugRows))
-	for _, row := range sugRows {
-		sug, decErr := decodeSuggestionRow(row, ownerState.StateVersion, helperMap, now)
-		if decErr != nil {
-			continue
+	if diagnosisJob != nil &&
+		diagnosisJob.Status == httpapi.CrewDiagnosisJobStatusCompleted &&
+		diagnosisJob.SuggestionId != nil &&
+		*diagnosisJob.SuggestionId != "" {
+		targetID := *diagnosisJob.SuggestionId
+		found := activeSuggestion != nil && activeSuggestion.Id == targetID
+		if !found {
+			for _, sug := range recentSuggestions {
+				if sug.Id == targetID {
+					found = true
+					break
+				}
+			}
 		}
-		markSuggestionStaleFromScenarios(&sug, groups, scenarios, helperMap)
-		if activeSuggestion == nil && sug.Status == httpapi.CrewSuggestionStatusProposed {
-			cp := sug
-			activeSuggestion = &cp
+		if !found {
+			if freshOwner, stateErr := getOwnerState(ctx, queries, tenantID, ownerActorID); stateErr == nil {
+				ownerState = freshOwner
+			}
+			if freshActive, freshRecent, reloadErr := loadSuggestions(ownerState.StateVersion); reloadErr == nil {
+				activeSuggestion = freshActive
+				recentSuggestions = freshRecent
+			}
 		}
-		recentSuggestions = append(recentSuggestions, sug)
 	}
 
 	revRows, err := queries.ListCrewRevisionsByOwner(ctx, store.ListCrewRevisionsByOwnerParams{
@@ -214,6 +367,7 @@ func (s *Service) GetOverviewForOwner(ctx context.Context, tenantID, ownerActorI
 		RecentSuggestions: recentSuggestions,
 		RecentRevisions:   recentRevisions,
 		AnotherMeRoomId:   anotherMeRoomID,
+		DiagnosisJob:      diagnosisJob,
 	}, nil
 }
 
@@ -225,149 +379,17 @@ func (s *Service) DiagnoseForOwner(
 	origin httpapi.CrewSuggestionOrigin,
 	req httpapi.CrewDiagnoseRequest,
 ) (httpapi.CrewDiagnoseResponse, error) {
-	lens := httpapi.CrewTemplateLensAuto
-	if req.TemplateLens != nil {
-		if !validTemplateLens(*req.TemplateLens) {
-			return httpapi.CrewDiagnoseResponse{}, ErrInvalid
-		}
-		lens = *req.TemplateLens
-	}
-	windowDays := DefaultWindowDays
-	if req.WindowDays != nil {
-		if *req.WindowDays < MinWindowDays || *req.WindowDays > MaxWindowDays {
-			return httpapi.CrewDiagnoseResponse{}, ErrInvalid
-		}
-		windowDays = *req.WindowDays
-	}
-	focusAreas, err := normalizeFocusAreas(req.FocusAreas)
+	parsed, err := parseDiagnoseRequest(req)
 	if err != nil {
 		return httpapi.CrewDiagnoseResponse{}, err
-	}
-	focusPrompt := ""
-	if req.FocusPrompt != nil {
-		if hasDisallowedControlOrInvalidUTF8(*req.FocusPrompt, true) {
-			return httpapi.CrewDiagnoseResponse{}, ErrInvalid
-		}
-		focusPrompt = strings.TrimSpace(*req.FocusPrompt)
-		if len([]rune(focusPrompt)) > 400 {
-			return httpapi.CrewDiagnoseResponse{}, ErrInvalid
-		}
 	}
 	if s.diagnoser == nil {
 		return httpapi.CrewDiagnoseResponse{}, ErrModelUnconfigured
 	}
-
-	queries := store.New(s.pool)
-	if err := queries.EnsureCrewOwnerState(ctx, store.EnsureCrewOwnerStateParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID,
-	}); err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
+	if s.detachSyncJobs {
+		return s.waitForDetachedDiagnosisJob(ctx, tenantID, ownerActorID, origin, parsed)
 	}
-	// Atomically allocate a restore-safe monotonic per-owner sequence token AND snapshot
-	// base state_version, pre-existing legacy (non-diagnosis_owner_seq) manual suggestions,
-	// current crew state, and evidence inside one short transaction committed BEFORE
-	// invoking the model. Holding the crew_owner_states row lock across token allocation
-	// and baseline capture closes any race gap while keeping inference outside DB locks.
-	startTx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-	defer func() { _ = startTx.Rollback(ctx) }()
-	startQueries := store.New(startTx)
-	tokenRow, err := startQueries.AllocateCrewDiagnosisToken(ctx, store.AllocateCrewDiagnosisTokenParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID,
-	})
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-	ownerState := ownerStateFromAllocatedToken(tokenRow)
-	baselineLegacyRows, err := startQueries.ListLegacyManualSuggestionIDs(ctx, store.ListLegacyManualSuggestionIDsParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID, BaseCrewVersion: ownerState.StateVersion,
-	})
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-	baselineLegacy := make(map[string]struct{}, len(baselineLegacyRows))
-	for _, id := range baselineLegacyRows {
-		baselineLegacy[id] = struct{}{}
-	}
-	groups, scenarios, err := loadCrewState(ctx, startQueries, tenantID, ownerActorID)
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-	now := s.snapshotNow(tokenRow.DbNow)
-	evidence, err := ExtractEvidence(ctx, startQueries, tenantID, ownerActorID, windowDays, now)
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-	if err := startTx.Commit(ctx); err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-
-	diagInput := DiagnosisInput{
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
-		TemplateLens: lens,
-		FocusAreas:   focusAreas,
-		FocusPrompt:  focusPrompt,
-		StateVersion: ownerState.StateVersion,
-		Groups:       groups,
-		Scenarios:    scenarios,
-		Preferences:  projectPreferences(ownerState),
-		Evidence:     evidence,
-	}
-	draft, err := s.diagnoser.Diagnose(ctx, diagInput)
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-
-	// Re-validate even for custom test Diagnosers so safety invariants cannot be bypassed.
-	if err := validateDiagnosisDraft(&draft, diagInput); err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-
-	now = s.clockNow()
-	sugID := idgen.New("csug")
-	expiresAt := now.Add(DefaultSuggestionTTLHours * time.Hour)
-	payloadJSON, err := encodeSuggestionPayload(draft, evidence.Items, tokenRow.Token)
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-
-	sugRow, liveAllHelpers, err := s.persistValidatedSuggestionTx(ctx, store.InsertCrewSuggestionParams{
-		ID:                  sugID,
-		TenantID:            tenantID,
-		OwnerActorID:        ownerActorID,
-		Origin:              string(origin),
-		Status:              string(httpapi.CrewSuggestionStatusProposed),
-		Verdict:             string(draft.Verdict),
-		TemplateLens:        string(lens),
-		RecommendedTemplate: string(draft.RecommendedTemplate),
-		FocusAreas:          focusAreaStrings(focusAreas),
-		MatterKey:           draft.MatterKey,
-		EvidenceFingerprint: evidence.EvidenceFingerprint,
-		BaseCrewVersion:     ownerState.StateVersion,
-		ModelUsed:           draft.ModelUsed,
-		PayloadJson:         payloadJSON,
-		ExpiresAt:           pgtype.Timestamptz{Time: expiresAt, Valid: true},
-	}, ownerState.StateVersion, tokenRow.Token, baselineLegacy, focusAreas, draft)
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-
-	model, err := decodeSuggestionRow(sugRow, ownerState.StateVersion, liveAllHelpers, now)
-	if err != nil {
-		return httpapi.CrewDiagnoseResponse{}, err
-	}
-	resp := httpapi.CrewDiagnoseResponse{
-		Suggestion:       model,
-		CrewStateVersion: ownerState.StateVersion,
-	}
-	if draft.ModelUsed != "" {
-		m := draft.ModelUsed
-		resp.ModelUsed = &m
-	}
-	return resp, nil
+	return s.executeDiagnosisPipeline(ctx, tenantID, ownerActorID, origin, parsed, nil)
 }
 
 // revalidateDraftOperationsInTx reloads the latest helpers and crew state inside an owner-locked
@@ -451,6 +473,8 @@ func (s *Service) persistValidatedSuggestionTx(
 	baselineLegacy map[string]struct{},
 	focusAreas []httpapi.CrewLifeWheelArea,
 	draft DiagnosisDraft,
+	beforeCommit func() error,
+	onCommitResult func(committed bool, sugID string),
 ) (store.CrewSuggestion, map[string]HelperRecord, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -505,6 +529,22 @@ func (s *Service) persistValidatedSuggestionTx(
 	sugRow, err := insertAndSupersedeSuggestionInTx(ctx, txQueries, params)
 	if err != nil {
 		return store.CrewSuggestion{}, nil, err
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			return store.CrewSuggestion{}, nil, err
+		}
+		committed := false
+		defer func() {
+			if onCommitResult != nil {
+				onCommitResult(committed, sugRow.ID)
+			}
+		}()
+		if err := tx.Commit(ctx); err != nil {
+			return store.CrewSuggestion{}, nil, err
+		}
+		committed = true
+		return sugRow, liveAllHelpers, nil
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return store.CrewSuggestion{}, nil, err

@@ -120,6 +120,9 @@ func (op *operation) browserScreenshot(ctx context.Context) *permission.Screensh
 		return nil
 	}
 	defer releaseCalls()
+	if op.pages.returnedID != "" {
+		return nil
+	}
 	ctx, release, err := op.manager.holdLane(ctx, browserLane(op.spec.AgentID))
 	if err != nil {
 		return nil
@@ -396,6 +399,11 @@ func quotedPrefix(text string) (string, bool) {
 // browserPages remembers the current page and the elements of the snapshots
 // the Agent has seen, by reference.
 type browserPages struct {
+	// Under holdBrowserCalls, keep the Agent's last observed target and the
+	// target it must re-observe when the Human returns control.
+	targetID                   string
+	returnedID, returnedOrigin string
+
 	mu    sync.Mutex
 	url   string
 	title string
@@ -435,20 +443,39 @@ func isPageStateBrowserTool(name string) bool {
 	}
 }
 
-// extractStructuredPageSection returns ONLY the body of the last unfenced
-// `### Page` markdown section emitted by Playwright MCP, stopping at the next
-// unfenced `### ` heading. Lines inside fenced code blocks (such as YAML
-// snapshots or Playwright code blocks) are ignored so untrusted page content
-// cannot spoof `- Page URL: ...` headers.
+// Treat all text blocks as one response. A second Page header in a
+// separate block is as ambiguous as one in the same block.
+func browserResultText(result json.RawMessage) string {
+	var reply struct {
+		IsError bool `json:"isError"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(result, &reply) != nil || reply.IsError {
+		return ""
+	}
+	var blocks []string
+	for _, item := range reply.Content {
+		if item.Type == "text" {
+			blocks = append(blocks, item.Text)
+		}
+	}
+	return strings.Join(blocks, "\n")
+}
+
+// Only one unfenced, top-level Page section can describe the current page.
+// Modal text and snapshots may include untrusted Markdown.
 func extractStructuredPageSection(text string) string {
 	if text == "" {
 		return ""
 	}
 	inFence := false
-	collecting := false
+	collecting, seenPage := false, false
 	var section []string
 	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
+		trimmed := strings.TrimRight(line, " \t\r")
 		if strings.HasPrefix(trimmed, "```") {
 			inFence = !inFence
 			collecting = false
@@ -458,7 +485,10 @@ func extractStructuredPageSection(text string) string {
 			continue
 		}
 		if trimmed == "### Page" {
-			// Playwright appends its own metadata after untrusted output.
+			if seenPage {
+				return ""
+			}
+			seenPage = true
 			section = section[:0]
 			collecting = true
 			continue
@@ -473,7 +503,11 @@ func extractStructuredPageSection(text string) string {
 	if len(section) == 0 {
 		return ""
 	}
-	return strings.Join(section, "\n")
+	body := strings.Join(section, "\n")
+	if len(pageURL.FindAllStringIndex(body, 2)) > 1 {
+		return ""
+	}
+	return body
 }
 
 // observeTool records page state only from Playwright tools that emit
@@ -487,46 +521,32 @@ func (p *browserPages) observeTool(name string, result json.RawMessage) {
 
 // observe records the page state and elements of one Playwright result.
 func (p *browserPages) observe(result json.RawMessage) {
-	var reply struct {
-		IsError bool `json:"isError"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if json.Unmarshal(result, &reply) != nil || reply.IsError {
+	text := browserResultText(result)
+	pageSection := extractStructuredPageSection(text)
+	if pageSection == "" && !strings.Contains(text, "### Snapshot") {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, item := range reply.Content {
-		if item.Type != "text" {
-			continue
-		}
-		pageSection := extractStructuredPageSection(item.Text)
-		if pageSection != "" {
-			if match := pageURL.FindStringSubmatch(pageSection); match != nil {
-				if address := strings.TrimSpace(match[1]); address != p.url {
-					p.url, p.links = address, nil
-				}
-				p.title = ""
+	if pageSection != "" {
+		if match := pageURL.FindStringSubmatch(pageSection); match != nil {
+			if address := strings.TrimSpace(match[1]); address != p.url {
+				p.url, p.links = address, nil
 			}
-			if match := pageTitle.FindStringSubmatch(pageSection); match != nil {
-				p.title = strings.TrimSpace(match[1])
-			}
+			p.title = ""
 		}
-		if pageSection == "" && !strings.Contains(item.Text, "### Snapshot") {
-			continue
+		if match := pageTitle.FindStringSubmatch(pageSection); match != nil {
+			p.title = strings.TrimSpace(match[1])
 		}
-		matches := pageRef.FindAllStringSubmatch(item.Text, -1)
-		if p.refs == nil || len(p.refs)+len(matches) > maxPageRefs {
-			p.refs = map[string]string{}
-		}
-		for _, match := range matches {
-			p.refs[match[2]] = match[1]
-		}
-		p.observeLinks(item.Text)
 	}
+	matches := pageRef.FindAllStringSubmatch(text, -1)
+	if p.refs == nil || len(p.refs)+len(matches) > maxPageRefs {
+		p.refs = map[string]string{}
+	}
+	for _, match := range matches {
+		p.refs[match[2]] = match[1]
+	}
+	p.observeLinks(text)
 }
 
 // observeLinks records the links of a snapshot of the current page. A

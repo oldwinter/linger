@@ -325,7 +325,7 @@ var actionPolicyTable = map[string]ActionPolicy{
 		TaskContextAllowed:      true,
 		ExternalNonOwnerAllowed: false,
 		GeneralAgentAllowed:     true,
-		Stage1SensitiveWrite:    false,
+		Stage1SensitiveWrite:    true,
 	},
 
 	// Agent registry and Bot packages (pre-Wave-0 legacy).

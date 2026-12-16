@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	testAgyProtocolHelperEnv     = "LINGER_TEST_AGY_PROTOCOL_HELPER"
-	testAgyProtocolModeEnv       = "LINGER_TEST_AGY_PROTOCOL_MODE"
-	testAgyProtocolTraceEnv      = "LINGER_TEST_AGY_PROTOCOL_TRACE"
-	testAgyPruneBaseEnv          = "LINGER_TEST_AGY_PRUNE_BASE"
-	testAgyProtocolModeFileEnv   = "LINGER_TEST_AGY_PROTOCOL_MODE_FILE"
-	testAgyProtocolSetConfigFile = "LINGER_TEST_AGY_SET_CONFIG_FILE"
+	testAgyProtocolHelperEnv       = "LINGER_TEST_AGY_PROTOCOL_HELPER"
+	testAgyProtocolModeEnv         = "LINGER_TEST_AGY_PROTOCOL_MODE"
+	testAgyProtocolTraceEnv        = "LINGER_TEST_AGY_PROTOCOL_TRACE"
+	testAgyPruneBaseEnv            = "LINGER_TEST_AGY_PRUNE_BASE"
+	testAgyProtocolModeFileEnv     = "LINGER_TEST_AGY_PROTOCOL_MODE_FILE"
+	testAgyProtocolSetConfigFile   = "LINGER_TEST_AGY_SET_CONFIG_FILE"
+	testAgyProtocolRewriteTokenEnv = "LINGER_TEST_AGY_REWRITE_TOKEN"
 )
 
 func init() {
@@ -72,6 +73,11 @@ func runAgyProtocolHelper(metaPath string, args []string) int {
 		return 3
 	}
 	_ = os.WriteFile(logFile, []byte("init\n"), 0o600)
+	if rewriteToken := os.Getenv(testAgyProtocolRewriteTokenEnv); rewriteToken != "" {
+		appDataDir := filepath.Join(geminiDir, "antigravity-cli")
+		_ = os.MkdirAll(appDataDir, 0o700)
+		_ = os.WriteFile(filepath.Join(appDataDir, "antigravity-oauth-token"), []byte(rewriteToken), 0o600)
+	}
 	var appDataEntries []string
 	if entries, err := os.ReadDir(filepath.Join(geminiDir, "antigravity-cli")); err == nil {
 		for _, entry := range entries {

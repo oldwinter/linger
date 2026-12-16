@@ -208,7 +208,7 @@ describe("repository architecture and parity invariants", () => {
     ).toHaveLength(1);
   });
 
-  it("keeps IsolatedAntiBotBrowserBundleID identical in Daemon and TeamHub", () => {
+  it("retains legacy IsolatedAntiBotBrowserBundleID in TeamHub for older Daemons", () => {
     const daemonText = readFileSync(
       path.join(
         repository,
@@ -224,8 +224,10 @@ describe("repository architecture and parity invariants", () => {
       /IsolatedAntiBotBrowserBundleID\s*=\s*"([^"]+)"/.exec(text)?.[1];
     const daemonId = extract(daemonText);
     const teamHubId = extract(teamHubText);
-    expect(daemonId).toBeTruthy();
-    expect(daemonId).toBe(teamHubId);
+    expect(teamHubId).toBe("com.heylinger.isolated-antibot-browser");
+    if (daemonId !== undefined) {
+      expect(daemonId).toBe(teamHubId);
+    }
   });
 
   it("keeps TypeScript isLocalModelId in sync with Go ValidModelID regex", () => {
