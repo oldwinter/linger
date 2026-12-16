@@ -91,6 +91,20 @@ func (s *Service) isTargetStillEligibleLocked(
 	if ap.killScope != KillScopeTree {
 		return false
 	}
+	liveEnvOp := envVal(ap.raw, verifyproc.EnvOperationID)
+	if liveEnvOp != "" && ap.operationID != "" && liveEnvOp != ap.operationID {
+		return false
+	}
+	if ap.raw.EnvReadFailed {
+		switch ap.ownershipSource {
+		case verifyproc.OwnershipDaemonDescendant:
+			return false
+		case verifyproc.OwnershipManagedEnv:
+			if liveEnvOp == "" {
+				return false
+			}
+		}
+	}
 
 	// Re-check foreign daemon liveness and missing-ownerPID safety before signaling.
 	ownerInst := envVal(ap.raw, verifyproc.EnvDaemonInstance)
@@ -248,6 +262,10 @@ func (s *Service) matchesLiveTrackedRegistry(
 	if len(tracked) == 0 || p.StartToken == "" {
 		return false, false
 	}
+	liveEnvOp := envVal(p, verifyproc.EnvOperationID)
+	if liveEnvOp != "" && checkOpProtected != nil && checkOpProtected(liveEnvOp) {
+		return true, false
+	}
 	for _, entry := range tracked {
 		if entry.PID != p.PID || entry.StartToken != p.StartToken {
 			continue
@@ -259,6 +277,9 @@ func (s *Service) matchesLiveTrackedRegistry(
 			if entry.DaemonPID != s.deps.DaemonPID && s.isForeignDaemonAlive(entry.DaemonPID, byPID) {
 				return true, false
 			}
+			if liveEnvOp != "" && entry.OperationID != "" && liveEnvOp != entry.OperationID {
+				continue
+			}
 			matched = true
 			continue
 		}
@@ -267,6 +288,9 @@ func (s *Service) matchesLiveTrackedRegistry(
 		}
 		if checkOpProtected != nil && checkOpProtected(entry.OperationID) {
 			return true, false
+		}
+		if liveEnvOp != "" && entry.OperationID != "" && liveEnvOp != entry.OperationID {
+			continue
 		}
 		matched = true
 	}
@@ -417,28 +441,50 @@ func (s *Service) isPreparedTargetAllowedLocked(
 		}
 	}
 
+	liveEnvOp := envVal(liveProc, verifyproc.EnvOperationID)
+	if liveEnvOp != "" && ap.operationID != "" && liveEnvOp != ap.operationID {
+		return false
+	}
+
 	// Re-verify live env, lineage registry, & ancestor ownership so post-exec
 	// or cross-operation ownership changes immediately abort SIGTERM/SIGKILL.
 	selfProtected, selfManagedOK := s.isLiveManagedOwnedAndProtected(liveProc, liveByPID)
 	if selfProtected {
 		return false
 	}
+	if liveProc.EnvReadFailed && (liveEnvOp == "" || (ap.operationID != "" && liveEnvOp != ap.operationID)) {
+		selfManagedOK = false
+	}
 	regProtected, regMatched := s.matchesLiveTrackedRegistry(liveProc, liveByPID, trackedEntries, checkOpProtected)
 	if regProtected {
 		return false
 	}
 	ancestorKillable := false
+	ancestorChainBlocked := false
 	for _, anc := range liveAncInfos {
 		ancProt, ancManagedOK := s.isLiveManagedOwnedAndProtected(anc, liveByPID)
 		if ancProt {
 			return false
 		}
+		ancEnvOp := envVal(anc, verifyproc.EnvOperationID)
+		if anc.EnvReadFailed && (ancEnvOp == "" || (ap.operationID != "" && ancEnvOp != ap.operationID)) {
+			ancManagedOK = false
+		}
 		ancRegProt, ancRegOK := s.matchesLiveTrackedRegistry(anc, liveByPID, trackedEntries, checkOpProtected)
 		if ancRegProt {
 			return false
 		}
-		if ancManagedOK || ancRegOK {
-			ancestorKillable = true
+		if ancEnvOp != "" && ap.operationID != "" && ancEnvOp != ap.operationID {
+			ancestorChainBlocked = true
+		}
+		if !ancestorChainBlocked {
+			if ancManagedOK || ancRegOK {
+				ancestorKillable = true
+			} else if anc.EnvReadFailed {
+				// Never walk past an unknown-environment intermediate ancestor
+				// to authorize signaling via an older ancestor.
+				ancestorChainBlocked = true
+			}
 		}
 	}
 	switch ap.ownershipSource {
@@ -447,6 +493,12 @@ func (s *Service) isPreparedTargetAllowedLocked(
 	case verifyproc.OwnershipNativeLease:
 		return regMatched || selfManagedOK
 	case verifyproc.OwnershipDaemonDescendant:
+		// Fail closed: an unknown-environment (EnvReadFailed=true) candidate
+		// lacking direct self-ownership proof MUST NEVER be signaled solely via
+		// ancestor authorization.
+		if liveProc.EnvReadFailed {
+			return selfManagedOK || regMatched
+		}
 		return selfManagedOK || regMatched || ancestorKillable
 	default:
 		return false

@@ -160,10 +160,13 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 	if pos >= len(raw) {
 		return execPath, args, nil, false
 	}
+	envOK = true
 	for pos < len(raw) {
 		idx := bytes.IndexByte(raw[pos:], 0)
 		if idx < 0 {
-			return execPath, args, nil, false
+			// Truncated/unterminated trailing env token: preserve already-parsed
+			// complete tags and mark envOK=false (EnvReadFailed=true).
+			return execPath, args, env, false
 		}
 		token := string(raw[pos : pos+idx])
 		pos += idx + 1
@@ -171,11 +174,13 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 			continue
 		}
 		k, v, ok := strings.Cut(token, "=")
-		if !ok {
+		if !ok || strings.TrimSpace(k) == "" {
 			// A non-empty envp token missing '=' indicates a malformed or
-			// truncated kern.procargs2 entry (e.g. "LINGERX_OP_ID\x00"); fail
-			// closed as EnvReadFailed=true instead of treating it as untagged.
-			return execPath, args, nil, false
+			// truncated kern.procargs2 entry (e.g. "LINGERX_OP_ID=B\x00BROKEN\x00");
+			// preserve already-parsed valid tags so cross-operation vetoes still
+			// fire while marking envOK=false (EnvReadFailed=true).
+			envOK = false
+			continue
 		}
 		if !isWantedLineageEnvKey(k) {
 			continue
@@ -183,9 +188,9 @@ func parseDarwinProcArgs2(raw []byte) (execPath string, args []string, env map[s
 		if env == nil {
 			env = make(map[string]string, 6)
 		}
-		env[strings.ToUpper(k)] = v
+		env[strings.ToUpper(strings.TrimSpace(k))] = v
 	}
-	return execPath, args, env, true
+	return execPath, args, env, envOK
 }
 
 func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {

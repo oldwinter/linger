@@ -133,9 +133,14 @@ func normalizePiModelSelector(model string) string {
 	return trimmed
 }
 
+func isPiDefaultModelAlias(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	return normalized == "" || normalized == piDefaultModel || normalized == "default"
+}
+
 func piModelMatchesRequested(requested, reported string) bool {
 	req := normalizePiModelSelector(requested)
-	if req == "" || req == piDefaultModel || req == "default" {
+	if isPiDefaultModelAlias(req) {
 		return true
 	}
 	rep := normalizePiModelSelector(reported)

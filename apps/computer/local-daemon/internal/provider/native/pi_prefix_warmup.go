@@ -95,7 +95,8 @@ func warmupPiPrefixCore(
 	if strings.TrimSpace(instructionsFile) == "" {
 		return errors.New("Pi prefix warm-up requires an instructions file")
 	}
-	if strings.TrimSpace(model) == "" || model == piDefaultModel {
+	model = strings.TrimSpace(model)
+	if isPiDefaultModelAlias(model) {
 		return errors.New("Pi prefix warm-up requires a resolved model")
 	}
 	if strings.TrimSpace(dir) == "" {
@@ -246,12 +247,16 @@ func warmupPiPrefixCore(
 }
 
 func validateWarmupStateModel(reported piCatalogModel, requestedModel string) error {
+	requestedModel = strings.TrimSpace(requestedModel)
+	if isPiDefaultModelAlias(requestedModel) {
+		return fmt.Errorf("%w: Pi prefix warm-up requires a resolved model, got %q", errPiModelMismatch, requestedModel)
+	}
 	if !IsManagedPiProvider(reported.Provider) {
 		return fmt.Errorf("%w: Pi prefix warm-up resolved unmanaged provider %q", ErrPiModelAuthenticationRequired, piQualifiedModel(reported.Provider, reported.ID))
 	}
 	qualified := piQualifiedModel(reported.Provider, reported.ID)
 	if strings.TrimSpace(reported.ID) == "" || !piModelMatchesRequested(requestedModel, qualified) {
-		return fmt.Errorf("%w: Pi prefix warm-up resolved model %q does not match requested model %q", errPiModelMismatch, qualified, strings.TrimSpace(requestedModel))
+		return fmt.Errorf("%w: Pi prefix warm-up resolved model %q does not match requested model %q", errPiModelMismatch, qualified, requestedModel)
 	}
 	return nil
 }

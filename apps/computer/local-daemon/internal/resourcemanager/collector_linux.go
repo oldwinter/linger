@@ -130,8 +130,12 @@ func scanHostProcessesPlatform() ([]rawOSProcess, error) {
 		if cmdRaw, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil && len(cmdRaw) > 0 {
 			rec.Args = splitLinuxNulStrings(cmdRaw)
 		}
-		if envRaw, err := os.ReadFile(filepath.Join(dir, "environ")); err == nil && len(envRaw) > 0 {
-			rec.Env = parseLinuxTrackedEnv(envRaw)
+		if envRaw, err := os.ReadFile(filepath.Join(dir, "environ")); err != nil || len(envRaw) == 0 {
+			rec.EnvReadFailed = true
+		} else {
+			env, envOK := parseLinuxTrackedEnv(envRaw)
+			rec.Env = env
+			rec.EnvReadFailed = !envOK
 		}
 		out = append(out, rec)
 	}
@@ -229,14 +233,24 @@ func splitLinuxNulStrings(raw []byte) []string {
 	return out
 }
 
-func parseLinuxTrackedEnv(raw []byte) map[string]string {
+func parseLinuxTrackedEnv(raw []byte) (map[string]string, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	envOK := true
+	chunks := bytes.Split(raw, []byte{0})
+	if raw[len(raw)-1] != 0 {
+		envOK = false
+		chunks = chunks[:len(chunks)-1]
+	}
 	var env map[string]string
-	for _, chunk := range bytes.Split(raw, []byte{0}) {
+	for _, chunk := range chunks {
 		if len(chunk) == 0 {
 			continue
 		}
 		k, v, ok := strings.Cut(string(chunk), "=")
-		if !ok {
+		if !ok || strings.TrimSpace(k) == "" {
+			envOK = false
 			continue
 		}
 		if !linproc.IsLineageEnvKey(k) && !strings.EqualFold(strings.TrimSpace(k), "PWD") {
@@ -247,7 +261,7 @@ func parseLinuxTrackedEnv(raw []byte) map[string]string {
 		}
 		env[strings.ToUpper(strings.TrimSpace(k))] = v
 	}
-	return env
+	return env, envOK
 }
 
 func isPIDAlivePlatform(pid int) bool {
@@ -352,8 +366,12 @@ func inspectLiveProcessPlatform(pid int) (rawOSProcess, bool) {
 	if cmdRaw, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil && len(cmdRaw) > 0 {
 		rec.Args = splitLinuxNulStrings(cmdRaw)
 	}
-	if envRaw, err := os.ReadFile(filepath.Join(dir, "environ")); err == nil && len(envRaw) > 0 {
-		rec.Env = parseLinuxTrackedEnv(envRaw)
+	if envRaw, err := os.ReadFile(filepath.Join(dir, "environ")); err != nil || len(envRaw) == 0 {
+		rec.EnvReadFailed = true
+	} else {
+		env, envOK := parseLinuxTrackedEnv(envRaw)
+		rec.Env = env
+		rec.EnvReadFailed = !envOK
 	}
 	return rec, true
 }

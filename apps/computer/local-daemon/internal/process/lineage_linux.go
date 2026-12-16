@@ -129,20 +129,31 @@ func parseNulSeparated(raw []byte) []string {
 }
 
 func parseLinuxEnviron(raw []byte) (map[string]string, bool) {
-	if len(raw) == 0 || raw[len(raw)-1] != 0 {
+	if len(raw) == 0 {
 		return nil, false
 	}
+	envOK := true
+	parts := bytes.Split(raw, []byte{0})
+	if raw[len(raw)-1] != 0 {
+		// Unterminated trailing entry indicates a truncated /proc/<pid>/environ
+		// buffer: drop the incomplete final chunk while keeping already-complete
+		// NUL-terminated tags and marking envOK=false (EnvReadFailed=true).
+		envOK = false
+		parts = parts[:len(parts)-1]
+	}
 	var env map[string]string
-	for _, entry := range bytes.Split(raw, []byte{0}) {
+	for _, entry := range parts {
 		if len(entry) == 0 {
 			continue
 		}
 		k, v, ok := strings.Cut(string(entry), "=")
-		if !ok {
+		if !ok || strings.TrimSpace(k) == "" {
 			// A non-empty environ entry missing '=' indicates a truncated or
-			// corrupted environment block (e.g. "LINGERX_OP_ID\x00"); fail
-			// closed as unknown instead of silently treating it as untagged.
-			return nil, false
+			// corrupted environment block (e.g. "LINGERX_OP_ID=B\x00BROKEN\x00");
+			// preserve already-parsed valid tags so cross-operation vetoes still
+			// fire while marking envOK=false (EnvReadFailed=true).
+			envOK = false
+			continue
 		}
 		if !isWantedLineageEnvKey(k) {
 			continue
@@ -150,9 +161,9 @@ func parseLinuxEnviron(raw []byte) (map[string]string, bool) {
 		if env == nil {
 			env = make(map[string]string, 6)
 		}
-		env[strings.ToUpper(k)] = v
+		env[strings.ToUpper(strings.TrimSpace(k))] = v
 	}
-	return env, true
+	return env, envOK
 }
 
 func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {

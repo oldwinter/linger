@@ -661,6 +661,44 @@ func TestWarmupPiPrefixRejectsModelMismatchAndBadStateWithoutPrompt(t *testing.T
 		})
 	}
 
+	t.Run("rejects_unresolved_default_aliases_without_prompt", func(t *testing.T) {
+		for _, alias := range []string{"default", " default ", "DEFAULT", "pi-default", " pi-default ", "PI-DEFAULT"} {
+			for _, omlx := range []bool{false, true} {
+				kind := "strata"
+				if omlx {
+					kind = "omlx"
+				}
+				t.Run(kind+"_"+strings.TrimSpace(alias), func(t *testing.T) {
+					recPath := filepath.Join(temp, kind+"-alias-"+strings.ReplaceAll(strings.TrimSpace(alias), " ", "_")+"-record.json")
+					profile := Profile{
+						Program:             program,
+						ManagedMCPExtension: extPath,
+						Env: map[string]string{
+							piFakeEnv:             "prefix-warmup",
+							piFakeRecordEnv:       recPath,
+							"PI_FAKE_STATE_MODEL": "localmodels/B",
+						},
+					}
+					var runErr error
+					if omlx {
+						runErr = WarmupPiOMLXPrefix(t.Context(), profile, temp, instructionsPath, alias, nil, PiOMLXWarmupOptions{ContextWindow: 64 * 1024})
+					} else {
+						runErr = WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, alias, "", pin, nil)
+					}
+					if runErr == nil || !strings.Contains(runErr.Error(), "requires a resolved model") {
+						t.Fatalf("warm-up(%s, %q) error = %v, want resolved-model rejection", kind, alias, runErr)
+					}
+					if _, statErr := os.Stat(recPath); !os.IsNotExist(statErr) {
+						t.Fatalf("warm-up(%s, %q) sent prompt despite unresolved default alias", kind, alias)
+					}
+					if valErr := validateWarmupStateModel(piCatalogModel{Provider: "localmodels", ID: "B"}, alias); !errors.Is(valErr, errPiModelMismatch) {
+						t.Fatalf("validateWarmupStateModel(%q) error = %v, want errPiModelMismatch", alias, valErr)
+					}
+				})
+			}
+		}
+	})
+
 	t.Run("explicit_effort_rejects_model_drift_after_set_thinking_level", func(t *testing.T) {
 		stateFile := filepath.Join(temp, "drift-state-model.txt")
 		if err := os.WriteFile(stateFile, []byte("localmodels-lib-qwen3-model-a/Qwen3-Model-A"), 0o600); err != nil {

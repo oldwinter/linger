@@ -1017,7 +1017,7 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 		} else {
 			ap.category = classifyManagedCategory(p, localModelsRoot)
 			ap.role = classifyProcessRole(p, ap.category)
-			ap.canKill = ap.category != CategoryCoreEngine
+			ap.canKill = ap.category != CategoryCoreEngine && !p.EnvReadFailed
 			if ap.canKill {
 				ap.killScope = KillScopeTree
 			} else {
@@ -1044,6 +1044,56 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 		if res, okRes := resIdx.matchProcess(p, entry.OperationID); okRes {
 			attributed[p.PID] = classifyResident(p, res, workitemID)
 			continue
+		}
+		if liveEnvOp := envVal(p, colproc.EnvOperationID); liveEnvOp != "" {
+			if op, active := activeOps[liveEnvOp]; active {
+				attributed[p.PID] = &attributedProcess{
+					raw:             p,
+					category:        CategoryActiveTasks,
+					role:            classifyProcessRole(p, CategoryActiveTasks),
+					tier:            1,
+					ownershipSource: colproc.OwnershipNativeLease,
+					operationID:     liveEnvOp,
+					agentID:         op.AgentID,
+					workitemID:      workitemID,
+					runtimeType:     op.RuntimeType,
+					isOrphan:        false,
+					canKill:         false,
+					killScope:       KillScopeOperation,
+				}
+				continue
+			}
+			if s.deps.IsRecentlyFinishedOp != nil && s.deps.IsRecentlyFinishedOp(liveEnvOp, now, orphanSettlementGrace) {
+				attributed[p.PID] = &attributedProcess{
+					raw:             p,
+					category:        CategoryActiveTasks,
+					role:            classifyProcessRole(p, CategoryActiveTasks),
+					tier:            1,
+					ownershipSource: colproc.OwnershipNativeLease,
+					operationID:     liveEnvOp,
+					workitemID:      workitemID,
+					isOrphan:        false,
+					settlingGrace:   true,
+					canKill:         false,
+					killScope:       KillScopeNone,
+				}
+				continue
+			}
+			if entry.OperationID != "" && liveEnvOp != entry.OperationID {
+				attributed[p.PID] = &attributedProcess{
+					raw:             p,
+					category:        CategoryCoreEngine,
+					role:            RoleHelper,
+					tier:            1,
+					ownershipSource: colproc.OwnershipNativeLease,
+					operationID:     liveEnvOp,
+					workitemID:      workitemID,
+					isOrphan:        false,
+					canKill:         false,
+					killScope:       KillScopeNone,
+				}
+				continue
+			}
 		}
 		isForeign := entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance != currentInstance
 		if isForeign {
@@ -1156,7 +1206,7 @@ func (s *Service) attributeProcesses(rawProcs []rawOSProcess, now time.Time) (ma
 				continue
 			}
 			cat := classifyManagedCategory(p, localModelsRoot)
-			canKill := cat != CategoryCoreEngine
+			canKill := cat != CategoryCoreEngine && !p.EnvReadFailed && envVal(p, colproc.EnvOperationID) == ""
 			scope := KillScopeNone
 			if canKill {
 				scope = KillScopeTree
@@ -1296,6 +1346,15 @@ func expandPPIDClosure(rawProcs []rawOSProcess, attributed map[int]*attributedPr
 			}
 			parent, ok := attributed[p.PPID]
 			if !ok || parent.raw.PID == selfPID {
+				continue
+			}
+			// Fail closed: never derive killable or orphan attribution from PPID
+			// ancestry for a process whose environment read failed (EnvReadFailed=true)
+			// or whose parsed LINGERX_OP_ID belongs to a different operation.
+			if p.EnvReadFailed {
+				continue
+			}
+			if liveOp := envVal(p, colproc.EnvOperationID); liveOp != "" && liveOp != parent.operationID {
 				continue
 			}
 			ownership := parent.ownershipSource
