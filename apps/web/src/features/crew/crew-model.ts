@@ -404,6 +404,25 @@ export function canEditOperationHandoffMode(
   );
 }
 
+const supportedOperationKinds = new Set<CrewProposedOperation["kind"]>([
+  "upsert_group",
+  "assign_group_member",
+  "remove_group_member",
+  "upsert_scenario",
+  "set_scenario_role",
+  "remove_scenario_role",
+]);
+
+/** Only show operations this client can describe, rehearse and confirm. */
+export function supportedCrewOperations(
+  operations: CrewSuggestion["operations"] | undefined,
+): CrewProposedOperation[] {
+  if (!Array.isArray(operations)) return [];
+  return operations.filter(
+    (op) => op?.payload && supportedOperationKinds.has(op.kind),
+  );
+}
+
 export function defaultSelectedOperationIds(
   operations: readonly CrewProposedOperation[],
   helpersById?: ReadonlyMap<string, CrewHelperSummary>,
@@ -765,8 +784,8 @@ export function findPendingReviewRevision(
   return revisions.find(
     (rev) =>
       !rev.undone_at &&
-      rev.review.readiness === "ready" &&
-      rev.review.feedback.length === 0,
+      rev.review?.readiness === "ready" &&
+      rev.review.feedback?.length === 0,
   );
 }
 
@@ -803,13 +822,11 @@ export function resolveProactiveCrewBanner({
   if (quietActive) return null;
   if (!overview) return null;
 
-  if (overview.preferences.proactive_enabled === false) {
+  if (overview.preferences?.proactive_enabled === false) {
     return null;
   }
-  if (
-    overview.preferences.snoozed_until &&
-    Date.parse(overview.preferences.snoozed_until) > Date.now()
-  ) {
+  const snoozedUntil = overview.preferences?.snoozed_until;
+  if (snoozedUntil && Date.parse(snoozedUntil) > Date.now()) {
     return null;
   }
 

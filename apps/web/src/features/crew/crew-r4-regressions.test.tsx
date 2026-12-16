@@ -103,6 +103,7 @@ function makeHelpers(): CrewHelperSummary[] {
 function makeSuggestion(
   id: string,
   overrides: Partial<CrewSuggestion> = {},
+  scenarioName = "Release Flow",
 ): CrewSuggestion {
   return {
     base_crew_version: 3,
@@ -125,13 +126,13 @@ function makeSuggestion(
         payload: {
           entry_agent_actor_id: "actor-a",
           scenario_key: "release_flow",
-          scenario_name: "Release Flow",
+          scenario_name: scenarioName,
           template_kind: "expert_panel",
         },
         selectable: true,
         target_actor_id: "actor-a",
         target_kind: "scenario",
-        target_label: "Release Flow",
+        target_label: scenarioName,
         template_lens: "expert_panel",
       },
     ],
@@ -972,14 +973,20 @@ describe("PR #1392 R4 closure invariants (strict job_id cancel, poll recovery, f
 
     for (const includeS1InRecent of [true, false] as const) {
       resetCrewDiagnosisStoreForTests();
-      const s1 = makeSuggestion("csug_r4_6_s1", {
-        created_at: "2026-12-16T08:00:00Z",
-        headline: "Old S1 Headline",
-      });
-      const s2 = makeSuggestion("csug_r4_6_s2", {
-        created_at: "2026-12-16T08:05:00Z",
-        headline: "Fresh S2 Headline",
-      });
+      const s1 = makeSuggestion(
+        "csug_r4_6_s1",
+        {
+          created_at: "2026-12-16T08:00:00Z",
+        },
+        "Old workflow",
+      );
+      const s2 = makeSuggestion(
+        "csug_r4_6_s2",
+        {
+          created_at: "2026-12-16T08:05:00Z",
+        },
+        "Fresh workflow",
+      );
       const dismissDeferred = createDeferred<{
         readonly preferences: CrewOverview["preferences"];
         readonly suggestion: CrewSuggestion;
@@ -1023,7 +1030,7 @@ describe("PR #1392 R4 closure invariants (strict job_id cancel, poll recovery, f
         />,
       );
 
-      await screen.findByText("Old S1 Headline");
+      await screen.findByText(/Old workflow/u, { selector: "h2" });
 
       // Click dismiss (opt out) on S1; keep mutation in flight.
       fireEvent.click(screen.getByTestId("crew-dialog-optout"));
@@ -1033,7 +1040,7 @@ describe("PR #1392 R4 closure invariants (strict job_id cancel, poll recovery, f
       await act(async () => {
         await view.queryClient.refetchQueries({ queryKey: overviewKey });
       });
-      await screen.findByText("Fresh S2 Headline");
+      await screen.findByText(/Fresh workflow/u, { selector: "h2" });
 
       // Stale S1 dismiss returns with proactive_enabled: false.
       await act(async () => {

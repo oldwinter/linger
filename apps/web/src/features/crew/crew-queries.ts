@@ -171,8 +171,8 @@ function isPreferencesStrictlyNewer(
   current: CrewOverview["preferences"],
   incoming: CrewOverview["preferences"],
 ): boolean {
-  const currentMs = parseIsoTimestampMs(current.updated_at);
-  const incomingMs = parseIsoTimestampMs(incoming.updated_at);
+  const currentMs = parseIsoTimestampMs(current?.updated_at);
+  const incomingMs = parseIsoTimestampMs(incoming?.updated_at);
   return (
     currentMs !== Number.NEGATIVE_INFINITY &&
     incomingMs !== Number.NEGATIVE_INFINITY &&

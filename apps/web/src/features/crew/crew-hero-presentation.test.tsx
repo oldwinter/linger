@@ -24,6 +24,7 @@ import type {
   CrewSuggestion,
 } from "./crew-model";
 import { CrewOrganizerDialog } from "./crew-organizer-dialog";
+import { CrewProactiveCard } from "./crew-proactive-card";
 import type { CrewApiAdapter } from "./crew-transport";
 
 const FUTURE_ISO = "2099-01-01T00:00:00Z";
@@ -292,7 +293,7 @@ function createAdapter(
   };
 }
 
-function renderDialog(adapter: CrewApiAdapter) {
+function renderDialog(adapter: CrewApiAdapter, withCard = false) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -301,6 +302,17 @@ function renderDialog(adapter: CrewApiAdapter) {
       <TeamHubRuntimeProvider
         runtime={{ client: {} as TeamHubClient } as TeamHubRuntime}
       >
+        {withCard ? (
+          <CrewProactiveCard
+            accountId="acct-1"
+            activeRoomId="room-am"
+            adapter={adapter}
+            anotherMeRoomId="room-am"
+            isDirectRoom
+            onOpenOrganizer={vi.fn()}
+            tenantId="tenant-1"
+          />
+        ) : null}
         <CrewOrganizerDialog
           accountId="acct-1"
           adapter={adapter}
@@ -315,6 +327,165 @@ function renderDialog(adapter: CrewApiAdapter) {
 }
 
 describe("CrewOrganizerDialog hero header presentation across preview, confirm, back-to-edit, applied, and review", () => {
+  it.each(["zh-CN", "en"] as const)(
+    "renders the same structured %s proposal in the room, rehearsal and confirmation",
+    async (language) => {
+      await setLanguage(language);
+      const zh = language === "zh-CN";
+      const legacy =
+        "Organize group / Applies only the effective changes / asks you before passing to / reports directly to / assists on demand / Existing tasks and all other helpers stay unchanged";
+      const suggestion = makeBe231Suggestion({
+        dry_run_example: {
+          after_steps: [
+            { operation_id: "op_family_group", step_label: legacy },
+            { step_label: legacy },
+            {
+              actor_id: "actor-planner",
+              handoff_mode: "ask_user_first",
+              operation_id: "op_family_role",
+              step_label:
+                "Planner -> asks you before passing output to Calendar",
+            },
+          ],
+          before_summary: legacy,
+          sample_request: "Plan a weekend",
+        },
+        origin: "proactive",
+      });
+      const [entry, group] = suggestion.operations;
+      suggestion.operations = [
+        group!,
+        entry!,
+        {
+          ...entry!,
+          kind: "set_scenario_role",
+          operation_id: "op_family_role",
+          payload: {
+            focus_area: "family",
+            handoff_mode: "ask_user_first",
+            handoff_to_actor_id: "actor-calendar",
+            role_kind: "coordinator",
+            scenario_key: "family_handoff_workflow",
+          },
+          target_actor_id: "actor-planner",
+          target_kind: "helper",
+          target_label: "Weekend planner",
+        },
+      ];
+      const adapter = createAdapter(
+        makeOverview({ active_suggestion: suggestion }),
+        {
+          dryRun: vi.fn().mockResolvedValue({
+            after_route: {
+              mode: "crew_scenario",
+              scenario_key: "family_handoff_workflow",
+              scenario_name: "Family handoff workflow",
+              steps: [
+                {
+                  actor_id: "actor-planner",
+                  handoff_mode: "ask_user_first",
+                  label:
+                    "Planner -> asks you before passing output to Calendar",
+                },
+                {
+                  display_name: "Family calendar",
+                  handoff_mode: "on_demand",
+                  label: "Calendar -> joins on demand to support Planner",
+                },
+              ],
+              summary: legacy,
+            },
+            before_route: {
+              mode: "crew_scenario",
+              steps: [
+                {
+                  display_name: "Planner",
+                  handoff_mode: "direct_report",
+                  label: legacy,
+                },
+              ],
+              summary: legacy,
+            },
+            dispatched: false,
+            sample_request: "Plan a weekend",
+          }),
+        },
+      );
+      renderDialog(adapter, true);
+      const card = await screen.findByTestId("crew-proactive-card");
+      const hero = await screen.findByTestId("crew-hero-header");
+      const groupTitle = zh
+        ? zhCN.crew.diffUpsertGroupSummary.replace(
+            "{group}",
+            group!.payload.group_name!,
+          )
+        : "Save group “\u5bb6\u5ead\u5468\u8ba1\u5212\u7ec4”";
+      const entryText = zh
+        ? zhCN.crew.diffUpsertScenarioSummary
+            .replace("{scenario}", "Family handoff workflow")
+            .replace("{helper}", "Weekend planner")
+        : "Set entry helper Weekend planner for “Family handoff workflow”";
+      const leaked =
+        /Organize group|Applies only the effective changes|asks you before passing|reports directly to|assists on demand|Existing tasks and all other helpers stay unchanged|joins on demand to support/u;
+      for (const surface of [card, hero]) {
+        expect(surface).toHaveTextContent(groupTitle);
+        expect(surface).toHaveTextContent(entryText);
+        expect(surface).not.toHaveTextContent(leaked);
+      }
+      fireEvent.click(screen.getByTestId("crew-dry-run-toggle"));
+      const example = screen.getByTestId("crew-dry-run-example");
+      const ask = zh
+        ? zhCN.crew.diffConstraintNextAskFirst.replace(
+            "{recipient}",
+            "Family calendar",
+          )
+        : "Next: Family calendar (asks you first)";
+      expect(example).toHaveTextContent(groupTitle);
+      expect(example).toHaveTextContent(
+        zh ? zhCN.crew.diffFlowLabel : "Suggested path",
+      );
+      expect(example).toHaveTextContent(ask);
+      expect(example).not.toHaveTextContent(leaked);
+      fireEvent.click(screen.getByTestId("crew-dry-run-submit"));
+      const result = await screen.findByTestId("crew-dry-run-result");
+      expect(result).toHaveTextContent(ask);
+      expect(result).toHaveTextContent(
+        zh ? zhCN.crew.diffFlowGateOnDemand : "On demand",
+      );
+      expect(result).toHaveTextContent(
+        zh ? zhCN.crew.diffFlowGateDirectReport : "Direct report",
+      );
+      expect(result).not.toHaveTextContent(leaked);
+      fireEvent.click(screen.getByTestId("crew-review-selected-button"));
+      expect(hero).toHaveTextContent(groupTitle);
+      expect(hero).toHaveTextContent(entryText);
+      expect(hero).not.toHaveTextContent(leaked);
+      expect(screen.getByTestId("crew-confirm-step")).toHaveTextContent(ask);
+      expect(screen.getByTestId("crew-confirm-step")).not.toHaveTextContent(
+        leaked,
+      );
+    },
+  );
+
+  it.each([{ operations: [] }, { operations: [{ kind: "future_operation" }] }])(
+    "does not expose legacy copy for an unsupported proposal %#",
+    async ({ operations }) => {
+      await setLanguage("zh-CN");
+      const suggestion = makeBe231Suggestion({
+        operations: operations as unknown as CrewSuggestion["operations"],
+      });
+      renderDialog(
+        createAdapter(makeOverview({ active_suggestion: suggestion })),
+        true,
+      );
+      for (const id of ["crew-proactive-card", "crew-hero-header"]) {
+        const surface = await screen.findByTestId(id);
+        expect(surface).toHaveTextContent(zhCN.crew.diagnosisInvalidNotice);
+        expect(surface).not.toHaveTextContent(/Organize group|Applies only/u);
+      }
+    },
+  );
+
   it("updates full-dialog hero header in zh-CN on uncheck, entry override, group rename, confirm, back-to-edit, and partial apply without leaking stale names or warm_note while keeping real group member and expandable evidence", async () => {
     await setLanguage("zh-CN");
     const adapter = createAdapter(makeOverview());
@@ -487,7 +658,7 @@ describe("CrewOrganizerDialog hero header presentation across preview, confirm, 
     const second = renderDialog(noChangeAdapter);
     await screen.findByTestId("crew-no-change-footer");
     expect(screen.getByTestId("crew-hero-header").textContent).toContain(
-      "Your helpers already work smoothly.",
+      "This setup is working smoothly. Keeping it as is.",
     );
     second.unmount();
 

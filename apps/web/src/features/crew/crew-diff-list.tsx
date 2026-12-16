@@ -22,6 +22,7 @@ import {
   formatDirectReportScope,
   formatEffectiveSummary,
   formatEffectiveTargetTitle,
+  formatHandoffGate,
   formatHelperDisplayText,
   formatPlanIssue,
   formatRowUniqueConstraint,
@@ -133,22 +134,6 @@ function resolveActionBadge(
   }
 }
 
-function gateLabel(
-  mode: CrewHandoffMode | undefined,
-  t: ReturnType<typeof useT>,
-): string | undefined {
-  switch (mode) {
-    case "ask_user_first":
-      return t(m.diffFlowGateAskFirst);
-    case "direct_report":
-      return t(m.diffFlowGateDirectReport);
-    case "on_demand":
-      return t(m.diffFlowGateOnDemand);
-    default:
-      return undefined;
-  }
-}
-
 function CrewScenarioFlowStrip({
   flow,
 }: {
@@ -179,7 +164,7 @@ function CrewScenarioFlowStrip({
             {segment.nodes.map((node, index) => {
               const displayName = formatHelperDisplayText(node.helper, t);
               const gate =
-                index > 0 ? gateLabel(node.incomingGate, t) : undefined;
+                index > 0 ? formatHandoffGate(node.incomingGate, t) : undefined;
               return (
                 <Fragment key={`${node.actorId}-${index}`}>
                   {index > 0 ? (
@@ -221,7 +206,7 @@ function CrewScenarioFlowStrip({
                 data-crew-flow-gate={segment.standaloneGate}
                 style={CREW_FLOW_GATE_BADGE_STYLE}
               >
-                {gateLabel(segment.standaloneGate, t)}
+                {formatHandoffGate(segment.standaloneGate, t)}
               </span>
             ) : null}
           </span>
