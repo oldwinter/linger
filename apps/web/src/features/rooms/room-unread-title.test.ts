@@ -3,7 +3,8 @@ import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
-import { translate } from "@/i18n/language";
+import { setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   composeWindowTitle,
@@ -129,6 +130,7 @@ describe("route-aware window title resolution", () => {
   });
 
   it.each([
+    ["/t/tenant-northstar/agents/agent-1/can-do", "Skills & capabilities"],
     ["/t/tenant-northstar/library", "Library"],
     ["/t/tenant-northstar/library/life-alchemy", "Library"],
     ["/t/tenant-northstar/library/wiki", "Wiki"],
@@ -152,6 +154,20 @@ describe("route-aware window title resolution", () => {
     expect(
       resolveShellPageTitle({ pathname, rooms: sampleRooms, t: translate }),
     ).toBe(expected);
+  });
+
+  it("shows the localized agent capabilities label alongside the workspace", async () => {
+    await setLanguage("zh-CN");
+    const pageTitle = resolveShellPageTitle({
+      pathname: "/t/tenant-northstar/agents/agent-1/can-do",
+      t: translate,
+    });
+    renderHook(() =>
+      useRoomWindowTitle({ baseTitle: "Northstar", pageTitle, rooms: [] }),
+    );
+    expect(document.title).toBe(
+      `${zhCN.agentInfo.skillsAndCapabilities} · Northstar`,
+    );
   });
 
   it("composes page and space titles cleanly", () => {

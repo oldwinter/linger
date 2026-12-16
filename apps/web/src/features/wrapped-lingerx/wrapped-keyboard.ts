@@ -29,7 +29,7 @@ export function isWrappedInteractiveTarget(
   if (!(target instanceof Element)) return false;
   if (isWrappedEditableTarget(target)) return true;
   const interactive = target.closest(
-    'button, a, input, select, textarea, [role="button"], [role="switch"]',
+    'button, a, input, select, textarea, [role="button"], [role="switch"], [role="region"][tabindex="0"]',
   );
   return interactive !== null && interactive !== allowSelfTarget;
 }

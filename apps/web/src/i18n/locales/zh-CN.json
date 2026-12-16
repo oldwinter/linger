@@ -17635,6 +17635,9 @@
     "weeklyReport": "周报",
     "weeklyStream": "周报列表"
   },
+  "workItemFailure": {
+    "stateChanged": "工作项状态已更新，请刷新后重试。"
+  },
   "workItems": {
     "accessDenied": "无权访问",
     "actionCloseAsNotPlanned": "关闭（不予计划）",
@@ -18284,6 +18287,7 @@
     "exportErrorCanvasUnavailable": "当前浏览器暂不支持 Canvas 2D 渲染",
     "exportErrorEncodeFailed": "PNG 图片编码失败",
     "getStarted": "开启回顾",
+    "heroStamp": "回顾",
     "introAria": "LingerX 年度回顾序幕",
     "introSubtitle30d": "聚焦最近 30 天的真实轨迹，看见 Agent 协作、自动化运行与本地模型演化。",
     "introSubtitleYear": "一场属于你的五幕剧场回顾，记录守夜节奏、Agent 班底与本地优先自治。",

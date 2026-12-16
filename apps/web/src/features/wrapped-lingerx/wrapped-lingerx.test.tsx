@@ -21,12 +21,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { anotherMeQueryKey } from "@/features/rooms/bootstrap-queries";
 import { RoomShell } from "@/features/rooms/room-shell";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { AboutWrappedButton } from "./about-wrapped-button";
 import { WrappedBanner } from "./wrapped-banner-slot";
-import { exportSummarySnapshot } from "./wrapped-exporter";
+import * as exporter from "./wrapped-exporter";
 import { WrappedGiftBanner } from "./wrapped-gift-banner";
 import {
   buildSampleWrappedSummary,
@@ -335,7 +336,7 @@ describe("Summary PNG exporter watermark, privacy masking & error propagation", 
     );
 
     const summary = makeRichLiveSummary();
-    const outcome = await exportSummarySnapshot({
+    const outcome = await exporter.exportSummarySnapshot({
       summary,
       privacy: true,
       isSamplePreview: true,
@@ -397,7 +398,7 @@ describe("Summary PNG exporter watermark, privacy masking & error propagation", 
     vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
       "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
     );
-    await exportSummarySnapshot({
+    await exporter.exportSummarySnapshot({
       summary,
       privacy: false,
       isSamplePreview: false,
@@ -439,7 +440,7 @@ describe("Summary PNG exporter watermark, privacy masking & error propagation", 
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
 
     await expect(
-      exportSummarySnapshot({
+      exporter.exportSummarySnapshot({
         summary,
         privacy: false,
         isSamplePreview: false,
@@ -1127,6 +1128,81 @@ describe("WrappedLingerxPage & entry components", () => {
     act(() => releaseSlow30d?.());
   });
 
+  it("keeps long channels reachable, localizes the stamp and names each privacy control above the footer", async () => {
+    await setLanguage("zh-CN");
+    const summary = makeRichLiveSummary();
+    const labels = Array.from(
+      { length: 14 },
+      (_, i) =>
+        `Channel_${i}_${zhCN.wrappedLingerx.act3ChannelsLabel.repeat(12)}🚀`,
+    );
+    summary.localAutonomy.channelsUsed = labels.map((label) => ({
+      id: label,
+      label,
+      active: true,
+    }));
+    renderWrappedPage({ summaryResponse: summary });
+    const start = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    fireEvent.click(screen.getByTestId("wrapped-pill-3"));
+    const stage = screen.getByTestId("wrapped-stage-local");
+    const text = zhCN.wrappedLingerx;
+    expect(stage.querySelector(".lxw-hero-stamp")).toHaveTextContent(
+      text.heroStamp,
+    );
+    const channels = within(stage).getByRole("region", {
+      name: text.act3ChannelsLabel,
+    });
+    expect(channels).toHaveClass("max-h-[168px]", "overflow-y-auto");
+    expect(channels).toHaveAttribute("tabindex", "0");
+    expect(within(channels).getByText(labels[13]!)).toBeVisible();
+    channels.focus();
+    expect(fireEvent.keyDown(channels, { key: " " })).toBe(true);
+    expect(stage).toHaveClass("is-active");
+
+    fireEvent.click(screen.getByTestId("wrapped-pill-5"));
+    fireEvent.click(screen.getByTestId("wrapped-privacy-btn"));
+    const popover = screen.getByRole("dialog", { name: text.popoverTitle });
+    expect(popover).toHaveClass("absolute!", "bottom-2!");
+    const viewport = popover.closest(".lxw-stage-viewport");
+    expect(viewport).toContainElement(stage);
+    expect(viewport).not.toContainElement(
+      screen.getByTestId("wrapped-bottom-bar"),
+    );
+    for (const name of [text.popoverPrivacyLabel, text.popoverSampleLabel]) {
+      expect(within(popover).getByRole("switch", { name })).toBeVisible();
+    }
+    expect(screen.getByTestId("wrapped-nav-back")).toHaveClass("size-10!");
+    const pills = within(
+      screen.getByTestId("wrapped-progress-pills"),
+    ).getAllByRole("button");
+    expect(pills).toHaveLength(5);
+    for (const pill of pills) expect(pill).toHaveClass("h-11", "w-9");
+  });
+
+  it("exports once per same-frame pair and unlocks after settlement", async () => {
+    const copy = vi
+      .spyOn(exporter, "exportSummarySnapshot")
+      .mockResolvedValue("copied");
+    renderWrappedPage({ summaryResponse: makeRichLiveSummary() });
+    const start = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    fireEvent.click(screen.getByTestId("wrapped-pill-5"));
+    const button = screen.getByTestId("wrapped-copy-image");
+    act(() => {
+      button.click();
+      button.click();
+    });
+    expect(copy).toHaveBeenCalledTimes(1);
+    expect(button).toBeDisabled();
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(copy).toHaveBeenCalledTimes(2);
+  });
+
   it("invokes Desktop wrapped:setWallpaper IPC and displays both apply failure error and saved path", async () => {
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(((
       kind: string,
@@ -1167,8 +1243,11 @@ describe("WrappedLingerxPage & entry components", () => {
     expect(setBtn).toBeVisible();
     expect(screen.queryByTestId("wrapped-preview-desktop")).toBeNull();
 
-    // 1st click -> succeeds
-    fireEvent.click(setBtn);
+    act(() => {
+      setBtn.click();
+      setBtn.click();
+    });
+    expect(setBtn).toBeDisabled();
     await waitFor(() => expect(setWallpaper).toHaveBeenCalledTimes(1));
     expect(setWallpaper).toHaveBeenCalledWith({
       dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",

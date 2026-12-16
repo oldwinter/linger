@@ -9,6 +9,7 @@ import {
   isLocalClient,
   type ActivityEvent,
 } from "@/features/teamhub/network-observation";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import {
   normalizeWrappedSummary,
@@ -162,6 +163,12 @@ export function summarizeLocalDaemonTelemetry({
 export const LIVE_TELEMETRY_REFETCH_INTERVAL_MS = 10_000;
 export const LIVE_TELEMETRY_STALE_AFTER_MS = 30_000;
 
+function stopsTelemetryPolling(error: unknown): boolean {
+  return (
+    error instanceof TeamHubError && [401, 403, 429].includes(error.status)
+  );
+}
+
 /**
  * Probes live local-daemon air-gap & network transparency telemetry while Act 3
  * is visible against a local TeamHub or Desktop shell. Refetches on Act 3 entry
@@ -181,8 +188,12 @@ export function useWrappedLocalTelemetryQuery(
     retry: false,
     staleTime: 0,
     refetchOnMount: "always",
-    refetchOnWindowFocus: true,
-    refetchInterval: enabled ? LIVE_TELEMETRY_REFETCH_INTERVAL_MS : false,
+    refetchOnWindowFocus: (query) => !stopsTelemetryPolling(query.state.error),
+    refetchOnReconnect: (query) => !stopsTelemetryPolling(query.state.error),
+    refetchInterval: (query) =>
+      enabled && !stopsTelemetryPolling(query.state.error)
+        ? LIVE_TELEMETRY_REFETCH_INTERVAL_MS
+        : false,
     refetchIntervalInBackground: false,
     queryFn: async ({ signal }) => {
       if (!runtime) {
@@ -199,8 +210,9 @@ export function useWrappedLocalTelemetryQuery(
           airgapKnown = true;
           airGapped = airgap.enabled;
         }
-      } catch {
-        if (signal.aborted) throw signal.reason;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (stopsTelemetryPolling(error)) throw error;
       }
 
       const rawEvents: ActivityEvent[] = [];
@@ -213,8 +225,9 @@ export function useWrappedLocalTelemetryQuery(
           rawEvents.push(...(net.events as ActivityEvent[]));
           serverActivityOk = true;
         }
-      } catch {
-        if (signal.aborted) throw signal.reason;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (stopsTelemetryPolling(error)) throw error;
       }
 
       let desktopPresent = false;

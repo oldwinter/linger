@@ -271,14 +271,21 @@ export function Act3LocalAutonomyStage({
             )}
           </div>
 
-          <div className="lxw-channels-section">
+          <div className="lxw-channels-section min-h-0">
             <div className="lxw-metric-eyebrow">{t(m.act3ChannelsLabel)}</div>
-            <div className="lxw-channel-chips">
+            {/* Five single-line chips (28px each) and four 7px gaps. */}
+            <div
+              aria-label={t(m.act3ChannelsLabel)}
+              className="lxw-channel-chips workspace-scrollbar min-h-0 max-h-[168px] overflow-y-auto overscroll-contain"
+              role="region"
+              // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- focus the scroll region so keyboard users can reach every channel
+              tabIndex={0}
+            >
               {la.channelsUsed.length > 0 ? (
                 la.channelsUsed.map((ch) => (
-                  <span className="lxw-channel-chip" key={ch.id}>
+                  <span className="lxw-channel-chip max-w-full" key={ch.id}>
                     <span aria-hidden="true" className="lxw-channel-dot" />
-                    <span>{ch.label}</span>
+                    <span className="[overflow-wrap:anywhere]">{ch.label}</span>
                   </span>
                 ))
               ) : (
@@ -335,7 +342,7 @@ export function Act3LocalAutonomyStage({
               <span>{t(m.brandName)}</span>
             </div>
             <div className="lxw-hero-stamp">
-              WRAPPED
+              {t(m.heroStamp)}
               <br />
               {stampLabel}
             </div>

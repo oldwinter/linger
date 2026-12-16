@@ -101,6 +101,10 @@ function finiteNum(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+function isRecord(value: unknown): boolean {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function clamp01(value: number): number {
   if (!Number.isFinite(value) || value < 0) return 0;
   if (value > 1) return 1;
@@ -120,7 +124,9 @@ export function normalizeWrappedSummary(
   );
 
   const period: WrappedPeriod =
-    raw?.meta?.period === "30d" ? "30d" : fallbackPeriod;
+    raw?.meta?.period === "year" || raw?.meta?.period === "30d"
+      ? raw.meta.period
+      : fallbackPeriod;
   const year = Math.max(
     2024,
     Math.round(finiteNum(raw?.meta?.year, fallbackYear)),
@@ -140,7 +146,9 @@ export function normalizeWrappedSummary(
     : [];
   const timelineLabels =
     rawLabels.length > 0
-      ? rawLabels.map((item) => String(item))
+      ? rawLabels.map((item, idx) =>
+          typeof item === "string" ? item : String(idx + 1).padStart(2, "0"),
+        )
       : Array.from({ length: defaultTimelineLen }, (_, idx) =>
           String(idx + 1).padStart(2, "0"),
         );
@@ -234,7 +242,7 @@ export function normalizeWrappedSummary(
         finiteNum(raw?.rhythm?.afterHoursAutonomyRatio, 0),
       ),
       topActions: Array.isArray(raw?.rhythm?.topActions)
-        ? raw.rhythm.topActions.map((a) => ({
+        ? raw.rhythm.topActions.filter(isRecord).map((a) => ({
             id: String(a.id),
             label: String(a.label),
             category: String(a.category),
@@ -262,7 +270,7 @@ export function normalizeWrappedSummary(
         ),
       },
       topAgents: Array.isArray(raw?.crew?.topAgents)
-        ? raw.crew.topAgents.map((ag) => ({
+        ? raw.crew.topAgents.filter(isRecord).map((ag) => ({
             id: String(ag.id),
             name: String(ag.name),
             avatar: ag.avatar,
@@ -295,7 +303,9 @@ export function normalizeWrappedSummary(
               Math.round(finiteNum(raw.crew.highlightRoom.messageCount, 0)),
             ),
             agentNames: Array.isArray(raw.crew.highlightRoom.agentNames)
-              ? raw.crew.highlightRoom.agentNames.map((n) => String(n))
+              ? raw.crew.highlightRoom.agentNames.filter(
+                  (name) => typeof name === "string",
+                )
               : [],
           }
         : undefined,
@@ -320,7 +330,7 @@ export function normalizeWrappedSummary(
       ),
       localRatio: clamp01(finiteNum(raw?.localAutonomy?.localRatio, 0)),
       topModels: Array.isArray(raw?.localAutonomy?.topModels)
-        ? raw.localAutonomy.topModels.map((m) => ({
+        ? raw.localAutonomy.topModels.filter(isRecord).map((m) => ({
             name: String(m.name),
             provider: String(m.provider),
             isLocal: Boolean(m.isLocal),
@@ -342,7 +352,7 @@ export function normalizeWrappedSummary(
           ? clamp01(raw.localAutonomy.automationSuccessRate)
           : null,
       topAutomations: Array.isArray(raw?.localAutonomy?.topAutomations)
-        ? raw.localAutonomy.topAutomations.map((auto) => ({
+        ? raw.localAutonomy.topAutomations.filter(isRecord).map((auto) => ({
             id: String(auto.id),
             name: String(auto.name),
             count: Math.max(0, Math.round(finiteNum(auto.count, 0))),
@@ -382,7 +392,7 @@ export function normalizeWrappedSummary(
         Math.round(finiteNum(raw?.localAutonomy?.enabledSkillsCount, 0)),
       ),
       channelsUsed: Array.isArray(raw?.localAutonomy?.channelsUsed)
-        ? raw.localAutonomy.channelsUsed.map((ch) => ({
+        ? raw.localAutonomy.channelsUsed.filter(isRecord).map((ch) => ({
             id: String(ch.id),
             label: String(ch.label),
             active: Boolean(ch.active),

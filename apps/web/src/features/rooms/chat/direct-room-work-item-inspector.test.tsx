@@ -1,5 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -8,10 +9,12 @@ import {
 } from "@testing-library/react";
 import { StrictMode, useState } from "react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import { tenantWorkItemTargetQueryKey } from "@/features/work-items/work-item-queries";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import {
   DirectRoomWorkItemInspector,
@@ -131,13 +134,17 @@ describe("DirectRoomWorkItemInspector", () => {
     });
     expect(dialog).toHaveAttribute("aria-modal", "true");
 
-    // Backdrop uses the Town overlay token instead of hardcoded bg-black/20.
+    expect(trigger.closest("[inert]")).not.toBeNull();
+    expect(dialog.closest("[inert]")).toBeNull();
     const overlay = screen.getByTestId("direct-room-work-item-drawer-overlay");
     const backdropButton = within(overlay).getByRole("button", {
       name: "Close",
     });
-    expect(backdropButton).toHaveClass("bg-(--app-overlay)");
-    expect(backdropButton).not.toHaveClass("bg-black/20");
+    expect(overlay).toHaveClass("bg-black/15");
+    expect(backdropButton).toHaveClass(
+      "bg-(--app-overlay)",
+      "backdrop-blur-sm",
+    );
 
     // Wait for the lazy WorkItemDetailDrawer to mount inside the dialog.
     const aside = await within(dialog).findByRole(
@@ -178,6 +185,94 @@ describe("DirectRoomWorkItemInspector", () => {
         name: "Investigate WebSocket reconnect jitter",
       }),
     ).toBeNull();
+    expect(trigger.closest("[inert]")).toBeNull();
     await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("uses live versions for archive and unarchive and follows edits until unmount", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = testQueryClient();
+    const snapshot = makeIssue();
+    let current = snapshot;
+    const writes: unknown[] = [];
+    const conflicts = vi.fn();
+    function changeArchive(body: unknown, archived: boolean) {
+      writes.push(body);
+      if (
+        (body as { expected_version: number }).expected_version !==
+        current.version
+      ) {
+        conflicts();
+        return teamHubErrorResponse(409, "WORK_ITEM_CONFLICT");
+      }
+      current = {
+        ...current,
+        archived_at: archived ? "2026-12-10T12:00:00Z" : undefined,
+        version: current.version + 1,
+      };
+      return current;
+    }
+
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}", () => current)
+      .on("GET", "/v0/work-items/{workItemId}/comments", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("POST", "/v0/work-items/{workItemId}/archive", ({ body }) =>
+        changeArchive(body, true),
+      )
+      .on("POST", "/v0/work-items/{workItemId}/unarchive", ({ body }) =>
+        changeArchive(body, false),
+      );
+
+    const { container, unmount } = render(
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <DirectRoomWorkItemInspector
+              currentActorId="actor-jenny"
+              item={snapshot}
+              onClose={vi.fn()}
+              roomId="room-dm-codex"
+              tenantId={snapshot.tenant_id}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
+      </TeamHubRuntimeProvider>,
+    );
+    const dialog = screen.getByRole("dialog", { name: snapshot.title });
+    const drawer = within(dialog);
+    fireEvent.click(await drawer.findByRole("button", { name: "Archive" }));
+    const unarchive = await drawer.findByRole("button", { name: "Unarchive" });
+    await waitFor(() => expect(unarchive).toBeEnabled());
+    fireEvent.click(unarchive);
+    expect(await drawer.findByText("Unarchived.")).toBeVisible();
+    expect(drawer.getByRole("button", { name: "Archive" })).toBeEnabled();
+    expect(writes).toEqual([{ expected_version: 1 }, { expected_version: 2 }]);
+    expect(conflicts).not.toHaveBeenCalled();
+
+    current = {
+      ...current,
+      title: "Updated issue",
+      state: "in_progress",
+      version: 4,
+    };
+    act(() => {
+      queryClient.setQueryData(
+        tenantWorkItemTargetQueryKey(current.tenant_id, current.id),
+        current,
+      );
+    });
+    await waitFor(() => expect(dialog).toHaveAccessibleName(current.title));
+    expect(drawer.getByRole("heading", { name: current.title })).toBeVisible();
+    expect(drawer.getByText("In progress")).toHaveClass("town-badge");
+    expect(container).toHaveAttribute("inert");
+    unmount();
+    expect(container).not.toHaveAttribute("inert");
   });
 });
