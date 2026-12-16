@@ -278,10 +278,10 @@ func TestWatermarkP1BypassHardening(t *testing.T) {
 				mustClose: "</div>",
 			},
 			{
-				name:      "unclosed style raw text tag",
+				name:      "unclosed stylesheet removed after paragraph",
 				args:      map[string]any{"is_html": true, "body": `<p>Hi</p><style>p{display:none}`},
 				field:     "body",
-				mustClose: "</style>",
+				mustClose: "<p>Hi</p>",
 			},
 			{
 				name:      "unclosed attribute quote in dangling tag",
@@ -294,6 +294,9 @@ func TestWatermarkP1BypassHardening(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				out := ApplyToolArgumentsWatermark("GMAIL_SEND_EMAIL", tc.args, "Alice <script>", "OpsBot")
 				got, _ := out[tc.field].(string)
+				if strings.Contains(got, "<style") {
+					t.Fatalf("unexpected active stylesheet: %s", got)
+				}
 				closeIdx := strings.Index(got, tc.mustClose)
 				wmIdx := strings.Index(got, `data-linger-attribution="true"`)
 				if closeIdx < 0 || wmIdx < 0 || wmIdx < closeIdx {

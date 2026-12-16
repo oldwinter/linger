@@ -23,10 +23,10 @@ const (
 )
 
 var (
-	secretDetectorPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----`),
-		regexp.MustCompile(`\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|lxpool_[A-Za-z0-9_-]{12,})\b`),
-		regexp.MustCompile(`(?i)\b(?:api_key|secret_key|private_key|access_token|password|ssn|tax_id)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?`),
+	secretDetectorPatterns = []guardPattern{
+		newGuardPattern(regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----`)),
+		newGuardPattern(regexp.MustCompile(`\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|lxpool_[A-Za-z0-9_-]{12,})\b`)),
+		newGuardPattern(regexp.MustCompile(`(?i)\b(?:api_key|secret_key|private_key|access_token|password|ssn|tax_id)\s*[:=]\s*["']?[A-Za-z0-9_./+=-]{8,}["']?`)),
 	}
 	distinctiveIdentifierPattern = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b[A-Z]{2,}[_-][0-9]{2,}[A-Za-z0-9_-]*\b|\b[A-Za-z]+[0-9]{3,}[A-Za-z0-9_-]*\b|\$[0-9]{2,}(?:,[0-9]{3})*(?:\.[0-9]+)?\b`)
 	guardHTMLTagPattern          = regexp.MustCompile(`<[^>]*>`)
@@ -41,27 +41,22 @@ type orgRegexRuleKey struct {
 	replacement string
 }
 
-type cachedOrgRegexRule struct {
-	re    *regexp.Regexp
-	valid bool
-}
-
 // orgRegexRuleCache caches validated/compiled org DLP regexes with a bounded cap
 // so hot-path public messages avoid re-running policy.ValidateRegexRule per call.
 type orgRegexRuleCache struct {
 	maxEntries int
 	mu         sync.RWMutex
-	entries    map[orgRegexRuleKey]cachedOrgRegexRule
+	entries    map[orgRegexRuleKey]guardPattern
 }
 
 func newOrgRegexRuleCache(maxEntries int) *orgRegexRuleCache {
 	return &orgRegexRuleCache{
 		maxEntries: maxEntries,
-		entries:    make(map[orgRegexRuleKey]cachedOrgRegexRule),
+		entries:    make(map[orgRegexRuleKey]guardPattern),
 	}
 }
 
-func (c *orgRegexRuleCache) compileRules(rules []policy.RegexRule, dst []*regexp.Regexp) []*regexp.Regexp {
+func (c *orgRegexRuleCache) compileRules(rules []policy.RegexRule, dst []guardPattern) []guardPattern {
 	if len(rules) == 0 {
 		return dst[:0]
 	}
@@ -85,8 +80,8 @@ func (c *orgRegexRuleCache) compileRules(rules []policy.RegexRule, dst []*regexp
 			missedIdx = append(missedIdx, i)
 			continue
 		}
-		if entry.valid && entry.re != nil {
-			out = append(out, entry.re)
+		if entry.Regexp != nil {
+			out = append(out, entry)
 		}
 	}
 	c.mu.RUnlock()
@@ -99,7 +94,7 @@ func (c *orgRegexRuleCache) compileRules(rules []policy.RegexRule, dst []*regexp
 	// rebuild output in original rule declaration order.
 	type compiledMiss struct {
 		key   orgRegexRuleKey
-		entry cachedOrgRegexRule
+		entry guardPattern
 	}
 	misses := make([]compiledMiss, 0, len(missedIdx))
 	for _, idx := range missedIdx {
@@ -112,13 +107,11 @@ func (c *orgRegexRuleCache) compileRules(rules []policy.RegexRule, dst []*regexp
 			replacement: rule.Replacement,
 		}
 		re, err := policy.ValidateRegexRule(rule)
-		misses = append(misses, compiledMiss{
-			key: key,
-			entry: cachedOrgRegexRule{
-				re:    re,
-				valid: err == nil && re != nil,
-			},
-		})
+		miss := compiledMiss{key: key}
+		if err == nil {
+			miss.entry = newGuardPattern(re)
+		}
+		misses = append(misses, miss)
 	}
 
 	c.mu.Lock()
@@ -140,8 +133,8 @@ func (c *orgRegexRuleCache) compileRules(rules []policy.RegexRule, dst []*regexp
 			category:    rule.Category,
 			replacement: rule.Replacement,
 		}
-		if entry, ok := c.entries[key]; ok && entry.valid && entry.re != nil {
-			out = append(out, entry.re)
+		if entry, ok := c.entries[key]; ok && entry.Regexp != nil {
+			out = append(out, entry)
 		}
 	}
 	c.mu.Unlock()
@@ -296,7 +289,7 @@ func buildExemptedBaseline(roomContextBodies, approvedSharedText []string) strin
 		b.WriteString(s)
 		first = false
 	}
-	return strings.ToLower(collapseSpaces(b.String()))
+	return strings.ToLower(collapseSpaces(foldGuardText(b.String())))
 }
 
 // EvaluatePublicChannelLeak runs deterministic multi-layer anti-leak checks on
@@ -340,7 +333,7 @@ func evaluatePublicChannelLeak(in LeakGuardInput, verifyRedaction bool) PublicCh
 			cfViews = append(cfViews, cfAsSpace)
 		}
 	}
-	checkRegexPattern := func(pat *regexp.Regexp, countAll bool) {
+	checkRegexPattern := func(pat guardPattern, countAll bool) {
 		rawMatched := false
 		if countAll {
 			locs := pat.FindAllStringIndex(candidate, -1)
@@ -367,13 +360,16 @@ func evaluatePublicChannelLeak(in LeakGuardInput, verifyRedaction bool) PublicCh
 			return
 		}
 		views := cfViews
+		mixedView := decodedCandidate
 		if rawMatched && needSanitized {
 			// Re-derive normalized views from already-redacted sanitized text so
 			// we only catch remaining Cf/entity-obfuscated occurrences.
 			decSan, _ := decodeSpaceAndFormatHTMLEntities(sanitized)
 			v1 := stripInvisibleFormatChars(decSan)
 			v2 := replaceInvisibleFormatCharsWithSpace(decSan)
-			views = views[:0]
+			mixedView = decSan
+			// Leave the original views intact for subsequent rules.
+			views = nil
 			if v1 != sanitized {
 				views = append(views, v1)
 			}
@@ -382,10 +378,9 @@ func evaluatePublicChannelLeak(in LeakGuardInput, verifyRedaction bool) PublicCh
 			}
 		}
 		seenHits := false
-		for _, view := range views {
-			hits := pat.FindAllString(view, -1)
+		recordHits := func(hits []string) {
 			if len(hits) == 0 {
-				continue
+				return
 			}
 			if !seenHits {
 				detectors["secret_or_dlp"] = true
@@ -402,11 +397,17 @@ func evaluatePublicChannelLeak(in LeakGuardInput, verifyRedaction bool) PublicCh
 				}
 			}
 		}
+		for _, view := range views {
+			recordHits(pat.FindAllString(view, -1))
+		}
+		if pat.mixed != nil && strings.ContainsRune(mixedView, guardGap) {
+			recordHits(pat.mixed.FindAllString(mixedView, -1))
+		}
 	}
 	for _, pat := range secretDetectorPatterns {
 		checkRegexPattern(pat, true)
 	}
-	var stackRules [16]*regexp.Regexp
+	var stackRules [16]guardPattern
 	compiledOrgRules := defaultOrgRegexCache.compileRules(in.OrgRegexRules, stackRules[:0])
 	for _, compiled := range compiledOrgRules {
 		checkRegexPattern(compiled, false)
@@ -421,7 +422,7 @@ func evaluatePublicChannelLeak(in LeakGuardInput, verifyRedaction bool) PublicCh
 
 		// 2a. Personal authorized connector IDs and labels must never appear in public utterances.
 		checkConnectorToken := func(raw string, minRunes int) {
-			c := collapseSpaces(raw)
+			c := collapseSpaces(foldGuardText(raw))
 			if utf8.RuneCountInString(c) < minRunes {
 				return
 			}
@@ -611,7 +612,7 @@ func matchPrivateTexts(
 	}
 
 	for _, text := range privateTexts {
-		trimmed := strings.TrimSpace(text)
+		trimmed := strings.TrimSpace(foldGuardText(text))
 		if trimmed == "" {
 			continue
 		}
@@ -1039,7 +1040,7 @@ func matchFoldPartUTF8(s, lowerPart string) (int, bool) {
 	hi := 0
 	for pi := 0; pi < len(lowerPart); {
 		if pi > 0 {
-			hi = skipInvisibleFormatRunesAndEntities(s, hi)
+			hi = skipInvisibleFormatRunes(s, hi)
 		}
 		if hi >= len(s) {
 			return 0, false
@@ -1097,19 +1098,21 @@ func hasCaseInsensitiveMatch(haystack, needle string) bool {
 }
 
 func replaceCaseInsensitive(haystack, needle, replacement string) string {
-	n := collapseSpaces(needle)
+	n := collapseSpaces(foldGuardText(needle))
 	if n == "" || haystack == "" {
 		return haystack
 	}
-	asciiMode := strings.IndexByte(haystack, '&') < 0 && isPureASCII(haystack) && isPureASCII(n)
+	original := haystack
+	haystack, origStart, origEnd, mapped := decodeSpaceAndFormatHTMLEntitiesWithMap(original)
+	asciiMode := isPureASCII(haystack) && isPureASCII(n)
 	if !asciiMode && (!isSafeLowerString(haystack) || !isSafeLowerString(n)) {
-		return replaceCaseInsensitiveRegexFallback(haystack, n, replacement)
+		return replaceCaseInsensitiveRegexFallback(original, n, replacement)
 	}
 
 	needleLower := strings.ToLower(n)
 	parts := splitSingleSpace(needleLower, nil)
 	if len(parts) == 0 {
-		return haystack
+		return original
 	}
 	firstPart := parts[0]
 
@@ -1144,13 +1147,6 @@ func replaceCaseInsensitive(haystack, needle, replacement string) string {
 			} else {
 				for cur < len(haystack) {
 					hb := haystack[cur]
-					if hb == '&' {
-						if next, isSpace, isFormat := consumeHTMLSpaceOrFormatEntity(haystack, cur); isSpace || isFormat {
-							cur = next
-							continue
-						}
-						break
-					}
 					if hb < 0x80 {
 						if !isRE2Whitespace(hb) {
 							break
@@ -1185,13 +1181,19 @@ func replaceCaseInsensitive(haystack, needle, replacement string) string {
 			}
 		}
 		if matched {
-			if b.Len() == 0 {
-				b.Grow(len(haystack) + len(replacement))
+			pos = cur
+			if mapped {
+				start, cur = origStart[start], origEnd[cur-1]
+				if start < written {
+					continue
+				}
 			}
-			b.WriteString(haystack[written:start])
+			if b.Len() == 0 {
+				b.Grow(len(original) + len(replacement))
+			}
+			b.WriteString(original[written:start])
 			b.WriteString(replacement)
 			written = cur
-			pos = cur
 			continue
 		}
 		// Advance past the first rune of this partial match directly on haystack.
@@ -1203,9 +1205,9 @@ func replaceCaseInsensitive(haystack, needle, replacement string) string {
 	}
 
 	if written == 0 {
-		return haystack
+		return original
 	}
-	b.WriteString(haystack[written:])
+	b.WriteString(original[written:])
 	return b.String()
 }
 

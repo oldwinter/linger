@@ -6,12 +6,17 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
-const maxHTMLEntityLen = 64
+// Named references have a finite vocabulary. Numeric references can have
+// arbitrarily many leading zeros and are scanned through the final digit.
+const maxNamedEntityLen = 64
 
 func isInvisibleFormatChar(r rune) bool {
-	return unicode.Is(unicode.Cf, r) || r == '\u180e'
+	return unicode.Is(unicode.Cf, r) || r == '\u180e' || unicode.In(r, unicode.Mn, unicode.Me) ||
+		r == '\u115f' || r == '\u1160' || r == '\u3164' || r == '\uffa0' || r == '\u2800'
 }
 
 func containsInvisibleFormatChar(s string) bool {
@@ -78,126 +83,95 @@ func stripASCIIWhitespace(s string) string {
 	return b.String()
 }
 
-// consumeHTMLSpaceOrFormatEntity checks whether s[pos:] starts with an HTML
-// character reference (named, decimal, or hexadecimal) whose decoded runes are
-// exclusively Unicode whitespace or Unicode Cf invisible format characters.
-func consumeHTMLSpaceOrFormatEntity(s string, pos int) (nextPos int, isSpace, isFormat bool) {
-	if pos >= len(s) || s[pos] != '&' {
-		return pos, false, false
-	}
-	limit := pos + maxHTMLEntityLen
-	if limit > len(s) {
-		limit = len(s)
-	}
-	end := -1
-	if pos+1 < limit && s[pos+1] == '#' {
-		j := pos + 2
-		if j < limit && (s[j] == 'x' || s[j] == 'X') {
-			j++
-			hexStart := j
-			for j < limit && ((s[j] >= '0' && s[j] <= '9') || (s[j] >= 'a' && s[j] <= 'f') || (s[j] >= 'A' && s[j] <= 'F')) {
-				j++
+// consumeHTMLSpaceOrFormatEntity also recognizes visible references: a
+// rendered word can contain a mix of literal letters and encoded letters.
+func consumeHTMLSpaceOrFormatEntity(s string, pos int) int {
+	i := pos + 1
+	if i < len(s) && s[i] == '#' {
+		i++
+		hex := i < len(s) && (s[i] == 'x' || s[i] == 'X')
+		if hex {
+			i++
+		}
+		start := i
+		for i < len(s) {
+			c := s[i]
+			if !isASCIIDigit(c) && !(hex && (c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F')) {
+				break
 			}
-			if j > hexStart {
-				if j < limit && s[j] == ';' {
-					end = j + 1
-				} else {
-					end = j
-				}
-			}
+			i++
+		}
+		if i == start {
+			return pos
+		}
+		if i < len(s) && s[i] == ';' {
+			i++
+		}
+		return i
+	}
+	for i < len(s) && i-pos < maxNamedEntityLen && (isASCIILetter(s[i]) || isASCIIDigit(s[i])) {
+		i++
+	}
+	if i > pos+1 && i < len(s) && s[i] == ';' {
+		return i + 1
+	}
+	return pos
+}
+
+// Fold one code point at a time. Whole-string NFKC could compose an inserted
+// combining mark into the preceding letter before the guard can ignore it.
+// Use one marker for all ambiguous gaps (word break or intra-word insertion).
+const guardGap = '\u200b'
+
+func foldGuardText(s string) string {
+	if isPureASCII(s) || !containsInvisibleFormatChar(s) && norm.NFKC.IsNormalString(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	writeFoldedGuardText(&b, s)
+	return b.String()
+}
+
+func writeFoldedGuardText(b *strings.Builder, s string) {
+	for i, r := range s {
+		if r < utf8.RuneSelf {
+			b.WriteByte(byte(r))
+		} else if isInvisibleFormatChar(r) {
+			b.WriteRune(guardGap)
 		} else {
-			decStart := j
-			for j < limit && s[j] >= '0' && s[j] <= '9' {
-				j++
-			}
-			if j > decStart {
-				if j < limit && s[j] == ';' {
-					end = j + 1
-				} else {
-					end = j
-				}
-			}
-		}
-	} else {
-		for j := pos + 1; j < limit; j++ {
-			c := s[j]
-			if c == ';' {
-				if j > pos+1 {
-					end = j + 1
-				}
-				break
-			}
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-				break
-			}
+			_, size := utf8.DecodeRuneInString(s[i:])
+			b.WriteString(norm.NFKC.String(s[i : i+size]))
 		}
 	}
-	if end <= pos+1 {
-		return pos, false, false
-	}
-	raw := s[pos:end]
-	decoded := html.UnescapeString(raw)
-	if decoded == raw || decoded == "" {
-		return pos, false, false
-	}
-	for _, r := range decoded {
-		if isInvisibleFormatChar(r) {
-			isFormat = true
-			continue
-		}
-		if unicode.IsSpace(r) {
-			isSpace = true
-			continue
-		}
-		return pos, false, false
-	}
-	return end, isSpace, isFormat
 }
 
 func decodeSpaceAndFormatHTMLEntities(s string) (string, bool) {
-	if strings.IndexByte(s, '&') < 0 {
-		return s, false
-	}
 	var b strings.Builder
-	changed := false
 	written := 0
-	for i := 0; i < len(s); {
-		if s[i] == '&' {
-			if next, isSpace, isFormat := consumeHTMLSpaceOrFormatEntity(s, i); isSpace || isFormat {
-				if !changed {
-					b.Grow(len(s))
-					changed = true
-				}
-				b.WriteString(s[written:i])
-				b.WriteString(html.UnescapeString(s[i:next]))
-				written = next
-				i = next
-				continue
-			}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '&' {
+			continue
 		}
-		i++
+		if next := consumeHTMLSpaceOrFormatEntity(s, i); next > i {
+			b.WriteString(foldGuardText(s[written:i]))
+			b.WriteString(foldGuardText(html.UnescapeString(s[i:next])))
+			written = next
+			i = next - 1
+		}
 	}
-	if !changed {
-		return s, false
+	if written == 0 {
+		folded := foldGuardText(s)
+		return folded, folded != s
 	}
-	b.WriteString(s[written:])
+	b.WriteString(foldGuardText(s[written:]))
 	return b.String(), true
 }
 
+// Map every folded byte to the entire source rune or character reference.
+// Compatibility expansions and multi-rune entities must be redacted atomically.
 func decodeSpaceAndFormatHTMLEntitiesWithMap(s string) (decoded string, origStart []int, origEnd []int, changed bool) {
-	if strings.IndexByte(s, '&') < 0 {
-		return s, nil, nil, false
-	}
-	hasEntity := false
-	for i := 0; i < len(s); i++ {
-		if s[i] == '&' {
-			if _, isSpace, isFormat := consumeHTMLSpaceOrFormatEntity(s, i); isSpace || isFormat {
-				hasEntity = true
-				break
-			}
-		}
-	}
-	if !hasEntity {
+	if strings.IndexByte(s, '&') < 0 && isPureASCII(s) {
 		return s, nil, nil, false
 	}
 	var b strings.Builder
@@ -205,41 +179,30 @@ func decodeSpaceAndFormatHTMLEntitiesWithMap(s string) (decoded string, origStar
 	origStart = make([]int, 0, len(s))
 	origEnd = make([]int, 0, len(s))
 	for i := 0; i < len(s); {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		next := i + size
+		rep := s[i:next]
 		if s[i] == '&' {
-			if next, isSpace, isFormat := consumeHTMLSpaceOrFormatEntity(s, i); isSpace || isFormat {
-				rep := html.UnescapeString(s[i:next])
-				b.WriteString(rep)
-				for range len(rep) {
-					origStart = append(origStart, i)
-					origEnd = append(origEnd, next)
-				}
-				i = next
-				continue
+			if end := consumeHTMLSpaceOrFormatEntity(s, i); end > i {
+				next = end
+				rep = html.UnescapeString(s[i:end])
 			}
 		}
-		b.WriteByte(s[i])
-		origStart = append(origStart, i)
-		origEnd = append(origEnd, i+1)
-		i++
+		before := b.Len()
+		writeFoldedGuardText(&b, rep)
+		for range b.Len() - before {
+			origStart = append(origStart, i)
+			origEnd = append(origEnd, next)
+		}
+		i = next
 	}
 	return b.String(), origStart, origEnd, true
 }
 
-func skipInvisibleFormatRunesAndEntities(s string, pos int) int {
-	for pos < len(s) {
-		b := s[pos]
-		if b == '&' {
-			if next, isSpace, isFormat := consumeHTMLSpaceOrFormatEntity(s, pos); isFormat && !isSpace {
-				pos = next
-				continue
-			}
-			break
-		}
-		if b < 0x80 {
-			break
-		}
+func skipInvisibleFormatRunes(s string, pos int) int {
+	for pos < len(s) && s[pos] >= utf8.RuneSelf {
 		r, sz := utf8.DecodeRuneInString(s[pos:])
-		if sz <= 0 || !isInvisibleFormatChar(r) {
+		if !isInvisibleFormatChar(r) {
 			break
 		}
 		pos += sz

@@ -121,9 +121,9 @@ func classifyServerShellAction(action Action) (category, riskTier, boundary stri
 	if b := detectIrreversibleBoundary(lower, raw); b != "" {
 		return "shell." + b, "irreversible", b
 	}
-	// Any compound shell syntax (pipes, chaining, redirects, subshells, brace expansion,
-	// escapes, or newlines) cannot be bound to a low/medium remembered command prefix.
-	if strings.ContainsAny(raw, "|;&<>`$\n\r(){}\\") {
+	// Fields does not implement shell concatenation or expansion. Only grant
+	// remembered approval to literal words that do not need a shell parser.
+	if strings.ContainsAny(raw, "|;&<>`$\n\r(){}\\'\"*?[") {
 		return "shell.compound_command", "high", ""
 	}
 	tokens := strings.Fields(raw)
@@ -145,6 +145,17 @@ func classifyServerShellAction(action Action) (category, riskTier, boundary stri
 			sub = strings.ToLower(tokens[1])
 		}
 	}
+	// A bare name creates a branch, and several flags can move or remove
+	// references. Only listing forms can reuse the git.branch approval.
+	if exe == "git" && sub == "branch" {
+		for _, arg := range tokens[2:] {
+			switch arg {
+			case "--list", "-l", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current":
+			default:
+				return "shell.arbitrary_command", "high", ""
+			}
+		}
+	}
 	if isSafeRememberableShellPrefix(exe, sub) {
 		if sub != "" {
 			return "shell.cmd." + exe + "." + sub, "medium", ""
@@ -155,25 +166,20 @@ func classifyServerShellAction(action Action) (category, riskTier, boundary stri
 }
 
 func hasUnsafeShellToken(exe, tok string) bool {
-	trimmed := strings.Trim(tok, `"'`)
-	lt := strings.ToLower(trimmed)
 	// Non-flag KEY=VALUE assignments (e.g. make test SHELL=sh, CC=..., MAKE=...)
 	// can hijack execution inside allowlisted command prefixes.
-	if !strings.HasPrefix(trimmed, "-") && strings.Contains(trimmed, "=") {
+	if !strings.HasPrefix(tok, "-") && strings.Contains(tok, "=") {
 		return true
 	}
-	if hasSensitivePathOrSecretMarker(trimmed, lt) {
+	if hasSensitivePathOrSecretMarker(tok, strings.ToLower(tok)) {
 		return true
 	}
-	if !strings.HasPrefix(trimmed, "-") {
+	if !strings.HasPrefix(tok, "-") {
 		return false
 	}
-	flagPart, valPart, hasEq := strings.Cut(trimmed, "=")
-	if hasEq {
-		valClean := strings.Trim(valPart, `"'`)
-		if hasSensitivePathOrSecretMarker(valClean, strings.ToLower(valClean)) {
-			return true
-		}
+	flagPart, valPart, hasEq := strings.Cut(tok, "=")
+	if hasEq && hasSensitivePathOrSecretMarker(valPart, strings.ToLower(valPart)) {
+		return true
 	}
 	return isDangerousShellFlag(exe, flagPart)
 }
@@ -190,6 +196,7 @@ func hasPathTraversal(raw string) bool {
 
 func hasSensitivePathOrSecretMarker(raw, lower string) bool {
 	return strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "~") || hasPathTraversal(raw) ||
+		(strings.Contains(raw, ".") && raw != "." && raw != "./" && isSensitiveOrEscapingFilePath(raw, "")) ||
 		strings.Contains(lower, ".ssh") || strings.Contains(lower, ".aws") || strings.Contains(lower, ".gnupg") ||
 		strings.Contains(lower, ".kube") || strings.Contains(lower, ".env") ||
 		strings.Contains(lower, ".git/hooks") || strings.Contains(lower, ".git/config") ||
@@ -231,6 +238,9 @@ func isDangerousShellFlag(exe, flagPart string) bool {
 	case "exec", "toolexec", "vettool", "eval", "scriptshell", "onloadscript", "initmodule",
 		"nodeoptions", "overlay", "require", "import", "loader", "experimentalloader",
 		"preload", "envfile", "setupfiles", "setupfilesafterenv", "globalsetup", "globalteardown",
+		"pnpmfile", "globalpnpmfile", "extrabinpaths", "resolver", "testenvironment", "testrunner",
+		"reporters", "environment", "reporter", "runner", "transform", "testsequencer", "snapshotresolver",
+		"outputfile", "resultsprocessor", "testresultsprocessor", "requiremodule",
 		"userconfig", "globalconfig", "config", "configenv", "registry", "cafile",
 		"prefix", "storedir", "cache", "dir", "cwd", "directory",
 		"file", "makefile", "environmentoverrides", "includedir",
@@ -245,8 +255,8 @@ func isDangerousShellFlag(exe, flagPart string) bool {
 	}
 	switch exe {
 	case "go":
-		switch normFlag {
-		case "-o", "-c":
+		switch strings.TrimPrefix(compactFlag, "test.") {
+		case "o", "c", "cpuprofile", "coverprofile", "memprofile", "blockprofile", "mutexprofile", "trace", "outputdir":
 			return true
 		}
 		if flagPart == "-C" || strings.HasPrefix(flagPart, "-C") {
@@ -260,8 +270,7 @@ func isDangerousShellFlag(exe, flagPart string) bool {
 			}
 		}
 	case "pytest":
-		if flagPart == "-o" || flagPart == "-c" || flagPart == "-p" ||
-			strings.HasPrefix(flagPart, "-o") || strings.HasPrefix(flagPart, "-c") || strings.HasPrefix(flagPart, "-p") {
+		if !strings.HasPrefix(flagPart, "--") && strings.ContainsAny(flagPart[1:], "ocp") {
 			return true
 		}
 	case "npm", "pnpm", "yarn", "bun":
@@ -396,21 +405,10 @@ func isSensitiveOrEscapingFilePath(rawPath, workspace string) bool {
 		if seg == "" || seg == "." {
 			continue
 		}
-		segs = append(segs, seg)
-	}
-	if len(segs) == 0 {
-		return true
-	}
-	clean := strings.Join(segs, "/")
-	lowerWrapped := "/" + clean + "/"
-	if strings.Contains(lowerWrapped, "/.git/hooks/") ||
-		strings.Contains(lowerWrapped, "/.git/config/") ||
-		strings.Contains(lowerWrapped, "/.docker/config.json/") ||
-		strings.Contains(lowerWrapped, "/.ssh/config/") {
-		return true
-	}
-	for _, seg := range segs {
+		// Apply Windows trailing-dot and space normalization to directory
+		// components as well as filenames before matching compound paths.
 		segTrim := strings.TrimRight(seg, ". ")
+		segs = append(segs, segTrim)
 		if seg == ".env" || strings.HasPrefix(seg, ".env.") || seg == ".envrc" ||
 			segTrim == ".env" || strings.HasPrefix(segTrim, ".env.") || segTrim == ".envrc" {
 			return true
@@ -418,6 +416,7 @@ func isSensitiveOrEscapingFilePath(rawPath, workspace string) bool {
 		for _, candidate := range [2]string{seg, segTrim} {
 			switch candidate {
 			case ".ssh", ".aws", ".gnupg", ".kube", ".git", "launchagents", "launchdaemons",
+				".mcp.json", ".claude", ".codex", ".cursor", ".vscode", ".husky",
 				".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases",
 				".zshrc", ".zshenv", ".zprofile", ".zlogin", ".zlogout",
 				".profile", ".cshrc", ".tcshrc", ".kshrc", "config.fish",
@@ -428,6 +427,18 @@ func isSensitiveOrEscapingFilePath(rawPath, workspace string) bool {
 				return true
 			}
 		}
+	}
+	if len(segs) == 0 {
+		return true
+	}
+	clean := strings.Join(segs, "/")
+	lowerWrapped := "/" + clean + "/"
+	if strings.Contains(lowerWrapped, "/.git/hooks/") ||
+		strings.Contains(lowerWrapped, "/.git/config/") ||
+		strings.Contains(lowerWrapped, "/.docker/config.json/") ||
+		strings.Contains(lowerWrapped, "/.github/workflows/") ||
+		strings.Contains(lowerWrapped, "/.ssh/config/") {
+		return true
 	}
 	return false
 }
