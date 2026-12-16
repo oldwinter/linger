@@ -178,7 +178,11 @@ func isSkippedAutomationStatus(status string) bool {
 }
 
 func isTerminalAutomationOutcome(status string) bool {
-	switch strings.ToLower(strings.TrimSpace(status)) {
+	s := strings.ToLower(strings.TrimSpace(status))
+	if strings.HasPrefix(s, "failed_") {
+		return true
+	}
+	switch s {
 	case "succeeded", "failed", "canceled", "cancelled", "timed_out":
 		return true
 	default:

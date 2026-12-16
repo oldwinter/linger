@@ -37,13 +37,25 @@ func isUndefinedTableOrColumn(err error) bool {
 // rules (active room_members membership on access_room = COALESCE(parent_room_id, id),
 // direct-room owner match, stealth /btw owner match, and non-deleted/non-archived
 // side-chat parent). Never grants access solely via created_by_actor_id.
+//
+// Departure semantics (matching TeamHub search.sql & room_actor_participating):
+//   - Departure is tracked on access_room (COALESCE(parent_room_id, id)), while
+//     frozen left_room_seq is tracked per room r.id so child threads never reuse
+//     their parent room's sequence space.
+//   - Queries backed by messages.room_seq (messages, highlight thread, top duo,
+//     legacy routine triggers, and message-linked routine_runs) strictly enforce
+//     room_seq <= left_room_seq when left_at IS NOT NULL.
+//   - Room-scoped tables without room_seq linkage (agent_local_runs,
+//     agent_usage_buckets, room-bound documents, room-linked work items,
+//     voice_sessions, and unlinked routine_runs) fail closed by requiring
+//     ar.left_at IS NULL (active participation).
 const accessibleRoomsCTE = `
 WITH accessible_rooms AS (
 	SELECT r.id AS room_id,
 	       COALESCE(r.name, '') AS room_title,
 	       (r.direct_human_actor_id IS NOT NULL) AS is_direct_room,
-	       participation.left_at,
-	       participation.left_room_seq
+	       departure.left_at AS left_at,
+	       frozen.left_room_seq AS left_room_seq
 	FROM rooms r
 	JOIN rooms access_room
 	  ON access_room.id = COALESCE(r.parent_room_id, r.id)
@@ -58,10 +70,16 @@ WITH accessible_rooms AS (
 	  ON membership.room_id = access_room.id
 	 AND membership.tenant_id = access_room.tenant_id
 	 AND membership.actor_id = $2
-	LEFT JOIN room_member_states participation
-	  ON participation.room_id = access_room.id
-	 AND participation.actor_id = $2
-	 AND participation.participation_epoch_id = membership.membership_epoch_id
+	LEFT JOIN room_member_states departure
+	  ON departure.room_id = access_room.id
+	 AND departure.actor_id = $2
+	 AND departure.participation_epoch_id = membership.membership_epoch_id
+	 AND departure.left_at IS NOT NULL
+	LEFT JOIN room_member_states frozen
+	  ON frozen.room_id = r.id
+	 AND frozen.actor_id = $2
+	 AND frozen.participation_epoch_id = membership.membership_epoch_id
+	 AND frozen.left_at IS NOT NULL
 	WHERE r.tenant_id = $1
 	  AND r.deleted_at IS NULL
 	  AND r.deletion_started_at IS NULL
@@ -77,6 +95,8 @@ WITH accessible_rooms AS (
 	      )
 	  )
 )`
+
+const visibleMessageCutoff = `(ar.left_at IS NULL OR (ar.left_room_seq IS NOT NULL AND m.room_seq IS NOT NULL AND m.room_seq <= ar.left_room_seq))`
 
 // visibleAgentPredicate restricts an active agent_registrations alias to agents
 // visible to the calling human actor (own Another Me, workspace-scoped general
@@ -199,8 +219,7 @@ func (r *postgresReader) readInstalledAt(ctx context.Context, tenantID, humanAct
 		  ON m.room_id = ar.room_id
 		 AND m.tenant_id = $1
 		WHERE m.message_kind = 'conversation'
-		  AND (ar.left_at IS NULL OR m.room_seq IS NULL OR m.room_seq <= ar.left_room_seq)
-	`, tenantID, humanActorID).Scan(&firstMsg)
+		  AND `+visibleMessageCutoff, tenantID, humanActorID).Scan(&firstMsg)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
@@ -226,9 +245,9 @@ func (r *postgresReader) readAvailableYears(ctx context.Context, tenantID, human
 		  ON m.room_id = ar.room_id
 		 AND m.tenant_id = $1
 		WHERE m.message_kind = 'conversation'
-		  AND (ar.left_at IS NULL OR m.room_seq IS NULL OR m.room_seq <= ar.left_room_seq)
+		  AND %s
 		GROUP BY 1
-	`, localTS)
+	`, localTS, visibleMessageCutoff)
 
 	rows, err := r.pool.Query(ctx, query, tenantID, humanActorID, tzArg)
 	if err != nil {
@@ -253,15 +272,17 @@ func (r *postgresReader) readMessageAggregates(
 	bounds WindowBounds,
 ) ([]ActivityBucketFact, []AgentActivityFact, []RoomActivityFact, []RoomAgentActivityFact, error) {
 	localTS, tzArg := localTimestampSQL("m.created_at", 5, bounds)
+	agentVis := visibleAgentPredicate("reg", "$2")
 
-	// 1. Time-bucketed conversation message totals (strictly message_kind = 'conversation'
-	//    and user_messages scoped solely to requesting humanActorID).
+	// 1. Time-bucketed conversation message totals (strictly message_kind = 'conversation',
+	//    user_messages scoped solely to requesting humanActorID, and agent_messages scoped
+	//    strictly to agents visible to humanActorID).
 	bucketQuery := accessibleRoomsCTE + fmt.Sprintf(`
 		SELECT to_char(%s, 'YYYY-MM-DD') AS local_date,
 		       EXTRACT(HOUR FROM %s)::int AS local_hour,
 		       COUNT(*)::int AS total_messages,
 		       COUNT(*) FILTER (WHERE m.author_actor_id = $2 AND a.kind = 'human')::int AS user_messages,
-		       COUNT(*) FILTER (WHERE a.kind = 'agent')::int AS agent_messages
+		       COUNT(*) FILTER (WHERE a.kind = 'agent' AND reg.actor_id IS NOT NULL AND %s)::int AS agent_messages
 		FROM accessible_rooms ar
 		JOIN messages m
 		  ON m.room_id = ar.room_id
@@ -269,12 +290,16 @@ func (r *postgresReader) readMessageAggregates(
 		LEFT JOIN actors a
 		  ON a.id = m.author_actor_id
 		 AND a.tenant_id = m.tenant_id
+		LEFT JOIN agent_registrations reg
+		  ON reg.actor_id = m.author_actor_id
+		 AND reg.tenant_id = m.tenant_id
 		WHERE m.message_kind = 'conversation'
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
-		  AND (ar.left_at IS NULL OR m.room_seq IS NULL OR m.room_seq <= ar.left_room_seq)
+		  AND %s
+		  AND (a.kind IS DISTINCT FROM 'agent' OR (reg.actor_id IS NOT NULL AND %s))
 		GROUP BY 1, 2
-	`, localTS, localTS)
+	`, localTS, localTS, agentVis, visibleMessageCutoff, agentVis)
 
 	bucketRows, err := r.pool.Query(ctx, bucketQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC, tzArg)
 	if err != nil {
@@ -295,8 +320,9 @@ func (r *postgresReader) readMessageAggregates(
 		return nil, nil, nil, nil, err
 	}
 
-	// 2. Per-agent message aggregates (direct vs delegated).
-	agentQuery := accessibleRoomsCTE + `
+	// 2. Per-agent message aggregates (direct vs delegated), strictly enforcing visibleAgentPredicate
+	//    so private agents and another user's Another Me never appear in the leaderboard.
+	agentQuery := accessibleRoomsCTE + fmt.Sprintf(`
 		SELECT m.author_actor_id,
 		       COALESCE(a.display_name, '') AS author_name,
 		       COALESCE(reg.avatar_key, '') AS author_avatar,
@@ -311,16 +337,16 @@ func (r *postgresReader) readMessageAggregates(
 		  ON a.id = m.author_actor_id
 		 AND a.tenant_id = m.tenant_id
 		 AND a.kind = 'agent'
-		LEFT JOIN agent_registrations reg
+		JOIN agent_registrations reg
 		  ON reg.actor_id = m.author_actor_id
 		 AND reg.tenant_id = m.tenant_id
-		 AND reg.status = 'active'
 		WHERE m.message_kind = 'conversation'
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
-		  AND (ar.left_at IS NULL OR m.room_seq IS NULL OR m.room_seq <= ar.left_room_seq)
+		  AND %s
+		  AND %s
 		GROUP BY 1, 2, 3, 4
-	`
+	`, visibleMessageCutoff, agentVis)
 	agentRows, err := r.pool.Query(ctx, agentQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -339,8 +365,9 @@ func (r *postgresReader) readMessageAggregates(
 		return nil, nil, nil, nil, err
 	}
 
-	// 3. Per-room conversation totals for highlight room selection.
-	roomQuery := accessibleRoomsCTE + `
+	// 3. Per-room conversation totals for highlight room selection (strictly bounded by left_room_seq
+	//    and excluding messages authored by agents invisible to humanActorID).
+	roomQuery := accessibleRoomsCTE + fmt.Sprintf(`
 		SELECT ar.room_id,
 		       ar.room_title,
 		       COUNT(*)::int AS message_count
@@ -348,12 +375,19 @@ func (r *postgresReader) readMessageAggregates(
 		JOIN messages m
 		  ON m.room_id = ar.room_id
 		 AND m.tenant_id = $1
+		LEFT JOIN actors a
+		  ON a.id = m.author_actor_id
+		 AND a.tenant_id = m.tenant_id
+		LEFT JOIN agent_registrations reg
+		  ON reg.actor_id = m.author_actor_id
+		 AND reg.tenant_id = m.tenant_id
 		WHERE m.message_kind = 'conversation'
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
-		  AND (ar.left_at IS NULL OR m.room_seq IS NULL OR m.room_seq <= ar.left_room_seq)
+		  AND %s
+		  AND (a.kind IS DISTINCT FROM 'agent' OR (reg.actor_id IS NOT NULL AND %s))
 		GROUP BY 1, 2
-	`
+	`, visibleMessageCutoff, agentVis)
 	roomRows, err := r.pool.Query(ctx, roomQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -372,8 +406,9 @@ func (r *postgresReader) readMessageAggregates(
 		return nil, nil, nil, nil, err
 	}
 
-	// 4. Per-(room, agent) counts for top collaborating duo & highlight room agent names.
-	roomAgentQuery := accessibleRoomsCTE + `
+	// 4. Per-(room, agent) counts for top collaborating duo & highlight room agent names,
+	//    strictly enforcing visibleAgentPredicate and left_room_seq.
+	roomAgentQuery := accessibleRoomsCTE + fmt.Sprintf(`
 		SELECT ar.room_id,
 		       m.author_actor_id,
 		       COALESCE(a.display_name, '') AS author_name,
@@ -386,12 +421,16 @@ func (r *postgresReader) readMessageAggregates(
 		  ON a.id = m.author_actor_id
 		 AND a.tenant_id = m.tenant_id
 		 AND a.kind = 'agent'
+		JOIN agent_registrations reg
+		  ON reg.actor_id = m.author_actor_id
+		 AND reg.tenant_id = m.tenant_id
 		WHERE m.message_kind = 'conversation'
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
-		  AND (ar.left_at IS NULL OR m.room_seq IS NULL OR m.room_seq <= ar.left_room_seq)
+		  AND %s
+		  AND %s
 		GROUP BY 1, 2, 3
-	`
+	`, visibleMessageCutoff, agentVis)
 	roomAgentRows, err := r.pool.Query(ctx, roomAgentQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -421,8 +460,9 @@ func (r *postgresReader) readAgentRunAggregates(
 	localTS, tzArg := localTimestampSQL("run.created_at", 5, bounds)
 	agentVis := visibleAgentPredicate("reg", "$2")
 
-	// Visible runs: room-scoped runs require membership in an accessible non-deleted/non-archived room
-	// (and never another human's Another Me); non-room runs require a visible active agent registration.
+	// Visible runs: strictly enforce visibleAgentPredicate (no private agent or other-user
+	// Another Me leaks). Because agent_local_runs has no room_seq linkage, room-scoped runs
+	// require active participation (ar.left_at IS NULL) in an accessible room.
 	visibleRunsCTE := accessibleRoomsCTE + fmt.Sprintf(`,
 visible_runs AS (
 	SELECT run.created_at,
@@ -434,29 +474,21 @@ visible_runs AS (
 	FROM agent_local_runs run
 	JOIN agent_execution_contexts ctx
 	  ON ctx.context_key = run.context_key
+	JOIN agent_registrations reg
+	  ON reg.actor_id = ctx.agent_actor_id
+	 AND reg.tenant_id = ctx.tenant_id
 	LEFT JOIN actors a
 	  ON a.id = ctx.agent_actor_id
 	 AND a.tenant_id = ctx.tenant_id
-	LEFT JOIN agent_registrations reg
-	  ON reg.actor_id = ctx.agent_actor_id
-	 AND reg.tenant_id = ctx.tenant_id
-	 AND reg.status = 'active'
 	LEFT JOIN accessible_rooms ar
 	  ON ar.room_id = COALESCE(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, ''))
 	WHERE ctx.tenant_id = $1
 	  AND run.created_at >= $3
 	  AND run.created_at < $4
+	  AND %s
 	  AND (
-	      (
-	          COALESCE(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, '')) IS NOT NULL
-	          AND ar.room_id IS NOT NULL
-	          AND (reg.actor_id IS NULL OR reg.agent_type <> 'anotherme' OR reg.represented_human_actor_id = $2)
-	      )
-	      OR (
-	          COALESCE(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, '')) IS NULL
-	          AND reg.actor_id IS NOT NULL
-	          AND %s
-	      )
+	      COALESCE(NULLIF(run.status_room_id, ''), NULLIF(ctx.room_id, '')) IS NULL
+	      OR (ar.room_id IS NOT NULL AND ar.left_at IS NULL)
 	  )
 )`, agentVis)
 
@@ -534,7 +566,10 @@ func (r *postgresReader) readAutomationAggregates(
 	hasRoutineRunsTable := true
 	localRunTS, tzArg := localTimestampSQL("rr.started_at", 5, bounds)
 
-	// 1. Primary routine_runs table: strictly exclude skipped_* rows and scope to accessible rooms.
+	// 1. Primary routine_runs table: strictly exclude skipped_* rows, scope to accessible rooms,
+	//    and enforce left_room_seq cutoff on message-linked runs (failing closed on unlinked runs
+	//    after departure where no room_seq linkage exists).
+	runCutoff := `(ar.left_at IS NULL OR (ar.left_room_seq IS NOT NULL AND rm.room_seq IS NOT NULL AND rm.room_seq <= ar.left_room_seq))`
 	runBucketQuery := accessibleRoomsCTE + fmt.Sprintf(`
 		SELECT to_char(%s, 'YYYY-MM-DD') AS local_date,
 		       EXTRACT(HOUR FROM %s)::int AS local_hour,
@@ -543,11 +578,16 @@ func (r *postgresReader) readAutomationAggregates(
 		JOIN routine_runs rr
 		  ON rr.room_id = ar.room_id
 		 AND rr.tenant_id = $1
+		LEFT JOIN messages rm
+		  ON rm.id = rr.message_id
+		 AND rm.tenant_id = rr.tenant_id
+		 AND rm.room_id = ar.room_id
 		WHERE rr.started_at >= $3
 		  AND rr.started_at < $4
 		  AND rr.status NOT LIKE 'skipped_%%'
+		  AND %s
 		GROUP BY 1, 2
-	`, localRunTS, localRunTS)
+	`, localRunTS, localRunTS, runCutoff)
 
 	runBucketRows, err := r.pool.Query(ctx, runBucketQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC, tzArg)
 	if err != nil {
@@ -574,7 +614,7 @@ func (r *postgresReader) readAutomationAggregates(
 	}
 
 	if hasRoutineRunsTable {
-		runStatsQuery := accessibleRoomsCTE + `
+		runStatsQuery := accessibleRoomsCTE + fmt.Sprintf(`
 			SELECT rr.routine_id,
 			       COALESCE(rem.name, 'Automation') AS routine_name,
 			       rr.status,
@@ -583,14 +623,19 @@ func (r *postgresReader) readAutomationAggregates(
 			JOIN routine_runs rr
 			  ON rr.room_id = ar.room_id
 			 AND rr.tenant_id = $1
+			LEFT JOIN messages rm
+			  ON rm.id = rr.message_id
+			 AND rm.tenant_id = rr.tenant_id
+			 AND rm.room_id = ar.room_id
 			LEFT JOIN room_reminders rem
 			  ON rem.id = rr.routine_id
 			 AND rem.tenant_id = rr.tenant_id
 			WHERE rr.started_at >= $3
 			  AND rr.started_at < $4
-			  AND rr.status NOT LIKE 'skipped_%'
+			  AND rr.status NOT LIKE 'skipped_%%'
+			  AND %s
 			GROUP BY 1, 2, 3
-		`
+		`, runCutoff)
 		statRows, statErr := r.pool.Query(ctx, runStatsQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 		if statErr != nil {
 			return nil, nil, statErr
@@ -608,8 +653,9 @@ func (r *postgresReader) readAutomationAggregates(
 		}
 	}
 
-	// 2. Legacy fired_routine_id trigger messages without a linked routine_runs record.
-	//    NEVER mark legacy triggers as "succeeded" because outcome was not recorded.
+	// 2. Legacy fired_routine_id trigger messages without a linked routine_runs or
+	//    routine_run_messages record (so folded follow-up trigger messages are never
+	//    double-counted as legacy runs). NEVER mark legacy triggers as "succeeded".
 	dedupeClause := ""
 	if hasRoutineRunsTable {
 		dedupeClause = `
@@ -619,6 +665,19 @@ func (r *postgresReader) readAutomationAggregates(
 		      WHERE rr.tenant_id = m.tenant_id
 		        AND rr.message_id = m.id
 		  )`
+		var runMsgTable *string
+		if tblErr := r.pool.QueryRow(ctx, `SELECT to_regclass('public.routine_run_messages')::text`).Scan(&runMsgTable); tblErr != nil {
+			return nil, nil, tblErr
+		}
+		if runMsgTable != nil && *runMsgTable != "" {
+			dedupeClause += `
+		  AND NOT EXISTS (
+		      SELECT 1
+		      FROM public.routine_run_messages rrm
+		      WHERE rrm.tenant_id = m.tenant_id
+		        AND rrm.message_id = m.id
+		  )`
+		}
 	}
 
 	localMsgTS, msgTzArg := localTimestampSQL("m.created_at", 5, bounds)
@@ -633,10 +692,10 @@ func (r *postgresReader) readAutomationAggregates(
 		WHERE m.fired_routine_id IS NOT NULL
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
-		  AND (ar.left_at IS NULL OR m.room_seq IS NULL OR m.room_seq <= ar.left_room_seq)
+		  AND %s
 		  %s
 		GROUP BY 1, 2
-	`, localMsgTS, localMsgTS, dedupeClause)
+	`, localMsgTS, localMsgTS, visibleMessageCutoff, dedupeClause)
 
 	legacyBucketRows, fbErr := r.pool.Query(ctx, legacyBucketQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC, msgTzArg)
 	if fbErr != nil {
@@ -674,10 +733,10 @@ func (r *postgresReader) readAutomationAggregates(
 		WHERE m.fired_routine_id IS NOT NULL
 		  AND m.created_at >= $3
 		  AND m.created_at < $4
-		  AND (ar.left_at IS NULL OR m.room_seq IS NULL OR m.room_seq <= ar.left_room_seq)
+		  AND %s
 		  %s
 		GROUP BY 1, 2
-	`, dedupeClause)
+	`, visibleMessageCutoff, dedupeClause)
 
 	legacyStatRows, fbStatErr := r.pool.Query(ctx, legacyStatsQuery, tenantID, humanActorID, bounds.StartUTC, bounds.EndUTC)
 	if fbStatErr != nil {
@@ -721,7 +780,6 @@ func (r *postgresReader) readModelUsage(ctx context.Context, tenantID, humanActo
 		LEFT JOIN agent_registrations reg
 		  ON reg.actor_id = b.agent_actor_id
 		 AND reg.tenant_id = b.tenant_id
-		 AND reg.status = 'active'
 		LEFT JOIN accessible_rooms ar
 		  ON b.room_id <> ''
 		 AND ar.room_id = b.room_id
@@ -729,18 +787,12 @@ func (r *postgresReader) readModelUsage(ctx context.Context, tenantID, humanActo
 		  AND b.bucket_day >= $3::date
 		  AND b.bucket_day <= $4::date
 		  AND (
-		      (
-		          b.room_id <> ''
-		          AND ar.room_id IS NOT NULL
-		          AND (reg.actor_id IS NULL OR reg.agent_type <> 'anotherme' OR reg.represented_human_actor_id = $2)
-		      )
-		      OR (
-		          b.room_id = ''
-		          AND (
-		              b.agent_actor_id = ''
-		              OR (reg.actor_id IS NOT NULL AND %s)
-		          )
-		      )
+		      b.agent_actor_id = ''
+		      OR (reg.actor_id IS NOT NULL AND %s)
+		  )
+		  AND (
+		      b.room_id = ''
+		      OR (ar.room_id IS NOT NULL AND ar.left_at IS NULL)
 		  )
 		GROUP BY b.provider, b.model
 	`, agentVis)
@@ -823,6 +875,7 @@ func (r *postgresReader) readKnowledgeGrowth(ctx context.Context, tenantID, huma
 		            AND dcb.tenant_id = d.tenant_id
 		            AND dcb.binding_kind = 'room'
 		            AND dcb.status = 'active'
+		            AND ar.left_at IS NULL
 		      )
 		  )
 	`, tenantID, humanActorID, startUTC, endUTC)
@@ -855,6 +908,7 @@ func (r *postgresReader) readKnowledgeGrowth(ctx context.Context, tenantID, huma
 		            ON ar.room_id = wirl.room_id
 		          WHERE wirl.work_item_id = wi.id
 		            AND wirl.tenant_id = wi.tenant_id
+		            AND ar.left_at IS NULL
 		      )
 		  )
 	`, tenantID, humanActorID, startUTC, endUTC)
@@ -869,6 +923,7 @@ func (r *postgresReader) readKnowledgeGrowth(ctx context.Context, tenantID, huma
 		  ON ar.room_id = vs.room_id
 		WHERE vs.tenant_id = $1
 		  AND vs.created_at >= $3 AND vs.created_at < $4
+		  AND ar.left_at IS NULL
 	`, tenantID, humanActorID, startUTC, endUTC)
 	if err != nil {
 		return KnowledgeGrowthFacts{}, err

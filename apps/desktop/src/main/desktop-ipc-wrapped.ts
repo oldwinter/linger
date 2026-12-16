@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   lstat,
   mkdir,
@@ -96,14 +97,10 @@ export function sanitizeWallpaperSlug(raw: string | undefined): string {
 
 export function decodeValidatedPngPayload(dataUrl: string): Buffer {
   const trimmed = dataUrl.trim();
-  let base64Body: string;
-  if (trimmed.startsWith(DATA_URL_PREFIX)) {
-    base64Body = trimmed.slice(DATA_URL_PREFIX.length).trim();
-  } else if (trimmed.startsWith("data:")) {
+  if (!trimmed.startsWith(DATA_URL_PREFIX)) {
     throw new Error("Wallpaper payload must use a data:image/png;base64, URI.");
-  } else {
-    base64Body = trimmed;
   }
+  const base64Body = trimmed.slice(DATA_URL_PREFIX.length).trim();
 
   // Enforce strict pre-decode length check before allocating Buffer.from().
   if (base64Body.length === 0 || base64Body.length > MAX_BASE64_BODY_LENGTH) {
@@ -172,9 +169,34 @@ async function applyWallpaperOnPlatform(
   );
 }
 
+const wallpaperDirLocks = new Map<string, Promise<void>>();
+
+async function withWallpaperDirLock<T>(
+  canonicalDir: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = wallpaperDirLocks.get(canonicalDir) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => next);
+  wallpaperDirLocks.set(canonicalDir, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (wallpaperDirLocks.get(canonicalDir) === tail) {
+      wallpaperDirLocks.delete(canonicalDir);
+    }
+  }
+}
+
 /**
- * Keeps at most `maxRetained` generated PNG wallpapers in `wallpapersDir`
- * (always keeping `keepPath`) and removes older PNGs plus stale `.tmp` files.
+ * Keeps at most `maxRetained` completed generated PNG wallpapers in
+ * `wallpapersDir` (always keeping `keepPath`). Never sweeps `.tmp` files so an
+ * operation cannot delete a temporary file belonging to another write.
  */
 async function pruneWallpaperDirectory(
   wallpapersDir: string,
@@ -193,6 +215,9 @@ async function pruneWallpaperDirectory(
   const pngFiles: Array<{ name: string; fullPath: string; mtimeMs: number }> =
     [];
   for (const name of entries) {
+    if (name.startsWith(".") || !name.endsWith(".png")) {
+      continue;
+    }
     const fullPath = path.resolve(wallpapersDir, name);
     const rel = path.relative(wallpapersDir, fullPath);
     if (
@@ -205,13 +230,7 @@ async function pruneWallpaperDirectory(
     try {
       const st = await lstat(fullPath);
       if (!st.isFile() || st.isSymbolicLink()) continue;
-      if (name.endsWith(".tmp")) {
-        await unlink(fullPath).catch(() => {});
-        continue;
-      }
-      if (name.endsWith(".png")) {
-        pngFiles.push({ name, fullPath, mtimeMs: st.mtimeMs });
-      }
+      pngFiles.push({ name, fullPath, mtimeMs: st.mtimeMs });
     } catch {
       // Ignore files removed concurrently.
     }
@@ -272,55 +291,71 @@ export async function setWrappedWallpaper(
     };
   }
 
-  const tempPath = path.resolve(
-    wallpapersDir,
-    `.${filename}.${process.pid}.tmp`,
-  );
-  const writeTmp = deps.writeTempFile ?? writeFile;
-
+  let realWallpapersDir: string;
   try {
     await mkdir(wallpapersDir, { recursive: true });
     // Verify realpath confinement so a symlinked wallpapersDir cannot escape userData.
-    const [realRoot, realWallpapersDir] = await Promise.all([
+    const [realRoot, resolvedWallpapersDir] = await Promise.all([
       realpath(userDataRoot),
       realpath(wallpapersDir),
     ]);
-    const dirRel = path.relative(realRoot, realWallpapersDir);
+    const dirRel = path.relative(realRoot, resolvedWallpapersDir);
     if (dirRel.startsWith("..") || path.isAbsolute(dirRel)) {
       return {
         ok: false,
         error: "Wallpapers directory escapes userData.",
       };
     }
-
-    await writeTmp(tempPath, pngBytes);
-    await rename(tempPath, targetPath);
+    realWallpapersDir = resolvedWallpapersDir;
   } catch (err) {
-    await unlink(tempPath).catch(() => {});
     return {
       ok: false,
       error: `Failed to save wallpaper file: ${sanitizeErrorForRenderer(err)}`,
     };
   }
 
+  const writeTmp = deps.writeTempFile ?? writeFile;
   const maxRetained = deps.maxRetainedFiles ?? MAX_RETAINED_WALLPAPER_FILES;
   const platform = deps.platform ?? process.platform;
   const apply = deps.applyPlatformWallpaper ?? applyWallpaperOnPlatform;
-  try {
-    await apply(targetPath, platform);
-    await pruneWallpaperDirectory(wallpapersDir, targetPath, maxRetained);
-    return { ok: true, path: targetPath };
-  } catch (err) {
-    // Still enforce bounded directory rotation so repeated apply failures never
-    // accumulate unbounded PNGs, while preserving the just-saved targetPath so
-    // the user can apply it manually from the path reported in the toast.
-    await pruneWallpaperDirectory(wallpapersDir, targetPath, maxRetained);
-    return {
-      ok: false,
-      path: targetPath,
-      error: sanitizeErrorForRenderer(err),
-    };
-  }
+
+  return withWallpaperDirLock(realWallpapersDir, async () => {
+    const tempPath = path.resolve(
+      wallpapersDir,
+      `.${filename}.${process.pid}.${randomUUID()}.tmp`,
+    );
+    let renamed = false;
+    try {
+      await writeTmp(tempPath, pngBytes);
+      await rename(tempPath, targetPath);
+      renamed = true;
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Failed to save wallpaper file: ${sanitizeErrorForRenderer(err)}`,
+      };
+    } finally {
+      if (!renamed) {
+        await unlink(tempPath).catch(() => {});
+      }
+    }
+
+    try {
+      await apply(targetPath, platform);
+      await pruneWallpaperDirectory(wallpapersDir, targetPath, maxRetained);
+      return { ok: true, path: targetPath };
+    } catch (err) {
+      // Still enforce bounded directory rotation so repeated apply failures never
+      // accumulate unbounded PNGs, while preserving the just-saved targetPath so
+      // the user can apply it manually from the path reported in the toast.
+      await pruneWallpaperDirectory(wallpapersDir, targetPath, maxRetained);
+      return {
+        ok: false,
+        path: targetPath,
+        error: sanitizeErrorForRenderer(err),
+      };
+    }
+  });
 }
 
 export function registerWrappedIpc(

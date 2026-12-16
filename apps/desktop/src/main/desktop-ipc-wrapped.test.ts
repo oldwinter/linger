@@ -231,11 +231,96 @@ describe("desktop-ipc-wrapped", () => {
     expect(entries).toContain("emerald-12345.png");
   });
 
-  it("sanitizes filenames and rejects invalid base64", () => {
+  it("sanitizes filenames, rejects bare base64 without PNG data URL prefix, and rejects invalid base64", async () => {
+    const userDataDir = await makeTempUserData();
+    const applyPlatformWallpaper = vi.fn(async () => {});
+
     expect(sanitizeWallpaperSlug("../../weird name!.png")).toBe("weird-name");
     expect(sanitizeWallpaperSlug("   ")).toBe("lingerx-wrapped");
     expect(() =>
       decodeValidatedPngPayload("data:image/png;base64,not-valid-base64!!!"),
     ).toThrow(/base64/i);
+
+    // R2-P2-1: Strictly reject bare base64 payloads missing data:image/png;base64, prefix.
+    expect(() => decodeValidatedPngPayload(VALID_1X1_PNG_BASE64)).toThrow(
+      /data:image\/png;base64,/i,
+    );
+    const bareRes = await setWrappedWallpaper(
+      { dataUrl: VALID_1X1_PNG_BASE64, filenameHint: "bare-b64" },
+      { userDataDir, platform: "darwin", applyPlatformWallpaper },
+    );
+    expect(bareRes.ok).toBe(false);
+    expect(bareRes.error).toMatch(/data:image\/png;base64,/i);
+    expect(applyPlatformWallpaper).not.toHaveBeenCalled();
+  });
+
+  it("serializes concurrent setWrappedWallpaper calls without ENOENT races or pruning unrelated .tmp files", async () => {
+    const userDataDir = await makeTempUserData();
+    const wallpapersDir = path.resolve(userDataDir, "wallpapers");
+    const timestamps = [2001, 2002, 2003, 2004, 2005, 2006];
+    const applyOrder: string[] = [];
+
+    const results = await Promise.all(
+      timestamps.map((ts, idx) =>
+        setWrappedWallpaper(
+          {
+            dataUrl: VALID_PNG_DATA_URL,
+            filenameHint: `lingerx-wrapped-2026-palette-${idx}`,
+          },
+          {
+            userDataDir,
+            platform: "darwin",
+            now: () => ts,
+            writeTempFile: async (tmpPath, data) => {
+              // Stagger writes to maximize overlap if serialization were broken.
+              await new Promise((r) => setTimeout(r, (6 - idx) * 8));
+              await writeFile(tmpPath, data);
+            },
+            applyPlatformWallpaper: async (filePath) => {
+              // Verify the target PNG still exists when applied (never prematurely pruned).
+              const buf = await readFile(filePath);
+              expect(buf.byteLength).toBeGreaterThan(8);
+              applyOrder.push(path.basename(filePath));
+            },
+          },
+        ),
+      ),
+    );
+
+    for (const res of results) {
+      expect(res.ok).toBe(true);
+      expect(res.error).toBeUndefined();
+    }
+    expect(applyOrder).toHaveLength(timestamps.length);
+
+    const entries = await readdir(wallpapersDir);
+    const pngs = entries.filter((name) => name.endsWith(".png"));
+    const tmps = entries.filter((name) => name.endsWith(".tmp"));
+    expect(tmps).toEqual([]);
+    expect(pngs.length).toBeLessThanOrEqual(MAX_RETAINED_WALLPAPER_FILES);
+    // The last wallpaper applied to the desktop must never be pruned away.
+    expect(pngs).toContain(applyOrder.at(-1)!);
+
+    // Also verify retention pruning never sweeps an unrelated .tmp file.
+    const externalTmp = path.join(wallpapersDir, ".external-other.tmp");
+    await writeFile(externalTmp, "in-flight");
+    const followUp = await setWrappedWallpaper(
+      {
+        dataUrl: VALID_PNG_DATA_URL,
+        filenameHint: "lingerx-wrapped-2026-final",
+      },
+      {
+        userDataDir,
+        platform: "darwin",
+        now: () => 2007,
+        applyPlatformWallpaper: async () => {},
+      },
+    );
+    expect(followUp.ok).toBe(true);
+    const afterEntries = await readdir(wallpapersDir);
+    expect(afterEntries).toContain(".external-other.tmp");
+    expect(
+      afterEntries.filter((name) => name.endsWith(".png")).length,
+    ).toBeLessThanOrEqual(MAX_RETAINED_WALLPAPER_FILES);
   });
 });

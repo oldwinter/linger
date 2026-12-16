@@ -237,6 +237,7 @@ func TestComputeSummaryCorrectnessP1Invariants(t *testing.T) {
 				{RoutineID: "r1", RoutineName: "Nightly", Status: "skipped_inactive", StartedAt: baseTS},
 				{RoutineID: "r1", RoutineName: "Nightly", Status: "skipped_missed_grace", StartedAt: baseTS},
 				{RoutineID: "r1", RoutineName: "Nightly", Status: "skipped_closed", StartedAt: baseTS},
+				{RoutineID: "r1", RoutineName: "Nightly", Status: "skipped_quiet", StartedAt: baseTS},
 				{RoutineID: "r1", RoutineName: "Nightly", Status: "legacy_triggered", StartedAt: baseTS},
 				{RoutineID: "r1", RoutineName: "Nightly", Status: "running", StartedAt: baseTS},
 			},
@@ -254,6 +255,31 @@ func TestComputeSummaryCorrectnessP1Invariants(t *testing.T) {
 		}
 		if sum.LocalAutonomy.AutomationSuccessRate != nil {
 			t.Fatalf("AutomationSuccessRate = %v, want nil when no terminal outcome records exist", *sum.LocalAutonomy.AutomationSuccessRate)
+		}
+	})
+
+	t.Run("R2-P1-1: counts failed_missing_source as terminal failure in automationSuccessRate", func(t *testing.T) {
+		baseTS := time.Date(2026, 6, 12, 12, 0, 0, 0, time.UTC)
+		snap := RawSnapshot{
+			AutomationRuns: []AutomationRunFact{
+				{RoutineID: "r1", RoutineName: "Source Sync", Status: "succeeded", StartedAt: baseTS},
+				{RoutineID: "r1", RoutineName: "Source Sync", Status: "failed_missing_source", StartedAt: baseTS.Add(time.Hour)},
+				{RoutineID: "r1", RoutineName: "Source Sync", Status: "skipped_quiet", StartedAt: baseTS.Add(2 * time.Hour)},
+				{RoutineID: "r1", RoutineName: "Source Sync", Status: "running", StartedAt: baseTS.Add(3 * time.Hour)},
+			},
+		}
+		svc := NewWithReader(&stubReader{snap: snap}, nil, func() time.Time { return nowUTC })
+		sum, err := svc.GetSummary(context.Background(), QueryInput{TenantID: "ten_1", HumanActorID: "act_1"})
+		if err != nil {
+			t.Fatalf("GetSummary: %v", err)
+		}
+		// Executed: succeeded + failed_missing_source + running = 3 (skipped_quiet excluded).
+		// Terminal outcomes: succeeded + failed_missing_source = 2 -> 1/2 = 0.50 (50%, never 100%!).
+		if sum.LocalAutonomy.AutomationsExecuted != 3 || sum.LocalAutonomy.AutomationsSucceeded != 1 {
+			t.Fatalf("automations executed/succeeded = %d/%d, want 3/1", sum.LocalAutonomy.AutomationsExecuted, sum.LocalAutonomy.AutomationsSucceeded)
+		}
+		if sum.LocalAutonomy.AutomationSuccessRate == nil || math.Abs(*sum.LocalAutonomy.AutomationSuccessRate-0.5) > 0.001 {
+			t.Fatalf("AutomationSuccessRate = %v, want 0.50", sum.LocalAutonomy.AutomationSuccessRate)
 		}
 	})
 
