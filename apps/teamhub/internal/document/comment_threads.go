@@ -164,7 +164,8 @@ func (s *CommentService) reply(
 	resolve replyAuthorityResolver,
 ) (CommentResult, error) {
 	body, referenceActorIDs, err := validateContent(input.Segments)
-	if err != nil || input.PrincipalID == "" || input.ThreadID == "" || !validCurrentContextInput(input.CurrentContext) {
+	if err != nil || input.PrincipalID == "" || input.ThreadID == "" || !validCurrentContextInput(input.CurrentContext) ||
+		invalidDocumentText(input.PrincipalID) || invalidDocumentText(input.ThreadID) || (input.ParentCommentID != nil && invalidDocumentText(*input.ParentCommentID)) {
 		return CommentResult{}, ErrCommentInvalidInput
 	}
 	hash := replyRequestHash(input)

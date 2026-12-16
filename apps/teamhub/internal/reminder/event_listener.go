@@ -2,6 +2,7 @@ package reminder
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -15,6 +16,15 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
+
+func normalizeStableEventID(id string) string {
+	id = strings.TrimSpace(id)
+	clean := strings.ToValidUTF8(strings.ReplaceAll(id, "\x00", ""), "")
+	if clean != id || utf8.RuneCountInString(clean) > 512 {
+		return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(id)))
+	}
+	return clean
+}
 
 const (
 	maxPendingWakeBodyRunes = 19500
@@ -231,12 +241,10 @@ func (s *Service) fireOrFoldEventListener(
 	event EventListenerEvent,
 	ownerIdentities []OwnerExternalIdentity,
 ) (EventListenerTriggerResult, bool, error) {
+	event.EventID = normalizeStableEventID(event.EventID)
 	foldKey := DeriveEventFoldKey(event)
 	sourceScope := eventListenerSourceScope(event)
-	stableEventID := strings.TrimSpace(event.EventID)
-	if utf8.RuneCountInString(stableEventID) > 512 {
-		stableEventID = string([]rune(stableEventID)[:512])
-	}
+	stableEventID := event.EventID
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

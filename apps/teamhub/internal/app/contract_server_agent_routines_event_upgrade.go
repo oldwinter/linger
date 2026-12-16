@@ -11,7 +11,7 @@ import (
 )
 
 func (a *App) reportAgentRoutineSourceFailure(c *gin.Context) {
-	_, request, ok := decodeAgentRoutineBody[teamhubagentapi.AgentReportRoutineSourceFailureRequest](c)
+	raw, request, ok := decodeAgentRoutineBody[teamhubagentapi.AgentReportRoutineSourceFailureRequest](c)
 	if !ok {
 		return
 	}
@@ -19,19 +19,23 @@ func (a *App) reportAgentRoutineSourceFailure(c *gin.Context) {
 	if !ok {
 		return
 	}
+	invocationID := request.InvocationId
+	if invocationID == "" {
+		invocationID = c.GetHeader("Idempotency-Key")
+	}
 	var (
 		run reminder.RoutineRun
 		err error
 	)
 	crossTarget, isCrossAgent := crossAgentRoutineTarget(authority, request.TargetAgentId)
 	if isCrossAgent {
-		run, err = a.reminders.ReportSourceFailureForTargetAgent(c.Request.Context(), authority, crossTarget, request.RoutineId, request.Source, request.Reason)
+		run, err = a.reminders.ReportSourceFailureForTargetAgent(c.Request.Context(), authority, crossTarget, request.RoutineId, request.Source, request.Reason, invocationID, hashRoutineBody(raw))
 	} else {
 		room, roomOK := a.resolveAgentRoutineRoom(c, authority)
 		if !roomOK {
 			return
 		}
-		run, err = a.reminders.ReportSourceFailure(c.Request.Context(), room, request.RoutineId, request.Source, request.Reason)
+		run, err = a.reminders.ReportSourceFailure(c.Request.Context(), room, request.RoutineId, request.Source, request.Reason, invocationID, hashRoutineBody(raw))
 	}
 	if a.writeAgentRoutineError(c, err) {
 		return

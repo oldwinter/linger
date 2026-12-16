@@ -171,7 +171,7 @@ func (q *Queries) AdvanceRoomReminderSchedule(ctx context.Context, arg AdvanceRo
 
 const applyRoomReminderEventUpgrade = `-- name: ApplyRoomReminderEventUpgrade :one
 UPDATE room_reminders
-SET cadence_kind = 'once_wait',
+SET cadence_kind = 'event_listener',
     hour = NULL,
     minute = NULL,
     weekdays = NULL,
@@ -180,47 +180,39 @@ SET cadence_kind = 'once_wait',
     rrule = NULL,
     rrule_dtstart = NULL,
     rrule_fire_count = 0,
-    run_at = $1::timestamptz,
-    wait_event_source = $2::text,
-    wait_event_key = $3::text,
-    wait_event_kinds = $4::text[],
-    event_rules = NULL,
-    event_owner_actor_id = $5::text,
-    next_run_at = $6::timestamptz,
-    event_upgrade_rollback_cadence = $7::jsonb,
+    run_at = NULL,
+    precheck_command = NULL,
+    wait_event_source = NULL,
+    wait_event_key = NULL,
+    wait_event_kinds = NULL,
+    event_rules = $1::jsonb,
+    event_owner_actor_id = $2::text,
+    next_run_at = NULL,
+    event_upgrade_rollback_cadence = $3::jsonb,
     event_upgrade_dismissed_at = NULL,
-    enabled = true,
     revision = revision + 1,
     updated_at = clock_timestamp()
-WHERE id = $8::text
-  AND tenant_id = $9::text
-  AND room_id = $10::text
-  AND revision = $11::bigint
+WHERE id = $4::text
+  AND tenant_id = $5::text
+  AND room_id = $6::text
+  AND revision = $7::bigint
 RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules, event_owner_actor_id, quiet_when_unchanged, fail_loud_on_missing_source, last_quiet_run_at, event_upgrade_dismissed_at, event_upgrade_rollback_cadence, rrule, rrule_dtstart, rrule_fire_count, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot
 `
 
 type ApplyRoomReminderEventUpgradeParams struct {
-	RunAt             pgtype.Timestamptz `json:"run_at"`
-	WaitEventSource   string             `json:"wait_event_source"`
-	WaitEventKey      string             `json:"wait_event_key"`
-	WaitEventKinds    []string           `json:"wait_event_kinds"`
-	EventOwnerActorID string             `json:"event_owner_actor_id"`
-	NextRunAt         pgtype.Timestamptz `json:"next_run_at"`
-	RollbackCadence   []byte             `json:"rollback_cadence"`
-	ID                string             `json:"id"`
-	TenantID          string             `json:"tenant_id"`
-	RoomID            string             `json:"room_id"`
-	ExpectedRevision  int64              `json:"expected_revision"`
+	EventRules        []byte `json:"event_rules"`
+	EventOwnerActorID string `json:"event_owner_actor_id"`
+	RollbackCadence   []byte `json:"rollback_cadence"`
+	ID                string `json:"id"`
+	TenantID          string `json:"tenant_id"`
+	RoomID            string `json:"room_id"`
+	ExpectedRevision  int64  `json:"expected_revision"`
 }
 
 func (q *Queries) ApplyRoomReminderEventUpgrade(ctx context.Context, arg ApplyRoomReminderEventUpgradeParams) (RoomReminder, error) {
 	row := q.db.QueryRow(ctx, applyRoomReminderEventUpgrade,
-		arg.RunAt,
-		arg.WaitEventSource,
-		arg.WaitEventKey,
-		arg.WaitEventKinds,
+		arg.EventRules,
 		arg.EventOwnerActorID,
-		arg.NextRunAt,
 		arg.RollbackCadence,
 		arg.ID,
 		arg.TenantID,
@@ -6791,14 +6783,14 @@ SET cadence_kind = $1::text,
     event_rules = NULL,
     event_owner_actor_id = NULL,
     next_run_at = $9,
+    precheck_command = $10,
     event_upgrade_rollback_cadence = NULL,
-    enabled = true,
     revision = revision + 1,
     updated_at = clock_timestamp()
-WHERE id = $10::text
-  AND tenant_id = $11::text
-  AND room_id = $12::text
-  AND revision = $13::bigint
+WHERE id = $11::text
+  AND tenant_id = $12::text
+  AND room_id = $13::text
+  AND revision = $14::bigint
   AND event_upgrade_rollback_cadence IS NOT NULL
 RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail, work_item_id, reasoning_effort_override, missed_run_grace_minutes, runs_in_mode, results_to_mode, event_rules, event_owner_actor_id, quiet_when_unchanged, fail_loud_on_missing_source, last_quiet_run_at, event_upgrade_dismissed_at, event_upgrade_rollback_cadence, rrule, rrule_dtstart, rrule_fire_count, results_to_target, results_to_owner_actor_id, results_to_binding_snapshot
 `
@@ -6813,6 +6805,7 @@ type RollbackRoomReminderEventUpgradeParams struct {
 	RunAt            pgtype.Timestamptz `json:"run_at"`
 	CronExpression   pgtype.Text        `json:"cron_expression"`
 	NextRunAt        pgtype.Timestamptz `json:"next_run_at"`
+	PrecheckCommand  pgtype.Text        `json:"precheck_command"`
 	ID               string             `json:"id"`
 	TenantID         string             `json:"tenant_id"`
 	RoomID           string             `json:"room_id"`
@@ -6830,6 +6823,7 @@ func (q *Queries) RollbackRoomReminderEventUpgrade(ctx context.Context, arg Roll
 		arg.RunAt,
 		arg.CronExpression,
 		arg.NextRunAt,
+		arg.PrecheckCommand,
 		arg.ID,
 		arg.TenantID,
 		arg.RoomID,
@@ -7053,46 +7047,47 @@ func (q *Queries) TouchAgentLocalRunCancellation(ctx context.Context, arg TouchA
 const updateRoomReminder = `-- name: UpdateRoomReminder :one
 UPDATE room_reminders
 SET name=$1,
-    instruction=$2,
-    mention_actor_id=$3,
-    cadence_kind=$4,
-    timezone=$5,
-    hour=$6,
-    minute=$7,
-    weekdays=$8::text[],
-    interval_minutes=$9,
-    run_at=$10,
-    cron_expression=$11,
-    rrule=$12,
-    rrule_dtstart=$13,
-    rrule_fire_count=$14,
-    model_override=$15,
-    precheck_command=$16,
-    wait_event_source=$17,
-    wait_event_key=$18,
-    wait_event_kinds=$19::text[],
-    event_rules=$20::jsonb,
-    event_owner_actor_id=$21,
-    work_item_id=$22,
-    reasoning_effort_override=$23,
-    missed_run_grace_minutes=$24,
-    runs_in_mode=coalesce(nullif($25::text, ''), 'room'),
-    results_to_mode=coalesce(nullif($26::text, ''), 'room'),
-    results_to_target=$27,
-    results_to_owner_actor_id=$28,
-    results_to_binding_snapshot=$29::jsonb,
-    quiet_when_unchanged=$30::boolean,
-    fail_loud_on_missing_source=$31::boolean,
-    enabled=$32,
-    next_run_at=$33,
+    event_upgrade_rollback_cadence=CASE WHEN $2::boolean THEN NULL ELSE event_upgrade_rollback_cadence END,
+    instruction=$3,
+    mention_actor_id=$4,
+    cadence_kind=$5,
+    timezone=$6,
+    hour=$7,
+    minute=$8,
+    weekdays=$9::text[],
+    interval_minutes=$10,
+    run_at=$11,
+    cron_expression=$12,
+    rrule=$13,
+    rrule_dtstart=$14,
+    rrule_fire_count=$15,
+    model_override=$16,
+    precheck_command=$17,
+    wait_event_source=$18,
+    wait_event_key=$19,
+    wait_event_kinds=$20::text[],
+    event_rules=$21::jsonb,
+    event_owner_actor_id=$22,
+    work_item_id=$23,
+    reasoning_effort_override=$24,
+    missed_run_grace_minutes=$25,
+    runs_in_mode=coalesce(nullif($26::text, ''), 'room'),
+    results_to_mode=coalesce(nullif($27::text, ''), 'room'),
+    results_to_target=$28,
+    results_to_owner_actor_id=$29,
+    results_to_binding_snapshot=$30::jsonb,
+    quiet_when_unchanged=$31::boolean,
+    fail_loud_on_missing_source=$32::boolean,
+    enabled=$33,
+    next_run_at=$34,
     revision=revision+1,
     updated_at=clock_timestamp()
-WHERE id=$34::text
-  AND tenant_id=$35::text
-  AND room_id=$36::text
-  AND revision=$37::bigint
+WHERE id=$35::text
+  AND tenant_id=$36::text
+  AND room_id=$37::text
+  AND revision=$38::bigint
   AND (
-    NOT $32::boolean
+    NOT $33::boolean
     OR (
       (
         template_agent_actor_id IS NULL OR EXISTS (
@@ -7110,9 +7105,9 @@ WHERE id=$34::text
           AND registration.status<>'active'
       )
       AND (
-        $3::text IS NULL OR NOT EXISTS (
+        $4::text IS NULL OR NOT EXISTS (
           SELECT 1 FROM agent_registrations registration
-          WHERE registration.actor_id=$3::text
+          WHERE registration.actor_id=$4::text
             AND registration.tenant_id=room_reminders.tenant_id
             AND registration.status<>'active'
         )
@@ -7124,6 +7119,7 @@ RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_acto
 
 type UpdateRoomReminderParams struct {
 	Name                     string             `json:"name"`
+	CadenceChanged           bool               `json:"cadence_changed"`
 	Instruction              string             `json:"instruction"`
 	MentionActorID           pgtype.Text        `json:"mention_actor_id"`
 	CadenceKind              pgtype.Text        `json:"cadence_kind"`
@@ -7165,6 +7161,7 @@ type UpdateRoomReminderParams struct {
 func (q *Queries) UpdateRoomReminder(ctx context.Context, arg UpdateRoomReminderParams) (RoomReminder, error) {
 	row := q.db.QueryRow(ctx, updateRoomReminder,
 		arg.Name,
+		arg.CadenceChanged,
 		arg.Instruction,
 		arg.MentionActorID,
 		arg.CadenceKind,

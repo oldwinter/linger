@@ -460,7 +460,7 @@ func (s *Service) CreateForTargetAgent(
 	if err != nil {
 		return Result{}, err
 	}
-	s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, auth.TenantID, direct.Room.ID, resolved.sponsor.ID, &result.Value)
+	s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, auth.TenantID, resolved.sponsor.ID, &result.Value)
 	body, err := json.Marshal(result.Value)
 	if err != nil {
 		return Result{}, err

@@ -1211,6 +1211,11 @@ func (a *App) resolveAgentEventRuleWebhooks(
 }
 
 func (a *App) agentRoutineModelForAuth(authority agentauth.Authorization, value reminder.Reminder) teamhubagentapi.AgentRoutine {
+	if authority.ExternalAttribution.ExternalNonOwner {
+		value.Cadence.EventRules = nil
+		value.EventUpgradeSuggestion = nil
+		return agentRoutineModelWithWebhookEncoder(value, nil)
+	}
 	var encodeWebhook func(realID string) string
 	if authority.Principal != nil && canViewEventRuleWebhookID(value, authority.UserArtifactOwnerActorID) {
 		whAuth := webhook.Authority{
@@ -1319,7 +1324,7 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 	case errors.Is(err, reminder.ErrPrecheckInvalid):
 		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine precheck command is invalid", []teamhubagentapi.AgentApiErrorIssue{{
 			Path: "precheck_command", Code: "invalid_precheck_command",
-			Message: "Use a single-line precheck command up to 1000 characters.",
+			Message: "Use a read-only command up to 1000 bytes with single-quoted arguments. Double quotes, pipes and shell expansion are not supported.",
 		}})
 	case errors.Is(err, reminder.ErrInvalid), errors.Is(err, agentauth.ErrInvalid):
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine input is invalid")

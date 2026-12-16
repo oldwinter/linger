@@ -199,8 +199,10 @@ func (s *Service) List(ctx context.Context, authority Authority, cursor string, 
 	if err != nil {
 		return Page{}, err
 	}
-	if ownerID := resolveAdvisorOwnerActorID(ctx, queries, authority.TenantID, authority.RoomID, authority.ActorID); ownerID != "" {
-		s.enrichRemindersWithUpgradeAdvice(ctx, queries, authority.TenantID, ownerID, page.Items)
+	if !authority.ExternalNonOwner {
+		if ownerID := resolveAdvisorOwnerActorID(ctx, queries, authority.TenantID, authority.ActorID); ownerID != "" {
+			s.enrichRemindersWithUpgradeAdvice(ctx, queries, authority.TenantID, ownerID, page.Items)
+		}
 	}
 	return page, nil
 }
@@ -219,7 +221,9 @@ func (s *Service) Get(ctx context.Context, authority Authority, routineID string
 		return Reminder{}, notFound(err)
 	}
 	value := reminderFromRecord(record)
-	s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.RoomID, authority.ActorID, &value)
+	if !authority.ExternalNonOwner {
+		s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.ActorID, &value)
+	}
 	return value, nil
 }
 
@@ -428,8 +432,8 @@ func (s *Service) Create(ctx context.Context, caller Caller, roomID, key string,
 			return Result{}, err
 		}
 		res, err := changed(ctx, queries, authority, record, "created", http.StatusCreated)
-		if err == nil {
-			s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, roomID, authority.ActorID, &res.Value)
+		if err == nil && !authority.ExternalNonOwner {
+			s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.ActorID, &res.Value)
 		}
 		return res, err
 	})
@@ -507,7 +511,7 @@ func (s *Service) applyUpdateTx(
 		return Result{}, ErrConflict
 	}
 	listener := len(current.Trigger) > 0
-	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.ReasoningEffortOverride != nil || input.PrecheckCommand != nil || input.WorkItemID != nil || input.MissedRunGraceMinutes != nil || input.RunsInMode != nil || input.ResultsToMode != nil || input.ResultsToTarget != nil) {
+	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.ReasoningEffortOverride != nil || input.PrecheckCommand != nil || input.WorkItemID != nil || input.MissedRunGraceMinutes != nil || input.RunsInMode != nil || input.ResultsToMode != nil || input.ResultsToTarget != nil || input.QuietWhenUnchanged != nil || input.FailLoudOnMissingSource != nil) {
 		return Result{}, ErrAppListener
 	}
 	if existingState, isWatchPR := ParseWatchPRState(current.Instruction); isWatchPR && input.Cadence != nil {
@@ -733,7 +737,8 @@ func (s *Service) applyUpdateTx(
 		}
 	}
 	record, err := queries.UpdateRoomReminder(ctx, store.UpdateRoomReminderParams{
-		Name: value.Name, Instruction: value.Instruction, MentionActorID: optionalText(value.MentionActorID),
+		CadenceChanged: input.Cadence != nil,
+		Name:           value.Name, Instruction: value.Instruction, MentionActorID: optionalText(value.MentionActorID),
 		CadenceKind: optionalText(&value.Cadence.Kind), Timezone: value.Cadence.Timezone,
 		Hour: optionalInt4(value.Cadence.Hour), Minute: optionalInt4(value.Cadence.Minute),
 		Weekdays: value.Cadence.Weekdays, IntervalMinutes: optionalInt4(value.Cadence.IntervalMinutes), RunAt: optionalTimestamptz(value.Cadence.RunAt),
@@ -777,8 +782,8 @@ func (s *Service) applyUpdateTx(
 		}
 	}
 	res, err := changed(ctx, queries, authority, record, "updated", http.StatusOK)
-	if err == nil {
-		s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.RoomID, authority.ActorID, &res.Value)
+	if err == nil && !authority.ExternalNonOwner {
+		s.enrichSingleReminderWithUpgradeAdvice(ctx, queries, authority.TenantID, authority.ActorID, &res.Value)
 	}
 	return res, err
 }
@@ -892,6 +897,16 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 		return Result{}, err
 	}
 	now := s.currentTime()
+	issue, err := checkBoundSourceHealthTx(ctx, queries, record)
+	if err != nil {
+		return Result{}, err
+	}
+	if issue != nil {
+		if _, err := recordMissingSourceTx(ctx, queries, &record, issue, RunTriggerManual, now); err != nil {
+			return Result{}, err
+		}
+		return Result{Value: reminderFromRecord(record), Status: http.StatusOK}, nil
+	}
 	runRecord, err := recordRoutineRunTx(ctx, queries, routineRunInsert{
 		Record:      record,
 		TriggerKind: RunTriggerManual,
@@ -1225,7 +1240,7 @@ func guardInternalQuotaResetMutationTx(
 }
 
 func touchesProtectedRoutineFields(input UpdateInput) bool {
-	return input.Instruction != nil || input.PrecheckCommand != nil || input.MentionActorID != nil || input.RunsInMode != nil || input.ResultsToMode != nil
+	return input.Instruction != nil || input.PrecheckCommand != nil || input.MentionActorID != nil || input.RunsInMode != nil || input.ResultsToMode != nil || input.QuietWhenUnchanged != nil || input.FailLoudOnMissingSource != nil
 }
 
 func touchesProtectedRoutineFieldsForRecord(current store.RoomReminder, input UpdateInput, normalized normalizedUpdateInput) bool {

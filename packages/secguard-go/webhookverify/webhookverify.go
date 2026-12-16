@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Provider identifies a supported webhook provider signature scheme.
@@ -431,6 +432,21 @@ func verifyStripeSignature(secret string, headers http.Header, rawBody []byte, n
 // to HMAC-protected material, never to unsigned headers such as
 // X-GitHub-Delivery, Linear-Delivery, Request-ID, or X-Webhook-Id.
 func SignedDedupeKey(provider Provider, headers http.Header, rawBody []byte) string {
+	return NormalizeDedupeKey(signedDedupeKey(provider, headers, rawBody))
+}
+
+// NormalizeDedupeKey bounds the same PostgreSQL text key for lookup and storage.
+// Hash long or lossy IDs so distinct deliveries cannot collide on a shared prefix.
+func NormalizeDedupeKey(key string) string {
+	clean := strings.ToValidUTF8(strings.ReplaceAll(key, "\x00", ""), "")
+	if clean != key || utf8.RuneCountInString(clean) > 256 {
+		sum := sha256.Sum256([]byte(key))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return clean
+}
+
+func signedDedupeKey(provider Provider, headers http.Header, rawBody []byte) string {
 	switch Provider(strings.ToLower(strings.TrimSpace(string(provider)))) {
 	case ProviderSlack:
 		var env struct {

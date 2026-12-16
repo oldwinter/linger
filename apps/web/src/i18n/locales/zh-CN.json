@@ -12447,6 +12447,10 @@
     "triggerWatchPr": "PR 监听",
     "triggerWebhook": "Webhook"
   },
+  "routinePrecheck": {
+    "syntax": "请使用允许的只读命令，例如 gh pr list 或 git status。字面参数请用单引号，不支持双引号、管道和变量展开。",
+    "invalid": "请检查只读命令，并用单引号包裹字面参数。"
+  },
   "routines": {
     "advancedConfiguredCount": "已设 {count} 项",
     "advancedOptions": "高级选项",
