@@ -17,28 +17,43 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/api"
 )
 
-var (
-	cacheSensitiveValuePatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?is)-----begin [a-z0-9 -]*private key(?: block)?-----[\s\S]*?(?:-----end [a-z0-9 -]*private key(?: block)?-----|$)`),
-		regexp.MustCompile(`(?im)(?:[A-Za-z0-9+/=_-]{16,}[ \t]*\r?\n)*(?:^[ \t]*[A-Za-z0-9+/=_-]{4,}[ \t]*\r?\n)*[ \t]*-----end [a-z0-9 -]*private key(?: block)?-----`),
-		regexp.MustCompile(`(?i)/(?:hooks/v1|webhooks|ingest)/[^\s"'` + "`" + `<>)}\]]+`),
-		regexp.MustCompile(`(?i)hooks\.slack\.com/[^\s"'` + "`" + `<>)}\]]+`),
-		regexp.MustCompile(`(?i)\bwhsec_[A-Za-z0-9+/=_-]{6,}`),
-		regexp.MustCompile(`(?i)\bwh_[A-Za-z0-9_-]{8,}\b`),
-		regexp.MustCompile(`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}`),
-		regexp.MustCompile(`(?i)\bbearer-[A-Za-z0-9._~+/=-]+`),
-		regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b`),
-		regexp.MustCompile(`(?i)\bakia[a-z0-9_-]{8,}`),
-		regexp.MustCompile(`(?i)\b(?:asia|abia|acca)[a-z0-9]{16}\b`),
-		regexp.MustCompile(`(?i)\b(?:github_pat_[a-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,})`),
-		regexp.MustCompile(`(?i)\bxox[abprsec]-[a-z0-9-]{8,}\b`),
-		regexp.MustCompile(`(?i)\bxapp-[0-9]+-[a-z0-9-]{10,}\b`),
-		regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`),
-		regexp.MustCompile(`(?i)\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`),
-		regexp.MustCompile(`(?i)\b(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`),
-		regexp.MustCompile(`(?i)\blin_api_[A-Za-z0-9_-]{8,}`),
-		regexp.MustCompile(`(?i)\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b`),
+func compileCachePatterns(exprs ...string) []*regexp.Regexp {
+	out := make([]*regexp.Regexp, 0, len(exprs))
+	for _, expr := range exprs {
+		out = append(out, regexp.MustCompile(expr))
 	}
+	return out
+}
+
+var (
+	cacheSensitiveValuePatterns = compileCachePatterns(
+		// PEM full and truncated private key blocks (TeamHub agentruntimestate parity).
+		`(?is)-----begin [a-z0-9 -]*private key(?: block)?-----`+
+			`[\s\S]*?(?:-----end [a-z0-9 -]*private key(?: block)?-----|$)`,
+		`(?im)(?:[A-Za-z0-9+/=_-]{16,}[ \t]*\r?\n)*`+
+			`(?:^[ \t]*[A-Za-z0-9+/=_-]{4,}[ \t]*\r?\n)*`+
+			`[ \t]*-----end [a-z0-9 -]*private key(?: block)?-----`,
+		// Webhook ingest URLs, raw IDs, and signing secrets.
+		`(?i)/(?:hooks/v1|webhooks|ingest)/[^\s"'`+"`"+`<>)}\]]+`,
+		`(?i)hooks\.slack\.com/[^\s"'`+"`"+`<>)}\]]+`,
+		`(?i)\bwhsec_[A-Za-z0-9+/=_-]{6,}`,
+		`(?i)\bwh_[A-Za-z0-9_-]{8,}\b`,
+		// Bearer tokens and JWTs.
+		`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}`,
+		`(?i)\bbearer-[A-Za-z0-9._~+/=-]+`,
+		`\beyJ[A-Za-z0-9_-]{10,}\.`+`[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b`,
+		// Cloud, GitHub, Slack, Google, OpenAI/Anthropic/Stripe, Linear, and TeamHub tokens.
+		`(?i)\bakia[a-z0-9_-]{8,}`,
+		`(?i)\b(?:asia|abia|acca)[a-z0-9]{16}\b`,
+		`(?i)\b(?:github_pat_[a-z0-9_]{6,}|`+`(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,})`,
+		`(?i)\bxox[abprsec]-[a-z0-9-]{8,}\b`,
+		`(?i)\bxapp-[0-9]+-[a-z0-9-]{10,}\b`,
+		`\bAIza[0-9A-Za-z_-]{20,}\b`,
+		`(?i)\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`,
+		`(?i)\b(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`,
+		`(?i)\blin_api_[A-Za-z0-9_-]{8,}`,
+		`(?i)\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b`,
+	)
 	cacheBasicAuthPattern         = regexp.MustCompile(`(?i)\bbasic[ \t]+([A-Za-z0-9+/]{6,}={0,2})`)
 	cacheSafeGitHubWaitKeyPattern = regexp.MustCompile(`(?i)^[a-z0-9._-]+/[a-z0-9._-]+#(?:run:)?[1-9][0-9]*$`)
 	cacheSafeLinearWaitKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,15}-[1-9][0-9]*$`)

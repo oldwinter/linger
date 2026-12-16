@@ -21,7 +21,6 @@ import type {
   TeamHubRoutineResultsToMode,
   TeamHubRoutineRunsInMode,
   TeamHubRoutineUpdateRequest,
-  TeamHubRoutineWatchPrRequest,
   TeamHubScheduledRoutine,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
@@ -66,6 +65,7 @@ import {
 import {
   applyMentionGuardrails,
   buildInitialRoutineDraft,
+  buildWatchPrCreateRequest,
   buildWebhookProvisioningToast,
   COMMON_TIMEZONES,
   countConfiguredAdvanced,
@@ -308,41 +308,16 @@ function RoutineDialogForm({
         if (!normalizedPr) {
           throw new Error(t(m.watchPrInvalid));
         }
-        const watchBody: TeamHubRoutineWatchPrRequest = {
-          pr: draft.watchPr.trim(),
-          max_attempts: draft.watchPrMaxAttempts,
-          timezone: trimmedTimezone,
-          quiet_when_unchanged: draft.quietWhenUnchanged,
-          fail_loud_on_missing_source: draft.failLoudOnMissingSource,
-          ...(name.trim() ? { name: name.trim() } : {}),
-          ...(draft.instruction.trim()
-            ? { instruction: draft.instruction.trim() }
-            : {}),
-          ...(mention ? { mention_actor_id: mention } : {}),
-          ...(trimmedModel ? { model_override: trimmedModel } : {}),
-          ...(draft.reasoningEffortOverride
-            ? { reasoning_effort_override: draft.reasoningEffortOverride }
-            : {}),
-          ...(trimmedWorkItem ? { work_item_id: trimmedWorkItem } : {}),
-          ...(draft.watchPrDurationPreset === "custom"
-            ? {
-                by: resolveWatchPrDeadlineIso(
-                  "custom",
-                  draft.runAt,
-                  Date.now(),
-                  {
-                    sourceRunAtIso: draft.sourceRunAtIso,
-                    sourceRunAtLocal: draft.sourceRunAtLocal,
-                  },
-                ),
-              }
-            : { for_duration: draft.watchPrDurationPreset }),
-        };
-
         return teamHubData(
           client.api.POST("/v0/rooms/{roomId}/routines/watch-pr", {
             params: { path: { roomId } },
-            body: watchBody,
+            body: buildWatchPrCreateRequest(
+              draft,
+              name,
+              mention,
+              trimmedTimezone,
+              Date.now(),
+            ),
           }),
         );
       }

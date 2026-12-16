@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 
 import type {
   TeamHubRoutine,
+  TeamHubRoutineWatchPrRequest,
   TeamHubScheduledRoutine,
 } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
@@ -15,6 +16,7 @@ import {
   draftFromRoutine,
   emptyRoutineDraft,
   normalizeGitHubPrReference,
+  resolveWatchPrDeadlineIso,
   type RoutineDraft,
 } from "./routine-cadence";
 import {
@@ -299,5 +301,41 @@ export function buildWebhookProvisioningToast(
   return {
     message: formatted.join("; "),
     tone: "neutral",
+  };
+}
+
+export function buildWatchPrCreateRequest(
+  draft: RoutineDraft,
+  name: string,
+  mention: string,
+  trimmedTimezone: string,
+  nowMs: number,
+): TeamHubRoutineWatchPrRequest {
+  const trimmedModel = draft.modelOverride.trim();
+  const trimmedWorkItem = draft.workItemId.trim();
+  return {
+    pr: draft.watchPr.trim(),
+    max_attempts: draft.watchPrMaxAttempts,
+    timezone: trimmedTimezone,
+    quiet_when_unchanged: draft.quietWhenUnchanged,
+    fail_loud_on_missing_source: draft.failLoudOnMissingSource,
+    ...(name.trim() ? { name: name.trim() } : {}),
+    ...(draft.instruction.trim()
+      ? { instruction: draft.instruction.trim() }
+      : {}),
+    ...(mention ? { mention_actor_id: mention } : {}),
+    ...(trimmedModel ? { model_override: trimmedModel } : {}),
+    ...(draft.reasoningEffortOverride
+      ? { reasoning_effort_override: draft.reasoningEffortOverride }
+      : {}),
+    ...(trimmedWorkItem ? { work_item_id: trimmedWorkItem } : {}),
+    ...(draft.watchPrDurationPreset === "custom"
+      ? {
+          by: resolveWatchPrDeadlineIso("custom", draft.runAt, nowMs, {
+            sourceRunAtIso: draft.sourceRunAtIso,
+            sourceRunAtLocal: draft.sourceRunAtLocal,
+          }),
+        }
+      : { for_duration: draft.watchPrDurationPreset }),
   };
 }
