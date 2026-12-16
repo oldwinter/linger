@@ -4,7 +4,6 @@ import { gunzipSync } from "node:zlib";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
-  act,
   cleanup,
   fireEvent,
   render,
