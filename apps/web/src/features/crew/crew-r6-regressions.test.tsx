@@ -643,6 +643,104 @@ describe("PR #1392 R6 final closure invariants (monotonic latestStartAttemptId e
     expect(finalSnap.phase).toBe("idle");
     expect(finalSnap.error).toBeNull();
     expect(finalSnap.cancelling).toBe(false);
+
+    // 5. Coverage gap (R7 I1): uncancelled stale attemptA resolving (202) OR
+    // rejecting while newer attemptC has an active cancel verify GET in flight
+    // MUST NOT settle attemptC's cancel promise or allow empty hydration to
+    // flip state to `idle` before attemptC's verify GET completes.
+    for (const staleOutcome of ["resolve_202", "reject_drop"] as const) {
+      resetCrewDiagnosisStoreForTests();
+      setCrewDiagnosisPollIntervalForTests(20);
+      const attemptADeferred = createDeferred<CrewStartDiagnosisResult>();
+      const attemptCDeferred = createDeferred<CrewStartDiagnosisResult>();
+      const verifyGetDeferred = createDeferred<CrewOverview>();
+      let startSeq = 0;
+      let verifyGets = 0;
+      const adapterI1 = makeAdapter({
+        getOverview: vi.fn(() => {
+          verifyGets += 1;
+          return verifyGetDeferred.promise;
+        }),
+        startDiagnosis: vi.fn(() => {
+          startSeq += 1;
+          return startSeq === 1
+            ? attemptADeferred.promise
+            : attemptCDeferred.promise;
+        }),
+      });
+      const qcI1 = new QueryClient();
+
+      // Attempt A starts and is NEVER cancelled (cancelIntent === null).
+      const startA = startCrewDiagnosis({
+        accountId: "acct-1",
+        adapter: adapterI1,
+        queryClient: qcI1,
+        templateLens: "expert_panel",
+        tenantId: "tenant-1",
+      });
+      // Attempt C starts, user cancels C, and C's POST drops -> enters verify GET.
+      const startC = startCrewDiagnosis({
+        accountId: "acct-1",
+        adapter: adapterI1,
+        queryClient: qcI1,
+        templateLens: "expert_panel",
+        tenantId: "tenant-1",
+      });
+      let cancelCSettled = false;
+      const cancelC = cancelCrewDiagnosis({
+        accountId: "acct-1",
+        adapter: adapterI1,
+        queryClient: qcI1,
+        tenantId: "tenant-1",
+      }).then(() => {
+        cancelCSettled = true;
+      });
+      attemptCDeferred.reject(
+        new TeamHubTransportError("attemptC 202 dropped"),
+      );
+      await waitFor(() => {
+        expect(verifyGets).toBe(1);
+      });
+      expect(cancelCSettled).toBe(false);
+
+      // Stale uncancelled attempt A settles while C's verify GET is still in flight.
+      if (staleOutcome === "resolve_202") {
+        attemptADeferred.resolve({
+          kind: "accepted",
+          response: { crew_state_version: 4, diagnosis_job: j3Running },
+        });
+      } else {
+        attemptADeferred.reject(
+          new TeamHubTransportError("stale uncancelled attemptA failed"),
+        );
+      }
+      await startA;
+      await Promise.resolve();
+
+      // Attempt C's cancel promise MUST remain pending and empty hydration MUST
+      // NOT flip state to `idle` before C's verify GET returns.
+      expect(cancelCSettled).toBe(false);
+      hydrateCrewDiagnosisFromOverview({
+        accountId: "acct-1",
+        adapter: adapterI1,
+        overview: makeOverview({ diagnosis_job: undefined }),
+        queryClient: qcI1,
+        tenantId: "tenant-1",
+      });
+      const duringVerifySnap = getCrewDiagnosisSnapshot(scopeKey);
+      expect(duringVerifySnap.phase).toBe("running");
+      expect(duringVerifySnap.cancelling).toBe(true);
+      expect(cancelCSettled).toBe(false);
+
+      // Only once C's verify GET finishes does C's cancel settle honestly.
+      verifyGetDeferred.resolve(makeOverview({ diagnosis_job: undefined }));
+      await Promise.all([startC, cancelC]);
+      expect(cancelCSettled).toBe(true);
+      expect(getCrewDiagnosisSnapshot(scopeKey).phase).toBe("failed");
+      expect(getCrewDiagnosisSnapshot(scopeKey).error?.code).toBe(
+        "CREW_CANCEL_UNCONFIRMED",
+      );
+    }
   });
 
   it("R6-3 [P2-4]: enforces persisted wall-clock backoff (>= 1000ms) across 3 rapid unmount/remount cycles spaced 6ms apart", async () => {
@@ -1159,15 +1257,15 @@ describe("PR #1392 R6 final closure invariants (monotonic latestStartAttemptId e
 
     const startDeferred = createDeferred<CrewStartDiagnosisResult>();
     let initialDone = false;
-    let remountGets = 0;
+    const remountGetTimestamps: number[] = [];
     const adapter = makeAdapter({
       getOverview: vi.fn(async () => {
         if (!initialDone) {
           initialDone = true;
           return makeOverview();
         }
-        remountGets += 1;
-        if (remountGets === 1) {
+        remountGetTimestamps.push(Date.now());
+        if (remountGetTimestamps.length === 1) {
           // GET #1: completed(J1) present, active_suggestion S1 not yet visible.
           return makeOverview({
             active_suggestion: undefined,
@@ -1233,13 +1331,35 @@ describe("PR #1392 R6 final closure invariants (monotonic latestStartAttemptId e
       await startP;
     });
 
-    // Remount -> GET #1 (completed without S1) -> GET #2 (pruned) -> GET #3 (pruned).
+    // Remount -> GET #1 (completed without S1) at t = 0ms -> real wall-clock
+    // backoff (>= 1000ms) -> GET #2 (pruned) at t = 1000ms -> backoff (>= 2000ms)
+    // -> GET #3 (pruned) at t = 3000ms -> stops with 0 timers in `failed`.
     fireEvent.click(screen.getByTestId("toggle-r6-6"));
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(REMOUNT_RECONCILE_BACKOFF_MS - 1);
     });
+    expect(remountGetTimestamps).toHaveLength(1);
 
-    expect(remountGets).toBe(3);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(remountGetTimestamps).toHaveLength(2);
+    expect(
+      remountGetTimestamps[1]! - remountGetTimestamps[0]!,
+    ).toBeGreaterThanOrEqual(REMOUNT_RECONCILE_BACKOFF_MS);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(REMOUNT_RECONCILE_BACKOFF_MS * 2 - 1);
+    });
+    expect(remountGetTimestamps).toHaveLength(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(remountGetTimestamps).toHaveLength(MAX_REMOUNT_RECONCILE_ATTEMPTS);
+    expect(
+      remountGetTimestamps[2]! - remountGetTimestamps[1]!,
+    ).toBeGreaterThanOrEqual(REMOUNT_RECONCILE_BACKOFF_MS * 2);
     expect(getCrewDiagnosisActiveTimerCountForTests(scopeKey)).toBe(0);
     const failedSnap = getCrewDiagnosisSnapshot(scopeKey);
     expect(failedSnap.phase).toBe("failed");

@@ -70,7 +70,7 @@ export interface PendingStartState {
 }
 
 export interface PendingCompletedSyncJob {
-  readonly job: CrewDiagnosisJob;
+  job: CrewDiagnosisJob;
   readonly jobId: string;
   lastReconciledMountEpoch: number;
   readonly suggestionId: string;
@@ -99,13 +99,18 @@ export interface ReconcileScopeRecord extends DiagnosisFreshnessContext {
   latestStartAttemptId: number;
   mountEpoch: number;
   missingJobPolls: number;
-  completedSyncJobId: string | null;
-  completedSyncRetries: number;
+  pollingStopped: boolean;
   pendingStart: PendingStartState | null;
   pendingCancelIntent: PendingCancelIntent | null;
+  readonly pendingCancelIntentsByAttempt: Map<number, PendingCancelIntent>;
   pendingCompletedSyncJob: PendingCompletedSyncJob | null;
-  remountReconcileAttempts: number;
-  remountReconcileNextAllowedAt: number;
+  lastDeliveredSuggestionId: string | null;
+  syncTargetKey: string | null;
+  syncAttemptsUsed: number;
+  syncNextAllowedAt: number;
+  syncRequestSeq: number;
+  activeSyncRequestSeq: number | null;
+  syncTimer: ReturnType<typeof setTimeout> | null;
   readonly cancelledStartAttemptIds: Set<number>;
   unreconciledPendingStart: {
     readonly attempt: PendingStartState;
@@ -124,6 +129,8 @@ export interface DiagnosisReconcileOps {
     options?: {
       readonly isCancelReconcile?: boolean;
       readonly joinFreshInFlight?: boolean;
+      readonly onDispatch?: () => void;
+      readonly shouldContinue?: () => boolean;
       readonly waitForInFlight?: boolean;
     },
   ) => Promise<SingleFlightOverviewResult>;
@@ -147,6 +154,7 @@ export interface DiagnosisReconcileOps {
     job: CrewDiagnosisJob | null,
   ) => void;
   readonly shortRetryDelayMs: () => number;
+  readonly triggerSyncReconcile: (rec: ReconcileScopeRecord) => void;
   readonly updateRecordState: (
     rec: ReconcileScopeRecord,
     patch: Partial<DiagnosisScopeStateShape>,
@@ -157,10 +165,11 @@ export interface DiagnosisReconcileOps {
   ) => void;
 }
 
-export const MAX_REMOUNT_RECONCILE_ATTEMPTS = 3;
-export const REMOUNT_RECONCILE_BACKOFF_MS = 1_000;
+export const MAX_SYNC_ATTEMPTS = 3;
+export const SYNC_BACKOFF_BASE_MS = 1_000;
+export const MAX_REMOUNT_RECONCILE_ATTEMPTS = MAX_SYNC_ATTEMPTS;
+export const REMOUNT_RECONCILE_BACKOFF_MS = SYNC_BACKOFF_BASE_MS;
 
-const COMPLETED_SYNC_RETRY_MAX = 3;
 const MAX_MISSING_JOB_POLLS = 2;
 
 export const SYNC_MISMATCH_ERROR: CrewActionError = {
@@ -175,9 +184,105 @@ export const CANCEL_UNCONFIRMED_ERROR: CrewActionError = {
   retryable: true,
 };
 
+export function unsettledSyncTargetKey(attemptId: number): string {
+  return `unsettled:${attemptId}`;
+}
+
+export function jobSyncTargetKey(jobId: string): string {
+  return `job:${jobId}`;
+}
+
+/**
+ * Pillar 2 (R7 I3): strict mutual exclusion between periodic polling for
+ * genuinely running server jobs (`pollTimer`) and bounded sync reconciliation
+ * for unsettled starts / partial completed jobs (`syncTimer`).
+ */
+export function isPollingEligibleRunningServerJob(
+  rec: ReconcileScopeRecord,
+): boolean {
+  return Boolean(
+    rec.state.phase === "running" &&
+    rec.state.job !== null &&
+    !isLocalJobId(rec.state.job.job_id) &&
+    rec.state.job.status === "running" &&
+    rec.pendingCompletedSyncJob === null,
+  );
+}
+
+/**
+ * Clears ONLY the pending sync timer handle while strictly preserving
+ * `syncNextAllowedAt`, `syncAttemptsUsed`, and `syncTargetKey` across
+ * unmount/remount boundaries (Pillar 2 / R7 I2).
+ */
+export function clearSyncTimer(rec: ReconcileScopeRecord): void {
+  if (rec.syncTimer !== null) {
+    clearTimeout(rec.syncTimer);
+    rec.syncTimer = null;
+  }
+}
+
+export function clearSyncState(
+  rec: ReconcileScopeRecord,
+  options?: { readonly resetBackoff?: boolean },
+): void {
+  clearSyncTimer(rec);
+  rec.syncRequestSeq += 1;
+  rec.activeSyncRequestSeq = null;
+  if (options?.resetBackoff !== false) {
+    rec.syncTargetKey = null;
+    rec.syncAttemptsUsed = 0;
+    rec.syncNextAllowedAt = 0;
+  }
+}
+
+export function beginSyncTarget(
+  rec: ReconcileScopeRecord,
+  targetKey: string,
+): void {
+  clearSyncTimer(rec);
+  rec.syncRequestSeq += 1;
+  rec.activeSyncRequestSeq = null;
+  rec.syncTargetKey = targetKey;
+  rec.syncAttemptsUsed = 0;
+  rec.syncNextAllowedAt = 0;
+}
+
+export function adoptSyncTargetCarryingBudget(
+  rec: ReconcileScopeRecord,
+  targetKey: string,
+): void {
+  rec.syncTargetKey = targetKey;
+}
+
+/**
+ * Unconditionally increments the unified retry budget and stamps the
+ * wall-clock backoff deadline (`>= 1000ms`) on EVERY sync GET dispatch
+ * (Pillar 2 / R7 I2 + I3).
+ */
+export function recordSyncAttemptDispatch(rec: ReconcileScopeRecord): number {
+  rec.syncAttemptsUsed += 1;
+  const backoffMs = SYNC_BACKOFF_BASE_MS * rec.syncAttemptsUsed;
+  rec.syncNextAllowedAt = Math.max(
+    rec.syncNextAllowedAt,
+    Date.now() + backoffMs,
+  );
+  return backoffMs;
+}
+
+export function stampSyncBackoffFromNow(rec: ReconcileScopeRecord): number {
+  const attempts = Math.max(1, rec.syncAttemptsUsed);
+  const backoffMs = SYNC_BACKOFF_BASE_MS * attempts;
+  rec.syncNextAllowedAt = Math.max(
+    rec.syncNextAllowedAt,
+    Date.now() + backoffMs,
+  );
+  return backoffMs;
+}
+
 export function recordPendingCompletedSyncJob(
   rec: ReconcileScopeRecord,
   job: CrewDiagnosisJob | null | undefined,
+  options?: { readonly lastReconciledMountEpoch?: number },
 ): void {
   if (
     !job ||
@@ -190,10 +295,24 @@ export function recordPendingCompletedSyncJob(
   }
   const suggestionId = job.suggestion_id?.trim();
   if (!suggestionId) return;
+  const existing = rec.pendingCompletedSyncJob;
+  if (
+    existing &&
+    existing.jobId === job.job_id &&
+    existing.suggestionId === suggestionId
+  ) {
+    existing.job = job;
+    if (options?.lastReconciledMountEpoch !== undefined) {
+      existing.lastReconciledMountEpoch = options.lastReconciledMountEpoch;
+    }
+    return;
+  }
+  const lastReconciledMountEpoch =
+    options?.lastReconciledMountEpoch ?? rec.mountEpoch;
   rec.pendingCompletedSyncJob = {
     job,
     jobId: job.job_id,
-    lastReconciledMountEpoch: rec.mountEpoch,
+    lastReconciledMountEpoch,
     suggestionId,
   };
 }
@@ -212,16 +331,44 @@ export function clearPendingCompletedSyncJob(
   rec.pendingCompletedSyncJob = null;
 }
 
-export function clearPendingCancelIntent(
+/**
+ * Pillar 1 (R7 I1): strict intent-bound cancellation settlement. Passing `null`
+ * or `undefined` is ALWAYS a pure no-op — NEVER falls back to settling another
+ * attempt's `rec.pendingCancelIntent`.
+ */
+export function clearPendingCancelIntentForIntent(
   rec: ReconcileScopeRecord,
-  intent?: PendingCancelIntent | null,
+  intent: PendingCancelIntent | null | undefined,
 ): void {
-  const target = intent ?? rec.pendingCancelIntent;
-  if (!target) return;
-  if (rec.pendingCancelIntent === target) {
+  if (!intent) return;
+  intent.reconcilingAfterStartError = false;
+  if (rec.pendingCancelIntentsByAttempt.get(intent.startAttemptId) === intent) {
+    rec.pendingCancelIntentsByAttempt.delete(intent.startAttemptId);
+  }
+  if (rec.pendingCancelIntent === intent) {
     rec.pendingCancelIntent = null;
   }
-  target.resolveSettled();
+  intent.resolveSettled();
+}
+
+/**
+ * Synchronously detaches and settles all prior attempts' stale cancel intents
+ * when `startCrewDiagnosis` advances `latestStartAttemptId` or when a scope
+ * record is torn down (Pillar 1 / R7 I1).
+ */
+export function clearAllPendingCancelIntents(rec: ReconcileScopeRecord): void {
+  const intents = new Set<PendingCancelIntent>(
+    rec.pendingCancelIntentsByAttempt.values(),
+  );
+  if (rec.pendingCancelIntent) {
+    intents.add(rec.pendingCancelIntent);
+  }
+  rec.pendingCancelIntentsByAttempt.clear();
+  rec.pendingCancelIntent = null;
+  for (const intent of intents) {
+    intent.reconcilingAfterStartError = false;
+    intent.resolveSettled();
+  }
 }
 
 export function clearCancellingFlagIfSet(
@@ -234,13 +381,107 @@ export function clearCancellingFlagIfSet(
 }
 
 /**
+ * Pillar 3 (R7 P2 #5): single atomic delivery & retirement helper invoked on
+ * EVERY code path that delivers a completed diagnosis suggestion `S1` (whether
+ * full `diagnosis_job + active_suggestion` or pruned `active_suggestion`,
+ * whether dialog is open or closed). Guarantees `completedSeq` increments
+ * EXACTLY ONCE and clears all pending sync/unreconciled markers atomically.
+ */
+export function retireDeliveredCompletedJob(
+  rec: ReconcileScopeRecord,
+  input: {
+    readonly adoptJobMeta?: boolean;
+    readonly job: CrewDiagnosisJob;
+    readonly onAcceptWriteCache?: () => void;
+    readonly suggestionId: string;
+  },
+  ops: DiagnosisReconcileOps,
+): boolean {
+  const { adoptJobMeta = false, job, onAcceptWriteCache, suggestionId } = input;
+  const current = rec.state;
+  const jobId = !isLocalJobId(job.job_id) ? job.job_id : null;
+
+  const alreadyDelivered =
+    (jobId !== null && rec.consumedTerminalJobIds.has(jobId)) ||
+    (rec.lastDeliveredSuggestionId === suggestionId &&
+      (current.phase === "ready" ||
+        current.completedSuggestionId === suggestionId));
+
+  ops.clearPollTimer(rec);
+  clearSyncState(rec, { resetBackoff: true });
+  rec.missingJobPolls = 0;
+  rec.pendingCompletedSyncJob = null;
+  if (rec.unreconciledPendingStart) {
+    rec.unreconciledPendingStart.attempt.detachedByForeignHydrate = true;
+    rec.unreconciledPendingStart = null;
+  }
+  onAcceptWriteCache?.();
+  if (jobId !== null) {
+    markTerminalJobConsumed(rec, job);
+  }
+  ops.writeTrackedSessionJobId(current.scopeKey, null);
+
+  if (alreadyDelivered) {
+    return false;
+  }
+
+  rec.lastDeliveredSuggestionId = suggestionId;
+  const lens = adoptJobMeta ? job.template_lens : current.activeLens;
+  const focusAreas = adoptJobMeta
+    ? normalizeSelectedLifeAreas(job.focus_areas)
+    : current.activeFocusAreas;
+  ops.updateRecordState(rec, {
+    activeFocusAreas: focusAreas,
+    activeLens: lens,
+    cancelling: false,
+    completedSeq: current.completedSeq + 1,
+    completedSuggestionId: suggestionId,
+    error: null,
+    explicitTemplateSelected: adoptJobMeta
+      ? lens !== "auto"
+      : current.explicitTemplateSelected,
+    job,
+    minimizedNotice: false,
+    phase: current.dialogOpen ? "idle" : "ready",
+  });
+  return true;
+}
+
+/**
+ * Single atomic retirement helper when `overview.recent_suggestions` already
+ * confirms a completed job's suggestion reached a terminal status (applied /
+ * snoozed / dismissed / expired / superseded).
+ */
+export function retireTerminalSuggestionHandled(
+  rec: ReconcileScopeRecord,
+  input: {
+    readonly job: CrewDiagnosisJob;
+    readonly onAcceptWriteCache?: () => void;
+  },
+  ops: DiagnosisReconcileOps,
+): void {
+  const { job, onAcceptWriteCache } = input;
+  ops.clearPollTimer(rec);
+  clearSyncState(rec, { resetBackoff: true });
+  rec.missingJobPolls = 0;
+  rec.pendingCompletedSyncJob = null;
+  if (rec.unreconciledPendingStart) {
+    rec.unreconciledPendingStart.attempt.detachedByForeignHydrate = true;
+    rec.unreconciledPendingStart = null;
+  }
+  onAcceptWriteCache?.();
+  markTerminalJobConsumed(rec, job);
+  ops.settleToIdle(rec, job);
+}
+
+/**
  * Applies an overview snapshot's `diagnosis_job` state to the per-scope record.
  * Enforces monotonic freshness before cache writes (F1), cross-tab replacement
- * adoption (F2), per-response missing-job/sync-retry counting (F1), real server
- * job supersession over hanging `local_*` placeholders (F6), cancel-flag
- * release on terminal suggestion-sync retries (R5-P2-3), and never consuming a
- * `completed(suggestion_id)` job before its suggestion exists in overview
- * (R5-P2-5).
+ * adoption (F2), per-response missing-job counting (F1), real server job
+ * supersession over hanging `local_*` placeholders (F6), unified bounded
+ * sync-mismatch retries (Pillar 2 / R7 I3), exact-once suggestion delivery
+ * retirement (Pillar 3 / R7 P2 #5), and never consuming an undelivered
+ * `completed` job (Pillar 3 / R7 I4).
  */
 export function applyOverviewJobUpdate(
   rec: ReconcileScopeRecord,
@@ -250,6 +491,7 @@ export function applyOverviewJobUpdate(
     readonly onAcceptWriteCache?: () => void;
     readonly promoteFromUnreconciledStart?: boolean;
     readonly source: OverviewUpdateSource;
+    readonly syncAttemptAlreadyCounted?: boolean;
     readonly unreconciledStartBaselineJobId?: string | null;
   },
   ops: DiagnosisReconcileOps,
@@ -259,6 +501,7 @@ export function applyOverviewJobUpdate(
     onAcceptWriteCache,
     promoteFromUnreconciledStart = false,
     source,
+    syncAttemptAlreadyCounted = false,
     unreconciledStartBaselineJobId = null,
   } = options;
   if (expectedToken !== undefined && rec.runToken !== expectedToken) {
@@ -280,77 +523,60 @@ export function applyOverviewJobUpdate(
   const trackedJobId = ops.readTrackedSessionJobId(current.scopeKey);
 
   if (!job) {
-    const pendingCompleted =
-      current.phase === "running" &&
-      current.job &&
-      !isLocalJobId(current.job.job_id) &&
-      current.job.status === "completed" &&
-      current.job.suggestion_id?.trim()
-        ? {
-            job: current.job,
-            jobId: current.job.job_id,
-            suggestionId: current.job.suggestion_id.trim(),
-          }
-        : (current.phase === "failed" || current.phase === "running") &&
-            rec.pendingCompletedSyncJob &&
-            !rec.consumedTerminalJobIds.has(
-              rec.pendingCompletedSyncJob.jobId,
-            ) &&
-            !rec.supersededJobIds.has(rec.pendingCompletedSyncJob.jobId)
-          ? rec.pendingCompletedSyncJob
+    const activePendingCompleted =
+      rec.pendingCompletedSyncJob &&
+      !rec.consumedTerminalJobIds.has(rec.pendingCompletedSyncJob.jobId) &&
+      !rec.supersededJobIds.has(rec.pendingCompletedSyncJob.jobId)
+        ? rec.pendingCompletedSyncJob
+        : current.phase === "running" &&
+            current.job &&
+            !isLocalJobId(current.job.job_id) &&
+            current.job.status === "completed" &&
+            current.job.suggestion_id?.trim() &&
+            !rec.consumedTerminalJobIds.has(current.job.job_id) &&
+            !rec.supersededJobIds.has(current.job.job_id)
+          ? {
+              job: current.job,
+              jobId: current.job.job_id,
+              suggestionId: current.job.suggestion_id.trim(),
+            }
           : null;
 
-    if (pendingCompleted) {
-      if (overview.active_suggestion?.id === pendingCompleted.suggestionId) {
-        ops.clearPollTimer(rec);
-        rec.completedSyncJobId = null;
-        rec.completedSyncRetries = 0;
-        rec.missingJobPolls = 0;
-        clearPendingCompletedSyncJob(rec);
-        rec.remountReconcileAttempts = 0;
-        rec.remountReconcileNextAllowedAt = 0;
-        onAcceptWriteCache?.();
-        markTerminalJobConsumed(rec, pendingCompleted.job);
-        ops.writeTrackedSessionJobId(current.scopeKey, null);
-        const lens = pendingCompleted.job.template_lens;
-        const focusAreas = normalizeSelectedLifeAreas(
-          pendingCompleted.job.focus_areas,
+    if (activePendingCompleted) {
+      if (
+        overview.active_suggestion?.id === activePendingCompleted.suggestionId
+      ) {
+        retireDeliveredCompletedJob(
+          rec,
+          {
+            adoptJobMeta: current.phase !== "running",
+            job: activePendingCompleted.job,
+            onAcceptWriteCache,
+            suggestionId: activePendingCompleted.suggestionId,
+          },
+          ops,
         );
-        ops.updateRecordState(rec, {
-          activeFocusAreas:
-            current.phase === "failed" ? focusAreas : current.activeFocusAreas,
-          activeLens: current.phase === "failed" ? lens : current.activeLens,
-          cancelling: false,
-          completedSeq: current.completedSeq + 1,
-          completedSuggestionId: pendingCompleted.suggestionId,
-          error: null,
-          explicitTemplateSelected:
-            current.phase === "failed"
-              ? lens !== "auto"
-              : current.explicitTemplateSelected,
-          job: pendingCompleted.job,
-          minimizedNotice: false,
-          phase: current.dialogOpen ? "idle" : "ready",
-        });
         return { accepted: true, advanced: true, retryDelayMs: undefined };
       }
       if (
         overview.recent_suggestions.some(
           (s) =>
-            s.id === pendingCompleted.suggestionId &&
+            s.id === activePendingCompleted.suggestionId &&
             isTerminalSuggestionStatus(s.status),
         )
       ) {
-        rec.completedSyncJobId = null;
-        rec.completedSyncRetries = 0;
-        rec.missingJobPolls = 0;
-        clearPendingCompletedSyncJob(rec);
-        rec.remountReconcileAttempts = 0;
-        rec.remountReconcileNextAllowedAt = 0;
-        onAcceptWriteCache?.();
-        markTerminalJobConsumed(rec, pendingCompleted.job);
-        ops.settleToIdle(rec, pendingCompleted.job);
+        retireTerminalSuggestionHandled(
+          rec,
+          {
+            job: activePendingCompleted.job,
+            onAcceptWriteCache,
+          },
+          ops,
+        );
         return { accepted: true, advanced: true, retryDelayMs: undefined };
+      }
+      if (source === "hydrate") {
+        return { accepted: false, advanced: false, retryDelayMs: undefined };
       }
     }
 
@@ -365,54 +591,13 @@ export function applyOverviewJobUpdate(
         return { accepted: false, advanced: false, retryDelayMs: undefined };
       }
 
-      // Invariant (F1): only independent poll responses increment missingJobPolls;
-      // React Query cache re-hydrations from CrewShellHost/Dialog must never
-      // double-count a single GET response.
-      if (source !== "poll") {
+      // Partial completed jobs are owned exclusively by the unified sync engine
+      // (Pillar 2 / R7 I3), never by poll missing-job handling.
+      if (source !== "poll" || current.job.status === "completed") {
         return { accepted: false, advanced: false, retryDelayMs: undefined };
       }
 
-      const isPendingCompletedSuggestion = Boolean(
-        !isLocalJobId(current.job.job_id) &&
-        current.job.status === "completed" &&
-        current.job.suggestion_id?.trim(),
-      );
-
       rec.missingJobPolls += 1;
-      if (isPendingCompletedSuggestion) {
-        if (rec.completedSyncJobId !== current.job.job_id) {
-          rec.completedSyncJobId = current.job.job_id;
-          rec.completedSyncRetries = 0;
-        }
-        rec.completedSyncRetries += 1;
-        // Invariant (R6-P2-5): never silently settle to `idle` or consume a
-        // completed(S1) job when TeamHub pruned diagnosis_job before S1 synced;
-        // settle to explicit sync `failed` and keep `pendingCompletedSyncJob`.
-        if (
-          rec.missingJobPolls >= MAX_MISSING_JOB_POLLS ||
-          rec.completedSyncRetries > COMPLETED_SYNC_RETRY_MAX
-        ) {
-          rec.missingJobPolls = 0;
-          rec.completedSyncJobId = null;
-          rec.completedSyncRetries = 0;
-          onAcceptWriteCache?.();
-          recordPendingCompletedSyncJob(rec, current.job);
-          rec.remountReconcileAttempts = MAX_REMOUNT_RECONCILE_ATTEMPTS;
-          rec.remountReconcileNextAllowedAt = Math.max(
-            rec.remountReconcileNextAllowedAt,
-            Date.now() + REMOUNT_RECONCILE_BACKOFF_MS,
-          );
-          ops.settleToFailed(rec, current.job, SYNC_MISMATCH_ERROR);
-          return { accepted: true, advanced: true, retryDelayMs: undefined };
-        }
-        onAcceptWriteCache?.();
-        return {
-          accepted: true,
-          advanced: false,
-          retryDelayMs: ops.shortRetryDelayMs(),
-        };
-      }
-
       if (rec.missingJobPolls >= MAX_MISSING_JOB_POLLS) {
         rec.missingJobPolls = 0;
         onAcceptWriteCache?.();
@@ -492,8 +677,7 @@ export function applyOverviewJobUpdate(
 
     rec.missingJobPolls = 0;
     clearPendingCompletedSyncJob(rec);
-    rec.remountReconcileAttempts = 0;
-    rec.remountReconcileNextAllowedAt = 0;
+    clearSyncState(rec, { resetBackoff: true });
     onAcceptWriteCache?.();
     const sameActiveJob =
       current.phase === "running" && currentServerJob?.job_id === job.job_id;
@@ -520,13 +704,19 @@ export function applyOverviewJobUpdate(
 
   rec.missingJobPolls = 0;
 
+  const matchingPendingCompleted =
+    rec.pendingCompletedSyncJob &&
+    rec.pendingCompletedSyncJob.jobId === job.job_id &&
+    !rec.consumedTerminalJobIds.has(job.job_id) &&
+    !rec.supersededJobIds.has(job.job_id)
+      ? rec.pendingCompletedSyncJob
+      : null;
+
   const isPendingSyncRecovery =
-    (current.phase === "failed" || current.phase === "running") &&
-    ((rec.pendingCompletedSyncJob !== null &&
-      rec.pendingCompletedSyncJob.jobId === job.job_id) ||
-      (current.phase === "failed" &&
-        current.error?.code === "CREW_OVERVIEW_SYNC_MISMATCH" &&
-        currentServerJob?.job_id === job.job_id));
+    matchingPendingCompleted !== null ||
+    (current.phase === "failed" &&
+      current.error?.code === "CREW_OVERVIEW_SYNC_MISMATCH" &&
+      currentServerJob?.job_id === job.job_id);
 
   const wasTracking =
     (current.phase === "running" &&
@@ -538,18 +728,66 @@ export function applyOverviewJobUpdate(
       job.job_id !== unreconciledStartBaselineJobId) ||
     isPendingSyncRecovery;
 
-  // Invariant (P2-1 + R5-P2-5 + R6-P2-5): write the accepted overview to
-  // QueryClient cache BEFORE mutating `consumedTerminalJobIds`, NEVER mark a
-  // `completed(suggestion_id)` job consumed unless `overview` already carries
-  // the matching active suggestion or a terminal record in `recent_suggestions`,
-  // and recover `failed -> ready` immediately when late S1 arrives.
+  // Pillar 3 (R7 I4 + P2 #5): NEVER mark a `completed` job consumed unless its
+  // suggestion was actually delivered (or confirmed terminal in recent_suggestions),
+  // and NEVER wipe `pendingCompletedSyncJob` on an overview omitting suggestion_id.
   if (job.status === "completed") {
     const expectedSuggestionId = job.suggestion_id?.trim() || null;
+
+    if (!expectedSuggestionId) {
+      if (matchingPendingCompleted) {
+        if (
+          overview.active_suggestion?.id ===
+          matchingPendingCompleted.suggestionId
+        ) {
+          retireDeliveredCompletedJob(
+            rec,
+            {
+              adoptJobMeta: true,
+              job: matchingPendingCompleted.job,
+              onAcceptWriteCache,
+              suggestionId: matchingPendingCompleted.suggestionId,
+            },
+            ops,
+          );
+          return { accepted: true, advanced: true, retryDelayMs: undefined };
+        }
+        if (
+          overview.recent_suggestions.some(
+            (s) =>
+              s.id === matchingPendingCompleted.suggestionId &&
+              isTerminalSuggestionStatus(s.status),
+          )
+        ) {
+          retireTerminalSuggestionHandled(
+            rec,
+            {
+              job: matchingPendingCompleted.job,
+              onAcceptWriteCache,
+            },
+            ops,
+          );
+          return { accepted: true, advanced: true, retryDelayMs: undefined };
+        }
+        // R7 I4: Same-job completed overview omitting suggestion_id MUST keep
+        // J1 unconsumed and pendingCompletedSyncJob intact for late S1 recovery.
+        return { accepted: false, advanced: false, retryDelayMs: undefined };
+      }
+
+      if (!wasTracking) {
+        onAcceptWriteCache?.();
+        return { accepted: true, advanced: false, retryDelayMs: undefined };
+      }
+
+      // Invariant (F1 + R7 I4): when completed omits suggestion_id, NEVER
+      // promote stale active_suggestion AND never consume J in consumedTerminalJobIds.
+      onAcceptWriteCache?.();
+      ops.settleToIdle(rec, job);
+      return { accepted: true, advanced: true, retryDelayMs: undefined };
+    }
+
     if (!wasTracking) {
-      if (
-        expectedSuggestionId &&
-        !overviewHasCompletedJobSuggestion(overview, job)
-      ) {
+      if (!overviewHasCompletedJobSuggestion(overview, job)) {
         return { accepted: false, advanced: false, retryDelayMs: undefined };
       }
       if (
@@ -559,75 +797,70 @@ export function applyOverviewJobUpdate(
       ) {
         markJobSuperseded(rec, rec.pendingCompletedSyncJob.jobId);
         clearPendingCompletedSyncJob(rec);
+        clearSyncState(rec, { resetBackoff: true });
       }
       onAcceptWriteCache?.();
       markTerminalJobConsumed(rec, job);
       return { accepted: true, advanced: false, retryDelayMs: undefined };
     }
 
-    if (expectedSuggestionId) {
-      if (overview.active_suggestion?.id === expectedSuggestionId) {
-        ops.clearPollTimer(rec);
-        rec.completedSyncJobId = null;
-        rec.completedSyncRetries = 0;
-        clearPendingCompletedSyncJob(rec);
-        rec.remountReconcileAttempts = 0;
-        rec.remountReconcileNextAllowedAt = 0;
-        onAcceptWriteCache?.();
-        markTerminalJobConsumed(rec, job);
-        ops.writeTrackedSessionJobId(current.scopeKey, null);
-        const adoptJobMeta = adoptedReplacement || isPendingSyncRecovery;
-        const lens = adoptJobMeta ? job.template_lens : current.activeLens;
-        const focusAreas = adoptJobMeta
-          ? normalizeSelectedLifeAreas(job.focus_areas)
-          : current.activeFocusAreas;
-        ops.updateRecordState(rec, {
-          activeFocusAreas: focusAreas,
-          activeLens: lens,
-          cancelling: false,
-          completedSeq: current.completedSeq + 1,
-          completedSuggestionId: expectedSuggestionId,
-          error: null,
-          explicitTemplateSelected: adoptJobMeta
-            ? lens !== "auto"
-            : current.explicitTemplateSelected,
+    if (overview.active_suggestion?.id === expectedSuggestionId) {
+      retireDeliveredCompletedJob(
+        rec,
+        {
+          adoptJobMeta: adoptedReplacement || isPendingSyncRecovery,
           job,
-          minimizedNotice: false,
-          phase: current.dialogOpen ? "idle" : "ready",
-        });
-        return { accepted: true, advanced: true, retryDelayMs: undefined };
-      }
+          onAcceptWriteCache,
+          suggestionId: expectedSuggestionId,
+        },
+        ops,
+      );
+      return { accepted: true, advanced: true, retryDelayMs: undefined };
+    }
 
-      if (
-        overview.recent_suggestions.some(
-          (s) =>
-            s.id === expectedSuggestionId &&
-            isTerminalSuggestionStatus(s.status),
-        )
-      ) {
-        rec.completedSyncJobId = null;
-        rec.completedSyncRetries = 0;
-        clearPendingCompletedSyncJob(rec);
-        rec.remountReconcileAttempts = 0;
-        rec.remountReconcileNextAllowedAt = 0;
-        onAcceptWriteCache?.();
-        markTerminalJobConsumed(rec, job);
-        ops.settleToIdle(rec, job);
-        return { accepted: true, advanced: true, retryDelayMs: undefined };
-      }
+    if (
+      overview.recent_suggestions.some(
+        (s) =>
+          s.id === expectedSuggestionId && isTerminalSuggestionStatus(s.status),
+      )
+    ) {
+      retireTerminalSuggestionHandled(
+        rec,
+        {
+          job,
+          onAcceptWriteCache,
+        },
+        ops,
+      );
+      return { accepted: true, advanced: true, retryDelayMs: undefined };
+    }
 
-      // Invariant (R5-P2-3): as soon as reconcile/poll observes a terminal
-      // `completed(suggestion_id)` whose suggestion has not synced yet, clear
-      // `cancelling = false` and replace `local_*` with the real server job so
-      // `scheduleNextPoll` unblocks bounded suggestion-sync retries.
-      const shouldSyncJobFields =
-        adoptedReplacement ||
-        !currentServerJob ||
-        currentServerJob.job_id !== job.job_id;
-      const isRecoverableTrackingPhase =
-        current.phase === "running" ||
-        adoptedReplacement ||
-        promoteFromUnreconciledStart;
+    // Partial completed(J1, S1) without matching active_suggestion:
+    // Pillar 2 (R7 I3) — route exclusively through ONE unified sync target &
+    // retry budget (`syncTargetKey = job:${job_id}`, `syncAttemptsUsed <= 3`,
+    // `syncTimer`, wall-clock backoff `>= 1000ms`), never `pollTimer`.
+    const targetKey = jobSyncTargetKey(job.job_id);
+    const shouldSyncJobFields =
+      adoptedReplacement ||
+      !currentServerJob ||
+      currentServerJob.job_id !== job.job_id;
+    const isRecoverableTrackingPhase =
+      current.phase === "running" ||
+      adoptedReplacement ||
+      promoteFromUnreconciledStart;
+
+    if (source === "hydrate") {
+      if (!isRecoverableTrackingPhase && !isPendingSyncRecovery) {
+        return { accepted: false, advanced: false, retryDelayMs: undefined };
+      }
+      if (rec.syncTargetKey !== targetKey) {
+        if (rec.syncTargetKey !== null && rec.syncAttemptsUsed > 0) {
+          adoptSyncTargetCarryingBudget(rec, targetKey);
+        } else {
+          beginSyncTarget(rec, targetKey);
+        }
+      }
+      recordPendingCompletedSyncJob(rec, job);
       if (isRecoverableTrackingPhase) {
         const needsStateSync =
           shouldSyncJobFields ||
@@ -635,6 +868,7 @@ export function applyOverviewJobUpdate(
           current.phase !== "running" ||
           current.job?.status !== "completed";
         if (needsStateSync) {
+          ops.clearPollTimer(rec);
           ops.writeTrackedSessionJobId(current.scopeKey, job.job_id);
           const lens = shouldSyncJobFields
             ? job.template_lens
@@ -655,52 +889,74 @@ export function applyOverviewJobUpdate(
           });
         }
       }
+      return {
+        accepted: true,
+        advanced: adoptedReplacement,
+        retryDelayMs: undefined,
+      };
+    }
 
-      if (source === "hydrate") {
-        if (!isRecoverableTrackingPhase) {
-          return { accepted: false, advanced: false, retryDelayMs: undefined };
-        }
-        return {
-          accepted: true,
-          advanced: adoptedReplacement,
-          retryDelayMs: ops.shortRetryDelayMs(),
-        };
+    ops.clearPollTimer(rec);
+    if (rec.unreconciledPendingStart) {
+      rec.unreconciledPendingStart.attempt.detachedByForeignHydrate = true;
+      rec.unreconciledPendingStart = null;
+    }
+    if (rec.syncTargetKey !== targetKey) {
+      if (rec.syncTargetKey !== null && rec.syncAttemptsUsed > 0) {
+        adoptSyncTargetCarryingBudget(rec, targetKey);
+      } else {
+        beginSyncTarget(rec, targetKey);
       }
-      if (rec.completedSyncJobId !== job.job_id) {
-        rec.completedSyncJobId = job.job_id;
-        rec.completedSyncRetries = 0;
-      }
-      rec.completedSyncRetries += 1;
-      if (rec.completedSyncRetries <= COMPLETED_SYNC_RETRY_MAX) {
-        onAcceptWriteCache?.();
-        return {
-          accepted: true,
-          advanced: adoptedReplacement,
-          retryDelayMs: ops.shortRetryDelayMs(),
-        };
-      }
-      rec.completedSyncJobId = null;
-      rec.completedSyncRetries = 0;
-      onAcceptWriteCache?.();
-      recordPendingCompletedSyncJob(rec, job);
-      rec.remountReconcileAttempts = MAX_REMOUNT_RECONCILE_ATTEMPTS;
-      rec.remountReconcileNextAllowedAt = Math.max(
-        rec.remountReconcileNextAllowedAt,
-        Date.now() + REMOUNT_RECONCILE_BACKOFF_MS,
-      );
+    }
+    recordPendingCompletedSyncJob(rec, job, {
+      lastReconciledMountEpoch: rec.mountEpoch,
+    });
+    if (!syncAttemptAlreadyCounted) {
+      recordSyncAttemptDispatch(rec);
+    } else {
+      stampSyncBackoffFromNow(rec);
+    }
+    onAcceptWriteCache?.();
+
+    if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
+      clearSyncTimer(rec);
       ops.settleToFailed(rec, job, SYNC_MISMATCH_ERROR);
       return { accepted: true, advanced: true, retryDelayMs: undefined };
     }
 
-    // Invariant (F1): when completed omits suggestion_id, NEVER promote any
-    // existing active_suggestion (including stale needs_input) as a new result.
-    rec.completedSyncJobId = null;
-    rec.completedSyncRetries = 0;
-    clearPendingCompletedSyncJob(rec, job.job_id);
-    onAcceptWriteCache?.();
-    markTerminalJobConsumed(rec, job);
-    ops.settleToIdle(rec, job);
-    return { accepted: true, advanced: true, retryDelayMs: undefined };
+    if (isRecoverableTrackingPhase) {
+      const needsStateSync =
+        shouldSyncJobFields ||
+        current.cancelling ||
+        current.phase !== "running" ||
+        current.job?.status !== "completed";
+      if (needsStateSync) {
+        ops.writeTrackedSessionJobId(current.scopeKey, job.job_id);
+        const lens = shouldSyncJobFields
+          ? job.template_lens
+          : current.activeLens;
+        const focusAreas = shouldSyncJobFields
+          ? normalizeSelectedLifeAreas(job.focus_areas)
+          : current.activeFocusAreas;
+        ops.updateRecordState(rec, {
+          activeFocusAreas: focusAreas,
+          activeLens: lens,
+          cancelling: false,
+          error: null,
+          explicitTemplateSelected: shouldSyncJobFields
+            ? lens !== "auto"
+            : current.explicitTemplateSelected,
+          job,
+          phase: "running",
+        });
+      }
+    }
+    ops.triggerSyncReconcile(rec);
+    return {
+      accepted: true,
+      advanced: adoptedReplacement,
+      retryDelayMs: undefined,
+    };
   }
 
   if (job.status === "failed") {
@@ -710,6 +966,7 @@ export function applyOverviewJobUpdate(
         !isOlderJobStart(job, rec.pendingCompletedSyncJob.job))
     ) {
       clearPendingCompletedSyncJob(rec);
+      clearSyncState(rec, { resetBackoff: true });
     }
     onAcceptWriteCache?.();
     markTerminalJobConsumed(rec, job);
@@ -731,6 +988,7 @@ export function applyOverviewJobUpdate(
         !isOlderJobStart(job, rec.pendingCompletedSyncJob.job))
     ) {
       clearPendingCompletedSyncJob(rec);
+      clearSyncState(rec, { resetBackoff: true });
     }
     onAcceptWriteCache?.();
     markTerminalJobConsumed(rec, job);
@@ -758,11 +1016,15 @@ export async function settleTerminalServerJob(
   ops: DiagnosisReconcileOps,
 ): Promise<void> {
   if (serverJob.status === "cancelled") {
+    clearPendingCompletedSyncJob(rec);
+    clearSyncState(rec, { resetBackoff: true });
     markTerminalJobConsumed(rec, serverJob);
     ops.settleToIdle(rec, serverJob);
     return;
   }
   if (serverJob.status === "failed") {
+    clearPendingCompletedSyncJob(rec);
+    clearSyncState(rec, { resetBackoff: true });
     markTerminalJobConsumed(rec, serverJob);
     ops.settleToFailed(
       rec,
@@ -783,6 +1045,16 @@ export async function settleTerminalServerJob(
     return;
   }
 
+  const expectedSuggestionId = serverJob.suggestion_id?.trim() || null;
+  const targetKey = jobSyncTargetKey(serverJob.job_id);
+  beginSyncTarget(rec, targetKey);
+  if (expectedSuggestionId) {
+    recordPendingCompletedSyncJob(rec, serverJob, {
+      lastReconciledMountEpoch: rec.mountEpoch,
+    });
+  }
+
+  ops.clearPollTimer(rec);
   ops.writeTrackedSessionJobId(scopeKey, serverJob.job_id);
   ops.updateRecordState(rec, {
     cancelling: false,
@@ -790,130 +1062,193 @@ export async function settleTerminalServerJob(
     job: serverJob,
   });
 
-  const fetched = await ops.fetchOverviewSingleFlight(
-    rec,
-    adapter,
-    tenantId,
-    expectedToken,
-  );
-  if (rec.runToken !== expectedToken) return;
-  if (rec.consumedTerminalJobIds.has(serverJob.job_id)) return;
+  rec.syncRequestSeq += 1;
+  const mySeq = rec.syncRequestSeq;
+  rec.activeSyncRequestSeq = mySeq;
 
-  if (fetched.kind === "aborted") return;
-  if (fetched.kind === "busy") {
-    ops.scheduleNextPoll(scopeKey, expectedToken, 0);
-    return;
-  }
-  if (fetched.kind === "error") {
-    recordPendingCompletedSyncJob(rec, serverJob);
-    rec.remountReconcileAttempts = MAX_REMOUNT_RECONCILE_ATTEMPTS;
-    rec.remountReconcileNextAllowedAt = Math.max(
-      rec.remountReconcileNextAllowedAt,
-      Date.now() + REMOUNT_RECONCILE_BACKOFF_MS,
-    );
-    ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
-    return;
-  }
-
-  const cached = queryClient.getQueryData<CrewOverview>(
-    crewOverviewQueryKey(tenantId, accountId),
-  );
-  if (isIncomingOverviewStale(rec, cached, fetched.overview)) {
-    if (cached && !rec.consumedTerminalJobIds.has(serverJob.job_id)) {
-      applyOverviewJobUpdate(
-        rec,
-        cached,
-        {
-          expectedToken,
-          promoteFromUnreconciledStart: true,
-          source: "reconcile",
-        },
-        ops,
-      );
-    }
-    return;
-  }
-
-  if (!fetched.overview.diagnosis_job) {
-    const expectedSuggestionId = serverJob.suggestion_id?.trim() || null;
-    writeOverviewCacheIfFresh(
-      queryClient,
-      tenantId,
-      accountId,
-      fetched.overview,
+  let dispatched = false;
+  try {
+    const fetched = await ops.fetchOverviewSingleFlight(
       rec,
+      adapter,
+      tenantId,
+      expectedToken,
+      {
+        onDispatch: () => {
+          dispatched = true;
+          recordSyncAttemptDispatch(rec);
+        },
+        shouldContinue: () =>
+          rec.activeSyncRequestSeq === mySeq && rec.syncTargetKey === targetKey,
+      },
     );
     if (
-      expectedSuggestionId &&
-      fetched.overview.active_suggestion?.id === expectedSuggestionId
+      rec.runToken !== expectedToken ||
+      rec.activeSyncRequestSeq !== mySeq ||
+      rec.syncTargetKey !== targetKey
     ) {
-      ops.clearPollTimer(rec);
-      ops.writeTrackedSessionJobId(scopeKey, null);
-      clearPendingCompletedSyncJob(rec, serverJob.job_id);
-      rec.remountReconcileAttempts = 0;
-      rec.remountReconcileNextAllowedAt = 0;
-      markTerminalJobConsumed(rec, serverJob);
-      ops.updateRecordState(rec, {
-        cancelling: false,
-        completedSeq: rec.state.completedSeq + 1,
-        completedSuggestionId: expectedSuggestionId,
-        error: null,
-        job: serverJob,
-        minimizedNotice: false,
-        phase: rec.state.dialogOpen ? "idle" : "ready",
-      });
       return;
     }
-    if (
-      expectedSuggestionId &&
-      fetched.overview.recent_suggestions.some(
-        (s) =>
-          s.id === expectedSuggestionId && isTerminalSuggestionStatus(s.status),
-      )
-    ) {
-      clearPendingCompletedSyncJob(rec, serverJob.job_id);
-      rec.remountReconcileAttempts = 0;
-      rec.remountReconcileNextAllowedAt = 0;
-      markTerminalJobConsumed(rec, serverJob);
-      ops.settleToIdle(rec, serverJob);
-      return;
-    }
-    if (expectedSuggestionId) {
-      recordPendingCompletedSyncJob(rec, serverJob);
-      rec.remountReconcileAttempts = MAX_REMOUNT_RECONCILE_ATTEMPTS;
-      rec.remountReconcileNextAllowedAt = Math.max(
-        rec.remountReconcileNextAllowedAt,
-        Date.now() + REMOUNT_RECONCILE_BACKOFF_MS,
-      );
-      ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
-    } else {
-      clearPendingCompletedSyncJob(rec, serverJob.job_id);
-      markTerminalJobConsumed(rec, serverJob);
-      ops.settleToIdle(rec, serverJob);
-    }
-    return;
-  }
+    if (rec.consumedTerminalJobIds.has(serverJob.job_id)) return;
 
-  const applied = applyOverviewJobUpdate(
-    rec,
-    fetched.overview,
-    {
-      expectedToken,
-      onAcceptWriteCache: () => {
-        writeOverviewCacheIfFresh(
-          queryClient,
-          tenantId,
-          accountId,
-          fetched.overview,
+    if (fetched.kind === "aborted") return;
+    if (fetched.kind === "busy") {
+      if (rec.activeSyncRequestSeq === mySeq) {
+        rec.activeSyncRequestSeq = null;
+      }
+      if (expectedSuggestionId) {
+        ops.triggerSyncReconcile(rec);
+      }
+      return;
+    }
+    if (fetched.kind === "error") {
+      if (expectedSuggestionId) {
+        rec.syncAttemptsUsed = MAX_SYNC_ATTEMPTS;
+        stampSyncBackoffFromNow(rec);
+        recordPendingCompletedSyncJob(rec, serverJob, {
+          lastReconciledMountEpoch: rec.mountEpoch,
+        });
+      }
+      ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
+      return;
+    }
+
+    const cached = queryClient.getQueryData<CrewOverview>(
+      crewOverviewQueryKey(tenantId, accountId),
+    );
+    if (isIncomingOverviewStale(rec, cached, fetched.overview)) {
+      if (rec.activeSyncRequestSeq === mySeq) {
+        rec.activeSyncRequestSeq = null;
+      }
+      if (cached && !rec.consumedTerminalJobIds.has(serverJob.job_id)) {
+        applyOverviewJobUpdate(
           rec,
+          cached,
+          {
+            expectedToken,
+            promoteFromUnreconciledStart: true,
+            source: "reconcile",
+            syncAttemptAlreadyCounted: dispatched,
+          },
+          ops,
         );
+      } else if (expectedSuggestionId) {
+        stampSyncBackoffFromNow(rec);
+        if (rec.syncAttemptsUsed >= MAX_SYNC_ATTEMPTS) {
+          ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
+        } else {
+          ops.triggerSyncReconcile(rec);
+        }
+      }
+      return;
+    }
+
+    if (!fetched.overview.diagnosis_job) {
+      if (
+        expectedSuggestionId &&
+        fetched.overview.active_suggestion?.id === expectedSuggestionId
+      ) {
+        retireDeliveredCompletedJob(
+          rec,
+          {
+            job: serverJob,
+            onAcceptWriteCache: () => {
+              writeOverviewCacheIfFresh(
+                queryClient,
+                tenantId,
+                accountId,
+                fetched.overview,
+                rec,
+              );
+            },
+            suggestionId: expectedSuggestionId,
+          },
+          ops,
+        );
+        return;
+      }
+      if (
+        expectedSuggestionId &&
+        fetched.overview.recent_suggestions.some(
+          (s) =>
+            s.id === expectedSuggestionId &&
+            isTerminalSuggestionStatus(s.status),
+        )
+      ) {
+        retireTerminalSuggestionHandled(
+          rec,
+          {
+            job: serverJob,
+            onAcceptWriteCache: () => {
+              writeOverviewCacheIfFresh(
+                queryClient,
+                tenantId,
+                accountId,
+                fetched.overview,
+                rec,
+              );
+            },
+          },
+          ops,
+        );
+        return;
+      }
+      writeOverviewCacheIfFresh(
+        queryClient,
+        tenantId,
+        accountId,
+        fetched.overview,
+        rec,
+      );
+      if (expectedSuggestionId) {
+        rec.syncAttemptsUsed = MAX_SYNC_ATTEMPTS;
+        stampSyncBackoffFromNow(rec);
+        recordPendingCompletedSyncJob(rec, serverJob, {
+          lastReconciledMountEpoch: rec.mountEpoch,
+        });
+        ops.settleToFailed(rec, serverJob, SYNC_MISMATCH_ERROR);
+      } else {
+        clearPendingCompletedSyncJob(rec, serverJob.job_id);
+        clearSyncState(rec, { resetBackoff: true });
+        ops.settleToIdle(rec, serverJob);
+      }
+      return;
+    }
+
+    if (rec.activeSyncRequestSeq === mySeq) {
+      rec.activeSyncRequestSeq = null;
+    }
+    const applied = applyOverviewJobUpdate(
+      rec,
+      fetched.overview,
+      {
+        expectedToken,
+        onAcceptWriteCache: () => {
+          writeOverviewCacheIfFresh(
+            queryClient,
+            tenantId,
+            accountId,
+            fetched.overview,
+            rec,
+          );
+        },
+        promoteFromUnreconciledStart: true,
+        source: "reconcile",
+        syncAttemptAlreadyCounted: dispatched,
       },
-      promoteFromUnreconciledStart: true,
-      source: "reconcile",
-    },
-    ops,
-  );
-  if (rec.runToken === expectedToken && rec.state.phase === "running") {
-    ops.scheduleNextPoll(scopeKey, expectedToken, applied.retryDelayMs);
+      ops,
+    );
+    if (
+      rec.runToken === expectedToken &&
+      rec.state.phase === "running" &&
+      rec.state.job?.status === "running" &&
+      !isLocalJobId(rec.state.job.job_id)
+    ) {
+      ops.scheduleNextPoll(scopeKey, expectedToken, applied.retryDelayMs);
+    }
+  } finally {
+    if (rec.activeSyncRequestSeq === mySeq) {
+      rec.activeSyncRequestSeq = null;
+    }
   }
 }

@@ -317,7 +317,9 @@ export async function runReconcileOverviewSingleFlight<
     ) => void;
     readonly isCancelReconcile: boolean;
     readonly joinFreshInFlight: boolean;
+    readonly onDispatch?: () => void;
     readonly onFlightSettled: (scopeKey: string) => void;
+    readonly shouldContinue?: () => boolean;
     readonly tenantId: string;
     readonly waitForInFlight: boolean;
   },
@@ -328,11 +330,17 @@ export async function runReconcileOverviewSingleFlight<
     invalidateActivePoll,
     isCancelReconcile,
     joinFreshInFlight,
+    onDispatch,
     onFlightSettled,
+    shouldContinue,
     tenantId,
     waitForInFlight,
   } = options;
   const scopeKey = rec.state.scopeKey;
+
+  if (shouldContinue && !shouldContinue()) {
+    return { kind: "aborted" };
+  }
 
   if (
     joinFreshInFlight &&
@@ -342,6 +350,7 @@ export async function runReconcileOverviewSingleFlight<
     rec.inFlightOverview.runToken === expectedToken
   ) {
     const existing = rec.inFlightOverview;
+    onDispatch?.();
     existing.waiters += 1;
     const outcome = await existing.settled;
     existing.waiters = Math.max(0, existing.waiters - 1);
@@ -369,16 +378,29 @@ export async function runReconcileOverviewSingleFlight<
         const blocking = getBlockingOverviewFlight(rec);
         if (!blocking) break;
         await blocking.settled;
-        if (rec.runToken !== expectedToken) return { kind: "aborted" };
+        if (
+          rec.runToken !== expectedToken ||
+          (shouldContinue && !shouldContinue())
+        ) {
+          return { kind: "aborted" };
+        }
       }
     } else {
       await Promise.resolve();
-      if (rec.runToken !== expectedToken) return { kind: "aborted" };
+      if (
+        rec.runToken !== expectedToken ||
+        (shouldContinue && !shouldContinue())
+      ) {
+        return { kind: "aborted" };
+      }
       if (getBlockingOverviewFlight(rec) !== null) return { kind: "busy" };
     }
   }
-  if (rec.runToken !== expectedToken) return { kind: "aborted" };
+  if (rec.runToken !== expectedToken || (shouldContinue && !shouldContinue())) {
+    return { kind: "aborted" };
+  }
 
+  onDispatch?.();
   rec.pollEpoch += 1;
   const myEpoch = rec.pollEpoch;
   const flight = startOverviewFlight(rec, {
