@@ -135,7 +135,8 @@ func resolveAdvisorOwnerActorID(ctx context.Context, queries *store.Queries, ten
 	if queries == nil || tenantID == "" || actorID == "" {
 		return ""
 	}
-	actor, err := queries.GetActor(ctx, store.GetActorParams{ID: actorID, TenantID: tenantID})
+	actorParams := store.GetActorParams{ID: actorID, TenantID: tenantID}
+	actor, err := queries.GetActor(ctx, actorParams)
 	if err != nil {
 		return ""
 	}
@@ -231,8 +232,8 @@ func persistentUpgradeRules(suggestion *eventupgrade.Suggestion, sources eventup
 }
 
 func validateUpgradeTargetTx(ctx context.Context, queries *store.Queries, authority Authority, current store.RoomReminder, expectedRevision int64) error {
-	if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
-		return err
+	if authErr := guardEventListenerAgentMutationTx(ctx, queries, authority); authErr != nil {
+		return authErr
 	}
 	if len(current.Trigger) > 0 {
 		return ErrAppListener
@@ -241,8 +242,8 @@ func validateUpgradeTargetTx(ctx context.Context, queries *store.Queries, author
 		return ErrForbidden
 	}
 	if isOwnedOnceWaitRoutine(current) {
-		if _, err := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); err != nil {
-			return err
+		if _, authErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, current); authErr != nil {
+			return authErr
 		}
 	}
 	if current.Revision != expectedRevision {
@@ -274,14 +275,14 @@ func (s *Service) ApplyEventUpgrade(
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
-		if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
-		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
-		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := authorizeEventListenerOwnerTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
 		if err := validateUpgradeTargetTx(ctx, queries, authority, current, expectedRevision); err != nil {
 			return Result{}, err
@@ -361,16 +362,19 @@ func (s *Service) DismissEventUpgrade(
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
-		if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
-		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
-		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := authorizeEventListenerOwnerTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
 		if err := validateUpgradeTargetTx(ctx, queries, authority, current, expectedRevision); err != nil {
+			return Result{}, err
+		}
+		if err := authorizeCadenceKindChangeTx(ctx, queries, authority, current); err != nil {
 			return Result{}, err
 		}
 		record, err := queries.DismissRoomReminderEventUpgrade(ctx, store.DismissRoomReminderEventUpgradeParams{
@@ -410,14 +414,14 @@ func (s *Service) RollbackEventUpgrade(
 		if authority.Archived {
 			return Result{}, ErrRoomArchived
 		}
-		if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := guardInternalQuotaResetMutationTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
-		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
-		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, current); err != nil {
-			return Result{}, err
+		if authErr := authorizeEventListenerOwnerTx(ctx, queries, authority, current); authErr != nil {
+			return Result{}, authErr
 		}
 		if err := validateUpgradeTargetTx(ctx, queries, authority, current, expectedRevision); err != nil {
 			return Result{}, err
@@ -527,20 +531,20 @@ func (s *Service) ReportSourceFailure(
 	if err != nil {
 		return RoutineRun{}, notFound(err)
 	}
-	if err := guardInternalQuotaResetMutationTx(ctx, queries, authority, record); err != nil {
-		return RoutineRun{}, err
+	if authErr := guardInternalQuotaResetMutationTx(ctx, queries, authority, record); authErr != nil {
+		return RoutineRun{}, authErr
 	}
 	if record.CadenceKind.String == "event_listener" {
-		if err := guardEventListenerAgentMutationTx(ctx, queries, authority); err != nil {
-			return RoutineRun{}, err
+		if authErr := guardEventListenerAgentMutationTx(ctx, queries, authority); authErr != nil {
+			return RoutineRun{}, authErr
 		}
-		if err := authorizeEventListenerOwnerTx(ctx, queries, authority, record); err != nil {
-			return RoutineRun{}, err
+		if authErr := authorizeEventListenerOwnerTx(ctx, queries, authority, record); authErr != nil {
+			return RoutineRun{}, authErr
 		}
 	}
 	if isOwnedOnceWaitRoutine(record) {
-		if _, err := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, record); err != nil {
-			return RoutineRun{}, err
+		if _, authErr := authorizeOwnedOnceWaitOwnerTx(ctx, queries, authority, record); authErr != nil {
+			return RoutineRun{}, authErr
 		}
 	}
 	key, replay, err := claimIdempotency(ctx, tx, authority.ActorID, routineID, invocationID, requestHash)
@@ -587,13 +591,7 @@ func (s *Service) ReportSourceFailure(
 	} else {
 		return RoutineRun{}, runErr
 	}
-	outcomeParams := store.RecordRoomReminderFireOutcomeParams{
-		ID:             record.ID,
-		LastFireStatus: RunStatusFailedMissingSource,
-		LastFireAt:     requiredTimestamptz(now),
-		LastFireDetail: detail,
-	}
-	if err := queries.RecordRoomReminderFireOutcome(ctx, outcomeParams); err != nil {
+	if err := recordMissingSourceOutcomeTx(ctx, queries, &record, detail, now); err != nil {
 		return RoutineRun{}, err
 	}
 	_, err = appendChanged(ctx, queries, authority, record.ID, "updated", record.Revision)
@@ -637,12 +635,13 @@ func (s *Service) ReportSourceFailureForTargetAgent(
 	}
 	_ = tx.Rollback(ctx)
 	return s.ReportSourceFailure(ctx, Authority{
-		TenantID:      auth.TenantID,
-		RoomID:        direct.ID,
-		ActorID:       auth.AgentActorID,
-		Archived:      direct.ArchivedAt.Valid,
-		Principal:     auth.Principal,
-		IsTaskContext: auth.ParticipantTaskID != "" || auth.Target.Kind == "task", ExternalNonOwner: auth.ExternalAttribution.ExternalNonOwner,
+		TenantID:         auth.TenantID,
+		RoomID:           direct.ID,
+		ActorID:          auth.AgentActorID,
+		Archived:         direct.ArchivedAt.Valid,
+		Principal:        auth.Principal,
+		IsTaskContext:    auth.ParticipantTaskID != "" || auth.Target.Kind == "task",
+		ExternalNonOwner: auth.ExternalAttribution.ExternalNonOwner,
 	}, routineID, source, reason, invocationID, requestHash)
 }
 
@@ -650,6 +649,32 @@ type boundSourceIssue struct {
 	sourceLabel   string
 	reason        string
 	reconnectHint string
+}
+
+type boundSourceRef struct{ source, key string }
+
+func boundSourceRefs(record store.RoomReminder) []boundSourceRef {
+	if record.CadenceKind.String != "event_listener" {
+		source := strings.ToLower(strings.TrimSpace(record.WaitEventSource.String))
+		if source == "" || source == QuotaWaitEventSource {
+			return nil
+		}
+		return []boundSourceRef{{source: source, key: strings.ToLower(strings.TrimSpace(record.WaitEventKey.String))}}
+	}
+	var refs []boundSourceRef
+	for _, rule := range unmarshalEventRules(record.EventRules) {
+		switch rule.Source {
+		case "webhook":
+			if rule.WebhookID != "" {
+				refs = append(refs, boundSourceRef{"webhook", "id:" + strings.ToLower(rule.WebhookID)})
+			}
+		case "github", "linear":
+			refs = append(refs, boundSourceRef{source: rule.Source})
+		case "slack", "gmail", "outlook", "feishu_mail", "calendar":
+			refs = append(refs, boundSourceRef{"channel", rule.Source})
+		}
+	}
+	return refs
 }
 
 // checkBoundSourceHealthTx performs a conservative structured health check only
@@ -663,36 +688,8 @@ func checkBoundSourceHealthTx(
 	if !record.FailLoudOnMissingSource {
 		return nil, nil
 	}
-	source := strings.ToLower(strings.TrimSpace(record.WaitEventSource.String))
-	key := strings.ToLower(strings.TrimSpace(record.WaitEventKey.String))
-	if source == "" && record.CadenceKind.String == "event_listener" {
-		for _, rule := range unmarshalEventRules(record.EventRules) {
-			binding := record
-			switch rule.Source {
-			case "webhook":
-				if rule.WebhookID == "" {
-					continue
-				}
-				binding.WaitEventSource = optionalNonEmptyText("webhook")
-				binding.WaitEventKey = optionalNonEmptyText("id:" + rule.WebhookID)
-			case "github", "linear":
-				binding.WaitEventSource = optionalNonEmptyText(rule.Source)
-			case "slack", "gmail", "outlook", "feishu_mail", "calendar":
-				provider := rule.Source
-				if provider == "calendar" {
-					provider = "google_calendar"
-				}
-				binding.WaitEventSource = optionalNonEmptyText("channel")
-				binding.WaitEventKey = optionalNonEmptyText(provider)
-			default:
-				continue
-			}
-			if issue, err := checkBoundSourceHealthTx(ctx, queries, binding); err != nil || issue != nil {
-				return issue, err
-			}
-		}
-	}
-	if source == "" || source == QuotaWaitEventSource {
+	refs := boundSourceRefs(record)
+	if len(refs) == 0 {
 		return nil, nil
 	}
 	ownerActorID, err := resolveExistingEventOwnedRoutineOwnerTx(ctx, queries, record.TenantID, record)
@@ -704,72 +701,81 @@ func checkBoundSourceHealthTx(
 		return nil, err
 	}
 	const missing = "connected source was removed or disconnected"
-	switch source {
-	case "channel":
-		reason, hint := missing, "Settings > Channels"
-		for _, ch := range sources.IMChannels {
-			if !strings.EqualFold(ch.Provider, key) {
-				continue
+bindings:
+	for _, ref := range refs {
+		source, key := ref.source, ref.key
+		switch source {
+		case "channel":
+			reason, hint := missing, "Settings > Channels"
+			for _, ch := range sources.IMChannels {
+				if !strings.EqualFold(ch.Provider, key) {
+					continue
+				}
+				if ch.IsConnected() && !ch.IsBroken() {
+					continue bindings
+				}
+				reason = nonEmptyReason(ch.RuntimeErrorCode, "channel status is "+ch.RuntimeStatus)
 			}
-			if ch.IsConnected() && !ch.IsBroken() {
-				return nil, nil
+			for _, app := range sources.ExternalApps {
+				provider := strings.ToLower(strings.TrimSpace(app.Provider))
+				if provider == "gcal" {
+					provider = "google_calendar"
+				}
+				if provider != key && !(key == "calendar" && (provider == "google_calendar" || provider == "outlook_calendar")) {
+					continue
+				}
+				if app.IsActive() && !app.IsBroken() {
+					continue bindings
+				}
+				reason = nonEmptyReason(app.ReauthErrorCode, nonEmptyReason(app.StatusErrorCode, "connection status is "+app.Status))
+				hint = "Settings > Connected Apps"
 			}
-			reason = nonEmptyReason(ch.RuntimeErrorCode, "channel status is "+ch.RuntimeStatus)
+			return &boundSourceIssue{sourceLabel: key, reason: reason, reconnectHint: hint}, nil
+		case "webhook":
+			if !strings.HasPrefix(key, "hook:") && !strings.HasPrefix(key, "id:") && !strings.HasPrefix(key, "adapter:") {
+				continue bindings
+			}
+			reason := missing
+			for _, wh := range sources.Webhooks {
+				if key != "hook:"+eventupgrade.NormalizeWebhookNameKey(wh.Name) && key != "id:"+strings.ToLower(wh.ID) && key != "adapter:"+nonEmptyReason(strings.ToLower(wh.Adapter), "standard") {
+					continue
+				}
+				if wh.Enabled {
+					continue bindings
+				}
+				reason = "webhook endpoint is disabled"
+			}
+			return &boundSourceIssue{sourceLabel: "Webhook", reason: reason, reconnectHint: "Automations > Webhooks"}, nil
+		case "github", "linear":
+			reason := missing
+			for _, app := range sources.ExternalApps {
+				if !strings.EqualFold(app.Provider, source) {
+					continue
+				}
+				if app.IsActive() && !app.IsBroken() {
+					continue bindings
+				}
+				reason = nonEmptyReason(app.ReauthErrorCode, nonEmptyReason(app.StatusErrorCode, "connection status is "+app.Status))
+			}
+			return &boundSourceIssue{sourceLabel: source, reason: reason, reconnectHint: "Settings > Connected Apps"}, nil
 		}
-		for _, app := range sources.ExternalApps {
-			provider := strings.ToLower(strings.TrimSpace(app.Provider))
-			if provider == "gcal" {
-				provider = "google_calendar"
-			}
-			if provider != key {
-				continue
-			}
-			if app.IsActive() && !app.IsBroken() {
-				return nil, nil
-			}
-			reason = nonEmptyReason(app.ReauthErrorCode, nonEmptyReason(app.StatusErrorCode, "connection status is "+app.Status))
-			hint = "Settings > Connected Apps"
-		}
-		return &boundSourceIssue{sourceLabel: key, reason: reason, reconnectHint: hint}, nil
-	case "webhook":
-		if !strings.HasPrefix(key, "hook:") && !strings.HasPrefix(key, "id:") && !strings.HasPrefix(key, "adapter:") {
-			return nil, nil
-		}
-		reason := missing
-		for _, wh := range sources.Webhooks {
-			if key != "hook:"+eventupgrade.NormalizeWebhookNameKey(wh.Name) && key != "id:"+strings.ToLower(wh.ID) && key != "adapter:"+nonEmptyReason(strings.ToLower(wh.Adapter), "standard") {
-				continue
-			}
-			if wh.Enabled {
-				return nil, nil
-			}
-			reason = "webhook endpoint is disabled"
-		}
-		return &boundSourceIssue{sourceLabel: "Webhook", reason: reason, reconnectHint: "Automations > Webhooks"}, nil
-	case "github", "linear":
-		reason := missing
-		for _, app := range sources.ExternalApps {
-			if !strings.EqualFold(app.Provider, source) {
-				continue
-			}
-			if app.IsActive() && !app.IsBroken() {
-				return nil, nil
-			}
-			reason = nonEmptyReason(app.ReauthErrorCode, nonEmptyReason(app.StatusErrorCode, "connection status is "+app.Status))
-		}
-		return &boundSourceIssue{sourceLabel: source, reason: reason, reconnectHint: "Settings > Connected Apps"}, nil
 	}
 	return nil, nil
 }
 
-func recordMissingSourceTx(ctx context.Context, queries *store.Queries, record *store.RoomReminder, issue *boundSourceIssue, triggerKind string, now time.Time) (string, error) {
-	detail := formatFireDetail(fmt.Sprintf("source %q unavailable: %s", issue.sourceLabel, issue.reason))
+func recordMissingSourceOutcomeTx(ctx context.Context, queries *store.Queries, record *store.RoomReminder, detail string, now time.Time) error {
 	record.LastFireStatus = optionalNonEmptyText(RunStatusFailedMissingSource)
 	record.LastFireAt = requiredTimestamptz(now)
 	record.LastFireDetail = detail
-	if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
+	outcome := store.RecordRoomReminderFireOutcomeParams{
 		ID: record.ID, LastFireStatus: RunStatusFailedMissingSource, LastFireAt: record.LastFireAt, LastFireDetail: detail,
-	}); err != nil {
+	}
+	return queries.RecordRoomReminderFireOutcome(ctx, outcome)
+}
+
+func recordMissingSourceTx(ctx context.Context, queries *store.Queries, record *store.RoomReminder, issue *boundSourceIssue, triggerKind string, now time.Time) (string, error) {
+	detail := formatFireDetail(fmt.Sprintf("source %q unavailable: %s", issue.sourceLabel, issue.reason))
+	if err := recordMissingSourceOutcomeTx(ctx, queries, record, detail, now); err != nil {
 		return "", err
 	}
 	alertID, err := postMissingSourceAlertTx(ctx, queries, *record, issue.sourceLabel, issue.reason, issue.reconnectHint)

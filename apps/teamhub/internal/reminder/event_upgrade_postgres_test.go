@@ -96,6 +96,9 @@ func TestRoutineEventUpgradePostgres(t *testing.T) {
 	if err != nil || createdByAgent.Value.EventUpgradeSuggestion != nil {
 		t.Fatalf("agent creation returned another owner's source: %+v %v", createdByAgent.Value.EventUpgradeSuggestion, err)
 	}
+	if _, err := svc.DismissEventUpgrade(ctx, owner, createdByAgent.Value.ID, createdByAgent.Value.Revision); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("foreign sponsor dismissal = %v", err)
+	}
 	for _, patch := range []UpdateInput{{QuietWhenUnchanged: &loud}, {FailLoudOnMissingSource: &paused}} {
 		if _, err := svc.Update(ctx, other, id, "", nil, patch); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("protected patch = %v", err)
@@ -165,7 +168,7 @@ func TestRoutineEventUpgradePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacement := Cadence{Kind: "event_listener", Timezone: "UTC", EventRules: []EventRule{{Source: "webhook", Event: "call", WebhookID: hook, Contains: "deploy"}}}
-	current, err = svc.Update(ctx, owner, id, "", nil, UpdateInput{Cadence: &replacement, Enabled: &paused})
+	current, err = svc.Update(ctx, owner, id, "", nil, UpdateInput{ExpectedRevision: current.Value.Revision, Cadence: &replacement, Enabled: &paused})
 	if err != nil || current.Value.EventUpgradeRollbackAvailable {
 		t.Fatalf("replace = %+v, %v", current.Value, err)
 	}
@@ -200,8 +203,43 @@ func TestRoutineEventUpgradePostgres(t *testing.T) {
 	if _, err := svc.ReportSourceFailure(ctx, agent, quota, "webhook", "missing", "quota", hash[:]); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("quota report = %v", err)
 	}
+	deadline := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	wait := CreateInput{Name: "Wait", Instruction: "Check source", FailLoudOnMissingSource: &loud, Cadence: Cadence{Kind: "once_wait", Timezone: "UTC", WaitEventSource: "webhook", WaitEventKey: "hook:removed", RunAt: &deadline}}
+	scheduled, err := svc.Create(ctx, owner, room, "", nil, wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetClock(func() time.Time { return deadline })
+	result, delivered, err := svc.fireOccurrence(ctx, scheduled.Value.ID, deadline)
+	if err != nil || delivered || result.FireStatus != RunStatusFailedMissingSource || result.MessageID == "" {
+		t.Fatalf("scheduled missing source: %+v, %v", result, err)
+	}
 	manual, err := svc.RunNow(ctx, owner, id, "", nil)
 	if err != nil || manual.Value.LastFireStatus == nil || *manual.Value.LastFireStatus != RunStatusFailedMissingSource {
 		t.Fatalf("manual = %+v, %v", manual.Value, err)
 	}
+	t.Run("policy rejection fails history while business skips stay quiet", func(t *testing.T) {
+		for _, rejected := range []bool{false, true} {
+			check, err := svc.Create(ctx, owner, room, "", nil, input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc.SetPrecheckRunner(func(context.Context, Reminder) (PrecheckResult, error) {
+				return PrecheckResult{RejectedByPolicy: rejected, Detail: "same detail", ExitCode: 1}, nil
+			})
+			due := *check.Value.NextRunAt
+			svc.SetClock(func() time.Time { return due })
+			if _, delivered, err := svc.fireOccurrence(ctx, check.Value.ID, due); err != nil || delivered {
+				t.Fatalf("precheck delivered = %t, %v", delivered, err)
+			}
+			want := RunStatusSkippedPrecheck
+			if rejected {
+				want = RunStatusFailed
+			}
+			var status string
+			if err := pool.QueryRow(ctx, "SELECT status FROM routine_runs WHERE routine_id=$1", check.Value.ID).Scan(&status); err != nil || status != want {
+				t.Fatalf("policy=%t: got %q, want %q, %v", rejected, status, want, err)
+			}
+		}
+	})
 }
