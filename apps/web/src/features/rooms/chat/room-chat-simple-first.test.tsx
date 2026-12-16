@@ -8,6 +8,11 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { TeamHubRunStatus } from "@/features/teamhub/teamhub-types";
+import {
+  makeComputerSummary,
+  makeTenantSummary,
+} from "@/features/local-models/health-checkup/checkup-test-support";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { actorRef, messageEvent } from "@/test/teamhub-seed";
 
@@ -19,9 +24,16 @@ import {
   testQueryClient,
 } from "./room-chat.fixtures";
 
-const mode = vi.hoisted(() => ({ pending: 0 }));
+const mode = vi.hoisted(() => ({
+  pending: 0,
+  crew: false,
+  suggestCrew: false,
+}));
 afterEach(() => {
   mode.pending = 0;
+  vi.restoreAllMocks();
+  mode.crew = false;
+  mode.suggestCrew = false;
   localStorage.clear();
 });
 
@@ -29,6 +41,10 @@ vi.mock("../interface-mode/workspace-context", () => ({
   useInterfaceMode: () => ({
     simple: true,
     pending: mode.pending,
+    renderCrewProactiveCard: mode.crew
+      ? (busy: boolean) =>
+          !busy && mode.suggestCrew ? <div data-testid="crew-card" /> : null
+      : undefined,
     anotherMeRoomId: "room-another-me",
     ComposerTools: () => null,
     Invitation: () => null,
@@ -125,6 +141,167 @@ describe("Simple first chat", () => {
     };
     return { runtime, request, answer, roomId };
   }
+
+  it.each([false, true])(
+    "recovers suggestions and saved routines after a past failure (saved=%s)",
+    async (saved) => {
+      const { runtime, roomId, request, answer } = fileTurn();
+      runtime.seed.messagesByRoom.set(roomId, [request, answer]);
+      runtime.seed.eventsByRoom.set(roomId, [
+        messageEvent(request, 1),
+        messageEvent(answer, 2),
+      ]);
+      if (saved) {
+        localStorage.setItem(
+          "linger.meeting-routine.v1:account-jenny:tenant-northstar:room-dm-codex",
+          "saved",
+        );
+        runtime.server.on("GET", "/v0/rooms/{roomId}/routines", () => ({
+          items: [
+            {
+              id: "saved",
+              room_id: roomId,
+              created_by_actor_id: "actor-jenny",
+              mention_actor_id: "actor-codex",
+              name: "Weekly report",
+              instruction: "Prepare a report",
+              cadence: {
+                kind: "weekly",
+                weekdays: ["friday"],
+                hour: 17,
+                minute: 0,
+                timezone: "UTC",
+              },
+              enabled: true,
+              revision: 1,
+              created_at: request.created_at,
+              updated_at: answer.created_at,
+            },
+          ],
+        }));
+      }
+      const failure: TeamHubRunStatus = {
+        agent: { id: "actor-codex", display_name: "Codex", kind: "agent" },
+        id: "old-failure",
+        run_id: "old-failure",
+        room_id: roomId,
+        status: "aborted",
+        replied: false,
+        revision: 1,
+        failure: { code: "authentication_required" },
+        created_at: "2026-07-21T12:00:00Z",
+        updated_at: "2026-07-21T12:00:10Z",
+      };
+      let publish!: (runs: TeamHubRunStatus[]) => void;
+      await renderRoomChat(
+        {
+          ...runtime,
+          runStatuses: {
+            subscribe(input) {
+              publish = input.onCollection;
+              publish([failure]);
+              return () => undefined;
+            },
+          },
+        },
+        testQueryClient(),
+        "/t/tenant-northstar/rooms/room-dm-codex/chat",
+      );
+      expect(await screen.findByText("Here are the next steps.")).toBeVisible();
+      const name = saved ? "Manage" : "Set as an Automation";
+      expect(await screen.findByRole("button", { name })).toBeVisible();
+      const current = {
+        ...failure,
+        id: "new",
+        run_id: "new",
+        created_at: request.created_at,
+        updated_at: answer.created_at,
+      };
+      act(() => publish([failure, current]));
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name })).toBeNull(),
+      );
+      act(() =>
+        publish([
+          failure,
+          { ...current, revision: 2, status: "active", failure: undefined },
+        ]),
+      );
+      expect(screen.queryByRole("button", { name })).toBeNull();
+      act(() =>
+        publish([
+          failure,
+          {
+            ...current,
+            revision: 3,
+            status: "completed",
+            replied: true,
+            failure: undefined,
+          },
+        ]),
+      );
+      expect(await screen.findByRole("button", { name })).toBeVisible();
+    },
+  );
+
+  it.each([false, true])(
+    "prioritizes a rollback warning in Another Me over optional crew suggestions (card=%s)",
+    async (suggestCrew) => {
+      vi.spyOn(document, "hasFocus").mockReturnValue(true);
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+      mode.crew = true;
+      mode.suggestCrew = suggestCrew;
+      const runtime = createTestTeamHubRuntime();
+      const roomId = "room-another-me";
+      const answer = {
+        ...message("answer", "Here is the finished report."),
+        room_id: roomId,
+        author: runtime.seed.rooms.find((room) => room.id === roomId)!
+          .direct_peer!,
+      };
+      runtime.seed.messagesByRoom.set(roomId, [answer]);
+      runtime.seed.eventsByRoom.set(roomId, [messageEvent(answer, 1)]);
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-health/summary",
+        () =>
+          makeTenantSummary({
+            computers: [
+              makeComputerSummary({
+                status: "regressed",
+                rollback_recommended: true,
+              }),
+            ],
+          }),
+      );
+      await renderRoomChat(
+        runtime,
+        testQueryClient(),
+        "/t/tenant-northstar/rooms/room-another-me/chat",
+      );
+      expect(
+        await screen.findByText("Here is the finished report."),
+      ).toBeVisible();
+      expect(
+        await screen.findByTestId(
+          "simple-mode-checkup-notice",
+          {},
+          { timeout: 5000 },
+        ),
+      ).toBeVisible();
+      expect(screen.queryByTestId("crew-card")).toBeNull();
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/local-health/dismiss",
+        () => ({ ok: true, report_status: "dismissed" }),
+      );
+      fireEvent.click(screen.getByTestId("simple-notice-ignore-button"));
+      expect(screen.queryByTestId("simple-mode-checkup-notice")).toBeNull();
+      if (suggestCrew)
+        expect(await screen.findByTestId("crew-card")).toBeVisible();
+      else expect(screen.queryByTestId("crew-card")).toBeNull();
+    },
+  );
 
   it("only offers automation after the attachment gets an answer and remembers dismissal", async () => {
     const { runtime, answer, roomId } = fileTurn();

@@ -9,7 +9,14 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { lazy, Suspense, useContext, useEffect, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useContext,
+  useEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import { Link, useInRouterContext, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -66,13 +73,17 @@ function hasBlockingOverlayOrHiddenPage(): boolean {
  * from `mode-controls.tsx`, and opens the checkup modal in place without
  * leaving chat.
  */
+interface SimpleModeCheckupNoticeProps {
+  readonly busy: boolean;
+  readonly tenantId: string;
+  readonly renderSuggestion?: (busy: boolean) => ReactNode;
+}
+
 export function SimpleModeCheckupNotice({
   busy,
   tenantId,
-}: {
-  readonly busy: boolean;
-  readonly tenantId: string;
-}) {
+  renderSuggestion,
+}: SimpleModeCheckupNoticeProps) {
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useContext(QueryClientContext);
   const mode = useCheckupInterfaceMode();
@@ -83,11 +94,12 @@ export function SimpleModeCheckupNotice({
     !queryClient ||
     typeof runtime.client.api?.GET !== "function"
   ) {
-    return null;
+    return renderSuggestion?.(busy) ?? null;
   }
 
   return (
     <SimpleModeCheckupNoticeConnected
+      renderSuggestion={renderSuggestion}
       busy={busy || Boolean(mode.busy)}
       client={runtime.client}
       tenantId={tenantId}
@@ -99,11 +111,8 @@ function SimpleModeCheckupNoticeConnected({
   busy,
   client,
   tenantId,
-}: {
-  readonly busy: boolean;
-  readonly client: TeamHubClient;
-  readonly tenantId: string;
-}) {
+  renderSuggestion,
+}: SimpleModeCheckupNoticeProps & { readonly client: TeamHubClient }) {
   const t = useT();
   const queryClient = useQueryClient();
   const [idleReady, setIdleReady] = useState(false);
@@ -223,6 +232,9 @@ function SimpleModeCheckupNoticeConnected({
 
   return (
     <>
+      {/* A pending health notice takes priority through its idle delay and review.
+          Keep the optional host mounted so its own state survives. */}
+      {renderSuggestion?.(busy || eligible || openModalComputerId !== null)}
       {showStrip ? (
         <div
           className={cn(

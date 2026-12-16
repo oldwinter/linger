@@ -125,9 +125,18 @@ export function TeachTaskStudioModal({
 
   const defaultAgentId = useMemo(() => {
     if (request.targetAgentActorId) return request.targetAgentActorId;
+    // A group or human chat has a room for the trial, but no implicit
+    // recipient for the skill. Leave the assistant picker unselected.
+    if (request.entry === "composer_menu" && request.roomId) return "";
     if (anotherMeActorId) return anotherMeActorId;
     return agents[0]?.actor.id ?? "";
-  }, [agents, anotherMeActorId, request.targetAgentActorId]);
+  }, [
+    agents,
+    anotherMeActorId,
+    request.entry,
+    request.roomId,
+    request.targetAgentActorId,
+  ]);
 
   const preferredRoomId = useMemo(() => {
     if (request.roomId) return request.roomId;

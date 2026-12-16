@@ -132,6 +132,13 @@ export function ActionMenu({
     setSubmenuFocusSeq(0);
     setOpen(false);
   }
+  function selectItem(item: ActionMenuItem, restoreFocus: boolean) {
+    if (!item.keepOpen) {
+      closeMenu();
+      if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
+    }
+    item.onSelect?.(closeMenu);
+  }
   const closeMenuFromListener = useEffectEvent(closeMenu);
   function scheduleHoverClose() {
     if (!openOnHover) return;
@@ -433,13 +440,7 @@ export function ActionMenu({
                           focusFirstChild ? seq + 1 : 0,
                         );
                       }}
-                      onSelect={() => {
-                        if (!item.keepOpen) {
-                          closeMenu();
-                          triggerRef.current?.focus();
-                        }
-                        item.onSelect?.(closeMenu);
-                      }}
+                      onSelect={() => selectItem(item, true)}
                       ref={(node) => {
                         itemRefs.current[index] = node;
                       }}
@@ -461,6 +462,7 @@ export function ActionMenu({
                     itemRefs.current[parentIndex ?? -1]?.focus();
                   }}
                   onClose={closeMenu}
+                  onSelect={selectItem}
                   onHoverFocus={focusHoveredItem}
                   onPointerEnter={cancelHoverClose}
                   onPointerLeave={scheduleHoverClose}
@@ -676,6 +678,7 @@ function ActionSubmenu({
   label,
   onBack,
   onClose,
+  onSelect,
   onHoverFocus,
   onPointerEnter,
   onPointerLeave,
@@ -688,6 +691,7 @@ function ActionSubmenu({
   label?: string;
   onBack: () => void;
   onClose: () => void;
+  onSelect: (item: ActionMenuItem, restoreFocus: boolean) => void;
   onHoverFocus: (target: HTMLButtonElement) => void;
   onPointerEnter: () => void;
   onPointerLeave: () => void;
@@ -774,8 +778,7 @@ function ActionSubmenu({
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
-              if (!child.keepOpen) onClose();
-              child.onSelect?.(onClose);
+              onSelect(child, event.detail === 0);
             }}
             onPointerEnter={(event) => {
               if (event.pointerType !== "touch") {

@@ -1502,6 +1502,9 @@ function RoomHeader({
         ) : null}
         {simple ? <OnboardingLxChecklistPill /> : null}
         <RoomHeaderMenu
+          directAgentActorId={
+            room.kind === "direct" ? headerPeer?.id : undefined
+          }
           actions={[
             ...(compact && !simple && offerSideChat
               ? [

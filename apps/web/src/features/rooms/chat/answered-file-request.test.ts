@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { TeamHubRunStatus } from "@/features/teamhub/teamhub-types";
-import { hasAnsweredFileRequest } from "./answered-file-request";
+import {
+  hasAnsweredFileRequest,
+  hasCurrentRunFailure,
+} from "./answered-file-request";
 import { message } from "./room-chat.fixtures";
 
 const request = {
@@ -51,6 +54,43 @@ describe("File result suggestions", () => {
     );
     expect(eligible([request, { ...answer, segments: [] }])).toBe(false);
     expect(eligible([request, answer, message("next", "Next")])).toBe(false);
+  });
+
+  it("does not let a late failure update suppress a new request or a successful retry", () => {
+    const failed: TeamHubRunStatus = {
+      ...run,
+      id: "previous",
+      status: "aborted",
+      replied: false,
+      failure: { code: "authentication_required" },
+    };
+    const late = { ...failed, created_at: "2026-07-22T10:00:00Z" };
+    for (const history of [[late], [failed, run]]) {
+      const input = [
+        [request, answer],
+        history,
+        request.author.id,
+        answer.author.id,
+      ] as const;
+      expect(hasCurrentRunFailure(...input)).toBe(false);
+      expect(hasAnsweredFileRequest(...input)).toBe(true);
+    }
+    expect(
+      hasCurrentRunFailure(
+        [request, answer],
+        [failed],
+        request.author.id,
+        answer.author.id,
+      ),
+    ).toBe(true);
+    expect(
+      hasCurrentRunFailure(
+        [request, answer],
+        [failed],
+        request.author.id,
+        "another-agent",
+      ),
+    ).toBe(false);
   });
 
   it.each([

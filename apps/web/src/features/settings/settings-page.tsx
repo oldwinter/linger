@@ -108,7 +108,14 @@ export function SettingsLayout() {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const filterRef = useRef<HTMLInputElement>(null);
   const term = filter.trim().toLocaleLowerCase();
+  const focusAfterSearch = useRef(false);
   useEffect(() => {
+    // Pointer clicks blur in SettingsLink. Only transfer keyboard focus when
+    // the selected result is about to disappear from this navigation.
+    focusAfterSearch.current = Boolean(
+      filterRef.current?.value &&
+      navRef.current?.contains(document.activeElement),
+    );
     setFilter("");
   }, [key]);
   const tenantId = useParams().tenantId;
@@ -158,6 +165,13 @@ export function SettingsLayout() {
       }
     };
 
+    if (!term && focusAfterSearch.current) {
+      focusAfterSearch.current = false;
+      const destination = navRef.current?.querySelector<HTMLElement>(
+        '[aria-current="page"]',
+      );
+      (destination ?? filterRef.current)?.focus({ preventScroll: true });
+    }
     scrollTargetIntoView();
     if (typeof window === "undefined") return;
     const rafId = window.requestAnimationFrame(() => {

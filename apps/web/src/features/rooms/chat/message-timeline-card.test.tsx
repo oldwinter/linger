@@ -1176,6 +1176,43 @@ describe("Room Message timeline cards", () => {
     expect(screen.getByRole("button", { name: "Copy message" })).toBeVisible();
   });
 
+  it.each([chatMessages.copyText, chatMessages.copyAsQuote])(
+    "restores the message action trigger after a keyboard copy with %o",
+    async (choice) => {
+      const writeText = vi.fn(async () => undefined);
+      setClipboard({ writeText });
+      renderTimeline(ordinaryAgentMessage());
+      const trigger = screen.getByRole("button", {
+        name: "More message actions",
+      });
+      trigger.focus();
+      fireEvent.click(trigger, { detail: 0 });
+      const format = screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyFormat),
+      });
+      format.focus();
+      fireEvent.keyDown(format, { key: "ArrowRight" });
+      const first = screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyText),
+      });
+      expect(first).toHaveFocus();
+      fireEvent.keyDown(first, { key: "Escape" });
+      expect(format).toHaveFocus();
+      expect(writeText).not.toHaveBeenCalled();
+      fireEvent.keyDown(format, { key: "ArrowRight" });
+      const selected = screen.getByRole("menuitem", {
+        name: translate(choice),
+      });
+      if (choice === chatMessages.copyAsQuote)
+        fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      expect(selected).toHaveFocus();
+      fireEvent.click(selected, { detail: 0 });
+      await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(trigger).toHaveFocus();
+    },
+  );
+
   it("copies a Message as a quoted block with its author and time", async () => {
     const writeText = vi.fn(async () => undefined);
     setClipboard({ writeText });
@@ -1193,6 +1230,7 @@ describe("Room Message timeline cards", () => {
       screen.getByRole("menuitem", {
         name: translate(chatMessages.copyAsQuote),
       }),
+      { detail: 1 },
     );
 
     await waitFor(() =>

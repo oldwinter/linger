@@ -38,7 +38,7 @@ import { useT } from "@/i18n/use-translation";
 import { BrandMark } from "@/components/ui/brand-mark";
 import { useCoreModuleEnabled } from "@/features/core-modules";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
-import { useOptionalTeachTask } from "@/features/teach-task/teach-task-context-value";
+import { useRoomTeachTask } from "@/features/teach-task/teach-task-context-value";
 import { teachTaskEntryMessages } from "@/features/teach-task/teach-task-entry.messages";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { ReplyRhythmToggle } from "../interface-mode/reply-rhythm-toggle";
@@ -73,7 +73,10 @@ import { RoomComposerDock } from "./room-composer-dock";
 import { composerMessages } from "./composer.messages";
 import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
-import { hasAnsweredFileRequest } from "./answered-file-request";
+import {
+  hasAnsweredFileRequest,
+  hasCurrentRunFailure,
+} from "./answered-file-request";
 import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 
 const MeetingRoutine = lazy(async () => ({
@@ -474,18 +477,9 @@ export function RoomChatComposerSection({
     void navigate(`/t/${encodeURIComponent(tenantId)}/settings/skills`);
   }, [navigate, tenantId]);
 
-  const teachTask = useOptionalTeachTask();
-  const openTeachTaskFromComposer = useCallback(
-    (entry: "composer_menu" | "composer_slash") => {
-      teachTask?.openStudio({
-        entry,
-        roomId,
-        ...(directAgentPeer?.id
-          ? { targetAgentActorId: directAgentPeer.id }
-          : {}),
-      });
-    },
-    [directAgentPeer?.id, roomId, teachTask],
+  const openTeachTaskFromComposer = useRoomTeachTask(
+    roomId,
+    directAgentPeer?.id,
   );
 
   const [recentSkillsState, setRecentSkillsState] = useState<{
@@ -570,7 +564,7 @@ export function RoomChatComposerSection({
             },
           ]
         : []),
-      ...(teachTask
+      ...(openTeachTaskFromComposer
         ? [
             {
               id: "teach",
@@ -612,7 +606,6 @@ export function RoomChatComposerSection({
       openManageSkills,
       openTeachTaskFromComposer,
       t,
-      teachTask,
     ],
   );
 
@@ -869,7 +862,12 @@ export function RoomChatComposerSection({
     backgroundTasks.length ||
     dockVisible ||
     state.conversation.pendingMessages.length ||
-    agentStreaming.runStatuses.some((run) => run.failure && !run.replied),
+    hasCurrentRunFailure(
+      orderedMessages,
+      agentStreaming.runStatuses,
+      currentActorId,
+      directAgentPeer?.id,
+    ),
   );
   // The empty timeline and composer share the same safe moment for starting a task.
   const canStart =
@@ -913,6 +911,8 @@ export function RoomChatComposerSection({
   const offerMode = Boolean(mode?.simple && (mode.reason || mode.invitation));
   const allowOtherSuggestions =
     !busy && !initialChat && !offerRoutine && orderedMessages.length > 0;
+  const suggestionBusy =
+    !allowOtherSuggestions || offerMode || last?.author.id === currentActorId;
   return (
     <RoomComposerDock
       onRetry={() => void agentDirectory.refetch()}
@@ -1003,22 +1003,14 @@ export function RoomChatComposerSection({
           />
         </Suspense>
       ) : null}
-      {mode?.renderCrewProactiveCard?.(
-        !allowOtherSuggestions ||
-          offerMode ||
-          last?.author.id === currentActorId,
-      )}
+      {!mode?.simple && mode?.renderCrewProactiveCard?.(suggestionBusy)}
       {mode?.simple && (
         <>
           <mode.Invitation busy={!allowOtherSuggestions} />
           <Suspense fallback={null}>
             <SimpleModeCheckupNotice
-              busy={
-                !allowOtherSuggestions ||
-                offerMode ||
-                Boolean(mode.renderCrewProactiveCard) ||
-                last?.author.id === currentActorId
-              }
+              busy={suggestionBusy}
+              renderSuggestion={mode.renderCrewProactiveCard}
               tenantId={tenantId}
             />
           </Suspense>

@@ -210,6 +210,37 @@ describe("Settings surfaces", () => {
     );
   });
 
+  it("keeps a keyboard search selection focused after the result list unmounts", async () => {
+    renderSettings(await testRuntime());
+    const nav = await screen.findByRole("navigation", {
+      name: "Settings sections",
+    });
+    const box = screen.getByRole("searchbox", { name: "Find settings" });
+    for (const [query, target] of [
+      ["Voice", "Voice"],
+      ["Network activity", "System"],
+    ] as const) {
+      fireEvent.change(box, { target: { value: query } });
+      const result = within(nav).getByRole("link", { name: query });
+      result.focus();
+      fireEvent.click(result, { detail: 0 });
+      await waitFor(() => expect(box).toHaveValue(""));
+      const active = within(nav).getByRole("link", { name: target });
+      expect(active).toHaveAttribute("aria-current", "page");
+      expect(active).toHaveFocus();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Browser back" }));
+    await waitFor(() =>
+      expect(within(nav).getByRole("link", { name: "Voice" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      ),
+    );
+    expect(
+      within(nav).getByRole("button", { name: "AI & Voice" }),
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
   it("searches collapsed sections, clears on Escape and follows the route through Back", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
@@ -1318,6 +1349,7 @@ function renderSettings(
                   { element: <p>Models page</p>, path: "models" },
                   { element: <ShortcutsSettingsPage />, path: "shortcuts" },
                   { element: <VoiceSettingsPage />, path: "voice" },
+                  { element: <p>System page</p>, path: "system" },
                   { element: <ServicesSettingsPage />, path: "services" },
                   {
                     element: <p>Privacy router page</p>,
