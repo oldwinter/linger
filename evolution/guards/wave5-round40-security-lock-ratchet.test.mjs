@@ -402,8 +402,58 @@ describe("Guard 56 isolated per-mutation regression & spoof proofs", () => {
     });
   });
 
+  test("passes hardened fixture with unconditional leading diff/option skip (#1649)", () => {
+    const baseFixture = makeHardenedG56Fixture();
+    const files = {
+      ...baseFixture,
+      [G56_FILES.redactSanitize]: mustReplace(
+        baseFixture[G56_FILES.redactSanitize],
+        "if (i == 0 || input[i-1] == '\\n') && (input[i] == '-' || input[i] == '+') {",
+        "if input[i] == '-' || input[i] == '+' {",
+      ),
+    };
+    withTempRepo(files, (dir) => {
+      const res = checkGuard56(dir);
+      assert.equal(res.ok, true, res.violations.join("\n"));
+      assert.equal(res.violations.length, 0);
+    });
+  });
+
   const base = makeHardenedG56Fixture();
   const isolatedCases = [
+    [
+      "#1625/#1649 sanitize.go drops '+' from unconditional diff marker skip",
+      G56_FILES.redactSanitize,
+      (s) =>
+        mustReplace(
+          s,
+          "if (i == 0 || input[i-1] == '\\n') && (input[i] == '-' || input[i] == '+') {",
+          "if input[i] == '-' {",
+        ),
+      "sanitize.go",
+    ],
+    [
+      "#1625/#1649 sanitize.go weakens unconditional diff marker skip to &&",
+      G56_FILES.redactSanitize,
+      (s) =>
+        mustReplace(
+          s,
+          "if (i == 0 || input[i-1] == '\\n') && (input[i] == '-' || input[i] == '+') {",
+          "if input[i] == '-' && input[i] == '+' {",
+        ),
+      "sanitize.go",
+    ],
+    [
+      "#1625/#1649 sanitize.go gates diff marker skip behind non-line-start flag",
+      G56_FILES.redactSanitize,
+      (s) =>
+        mustReplace(
+          s,
+          "if (i == 0 || input[i-1] == '\\n') && (input[i] == '-' || input[i] == '+') {",
+          "if allowSkip && (input[i] == '-' || input[i] == '+') {",
+        ),
+      "sanitize.go",
+    ],
     [
       "#1625 editDiff drops RedactSecrets on new_string",
       G56_FILES.convRecords,
@@ -580,7 +630,7 @@ describe("Guard 56 live-source #1652 20/20 regression proofs", () => {
       (s) =>
         mustReplace(
           s,
-          "if (i == 0 || input[i-1] == '\\n') && (input[i] == '-' || input[i] == '+') {\n\t\t\ti++\n\t\t\tcontinue\n\t\t}",
+          /if\s+(?:\(i == 0 \|\| input\[i-1\] == '\\n'\)\s*&&\s*\(input\[i\] == '-' \|\| input\[i\] == '\+'\)|input\[i\] == '-' \|\| input\[i\] == '\+')\s*\{\s*i\+\+\s*continue\s*\}/,
           "",
         ),
       "sanitize.go",

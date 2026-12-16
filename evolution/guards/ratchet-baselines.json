@@ -74,12 +74,7 @@
   "teamhub_companion_ssrf_and_doc_idor_legacy_gaps": [],
   "daemon_worktree_precheck_sweep_legacy_gaps": [],
   "teamhub_enterprise_offboarding_sso_legacy_gaps": [],
-  "teamhub_routine_taint_and_dedupe_legacy_gaps": [
-    "agent-routines:external-non-owner-event-rules-redaction",
-    "event-listener:receipt-stable-event-id-utf8-nul-guard",
-    "webhook-service:dedupe-lookup-insert-normalization-parity",
-    "webhookverify:signed-dedupe-key-nul-utf8-length-normalization"
-  ],
+  "teamhub_routine_taint_and_dedupe_legacy_gaps": [],
   "briefing_and_live_panel_legacy_gaps": [],
   "im_approval_peerrelay_teambot_legacy_gaps": [],
   "autoreview_and_outbound_guard_legacy_gaps": [],
