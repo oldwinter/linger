@@ -84,6 +84,7 @@ import { checkRound38AutoReviewSweepPrivacyAndTeamHubBoundary } from "./wave5-ro
 import { checkRound39SecurityAndNullBoundaryLock } from "./wave5-round39-security-lock-ratchet.mjs";
 import { checkRound40SessionDiffPreviewAndRecoveryLock } from "./wave5-round40-security-lock-ratchet.mjs";
 import { checkRound41SecurityHardeningLock } from "./wave5-round41-security-lock-ratchet.mjs";
+import { checkRound42RRuleOAuthWrappedRatchet } from "./wave5-round42-rrule-oauth-wrapped-ratchet.mjs";
 import { checkRoutineSourceFailureAndPrecheckPolicyBoundary } from "./wave5-routine-source-precheck-ratchet.mjs";
 import {
   checkCredentialVaultFillNotRevealAndKeychainBoundary,
@@ -1038,6 +1039,7 @@ export function runAllAntiRegressionRatchets(
     ),
     checkRound40SessionDiffPreviewAndRecoveryLock(repoRoot),
     checkRound41SecurityHardeningLock(repoRoot),
+    checkRound42RRuleOAuthWrappedRatchet(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
