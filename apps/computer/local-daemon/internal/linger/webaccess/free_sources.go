@@ -415,9 +415,7 @@ func readYouMCPSSEMessage(r io.Reader, wantID int) ([]byte, error) {
 			continue
 		}
 		if after, ok := strings.CutPrefix(line, "data:"); ok {
-			if strings.HasPrefix(after, " ") {
-				after = after[1:]
-			}
+			after = strings.TrimPrefix(after, " ")
 			dataLines = append(dataLines, after)
 		}
 	}
