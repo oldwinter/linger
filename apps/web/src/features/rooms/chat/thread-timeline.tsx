@@ -169,12 +169,12 @@ export function ThreadTimeline({
       />
     ) : null;
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div
         aria-busy={opening || undefined}
         aria-label={t(chatMessages.threadTimeline)}
         data-voice-scroll="thread"
-        className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-10 [overflow-anchor:none]"
+        className="workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 pt-3 pb-10 [overflow-anchor:none]"
         data-initial-scroll-ready={timeline.initialScrollReady}
         data-thread-loading={opening || undefined}
         onScroll={(event) => timeline.recordTimelineScroll(event.currentTarget)}

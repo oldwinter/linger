@@ -337,7 +337,7 @@ export function RoomChatTimelineSection({
   const voiceCallSummaries = useRoomVoiceCallSummaries(tenantId, room.id);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {asOf !== undefined ? (
         <EarlierConversationBar
           beganAt={
@@ -533,12 +533,12 @@ function RoomTimelineViewport({
     timelineProps.messages,
   ]);
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {agreed ? <RoomAgreedLine message={agreed} /> : null}
       <div
         aria-label={t(chatMessages.roomTimeline)}
         data-voice-scroll="main"
-        className={`room-timeline workspace-scrollbar flex flex-1 flex-col overflow-y-scroll [overflow-anchor:none] ${
+        className={`room-timeline workspace-scrollbar flex min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-scroll [overflow-anchor:none] ${
           initialScrollReady ? "" : "invisible"
         }`}
         data-initial-scroll-ready={initialScrollReady}

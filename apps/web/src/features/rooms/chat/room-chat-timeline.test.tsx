@@ -683,4 +683,126 @@ describe("Room Chat", () => {
     expect(clientHeightReads).toBe(0);
     expect(scrollHeightReads).toBe(0);
   });
+
+  it("prevents horizontal scrollbar overflow on the room timeline across long markdown, tables, rate-limit notices, and room switches", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = testQueryClient();
+    const richMarkdown = [
+      "Long unbroken URL: https://example.com/" + "a".repeat(120),
+      "",
+      "| Column A | Column B | Column C | Column D | Column E |",
+      "| --- | --- | --- | --- | --- |",
+      "| Value 1 | Value 2 | Value 3 | Value 4 | Value 5 |",
+      "",
+      "- List item code block:",
+      "  ```ts",
+      `  const token = "${"x".repeat(120)}";`,
+      "  ```",
+    ].join("\n");
+
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", ({ params }) => ({
+      items:
+        params.roomId === "room-all"
+          ? [
+              {
+                ...message("msg-rich-overflow", richMarkdown),
+                room_seq: 1,
+              },
+            ]
+          : [
+              {
+                ...message("msg-other-room", "Switched room message"),
+                room_id: String(params.roomId),
+                room_seq: 1,
+              },
+            ],
+      page: { has_more: false },
+      snapshot_room_seq: 1,
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/rooms/{roomId}/run-statuses",
+      ({ params }) => ({
+        items: [
+          {
+            agent: {
+              display_name: "Codex",
+              id: "actor-codex",
+              kind: "agent" as const,
+            },
+            created_at: "2026-10-20T02:00:00Z",
+            event_ordinal: 1,
+            failure: {
+              code: "rate_limited" as const,
+            },
+            finished_at: "2026-10-20T02:00:05Z",
+            id: `run-status-${String(params.roomId)}`,
+            replied: false,
+            revision: 1,
+            room_id: String(params.roomId),
+            run_id: `run-${String(params.roomId)}`,
+            status: "aborted" as const,
+            updated_at: "2026-10-20T02:00:05Z",
+          },
+        ],
+        page: { has_more: false },
+      }),
+    );
+
+    await renderRoomChat(
+      runtime,
+      queryClient,
+      "/t/tenant-northstar/rooms/room-all/chat",
+    );
+
+    const timeline = await screen.findByLabelText("Room timeline");
+    expect(timeline).toHaveClass(
+      "room-timeline",
+      "workspace-scrollbar",
+      "min-w-0",
+      "overflow-x-hidden",
+      "overflow-y-scroll",
+    );
+
+    const readable = timeline.querySelector(":scope > .room-readable");
+    expect(readable).toHaveClass("min-w-0");
+    const list = timeline.querySelector(".room-message-list");
+    expect(list).toHaveClass("min-w-0");
+
+    // Wide Markdown tables still keep their dedicated internal horizontal scroll viewport.
+    expect(
+      timeline.querySelector(".tiptap-table-scroll-viewport"),
+    ).not.toBeNull();
+
+    // Terminal rate-limit notice wrapper stays bounded inside the timeline lane.
+    const failedToggle = await screen.findByTestId("failed-run-details-toggle");
+    const noticeHost = failedToggle.closest("[data-run-status-id]");
+    expect(noticeHost).toHaveClass("min-w-0", "max-w-full");
+
+    // Switching into another Room keeps the horizontal overflow guard active.
+    const secondRoomId =
+      runtime.seed.rooms.find(
+        (room) =>
+          room.tenant_id === "tenant-northstar" &&
+          room.kind !== "thread" &&
+          room.id !== "room-all",
+      )?.id ?? "room-all";
+    cleanup();
+    await renderRoomChat(
+      runtime,
+      testQueryClient(),
+      `/t/tenant-northstar/rooms/${secondRoomId}/chat`,
+    );
+    const switchedTimeline = await screen.findByLabelText("Room timeline");
+    expect(switchedTimeline).toHaveClass(
+      "room-timeline",
+      "workspace-scrollbar",
+      "min-w-0",
+      "overflow-x-hidden",
+      "overflow-y-scroll",
+    );
+    if (secondRoomId !== "room-all") {
+      await screen.findByText("Switched room message");
+    }
+  });
 });

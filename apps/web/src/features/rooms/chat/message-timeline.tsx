@@ -756,7 +756,7 @@ export function MessageTimeline({
       ) : null}
       <div
         className={cn(
-          "room-readable px-0",
+          "room-readable min-w-0 px-0",
           hasTimelineContent || canLoadOlder ? "pt-16 pb-8" : "my-auto py-5",
         )}
       >
@@ -771,7 +771,7 @@ export function MessageTimeline({
         ) : null}
 
         {hasTimelineContent ? (
-          <div className="room-message-list flex flex-col gap-1">
+          <div className="room-message-list flex min-w-0 flex-col gap-1">
             {candidateMessages.map((message, index) => {
               if (
                 answerPairAt.covered.has(index) ||
