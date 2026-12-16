@@ -796,6 +796,83 @@ describe("Terminal workspace resilience, Windows path parity, and shortcut isola
     await waitFor(() => expect(removeTerminal).toHaveBeenCalledWith("t-done"));
   });
 
+  it("distinguishes collapsing the list and clearing search from resetting all filters", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        client={createMockClient()}
+        computerId="comp-1"
+        directOpen
+        projectKey="test.list.filters.1666"
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "All terminals" }),
+    );
+    const collapse = screen.getByRole("button", {
+      name: "Collapse all terminals",
+    });
+    const list = within(screen.getByTestId("herdr-terminal-list"));
+    const search = list.getByRole("searchbox");
+    fireEvent.click(list.getByRole("button", { name: /Waiting/ }));
+    fireEvent.click(list.getByRole("button", { name: "vps" }));
+    fireEvent.change(search, { target: { value: "zzz-no-match" } });
+    fireEvent.click(list.getByRole("button", { name: "Filters" }));
+    const workItem = list.getByRole("textbox", {
+      name: "Filter work item ID…",
+    });
+    fireEvent.change(workItem, { target: { value: "missing-item" } });
+    expect(list.getByText("No terminals match")).toBeVisible();
+
+    fireEvent.click(list.getByRole("button", { name: "Clear search" }));
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+    expect(workItem).toHaveValue("missing-item");
+    expect(list.queryByRole("button", { name: "Clear search" })).toBeNull();
+
+    fireEvent.change(search, { target: { value: "zzz-no-match" } });
+    fireEvent.click(list.getByRole("button", { name: "Clear filters" }));
+    expect(search).toHaveValue("");
+    expect(workItem).toHaveValue("");
+    expect(list.queryByText("No terminals match")).toBeNull();
+    expect(list.getByText("builder")).toBeVisible();
+    expect(list.getAllByRole("listitem")).toHaveLength(2);
+    fireEvent.click(collapse);
+    expect(screen.getByRole("button", { name: "All terminals" })).toBeVisible();
+  });
+
+  it("can clear the live-only filter when all known terminals have finished", async () => {
+    const finished = sampleTerminal({
+      address: "t-done",
+      state: "exited",
+      name: "finished-task",
+    });
+    const client = createMockClient({
+      listTerminals: vi.fn(async () => ({
+        terminals: [finished],
+        machines: [],
+      })),
+    });
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-1"
+        directOpen
+        projectKey="test.finished.filters.1666"
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "All terminals" }),
+    );
+    const list = within(screen.getByTestId("herdr-terminal-list"));
+    fireEvent.click(await list.findByRole("button", { name: "Clear filters" }));
+    expect(list.getByRole("checkbox", { name: "Show finished" })).toBeChecked();
+    expect(list.getByText("finished-task")).toBeVisible();
+  });
+
   it("loads inline empty-project launcher templates immediately and exits list overlay on toolbar Launch (#1204)", async () => {
     const listTemplates = vi.fn(async () => ({
       templates: [{ name: "reviewer", description: "Code reviewer" }],

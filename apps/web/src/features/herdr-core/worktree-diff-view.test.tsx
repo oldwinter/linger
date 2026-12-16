@@ -10,9 +10,11 @@ import {
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import type { HerdrCoreClient } from "./api";
+import { HerdrCoreApiError, type HerdrCoreClient } from "./api";
 import { HerdrCoreComputerDialog } from "./herdr-core-computer-drawer";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
 import { LaunchTerminalDialog } from "./launch-terminal-dialog";
@@ -22,6 +24,7 @@ import type {
   HerdrCoreTerminal,
   HerdrCoreWorktreeStatusResponse,
 } from "./types";
+import { WorktreeDiffStepInView } from "./worktree-diff-view";
 
 function renderWithQuery(ui: ReactElement) {
   const queryClient = new QueryClient({
@@ -254,11 +257,77 @@ function makeDesktopApi(
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   vi.restoreAllMocks();
 });
 
 describe("Worktree Diff Step-In workbench", () => {
+  it.each([
+    { status: 400, code: "FORBIDDEN_PATH" },
+    { status: 403, code: undefined },
+  ])(
+    "guides users to a project directory on $status without offering a retry",
+    async ({ status, code }) => {
+      await setLanguage("zh-CN");
+      const message =
+        "Target directory is not permitted for workspace inspection.";
+      const { client } = makeMockClient({
+        getWorktreeStatus: vi.fn().mockRejectedValue(
+          new HerdrCoreApiError({
+            status,
+            code,
+            kind: "blocked",
+            message,
+          }),
+        ),
+      });
+      renderWithQuery(
+        <WorktreeDiffStepInView
+          client={client}
+          isDesktopLocalComputer
+          onRefreshWorkbench={vi.fn()}
+          terminal={makeSampleTerminal({ cwd: "/home/demo", labels: {} })}
+        />,
+      );
+
+      expect(
+        await screen.findByText(zhCN.herdrCore.worktreeForbiddenBody),
+      ).toBeVisible();
+      expect(
+        screen.getByText(zhCN.herdrCore.worktreeForbiddenTitle),
+      ).toBeVisible();
+      expect(screen.queryByText(message)).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(
+        screen.queryByRole("button", {
+          name: zhCN.herdrCore.diffRefreshAction,
+        }),
+      ).toBeNull();
+    },
+  );
+
+  it("keeps retry available for a transient worktree error", async () => {
+    const { client, getWorktreeStatus } = makeMockClient();
+    getWorktreeStatus.mockRejectedValueOnce(
+      new Error("Connection interrupted"),
+    );
+    renderWithQuery(
+      <WorktreeDiffStepInView
+        client={client}
+        isDesktopLocalComputer
+        onRefreshWorkbench={vi.fn()}
+        terminal={makeSampleTerminal()}
+      />,
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Connection interrupted");
+    fireEvent.click(
+      within(alert).getByRole("button", { name: "Refresh diff" }),
+    );
+    expect(await screen.findByTestId("worktree-diff-split")).toBeVisible();
+  });
+
   it("renders selectable non-button diff lines with a dedicated gutter + trigger, dark-safe hover, and self-scoped @container", async () => {
     const { client, sendPrompt } = makeMockClient();
     const onSendToRoomChat = vi.fn(() => true);

@@ -6467,6 +6467,7 @@
     "changesMode": "变更 / Diff",
     "checkAgain": "重新检查",
     "clearFilters": "清除筛选",
+    "clearSearch": "清除搜索",
     "closePanel": "关闭",
     "cockpitBlockedAttention": {
       "other": "{count} 个待处理"
@@ -6488,6 +6489,7 @@
     "cockpitUnavailable": "herdr-core 不可用",
     "cockpitUnavailableHint": "在这台电脑上安装或启动 herdr-core 后，即可在此查看实时终端。",
     "cockpitWorkingCount": "{count} 个工作中",
+    "collapseTerminalList": "收起全部终端",
     "collapseWorkbench": "退出全屏",
     "computerLabel": "电脑",
     "confirmKillAction": "确认终止",
@@ -6762,6 +6764,8 @@
     "worktreeFilesSelectPrompt": "从左侧文件树选择一个文件以预览内容。",
     "worktreeFilesTab": "文件树",
     "worktreeFilesViewChanges": "查看变更",
+    "worktreeForbiddenBody": "请在具体的项目目录中打开终端，再查看变更。",
+    "worktreeForbiddenTitle": "无法在此目录查看变更",
     "worktreeManagedBadge": "Worktree",
     "worktreeNoChangesBody": "当前 Worktree 还没有未提交的代码改动。",
     "worktreeNoChangesTitle": "工作区很干净",
@@ -12957,7 +12961,7 @@
     "viewGrouped": "按 Agent / Room 分组",
     "viewModeLabel": "视图模式",
     "viewUpcoming": "按即将执行排序",
-    "webhooksManageInApps": "在应用中管理"
+    "webhooksManageInApps": "在连接器中管理"
   },
   "runPanel": {
     "attemptedChanges": "尝试的改动",
@@ -16290,6 +16294,7 @@
     "emptyBody": "创建 Webhook 端点即可获取专属回调 URL 与签名密钥，供外部服务推送事件。",
     "emptyTitle": "还没有入站 Webhook",
     "enabledFieldLabel": "创建后立即启用端点",
+    "enabledFieldLabelEdit": "启用此端点",
     "errorFilterPathInvalid": "请使用以点分隔的字母、数字、下划线或连字符（例如 pull_request.state）。",
     "errorFilterValueRequired": "请为规则“{path}”输入匹配值。",
     "errorFilterValuesRequired": "请为规则“{path}”输入至少一个候选值。",

@@ -156,5 +156,5 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   lookAroundEnabledToast: "Look Around enabled.",
   lookAroundPausedToast: "Look Around paused.",
   // Webhooks aggregation tab
-  webhooksManageInApps: "Manage in Apps",
+  webhooksManageInApps: "Manage in Connectors",
 });

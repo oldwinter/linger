@@ -101,6 +101,7 @@ export const webhooksMessages = defineMessages("webhooks", {
     "Showing Agents in the selected Room. Clearing the Room shows all Tenant Agents.",
   rateLimitLabel: "Rate limit (requests per hour)",
   enabledFieldLabel: "Enable endpoint immediately",
+  enabledFieldLabelEdit: "Enable this endpoint",
   routingRulesHeading: "Event routing & filter rules",
   routingRulesHint:
     "Only payloads matching every condition are routed. Use headers.* (e.g. headers.x-github-event) to match sanitized HTTP headers. Leave empty to accept all signed events.",
