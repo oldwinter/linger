@@ -144,6 +144,7 @@
     "apps/teamhub-cli/src/connector-behavior.test.ts": 3186,
     "apps/teamhub-cli/src/connector-mail.ts": 1730,
     "apps/teamhub-cli/src/models-commands.ts": 1768,
+    "apps/teamhub-cli/src/web-commands.ts": 1508,
     "apps/teamhub-cli/src/wiki-garden-bundle.ts": 1623,
     "apps/teamhub/internal/app/auth_payload_property_test.go": 1595,
     "apps/teamhub/internal/app/contract_server_agent_models.go": 1716,
