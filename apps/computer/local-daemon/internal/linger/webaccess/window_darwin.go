@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
@@ -150,32 +149,6 @@ func matchesBrowserProcessArgs(args []string, executable, bundle, profileDir str
 	return bundle != "" && strings.Contains(joined, bundle+"/Contents/MacOS/")
 }
 
-func terminateDarwinPID(pid int) {
-	if pid <= 0 {
-		return
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return
-	}
-	_ = proc.Signal(syscall.SIGTERM)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if syscall.Kill(pid, 0) != nil {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	_ = proc.Signal(syscall.SIGKILL)
-	killDeadline := time.Now().Add(1 * time.Second)
-	for time.Now().Before(killDeadline) {
-		if syscall.Kill(pid, 0) != nil {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-}
-
 func snapshotDarwinWindowIDs(ctx context.Context, pid int, env []string) (string, error) {
 	if pid <= 0 {
 		return "", nil
@@ -208,23 +181,15 @@ func snapshotDarwinWindowIDs(ctx context.Context, pid int, env []string) (string
 	return strings.Join(decoded.WindowIDs, ","), nil
 }
 
-func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, targetURL, proxyURL string, env []string, isSERP bool) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, profileDir, anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL), env, isSERP, false)
-}
-
-func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, "", loggedInWindowBrowserArgs(targetURL), env, false, true)
-}
-
-func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string, browserArgs, env []string, isSERP, keepExisting bool) (windowSnapshot, error) {
-	cleanEnv := stripProxyEnv(env)
-	bundle := macAppBundlePath(executable)
+func (w windowLaunch) read(ctx context.Context) (windowSnapshot, error) {
+	cleanEnv := stripProxyEnv(w.env)
+	bundle := macAppBundlePath(w.executable)
 
 	existingPID := 0
 	excludeWindowIDs := ""
-	if keepExisting {
+	if w.keepExisting {
 		var findErr error
-		existingPID, findErr = findBrowserPID(ctx, executable, profileDir)
+		existingPID, findErr = findBrowserPID(ctx, w.executable, w.profileDir)
 		if findErr != nil {
 			return windowSnapshot{}, findErr
 		}
@@ -238,29 +203,13 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 	}
 
 	pid := existingPID
-	if bundle != "" {
-		if !keepExisting {
-			// Register cleanup BEFORE launching `open` so cancelling during cold
-			// start still discovers and terminates the throwaway Chrome process.
-			defer func() {
-				if pid == 0 {
-					deadline := time.Now().Add(2 * time.Second)
-					for pid == 0 && time.Now().Before(deadline) {
-						pid, _ = findBrowserPID(context.Background(), executable, profileDir)
-						if pid == 0 {
-							time.Sleep(100 * time.Millisecond)
-						}
-					}
-				}
-				terminateDarwinPID(pid)
-			}()
-		}
-
+	// Anonymous browsers must remain our direct children for proxy authorization.
+	if bundle != "" && w.keepExisting {
 		// Always pass -n so LaunchServices spawns a new Chromium launcher
 		// with --args even when the app bundle is already running; when
 		// existingPID > 0, Chromium forwards --new-window <targetURL> over
 		// the profile singleton socket and the launcher exits cleanly.
-		openArgs := append([]string{"-g", "-n", "-a", bundle, "--args"}, browserArgs...)
+		openArgs := append([]string{"-g", "-n", "-a", bundle, "--args"}, w.args...)
 		openCmd := exec.CommandContext(ctx, "/usr/bin/open", openArgs...)
 		process.Prepare(openCmd)
 		openCmd.Env = cleanEnv
@@ -268,9 +217,9 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 			return windowSnapshot{}, fmt.Errorf("launch macOS zero-CDP browser: %s: %w", strings.TrimSpace(string(out)), err)
 		}
 	} else {
-		directCmd := exec.Command(executable, browserArgs...)
+		directCmd := exec.Command(w.executable, w.args...)
 		directCmd.Env = cleanEnv
-		if keepExisting {
+		if w.keepExisting {
 			if err := directCmd.Start(); err != nil {
 				return windowSnapshot{}, fmt.Errorf("launch macOS zero-CDP browser: %w", err)
 			}
@@ -306,7 +255,7 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 		if ctx.Err() != nil {
 			return windowSnapshot{}, ctx.Err()
 		}
-		pid, _ = findBrowserPID(ctx, executable, profileDir)
+		pid, _ = findBrowserPID(ctx, w.executable, w.profileDir)
 		if pid == 0 {
 			time.Sleep(150 * time.Millisecond)
 		}
@@ -315,13 +264,13 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 		return windowSnapshot{}, errors.New("macOS zero-CDP browser process did not appear")
 	}
 
-	budgetStr, serpFlag := windowReaderBudget(ctx, isSERP)
+	budgetStr, serpFlag := windowReaderBudget(ctx, w.isSERP)
 	closeFlag := "0"
-	if keepExisting {
+	if w.keepExisting {
 		closeFlag = "1"
 	}
 	readerCmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-",
-		strconv.Itoa(pid), budgetStr, serpFlag, excludeWindowIDs, closeFlag)
+		strconv.Itoa(pid), budgetStr, serpFlag, excludeWindowIDs, closeFlag, windowTarget(w.targetURL))
 	process.Prepare(readerCmd)
 	readerCmd.Env = cleanEnv
 	readerCmd.Stdin = strings.NewReader(readWindowDarwinScript)

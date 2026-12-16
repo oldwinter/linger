@@ -269,7 +269,7 @@ func TestBridgeLoginOpenFlowAndGuards(t *testing.T) {
 		Environment:    []string{"LINGER_WEB_BROWSER_PATH=" + fakeBrowser},
 		Authorizer:     auth,
 		Receipts:       receipts,
-		Budgets:        NewSiteBudgetTracker(dir, SiteBudgetConfig{MaxPagesPerTask: 1, MaxPagesPerDay: 5}, nil),
+		Budgets:        NewSiteBudgetTracker(dir, SiteBudgetConfig{MaxPagesPerTask: 2, MaxPagesPerDay: 20}, nil),
 		DesktopCheck:   func([]string) error { return nil },
 		Preflight: func(ctx context.Context, rawURL string, _ int) (*url.URL, error) {
 			parsed, err := ValidatePublicURL(ctx, rawURL)
@@ -356,7 +356,7 @@ func TestBridgeLoginOpenFlowAndGuards(t *testing.T) {
 		t.Fatalf("unauthorized resp = %d %+v", resp.StatusCode, decoded)
 	}
 
-	// 4. Signed-out page in logged-in window returns SignalLogin without consuming budget or falling back to CDP.
+	// 4. Signed-out page in logged-in window returns SignalLogin and consumes a launch without falling back to CDP.
 	nextSnap.Store(windowSnapshot{
 		URL:              "https://github.com/login",
 		Title:            "Sign in",
@@ -370,7 +370,7 @@ func TestBridgeLoginOpenFlowAndGuards(t *testing.T) {
 		"agent_token": "tok",
 		"task_id":     "task_1",
 	})
-	if resp.StatusCode != http.StatusOK || decoded["signal"] != string(SignalLogin) || decoded["task_pages_used"].(float64) != 0 {
+	if resp.StatusCode != http.StatusOK || decoded["signal"] != string(SignalLogin) || decoded["task_pages_used"].(float64) != 1 {
 		t.Fatalf("signed-out resp = %d %+v", resp.StatusCode, decoded)
 	}
 
@@ -387,17 +387,17 @@ func TestBridgeLoginOpenFlowAndGuards(t *testing.T) {
 		"agent_token": "tok",
 		"task_id":     "task_1",
 	})
-	if resp.StatusCode != http.StatusOK || decoded["signal"] != string(SignalOK) || decoded["task_pages_used"].(float64) != 1 {
+	if resp.StatusCode != http.StatusOK || decoded["signal"] != string(SignalOK) || decoded["task_pages_used"].(float64) != 2 {
 		t.Fatalf("ok resp = %d %+v", resp.StatusCode, decoded)
 	}
 
-	// 6. Second read in same task hits 429 site_budget_exceeded (MaxPagesPerTask=1).
+	// 6. Changing the caller task ID cannot reset the two-launch limit.
 	resp, decoded = post(map[string]any{
 		"url":         "https://github.com/org/private-repo/issues",
 		"tenant_id":   "t1",
 		"agent_id":    "a1",
 		"agent_token": "tok",
-		"task_id":     "task_1",
+		"task_id":     "forged_task",
 	})
 	if resp.StatusCode != http.StatusTooManyRequests || decoded["error"].(map[string]any)["code"] != "site_budget_exceeded" {
 		t.Fatalf("budget exceeded resp = %d %+v", resp.StatusCode, decoded)
@@ -434,6 +434,8 @@ func TestBridgeLoginOpenFlowAndGuards(t *testing.T) {
 		t.Fatalf("expected Daemon receipt for linear.app in room_1, got %+v", allReceipts)
 	}
 
+	// Use a fresh tracker for independent post-navigation guard cases.
+	loginRunner.opts.Budgets = NewSiteBudgetTracker("", SiteBudgetConfig{MaxPagesPerTask: 20}, nil)
 	// 8. Post-navigation empty URL, DNS error, IP-literal final URL, intranet iframe,
 	//    and unauthorized short_body redirect all fail closed.
 	for _, tc := range []struct {
@@ -442,7 +444,11 @@ func TestBridgeLoginOpenFlowAndGuards(t *testing.T) {
 		want int
 	}{
 		{
-			name: "empty_url",
+			name: "same_domain_unrelated_document",
+			snap: windowSnapshot{URL: "https://github.com/settings/private", Text: strings.Repeat("Private account information. ", 10)},
+			want: http.StatusForbidden,
+		},
+		{name: "empty_url",
 			snap: windowSnapshot{
 				URL:   "",
 				Title: "Page",
@@ -558,7 +564,7 @@ func TestBridgeLoginOpenFlowAndGuards(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || decoded["signal"] != tc.wantSignal {
 			t.Fatalf("%s: expected 200 signal=%s, got %d %+v", tc.name, tc.wantSignal, resp.StatusCode, decoded)
 		}
-		if decoded["text"] != "" || (decoded["title"] != nil && decoded["title"] != "") || decoded["truncated"] != false {
+		if decoded["final_url"] != "" || decoded["text"] != "" || (decoded["title"] != nil && decoded["title"] != "") || decoded["truncated"] != false {
 			t.Fatalf("%s: expected title/text/truncated stripped on non-ok signal, got %+v", tc.name, decoded)
 		}
 	}

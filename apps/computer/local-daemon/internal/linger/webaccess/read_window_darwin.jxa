@@ -23,8 +23,10 @@ function axWindowID(win) {
   return "";
 }
 
-function closeAXWindow(win) {
-  if (!win) return;
+function closeAXWindow(win, deadline, targetURL) {
+  if (!win || !targetURL) return;
+  var current = findWebArea(win, deadline);
+  if (!current || nsString(axAttr(current, "AXURL")) !== targetURL) return;
   try {
     var closeBtn = axAttr(win, "AXCloseButton");
     if (closeBtn) {
@@ -149,16 +151,8 @@ function extractWebArea(webArea, winTitle, deadline) {
   };
 }
 
-function isValidSnapshotURL(u) {
-  if (!u) return false;
-  var lower = u.toLowerCase();
-  return (
-    lower !== "about:blank" &&
-    lower.indexOf("about:") !== 0 &&
-    lower.indexOf("chrome:") !== 0 &&
-    lower.indexOf("chrome-error:") !== 0 &&
-    lower.indexOf("edge:") !== 0
-  );
+function matchesTarget(u, target, everyday) {
+  return /^https?:\/\//i.test(u) && (!everyday || u === target);
 }
 
 function hasCaptchaIframe(urls) {
@@ -225,6 +219,7 @@ function run(argv) {
   var isSERP = argv[2] === "1";
   var excludeRaw = argv.length > 3 ? String(argv[3] || "") : "";
   var closeAfterRead = argv.length > 4 && argv[4] === "1";
+  var targetURL = String(argv[5] || "");
   var excludeSet = {};
   var hasExclude = false;
   if (excludeRaw) {
@@ -256,26 +251,28 @@ function run(argv) {
           }
           var webArea = findWebArea(win, deadline);
           if (!webArea) continue;
+          if (!matchesTarget(nsString(axAttr(webArea, "AXURL")), targetURL, closeAfterRead)) continue;
           var winTitle = nsString(axAttr(win, "AXTitle"));
           var snap = extractWebArea(webArea, winTitle, deadline);
+          if (!matchesTarget(snap.url, targetURL, closeAfterRead) ||
+              nsString(axAttr(webArea, "AXURL")) !== snap.url) continue;
           best = snap;
           matchedWin = win;
-          var validURL = isValidSnapshotURL(snap.url);
           var ready = isSERP ? snap.links.length > 0 : snap.text.length >= 200;
-          if (validURL && (ready || snap.has_password_input || hasCaptchaIframe(snap.iframe_urls))) {
+          if ((ready || snap.has_password_input || hasCaptchaIframe(snap.iframe_urls))) {
             if (settledMode !== "fast") {
               settledMode = "fast";
               settledSince = Date.now();
             } else if (Date.now() - settledSince >= 800) {
-              if (closeAfterRead) closeAXWindow(matchedWin);
+              if (closeAfterRead) closeAXWindow(matchedWin, deadline, targetURL);
               return JSON.stringify({ ok: true, data: snap });
             }
-          } else if (validURL && (snap.text.length > 0 || snap.links.length > 0)) {
+          } else if ((snap.text.length > 0 || snap.links.length > 0)) {
             if (settledMode !== "slow") {
               settledMode = "slow";
               settledSince = Date.now();
             } else if (Date.now() - settledSince >= 2500) {
-              if (closeAfterRead) closeAXWindow(matchedWin);
+              if (closeAfterRead) closeAXWindow(matchedWin, deadline, targetURL);
               return JSON.stringify({ ok: true, data: snap });
             }
           } else {
@@ -289,7 +286,6 @@ function run(argv) {
     delay(0.25);
   }
   if (best) {
-    if (closeAfterRead) closeAXWindow(matchedWin);
     return JSON.stringify({ ok: true, data: best });
   }
   return JSON.stringify({ ok: false, error: "macOS browser window document did not appear before timeout" });

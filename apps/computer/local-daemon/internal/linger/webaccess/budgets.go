@@ -43,6 +43,8 @@ func (c SiteBudgetConfig) normalized() SiteBudgetConfig {
 	return c
 }
 
+const maxTrackedTasks = 8192
+
 type dailyBudgetFile struct {
 	Day    string         `json:"day"`
 	Counts map[string]int `json:"counts"`
@@ -103,7 +105,7 @@ func (t *SiteBudgetTracker) Check(agentID, taskKey, siteDomain string) (int, int
 }
 
 // Consume atomically checks and increments the task and daily counters for one
-// successfully read page on siteDomain.
+// window launch on siteDomain.
 func (t *SiteBudgetTracker) Consume(agentID, taskKey, siteDomain string) (int, int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -119,6 +121,9 @@ func (t *SiteBudgetTracker) Consume(agentID, taskKey, siteDomain string) (int, i
 	if du >= t.cfg.MaxPagesPerDay {
 		return tu, du, fmt.Errorf("%w: %s reached %d/%d pages today", ErrSiteBudgetExceeded, siteDomain, du, t.cfg.MaxPagesPerDay)
 	}
+	if tu == 0 && len(t.taskUsed) >= maxTrackedTasks {
+		return tu, du, ErrSiteBudgetExceeded
+	}
 	tu++
 	du++
 	t.taskUsed[tk] = tu
@@ -126,7 +131,11 @@ func (t *SiteBudgetTracker) Consume(agentID, taskKey, siteDomain string) (int, i
 	t.dayState = day
 	if err := t.saveDayLocked(day); err != nil {
 		// Roll back in-memory count if persistence fails.
-		t.taskUsed[tk] = tu - 1
+		if tu == 1 {
+			delete(t.taskUsed, tk)
+		} else {
+			t.taskUsed[tk] = tu - 1
+		}
 		day.Counts[dk] = du - 1
 		t.dayState = day
 		return tu - 1, du - 1, fmt.Errorf("persist web site budget: %w", err)
@@ -136,6 +145,9 @@ func (t *SiteBudgetTracker) Consume(agentID, taskKey, siteDomain string) (int, i
 
 func (t *SiteBudgetTracker) loadDayLocked(now time.Time) dailyBudgetFile {
 	today := now.Format(time.DateOnly)
+	if t.dayState.Day != today {
+		clear(t.taskUsed)
+	}
 	if t.filePath != "" {
 		var disk dailyBudgetFile
 		if data, err := privatefs.ReadFile(t.filePath, 256*1024); err == nil {

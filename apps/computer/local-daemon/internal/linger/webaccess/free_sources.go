@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 	"golang.org/x/net/html"
 )
 
@@ -50,18 +51,20 @@ type FreeSearchRunner struct {
 
 // NewFreeSearchRunner builds a FreeSearchRunner with safe defaults.
 func NewFreeSearchRunner(opts FreeSearchOptions) *FreeSearchRunner {
-	client := opts.Client
-	if client == nil {
-		client = &http.Client{
-			Timeout: 10 * time.Second,
-			CheckRedirect: func(_ *http.Request, via []*http.Request) error {
-				if len(via) >= 5 {
-					return errors.New("too many redirects")
-				}
-				return nil
-			},
-		}
+	client := http.Client{Timeout: 10 * time.Second}
+	if opts.Client != nil {
+		client = *opts.Client
 	}
+	if client.Transport == nil {
+		client.Transport = &http.Transport{DialContext: publicOnlyDialContext(10 * time.Second), DisableKeepAlives: true}
+	}
+	client.Transport = onlineTransport{
+		base:   networkactivity.DeviceTransport(client.Transport, networkactivity.SourceSearch, "url", false),
+		source: networkactivity.SourceSearch,
+	}
+	// All sources submit POST bodies. Never replay them or follow a 302
+	// onto a different origin, even for a caller-supplied test transport.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	ddg := strings.TrimRight(strings.TrimSpace(opts.DuckDuckGoEndpoint), "/")
 	if ddg == "" {
 		ddg = defaultDuckDuckGoEndpoint
@@ -75,7 +78,7 @@ func NewFreeSearchRunner(opts FreeSearchOptions) *FreeSearchRunner {
 		timeout = defaultPerEngineTimeout
 	}
 	return &FreeSearchRunner{
-		client:             client,
+		client:             &client,
 		duckDuckGoEndpoint: ddg,
 		youMCPEndpoint:     you,
 		timeout:            timeout,
@@ -84,7 +87,12 @@ func NewFreeSearchRunner(opts FreeSearchOptions) *FreeSearchRunner {
 
 // Search runs one named built-in keyless source ("duckduckgo" or "you").
 func (r *FreeSearchRunner) Search(ctx context.Context, source string, req SearchRequest) EngineSearchOutcome {
-	callCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	online, release, err := onlineContext(ctx, networkactivity.SourceSearch, "")
+	if err != nil {
+		return EngineSearchOutcome{Engine: source, Signal: SignalError, Error: err.Error()}
+	}
+	defer release()
+	callCtx, cancel := context.WithTimeout(online, r.timeout)
 	defer cancel()
 	switch source {
 	case "duckduckgo":

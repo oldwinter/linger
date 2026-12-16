@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -91,8 +93,7 @@ type SiteAuthorizer interface {
 }
 
 // TeamHubSiteAuthorizer verifies CH4 site grants directly with TeamHub using
-// ONLY the trusted TeamHub URL and Agent credential stored by the Daemon in
-// clicredential.Store. Caller-supplied TeamHub URLs are never accepted.
+// the caller's credential and ONLY the URL installed by the daemon.
 type TeamHubSiteAuthorizer struct {
 	store  *clicredential.Store
 	client *http.Client
@@ -104,7 +105,10 @@ func NewTeamHubSiteAuthorizer(store *clicredential.Store, client *http.Client) *
 	if client == nil {
 		client = &http.Client{Timeout: defaultAuthVerifyTimeout}
 	}
-	return &TeamHubSiteAuthorizer{store: store, client: client}
+	trusted := *client
+	trusted.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	trusted.Transport = onlineTransport{base: networkactivity.DeviceTransport(client.Transport, networkactivity.SourceBrowser, "url", false), source: networkactivity.SourceBrowser}
+	return &TeamHubSiteAuthorizer{store: store, client: &trusted}
 }
 
 func (a *TeamHubSiteAuthorizer) lookupVerifiedCredential(tenantID, agentID, agentToken string) (string, string, error) {
@@ -121,6 +125,11 @@ func (a *TeamHubSiteAuthorizer) lookupVerifiedCredential(tenantID, agentID, agen
 	if err != nil {
 		return "", "", fmt.Errorf("%w: agent credential not installed", ErrSiteNotAuthorized)
 	}
+	// TeamHub verifies the signature, expiry, assignment and policy. Never
+	// exchange a run credential for the more privileged bootstrap token.
+	if clicredential.ValidRunToken(agentToken) {
+		return strings.TrimRight(inst.Profile.URL, "/"), agentToken, nil
+	}
 	rawStored, err := privatefs.ReadFile(inst.CredentialPath, 8*1024)
 	if err != nil {
 		return "", "", fmt.Errorf("%w: could not read stored agent credential", ErrSiteNotAuthorized)
@@ -132,12 +141,11 @@ func (a *TeamHubSiteAuthorizer) lookupVerifiedCredential(tenantID, agentID, agen
 	return strings.TrimRight(inst.Profile.URL, "/"), storedToken, nil
 }
 
-// Verify checks the caller's Agent token against the Daemon's stored credential
-// for (tenantID, agentID) and queries TeamHub with request_if_missing=false.
+// Verify checks the presented credential with TeamHub without requesting a new grant.
 func (a *TeamHubSiteAuthorizer) Verify(ctx context.Context, tenantID, agentID, agentToken, targetURL string) (string, bool, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	agentID = strings.TrimSpace(agentID)
-	baseURL, storedToken, err := a.lookupVerifiedCredential(tenantID, agentID, agentToken)
+	baseURL, bearer, err := a.lookupVerifiedCredential(tenantID, agentID, agentToken)
 	if err != nil {
 		return "", false, err
 	}
@@ -155,7 +163,7 @@ func (a *TeamHubSiteAuthorizer) Verify(ctx context.Context, tenantID, agentID, a
 	if err != nil {
 		return "", false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+storedToken)
+	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-TeamHub-Expected-Tenant-Id", tenantID)
 	req.Header.Set("X-TeamHub-Expected-Agent-Id", agentID)
@@ -183,24 +191,28 @@ func (a *TeamHubSiteAuthorizer) Verify(ctx context.Context, tenantID, agentID, a
 	if err := json.Unmarshal(body, &decoded); err != nil {
 		return "", false, fmt.Errorf("decode TeamHub site authorization response: %w", err)
 	}
-	if decoded.TenantID != "" && decoded.TenantID != tenantID {
+	if decoded.TenantID != tenantID {
 		return "", false, fmt.Errorf("%w: tenant mismatch", ErrSiteNotAuthorized)
 	}
-	if decoded.AgentID != "" && decoded.AgentID != agentID {
+	if decoded.AgentID != agentID {
 		return "", false, fmt.Errorf("%w: agent mismatch", ErrSiteNotAuthorized)
 	}
 	if !decoded.Authorized || decoded.SiteDomain == "" {
 		return decoded.SiteDomain, false, nil
 	}
-	return strings.ToLower(strings.TrimSpace(decoded.SiteDomain)), true, nil
+	domain := strings.ToLower(strings.TrimSpace(decoded.SiteDomain))
+	if domain != registrableDomainOfURL(targetURL) {
+		return "", false, fmt.Errorf("%w: grant domain mismatch", ErrSiteNotAuthorized)
+	}
+	return domain, true, nil
 }
 
 // RecordReceipt posts a non-waking Room audit receipt to TeamHub directly from
-// the Daemon CH4 enforcement boundary using the trusted stored credential.
+// the Daemon CH4 enforcement boundary using the same credential used to verify the grant.
 func (a *TeamHubSiteAuthorizer) RecordReceipt(ctx context.Context, receipt SiteReceiptRequest) error {
 	tenantID := strings.TrimSpace(receipt.TenantID)
 	agentID := strings.TrimSpace(receipt.AgentID)
-	baseURL, storedToken, err := a.lookupVerifiedCredential(tenantID, agentID, receipt.AgentToken)
+	baseURL, bearer, err := a.lookupVerifiedCredential(tenantID, agentID, receipt.AgentToken)
 	if err != nil {
 		return err
 	}
@@ -236,7 +248,7 @@ func (a *TeamHubSiteAuthorizer) RecordReceipt(ctx context.Context, receipt SiteR
 		if err != nil {
 			return 0, err
 		}
-		req.Header.Set("Authorization", "Bearer "+storedToken)
+		req.Header.Set("Authorization", "Bearer "+bearer)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-TeamHub-Expected-Tenant-Id", tenantID)
 		req.Header.Set("X-TeamHub-Expected-Agent-Id", agentID)
@@ -331,7 +343,7 @@ func NewLoginWindowRunner(opts LoginWindowOptions) *LoginWindowRunner {
 		opts.DesktopCheck = checkDesktopAvailable
 	}
 	if opts.Preflight == nil {
-		opts.Preflight = PreflightPublicRedirects
+		opts.Preflight = preflightLogin
 	}
 	if opts.ReadWindow == nil {
 		opts.ReadWindow = openAndReadLoggedInWindow
@@ -404,6 +416,39 @@ func registrableDomainOfURL(raw string) string {
 	return strings.ToLower(domain)
 }
 
+// Bind budgets and audit attribution only after TeamHub has authenticated
+// this exact bearer. Legacy credentials share a single per-agent bucket.
+func verifiedTaskKey(req *LoginOpenRequest) (string, error) {
+	if !clicredential.ValidRunToken(req.AgentToken) {
+		return "default", nil
+	}
+	payload, _, _ := strings.Cut(strings.TrimPrefix(req.AgentToken, clicredential.RunTokenPrefix), ".")
+	raw, err := base64.RawURLEncoding.DecodeString(payload)
+	var claims struct {
+		TenantID         string `json:"tenant_id"`
+		AgentID          string `json:"agent_id"`
+		RunID            string `json:"run_id"`
+		Kind             string `json:"context_kind"`
+		ID               string `json:"context_id"`
+		PolicyMode       string `json:"policy_mode"`
+		ExternalNonOwner bool   `json:"external_non_owner"`
+	}
+	if err != nil || json.Unmarshal(raw, &claims) != nil ||
+		claims.TenantID != req.TenantID || claims.AgentID != req.AgentID || claims.RunID == "" ||
+		claims.ExternalNonOwner || claims.PolicyMode == "read_only_sweep" {
+		return "", ErrSiteNotAuthorized
+	}
+	req.RunID, req.TaskID, req.RoomID = claims.RunID, "", ""
+	if claims.Kind == "task" && claims.ID != "" {
+		req.TaskID = claims.ID
+		return "task:" + claims.ID, nil
+	}
+	if claims.Kind == "room" {
+		req.RoomID = claims.ID
+	}
+	return "run:" + claims.RunID, nil
+}
+
 // Open reads one public URL in a dedicated zero-CDP window of the user's
 // everyday browser after L5 TeamHub authorization verification and per-site
 // budget enforcement.
@@ -412,15 +457,23 @@ func (r *LoginWindowRunner) Open(ctx context.Context, req LoginOpenRequest) (Log
 		return LoginOpenResponse{}, fmt.Errorf("%w: authorizer unavailable", ErrSiteNotAuthorized)
 	}
 	req.URL = strings.TrimSpace(req.URL)
+	req.AgentID = strings.TrimSpace(req.AgentID)
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	req.AgentToken = strings.TrimSpace(req.AgentToken)
+	if err := requireOnline(ctx, networkactivity.SourceBrowser, ""); err != nil {
+		return LoginOpenResponse{}, err
+	}
 	if req.URL == "" {
 		return LoginOpenResponse{}, fmt.Errorf("%w: url is required", ErrInvalidURL)
 	}
-	// Intranet guard runs BEFORE any TeamHub auth call or browser launch.
-	// Preflight is used only to reject intranet/loopback/metadata targets and
-	// redirect hops; cross-domain cookie-free SSO redirects must not overwrite
-	// the requested URL or block L5 authorization of the target app domain.
-	if _, err := r.opts.Preflight(ctx, req.URL, defaultMaxRedirects); err != nil {
+	// Check the host before authorization, but send no request to the
+	// website until the signed-in grant and the run have been verified.
+	target, err := ValidatePublicURL(ctx, req.URL)
+	if err != nil {
 		return LoginOpenResponse{}, err
+	}
+	if port := target.Port(); port != "" && port != "80" && port != "443" {
+		return LoginOpenResponse{}, ErrInvalidURL
 	}
 	initialDomain := registrableDomainOfURL(req.URL)
 	if initialDomain == "" {
@@ -435,20 +488,19 @@ func (r *LoginWindowRunner) Open(ctx context.Context, req LoginOpenRequest) (Log
 	if !authorized {
 		return LoginOpenResponse{}, fmt.Errorf("%w: %s", ErrSiteNotAuthorized, initialDomain)
 	}
-	if siteDomain == "" {
-		siteDomain = initialDomain
+	if siteDomain != initialDomain {
+		return LoginOpenResponse{}, ErrSiteNotAuthorized
+	}
+	taskKey, err := verifiedTaskKey(&req)
+	if err != nil {
+		return LoginOpenResponse{}, err
+	}
+	if _, _, err := r.opts.Budgets.Check(req.AgentID, taskKey, siteDomain); err != nil {
+		return LoginOpenResponse{}, err
 	}
 
-	// Pre-flight budget check before acquiring desktop / launching Chrome.
-	taskKey := strings.TrimSpace(req.TaskID)
-	if taskKey == "" {
-		taskKey = strings.TrimSpace(req.RunID)
-	}
-	if taskKey == "" {
-		taskKey = "default"
-	}
-	taskUsed, dailyUsed, err := r.opts.Budgets.Check(req.AgentID, taskKey, siteDomain)
-	if err != nil {
+	// Keep the authorized target even if a cookie-free SSO probe redirects.
+	if _, err := r.opts.Preflight(ctx, req.URL, defaultMaxRedirects); err != nil {
 		return LoginOpenResponse{}, err
 	}
 
@@ -482,6 +534,15 @@ func (r *LoginWindowRunner) Open(ctx context.Context, req LoginOpenRequest) (Log
 		}
 	}
 
+	if err := requireOnline(openCtx, networkactivity.SourceBrowser, siteDomain); err != nil {
+		return LoginOpenResponse{}, err
+	}
+	// Reserve under the serialized window slot. Failed reads and interactive
+	// challenges still cost a launch, and cannot create an unbounded retry loop.
+	taskUsed, dailyUsed, err := r.opts.Budgets.Consume(req.AgentID, taskKey, siteDomain)
+	if err != nil {
+		return LoginOpenResponse{}, err
+	}
 	snap, err := r.opts.ReadWindow(openCtx, executable, req.URL, r.opts.Environment)
 	r.mu.Lock()
 	r.lastRead = time.Now()
@@ -505,25 +566,30 @@ func (r *LoginWindowRunner) Open(ctx context.Context, req LoginOpenRequest) (Log
 	}
 	signal := ClassifyPage(obs)
 
-	effectiveDomain := siteDomain
-	if signal == SignalOK || signal == SignalShortBody {
-		// Fail closed if the browser landed on an IP literal, non-registrable
-		// host, or unauthorized cross-domain destination.
-		finalDomain := registrableDomainOfURL(finalURL)
-		if finalDomain == "" {
-			return LoginOpenResponse{}, fmt.Errorf("%w: final URL has no registrable public domain", ErrSiteNotAuthorized)
-		}
-		if finalDomain != siteDomain {
-			destDomain, destAuth, destErr := r.opts.Authorizer.Verify(openCtx, req.TenantID, req.AgentID, req.AgentToken, finalURL)
-			if destErr != nil || !destAuth {
-				return LoginOpenResponse{}, fmt.Errorf("%w: redirected to unauthorized site %s", ErrSiteNotAuthorized, finalDomain)
+	effectiveDomain := registrableDomainOfURL(finalURL)
+	if effectiveDomain == "" {
+		return LoginOpenResponse{}, ErrSiteNotAuthorized
+	}
+	if effectiveDomain != siteDomain {
+		if signal != SignalOK && signal != SignalShortBody {
+			// A sign-in redirect can contain account identifiers and one-use codes.
+			finalURL = ""
+			effectiveDomain = siteDomain
+		} else {
+			domain, ok, verifyErr := r.opts.Authorizer.Verify(openCtx, req.TenantID, req.AgentID, req.AgentToken, finalURL)
+			if verifyErr != nil || !ok || domain != effectiveDomain {
+				return LoginOpenResponse{}, ErrSiteNotAuthorized
 			}
-			if destDomain != "" {
-				effectiveDomain = destDomain
-			} else {
-				effectiveDomain = finalDomain
+			taskUsed, dailyUsed, err = r.opts.Budgets.Consume(req.AgentID, taskKey, effectiveDomain)
+			if err != nil {
+				return LoginOpenResponse{}, err
 			}
 		}
+	} else if windowTarget(req.URL) != windowTarget(finalURL) {
+		if signal == SignalOK || signal == SignalShortBody {
+			return LoginOpenResponse{}, ErrSiteNotAuthorized
+		}
+		finalURL = ""
 	}
 
 	cfg := r.opts.Budgets.Config()
@@ -531,10 +597,6 @@ func (r *LoginWindowRunner) Open(ctx context.Context, req LoginOpenRequest) (Log
 	respText := ""
 	respTruncated := false
 	if signal == SignalOK {
-		taskUsed, dailyUsed, err = r.opts.Budgets.Consume(req.AgentID, taskKey, effectiveDomain)
-		if err != nil {
-			return LoginOpenResponse{}, err
-		}
 		respTitle = strings.TrimSpace(snap.Title)
 		respText = body
 		respTruncated = truncated

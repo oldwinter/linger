@@ -152,6 +152,23 @@ export class ClientSession implements OwnedTabSession {
           };
         }
         assertAllowedCdpMethod(cdpMethod, effectiveCdpParams);
+        if (
+          cdpMethod === "Target.setAutoAttach" &&
+          effectiveCdpParams?.["autoAttach"] === true
+        ) {
+          // Chrome's default also attaches to shared targets. Use an explicit
+          // allowlist and put a catch-all exclusion after narrower requests.
+          const requested = effectiveCdpParams["filter"];
+          effectiveCdpParams = {
+            ...effectiveCdpParams,
+            filter: [
+              ...(Array.isArray(requested)
+                ? requested
+                : [{ type: "iframe" }, { type: "worker" }]),
+              { exclude: true },
+            ],
+          };
+        }
         return await owned.sendCommand(
           sessionId,
           cdpMethod,

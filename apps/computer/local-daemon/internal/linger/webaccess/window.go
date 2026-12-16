@@ -6,13 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -185,6 +189,44 @@ func anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL string) []string
 	return append(args, "--new-window", targetURL)
 }
 
+type windowLaunch struct {
+	executable, profileDir, targetURL string
+	args, env                         []string
+	isSERP, keepExisting              bool
+}
+
+func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, targetURL, proxyURL string, env []string, isSERP bool) (windowSnapshot, error) {
+	return windowLaunch{
+		executable: executable, profileDir: profileDir, targetURL: targetURL,
+		args: anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL),
+		env:  env, isSERP: isSERP,
+	}.read(ctx)
+}
+
+func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {
+	launch := windowLaunch{
+		executable: executable, targetURL: targetURL,
+		args: loggedInWindowBrowserArgs(targetURL), env: env, keepExisting: true,
+	}
+	if runtime.GOOS != "darwin" {
+		launch.profileDir = "everyday:" + strings.ToLower(filepath.Base(executable))
+	}
+	return launch.read(ctx)
+}
+
+// Match the full browser document URL, including path, query and fragment.
+func windowTarget(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+		return ""
+	}
+	u.Host = strings.ToLower(u.Host)
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	return u.String()
+}
+
 func validateWindowSnapshotURLs(ctx context.Context, snap windowSnapshot) (string, error) {
 	finalURL := strings.TrimSpace(snap.URL)
 	if finalURL == "" {
@@ -245,6 +287,10 @@ func (w *WindowRunner) Open(ctx context.Context, rawURL string) (OpenResponse, e
 	}
 	defer func() { _ = os.RemoveAll(profileDir) }()
 
+	defer registerBrowserProfile(profileDir, proxyURL)()
+	if err := requireOnline(openCtx, networkactivity.SourceBrowser, validated.Hostname()); err != nil {
+		return OpenResponse{}, err
+	}
 	snap, err := w.opts.ReadWindow(openCtx, executable, profileDir, validated.String(), proxyURL, w.opts.Environment, false)
 	if err != nil {
 		return OpenResponse{}, err
@@ -276,6 +322,9 @@ func (w *WindowRunner) Open(ctx context.Context, rawURL string) (OpenResponse, e
 // Search performs a zero-CDP anonymous real-window search (Google first when
 // reachable within 5s, otherwise Bing).
 func (w *WindowRunner) Search(ctx context.Context, req SearchRequest) (SearchResponse, error) {
+	if err := requireOnline(ctx, networkactivity.SourceSearch, ""); err != nil {
+		return SearchResponse{}, err
+	}
 	req = normalizeSearchRequest(req)
 	if req.Query == "" {
 		return SearchResponse{}, errors.New("query is required")
@@ -408,6 +457,10 @@ func (w *WindowRunner) searchOnEngine(ctx context.Context, executable, engine, t
 	}
 	defer func() { _ = os.RemoveAll(profileDir) }()
 
+	defer registerBrowserProfile(profileDir, proxyURL)()
+	if err := requireOnline(ctx, networkactivity.SourceBrowser, validated.Hostname()); err != nil {
+		return SearchResponse{}, err
+	}
 	snap, err := w.opts.ReadWindow(ctx, executable, profileDir, validated.String(), proxyURL, w.opts.Environment, true)
 	if err != nil {
 		return SearchResponse{}, err

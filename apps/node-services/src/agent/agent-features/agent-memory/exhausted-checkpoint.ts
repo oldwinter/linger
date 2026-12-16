@@ -3,11 +3,11 @@ import {
   type ExecutionContextRef,
 } from "../../executor/context-ref.js";
 
-export interface ExhaustedCheckpoint {
+interface ExhaustedCheckpoint {
   signature: string | undefined;
   revision: number;
   historyRestored?: () => boolean;
-  recheck?: boolean;
+  epoch: number;
 }
 
 export interface CheckpointPending {
@@ -27,17 +27,45 @@ export interface CheckpointHistoryHost {
   >;
 }
 
-export function canSkipCheckpoint(
-  stopped: ExhaustedCheckpoint,
-  signature?: string,
-): boolean {
-  // A direct wake has no scan signature. Bind it on the next scan.
-  stopped.signature ??= signature;
-  return (
-    !stopped.recheck &&
-    !stopped.historyRestored?.() &&
-    (signature === undefined || signature === stopped.signature)
-  );
+export class ExhaustedCheckpoints {
+  readonly #epochs = new Map<string, number>();
+  readonly #stopped = new Map<string, ExhaustedCheckpoint>();
+
+  activate(agentId: string): void {
+    this.#epochs.set(agentId, this.#epoch(agentId) + 1);
+  }
+
+  #epoch(agentId: string): number {
+    return this.#epochs.get(agentId) ?? 0;
+  }
+
+  begin(agentId: string) {
+    const stopped = this.#stopped.get(agentId);
+    this.#stopped.delete(agentId);
+    return { stopped, epoch: this.#epoch(agentId) };
+  }
+
+  forget(agentId: string): void {
+    this.#epochs.delete(agentId);
+    this.#stopped.delete(agentId);
+  }
+
+  record(agentId: string, checkpoint: ExhaustedCheckpoint): void {
+    // Retain the epoch from before the first await. An activation during the
+    // pass invalidates this checkpoint just like one after the pass.
+    this.#stopped.set(agentId, checkpoint);
+  }
+
+  canSkip(agentId: string, signature?: string): boolean {
+    const stopped = this.#stopped.get(agentId);
+    // A direct wake cannot attest to the inputs observed by a later scan.
+    return (
+      stopped !== undefined &&
+      stopped.epoch === this.#epoch(agentId) &&
+      !stopped.historyRestored?.() &&
+      (signature === undefined || signature === stopped.signature)
+    );
+  }
 }
 
 export async function checkpointResetReason({
@@ -64,20 +92,21 @@ export async function checkpointResetReason({
       : "runtime_changed";
   }
   if (pending.stage !== "extract" || !pending.thread_id) return;
+  let ref: ExecutionContextRef;
   try {
     const parsed = JSON.parse(pending.prompt) as { source_context?: unknown };
     if (typeof parsed.source_context !== "string") return;
-    const page = await host.inspectDebugContextHistory(
-      decodeExecutionContextKey(parsed.source_context),
-      { limit: 1, signal },
-    );
-    if (
-      page.status === "available" &&
-      page.snapshot?.threadId !== pending.thread_id
-    ) {
-      return "thread_changed";
-    }
+    ref = decodeExecutionContextKey(parsed.source_context);
   } catch {
-    // Keep the checkpoint if its context key cannot be read.
+    // Only a malformed persisted context is non-retryable.
+    return;
+  }
+  signal.throwIfAborted();
+  const page = await host.inspectDebugContextHistory(ref, { limit: 1, signal });
+  if (
+    page.status === "available" &&
+    page.snapshot?.threadId !== pending.thread_id
+  ) {
+    return "thread_changed";
   }
 }

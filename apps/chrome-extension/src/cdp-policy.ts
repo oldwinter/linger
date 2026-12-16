@@ -9,6 +9,10 @@ const BLOCKED_CDP_METHODS: ReadonlySet<string> = new Set([
   "Network.clearBrowserCache",
   // Browser-process fetches that bypass tab CORS and origin isolation.
   "Network.loadNetworkResource",
+  "Network.setRequestInterception",
+  "Network.continueInterceptedRequest",
+  "Network.getResponseBodyForInterception",
+  "Network.takeResponseBodyForInterceptionAsStream",
   // Disables page Content-Security-Policy enforcement in the owned tab.
   "Page.setBypassCSP",
   // Deprecated Page alias for browser-wide download path redirection.
@@ -48,6 +52,8 @@ const BLOCKED_CDP_DOMAINS: readonly string[] = [
   "DeviceAccess.",
   "Extensions.",
   "FedCm.",
+  // Request interception exposes credentials and permits rewriting CSP.
+  "Fetch.",
   "FileSystem.",
   "IndexedDB.",
   "PWA.",
@@ -150,6 +156,24 @@ export function assertAllowedCdpMethod(
     );
   }
   if (method === "Target.setAutoAttach") {
+    const filter = params?.["filter"];
+    if (
+      filter !== undefined &&
+      (!Array.isArray(filter) ||
+        !filter.every((entry: unknown) => {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry))
+            return false;
+          const { type, exclude } = entry as Record<string, unknown>;
+          return (
+            exclude === true ||
+            ((exclude === undefined || exclude === false) &&
+              (type === "iframe" || type === "worker"))
+          );
+        }))
+    )
+      throw new Error(
+        "Target.setAutoAttach filter outside the owned tab is not allowed",
+      );
     const autoAttach = params?.["autoAttach"];
     if (typeof autoAttach !== "boolean") {
       throw new Error(

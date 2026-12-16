@@ -759,11 +759,12 @@ describe("ConnectionBroker", () => {
     // before reaching chrome.debugger.sendCommand, whereas flattened child
     // sessions still traverse assertAllowedCdpMethod for every inner command.
     const beforePolicyCommands = fake.sentCommands.length;
+    const attach = { autoAttach: true, waitForDebuggerOnStart: false };
     await expect(
       channels[0]!.onCommand!("chrome.debugger.sendCommand", [
         { tabId: alphaTabId },
         "Target.setAutoAttach",
-        { autoAttach: true, waitForDebuggerOnStart: false, flatten: false },
+        { ...attach, flatten: false },
       ]),
     ).rejects.toThrow(/flatten/u);
     await expect(
@@ -791,11 +792,10 @@ describe("ConnectionBroker", () => {
       ]),
     ).rejects.toThrow(/not allowed/u);
     expect(fake.sentCommands).toHaveLength(beforePolicyCommands);
-
     await channels[0]!.onCommand!("chrome.debugger.sendCommand", [
       { tabId: alphaTabId },
       "Target.setAutoAttach",
-      { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+      { ...attach, flatten: true },
     ]);
     await channels[0]!.onCommand!("chrome.debugger.sendCommand", [
       { tabId: alphaTabId, sessionId: "child-session-1" },
@@ -807,8 +807,8 @@ describe("ConnectionBroker", () => {
         tabId: alphaTabId,
         method: "Target.setAutoAttach",
         params: {
-          autoAttach: true,
-          waitForDebuggerOnStart: false,
+          filter: [{ type: "iframe" }, { type: "worker" }, { exclude: true }],
+          ...attach,
           flatten: true,
         },
       },

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,7 +107,11 @@ func (c *cdpClient) readLoop() {
 			select {
 			case c.events <- cdpEvent{SessionID: msg.SessionID, Method: msg.Method, Params: msg.Params}:
 			default:
-				// Drop overflow non-critical events rather than deadlocking the reader.
+				// A dropped interception leaves Chromium paused indefinitely.
+				if msg.Method == "Fetch.requestPaused" {
+					c.failAll(errors.New("cdp interception queue full"))
+					return
+				}
 			}
 		}
 	}
@@ -139,6 +142,9 @@ func (c *cdpClient) close() {
 }
 
 func (c *cdpClient) call(ctx context.Context, sessionID, method string, params any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	id := c.nextID.Add(1)
 	payload := map[string]any{
 		"id":     id,
@@ -205,35 +211,18 @@ func newCDPPageGuard() *cdpPageGuard {
 func (g *cdpPageGuard) checkURL(ctx context.Context, rawURL string, isMainDocument bool) error {
 	trimmed := strings.TrimSpace(rawURL)
 	lower := strings.ToLower(trimmed)
-	if trimmed == "" || lower == "about:blank" || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "blob:") {
+	if lower == "about:blank" || (!isMainDocument && (trimmed == "" || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "blob:"))) {
 		return nil
 	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidURL, err)
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("%w: blocked scheme %q", ErrIntranetAddress, scheme)
-	}
-	if parsed.User != nil {
-		return fmt.Errorf("%w: URL credentials are not allowed", ErrInvalidURL)
-	}
-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	if host == "" {
-		return fmt.Errorf("%w: empty host", ErrInvalidURL)
-	}
-	if err := validatePublicHost(ctx, host); err != nil {
-		if isMainDocument {
-			g.mu.Lock()
-			if g.blockedErr == nil {
-				g.blockedErr = err
-			}
-			g.mu.Unlock()
+	_, err := ValidatePublicURL(ctx, trimmed)
+	if err != nil && isMainDocument {
+		g.mu.Lock()
+		if g.blockedErr == nil {
+			g.blockedErr = err
 		}
-		return err
+		g.mu.Unlock()
 	}
-	return nil
+	return err
 }
 
 func (g *cdpPageGuard) documentBlockError() error {

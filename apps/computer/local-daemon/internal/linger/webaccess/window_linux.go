@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -94,37 +93,29 @@ func snapshotLinuxFrames(ctx context.Context, pythonBin, profileDir string, env 
 	return decoded.Running, string(encoded), nil
 }
 
-func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, targetURL, proxyURL string, env []string, isSERP bool) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, profileDir, anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL), env, isSERP, false)
-}
-
-func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, "everyday:"+strings.ToLower(filepath.Base(executable)), loggedInWindowBrowserArgs(targetURL), env, false, true)
-}
-
-func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string, args, env []string, isSERP, keepExisting bool) (windowSnapshot, error) {
+func (w windowLaunch) read(ctx context.Context) (windowSnapshot, error) {
 	pythonBin := linuxPythonExecutable()
 	if pythonBin == "" {
 		return windowSnapshot{}, fmt.Errorf("%w: python3 is required to read Linux browser accessibility tree", ErrDesktopUnavailable)
 	}
-	browserEnv := stripProxyEnv(env)
+	browserEnv := stripProxyEnv(w.env)
 	browserEnv = withEnvValue(browserEnv, "ACCESSIBILITY_ENABLED", "1")
 	browserEnv = withEnvValue(browserEnv, "GTK_MODULES", "gail:atk-bridge")
 	browserEnv = withEnvValue(browserEnv, "NO_AT_BRIDGE", "0")
 
 	excludeFrames := ""
-	if keepExisting {
+	if w.keepExisting {
 		var snapErr error
-		_, excludeFrames, snapErr = snapshotLinuxFrames(ctx, pythonBin, profileDir, browserEnv)
+		_, excludeFrames, snapErr = snapshotLinuxFrames(ctx, pythonBin, w.profileDir, browserEnv)
 		if snapErr != nil {
 			return windowSnapshot{}, snapErr
 		}
 	}
 
-	browserCmd := exec.Command(executable, args...)
+	browserCmd := exec.Command(w.executable, w.args...)
 	browserCmd.Env = browserEnv
 
-	if keepExisting {
+	if w.keepExisting {
 		// Launch detached in the user's everyday browser so we never kill
 		// their browser process; the reader closes only the newly opened window.
 		if err := browserCmd.Start(); err != nil {
@@ -156,15 +147,15 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 		}
 	}
 
-	budgetStr, serpFlag := windowReaderBudget(ctx, isSERP)
+	budgetStr, serpFlag := windowReaderBudget(ctx, w.isSERP)
 	closeFlag := "0"
-	if keepExisting {
+	if w.keepExisting {
 		closeFlag = "1"
 	}
 	// Pass pid=0 so read_window_linux.py matches solely by --user-data-dir=<profileDir>
 	// without racing on browserCmd.Process or missing launcher wrapper children.
 	readerCmd := exec.CommandContext(ctx, pythonBin, "-u", "-c", readWindowLinuxScript,
-		"0", profileDir, budgetStr, serpFlag, excludeFrames, closeFlag)
+		"0", w.profileDir, budgetStr, serpFlag, excludeFrames, closeFlag, windowTarget(w.targetURL))
 	process.Prepare(readerCmd)
 	readerCmd.Env = browserEnv
 	output, err := readerCmd.Output()

@@ -15,13 +15,41 @@ export function createMemoryClient(
   options: TeamHubCliConfigurationSource,
 ): MemoryClient {
   const client = createTeamHubAgentRuntimeStateClient(options);
-  async function read(response: Response): Promise<MemoryDocument> {
+  // A legacy server cannot persist target. Its CAS revision identifies
+  // the exact checkpoint we wrote. Never infer a target for another writer.
+  const legacyTargets = new Map<string, { revision: number; target: string }>();
+  async function read(
+    id: string,
+    response: Response,
+    submitted?: MemoryDocument,
+  ): Promise<MemoryDocument> {
     if (!response.ok)
       throw new Error(`Agent memory request failed (${response.status})`);
-    return (await response.json()) as MemoryDocument;
+    const document = (await response.json()) as MemoryDocument;
+    const prior = legacyTargets.get(id);
+    const target = submitted?.pending?.target;
+    if (document.pending && document.pending.target === undefined) {
+      if (
+        target !== undefined &&
+        submitted?.pending?.stage === document.pending.stage &&
+        submitted.pending.prompt === document.pending.prompt
+      ) {
+        legacyTargets.set(id, { revision: document.revision, target });
+        document.pending.target = target;
+      } else if (prior?.revision === document.revision) {
+        document.pending.target = prior.target;
+      }
+    }
+    if (
+      prior &&
+      prior.revision < document.revision &&
+      legacyTargets.get(id) === prior
+    )
+      legacyTargets.delete(id);
+    return document;
   }
   return {
-    read: async (id, signal) => read(await client.getMemory(id, signal)),
+    read: async (id, signal) => read(id, await client.getMemory(id, signal)),
     commit: async (id, document, signal) => {
       const response = await client.commitMemory(id, document, signal);
       // An older TeamHub rejects optional rolling-upgrade fields with 400;
@@ -47,6 +75,7 @@ export function createMemoryClient(
             })()
           : undefined;
         return read(
+          id,
           await client.commitMemory(
             id,
             {
@@ -55,9 +84,10 @@ export function createMemoryClient(
             },
             signal,
           ),
+          document,
         );
       }
-      return read(response);
+      return read(id, response, document);
     },
   };
 }

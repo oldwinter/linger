@@ -15,9 +15,8 @@ import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-s
 import type { AgentLogger } from "../../observability/agent-log.js";
 import { ModelCallError, type ModelCall } from "../../../runtime-model-call.js";
 import {
-  canSkipCheckpoint,
+  ExhaustedCheckpoints,
   checkpointResetReason,
-  type ExhaustedCheckpoint,
 } from "./exhausted-checkpoint.js";
 import type { MemoryClient } from "./client.js";
 import { memoryInstructions, memoryOutputSchema } from "./prompts.js";
@@ -461,7 +460,7 @@ export class AgentMemoryCoordinator {
   // context-overflow failure. Reset when contextWindow changes and gradually
   // relaxed after clean passes without shrinks.
   readonly #adaptiveInputBytes = new Map<string, AdaptiveInputCap>();
-  readonly #exhausted = new Map<string, ExhaustedCheckpoint>();
+  readonly #exhausted = new ExhaustedCheckpoints();
   // Meta Context input positions an Agent was last fully caught up to. A
   // scan skips the Agent until one of them receives new input.
   readonly #settled = new Map<string, string>();
@@ -559,8 +558,7 @@ export class AgentMemoryCoordinator {
   // A new activation may see a different Runtime, thread or edited memory
   // without an input sequence change. Recheck only on the next maintenance pass.
   onActivation(agentId: string): void {
-    const stopped = this.#exhausted.get(agentId);
-    if (stopped) stopped.recheck = true;
+    this.#exhausted.activate(agentId);
   }
 
   /** Manually triggers one Ops-Diff memory consolidation pass for agentId. */
@@ -618,12 +616,7 @@ export class AgentMemoryCoordinator {
       // and still respect shutdown, failure backoff and the latest Run count.
       return running.work.then(() => this.#wake(agentId, signature, trigger));
     }
-    const stopped = this.#exhausted.get(agentId);
-    if (
-      stopped &&
-      trigger !== "manual" &&
-      canSkipCheckpoint(stopped, signature)
-    )
+    if (trigger !== "manual" && this.#exhausted.canSkip(agentId, signature))
       return Promise.resolve();
     const work = this.#advance(agentId, mode, trigger === "manual", signature)
       .then((settled) => {
@@ -678,13 +671,13 @@ export class AgentMemoryCoordinator {
     manual: boolean,
     signature?: string,
   ): Promise<boolean> {
-    const stopped = this.#exhausted.get(agentId);
-    this.#exhausted.delete(agentId);
+    const { stopped, epoch } = this.#exhausted.begin(agentId);
     const { host, runtimeState, memory } = this.options;
     const signal = this.#stop.signal;
     const ghost = await host.getGhost(agentId);
     if (!ghost) {
       // Ghost store maps only HTTP 404 to null (teamhub-ghost-store.ts get catch + isNotFound).
+      this.#exhausted.forget(agentId);
       this.#runs.delete(agentId);
       this.#lastRunAt.delete(agentId);
       this.#backoff.delete(agentId);
@@ -1141,7 +1134,8 @@ export class AgentMemoryCoordinator {
                 stage,
                 attempt,
               });
-            this.#exhausted.set(agentId, {
+            this.#exhausted.record(agentId, {
+              epoch,
               signature,
               revision: document.revision,
               ...(!readable && stage === "extract"

@@ -83,8 +83,17 @@ function closeableExternalBytes(
   );
 }
 
+function objectEntriesOnly<T>(entries: readonly T[] | null | undefined): T[] {
+  return Array.isArray(entries)
+    ? entries.filter(
+        (entry) =>
+          entry !== null && typeof entry === "object" && !Array.isArray(entry),
+      )
+    : [];
+}
+
 function hasAdmissionOrMemoryPressure(view: LocalModelsView): boolean {
-  const models = Array.isArray(view.models) ? view.models : [];
+  const models = objectEntriesOnly(view.models);
   return models.some(({ model }) => {
     if (!model) return false;
     return (
@@ -117,7 +126,7 @@ export function buildPageStorageSegments(
   let otherBytes = 0;
   const seenSharedPaths = new Set<string>();
 
-  const models = Array.isArray(view.models) ? view.models : [];
+  const models = objectEntriesOnly(view.models);
   for (const { model } of models) {
     if (!model || model.state === "absent" || model.state === "downloading") {
       continue;
@@ -146,7 +155,7 @@ export function buildPageStorageSegments(
 
   let multimodalBytes = 0;
   if (multimodalStatus?.available && Array.isArray(multimodalStatus.models)) {
-    for (const mm of multimodalStatus.models) {
+    for (const mm of objectEntriesOnly(multimodalStatus.models)) {
       if (mm.installed && mm.disk_bytes > 0) {
         multimodalBytes += mm.disk_bytes;
       }
@@ -459,7 +468,7 @@ export function HardwareBudgetBar({
   if (!view.available) return null;
 
   const host = view.computer?.host;
-  const pools = Array.isArray(view.pools) ? view.pools : [];
+  const pools = objectEntriesOnly(view.pools);
   if (!umaBudget && pools.length === 0 && !host) return null;
 
   const pressure = hasAdmissionOrMemoryPressure(view);
@@ -617,9 +626,7 @@ export function HardwareBudgetBar({
   const showUmaExternal =
     selectedUmaSegment === "external" && umaExternalHolders.length > 0;
 
-  const historySamples = Array.isArray(telemetryHistory)
-    ? telemetryHistory
-    : [];
+  const historySamples = objectEntriesOnly(telemetryHistory);
   const memoryPctSeries = historySamples.map((s) => s.memory_used_pct);
   const swapSeries = historySamples.map((s) => s.swap_used_bytes);
   const latestSample =

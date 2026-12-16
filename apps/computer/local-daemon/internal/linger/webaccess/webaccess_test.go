@@ -71,6 +71,9 @@ func TestValidatePublicURL(t *testing.T) {
 	}
 
 	intranet := []string{
+		"http://0.1.2.3/", "http://192.0.0.1/", "http://192.0.2.1/", "http://192.88.99.1/",
+		"http://198.51.100.1/", "http://203.0.113.1/", "http://[2001:db8::1]/", "http://[::ffff:127.0.0.1]/",
+		"http://198.18.0.1/", "http://240.0.0.1/", "http://server.internal/", "http://router.home.arpa/",
 		"http://127.0.0.1:8080/admin",
 		"http://[::1]/secret",
 		"http://localhost:3000",
@@ -486,7 +489,7 @@ func TestPublicProxyBlocksIntranetAndRebinding(t *testing.T) {
 		return nil, errors.New("nxdomain")
 	})
 
-	proxy, err := startPublicProxy()
+	proxy, err := startProxyWithPeerCheck(func(*http.Request) bool { return true })
 	if err != nil {
 		t.Fatalf("startPublicProxy: %v", err)
 	}

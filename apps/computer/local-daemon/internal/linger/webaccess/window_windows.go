@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -63,24 +62,16 @@ func snapshotWindowsHandles(ctx context.Context, profileB64 string, env []string
 	return decoded.Running, preferredPID, decoded.Handles, nil
 }
 
-func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, targetURL, proxyURL string, env []string, isSERP bool) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, profileDir, anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL), env, isSERP, false)
-}
-
-func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {
-	return openAndReadZeroCDPWindow(ctx, executable, "everyday:"+strings.ToLower(filepath.Base(executable)), loggedInWindowBrowserArgs(targetURL), env, false, true)
-}
-
-func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string, args, env []string, isSERP, keepExisting bool) (windowSnapshot, error) {
-	cleanEnv := stripProxyEnv(env)
+func (w windowLaunch) read(ctx context.Context) (windowSnapshot, error) {
+	cleanEnv := stripProxyEnv(w.env)
 	// Encode profileDir as ASCII base64 so PowerShell 5.1 stdin decoding
 	// (which uses the active OEM code page) never corrupts non-ASCII %TEMP%
 	// paths or smart quotes.
-	profileB64 := base64.StdEncoding.EncodeToString([]byte(profileDir))
+	profileB64 := base64.StdEncoding.EncodeToString([]byte(w.profileDir))
 
 	preferredPID := 0
 	var excludeHandles []int
-	if keepExisting {
+	if w.keepExisting {
 		var snapErr error
 		_, preferredPID, excludeHandles, snapErr = snapshotWindowsHandles(ctx, profileB64, cleanEnv)
 		if snapErr != nil {
@@ -88,10 +79,10 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 		}
 	}
 
-	browserCmd := exec.Command(executable, args...)
+	browserCmd := exec.Command(w.executable, w.args...)
 	browserCmd.Env = cleanEnv
 
-	if keepExisting {
+	if w.keepExisting {
 		// Launch detached in the user's everyday browser so we never kill
 		// their browser process; the reader closes only the newly opened window.
 		if err := browserCmd.Start(); err != nil {
@@ -123,7 +114,7 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 		}
 	}
 
-	budgetStr, serpFlag := windowReaderBudget(ctx, isSERP)
+	budgetStr, serpFlag := windowReaderBudget(ctx, w.isSERP)
 	excludeExpr := "@()"
 	if len(excludeHandles) > 0 {
 		parts := make([]string, 0, len(excludeHandles))
@@ -133,12 +124,12 @@ func openAndReadZeroCDPWindow(ctx context.Context, executable, profileDir string
 		excludeExpr = "@(" + strings.Join(parts, ",") + ")"
 	}
 	closeFlag := "0"
-	if keepExisting {
+	if w.keepExisting {
 		closeFlag = "1"
 	}
 	script := fmt.Sprintf(
-		"$ProfileDir = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s')); $BudgetSecs = %s; $IsSerp = %s; $ListOnly = 0; $PreferredPid = %d; $ExcludeHandles = %s; $CloseWindow = %s;\n%s",
-		profileB64, budgetStr, serpFlag, preferredPID, excludeExpr, closeFlag, readWindowWindowsScript,
+		"$ProfileDir = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s')); $BudgetSecs = %s; $IsSerp = %s; $ListOnly = 0; $PreferredPid = %d; $ExcludeHandles = %s; $CloseWindow = %s; $TargetUrl = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s'));\n%s",
+		profileB64, budgetStr, serpFlag, preferredPID, excludeExpr, closeFlag, base64.StdEncoding.EncodeToString([]byte(windowTarget(w.targetURL))), readWindowWindowsScript,
 	)
 	readerCmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-")
 	process.Prepare(readerCmd)

@@ -29,6 +29,24 @@ function renderWithRouter(ui: React.ReactElement) {
 }
 
 describe("HardwareBudgetBar", () => {
+  it("ignores invalid model, pool and telemetry entries while keeping usable pools", () => {
+    const view = labView({
+      models: [null as never],
+      pools: [null as never, gpuPool(0, 24, [])],
+    });
+    const { container } = renderWithRouter(
+      <HardwareBudgetBar
+        computerId="computer-lab"
+        tenantId="tenant-northstar"
+        view={view}
+        telemetryHistory={[null as never, false as never]}
+      />,
+    );
+    expect(
+      container.querySelector('[data-hardware-budget-bar="discrete"]'),
+    ).toBeVisible();
+  });
+
   it("renders unified memory segments, Safe Ceiling/Redline markers, external holders, and System Monitor link on Apple Silicon UMA", () => {
     const view: LocalModelsView = {
       available: true,

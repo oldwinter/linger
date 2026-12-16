@@ -8,10 +8,8 @@ func checkDesktopAvailable(_ []string) error {
 	return ErrDesktopUnavailable
 }
 
-func openAndReadAnonymousWindow(_ context.Context, _, _, _, _ string, _ []string, _ bool) (windowSnapshot, error) {
+func (windowLaunch) read(context.Context) (windowSnapshot, error) {
 	return windowSnapshot{}, ErrDesktopUnavailable
 }
 
-func openAndReadLoggedInWindow(_ context.Context, _, _ string, _ []string) (windowSnapshot, error) {
-	return windowSnapshot{}, ErrDesktopUnavailable
-}
+func (proxyPeer) browserArgs(context.Context) []string { return nil }

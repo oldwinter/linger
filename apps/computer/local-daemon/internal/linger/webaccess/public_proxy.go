@@ -10,6 +10,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // publicProxy is a loopback HTTP/CONNECT proxy backed by publicOnlyDialContext.
@@ -23,11 +26,18 @@ type publicProxy struct {
 	baseCancel context.CancelFunc
 	closeOnce  sync.Once
 
-	connMu sync.Mutex
-	conns  map[net.Conn]struct{}
+	closed      bool
+	unsubscribe func()
+	authorize   func(*http.Request) bool
+	connMu      sync.Mutex
+	conns       map[net.Conn]struct{}
 }
 
 func startPublicProxy() (*publicProxy, error) {
+	return startProxyWithPeerCheck(managedProxyPeer)
+}
+
+func startProxyWithPeerCheck(authorize func(*http.Request) bool) (*publicProxy, error) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -43,6 +53,7 @@ func startPublicProxy() (*publicProxy, error) {
 		ExpectContinueTimeout: time.Second,
 	}
 	p := &publicProxy{
+		authorize:  authorize,
 		addr:       "http://" + listener.Addr().String(),
 		transport:  transport,
 		baseCancel: baseCancel,
@@ -50,9 +61,15 @@ func startPublicProxy() (*publicProxy, error) {
 	}
 	p.server = &http.Server{
 		Handler:           p,
+		ConnState:         p.connectionState,
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
+	p.unsubscribe = airgap.OnChange(func(enabled bool) {
+		if enabled {
+			p.disconnect(false)
+		}
+	})
 	go func() { _ = p.server.Serve(listener) }()
 	return p, nil
 }
@@ -71,28 +88,48 @@ func (p *publicProxy) Close() error {
 	var closeErr error
 	p.closeOnce.Do(func() {
 		p.baseCancel()
-		p.connMu.Lock()
-		for c := range p.conns {
-			_ = c.Close()
-		}
-		p.conns = make(map[net.Conn]struct{})
-		p.connMu.Unlock()
-		p.transport.CloseIdleConnections()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if err := p.server.Shutdown(ctx); err != nil {
-			_ = p.server.Close()
-			if !errors.Is(err, http.ErrServerClosed) {
-				closeErr = err
-			}
-		}
+		p.unsubscribe()
+		p.disconnect(true)
+		closeErr = p.server.Close()
 	})
 	return closeErr
 }
 
+func (p *publicProxy) disconnect(closing bool) {
+	p.connMu.Lock()
+	p.closed = p.closed || closing
+	for c := range p.conns {
+		_ = c.Close()
+		delete(p.conns, c)
+	}
+	p.connMu.Unlock()
+	p.transport.CloseIdleConnections()
+}
+
+// Track client sockets even while waiting for the first request or an
+// HTTP keep-alive. After hijack, handleConnect owns both tunnel endpoints.
+func (p *publicProxy) connectionState(c net.Conn, state http.ConnState) {
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	switch state {
+	case http.StateNew:
+		if p.closed {
+			_ = c.Close()
+			return
+		}
+		p.conns[c] = struct{}{}
+	case http.StateClosed, http.StateHijacked:
+		delete(p.conns, c)
+	}
+}
+
 func (p *publicProxy) trackConn(c net.Conn) func() {
 	p.connMu.Lock()
-	p.conns[c] = struct{}{}
+	if p.closed || airgap.Enabled() {
+		_ = c.Close()
+	} else {
+		p.conns[c] = struct{}{}
+	}
 	p.connMu.Unlock()
 	return func() {
 		p.connMu.Lock()
@@ -102,6 +139,17 @@ func (p *publicProxy) trackConn(c net.Conn) func() {
 }
 
 func (p *publicProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ctx, release, err := onlineContext(r.Context(), networkactivity.SourceBrowser, "")
+	if err != nil {
+		http.Error(w, "offline", http.StatusForbidden)
+		return
+	}
+	defer release()
+	r = r.WithContext(ctx)
+	if !p.authorize(r) {
+		http.Error(w, "managed browser required", http.StatusForbidden)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		p.handleConnect(w, r)
 		return
@@ -116,11 +164,12 @@ func (p *publicProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, port, err := net.SplitHostPort(target)
-	if err != nil {
-		host = target
-		port = "443"
+	if err != nil || host == "" || (port != "80" && port != "443") {
+		w.Header().Set("X-Linger-Blocked", "intranet_not_allowed")
+		http.Error(w, "web ports only", http.StatusForbidden)
+		return
 	}
-	if strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
+	if strings.TrimSpace(host) == "" {
 		http.Error(w, "invalid CONNECT target", http.StatusBadRequest)
 		return
 	}
@@ -140,6 +189,11 @@ func (p *publicProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream connect failed", http.StatusBadGateway)
 		return
 	}
+	if r.Context().Err() != nil {
+		_ = upstream.Close()
+		return
+	}
+	networkactivity.RecordBrowserNavigation(networkactivity.Scope{}, "https://"+target, "active")
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		_ = upstream.Close()
@@ -219,6 +273,11 @@ func (p *publicProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unsupported scheme", http.StatusForbidden)
 		return
 	}
+	if port := targetURL.Port(); port != "" && port != "80" && port != "443" {
+		w.Header().Set("X-Linger-Blocked", "intranet_not_allowed")
+		http.Error(w, "web ports only", http.StatusForbidden)
+		return
+	}
 	if targetURL.User != nil {
 		http.Error(w, "credentials in URL are not allowed", http.StatusBadRequest)
 		return
@@ -239,7 +298,7 @@ func (p *publicProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	stripHopByHop(outReq.Header)
 	outReq.ContentLength = r.ContentLength
 
-	resp, err := p.transport.RoundTrip(outReq)
+	resp, err := networkactivity.DeviceTransport(p.transport, networkactivity.SourceBrowser, "url", false).RoundTrip(outReq)
 	if err != nil {
 		if errors.Is(err, ErrIntranetAddress) {
 			w.Header().Set("X-Linger-Blocked", "intranet_not_allowed")

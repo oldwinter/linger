@@ -2,6 +2,10 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "node:path";
 import { isRecord } from "@linger/service-kit";
+import {
+  generateFenceNonce,
+  wrapUntrustedData,
+} from "@linger/service-kit/prompt-fence";
 import { readJson } from "./http-client.js";
 import type { WebPageSignal } from "./web-signals.js";
 
@@ -78,6 +82,33 @@ export interface DaemonWebLoginOpenResponse {
   readonly max_pages_per_day?: number;
 }
 
+// Project the validated daemon responses into agent-visible, fenced content.
+export function browserPage(
+  data: DaemonWebOpenResponse | DaemonWebLoginOpenResponse,
+  fallback: string,
+) {
+  const fence = { nonce: generateFenceNonce(), source: "web_open" };
+  return {
+    url: data.final_url || fallback,
+    ...(data.title ? { title: wrapUntrustedData(data.title, fence) } : {}),
+    markdown: wrapUntrustedData(data.text, fence),
+    truncated: data.truncated,
+  };
+}
+
+export function normalizeFallbackSearchResults(
+  results: readonly DaemonWebSearchResult[],
+) {
+  const fence = { nonce: generateFenceNonce(), source: "web_search" };
+  return results
+    .filter((item) => item.url)
+    .map((item) => ({
+      title: wrapUntrustedData(item.title || item.url, fence),
+      url: item.url,
+      snippet: item.snippet ? wrapUntrustedData(item.snippet, fence) : "",
+    }));
+}
+
 export interface DaemonBridgeError {
   readonly ok: false;
   readonly code: string;
@@ -120,6 +151,10 @@ function isLoopbackHttpURL(rawURL: string): boolean {
     const parsed = new URL(rawURL);
     return (
       parsed.protocol === "http:" &&
+      parsed.pathname === "/" &&
+      !parsed.search &&
+      !parsed.hash &&
+      (rawURL === parsed.origin || rawURL === parsed.origin + "/") &&
       !parsed.username &&
       !parsed.password &&
       (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
@@ -127,6 +162,54 @@ function isLoopbackHttpURL(rawURL: string): boolean {
   } catch {
     return false;
   }
+}
+
+type Operation = "search" | "open" | "login-open";
+
+function validResponse(op: Operation, value: unknown): boolean {
+  if (!isRecord(value) || typeof value.signal !== "string") return false;
+  const login = op === "login-open";
+  if (
+    login
+      ? value.channel !== "logged_in_window"
+      : value.channel !== "anonymous_headless" &&
+        value.channel !== "anonymous_window"
+  )
+    return false;
+  if (op === "search") {
+    return (
+      ["ok", "captcha", "error", "short_body", "login"].includes(
+        value.signal,
+      ) &&
+      typeof value.engine === "string" &&
+      typeof value.query === "string" &&
+      (value.engines_used === undefined ||
+        (Array.isArray(value.engines_used) &&
+          value.engines_used.every((entry) => typeof entry === "string"))) &&
+      Array.isArray(value.results) &&
+      value.results.every(
+        (item) =>
+          isRecord(item) &&
+          typeof item.title === "string" &&
+          typeof item.url === "string" &&
+          (item.snippet === undefined || typeof item.snippet === "string"),
+      )
+    );
+  }
+  return (
+    ["ok", "captcha", "short_body", "login"].includes(value.signal) &&
+    typeof value.url === "string" &&
+    typeof value.final_url === "string" &&
+    (value.signal !== "ok" || value.final_url.length > 0) &&
+    (value.title === undefined || typeof value.title === "string") &&
+    typeof value.text === "string" &&
+    typeof value.truncated === "boolean" &&
+    (login
+      ? typeof value.site_domain === "string" &&
+        Number.isInteger(value.task_pages_used) &&
+        Number.isInteger(value.daily_pages_used)
+      : Number.isInteger(value.http_status))
+  );
 }
 
 async function readBridgeConfig(
@@ -137,6 +220,11 @@ async function readBridgeConfig(
   try {
     handle = await open(configPath, constants.O_RDONLY | constants.O_NOFOLLOW);
     const stat = await handle.stat();
+    if (
+      typeof process.getuid === "function" &&
+      (stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600)
+    )
+      return undefined;
     if (!stat.isFile() || stat.size <= 0 || stat.size > maxBridgeConfigBytes)
       return undefined;
     const raw = await handle.readFile("utf8");
@@ -197,23 +285,27 @@ export async function loadDaemonWebBridge(
   if (!config) return undefined;
 
   async function requestJSON<T>(
-    method: "GET" | "POST",
-    pathname: string,
+    operation: Operation,
     body?: unknown,
     timeoutMs: number = daemonRequestTimeoutMs,
   ): Promise<DaemonBridgeResult<T>> {
     let response: Response;
     try {
-      response = await fetchFn(`${config!.url}${pathname}`, {
-        method,
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          authorization: `Bearer ${config!.token}`,
-          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      response = await fetchFn(
+        `${config!.url}/v1/web/${encodeURIComponent(operation)}`,
+        {
+          method: "POST",
+          redirect: "error",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: {
+            authorization: `Bearer ${config!.token}`,
+            ...(body !== undefined
+              ? { "content-type": "application/json" }
+              : {}),
+          },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-      });
+      );
     } catch {
       return {
         ok: false,
@@ -248,7 +340,7 @@ export async function loadDaemonWebBridge(
           : `Local Computer web-access failed with HTTP ${response.status}.`;
       return { ok: false, code, message };
     }
-    if (!isRecord(payload)) {
+    if (!validResponse(operation, payload)) {
       return {
         ok: false,
         code: "invalid_response",
@@ -267,20 +359,10 @@ export async function loadDaemonWebBridge(
         typeof req.deadline_ms === "number" && req.deadline_ms > 0
           ? Math.min(daemonRequestTimeoutMs, req.deadline_ms + 2_000)
           : daemonRequestTimeoutMs;
-      return requestJSON<DaemonWebSearchResponse>(
-        "POST",
-        "/v1/web/search",
-        req,
-        timeoutMs,
-      );
+      return requestJSON<DaemonWebSearchResponse>("search", req, timeoutMs);
     },
-    open: (req) =>
-      requestJSON<DaemonWebOpenResponse>("POST", "/v1/web/open", req),
+    open: (req) => requestJSON<DaemonWebOpenResponse>("open", req),
     loginOpen: (req) =>
-      requestJSON<DaemonWebLoginOpenResponse>(
-        "POST",
-        "/v1/web/login-open",
-        req,
-      ),
+      requestJSON<DaemonWebLoginOpenResponse>("login-open", req),
   };
 }
