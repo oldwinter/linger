@@ -58,6 +58,7 @@ export interface ChannelsServiceOptions {
    */
   readonly requireAirgapSync?: boolean;
   readonly airgapSyncRetryMs?: number;
+  readonly intentLedgerPath?: string;
 }
 
 export interface ChannelsServiceHandle {
@@ -164,6 +165,7 @@ export async function startChannelsService(
         })
       : undefined);
 
+  const intentLedgerPath = options.intentLedgerPath ?? config.intentLedgerPath;
   const supervisor = teamHub
     ? new ChannelSupervisor({
         teamHub,
@@ -173,6 +175,7 @@ export async function startChannelsService(
         ...(options.createAdapter
           ? { createAdapter: options.createAdapter }
           : {}),
+        ...(intentLedgerPath ? { intentLedgerPath } : {}),
       })
     : undefined;
 

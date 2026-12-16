@@ -7,9 +7,11 @@ import type {
 } from "@linger/service-kit/channel-bridge";
 import { sha256Hex } from "@linger/service-kit/node";
 
+import { extractDiscordBotIdFromToken } from "./providers/discord/protocol.js";
 import { extractTelegramBotIdFromToken } from "./providers/telegram/protocol.js";
 import {
   attachPendingApprovalReactionMeta,
+  isValidPayloadDigest,
   parsePendingApprovalReactionMeta,
 } from "./reaction-approval-lingerx.js";
 import type { InternalIMChannelBinding } from "./teamhub-client.js";
@@ -57,12 +59,15 @@ export function resolveBindingBotKey(
       ? binding.config.bot_id.trim()
       : "";
   if (cfgBotId) return `${binding.provider}:${cfgBotId}`;
-  if (binding.provider === "telegram") {
+  if (binding.provider === "telegram" || binding.provider === "discord") {
     const token =
       typeof binding.credentials.bot_token === "string"
         ? binding.credentials.bot_token.trim()
         : "";
-    const extracted = extractTelegramBotIdFromToken(token);
+    const extracted =
+      binding.provider === "telegram"
+        ? extractTelegramBotIdFromToken(token)
+        : extractDiscordBotIdFromToken(token);
     if (extracted) return `${binding.provider}:${extracted}`;
   }
   return undefined;
@@ -264,6 +269,18 @@ export function parsePendingCardState(
   return undefined;
 }
 
+export interface BoundReactionInboundIntent {
+  readonly kind: "reaction";
+  readonly sourceExternalId: string;
+  readonly cardId: string;
+  readonly decisionId: string;
+  readonly version: number;
+  readonly digest?: string;
+  readonly decision: "approve" | "deny";
+  readonly roomId?: string;
+  readonly roomEpoch?: number;
+}
+
 export type BoundInboundIntent =
   | {
       readonly kind: "card";
@@ -272,6 +289,7 @@ export type BoundInboundIntent =
       readonly cardKind: "approval" | "question";
       readonly stepIndex?: number;
     }
+  | BoundReactionInboundIntent
   | {
       readonly kind: "chat";
     };
@@ -324,6 +342,58 @@ export function parseInboundIntents(
           version,
           cardKind,
           ...(stepIndex !== undefined ? { stepIndex } : {}),
+        });
+      }
+    } else if (rawIntent.kind === "reaction") {
+      const sourceExternalId =
+        typeof rawIntent.sourceExternalId === "string" &&
+        rawIntent.sourceExternalId.trim()
+          ? rawIntent.sourceExternalId.trim()
+          : externalId;
+      const decisionId =
+        typeof rawIntent.decisionId === "string" && rawIntent.decisionId.trim()
+          ? rawIntent.decisionId.trim()
+          : typeof rawIntent.cardId === "string"
+            ? rawIntent.cardId.trim()
+            : "";
+      const cardId =
+        typeof rawIntent.cardId === "string" && rawIntent.cardId.trim()
+          ? rawIntent.cardId.trim()
+          : decisionId;
+      const version =
+        typeof rawIntent.version === "number" &&
+        Number.isInteger(rawIntent.version) &&
+        rawIntent.version >= 1
+          ? rawIntent.version
+          : undefined;
+      const decision =
+        rawIntent.decision === "approve" || rawIntent.decision === "deny"
+          ? rawIntent.decision
+          : undefined;
+      const digest = isValidPayloadDigest(rawIntent.digest)
+        ? rawIntent.digest
+        : undefined;
+      const roomId =
+        typeof rawIntent.roomId === "string" && rawIntent.roomId.trim()
+          ? rawIntent.roomId.trim()
+          : undefined;
+      const roomEpoch =
+        typeof rawIntent.roomEpoch === "number" &&
+        Number.isSafeInteger(rawIntent.roomEpoch) &&
+        rawIntent.roomEpoch >= 0
+          ? rawIntent.roomEpoch
+          : undefined;
+      if (decisionId && cardId && version !== undefined && decision) {
+        map.set(externalId, {
+          kind: "reaction",
+          sourceExternalId,
+          cardId,
+          decisionId,
+          version,
+          ...(digest ? { digest } : {}),
+          decision,
+          ...(roomId ? { roomId } : {}),
+          ...(roomEpoch !== undefined ? { roomEpoch } : {}),
         });
       }
     }
@@ -575,6 +645,14 @@ export interface PendingQuestionDeliveryProgress {
   readonly questionIndex: number;
   readonly sourceExternalId: string;
   readonly sentChunks: number;
+  /**
+   * Non-negative chunk index (`0..totalChunks-1`) when a physical chunk or
+   * final card POST is currently in flight. Cleared (`undefined`) at clean
+   * between-chunk checkpoints (`resumePending: true`) so cold restarts resume
+   * deterministically when `inFlightChunk === undefined` and fail closed as
+   * `uncertainRestart` ONLY when a crash happened while a chunk was in flight.
+   */
+  readonly inFlightChunk?: number;
   readonly cardSent: boolean;
   readonly roomId?: string;
   readonly roomSeq?: number;
@@ -582,6 +660,38 @@ export interface PendingQuestionDeliveryProgress {
   readonly sentMessageId?: string | number;
   readonly sendPatch?: Record<string, unknown>;
   readonly sentAtMs?: number;
+  /**
+   * Authoritative next question step state (including the prior step's answer
+   * and handled external IDs) pre-written into the WAL so crash/write-failure
+   * recovery commits the exact step even when the triggering event is never
+   * replayed (e.g. Discord Gateway interactions).
+   */
+  readonly nextState?: PendingQuestionCardState;
+  /**
+   * Exact formatted prompt text for `stepIndex`, persisted in the WAL so
+   * background/restart resume of a partially-sent multi-chunk question splits
+   * identically and sends ONLY remaining unsent chunks.
+   */
+  readonly nextPrompt?: string;
+  /**
+   * Durable marker set when a prefix chunk (`sentChunks > 0`) was already sent
+   * and the next chunk/card failed with a confirmed-not-sent outcome (e.g. HTTP
+   * 429 or pre-send active check 503), authorizing automatic background/restart
+   * resume of ONLY the unsent suffix without duplicating sent chunks.
+   */
+  readonly resumePending?: boolean;
+  /**
+   * Durable marker set when a provider 2xx response lacked a message ID during
+   * next-question delivery so subsequent retries or restarts never re-POST Q2.
+   */
+  readonly ambiguousDelivery?: boolean;
+  readonly ambiguousErrorCode?: string;
+  /**
+   * In-memory only (never persisted): true when the previous send attempt for
+   * this `dispatching_question` WAL was authoritatively confirmed not sent
+   * (e.g. HTTP 429) and DB cleanup failed transiently.
+   */
+  readonly confirmedNotSent?: boolean;
   /**
    * In-memory only (never persisted): true when a `dispatching_question`
    * marker was hydrated on cold start/restart, meaning a prior process may
@@ -601,6 +711,9 @@ export function serializePendingQuestionDeliveryProgress(
     questionIndex: progress.questionIndex,
     sourceExternalId: progress.sourceExternalId,
     sentChunks: progress.sentChunks,
+    ...(progress.inFlightChunk !== undefined
+      ? { inFlightChunk: progress.inFlightChunk }
+      : {}),
     cardSent: progress.cardSent,
     ...(progress.roomId ? { roomId: progress.roomId } : {}),
     ...(progress.roomSeq !== undefined ? { roomSeq: progress.roomSeq } : {}),
@@ -610,6 +723,13 @@ export function serializePendingQuestionDeliveryProgress(
       : {}),
     ...(progress.sendPatch ? { sendPatch: progress.sendPatch } : {}),
     ...(progress.sentAtMs !== undefined ? { sentAtMs: progress.sentAtMs } : {}),
+    ...(progress.nextState ? { nextState: progress.nextState } : {}),
+    ...(progress.nextPrompt ? { nextPrompt: progress.nextPrompt } : {}),
+    ...(progress.resumePending ? { resumePending: true } : {}),
+    ...(progress.ambiguousDelivery ? { ambiguousDelivery: true } : {}),
+    ...(progress.ambiguousErrorCode
+      ? { ambiguousErrorCode: progress.ambiguousErrorCode }
+      : {}),
   };
 }
 
@@ -629,6 +749,12 @@ export function parsePendingQuestionDeliveryProgress(
   const sourceExternalId =
     typeof raw.sourceExternalId === "string" ? raw.sourceExternalId.trim() : "";
   const sentChunks = typeof raw.sentChunks === "number" ? raw.sentChunks : -1;
+  const inFlightChunk =
+    typeof raw.inFlightChunk === "number" &&
+    Number.isInteger(raw.inFlightChunk) &&
+    raw.inFlightChunk >= 0
+      ? raw.inFlightChunk
+      : undefined;
   const cardSent = raw.cardSent === true;
   const roomId =
     typeof raw.roomId === "string" && raw.roomId.trim()
@@ -666,6 +792,27 @@ export function parsePendingQuestionDeliveryProgress(
     raw.sentAtMs > 0
       ? raw.sentAtMs
       : undefined;
+  const parsedNextCard = isRecord(raw.nextState)
+    ? parsePendingCardState(raw.nextState)
+    : undefined;
+  const nextState =
+    parsedNextCard &&
+    parsedNextCard.kind === "question" &&
+    parsedNextCard.decisionId === decisionId &&
+    parsedNextCard.version === version &&
+    parsedNextCard.currentIndex === stepIndex
+      ? parsedNextCard
+      : undefined;
+  const nextPrompt =
+    typeof raw.nextPrompt === "string" && raw.nextPrompt.length > 0
+      ? raw.nextPrompt
+      : undefined;
+  const resumePending = raw.resumePending === true;
+  const ambiguousDelivery = raw.ambiguousDelivery === true;
+  const ambiguousErrorCode =
+    typeof raw.ambiguousErrorCode === "string" && raw.ambiguousErrorCode.trim()
+      ? raw.ambiguousErrorCode.trim()
+      : undefined;
   if (
     !decisionId ||
     !sourceExternalId ||
@@ -686,6 +833,9 @@ export function parsePendingQuestionDeliveryProgress(
     questionIndex: stepIndex,
     sourceExternalId,
     sentChunks,
+    ...(inFlightChunk !== undefined && phase !== "sent_question" && !cardSent
+      ? { inFlightChunk }
+      : {}),
     cardSent: phase === "sent_question" ? true : cardSent,
     ...(roomId ? { roomId } : {}),
     ...(roomSeq !== undefined ? { roomSeq } : {}),
@@ -693,5 +843,10 @@ export function parsePendingQuestionDeliveryProgress(
     ...(sentMessageId !== undefined ? { sentMessageId } : {}),
     ...(sendPatch ? { sendPatch } : {}),
     ...(sentAtMs !== undefined ? { sentAtMs } : {}),
+    ...(nextState ? { nextState } : {}),
+    ...(nextPrompt ? { nextPrompt } : {}),
+    ...(resumePending ? { resumePending: true } : {}),
+    ...(ambiguousDelivery ? { ambiguousDelivery: true } : {}),
+    ...(ambiguousErrorCode ? { ambiguousErrorCode } : {}),
   };
 }

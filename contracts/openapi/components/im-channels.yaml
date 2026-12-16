@@ -5,6 +5,7 @@ components:
       enum:
         - wechat
         - telegram
+        - discord
       description: Network IM channel provider identifier.
     IMChannelRuntimeStatus:
       type: string
@@ -285,6 +286,38 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         clear_cooldown:
           type: boolean
+        conditional_runtime_clear:
+          type: boolean
+          description: When true, runtime_status, clear_error_code, and clear_cooldown updates apply only if the persisted runtime/error/cooldown snapshot matches the supplied expected_* fields, while non-runtime fields in the same report still commit atomically.
+        expected_runtime_status:
+          $ref: "#/components/schemas/IMChannelRuntimeStatus"
+          description: Expected currently persisted runtime_status when conditional_runtime_clear is true.
+        expected_runtime_error_code:
+          type: string
+          description: Expected currently persisted runtime_error_code (empty string when none) when conditional_runtime_clear is true.
+        expected_cooldown_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: Expected currently persisted cooldown_until timestamp when conditional_runtime_clear is true.
+        expected_cooldown_absent:
+          type: boolean
+          description: When true with conditional_runtime_clear, requires persisted cooldown_until to be NULL (and runtime_status != cooldown unless expected_runtime_status is explicitly supplied).
+        monotonic_cooldown_restore:
+          type: boolean
+          description: When true, applies runtime_status/runtime_error_code/cooldown_until only if persisted state is connected without error/cooldown or in cooldown with a strictly earlier (or absent) cooldown_until, preventing delayed re-assertions from shortening newer cooldowns or clobbering newer errors.
+        expected_question_wal_decision_id:
+          type: string
+          description: Expected decisionId inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409.
+        expected_question_wal_source_external_id:
+          type: string
+          description: Expected sourceExternalId inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409.
+        expected_question_wal_step_index:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Expected stepIndex inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409.
+        expected_outbound_intent_id:
+          type: string
+          description: Expected intentId inside currently persisted adapter_state.outbound_progress.inFlightIntent for atomic intent-identity CAS revocation; rejects cleared, replaced, or ambiguous outbound progress with 409.
         adapter_state_patch:
           type: object
           additionalProperties: true
@@ -314,6 +347,25 @@ components:
           type: boolean
         touch_outbound:
           type: boolean
+    InternalIMChannelStatusReportResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - runtime_cleared
+        - runtime_status
+      properties:
+        runtime_cleared:
+          type: boolean
+          description: True when conditional_runtime_clear matched the persisted runtime snapshot and cleared runtime_status/runtime_error_code/cooldown_until.
+        runtime_status:
+          $ref: "#/components/schemas/IMChannelRuntimeStatus"
+          description: Authoritative persisted runtime_status after applying the update.
+        runtime_error_code:
+          type: string
+          description: Authoritative persisted runtime_error_code after applying the update (omitted when absent).
+        cooldown_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: Authoritative persisted cooldown_until timestamp after applying the update (omitted when absent).
     InternalIMChannelInboundRequest:
       type: object
       additionalProperties: false

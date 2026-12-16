@@ -3992,7 +3992,7 @@ export interface components {
      * @description Network IM channel provider identifier.
      * @enum {string}
      */
-    IMChannelProvider: "wechat" | "telegram";
+    IMChannelProvider: "wechat" | "telegram" | "discord";
     InternalIMChannelPairingStartRequest: {
       provider: components["schemas"]["IMChannelProvider"];
     };

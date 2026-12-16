@@ -93,7 +93,7 @@ type Store interface {
 	DeleteIMChannelBindingAndRecordPendingRevoke(ctx context.Context, arg store.DeleteIMChannelBindingAndRecordPendingRevokeParams) (string, error)
 	ListIMChannelPendingRevokesForActor(ctx context.Context, arg store.ListIMChannelPendingRevokesForActorParams) ([]store.ImChannelPendingRevoke, error)
 	DeleteIMChannelPendingRevoke(ctx context.Context, bindingID string) error
-	UpdateIMChannelRuntimeState(ctx context.Context, arg store.UpdateIMChannelRuntimeStateParams) (int64, error)
+	UpdateIMChannelRuntimeState(ctx context.Context, arg store.UpdateIMChannelRuntimeStateParams) (store.UpdateIMChannelRuntimeStateRow, error)
 	ClearIMChannelPendingCardByDecision(ctx context.Context, arg store.ClearIMChannelPendingCardByDecisionParams) error
 	UpsertConfiguredIMChannelBinding(ctx context.Context, arg store.UpsertConfiguredIMChannelBindingParams) (store.ImChannelBinding, error)
 	IssueIMChannelPairingChallenge(ctx context.Context, arg store.IssueIMChannelPairingChallengeParams) (store.ImChannelBinding, error)
@@ -203,21 +203,40 @@ type InternalBinding struct {
 
 // StatusUpdate describes one runtime status/cursor update from Node Services.
 type StatusUpdate struct {
-	RuntimeStatus              *string
-	RuntimeErrorCode           *string
-	ClearErrorCode             bool
-	CooldownUntil              *time.Time
-	ClearCooldown              bool
-	AdapterStatePatch          map[string]any
-	OutboundRoomID             *string
-	ExpectedOutboundRoomID     *string
-	OutboundRoomSeq            *int64
-	ExpectedOutboundRoomEpoch  *int64
-	PendingCard                map[string]any
-	ClearPendingCard           bool
-	ClearPendingCardDecisionID *string
-	TouchInbound               bool
-	TouchOutbound              bool
+	RuntimeStatus                       *string
+	RuntimeErrorCode                    *string
+	ClearErrorCode                      bool
+	CooldownUntil                       *time.Time
+	ClearCooldown                       bool
+	ConditionalRuntimeClear             bool
+	MonotonicCooldownRestore            bool
+	ExpectedRuntimeStatus               *string
+	ExpectedRuntimeErrorCode            *string
+	ExpectedCooldownUntil               *time.Time
+	ExpectedCooldownAbsent              bool
+	ExpectedQuestionWalDecisionID       *string
+	ExpectedQuestionWalSourceExternalID *string
+	ExpectedQuestionWalStepIndex        *int64
+	ExpectedOutboundIntentID            *string
+	AdapterStatePatch                   map[string]any
+	OutboundRoomID                      *string
+	ExpectedOutboundRoomID              *string
+	OutboundRoomSeq                     *int64
+	ExpectedOutboundRoomEpoch           *int64
+	PendingCard                         map[string]any
+	ClearPendingCard                    bool
+	ClearPendingCardDecisionID          *string
+	TouchInbound                        bool
+	TouchOutbound                       bool
+}
+
+// StatusReportResult carries the authoritative post-update runtime snapshot
+// returned by ReportStatusWithResult.
+type StatusReportResult struct {
+	RuntimeCleared   bool
+	RuntimeStatus    string
+	RuntimeErrorCode string
+	CooldownUntil    *time.Time
 }
 
 // InboundInput carries one inbound IM message from Node Services.
@@ -697,14 +716,22 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 
 // ReportStatus updates runtime observability, adapter state, pending card, and outbound progress for one binding.
 func (s *Service) ReportStatus(ctx context.Context, bindingID string, update StatusUpdate) error {
+	_, err := s.ReportStatusWithResult(ctx, bindingID, update)
+	return err
+}
+
+// ReportStatusWithResult updates runtime observability, adapter state, pending card,
+// and outbound progress for one binding and returns the authoritative post-update
+// runtime snapshot together with whether a conditional_runtime_clear matched.
+func (s *Service) ReportStatusWithResult(ctx context.Context, bindingID string, update StatusUpdate) (StatusReportResult, error) {
 	if s.isBindingRevoked(bindingID) {
-		return ErrNotFound
+		return StatusReportResult{}, ErrNotFound
 	}
 	var patchBytes []byte
 	if sanitized := sanitizeAdapterStatePatch(update.AdapterStatePatch, false); len(sanitized) > 0 {
 		encoded, err := json.Marshal(sanitized)
 		if err != nil {
-			return ErrInvalid
+			return StatusReportResult{}, ErrInvalid
 		}
 		patchBytes = encoded
 	}
@@ -712,25 +739,80 @@ func (s *Service) ReportStatus(ctx context.Context, bindingID string, update Sta
 	if len(update.PendingCard) > 0 {
 		encoded, err := json.Marshal(update.PendingCard)
 		if err != nil {
-			return ErrInvalid
+			return StatusReportResult{}, ErrInvalid
 		}
 		pendingCardBytes = encoded
 	}
 	params := store.UpdateIMChannelRuntimeStateParams{
-		ID:                bindingID,
-		ClearCooldown:     update.ClearCooldown,
-		ClearPendingCard:  update.ClearPendingCard,
-		TouchInbound:      update.TouchInbound,
-		TouchOutbound:     update.TouchOutbound,
-		AdapterStatePatch: patchBytes,
-		PendingCardJson:   pendingCardBytes,
+		ID:                       bindingID,
+		ClearCooldown:            update.ClearCooldown,
+		ConditionalRuntimeClear:  update.ConditionalRuntimeClear,
+		MonotonicCooldownRestore: update.MonotonicCooldownRestore,
+		ExpectedCooldownAbsent:   update.ExpectedCooldownAbsent,
+		ClearPendingCard:         update.ClearPendingCard,
+		TouchInbound:             update.TouchInbound,
+		TouchOutbound:            update.TouchOutbound,
+		AdapterStatePatch:        patchBytes,
+		PendingCardJson:          pendingCardBytes,
+	}
+	if update.ConditionalRuntimeClear && update.MonotonicCooldownRestore {
+		return StatusReportResult{}, ErrInvalid
+	}
+	if update.ExpectedCooldownAbsent && update.ExpectedCooldownUntil != nil {
+		return StatusReportResult{}, ErrInvalid
+	}
+	if update.ConditionalRuntimeClear &&
+		update.ExpectedRuntimeStatus == nil &&
+		update.ExpectedRuntimeErrorCode == nil &&
+		update.ExpectedCooldownUntil == nil &&
+		!update.ExpectedCooldownAbsent {
+		return StatusReportResult{}, ErrInvalid
+	}
+	if update.ExpectedRuntimeStatus != nil {
+		if !isValidRuntimeStatus(*update.ExpectedRuntimeStatus) {
+			return StatusReportResult{}, ErrInvalid
+		}
+		params.ExpectedRuntimeStatus = pgtype.Text{String: *update.ExpectedRuntimeStatus, Valid: true}
+	}
+	if update.ExpectedRuntimeErrorCode != nil {
+		params.ExpectedRuntimeErrorCode = pgtype.Text{String: strings.TrimSpace(*update.ExpectedRuntimeErrorCode), Valid: true}
+	}
+	if update.ExpectedCooldownUntil != nil {
+		params.ExpectedCooldownUntil = pgtype.Timestamptz{Time: update.ExpectedCooldownUntil.UTC().Truncate(time.Microsecond), Valid: true}
+	}
+	if update.ExpectedQuestionWalDecisionID != nil {
+		trimmed := strings.TrimSpace(*update.ExpectedQuestionWalDecisionID)
+		if trimmed == "" {
+			return StatusReportResult{}, ErrInvalid
+		}
+		params.ExpectedQuestionWalDecisionID = pgtype.Text{String: trimmed, Valid: true}
+	}
+	if update.ExpectedQuestionWalSourceExternalID != nil {
+		trimmed := strings.TrimSpace(*update.ExpectedQuestionWalSourceExternalID)
+		if trimmed == "" {
+			return StatusReportResult{}, ErrInvalid
+		}
+		params.ExpectedQuestionWalSourceExternalID = pgtype.Text{String: trimmed, Valid: true}
+	}
+	if update.ExpectedQuestionWalStepIndex != nil {
+		if *update.ExpectedQuestionWalStepIndex < 0 {
+			return StatusReportResult{}, ErrInvalid
+		}
+		params.ExpectedQuestionWalStepIndex = pgtype.Int8{Int64: *update.ExpectedQuestionWalStepIndex, Valid: true}
+	}
+	if update.ExpectedOutboundIntentID != nil {
+		trimmed := strings.TrimSpace(*update.ExpectedOutboundIntentID)
+		if trimmed == "" {
+			return StatusReportResult{}, ErrInvalid
+		}
+		params.ExpectedOutboundIntentID = pgtype.Text{String: trimmed, Valid: true}
 	}
 	if update.ClearPendingCardDecisionID != nil && strings.TrimSpace(*update.ClearPendingCardDecisionID) != "" {
 		params.ClearPendingCardDecisionID = pgtype.Text{String: strings.TrimSpace(*update.ClearPendingCardDecisionID), Valid: true}
 	}
 	if update.RuntimeStatus != nil {
 		if !isValidRuntimeStatus(*update.RuntimeStatus) {
-			return ErrInvalid
+			return StatusReportResult{}, ErrInvalid
 		}
 		params.RuntimeStatus = pgtype.Text{String: *update.RuntimeStatus, Valid: true}
 	}
@@ -741,12 +823,12 @@ func (s *Service) ReportStatus(ctx context.Context, bindingID string, update Sta
 		params.RuntimeErrorCode = pgtype.Text{String: *update.RuntimeErrorCode, Valid: true}
 	}
 	if update.CooldownUntil != nil {
-		params.CooldownUntil = pgtype.Timestamptz{Time: update.CooldownUntil.UTC(), Valid: true}
+		params.CooldownUntil = pgtype.Timestamptz{Time: update.CooldownUntil.UTC().Truncate(time.Microsecond), Valid: true}
 	}
 	if update.OutboundRoomID != nil {
 		trimmed := strings.TrimSpace(*update.OutboundRoomID)
 		if trimmed == "" {
-			return ErrInvalid
+			return StatusReportResult{}, ErrInvalid
 		}
 		params.OutboundRoomID = pgtype.Text{String: trimmed, Valid: true}
 	}
@@ -755,34 +837,39 @@ func (s *Service) ReportStatus(ctx context.Context, bindingID string, update Sta
 	}
 	if update.OutboundRoomSeq != nil {
 		if *update.OutboundRoomSeq < 0 {
-			return ErrInvalid
+			return StatusReportResult{}, ErrInvalid
 		}
 		params.OutboundRoomSeq = pgtype.Int8{Int64: *update.OutboundRoomSeq, Valid: true}
 	}
 	if update.ExpectedOutboundRoomEpoch != nil {
 		if *update.ExpectedOutboundRoomEpoch < 0 {
-			return ErrInvalid
+			return StatusReportResult{}, ErrInvalid
 		}
 		params.ExpectedOutboundRoomEpoch = pgtype.Int8{Int64: *update.ExpectedOutboundRoomEpoch, Valid: true}
 	}
-	affected, err := s.store.UpdateIMChannelRuntimeState(ctx, params)
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
+	row, err := s.store.UpdateIMChannelRuntimeState(ctx, params)
+	if errors.Is(err, pgx.ErrNoRows) {
 		current, getErr := s.store.GetIMChannelBindingByID(ctx, bindingID)
 		if errors.Is(getErr, pgx.ErrNoRows) || (getErr == nil && !current.Enabled) {
-			return ErrNotFound
+			return StatusReportResult{}, ErrNotFound
 		}
 		if getErr != nil {
-			return getErr
+			return StatusReportResult{}, getErr
 		}
-		return ErrStaleCardState
+		return StatusReportResult{}, ErrStaleCardState
+	}
+	if err != nil {
+		return StatusReportResult{}, err
 	}
 	if params.OutboundRoomID.Valid {
 		s.watchRoom(params.OutboundRoomID.String)
 	}
-	return nil
+	return StatusReportResult{
+		RuntimeCleared:   row.RuntimeCleared,
+		RuntimeStatus:    row.RuntimeStatus,
+		RuntimeErrorCode: row.RuntimeErrorCode.String,
+		CooldownUntil:    nullableTime(row.CooldownUntil),
+	}, nil
 }
 
 func isValidRuntimeStatus(status string) bool {

@@ -231,16 +231,26 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 		return
 	}
 	update := imchannel.StatusUpdate{
-		CooldownUntil:              request.CooldownUntil,
-		OutboundRoomID:             request.OutboundRoomId,
-		ExpectedOutboundRoomID:     request.ExpectedOutboundRoomId,
-		OutboundRoomSeq:            request.OutboundRoomSeq,
-		ExpectedOutboundRoomEpoch:  request.ExpectedOutboundRoomEpoch,
-		ClearPendingCardDecisionID: request.ClearPendingCardDecisionId,
+		CooldownUntil:                       request.CooldownUntil,
+		ExpectedRuntimeErrorCode:            request.ExpectedRuntimeErrorCode,
+		ExpectedCooldownUntil:               request.ExpectedCooldownUntil,
+		ExpectedQuestionWalDecisionID:       request.ExpectedQuestionWalDecisionId,
+		ExpectedQuestionWalSourceExternalID: request.ExpectedQuestionWalSourceExternalId,
+		ExpectedQuestionWalStepIndex:        request.ExpectedQuestionWalStepIndex,
+		ExpectedOutboundIntentID:            request.ExpectedOutboundIntentId,
+		OutboundRoomID:                      request.OutboundRoomId,
+		ExpectedOutboundRoomID:              request.ExpectedOutboundRoomId,
+		OutboundRoomSeq:                     request.OutboundRoomSeq,
+		ExpectedOutboundRoomEpoch:           request.ExpectedOutboundRoomEpoch,
+		ClearPendingCardDecisionID:          request.ClearPendingCardDecisionId,
 	}
 	if request.RuntimeStatus != nil {
 		v := string(*request.RuntimeStatus)
 		update.RuntimeStatus = &v
+	}
+	if request.ExpectedRuntimeStatus != nil {
+		v := string(*request.ExpectedRuntimeStatus)
+		update.ExpectedRuntimeStatus = &v
 	}
 	if request.RuntimeErrorCode != nil {
 		v := *request.RuntimeErrorCode
@@ -251,6 +261,15 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 	}
 	if request.ClearCooldown != nil {
 		update.ClearCooldown = *request.ClearCooldown
+	}
+	if request.ConditionalRuntimeClear != nil {
+		update.ConditionalRuntimeClear = *request.ConditionalRuntimeClear
+	}
+	if request.MonotonicCooldownRestore != nil {
+		update.MonotonicCooldownRestore = *request.MonotonicCooldownRestore
+	}
+	if request.ExpectedCooldownAbsent != nil {
+		update.ExpectedCooldownAbsent = *request.ExpectedCooldownAbsent
 	}
 	if request.AdapterStatePatch != nil {
 		update.AdapterStatePatch = *request.AdapterStatePatch
@@ -267,10 +286,20 @@ func (a *App) reportInternalIMChannelStatus(c *gin.Context) {
 	if request.TouchOutbound != nil {
 		update.TouchOutbound = *request.TouchOutbound
 	}
-	if a.writeIMChannelError(c, "report IM channel status", a.imChannels.ReportStatus(c.Request.Context(), c.Param("bindingId"), update)) {
+	result, err := a.imChannels.ReportStatusWithResult(c.Request.Context(), c.Param("bindingId"), update)
+	if a.writeIMChannelError(c, "report IM channel status", err) {
 		return
 	}
-	c.Status(http.StatusNoContent)
+	resp := teamhubinternal.InternalIMChannelStatusReportResponse{
+		RuntimeCleared: result.RuntimeCleared,
+		RuntimeStatus:  teamhubinternal.IMChannelRuntimeStatus(result.RuntimeStatus),
+		CooldownUntil:  result.CooldownUntil,
+	}
+	if result.RuntimeErrorCode != "" {
+		code := result.RuntimeErrorCode
+		resp.RuntimeErrorCode = &code
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (a *App) ingestInternalIMChannelInbound(c *gin.Context) {

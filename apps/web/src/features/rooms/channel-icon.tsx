@@ -8,7 +8,7 @@ interface ChannelBrandIconProps {
   className?: string;
 }
 
-/** Crisp brand badge icon for external IM channels (WeChat, iMessage, Telegram). */
+/** Crisp brand badge icon for external IM channels (WeChat, iMessage, Telegram, Discord). */
 export function ChannelBrandIcon({
   channel,
   size = 16,
@@ -72,6 +72,24 @@ export function ChannelBrandIcon({
         <rect fill="#2AABEE" height="24" rx="6" width="24" />
         <path
           d="M17.8 6.8c.24-.1.5.1.44.36l-1.92 9.45c-.06.3-.38.47-.66.34l-3.04-1.46-1.56 1.54c-.22.22-.6.08-.64-.23l-.28-2.46 5.42-4.88c.12-.11-.02-.29-.16-.2L8.7 13.4l-2.66-.86c-.3-.1-.31-.52-.02-.64L17.8 6.8z"
+          fill="#FFFFFF"
+        />
+      </svg>
+    );
+  }
+
+  if (channel === "discord") {
+    return (
+      <svg
+        aria-hidden="true"
+        className={`shrink-0 ${className}`}
+        height={size}
+        viewBox="0 0 24 24"
+        width={size}
+      >
+        <rect fill="#5865F2" height="24" rx="6" width="24" />
+        <path
+          d="M16.95 8.1a12.5 12.5 0 0 0-3.08-.96c-.13.24-.29.56-.39.81a11.5 11.5 0 0 0-2.96 0c-.1-.25-.26-.57-.4-.81a12.5 12.5 0 0 0-3.08.96C5.1 11.02 4.57 13.86 4.84 16.66a12.6 12.6 0 0 0 3.77 1.91c.3-.41.58-.86.81-1.33a8.2 8.2 0 0 1-1.27-.61c.11-.08.21-.16.31-.25 2.45 1.14 5.12 1.14 7.54 0 .1.09.2.17.31.25-.41.24-.83.45-1.28.61.23.47.5.92.81 1.33a12.5 12.5 0 0 0 3.77-1.91c.32-3.25-.55-6.06-2.66-8.56zM9.68 14.95c-.74 0-1.35-.68-1.35-1.52 0-.83.6-1.52 1.35-1.52.76 0 1.36.69 1.35 1.52 0 .84-.6 1.52-1.35 1.52zm4.64 0c-.74 0-1.35-.68-1.35-1.52 0-.83.6-1.52 1.35-1.52.76 0 1.36.69 1.35 1.52 0 .84-.59 1.52-1.35 1.52z"
           fill="#FFFFFF"
         />
       </svg>

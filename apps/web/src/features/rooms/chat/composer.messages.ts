@@ -211,6 +211,7 @@ export const composerMessages = defineMessages("composer", {
   channelIMessage: "iMessage",
   channelWeChat: "WeChat",
   channelTelegram: "Telegram",
+  channelDiscord: "Discord",
 
   // Context occupancy ring & breakdown popover in the composer.
   contextGaugeAriaExact:

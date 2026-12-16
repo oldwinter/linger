@@ -355,17 +355,101 @@ ORDER BY created_at ASC, binding_id ASC;
 DELETE FROM im_channel_pending_revokes
 WHERE binding_id = sqlc.arg(binding_id)::text;
 
--- name: UpdateIMChannelRuntimeState :execrows
+-- name: UpdateIMChannelRuntimeState :one
+WITH target AS (
+    SELECT
+        id AS binding_id,
+        (
+            (
+                (sqlc.narg(expected_runtime_status)::text IS NOT NULL
+                    AND runtime_status = sqlc.narg(expected_runtime_status)::text)
+                OR (sqlc.narg(expected_runtime_status)::text IS NULL
+                    AND runtime_status NOT IN ('cooldown', 'error', 'auth_expired', 'conflict'))
+            )
+            AND COALESCE(runtime_error_code, '') = COALESCE(sqlc.narg(expected_runtime_error_code)::text, '')
+            AND (
+                (NOT sqlc.arg(expected_cooldown_absent)::boolean
+                    AND sqlc.narg(expected_cooldown_until)::timestamptz IS NULL)
+                OR (sqlc.arg(expected_cooldown_absent)::boolean
+                    AND cooldown_until IS NULL
+                    AND (sqlc.narg(expected_runtime_status)::text IS NOT NULL OR runtime_status <> 'cooldown'))
+                OR (sqlc.narg(expected_cooldown_until)::timestamptz IS NOT NULL
+                    AND cooldown_until IS NOT NULL
+                    AND cooldown_until = sqlc.narg(expected_cooldown_until)::timestamptz)
+            )
+        ) AS runtime_clear_matched,
+        (
+            (runtime_status = 'connected'
+                AND cooldown_until IS NULL
+                AND COALESCE(runtime_error_code, '') = '')
+            OR (
+                runtime_status = 'cooldown'
+                AND (
+                    cooldown_until IS NULL
+                    OR (sqlc.narg(cooldown_until)::timestamptz IS NOT NULL
+                        AND sqlc.narg(cooldown_until)::timestamptz > cooldown_until)
+                )
+            )
+        ) AS monotonic_cooldown_allowed,
+        (
+            NOT (
+                NOT sqlc.arg(conditional_runtime_clear)::boolean
+                AND sqlc.narg(runtime_status)::text = 'error'
+                AND sqlc.narg(runtime_error_code)::text IN (
+                    'DISCORD_NETWORK_ERROR',
+                    'TELEGRAM_NETWORK_ERROR',
+                    'WECHAT_NETWORK_ERROR',
+                    'WECHAT_API_ERROR'
+                )
+                AND cooldown_until IS NOT NULL
+                AND cooldown_until > now()
+            )
+        ) AS transient_error_allowed
+    FROM im_channel_bindings
+    WHERE id = sqlc.arg(id)::text
+      AND enabled = true
+    FOR UPDATE
+),
+updated AS (
 UPDATE im_channel_bindings
-SET runtime_status = COALESCE(sqlc.narg(runtime_status)::text, runtime_status),
+SET runtime_status = CASE
+        WHEN sqlc.narg(runtime_status)::text IS NOT NULL
+         AND (NOT sqlc.arg(conditional_runtime_clear)::boolean OR target.runtime_clear_matched)
+         AND (NOT sqlc.arg(monotonic_cooldown_restore)::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
+        THEN sqlc.narg(runtime_status)::text
+        ELSE im_channel_bindings.runtime_status
+    END,
     runtime_error_code = CASE
-        WHEN sqlc.arg(set_runtime_error_code)::boolean THEN sqlc.narg(runtime_error_code)::text
-        ELSE runtime_error_code
+        WHEN sqlc.arg(set_runtime_error_code)::boolean
+         AND (NOT sqlc.arg(conditional_runtime_clear)::boolean OR target.runtime_clear_matched)
+         AND (NOT sqlc.arg(monotonic_cooldown_restore)::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
+        THEN sqlc.narg(runtime_error_code)::text
+        ELSE im_channel_bindings.runtime_error_code
     END,
     cooldown_until = CASE
-        WHEN sqlc.arg(clear_cooldown)::boolean THEN NULL
-        WHEN sqlc.narg(cooldown_until)::timestamptz IS NOT NULL THEN sqlc.narg(cooldown_until)::timestamptz
-        ELSE cooldown_until
+        WHEN (NOT sqlc.arg(conditional_runtime_clear)::boolean OR target.runtime_clear_matched)
+         AND (NOT sqlc.arg(monotonic_cooldown_restore)::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
+        THEN CASE
+            WHEN sqlc.arg(clear_cooldown)::boolean THEN NULL
+            WHEN sqlc.narg(cooldown_until)::timestamptz IS NOT NULL THEN
+                CASE
+                    WHEN im_channel_bindings.cooldown_until IS NOT NULL
+                     AND im_channel_bindings.runtime_status = 'cooldown'
+                     AND sqlc.narg(runtime_status)::text = 'cooldown'
+                    THEN GREATEST(im_channel_bindings.cooldown_until, sqlc.narg(cooldown_until)::timestamptz)
+                    ELSE sqlc.narg(cooldown_until)::timestamptz
+                END
+            WHEN sqlc.narg(runtime_status)::text IS NOT NULL
+             AND sqlc.narg(runtime_status)::text <> 'cooldown'
+             AND im_channel_bindings.cooldown_until IS NOT NULL
+             AND im_channel_bindings.cooldown_until <= now()
+            THEN NULL
+            ELSE im_channel_bindings.cooldown_until
+        END
+        ELSE im_channel_bindings.cooldown_until
     END,
     adapter_state_json = CASE
         WHEN outbound_room_id IS NOT NULL
@@ -597,7 +681,13 @@ SET runtime_status = COALESCE(sqlc.narg(runtime_status)::text, runtime_status),
          AND sqlc.narg(outbound_room_id)::text IS NOT NULL
          AND outbound_room_id <> sqlc.narg(outbound_room_id)::text
         THEN CASE
-            WHEN sqlc.arg(clear_pending_card)::boolean THEN NULL
+            WHEN sqlc.arg(clear_pending_card)::boolean THEN
+                CASE
+                    WHEN sqlc.narg(clear_pending_card_decision_id)::text IS NULL
+                      OR pending_card_json->>'decisionId' = sqlc.narg(clear_pending_card_decision_id)::text
+                    THEN NULL
+                    ELSE pending_card_json
+                END
             ELSE sqlc.narg(pending_card_json)::jsonb
         END
         WHEN sqlc.arg(clear_pending_card)::boolean THEN
@@ -619,8 +709,52 @@ SET runtime_status = COALESCE(sqlc.narg(runtime_status)::text, runtime_status),
         ELSE last_outbound_at
     END,
     updated_at = now()
-WHERE id = sqlc.arg(id)::text
-  AND enabled = true
+FROM target
+WHERE im_channel_bindings.id = target.binding_id
+  AND im_channel_bindings.enabled = true
+  -- Explicit pending_question_delivery WAL-identity CAS: whenever supplied,
+  -- DB MUST currently hold a non-null pending_question_delivery object whose
+  -- decisionId, sourceExternalId, and (if supplied) stepIndex match exactly.
+  -- Rejects empty/cleared WALs and WALs replaced by a newer card B.
+  AND (
+      (sqlc.narg(expected_question_wal_decision_id)::text IS NULL
+       AND sqlc.narg(expected_question_wal_source_external_id)::text IS NULL
+       AND sqlc.narg(expected_question_wal_step_index)::bigint IS NULL)
+      OR (
+          jsonb_typeof(im_channel_bindings.adapter_state_json->'pending_question_delivery') = 'object'
+          AND (sqlc.narg(expected_question_wal_decision_id)::text IS NULL
+              OR btrim(COALESCE(im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'decisionId', ''))
+                 = btrim(sqlc.narg(expected_question_wal_decision_id)::text))
+          AND (sqlc.narg(expected_question_wal_source_external_id)::text IS NULL
+              OR btrim(COALESCE(im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'sourceExternalId', ''))
+                 = btrim(sqlc.narg(expected_question_wal_source_external_id)::text))
+          AND (sqlc.narg(expected_question_wal_step_index)::bigint IS NULL
+              OR (
+                  COALESCE(
+                      im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'stepIndex',
+                      im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'questionIndex',
+                      ''
+                  ) ~ '^[0-9]+$'
+                  AND COALESCE(
+                      im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'stepIndex',
+                      im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'questionIndex'
+                  )::bigint = sqlc.narg(expected_question_wal_step_index)::bigint
+              ))
+      )
+  )
+  -- Explicit outbound_progress.inFlightIntent identity CAS: whenever supplied,
+  -- DB MUST currently hold an outbound_progress object with an inFlightIntent
+  -- whose intentId matches exactly and NO ambiguousDelivery marker.
+  AND (
+      sqlc.narg(expected_outbound_intent_id)::text IS NULL
+      OR (
+          jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress') = 'object'
+          AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent') = 'object'
+          AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') IS DISTINCT FROM 'object'
+          AND btrim(COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent'->>'intentId', ''))
+              = btrim(sqlc.narg(expected_outbound_intent_id)::text)
+      )
+  )
   -- Explicit expected_outbound_room_id CAS: whenever supplied, MUST match current persisted room.
   AND (
       sqlc.narg(expected_outbound_room_id)::text IS NULL
@@ -659,6 +793,9 @@ WHERE id = sqlc.arg(id)::text
           AND btrim(outbound_room_id) = btrim(sqlc.narg(expected_outbound_room_id)::text)
           AND sqlc.narg(expected_outbound_room_epoch)::bigint IS NOT NULL
           AND outbound_room_epoch = sqlc.narg(expected_outbound_room_epoch)::bigint
+          -- Decision-scoped card clears (clear_pending_card_decision_id) MUST NEVER
+          -- initiate a cross-room switch or wipe another room's active card.
+          AND sqlc.narg(clear_pending_card_decision_id)::text IS NULL
           AND (
               sqlc.arg(clear_pending_card)::boolean
               OR sqlc.narg(pending_card_json)::jsonb IS NULL
@@ -875,7 +1012,19 @@ WHERE id = sqlc.arg(id)::text
               )
           )
       )
-  );
+  )
+RETURNING
+    im_channel_bindings.runtime_status,
+    im_channel_bindings.runtime_error_code,
+    im_channel_bindings.cooldown_until,
+    (sqlc.arg(conditional_runtime_clear)::boolean AND target.runtime_clear_matched)::boolean AS runtime_cleared
+)
+SELECT
+    runtime_status,
+    runtime_error_code,
+    cooldown_until,
+    runtime_cleared
+FROM updated;
 
 -- name: ClearIMChannelPendingCardByDecision :exec
 UPDATE im_channel_bindings

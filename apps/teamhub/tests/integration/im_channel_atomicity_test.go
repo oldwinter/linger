@@ -403,6 +403,353 @@ func TestIMChannelPostgresPendingRevokeAndRuntimeStateCAS(t *testing.T) {
 		t.Fatalf("PG initial room assign with dual-field CAS failed: %v", err)
 	}
 
+	// 3b. Codex Round 4 (Real PG SQL): WAL-identity CAS, monotonic cooldown restore/GREATEST,
+	// expired cooldown normalization on non-cooldown status, and runtime_cleared result.
+	{
+		walDecisionA := "dec_pg_r4_wal_A"
+		walSourceA := "ext_pg_r4_A"
+		walStep1 := int64(1)
+		cardB := map[string]any{
+			"kind":       "approval",
+			"decisionId": "dec_pg_r4_card_B",
+			"version":    1,
+			"title":      "Card B",
+		}
+		// Seed WAL A on pgCrossID.
+		if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+			AdapterStatePatch: map[string]any{
+				"pending_question_delivery": map[string]any{
+					"phase":            "dispatching_question",
+					"decisionId":       walDecisionA,
+					"sourceExternalId": walSourceA,
+					"stepIndex":        1,
+					"sentChunks":       1,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG seed WAL A: %v", err)
+		}
+		// Matching WAL-identity CAS succeeds.
+		if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+			ExpectedQuestionWalDecisionID:       &walDecisionA,
+			ExpectedQuestionWalSourceExternalID: &walSourceA,
+			ExpectedQuestionWalStepIndex:        &walStep1,
+			AdapterStatePatch: map[string]any{
+				"pending_question_delivery": map[string]any{
+					"phase":            "dispatching_question",
+					"decisionId":       walDecisionA,
+					"sourceExternalId": walSourceA,
+					"stepIndex":        1,
+					"sentChunks":       1,
+					"inFlightChunk":    1,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG matching WAL-identity CAS failed: %v", err)
+		}
+		// Card B clears WAL A and installs Card B.
+		if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+			PendingCard: cardB,
+			AdapterStatePatch: map[string]any{
+				"pending_question_delivery": nil,
+			},
+		}); err != nil {
+			t.Fatalf("PG Card B install failed: %v", err)
+		}
+		// Late Card A commit with WAL-identity CAS MUST fail with ErrStaleCardState and preserve Card B.
+		if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+			ExpectedQuestionWalDecisionID:       &walDecisionA,
+			ExpectedQuestionWalSourceExternalID: &walSourceA,
+			ExpectedQuestionWalStepIndex:        &walStep1,
+			PendingCard:                         q2Card,
+			AdapterStatePatch:                   map[string]any{"pending_question_delivery": nil},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG stale WAL-identity CAS after Card B error = %v, want ErrStaleCardState", err)
+		}
+		rowAfterWalCas, err := queries.GetIMChannelBindingByID(ctx, pgCrossID)
+		if err != nil {
+			t.Fatalf("GetIMChannelBindingByID after WAL CAS: %v", err)
+		}
+		var cardAfterWalCas map[string]any
+		if err := json.Unmarshal(rowAfterWalCas.PendingCardJson, &cardAfterWalCas); err != nil || cardAfterWalCas["decisionId"] != "dec_pg_r4_card_B" {
+			t.Fatalf("PG Card B overwritten after rejected WAL CAS: %s", string(rowAfterWalCas.PendingCardJson))
+		}
+		// Monotonic cooldown restore & GREATEST: T3 > T2 -> late T2 restore MUST NOT shorten T3!
+		cooldownStatus := "cooldown"
+		rateErr := "DISCORD_RATE_LIMITED"
+		t2 := time.Now().UTC().Add(30 * time.Second).Truncate(time.Microsecond)
+		t3 := time.Now().UTC().Add(2 * time.Minute).Truncate(time.Microsecond)
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:    &cooldownStatus,
+			RuntimeErrorCode: &rateErr,
+			CooldownUntil:    &t3,
+		}); err != nil {
+			t.Fatalf("PG set T3 cooldown: %v", err)
+		}
+		resT2, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:            &cooldownStatus,
+			RuntimeErrorCode:         &rateErr,
+			CooldownUntil:            &t2,
+			MonotonicCooldownRestore: true,
+		})
+		if err != nil {
+			t.Fatalf("PG monotonic T2 restore: %v", err)
+		}
+		if resT2.CooldownUntil == nil || !resT2.CooldownUntil.Equal(t3) {
+			t.Fatalf("PG monotonic T2 shortened T3: got %v, want %v", resT2.CooldownUntil, t3)
+		}
+		// Transition cleanly back to connected, then enter an expired cooldown to prove
+		// writing a non-cooldown network error normalizes expired cooldown_until <= now() to NULL in SQL!
+		connStatus := "connected"
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:  &connStatus,
+			ClearErrorCode: true,
+			ClearCooldown:  true,
+		}); err != nil {
+			t.Fatalf("PG reset to connected before expired cooldown test: %v", err)
+		}
+		expiredT := time.Now().UTC().Add(-10 * time.Second).Truncate(time.Microsecond)
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:    &cooldownStatus,
+			RuntimeErrorCode: &rateErr,
+			CooldownUntil:    &expiredT,
+		}); err != nil {
+			t.Fatalf("PG set expired cooldown: %v", err)
+		}
+		errStatus := "error"
+		netErr := "DISCORD_NETWORK_ERROR"
+		resErr, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:    &errStatus,
+			RuntimeErrorCode: &netErr,
+		})
+		if err != nil {
+			t.Fatalf("PG write network error after expired cooldown: %v", err)
+		}
+		if resErr.RuntimeStatus != "error" || resErr.CooldownUntil != nil {
+			t.Fatalf("PG expired cooldown not normalized on network error: %+v", resErr)
+		}
+		// Conditional runtime clear miss returns runtime_cleared=false + authoritative snapshot;
+		// exact-snapshot retry returns runtime_cleared=true and clears to connected!
+		wrongStatus := "starting"
+		missRes, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:           &connStatus,
+			ClearErrorCode:          true,
+			ClearCooldown:           true,
+			ConditionalRuntimeClear: true,
+			ExpectedRuntimeStatus:   &wrongStatus,
+			ExpectedCooldownAbsent:  true,
+		})
+		if err != nil {
+			t.Fatalf("PG conditional clear miss: %v", err)
+		}
+		if missRes.RuntimeCleared || missRes.RuntimeStatus != "error" || missRes.RuntimeErrorCode != netErr {
+			t.Fatalf("PG conditional clear miss unexpected result: %+v", missRes)
+		}
+		hitRes, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:            &connStatus,
+			ClearErrorCode:           true,
+			ClearCooldown:            true,
+			ConditionalRuntimeClear:  true,
+			ExpectedRuntimeStatus:    &missRes.RuntimeStatus,
+			ExpectedRuntimeErrorCode: &missRes.RuntimeErrorCode,
+			ExpectedCooldownAbsent:   true,
+		})
+		if err != nil {
+			t.Fatalf("PG conditional clear exact retry: %v", err)
+		}
+		if !hitRes.RuntimeCleared || hitRes.RuntimeStatus != "connected" || hitRes.RuntimeErrorCode != "" || hitRes.CooldownUntil != nil {
+			t.Fatalf("PG conditional clear exact retry failed: %+v", hitRes)
+		}
+		// R5-P2-1 (Real PG): active future 429 cooldown T3 (> now()) MUST NOT be cleared or
+		// overwritten by a late DISCORD_NETWORK_ERROR (neither unconditional ClearCooldown=true
+		// nor stale conditional_runtime_clear).
+		t3Active := time.Now().UTC().Add(2 * time.Minute).Truncate(time.Microsecond)
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:    &cooldownStatus,
+			RuntimeErrorCode: &rateErr,
+			CooldownUntil:    &t3Active,
+		}); err != nil {
+			t.Fatalf("PG seed active T3: %v", err)
+		}
+		latePgUncond, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:    &errStatus,
+			RuntimeErrorCode: &netErr,
+			ClearCooldown:    true,
+		})
+		if err != nil {
+			t.Fatalf("PG late unconditional network error: %v", err)
+		}
+		if latePgUncond.RuntimeStatus != "cooldown" || latePgUncond.RuntimeErrorCode != rateErr || latePgUncond.CooldownUntil == nil || !latePgUncond.CooldownUntil.Equal(t3Active) {
+			t.Fatalf("PG late unconditional network error clobbered active T3: %+v", latePgUncond)
+		}
+		latePgCond, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:           &errStatus,
+			RuntimeErrorCode:        &netErr,
+			ClearCooldown:           true,
+			ConditionalRuntimeClear: true,
+			ExpectedCooldownAbsent:  true,
+		})
+		if err != nil {
+			t.Fatalf("PG late conditional network error: %v", err)
+		}
+		if latePgCond.RuntimeCleared || latePgCond.RuntimeStatus != "cooldown" || latePgCond.RuntimeErrorCode != rateErr || latePgCond.CooldownUntil == nil || !latePgCond.CooldownUntil.Equal(t3Active) {
+			t.Fatalf("PG late conditional network error clobbered active T3: %+v", latePgCond)
+		}
+		// R6-P1-3 (Real PG): decision-scoped card clear (clear_pending_card_decision_id set)
+		// MUST NEVER switch outbound_room_id back to an older room or wipe Card B even with matching room/epoch CAS.
+		curPgRow, err := queries.GetIMChannelBindingByID(ctx, pgCrossID)
+		if err != nil {
+			t.Fatalf("GetIMChannelBindingByID before R6-P1-3: %v", err)
+		}
+		oldRoom := "room_pg_r6_stale_old"
+		curRoom := curPgRow.OutboundRoomID.String
+		curEpoch := curPgRow.OutboundRoomEpoch
+		staleDecID := "dec_pg_r6_stale_q1"
+		if err := svc3.ReportStatus(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:             &oldRoom,
+			ExpectedOutboundRoomID:     &curRoom,
+			ExpectedOutboundRoomEpoch:  &curEpoch,
+			ClearPendingCard:           true,
+			ClearPendingCardDecisionID: &staleDecID,
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG R6-P1-3 expected ErrStaleCardState on cross-room decision-scoped clear, got %v", err)
+		}
+		afterR6Row, err := queries.GetIMChannelBindingByID(ctx, pgCrossID)
+		if err != nil {
+			t.Fatalf("GetIMChannelBindingByID after R6-P1-3: %v", err)
+		}
+		if afterR6Row.OutboundRoomID.String != curRoom || afterR6Row.OutboundRoomEpoch != curEpoch {
+			t.Fatalf("PG R6-P1-3 mutated room/epoch: got (%q, %d), want (%q, %d)", afterR6Row.OutboundRoomID.String, afterR6Row.OutboundRoomEpoch, curRoom, curEpoch)
+		}
+		var cardAfterR6 map[string]any
+		if err := json.Unmarshal(afterR6Row.PendingCardJson, &cardAfterR6); err != nil || cardAfterR6["decisionId"] != "dec_pg_r4_card_B" {
+			t.Fatalf("PG R6-P1-3 wiped Card B: %s", string(afterR6Row.PendingCardJson))
+		}
+
+		// R7-P2-1 (Real PG): no-cooldown READY clear and its 503 retries MUST atomically reject
+		// (runtime_cleared=false) and never wipe newly written DISCORD_DM_BLOCKED.
+		dmBlockedErr := "DISCORD_DM_BLOCKED"
+		emptyErr := ""
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			RuntimeStatus:    &errStatus,
+			RuntimeErrorCode: &dmBlockedErr,
+			ClearCooldown:    true,
+		}); err != nil {
+			t.Fatalf("PG seed DISCORD_DM_BLOCKED: %v", err)
+		}
+		for _, tc := range []struct {
+			name   string
+			update imchannel.StatusUpdate
+		}{
+			{
+				name: "pg_exact_starting_empty_ready_retry",
+				update: imchannel.StatusUpdate{
+					RuntimeStatus:            &connStatus,
+					ClearErrorCode:           true,
+					ClearCooldown:            true,
+					ConditionalRuntimeClear:  true,
+					ExpectedRuntimeStatus:    &wrongStatus,
+					ExpectedRuntimeErrorCode: &emptyErr,
+					ExpectedCooldownAbsent:   true,
+				},
+			},
+			{
+				name: "pg_legacy_cooldown_absent_only_ready_retry",
+				update: imchannel.StatusUpdate{
+					RuntimeStatus:           &connStatus,
+					ClearErrorCode:          true,
+					ClearCooldown:           true,
+					ConditionalRuntimeClear: true,
+					ExpectedCooldownAbsent:  true,
+				},
+			},
+			{
+				name: "pg_stale_network_error_snapshot_ready_retry",
+				update: imchannel.StatusUpdate{
+					RuntimeStatus:            &connStatus,
+					ClearErrorCode:           true,
+					ClearCooldown:            true,
+					ConditionalRuntimeClear:  true,
+					ExpectedRuntimeStatus:    &errStatus,
+					ExpectedRuntimeErrorCode: &netErr,
+					ExpectedCooldownAbsent:   true,
+				},
+			},
+		} {
+			resR7, err := svc3.ReportStatusWithResult(ctx, pgCrossID, tc.update)
+			if err != nil {
+				t.Fatalf("%s: ReportStatusWithResult error = %v", tc.name, err)
+			}
+			if resR7.RuntimeCleared || resR7.RuntimeStatus != "error" || resR7.RuntimeErrorCode != dmBlockedErr || resR7.CooldownUntil != nil {
+				t.Fatalf("%s: PG READY clear clobbered DISCORD_DM_BLOCKED: %+v", tc.name, resR7)
+			}
+		}
+
+		// R8-P1-2 (Real PG): expected_outbound_intent_id CAS revokes ONLY the
+		// exact armed intentId and rejects mismatched/cleared/ambiguous progress with ErrStaleCardState.
+		intentTok1 := "pg_intent_r8_tok_1"
+		intentOther := "pg_intent_r8_other"
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+					"inFlightIntent": map[string]any{
+						"intentId": intentTok1, "stage": "chunk", "index": 0,
+						"roomId": curRoom, "roomSeq": 1, "roomEpoch": curEpoch,
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG seed outbound inFlightIntent: %v", err)
+		}
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			ExpectedOutboundIntentID:  &intentOther,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				},
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG mismatched expected_outbound_intent_id err = %v, want ErrStaleCardState", err)
+		}
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			ExpectedOutboundIntentID:  &intentTok1,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("PG matching expected_outbound_intent_id revoke failed: %v", err)
+		}
+		if _, err := svc3.ReportStatusWithResult(ctx, pgCrossID, imchannel.StatusUpdate{
+			OutboundRoomID:            &curRoom,
+			ExpectedOutboundRoomID:    &curRoom,
+			ExpectedOutboundRoomEpoch: &curEpoch,
+			ExpectedOutboundIntentID:  &intentTok1,
+			AdapterStatePatch: map[string]any{
+				"outbound_progress": map[string]any{
+					"roomId": curRoom, "roomSeq": 1, "sentChunks": 0,
+					"cardSent": false, "cardPersisted": false, "sentHtmlAttachments": 0, "sentDocuments": 0,
+				},
+			},
+		}); !errors.Is(err, imchannel.ErrStaleCardState) {
+			t.Fatalf("PG re-revoking cleared outbound_progress err = %v, want ErrStaleCardState", err)
+		}
+	}
+
 	// 4. Round-6 P1-1 (Real PG): node == nil on SetEnabled(false) and Disconnect preserves im_channel_pending_revokes and returns 503.
 	svcNil := imchannel.New(queries, stubIMCollab{}, nil, box, nil, nil)
 	if _, err := svcNil.SetEnabled(ctx, tenantID, accountID, humanActorID, "telegram", false); !errors.Is(err, imchannel.ErrRevokeSyncPending) {

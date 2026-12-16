@@ -18,6 +18,8 @@ export type InternalIMChannelBinding =
   components["schemas"]["InternalIMChannelBinding"];
 export type InternalIMChannelStatusReport =
   components["schemas"]["InternalIMChannelStatusReport"];
+export type InternalIMChannelStatusReportResponse =
+  components["schemas"]["InternalIMChannelStatusReportResponse"];
 export type InternalIMChannelInboundRequest =
   components["schemas"]["InternalIMChannelInboundRequest"];
 export type InternalIMChannelInboundResponse =
@@ -69,16 +71,38 @@ export type ChannelTeamHubCallResult<T> =
       readonly retryable: boolean;
     };
 
+export interface StatusReportRuntimeState {
+  readonly runtimeStatus: components["schemas"]["IMChannelRuntimeStatus"];
+  readonly errorCode?: string;
+  readonly cooldownUntil?: string;
+}
+
+export type StatusReportOutcome =
+  | {
+      readonly ok: true;
+      readonly runtimeCleared?: boolean;
+      readonly runtimeState?: StatusReportRuntimeState;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "conflict" | "not_found" | "invalid" | "uncertain";
+      readonly status: number;
+      readonly runtimeCleared?: boolean;
+      readonly runtimeState?: StatusReportRuntimeState;
+    };
+
 export function isRetryableTeamHubStatus(status: number): boolean {
   return status === 0 || status === 408 || status === 429 || status >= 500;
 }
 
 export interface ChannelsTeamHubClient {
-  listEnabledBindings(): Promise<
-    readonly InternalIMChannelBinding[] | undefined
-  >;
+  listEnabledBindings(
+    signal?: AbortSignal,
+  ): Promise<readonly InternalIMChannelBinding[] | undefined>;
   /** Lists enabled bindings alongside TeamHub's monotonic binding lifecycle epoch. */
-  listEnabledBindingsSnapshot?(): Promise<EnabledBindingsSnapshot | undefined>;
+  listEnabledBindingsSnapshot?(
+    signal?: AbortSignal,
+  ): Promise<EnabledBindingsSnapshot | undefined>;
   /** Synchronously verifies that bindingId is still enabled and has not been revoked or rotated. */
   verifyBindingActive?(
     bindingId: string,
@@ -90,6 +114,12 @@ export interface ChannelsTeamHubClient {
     bindingId: string,
     report: InternalIMChannelStatusReport,
   ): Promise<boolean>;
+  /** Detailed variant distinguishing definitive 409/404/400 rejections from uncertain transport/5xx failures. */
+  reportStatusDetailed?(
+    bindingId: string,
+    report: InternalIMChannelStatusReport,
+    signal?: AbortSignal,
+  ): Promise<StatusReportOutcome>;
   ingestInbound(
     bindingId: string,
     request: InternalIMChannelInboundRequest,
@@ -101,11 +131,13 @@ export interface ChannelsTeamHubClient {
   checkDecisionOpen?(
     bindingId: string,
     decisionId: string,
+    signal?: AbortSignal,
   ): Promise<DecisionOpenState>;
   decideCard?(
     bindingId: string,
     decisionId: string,
     request: InternalIMChannelDecisionRequest,
+    signal?: AbortSignal,
   ): Promise<DecisionSubmitOutcome>;
   listRecentMessages?(
     bindingId: string,
@@ -250,21 +282,26 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     return "ok";
   }
 
-  async listEnabledBindings(): Promise<
-    readonly InternalIMChannelBinding[] | undefined
-  > {
-    const snap = await this.listEnabledBindingsSnapshot();
+  async listEnabledBindings(
+    signal?: AbortSignal,
+  ): Promise<readonly InternalIMChannelBinding[] | undefined> {
+    const snap = await this.listEnabledBindingsSnapshot(signal);
     return snap?.bindings;
   }
 
-  async listEnabledBindingsSnapshot(): Promise<
-    EnabledBindingsSnapshot | undefined
-  > {
+  async listEnabledBindingsSnapshot(
+    signal?: AbortSignal,
+  ): Promise<EnabledBindingsSnapshot | undefined> {
     const reqSeq = ++this.#requestSeq;
     const requestStartEpoch = getNodeAirgapLocalEpoch();
-    const res = await this.#request("/internal/v1/channels/bindings", {
-      method: "GET",
-    });
+    const res = await this.#request(
+      "/internal/v1/channels/bindings",
+      {
+        method: "GET",
+      },
+      REQUEST_TIMEOUT_MS,
+      signal,
+    );
     if (!res) {
       setNodeAirgapSyncState("failed");
       return undefined;
@@ -496,6 +533,15 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     bindingId: string,
     report: InternalIMChannelStatusReport,
   ): Promise<boolean> {
+    const outcome = await this.reportStatusDetailed(bindingId, report);
+    return outcome.ok;
+  }
+
+  async reportStatusDetailed(
+    bindingId: string,
+    report: InternalIMChannelStatusReport,
+    signal?: AbortSignal,
+  ): Promise<StatusReportOutcome> {
     const res = await this.#request(
       `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/status`,
       {
@@ -503,10 +549,59 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(report),
       },
+      REQUEST_TIMEOUT_MS,
+      signal,
     );
-    if (!res) return false;
+    if (!res) {
+      return { ok: false, reason: "uncertain", status: 0 };
+    }
+    if (res.ok) {
+      if (res.status === 204) {
+        await res.body?.cancel().catch(() => undefined);
+        return { ok: true };
+      }
+      try {
+        const body =
+          (await res.json()) as Partial<InternalIMChannelStatusReportResponse>;
+        const runtimeStatus =
+          typeof body.runtime_status === "string"
+            ? body.runtime_status
+            : undefined;
+        const runtimeState: StatusReportRuntimeState | undefined = runtimeStatus
+          ? {
+              runtimeStatus,
+              ...(typeof body.runtime_error_code === "string" &&
+              body.runtime_error_code.trim()
+                ? { errorCode: body.runtime_error_code.trim() }
+                : {}),
+              ...(typeof body.cooldown_until === "string" &&
+              body.cooldown_until.trim()
+                ? { cooldownUntil: body.cooldown_until.trim() }
+                : {}),
+            }
+          : undefined;
+        return {
+          ok: true,
+          ...(typeof body.runtime_cleared === "boolean"
+            ? { runtimeCleared: body.runtime_cleared }
+            : {}),
+          ...(runtimeState ? { runtimeState } : {}),
+        };
+      } catch {
+        return { ok: true };
+      }
+    }
     await res.body?.cancel().catch(() => undefined);
-    return res.ok;
+    if (res.status === 409) {
+      return { ok: false, reason: "conflict", status: 409 };
+    }
+    if (res.status === 404) {
+      return { ok: false, reason: "not_found", status: 404 };
+    }
+    if (res.status === 400) {
+      return { ok: false, reason: "invalid", status: 400 };
+    }
+    return { ok: false, reason: "uncertain", status: res.status };
   }
 
   async ingestInbound(
@@ -570,10 +665,13 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
   async checkDecisionOpen(
     bindingId: string,
     decisionId: string,
+    signal?: AbortSignal,
   ): Promise<DecisionOpenState> {
     const res = await this.#request(
       `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/decisions/${encodeURIComponent(decisionId)}`,
       { method: "GET" },
+      REQUEST_TIMEOUT_MS,
+      signal,
     );
     if (!res) return "error";
     if (res.status === 404) {
@@ -596,6 +694,7 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
     bindingId: string,
     decisionId: string,
     request: InternalIMChannelDecisionRequest,
+    signal?: AbortSignal,
   ): Promise<DecisionSubmitOutcome> {
     const res = await this.#request(
       `/internal/v1/channels/bindings/${encodeURIComponent(bindingId)}/decisions/${encodeURIComponent(decisionId)}`,
@@ -604,6 +703,8 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(request),
       },
+      REQUEST_TIMEOUT_MS,
+      signal,
     );
     if (!res) return "error";
     await res.body?.cancel().catch(() => undefined);

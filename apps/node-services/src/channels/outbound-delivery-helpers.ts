@@ -1,15 +1,39 @@
-import { isRecord } from "@linger/service-kit";
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
-import type {
-  ChannelAdapter,
-  ChannelRuntimeStatus,
-  OutboundChannelCard,
-  OutboundChannelMedia,
-  SendOutcome,
+import {
+  isRateLimitRuntimeErrorCode,
+  type AdapterStatusUpdate,
+  type ChannelAdapter,
+  type ChannelRuntimeStatus,
+  type OutboundBeforeAttemptCheck,
+  type OutboundBeforePhysicalSendHook,
+  type OutboundChannelCard,
+  type OutboundChannelMedia,
+  type OutboundDisarmPhysicalSendHook,
+  type SendOutcome,
 } from "./adapter.js";
+import {
+  reportStatusDetailedOrFallback,
+  type ForeignOutboundIntentWatch,
+  type OutboundIntentRecoveryLedger,
+} from "./outbound-intent-ledger.js";
+import {
+  clearInFlightOutboundProgress,
+  extractActiveCardRef,
+  parseOutboundEventProgress,
+  pruneSupersededSameRoomOutboundProgress,
+  serializeOutboundEventProgress,
+  stripTransientOutboundProgressFields,
+  withAmbiguousOutboundProgress,
+  withInFlightOutboundProgress,
+  type AmbiguousOutboundStage,
+  type AmbiguousOutboundStep,
+  type OutboundEventProgress,
+  type OutboundInFlightIntent,
+  type PendingOutboundFailureReport,
+} from "./outbound-progress.js";
 import {
   isMarkdownFile,
   isQuestionDeliveryProtectedForEvent,
@@ -20,70 +44,28 @@ import {
 import type {
   ChannelsTeamHubClient,
   InternalIMChannelOutboundEvent,
+  InternalIMChannelStatusReport,
+  StatusReportOutcome,
 } from "./teamhub-client.js";
+
+export {
+  clearInFlightOutboundProgress,
+  extractActiveCardRef,
+  parseOutboundEventProgress,
+  pruneSupersededSameRoomOutboundProgress,
+  serializeOutboundEventProgress,
+  stripTransientOutboundProgressFields,
+  withAmbiguousOutboundProgress,
+  withInFlightOutboundProgress,
+  type AmbiguousOutboundStage,
+  type AmbiguousOutboundStep,
+  type OutboundEventProgress,
+  type OutboundInFlightIntent,
+  type PendingOutboundFailureReport,
+};
 
 const MAX_SEND_ATTEMPTS = 2;
 const MAX_OUTBOUND_DOCUMENT_BYTES = 50 * 1024 * 1024;
-
-export interface OutboundEventProgress {
-  readonly roomId: string;
-  readonly roomSeq: number;
-  readonly sentChunks: number;
-  readonly cardSent: boolean;
-  readonly cardPersisted: boolean;
-  readonly cardPromptedAtMs?: number;
-  readonly cardStatePatch?: Record<string, unknown>;
-  readonly sentHtmlAttachments: number;
-  readonly sentDocuments: number;
-}
-
-export function parseOutboundEventProgress(
-  raw: unknown,
-): OutboundEventProgress | undefined {
-  if (!isRecord(raw)) return undefined;
-  const roomId = typeof raw.roomId === "string" ? raw.roomId.trim() : "";
-  const roomSeq = typeof raw.roomSeq === "number" ? raw.roomSeq : 0;
-  const sentChunks = typeof raw.sentChunks === "number" ? raw.sentChunks : 0;
-  const cardSent = raw.cardSent === true;
-  const cardPersisted = raw.cardPersisted === true;
-  const cardPromptedAtMs =
-    typeof raw.cardPromptedAtMs === "number" &&
-    Number.isFinite(raw.cardPromptedAtMs) &&
-    raw.cardPromptedAtMs > 0
-      ? raw.cardPromptedAtMs
-      : undefined;
-  const cardStatePatch = isRecord(raw.cardStatePatch)
-    ? raw.cardStatePatch
-    : undefined;
-  const sentHtmlAttachments =
-    typeof raw.sentHtmlAttachments === "number" ? raw.sentHtmlAttachments : 0;
-  const sentDocuments =
-    typeof raw.sentDocuments === "number" ? raw.sentDocuments : 0;
-  if (
-    !roomId ||
-    !Number.isSafeInteger(roomSeq) ||
-    roomSeq < 1 ||
-    !Number.isInteger(sentChunks) ||
-    sentChunks < 0 ||
-    !Number.isInteger(sentHtmlAttachments) ||
-    sentHtmlAttachments < 0 ||
-    !Number.isInteger(sentDocuments) ||
-    sentDocuments < 0
-  ) {
-    return undefined;
-  }
-  return {
-    roomId,
-    roomSeq,
-    sentChunks,
-    cardSent,
-    cardPersisted,
-    ...(cardPromptedAtMs !== undefined ? { cardPromptedAtMs } : {}),
-    ...(cardStatePatch ? { cardStatePatch } : {}),
-    sentHtmlAttachments,
-    sentDocuments,
-  };
-}
 
 export interface OutboundRunnerState {
   readonly bindingId: string;
@@ -100,11 +82,271 @@ export interface OutboundRunnerState {
   pendingCard: PendingCardState | undefined;
   outboundProgress?: OutboundEventProgress | undefined;
   armedCardProgressKey?: string | undefined;
+  /**
+   * Read-only foreign-intent watch state entered after a 409 intent CAS
+   * conflict reveals another writer's live `inFlightIntent` in TeamHub.
+   */
+  foreignIntentWatch?: ForeignOutboundIntentWatch | undefined;
   pendingCardTransition?: PendingCardTransition | undefined;
   pendingQuestionDelivery?: PendingQuestionDeliveryProgress | undefined;
   initialActiveCardRef?: Record<string, unknown> | undefined;
   inFlightRoomSwitchTarget?: string | undefined;
   initialOutboundSynced?: boolean | undefined;
+  /**
+   * Tracks the error code when this runner's persisted runtime state is
+   * currently in an outbound rate-limit cooldown so a later successful retry
+   * clears it conditionally without clobbering newer errors/airgap/pause.
+   */
+  activeOutboundRateLimitErrorCode?: string | undefined;
+  /** Latest cooldown expiry timestamp associated with `activeOutboundRateLimitErrorCode`. */
+  activeOutboundRateLimitCooldownUntil?: string | undefined;
+  /** Monotonic generation incremented on every runner runtime-status/rate-limit transition. */
+  outboundRateLimitGeneration?: number | undefined;
+}
+
+export interface CapturedRateLimitSnapshot {
+  readonly runnerGen: number;
+  readonly adapterGen: number | undefined;
+  readonly code: string | undefined;
+  readonly cooldownUntil: string | undefined;
+}
+
+export interface ConditionalRateLimitClearResult {
+  readonly shouldClear: boolean;
+  readonly capturedCode: string | undefined;
+  readonly capturedCooldownUntil: string | undefined;
+  readonly capturedRunnerGen: number;
+  readonly capturedAdapterGen: number | undefined;
+  readonly fields: {
+    readonly runtime_status?: "connected";
+    readonly clear_error_code?: true;
+    readonly clear_cooldown?: true;
+    readonly conditional_runtime_clear?: true;
+    readonly expected_runtime_status?: "cooldown";
+    readonly expected_runtime_error_code?: string;
+    readonly expected_cooldown_until?: string;
+    readonly expected_cooldown_absent?: true;
+  };
+}
+
+export function captureOutboundRateLimitSnapshot(
+  runner: OutboundRunnerState,
+): CapturedRateLimitSnapshot {
+  return {
+    runnerGen: runner.outboundRateLimitGeneration ?? 0,
+    adapterGen: runner.adapter.getRateLimitGeneration?.(),
+    code: runner.activeOutboundRateLimitErrorCode,
+    cooldownUntil: runner.activeOutboundRateLimitCooldownUntil,
+  };
+}
+
+export function resolveFailureCooldownUntil(
+  failure: Pick<OutboundSendFailure, "cooldownUntil" | "cooldownSec">,
+): string | undefined {
+  if (
+    typeof failure.cooldownUntil === "string" &&
+    failure.cooldownUntil.trim()
+  ) {
+    return failure.cooldownUntil.trim();
+  }
+  if (failure.cooldownSec && failure.cooldownSec > 0) {
+    return new Date(Date.now() + failure.cooldownSec * 1000).toISOString();
+  }
+  return undefined;
+}
+
+function bumpRunnerRateLimitGeneration(runner: OutboundRunnerState): void {
+  runner.outboundRateLimitGeneration =
+    (runner.outboundRateLimitGeneration ?? 0) + 1;
+}
+
+export function isRateLimitErrorCode(
+  errorCode: string | null | undefined,
+): errorCode is string {
+  return isRateLimitRuntimeErrorCode(errorCode);
+}
+
+export function syncRunnerRateLimitFromAdapterStatus(
+  runner: OutboundRunnerState,
+  update: AdapterStatusUpdate,
+): void {
+  if (update.preserveRuntimeStatus) {
+    return;
+  }
+  if (
+    update.runtimeStatus === "cooldown" &&
+    isRateLimitErrorCode(update.errorCode)
+  ) {
+    runner.activeOutboundRateLimitErrorCode = update.errorCode;
+    runner.activeOutboundRateLimitCooldownUntil =
+      typeof update.cooldownUntil === "string" && update.cooldownUntil.trim()
+        ? update.cooldownUntil.trim()
+        : undefined;
+    bumpRunnerRateLimitGeneration(runner);
+    return;
+  }
+  if (
+    update.runtimeStatus !== "cooldown" ||
+    (update.errorCode !== undefined && !isRateLimitErrorCode(update.errorCode))
+  ) {
+    runner.activeOutboundRateLimitErrorCode = undefined;
+    runner.activeOutboundRateLimitCooldownUntil = undefined;
+    bumpRunnerRateLimitGeneration(runner);
+  }
+}
+
+export function recordRunnerSendFailureRateLimitState(
+  runner: OutboundRunnerState,
+  failure: Pick<
+    OutboundSendFailure,
+    "runtimeStatus" | "errorCode" | "cooldownSec" | "cooldownUntil"
+  >,
+  canonicalCooldownUntil?: string,
+): string | undefined {
+  if (
+    failure.runtimeStatus === "cooldown" &&
+    isRateLimitErrorCode(failure.errorCode)
+  ) {
+    const resolvedUntil =
+      canonicalCooldownUntil ?? resolveFailureCooldownUntil(failure);
+    runner.activeOutboundRateLimitErrorCode = failure.errorCode;
+    runner.activeOutboundRateLimitCooldownUntil = resolvedUntil;
+    bumpRunnerRateLimitGeneration(runner);
+    if (resolvedUntil) {
+      const untilMs = Date.parse(resolvedUntil);
+      if (Number.isFinite(untilMs)) {
+        runner.adapter.syncRateLimitUntil?.(untilMs);
+      }
+    }
+    return resolvedUntil;
+  } else if (failure.runtimeStatus !== undefined) {
+    runner.activeOutboundRateLimitErrorCode = undefined;
+    runner.activeOutboundRateLimitCooldownUntil = undefined;
+    bumpRunnerRateLimitGeneration(runner);
+  }
+  return undefined;
+}
+
+export function resolveConditionalRateLimitClearFields(
+  runner: OutboundRunnerState,
+  eventRoomId: string | undefined,
+  sentAnyOutbound: boolean,
+  captured?: CapturedRateLimitSnapshot,
+): ConditionalRateLimitClearResult {
+  const currentRunnerGen = runner.outboundRateLimitGeneration ?? 0;
+  const currentAdapterGen = runner.adapter.getRateLimitGeneration?.();
+  const capturedRunnerGen = captured ? captured.runnerGen : currentRunnerGen;
+  const capturedAdapterGen = captured ? captured.adapterGen : currentAdapterGen;
+  const capturedCode = captured
+    ? captured.code
+    : runner.activeOutboundRateLimitErrorCode;
+  const capturedCooldownUntil = captured
+    ? captured.cooldownUntil
+    : runner.activeOutboundRateLimitCooldownUntil;
+  if (
+    !sentAnyOutbound ||
+    !capturedCode ||
+    currentRunnerGen !== capturedRunnerGen ||
+    (capturedAdapterGen !== undefined &&
+      currentAdapterGen !== capturedAdapterGen) ||
+    !isRunnerActive(runner, eventRoomId) ||
+    (runner.adapter.canSend && !runner.adapter.canSend().ok)
+  ) {
+    return {
+      shouldClear: false,
+      capturedCode: undefined,
+      capturedCooldownUntil: undefined,
+      capturedRunnerGen,
+      capturedAdapterGen,
+      fields: {},
+    };
+  }
+  return {
+    shouldClear: true,
+    capturedCode,
+    capturedCooldownUntil,
+    capturedRunnerGen,
+    capturedAdapterGen,
+    fields: {
+      runtime_status: "connected",
+      clear_error_code: true,
+      clear_cooldown: true,
+      conditional_runtime_clear: true,
+      expected_runtime_status: "cooldown",
+      expected_runtime_error_code: capturedCode,
+      ...(capturedCooldownUntil
+        ? { expected_cooldown_until: capturedCooldownUntil }
+        : { expected_cooldown_absent: true }),
+    },
+  };
+}
+
+/**
+ * Applies local rate-limit state clearing ONLY if neither runner nor adapter
+ * generation advanced while the status report was in flight. If a newer
+ * concurrent 429 landed during the clear report, re-asserts the newer cooldown
+ * to TeamHub so an out-of-order clear cannot leave TeamHub unstamped even on
+ * older servers without conditional_runtime_clear.
+ */
+export async function commitConditionalRateLimitClear(
+  runner: OutboundRunnerState,
+  teamHub: Pick<ChannelsTeamHubClient, "reportStatus">,
+  clearResult: ConditionalRateLimitClearResult,
+  roomCas?: {
+    readonly outbound_room_id?: string;
+    readonly expected_outbound_room_id?: string;
+    readonly expected_outbound_room_epoch?: number;
+  },
+  runtimeCleared?: boolean,
+): Promise<void> {
+  if (!clearResult.shouldClear) {
+    return;
+  }
+  if (runtimeCleared === false) {
+    // Authoritative server response proved the conditional clear did NOT
+    // modify persisted runtime_status/cooldown_until, so neither clear local
+    // rate-limit tracking nor issue a delayed cooldown re-assertion.
+    return;
+  }
+  const currentRunnerGen = runner.outboundRateLimitGeneration ?? 0;
+  const currentAdapterGen = runner.adapter.getRateLimitGeneration?.();
+  const genUnchanged =
+    currentRunnerGen === clearResult.capturedRunnerGen &&
+    (clearResult.capturedAdapterGen === undefined ||
+      currentAdapterGen === clearResult.capturedAdapterGen);
+  if (
+    genUnchanged &&
+    clearResult.capturedCode &&
+    runner.activeOutboundRateLimitErrorCode === clearResult.capturedCode
+  ) {
+    runner.activeOutboundRateLimitErrorCode = undefined;
+    runner.activeOutboundRateLimitCooldownUntil = undefined;
+    bumpRunnerRateLimitGeneration(runner);
+    return;
+  }
+  const newerCode = runner.activeOutboundRateLimitErrorCode;
+  if (!genUnchanged && newerCode && isRateLimitErrorCode(newerCode)) {
+    const cooldownUntil = runner.activeOutboundRateLimitCooldownUntil;
+    const adapterStillCoolingDown = Boolean(
+      runner.adapter.canSend && !runner.adapter.canSend().ok,
+    );
+    const stillActive =
+      adapterStillCoolingDown ||
+      !cooldownUntil ||
+      !Number.isFinite(Date.parse(cooldownUntil)) ||
+      Date.parse(cooldownUntil) > Date.now();
+    if (stillActive) {
+      await teamHub
+        .reportStatus(runner.bindingId, {
+          ...roomCas,
+          runtime_status: "cooldown",
+          runtime_error_code: newerCode,
+          monotonic_cooldown_restore: true,
+          ...(cooldownUntil ? { cooldown_until: cooldownUntil } : {}),
+        })
+        .catch(() => false);
+    }
+  }
 }
 
 export function sameRoomCasFields(
@@ -188,17 +430,65 @@ export interface OutboundDeliveryContext {
   ) => void;
   readonly onBindingRevoked?: (bindingId: string) => void;
   readonly onTipCardPersisted?: () => void;
+  readonly intentLedger?: OutboundIntentRecoveryLedger;
+  readonly reconcileBestEffort?: () => void;
 }
 
 export interface OutboundSendFailure {
   readonly errorCode: string;
   readonly runtimeStatus?: ChannelRuntimeStatus;
   readonly cooldownSec?: number;
+  readonly cooldownUntil?: string;
+  readonly ambiguousDelivery?: boolean;
+  readonly confirmedNotSent?: boolean;
+}
+
+export function isAmbiguousDeliveryOutcome(
+  outcome: Pick<OutboundSendFailure, "errorCode" | "ambiguousDelivery">,
+): boolean {
+  if (outcome.ambiguousDelivery !== undefined) {
+    return outcome.ambiguousDelivery;
+  }
+  return (
+    outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
+    outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY"
+  );
+}
+
+export function isConfirmedNotSentOutcome(
+  outcome: Pick<
+    OutboundSendFailure,
+    "errorCode" | "confirmedNotSent" | "ambiguousDelivery"
+  >,
+): boolean {
+  if (isAmbiguousDeliveryOutcome(outcome)) {
+    return false;
+  }
+  if (outcome.confirmedNotSent !== undefined) {
+    return outcome.confirmedNotSent;
+  }
+  return (
+    outcome.errorCode === "DISCORD_RATE_LIMITED" ||
+    outcome.errorCode === "TELEGRAM_RATE_LIMITED" ||
+    outcome.errorCode === "WECHAT_SESSION_COOLDOWN" ||
+    outcome.errorCode === "DISCORD_NOT_PAIRED" ||
+    outcome.errorCode === "TELEGRAM_NOT_PAIRED" ||
+    outcome.errorCode === "DISCORD_UNAUTHORIZED" ||
+    outcome.errorCode === "TELEGRAM_UNAUTHORIZED" ||
+    outcome.errorCode === "DISCORD_FORBIDDEN" ||
+    outcome.errorCode === "TELEGRAM_CONFLICT" ||
+    outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
+    outcome.errorCode === "DISCORD_INVALID_INTENTS" ||
+    outcome.errorCode === "DISCORD_GATEWAY_FATAL" ||
+    outcome.errorCode === "AIRGAP_BLOCKED"
+  );
 }
 
 export interface DocumentDeliveryResult {
   readonly delivered: boolean;
   readonly aborted?: boolean;
+  readonly confirmedNotSent?: boolean;
+  readonly intentCasConflict?: boolean;
   readonly adapterStatePatch?: Record<string, unknown>;
   readonly fatalFailure?: OutboundSendFailure;
 }
@@ -223,13 +513,24 @@ export function isPermanentSendRejection(
     outcome.errorCode === "TELEGRAM_NOT_PAIRED" ||
     outcome.errorCode === "TELEGRAM_UNAUTHORIZED" ||
     outcome.errorCode === "TELEGRAM_RATE_LIMITED" ||
-    outcome.errorCode === "TELEGRAM_CONFLICT"
+    outcome.errorCode === "TELEGRAM_CONFLICT" ||
+    outcome.errorCode === "DISCORD_NOT_PAIRED" ||
+    outcome.errorCode === "DISCORD_UNAUTHORIZED" ||
+    outcome.errorCode === "DISCORD_FORBIDDEN" ||
+    outcome.errorCode === "DISCORD_RATE_LIMITED" ||
+    outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
+    outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY" ||
+    outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
+    outcome.errorCode === "DISCORD_INVALID_INTENTS" ||
+    outcome.errorCode === "DISCORD_GATEWAY_FATAL"
   ) {
     return false;
   }
   return (
     outcome.errorCode === "TELEGRAM_SEND_REJECTED" ||
-    outcome.errorCode === "TELEGRAM_BOT_BLOCKED"
+    outcome.errorCode === "TELEGRAM_BOT_BLOCKED" ||
+    outcome.errorCode === "DISCORD_SEND_REJECTED" ||
+    outcome.errorCode === "DISCORD_DM_BLOCKED"
   );
 }
 
@@ -304,7 +605,16 @@ export function shouldPauseOnSendFailure(
     outcome.errorCode === "TELEGRAM_NOT_PAIRED" ||
     outcome.errorCode === "TELEGRAM_UNAUTHORIZED" ||
     outcome.errorCode === "TELEGRAM_RATE_LIMITED" ||
-    outcome.errorCode === "TELEGRAM_CONFLICT"
+    outcome.errorCode === "TELEGRAM_CONFLICT" ||
+    outcome.errorCode === "DISCORD_NOT_PAIRED" ||
+    outcome.errorCode === "DISCORD_UNAUTHORIZED" ||
+    outcome.errorCode === "DISCORD_FORBIDDEN" ||
+    outcome.errorCode === "DISCORD_RATE_LIMITED" ||
+    outcome.errorCode === "DISCORD_AMBIGUOUS_DELIVERY" ||
+    outcome.errorCode === "CHANNEL_AMBIGUOUS_DELIVERY" ||
+    outcome.errorCode === "DISCORD_DISALLOWED_INTENTS" ||
+    outcome.errorCode === "DISCORD_INVALID_INTENTS" ||
+    outcome.errorCode === "DISCORD_GATEWAY_FATAL"
   );
 }
 
@@ -334,13 +644,6 @@ export function stripActiveCardRef(
     }
   }
   return Object.keys(rest).length > 0 ? rest : undefined;
-}
-
-export function extractActiveCardRef(
-  patch: Record<string, unknown> | undefined,
-): Record<string, unknown> | undefined {
-  if (!patch || !isRecord(patch.active_card_ref)) return undefined;
-  return patch.active_card_ref;
 }
 
 export function cardRefMatchesPendingCard(
@@ -423,14 +726,39 @@ export function resolveAtomicCardWrite(
   return {};
 }
 
-function abortedSendOutcome(): SendOutcome {
+function abortedSendOutcome(confirmedNotSent = false): SendOutcome {
   return {
     ok: false,
     retryable: false,
+    confirmedNotSent,
     errorCode: isNodeAirgapBlockingOutbound()
       ? "AIRGAP_BLOCKED"
       : "CHANNEL_ABORTED",
   };
+}
+
+export async function reportSendFailureDetailed(
+  ctx: OutboundDeliveryContext,
+  bindingId: string,
+  failure: OutboundSendFailure,
+  adapterStatePatch?: Record<string, unknown>,
+  roomCas?: {
+    readonly outbound_room_id?: string;
+    readonly expected_outbound_room_id?: string;
+    readonly expected_outbound_room_epoch?: number;
+    readonly expected_outbound_intent_id?: string;
+  },
+  canonicalCooldownUntil?: string,
+): Promise<StatusReportOutcome> {
+  const cooldownUntil =
+    canonicalCooldownUntil ?? resolveFailureCooldownUntil(failure);
+  return reportStatusDetailedOrFallback(ctx.teamHub, bindingId, {
+    ...roomCas,
+    ...(failure.runtimeStatus ? { runtime_status: failure.runtimeStatus } : {}),
+    runtime_error_code: failure.errorCode,
+    ...(cooldownUntil ? { cooldown_until: cooldownUntil } : {}),
+    ...(adapterStatePatch ? { adapter_state_patch: adapterStatePatch } : {}),
+  });
 }
 
 export async function reportSendFailure(
@@ -442,21 +770,19 @@ export async function reportSendFailure(
     readonly outbound_room_id?: string;
     readonly expected_outbound_room_id?: string;
     readonly expected_outbound_room_epoch?: number;
+    readonly expected_outbound_intent_id?: string;
   },
-): Promise<void> {
-  await ctx.teamHub.reportStatus(bindingId, {
-    ...roomCas,
-    ...(failure.runtimeStatus ? { runtime_status: failure.runtimeStatus } : {}),
-    runtime_error_code: failure.errorCode,
-    ...(failure.cooldownSec
-      ? {
-          cooldown_until: new Date(
-            Date.now() + failure.cooldownSec * 1000,
-          ).toISOString(),
-        }
-      : {}),
-    ...(adapterStatePatch ? { adapter_state_patch: adapterStatePatch } : {}),
-  });
+  canonicalCooldownUntil?: string,
+): Promise<boolean> {
+  const outcome = await reportSendFailureDetailed(
+    ctx,
+    bindingId,
+    failure,
+    adapterStatePatch,
+    roomCas,
+    canonicalCooldownUntil,
+  );
+  return outcome.ok;
 }
 
 export async function deliverCardChanged(
@@ -564,11 +890,102 @@ export async function deliverCardChanged(
 async function verifyBeforePhysicalAttempt(
   runner: OutboundRunnerState,
   auth?: OutboundSendAuth,
+  callSignal?: AbortSignal,
 ): Promise<boolean> {
+  if (callSignal?.aborted) return false;
+  const effectiveRunner: OutboundRunnerState =
+    callSignal && callSignal !== runner.signal
+      ? {
+          ...runner,
+          signal: runner.signal
+            ? AbortSignal.any([runner.signal, callSignal])
+            : callSignal,
+        }
+      : runner;
   if (auth) {
-    return verifyRunnerAuthorized(runner, auth.ctx, auth.eventRoomId);
+    return verifyRunnerAuthorized(effectiveRunner, auth.ctx, auth.eventRoomId);
   }
-  return isRunnerActive(runner);
+  return isRunnerActive(effectiveRunner);
+}
+
+function makeBeforeAttemptCheck(
+  runner: OutboundRunnerState,
+  auth?: OutboundSendAuth,
+): OutboundBeforeAttemptCheck {
+  return (callSignal?: AbortSignal) =>
+    verifyBeforePhysicalAttempt(runner, auth, callSignal);
+}
+
+async function executeOutboundSendWithRetry(
+  runner: OutboundRunnerState,
+  sendOnce: () => Promise<SendOutcome>,
+  options: {
+    readonly auth?: OutboundSendAuth | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook | undefined;
+    readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook | undefined;
+  },
+): Promise<SendOutcome> {
+  const { auth, signal, beforePhysicalSend, disarmPhysicalSend } = options;
+  const forbidUncertainRetry = Boolean(
+    runner.adapter.capabilities.persistInFlightIntentBeforeSend,
+  );
+  const adapterHandlesPhysicalBarrier = Boolean(
+    runner.adapter.capabilities.invokesBeforePhysicalSend,
+  );
+  let allPriorAttemptsConfirmedNotSent = true;
+  let last: SendOutcome | undefined;
+  for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
+    if (!(await verifyBeforePhysicalAttempt(runner, auth, signal))) {
+      return abortedSendOutcome(allPriorAttemptsConfirmedNotSent);
+    }
+    if (beforePhysicalSend && !adapterHandlesPhysicalBarrier) {
+      if (runner.adapter.canSend) {
+        const preflight = runner.adapter.canSend();
+        if (!preflight.ok) {
+          return { ...preflight, retryable: false, confirmedNotSent: true };
+        }
+      }
+      if (!(await beforePhysicalSend(signal))) {
+        return abortedSendOutcome(allPriorAttemptsConfirmedNotSent);
+      }
+    }
+    last = await sendOnce();
+    if (
+      last.ok ||
+      !last.retryable ||
+      isAmbiguousDeliveryOutcome(last) ||
+      (forbidUncertainRetry && last.confirmedNotSent !== true)
+    ) {
+      return last;
+    }
+    if (last.confirmedNotSent !== true) {
+      allPriorAttemptsConfirmedNotSent = false;
+    }
+    if (
+      attempt + 1 < MAX_SEND_ATTEMPTS &&
+      last.confirmedNotSent === true &&
+      disarmPhysicalSend &&
+      !adapterHandlesPhysicalBarrier
+    ) {
+      const disarmResult = await disarmPhysicalSend(signal).catch(
+        () => false as const,
+      );
+      if (disarmResult === "conflict") {
+        return {
+          ok: false,
+          retryable: false,
+          confirmedNotSent: false,
+          intentCasConflict: true,
+          errorCode: "CHANNEL_ABORTED",
+        };
+      }
+      if (disarmResult !== true && disarmResult !== "disarmed") {
+        return last;
+      }
+    }
+  }
+  return last ?? abortedSendOutcome(allPriorAttemptsConfirmedNotSent);
 }
 
 export async function sendTextWithRetry(
@@ -577,31 +994,42 @@ export async function sendTextWithRetry(
   roomSeq: number,
   teamHubMessageId?: string,
   auth?: OutboundSendAuth,
+  beforePhysicalSend?: OutboundBeforePhysicalSendHook,
+  disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
 ): Promise<SendOutcome> {
+  const beforeAttempt = makeBeforeAttemptCheck(runner, auth);
   const payload = {
     text,
     roomSeq,
     ...(teamHubMessageId ? { teamHubMessageId } : {}),
     ...(runner.signal ? { signal: runner.signal } : {}),
+    beforeAttempt,
+    ...(beforePhysicalSend ? { beforePhysicalSend } : {}),
+    ...(disarmPhysicalSend ? { disarmPhysicalSend } : {}),
   };
-  let last: SendOutcome | undefined;
-  for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
-    if (!(await verifyBeforePhysicalAttempt(runner, auth))) {
-      return abortedSendOutcome();
-    }
-    last = await runner.adapter.sendText(payload);
-    if (last.ok || !last.retryable) {
-      return last;
-    }
-  }
-  return last ?? abortedSendOutcome();
+  return executeOutboundSendWithRetry(
+    runner,
+    () => runner.adapter.sendText(payload),
+    {
+      auth,
+      signal: runner.signal,
+      beforePhysicalSend,
+      disarmPhysicalSend,
+    },
+  );
 }
 
 export async function sendCardWithRetry(
   runner: OutboundRunnerState,
   card: OutboundChannelCard,
   auth?: OutboundSendAuth,
+  beforePhysicalSend?: OutboundBeforePhysicalSendHook,
+  disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
 ): Promise<SendOutcome> {
+  const effectiveBeforePhysicalSend =
+    beforePhysicalSend ?? card.beforePhysicalSend;
+  const effectiveDisarmPhysicalSend =
+    disarmPhysicalSend ?? card.disarmPhysicalSend;
   if (!runner.adapter.sendCard) {
     return sendTextWithRetry(
       runner,
@@ -609,8 +1037,12 @@ export async function sendCardWithRetry(
       card.roomSeq,
       card.teamHubMessageId,
       auth,
+      effectiveBeforePhysicalSend,
+      effectiveDisarmPhysicalSend,
     );
   }
+  const beforeAttempt =
+    card.beforeAttempt ?? makeBeforeAttemptCheck(runner, auth);
   const payload: OutboundChannelCard = {
     ...card,
     ...(card.signal
@@ -618,24 +1050,32 @@ export async function sendCardWithRetry(
       : runner.signal
         ? { signal: runner.signal }
         : {}),
+    beforeAttempt,
+    ...(effectiveBeforePhysicalSend
+      ? { beforePhysicalSend: effectiveBeforePhysicalSend }
+      : {}),
+    ...(effectiveDisarmPhysicalSend
+      ? { disarmPhysicalSend: effectiveDisarmPhysicalSend }
+      : {}),
   };
-  let last: SendOutcome | undefined;
-  for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
-    if (!(await verifyBeforePhysicalAttempt(runner, auth))) {
-      return abortedSendOutcome();
-    }
-    last = await runner.adapter.sendCard(payload);
-    if (last.ok || !last.retryable) {
-      return last;
-    }
-  }
-  return last ?? abortedSendOutcome();
+  return executeOutboundSendWithRetry(
+    runner,
+    () => runner.adapter.sendCard!(payload),
+    {
+      auth,
+      signal: payload.signal,
+      beforePhysicalSend: effectiveBeforePhysicalSend,
+      disarmPhysicalSend: effectiveDisarmPhysicalSend,
+    },
+  );
 }
 
 export async function sendMediaWithRetry(
   runner: OutboundRunnerState,
   media: OutboundChannelMedia,
   auth?: OutboundSendAuth,
+  beforePhysicalSend?: OutboundBeforePhysicalSendHook,
+  disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
 ): Promise<SendOutcome> {
   if (!runner.adapter.sendMedia) {
     return {
@@ -644,6 +1084,12 @@ export async function sendMediaWithRetry(
       errorCode: "MEDIA_UNSUPPORTED",
     };
   }
+  const effectiveBeforePhysicalSend =
+    beforePhysicalSend ?? media.beforePhysicalSend;
+  const effectiveDisarmPhysicalSend =
+    disarmPhysicalSend ?? media.disarmPhysicalSend;
+  const beforeAttempt =
+    media.beforeAttempt ?? makeBeforeAttemptCheck(runner, auth);
   const payload: OutboundChannelMedia = {
     ...media,
     ...(media.signal
@@ -651,18 +1097,24 @@ export async function sendMediaWithRetry(
       : runner.signal
         ? { signal: runner.signal }
         : {}),
+    beforeAttempt,
+    ...(effectiveBeforePhysicalSend
+      ? { beforePhysicalSend: effectiveBeforePhysicalSend }
+      : {}),
+    ...(effectiveDisarmPhysicalSend
+      ? { disarmPhysicalSend: effectiveDisarmPhysicalSend }
+      : {}),
   };
-  let last: SendOutcome | undefined;
-  for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS; attempt += 1) {
-    if (!(await verifyBeforePhysicalAttempt(runner, auth))) {
-      return abortedSendOutcome();
-    }
-    last = await runner.adapter.sendMedia(payload);
-    if (last.ok || !last.retryable) {
-      return last;
-    }
-  }
-  return last ?? abortedSendOutcome();
+  return executeOutboundSendWithRetry(
+    runner,
+    () => runner.adapter.sendMedia!(payload),
+    {
+      auth,
+      signal: payload.signal,
+      beforePhysicalSend: effectiveBeforePhysicalSend,
+      disarmPhysicalSend: effectiveDisarmPhysicalSend,
+    },
+  );
 }
 
 export async function deliverDocument(
@@ -674,9 +1126,11 @@ export async function deliverDocument(
   fallbackMediaType: string | undefined,
   roomSeq: number,
   teamHubMessageId: string | undefined,
+  beforePhysicalSend?: OutboundBeforePhysicalSendHook,
+  disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
 ): Promise<DocumentDeliveryResult> {
   if (!(await verifyRunnerAuthorized(runner, ctx, eventRoomId))) {
-    return { delivered: false, aborted: true };
+    return { delivered: false, aborted: true, confirmedNotSent: true };
   }
   if (!ctx.teamHub.downloadDocument || !runner.adapter.sendMedia) {
     return { delivered: false };
@@ -688,7 +1142,7 @@ export async function deliverDocument(
     runner.signal,
   );
   if (!(await verifyRunnerAuthorized(runner, ctx, eventRoomId))) {
-    return { delivered: false, aborted: true };
+    return { delivered: false, aborted: true, confirmedNotSent: true };
   }
   if (!downloaded) {
     ctx.logger.log("warn", "channels.outbound_document_download_failed", {
@@ -719,31 +1173,166 @@ export async function deliverDocument(
       ...(runner.signal ? { signal: runner.signal } : {}),
     },
     { ctx, eventRoomId },
+    beforePhysicalSend,
+    disarmPhysicalSend,
   );
-  if (!isRunnerActive(runner, eventRoomId)) {
-    return { delivered: false, aborted: true };
+  if (outcome.ok) {
+    return {
+      delivered: true,
+      ...(outcome.adapterStatePatch
+        ? { adapterStatePatch: outcome.adapterStatePatch }
+        : {}),
+    };
   }
-  if (!outcome.ok) {
-    if (isAbortedSendOutcome(outcome)) {
-      return { delivered: false, aborted: true };
-    }
-    ctx.logger.log("warn", "channels.outbound_document_send_failed", {
-      binding_id: runner.bindingId,
-      document_id: documentId,
-      error_code: outcome.errorCode,
-    });
-    const mustPause = shouldPauseOnSendFailure(outcome);
+  if (outcome.intentCasConflict) {
     return {
       delivered: false,
-      ...(mustPause ? { fatalFailure: outcome } : {}),
+      aborted: true,
+      confirmedNotSent: false,
+      intentCasConflict: true,
+    };
+  }
+  if (!isRunnerActive(runner, eventRoomId)) {
+    return {
+      delivered: false,
+      aborted: true,
+      confirmedNotSent: isConfirmedNotSentOutcome(outcome),
+    };
+  }
+  if (isAbortedSendOutcome(outcome)) {
+    return {
+      delivered: false,
+      aborted: true,
+      confirmedNotSent: isConfirmedNotSentOutcome(outcome),
+    };
+  }
+  ctx.logger.log("warn", "channels.outbound_document_send_failed", {
+    binding_id: runner.bindingId,
+    document_id: documentId,
+    error_code: outcome.errorCode,
+  });
+  const mustPause = shouldPauseOnSendFailure(outcome);
+  return {
+    delivered: false,
+    ...(mustPause ? { fatalFailure: outcome } : {}),
+  };
+}
+
+export async function advanceEmptyOutboundEvent(
+  runner: OutboundRunnerState,
+  eventRoomId: string,
+  roomSeq: number,
+  ctx: OutboundDeliveryContext,
+  resolveSuperseded: (
+    runner: OutboundRunnerState,
+    eventRoomId: string,
+    roomSeq: number,
+    clearTransition: boolean,
+  ) => {
+    readonly clearCard: boolean;
+    readonly clearQuestionDelivery: boolean;
+    readonly clearOutboundProgress: boolean;
+  },
+): Promise<boolean> {
+  const clearTransition = Boolean(
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === eventRoomId &&
+    runner.pendingCardTransition.roomSeq <= roomSeq,
+  );
+  const superseded = resolveSuperseded(
+    runner,
+    eventRoomId,
+    roomSeq,
+    clearTransition,
+  );
+  const patch: Record<string, unknown> = {
+    ...(clearTransition ? { pending_card_transition: null } : {}),
+    ...(superseded.clearCard ? { active_card_ref: null } : {}),
+    ...(superseded.clearQuestionDelivery
+      ? { pending_question_delivery: null }
+      : {}),
+    ...(superseded.clearOutboundProgress ? { outbound_progress: null } : {}),
+  };
+  const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
+    ...sameRoomCasFields(runner, eventRoomId),
+    outbound_room_seq: roomSeq,
+    ...(superseded.clearCard ? { clear_pending_card: true } : {}),
+    ...(Object.keys(patch).length > 0 ? { adapter_state_patch: patch } : {}),
+  });
+  if (!ok || runner.roomId !== eventRoomId) return false;
+  runner.outboundSeq = roomSeq;
+  if (clearTransition) {
+    runner.pendingCardTransition = undefined;
+  }
+  if (superseded.clearOutboundProgress) {
+    runner.outboundProgress = undefined;
+    runner.armedCardProgressKey = undefined;
+  }
+  if (superseded.clearQuestionDelivery) {
+    runner.pendingQuestionDelivery = undefined;
+  }
+  if (superseded.clearCard) {
+    runner.pendingCard = undefined;
+    runner.adapter.syncPendingCard?.(undefined);
+  }
+  return true;
+}
+
+export function buildAdapterStatusReport(
+  update: AdapterStatusUpdate,
+): InternalIMChannelStatusReport {
+  if (update.preserveRuntimeStatus) {
+    return {
+      ...(update.adapterStatePatch
+        ? { adapter_state_patch: update.adapterStatePatch }
+        : {}),
     };
   }
   return {
-    delivered: true,
-    ...(outcome.adapterStatePatch
-      ? { adapterStatePatch: outcome.adapterStatePatch }
+    runtime_status: update.runtimeStatus,
+    ...(update.errorCode === null
+      ? { clear_error_code: true }
+      : update.errorCode !== undefined
+        ? { runtime_error_code: update.errorCode }
+        : {}),
+    ...(update.cooldownUntil === null
+      ? { clear_cooldown: true }
+      : update.cooldownUntil !== undefined
+        ? { cooldown_until: update.cooldownUntil }
+        : {}),
+    ...(update.conditionalRuntimeClear
+      ? { conditional_runtime_clear: true }
+      : {}),
+    ...(update.expectedRuntimeStatus
+      ? { expected_runtime_status: update.expectedRuntimeStatus }
+      : {}),
+    ...(update.expectedRuntimeErrorCode !== undefined
+      ? { expected_runtime_error_code: update.expectedRuntimeErrorCode }
+      : {}),
+    ...(update.expectedCooldownUntil
+      ? { expected_cooldown_until: update.expectedCooldownUntil }
+      : {}),
+    ...(update.expectedCooldownAbsent
+      ? { expected_cooldown_absent: true }
+      : {}),
+    ...(update.adapterStatePatch
+      ? { adapter_state_patch: update.adapterStatePatch }
       : {}),
   };
+}
+
+export function rememberBoundedSetEntry(
+  set: Set<string>,
+  entry: string,
+  maxEntries: number,
+): void {
+  set.delete(entry);
+  set.add(entry);
+  while (set.size > maxEntries) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
 }
 
 export async function reconcileConcurrentPendingCardChange(

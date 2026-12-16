@@ -21,6 +21,19 @@ export interface ChannelCapabilities {
    * provider rate-limit (429) responses never permanently drop remaining parts.
    */
   readonly commitWatermarkAfterDelivery?: boolean;
+  /**
+   * When true, persist a Write-Ahead `inFlightIntent` into `outbound_progress`
+   * BEFORE every physical outbound POST so a crash mid-request or a failed
+   * post-send status write-back after an ambiguous 2xx response never causes
+   * a duplicate POST on restart or subsequent polls.
+   */
+  readonly persistInFlightIntentBeforeSend?: boolean;
+  /**
+   * When true, the adapter invokes `beforePhysicalSend` internally after ALL
+   * preflight checks (including DM channel setup and final `beforeAttempt`
+   * binding authorization GET) pass, immediately before the physical POST.
+   */
+  readonly invokesBeforePhysicalSend?: boolean;
 }
 
 export interface InboundChannelAttachment {
@@ -45,6 +58,14 @@ export interface InboundChannelMessage {
    * MUST set this to false.
    */
   readonly allowTextDecisionReply?: boolean;
+  /**
+   * True when the provider message explicitly replied to or quoted another
+   * message (e.g. Discord `message_reference`), even when local quote-cache
+   * lookup missed and referenced message text is unavailable.
+   */
+  readonly hasQuoteReference?: boolean;
+  /** Provider-scoped or raw external ID of the quoted/replied-to message when available. */
+  readonly replyToExternalId?: string;
   readonly contextMessageIds?: readonly string[];
   readonly quotedText?: string;
   readonly receivedAtMs: number;
@@ -53,11 +74,46 @@ export interface InboundChannelMessage {
   readonly adapterStatePatch?: Record<string, unknown>;
 }
 
+export type OutboundBeforeAttemptCheck = (
+  signal?: AbortSignal,
+) => Promise<boolean>;
+
+export type OutboundBeforePhysicalSendHook = (
+  signal?: AbortSignal,
+) => Promise<boolean>;
+
+export type OutboundDisarmPhysicalSendResult =
+  | boolean
+  | "disarmed"
+  | "conflict"
+  | "transient_failed";
+
+export type OutboundDisarmPhysicalSendHook = (
+  signal?: AbortSignal,
+) => Promise<OutboundDisarmPhysicalSendResult>;
+
 export interface OutboundChannelMessage {
   readonly text: string;
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
   readonly signal?: AbortSignal;
+  /**
+   * Optional per-attempt authorization/liveness check enforced by adapters
+   * before every physical network attempt (including post-429 retries).
+   */
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
+  /**
+   * Optional durability barrier invoked strictly AFTER all preflight checks
+   * (including the final `beforeAttempt` authorization check) pass and
+   * immediately before issuing the non-idempotent network POST.
+   */
+  readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
+  /**
+   * Optional disarm hook invoked after a confirmed-not-sent short HTTP 429
+   * (before sleeping for an inline retry) to clear in-flight WAL state back to
+   * a clean resumable checkpoint until the next physical POST attempt.
+   */
+  readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
 }
 
 export interface OutboundChannelMedia {
@@ -67,6 +123,19 @@ export interface OutboundChannelMedia {
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
   readonly signal?: AbortSignal;
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
+  /**
+   * Optional durability barrier invoked strictly AFTER all preflight checks
+   * (including the final `beforeAttempt` authorization check) pass and
+   * immediately before issuing the non-idempotent network POST.
+   */
+  readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
+  /**
+   * Optional disarm hook invoked after a confirmed-not-sent short HTTP 429
+   * (before sleeping for an inline retry) to clear in-flight WAL state back to
+   * a clean resumable checkpoint until the next physical POST attempt.
+   */
+  readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
 }
 
 export interface OutboundChannelCard {
@@ -75,6 +144,19 @@ export interface OutboundChannelCard {
   readonly roomSeq: number;
   readonly teamHubMessageId?: string;
   readonly signal?: AbortSignal;
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
+  /**
+   * Optional durability barrier invoked strictly AFTER all preflight checks
+   * (including the final `beforeAttempt` authorization check) pass and
+   * immediately before issuing the non-idempotent network POST.
+   */
+  readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
+  /**
+   * Optional disarm hook invoked after a confirmed-not-sent short HTTP 429
+   * (before sleeping for an inline retry) to clear in-flight WAL state back to
+   * a clean resumable checkpoint until the next physical POST attempt.
+   */
+  readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
   /**
    * When true, the adapter records the sent message reference without replacing
    * its active interactive card until the supervisor commits persistence and
@@ -111,6 +193,7 @@ export interface InboundCardAction {
   readonly stepIndex?: number;
   readonly answerText: string;
   readonly adapterStatePatch?: Record<string, unknown>;
+  readonly signal?: AbortSignal;
 }
 
 export type CardActionOutcome =
@@ -126,7 +209,7 @@ export interface CardCallbackDeferralProbe {
   readonly kind: "approval" | "question";
   readonly version: number;
   readonly stepIndex?: number;
-  readonly messageId?: number;
+  readonly messageId?: string | number;
   readonly decisionId?: string;
 }
 
@@ -134,9 +217,17 @@ export type SendPreflight =
   | { readonly ok: true }
   | {
       readonly ok: false;
+      /**
+       * True when disarming an armed `inFlightIntent` received an authoritative
+       * HTTP 409 CAS conflict from TeamHub (proving a newer intent or state
+       * already replaced ours) so callers MUST stop writing immediately without
+       * falling through to failure/rate-limit persistence.
+       */
+      readonly intentCasConflict?: boolean;
       readonly errorCode: string;
       readonly runtimeStatus?: ChannelRuntimeStatus;
       readonly cooldownSec?: number;
+      readonly cooldownUntil?: string;
     };
 
 export type SendOutcome =
@@ -158,15 +249,155 @@ export type SendOutcome =
        * deadlock subsequent messages.
        */
       readonly permanentRejection?: boolean;
+      /**
+       * True when the failure occurred before or with an authoritative provider
+       * rejection (e.g. preflight cooldown, HTTP 429/401/403/409) proving the
+       * message was NOT delivered to the recipient.
+       */
+      readonly confirmedNotSent?: boolean;
+      /**
+       * True when the provider returned an ambiguous response (e.g. 2xx missing
+       * a message ID) so the delivery state is unknown and auto-resends must pause.
+       */
+      readonly ambiguousDelivery?: boolean;
+      /**
+       * True when disarming an armed `inFlightIntent` received an authoritative
+       * HTTP 409 CAS conflict from TeamHub (proving a newer intent or state
+       * already replaced ours) so callers MUST stop writing immediately without
+       * falling through to failure/rate-limit persistence.
+       */
+      readonly intentCasConflict?: boolean;
       readonly errorCode: string;
       readonly runtimeStatus?: ChannelRuntimeStatus;
       readonly cooldownSec?: number;
+      readonly cooldownUntil?: string;
     };
+
+export interface AuthoritativeChannelRuntimeState {
+  readonly runtimeStatus: ChannelRuntimeStatus;
+  readonly errorCode?: string;
+  readonly cooldownUntil?: string;
+}
+
+/**
+ * Explicit allowlist of transient gateway/network/API error codes that a
+ * subsequent healthy `READY` / reconnect or transient network update may clear
+ * via exact-snapshot CAS. Permanent, outbound-rejection, auth, intent,
+ * ambiguous-delivery, pairing, and unknown error codes (including
+ * `DISCORD_SEND_REJECTED` and `DISCORD_DM_BLOCKED`) are NEVER clearable here.
+ */
+export const CLEARABLE_TRANSIENT_RUNTIME_ERROR_CODES: ReadonlySet<string> =
+  new Set<string>([
+    "DISCORD_NETWORK_ERROR",
+    "TELEGRAM_NETWORK_ERROR",
+    "WECHAT_NETWORK_ERROR",
+    "WECHAT_API_ERROR",
+  ]);
+
+export function isRateLimitRuntimeErrorCode(
+  errorCode: string | null | undefined,
+): errorCode is string {
+  return (
+    errorCode === "DISCORD_RATE_LIMITED" ||
+    errorCode === "TELEGRAM_RATE_LIMITED" ||
+    errorCode === "WECHAT_SESSION_COOLDOWN"
+  );
+}
+
+/**
+ * Returns true ONLY when an authoritative TeamHub runtime snapshot represents
+ * clean startup/disconnect, an expired rate-limit cooldown, an allowlisted
+ * transient gateway/network error, or (when transitioning to a non-connected
+ * transient error) a clean connected state.
+ */
+export function isClearableAuthoritativeRuntimeState(
+  state: AuthoritativeChannelRuntimeState,
+  nowMs: number,
+  targetStatus: ChannelRuntimeStatus,
+): boolean {
+  let hasExpiredCooldown = false;
+  if (state.cooldownUntil) {
+    const parsedUntil = Date.parse(state.cooldownUntil);
+    if (!Number.isFinite(parsedUntil) || parsedUntil > nowMs) {
+      return false;
+    }
+    hasExpiredCooldown = true;
+  }
+  if (
+    state.runtimeStatus === "auth_expired" ||
+    state.runtimeStatus === "conflict"
+  ) {
+    return false;
+  }
+  const errorCode = state.errorCode?.trim() ?? "";
+  if (errorCode === "") {
+    if (targetStatus !== "connected" && state.runtimeStatus === "connected") {
+      return true;
+    }
+    return (
+      state.runtimeStatus === "starting" ||
+      state.runtimeStatus === "disconnected" ||
+      (state.runtimeStatus === "cooldown" && hasExpiredCooldown)
+    );
+  }
+  if (CLEARABLE_TRANSIENT_RUNTIME_ERROR_CODES.has(errorCode)) {
+    return (
+      state.runtimeStatus === "starting" ||
+      state.runtimeStatus === "disconnected" ||
+      state.runtimeStatus === "cooldown" ||
+      state.runtimeStatus === "error" ||
+      (targetStatus !== "connected" && state.runtimeStatus === "connected")
+    );
+  }
+  if (isRateLimitRuntimeErrorCode(errorCode)) {
+    return (
+      state.runtimeStatus === "cooldown" ||
+      state.runtimeStatus === "error" ||
+      state.runtimeStatus === "starting" ||
+      state.runtimeStatus === "disconnected"
+    );
+  }
+  return false;
+}
+
+export type AdapterStatusWriteOutcome =
+  | {
+      readonly ok: true;
+      readonly runtimeCleared?: boolean;
+      readonly runtimeState?: AuthoritativeChannelRuntimeState;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: "conflict" | "not_found" | "invalid" | "uncertain";
+      readonly status: number;
+      readonly runtimeCleared?: boolean;
+      readonly runtimeState?: AuthoritativeChannelRuntimeState;
+    };
+
+export type AdapterStateReadResult =
+  | { readonly status: "ok"; readonly adapterState: Record<string, unknown> }
+  | { readonly status: "not_found" }
+  | { readonly status: "error" };
 
 export interface AdapterStatusUpdate {
   readonly runtimeStatus: ChannelRuntimeStatus;
+  /**
+   * When true, only `adapterStatePatch` is persisted to TeamHub without
+   * mutating `runtime_status`, `runtime_error_code`, or `cooldown_until`.
+   */
+  readonly preserveRuntimeStatus?: boolean;
   readonly errorCode?: string | null;
   readonly cooldownUntil?: string | null;
+  readonly conditionalRuntimeClear?: boolean;
+  readonly expectedRuntimeStatus?: ChannelRuntimeStatus;
+  readonly expectedRuntimeErrorCode?: string;
+  readonly expectedCooldownUntil?: string;
+  readonly expectedCooldownAbsent?: boolean;
+  /**
+   * Optional connection generation captured by the adapter when issuing a
+   * guarded status write so disconnect/reconnect invalidates in-flight retries.
+   */
+  readonly expectedConnectionGeneration?: number;
   readonly adapterStatePatch?: Record<string, unknown>;
 }
 
@@ -178,6 +409,20 @@ export interface AdapterRunContext {
   onReaction?(reaction: InboundChannelReaction): Promise<boolean>;
   /** Returns false when TeamHub rejected or could not persist the status update. */
   onStatus(update: AdapterStatusUpdate): Promise<boolean | void>;
+  /**
+   * Optional detailed variant of `onStatus` that distinguishes definitive
+   * TeamHub rejections (409 CAS conflict, 404 not_found, 400 invalid) from
+   * uncertain transport/timeout/5xx failures where DB commit state is unknown.
+   */
+  onStatusDetailed?(
+    update: AdapterStatusUpdate,
+    signal?: AbortSignal,
+  ): Promise<AdapterStatusWriteOutcome>;
+  /**
+   * Optional authoritative read-back of this binding's persisted `adapter_state`
+   * from TeamHub to adjudicate uncertain state writes before mutating external UI.
+   */
+  readAdapterState?(signal?: AbortSignal): Promise<AdapterStateReadResult>;
   /** Redeems a one-time owner pairing code against TeamHub's write-once claim endpoint. */
   onClaimPairing?(input: PairingClaimInput): Promise<PairingClaimOutcome>;
   /** Handles a structured interactive card action (such as an inline button click) under CAS without falling through to chat. */
@@ -205,6 +450,16 @@ export interface ChannelAdapter {
    * When ok is false, delivery pauses without burning the Room event cursor.
    */
   canSend?(): SendPreflight;
+  /** Monotonic generation incremented whenever the adapter enters a new rate-limit cooldown. */
+  getRateLimitGeneration?(): number;
+  /**
+   * Synchronizes an authoritative rate-limit cooldown deadline (epoch ms)
+   * into the adapter's local preflight gate without shortening any longer
+   * local cooldown, preventing premature POSTs on wake or periodic polls.
+   */
+  syncRateLimitUntil?(cooldownUntilMs: number): void;
+  /** Monotonic generation incremented on every disconnect, reconnect, or connection-state change. */
+  getConnectionGeneration?(): number;
   formatText?(markdown: string): string;
   splitText?(markdown: string): readonly string[];
   splitPlainText?(text: string): readonly string[];
@@ -213,6 +468,10 @@ export interface ChannelAdapter {
   sendCard?(card: OutboundChannelCard): Promise<SendOutcome>;
   sendMedia?(media: OutboundChannelMedia): Promise<SendOutcome>;
   setTyping?(active: boolean, signal?: AbortSignal): Promise<void>;
+  /** Synchronizes authoritative persisted card references (e.g. `active_card_ref`) before activating a reconciled card. */
+  syncAdapterCardState?(
+    adapterState: Record<string, unknown> | undefined,
+  ): void;
   /** Synchronizes the adapter's local interactive card cache when TeamHub/supervisor updates or clears pendingCard. */
   syncPendingCard?(card: PendingCardState | undefined): void;
   /**

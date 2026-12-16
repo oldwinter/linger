@@ -4,6 +4,9 @@ import type { JsonLogger } from "@linger/service-kit/node";
 
 import { isNodeAirgapBlockingOutbound } from "../airgap-runtime.js";
 import type {
+  AdapterStateReadResult,
+  AdapterStatusUpdate,
+  AdapterStatusWriteOutcome,
   CardActionOutcome,
   CardCallbackDeferralProbe,
   ChannelAdapter,
@@ -19,46 +22,62 @@ import {
   MAX_INBOUND_INTENTS,
 } from "./inbound-delivery.js";
 import {
-  deliverChannelEvent,
   verifyRunnerAuthorized,
   type OutboundRunnerState,
 } from "./outbound-delivery.js";
+import { syncRunnerRateLimitFromAdapterStatus } from "./outbound-delivery-helpers.js";
+import { runConditionalAdapterStatusClear } from "./outbound-delivery-wal.js";
 import {
+  OutboundIntentRecoveryLedger,
+  readAuthoritativeBindingForIntentReconcile,
+  reportStatusDetailedOrFallback,
+} from "./outbound-intent-ledger.js";
+import {
+  cleanupZeroSendQuestionWal,
   handlePendingCardReply,
+  reconcilePendingQuestionDeliveryCommit,
+  resumePendingQuestionDelivery,
+  type PendingCardReplyContext,
   type PendingCardReplyResult,
+  type QuestionWalRecoveryResult,
 } from "./pending-card-reply.js";
 import {
   bindingFingerprint,
   parseInboundIntents,
-  resolveBindingBotKey,
   type BoundInboundIntent,
   type ExpectedPendingCardTarget,
   type PendingQuestionDeliveryProgress,
 } from "./pending-card-codec.js";
 import {
-  applyCommittedWatermarkCleanup,
+  executeRunnerPairingClaim,
+  runSupervisorDrainLoop,
+  sendAuthorizedRunnerNotice,
+  setRunnerTypingBestEffort,
+} from "./supervisor-drain.js";
+import {
   applyReconciledBindingRoomUpdate,
   buildAdapterStatusReport,
   buildExpectedCardTarget,
-  buildRoomSwitchStatusReport,
   buildStaleBindingSnapshotLogFields,
-  buildWatermarkAdvanceReport,
   checkCardActionTargetState,
+  collectWantedEnabledBindings,
   detectSupersededCardActionBlock,
+  evaluateReconcileSnapshotHeader,
   hasConfirmedRoomEpoch,
-  hydrateInitialRunnerRoomState,
+  hasPendingZeroSendWalCleanup,
+  hasRecoverableQuestionWal,
+  hasRecoverableSentQuestionWal,
+  hasResumableDispatchingQuestionWal,
+  hydrateInitialRunnerStartupState,
   isPendingCardSuperseded,
-  isRunnerOutboundCardSettled,
-  isTipEventCardPersisted,
-  normalizeRoomEpoch,
-  recordCommittedRoomSwitchOnRunner,
   recordConfirmedBindingEpochEntry,
+  rememberBoundedSetEntry,
   resetRunnerRoomState,
-  resolveTrailingWatermarkCleanup,
   shouldDeferRunnerCardCallback,
   shouldIgnoreBindingSnapshotForConfirmedEpoch,
   shouldIgnoreReconcileBindingSnapshot,
   type ConfirmedBindingEpoch,
+  type SnapshotEpochCursor,
 } from "./supervisor-room-state.js";
 import {
   createDefaultChannelProviderRegistry,
@@ -72,6 +91,7 @@ import type {
   ChannelsTeamHubClient,
   EnabledBindingsSnapshot,
   InternalIMChannelBinding,
+  InternalIMChannelStatusReport,
 } from "./teamhub-client.js";
 
 const RECONCILE_POLL_MS = 60_000;
@@ -81,6 +101,7 @@ const MAX_REVOKED_BINDINGS = 10_000;
 const MAX_RETIRED_SNAPSHOT_INSTANCES = 64;
 const MAX_RECONCILE_STALE_RETRIES = 3;
 const MAX_RECONCILE_REVOKE_RETRIES = 5;
+const MAX_RECONCILE_RETIREMENT_RETRIES = 5;
 const DEFAULT_RECONCILE_RETRY_BASE_MS = 100;
 const MAX_RECONCILE_RETRY_BACKOFF_MS = 5_000;
 
@@ -116,6 +137,8 @@ export interface ChannelSupervisorOptions {
   readonly reconcileIntervalMs?: number;
   readonly outboundIntervalMs?: number;
   readonly reconcileRetryBaseMs?: number;
+  readonly intentFlushRetryBaseMs?: number;
+  readonly intentLedgerPath?: string;
 }
 
 const defaultRegistrySingleton = createDefaultChannelProviderRegistry();
@@ -136,7 +159,8 @@ function defaultAdapterFactory(
  * Supervises one active protocol adapter per enabled IM channel binding.
  * Reconciles bindings from TeamHub, bridges inbound messages and interactive
  * question/approval cards using the shared channel-bridge state machine, and
- * drains Another Me Channel Room outbound events without storing local state on disk.
+ * drains Another Me Channel Room outbound events using a lightweight
+ * credential-free atomic handoff ledger only for unsettled outbound intents.
  */
 export class ChannelSupervisor {
   readonly #teamHub: ChannelsTeamHubClient;
@@ -151,12 +175,17 @@ export class ChannelSupervisor {
   readonly #stoppingByBinding = new Map<string, Set<Promise<unknown>>>();
   readonly #revokedBindings = new Map<string, number>();
   readonly #confirmedBindingEpochs = new Map<string, ConfirmedBindingEpoch>();
-  readonly #retiredSnapshotInstanceIds = new Set<string>();
+  readonly #intentLedger: OutboundIntentRecoveryLedger;
+  readonly #snapshotCursor: SnapshotEpochCursor = {
+    instanceId: undefined,
+    epoch: 0,
+    retiredInstanceIds: new Set<string>(),
+  };
   readonly #stopController = new AbortController();
   #runnerGenerationSeq = 0;
-  #snapshotInstanceId: string | undefined;
-  #snapshotEpoch = 0;
   #localRevokeSeq = 0;
+  #retirementSeq = 0;
+  #retirementSettleSeq = 0;
 
   #reconcileInFlight: Promise<number> | undefined;
   #reconcileQueued = false;
@@ -185,6 +214,15 @@ export class ChannelSupervisor {
     );
     this.#reactionApproval = new ChannelReactionApprovalHook({
       teamHub: this.#teamHub,
+      logger: this.#logger,
+    });
+    this.#intentLedger = new OutboundIntentRecoveryLedger({
+      ...(options.intentFlushRetryBaseMs !== undefined
+        ? { retryBaseMs: options.intentFlushRetryBaseMs }
+        : {}),
+      ...(options.intentLedgerPath
+        ? { persistPath: options.intentLedgerPath }
+        : {}),
       logger: this.#logger,
     });
   }
@@ -236,7 +274,46 @@ export class ChannelSupervisor {
     );
   }
 
+  #intentLedgerDeps() {
+    return {
+      teamHub: this.#teamHub,
+      logger: this.#logger,
+      isRevoked: (bindingId: string) => this.#revokedBindings.has(bindingId),
+    };
+  }
+
+  #trackStoppingPromise(
+    bindingId: string,
+    pending: readonly Promise<unknown>[],
+  ): void {
+    const settled = Promise.allSettled(pending)
+      .then(() =>
+        this.#intentLedger.flushBinding(bindingId, this.#intentLedgerDeps()),
+      )
+      .catch(() => undefined)
+      .finally(() => {
+        this.#stoppingRunners.delete(settled);
+        const byBinding = this.#stoppingByBinding.get(bindingId);
+        if (byBinding) {
+          byBinding.delete(settled);
+          if (byBinding.size === 0) {
+            this.#stoppingByBinding.delete(bindingId);
+          }
+        }
+        this.#retirementSettleSeq += 1;
+      });
+    this.#stoppingRunners.add(settled);
+    let byBinding = this.#stoppingByBinding.get(bindingId);
+    if (!byBinding) {
+      byBinding = new Set();
+      this.#stoppingByBinding.set(bindingId, byBinding);
+    }
+    byBinding.add(settled);
+  }
+
   #retireRunners(runners: readonly ActiveRunner[]): void {
+    if (runners.length === 0) return;
+    this.#retirementSeq += 1;
     for (const runner of runners) {
       this.#syncRunnerConfirmedEpoch(runner);
       if (runner.retryTimer) {
@@ -247,23 +324,7 @@ export class ChannelSupervisor {
       const pending: Array<Promise<unknown>> = runner.drainPromise
         ? [runner.done, runner.inboundChain, runner.drainPromise]
         : [runner.done, runner.inboundChain];
-      const settled = Promise.allSettled(pending).finally(() => {
-        this.#stoppingRunners.delete(settled);
-        const byBinding = this.#stoppingByBinding.get(runner.bindingId);
-        if (byBinding) {
-          byBinding.delete(settled);
-          if (byBinding.size === 0) {
-            this.#stoppingByBinding.delete(runner.bindingId);
-          }
-        }
-      });
-      this.#stoppingRunners.add(settled);
-      let byBinding = this.#stoppingByBinding.get(runner.bindingId);
-      if (!byBinding) {
-        byBinding = new Set();
-        this.#stoppingByBinding.set(runner.bindingId, byBinding);
-      }
-      byBinding.add(settled);
+      this.#trackStoppingPromise(runner.bindingId, pending);
     }
   }
 
@@ -292,6 +353,7 @@ export class ChannelSupervisor {
     }
     this.#recordRevokedBinding(cleanId);
     this.#confirmedBindingEpochs.delete(cleanId);
+    this.#intentLedger.clearBinding(cleanId);
     this.#reactionApproval.clearBinding(cleanId);
     const runner = this.#runners.get(cleanId);
     let stoppedRunner = false;
@@ -328,6 +390,7 @@ export class ChannelSupervisor {
     if (this.#paused === paused) return;
     this.#paused = paused;
     if (paused) {
+      this.#retirementSeq += 1;
       const runners = [...this.#runners.values()];
       this.#runners.clear();
       this.#retireRunners(runners);
@@ -405,27 +468,41 @@ export class ChannelSupervisor {
     if (this.#reconcileInFlight) {
       pending.push(this.#reconcileInFlight);
     }
-    this.#stopPromise = Promise.allSettled(pending).then(() => undefined);
+    this.#stopPromise = Promise.allSettled(pending)
+      .then(() => this.#intentLedger.flushAll(this.#intentLedgerDeps()))
+      .catch(() => undefined)
+      .finally(() => {
+        this.#intentLedger.persistSnapshot();
+      })
+      .then(() => undefined);
     return this.#stopPromise;
   }
 
-  #retireSnapshotInstanceId(id: string | undefined): void {
-    if (!id) return;
-    this.#retiredSnapshotInstanceIds.delete(id);
-    this.#retiredSnapshotInstanceIds.add(id);
-    while (
-      this.#retiredSnapshotInstanceIds.size > MAX_RETIRED_SNAPSHOT_INSTANCES
-    ) {
-      const oldest = this.#retiredSnapshotInstanceIds.values().next().value;
-      if (oldest === undefined) break;
-      this.#retiredSnapshotInstanceIds.delete(oldest);
-    }
+  #isRunnerLive(runner: ActiveRunner, signal?: AbortSignal): boolean {
+    return (
+      !this.#stopped &&
+      !this.#paused &&
+      !runner.controller.signal.aborted &&
+      !signal?.aborted &&
+      !isNodeAirgapBlockingOutbound() &&
+      !this.#revokedBindings.has(runner.bindingId) &&
+      this.#runners.get(runner.bindingId) === runner
+    );
+  }
+
+  async #sleepReconcileBackoff(exponent: number): Promise<void> {
+    const delayMs = Math.min(
+      this.#reconcileRetryBaseMs * 2 ** exponent,
+      MAX_RECONCILE_RETRY_BACKOFF_MS,
+    );
+    await sleep(delayMs, this.#stopController.signal).catch(() => undefined);
   }
 
   async #reconcileLoop(): Promise<number> {
     let count = this.#runners.size;
     let staleRetries = 0;
     let revokeRetries = 0;
+    let retirementRetries = 0;
     while (!this.#stopped && !this.#paused) {
       this.#reconcileQueued = false;
       const result = await this.#reconcileOnce();
@@ -436,56 +513,101 @@ export class ChannelSupervisor {
         staleRetries += 1;
         if (staleRetries > MAX_RECONCILE_STALE_RETRIES) {
           this.#logger.log("warn", "channels.reconcile_stale_retry_capped", {
-            current_epoch: this.#snapshotEpoch,
-            ...(this.#snapshotInstanceId
-              ? { instance_id: this.#snapshotInstanceId }
+            current_epoch: this.#snapshotCursor.epoch,
+            ...(this.#snapshotCursor.instanceId
+              ? { instance_id: this.#snapshotCursor.instanceId }
               : {}),
             attempts: staleRetries,
           });
           break;
         }
-        const delayMs = Math.min(
-          this.#reconcileRetryBaseMs * 2 ** (staleRetries - 1),
-          MAX_RECONCILE_RETRY_BACKOFF_MS,
-        );
-        await sleep(delayMs, this.#stopController.signal).catch(
-          () => undefined,
-        );
+        await this.#sleepReconcileBackoff(staleRetries - 1);
         continue;
       }
 
       if (result.retryReason === "revoke_race") {
         revokeRetries += 1;
-        if (revokeRetries > MAX_RECONCILE_REVOKE_RETRIES) {
-          break;
-        }
+        if (revokeRetries > MAX_RECONCILE_REVOKE_RETRIES) break;
         if (revokeRetries > 1) {
-          const delayMs = Math.min(
-            this.#reconcileRetryBaseMs * 2 ** (revokeRetries - 2),
-            MAX_RECONCILE_RETRY_BACKOFF_MS,
-          );
-          await sleep(delayMs, this.#stopController.signal).catch(
-            () => undefined,
-          );
+          await this.#sleepReconcileBackoff(revokeRetries - 2);
+        }
+        continue;
+      }
+
+      if (result.retryReason === "retirement_settled") {
+        retirementRetries += 1;
+        if (retirementRetries > MAX_RECONCILE_RETIREMENT_RETRIES) break;
+        if (retirementRetries > 1) {
+          await this.#sleepReconcileBackoff(retirementRetries - 2);
         }
         continue;
       }
 
       staleRetries = 0;
       revokeRetries = 0;
-      if (!this.#reconcileQueued) {
-        break;
-      }
+      retirementRetries = 0;
+      if (!this.#reconcileQueued) break;
     }
     return count;
   }
 
+  async #checkReconcileDrift(
+    startRevoke: number,
+    startRetire: number,
+    startSettle: number,
+    expectedExtraRetire = 0,
+    expectedExtraSettle = 0,
+  ): Promise<"revoke_race" | "retirement_settled" | undefined> {
+    if (this.#localRevokeSeq !== startRevoke) {
+      return "revoke_race";
+    }
+    if (
+      this.#retirementSeq !== startRetire + expectedExtraRetire ||
+      this.#retirementSettleSeq !== startSettle + expectedExtraSettle ||
+      this.#stoppingRunners.size > 0
+    ) {
+      await this.#waitForStoppingRunners();
+      return "retirement_settled";
+    }
+    return undefined;
+  }
+
   async #reconcileOnce(): Promise<{
     readonly activeCount: number;
-    readonly retryReason?: "stale_epoch" | "revoke_race";
+    readonly retryReason?: "stale_epoch" | "revoke_race" | "retirement_settled";
   }> {
     if (this.#stopped || this.#paused) return { activeCount: 0 };
+    // Wait for any already-retiring runners and their bounded outbound intent
+    // flushes to finish completely BEFORE sampling retirement generation or
+    // pre-flushing / fetching a TeamHub snapshot.
+    if (this.#stoppingRunners.size > 0) {
+      await this.#waitForStoppingRunners();
+      if (this.#stopped || this.#paused) return { activeCount: 0 };
+    }
+    // Sample revoke and retirement generations BEFORE pre-flush so any pause,
+    // resume, revocation, or newly settled retirement during pre-flush or GET
+    // invalidates this pass before any stale snapshot can be hydrated.
     const snapshotStartRevokeSeq = this.#localRevokeSeq;
+    const snapshotStartRetirementSeq = this.#retirementSeq;
+    const snapshotStartRetirementSettleSeq = this.#retirementSettleSeq;
+    if (this.#intentLedger.hasPendingWrite()) {
+      await this.#intentLedger
+        .flushUnownedBindings(
+          new Set(this.#runners.keys()),
+          this.#intentLedgerDeps(),
+          { maxAttempts: 1 },
+        )
+        .catch(() => undefined);
+      if (this.#stopped || this.#paused) return { activeCount: 0 };
+    }
+    const preGetDrift = await this.#checkReconcileDrift(
+      snapshotStartRevokeSeq,
+      snapshotStartRetirementSeq,
+      snapshotStartRetirementSettleSeq,
+    );
+    if (preGetDrift) {
+      return { activeCount: this.#runners.size, retryReason: preGetDrift };
+    }
     const snapshot: EnabledBindingsSnapshot | undefined = this.#teamHub
       .listEnabledBindingsSnapshot
       ? await this.#teamHub.listEnabledBindingsSnapshot()
@@ -495,90 +617,32 @@ export class ChannelSupervisor {
     if (!snapshot) return { activeCount: this.#runners.size };
     if (this.#stopped || this.#paused) return { activeCount: 0 };
 
-    const incomingInstanceId = snapshot.instanceId?.trim() || undefined;
-    if (incomingInstanceId !== undefined) {
-      if (this.#retiredSnapshotInstanceIds.has(incomingInstanceId)) {
-        this.#logger.log("warn", "channels.stale_reconcile_instance_ignored", {
-          snapshot_instance_id: incomingInstanceId,
-          current_instance_id: this.#snapshotInstanceId,
-        });
-        return {
-          activeCount: this.#runners.size,
-          retryReason: "stale_epoch",
-        };
-      }
-      if (
-        this.#snapshotInstanceId !== undefined &&
-        incomingInstanceId !== this.#snapshotInstanceId
-      ) {
-        // TeamHub restarted with a new boot instanceId: reset local epoch
-        // baseline and accept the latest snapshot without a stale retry loop.
-        this.#logger.log("info", "channels.reconcile_instance_changed", {
-          previous_instance_id: this.#snapshotInstanceId,
-          next_instance_id: incomingInstanceId,
-          previous_epoch: this.#snapshotEpoch,
-          next_epoch: snapshot.epoch ?? 0,
-        });
-        this.#retireSnapshotInstanceId(this.#snapshotInstanceId);
-        this.#snapshotInstanceId = incomingInstanceId;
-        this.#snapshotEpoch = snapshot.epoch ?? 0;
-      } else if (this.#snapshotInstanceId === undefined) {
-        this.#snapshotInstanceId = incomingInstanceId;
-      }
-    }
-
-    if (snapshot.epoch !== undefined && snapshot.epoch < this.#snapshotEpoch) {
-      this.#logger.log("warn", "channels.stale_reconcile_snapshot_ignored", {
-        snapshot_epoch: snapshot.epoch,
-        current_epoch: this.#snapshotEpoch,
-        ...(incomingInstanceId ? { instance_id: incomingInstanceId } : {}),
-      });
+    if (
+      evaluateReconcileSnapshotHeader(
+        this.#snapshotCursor,
+        snapshot,
+        MAX_RETIRED_SNAPSHOT_INSTANCES,
+        this.#logger,
+      ) === "stale_epoch"
+    ) {
       return {
         activeCount: this.#runners.size,
         retryReason: "stale_epoch",
       };
     }
-    if (snapshot.epoch !== undefined && snapshot.epoch > this.#snapshotEpoch) {
-      this.#snapshotEpoch = snapshot.epoch;
+    const postGetDrift = await this.#checkReconcileDrift(
+      snapshotStartRevokeSeq,
+      snapshotStartRetirementSeq,
+      snapshotStartRetirementSettleSeq,
+    );
+    if (postGetDrift) {
+      return { activeCount: this.#runners.size, retryReason: postGetDrift };
     }
-    if (this.#localRevokeSeq !== snapshotStartRevokeSeq) {
-      // A binding revocation landed while this snapshot was in flight; re-fetch
-      // a post-revocation snapshot instead of starting anything from stale state.
-      return {
-        activeCount: this.#runners.size,
-        retryReason: "revoke_race",
-      };
-    }
-    const bindings = snapshot.bindings;
-
-    const wanted = new Map<string, InternalIMChannelBinding>();
-    const seenBotKeys = new Set<string>();
-    for (const binding of bindings) {
-      if (!binding.enabled) continue;
-      if (this.#revokedBindings.has(binding.id)) {
-        this.#logger.log(
-          "warn",
-          "channels.revoked_binding_skipped_in_reconcile",
-          {
-            binding_id: binding.id,
-            provider: binding.provider,
-          },
-        );
-        continue;
-      }
-      const botKey = resolveBindingBotKey(binding);
-      if (botKey) {
-        if (seenBotKeys.has(botKey)) {
-          this.#logger.log("warn", "channels.duplicate_active_bot_skipped", {
-            binding_id: binding.id,
-            provider: binding.provider,
-          });
-          continue;
-        }
-        seenBotKeys.add(botKey);
-      }
-      wanted.set(binding.id, binding);
-    }
+    const wanted = collectWantedEnabledBindings(
+      snapshot.bindings,
+      this.#revokedBindings,
+      this.#logger,
+    );
 
     // Stop runners whose binding disappeared or changed credentials, AFTER
     // applying the global Snapshot Epoch Gate for same-binding-ID snapshots.
@@ -628,6 +692,9 @@ export class ChannelSupervisor {
         this.#syncRunnerConfirmedEpoch(runner);
       }
       if (roomUpdate.roomSwitched) {
+        if (this.#intentLedger.isWatchingForeignIntent(id)) {
+          this.#intentLedger.clearBinding(id);
+        }
         void this.#drainOutbound(runner);
       }
     }
@@ -638,6 +705,33 @@ export class ChannelSupervisor {
     // launching any replacement poller (prevents Telegram 409 overlaps).
     await this.#waitForStoppingRunners();
     if (this.#stopped || this.#paused) return { activeCount: 0 };
+
+    const retiredIdsThisPass = new Set(toStop.map((r) => r.bindingId));
+    const hasSameBindingRestart = [...wanted.values()].some(
+      (b) =>
+        !this.#revokedBindings.has(b.id) &&
+        !this.#runners.has(b.id) &&
+        retiredIdsThisPass.has(b.id),
+    );
+    const hasAnyBindingToStart = [...wanted.values()].some(
+      (b) => !this.#revokedBindings.has(b.id) && !this.#runners.has(b.id),
+    );
+    const postStopDrift = hasAnyBindingToStart
+      ? await this.#checkReconcileDrift(
+          snapshotStartRevokeSeq,
+          snapshotStartRetirementSeq,
+          snapshotStartRetirementSettleSeq,
+          toStop.length > 0 ? 1 : 0,
+          toStop.length,
+        )
+      : undefined;
+    if (hasSameBindingRestart || postStopDrift) {
+      await this.#waitForStoppingRunners();
+      return {
+        activeCount: this.#runners.size,
+        retryReason: postStopDrift ?? "retirement_settled",
+      };
+    }
 
     // Start new runners for newly enabled bindings.
     for (const binding of wanted.values()) {
@@ -688,12 +782,16 @@ export class ChannelSupervisor {
   ): void {
     const controller = new AbortController();
     const generation = ++this.#runnerGenerationSeq;
-    const hydrated = hydrateInitialRunnerRoomState(binding);
+    const hydrated = hydrateInitialRunnerStartupState(
+      binding,
+      adapter,
+      this.#intentLedger.getForeignIntentWatch(binding.id),
+    );
     const initialInboundIntents = parseInboundIntents(
       binding.adapter_state?.inbound_intents,
       MAX_INBOUND_INTENTS,
     );
-    const initialRoomEpoch = normalizeRoomEpoch(binding.outbound_room_epoch);
+    const initialRoomEpoch = hydrated.initialRoomEpoch;
     const runner: ActiveRunner = {
       bindingId: binding.id,
       fingerprint: bindingFingerprint(binding),
@@ -701,13 +799,7 @@ export class ChannelSupervisor {
       adapter,
       controller,
       signal: controller.signal,
-      isActive: () =>
-        !this.#stopped &&
-        !this.#paused &&
-        !controller.signal.aborted &&
-        !isNodeAirgapBlockingOutbound() &&
-        !this.#revokedBindings.has(binding.id) &&
-        this.#runners.get(binding.id) === runner,
+      isActive: () => this.#isRunnerLive(runner),
       done: Promise.resolve(),
       roomId: hydrated.roomId,
       ownerExternalId: resolveBoundOwnerExternalId(binding),
@@ -720,6 +812,9 @@ export class ChannelSupervisor {
       outboundSeq: hydrated.outboundSeq,
       pendingCard: hydrated.pendingCard,
       outboundProgress: hydrated.outboundProgress,
+      ...(hydrated.foreignIntentWatch
+        ? { foreignIntentWatch: hydrated.foreignIntentWatch }
+        : {}),
       pendingCardTransition: hydrated.pendingCardTransition,
       initialOutboundSynced: false,
       handledCardExternalIds: new Set<string>(),
@@ -728,6 +823,11 @@ export class ChannelSupervisor {
       pendingQuestionDelivery: hydrated.pendingQuestionDelivery,
       initialActiveCardRef: hydrated.initialActiveCardRef,
       inFlightRoomSwitchTarget: undefined,
+      activeOutboundRateLimitErrorCode:
+        hydrated.activeOutboundRateLimitErrorCode,
+      activeOutboundRateLimitCooldownUntil:
+        hydrated.activeOutboundRateLimitCooldownUntil,
+      outboundRateLimitGeneration: 0,
       inboundChain: Promise.resolve(),
       drainPromise: undefined,
       drainQueued: false,
@@ -771,10 +871,11 @@ export class ChannelSupervisor {
             },
           ),
         onStatus: (update) =>
-          this.#teamHub.reportStatus(
-            runner.bindingId,
-            buildAdapterStatusReport(update),
-          ),
+          this.#handleAdapterStatus(runner, update).then((res) => res.ok),
+        onStatusDetailed: (update, signal) =>
+          this.#handleAdapterStatus(runner, update, signal),
+        readAdapterState: (signal) =>
+          this.#readRunnerAdapterState(runner, signal),
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
@@ -802,13 +903,98 @@ export class ChannelSupervisor {
     void this.#drainOutbound(runner);
   }
 
+  async #reportAdapterStatusDetailed(
+    bindingId: string,
+    report: InternalIMChannelStatusReport,
+    signal?: AbortSignal,
+  ): Promise<AdapterStatusWriteOutcome> {
+    if (signal?.aborted) {
+      return { ok: false, reason: "conflict", status: 409 };
+    }
+    return reportStatusDetailedOrFallback(
+      this.#teamHub,
+      bindingId,
+      report,
+      signal,
+    );
+  }
+
+  async #handleAdapterStatus(
+    runner: ActiveRunner,
+    update: AdapterStatusUpdate,
+    callSignal?: AbortSignal,
+  ): Promise<AdapterStatusWriteOutcome> {
+    if (
+      this.#stopped ||
+      runner.controller.signal.aborted ||
+      callSignal?.aborted ||
+      this.#revokedBindings.has(runner.bindingId) ||
+      this.#runners.get(runner.bindingId) !== runner
+    ) {
+      return { ok: false, reason: "not_found", status: 0 };
+    }
+    const effectiveSignal =
+      callSignal && callSignal !== runner.controller.signal
+        ? AbortSignal.any([runner.controller.signal, callSignal])
+        : runner.controller.signal;
+    if (update.conditionalRuntimeClear) {
+      return runConditionalAdapterStatusClear(runner, update, {
+        teamHub: this.#teamHub,
+        signal: effectiveSignal,
+        buildReport: buildAdapterStatusReport,
+        reportDetailed: (bindingId, report, sig) =>
+          this.#reportAdapterStatusDetailed(
+            bindingId,
+            report,
+            sig ?? effectiveSignal,
+          ),
+      });
+    }
+    syncRunnerRateLimitFromAdapterStatus(runner, update);
+    return this.#reportAdapterStatusDetailed(
+      runner.bindingId,
+      buildAdapterStatusReport(update),
+      effectiveSignal,
+    );
+  }
+
+  async #readRunnerAdapterState(
+    runner: ActiveRunner,
+    signal?: AbortSignal,
+  ): Promise<AdapterStateReadResult> {
+    if (
+      this.#stopped ||
+      runner.controller.signal.aborted ||
+      signal?.aborted ||
+      this.#revokedBindings.has(runner.bindingId) ||
+      this.#runners.get(runner.bindingId) !== runner
+    ) {
+      return { status: "not_found" };
+    }
+    const effectiveSig =
+      signal && signal !== runner.controller.signal
+        ? AbortSignal.any([runner.controller.signal, signal])
+        : runner.controller.signal;
+    const res = await readAuthoritativeBindingForIntentReconcile(
+      this.#teamHub,
+      runner.bindingId,
+      effectiveSig,
+    );
+    if (res.status === "error") return { status: "error" };
+    if (res.status === "missing") return { status: "not_found" };
+    return { status: "ok", adapterState: res.binding.adapter_state };
+  }
+
   #enqueueInbound(
     runner: ActiveRunner,
     msg: InboundChannelMessage,
   ): Promise<boolean> {
-    const run = runner.inboundChain.then(() =>
-      this.#handleInbound(runner, msg),
-    );
+    const run = runner.inboundChain.then(() => {
+      if (!this.#isRunnerLive(runner)) {
+        throw new Error("Channel runner is no longer active");
+      }
+      return this.#handleInbound(runner, msg);
+    });
     runner.inboundChain = run.catch(() => undefined);
     return run;
   }
@@ -818,7 +1004,10 @@ export class ChannelSupervisor {
     reaction: InboundChannelReaction,
   ): Promise<boolean> {
     const run = runner.inboundChain.then(async () => {
-      if (isPendingCardSuperseded(runner, runner.pendingCard)) {
+      if (
+        !this.#isRunnerLive(runner) ||
+        isPendingCardSuperseded(runner, runner.pendingCard)
+      ) {
         return false;
       }
       const result = await this.#reactionApproval.handleReaction(
@@ -848,7 +1037,7 @@ export class ChannelSupervisor {
       },
       sendNotice: (text: string) => this.#sendNotice(runner, text),
       setTypingBestEffort: (active: boolean) =>
-        this.#setTypingBestEffort(runner, active),
+        setRunnerTypingBestEffort(runner, active),
     };
   }
 
@@ -868,7 +1057,9 @@ export class ChannelSupervisor {
     probe: CardCallbackDeferralProbe,
   ): boolean {
     if (!shouldDeferRunnerCardCallback(runner, probe)) return false;
-    if (!runner.drainPromise) {
+    if (hasRecoverableQuestionWal(runner)) {
+      this.#enqueueQuestionWalRecovery(runner);
+    } else if (!runner.drainPromise) {
       void this.#drainOutbound(runner);
     }
     return true;
@@ -878,57 +1069,74 @@ export class ChannelSupervisor {
     runner: ActiveRunner,
     action: InboundCardAction,
   ): Promise<CardActionOutcome> {
-    const run = runner.inboundChain.then(() =>
-      this.#handleCardAction(runner, action),
-    );
+    if (!this.#isRunnerLive(runner, action.signal)) {
+      return Promise.resolve("error");
+    }
+    const run = runner.inboundChain.then(() => {
+      if (!this.#isRunnerLive(runner, action.signal)) {
+        return "error" as const;
+      }
+      return this.#handleCardAction(runner, action);
+    });
     runner.inboundChain = run.catch(() => undefined);
     return run;
   }
 
-  async #handleClaimPairing(
+  #enqueueQuestionWalRecovery(runner: ActiveRunner): void {
+    if (!this.#isRunnerLive(runner) || !hasRecoverableQuestionWal(runner)) {
+      return;
+    }
+    const run = runner.inboundChain.then(async () => {
+      if (!this.#isRunnerLive(runner) || !hasRecoverableQuestionWal(runner)) {
+        return;
+      }
+      const res = await this.#reconcilePendingQuestionDeliveryNow(runner);
+      if (
+        res === "error" &&
+        (hasRecoverableSentQuestionWal(runner) ||
+          hasPendingZeroSendWalCleanup(runner) ||
+          (!runner.retryTimer && hasResumableDispatchingQuestionWal(runner)))
+      ) {
+        this.#scheduleRunnerRetry(runner, 250);
+      }
+    });
+    runner.inboundChain = run.catch(() => undefined);
+  }
+
+  #handleClaimPairing(
     runner: ActiveRunner,
     claim: PairingClaimInput,
   ): Promise<PairingClaimOutcome> {
-    if (!this.#teamHub.claimPairing) {
-      return { claimed: false, reason: "error" };
-    }
-    const result = await this.#teamHub.claimPairing(runner.bindingId, {
-      sender_external_id: claim.senderExternalId,
-      code: claim.code,
-      ...(claim.remoteDisplayName
-        ? { remote_display_name: claim.remoteDisplayName }
-        : {}),
-      ...(claim.adapterStatePatch
-        ? { adapter_state_patch: claim.adapterStatePatch }
-        : {}),
+    return executeRunnerPairingClaim(runner, claim, {
+      teamHub: this.#teamHub,
+      onClaimed: () => {
+        void this.#drainOutbound(runner);
+      },
     });
-    if (!result.ok) {
-      if (result.retryable) {
-        throw new Error(
-          `TeamHub pairing claim failed (HTTP ${String(result.status)})`,
-        );
-      }
-      return { claimed: false, reason: "error" };
-    }
-    if (result.value.claimed) {
-      if (result.value.remote_user_id) {
-        runner.ownerExternalId = result.value.remote_user_id;
-      }
-      void this.#drainOutbound(runner);
-    }
-    return {
-      claimed: result.value.claimed,
-      ...(result.value.remote_user_id
-        ? { remoteUserId: result.value.remote_user_id }
-        : {}),
-      ...(result.value.reason ? { reason: result.value.reason } : {}),
-    };
   }
 
   async #handleCardAction(
     runner: ActiveRunner,
     action: InboundCardAction,
   ): Promise<CardActionOutcome> {
+    if (!this.#isRunnerLive(runner, action.signal)) {
+      return "error";
+    }
+    if (hasRecoverableQuestionWal(runner)) {
+      const walRecovery = await this.#reconcilePendingQuestionDeliveryNow(
+        runner,
+        action.signal,
+      );
+      if (walRecovery === "deferred") {
+        return "error";
+      }
+      if (walRecovery === "error") {
+        return this.#isRunnerLive(runner, action.signal) ? "deferred" : "error";
+      }
+      if (!this.#isRunnerLive(runner, action.signal)) {
+        return "error";
+      }
+    }
     if (runner.handledCardExternalIds.has(action.externalId)) {
       return "stale";
     }
@@ -966,6 +1174,7 @@ export class ChannelSupervisor {
         action.adapterStatePatch,
         true,
         buildExpectedCardTarget(action),
+        action.signal,
       );
       if (!result.handled) {
         return "stale";
@@ -992,25 +1201,49 @@ export class ChannelSupervisor {
       },
       sendNotice: (text) => this.#sendNotice(runner, text),
       setTypingBestEffort: (active) => {
-        this.#setTypingBestEffort(runner, active);
+        setRunnerTypingBestEffort(runner, active);
       },
-      tryHandleEmojiReaction: async (inboundMsg, trimmedText) => {
+      tryHandleEmojiReaction: async (
+        inboundMsg,
+        trimmedText,
+        boundIntent,
+        intentSnapshot,
+      ) => {
+        const mergedPatch =
+          inboundMsg.adapterStatePatch || intentSnapshot
+            ? {
+                ...inboundMsg.adapterStatePatch,
+                ...(intentSnapshot ? { inbound_intents: intentSnapshot } : {}),
+              }
+            : undefined;
         const reactionResult = await this.#reactionApproval.handleReaction(
           this.#reactionRunnerView(runner),
           {
             reactionEventId: inboundMsg.externalId,
             senderExternalId: inboundMsg.senderExternalId,
             emoji: trimmedText,
-            receivedAtMs: inboundMsg.receivedAtMs,
-            ...(inboundMsg.adapterStatePatch
-              ? { adapterStatePatch: inboundMsg.adapterStatePatch }
+            ...(boundIntent
+              ? {
+                  targetDecisionId: boundIntent.decisionId,
+                  expectedVersion: boundIntent.version,
+                  ...(boundIntent.digest
+                    ? { expectedPayloadDigest: boundIntent.digest }
+                    : {}),
+                }
               : {}),
+            receivedAtMs: inboundMsg.receivedAtMs,
+            ...(mergedPatch ? { adapterStatePatch: mergedPatch } : {}),
           },
           { allowShortcodes: false },
         );
         return {
           handled: reactionResult.handled,
           patchPersisted: reactionResult.patchPersisted,
+          staleTarget:
+            boundIntent !== undefined &&
+            (reactionResult.outcome === "rejected_target_mismatch" ||
+              reactionResult.outcome === "rejected_digest_mismatch" ||
+              reactionResult.outcome === "ignored"),
           stopProcessing:
             reactionResult.outcome === "rejected_owner_mismatch" ||
             reactionResult.outcome === "rejected_missing_digest" ||
@@ -1018,6 +1251,8 @@ export class ChannelSupervisor {
             reactionResult.outcome === "rejected_unsupported_card",
         };
       },
+      reconcilePendingQuestionDelivery: () =>
+        this.#reconcilePendingQuestionDeliveryNow(runner),
       tryHandlePendingCardReply: (
         externalId,
         senderExternalId,
@@ -1039,13 +1274,71 @@ export class ChannelSupervisor {
   }
 
   #rememberHandledCard(runner: ActiveRunner, externalId: string): void {
-    runner.handledCardExternalIds.delete(externalId);
-    runner.handledCardExternalIds.add(externalId);
-    while (runner.handledCardExternalIds.size > MAX_HANDLED_CARD_IDS) {
-      const oldest = runner.handledCardExternalIds.values().next().value;
-      if (oldest === undefined) break;
-      runner.handledCardExternalIds.delete(oldest);
+    rememberBoundedSetEntry(
+      runner.handledCardExternalIds,
+      externalId,
+      MAX_HANDLED_CARD_IDS,
+    );
+  }
+
+  #pendingCardReplyContext(runner: ActiveRunner): PendingCardReplyContext {
+    return {
+      teamHub: this.#teamHub,
+      logger: this.#logger,
+      enforceOwnerMatch: true,
+      rememberHandledCard: (id) => {
+        this.#rememberHandledCard(runner, id);
+      },
+      sendNotice: (text) => this.#sendNotice(runner, text),
+      setTypingBestEffort: (active) => {
+        setRunnerTypingBestEffort(runner, active);
+      },
+      onBindingRevoked: (id) => {
+        void this.revokeBinding(id, "teamhub_revoked");
+      },
+      scheduleRetry: (delayMs) => {
+        this.#scheduleRunnerRetry(runner, delayMs);
+      },
+    };
+  }
+
+  async #reconcilePendingQuestionDeliveryNow(
+    runner: ActiveRunner,
+    callSignal?: AbortSignal,
+  ): Promise<QuestionWalRecoveryResult> {
+    const prevPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
+    const ctx = this.#pendingCardReplyContext(runner);
+    try {
+      if (hasPendingZeroSendWalCleanup(runner)) {
+        return await cleanupZeroSendQuestionWal(runner, ctx, callSignal);
+      }
+      if (hasResumableDispatchingQuestionWal(runner)) {
+        return await resumePendingQuestionDelivery(runner, ctx, callSignal);
+      }
+      return await reconcilePendingQuestionDeliveryCommit(
+        runner,
+        ctx,
+        undefined,
+        callSignal,
+      );
+    } finally {
+      this.#finalizeRoomEpochAfterCardReply(runner, prevPersistedRoom);
     }
+  }
+
+  #finalizeRoomEpochAfterCardReply(
+    runner: ActiveRunner,
+    prevPersistedRoom: string,
+  ): void {
+    const nextPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
+    if (
+      prevPersistedRoom !== "" &&
+      nextPersistedRoom !== "" &&
+      nextPersistedRoom !== prevPersistedRoom
+    ) {
+      runner.strictEpochRequired = true;
+    }
+    this.#syncRunnerConfirmedEpoch(runner);
   }
 
   async #tryHandlePendingCardReply(
@@ -1056,25 +1349,15 @@ export class ChannelSupervisor {
     adapterStatePatch: Record<string, unknown> | undefined,
     allowTextDecisionReply: boolean,
     expectedTarget?: ExpectedPendingCardTarget,
+    callSignal?: AbortSignal,
   ): Promise<PendingCardReplyResult> {
     const prevPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
     try {
       return await handlePendingCardReply(
         runner,
         {
-          teamHub: this.#teamHub,
-          logger: this.#logger,
+          ...this.#pendingCardReplyContext(runner),
           enforceOwnerMatch: true,
-          rememberHandledCard: (id) => {
-            this.#rememberHandledCard(runner, id);
-          },
-          sendNotice: (text) => this.#sendNotice(runner, text),
-          setTypingBestEffort: (active) => {
-            this.#setTypingBestEffort(runner, active);
-          },
-          onBindingRevoked: (id) => {
-            void this.revokeBinding(id, "teamhub_revoked");
-          },
         },
         externalId,
         senderExternalId,
@@ -1082,47 +1365,27 @@ export class ChannelSupervisor {
         adapterStatePatch,
         allowTextDecisionReply,
         expectedTarget,
+        callSignal,
       );
     } finally {
-      const nextPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
+      this.#finalizeRoomEpochAfterCardReply(runner, prevPersistedRoom);
       if (
-        prevPersistedRoom !== "" &&
-        nextPersistedRoom !== "" &&
-        nextPersistedRoom !== prevPersistedRoom
+        hasRecoverableSentQuestionWal(runner) ||
+        hasPendingZeroSendWalCleanup(runner)
       ) {
-        runner.strictEpochRequired = true;
+        this.#scheduleRunnerRetry(runner, 250);
       }
-      this.#syncRunnerConfirmedEpoch(runner);
     }
   }
 
-  async #sendNotice(runner: ActiveRunner, text: string): Promise<void> {
-    if (
-      runner.controller.signal.aborted ||
-      isNodeAirgapBlockingOutbound() ||
-      this.#revokedBindings.has(runner.bindingId)
-    ) {
-      return;
-    }
-    const authCtx = {
+  #sendNotice(runner: ActiveRunner, text: string): Promise<void> {
+    return sendAuthorizedRunnerNotice(runner, text, {
       teamHub: this.#teamHub,
-      onBindingRevoked: (id: string) => {
+      isLive: () => this.#isRunnerLive(runner),
+      onBindingRevoked: (id) => {
         void this.revokeBinding(id, "teamhub_revoked");
       },
-    };
-    if (!(await verifyRunnerAuthorized(runner, authCtx))) {
-      return;
-    }
-    const notice = await runner.adapter.sendText({
-      text,
-      roomSeq: runner.outboundSeq,
-      signal: runner.controller.signal,
     });
-    if (notice.ok && notice.adapterStatePatch) {
-      await this.#teamHub.reportStatus(runner.bindingId, {
-        adapter_state_patch: notice.adapterStatePatch,
-      });
-    }
   }
 
   #drainOutbound(runner: ActiveRunner): Promise<void> {
@@ -1144,6 +1407,15 @@ export class ChannelSupervisor {
       })
       .finally(() => {
         runner.drainPromise = undefined;
+        if (
+          runner.drainQueued &&
+          !this.#stopped &&
+          !this.#paused &&
+          !runner.controller.signal.aborted &&
+          this.#runners.get(runner.bindingId) === runner
+        ) {
+          void this.#drainOutbound(runner);
+        }
       });
     runner.drainPromise = promise;
     return promise;
@@ -1181,312 +1453,36 @@ export class ChannelSupervisor {
     runner.retryTimer.unref?.();
   }
 
-  async #confirmRoomSwitch(
-    runner: ActiveRunner,
-    targetRoomId: string,
-    nextSeq: number,
-    clearStaleTransition = false,
-  ): Promise<boolean> {
-    if (!targetRoomId || runner.persistedOutboundRoomId === targetRoomId) {
-      return true;
-    }
-    const previousPersistedRoom = runner.persistedOutboundRoomId?.trim() ?? "";
-    const {
-      report,
-      committedEpoch,
-      clearSupersededCard,
-      clearSupersededQuestionDelivery,
-      clearSupersededOutboundProgress,
-    } = buildRoomSwitchStatusReport(
-      runner,
-      targetRoomId,
-      nextSeq,
-      clearStaleTransition,
-    );
-    runner.inFlightRoomSwitchTarget = targetRoomId;
-    let ok: boolean;
-    try {
-      ok = await this.#teamHub.reportStatus(runner.bindingId, report);
-    } finally {
-      if (runner.inFlightRoomSwitchTarget === targetRoomId) {
-        runner.inFlightRoomSwitchTarget = undefined;
-      }
-    }
-    if (!ok) {
-      this.#reconcileBestEffort();
-      return false;
-    }
-    const transitioned = recordCommittedRoomSwitchOnRunner(
-      runner,
-      this.#confirmedBindingEpochs,
-      {
-        targetRoomId,
-        previousPersistedRoom,
-        committedEpoch,
-        isRevoked: this.#revokedBindings.has(runner.bindingId),
-        maxEntries: MAX_REVOKED_BINDINGS,
-      },
-    );
-    this.#syncRunnerConfirmedEpoch(runner);
-    if (!transitioned || runner.roomId !== targetRoomId) {
-      return false;
-    }
-    runner.outboundSeq = Math.max(runner.outboundSeq, nextSeq);
-    applyCommittedWatermarkCleanup(runner, {
-      clearTransition: clearStaleTransition,
-      clearCard: clearSupersededCard,
-      clearQuestionDelivery: clearSupersededQuestionDelivery,
-      clearOutboundProgress: clearSupersededOutboundProgress,
-    });
-    return true;
-  }
-
-  async #advanceWatermarkAndClearTransition(
-    runner: ActiveRunner,
-    eventRoomId: string,
-    nextSeq: number,
-    clearTransition: boolean,
-  ): Promise<boolean> {
-    const requestedEpoch = runner.outboundRoomEpoch;
-    const {
-      report,
-      clearPreTransitionCard,
-      clearPreTransitionQuestionDelivery,
-      clearOutboundProgress,
-    } = buildWatermarkAdvanceReport(
-      runner,
-      eventRoomId,
-      nextSeq,
-      clearTransition,
-    );
-    const ok = await this.#teamHub.reportStatus(runner.bindingId, report);
-    if (
-      !ok ||
-      runner.roomId !== eventRoomId ||
-      (requestedEpoch !== undefined &&
-        runner.outboundRoomEpoch !== undefined &&
-        runner.outboundRoomEpoch > requestedEpoch)
-    ) {
-      return false;
-    }
-    runner.outboundSeq = nextSeq;
-    runner.persistedOutboundRoomId = eventRoomId;
-    applyCommittedWatermarkCleanup(runner, {
-      clearTransition,
-      clearCard: clearPreTransitionCard,
-      clearQuestionDelivery: clearPreTransitionQuestionDelivery,
-      clearOutboundProgress,
-    });
-    return true;
-  }
-
-  async #runDrainLoop(runner: ActiveRunner): Promise<void> {
-    const deliveryCtx = {
+  #runDrainLoop(runner: ActiveRunner): Promise<void> {
+    return runSupervisorDrainLoop(runner, {
       teamHub: this.#teamHub,
       logger: this.#logger,
-      setTypingBestEffort: (target: OutboundRunnerState, active: boolean) => {
-        this.#setTypingBestEffort(target, active);
+      isStopped: () => this.#stopped,
+      isRevoked: (bindingId) => this.#revokedBindings.has(bindingId),
+      confirmedBindingEpochs: this.#confirmedBindingEpochs,
+      maxConfirmedEpochs: MAX_REVOKED_BINDINGS,
+      syncRunnerConfirmedEpoch: (target) => {
+        this.#syncRunnerConfirmedEpoch(target as ActiveRunner);
       },
-      scheduleRetry: (target: OutboundRunnerState, delayMs: number) => {
+      reconcileBestEffort: () => {
+        this.#reconcileBestEffort();
+      },
+      setTypingBestEffort: (target, active) => {
+        setRunnerTypingBestEffort(target, active);
+      },
+      scheduleRetry: (target, delayMs) => {
         if (target === runner) {
           this.#scheduleRunnerRetry(runner, delayMs);
         }
       },
-      onBindingRevoked: (bindingId: string) => {
+      onBindingRevoked: (bindingId) => {
         void this.revokeBinding(bindingId, "teamhub_revoked");
       },
-    };
-    do {
-      runner.drainQueued = false;
-      let hasMore = true;
-      let drainedToTip = false;
-      while (hasMore && !this.#stopped && !runner.controller.signal.aborted) {
-        const previousSeq = runner.outboundSeq;
-        const page = await this.#teamHub.listOutbound(
-          runner.bindingId,
-          runner.outboundSeq,
-          50,
-        );
-        if (!page) {
-          drainedToTip = false;
-          break;
-        }
-        const eventRoomId = page.room_id;
-        const switchedDuringFetch = Boolean(
-          runner.roomId && eventRoomId !== runner.roomId,
-        );
-        runner.anotherMeActorId = page.another_me_actor_id;
-        runner.humanActorId = page.human_actor_id;
-        if (switchedDuringFetch) {
-          this.#resetRunnerForRoomSwitch(runner, eventRoomId);
-          if (previousSeq > 0) {
-            // Re-fetch from seq 0 of the new Channel Room so early replies are not skipped.
-            continue;
-          }
-        } else {
-          runner.roomId = eventRoomId;
-        }
-
-        const roomWatermarkNeedsSync =
-          runner.persistedOutboundRoomId !== eventRoomId;
-
-        if (page.items.length === 0) {
-          const { nextSeq, clearTransition, clearSupersededCard } =
-            resolveTrailingWatermarkCleanup(
-              runner,
-              eventRoomId,
-              page.latest_room_seq,
-            );
-          if (roomWatermarkNeedsSync) {
-            const switched = await this.#confirmRoomSwitch(
-              runner,
-              eventRoomId,
-              nextSeq,
-              clearTransition,
-            );
-            if (!switched) {
-              drainedToTip = false;
-              break;
-            }
-          } else if (
-            page.latest_room_seq > runner.outboundSeq ||
-            clearTransition ||
-            clearSupersededCard
-          ) {
-            const advanced = await this.#advanceWatermarkAndClearTransition(
-              runner,
-              eventRoomId,
-              nextSeq,
-              clearTransition,
-            );
-            if (!advanced) {
-              drainedToTip = false;
-              break;
-            }
-          }
-          if (!page.has_more || runner.outboundSeq <= previousSeq) {
-            drainedToTip = !page.has_more;
-            break;
-          }
-          continue;
-        }
-
-        // Pre-delivery CAS room-switch barrier: confirm cross-room switch in
-        // TeamHub BEFORE sending any card or writing any WAL in the new room.
-        if (roomWatermarkNeedsSync) {
-          const switched = await this.#confirmRoomSwitch(
-            runner,
-            eventRoomId,
-            runner.outboundSeq,
-          );
-          if (!switched) {
-            drainedToTip = false;
-            break;
-          }
-        }
-
-        let blocked = false;
-        let blockedAfterTipCardPersisted = false;
-        for (let idx = 0; idx < page.items.length; idx += 1) {
-          const event = page.items[idx]!;
-          if (runner.roomId !== eventRoomId) {
-            blocked = true;
-            break;
-          }
-          const isTipEvent =
-            !page.has_more &&
-            idx === page.items.length - 1 &&
-            event.room_seq >= page.latest_room_seq;
-          const ok = await deliverChannelEvent(
-            runner,
-            event,
-            isTipEvent
-              ? {
-                  ...deliveryCtx,
-                  onTipCardPersisted: () => {
-                    if (
-                      runner.roomId === eventRoomId &&
-                      isRunnerOutboundCardSettled(runner)
-                    ) {
-                      runner.initialOutboundSynced = true;
-                    }
-                  },
-                }
-              : deliveryCtx,
-            eventRoomId,
-          );
-          if (!ok || runner.roomId !== eventRoomId) {
-            blocked = true;
-            // If this is the tip event in the room and its card was already
-            // durably persisted (only trailing media paused, e.g. 429), the
-            // active card state is already caught up with TeamHub.
-            if (
-              isTipEvent &&
-              isTipEventCardPersisted(runner, eventRoomId, event.room_seq)
-            ) {
-              blockedAfterTipCardPersisted = true;
-            }
-            break;
-          }
-          runner.persistedOutboundRoomId = eventRoomId;
-        }
-        if (blocked || runner.roomId !== eventRoomId) {
-          drainedToTip = blockedAfterTipCardPersisted;
-          break;
-        }
-        const trailing = resolveTrailingWatermarkCleanup(
-          runner,
-          eventRoomId,
-          page.latest_room_seq,
-        );
-        if (
-          page.latest_room_seq > runner.outboundSeq ||
-          runner.persistedOutboundRoomId !== eventRoomId ||
-          trailing.clearTransition ||
-          trailing.clearSupersededCard
-        ) {
-          const advanced = await this.#advanceWatermarkAndClearTransition(
-            runner,
-            eventRoomId,
-            trailing.nextSeq,
-            trailing.clearTransition,
-          );
-          if (!advanced) {
-            drainedToTip = false;
-            break;
-          }
-        }
-        if (!page.has_more) {
-          drainedToTip = true;
-        }
-        hasMore = page.has_more && runner.outboundSeq > previousSeq;
-      }
-      if (drainedToTip && isRunnerOutboundCardSettled(runner)) {
-        runner.initialOutboundSynced = true;
-      }
-    } while (
-      runner.drainQueued &&
-      !this.#stopped &&
-      !runner.controller.signal.aborted
-    );
-  }
-
-  #setTypingBestEffort(runner: OutboundRunnerState, active: boolean): void {
-    if (
-      !runner.adapter.capabilities.supportsTyping ||
-      !runner.adapter.setTyping ||
-      runner.signal?.aborted ||
-      isNodeAirgapBlockingOutbound()
-    ) {
-      return;
-    }
-    try {
-      void Promise.resolve(
-        runner.adapter.setTyping(active, runner.signal),
-      ).catch(() => undefined);
-    } catch {
-      // Typing indicator is best-effort and must not block delivery.
-    }
+      enqueueQuestionWalRecovery: (target) => {
+        this.#enqueueQuestionWalRecovery(target as ActiveRunner);
+      },
+      intentLedger: this.#intentLedger,
+    });
   }
 }
 

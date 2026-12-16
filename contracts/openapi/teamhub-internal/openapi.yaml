@@ -1341,8 +1341,12 @@ paths:
             schema:
               $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelStatusReport
       responses:
-        "204":
-          description: Status updated.
+        "200":
+          description: Status updated with authoritative post-update runtime snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/im-channels.yaml#/components/schemas/InternalIMChannelStatusReportResponse
         "400":
           $ref: "../components/common.yaml#/components/responses/BadRequest"
         "401":

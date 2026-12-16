@@ -833,6 +833,23 @@ describe("TeamHub Execution Context store", () => {
     }
   });
 
+  it("preserves roomChannel for discord Channel Rooms", async () => {
+    const store = await startedStore({
+      getContext: async () => ({
+        ...runtimeContext("active", "room-discord"),
+        room_kind: "direct",
+        room_channel: "discord",
+      }),
+    });
+    try {
+      const discordRef = { ...roomRef, roomId: "room-discord" };
+      const fetched = await store.get(discordRef);
+      expect(fetched?.roomChannel).toBe("discord");
+    } finally {
+      await store.close();
+    }
+  });
+
   it("re-emits a cached held record on work claimByKey without another network read, while non-work claims stay quiet", async () => {
     const context = runtimeContext("suspended");
     const getContext = vi.fn(async () => context);

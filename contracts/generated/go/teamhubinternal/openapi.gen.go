@@ -1252,6 +1252,7 @@ func (e HerdrCoreTerminalStatusState) Valid() bool {
 
 // Defines values for IMChannelProvider.
 const (
+	IMChannelProviderDiscord  IMChannelProvider = "discord"
 	IMChannelProviderTelegram IMChannelProvider = "telegram"
 	IMChannelProviderWechat   IMChannelProvider = "wechat"
 )
@@ -1259,6 +1260,8 @@ const (
 // Valid indicates whether the value is a known member of the IMChannelProvider enum.
 func (e IMChannelProvider) Valid() bool {
 	switch e {
+	case IMChannelProviderDiscord:
+		return true
 	case IMChannelProviderTelegram:
 		return true
 	case IMChannelProviderWechat:
@@ -2845,6 +2848,7 @@ func (e RecordAnotherMeBackgroundCallRequestOutcome) Valid() bool {
 
 // Defines values for RoomChannel.
 const (
+	RoomChannelDiscord  RoomChannel = "discord"
 	RoomChannelImessage RoomChannel = "imessage"
 	RoomChannelTelegram RoomChannel = "telegram"
 	RoomChannelWechat   RoomChannel = "wechat"
@@ -2853,6 +2857,8 @@ const (
 // Valid indicates whether the value is a known member of the RoomChannel enum.
 func (e RoomChannel) Valid() bool {
 	switch e {
+	case RoomChannelDiscord:
+		return true
 	case RoomChannelImessage:
 		return true
 	case RoomChannelTelegram:
@@ -5800,23 +5806,68 @@ type InternalIMChannelStatusReport struct {
 	// ClearPendingCardDecisionId When set with clear_pending_card, clears pending_card only if its decisionId matches.
 	ClearPendingCardDecisionId *string `json:"clear_pending_card_decision_id,omitempty"`
 
+	// ConditionalRuntimeClear When true, runtime_status, clear_error_code, and clear_cooldown updates apply only if the persisted runtime/error/cooldown snapshot matches the supplied expected_* fields, while non-runtime fields in the same report still commit atomically.
+	ConditionalRuntimeClear *bool `json:"conditional_runtime_clear,omitempty"`
+
 	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	CooldownUntil *Timestamp `json:"cooldown_until,omitempty"`
+
+	// ExpectedCooldownAbsent When true with conditional_runtime_clear, requires persisted cooldown_until to be NULL (and runtime_status != cooldown unless expected_runtime_status is explicitly supplied).
+	ExpectedCooldownAbsent *bool `json:"expected_cooldown_absent,omitempty"`
+
+	// ExpectedCooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	ExpectedCooldownUntil *Timestamp `json:"expected_cooldown_until,omitempty"`
+
+	// ExpectedOutboundIntentId Expected intentId inside currently persisted adapter_state.outbound_progress.inFlightIntent for atomic intent-identity CAS revocation; rejects cleared, replaced, or ambiguous outbound progress with 409.
+	ExpectedOutboundIntentId *string `json:"expected_outbound_intent_id,omitempty"`
 
 	// ExpectedOutboundRoomEpoch Expected binding-level outbound_room_epoch for monotonic dual-field CAS; required together with expected_outbound_room_id whenever outbound_room_id changes.
 	ExpectedOutboundRoomEpoch *int64 `json:"expected_outbound_room_epoch,omitempty"`
 
 	// ExpectedOutboundRoomId Expected currently persisted outbound_room_id (empty string when none); required together with expected_outbound_room_epoch whenever outbound_room_id changes.
-	ExpectedOutboundRoomId *string                 `json:"expected_outbound_room_id,omitempty"`
-	OutboundRoomId         *string                 `json:"outbound_room_id,omitempty"`
-	OutboundRoomSeq        *int64                  `json:"outbound_room_seq,omitempty"`
-	PendingCard            *map[string]interface{} `json:"pending_card,omitempty"`
-	RuntimeErrorCode       *string                 `json:"runtime_error_code,omitempty"`
+	ExpectedOutboundRoomId *string `json:"expected_outbound_room_id,omitempty"`
+
+	// ExpectedQuestionWalDecisionId Expected decisionId inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409.
+	ExpectedQuestionWalDecisionId *string `json:"expected_question_wal_decision_id,omitempty"`
+
+	// ExpectedQuestionWalSourceExternalId Expected sourceExternalId inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409.
+	ExpectedQuestionWalSourceExternalId *string `json:"expected_question_wal_source_external_id,omitempty"`
+
+	// ExpectedQuestionWalStepIndex Expected stepIndex inside currently persisted adapter_state.pending_question_delivery object for atomic WAL-identity CAS; rejects empty/null or replaced WALs with 409.
+	ExpectedQuestionWalStepIndex *int64 `json:"expected_question_wal_step_index,omitempty"`
+
+	// ExpectedRuntimeErrorCode Expected currently persisted runtime_error_code (empty string when none) when conditional_runtime_clear is true.
+	ExpectedRuntimeErrorCode *string `json:"expected_runtime_error_code,omitempty"`
+
+	// ExpectedRuntimeStatus Live operational state of one IM channel binding.
+	ExpectedRuntimeStatus *IMChannelRuntimeStatus `json:"expected_runtime_status,omitempty"`
+
+	// MonotonicCooldownRestore When true, applies runtime_status/runtime_error_code/cooldown_until only if persisted state is connected without error/cooldown or in cooldown with a strictly earlier (or absent) cooldown_until, preventing delayed re-assertions from shortening newer cooldowns or clobbering newer errors.
+	MonotonicCooldownRestore *bool                   `json:"monotonic_cooldown_restore,omitempty"`
+	OutboundRoomId           *string                 `json:"outbound_room_id,omitempty"`
+	OutboundRoomSeq          *int64                  `json:"outbound_room_seq,omitempty"`
+	PendingCard              *map[string]interface{} `json:"pending_card,omitempty"`
+	RuntimeErrorCode         *string                 `json:"runtime_error_code,omitempty"`
 
 	// RuntimeStatus Live operational state of one IM channel binding.
 	RuntimeStatus *IMChannelRuntimeStatus `json:"runtime_status,omitempty"`
 	TouchInbound  *bool                   `json:"touch_inbound,omitempty"`
 	TouchOutbound *bool                   `json:"touch_outbound,omitempty"`
+}
+
+// InternalIMChannelStatusReportResponse defines model for InternalIMChannelStatusReportResponse.
+type InternalIMChannelStatusReportResponse struct {
+	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	CooldownUntil *Timestamp `json:"cooldown_until,omitempty"`
+
+	// RuntimeCleared True when conditional_runtime_clear matched the persisted runtime snapshot and cleared runtime_status/runtime_error_code/cooldown_until.
+	RuntimeCleared bool `json:"runtime_cleared"`
+
+	// RuntimeErrorCode Authoritative persisted runtime_error_code after applying the update (omitted when absent).
+	RuntimeErrorCode *string `json:"runtime_error_code,omitempty"`
+
+	// RuntimeStatus Live operational state of one IM channel binding.
+	RuntimeStatus IMChannelRuntimeStatus `json:"runtime_status"`
 }
 
 // InternalResolveAgentMcpCredentialsResponse defines model for InternalResolveAgentMcpCredentialsResponse.

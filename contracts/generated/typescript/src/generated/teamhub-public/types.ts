@@ -12068,7 +12068,7 @@ export interface components {
      * @description External messaging channel bridged to this Room.
      * @enum {string}
      */
-    RoomChannel: "imessage" | "wechat" | "telegram";
+    RoomChannel: "imessage" | "wechat" | "telegram" | "discord";
     /**
      * @description Personal Room participation; leaving preserves membership and its role.
      * @enum {string}
@@ -26220,7 +26220,7 @@ export interface components {
      * @description Network IM channel provider identifier.
      * @enum {string}
      */
-    IMChannelProvider: "wechat" | "telegram";
+    IMChannelProvider: "wechat" | "telegram" | "discord";
     /**
      * @description Live operational state of one IM channel binding.
      * @enum {string}

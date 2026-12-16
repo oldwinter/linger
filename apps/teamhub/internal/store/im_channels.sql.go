@@ -749,294 +749,428 @@ func (q *Queries) SetIMChannelBindingEnabled(ctx context.Context, arg SetIMChann
 	return i, err
 }
 
-const updateIMChannelRuntimeState = `-- name: UpdateIMChannelRuntimeState :execrows
+const updateIMChannelRuntimeState = `-- name: UpdateIMChannelRuntimeState :one
+WITH target AS (
+    SELECT
+        id AS binding_id,
+        (
+            (
+                ($1::text IS NOT NULL
+                    AND runtime_status = $1::text)
+                OR ($1::text IS NULL
+                    AND runtime_status NOT IN ('cooldown', 'error', 'auth_expired', 'conflict'))
+            )
+            AND COALESCE(runtime_error_code, '') = COALESCE($2::text, '')
+            AND (
+                (NOT $3::boolean
+                    AND $4::timestamptz IS NULL)
+                OR ($3::boolean
+                    AND cooldown_until IS NULL
+                    AND ($1::text IS NOT NULL OR runtime_status <> 'cooldown'))
+                OR ($4::timestamptz IS NOT NULL
+                    AND cooldown_until IS NOT NULL
+                    AND cooldown_until = $4::timestamptz)
+            )
+        ) AS runtime_clear_matched,
+        (
+            (runtime_status = 'connected'
+                AND cooldown_until IS NULL
+                AND COALESCE(runtime_error_code, '') = '')
+            OR (
+                runtime_status = 'cooldown'
+                AND (
+                    cooldown_until IS NULL
+                    OR ($5::timestamptz IS NOT NULL
+                        AND $5::timestamptz > cooldown_until)
+                )
+            )
+        ) AS monotonic_cooldown_allowed,
+        (
+            NOT (
+                NOT $6::boolean
+                AND $7::text = 'error'
+                AND $8::text IN (
+                    'DISCORD_NETWORK_ERROR',
+                    'TELEGRAM_NETWORK_ERROR',
+                    'WECHAT_NETWORK_ERROR',
+                    'WECHAT_API_ERROR'
+                )
+                AND cooldown_until IS NOT NULL
+                AND cooldown_until > now()
+            )
+        ) AS transient_error_allowed
+    FROM im_channel_bindings
+    WHERE id = $9::text
+      AND enabled = true
+    FOR UPDATE
+),
+updated AS (
 UPDATE im_channel_bindings
-SET runtime_status = COALESCE($1::text, runtime_status),
+SET runtime_status = CASE
+        WHEN $7::text IS NOT NULL
+         AND (NOT $6::boolean OR target.runtime_clear_matched)
+         AND (NOT $10::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
+        THEN $7::text
+        ELSE im_channel_bindings.runtime_status
+    END,
     runtime_error_code = CASE
-        WHEN $2::boolean THEN $3::text
-        ELSE runtime_error_code
+        WHEN $11::boolean
+         AND (NOT $6::boolean OR target.runtime_clear_matched)
+         AND (NOT $10::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
+        THEN $8::text
+        ELSE im_channel_bindings.runtime_error_code
     END,
     cooldown_until = CASE
-        WHEN $4::boolean THEN NULL
-        WHEN $5::timestamptz IS NOT NULL THEN $5::timestamptz
-        ELSE cooldown_until
+        WHEN (NOT $6::boolean OR target.runtime_clear_matched)
+         AND (NOT $10::boolean OR target.monotonic_cooldown_allowed)
+         AND target.transient_error_allowed
+        THEN CASE
+            WHEN $12::boolean THEN NULL
+            WHEN $5::timestamptz IS NOT NULL THEN
+                CASE
+                    WHEN im_channel_bindings.cooldown_until IS NOT NULL
+                     AND im_channel_bindings.runtime_status = 'cooldown'
+                     AND $7::text = 'cooldown'
+                    THEN GREATEST(im_channel_bindings.cooldown_until, $5::timestamptz)
+                    ELSE $5::timestamptz
+                END
+            WHEN $7::text IS NOT NULL
+             AND $7::text <> 'cooldown'
+             AND im_channel_bindings.cooldown_until IS NOT NULL
+             AND im_channel_bindings.cooldown_until <= now()
+            THEN NULL
+            ELSE im_channel_bindings.cooldown_until
+        END
+        ELSE im_channel_bindings.cooldown_until
     END,
     adapter_state_json = CASE
         WHEN outbound_room_id IS NOT NULL
          AND btrim(outbound_room_id) <> ''
-         AND $6::text IS NOT NULL
-         AND outbound_room_id <> $6::text
+         AND $13::text IS NOT NULL
+         AND outbound_room_id <> $13::text
         THEN
             -- Cross-room switch: strip previous room's active_card_ref and any
             -- room-scoped WAL entries that do not belong to the new room before
             -- merging adapter_state_patch (while preserving remote_user_id rules).
             CASE
-                WHEN $7::jsonb IS NOT NULL THEN
+                WHEN $14::jsonb IS NOT NULL THEN
                     CASE
                         WHEN provider <> 'wechat' THEN
                             ((CASE
-                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $6::text
+                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $13::text
                                 THEN (CASE
-                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                                     THEN (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
                                     END)
                                     ELSE (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
                                     END)
                                 END)
                                 ELSE (CASE
-                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                                     THEN (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
                                     END)
                                     ELSE (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
                                         ELSE adapter_state_json - 'active_card_ref'
                                     END)
                                 END)
-                            END) || $7::jsonb) - 'remote_user_id'
+                            END) || $14::jsonb) - 'remote_user_id'
                         WHEN btrim(COALESCE(adapter_state_json->>'remote_user_id', '')) <> '' THEN
                             ((CASE
-                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $6::text
+                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $13::text
                                 THEN (CASE
-                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                                     THEN (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
                                     END)
                                     ELSE (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
                                     END)
                                 END)
                                 ELSE (CASE
-                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                                     THEN (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
                                     END)
                                     ELSE (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
                                         ELSE adapter_state_json - 'active_card_ref'
                                     END)
                                 END)
-                            END) || $7::jsonb) || jsonb_build_object('remote_user_id', adapter_state_json->'remote_user_id')
+                            END) || $14::jsonb) || jsonb_build_object('remote_user_id', adapter_state_json->'remote_user_id')
                         WHEN btrim(COALESCE(config_json->>'remote_user_id', '')) <> '' THEN
                             ((CASE
-                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $6::text
+                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $13::text
                                 THEN (CASE
-                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                                     THEN (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
                                     END)
                                     ELSE (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
                                     END)
                                 END)
                                 ELSE (CASE
-                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                                     THEN (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
                                     END)
                                     ELSE (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
                                         ELSE adapter_state_json - 'active_card_ref'
                                     END)
                                 END)
-                            END) || $7::jsonb) - 'remote_user_id'
+                            END) || $14::jsonb) - 'remote_user_id'
                         ELSE
                             (CASE
-                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $6::text
+                                WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $13::text
                                 THEN (CASE
-                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                                     THEN (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
                                     END)
                                     ELSE (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
                                     END)
                                 END)
                                 ELSE (CASE
-                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                                    WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                                     THEN (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
                                         ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
                                     END)
                                     ELSE (CASE
-                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                        WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                         THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
                                         ELSE adapter_state_json - 'active_card_ref'
                                     END)
                                 END)
-                            END) || $7::jsonb
+                            END) || $14::jsonb
                     END
                 ELSE
                     CASE
-                        WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $6::text
+                        WHEN adapter_state_json->'pending_question_delivery'->>'roomId' IS DISTINCT FROM $13::text
                         THEN (CASE
-                            WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                            WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                             THEN (CASE
-                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                 THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition' - 'pending_question_delivery'
                                 ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition' - 'pending_question_delivery'
                             END)
                             ELSE (CASE
-                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                 THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_question_delivery'
                                 ELSE adapter_state_json - 'active_card_ref' - 'pending_question_delivery'
                             END)
                         END)
                         ELSE (CASE
-                            WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $6::text
+                            WHEN adapter_state_json->'pending_card_transition'->>'roomId' IS DISTINCT FROM $13::text
                             THEN (CASE
-                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                 THEN adapter_state_json - 'active_card_ref' - 'outbound_progress' - 'pending_card_transition'
                                 ELSE adapter_state_json - 'active_card_ref' - 'pending_card_transition'
                             END)
                             ELSE (CASE
-                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $6::text
+                                WHEN adapter_state_json->'outbound_progress'->>'roomId' IS DISTINCT FROM $13::text
                                 THEN adapter_state_json - 'active_card_ref' - 'outbound_progress'
                                 ELSE adapter_state_json - 'active_card_ref'
                             END)
                         END)
                     END
             END
-        WHEN $7::jsonb IS NOT NULL THEN
+        WHEN $14::jsonb IS NOT NULL THEN
             CASE
                 WHEN provider <> 'wechat' THEN
                     (adapter_state_json || CASE
-                        WHEN $8::boolean
-                         AND $9::text IS NOT NULL
+                        WHEN $15::boolean
+                         AND $16::text IS NOT NULL
                          AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $9::text
-                         AND jsonb_typeof($7::jsonb->'active_card_ref') = 'null'
-                        THEN $7::jsonb - 'active_card_ref'
-                        ELSE $7::jsonb
+                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text
+                         AND jsonb_typeof($14::jsonb->'active_card_ref') = 'null'
+                        THEN $14::jsonb - 'active_card_ref'
+                        ELSE $14::jsonb
                     END) - 'remote_user_id'
                 WHEN btrim(COALESCE(adapter_state_json->>'remote_user_id', '')) <> '' THEN
                     (adapter_state_json || CASE
-                        WHEN $8::boolean
-                         AND $9::text IS NOT NULL
+                        WHEN $15::boolean
+                         AND $16::text IS NOT NULL
                          AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $9::text
-                         AND jsonb_typeof($7::jsonb->'active_card_ref') = 'null'
-                        THEN $7::jsonb - 'active_card_ref'
-                        ELSE $7::jsonb
+                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text
+                         AND jsonb_typeof($14::jsonb->'active_card_ref') = 'null'
+                        THEN $14::jsonb - 'active_card_ref'
+                        ELSE $14::jsonb
                     END) || jsonb_build_object('remote_user_id', adapter_state_json->'remote_user_id')
                 WHEN btrim(COALESCE(config_json->>'remote_user_id', '')) <> '' THEN
                     (adapter_state_json || CASE
-                        WHEN $8::boolean
-                         AND $9::text IS NOT NULL
+                        WHEN $15::boolean
+                         AND $16::text IS NOT NULL
                          AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $9::text
-                         AND jsonb_typeof($7::jsonb->'active_card_ref') = 'null'
-                        THEN $7::jsonb - 'active_card_ref'
-                        ELSE $7::jsonb
+                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text
+                         AND jsonb_typeof($14::jsonb->'active_card_ref') = 'null'
+                        THEN $14::jsonb - 'active_card_ref'
+                        ELSE $14::jsonb
                     END) - 'remote_user_id'
                 ELSE
                     adapter_state_json || CASE
-                        WHEN $8::boolean
-                         AND $9::text IS NOT NULL
+                        WHEN $15::boolean
+                         AND $16::text IS NOT NULL
                          AND pending_card_json IS NOT NULL
-                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $9::text
-                         AND jsonb_typeof($7::jsonb->'active_card_ref') = 'null'
-                        THEN $7::jsonb - 'active_card_ref'
-                        ELSE $7::jsonb
+                         AND pending_card_json->>'decisionId' IS DISTINCT FROM $16::text
+                         AND jsonb_typeof($14::jsonb->'active_card_ref') = 'null'
+                        THEN $14::jsonb - 'active_card_ref'
+                        ELSE $14::jsonb
                     END
             END
         ELSE adapter_state_json
     END,
-    outbound_room_id = COALESCE($6::text, outbound_room_id),
+    outbound_room_id = COALESCE($13::text, outbound_room_id),
     outbound_room_seq = CASE
         WHEN outbound_room_id IS NOT NULL
          AND btrim(outbound_room_id) <> ''
-         AND $6::text IS NOT NULL
-         AND outbound_room_id <> $6::text
-        THEN COALESCE($10::bigint, 0)
-        ELSE GREATEST(outbound_room_seq, COALESCE($10::bigint, 0))
+         AND $13::text IS NOT NULL
+         AND outbound_room_id <> $13::text
+        THEN COALESCE($17::bigint, 0)
+        ELSE GREATEST(outbound_room_seq, COALESCE($17::bigint, 0))
     END,
     outbound_room_epoch = CASE
-        WHEN $6::text IS NOT NULL
-         AND COALESCE(btrim(outbound_room_id), '') <> btrim($6::text)
+        WHEN $13::text IS NOT NULL
+         AND COALESCE(btrim(outbound_room_id), '') <> btrim($13::text)
         THEN outbound_room_epoch + 1
         ELSE outbound_room_epoch
     END,
     pending_card_json = CASE
         WHEN outbound_room_id IS NOT NULL
          AND btrim(outbound_room_id) <> ''
-         AND $6::text IS NOT NULL
-         AND outbound_room_id <> $6::text
+         AND $13::text IS NOT NULL
+         AND outbound_room_id <> $13::text
         THEN CASE
-            WHEN $8::boolean THEN NULL
-            ELSE $11::jsonb
+            WHEN $15::boolean THEN
+                CASE
+                    WHEN $16::text IS NULL
+                      OR pending_card_json->>'decisionId' = $16::text
+                    THEN NULL
+                    ELSE pending_card_json
+                END
+            ELSE $18::jsonb
         END
-        WHEN $8::boolean THEN
+        WHEN $15::boolean THEN
             CASE
-                WHEN $9::text IS NULL
-                  OR pending_card_json->>'decisionId' = $9::text
+                WHEN $16::text IS NULL
+                  OR pending_card_json->>'decisionId' = $16::text
                 THEN NULL
                 ELSE pending_card_json
             END
-        WHEN $11::jsonb IS NOT NULL THEN $11::jsonb
+        WHEN $18::jsonb IS NOT NULL THEN $18::jsonb
         ELSE pending_card_json
     END,
     last_inbound_at = CASE
-        WHEN $12::boolean THEN now()
+        WHEN $19::boolean THEN now()
         ELSE last_inbound_at
     END,
     last_outbound_at = CASE
-        WHEN $13::boolean THEN now()
+        WHEN $20::boolean THEN now()
         ELSE last_outbound_at
     END,
     updated_at = now()
-WHERE id = $14::text
-  AND enabled = true
+FROM target
+WHERE im_channel_bindings.id = target.binding_id
+  AND im_channel_bindings.enabled = true
+  -- Explicit pending_question_delivery WAL-identity CAS: whenever supplied,
+  -- DB MUST currently hold a non-null pending_question_delivery object whose
+  -- decisionId, sourceExternalId, and (if supplied) stepIndex match exactly.
+  -- Rejects empty/cleared WALs and WALs replaced by a newer card B.
+  AND (
+      ($21::text IS NULL
+       AND $22::text IS NULL
+       AND $23::bigint IS NULL)
+      OR (
+          jsonb_typeof(im_channel_bindings.adapter_state_json->'pending_question_delivery') = 'object'
+          AND ($21::text IS NULL
+              OR btrim(COALESCE(im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'decisionId', ''))
+                 = btrim($21::text))
+          AND ($22::text IS NULL
+              OR btrim(COALESCE(im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'sourceExternalId', ''))
+                 = btrim($22::text))
+          AND ($23::bigint IS NULL
+              OR (
+                  COALESCE(
+                      im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'stepIndex',
+                      im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'questionIndex',
+                      ''
+                  ) ~ '^[0-9]+$'
+                  AND COALESCE(
+                      im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'stepIndex',
+                      im_channel_bindings.adapter_state_json->'pending_question_delivery'->>'questionIndex'
+                  )::bigint = $23::bigint
+              ))
+      )
+  )
+  -- Explicit outbound_progress.inFlightIntent identity CAS: whenever supplied,
+  -- DB MUST currently hold an outbound_progress object with an inFlightIntent
+  -- whose intentId matches exactly and NO ambiguousDelivery marker.
+  AND (
+      $24::text IS NULL
+      OR (
+          jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress') = 'object'
+          AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent') = 'object'
+          AND jsonb_typeof(im_channel_bindings.adapter_state_json->'outbound_progress'->'ambiguousDelivery') IS DISTINCT FROM 'object'
+          AND btrim(COALESCE(im_channel_bindings.adapter_state_json->'outbound_progress'->'inFlightIntent'->>'intentId', ''))
+              = btrim($24::text)
+      )
+  )
   -- Explicit expected_outbound_room_id CAS: whenever supplied, MUST match current persisted room.
   AND (
-      $15::text IS NULL
-      OR COALESCE(btrim(outbound_room_id), '') = btrim($15::text)
+      $25::text IS NULL
+      OR COALESCE(btrim(outbound_room_id), '') = btrim($25::text)
   )
   -- Explicit monotonic outbound_room_epoch CAS: whenever supplied, MUST match current room epoch.
   AND (
-      $16::bigint IS NULL
-      OR outbound_room_epoch = $16::bigint
+      $26::bigint IS NULL
+      OR outbound_room_epoch = $26::bigint
   )
   -- Mandatory dual-field CAS for ANY outbound_room_id change (both initial assignment
   -- from NULL/empty and cross-room switches): caller MUST explicitly provide BOTH
   -- expected_outbound_room_id AND expected_outbound_room_epoch matching the current row,
   -- closing R1 -> R2 -> R1 ABA late-switch attacks.
   AND (
-      $6::text IS NULL
-      OR COALESCE(btrim(outbound_room_id), '') = btrim($6::text)
+      $13::text IS NULL
+      OR COALESCE(btrim(outbound_room_id), '') = btrim($13::text)
       OR (
-          $15::text IS NOT NULL
-          AND COALESCE(btrim(outbound_room_id), '') = btrim($15::text)
-          AND $16::bigint IS NOT NULL
-          AND outbound_room_epoch = $16::bigint
+          $25::text IS NOT NULL
+          AND COALESCE(btrim(outbound_room_id), '') = btrim($25::text)
+          AND $26::bigint IS NOT NULL
+          AND outbound_room_epoch = $26::bigint
       )
   )
   AND (
@@ -1047,41 +1181,44 @@ WHERE id = $14::text
       (
           outbound_room_id IS NOT NULL
           AND btrim(outbound_room_id) <> ''
-          AND $6::text IS NOT NULL
-          AND btrim(outbound_room_id) <> btrim($6::text)
-          AND $15::text IS NOT NULL
-          AND btrim(outbound_room_id) = btrim($15::text)
-          AND $16::bigint IS NOT NULL
-          AND outbound_room_epoch = $16::bigint
+          AND $13::text IS NOT NULL
+          AND btrim(outbound_room_id) <> btrim($13::text)
+          AND $25::text IS NOT NULL
+          AND btrim(outbound_room_id) = btrim($25::text)
+          AND $26::bigint IS NOT NULL
+          AND outbound_room_epoch = $26::bigint
+          -- Decision-scoped card clears (clear_pending_card_decision_id) MUST NEVER
+          -- initiate a cross-room switch or wipe another room's active card.
+          AND $16::text IS NULL
           AND (
-              $8::boolean
-              OR $11::jsonb IS NULL
+              $15::boolean
+              OR $18::jsonb IS NULL
               OR NOT EXISTS (
                   SELECT 1
                   FROM decisions d
-                  WHERE d.id = btrim(COALESCE($11::jsonb->>'decisionId', ''))
+                  WHERE d.id = btrim(COALESCE($18::jsonb->>'decisionId', ''))
                     AND d.status <> 'pending'
               )
           )
           AND (
-              $8::boolean
-              OR jsonb_typeof($7::jsonb->'active_card_ref') IS DISTINCT FROM 'object'
+              $15::boolean
+              OR jsonb_typeof($14::jsonb->'active_card_ref') IS DISTINCT FROM 'object'
               OR (
                   NOT EXISTS (
                       SELECT 1
                       FROM decisions d
-                      WHERE d.id = btrim(COALESCE($7::jsonb->'active_card_ref'->>'decisionId', ''))
+                      WHERE d.id = btrim(COALESCE($14::jsonb->'active_card_ref'->>'decisionId', ''))
                         AND d.status <> 'pending'
                   )
                   AND (
-                      $11::jsonb IS NULL
+                      $18::jsonb IS NULL
                       OR (
-                          ($7::jsonb->'active_card_ref'->>'decisionId') = ($11::jsonb->>'decisionId')
+                          ($14::jsonb->'active_card_ref'->>'decisionId') = ($18::jsonb->>'decisionId')
                           AND (
-                              $11::jsonb->>'kind' <> 'question'
+                              $18::jsonb->>'kind' <> 'question'
                               OR COALESCE(
-                                  (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index')::bigint END)
-                                  = (CASE WHEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index')::bigint ELSE 0 END),
+                                  (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  = (CASE WHEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index')::bigint ELSE 0 END),
                                   true
                               )
                           )
@@ -1095,77 +1232,77 @@ WHERE id = $14::text
           NOT (
               outbound_room_id IS NOT NULL
               AND btrim(outbound_room_id) <> ''
-              AND $6::text IS NOT NULL
-              AND outbound_room_id <> $6::text
+              AND $13::text IS NOT NULL
+              AND outbound_room_id <> $13::text
           )
           -- Reject stale outbound watermark updates carrying pending_card or active_card_ref mutations.
           AND NOT (
-              $10::bigint IS NOT NULL
-              AND $10::bigint < outbound_room_seq
+              $17::bigint IS NOT NULL
+              AND $17::bigint < outbound_room_seq
               AND (
-                  $11::jsonb IS NOT NULL
-                  OR jsonb_typeof($7::jsonb->'active_card_ref') IS NOT NULL
+                  $18::jsonb IS NOT NULL
+                  OR jsonb_typeof($14::jsonb->'active_card_ref') IS NOT NULL
               )
           )
           -- Monotonic CAS guard on pending_card_json writes (reject version, question index, card_state_version regression, or closed decision resurrection).
           AND (
-              $8::boolean
-              OR $11::jsonb IS NULL
+              $15::boolean
+              OR $18::jsonb IS NULL
               OR (
                   NOT EXISTS (
                       SELECT 1
                       FROM decisions d
-                      WHERE d.id = btrim(COALESCE($11::jsonb->>'decisionId', ''))
+                      WHERE d.id = btrim(COALESCE($18::jsonb->>'decisionId', ''))
                         AND d.status <> 'pending'
                   )
                   AND (
                       pending_card_json IS NULL
                       OR btrim(COALESCE(pending_card_json->>'decisionId', '')) = ''
-                      OR pending_card_json->>'decisionId' IS DISTINCT FROM $11::jsonb->>'decisionId'
+                      OR pending_card_json->>'decisionId' IS DISTINCT FROM $18::jsonb->>'decisionId'
                       OR (
-                          (CASE WHEN COALESCE($11::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($11::jsonb->>'version')::bigint ELSE 0 END)
+                          (CASE WHEN COALESCE($18::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($18::jsonb->>'version')::bigint ELSE 0 END)
                           >= (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint ELSE 0 END)
                           AND NOT (
-                              (CASE WHEN COALESCE($11::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($11::jsonb->>'version')::bigint ELSE 0 END)
+                              (CASE WHEN COALESCE($18::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($18::jsonb->>'version')::bigint ELSE 0 END)
                               = (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint ELSE 0 END)
                               AND pending_card_json->>'kind' = 'question'
-                              AND $11::jsonb->>'kind' = 'question'
-                              AND (CASE WHEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index')::bigint ELSE 0 END)
+                              AND $18::jsonb->>'kind' = 'question'
+                              AND (CASE WHEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index')::bigint ELSE 0 END)
                                 < (CASE WHEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index')::bigint ELSE 0 END)
                           )
                           AND NOT (
-                              (CASE WHEN COALESCE($11::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($11::jsonb->>'version')::bigint ELSE 0 END)
+                              (CASE WHEN COALESCE($18::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($18::jsonb->>'version')::bigint ELSE 0 END)
                               = (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint ELSE 0 END)
                               AND (
                                   pending_card_json->>'kind' <> 'question'
-                                  OR $11::jsonb->>'kind' <> 'question'
-                                  OR (CASE WHEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index')::bigint ELSE 0 END)
+                                  OR $18::jsonb->>'kind' <> 'question'
+                                  OR (CASE WHEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index')::bigint ELSE 0 END)
                                    = (CASE WHEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index')::bigint ELSE 0 END)
                               )
                               AND (CASE WHEN COALESCE(pending_card_json->>'cardStateVersion', pending_card_json->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'cardStateVersion', pending_card_json->>'card_state_version')::bigint ELSE 0 END) > 0
-                              AND (CASE WHEN COALESCE($11::jsonb->>'cardStateVersion', $11::jsonb->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE($11::jsonb->>'cardStateVersion', $11::jsonb->>'card_state_version')::bigint ELSE 0 END)
+                              AND (CASE WHEN COALESCE($18::jsonb->>'cardStateVersion', $18::jsonb->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE($18::jsonb->>'cardStateVersion', $18::jsonb->>'card_state_version')::bigint ELSE 0 END)
                                 < (CASE WHEN COALESCE(pending_card_json->>'cardStateVersion', pending_card_json->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'cardStateVersion', pending_card_json->>'card_state_version')::bigint ELSE 0 END)
                           )
                       )
                   )
                   AND (
                       jsonb_typeof(adapter_state_json->'active_card_ref') IS DISTINCT FROM 'object'
-                      OR adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM $11::jsonb->>'decisionId'
+                      OR adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM $18::jsonb->>'decisionId'
                       OR (
                           NOT COALESCE(
-                              (CASE WHEN COALESCE($11::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($11::jsonb->>'version')::bigint END)
+                              (CASE WHEN COALESCE($18::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($18::jsonb->>'version')::bigint END)
                               < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
                               false
                           )
                           AND NOT (
                               COALESCE(
-                                  (CASE WHEN COALESCE($11::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($11::jsonb->>'version')::bigint END)
+                                  (CASE WHEN COALESCE($18::jsonb->>'version', '') ~ '^[0-9]+$' THEN ($18::jsonb->>'version')::bigint END)
                                   = (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
                                   true
                               )
-                              AND $11::jsonb->>'kind' = 'question'
+                              AND $18::jsonb->>'kind' = 'question'
                               AND COALESCE(
-                                  (CASE WHEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index')::bigint ELSE 0 END)
+                                  (CASE WHEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index')::bigint ELSE 0 END)
                                   < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index')::bigint END),
                                   false
                               )
@@ -1176,24 +1313,24 @@ WHERE id = $14::text
           )
           -- Monotonic CAS guard on active_card_ref object writes (consistent with incoming pending_card and non-regressive against persisted card/ref).
           AND (
-              $8::boolean
-              OR jsonb_typeof($7::jsonb->'active_card_ref') IS DISTINCT FROM 'object'
+              $15::boolean
+              OR jsonb_typeof($14::jsonb->'active_card_ref') IS DISTINCT FROM 'object'
               OR (
                   NOT EXISTS (
                       SELECT 1
                       FROM decisions d
-                      WHERE d.id = btrim(COALESCE($7::jsonb->'active_card_ref'->>'decisionId', ''))
+                      WHERE d.id = btrim(COALESCE($14::jsonb->'active_card_ref'->>'decisionId', ''))
                         AND d.status <> 'pending'
                   )
                   AND (
-                      $11::jsonb IS NULL
+                      $18::jsonb IS NULL
                       OR (
-                          ($7::jsonb->'active_card_ref'->>'decisionId') = ($11::jsonb->>'decisionId')
+                          ($14::jsonb->'active_card_ref'->>'decisionId') = ($18::jsonb->>'decisionId')
                           AND (
-                              $11::jsonb->>'kind' <> 'question'
+                              $18::jsonb->>'kind' <> 'question'
                               OR COALESCE(
-                                  (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index')::bigint END)
-                                  = (CASE WHEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($11::jsonb->>'currentIndex', $11::jsonb->>'questionIndex', $11::jsonb->>'question_index')::bigint ELSE 0 END),
+                                  (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  = (CASE WHEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($18::jsonb->>'currentIndex', $18::jsonb->>'questionIndex', $18::jsonb->>'question_index')::bigint ELSE 0 END),
                                   true
                               )
                           )
@@ -1203,25 +1340,25 @@ WHERE id = $14::text
                       pending_card_json IS NULL
                       OR btrim(COALESCE(pending_card_json->>'decisionId', '')) = ''
                       OR (
-                          $11::jsonb IS NOT NULL
-                          AND pending_card_json->>'decisionId' IS DISTINCT FROM ($7::jsonb->'active_card_ref'->>'decisionId')
+                          $18::jsonb IS NOT NULL
+                          AND pending_card_json->>'decisionId' IS DISTINCT FROM ($14::jsonb->'active_card_ref'->>'decisionId')
                       )
                       OR (
-                          pending_card_json->>'decisionId' = ($7::jsonb->'active_card_ref'->>'decisionId')
+                          pending_card_json->>'decisionId' = ($14::jsonb->'active_card_ref'->>'decisionId')
                           AND NOT COALESCE(
-                              (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($7::jsonb->'active_card_ref'->>'version')::bigint END)
+                              (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($14::jsonb->'active_card_ref'->>'version')::bigint END)
                               < (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint END),
                               false
                           )
                           AND NOT (
                               COALESCE(
-                                  (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($7::jsonb->'active_card_ref'->>'version')::bigint END)
+                                  (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($14::jsonb->'active_card_ref'->>'version')::bigint END)
                                   = (CASE WHEN COALESCE(pending_card_json->>'version', '') ~ '^[0-9]+$' THEN (pending_card_json->>'version')::bigint END),
                                   true
                               )
                               AND pending_card_json->>'kind' = 'question'
                               AND COALESCE(
-                                  (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index')::bigint END)
                                   < (CASE WHEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(pending_card_json->>'currentIndex', pending_card_json->>'questionIndex', pending_card_json->>'question_index')::bigint ELSE 0 END),
                                   false
                               )
@@ -1230,38 +1367,38 @@ WHERE id = $14::text
                   )
                   AND (
                       jsonb_typeof(adapter_state_json->'active_card_ref') IS DISTINCT FROM 'object'
-                      OR adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM ($7::jsonb->'active_card_ref'->>'decisionId')
+                      OR adapter_state_json->'active_card_ref'->>'decisionId' IS DISTINCT FROM ($14::jsonb->'active_card_ref'->>'decisionId')
                       OR (
                           NOT COALESCE(
-                              (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($7::jsonb->'active_card_ref'->>'version')::bigint END)
+                              (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($14::jsonb->'active_card_ref'->>'version')::bigint END)
                               < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
                               false
                           )
                           AND NOT (
                               COALESCE(
-                                  (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($7::jsonb->'active_card_ref'->>'version')::bigint END)
+                                  (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($14::jsonb->'active_card_ref'->>'version')::bigint END)
                                   = (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
                                   true
                               )
                               AND COALESCE(
-                                  (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index')::bigint END)
                                   < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index')::bigint END),
                                   false
                               )
                           )
                           AND NOT (
                               COALESCE(
-                                  (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($7::jsonb->'active_card_ref'->>'version')::bigint END)
+                                  (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN ($14::jsonb->'active_card_ref'->>'version')::bigint END)
                                   = (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'version', '') ~ '^[0-9]+$' THEN (adapter_state_json->'active_card_ref'->>'version')::bigint END),
                                   true
                               )
                               AND COALESCE(
-                                  (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($7::jsonb->'active_card_ref'->>'stepIndex', $7::jsonb->'active_card_ref'->>'questionIndex', $7::jsonb->'active_card_ref'->>'question_index')::bigint END)
+                                  (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE($14::jsonb->'active_card_ref'->>'stepIndex', $14::jsonb->'active_card_ref'->>'questionIndex', $14::jsonb->'active_card_ref'->>'question_index')::bigint END)
                                   = (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'stepIndex', adapter_state_json->'active_card_ref'->>'questionIndex', adapter_state_json->'active_card_ref'->>'question_index')::bigint END),
                                   true
                               )
                               AND (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'cardStateVersion', adapter_state_json->'active_card_ref'->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'cardStateVersion', adapter_state_json->'active_card_ref'->>'card_state_version')::bigint ELSE 0 END) > 0
-                              AND (CASE WHEN COALESCE($7::jsonb->'active_card_ref'->>'cardStateVersion', $7::jsonb->'active_card_ref'->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE($7::jsonb->'active_card_ref'->>'cardStateVersion', $7::jsonb->'active_card_ref'->>'card_state_version')::bigint ELSE 0 END)
+                              AND (CASE WHEN COALESCE($14::jsonb->'active_card_ref'->>'cardStateVersion', $14::jsonb->'active_card_ref'->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE($14::jsonb->'active_card_ref'->>'cardStateVersion', $14::jsonb->'active_card_ref'->>'card_state_version')::bigint ELSE 0 END)
                                 < (CASE WHEN COALESCE(adapter_state_json->'active_card_ref'->>'cardStateVersion', adapter_state_json->'active_card_ref'->>'card_state_version', '') ~ '^[0-9]+$' THEN COALESCE(adapter_state_json->'active_card_ref'->>'cardStateVersion', adapter_state_json->'active_card_ref'->>'card_state_version')::bigint ELSE 0 END)
                           )
                       )
@@ -1270,34 +1407,70 @@ WHERE id = $14::text
           )
       )
   )
+RETURNING
+    im_channel_bindings.runtime_status,
+    im_channel_bindings.runtime_error_code,
+    im_channel_bindings.cooldown_until,
+    ($6::boolean AND target.runtime_clear_matched)::boolean AS runtime_cleared
+)
+SELECT
+    runtime_status,
+    runtime_error_code,
+    cooldown_until,
+    runtime_cleared
+FROM updated
 `
 
 type UpdateIMChannelRuntimeStateParams struct {
-	RuntimeStatus              pgtype.Text        `json:"runtime_status"`
-	SetRuntimeErrorCode        bool               `json:"set_runtime_error_code"`
-	RuntimeErrorCode           pgtype.Text        `json:"runtime_error_code"`
-	ClearCooldown              bool               `json:"clear_cooldown"`
-	CooldownUntil              pgtype.Timestamptz `json:"cooldown_until"`
-	OutboundRoomID             pgtype.Text        `json:"outbound_room_id"`
-	AdapterStatePatch          []byte             `json:"adapter_state_patch"`
-	ClearPendingCard           bool               `json:"clear_pending_card"`
-	ClearPendingCardDecisionID pgtype.Text        `json:"clear_pending_card_decision_id"`
-	OutboundRoomSeq            pgtype.Int8        `json:"outbound_room_seq"`
-	PendingCardJson            []byte             `json:"pending_card_json"`
-	TouchInbound               bool               `json:"touch_inbound"`
-	TouchOutbound              bool               `json:"touch_outbound"`
-	ID                         string             `json:"id"`
-	ExpectedOutboundRoomID     pgtype.Text        `json:"expected_outbound_room_id"`
-	ExpectedOutboundRoomEpoch  pgtype.Int8        `json:"expected_outbound_room_epoch"`
+	ExpectedRuntimeStatus               pgtype.Text        `json:"expected_runtime_status"`
+	ExpectedRuntimeErrorCode            pgtype.Text        `json:"expected_runtime_error_code"`
+	ExpectedCooldownAbsent              bool               `json:"expected_cooldown_absent"`
+	ExpectedCooldownUntil               pgtype.Timestamptz `json:"expected_cooldown_until"`
+	CooldownUntil                       pgtype.Timestamptz `json:"cooldown_until"`
+	ConditionalRuntimeClear             bool               `json:"conditional_runtime_clear"`
+	RuntimeStatus                       pgtype.Text        `json:"runtime_status"`
+	RuntimeErrorCode                    pgtype.Text        `json:"runtime_error_code"`
+	ID                                  string             `json:"id"`
+	MonotonicCooldownRestore            bool               `json:"monotonic_cooldown_restore"`
+	SetRuntimeErrorCode                 bool               `json:"set_runtime_error_code"`
+	ClearCooldown                       bool               `json:"clear_cooldown"`
+	OutboundRoomID                      pgtype.Text        `json:"outbound_room_id"`
+	AdapterStatePatch                   []byte             `json:"adapter_state_patch"`
+	ClearPendingCard                    bool               `json:"clear_pending_card"`
+	ClearPendingCardDecisionID          pgtype.Text        `json:"clear_pending_card_decision_id"`
+	OutboundRoomSeq                     pgtype.Int8        `json:"outbound_room_seq"`
+	PendingCardJson                     []byte             `json:"pending_card_json"`
+	TouchInbound                        bool               `json:"touch_inbound"`
+	TouchOutbound                       bool               `json:"touch_outbound"`
+	ExpectedQuestionWalDecisionID       pgtype.Text        `json:"expected_question_wal_decision_id"`
+	ExpectedQuestionWalSourceExternalID pgtype.Text        `json:"expected_question_wal_source_external_id"`
+	ExpectedQuestionWalStepIndex        pgtype.Int8        `json:"expected_question_wal_step_index"`
+	ExpectedOutboundIntentID            pgtype.Text        `json:"expected_outbound_intent_id"`
+	ExpectedOutboundRoomID              pgtype.Text        `json:"expected_outbound_room_id"`
+	ExpectedOutboundRoomEpoch           pgtype.Int8        `json:"expected_outbound_room_epoch"`
 }
 
-func (q *Queries) UpdateIMChannelRuntimeState(ctx context.Context, arg UpdateIMChannelRuntimeStateParams) (int64, error) {
-	result, err := q.db.Exec(ctx, updateIMChannelRuntimeState,
-		arg.RuntimeStatus,
-		arg.SetRuntimeErrorCode,
-		arg.RuntimeErrorCode,
-		arg.ClearCooldown,
+type UpdateIMChannelRuntimeStateRow struct {
+	RuntimeStatus    string             `json:"runtime_status"`
+	RuntimeErrorCode pgtype.Text        `json:"runtime_error_code"`
+	CooldownUntil    pgtype.Timestamptz `json:"cooldown_until"`
+	RuntimeCleared   bool               `json:"runtime_cleared"`
+}
+
+func (q *Queries) UpdateIMChannelRuntimeState(ctx context.Context, arg UpdateIMChannelRuntimeStateParams) (UpdateIMChannelRuntimeStateRow, error) {
+	row := q.db.QueryRow(ctx, updateIMChannelRuntimeState,
+		arg.ExpectedRuntimeStatus,
+		arg.ExpectedRuntimeErrorCode,
+		arg.ExpectedCooldownAbsent,
+		arg.ExpectedCooldownUntil,
 		arg.CooldownUntil,
+		arg.ConditionalRuntimeClear,
+		arg.RuntimeStatus,
+		arg.RuntimeErrorCode,
+		arg.ID,
+		arg.MonotonicCooldownRestore,
+		arg.SetRuntimeErrorCode,
+		arg.ClearCooldown,
 		arg.OutboundRoomID,
 		arg.AdapterStatePatch,
 		arg.ClearPendingCard,
@@ -1306,14 +1479,21 @@ func (q *Queries) UpdateIMChannelRuntimeState(ctx context.Context, arg UpdateIMC
 		arg.PendingCardJson,
 		arg.TouchInbound,
 		arg.TouchOutbound,
-		arg.ID,
+		arg.ExpectedQuestionWalDecisionID,
+		arg.ExpectedQuestionWalSourceExternalID,
+		arg.ExpectedQuestionWalStepIndex,
+		arg.ExpectedOutboundIntentID,
 		arg.ExpectedOutboundRoomID,
 		arg.ExpectedOutboundRoomEpoch,
 	)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+	var i UpdateIMChannelRuntimeStateRow
+	err := row.Scan(
+		&i.RuntimeStatus,
+		&i.RuntimeErrorCode,
+		&i.CooldownUntil,
+		&i.RuntimeCleared,
+	)
+	return i, err
 }
 
 const upsertIMChannelBinding = `-- name: UpsertIMChannelBinding :one

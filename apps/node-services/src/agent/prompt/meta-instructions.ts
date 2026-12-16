@@ -363,6 +363,7 @@ export const EXTERNAL_CHANNEL_LABELS: Record<MetaRoomChannel, string> = {
   imessage: "iMessage",
   wechat: "WeChat",
   telegram: "Telegram",
+  discord: "Discord",
 };
 
 const externalChannelNote = (channel: MetaRoomChannel | undefined): string => {

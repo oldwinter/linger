@@ -823,6 +823,8 @@ func displayChannelProvider(provider string) string {
 		return "WeChat"
 	case "telegram":
 		return "Telegram"
+	case "discord":
+		return "Discord"
 	default:
 		if provider == "" {
 			return "Channel"

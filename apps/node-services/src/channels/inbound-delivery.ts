@@ -2,6 +2,7 @@ import {
   advancePendingCard,
   channelIdempotencyKey,
   matchQuotedRoomMessage,
+  type PendingCardState,
 } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
@@ -9,13 +10,28 @@ import type { InboundChannelMessage } from "./adapter.js";
 import type { OutboundRunnerState } from "./outbound-delivery.js";
 import {
   matchesPendingCardTarget,
+  readPendingCardOriginMeta,
   serializeInboundIntents,
   type BoundInboundIntent,
+  type BoundReactionInboundIntent,
   type ExpectedPendingCardTarget,
+  type PersistedInboundIntentEntry,
 } from "./pending-card-codec.js";
-import type { PendingCardReplyResult } from "./pending-card-reply.js";
-import { parseApprovalReactionEmoji } from "./reaction-approval-lingerx.js";
-import { isPendingCardSuperseded } from "./supervisor-room-state.js";
+import type {
+  PendingCardReplyResult,
+  QuestionWalRecoveryResult,
+} from "./pending-card-reply.js";
+import {
+  constantTimeStringEqual,
+  isValidPayloadDigest,
+  parseApprovalReactionEmoji,
+  readPendingApprovalReactionMeta,
+} from "./reaction-approval-lingerx.js";
+import {
+  hasRecoverableSentQuestionWal,
+  hasUncommittedQuestionDelivery,
+  isPendingCardSuperseded,
+} from "./supervisor-room-state.js";
 import type { ChannelsTeamHubClient } from "./teamhub-client.js";
 
 const MAX_INBOUND_ATTACHMENTS = 5;
@@ -41,11 +57,15 @@ export interface InboundDeliveryContext {
   readonly tryHandleEmojiReaction?: (
     msg: InboundChannelMessage,
     trimmedText: string,
+    boundIntent?: BoundReactionInboundIntent,
+    intentSnapshot?: readonly PersistedInboundIntentEntry[],
   ) => Promise<{
     readonly handled: boolean;
     readonly patchPersisted: boolean;
     readonly stopProcessing: boolean;
+    readonly staleTarget?: boolean;
   }>;
+  readonly reconcilePendingQuestionDelivery?: () => Promise<QuestionWalRecoveryResult>;
   readonly tryHandlePendingCardReply: (
     externalId: string,
     senderExternalId: string,
@@ -117,6 +137,104 @@ async function persistInboundIntent(
   return intentSnapshot;
 }
 
+function inboundPredatesActiveCard(
+  activeCard: PendingCardState,
+  msg: InboundChannelMessage,
+): boolean {
+  if (activeCard.promptedAtMs === undefined) {
+    return false;
+  }
+  if (msg.providerTimestampMs !== undefined) {
+    // Telegram message dates only have 1-second resolution; reject plain-text
+    // decision/reaction replies whose second is earlier than or equal to the
+    // card's prompted second because they cannot be proven strictly newer.
+    return (
+      Math.floor(msg.providerTimestampMs / 1000) <=
+      Math.floor(activeCard.promptedAtMs / 1000)
+    );
+  }
+  return msg.receivedAtMs < activeCard.promptedAtMs;
+}
+
+function matchesBoundReactionIntent(
+  runner: InboundDeliveryRunner,
+  externalId: string,
+  intent: BoundReactionInboundIntent,
+): boolean {
+  if (intent.sourceExternalId !== externalId) return false;
+  const card = runner.pendingCard;
+  if (!card || card.kind !== "approval") return false;
+  if (isPendingCardSuperseded(runner, card)) return false;
+  if (
+    card.decisionId !== intent.decisionId ||
+    card.decisionId !== intent.cardId
+  ) {
+    return false;
+  }
+  if (card.version !== intent.version) return false;
+  const cardOrigin = readPendingCardOriginMeta(card);
+  const activeRoomId = cardOrigin.roomId ?? runner.roomId;
+  if (
+    intent.roomId !== undefined &&
+    activeRoomId !== undefined &&
+    activeRoomId !== intent.roomId
+  ) {
+    return false;
+  }
+  if (
+    intent.roomEpoch !== undefined &&
+    runner.outboundRoomEpoch !== undefined &&
+    runner.outboundRoomEpoch !== intent.roomEpoch
+  ) {
+    return false;
+  }
+  const activeDigest = readPendingApprovalReactionMeta(card).payloadDigest;
+  if (intent.digest !== undefined) {
+    if (
+      !activeDigest ||
+      !constantTimeStringEqual(intent.digest, activeDigest)
+    ) {
+      return false;
+    }
+  } else if (activeDigest !== undefined) {
+    return false;
+  }
+  return true;
+}
+
+async function rejectStaleBoundReactionInbound(
+  runner: InboundDeliveryRunner,
+  ctx: InboundDeliveryContext,
+  msg: InboundChannelMessage,
+  intent: BoundReactionInboundIntent,
+): Promise<boolean> {
+  const activeCard = runner.pendingCard;
+  ctx.logger.log("warn", "channels.inbound_stale_reaction_replay_rejected", {
+    binding_id: runner.bindingId,
+    external_id: msg.externalId,
+    bound_decision_id: intent.decisionId,
+    bound_version: intent.version,
+    ...(intent.roomId ? { bound_room_id: intent.roomId } : {}),
+    ...(intent.roomEpoch !== undefined
+      ? { bound_room_epoch: intent.roomEpoch }
+      : {}),
+    ...(activeCard ? { active_decision_id: activeCard.decisionId } : {}),
+  });
+  const rejectPatch = {
+    ...msg.adapterStatePatch,
+    inbound_intents: serializeInboundIntents(runner.inboundIntents),
+  };
+  const saved = await ctx.teamHub.reportStatus(runner.bindingId, {
+    adapter_state_patch: rejectPatch,
+  });
+  if (!saved) {
+    throw new Error("Could not persist stale inbound reaction rejection");
+  }
+  runner.persistedInboundIntentIds.add(msg.externalId);
+  ctx.rememberHandledCard(msg.externalId);
+  return true;
+}
+
 async function rejectStaleBoundCardInbound(
   runner: InboundDeliveryRunner,
   ctx: InboundDeliveryContext,
@@ -161,9 +279,28 @@ export async function handleInboundChannelMessage(
   if (runner.handledCardExternalIds.has(msg.externalId)) {
     return false;
   }
+  // P1-1: Commit any already-sent next question step from WAL BEFORE evaluating
+  // new plain-text input so a failed final write on Q1 -> Q2 can never mis-bind
+  // Q2's text reply as an overwrite of Q1's answer.
+  if (
+    ctx.reconcilePendingQuestionDelivery &&
+    hasRecoverableSentQuestionWal(runner)
+  ) {
+    const walRecovery = await ctx.reconcilePendingQuestionDelivery();
+    if (walRecovery === "error") {
+      throw new Error(
+        "Deferring inbound message until pending question step commits",
+      );
+    }
+    if (runner.handledCardExternalIds.has(msg.externalId)) {
+      return false;
+    }
+  }
   const trimmedText = msg.text.trim();
   const hasAttachments = Boolean(msg.attachments && msg.attachments.length > 0);
   const hasQuote = Boolean(
+    msg.hasQuoteReference ||
+    msg.replyToExternalId?.trim() ||
     (msg.contextMessageIds && msg.contextMessageIds.length > 0) ||
     msg.quotedText?.trim(),
   );
@@ -172,6 +309,18 @@ export async function handleInboundChannelMessage(
     !msg.hasMedia &&
     !hasAttachments &&
     !hasQuote;
+
+  if (
+    trimmedText.length > 0 &&
+    allowTextDecision &&
+    hasUncommittedQuestionDelivery(runner) &&
+    runner.pendingQuestionDelivery?.phase === "sent_question" &&
+    runner.pendingQuestionDelivery.sourceExternalId !== msg.externalId
+  ) {
+    throw new Error(
+      "Deferring plain-text reply while prior question step commit is pending",
+    );
+  }
 
   // Cold-start & WAL transition guard: never evaluate untargeted plain-text
   // replies (e.g. "1") as decision approvals before the first outbound catch-up
@@ -211,29 +360,70 @@ export async function handleInboundChannelMessage(
     }
   }
 
-  // Fork-only lightweight 👍 / 👎 approval hook for plain-text channels
-  // without native reaction events (zero edits to upstream provider code).
-  if (
-    trimmedText &&
-    !hasAttachments &&
-    !hasQuote &&
-    !msg.hasMedia &&
-    runner.pendingCard?.kind === "approval" &&
-    ctx.tryHandleEmojiReaction &&
-    parseApprovalReactionEmoji(trimmedText, { allowShortcodes: false }) !==
-      undefined
-  ) {
-    const reactionResult = await ctx.tryHandleEmojiReaction(msg, trimmedText);
-    if (reactionResult.handled) return reactionResult.patchPersisted;
-    if (reactionResult.stopProcessing) return false;
-  }
-
   // Bind each inbound externalId on first evaluation to either its exact
-  // target decision card (decisionId, version, cardKind, stepIndex) or
+  // target decision card (decisionId, version, cardKind, stepIndex), its exact
+  // reaction approval anchor (cardId, version, digest, roomId, roomEpoch), or
   // normal chat intent so timed-out replays can never mis-approve a newer
   // permission card that arrived while the old update was pending retry.
   const existingIntent = runner.inboundIntents.get(msg.externalId);
   if (existingIntent) {
+    if (existingIntent.kind === "reaction") {
+      if (!matchesBoundReactionIntent(runner, msg.externalId, existingIntent)) {
+        return rejectStaleBoundReactionInbound(
+          runner,
+          ctx,
+          msg,
+          existingIntent,
+        );
+      }
+      let intentSnapshot = serializeInboundIntents(runner.inboundIntents);
+      if (!runner.persistedInboundIntentIds.has(msg.externalId)) {
+        intentSnapshot = await persistInboundIntent(
+          runner,
+          ctx,
+          msg.externalId,
+          existingIntent,
+        );
+        if (
+          !matchesBoundReactionIntent(runner, msg.externalId, existingIntent)
+        ) {
+          return rejectStaleBoundReactionInbound(
+            runner,
+            ctx,
+            msg,
+            existingIntent,
+          );
+        }
+      }
+      if (!ctx.tryHandleEmojiReaction) {
+        return rejectStaleBoundReactionInbound(
+          runner,
+          ctx,
+          msg,
+          existingIntent,
+        );
+      }
+      const reactionResult = await ctx.tryHandleEmojiReaction(
+        msg,
+        trimmedText,
+        existingIntent,
+        intentSnapshot,
+      );
+      if (reactionResult.staleTarget) {
+        return rejectStaleBoundReactionInbound(
+          runner,
+          ctx,
+          msg,
+          existingIntent,
+        );
+      }
+      if (reactionResult.handled) {
+        ctx.rememberHandledCard(msg.externalId);
+        return reactionResult.patchPersisted;
+      }
+      if (reactionResult.stopProcessing) return false;
+      return rejectStaleBoundReactionInbound(runner, ctx, msg, existingIntent);
+    }
     if (existingIntent.kind === "card") {
       if (
         !matchesPendingCardTarget(runner.pendingCard, existingIntent) ||
@@ -282,75 +472,164 @@ export async function handleInboundChannelMessage(
     !isPendingCardSuperseded(runner, runner.pendingCard)
   ) {
     const activeCard = runner.pendingCard;
-    // Telegram message dates only have 1-second resolution; reject plain-text
-    // decision replies whose second is earlier than OR equal to the card's
-    // prompted second because they cannot be proven strictly newer.
-    const predatesOrSameSecondAsCard =
-      activeCard.promptedAtMs !== undefined &&
-      msg.providerTimestampMs !== undefined &&
-      Math.floor(msg.providerTimestampMs / 1000) <=
-        Math.floor(activeCard.promptedAtMs / 1000);
-    if (predatesOrSameSecondAsCard) {
+    if (inboundPredatesActiveCard(activeCard, msg)) {
       ctx.logger.log("warn", "channels.inbound_predates_active_card", {
         binding_id: runner.bindingId,
         external_id: msg.externalId,
         active_decision_id: activeCard.decisionId,
-        provider_timestamp_ms: msg.providerTimestampMs,
+        ...(msg.providerTimestampMs !== undefined
+          ? { provider_timestamp_ms: msg.providerTimestampMs }
+          : { received_at_ms: msg.receivedAtMs }),
         prompted_at_ms: activeCard.promptedAtMs,
       });
       rememberInboundIntent(runner, msg.externalId, { kind: "chat" }, false);
     } else {
-      const previewStep = advancePendingCard(
-        activeCard,
-        trimmedText,
-        undefined,
-        { allowTextDecisionReply: true },
-      );
-      if (previewStep.action !== "passthrough") {
-        const boundIntent: Extract<
-          BoundInboundIntent,
-          { readonly kind: "card" }
-        > = {
-          kind: "card",
-          decisionId: activeCard.decisionId,
-          version: activeCard.version,
-          cardKind: activeCard.kind,
-          ...(activeCard.kind === "question"
-            ? { stepIndex: activeCard.currentIndex }
-            : {}),
-        };
-        const intentSnapshot = await persistInboundIntent(
-          runner,
-          ctx,
-          msg.externalId,
-          boundIntent,
+      const reactionDecision =
+        activeCard.kind === "approval" && ctx.tryHandleEmojiReaction
+          ? parseApprovalReactionEmoji(trimmedText, { allowShortcodes: false })
+          : undefined;
+      if (
+        activeCard.kind === "approval" &&
+        reactionDecision !== undefined &&
+        ctx.tryHandleEmojiReaction
+      ) {
+        const ownerId = runner.ownerExternalId?.trim() ?? "";
+        const senderId = msg.senderExternalId.trim();
+        const ownerMatches = Boolean(
+          ownerId && senderId && constantTimeStringEqual(ownerId, senderId),
         );
-        // Re-verify active card AFTER awaiting persistence so a concurrent
-        // outbound card swap during reportStatus can never be mis-approved.
-        if (
-          !matchesPendingCardTarget(runner.pendingCard, boundIntent) ||
-          isPendingCardSuperseded(runner, runner.pendingCard)
-        ) {
-          return rejectStaleBoundCardInbound(runner, ctx, msg, boundIntent);
+        const reactionMeta = readPendingApprovalReactionMeta(activeCard);
+        const canBindReaction =
+          ownerMatches &&
+          activeCard.decisionKind !== "cli_action_confirmation" &&
+          (reactionDecision === "deny" ||
+            isValidPayloadDigest(reactionMeta.payloadDigest));
+        if (!canBindReaction) {
+          const rejected = await ctx.tryHandleEmojiReaction(msg, trimmedText);
+          if (rejected.handled) return rejected.patchPersisted;
+          if (rejected.stopProcessing) return false;
+        } else {
+          const cardOrigin = readPendingCardOriginMeta(activeCard);
+          const boundRoomId = cardOrigin.roomId ?? runner.roomId;
+          const boundReactionIntent: BoundReactionInboundIntent = {
+            kind: "reaction",
+            sourceExternalId: msg.externalId,
+            cardId: activeCard.decisionId,
+            decisionId: activeCard.decisionId,
+            version: activeCard.version,
+            ...(reactionMeta.payloadDigest
+              ? { digest: reactionMeta.payloadDigest }
+              : {}),
+            decision: reactionDecision,
+            ...(boundRoomId ? { roomId: boundRoomId } : {}),
+            ...(runner.outboundRoomEpoch !== undefined
+              ? { roomEpoch: runner.outboundRoomEpoch }
+              : {}),
+          };
+          const intentSnapshot = await persistInboundIntent(
+            runner,
+            ctx,
+            msg.externalId,
+            boundReactionIntent,
+          );
+          if (
+            !matchesBoundReactionIntent(
+              runner,
+              msg.externalId,
+              boundReactionIntent,
+            )
+          ) {
+            return rejectStaleBoundReactionInbound(
+              runner,
+              ctx,
+              msg,
+              boundReactionIntent,
+            );
+          }
+          const reactionResult = await ctx.tryHandleEmojiReaction(
+            msg,
+            trimmedText,
+            boundReactionIntent,
+            intentSnapshot,
+          );
+          if (reactionResult.staleTarget) {
+            return rejectStaleBoundReactionInbound(
+              runner,
+              ctx,
+              msg,
+              boundReactionIntent,
+            );
+          }
+          if (reactionResult.handled) {
+            ctx.rememberHandledCard(msg.externalId);
+            return reactionResult.patchPersisted;
+          }
+          if (reactionResult.stopProcessing) return false;
         }
-        const cardResult = await ctx.tryHandlePendingCardReply(
-          msg.externalId,
-          msg.senderExternalId,
-          trimmedText,
-          {
-            ...msg.adapterStatePatch,
-            inbound_intents: intentSnapshot,
-          },
-          true,
-          boundIntent,
-        );
-        if (!cardResult.handled && cardResult.outcomeKind === "stale") {
-          return rejectStaleBoundCardInbound(runner, ctx, msg, boundIntent);
-        }
-        if (cardResult.handled) return cardResult.patchPersisted;
         rememberInboundIntent(runner, msg.externalId, { kind: "chat" }, false);
       } else {
-        rememberInboundIntent(runner, msg.externalId, { kind: "chat" }, false);
+        const previewStep = advancePendingCard(
+          activeCard,
+          trimmedText,
+          undefined,
+          { allowTextDecisionReply: true },
+        );
+        if (previewStep.action !== "passthrough") {
+          const boundIntent: Extract<
+            BoundInboundIntent,
+            { readonly kind: "card" }
+          > = {
+            kind: "card",
+            decisionId: activeCard.decisionId,
+            version: activeCard.version,
+            cardKind: activeCard.kind,
+            ...(activeCard.kind === "question"
+              ? { stepIndex: activeCard.currentIndex }
+              : {}),
+          };
+          const intentSnapshot = await persistInboundIntent(
+            runner,
+            ctx,
+            msg.externalId,
+            boundIntent,
+          );
+          // Re-verify active card AFTER awaiting persistence so a concurrent
+          // outbound card swap during reportStatus can never be mis-approved.
+          if (
+            !matchesPendingCardTarget(runner.pendingCard, boundIntent) ||
+            isPendingCardSuperseded(runner, runner.pendingCard)
+          ) {
+            return rejectStaleBoundCardInbound(runner, ctx, msg, boundIntent);
+          }
+          const cardResult = await ctx.tryHandlePendingCardReply(
+            msg.externalId,
+            msg.senderExternalId,
+            trimmedText,
+            {
+              ...msg.adapterStatePatch,
+              inbound_intents: intentSnapshot,
+            },
+            true,
+            boundIntent,
+          );
+          if (!cardResult.handled && cardResult.outcomeKind === "stale") {
+            return rejectStaleBoundCardInbound(runner, ctx, msg, boundIntent);
+          }
+          if (cardResult.handled) return cardResult.patchPersisted;
+          rememberInboundIntent(
+            runner,
+            msg.externalId,
+            { kind: "chat" },
+            false,
+          );
+        } else {
+          rememberInboundIntent(
+            runner,
+            msg.externalId,
+            { kind: "chat" },
+            false,
+          );
+        }
       }
     }
   } else {

@@ -13,6 +13,8 @@ export interface ChannelSetupStep {
   readonly description: string;
   readonly linkHref?: string;
   readonly linkLabel?: string;
+  readonly highlight?: boolean;
+  readonly highlightBadge?: string;
 }
 
 /**
@@ -67,15 +69,35 @@ export function ChannelSetupGuide({
           id={contentId}
         >
           {steps.map((step, index) => (
-            <li className="flex items-start gap-2.5" key={step.title}>
+            <li
+              className={cn(
+                "flex items-start gap-2.5",
+                step.highlight
+                  ? "rounded-lg border border-app-warning/35 bg-[var(--app-status-warning-surface)]/55 p-2.5"
+                  : undefined,
+              )}
+              key={step.title}
+            >
               <span
                 aria-hidden="true"
-                className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-background text-[11px] font-semibold tabular-nums text-foreground shadow-outline"
+                className={cn(
+                  "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums shadow-outline",
+                  step.highlight
+                    ? "bg-app-warning/15 text-app-warning"
+                    : "bg-background text-foreground",
+                )}
               >
                 {index + 1}
               </span>
               <div className="min-w-0 flex-1 text-xs">
-                <p className="font-medium text-foreground">{step.title}</p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <p className="font-medium text-foreground">{step.title}</p>
+                  {step.highlightBadge ? (
+                    <span className="rounded-full bg-app-warning/15 px-1.5 py-0.5 text-[10px] font-semibold text-app-warning">
+                      {step.highlightBadge}
+                    </span>
+                  ) : null}
+                </div>
                 <p className="mt-0.5 text-muted-foreground">
                   {step.description}
                 </p>
