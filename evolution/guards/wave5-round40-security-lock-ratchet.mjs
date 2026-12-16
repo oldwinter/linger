@@ -92,8 +92,8 @@ function verifyDaemonConversationRedactionAndRootLocks(
 ) {
   const violations = [];
 
-  // 1a. #1625 (G56-1A): provider/redact/sanitize.go Text skips line-start unified diff markers (- / +)
-  //     after privateKeyEnd and before word() tokenization.
+  // 1a. #1625/#1649 (G56-1A): provider/redact/sanitize.go Text skips leading (unconditional or
+  //     line-start) diff/option markers (- / +) after privateKeyEnd and before word() tokenization.
   const textFn = readGoFnBlock(redactSanitizeGo, "Text");
   const liveText = textFn ? stripDeadFalseBranches(textFn) : "";
   const privKeyIdx = liveText.search(/\bprivateKeyEnd\s*\(/);
@@ -104,35 +104,39 @@ function verifyDaemonConversationRedactionAndRootLocks(
     privKeyIdx >= 0 && wordCheckIdx > privKeyIdx
       ? liveText.slice(privKeyIdx, wordCheckIdx)
       : "";
+  const isLineStartCheck = (expr) =>
+    hasTopLevelDisjunct(expr, (d) => !/&&/.test(d) && /^i\s*==\s*0$/.test(d)) &&
+    hasTopLevelDisjunct(
+      expr,
+      (d) =>
+        !/&&/.test(d) && /^input\s*\[\s*i\s*-\s*1\s*\]\s*==\s*'\\n'$/.test(d),
+    );
+  const isSignCheck = (expr) =>
+    hasTopLevelDisjunct(
+      expr,
+      (d) => !/&&/.test(d) && /^input\s*\[\s*i\s*\]\s*==\s*'-'$/.test(d),
+    ) &&
+    hasTopLevelDisjunct(
+      expr,
+      (d) => !/&&/.test(d) && /^input\s*\[\s*i\s*\]\s*==\s*'\+'$/.test(d),
+    );
   const sanitizeSkipsDiffMarkers =
     Boolean(diffMarkerWindow) &&
     hasLiveGoIf(
       diffMarkerWindow,
       (cond) => {
         const conj = splitTopLevelOp(unwrapOuterParens(cond), "&&");
-        const hasLineStart = conj.some(
-          (p) =>
-            hasTopLevelDisjunct(p, (d) => /^i\s*==\s*0$/.test(d)) &&
-            hasTopLevelDisjunct(p, (d) =>
-              /^input\s*\[\s*i\s*-\s*1\s*\]\s*==\s*'\\n'$/.test(d),
-            ),
-        );
-        const hasSign = conj.some(
-          (p) =>
-            hasTopLevelDisjunct(p, (d) =>
-              /^input\s*\[\s*i\s*\]\s*==\s*'-'$/.test(d),
-            ) &&
-            hasTopLevelDisjunct(p, (d) =>
-              /^input\s*\[\s*i\s*\]\s*==\s*'\+'$/.test(d),
-            ),
-        );
-        return hasLineStart && hasSign;
+        if (conj.length === 1) return isSignCheck(conj[0]);
+        if (conj.length === 2) {
+          return conj.some(isLineStartCheck) && conj.some(isSignCheck);
+        }
+        return false;
       },
       (body) => /\bi\+\+/.test(body) && /\bcontinue\b/.test(body),
     );
   if (!sanitizeSkipsDiffMarkers) {
     violations.push(
-      "provider/redact/sanitize.go Text must skip line-start unified diff markers ('-' or '+') after privateKeyEnd and before word() tokenization (#1625/#1652).",
+      "provider/redact/sanitize.go Text must skip leading or line-start diff/option markers ('-' or '+') after privateKeyEnd and before word() tokenization (#1625/#1652).",
     );
   }
 
