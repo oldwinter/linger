@@ -61,6 +61,7 @@ export interface LiveCenterUpNextSectionProps {
   agentActorId: string | null;
   agentOptions: readonly LiveCenterUpNextAgentOption[];
   compact?: boolean;
+  hideWhenEmpty?: boolean;
   onPromoted?: (workItemId: string) => void;
   onViewAll?: () => void;
   query: string;
@@ -89,46 +90,19 @@ function safeTrim(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-function LiveCenterUpNextSectionConnected({
+export function useLiveCenterUpNextData({
   agentActorId,
   agentOptions,
-  compact = false,
-  onPromoted,
-  onViewAll,
   query,
   tenantId,
-}: LiveCenterUpNextSectionProps) {
+}: {
+  agentActorId: string | null;
+  agentOptions: readonly LiveCenterUpNextAgentOption[];
+  query: string;
+  tenantId: string;
+}) {
   const { t } = useTranslation();
   const runtime = useOptionalTeamHubRuntime();
-  const queryClient = useQueryClient();
-  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const busyKeysRef = useRef<Set<string>>(new Set());
-  const [lookingNow, setLookingNow] = useState(false);
-  const lookingNowRef = useRef(false);
-
-  const acquireSuggestionLock = (key: string): boolean => {
-    if (!key || busyKeysRef.current.has(key)) return false;
-    busyKeysRef.current.add(key);
-    setBusyKeys((current) => {
-      const next = new Set(current);
-      next.add(key);
-      return next;
-    });
-    return true;
-  };
-
-  const releaseSuggestionLock = (key: string): void => {
-    if (!key || !busyKeysRef.current.delete(key)) return;
-    setBusyKeys((current) => {
-      if (!current.has(key)) return current;
-      const next = new Set(current);
-      next.delete(key);
-      return next;
-    });
-  };
-
   const canFetch = Boolean(
     runtime && typeof runtime.client.api?.GET === "function" && tenantId,
   );
@@ -194,6 +168,120 @@ function LiveCenterUpNextSectionConnected({
       retry: false,
       staleTime: 60_000,
     })),
+  });
+
+  const enabledAgentIds = useMemo(() => {
+    const ids: string[] = [];
+    for (let index = 0; index < targetAgents.length; index += 1) {
+      const agent = targetAgents[index]!;
+      if (agent.canManage !== false && configQueries[index]?.data?.enabled) {
+        ids.push(agent.actorId);
+      }
+    }
+    return ids;
+  }, [configQueries, targetAgents]);
+
+  const anyLooking = targetAgents.some(
+    (agent, index) =>
+      agent.canManage !== false &&
+      (configQueries[index]?.data?.last_status === "running" ||
+        configQueries[index]?.data?.last_status === "queued"),
+  );
+
+  const isLoading = suggestionQueries.some(
+    (entry) => entry.isLoading && !entry.data,
+  );
+
+  const suggestions = useMemo(() => {
+    const q = safeTrim(query).toLowerCase();
+    const list: AggregatedSuggestion[] = [];
+    for (let index = 0; index < targetAgents.length; index += 1) {
+      const agent = targetAgents[index]!;
+      const rawItems = suggestionQueries[index]?.data?.items;
+      const items = Array.isArray(rawItems) ? rawItems : [];
+      const agentName = safeTrim(agent.displayName);
+      for (const item of items) {
+        if (!item || typeof item !== "object" || item.status !== "open") {
+          continue;
+        }
+        const id = safeTrim(item.id);
+        if (!id) continue;
+        const summary = safeTrim(item.summary) || undefined;
+        const title =
+          safeTrim(item.title) || summary || t(m.untitledSuggestion);
+        if (q) {
+          const hay = [title, summary, agentName]
+            .filter(Boolean)
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        list.push({
+          agentActorId: agent.actorId,
+          agentName,
+          canManage: agent.canManage !== false,
+          id,
+          summary,
+          title,
+        });
+      }
+    }
+    return list;
+  }, [query, suggestionQueries, t, targetAgents]);
+
+  return { anyLooking, enabledAgentIds, isLoading, suggestions };
+}
+
+function LiveCenterUpNextSectionConnected({
+  agentActorId,
+  agentOptions,
+  compact = false,
+  hideWhenEmpty = false,
+  onPromoted,
+  onViewAll,
+  query,
+  tenantId,
+}: LiveCenterUpNextSectionProps) {
+  const { t } = useTranslation();
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const busyKeysRef = useRef<Set<string>>(new Set());
+  const [lookingNow, setLookingNow] = useState(false);
+  const lookingNowRef = useRef(false);
+
+  const acquireSuggestionLock = (key: string): boolean => {
+    if (!key || busyKeysRef.current.has(key)) return false;
+    busyKeysRef.current.add(key);
+    setBusyKeys((current) => {
+      const next = new Set(current);
+      next.add(key);
+      return next;
+    });
+    return true;
+  };
+
+  const releaseSuggestionLock = (key: string): void => {
+    if (!key || !busyKeysRef.current.delete(key)) return;
+    setBusyKeys((current) => {
+      if (!current.has(key)) return current;
+      const next = new Set(current);
+      next.delete(key);
+      return next;
+    });
+  };
+
+  const {
+    anyLooking: serverLooking,
+    enabledAgentIds,
+    suggestions,
+  } = useLiveCenterUpNextData({
+    agentActorId,
+    agentOptions,
+    query,
+    tenantId,
   });
 
   const promoteSuggestion = useMutation({
@@ -304,25 +392,7 @@ function LiveCenterUpNextSectionConnected({
     dismissSuggestion.mutate(entry);
   };
 
-  const enabledAgentIds = useMemo(() => {
-    const ids: string[] = [];
-    for (let index = 0; index < targetAgents.length; index += 1) {
-      const agent = targetAgents[index]!;
-      if (agent.canManage !== false && configQueries[index]?.data?.enabled) {
-        ids.push(agent.actorId);
-      }
-    }
-    return ids;
-  }, [configQueries, targetAgents]);
-
-  const anyLooking =
-    lookingNow ||
-    targetAgents.some(
-      (agent, index) =>
-        agent.canManage !== false &&
-        (configQueries[index]?.data?.last_status === "running" ||
-          configQueries[index]?.data?.last_status === "queued"),
-    );
+  const anyLooking = lookingNow || serverLooking;
 
   const handleLookNow = async () => {
     if (
@@ -378,43 +448,7 @@ function LiveCenterUpNextSectionConnected({
     }
   };
 
-  const suggestions = useMemo(() => {
-    const q = safeTrim(query).toLowerCase();
-    const list: AggregatedSuggestion[] = [];
-    for (let index = 0; index < targetAgents.length; index += 1) {
-      const agent = targetAgents[index]!;
-      const rawItems = suggestionQueries[index]?.data?.items;
-      const items = Array.isArray(rawItems) ? rawItems : [];
-      const agentName = safeTrim(agent.displayName);
-      for (const item of items) {
-        if (!item || typeof item !== "object" || item.status !== "open") {
-          continue;
-        }
-        const id = safeTrim(item.id);
-        if (!id) continue;
-        const summary = safeTrim(item.summary) || undefined;
-        const title =
-          safeTrim(item.title) || summary || t(m.untitledSuggestion);
-        if (q) {
-          const hay = [title, summary, agentName]
-            .filter(Boolean)
-            .join(" ")
-            .toLowerCase();
-          if (!hay.includes(q)) continue;
-        }
-        list.push({
-          agentActorId: agent.actorId,
-          agentName,
-          canManage: agent.canManage !== false,
-          id,
-          summary,
-          title,
-        });
-      }
-    }
-    return list;
-  }, [query, suggestionQueries, t, targetAgents]);
-
+  const isFiltered = Boolean(agentActorId || safeTrim(query));
   const visibleSuggestions = compact
     ? suggestions.slice(0, MAX_COMPACT_SUGGESTIONS)
     : suggestions;
@@ -423,7 +457,11 @@ function LiveCenterUpNextSectionConnected({
     suggestions.length - visibleSuggestions.length,
   );
 
-  if (compact && visibleSuggestions.length === 0 && !anyLooking) {
+  if (
+    (compact || hideWhenEmpty) &&
+    visibleSuggestions.length === 0 &&
+    !anyLooking
+  ) {
     return null;
   }
 
@@ -463,7 +501,9 @@ function LiveCenterUpNextSectionConnected({
 
       {visibleSuggestions.length === 0 ? (
         <p className="px-2 py-2 text-xs leading-5 text-muted-foreground">
-          {anyLooking ? t(tm.upNextLooking) : t(m.upNextEmpty)}
+          {anyLooking
+            ? t(tm.upNextLooking)
+            : t(isFiltered ? m.emptyFilteredTitle : m.upNextEmpty)}
         </p>
       ) : (
         <div className="flex flex-col gap-1.5" role="list">

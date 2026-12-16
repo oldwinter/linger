@@ -48,6 +48,7 @@ import {
 import { RoutineDialog } from "../task-sidebar/routine-dialog";
 import { routinesMessages as rm } from "../task-sidebar/routines.messages";
 import { roomDisplayName } from "./action-center-room-avatar";
+import { isRoomArchivedOrInactiveDirectPeer } from "./action-center-summary";
 import { actionCenterMessages as m } from "./action-center.messages";
 import {
   LIVE_CENTER_HOVER_ICON_BTN,
@@ -165,6 +166,7 @@ export function selectLiveCenterAutomations({
 export interface LiveCenterAutomationsSectionProps {
   agentActorId: string | null;
   compact?: boolean;
+  hideWhenEmpty?: boolean;
   nowMs: number;
   onJumpToRoom: (roomId: string) => void;
   onViewAll?: () => void;
@@ -203,17 +205,13 @@ function isRoomArchivedOrInactive(
   room: TeamHubRoomListItem | undefined,
 ): boolean {
   if (!room) return false;
-  return Boolean(
-    room.archived_at ||
-    room.direct_peer_archived ||
-    (room.kind === "direct" && room.direct_peer_active === false) ||
-    room.kind === "thread",
-  );
+  return isRoomArchivedOrInactiveDirectPeer(room) || room.kind === "thread";
 }
 
 function LiveCenterAutomationsSectionConnected({
   agentActorId,
   compact = false,
+  hideWhenEmpty = false,
   nowMs,
   onJumpToRoom,
   onViewAll,
@@ -358,12 +356,16 @@ function LiveCenterAutomationsSectionConnected({
   );
 
   const isLoading = routinesQuery.isLoading && !routinesQuery.data;
+  const isFiltered = Boolean(agentActorId || safeTrim(query));
   const visibleEntries = compact
     ? entries.slice(0, MAX_OVERVIEW_ROUTINES)
     : entries;
   const remainingCount = Math.max(0, entries.length - visibleEntries.length);
 
   if (compact && visibleEntries.length === 0) {
+    return null;
+  }
+  if (hideWhenEmpty && !isLoading && visibleEntries.length === 0) {
     return null;
   }
 
@@ -393,7 +395,7 @@ function LiveCenterAutomationsSectionConnected({
         </div>
       ) : visibleEntries.length === 0 ? (
         <p className="px-2 py-2 text-xs leading-5 text-muted-foreground">
-          {t(m.automationsEmpty)}
+          {t(isFiltered ? m.emptyFilteredTitle : m.automationsEmpty)}
         </p>
       ) : (
         <div className="flex flex-col gap-0.5" role="list">

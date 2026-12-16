@@ -668,3 +668,115 @@ describe("#1367 All Terminals full/split layout and opaque space ID formatting",
     expect(screen.getAllByTitle(rawSpaceId)).toHaveLength(2);
   });
 });
+
+describe("#1627 remote coding-assistant terminal tab label in TerminalWorkspace", () => {
+  it("labels remote machine/id coding assistants as Transcript in both desktop switcher and mobile menu", async () => {
+    const remoteTerm = sampleTerminal({
+      address: "vps/t-remote",
+      name: "remote-codex",
+      argv: ["codex"],
+      coding_assistant: true,
+      status: { state: "idle", app: "codex" },
+    });
+    const localTerm = sampleTerminal({
+      address: "t-local",
+      name: "local-codex",
+      argv: ["codex"],
+      coding_assistant: true,
+      status: { state: "idle", app: "codex" },
+    });
+
+    // Desktop view: segmented switcher shows Transcript for remote, Conversation for local.
+    vi.stubGlobal("innerWidth", 1280);
+    const desktopKey = "test.1627.remote.desktop";
+    const remoteLayout = addPane(
+      emptyLayout,
+      paneFor("core-1", remoteTerm, true),
+    );
+    localStorage.setItem(desktopKey + ".layout", JSON.stringify(remoteLayout));
+
+    const { unmount } = renderWithQuery(
+      <TerminalWorkspace
+        client={createMockClient()}
+        coreId="core-1"
+        error={false}
+        launchOpen={false}
+        onLaunchOpen={vi.fn()}
+        refresh={vi.fn()}
+        renderLaunch={() => null}
+        renderList={() => null}
+        storageKey={desktopKey}
+        terminals={[remoteTerm]}
+        visible={[remoteTerm]}
+      />,
+    );
+
+    expect(
+      await screen.findByRole("button", { name: "Transcript" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Conversation" }),
+    ).not.toBeInTheDocument();
+    unmount();
+
+    const localKey = "test.1627.local.desktop";
+    const localLayout = addPane(
+      emptyLayout,
+      paneFor("core-1", localTerm, true),
+    );
+    localStorage.setItem(localKey + ".layout", JSON.stringify(localLayout));
+
+    const localRender = renderWithQuery(
+      <TerminalWorkspace
+        client={createMockClient()}
+        coreId="core-1"
+        error={false}
+        launchOpen={false}
+        onLaunchOpen={vi.fn()}
+        refresh={vi.fn()}
+        renderLaunch={() => null}
+        renderList={() => null}
+        storageKey={localKey}
+        terminals={[localTerm]}
+        visible={[localTerm]}
+      />,
+    );
+
+    expect(
+      await screen.findByRole("button", { name: "Conversation" }),
+    ).toBeInTheDocument();
+    localRender.unmount();
+
+    // Compact mobile view: Pane actions menu shows Transcript (not Conversation) for remote.
+    vi.stubGlobal("innerWidth", 390);
+    const mobileKey = "test.1627.remote.mobile";
+    localStorage.setItem(mobileKey + ".layout", JSON.stringify(remoteLayout));
+
+    renderWithQuery(
+      <TerminalWorkspace
+        client={createMockClient()}
+        coreId="core-1"
+        error={false}
+        launchOpen={false}
+        onLaunchOpen={vi.fn()}
+        refresh={vi.fn()}
+        renderLaunch={() => null}
+        renderList={() => null}
+        storageKey={mobileKey}
+        terminals={[remoteTerm]}
+        visible={[remoteTerm]}
+      />,
+    );
+
+    const actionsTrigger = await screen.findByRole("button", {
+      name: "Pane actions",
+    });
+    fireEvent.click(actionsTrigger);
+    expect(
+      await screen.findByRole("menuitemradio", { name: "Transcript" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("menuitemradio", { name: "Conversation" }),
+    ).not.toBeInTheDocument();
+  });
+});
