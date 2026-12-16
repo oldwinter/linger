@@ -466,7 +466,7 @@ func (r RRuleSchedule) AdvanceThrough(
 	loc *time.Location,
 	currentFireCount int,
 ) (RRuleAdvanceResult, error) {
-	if !r.validSpan() || dueAt.Year() < 1 || now.Year() > 9999 || dtstart.Year() < 1 || dtstart.Year() > 9999 {
+	if !r.validSpan() || dueAt.Year() < 1 || dueAt.Year() > 9999 || now.Year() > 9999 || dtstart.Year() < 1 || dtstart.Year() > 9999 {
 		return RRuleAdvanceResult{}, ErrRRuleInvalid
 	}
 	if loc == nil {
@@ -490,7 +490,7 @@ func (r RRuleSchedule) AdvanceThrough(
 	}
 
 	if !now.After(dueAt) {
-		next, err := r.Next(dueAt, dtstart, loc)
+		next, err := r.nextWithStart(dueAt, dtstart, loc)
 		if errors.Is(err, ErrRRuleExhausted) {
 			return RRuleAdvanceResult{Consumed: consumed, Exhausted: true}, nil
 		}
@@ -513,12 +513,15 @@ func (r RRuleSchedule) Next(after, dtstart time.Time, loc *time.Location) (time.
 	if loc == nil {
 		loc = time.UTC
 	}
-	afterUTC := after.UTC()
 	if dtstart.IsZero() {
-		dtstart = afterUTC.Truncate(time.Minute)
+		dtstart = after.UTC().Truncate(time.Minute)
 	}
-	dtstartUTC := dtstart.UTC().Truncate(time.Second)
+	return r.nextWithStart(after.UTC(), dtstart.UTC().Truncate(time.Second), loc)
+}
 
+// AdvanceThrough has already resolved its anchor. In particular, a due date
+// of January 1, year 1 must not be replaced with the end of the range.
+func (r RRuleSchedule) nextWithStart(afterUTC, dtstartUTC time.Time, loc *time.Location) (time.Time, error) {
 	hasUntil := r.HasUntil
 	var untilUTC time.Time
 	if hasUntil {
@@ -631,13 +634,6 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 	}
 
 	// Filtered hourly recurrence: iterate day-by-day in loc.
-	hours := r.ByHour
-	if len(hours) == 0 {
-		hours = make([]int, 24)
-		for h := 0; h < 24; h++ {
-			hours[h] = h
-		}
-	}
 	dtstartDay := calendarDateOf(dtstartLocal)
 	anchorHour := dtstartLocal.Hour()
 	startDay := calendarDateOf(afterUTC.In(loc)).AddDate(0, 0, -1)
@@ -650,12 +646,10 @@ func (r RRuleSchedule) nextHourly(afterUTC, dtstartUTC, horizon time.Time, loc *
 		if !r.matchesDayFilters(day.Year(), day.Month(), day.Day(), day.Weekday()) {
 			continue
 		}
+		hours := r.filteredHours(dtstartDay, day, anchorHour)
 		slots := expandDaySlots(day.Year(), day.Month(), day.Day(), hours, minutes, loc)
 		for _, cand := range slots {
 			if cand.Before(dtstartUTC) || !cand.After(afterUTC) {
-				continue
-			}
-			if !r.matchesHourlyInterval(dtstartDay, day, anchorHour, cand, loc) {
 				continue
 			}
 			if cand.After(horizon) {
@@ -909,12 +903,23 @@ func (r RRuleSchedule) matchingDaysInMonth(year int, month time.Month, defaultDa
 	return result
 }
 
-func (r RRuleSchedule) matchesHourlyInterval(dtstartDay, day time.Time, anchorHour int, cand time.Time, loc *time.Location) bool {
-	if r.Interval <= 1 {
-		return true
+// Filter in civil hours before constructing any localized candidates.
+// expandDaySlots only emits instants that round-trip to the requested hour.
+func (r RRuleSchedule) filteredHours(anchorDay, day time.Time, anchorHour int) []int {
+	first := anchorHour
+	if days := calendarDaysBetween(anchorDay, day); days > 0 {
+		first = (anchorHour - days*24) % r.Interval
+		if first < 0 {
+			first += r.Interval
+		}
 	}
-	civilHours := int64(calendarDaysBetween(dtstartDay, day)*24 + (cand.In(loc).Hour() - anchorHour))
-	return civilHours >= 0 && civilHours%int64(r.Interval) == 0
+	var hours []int
+	for h := first; h < 24; h += r.Interval {
+		if len(r.ByHour) == 0 || slices.Contains(r.ByHour, h) {
+			hours = append(hours, h)
+		}
+	}
+	return hours
 }
 
 func rruleWeeklyInitialStep(anchorWeekStart, afterWeekStart time.Time, interval int) int {

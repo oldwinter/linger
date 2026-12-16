@@ -548,7 +548,13 @@ object RoutineRRuleCodec {
     val WEEKDAY_CODES: List<String> = listOf("MO", "TU", "WE", "TH", "FR", "SA", "SU")
     val NTH_ORDINALS: List<Int> = listOf(1, 2, 3, 4, -1)
 
-    private val supportedBackendFreqs = setOf("HOURLY", "DAILY", "WEEKLY", "MONTHLY")
+    // Nominal COUNT span in periods, matching TeamHub RRuleSchedule.validSpan.
+    private val maxSpanByFreq = mapOf(
+        "HOURLY" to 2_562_047,
+        "DAILY" to 106_751,
+        "WEEKLY" to 15_250,
+        "MONTHLY" to 3_504,
+    )
     private val supportedBackendKeys = setOf(
         "FREQ",
         "INTERVAL",
@@ -725,7 +731,7 @@ object RoutineRRuleCodec {
             when (key) {
                 "FREQ" -> {
                     val up = value.uppercase()
-                    if (up !in supportedBackendFreqs) return null to RoutineRRuleError.INVALID
+                    if (up !in maxSpanByFreq) return null to RoutineRRuleError.INVALID
                     freq = up
                 }
                 "INTERVAL" -> {
@@ -779,6 +785,7 @@ object RoutineRRuleCodec {
         }
         if (freq.isEmpty()) return null to RoutineRRuleError.INVALID
         if (count != null && untilRaw != null) return null to RoutineRRuleError.INVALID
+        if (count != null && count > maxSpanByFreq.getValue(freq) / interval) return null to RoutineRRuleError.INVALID
         if (freq != "MONTHLY" && byDay.any { it.first != 0 }) return null to RoutineRRuleError.INVALID
 
         val candidate = RawRRule(

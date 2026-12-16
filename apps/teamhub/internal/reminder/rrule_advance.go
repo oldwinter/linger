@@ -21,6 +21,13 @@ func hourlyAt(base time.Time, index int64, interval int) time.Time {
 // conservatively if a finite rule cannot be checked within this budget.
 const maxRRuleScanSteps = 2 * maxRRuleCount
 
+// Filtered hourly rules can expand up to 1,440 slots per day, or skip
+// many consecutive days. Bound both costs when an exact scan is needed.
+const (
+	maxFilteredHourlyDays  = 16_384
+	maxFilteredHourlySlots = 8_192
+)
+
 // hourlyStepSlots returns all valid occurrence instants in ascending UTC order
 // for one pure-hourly step anchored at hourUTC in loc.
 //
@@ -52,16 +59,9 @@ func hourlyWindowSlots(hourUTC time.Time, minutes []int, loc *time.Location) []t
 	}
 	slots := make([]time.Time, 0, len(minutes)*len(offsets))
 	for _, off := range offsets {
-		if off%60 != 0 {
-			for d := 0; d < 60; d++ {
-				cand := winStart.Add(time.Duration(d) * time.Minute)
-				if slices.Contains(minutes, cand.In(loc).Minute()) {
-					slots = append(slots, cand)
-				}
-			}
-			continue
-		}
-		winStartLocalMin := int(((winStart.Unix()+int64(off))/60%60 + 60) % 60)
+		// Floor within the hour even before the epoch and for offsets
+		// containing seconds. Candidates stay on the UTC minute grid.
+		winStartLocalMin := int(((winStart.Unix()+int64(off))%3600 + 3600) % 3600 / 60)
 		for _, m := range minutes {
 			deltaMin := (m - winStartLocalMin + 60) % 60
 			cand := winStart.Add(time.Duration(deltaMin) * time.Minute)
@@ -170,6 +170,66 @@ func (r RRuleSchedule) countOccurrencesInRange(
 	}
 }
 
+// Some Go versions report the start of December 31 as the end of a
+// projected zone in leap years. Advance to the next UTC year in that case
+// so a walk over ZoneBounds cannot stall on the same boundary.
+func hourlyZoneEnd(local time.Time) time.Time {
+	_, end := local.ZoneBounds()
+	if !end.IsZero() && !end.After(local) {
+		return time.Date(local.UTC().Year()+1, 1, 1, 0, 0, 0, 0, time.UTC).In(local.Location())
+	}
+	return end
+}
+
+// For INTERVAL=1 the hourly windows partition UTC minutes. In a
+// constant-offset segment each full 60-minute block contains every requested
+// minute exactly once, even for historical offsets with nonzero seconds.
+func countHourlyWindows(after, end, dtstart time.Time, minutes []int, loc *time.Location, limit int) int {
+	first := after.Truncate(time.Minute).Add(time.Minute)
+	if first.Before(dtstart) {
+		first = dtstart.Add(time.Minute - time.Nanosecond).Truncate(time.Minute)
+	}
+	count := 0
+	for !first.After(end) {
+		local := first.In(loc)
+		change := hourlyZoneEnd(local)
+		last := end
+		if !change.IsZero() && !change.After(end) {
+			last = change.Add(-time.Nanosecond)
+		}
+		n := (last.Unix()-first.Unix())/60 + 1
+		count += int(n/60) * len(minutes)
+		startMinute := local.Minute()
+		for _, m := range minutes {
+			if (m-startMinute+60)%60 < int(n%60) {
+				count++
+			}
+		}
+		if limit > 0 && count >= limit {
+			return limit
+		}
+		first = time.Unix(first.Unix()+n*60, 0).UTC()
+	}
+	return count
+}
+
+// hourlyLocalHourSlots probes two hours either side of each anchor. Only
+// bulk-count steps whose entire probe range lies in one zone segment.
+func stableHourlySteps(hour time.Time, interval int, loc *time.Location, steps int64) int64 {
+	start, end := hour.In(loc).ZoneBounds()
+	if !start.IsZero() && hour.Add(-2*time.Hour).Before(start) {
+		return 0
+	}
+	if !end.IsZero() {
+		last := end.Add(-2*time.Hour - time.Second)
+		if last.Before(hour) {
+			return 0
+		}
+		steps = min(steps, hourlyIndex(hour, last, interval)+1)
+	}
+	return steps
+}
+
 func (r RRuleSchedule) countHourlyInRange(
 	afterUTC, endUTC, dtstartUTC time.Time,
 	loc *time.Location,
@@ -180,14 +240,15 @@ func (r RRuleSchedule) countHourlyInRange(
 	count := 0
 
 	if len(r.ByHour) == 0 && len(r.ByDay) == 0 && len(r.ByMonthDay) == 0 {
+		if r.Interval == 1 {
+			return countHourlyWindows(afterUTC, endUTC, dtstartUTC, minutes, loc, limit)
+		}
 		baseHour := localHourStart(dtstartUTC, loc)
 		if endUTC.Before(baseHour) {
 			return 0
 		}
 		kStart := max(hourlyIndex(baseHour, afterUTC, r.Interval)-2, 0)
 		kEnd := hourlyIndex(baseHour, endUTC, r.Interval) + 2
-		transitions := findDSTTransitionDaysBetween(afterUTC, endUTC, loc)
-		trIdx := 0
 		var (
 			hasLast     bool
 			lastEmitted time.Time
@@ -198,38 +259,24 @@ func (r RRuleSchedule) countHourlyInRange(
 			if hourUTC.After(endUTC.Add(2 * time.Hour)) {
 				break
 			}
-			for trIdx < len(transitions) && transitions[trIdx].Before(hourUTC.Add(-26*time.Hour)) {
-				trIdx++
-			}
-			// Fast O(1) bulk count across DST-free full-hour spans.
-			if hourUTC.After(afterUTC) && !hourUTC.Before(dtstartUTC) && hourUTC.In(loc).Minute() == 0 {
-				segEnd := endUTC.Add(-59 * time.Minute)
-				nearTransition := false
-				if trIdx < len(transitions) {
-					tr := transitions[trIdx]
-					if tr.Before(hourUTC.Add(26 * time.Hour)) {
-						nearTransition = true
-					} else if bound := tr.Add(-26 * time.Hour); bound.Before(segEnd) {
-						segEnd = bound
+			// A step's local hour can start before its UTC anchor after
+			// fractional offset changes. Leave both partial ends to enumeration.
+			earliest := hourUTC.Add(-time.Hour)
+			if earliest.After(afterUTC) && !earliest.Before(dtstartUTC) && (!hasLast || earliest.After(lastEmitted)) &&
+				!hourUTC.Add(time.Hour).After(endUTC) {
+				fullHours := hourlyIndex(hourUTC, endUTC.Add(-time.Hour), r.Interval) + 1
+				fullHours = stableHourlySteps(hourUTC, r.Interval, loc, fullHours)
+				if fullHours > 0 {
+					add := fullHours * int64(len(minutes))
+					if limit > 0 && int64(count)+add >= int64(limit) {
+						return limit
 					}
-				}
-				if !nearTransition && !hourUTC.After(segEnd) {
-					fullHours := hourlyIndex(hourUTC, segEnd, r.Interval) + 1
-					lastHourUTC := hourlyAt(hourUTC, fullHours-1, r.Interval)
-					_, offStart := hourUTC.In(loc).Zone()
-					_, offEnd := lastHourUTC.In(loc).Zone()
-					firstSlot := hourUTC.Add(time.Duration(minutes[0]) * time.Minute)
-					if offStart == offEnd && lastHourUTC.In(loc).Minute() == 0 && (!hasLast || firstSlot.After(lastEmitted)) {
-						add := fullHours * int64(len(minutes))
-						if limit > 0 && int64(count)+add >= int64(limit) {
-							return limit
-						}
-						count += int(add)
-						lastEmitted = lastHourUTC.Add(time.Duration(minutes[len(minutes)-1]) * time.Minute)
-						hasLast = true
-						k += fullHours
-						continue
-					}
+					count += int(add)
+					slots := hourlyStepSlots(hourUTC, r.Interval, minutes, loc)
+					lastEmitted = hourlyAt(slots[len(slots)-1], fullHours-1, r.Interval)
+					hasLast = true
+					k += fullHours
+					continue
 				}
 			}
 			for _, cand := range hourlyStepSlots(hourUTC, r.Interval, minutes, loc) {
@@ -251,13 +298,6 @@ func (r RRuleSchedule) countHourlyInRange(
 		return count
 	}
 
-	hours := r.ByHour
-	if len(hours) == 0 {
-		hours = make([]int, 24)
-		for h := 0; h < 24; h++ {
-			hours[h] = h
-		}
-	}
 	dtstartDay := calendarDateOf(dtstartLocal)
 	anchorHour := dtstartLocal.Hour()
 	startDay := calendarDateOf(afterUTC.In(loc)).AddDate(0, 0, -1)
@@ -270,11 +310,9 @@ func (r RRuleSchedule) countHourlyInRange(
 		if !r.matchesDayFilters(day.Year(), day.Month(), day.Day(), day.Weekday()) {
 			continue
 		}
+		hours := r.filteredHours(dtstartDay, day, anchorHour)
 		for _, cand := range expandDaySlots(day.Year(), day.Month(), day.Day(), hours, minutes, loc) {
 			if cand.Before(dtstartUTC) || !cand.After(afterUTC) || cand.After(endUTC) {
-				continue
-			}
-			if !r.matchesHourlyInterval(dtstartDay, day, anchorHour, cand, loc) {
 				continue
 			}
 			count++
@@ -607,6 +645,32 @@ func (r RRuleSchedule) violatesMinIntervalExactCountAfter(
 	}
 }
 
+// Removing hours or days cannot shrink the minimum gap on the full
+// repeating minute grid. This proof holds through DST when every offset
+// change preserves the grid's phase. Otherwise fall back to exact slots.
+func hourlyMinuteGridSafe(minutes []int, minMinutes int, start time.Time, loc *time.Location) bool {
+	prev := minutes[len(minutes)-1] - 60
+	for _, m := range minutes {
+		if m-prev < minMinutes {
+			return false
+		}
+		prev = m
+	}
+	local := start.In(loc)
+	_, initial := local.Zone()
+	for {
+		end := hourlyZoneEnd(local)
+		if end.IsZero() || end.UTC().Year() > 9999 {
+			return true
+		}
+		_, offset := end.Zone()
+		if (offset-initial)%3600 != 0 {
+			return false
+		}
+		local = end
+	}
+}
+
 func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 	minGap time.Duration,
 	minMinutes int,
@@ -626,9 +690,6 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 	if len(r.ByHour) == 0 && len(r.ByDay) == 0 && len(r.ByMonthDay) == 0 {
 		baseHour := localHourStart(dtstartUTC, loc)
 		var (
-			transitions   []time.Time
-			trWindowEnd   time.Time
-			trIdx         int
 			intraGapSmall bool
 			wrapGapSmall  bool
 		)
@@ -650,64 +711,24 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 			if hourUTC.After(lastAnchor().AddDate(rruleSearchYears, 0, 2)) {
 				return false
 			}
-			// Fast-forward DST-free full-hour blocks strictly within remaining maxCount.
-			if *hasPrev && !hourUTC.Before(dtstartUTC) && (afterUTC.IsZero() || hourUTC.After(afterUTC)) && hourUTC.In(loc).Minute() == 0 {
-				remaining := maxCount - *count
-				fullHours := remaining / len(minutes)
-				if fullHours >= 2 {
-					segHours := int64(fullHours)
-					if loc != time.UTC {
-						if trWindowEnd.IsZero() || hourUTC.After(trWindowEnd.AddDate(-1, 0, 0)) {
-							trWindowEnd = hourUTC.AddDate(rruleSearchYears, 0, 2)
-							transitions = findDSTTransitionDaysBetween(hourUTC, trWindowEnd, loc)
-							trIdx = 0
-						}
-						for trIdx < len(transitions) && transitions[trIdx].Before(hourUTC.Add(-26*time.Hour)) {
-							trIdx++
-						}
-						segEnd := hourlyAt(hourUTC, segHours-1, r.Interval)
-						if maxWin := trWindowEnd.Add(-48 * time.Hour); segEnd.After(maxWin) {
-							segEnd = maxWin
-						}
-						nearTransition := false
-						if trIdx < len(transitions) {
-							tr := transitions[trIdx]
-							if tr.Before(hourUTC.Add(26 * time.Hour)) {
-								nearTransition = true
-							} else if bound := tr.Add(-26 * time.Hour); bound.Before(segEnd) {
-								segEnd = bound
-							}
-						}
-						if nearTransition || segEnd.Before(hourUTC) {
-							segHours = 0
-						} else {
-							segHours = hourlyIndex(hourUTC, segEnd, r.Interval) + 1
-						}
+			// In a stable segment the same ordered slots repeat at every
+			// step. Check both the join with prev and the wrap within the block.
+			if *hasPrev && (r.Interval == 1 || hourUTC.Add(-time.Hour).After(*prev)) {
+				fullHours := int64((maxCount - *count) / len(minutes))
+				segHours := stableHourlySteps(hourUTC, r.Interval, loc, fullHours)
+				if segHours >= 2 {
+					slots := hourlyStepSlots(hourUTC, r.Interval, minutes, loc)
+					lastSlot := hourlyAt(slots[len(slots)-1], segHours-1, r.Interval)
+					if lastSlot.Year() > 9999 || intraGapSmall || wrapGapSmall || slots[0].Sub(*prev) < minGap {
+						return true
 					}
-					if segHours >= 2 {
-						lastHourUTC := hourlyAt(hourUTC, segHours-1, r.Interval)
-						if lastHourUTC.Year() > 9999 {
-							return true
-						}
-						_, offStart := hourUTC.In(loc).Zone()
-						_, offEnd := lastHourUTC.In(loc).Zone()
-						if offStart == offEnd && lastHourUTC.In(loc).Minute() == 0 {
-							if intraGapSmall || wrapGapSmall {
-								return true
-							}
-							firstSlot := hourUTC.Add(time.Duration(minutes[0]) * time.Minute)
-							if firstSlot.Sub(*prev) < minGap {
-								return true
-							}
-							*count += int(segHours) * len(minutes)
-							*prev = lastHourUTC.Add(time.Duration(minutes[len(minutes)-1]) * time.Minute)
-							k += segHours
-							if *count >= maxCount {
-								return false
-							}
-							continue
-						}
+					*count += int(segHours) * len(minutes)
+					*prev = lastSlot
+					k += segHours
+					if *count >= maxCount {
+						return false
 					}
+					continue
 				}
 			}
 			for _, cand := range hourlyStepSlots(hourUTC, r.Interval, minutes, loc) {
@@ -722,13 +743,20 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 		}
 	}
 
-	hours := r.ByHour
-	if len(hours) == 0 {
-		hours = make([]int, 24)
-		for h := 0; h < 24; h++ {
-			hours[h] = h
-		}
+	// Try the grid proof first for counts that cannot fit in the scan
+	// budget. Smaller counts may still exhaust it on sparse calendars.
+	start := dtstartUTC
+	if afterUTC.After(start) {
+		start = afterUTC
 	}
+	if maxCount > maxFilteredHourlySlots && hourlyMinuteGridSafe(minutes, minMinutes, start, loc) {
+		return false
+	}
+	// Fail closed if neither a proof nor a bounded exact scan can decide.
+	overBudget := func() bool {
+		return maxCount > maxFilteredHourlySlots || !hourlyMinuteGridSafe(minutes, minMinutes, start, loc)
+	}
+	remainingSlots := maxFilteredHourlySlots
 	dtstartDay := calendarDateOf(dtstartLocal)
 	anchorHour := dtstartLocal.Hour()
 	startDay := dtstartDay
@@ -738,7 +766,10 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 		}
 	}
 	for day, steps := startDay, 0; ; day, steps = day.AddDate(0, 0, 1), steps+1 {
-		if steps >= maxRRuleScanSteps || day.Year() > 9999 {
+		if steps >= maxFilteredHourlyDays {
+			return overBudget()
+		}
+		if day.Year() > 9999 {
 			return true
 		}
 		if day.After(calendarDateOf(lastAnchor().In(loc)).AddDate(rruleSearchYears, 0, 2)) {
@@ -747,11 +778,13 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 		if !r.matchesDayFilters(day.Year(), day.Month(), day.Day(), day.Weekday()) {
 			continue
 		}
+		hours := r.filteredHours(dtstartDay, day, anchorHour)
+		remainingSlots -= len(hours) * len(minutes)
+		if remainingSlots < 0 {
+			return overBudget()
+		}
 		for _, cand := range expandDaySlots(day.Year(), day.Month(), day.Day(), hours, minutes, loc) {
 			if !eligible(cand) {
-				continue
-			}
-			if !r.matchesHourlyInterval(dtstartDay, day, anchorHour, cand, loc) {
 				continue
 			}
 			if violated, done := observe(cand); done {
@@ -796,7 +829,7 @@ func (r RRuleSchedule) advanceThroughRange(
 			ExhaustedByCount: true,
 		}, nil
 	}
-	next, nextErr := r.Next(now, dtstart, loc)
+	next, nextErr := r.nextWithStart(now, dtstart, loc)
 	if errors.Is(nextErr, ErrRRuleExhausted) {
 		return RRuleAdvanceResult{Consumed: consumed, Exhausted: true}, nil
 	}
