@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as realSleep } from "node:timers/promises";
 
-import { initializeLogger } from "@livekit/agents";
+import { initializeLogger, log } from "@livekit/agents";
 import { describe, expect, it, vi } from "vitest";
 import {
   TeamHubVoiceRuntimeError,
@@ -397,6 +397,45 @@ describe.skipIf(!ffmpegAvailable)("CaptureRecorder with ffmpeg", () => {
 });
 
 describe("CaptureRecorder encoder failure", () => {
+  it("drains a noisy encoder and retains only its last 4 KiB on failure", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "voice-encoder-noisy-"));
+    const encoder = join(directory, "encoder");
+    await writeFile(
+      encoder,
+      `#!/bin/sh
+printf 'start' >&2
+dd if=/dev/zero bs=65536 count=8 2>/dev/null | tr '\\000' x >&2
+printf 'done' >&2
+exit 1
+`,
+      { mode: 0o700 },
+    );
+    const warn = vi.spyOn(log(), "warn");
+    const teamhub = new FakeTeamHub();
+    const recorder = new CaptureRecorder({
+      client: teamhub.client(),
+      ffmpegPath: encoder,
+    });
+    try {
+      recorder.followMetadata(directive());
+      await until(
+        () => teamhub.reports.some((item) => item.state === "failed"),
+        3000,
+      );
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          failureCode: "recorder_encoder",
+          encoderStderr: "x".repeat(4092) + "done",
+        }),
+        expect.any(String),
+      );
+    } finally {
+      warn.mockRestore();
+      await recorder.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("reports a failed spawn without waiting for an exit event that cannot occur", async () => {
     const directory = await mkdtemp(join(tmpdir(), "voice-encoder-missing-"));
     const teamhub = new FakeTeamHub();

@@ -25,6 +25,7 @@ const startupPollIntervalMs = 100;
 const pollIntervalMs = 500;
 const uploadRetryDelaysMs = [250, 500, 1_000, 2_000, 4_000] as const;
 const sealTimeoutMs = 30_000;
+const maxEncoderStderrBytes = 4096;
 const maximumPendingSamples = recordingSampleRate * 5;
 
 const prefixPattern = /^voice-staging\/[A-Za-z0-9_-]+\/epoch-[0-9]+$/;
@@ -129,6 +130,7 @@ class RecordingClosedError extends Error {
 /** One recorder run of one Capture epoch. */
 class EpochRecording {
   private ffmpeg?: ChildProcessWithoutNullStreams;
+  private stderrTail = Buffer.alloc(0);
   private directory = "";
   private startedAtMs = 0;
   private written = 0;
@@ -198,6 +200,20 @@ class EpochRecording {
       ],
       { stdio: ["pipe", "ignore", "pipe"] },
     ) as unknown as ChildProcessWithoutNullStreams;
+    // Drain continuously so encoder diagnostics cannot block audio input.
+    // Copy only the suffix we need, releasing even very large input chunks.
+    this.ffmpeg.stderr.on("data", (chunk: Buffer) => {
+      const suffix = chunk.subarray(-maxEncoderStderrBytes);
+      this.stderrTail = Buffer.concat([
+        this.stderrTail.subarray(
+          Math.max(
+            0,
+            this.stderrTail.length + suffix.length - maxEncoderStderrBytes,
+          ),
+        ),
+        suffix,
+      ]);
+    });
     this.ffmpeg.stdin.on("error", () => undefined);
     this.ffmpeg.on("error", () => {
       this.failure ??= "recorder_encoder";
@@ -450,7 +466,13 @@ class EpochRecording {
     const code =
       error instanceof RecordingClosedError ? error.code : "recorder_failed";
     log().warn(
-      { failureCode: code, stagingPrefix: this.directive.stagingPrefix },
+      {
+        failureCode: code,
+        stagingPrefix: this.directive.stagingPrefix,
+        ...(code === "recorder_encoder" && this.stderrTail.length
+          ? { encoderStderr: this.stderrTail.toString("utf8") }
+          : {}),
+      },
       "Voice recording ended without a sealed playlist",
     );
     await this.report("failed", 0, code).catch(() => undefined);
