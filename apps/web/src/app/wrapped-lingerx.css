@@ -501,6 +501,35 @@
   opacity: 0.62;
 }
 
+.lxw-daemon-pill.is-stale {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.38);
+  color: #fde68a;
+}
+
+.lxw-dot.is-masked {
+  background: rgba(255, 255, 255, 0.26);
+  box-shadow: none;
+}
+
+.lxw-month-bar-fill.is-masked {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.28),
+    rgba(255, 255, 255, 0.08)
+  );
+  box-shadow: none;
+}
+
+.lxw-split-direct.is-masked {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.lxw-root.is-privacy .lxw-obj-clock.is-masked svg {
+  filter: blur(4px);
+  opacity: 0.58;
+}
+
 /* ==========================================================================
    Center Hero Fluted Shader Card (Acts 1, 2, 3, 5)
    ========================================================================== */
@@ -903,6 +932,10 @@
 
 .lxw-purity-dot.is-cloud {
   background: rgba(96, 165, 250, 0.32);
+}
+
+.lxw-purity-dot.is-masked {
+  background: rgba(255, 255, 255, 0.24);
 }
 
 .lxw-daemon-pill {

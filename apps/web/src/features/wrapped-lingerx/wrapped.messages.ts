@@ -55,7 +55,7 @@ export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
   // Act 1: Rhythm & Night Watch
   act1HeroTitle: "Rhythm & Night Watch",
   act1HeroSub:
-    "Every spark you opened, and every hour your agents kept watch while you slept.",
+    "Every spark you opened, and every hour your agents ran between 23:00 and 07:00.",
   act1InstalledEyebrow: "WORKSPACE SINCE",
   act1InstalledUnknown: "Active Space",
   act1DaysActiveLine: "{activeDays} active days · {daysSince} days in space",
@@ -141,6 +141,9 @@ export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
     "Live runtime · {localCount} local · {offDeviceCount} external · {unclassifiedCount} proxy/unknown",
   act3DaemonUnavailable: "Live runtime · Network telemetry unavailable",
   act3DaemonNoActivity: "Live runtime · No network requests observed yet",
+  act3DaemonStale:
+    "Runtime snapshot stale · Local service offline or reconnecting",
+  act3DaemonOffline: "Runtime telemetry offline · Local service unreachable",
   act3AutomationsLabel: "Automations executed",
   act3AutomationSuccessRate: "{percent}% succeeded",
   act3AutomationNoOutcome: "Outcome history not recorded",
@@ -189,6 +192,9 @@ export const wrappedLingerxMessages = defineMessages("wrappedLingerx", {
   toastWallpaperFailed: "Could not apply wallpaper: {error}",
   toastWallpaperDownloaded: "Saved 2560×1440 PNG wallpaper",
   toastExportFailed: "Could not export image: {error}",
+  exportErrorCanvasUnavailable:
+    "Canvas 2D rendering is unavailable in this browser",
+  exportErrorEncodeFailed: "Could not encode PNG image",
 
   // Act 5: Grand Summary Archive
   act5MedallionWrapped: "Wrapped",

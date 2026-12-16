@@ -153,9 +153,14 @@ export function summarizeLocalDaemonTelemetry({
   };
 }
 
+export const LIVE_TELEMETRY_REFETCH_INTERVAL_MS = 10_000;
+export const LIVE_TELEMETRY_STALE_AFTER_MS = 30_000;
+
 /**
- * Safely probes live local-daemon air-gap & network transparency telemetry when running
- * against a local TeamHub or Desktop shell. Silently resolves to null on remote/Web-only sessions.
+ * Probes live local-daemon air-gap & network transparency telemetry while Act 3
+ * is visible against a local TeamHub or Desktop shell. Refetches on Act 3 entry
+ * and polls while visible; throws on total unreachability so Act 3 degrades
+ * cleanly instead of displaying a stale snapshot as "Live runtime".
  */
 export function useWrappedLocalTelemetryQuery(
   tenantId: string,
@@ -164,13 +169,19 @@ export function useWrappedLocalTelemetryQuery(
   const runtime = useOptionalTeamHubRuntime();
   const local = Boolean(runtime && isLocalClient(runtime.client.api));
 
-  return useQuery<WrappedLocalDaemonTelemetry | null>({
+  return useQuery<WrappedLocalDaemonTelemetry>({
     queryKey: ["wrapped-lingerx", "local-telemetry", tenantId, local] as const,
     enabled: Boolean(enabled && runtime && tenantId && local),
     retry: false,
-    staleTime: 60_000,
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
+    refetchInterval: enabled ? LIVE_TELEMETRY_REFETCH_INTERVAL_MS : false,
+    refetchIntervalInBackground: false,
     queryFn: async ({ signal }) => {
-      if (!runtime) return null;
+      if (!runtime) {
+        throw new Error("Local runtime unavailable");
+      }
 
       let airgapKnown = false;
       let airGapped = false;
@@ -230,12 +241,16 @@ export function useWrappedLocalTelemetryQuery(
       const activityAvailable =
         serverActivityOk && (!desktopPresent || daemonActivityOk);
 
-      return summarizeLocalDaemonTelemetry({
+      const summary = summarizeLocalDaemonTelemetry({
         airgapKnown,
         airGapped,
         activityAvailable,
         rawEvents,
       });
+      if (!summary) {
+        throw new Error("Local runtime telemetry unreachable");
+      }
+      return summary;
     },
   });
 }

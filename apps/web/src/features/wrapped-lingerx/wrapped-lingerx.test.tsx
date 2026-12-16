@@ -18,6 +18,7 @@ import {
 } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { anotherMeQueryKey } from "@/features/rooms/bootstrap-queries";
 import { RoomShell } from "@/features/rooms/room-shell";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -468,6 +469,89 @@ describe("WebGL shaders, reduced motion, context loss & 2D fallback invariants",
     expect(seenCanvases).toHaveLength(2);
     expect(seenCanvases[1]!.width).toBe(2560);
     expect(seenCanvases[1]!.height).toBe(1440);
+
+    // 3. R2-P2-2: null createBuffer() AND thrown drawArrays() BOTH release GL resources + loseContext and fall back to fresh 2D canvas.
+    for (const mode of ["nullBuffer", "drawThrows"] as const) {
+      vi.restoreAllMocks();
+      const modeCanvases: HTMLCanvasElement[] = [];
+      const modeTexts: string[] = [];
+      const modeLose = vi.fn();
+      const modeDeleteProgram = vi.fn();
+      const modeDeleteBuffer = vi.fn();
+      const mockProgram = {} as WebGLProgram;
+      const mockBuffer = {} as WebGLBuffer;
+      const faultyGL = {
+        VERTEX_SHADER: 35633,
+        FRAGMENT_SHADER: 35632,
+        COMPILE_STATUS: 35713,
+        LINK_STATUS: 35714,
+        ARRAY_BUFFER: 34962,
+        STATIC_DRAW: 35044,
+        FLOAT: 5126,
+        TRIANGLE_STRIP: 5,
+        isContextLost: vi.fn(() => false),
+        createShader: vi.fn(() => ({})),
+        shaderSource: vi.fn(),
+        compileShader: vi.fn(),
+        getShaderParameter: vi.fn(() => true),
+        deleteShader: vi.fn(),
+        createProgram: vi.fn(() => mockProgram),
+        attachShader: vi.fn(),
+        detachShader: vi.fn(),
+        linkProgram: vi.fn(),
+        getProgramParameter: vi.fn(() => true),
+        deleteProgram: modeDeleteProgram,
+        createBuffer: vi.fn(() => (mode === "nullBuffer" ? null : mockBuffer)),
+        bindBuffer: vi.fn(),
+        bufferData: vi.fn(),
+        deleteBuffer: modeDeleteBuffer,
+        getAttribLocation: vi.fn(() => 0),
+        enableVertexAttribArray: vi.fn(),
+        vertexAttribPointer: vi.fn(),
+        viewport: vi.fn(),
+        useProgram: vi.fn(),
+        getUniformLocation: vi.fn(() => ({})),
+        uniform1f: vi.fn(),
+        uniform2f: vi.fn(),
+        uniform3fv: vi.fn(),
+        drawArrays: vi.fn(() => {
+          if (mode === "drawThrows") {
+            throw new Error("GPU draw fault");
+          }
+        }),
+        getExtension: vi.fn(() => ({ loseContext: modeLose })),
+      } as unknown as WebGLRenderingContext;
+
+      vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+        function (this: HTMLCanvasElement, kind: string) {
+          if (!modeCanvases.includes(this)) modeCanvases.push(this);
+          const idx = modeCanvases.indexOf(this) + 1;
+          if (idx === 1 && kind === "webgl") return faultyGL;
+          if (idx === 2 && kind === "2d") {
+            return createMockCanvas2DContext(modeTexts);
+          }
+          return null;
+        } as typeof HTMLCanvasElement.prototype.getContext,
+      );
+      vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+      );
+
+      const fallbackUrl = renderFlutedWallpaperDataURL(
+        SHADER_PRESETS.summary,
+        2560,
+        1440,
+      );
+      expect(fallbackUrl).toBe(
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+      );
+      expect(modeCanvases).toHaveLength(2);
+      expect(modeDeleteProgram).toHaveBeenCalledWith(mockProgram);
+      if (mode === "drawThrows") {
+        expect(modeDeleteBuffer).toHaveBeenCalledWith(mockBuffer);
+      }
+      expect(modeLose).toHaveBeenCalledTimes(1);
+    }
   });
 });
 
@@ -509,6 +593,8 @@ describe("Summary PNG exporter watermark, privacy masking & error propagation", 
         topRoomShort: "Top thread",
         activeDaysLabel: "Active days",
         localPurityLabel: "Local-first",
+        streakLabel: "Best streak",
+        streakUnit: "days",
         dailyPaceLabel: "Events / active day",
         nightWatchLabel: "Night watch",
         archetypeEyebrow: "WORKFLOW ARCHETYPE",
@@ -533,6 +619,58 @@ describe("Summary PNG exporter watermark, privacy masking & error propagation", 
     expect(drawnTexts).not.toContain("11 PM");
     expect(drawnTexts).not.toContain("Thursday");
     expect(drawnTexts).not.toContain("84%");
+    expect(drawnTexts).toContain("Best streak");
+    expect(drawnTexts).toContain("••• days");
+    expect(drawnTexts).not.toContain("19 days");
+
+    // R2-P2-3: Unmasked Summary PNG renders Best streak (longestStreakDays) cleanly.
+    const unmaskedTexts: string[] = [];
+    vi.restoreAllMocks();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(
+      createMockCanvas2DContext(unmaskedTexts),
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) =>
+      cb(null),
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+    );
+    await exportSummarySnapshot({
+      summary,
+      privacy: false,
+      isSamplePreview: false,
+      shaderCanvas: null,
+      labels: {
+        wrappedWord: "Wrapped",
+        periodPill30d: "30 DAYS",
+        samplePreviewWatermark: "SAMPLE PREVIEW",
+        installedEyebrow: "WORKSPACE SINCE",
+        installedUnknown: "Active Space",
+        messagesLabel: "Messages",
+        automationsLabel: "Automations",
+        collaborationsLabel: "Collabs",
+        peakHourLabel: "Peak hour",
+        peakDayLabel: "Peak day",
+        topAgentEyebrow: "Top agent",
+        topRoomShort: "Top thread",
+        activeDaysLabel: "Active days",
+        localPurityLabel: "Local-first",
+        streakLabel: "Best streak",
+        streakUnit: "days",
+        dailyPaceLabel: "Pace",
+        nightWatchLabel: "Night",
+        archetypeEyebrow: "Archetype",
+        archetypeTitle: "Local Sovereign",
+        archetypeDesc: "Private",
+        peakWeekdayText: "Thursday",
+        redactedAgent: "Agent",
+        redactedRoom: "Private thread",
+        redactedDate: "•••• ••",
+        locale: "en",
+      },
+    });
+    expect(unmaskedTexts).toContain("Best streak");
+    expect(unmaskedTexts).toContain("19 days");
 
     // When 2D context is unavailable, export MUST reject instead of silently claiming success.
     vi.restoreAllMocks();
@@ -559,6 +697,8 @@ describe("Summary PNG exporter watermark, privacy masking & error propagation", 
           topRoomShort: "Top thread",
           activeDaysLabel: "Active days",
           localPurityLabel: "Local-first",
+          streakLabel: "Best streak",
+          streakUnit: "days",
           dailyPaceLabel: "Pace",
           nightWatchLabel: "Night",
           archetypeEyebrow: "Archetype",
@@ -612,7 +752,9 @@ describe("WrappedLingerxPage & entry components", () => {
       request: Request;
       url: URL;
     }) => WrappedSummary | Response | Promise<WrappedSummary | Response>;
-    airgapResponse?: unknown;
+    airgapResponse?:
+      | Record<string, unknown>
+      | (() => Record<string, unknown> | Response);
     networkActivityResponse?:
       | Record<string, unknown>
       | (() => Record<string, unknown> | Response);
@@ -627,15 +769,17 @@ describe("WrappedLingerxPage & entry components", () => {
       }
       return options.summaryResponse ?? makeRichLiveSummary();
     });
-    runtime.server.on(
-      "GET",
-      "/v0/local/airgap",
-      () =>
+    runtime.server.on("GET", "/v0/local/airgap", () => {
+      if (typeof options.airgapResponse === "function") {
+        return options.airgapResponse();
+      }
+      return (
         options.airgapResponse ?? {
           enabled: false,
           locked_by_enterprise: false,
-        },
-    );
+        }
+      );
+    });
     runtime.server.on("GET", "/v0/local/network-activity", () => {
       if (typeof options.networkActivityResponse === "function") {
         return options.networkActivityResponse();
@@ -831,12 +975,16 @@ describe("WrappedLingerxPage & entry components", () => {
       "is-privacy",
     );
 
-    // Act 3 masked: daemon request counts & enabled skills & purity masked
+    // Act 3 masked: daemon request counts, enabled skills, purity text & dot bar masked
     expect(daemonPill).not.toHaveTextContent("1 local");
     expect(
       within(act3).getByTestId("wrapped-enabled-skills-config"),
     ).not.toHaveTextContent("9");
     expect(within(act3).queryByText("84%")).toBeNull();
+    expect(
+      act3.querySelector('.lxw-purity-dot-bar[data-privacy-masked="true"]'),
+    ).not.toBeNull();
+    expect(act3.querySelectorAll(".lxw-purity-dot.is-local")).toHaveLength(0);
 
     // Act 4 masked: ALL 6 synthesis telemetry rows masked
     fireEvent.click(screen.getByTestId("wrapped-pill-4"));
@@ -847,7 +995,7 @@ describe("WrappedLingerxPage & entry components", () => {
     expect(within(act4).queryByText("#3.142")).toBeNull();
     expect(within(act4).queryByText("612")).toBeNull();
 
-    // Act 5 masked: peak hour, weekday, agent, room, local purity, streak, totals masked
+    // Act 5 masked: peak hour, weekday, agent, room, local purity, streak, totals, AND analog clock hand masked to 12:00
     fireEvent.click(screen.getByTestId("wrapped-pill-5"));
     const act5 = screen.getByTestId("wrapped-stage-summary");
     expect(act5).toHaveClass("is-active");
@@ -856,22 +1004,105 @@ describe("WrappedLingerxPage & entry components", () => {
     expect(within(act5).queryByText("11 PM")).toBeNull();
     expect(within(act5).queryByText("Thursday")).toBeNull();
     expect(within(act5).queryByText("84%")).toBeNull();
+    expect(act5.querySelector(".lxw-obj-clock")).toHaveAttribute(
+      "data-hour-angle",
+      "0",
+    );
 
-    // Act 2 masked: active agents count & peak timeline label masked
+    // Act 2 masked: active agents count, peak label, AND TimelineBarChart geometry masked (zero .is-peak, neutral bar height)
     fireEvent.click(screen.getByTestId("wrapped-pill-2"));
     expect(within(act2).queryByText("Core Architecture Review")).toBeNull();
     expect(
       within(act2).queryByText(/3 active agents in this window/i),
     ).toBeNull();
     expect(within(act2).queryByText("Nov")).toBeNull();
+    expect(
+      act2.querySelector('.lxw-month-chart[data-privacy-masked="true"]'),
+    ).not.toBeNull();
+    expect(act2.querySelectorAll(".lxw-month-col.is-peak")).toHaveLength(0);
+    const maskedPeakBar = act2.querySelectorAll(".lxw-month-bar-fill")[10];
+    expect(maskedPeakBar?.getAttribute("style")).not.toContain("100%");
+
+    // Act 1 masked: HourlyDotMatrixChart geometry masked (zero .is-peak dots, peak hour 23 NOT full 20 dots)
+    fireEvent.click(screen.getByTestId("wrapped-pill-1"));
+    expect(
+      act1.querySelector('.lxw-dot-matrix-wrap[data-privacy-masked="true"]'),
+    ).not.toBeNull();
+    expect(act1.querySelectorAll(".lxw-dot.is-peak")).toHaveLength(0);
+    const maskedCol23 = act1.querySelectorAll(".lxw-dot-col")[23];
+    expect(maskedCol23?.querySelectorAll(".lxw-dot.is-lit")).toHaveLength(5);
 
     // Turn Privacy Blur off and click Open Thread -> navigates to real room
+    fireEvent.click(screen.getByTestId("wrapped-pill-2"));
     fireEvent.click(screen.getByTestId("wrapped-privacy-btn"));
     fireEvent.click(screen.getByTestId("wrapped-toggle-privacy"));
     fireEvent.click(screen.getByTestId("wrapped-open-highlight-room"));
     expect(await screen.findByTestId("location-echo")).toHaveTextContent(
       "/t/ten_1/rooms/room_highlight_42",
     );
+  });
+
+  it("defers daemon telemetry until Act 3 and degrades cleanly from Live runtime to stale/offline on disconnect", async () => {
+    let airgapCalls = 0;
+    let disconnected = false;
+    const { queryClient } = renderWrappedPage({
+      summaryResponse: makeRichLiveSummary(),
+      airgapResponse: () => {
+        airgapCalls += 1;
+        if (disconnected) {
+          return new Response("offline", { status: 503 });
+        }
+        return { enabled: false, locked_by_enterprise: false };
+      },
+      networkActivityResponse: () => {
+        if (disconnected) {
+          return new Response("offline", { status: 503 });
+        }
+        return {
+          enabled: true,
+          events: [
+            {
+              id: "req-live-1",
+              at: 1_700_000_001_000,
+              source: "daemon",
+              kind: "model",
+              target: "127.0.0.1",
+              state: "complete",
+              boundary: "local",
+              sent: 100,
+              received: 200,
+              estimated: false,
+            },
+          ],
+        };
+      },
+    });
+
+    const startBtn = await screen.findByTestId("wrapped-get-started");
+    await waitFor(() => expect(startBtn).not.toBeDisabled());
+    // Must NOT eagerly probe daemon telemetry while still on Intro.
+    expect(airgapCalls).toBe(0);
+
+    fireEvent.click(startBtn);
+    fireEvent.click(screen.getByTestId("wrapped-pill-3"));
+    const pill = await screen.findByTestId("wrapped-daemon-telemetry-pill");
+    expect(airgapCalls).toBeGreaterThanOrEqual(1);
+    expect(pill).toHaveAttribute("data-telemetry-status", "live");
+    expect(pill).toHaveTextContent("Live runtime · Zero external egress");
+
+    // Simulate daemon disconnect on next live refresh -> MUST stop claiming "Live runtime".
+    disconnected = true;
+    await act(async () => {
+      await queryClient.refetchQueries({
+        queryKey: ["wrapped-lingerx", "local-telemetry"],
+      });
+    });
+
+    await waitFor(() => {
+      expect(pill).toHaveAttribute("data-telemetry-status", "stale");
+      expect(pill).not.toHaveTextContent(/Live runtime/i);
+      expect(pill).toHaveTextContent(/Runtime snapshot stale/i);
+    });
   });
 
   it("never claims zero external egress when daemon network-activity fails or has no events while airgap is off", async () => {
@@ -1019,14 +1250,20 @@ describe("WrappedLingerxPage & entry components", () => {
     const startBtn = await screen.findByTestId("wrapped-get-started");
     await waitFor(() => expect(startBtn).not.toBeDisabled());
 
-    // Modified shortcuts (Cmd+P, Ctrl+1, Alt+ArrowRight) MUST be ignored.
+    // Modified shortcuts (Cmd+1, Ctrl+ArrowRight, Alt+ArrowLeft, Shift+ArrowRight, Cmd+P) MUST be ignored.
     fireEvent.keyDown(window, { key: "p", metaKey: true });
     expect(screen.getByTestId("wrapped-lingerx-page")).not.toHaveClass(
       "is-privacy",
     );
+    fireEvent.keyDown(window, { key: "1", metaKey: true });
+    expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
     fireEvent.keyDown(window, { key: "1", ctrlKey: true });
     expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
+    fireEvent.keyDown(window, { key: "ArrowRight", ctrlKey: true });
+    expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
     fireEvent.keyDown(window, { key: "ArrowRight", altKey: true });
+    expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
+    fireEvent.keyDown(window, { key: "ArrowRight", shiftKey: true });
     expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
 
     // Space / shortcut keys when focus is inside a button MUST be ignored.
@@ -1034,6 +1271,23 @@ describe("WrappedLingerxPage & entry components", () => {
     fireEvent.keyDown(startBtn, { key: " " });
     fireEvent.keyDown(startBtn, { key: "2" });
     expect(screen.getByTestId("wrapped-stage-intro")).toHaveClass("is-active");
+
+    // Navigate to Act 1 -> verify Alt+ArrowLeft does NOT go back to Intro.
+    fireEvent.click(startBtn);
+    expect(screen.getByTestId("wrapped-stage-rhythm")).toHaveClass("is-active");
+    fireEvent.keyDown(window, { key: "ArrowLeft", altKey: true });
+    expect(screen.getByTestId("wrapped-stage-rhythm")).toHaveClass("is-active");
+
+    // Navigate to Act 4 -> verify modified Enter/Space on orb trigger does NOT reveal wallpaper.
+    fireEvent.click(screen.getByTestId("wrapped-pill-4"));
+    const act4 = screen.getByTestId("wrapped-stage-wallpaper");
+    const orbTrigger = screen.getByTestId("wrapped-orb-reveal-trigger");
+    fireEvent.keyDown(orbTrigger, { key: " ", ctrlKey: true });
+    fireEvent.keyDown(orbTrigger, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(orbTrigger, { key: " ", altKey: true });
+    expect(act4).not.toHaveClass("is-revealed");
+    fireEvent.keyDown(orbTrigger, { key: "Enter" });
+    expect(act4).toHaveClass("is-revealed");
 
     // Closing with no in-app history falls back to /t/ten_1/rooms (not bare /t/ten_1).
     fireEvent.click(screen.getByTestId("wrapped-close-btn"));
@@ -1101,9 +1355,11 @@ describe("WrappedLingerxPage & entry components", () => {
 
   it("keeps RoomShell on /wrapped instead of auto-redirecting when a gated workspace provisions Another Me", async () => {
     let provisioned = false;
+    let anotherMeFetchCount = 0;
     const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () =>
-      provisioned
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => {
+      anotherMeFetchCount += 1;
+      return provisioned
         ? {
             agent_actor_id: "actor-am-1",
             room_id: "room-am-1",
@@ -1113,8 +1369,8 @@ describe("WrappedLingerxPage & entry components", () => {
             agent_actor_id: null,
             room_id: "room-am-1",
             status: "unpaired",
-          },
-    );
+          };
+    });
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -1149,12 +1405,23 @@ describe("WrappedLingerxPage & entry components", () => {
       await router.navigate("/t/tenant-northstar/wrapped");
     });
     expect(router.state.location.pathname).toBe("/t/tenant-northstar/wrapped");
+    const fetchesBefore = anotherMeFetchCount;
 
     provisioned = true;
     await act(async () => {
-      await queryClient.invalidateQueries({ queryKey: ["another-me"] });
+      await queryClient.invalidateQueries({
+        queryKey: anotherMeQueryKey("tenant-northstar"),
+      });
     });
 
+    await waitFor(() => {
+      expect(anotherMeFetchCount).toBeGreaterThan(fetchesBefore);
+      expect(
+        queryClient.getQueryData<{ status?: string }>(
+          anotherMeQueryKey("tenant-northstar"),
+        )?.status,
+      ).toBe("ready");
+    });
     expect(router.state.location.pathname).toBe("/t/tenant-northstar/wrapped");
   });
 });

@@ -547,6 +547,10 @@ export function ObsidianFolderVisual({
   );
 }
 
+const MASKED_HOURLY_DOT_COUNTS = [
+  5, 7, 6, 8, 9, 7, 6, 8, 10, 9, 7, 8, 9, 7, 6, 8, 10, 9, 8, 7, 6, 8, 7, 5,
+] as const;
+
 export function HourlyDotMatrixChart({
   hourlyActivity,
   locale,
@@ -570,36 +574,46 @@ export function HourlyDotMatrixChart({
     Math.round(maxVal * 0.33),
     0,
   ];
+  const visibleHover = privacy ? null : hovered;
 
   return (
-    <div className="lxw-dot-matrix-wrap">
+    <div
+      className="lxw-dot-matrix-wrap"
+      data-privacy-masked={privacy ? "true" : undefined}
+    >
       <div aria-hidden="true" className="lxw-dot-matrix-yaxis">
         {yTicks.map((tick, idx) => (
           <span key={idx}>{privacy ? "·" : tick}</span>
         ))}
       </div>
       <div className="lxw-dot-matrix-plot">
-        {hovered ? (
+        {visibleHover ? (
           <div
-            className={`lxw-chart-tooltip ${privacy ? "lxw-sensitive" : ""}`}
+            className="lxw-chart-tooltip"
             style={{
-              left: `${Math.min(88, Math.max(12, ((hovered.hour + 0.5) / 24) * 100))}%`,
+              left: `${Math.min(88, Math.max(12, ((visibleHover.hour + 0.5) / 24) * 100))}%`,
             }}
           >
-            {privacy ? "••:••" : formatHourLabel(hovered.hour, locale)} ·{" "}
-            {redactText(String(hovered.value), privacy)}
+            {formatHourLabel(visibleHover.hour, locale)} ·{" "}
+            {redactText(String(visibleHover.value), false)}
           </div>
         ) : null}
         <div className="lxw-dot-matrix-grid">
           {hourlyActivity.map((val, hourIdx) => {
-            const activeCount =
-              val > 0 ? Math.max(1, Math.round((val / maxVal) * rows)) : 0;
-            const isPeakCol = val > 0 && val === maxVal;
+            const activeCount = privacy
+              ? (MASKED_HOURLY_DOT_COUNTS[
+                  hourIdx % MASKED_HOURLY_DOT_COUNTS.length
+                ] ?? 6)
+              : val > 0
+                ? Math.max(1, Math.round((val / maxVal) * rows))
+                : 0;
+            const isPeakCol = !privacy && val > 0 && val === maxVal;
             return (
               <div
                 className="lxw-dot-col"
                 key={hourIdx}
                 onMouseEnter={() => {
+                  if (privacy) return;
                   setHovered({ hour: hourIdx, value: val });
                   onHoverTick?.();
                 }}
@@ -609,10 +623,13 @@ export function HourlyDotMatrixChart({
                   const rFromBottom = rows - 1 - rowIdx;
                   const isLit = rFromBottom < activeCount;
                   const isPeakDot =
-                    isLit && isPeakCol && rFromBottom >= activeCount - 2;
+                    !privacy &&
+                    isLit &&
+                    isPeakCol &&
+                    rFromBottom >= activeCount - 2;
                   return (
                     <span
-                      className={`lxw-dot ${isLit ? "is-lit" : ""} ${isPeakDot ? "is-peak" : ""}`}
+                      className={`lxw-dot ${isLit ? (privacy ? "is-lit is-masked" : "is-lit") : ""} ${isPeakDot ? "is-peak" : ""}`}
                       key={rowIdx}
                       style={
                         isLit
@@ -754,6 +771,10 @@ export function AgentBokehOrbit({
   );
 }
 
+const MASKED_TIMELINE_BAR_PCTS = [
+  38, 46, 42, 52, 48, 40, 50, 44, 54, 46, 42, 48,
+] as const;
+
 export function TimelineBarChart({
   labels,
   counts,
@@ -777,29 +798,39 @@ export function TimelineBarChart({
     value: number;
   } | null>(null);
   const maxVal = Math.max(...counts, 1);
+  const visibleHover = privacy ? null : hovered;
 
   return (
-    <div className="lxw-month-chart">
-      {hovered ? (
+    <div
+      className="lxw-month-chart"
+      data-privacy-masked={privacy ? "true" : undefined}
+    >
+      {visibleHover ? (
         <div
-          className={`lxw-chart-tooltip is-orchid ${privacy ? "lxw-sensitive" : ""}`}
+          className="lxw-chart-tooltip is-orchid"
           style={{
-            left: `${Math.min(88, Math.max(12, ((hovered.index + 0.5) / Math.max(counts.length, 1)) * 100))}%`,
+            left: `${Math.min(88, Math.max(12, ((visibleHover.index + 0.5) / Math.max(counts.length, 1)) * 100))}%`,
           }}
         >
-          {privacy ? "••••" : hovered.label} ·{" "}
-          {redactText(String(hovered.value), privacy)}
+          {visibleHover.label} · {redactText(String(visibleHover.value), false)}
         </div>
       ) : null}
       <div className="lxw-month-bars">
         {counts.map((val, idx) => {
-          const pct =
-            val > 0 ? Math.max(6, Math.round((val / maxVal) * 100)) : 3;
-          const displayLabel = formatTimelineLabel(
-            labels[idx] ?? String(idx + 1),
-            period,
-            locale,
-          );
+          const pct = privacy
+            ? (MASKED_TIMELINE_BAR_PCTS[
+                idx % MASKED_TIMELINE_BAR_PCTS.length
+              ] ?? 44)
+            : val > 0
+              ? Math.max(6, Math.round((val / maxVal) * 100))
+              : 3;
+          const displayLabel = privacy
+            ? "••"
+            : formatTimelineLabel(
+                labels[idx] ?? String(idx + 1),
+                period,
+                locale,
+              );
           const showTickLabel =
             period === "year" ||
             idx === 0 ||
@@ -807,9 +838,10 @@ export function TimelineBarChart({
             idx === counts.length - 1;
           return (
             <div
-              className={`lxw-month-col ${idx === peakIndex && val > 0 ? "is-peak" : ""}`}
-              key={`${idx}_${labels[idx] ?? ""}`}
+              className={`lxw-month-col ${!privacy && idx === peakIndex && val > 0 ? "is-peak" : ""}`}
+              key={idx}
               onMouseEnter={() => {
+                if (privacy) return;
                 setHovered({ index: idx, label: displayLabel, value: val });
                 onHoverTick?.();
               }}
@@ -817,7 +849,7 @@ export function TimelineBarChart({
             >
               <div className="lxw-month-bar-track">
                 <div
-                  className="lxw-month-bar-fill"
+                  className={`lxw-month-bar-fill ${privacy ? "is-masked" : ""}`}
                   style={
                     {
                       "--bar-h": `${pct}%`,
@@ -829,7 +861,7 @@ export function TimelineBarChart({
               <span
                 className={`lxw-month-label ${privacy ? "lxw-sensitive" : ""}`}
               >
-                {showTickLabel ? (privacy ? "••" : displayLabel) : ""}
+                {showTickLabel ? displayLabel : ""}
               </span>
             </div>
           );
@@ -942,22 +974,39 @@ export function ObsidianNotebookVisual({
 export function LocalPurityDotBar({
   ratio,
   hasData,
+  privacy = false,
 }: {
   readonly ratio: number;
   readonly hasData: boolean;
+  readonly privacy?: boolean;
 }) {
   const totalDots = 24;
-  const filled = hasData
-    ? Math.round(Math.min(1, Math.max(0, ratio)) * totalDots)
-    : 0;
+  const filled = privacy
+    ? 12
+    : hasData
+      ? Math.round(Math.min(1, Math.max(0, ratio)) * totalDots)
+      : 0;
 
   return (
-    <div aria-hidden="true" className="lxw-purity-dot-bar">
+    <div
+      aria-hidden="true"
+      className="lxw-purity-dot-bar"
+      data-privacy-masked={privacy ? "true" : undefined}
+    >
       {Array.from({ length: totalDots }, (_, idx) => {
         const isLocal = idx < filled;
+        const dotState = privacy
+          ? isLocal
+            ? "is-masked"
+            : ""
+          : isLocal
+            ? "is-local"
+            : hasData
+              ? "is-cloud"
+              : "";
         return (
           <span
-            className={`lxw-purity-dot ${isLocal ? "is-local" : hasData ? "is-cloud" : ""}`}
+            className={`lxw-purity-dot ${dotState}`}
             key={idx}
             style={{ "--dot-i": idx } as React.CSSProperties}
           />
@@ -979,7 +1028,11 @@ export function LiveAnalogClock({
   const ticks = Array.from({ length: 60 }, (_, idx) => idx);
 
   return (
-    <div aria-hidden="true" className="lxw-obj-clock">
+    <div
+      aria-hidden="true"
+      className={`lxw-obj-clock ${privacy ? "is-masked" : ""}`}
+      data-hour-angle={hourAngle}
+    >
       <svg fill="none" viewBox="0 0 200 200">
         <defs>
           <radialGradient cx="42%" cy="32%" id={`clkFace_${uid}`} r="68%">

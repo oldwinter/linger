@@ -293,6 +293,20 @@ export const SHADER_PRESETS: Readonly<
   },
 };
 
+export type WrappedExportErrorCode =
+  | "canvas_2d_unavailable"
+  | "png_encode_failed";
+
+export class WrappedExportError extends Error {
+  readonly code: WrappedExportErrorCode;
+
+  constructor(code: WrappedExportErrorCode, message: string) {
+    super(message);
+    this.name = "WrappedExportError";
+    this.code = code;
+  }
+}
+
 export interface ShaderRendererOptions {
   readonly force2D?: boolean;
   readonly onFallback2DNeeded?: () => void;
@@ -332,19 +346,32 @@ function createProgram(
     gl.deleteShader(fs);
     return null;
   }
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  // Shaders are already linked into the program and can be freed immediately.
-  gl.detachShader(program, vs);
-  gl.detachShader(program, fs);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+  let attached = false;
+  try {
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    attached = true;
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      gl.deleteProgram(program);
+      return null;
+    }
+    return program;
+  } catch {
     gl.deleteProgram(program);
     return null;
+  } finally {
+    if (attached) {
+      try {
+        gl.detachShader(program, vs);
+        gl.detachShader(program, fs);
+      } catch {
+        // Ignore cleanup errors on lost contexts.
+      }
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
   }
-  return program;
 }
 
 function releaseWebGLResources(
@@ -353,16 +380,20 @@ function releaseWebGLResources(
   buffer: WebGLBuffer | null,
   loseContext: boolean,
 ): void {
-  const alreadyLost =
-    typeof gl.isContextLost === "function" && gl.isContextLost();
-  if (!alreadyLost) {
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
-    gl.useProgram(null);
-    if (buffer) gl.deleteBuffer(buffer);
-    if (program) gl.deleteProgram(program);
-    if (loseContext) {
-      gl.getExtension("WEBGL_lose_context")?.loseContext();
+  try {
+    const alreadyLost =
+      typeof gl.isContextLost === "function" && gl.isContextLost();
+    if (!alreadyLost) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gl.useProgram(null);
+      if (buffer) gl.deleteBuffer(buffer);
+      if (program) gl.deleteProgram(program);
+      if (loseContext) {
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+      }
     }
+  } catch {
+    // Ignore cleanup errors when the GPU context is already lost.
   }
 }
 
@@ -496,51 +527,63 @@ export function renderFlutedWallpaperDataURL(
   })();
 
   if (gl) {
-    const program = createProgram(gl, QUAD_VS, FLUTED_FS);
-    if (program) {
-      const buf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(
-        gl.ARRAY_BUFFER,
-        new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
-        gl.STATIC_DRAW,
-      );
-      const loc = gl.getAttribLocation(program, "aPos");
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    let program: WebGLProgram | null = null;
+    let buf: WebGLBuffer | null = null;
+    try {
+      program = createProgram(gl, QUAD_VS, FLUTED_FS);
+      if (program) {
+        buf = gl.createBuffer();
+        const loc = buf ? gl.getAttribLocation(program, "aPos") : -1;
+        if (buf && loc >= 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferData(
+            gl.ARRAY_BUFFER,
+            new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+            gl.STATIC_DRAW,
+          );
+          gl.enableVertexAttribArray(loc);
+          gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 
-      gl.viewport(0, 0, width, height);
-      gl.useProgram(program);
-      gl.uniform2f(gl.getUniformLocation(program, "uRes"), width, height);
-      gl.uniform1f(gl.getUniformLocation(program, "uTime"), time);
-      gl.uniform2f(gl.getUniformLocation(program, "uMouse"), 0.5, 0.5);
-      gl.uniform3fv(gl.getUniformLocation(program, "uColorA"), c.colorA);
-      gl.uniform3fv(gl.getUniformLocation(program, "uColorB"), c.colorB);
-      gl.uniform3fv(gl.getUniformLocation(program, "uAccent"), c.accent);
-      gl.uniform1f(gl.getUniformLocation(program, "uRibs"), c.ribs);
-      gl.uniform1f(gl.getUniformLocation(program, "uSpotlight"), c.spotlight);
-      gl.uniform1f(
-        gl.getUniformLocation(program, "uChiaroscuro"),
-        c.chiaroscuro,
-      );
-      gl.uniform1f(gl.getUniformLocation(program, "uGrain"), c.grain);
-      gl.uniform1f(gl.getUniformLocation(program, "uSeed"), c.seed);
-      gl.uniform1f(gl.getUniformLocation(program, "uBrightness"), c.brightness);
-      gl.uniform2f(
-        gl.getUniformLocation(program, "uFocusOffset"),
-        c.focusOffset[0],
-        c.focusOffset[1],
-      );
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      const url = off.toDataURL("image/png");
-      releaseWebGLResources(gl, program, buf, true);
-      if (url.startsWith("data:image/png;")) {
-        return url;
+          gl.viewport(0, 0, width, height);
+          gl.useProgram(program);
+          gl.uniform2f(gl.getUniformLocation(program, "uRes"), width, height);
+          gl.uniform1f(gl.getUniformLocation(program, "uTime"), time);
+          gl.uniform2f(gl.getUniformLocation(program, "uMouse"), 0.5, 0.5);
+          gl.uniform3fv(gl.getUniformLocation(program, "uColorA"), c.colorA);
+          gl.uniform3fv(gl.getUniformLocation(program, "uColorB"), c.colorB);
+          gl.uniform3fv(gl.getUniformLocation(program, "uAccent"), c.accent);
+          gl.uniform1f(gl.getUniformLocation(program, "uRibs"), c.ribs);
+          gl.uniform1f(
+            gl.getUniformLocation(program, "uSpotlight"),
+            c.spotlight,
+          );
+          gl.uniform1f(
+            gl.getUniformLocation(program, "uChiaroscuro"),
+            c.chiaroscuro,
+          );
+          gl.uniform1f(gl.getUniformLocation(program, "uGrain"), c.grain);
+          gl.uniform1f(gl.getUniformLocation(program, "uSeed"), c.seed);
+          gl.uniform1f(
+            gl.getUniformLocation(program, "uBrightness"),
+            c.brightness,
+          );
+          gl.uniform2f(
+            gl.getUniformLocation(program, "uFocusOffset"),
+            c.focusOffset[0],
+            c.focusOffset[1],
+          );
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          const url = off.toDataURL("image/png");
+          if (url.startsWith("data:image/png;")) {
+            return url;
+          }
+        }
       }
-      throw new Error("WebGL canvas failed to encode PNG data URL");
+    } catch {
+      // Fall back cleanly to a fresh Canvas2D surface below after GL cleanup.
+    } finally {
+      releaseWebGLResources(gl, program, buf, true);
     }
-    // WebGL context is permanently bound to `off`; release it and allocate a fresh canvas for 2D.
-    releaseWebGLResources(gl, null, null, true);
   }
 
   const fallbackCanvas = gl ? document.createElement("canvas") : off;
@@ -548,12 +591,18 @@ export function renderFlutedWallpaperDataURL(
   fallbackCanvas.height = height;
   const ctx2d = fallbackCanvas.getContext("2d");
   if (!ctx2d) {
-    throw new Error("Canvas 2D context unavailable for wallpaper export");
+    throw new WrappedExportError(
+      "canvas_2d_unavailable",
+      "Canvas 2D context unavailable for wallpaper export",
+    );
   }
   renderFlutedFallback2D(ctx2d, width, height, c);
   const url = fallbackCanvas.toDataURL("image/png");
   if (!url.startsWith("data:image/png;")) {
-    throw new Error("Canvas 2D failed to encode PNG data URL");
+    throw new WrappedExportError(
+      "png_encode_failed",
+      "Canvas 2D failed to encode PNG data URL",
+    );
   }
   return url;
 }

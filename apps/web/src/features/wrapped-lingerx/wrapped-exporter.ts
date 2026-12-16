@@ -16,8 +16,11 @@ import {
 } from "./wrapped-model";
 import {
   FlutedRibbonRenderer,
+  WrappedExportError,
   renderFlutedWallpaperDataURL,
 } from "./wrapped-shaders";
+
+export { WrappedExportError } from "./wrapped-shaders";
 
 export interface SummaryExportLabels {
   readonly wrappedWord: string;
@@ -34,6 +37,8 @@ export interface SummaryExportLabels {
   readonly topRoomShort: string;
   readonly activeDaysLabel: string;
   readonly localPurityLabel: string;
+  readonly streakLabel: string;
+  readonly streakUnit: string;
   readonly dailyPaceLabel: string;
   readonly nightWatchLabel: string;
   readonly archetypeEyebrow: string;
@@ -145,7 +150,10 @@ async function copyOrDownloadCanvas(
 
   const dataUrl = canvas.toDataURL("image/png");
   if (!dataUrl || !dataUrl.startsWith("data:image/png;")) {
-    throw new Error("Failed to encode summary PNG");
+    throw new WrappedExportError(
+      "png_encode_failed",
+      "Failed to encode summary PNG",
+    );
   }
   triggerPngDownload(dataUrl, filename);
   return "downloaded";
@@ -171,7 +179,10 @@ export async function exportSummarySnapshot({
   canvas.height = H;
   const ctx = canvas.getContext("2d");
   if (!ctx) {
-    throw new Error("Canvas 2D context unavailable for summary export");
+    throw new WrappedExportError(
+      "canvas_2d_unavailable",
+      "Canvas 2D context unavailable for summary export",
+    );
   }
 
   ctx.fillStyle = "#08080A";
@@ -283,6 +294,15 @@ export async function exportSummarySnapshot({
   ctx.font =
     '600 54px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
   ctx.fillText(installedStr, 48, rowH * 2 - 86, colW * 2 - 96);
+  ctx.fillStyle = "#8E9098";
+  ctx.font =
+    '400 22px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif';
+  ctx.fillText(
+    `${labels.activeDaysLabel}: ${redactText(String(summary.meta.activeDays), privacy)}`,
+    48,
+    rowH * 2 - 42,
+    colW * 2 - 96,
+  );
 
   // Top row KPI tiles
   drawMetric(
@@ -360,21 +380,21 @@ export async function exportSummarySnapshot({
     );
   }
 
-  // Bottom row 4 compact KPI tiles
+  // Bottom row 4 compact KPI tiles (matching Act 5 DOM 1-to-1: Local-first, Best streak, Pace, Night watch)
   drawMetric(
     ctx,
     40,
     rowH * 4 - 80,
-    redactText(String(summary.meta.activeDays), privacy),
-    labels.activeDaysLabel,
+    formatLocalPurityDisplay(summary, privacy),
+    labels.localPurityLabel,
     colW - 80,
   );
   drawMetric(
     ctx,
     colW + 40,
     rowH * 4 - 80,
-    formatLocalPurityDisplay(summary, privacy),
-    labels.localPurityLabel,
+    `${redactText(String(summary.meta.longestStreakDays), privacy)} ${labels.streakUnit}`,
+    labels.streakLabel,
     colW - 80,
   );
   drawMetric(

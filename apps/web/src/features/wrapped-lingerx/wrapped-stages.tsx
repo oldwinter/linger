@@ -829,8 +829,8 @@ export function Act2CrewStage({
                 <div className="lxw-split-wrap">
                   <div className="lxw-split-bar">
                     <div
-                      className="lxw-split-direct"
-                      style={{ width: `${directPct}%` }}
+                      className={`lxw-split-direct ${privacy ? "is-masked" : ""}`}
+                      style={{ width: `${privacy ? 50 : directPct}%` }}
                     />
                   </div>
                   <div className="lxw-metric-sub lxw-sensitive">

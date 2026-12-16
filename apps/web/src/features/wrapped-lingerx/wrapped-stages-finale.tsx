@@ -50,15 +50,19 @@ import { wrappedLingerxMessages as m } from "./wrapped.messages";
    Act 3: Local-First & Autonomy (Emerald Vault #10B981)
    ========================================================================== */
 
+export type WrappedTelemetryStatus = "hidden" | "live" | "stale" | "offline";
+
 export function Act3LocalAutonomyStage({
   active,
   summary,
   localTelemetry,
+  telemetryStatus,
   privacy,
 }: {
   readonly active: boolean;
   readonly summary: WrappedSummary;
   readonly localTelemetry: WrappedLocalDaemonTelemetry | null;
+  readonly telemetryStatus?: WrappedTelemetryStatus;
   readonly privacy: boolean;
 }) {
   const t = useT();
@@ -72,7 +76,17 @@ export function Act3LocalAutonomyStage({
       ? Math.round(la.automationSuccessRate * 100)
       : null;
 
+  const effectiveTelemetryStatus: WrappedTelemetryStatus =
+    telemetryStatus ?? (localTelemetry?.reachable ? "live" : "hidden");
+
   const daemonPillText = (() => {
+    if (effectiveTelemetryStatus === "hidden") return null;
+    if (effectiveTelemetryStatus === "stale") {
+      return t(m.act3DaemonStale);
+    }
+    if (effectiveTelemetryStatus === "offline") {
+      return t(m.act3DaemonOffline);
+    }
     if (!localTelemetry?.reachable) return null;
     if (localTelemetry.airGapped) {
       return t(m.act3DaemonAirgap);
@@ -116,6 +130,10 @@ export function Act3LocalAutonomyStage({
     });
   })();
 
+  const isStaleOrOffline =
+    effectiveTelemetryStatus === "stale" ||
+    effectiveTelemetryStatus === "offline";
+
   return (
     <section
       aria-label={t(m.act3HeroTitle)}
@@ -129,14 +147,23 @@ export function Act3LocalAutonomyStage({
           style={{ "--cell-delay": "120ms" } as React.CSSProperties}
         >
           <div className="lxw-purity-head">
-            <LocalPurityDotBar hasData={hasModels} ratio={la.localRatio} />
-            {localTelemetry?.reachable && daemonPillText ? (
+            <LocalPurityDotBar
+              hasData={hasModels}
+              privacy={privacy}
+              ratio={la.localRatio}
+            />
+            {daemonPillText ? (
               <div
-                className="lxw-daemon-pill"
+                className={`lxw-daemon-pill ${isStaleOrOffline ? "is-stale" : ""}`}
+                data-telemetry-status={effectiveTelemetryStatus}
                 data-testid="wrapped-daemon-telemetry-pill"
               >
                 <Icon
-                  icon={localTelemetry.airGapped ? LockIcon : ShieldCheckIcon}
+                  icon={
+                    !isStaleOrOffline && localTelemetry?.airGapped
+                      ? LockIcon
+                      : ShieldCheckIcon
+                  }
                   size={13}
                 />
                 <span className={privacy ? "lxw-sensitive" : ""}>
@@ -438,8 +465,27 @@ export function Act4WallpaperStage({
       <div
         aria-label={t(m.act4SkipHint)}
         className="lxw-orb-canvas-layer"
+        data-testid="wrapped-orb-reveal-trigger"
         onClick={onSkipOrb}
         onKeyDown={(e) => {
+          if (
+            e.nativeEvent.isComposing ||
+            e.metaKey ||
+            e.ctrlKey ||
+            e.altKey ||
+            e.shiftKey
+          ) {
+            return;
+          }
+          if (
+            e.target !== e.currentTarget &&
+            e.target instanceof Element &&
+            e.target.closest(
+              'button, a, input, select, textarea, [role="button"], [role="switch"], [contenteditable]',
+            ) !== null
+          ) {
+            return;
+          }
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             onSkipOrb();

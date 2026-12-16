@@ -20,6 +20,7 @@ import { Icon } from "@/components/ui/icon";
 import { useTranslation } from "@/i18n/use-translation";
 import { WrappedAudioEngine } from "./wrapped-audio";
 import {
+  WrappedExportError,
   downloadWallpaperPng,
   exportSummarySnapshot,
   renderWallpaperPngDataUrl,
@@ -34,6 +35,7 @@ import {
   type WrappedStageId,
 } from "./wrapped-model";
 import {
+  LIVE_TELEMETRY_STALE_AFTER_MS,
   useWrappedLocalTelemetryQuery,
   useWrappedSummaryQuery,
 } from "./wrapped-queries";
@@ -49,6 +51,7 @@ import {
   Act4WallpaperStage,
   Act5SummaryStage,
   DesktopPreviewModal,
+  type WrappedTelemetryStatus,
 } from "./wrapped-stages-finale";
 import {
   readWrappedPrefs,
@@ -180,10 +183,40 @@ export function WrappedLingerxPage() {
     }
   }, [summaryQuery.data]);
 
+  const activeStage: WrappedStageId = WRAPPED_STAGES[stageIndex] ?? "intro";
+  const localTelemetryActive = !sampleMode && activeStage === "local";
   const localTelemetryQuery = useWrappedLocalTelemetryQuery(
     tenantId,
-    !sampleMode,
+    localTelemetryActive,
   );
+  const [telemetryClockMs, setTelemetryClockMs] = useState<number>(() =>
+    Date.now(),
+  );
+
+  useEffect(() => {
+    if (!localTelemetryActive) return;
+    setTelemetryClockMs(Date.now());
+    const id = window.setInterval(() => {
+      setTelemetryClockMs(Date.now());
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [localTelemetryActive, localTelemetryQuery.dataUpdatedAt]);
+
+  const localTelemetryStatus: WrappedTelemetryStatus = (() => {
+    if (!localTelemetryActive) return "hidden";
+    if (localTelemetryQuery.isError) {
+      return localTelemetryQuery.data ? "stale" : "offline";
+    }
+    if (!localTelemetryQuery.data?.reachable) return "hidden";
+    if (
+      localTelemetryQuery.dataUpdatedAt > 0 &&
+      telemetryClockMs - localTelemetryQuery.dataUpdatedAt >
+        LIVE_TELEMETRY_STALE_AFTER_MS
+    ) {
+      return "stale";
+    }
+    return "live";
+  })();
 
   const isLiveReady = summaryQuery.isSuccess && Boolean(summaryQuery.data);
   const isReady = sampleMode || isLiveReady;
@@ -212,7 +245,6 @@ export function WrappedLingerxPage() {
     summaryQuery.data,
   ]);
 
-  const activeStage: WrappedStageId = WRAPPED_STAGES[stageIndex] ?? "intro";
   const paletteId: WrappedPaletteId =
     paletteOverride ?? summary.fingerprint.recommendedPalette;
   const wallpaperShaderConfig = useMemo(
@@ -397,7 +429,10 @@ export function WrappedLingerxPage() {
         return;
       }
 
-      if (event.key === "ArrowRight" || event.key === " ") {
+      if (
+        !event.shiftKey &&
+        (event.key === "ArrowRight" || event.key === " ")
+      ) {
         event.preventDefault();
         if (!isReady) return;
         if (activeStage === "wallpaper" && !wallpaperRevealed) {
@@ -408,7 +443,7 @@ export function WrappedLingerxPage() {
         return;
       }
 
-      if (event.key === "Enter") {
+      if (!event.shiftKey && event.key === "Enter") {
         event.preventDefault();
         if (!isReady) return;
         if (activeStage === "wallpaper" && !wallpaperRevealed) {
@@ -419,7 +454,7 @@ export function WrappedLingerxPage() {
         return;
       }
 
-      if (event.key === "ArrowLeft") {
+      if (!event.shiftKey && event.key === "ArrowLeft") {
         event.preventDefault();
         if (stageIndex > 0) {
           goToStage(stageIndex - 1);
@@ -427,7 +462,7 @@ export function WrappedLingerxPage() {
         return;
       }
 
-      if (event.key >= "1" && event.key <= "5") {
+      if (!event.shiftKey && event.key >= "1" && event.key <= "5") {
         event.preventDefault();
         if (!isReady) return;
         goToStage(Number(event.key));
@@ -460,6 +495,24 @@ export function WrappedLingerxPage() {
     wallpaperRevealed,
   ]);
 
+  const formatExportError = useCallback(
+    (err: unknown): string => {
+      if (err instanceof WrappedExportError) {
+        switch (err.code) {
+          case "canvas_2d_unavailable":
+            return t(m.exportErrorCanvasUnavailable);
+          case "png_encode_failed":
+            return t(m.exportErrorEncodeFailed);
+        }
+      }
+      if (err instanceof Error && err.message.trim().length > 0) {
+        return err.message;
+      }
+      return t(m.unknownError);
+    },
+    [t],
+  );
+
   const handleSaveWallpaper = useCallback(() => {
     if (!isReady) return;
     audioRef.current?.playShutter();
@@ -469,12 +522,13 @@ export function WrappedLingerxPage() {
     } catch (err) {
       showToast(
         t(m.toastExportFailed, {
-          error: err instanceof Error ? err.message : t(m.unknownError),
+          error: formatExportError(err),
         }),
         4200,
       );
     }
   }, [
+    formatExportError,
     isReady,
     paletteId,
     showToast,
@@ -518,7 +572,7 @@ export function WrappedLingerxPage() {
     } catch (err) {
       showToast(
         t(m.toastWallpaperFailed, {
-          error: err instanceof Error ? err.message : t(m.unknownError),
+          error: formatExportError(err),
         }),
         4200,
       );
@@ -527,6 +581,7 @@ export function WrappedLingerxPage() {
     }
   }, [
     desktopBridge,
+    formatExportError,
     isReady,
     paletteId,
     settingWallpaper,
@@ -546,12 +601,12 @@ export function WrappedLingerxPage() {
     } catch (err) {
       showToast(
         t(m.toastExportFailed, {
-          error: err instanceof Error ? err.message : t(m.unknownError),
+          error: formatExportError(err),
         }),
         4200,
       );
     }
-  }, [isReady, showToast, t, wallpaperShaderConfig]);
+  }, [formatExportError, isReady, showToast, t, wallpaperShaderConfig]);
 
   const handleSelectPalette = useCallback(
     (next: WrappedPaletteId) => {
@@ -608,6 +663,8 @@ export function WrappedLingerxPage() {
           topRoomShort: t(m.act5TopRoomShort),
           activeDaysLabel: t(m.act5ActiveDaysShort),
           localPurityLabel: t(m.act5LocalPurityShort),
+          streakLabel: t(m.act5StreakShort),
+          streakUnit: t(m.act2StreakUnit),
           dailyPaceLabel: t(m.act5DailyPaceShort),
           nightWatchLabel: t(m.act5AfterHoursShort),
           archetypeEyebrow: t(m.act2ArchetypeEyebrow),
@@ -629,13 +686,14 @@ export function WrappedLingerxPage() {
     } catch (err) {
       showToast(
         t(m.toastExportFailed, {
-          error: err instanceof Error ? err.message : t(m.unknownError),
+          error: formatExportError(err),
         }),
         4200,
       );
     }
   }, [
     archetypeCopy,
+    formatExportError,
     isReady,
     language,
     privacyBlur,
@@ -779,6 +837,7 @@ export function WrappedLingerxPage() {
               }
               privacy={privacyBlur}
               summary={summary}
+              telemetryStatus={localTelemetryStatus}
             />
 
             <Act4WallpaperStage
