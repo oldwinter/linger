@@ -547,4 +547,138 @@ func TestWorkRoutineP03CacheSanitizationFreshEditFetchP21Int64AndWebhooks(t *tes
 	}
 }
 
+func TestWorkRoutineRound2RedactionMarkersWebhookGuardAndPairedRejection(t *testing.T) {
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	roomID := srv.Rooms[0].ID
+
+	// Create baseline valid two-rule event_listener routine.
+	createdWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.create", map[string]any{
+		"room_id":     roomID,
+		"name":        "Two-rule listener",
+		"instruction": "Handle alerts",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{"source": "slack", "event": "message", "contains": "build failed"},
+				{"source": "github", "event": "pr_opened", "in": []string{"org/repo"}},
+			},
+		},
+	})
+
+	// F01: Reject BOTH [REDACTED] and [redacted-path] (mixed case & embedded) across two-rule sibling edits.
+	redactedCases := []string{
+		"[REDACTED]",
+		"[redacted]",
+		"[redacted-path]",
+		"[Redacted-Path]",
+		"error in [redacted-path]/build.log",
+		"prefix [ReDaCtEd] suffix",
+	}
+	for _, marker := range redactedCases {
+		code, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.update", map[string]any{
+			"routine_id":        createdWrap.Routine.ID,
+			"expected_revision": createdWrap.Routine.Revision,
+			"cadence": map[string]any{
+				"kind":     "event_listener",
+				"timezone": "UTC",
+				"event_rules": []map[string]any{
+					{"source": "slack", "event": "message", "contains": marker},
+					{"source": "github", "event": "pr_merged", "in": []string{"org/repo"}},
+				},
+			},
+		})
+		if code != "INVALID_PAYLOAD" {
+			t.Fatalf("F01: expected INVALID_PAYLOAD for redacted event_rules marker %q, got %q", marker, code)
+		}
+	}
+
+	// F01: Name-only PATCH omits cadence and succeeds.
+	renamed := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.update", map[string]any{
+		"routine_id":        createdWrap.Routine.ID,
+		"expected_revision": createdWrap.Routine.Revision,
+		"name":              "Renamed safely",
+	})
+	if renamed.Routine.Name != "Renamed safely" {
+		t.Fatalf("F01: expected rename-only update to succeed, got %+v", renamed.Routine)
+	}
+
+	// F04: Reject redacted wait_event_key placeholders ([redacted] / [redacted-path]) at bridge.
+	for _, marker := range []string{"[redacted]", "[REDACTED]", "[redacted-path]", "prefix-[Redacted-Path]"} {
+		code, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.update", map[string]any{
+			"routine_id":        renamed.Routine.ID,
+			"expected_revision": renamed.Routine.Revision,
+			"cadence": map[string]any{
+				"kind":              "once_wait",
+				"timezone":          "UTC",
+				"run_at":            "2026-12-25T10:00:00Z",
+				"wait_event_source": "webhook",
+				"wait_event_key":    marker,
+			},
+		})
+		if code != "INVALID_PAYLOAD" {
+			t.Fatalf("F04: expected INVALID_PAYLOAD for redacted wait_event_key %q, got %q", marker, code)
+		}
+	}
+
+	// F03: Aligned synthetic webhook display name guard (Bearer-, xapp-, th_pat_, wh_, /webhooks/, /hooks/v1/, Basic cred).
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/"+srv.TenantID+"/webhooks" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.WebhookEndpointList{
+				Items: []api.WebhookEndpointSummary{
+					{ID: "wh_safe_1", Name: "Deploy Alerts", Adapter: "generic", Enabled: true},
+					{ID: "wh_safe_2", Name: "Basic Alerts", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_1", Name: "Bearer-prod-token-12345", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_2", Name: "bearer-short", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_3", Name: "Bearer supersecrettoken123", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_4", Name: "xapp-1-a0123456789-0123456789abcdef", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_5", Name: "th_pat_abcdef1234567890", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_6", Name: "wh_0123456789abcdef", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_7", Name: "/webhooks/prod-secret-path", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_8", Name: "/hooks/v1/wh_abc12345678", Adapter: "generic", Enabled: true},
+					{ID: "wh_sec_9", Name: "Basic dXNlcjpwYXNz", Adapter: "generic", Enabled: true},
+				},
+			})
+			return true
+		}
+		return false
+	})
+	whRes := dispatchWorkTestAction[struct {
+		Items []api.WebhookEndpointSummary `json:"items"`
+	}](t, rt, "work.routine.webhooks", nil)
+	if len(whRes.Items) != 11 {
+		t.Fatalf("F03: expected 11 webhook options, got %d", len(whRes.Items))
+	}
+	if whRes.Items[0].Name != "Deploy Alerts" || whRes.Items[1].Name != "Basic Alerts" {
+		t.Fatalf("F03: expected benign webhook names preserved, got %q and %q", whRes.Items[0].Name, whRes.Items[1].Name)
+	}
+	for i := 2; i < len(whRes.Items); i++ {
+		if whRes.Items[i].Name != "" {
+			t.Fatalf("F03: expected sensitive webhook[%d] (%s) masked to empty, got %q", i, whRes.Items[i].ID, whRes.Items[i].Name)
+		}
+	}
+
+	// F06: Paired gateway 403 FORBIDDEN_PATH on /v0/tenants/{tenantId}/webhooks returns WEBHOOKS_UNSUPPORTED_VIA_GATEWAY.
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodGet && r.URL.Path == "/v0/tenants/"+srv.TenantID+"/webhooks" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"FORBIDDEN_PATH","message":"path not allowed on paired gateway"}}`))
+			return true
+		}
+		return false
+	})
+	defer srv.SetBeforeServe(nil)
+
+	pairedCode, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.webhooks", nil)
+	if pairedCode != "WEBHOOKS_UNSUPPORTED_VIA_GATEWAY" {
+		t.Fatalf("F06: expected WEBHOOKS_UNSUPPORTED_VIA_GATEWAY on 403 FORBIDDEN_PATH, got %q", pairedCode)
+	}
+}
+
 func strPtrTest(s string) *string { return &s }

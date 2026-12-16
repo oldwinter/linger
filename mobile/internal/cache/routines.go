@@ -3,6 +3,7 @@ package cache
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"maps"
 	"reflect"
@@ -11,19 +12,113 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 )
 
-var cacheSensitiveValuePattern = regexp.MustCompile(
-	`(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'` + "`" + `<>)}\]]+|hooks\.slack\.com/[^\s"'` + "`" + `<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}|-----begin [a-z0-9 -]*private key[\s\S]*)`,
+var (
+	cacheSensitiveValuePatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?is)-----begin [a-z0-9 -]*private key(?: block)?-----[\s\S]*?(?:-----end [a-z0-9 -]*private key(?: block)?-----|$)`),
+		regexp.MustCompile(`(?im)(?:[A-Za-z0-9+/=_-]{16,}[ \t]*\r?\n)*(?:^[ \t]*[A-Za-z0-9+/=_-]{4,}[ \t]*\r?\n)*[ \t]*-----end [a-z0-9 -]*private key(?: block)?-----`),
+		regexp.MustCompile(`(?i)/(?:hooks/v1|webhooks|ingest)/[^\s"'` + "`" + `<>)}\]]+`),
+		regexp.MustCompile(`(?i)hooks\.slack\.com/[^\s"'` + "`" + `<>)}\]]+`),
+		regexp.MustCompile(`(?i)\bwhsec_[A-Za-z0-9+/=_-]{6,}`),
+		regexp.MustCompile(`(?i)\bwh_[A-Za-z0-9_-]{8,}\b`),
+		regexp.MustCompile(`(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}`),
+		regexp.MustCompile(`(?i)\bbearer-[A-Za-z0-9._~+/=-]+`),
+		regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b`),
+		regexp.MustCompile(`(?i)\bakia[a-z0-9_-]{8,}`),
+		regexp.MustCompile(`(?i)\b(?:asia|abia|acca)[a-z0-9]{16}\b`),
+		regexp.MustCompile(`(?i)\b(?:github_pat_[a-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9_]{6,})`),
+		regexp.MustCompile(`(?i)\bxox[abprsec]-[a-z0-9-]{8,}\b`),
+		regexp.MustCompile(`(?i)\bxapp-[0-9]+-[a-z0-9-]{10,}\b`),
+		regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`),
+		regexp.MustCompile(`(?i)\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}`),
+		regexp.MustCompile(`(?i)\b(?:sk|rk)_(?:live|test)_[a-z0-9_]{6,}`),
+		regexp.MustCompile(`(?i)\blin_api_[A-Za-z0-9_-]{8,}`),
+		regexp.MustCompile(`(?i)\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b`),
+	}
+	cacheBasicAuthPattern         = regexp.MustCompile(`(?i)\bbasic[ \t]+([A-Za-z0-9+/]{6,}={0,2})`)
+	cacheSafeGitHubWaitKeyPattern = regexp.MustCompile(`(?i)^[a-z0-9._-]+/[a-z0-9._-]+#(?:run:)?[1-9][0-9]*$`)
+	cacheSafeLinearWaitKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,15}-[1-9][0-9]*$`)
 )
+
+func isEncodedBasicCredential(token string) bool {
+	var decoded []byte
+	var err error
+	if strings.Contains(token, "=") || len(token)%4 == 0 {
+		decoded, err = base64.StdEncoding.DecodeString(token)
+	} else {
+		decoded, err = base64.RawStdEncoding.DecodeString(token)
+	}
+	if err != nil || len(decoded) < 3 || !utf8.Valid(decoded) || !bytes.Contains(decoded, []byte(":")) {
+		return false
+	}
+	for _, r := range string(decoded) {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSensitiveCacheText(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for _, pat := range cacheSensitiveValuePatterns {
+		if pat.MatchString(raw) {
+			return true
+		}
+	}
+	for _, m := range cacheBasicAuthPattern.FindAllStringSubmatch(raw, -1) {
+		if len(m) >= 2 && isEncodedBasicCredential(m[1]) {
+			return true
+		}
+	}
+	return false
+}
 
 func sanitizeCacheText(raw string) string {
 	if raw == "" {
 		return raw
 	}
-	return cacheSensitiveValuePattern.ReplaceAllString(raw, "[REDACTED]")
+	out := raw
+	for _, pat := range cacheSensitiveValuePatterns {
+		out = pat.ReplaceAllString(out, "[REDACTED]")
+	}
+	out = cacheBasicAuthPattern.ReplaceAllStringFunc(out, func(match string) string {
+		parts := cacheBasicAuthPattern.FindStringSubmatch(match)
+		if len(parts) >= 2 && isEncodedBasicCredential(parts[1]) {
+			return "[REDACTED]"
+		}
+		return match
+	})
+	return out
+}
+
+// sanitizeWaitEventKeyForCache applies a fail-closed projection for wait_event_key
+// across current, previous, and suggested schedules. Only canonical public GitHub
+// PR/run references and Linear issue identifiers are retained in SQLite; all
+// opaque wait keys (including webhook and channel waits) are projected to
+// "[redacted]" while the live owner object stays unmodified in memory.
+func sanitizeWaitEventKeyForCache(source, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "github":
+		if cacheSafeGitHubWaitKeyPattern.MatchString(trimmed) && !hasSensitiveCacheText(trimmed) {
+			return trimmed
+		}
+	case "linear":
+		if cacheSafeLinearWaitKeyPattern.MatchString(trimmed) && !hasSensitiveCacheText(trimmed) {
+			return trimmed
+		}
+	}
+	return "[redacted]"
 }
 
 func sanitizeCacheStringPtr(src *string) *string {
@@ -39,13 +134,22 @@ func sanitizeCacheJSONValue(v any, forceRedact bool) any {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		waitSource, _ := x["wait_event_source"].(string)
-		isWebhookWait := strings.EqualFold(strings.TrimSpace(waitSource), "webhook")
 		for k, val := range x {
 			lowerKey := strings.ToLower(strings.TrimSpace(k))
+			if lowerKey == "wait_event_key" {
+				if s, ok := val.(string); ok {
+					if forceRedact && strings.TrimSpace(s) != "" {
+						out[k] = "[redacted]"
+					} else {
+						out[k] = sanitizeWaitEventKeyForCache(waitSource, s)
+					}
+					continue
+				}
+			}
 			redactField := forceRedact ||
 				lowerKey == "webhook_id" ||
 				lowerKey == "ingest_path" ||
-				(lowerKey == "wait_event_key" && isWebhookWait)
+				lowerKey == "wait_event_key"
 			out[k] = sanitizeCacheJSONValue(val, redactField)
 		}
 		return out
@@ -89,6 +193,9 @@ func sanitizeCadenceRawForCache(raw json.RawMessage) json.RawMessage {
 // and metadata fields so sensitive owner values are never persisted to SQLite.
 func SanitizeRoutineForCache(rt api.Routine) api.Routine {
 	cp := rt
+	cp.Name = sanitizeCacheText(rt.Name)
+	cp.Instruction = sanitizeCacheText(rt.Instruction)
+	cp.PrecheckCommand = sanitizeCacheStringPtr(rt.PrecheckCommand)
 	if len(rt.Cadence) > 0 {
 		cp.Cadence = sanitizeCadenceRawForCache(rt.Cadence)
 	}
@@ -100,10 +207,14 @@ func SanitizeRoutineForCache(rt api.Routine) api.Routine {
 	}
 	if rt.EventUpgradeSuggestion != nil {
 		sugg := *rt.EventUpgradeSuggestion
-		sugg.MatchedTarget = sanitizeCacheText(sugg.MatchedTarget)
-		sugg.WaitEventKey = sanitizeCacheText(sugg.WaitEventKey)
-		if strings.EqualFold(strings.TrimSpace(sugg.WaitEventSource), "webhook") && strings.TrimSpace(sugg.WaitEventKey) != "" {
-			sugg.WaitEventKey = "[redacted]"
+		sugg.SourceLabel = sanitizeCacheText(sugg.SourceLabel)
+		sugg.WaitEventKey = sanitizeWaitEventKeyForCache(sugg.WaitEventSource, sugg.WaitEventKey)
+		if sugg.WaitEventKey == "[redacted]" &&
+			strings.TrimSpace(rt.EventUpgradeSuggestion.WaitEventKey) != "" &&
+			strings.EqualFold(strings.TrimSpace(sugg.MatchedTarget), strings.TrimSpace(rt.EventUpgradeSuggestion.WaitEventKey)) {
+			sugg.MatchedTarget = "[redacted]"
+		} else {
+			sugg.MatchedTarget = sanitizeCacheText(sugg.MatchedTarget)
 		}
 		if sugg.RecommendedEventRule.WebhookID != nil && strings.TrimSpace(*sugg.RecommendedEventRule.WebhookID) != "" {
 			redacted := "[redacted]"

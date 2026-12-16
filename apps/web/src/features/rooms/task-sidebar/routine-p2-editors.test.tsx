@@ -25,6 +25,11 @@ import {
 
 import { RemindersPanel } from "./reminders-panel";
 import RoutineDialogContent from "./routine-dialog-content";
+import { RoutineProvisioningNoticeHost } from "./routine-provisioning-notice";
+import {
+  clearRoutineProvisioningNotices,
+  getRoutineProvisioningNoticesSnapshot,
+} from "./routine-provisioning-store";
 
 const ROOM_ID = "room_p2";
 const TENANT_ID = "tenant_p2";
@@ -151,6 +156,7 @@ function renderDialog(
             routine={options.routine}
             tenantId={TENANT_ID}
           />
+          <RoutineProvisioningNoticeHost />
         </TeamHubRuntimeProvider>
       </AirgapProvider>
     </QueryClientProvider>,
@@ -159,8 +165,14 @@ function renderDialog(
 }
 
 describe("RoutineDialog P2 visual editors", () => {
-  beforeEach(() => clearToasts());
-  afterEach(() => clearToasts());
+  beforeEach(() => {
+    clearToasts();
+    clearRoutineProvisioningNotices();
+  });
+  afterEach(() => {
+    clearToasts();
+    clearRoutineProvisioningNotices();
+  });
 
   it("creates a multi-rule event_listener with Slack on=mine, GitHub auto-webhook banner, and redacted webhook picker", async () => {
     let createdBody: Record<string, unknown> | undefined;
@@ -220,17 +232,17 @@ describe("RoutineDialog P2 visual editors", () => {
       await within(editor).findByTestId("event-listener-github-scope-required"),
     ).toBeVisible();
     expect(
-      within(editor).getByTestId("event-listener-oauth-status"),
-    ).not.toHaveTextContent(/Automatic webhook setup is ready/i);
+      within(editor).queryByTestId("event-listener-auto-attempt-hint"),
+    ).toBeNull();
 
-    // Providing a valid owner/repo scope activates the GitHub auto-ready banner.
+    // Providing a valid owner/repo scope shows accurate attempt wording (not a guarantee).
     fireEvent.click(within(rule1).getByTestId("event-rule-more-filters-1"));
     fireEvent.change(within(rule1).getByLabelText("Repositories"), {
       target: { value: "oldwinter/linger" },
     });
     expect(
-      within(editor).getByTestId("event-listener-oauth-status"),
-    ).toHaveTextContent(/Automatic webhook setup is ready/i);
+      within(editor).getByTestId("event-listener-auto-attempt-hint"),
+    ).toHaveTextContent(/attempt automatic webhook setup/i);
 
     // Add Rule 3 -> Webhook and pick "Deploy Hook" without rendering raw wh_ or ingest_path.
     fireEvent.click(within(editor).getByTestId("event-listener-add-rule"));
@@ -718,21 +730,23 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.click(await screen.findByRole("option", { name: "PR merged" }));
     expect(within(rule0).getByLabelText("From people")).toHaveValue("alice");
 
-    // Submit and verify multi-target toast surfaces BOTH non-success targets (manual_required + air_gapped_blocked).
+    // Submit and verify persistent scrollable provisioning notice surfaces BOTH non-success targets (manual_required + air_gapped_blocked).
     fireEvent.change(within(dialog).getByLabelText("Instruction"), {
       target: { value: "Monitor repos" },
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
 
     await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
-    const dangerToast = getToastsSnapshot().find(
-      (toast) => toast.tone === "danger",
-    );
-    expect(dangerToast).toBeDefined();
-    expect(dangerToast?.message).toContain("oldwinter/manual-repo");
-    expect(dangerToast?.message).toContain("Missing repo admin permission");
-    expect(dangerToast?.message).toContain("eng");
-    expect(dangerToast?.message).toContain("Paused in flight mode");
+    const notice = await screen.findByTestId("routine-provisioning-notice");
+    expect(notice).toBeVisible();
+    expect(notice).toHaveTextContent("oldwinter/manual-repo");
+    expect(notice).toHaveTextContent("Missing repo admin permission");
+    expect(notice).toHaveTextContent("eng");
+    expect(notice).toHaveTextContent("Paused in flight mode");
+    expect(getRoutineProvisioningNoticesSnapshot()).toHaveLength(1);
+    expect(
+      getToastsSnapshot().find((toast) => toast.tone === "danger"),
+    ).toBeUndefined();
   });
 
   it("[P1-7] skips live Slack conversation fetches in flight mode and shows non-replay airgap notice", async () => {
@@ -871,5 +885,430 @@ describe("RoutineDialog P2 visual editors", () => {
     expect(await screen.findByText("External secret target")).toBeVisible();
     expect(screen.getByText("External channel")).toBeVisible();
     expect(document.body.innerHTML).not.toContain("wh_0123456789abcdef");
+  });
+
+  it("[F01] locks two-rule listener when rule A contains [redacted-path] (mixed case/embedded) and omits cadence on rename", async () => {
+    let patchedBody: Record<string, unknown> | undefined;
+    const maskedPathRoutine = makeScheduledRoutine({
+      id: "rt_masked_path",
+      name: "Build log watcher",
+      revision: 6,
+      cadence: {
+        kind: "event_listener",
+        timezone: "UTC",
+        event_rules: [
+          {
+            source: "slack",
+            event: "message",
+            contains: "failed reading [Redacted-Path]/build.log",
+          },
+          {
+            source: "github",
+            event: "pr_opened",
+            in: ["oldwinter/linger"],
+          },
+        ],
+      },
+    });
+    const onUpdate = vi.fn<TestRouteHandler>(({ body }) => {
+      patchedBody = body as Record<string, unknown>;
+      return {
+        ...maskedPathRoutine,
+        name: "Build log watcher v2",
+        revision: 7,
+      };
+    });
+
+    renderDialog({ routine: maskedPathRoutine, onUpdate });
+
+    const dialog = screen.getByRole("dialog", { name: "Edit automation" });
+    expect(
+      within(dialog).getByTestId("routine-event-listener-rules-readonly"),
+    ).toBeVisible();
+    expect(
+      within(dialog).queryByTestId("event-listener-rule-card-1"),
+    ).toBeNull();
+
+    // Name-only rename must succeed while omitting `cadence`.
+    fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
+      target: { value: "Build log watcher v2" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    expect(patchedBody).toEqual({
+      expected_revision: 6,
+      name: "Build log watcher v2",
+    });
+    expect(patchedBody).not.toHaveProperty("cadence");
+  });
+
+  it("[F03] masks Bearer-hyphen, Slack app-token, TeamHub token, raw ID, and ingest path webhook names in both cache and picker UI", async () => {
+    const { queryClient } = renderDialog({
+      webhooks: [
+        { id: "wh_1", name: "Bearer-prod-secret-999" },
+        { id: "wh_2", name: "xapp-1-a0123456789-0123456789abcdef" },
+        { id: "wh_3", name: "th_pat_abcdef1234567890" },
+        { id: "wh_4", name: "wh_0123456789abcdef" },
+        { id: "wh_5", name: "/webhooks/secret-ingest" },
+        { id: "wh_6", name: "Release Alerts" },
+      ],
+    });
+
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Event wait" }));
+    fireEvent.click(
+      within(dialog).getByTestId("routine-wait-type-event-listener"),
+    );
+    const editor = await within(dialog).findByTestId(
+      "routine-event-listener-editor",
+    );
+    const rule0 = within(editor).getByTestId("event-listener-rule-card-0");
+    fireEvent.click(within(rule0).getByLabelText("Event source 1"));
+    fireEvent.click(await screen.findByRole("option", { name: /Webhook/ }));
+
+    fireEvent.click(await within(rule0).findByLabelText("Webhook source 1"));
+    for (let i = 1; i <= 5; i += 1) {
+      expect(
+        await screen.findByRole("option", {
+          name: `Hidden-name webhook #${i}`,
+        }),
+      ).toBeVisible();
+    }
+    expect(
+      screen.getByRole("option", { name: "Release Alerts" }),
+    ).toBeVisible();
+
+    const fullHtml = document.body.innerHTML;
+    const cached = JSON.stringify(
+      queryClient.getQueryData([
+        "teamhub",
+        TENANT_ID,
+        "webhooks",
+        "routine-trigger-options",
+      ]),
+    );
+    for (const secret of [
+      "Bearer-prod-secret-999",
+      "xapp-1-a0123456789-0123456789abcdef",
+      "th_pat_abcdef1234567890",
+      "wh_0123456789abcdef",
+      "/webhooks/secret-ingest",
+    ]) {
+      expect(fullHtml).not.toContain(secret);
+      expect(cached).not.toContain(secret);
+    }
+  });
+
+  it("[F07] retains 4 mixed non-success provisioning outcomes with long hints in a scrollable persistent view across refreshes until dismissed", async () => {
+    const longHint1 =
+      "Repository oldwinter/alpha requires admin:repo_hook OAuth scope; grant permission in Apps or add a manual GitHub webhook targeting your team inbox.";
+    const longHint2 =
+      "Linear team OPS provisioning was blocked while pure-local flight mode is active; reconnect and save again or create the webhook manually.";
+    const longHint3 =
+      "Repository oldwinter/gamma returned 403 Forbidden because your account lacks repository admin rights for webhook management.";
+    const longHint4 =
+      "Repository oldwinter/delta failed upstream registration after rate-limit backoff; retry saving or register the webhook manually.";
+
+    const onCreate = vi.fn<TestRouteHandler>(({ body }) => ({
+      ...makeScheduledRoutine({
+        id: "rt_f07_multi",
+        name: "Multi-target sync",
+      }),
+      cadence: (body as TeamHubRoutine).cadence,
+      webhook_provisioning: [
+        {
+          provider: "github",
+          target: "oldwinter/ok-repo",
+          status: "active",
+          hint: "Auto-connected",
+        },
+        {
+          provider: "github",
+          target: "oldwinter/alpha",
+          status: "manual_required",
+          hint: longHint1,
+        },
+        {
+          provider: "linear",
+          target: "OPS",
+          status: "air_gapped_blocked",
+          hint: longHint2,
+        },
+        {
+          provider: "github",
+          target: "oldwinter/gamma",
+          status: "forbidden",
+          hint: longHint3,
+        },
+        {
+          provider: "github",
+          target: "oldwinter/delta",
+          status: "failed",
+          hint: longHint4,
+        },
+      ],
+    }));
+
+    const { queryClient, renderResult } = renderDialog({ onCreate });
+
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Event wait" }));
+    fireEvent.click(
+      within(dialog).getByTestId("routine-wait-type-event-listener"),
+    );
+    fireEvent.change(within(dialog).getByLabelText("Instruction"), {
+      target: { value: "Watch 4 targets" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+
+    // Simulate list refresh (routine queries refreshed WITHOUT webhook_provisioning) + dialog closing.
+    queryClient.setQueryData(
+      ["teamhub", TENANT_ID, "rooms", ROOM_ID, "routines"],
+      {
+        items: [
+          makeScheduledRoutine({
+            id: "rt_f07_multi",
+            name: "Multi-target sync",
+          }),
+        ],
+      },
+    );
+    renderResult.rerender(
+      <QueryClientProvider client={queryClient}>
+        <RoutineProvisioningNoticeHost />
+      </QueryClientProvider>,
+    );
+
+    const list = await screen.findByTestId("routine-provisioning-notice-list");
+    expect(list.className).toContain("overflow-y-auto");
+    const items = [0, 1, 2, 3].map((i) =>
+      within(list).getByTestId(`routine-provisioning-notice-item-${i}`),
+    );
+    expect(items[0]).toHaveTextContent("oldwinter/alpha");
+    expect(items[0]).toHaveTextContent(longHint1);
+    expect(items[1]).toHaveTextContent("OPS");
+    expect(items[1]).toHaveTextContent(longHint2);
+    expect(items[2]).toHaveTextContent("oldwinter/gamma");
+    expect(items[2]).toHaveTextContent("Permission denied");
+    expect(items[2]).toHaveTextContent(longHint3);
+    expect(items[3]).toHaveTextContent("oldwinter/delta");
+    expect(items[3]).toHaveTextContent("Setup failed");
+    expect(items[3]).toHaveTextContent(longHint4);
+    expect(list).not.toHaveTextContent("oldwinter/ok-repo");
+
+    // Stays open until user explicitly clicks Dismiss.
+    fireEvent.click(screen.getByTestId("routine-provisioning-notice-dismiss"));
+    expect(screen.queryByTestId("routine-provisioning-notice")).toBeNull();
+  });
+
+  it("[F08] accurately describes provisioning on scoped rename, denied hook grant, and flight mode without promising auto-replay", async () => {
+    // 1. Editing an existing scoped GitHub listener (rename-only) must NOT promise auto-setup on save.
+    const scopedExisting = makeScheduledRoutine({
+      id: "rt_scoped_rename",
+      name: "Scoped watcher",
+      revision: 4,
+      cadence: {
+        kind: "event_listener",
+        timezone: "UTC",
+        event_rules: [
+          { source: "github", event: "pr_opened", in: ["oldwinter/linger"] },
+        ],
+      },
+    });
+    const firstRender = renderDialog({ routine: scopedExisting });
+    const editDialog = screen.getByRole("dialog", { name: "Edit automation" });
+    expect(
+      await within(editDialog).findByTestId("event-listener-rename-noop-hint"),
+    ).toHaveTextContent(/renaming alone does not reconfigure webhooks/i);
+    firstRender.renderResult.unmount();
+
+    // 2. Flight mode must state blocked offline without auto-activation after reconnecting, with manual/retry guidance.
+    const airgapRender = renderDialog({ airgap: true });
+    const airgapDialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(
+      within(airgapDialog).getByRole("tab", { name: "Event wait" }),
+    );
+    fireEvent.click(
+      within(airgapDialog).getByTestId("routine-wait-type-event-listener"),
+    );
+    const airgapEditor = await within(airgapDialog).findByTestId(
+      "routine-event-listener-editor",
+    );
+    const rule0 = within(airgapEditor).getByTestId(
+      "event-listener-rule-card-0",
+    );
+    fireEvent.click(within(rule0).getByLabelText("Event source 1"));
+    fireEvent.click(await screen.findByRole("option", { name: /GitHub/ }));
+    const airgapHint = await within(airgapEditor).findByTestId(
+      "event-listener-airgap-provision-hint",
+    );
+    expect(airgapHint).toHaveTextContent(
+      /will not activate automatically after reconnecting/i,
+    );
+    expect(airgapHint).toHaveTextContent(/save again once online to retry/i);
+    airgapRender.renderResult.unmount();
+
+    // 3. Denied hook grant outcome surfaces manual/forbidden details after saving applicable rules.
+    const onDeniedCreate = vi.fn<TestRouteHandler>(({ body }) => ({
+      ...makeScheduledRoutine({ id: "rt_denied_hook", name: "Denied hook" }),
+      cadence: (body as TeamHubRoutine).cadence,
+      webhook_provisioning: [
+        {
+          provider: "github",
+          target: "oldwinter/linger",
+          status: "forbidden",
+          hint: "GitHub OAuth grant does not include webhook admin permission.",
+        },
+      ],
+    }));
+    renderDialog({ onCreate: onDeniedCreate });
+    const createDialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(
+      within(createDialog).getByRole("tab", { name: "Event wait" }),
+    );
+    fireEvent.click(
+      within(createDialog).getByTestId("routine-wait-type-event-listener"),
+    );
+    const createEditor = await within(createDialog).findByTestId(
+      "routine-event-listener-editor",
+    );
+    const createRule0 = within(createEditor).getByTestId(
+      "event-listener-rule-card-0",
+    );
+    fireEvent.click(within(createRule0).getByLabelText("Event source 1"));
+    fireEvent.click(await screen.findByRole("option", { name: /GitHub/ }));
+    fireEvent.click(
+      within(createRule0).getByTestId("event-rule-more-filters-0"),
+    );
+    fireEvent.change(within(createRule0).getByLabelText("Repositories"), {
+      target: { value: "oldwinter/linger" },
+    });
+    expect(
+      within(createEditor).getByTestId("event-listener-auto-attempt-hint"),
+    ).toHaveTextContent(/may fall back to manual setup/i);
+    fireEvent.change(within(createDialog).getByLabelText("Instruction"), {
+      target: { value: "Watch PRs" },
+    });
+    fireEvent.click(
+      within(createDialog).getByRole("button", { name: "Create" }),
+    );
+    await waitFor(() => expect(onDeniedCreate).toHaveBeenCalledTimes(1));
+    expect(
+      await screen.findByTestId("routine-provisioning-notice"),
+    ).toHaveTextContent(/does not include webhook admin permission/i);
+  });
+
+  it("[F09] clears stale UNTIL error after switching RRULE -> Daily -> RRULE -> Never and saves cleanly", async () => {
+    let createdBody: Record<string, unknown> | undefined;
+    const onCreate = vi.fn<TestRouteHandler>(({ body }) => {
+      createdBody = body as Record<string, unknown>;
+      return makeScheduledRoutine({
+        cadence: (body as TeamHubRoutine).cadence,
+      });
+    });
+    renderDialog({ onCreate });
+
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
+    // 1. Select RRULE
+    fireEvent.click(within(dialog).getByLabelText("When"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Custom repeat (RRULE)" }),
+    );
+    const rruleEditor1 = await within(dialog).findByTestId(
+      "routine-rrule-editor",
+    );
+    // 2. Select On date and clear UNTIL
+    fireEvent.click(within(rruleEditor1).getByTestId("rrule-end-until"));
+    fireEvent.change(within(rruleEditor1).getByTestId("rrule-until-input"), {
+      target: { value: "" },
+    });
+    expect(
+      within(rruleEditor1).getByTestId("rrule-validation-error"),
+    ).toHaveTextContent(/valid end date/i);
+
+    // 3. Switch recurring selector to Every day (unmounts RoutineRRuleEditor)
+    fireEvent.click(within(dialog).getByLabelText("When"));
+    fireEvent.click(await screen.findByRole("option", { name: "Every day" }));
+    expect(within(dialog).queryByTestId("routine-rrule-editor")).toBeNull();
+
+    // 4. Switch back to RRULE (remounts RoutineRRuleEditor with null local buffer)
+    fireEvent.click(within(dialog).getByLabelText("When"));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Custom repeat (RRULE)" }),
+    );
+    const rruleEditor2 = await within(dialog).findByTestId(
+      "routine-rrule-editor",
+    );
+
+    // 5. Click Never and Save -> MUST succeed without any stranded UNTIL error!
+    fireEvent.click(within(rruleEditor2).getByTestId("rrule-end-never"));
+    fireEvent.change(within(dialog).getByLabelText("Instruction"), {
+      target: { value: "Weekly check" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    expect(within(dialog).queryByTestId("routine-save-error")).toBeNull();
+    expect(
+      (createdBody?.cadence as { rrule?: string } | undefined)?.rrule,
+    ).not.toContain("UNTIL=");
+  });
+
+  it("[F10] saves dot-prefixed GitHub repo scope org/.github with manual setup hint and supports editing a sibling rule", async () => {
+    let createdBody: Record<string, unknown> | undefined;
+    const onCreate = vi.fn<TestRouteHandler>(({ body }) => {
+      createdBody = body as Record<string, unknown>;
+      return makeScheduledRoutine({
+        cadence: (body as TeamHubRoutine).cadence,
+      });
+    });
+    renderDialog({ onCreate });
+
+    const dialog = screen.getByRole("dialog", { name: "New automation" });
+    fireEvent.click(within(dialog).getByRole("tab", { name: "Event wait" }));
+    fireEvent.click(
+      within(dialog).getByTestId("routine-wait-type-event-listener"),
+    );
+    const editor = await within(dialog).findByTestId(
+      "routine-event-listener-editor",
+    );
+    const rule0 = within(editor).getByTestId("event-listener-rule-card-0");
+    fireEvent.click(within(rule0).getByLabelText("Event source 1"));
+    fireEvent.click(await screen.findByRole("option", { name: /GitHub/ }));
+    fireEvent.click(within(rule0).getByTestId("event-rule-more-filters-0"));
+    fireEvent.change(within(rule0).getByLabelText("Repositories"), {
+      target: { value: "org/.github" },
+    });
+    // org/.github is valid for manual filtering but not auto-provisioned -> shows manual hint, does NOT block save.
+    expect(
+      within(editor).getByTestId("event-listener-github-scope-required"),
+    ).toBeVisible();
+
+    // Add and configure a sibling rule in the same automation.
+    fireEvent.click(within(editor).getByTestId("event-listener-add-rule"));
+    const rule1 = await within(editor).findByTestId(
+      "event-listener-rule-card-1",
+    );
+    fireEvent.click(within(rule1).getByTestId("event-rule-more-filters-1"));
+    fireEvent.change(within(rule1).getByLabelText("Channels"), {
+      target: { value: "#ops" },
+    });
+
+    fireEvent.change(within(dialog).getByLabelText("Instruction"), {
+      target: { value: "Watch org/.github and Slack ops" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
+    expect(createdBody?.cadence).toMatchObject({
+      kind: "event_listener",
+      event_rules: [
+        { source: "github", event: "workflow_finished", in: ["org/.github"] },
+        { source: "slack", event: "message", in: ["ops"] },
+      ],
+    });
   });
 });

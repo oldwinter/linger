@@ -345,7 +345,12 @@ function dayMatchesByDay(
  * sparse rules like `FREQ=HOURLY;BYHOUR=9;BYMINUTE=0,55`.
  */
 function violatesMinIntervalUtc(parsed: RawParsedRRule): boolean {
-  if (parsed.count !== null && parsed.count <= 1) return false;
+  // Finite COUNT / UNTIL windows depend on the server-authoritative effective
+  // anchor, timezone, remaining fire count, and UNTIL horizon (mirroring
+  // TeamHub `reminder/cadence.go:590-594`). Defer bounded rules to TeamHub so
+  // valid finite schedules such as `FREQ=DAILY;BYHOUR=9;BYMINUTE=0,5;COUNT=2`
+  // created at 09:02 UTC or a 1-occurrence UNTIL window are never misrejected.
+  if (parsed.count !== null || parsed.untilRaw !== null) return false;
   if (parsed.byMinute.length < 2) return false;
 
   // Within a single firing hour, adjacent BYMINUTE values < 10m apart always

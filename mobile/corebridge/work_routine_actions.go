@@ -3,6 +3,7 @@ package corebridge
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,17 +19,74 @@ import (
 )
 
 var (
-	routineModelOverridePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
-	webhookSensitiveNamePattern  = regexp.MustCompile(`(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'` + "`" + `]+|hooks\.slack\.com/[^\s"'` + "`" + `]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}|-----begin [a-z0-9 -]*private key)`)
-	webhookSensitivePrefixRegexp = regexp.MustCompile(`(?i)^(?:xox[baprs]-|sk_[a-z0-9]+_|gh[pousr]_|lin_api_|whsec_|hooks\.slack\.com|bearer_)`)
+	routineModelOverridePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
+	redactedMarkerPattern       = regexp.MustCompile(`(?i)\[redacted(?:-path)?\]`)
+	webhookSensitiveNamePattern = regexp.MustCompile(
+		`(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'` + "`" + `<>)}\]]+|hooks\.slack\.com/[^\s"'` + "`" + `<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|\bbearer-[A-Za-z0-9._~+/=-]+|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key)`,
+	)
+	webhookSensitivePrefixRegexp = regexp.MustCompile(
+		`(?i)^(?:xox[abprsec]-|xapp-|th_(?:agent|run|sess|usr|api|pat)_|(?:sk|rk)_[a-z0-9]+_|gh[pousr]_|github_pat_|lin_api_|whsec_|hooks\.slack\.com|bearer[ \t]|bearer-|bearer_)`,
+	)
+	webhookBasicAuthPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])basic[ \t]+([A-Za-z0-9+/]{4,}={0,2})(?:$|[^A-Za-z0-9+/=])`)
 )
+
+func containsWebhookBasicAuth(trimmed string) bool {
+	lowerTrimmed := strings.ToLower(trimmed)
+	for _, m := range webhookBasicAuthPattern.FindAllStringSubmatch(trimmed, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		tok := m[1]
+		var decoded []byte
+		var err error
+		if strings.Contains(tok, "=") || len(tok)%4 == 0 {
+			decoded, err = base64.StdEncoding.DecodeString(tok)
+		} else {
+			decoded, err = base64.RawStdEncoding.DecodeString(tok)
+		}
+		if err == nil && len(decoded) >= 3 && utf8.Valid(decoded) && bytes.Contains(decoded, []byte(":")) {
+			printable := true
+			for _, r := range string(decoded) {
+				if r < 0x20 || r == 0x7f {
+					printable = false
+					break
+				}
+			}
+			if printable {
+				return true
+			}
+		}
+		isOpaque := len(tok) >= 8 && (strings.ContainsAny(tok, "+/=") || func() bool {
+			var hasL, hasU, hasD bool
+			for _, r := range tok {
+				switch {
+				case r >= 'a' && r <= 'z':
+					hasL = true
+				case r >= 'A' && r <= 'Z':
+					hasU = true
+				case r >= '0' && r <= '9':
+					hasD = true
+				}
+			}
+			return (hasD && (hasL || hasU)) || (hasL && hasU)
+		}())
+		if (len(tok) >= 16 && isOpaque) ||
+			(strings.HasPrefix(lowerTrimmed, "basic ") && strings.TrimSpace(trimmed[len("basic "):]) == tok && isOpaque) {
+			return true
+		}
+	}
+	return false
+}
 
 func sanitizeWebhookDisplayName(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
 		return ""
 	}
-	if webhookSensitiveNamePattern.MatchString(trimmed) || webhookSensitivePrefixRegexp.MatchString(trimmed) {
+	if redactedMarkerPattern.MatchString(trimmed) ||
+		webhookSensitiveNamePattern.MatchString(trimmed) ||
+		webhookSensitivePrefixRegexp.MatchString(trimmed) ||
+		containsWebhookBasicAuth(trimmed) {
 		return ""
 	}
 	return trimmed
@@ -170,6 +228,13 @@ func (r *Runtime) handleWorkRoutineWebhooks(ctx context.Context, _ json.RawMessa
 	}
 	items, err := client.ListTenantWebhooks(ctx, tenantID, 100)
 	if err != nil {
+		var apiErr *api.APIError
+		if errors.As(err, &apiErr) {
+			if (apiErr.StatusCode == http.StatusForbidden && apiErr.IsCode("FORBIDDEN_PATH")) ||
+				(client.Mode() != api.AuthModeDirect && (apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusNotFound)) {
+				return nil, "WEBHOOKS_UNSUPPORTED_VIA_GATEWAY", errors.New("corebridge: named webhook listing is unavailable on paired connection")
+			}
+		}
 		code, mappedErr := classifyRoutineAPIError(client, err, false)
 		return nil, code, mappedErr
 	}
@@ -743,11 +808,17 @@ func normalizeRoutineCadence(cad api.RoutineCadence) (api.RoutineCadence, error)
 	}
 	cad.WaitEventSource = trimLowerOptionalStringPtr(cad.WaitEventSource)
 	cad.WaitEventKey = trimOptionalStringPtr(cad.WaitEventKey)
+	if cad.WaitEventKey != nil && containsRedactedMarker(*cad.WaitEventKey) {
+		return api.RoutineCadence{}, errors.New("corebridge: redacted wait_event_key placeholder cannot be submitted")
+	}
 	if len(cad.WaitEventKinds) > 0 {
 		cleaned := make([]string, 0, len(cad.WaitEventKinds))
 		for _, k := range cad.WaitEventKinds {
 			v := strings.ToLower(strings.TrimSpace(k))
 			if v != "" && !slices.Contains(cleaned, v) {
+				if containsRedactedMarker(v) {
+					return api.RoutineCadence{}, errors.New("corebridge: redacted wait_event_kinds placeholder cannot be submitted")
+				}
 				cleaned = append(cleaned, v)
 			}
 		}
@@ -799,7 +870,7 @@ func normalizeRoutineEventRuleRaw(raw json.RawMessage) (json.RawMessage, error) 
 func containsRedactedMarker(value any) bool {
 	switch v := value.(type) {
 	case string:
-		return strings.Contains(strings.ToLower(v), "[redacted]")
+		return redactedMarkerPattern.MatchString(v)
 	case []any:
 		for _, item := range v {
 			if containsRedactedMarker(item) {
@@ -807,8 +878,8 @@ func containsRedactedMarker(value any) bool {
 			}
 		}
 	case map[string]any:
-		for _, item := range v {
-			if containsRedactedMarker(item) {
+		for key, item := range v {
+			if redactedMarkerPattern.MatchString(key) || containsRedactedMarker(item) {
 				return true
 			}
 		}

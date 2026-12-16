@@ -1,6 +1,8 @@
 package dev.oldwinter.lingerx.core
 
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.ui.screens.renderRoutineRunFoldedBadgeLabel
+import dev.oldwinter.lingerx.ui.screens.resolveRoutineRunFoldedBadgeSpec
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -596,6 +598,410 @@ class WorkRoutineP2Tests {
         assertFalse(sanitized.contains("wh_0123456789abcdef"))
         assertFalse(sanitized.contains("/ingest/secret-hook"))
         assertTrue(sanitized.contains("[redacted]"))
+
+        // F12: Exercise WorkRoutineDetailSheet's actual folded-badge branch against real EN and zh-CN XML resources.
+        val enXml = parseStringsXml(File("src/main/res/values/strings_work.xml"))
+        val zhXml = parseStringsXml(File("src/main/res/values-zh-rCN/strings_work.xml"))
+        val idToName = R.string::class.java.fields.associate { field ->
+            field.getInt(null) to field.name
+        }
+        val resolveEn: (Int) -> String = { resId ->
+            val key = idToName[resId] ?: error("Unknown string resource id $resId")
+            enXml[key] ?: error("Missing EN string $key")
+        }
+        val resolveZh: (Int) -> String = { resId ->
+            val key = idToName[resId] ?: error("Unknown string resource id $resId")
+            zhXml[key] ?: error("Missing zh-CN string $key")
+        }
+
+        // 0 -> badge omitted
+        assertNull(resolveRoutineRunFoldedBadgeSpec(runZero))
+        assertNull(renderRoutineRunFoldedBadgeLabel(runZero, resolveEn))
+        assertNull(renderRoutineRunFoldedBadgeLabel(runZero, resolveZh))
+
+        // 1 -> singular resource (exact match, never plural)
+        val specOne = resolveRoutineRunFoldedBadgeSpec(runOne)
+        assertEquals(R.string.work_routines_run_folded_event_one, specOne?.resId)
+        assertNull(specOne?.formatArg)
+        assertEquals("Folded 1 follow-up event", renderRoutineRunFoldedBadgeLabel(runOne, resolveEn))
+        assertEquals(
+            "\u672c\u6b21\u5408\u5e76\u5904\u7406 1 \u6761\u540e\u7eed\u4e8b\u4ef6",
+            renderRoutineRunFoldedBadgeLabel(runOne, resolveZh),
+        )
+
+        // 20 -> cap plural resource
+        val specCap = resolveRoutineRunFoldedBadgeSpec(runCap)
+        assertEquals(R.string.work_routines_run_folded_events, specCap?.resId)
+        assertEquals(20, specCap?.formatArg)
+        assertEquals("Folded 20 follow-up events", renderRoutineRunFoldedBadgeLabel(runCap, resolveEn))
+        assertEquals(
+            "\u672c\u6b21\u5408\u5e76\u5904\u7406 20 \u6761\u540e\u7eed\u4e8b\u4ef6",
+            renderRoutineRunFoldedBadgeLabel(runCap, resolveZh),
+        )
+    }
+
+    @Test
+    fun `F01 F10 two-rule redacted-path locks session and org dot github is allowed for manual filter`() {
+        // F01: Both [REDACTED] and [redacted-path] (mixed case & embedded) lock the entire session
+        // when rule A contains a placeholder and rule B is normal.
+        val markers = listOf(
+            "[REDACTED]",
+            "[redacted]",
+            "[redacted-path]",
+            "[Redacted-Path]",
+            "failed reading [redacted-path]/build.log",
+            "prefix [ReDaCtEd] suffix",
+        )
+        for (marker in markers) {
+            val rt = RoutineRecordDto(
+                id = "rt_f01",
+                roomId = "room_1",
+                name = "Path watcher",
+                instruction = "Check build log",
+                revision = 5L,
+                cadence = CoreBridgeJson.parseToJsonElement(
+                    """{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"slack","event":"message","contains":"$marker"},{"source":"github","event":"pr_opened","in":["org/repo"]}]}""",
+                ),
+            )
+            val draft = RoutineCadenceCodec.fromRoutine(rt)
+            assertTrue("Expected marker '$marker' to lock event_listener rules", draft.eventRulesRedactedLocked)
+
+            // Attempting to edit sibling rule B must NOT submit cadence.
+            val editedSibling = draft.copy(
+                name = "Path watcher v2",
+                eventRules = draft.eventRules.mapIndexed { i, r ->
+                    if (i == 1) r.copy(event = "pr_merged") else r
+                },
+            )
+            val renamePayload = RoutineCadenceCodec.buildUpdatePayload(editedSibling)
+            assertNotNull("Name-only PATCH must still succeed when rules are locked", renamePayload)
+            assertEquals("Path watcher v2", renamePayload!!["name"]?.jsonPrimitive?.content)
+            assertFalse("Locked redacted rules must omit cadence on PATCH", renamePayload.containsKey("cadence"))
+            assertNull("buildCadence must reject locked redacted rules", RoutineCadenceCodec.buildCadence(editedSibling))
+
+            // Manually introducing either marker into unlocked drafts is also rejected.
+            val introducedDraft = RoutineCadenceCodec.defaultDraft("room_1").copy(
+                name = "Bad",
+                instruction = "Run",
+                kind = RoutineCadenceKind.EVENT_LISTENER,
+                eventRules = listOf(
+                    RoutineEventRuleDraft(source = "slack", event = "message", contains = marker),
+                    RoutineEventRuleDraft(source = "github", event = "pr_opened", inItems = listOf("org/repo")),
+                ),
+            )
+            assertEquals(RoutineFormError.EVENT_RULES_REDACTED, RoutineCadenceCodec.validateForm(introducedDraft))
+            assertNull(RoutineCadenceCodec.buildCadence(introducedDraft))
+        }
+
+        // F10: `org/.github` is valid for stored event filter & sibling edits, but ineligible for strict auto-provision.
+        assertTrue(RoutineEventListenerCodec.isValidGitHubFilterRepoScope("org/.github"))
+        assertFalse(RoutineEventListenerCodec.isValidGitHubRepoScope("org/.github"))
+        assertFalse(RoutineEventListenerCodec.isValidGitHubFilterRepoScope("just-repo"))
+        val dotGithubDraft = RoutineCadenceCodec.defaultDraft("room_1").copy(
+            name = "Org dot github watcher",
+            instruction = "Watch org/.github",
+            kind = RoutineCadenceKind.EVENT_LISTENER,
+            eventRules = listOf(
+                RoutineEventRuleDraft(source = "github", event = "pr_opened", inItems = listOf("org/.github")),
+                RoutineEventRuleDraft(source = "slack", event = "message", inItems = listOf("ops")),
+            ),
+        )
+        assertNull(RoutineCadenceCodec.validateForm(dotGithubDraft))
+        assertNotNull(RoutineCadenceCodec.buildCreatePayload(dotGithubDraft))
+    }
+
+    @Test
+    fun `F03 F06 webhook picker sanitizes all secret families clears stale options on paired rejection and preserves opaque selection`() = runBlocking {
+        // F03: Aligned synthetic webhook display name guard across all backend secret families.
+        assertEquals("Deploy Alerts", RoutineExternalTargetCodec.sanitizeWebhookDisplayName("Deploy Alerts"))
+        assertEquals("Basic Alerts", RoutineExternalTargetCodec.sanitizeWebhookDisplayName("Basic Alerts"))
+        val sensitiveNames = listOf(
+            "Bearer-prod-token-12345",
+            "bearer-short",
+            "Bearer supersecrettoken123",
+            "xapp-1-a0123456789-0123456789abcdef",
+            "XApp-2-A0987654321-AbCdEf0123456789",
+            "th_pat_abcdef1234567890",
+            "th_agent_0123456789abcdef",
+            "wh_0123456789abcdef",
+            "/webhooks/prod-secret-path",
+            "/hooks/v1/wh_abc12345678",
+            "whsec_abcdef123456",
+            "Basic dXNlcjpwYXNz",
+            "AIzaSyDummySyntheticKey1234567890abc",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig123456",
+        )
+        for (bad in sensitiveNames) {
+            assertNull("Expected sensitive webhook name '$bad' to be masked", RoutineExternalTargetCodec.sanitizeWebhookDisplayName(bad))
+        }
+
+        // F06: (a) Available endpoint list loads sanitized named options; (b) paired route rejection clears stale options.
+        var mode = "available"
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                if (type == "work.routine.webhooks") {
+                    return when (mode) {
+                        "available" -> ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(
+                                """{"items":[{"id":"wh_live_1","name":"Deploy Alerts","adapter":"generic","enabled":true},{"id":"wh_live_2","name":"Bearer-prod-secret","adapter":"generic","enabled":true},{"id":"wh_live_3","name":"xapp-1-a0123456789-0123456789abcdef","adapter":"generic","enabled":true}]}""",
+                            ),
+                        )
+                        "paired_rejected" -> ActionResponseDto(
+                            ok = false,
+                            code = "WEBHOOKS_UNSUPPORTED_VIA_GATEWAY",
+                            message = "path not allowed on paired gateway",
+                        )
+                        else -> ActionResponseDto(ok = false, code = "TIMEOUT", message = "timed out")
+                    }
+                }
+                return ActionResponseDto(ok = true)
+            }
+        }
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        // (a) Named webhooks available -> sanitized before caching into WorkUiState.
+        controller.loadRoutineWebhooks()
+        assertEquals(RoutineWebhooksLoadState.LOADED, controller.state.value.routineWebhooksState)
+        assertEquals(3, controller.state.value.routineWebhooks.size)
+        assertEquals("Deploy Alerts", controller.state.value.routineWebhooks[0].name)
+        assertEquals("", controller.state.value.routineWebhooks[1].name)
+        assertEquals("", controller.state.value.routineWebhooks[2].name)
+
+        // Existing rule with an opaque configured webhookId preserves it cleanly.
+        val existingRule = RoutineEventRuleDraft(source = "webhook", event = "call", webhookId = "wh_existing_opaque")
+
+        // (b) Paired route rejection MUST immediately clear stale options, expose UNAVAILABLE_PAIRED + error,
+        //     while existing opaque webhook selection remains untouched in draft/JSON.
+        mode = "paired_rejected"
+        controller.loadRoutineWebhooks()
+        assertTrue("Stale webhook options must be cleared on paired rejection", controller.state.value.routineWebhooks.isEmpty())
+        assertEquals(RoutineWebhooksLoadState.UNAVAILABLE_PAIRED, controller.state.value.routineWebhooksState)
+        assertFalse(controller.state.value.routineWebhooksError.isNullOrBlank())
+
+        val jsonRules = RoutineEventListenerCodec.toJsonList(listOf(existingRule))
+        assertEquals("wh_existing_opaque", jsonRules.first()["webhook_id"]?.jsonPrimitive?.content)
+
+        // Retry after transport becomes available reloads named options cleanly.
+        mode = "available"
+        controller.loadRoutineWebhooks()
+        assertEquals(RoutineWebhooksLoadState.LOADED, controller.state.value.routineWebhooksState)
+        assertEquals(3, controller.state.value.routineWebhooks.size)
+        assertNull(controller.state.value.routineWebhooksError)
+    }
+
+    @Test
+    fun `F04 failed live owner read blocks cached redacted once_wait from writing placeholder back on deadline change`() = runBlocking {
+        val toasts = mutableListOf<Pair<String, Boolean>>()
+        val calls = mutableListOf<String>()
+        var getMode = "error_response"
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                calls.add(type)
+                return when (type) {
+                    "work.routine.get" -> when (getMode) {
+                        "error_response" -> ActionResponseDto(ok = false, code = "NOT_CONNECTED", message = "offline")
+                        "exception" -> throw RuntimeException("socket reset")
+                        else -> ActionResponseDto(
+                            ok = true,
+                            data = CoreBridgeJson.parseToJsonElement(
+                                """{"routine":{"id":"rt_wait_1","room_id":"room_1","name":"Wait hook","instruction":"Run","revision":4,"cadence":{"kind":"once_wait","timezone":"UTC","run_at":"2026-12-20T09:00:00Z","wait_event_source":"webhook","wait_event_key":"wh_live_owner_key_999"}}}""",
+                            ),
+                        )
+                    }
+                    else -> ActionResponseDto(ok = true)
+                }
+            }
+        }
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            onToast = { msg, err -> toasts.add(msg to err) },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        val cachedMaskedWait = RoutineRecordDto(
+            id = "rt_wait_1",
+            roomId = "room_1",
+            name = "Wait hook",
+            instruction = "Run",
+            revision = 4L,
+            cadence = CoreBridgeJson.parseToJsonElement(
+                """{"kind":"once_wait","timezone":"UTC","run_at":"2026-12-20T09:00:00Z","wait_event_source":"webhook","wait_event_key":"[redacted]"}""",
+            ),
+        )
+        assertTrue(cachedMaskedWait.requiresLiveOwnerFetchForEdit)
+
+        // 1. Error response path: onLoaded MUST NOT be called with cached [redacted] wait key.
+        var loadedCount = 0
+        controller.fetchRoutineForEdit(cachedMaskedWait) { loadedCount += 1 }
+        assertEquals(0, loadedCount)
+        assertTrue(toasts.last().second)
+
+        // 2. Exception path: onLoaded MUST NOT be called with cached [redacted] wait key.
+        getMode = "exception"
+        controller.fetchRoutineForEdit(cachedMaskedWait) { loadedCount += 1 }
+        assertEquals(0, loadedCount)
+        assertTrue(toasts.last().second)
+
+        // 3. Defense in depth: even if a draft is created from cached [redacted] / [redacted-path] wait key,
+        //    changing the deadline after reconnect NEVER serializes cadence with [redacted], while rename-only omits cadence.
+        val cachedDraft = RoutineCadenceCodec.fromRoutine(cachedMaskedWait)
+        assertTrue(cachedDraft.waitEventKeyRedactedLocked)
+        val deadlineMoved = cachedDraft.copy(onceDate = "2026-12-25", hour = 14)
+        assertFalse(deadlineMoved.shouldSendCadenceOnUpdate)
+        assertNull(RoutineCadenceCodec.buildCadence(deadlineMoved))
+        assertNull(RoutineCadenceCodec.buildUpdatePayload(deadlineMoved))
+
+        val renameOnly = cachedDraft.copy(name = "Wait hook renamed")
+        val renamePayload = RoutineCadenceCodec.buildUpdatePayload(renameOnly)
+        assertNotNull(renamePayload)
+        assertFalse(renamePayload!!.containsKey("cadence"))
+
+        // 4. After reconnect, live owner fetch returns real unmasked key -> deadline change submits real key.
+        getMode = "live_ok"
+        var freshRecord: RoutineRecordDto? = null
+        controller.fetchRoutineForEdit(cachedMaskedWait) { freshRecord = it }
+        assertNotNull(freshRecord)
+        val liveDraft = RoutineCadenceCodec.fromRoutine(freshRecord!!)
+        assertFalse(liveDraft.waitEventKeyRedactedLocked)
+        val liveDeadlineMoved = liveDraft.copy(onceDate = "2026-12-25", hour = 14)
+        val livePayload = RoutineCadenceCodec.buildUpdatePayload(liveDeadlineMoved)
+        assertNotNull(livePayload)
+        val sentKey = livePayload!!["cadence"]?.jsonObject?.get("wait_event_key")?.jsonPrimitive?.content
+        assertEquals("wh_live_owner_key_999", sentKey)
+    }
+
+    @Test
+    fun `F05 bounded COUNT and UNTIL RRULEs defer to TeamHub while unbounded violations are still caught`() {
+        // Bounded valid schedules deferred to TeamHub (anchor/remaining count/UNTIL horizon are server-authoritative).
+        assertNull(RoutineRRuleCodec.validate("FREQ=DAILY;BYHOUR=9;BYMINUTE=0,5;COUNT=2"))
+        assertNull(RoutineRRuleCodec.validate("FREQ=DAILY;BYHOUR=9;BYMINUTE=0,5;UNTIL=20261216T090400Z"))
+        assertNull(RoutineRRuleCodec.validate("FREQ=DAILY;BYHOUR=0,23;BYMINUTE=0,55;UNTIL=20261216T235000Z"))
+        // Unbounded violations still caught.
+        assertEquals(
+            RoutineRRuleError.TOO_FREQUENT,
+            RoutineRRuleCodec.validate("FREQ=DAILY;BYHOUR=0,23;BYMINUTE=0,55"),
+        )
+        assertEquals(
+            RoutineRRuleError.TOO_FREQUENT,
+            RoutineRRuleCodec.validate("FREQ=HOURLY;BYMINUTE=0,5"),
+        )
+        // Valid sparse unbounded rules remain accepted.
+        assertNull(RoutineRRuleCodec.validate("FREQ=HOURLY;BYHOUR=9;BYMINUTE=0,55"))
+        assertNull(RoutineRRuleCodec.validate("FREQ=DAILY;INTERVAL=2;BYHOUR=0,23;BYMINUTE=0,55"))
+    }
+
+    @Test
+    fun `F07 retains 4 mixed non-success provisioning outcomes with long hints across refreshes until dismissed`() = runBlocking {
+        val hint1 = "Repository oldwinter/alpha needs admin:repo_hook OAuth permission or a manual GitHub webhook."
+        val hint2 = "Linear team OPS is blocked in flight mode; reconnect and save again or configure manually."
+        val hint3 = "Repository oldwinter/gamma returned 403 Forbidden due to missing repository admin access."
+        val hint4 = "Repository oldwinter/delta failed upstream registration after retries; please configure manually."
+
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "work.routine.create" -> ActionResponseDto(
+                    ok = true,
+                    data = CoreBridgeJson.parseToJsonElement(
+                        """{"routine":{"id":"rt_f07","room_id":"room_1","name":"Four targets","instruction":"Monitor","revision":1,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_opened","in":["oldwinter/alpha"]}]},"webhook_provisioning":[{"provider":"github","target":"oldwinter/ok","status":"active","hint":"Active"},{"provider":"github","target":"oldwinter/alpha","status":"manual_required","hint":"$hint1"},{"provider":"linear","target":"OPS","status":"air_gapped_blocked","hint":"$hint2"},{"provider":"github","target":"oldwinter/gamma","status":"forbidden","hint":"$hint3"},{"provider":"github","target":"oldwinter/delta","status":"failed","hint":"$hint4"}]}}""",
+                    ),
+                )
+                "work.routine.list" -> ActionResponseDto(
+                    ok = true,
+                    data = CoreBridgeJson.parseToJsonElement(
+                        """{"items":[{"id":"rt_f07","room_id":"room_1","name":"Four targets","instruction":"Monitor","revision":1,"cadence":{"kind":"event_listener","timezone":"UTC","event_rules":[{"source":"github","event":"pr_opened","in":["oldwinter/alpha"]}]}}],"offline":false}""",
+                    ),
+                )
+                else -> ActionResponseDto(ok = true)
+            }
+        }
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+
+        val draft = RoutineCadenceCodec.defaultDraft("room_1").copy(
+            name = "Four targets",
+            instruction = "Monitor",
+            kind = RoutineCadenceKind.EVENT_LISTENER,
+            eventRules = listOf(
+                RoutineEventRuleDraft(source = "github", event = "pr_opened", inItems = listOf("oldwinter/alpha")),
+            ),
+        )
+        val done = CompletableDeferred<Unit>()
+        controller.saveRoutine(draft, successToast = "Saved") { done.complete(Unit) }
+        withTimeout(2000) { done.await() }
+
+        // Refresh list (which omits webhook_provisioning) -> all 4 items remain individually accessible without truncation.
+        controller.refreshRoutines(refresh = true)
+        val alertState = controller.state.value.routineProvisioningAlertState
+        assertNotNull(alertState)
+        assertEquals(4, alertState!!.items.size)
+        assertEquals("oldwinter/alpha", alertState.items[0].target)
+        assertEquals(hint1, alertState.items[0].hint)
+        assertEquals("OPS", alertState.items[1].target)
+        assertEquals(hint2, alertState.items[1].hint)
+        assertEquals("oldwinter/gamma", alertState.items[2].target)
+        assertEquals("forbidden", alertState.items[2].status)
+        assertEquals(hint3, alertState.items[2].hint)
+        assertEquals("oldwinter/delta", alertState.items[3].target)
+        assertEquals("failed", alertState.items[3].status)
+        assertEquals(hint4, alertState.items[3].hint)
+
+        // Only explicit dismissal clears the alert state.
+        controller.dismissRoutineProvisioningAlert()
+        assertNull(controller.state.value.routineProvisioningAlertState)
+        assertNull(controller.state.value.routineProvisioningAlert)
+    }
+
+    @Test
+    fun `F13 external target parity normalizes scoped hash enforces per-segment secret prefixes and canonical 256 limit`() {
+        // Long Linear key & ordinary scoped channel stay valid.
+        assertEquals(
+            NormalizedExternalTarget("linear:ENG-123456789", "ENG-123456789"),
+            RoutineExternalTargetCodec.normalize(RoutineResultsToMode.LINEAR_ISSUE, "linear:ENG-123456789"),
+        )
+        assertEquals(
+            NormalizedExternalTarget("channel:T1:C9", "T1:C9"),
+            RoutineExternalTargetCodec.normalize(RoutineResultsToMode.EXTERNAL_CHANNEL, "channel:T1:C9"),
+        )
+        // Optional scoped hash normalized: channel:team:#general -> channel:team:general.
+        assertEquals(
+            NormalizedExternalTarget("channel:team:general", "team:general"),
+            RoutineExternalTargetCodec.normalize(RoutineResultsToMode.EXTERNAL_CHANNEL, "channel:team:#general"),
+        )
+        assertEquals(
+            NormalizedExternalTarget("channel:team:general", "team:general"),
+            RoutineExternalTargetCodec.normalize(RoutineResultsToMode.EXTERNAL_CHANNEL, "team:#general"),
+        )
+        // Per-segment secret prefix checks reject `bearer_` in scope or channel.
+        assertNull(RoutineExternalTargetCodec.normalize(RoutineResultsToMode.EXTERNAL_CHANNEL, "channel:bearer_example:C123"))
+        assertNull(RoutineExternalTargetCodec.normalize(RoutineResultsToMode.LINEAR_ISSUE, "linear:bearer_example:ENG-123"))
+        assertNull(RoutineExternalTargetCodec.normalize(RoutineResultsToMode.EXTERNAL_CHANNEL, "channel:team:xapp-1-a0123456789-0123456789abc"))
+        assertNull(RoutineExternalTargetCodec.normalize(RoutineResultsToMode.EXTERNAL_CHANNEL, "channel:team:th_pat_abcdef1234567890"))
+        // 250-char unprefixed scoped body expands to 258 chars with "channel:" -> must reject (>256).
+        val unprefixedTooLong = "a".repeat(124) + ":" + "b".repeat(125)
+        assertEquals(250, unprefixedTooLong.length)
+        assertNull(RoutineExternalTargetCodec.normalize(RoutineResultsToMode.EXTERNAL_CHANNEL, unprefixedTooLong))
+        // 248-char unprefixed scoped body expands to 256 chars -> must pass.
+        val unprefixedExact = "a".repeat(123) + ":" + "b".repeat(124)
+        assertEquals(256, "channel:$unprefixedExact".length)
+        assertEquals(
+            NormalizedExternalTarget("channel:$unprefixedExact", unprefixedExact),
+            RoutineExternalTargetCodec.normalize(RoutineResultsToMode.EXTERNAL_CHANNEL, unprefixedExact),
+        )
     }
 
     private fun parseStringsXml(file: File): Map<String, String> {

@@ -45,7 +45,6 @@ import dev.oldwinter.lingerx.core.RoutineRunStatus
 import dev.oldwinter.lingerx.core.RoutineRunTriggerKind
 import dev.oldwinter.lingerx.core.RoutineRunsInMode
 import dev.oldwinter.lingerx.core.RoutineSummaryLabels
-import dev.oldwinter.lingerx.core.formatFoldedEventCountBadge
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -277,18 +276,7 @@ internal fun WorkRoutineDetailSheet(
                             style = TownTheme.typography.eyebrow,
                             color = colors.inkMuted,
                         )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            routine.webhookProvisioning.forEach { entry ->
-                                TownBadge(
-                                    label = webhookProvisioningBadgeLabel(entry),
-                                    dotColor = webhookProvisioningDotColor(entry),
-                                    backgroundColor = colors.surface,
-                                )
-                            }
-                        }
+                        RoutineProvisioningSummaryList(entries = routine.webhookProvisioning)
                     }
                 }
             }
@@ -675,13 +663,12 @@ private fun RoutineRunHistoryRow(
                     label = routineRunTriggerLabel(run.parsedTriggerKind),
                     backgroundColor = colors.surface,
                 )
-                val foldedOne = stringResource(R.string.work_routines_run_folded_event_one)
-                val foldedManyFmt = stringResource(R.string.work_routines_run_folded_events)
-                formatFoldedEventCountBadge(
-                    count = run.foldedEventCount,
-                    oneLabel = foldedOne,
-                    manyFormat = { n -> String.format(foldedManyFmt, n) },
-                )?.let { foldedLabel ->
+                resolveRoutineRunFoldedBadgeSpec(run)?.let { foldedSpec ->
+                    val foldedLabel = if (foldedSpec.formatArg != null) {
+                        stringResource(foldedSpec.resId, foldedSpec.formatArg)
+                    } else {
+                        stringResource(foldedSpec.resId)
+                    }
                     TownBadge(
                         label = foldedLabel,
                         dotColor = colors.infoDot,
@@ -939,4 +926,35 @@ internal fun routineRunTriggerLabel(kind: RoutineRunTriggerKind): String = when 
     RoutineRunTriggerKind.APP_LISTENER -> stringResource(R.string.work_routines_trigger_app_listener)
     RoutineRunTriggerKind.EVENT_LISTENER -> stringResource(R.string.work_routines_trigger_event_listener)
     RoutineRunTriggerKind.UNKNOWN -> stringResource(R.string.work_routines_run_status_unknown)
+}
+
+internal data class RoutineFoldedBadgeSpec(
+    val resId: Int,
+    val formatArg: Int?,
+)
+
+/**
+ * Resolves the exact Android string resource and optional count argument used by
+ * [RoutineRunHistoryRow] to render the folded follow-up event badge:
+ * absent at 0, singular resource at 1, and plural formatted resource at 2..20+.
+ */
+internal fun resolveRoutineRunFoldedBadgeSpec(run: RoutineRunDto): RoutineFoldedBadgeSpec? = when {
+    run.foldedEventCount <= 0 -> null
+    run.foldedEventCount == 1 -> RoutineFoldedBadgeSpec(
+        resId = R.string.work_routines_run_folded_event_one,
+        formatArg = null,
+    )
+    else -> RoutineFoldedBadgeSpec(
+        resId = R.string.work_routines_run_folded_events,
+        formatArg = run.foldedEventCount,
+    )
+}
+
+internal fun renderRoutineRunFoldedBadgeLabel(
+    run: RoutineRunDto,
+    resolveString: (Int) -> String,
+): String? {
+    val spec = resolveRoutineRunFoldedBadgeSpec(run) ?: return null
+    val template = resolveString(spec.resId)
+    return if (spec.formatArg != null) String.format(template, spec.formatArg) else template
 }

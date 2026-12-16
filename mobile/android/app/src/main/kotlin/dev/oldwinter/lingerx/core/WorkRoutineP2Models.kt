@@ -16,6 +16,7 @@ import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.YearMonth
+import java.util.Base64
 
 @Serializable
 data class RoutineWebhookProvisioningSummaryDto(
@@ -37,6 +38,14 @@ data class RoutineWebhookOptionDto(
 data class WorkRoutineWebhooksResultDto(
     val items: List<RoutineWebhookOptionDto> = emptyList(),
 )
+
+enum class RoutineWebhooksLoadState {
+    IDLE,
+    LOADING,
+    LOADED,
+    UNAVAILABLE_PAIRED,
+    FAILED,
+}
 
 enum class RoutineExternalDeliveryStatus(val apiValue: String) {
     PENDING("pending"),
@@ -220,8 +229,34 @@ object RoutineEventListenerCodec {
         .filter { it.isNotEmpty() }
         .distinct()
 
+    private const val MAX_EVENT_RULE_SCOPE_RUNES = 200
     private val githubRepoSegmentRegex = Regex("^[a-z0-9](?:[a-z0-9._-]{0,99})$", RegexOption.IGNORE_CASE)
+    private val redactedMarkerRegex = Regex("""\[redacted(?:-path)?\]""", RegexOption.IGNORE_CASE)
 
+    fun containsRedactedMarker(raw: String?): Boolean =
+        !raw.isNullOrEmpty() && redactedMarkerRegex.containsMatchIn(raw)
+
+    /**
+     * Stored event-rule filter contract mirroring TeamHub `reminder/event_rules.go:451-459`:
+     * accepts any nonempty two-part `owner/repo` scope (including `org/.github`) up to 200 runes
+     * with no whitespace or control characters.
+     */
+    fun isValidGitHubFilterRepoScope(raw: String): Boolean {
+        val cleaned = raw.trim().lowercase()
+        if (cleaned.isEmpty() ||
+            cleaned.codePointCount(0, cleaned.length) > MAX_EVENT_RULE_SCOPE_RUNES ||
+            cleaned.any { it.isWhitespace() || it.isISOControl() }
+        ) {
+            return false
+        }
+        val parts = cleaned.split('/')
+        return parts.size == 2 && parts[0].isNotEmpty() && parts[1].isNotEmpty()
+    }
+
+    /**
+     * Stricter GitHub `owner/repo` grammar mirroring TeamHub `webhook/oauth_provision.go:183-199`
+     * used strictly to determine OAuth automatic webhook provisioning eligibility.
+     */
     fun isValidGitHubRepoScope(raw: String): Boolean {
         val cleaned = raw.trim().lowercase()
         val slashIdx = cleaned.indexOf('/')
@@ -229,7 +264,9 @@ object RoutineEventListenerCodec {
         val owner = cleaned.substring(0, slashIdx)
         val repo = cleaned.substring(slashIdx + 1)
         if (repo.contains('/')) return false
-        return githubRepoSegmentRegex.matches(owner) && githubRepoSegmentRegex.matches(repo)
+        return githubRepoSegmentRegex.matches(owner) &&
+            githubRepoSegmentRegex.matches(repo) &&
+            !RoutineExternalTargetCodec.containsSensitiveValue(cleaned)
     }
 
     fun hasRedactedJson(rules: List<JsonObject>): Boolean =
@@ -248,18 +285,18 @@ object RoutineEventListenerCodec {
             r.project,
             r.on,
             r.webhookId,
-        ).any { it.contains("[redacted]", ignoreCase = true) } ||
-            r.inItems.any { it.contains("[redacted]", ignoreCase = true) } ||
-            r.fromItems.any { it.contains("[redacted]", ignoreCase = true) } ||
-            r.exceptItems.any { it.contains("[redacted]", ignoreCase = true) } ||
-            r.savedContainsRaw?.contains("[redacted]", ignoreCase = true) == true ||
-            r.extraFields.values.any { containsRedactedElement(it) }
+        ).any { containsRedactedMarker(it) } ||
+            r.inItems.any { containsRedactedMarker(it) } ||
+            r.fromItems.any { containsRedactedMarker(it) } ||
+            r.exceptItems.any { containsRedactedMarker(it) } ||
+            containsRedactedMarker(r.savedContainsRaw) ||
+            r.extraFields.entries.any { (k, v) -> containsRedactedMarker(k) || containsRedactedElement(v) }
     }
 
     private fun containsRedactedElement(el: JsonElement): Boolean = when (el) {
-        is JsonPrimitive -> el.contentOrNull?.contains("[redacted]", ignoreCase = true) == true
+        is JsonPrimitive -> containsRedactedMarker(el.contentOrNull)
         is JsonArray -> el.any { containsRedactedElement(it) }
-        is JsonObject -> el.values.any { containsRedactedElement(it) }
+        is JsonObject -> el.entries.any { (k, v) -> containsRedactedMarker(k) || containsRedactedElement(v) }
     }
 
     fun fromJsonList(rules: List<JsonObject>): List<RoutineEventRuleDraft> = rules.map { obj ->
@@ -384,7 +421,7 @@ object RoutineEventListenerCodec {
             }
             if (spec != null) {
                 if (!spec.supportsIn && inItems.isNotEmpty()) return RoutineFormError.EVENT_RULES_INVALID
-                if (src == "github" && inItems.any { !isValidGitHubRepoScope(it) }) {
+                if (src == "github" && inItems.any { !isValidGitHubFilterRepoScope(it) }) {
                     return RoutineFormError.EVENT_RULES_INVALID
                 }
                 if (!spec.supportsFromExcept && (fromItems.isNotEmpty() || exceptItems.isNotEmpty())) {
@@ -787,7 +824,9 @@ object RoutineRRuleCodec {
      * sparse rules like `FREQ=HOURLY;BYHOUR=9;BYMINUTE=0,55`.
      */
     private fun violatesMinIntervalUtc(parsed: RawRRule): Boolean {
-        if (parsed.count != null && parsed.count <= 1) return false
+        // Finite COUNT / UNTIL windows depend on TeamHub's authoritative anchor,
+        // timezone, remaining fire count, and UNTIL horizon (cadence.go:590-594).
+        if (parsed.count != null || parsed.untilRaw != null) return false
         if (parsed.byMinute.size < 2) return false
 
         for (i in 1 until parsed.byMinute.size) {
@@ -1124,57 +1163,116 @@ data class NormalizedExternalTarget(
 )
 
 object RoutineExternalTargetCodec {
-    // Mirrors TeamHub apps/teamhub/internal/reminder/external_delivery.go:38-41, 263-318.
+    // Mirrors TeamHub apps/teamhub/internal/reminder/external_delivery.go:38-41, 238-318,
+    // apps/teamhub/internal/agentruntimestate/redact.go:77-97, and
+    // apps/teamhub/internal/webhook/filter.go:658-742.
     private val externalTargetTokenRegex = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     private val linearKeyRegex = Regex("^[A-Za-z][A-Za-z0-9]{0,15}-[1-9][0-9]*$")
     private val linearUrlRegex = Regex(
         """^https?://(?:www\.)?linear\.app/[^/\s]+/issue/([A-Za-z][A-Za-z0-9]{0,15}-[1-9][0-9]*)(?:[/?#].*)?$""",
         RegexOption.IGNORE_CASE,
     )
+    private val externalSecretPrefixRegex = Regex(
+        """(?i)^(?:xox[baprs]-|sk_[a-z0-9]+_|gh[pousr]_|lin_api_|whsec_|hooks\.slack\.com|bearer_)""",
+    )
+    private val webhookNameSecretPrefixRegex = Regex(
+        """(?i)^(?:xox[abprsec]-|xapp-|th_(?:agent|run|sess|usr|api|pat)_|(?:sk|rk)_[a-z0-9]+_|gh[pousr]_|github_pat_|lin_api_|whsec_|hooks\.slack\.com|bearer[ \t]|bearer-|bearer_)""",
+    )
     private val secretShapeRegex = Regex(
-        """(?i)(?:\b(?:wh_[a-z0-9_-]{4,}|whsec_[a-z0-9_-]{4,}|xox[abprs]-[a-z0-9-]+|gh[pousr]_[a-z0-9_]+|github_pat_[a-z0-9_]+|lin_api_[a-z0-9_-]+|sk-[a-z0-9_-]{8,}|sk_(?:live|test)_[a-z0-9_-]{4,}|akia[0-9a-z]{16}|asia[0-9a-z]{16}|(?:bearer|basic)\s+\S+)\b|/(?:hooks/v1|webhooks|ingest)/[^\s,;)]+|hooks\.slack\.com/[^\s,;)]+|-----begin\s+[a-z0-9\s]+private\s+key-----)""",
+        """(?i)(?:/(?:hooks/v1|webhooks|ingest)/[^\s"'`<>)}\]]+|hooks\.slack\.com/[^\s"'`<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|\bbearer-[A-Za-z0-9._~+/=-]+|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key)""",
+    )
+    private val basicAuthInlineRegex = Regex(
+        """(?i)(?:^|[^a-z0-9_])basic[ \t]+([A-Za-z0-9+/]{4,}={0,2})(?:$|[^A-Za-z0-9+/=])""",
     )
 
     private const val MAX_EXTERNAL_TARGET_RUNES = 256
+
+    private fun decodesToBasicCredentials(token: String): Boolean {
+        val decoded = runCatching {
+            val padded = if (token.length % 4 == 0) token else token + "=".repeat((4 - token.length % 4) % 4)
+            Base64.getDecoder().decode(padded)
+        }.getOrNull() ?: return false
+        if (decoded.size < 3 || !decoded.contains(':'.code.toByte())) return false
+        val text = String(decoded, Charsets.UTF_8)
+        return text.all { ch -> ch.code >= 0x20 && ch.code != 0x7f }
+    }
+
+    private fun isLikelyOpaqueBasicToken(token: String): Boolean {
+        if (token.length < 8) return false
+        if (token.any { it == '+' || it == '/' || it == '=' }) return true
+        val hasLower = token.any { it in 'a'..'z' }
+        val hasUpper = token.any { it in 'A'..'Z' }
+        val hasDigit = token.any { it in '0'..'9' }
+        return (hasDigit && (hasLower || hasUpper)) || (hasLower && hasUpper)
+    }
+
+    private fun containsBasicAuthSecret(trimmed: String): Boolean {
+        val lowerTrimmed = trimmed.lowercase()
+        for (match in basicAuthInlineRegex.findAll(trimmed)) {
+            val token = match.groupValues.getOrNull(1).orEmpty()
+            if (token.isEmpty()) continue
+            if (decodesToBasicCredentials(token)) return true
+            val opaque = isLikelyOpaqueBasicToken(token)
+            if (token.length >= 16 && opaque) return true
+            if (lowerTrimmed.startsWith("basic ") &&
+                trimmed.substring(6).trim() == token &&
+                opaque
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun containsSensitiveValue(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return false
+        return secretShapeRegex.containsMatchIn(trimmed) || containsBasicAuthSecret(trimmed)
+    }
+
+    private fun isSafeExternalTargetToken(token: String): Boolean =
+        externalTargetTokenRegex.matches(token) &&
+            !externalSecretPrefixRegex.containsMatchIn(token) &&
+            !containsSensitiveValue(token)
 
     fun normalize(mode: RoutineResultsToMode, raw: String): NormalizedExternalTarget? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty() ||
             trimmed.codePointCount(0, trimmed.length) > MAX_EXTERNAL_TARGET_RUNES ||
-            secretShapeRegex.containsMatchIn(trimmed)
+            trimmed.any { it.isWhitespace() || it.isISOControl() } ||
+            containsSensitiveValue(trimmed)
         ) {
             return null
         }
         return when (mode) {
             RoutineResultsToMode.EXTERNAL_CHANNEL -> {
                 val stripped = if (trimmed.startsWith("channel:", ignoreCase = true)) {
-                    trimmed.substring(8).trim()
+                    trimmed.substring(8)
                 } else {
                     trimmed
                 }.removePrefix("#")
                 if (stripped.isEmpty() ||
                     stripped.contains("://") ||
                     stripped.contains('/') ||
-                    stripped.contains('\\') ||
-                    stripped.any { it.isWhitespace() || it.isISOControl() }
+                    stripped.contains('\\')
                 ) {
                     return null
                 }
                 val canonicalBody = if (stripped.contains(':')) {
                     val colonIdx = stripped.indexOf(':')
-                    val scope = stripped.substring(0, colonIdx).trim()
-                    val channelPart = stripped.substring(colonIdx + 1).trim().removePrefix("#")
+                    val scope = stripped.substring(0, colonIdx)
+                    val channelPart = stripped.substring(colonIdx + 1).removePrefix("#")
                     if (scope.isEmpty() ||
                         channelPart.isEmpty() ||
                         channelPart.contains(':') ||
-                        !externalTargetTokenRegex.matches(scope) ||
-                        !externalTargetTokenRegex.matches(channelPart)
+                        !isSafeExternalTargetToken(scope) ||
+                        !isSafeExternalTargetToken(channelPart)
                     ) {
                         return null
                     }
                     "$scope:$channelPart"
                 } else {
-                    if (!externalTargetTokenRegex.matches(stripped)) return null
+                    if (!isSafeExternalTargetToken(stripped)) return null
                     stripped
                 }
                 val canonical = "channel:$canonicalBody"
@@ -1182,28 +1280,26 @@ object RoutineExternalTargetCodec {
                 NormalizedExternalTarget(canonical = canonical, display = canonicalBody)
             }
             RoutineResultsToMode.LINEAR_ISSUE -> {
-                linearUrlRegex.matchEntire(trimmed)?.let { m ->
+                val stripped = if (trimmed.startsWith("linear:", ignoreCase = true)) {
+                    trimmed.substring(7)
+                } else {
+                    trimmed
+                }
+                if (stripped.isEmpty()) return null
+                linearUrlRegex.matchEntire(stripped)?.let { m ->
                     val key = m.groupValues[1].uppercase()
                     val canonical = "linear:$key"
                     if (canonical.codePointCount(0, canonical.length) > MAX_EXTERNAL_TARGET_RUNES) return null
                     return NormalizedExternalTarget(canonical = canonical, display = key)
                 }
-                val stripped = if (trimmed.startsWith("linear:", ignoreCase = true)) {
-                    trimmed.substring(7).trim()
-                } else {
-                    trimmed
-                }
-                if (stripped.isEmpty() || stripped.any { it.isWhitespace() || it.isISOControl() }) {
-                    return null
-                }
                 val colonIdx = stripped.indexOf(':')
                 val scope: String
                 val issueKey: String
                 if (colonIdx >= 0) {
-                    scope = stripped.substring(0, colonIdx).trim()
-                    val rest = stripped.substring(colonIdx + 1).trim()
+                    scope = stripped.substring(0, colonIdx)
+                    val rest = stripped.substring(colonIdx + 1)
                     if (scope.isEmpty() || rest.isEmpty() || rest.contains(':')) return null
-                    if (!externalTargetTokenRegex.matches(scope)) return null
+                    if (!isSafeExternalTargetToken(scope)) return null
                     issueKey = rest.uppercase()
                 } else {
                     scope = ""
@@ -1223,7 +1319,7 @@ object RoutineExternalTargetCodec {
 
     fun sanitizeDisplay(raw: String?, mode: RoutineResultsToMode? = null): String? {
         val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty() || secretShapeRegex.containsMatchIn(trimmed)) return null
+        if (trimmed.isEmpty() || containsSensitiveValue(trimmed)) return null
         if (mode != null) {
             normalize(mode, trimmed)?.let { return it.display }
         }
@@ -1237,8 +1333,10 @@ object RoutineExternalTargetCodec {
     fun sanitizeWebhookDisplayName(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty() ||
-            trimmed.contains("[redacted]", ignoreCase = true) ||
-            secretShapeRegex.containsMatchIn(trimmed)
+            trimmed.any { it == '\r' || it == '\n' || it == '\u0000' || it.isISOControl() } ||
+            RoutineEventListenerCodec.containsRedactedMarker(trimmed) ||
+            containsSensitiveValue(trimmed) ||
+            webhookNameSecretPrefixRegex.containsMatchIn(trimmed)
         ) {
             return null
         }
@@ -1248,43 +1346,100 @@ object RoutineExternalTargetCodec {
     fun sanitizeDeliveryDetail(raw: String?): String {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return ""
-        return secretShapeRegex.replace(trimmed, "[redacted]").trim()
+        val firstPass = secretShapeRegex.replace(trimmed, "[redacted]")
+        return basicAuthInlineRegex.replace(firstPass) { match ->
+            val token = match.groupValues.getOrNull(1).orEmpty()
+            if (decodesToBasicCredentials(token) || (token.length >= 16 && isLikelyOpaqueBasicToken(token))) {
+                "[redacted]"
+            } else {
+                match.value
+            }
+        }.trim()
     }
 }
 
-// --- Webhook Provisioning Multi-Target Outcome Formatter (P1-6) ---
+// --- Webhook Provisioning Multi-Target Outcome Formatter (P1-6 / F07) ---
 
 data class RoutineWebhookProvisioningMessage(
     val text: String,
     val isError: Boolean,
 )
 
+data class RoutineProvisioningAlertItem(
+    val provider: String,
+    val target: String,
+    val status: String,
+    val statusLabel: String,
+    val hint: String,
+)
+
+data class RoutineProvisioningAlertState(
+    val routineId: String,
+    val routineName: String,
+    val items: List<RoutineProvisioningAlertItem>,
+    val summaryText: String,
+)
+
 object RoutineWebhookProvisioningFormatter {
-    fun summarize(
+    fun buildAlertState(
+        routineId: String,
+        routineName: String,
         entries: List<RoutineWebhookProvisioningSummaryDto>,
         statusLabel: (status: String) -> String,
         formatEntry: (provider: String, target: String, status: String) -> String,
         formatEntryWithHint: (provider: String, target: String, status: String, hint: String) -> String,
-    ): RoutineWebhookProvisioningMessage? {
+    ): RoutineProvisioningAlertState? {
         if (entries.isEmpty()) return null
         val nonSuccess = entries.filter { entry ->
             val st = entry.status.trim().lowercase()
             st != "active" && st != "reused"
         }
         if (nonSuccess.isEmpty()) return null
-        val lines = nonSuccess.map { entry ->
+        val items = nonSuccess.map { entry ->
             val provider = entry.provider.trim().ifEmpty { "webhook" }
             val target = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.target).ifEmpty { "*" }
-            val stLabel = statusLabel(entry.status.trim().lowercase())
+            val normStatus = entry.status.trim().lowercase().ifEmpty { "manual_required" }
+            val stLabel = statusLabel(normStatus)
             val hint = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.hint)
-            if (hint.isNotEmpty()) {
-                formatEntryWithHint(provider, target, stLabel, hint)
+            RoutineProvisioningAlertItem(
+                provider = provider,
+                target = target,
+                status = normStatus,
+                statusLabel = stLabel,
+                hint = hint,
+            )
+        }
+        val lines = items.map { item ->
+            if (item.hint.isNotEmpty()) {
+                formatEntryWithHint(item.provider, item.target, item.statusLabel, item.hint)
             } else {
-                formatEntry(provider, target, stLabel)
+                formatEntry(item.provider, item.target, item.statusLabel)
             }
         }
+        return RoutineProvisioningAlertState(
+            routineId = routineId,
+            routineName = routineName.trim(),
+            items = items,
+            summaryText = lines.joinToString("\n"),
+        )
+    }
+
+    fun summarize(
+        entries: List<RoutineWebhookProvisioningSummaryDto>,
+        statusLabel: (status: String) -> String,
+        formatEntry: (provider: String, target: String, status: String) -> String,
+        formatEntryWithHint: (provider: String, target: String, status: String, hint: String) -> String,
+    ): RoutineWebhookProvisioningMessage? {
+        val state = buildAlertState(
+            routineId = "",
+            routineName = "",
+            entries = entries,
+            statusLabel = statusLabel,
+            formatEntry = formatEntry,
+            formatEntryWithHint = formatEntryWithHint,
+        ) ?: return null
         return RoutineWebhookProvisioningMessage(
-            text = lines.joinToString("\n"),
+            text = state.summaryText,
             isError = true,
         )
     }

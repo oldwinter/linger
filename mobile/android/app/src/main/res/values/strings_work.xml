@@ -405,6 +405,13 @@
     <string name="work_routines_webhook_status_auto">Auto-connected</string>
     <string name="work_routines_webhook_status_manual">Manual setup needed</string>
     <string name="work_routines_webhook_status_airgap">Paused in flight mode</string>
+    <string name="work_routines_webhook_status_forbidden">Permission denied</string>
+    <string name="work_routines_webhook_status_failed">Setup failed</string>
+    <string name="work_routines_webhook_alert_summary">Webhook setup needs attention (%1$d targets)</string>
+    <string name="work_routines_webhook_alert_summary_one">Webhook setup needs attention (1 target)</string>
+    <string name="work_routines_webhook_alert_details_btn">Details</string>
+    <string name="work_routines_webhook_alert_sheet_title">Webhook setup details</string>
+    <string name="work_routines_webhook_alert_dismiss_btn">Dismiss</string>
     <string name="work_routines_event_rules_heading">Trigger rules</string>
     <string name="work_routines_event_rules_hint">Runs when any rule matches (OR across rules, AND across filters).</string>
     <string name="work_routines_event_rules_redacted_hint">Some trigger filters are hidden for privacy. You can still update the title, instruction, or delivery target without changing rules.</string>
@@ -437,6 +444,11 @@
     <string name="work_routines_filter_webhook_hidden_name">Hidden-name webhook #%1$d</string>
     <string name="work_routines_filter_webhook_kept">Configured webhook kept without exposing secrets.</string>
     <string name="work_routines_filter_webhook_any_hint">Matches any owned inbound webhook without exposing secrets.</string>
+    <string name="work_routines_filter_webhook_loading">Loading named webhooks...</string>
+    <string name="work_routines_filter_webhook_unavailable_paired">Named webhook list is unavailable on this paired connection. You can still choose Any owned webhook, keep an existing webhook, or retry.</string>
+    <string name="work_routines_filter_webhook_load_failed">Could not load named webhooks. Existing selection is preserved; retry or choose Any owned webhook.</string>
+    <string name="work_routines_filter_webhook_retry">Retry</string>
+    <string name="work_routines_wait_key_redacted_hint">This event wait key is hidden in the offline cache. You can update the title or instruction without modifying the trigger, or reconnect to edit the schedule.</string>
     <string name="work_routines_webhook_toast_entry">%1$s (%2$s): %3$s</string>
     <string name="work_routines_webhook_toast_entry_hint">%1$s (%2$s): %3$s — %4$s</string>
     <string name="work_routines_source_feishu_mail">Feishu Mail</string>
@@ -536,6 +548,7 @@
     <string name="work_routines_err_rrule_too_frequent">Repeat rule must fire at least 10 minutes apart.</string>
     <string name="work_routines_err_event_rules_invalid">Check your event trigger rules and filters (1–8 rules).</string>
     <string name="work_routines_err_event_rules_redacted">Hidden trigger rules cannot be overwritten here.</string>
+    <string name="work_routines_err_wait_key_redacted">Hidden wait event key cannot be overwritten from cached data. Reconnect and reopen to edit this schedule.</string>
     <string name="work_routines_err_external_target_invalid">Enter a valid external channel ID or Linear issue key (e.g. ENG-123).</string>
     <string name="work_routines_detail_rrule_section">Custom repeat rule</string>
     <string name="work_routines_detail_event_rules_section">Event trigger rules</string>

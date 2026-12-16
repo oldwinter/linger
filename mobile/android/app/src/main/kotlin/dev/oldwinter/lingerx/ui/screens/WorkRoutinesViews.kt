@@ -124,6 +124,7 @@ internal fun WorkRoutinesSegment(
     var editingRoutine by remember { mutableStateOf<RoutineRecordDto?>(null) }
     var runNowTarget by remember { mutableStateOf<RoutineRecordDto?>(null) }
     var deleteTarget by remember { mutableStateOf<RoutineRecordDto?>(null) }
+    var showProvisioningDetailsSheet by remember { mutableStateOf(false) }
 
     val detailRoutine = remember(detailRoutineId, ui.routines) {
         detailRoutineId?.let { id -> ui.routines.firstOrNull { it.id == id } }
@@ -210,7 +211,28 @@ internal fun WorkRoutinesSegment(
             )
         }
 
-        if (!ui.routineProvisioningAlert.isNullOrBlank()) {
+        val provisioningAlertState = ui.routineProvisioningAlertState
+        if (provisioningAlertState != null && provisioningAlertState.items.isNotEmpty()) {
+            val summaryBanner = if (provisioningAlertState.items.size == 1) {
+                stringResource(R.string.work_routines_webhook_alert_summary_one)
+            } else {
+                stringResource(
+                    R.string.work_routines_webhook_alert_summary,
+                    provisioningAlertState.items.size,
+                )
+            }
+            TownNoticeBanner(
+                message = summaryBanner,
+                isError = true,
+                actionLabel = stringResource(R.string.work_routines_webhook_alert_details_btn),
+                onAction = { showProvisioningDetailsSheet = true },
+                onDismiss = {
+                    showProvisioningDetailsSheet = false
+                    controller.dismissRoutineProvisioningAlert()
+                },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        } else if (!ui.routineProvisioningAlert.isNullOrBlank()) {
             TownNoticeBanner(
                 message = ui.routineProvisioningAlert,
                 isError = true,
@@ -360,6 +382,9 @@ internal fun WorkRoutinesSegment(
             availableAgents = agentActors,
             availableWorkItems = activeIssues,
             availableWebhooks = ui.routineWebhooks,
+            webhooksLoadState = ui.routineWebhooksState,
+            webhooksError = ui.routineWebhooksError,
+            onRetryWebhooks = { controller.loadRoutineWebhooks() },
             saving = ui.routineSaveBusy,
             serverError = ui.routineSaveError,
             onDismiss = {
@@ -415,6 +440,19 @@ internal fun WorkRoutinesSegment(
                 controller.deleteRoutine(rt, deletedToast)
             },
         )
+    }
+
+    if (showProvisioningDetailsSheet) {
+        ui.routineProvisioningAlertState?.let { alertState ->
+            WorkRoutineProvisioningDetailsSheet(
+                alertState = alertState,
+                onClose = { showProvisioningDetailsSheet = false },
+                onDismissAlert = {
+                    showProvisioningDetailsSheet = false
+                    controller.dismissRoutineProvisioningAlert()
+                },
+            )
+        }
     }
 }
 

@@ -145,10 +145,27 @@ internal fun WorkController.refreshRoutinesImpl(refresh: Boolean = false) {
 }
 
 internal fun WorkController.loadRoutineWebhooksImpl() {
-    if (!gateway.isActive) return
+    val gen = nextRoutineWebhooksLoadGen()
+    if (!gateway.isActive) {
+        _state.update {
+            it.copy(
+                routineWebhooks = emptyList(),
+                routineWebhooksState = RoutineWebhooksLoadState.IDLE,
+                routineWebhooksError = null,
+            )
+        }
+        return
+    }
+    _state.update {
+        it.copy(
+            routineWebhooksState = RoutineWebhooksLoadState.LOADING,
+            routineWebhooksError = null,
+        )
+    }
     scope.launch(ioDispatcher) {
         try {
             val resp = gateway.dispatch("work.routine.webhooks", null)
+            if (currentRoutineWebhooksLoadGen() != gen) return@launch
             if (resp.ok && resp.data != null) {
                 val decoded = runCatching {
                     CoreBridgeJson.decodeFromJsonElement<WorkRoutineWebhooksResultDto>(resp.data)
@@ -157,13 +174,65 @@ internal fun WorkController.loadRoutineWebhooksImpl() {
                     val sanitized = decoded.items.map { opt ->
                         opt.copy(name = RoutineExternalTargetCodec.sanitizeWebhookDisplayName(opt.name).orEmpty())
                     }
-                    _state.update { it.copy(routineWebhooks = sanitized) }
+                    _state.update {
+                        if (currentRoutineWebhooksLoadGen() != gen) {
+                            it
+                        } else {
+                            it.copy(
+                                routineWebhooks = sanitized,
+                                routineWebhooksState = RoutineWebhooksLoadState.LOADED,
+                                routineWebhooksError = null,
+                            )
+                        }
+                    }
+                    return@launch
+                }
+            }
+            val code = resp.code?.trim()?.uppercase().orEmpty()
+            val isPairedUnavailable = code == "WEBHOOKS_UNSUPPORTED_VIA_GATEWAY" ||
+                code == "FORBIDDEN_PATH" ||
+                code == "FORBIDDEN"
+            val errorMsg = if (isPairedUnavailable) {
+                strings(R.string.work_routines_filter_webhook_unavailable_paired)
+                    .ifBlank { "Named webhook list is unavailable on this paired connection. Choose Any owned webhook, keep your existing webhook, or retry." }
+            } else {
+                strings(R.string.work_routines_filter_webhook_load_failed)
+                    .ifBlank { "Could not load named webhooks. Existing selection is preserved; retry or choose Any owned webhook." }
+            }
+            // Immediately clear stale cached options on rejection/failure so options from
+            // a previous tenant or session can never linger in the picker.
+            _state.update {
+                if (currentRoutineWebhooksLoadGen() != gen) {
+                    it
+                } else {
+                    it.copy(
+                        routineWebhooks = emptyList(),
+                        routineWebhooksState = if (isPairedUnavailable) {
+                            RoutineWebhooksLoadState.UNAVAILABLE_PAIRED
+                        } else {
+                            RoutineWebhooksLoadState.FAILED
+                        },
+                        routineWebhooksError = errorMsg,
+                    )
                 }
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            // Keep existing options; form falls back cleanly to "Any owned webhook".
+            if (currentRoutineWebhooksLoadGen() != gen) return@launch
+            val errorMsg = strings(R.string.work_routines_filter_webhook_load_failed)
+                .ifBlank { "Could not load named webhooks. Existing selection is preserved; retry or choose Any owned webhook." }
+            _state.update {
+                if (currentRoutineWebhooksLoadGen() != gen) {
+                    it
+                } else {
+                    it.copy(
+                        routineWebhooks = emptyList(),
+                        routineWebhooksState = RoutineWebhooksLoadState.FAILED,
+                        routineWebhooksError = errorMsg,
+                    )
+                }
+            }
         }
     }
 }
@@ -197,8 +266,9 @@ internal fun WorkController.fetchRoutineForEditImpl(
                 val msg = resolveRoutineActionError(resp.code, resp.message, RoutineErrorOp.LIST)
                 _state.update { it.copy(routineEditLoading = false, routinesError = msg) }
                 withContext(mainDispatcher) {
-                    if (rt.cadenceKind() == RoutineCadenceKind.EVENT_LISTENER) {
-                        // Never open sanitized SQLite cache as editable raw event_rules when live owner fetch fails.
+                    if (rt.requiresLiveOwnerFetchForEdit) {
+                        // Never open sanitized SQLite cache as editable event_listener or once_wait
+                        // when live owner fetch fails so [redacted] placeholders are never written back.
                         onToast(msg, true)
                     } else {
                         onLoaded(rt)
@@ -212,7 +282,7 @@ internal fun WorkController.fetchRoutineForEditImpl(
             _state.update { it.copy(routineEditLoading = false, routinesError = msg) }
             runCatching {
                 withContext(mainDispatcher) {
-                    if (rt.cadenceKind() == RoutineCadenceKind.EVENT_LISTENER) {
+                    if (rt.requiresLiveOwnerFetchForEdit) {
                         onToast(msg, true)
                     } else {
                         onLoaded(rt)
@@ -328,7 +398,9 @@ internal fun WorkController.saveRoutineImpl(
             }
             if (resp.ok && saved != null) {
                 receipt?.success()
-                val provisioningAlert = RoutineWebhookProvisioningFormatter.summarize(
+                val provisioningAlertState = RoutineWebhookProvisioningFormatter.buildAlertState(
+                    routineId = saved.id,
+                    routineName = saved.name,
                     entries = saved.webhookProvisioning,
                     statusLabel = { st ->
                         when (st) {
@@ -336,6 +408,10 @@ internal fun WorkController.saveRoutineImpl(
                                 .ifBlank { "Manual setup needed" }
                             "air_gapped_blocked" -> strings(R.string.work_routines_webhook_status_airgap)
                                 .ifBlank { "Paused in flight mode" }
+                            "forbidden" -> strings(R.string.work_routines_webhook_status_forbidden)
+                                .ifBlank { "Permission denied" }
+                            "failed" -> strings(R.string.work_routines_webhook_status_failed)
+                                .ifBlank { "Setup failed" }
                             else -> st.ifBlank { "Failed" }
                         }
                     },
@@ -357,16 +433,22 @@ internal fun WorkController.saveRoutineImpl(
                     },
                 )
                 _state.update { prev ->
+                    val nextAlertState = when {
+                        provisioningAlertState != null -> provisioningAlertState
+                        prev.routineProvisioningAlertState?.routineId == saved.id -> null
+                        else -> prev.routineProvisioningAlertState
+                    }
                     prev.copy(
                         routines = upsertRoutine(prev.routines, saved, prepend = !draft.isEditing),
                         routineSaveBusy = false,
                         routineSaveError = null,
-                        routineProvisioningAlert = provisioningAlert?.text,
+                        routineProvisioningAlert = nextAlertState?.summaryText,
+                        routineProvisioningAlertState = nextAlertState,
                     )
                 }
                 withContext(mainDispatcher) {
-                    if (provisioningAlert != null) {
-                        onToast(provisioningAlert.text, true)
+                    if (provisioningAlertState != null) {
+                        onToast(provisioningAlertState.summaryText, true)
                     } else {
                         onToast(successToast, false)
                     }

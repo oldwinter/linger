@@ -538,15 +538,18 @@ describe("RoutineRunsDrawer", () => {
     expect(within(oneRow).getByText("Event listener")).toBeVisible();
     expect(
       within(oneRow).getByTestId("routine-run-folded-run-folded-one"),
-    ).toHaveTextContent("Folded 1 follow-up event");
+    ).toHaveTextContent(/^Folded 1 follow-up event$/);
 
     const capRow = within(drawer).getByTestId("routine-run-row-run-folded-cap");
     expect(
       within(capRow).getByTestId("routine-run-folded-run-folded-cap"),
-    ).toHaveTextContent("Folded 20 follow-up events");
+    ).toHaveTextContent(/^Folded 20 follow-up events$/);
 
     const plainRow = within(drawer).getByTestId("routine-run-row-run-plain");
     expect(within(plainRow).getByText("Event listener")).toBeVisible();
+    expect(
+      within(plainRow).queryByTestId("routine-run-folded-run-plain"),
+    ).toBeNull();
     expect(
       within(plainRow).queryByText(/Folded \d+ follow-up event/),
     ).toBeNull();

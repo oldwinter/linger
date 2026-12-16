@@ -194,9 +194,9 @@ export function isSourceConnected(
   );
 }
 
-const REDACTED_SENTINEL_RE = /\[redacted\]/iu;
+const REDACTED_SENTINEL_RE = /\[redacted(?:-path)?\]/iu;
 
-function containsRedactedSentinel(value: unknown): boolean {
+export function containsRedactedSentinel(value: unknown): boolean {
   if (typeof value === "string") {
     return REDACTED_SENTINEL_RE.test(value);
   }
@@ -204,17 +204,18 @@ function containsRedactedSentinel(value: unknown): boolean {
     return value.some(containsRedactedSentinel);
   }
   if (value && typeof value === "object") {
-    return Object.values(value as Record<string, unknown>).some(
-      containsRedactedSentinel,
+    return Object.entries(value as Record<string, unknown>).some(
+      ([k, v]) => REDACTED_SENTINEL_RE.test(k) || containsRedactedSentinel(v),
     );
   }
   return false;
 }
 
 /**
- * Returns true if any rule contains the TeamHub `[redacted]` / `[REDACTED]`
- * sentinel (case-insensitive) in any known or extra field, indicating the
- * viewer does not have permission to re-submit those rules.
+ * Returns true if any rule contains a TeamHub redaction placeholder
+ * (`[REDACTED]` or `[redacted-path]`, case-insensitive, standalone or embedded)
+ * in any known or extra field, indicating the viewer must not overwrite those
+ * rules.
  */
 export function hasRedactedEventRules(
   rules: readonly TeamHubRoutineEventRule[] | null | undefined,
@@ -229,11 +230,32 @@ export function hasRedactedEventRules(
   return false;
 }
 
+const MAX_EVENT_RULE_SCOPE_RUNES = 200;
 const GITHUB_REPO_SEGMENT_RE = /^[a-z0-9](?:[a-z0-9._-]{0,99})$/iu;
 
 /**
- * Reports whether `raw` matches TeamHub's strict GitHub `owner/repo` scope
- * accepted by `normalizeRuleScopeList` and `splitGitHubRepoScope`.
+ * Reports whether `raw` matches TeamHub's stored event-rule GitHub `owner/repo`
+ * filter contract (`reminder/event_rules.go:normalizeRuleScopeList`), which
+ * accepts nonempty two-part repository scopes including dot-prefixed repos like
+ * `org/.github`.
+ */
+export function isValidGitHubFilterRepoScope(raw: string): boolean {
+  const cleaned = raw.trim().toLowerCase();
+  if (
+    !cleaned ||
+    [...cleaned].length > MAX_EVENT_RULE_SCOPE_RUNES ||
+    /[\s\p{Cc}]/u.test(cleaned)
+  ) {
+    return false;
+  }
+  const parts = cleaned.split("/");
+  return parts.length === 2 && parts[0]!.length > 0 && parts[1]!.length > 0;
+}
+
+/**
+ * Reports whether `raw` matches TeamHub's stricter GitHub `owner/repo` grammar
+ * eligible for OAuth automatic webhook provisioning
+ * (`webhook/oauth_provision.go:splitGitHubRepoScope`).
  */
 export function isValidGitHubRepoScope(raw: string): boolean {
   const cleaned = raw.trim().toLowerCase();
@@ -248,7 +270,7 @@ export function isValidGitHubRepoScope(raw: string): boolean {
   ) {
     return false;
   }
-  return !SENSITIVE_RULE_VALUE_RE.test(cleaned);
+  return !containsSensitiveRuleValue(cleaned);
 }
 
 /**
@@ -435,7 +457,7 @@ export function validateEventRulesClient(
       Array.isArray(rule.in) &&
       rule.in.some(
         (entry: unknown) =>
-          typeof entry !== "string" || !isValidGitHubRepoScope(entry),
+          typeof entry !== "string" || !isValidGitHubFilterRepoScope(entry),
       )
     ) {
       return t(pm.eventListenerValidationInvalid);
@@ -445,8 +467,69 @@ export function validateEventRulesClient(
 }
 
 export const SENSITIVE_RULE_VALUE_RE =
-  /\/(?:hooks\/v1|webhooks|ingest)\/[^\s"'`]+|hooks\.slack\.com\/[^\s"'`]+|\bwh_[A-Za-z0-9_-]{8,}\b|\bwhsec_[A-Za-z0-9+/=_-]{6,}|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:github_pat_[A-Za-z0-9_]{6,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,})|\bxox[baprs]-[A-Za-z0-9-]{8,}|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\b(?:bearer|basic)[ \t]+\S{8,}|-----begin [a-z0-9 -]*private key/iu;
+  /\/(?:hooks\/v1|webhooks|ingest)\/[^\s"'`<>)}\]]+|hooks\.slack\.com\/[^\s"'`<>)}\]]+|\bwh_[A-Za-z0-9_-]{8,}\b|whsec_|github_pat_|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_]{6,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{6,}|\bxox[abprsec]-[A-Za-z0-9-]{8,}\b|\bxapp-[0-9]+-[A-Za-z0-9-]{10,}\b|\bth_(?:agent|run|sess|usr|api|pat)_[A-Za-z0-9._-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?\b|\blin_api_[A-Za-z0-9_-]{8,}|\bAKIA[A-Z0-9_-]{8,}|\b(?:ASIA|ABIA|ACCA)[A-Z0-9]{16}\b|\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}|\bbearer-[A-Za-z0-9._~+/=-]+|-----begin [a-z0-9 -]*private key|-----end [a-z0-9 -]*private key/iu;
 
+const BASIC_AUTH_INLINE_RE =
+  /(?:^|[^a-z0-9_])basic[ \t]+([A-Za-z0-9+/]{4,}={0,2})(?=$|[^A-Za-z0-9+/=])/giu;
+
+function isEncodedBasicCredential(token: string): boolean {
+  if (typeof atob !== "function") return false;
+  try {
+    const padded =
+      token.length % 4 === 0
+        ? token
+        : token + "=".repeat((4 - (token.length % 4)) % 4);
+    const decoded = atob(padded);
+    if (decoded.length < 3 || !decoded.includes(":")) return false;
+    for (let i = 0; i < decoded.length; i += 1) {
+      const code = decoded.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isLikelyOpaqueBasicToken(token: string): boolean {
+  if (token.length < 8) return false;
+  if (/[+/=]/u.test(token)) return true;
+  const hasLower = /[a-z]/u.test(token);
+  const hasUpper = /[A-Z]/u.test(token);
+  const hasDigit = /[0-9]/u.test(token);
+  return (hasDigit && (hasLower || hasUpper)) || (hasLower && hasUpper);
+}
+
+function containsBasicAuthSecret(trimmed: string): boolean {
+  const lowerTrimmed = trimmed.toLowerCase();
+  BASIC_AUTH_INLINE_RE.lastIndex = 0;
+  let match = BASIC_AUTH_INLINE_RE.exec(trimmed);
+  while (match !== null) {
+    const token = match[1] ?? "";
+    if (isEncodedBasicCredential(token)) return true;
+    const opaque = isLikelyOpaqueBasicToken(token);
+    if (token.length >= 16 && opaque) return true;
+    if (
+      lowerTrimmed.startsWith("basic ") &&
+      trimmed.slice(6).trim() === token &&
+      opaque
+    ) {
+      return true;
+    }
+    match = BASIC_AUTH_INLINE_RE.exec(trimmed);
+  }
+  return false;
+}
+
+export function containsSensitiveRuleValue(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return (
+    SENSITIVE_RULE_VALUE_RE.test(trimmed) || containsBasicAuthSecret(trimmed)
+  );
+}
+
+const MAX_EXTERNAL_TARGET_RUNES = 256;
 const EXTERNAL_TARGET_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const LINEAR_ISSUE_KEY_RE = /^[A-Za-z][A-Za-z0-9]{0,15}-[1-9]\d*$/u;
 const EXTERNAL_SECRET_PREFIXES = [
@@ -462,6 +545,12 @@ const EXTERNAL_SECRET_PREFIX_RE = new RegExp(
   `^(?:${EXTERNAL_SECRET_PREFIXES.join("|")})`,
   "iu",
 );
+const WEBHOOK_NAME_SECRET_PREFIX_RE =
+  /^(?:xox[abprsec]-|xapp-|th_(?:agent|run|sess|usr|api|pat)_|(?:sk|rk)_[a-z0-9]+_|gh[pousr]_|github_pat_|lin_api_|whsec_|hooks\.slack\.com|bearer[ \t]|bearer-|bearer_)/iu;
+
+function runeLength(value: string): number {
+  return [...value].length;
+}
 
 /**
  * Guards user-supplied webhook endpoint display names before caching or
@@ -476,8 +565,9 @@ export function sanitizeWebhookDisplayName(
   const trimmed = raw.trim();
   if (!trimmed || /[\r\n\0\p{Cc}]/u.test(trimmed)) return null;
   if (
-    SENSITIVE_RULE_VALUE_RE.test(trimmed) ||
-    EXTERNAL_SECRET_PREFIX_RE.test(trimmed)
+    REDACTED_SENTINEL_RE.test(trimmed) ||
+    containsSensitiveRuleValue(trimmed) ||
+    WEBHOOK_NAME_SECRET_PREFIX_RE.test(trimmed)
   ) {
     return null;
   }
@@ -488,7 +578,7 @@ function isSafeExternalToken(token: string): boolean {
   return (
     EXTERNAL_TARGET_TOKEN_RE.test(token) &&
     !EXTERNAL_SECRET_PREFIX_RE.test(token) &&
-    !SENSITIVE_RULE_VALUE_RE.test(token)
+    !containsSensitiveRuleValue(token)
   );
 }
 
@@ -504,47 +594,61 @@ export function sanitizeExternalTargetDisplay(
 ): string {
   if (typeof raw !== "string") return "";
   let cleaned = raw.trim();
-  if (!cleaned || cleaned.length > 256 || /[\s\r\n\0/\\]/u.test(cleaned)) {
-    return "";
-  }
-  if (SENSITIVE_RULE_VALUE_RE.test(cleaned)) {
-    return "";
-  }
-  if (mode === "linear_issue") {
-    cleaned = cleaned.replace(/^linear:/iu, "").trim();
-    const colonIdx = cleaned.indexOf(":");
-    if (colonIdx === -1) {
-      return LINEAR_ISSUE_KEY_RE.test(cleaned) ? cleaned.toUpperCase() : "";
-    }
-    const scope = cleaned.slice(0, colonIdx).trim();
-    const issueKey = cleaned.slice(colonIdx + 1).trim();
-    if (
-      issueKey.includes(":") ||
-      !isSafeExternalToken(scope) ||
-      !LINEAR_ISSUE_KEY_RE.test(issueKey)
-    ) {
-      return "";
-    }
-    return `${scope}:${issueKey.toUpperCase()}`;
-  }
-  cleaned = cleaned
-    .replace(/^channel:/iu, "")
-    .replace(/^#/u, "")
-    .trim();
-  const colonIdx = cleaned.indexOf(":");
-  if (colonIdx === -1) {
-    return isSafeExternalToken(cleaned) ? cleaned : "";
-  }
-  const scope = cleaned.slice(0, colonIdx).trim();
-  const channel = cleaned.slice(colonIdx + 1).trim();
   if (
-    channel.includes(":") ||
-    !isSafeExternalToken(scope) ||
-    !isSafeExternalToken(channel)
+    !cleaned ||
+    runeLength(cleaned) > MAX_EXTERNAL_TARGET_RUNES ||
+    /[\s\r\n\0/\\]/u.test(cleaned)
   ) {
     return "";
   }
-  return `${scope}:${channel}`;
+  if (containsSensitiveRuleValue(cleaned)) {
+    return "";
+  }
+  if (mode === "linear_issue") {
+    cleaned = cleaned.replace(/^linear:/iu, "");
+    const colonIdx = cleaned.indexOf(":");
+    let display: string;
+    if (colonIdx === -1) {
+      if (!LINEAR_ISSUE_KEY_RE.test(cleaned)) return "";
+      display = cleaned.toUpperCase();
+    } else {
+      const scope = cleaned.slice(0, colonIdx);
+      const issueKey = cleaned.slice(colonIdx + 1);
+      if (
+        issueKey.includes(":") ||
+        !isSafeExternalToken(scope) ||
+        !LINEAR_ISSUE_KEY_RE.test(issueKey)
+      ) {
+        return "";
+      }
+      display = `${scope}:${issueKey.toUpperCase()}`;
+    }
+    return runeLength(`linear:${display}`) <= MAX_EXTERNAL_TARGET_RUNES
+      ? display
+      : "";
+  }
+  cleaned = cleaned.replace(/^channel:/iu, "").replace(/^#/u, "");
+  if (!cleaned) return "";
+  const colonIdx = cleaned.indexOf(":");
+  let display: string;
+  if (colonIdx === -1) {
+    if (!isSafeExternalToken(cleaned)) return "";
+    display = cleaned;
+  } else {
+    const scope = cleaned.slice(0, colonIdx);
+    const channel = cleaned.slice(colonIdx + 1).replace(/^#/u, "");
+    if (
+      channel.includes(":") ||
+      !isSafeExternalToken(scope) ||
+      !isSafeExternalToken(channel)
+    ) {
+      return "";
+    }
+    display = `${scope}:${channel}`;
+  }
+  return runeLength(`channel:${display}`) <= MAX_EXTERNAL_TARGET_RUNES
+    ? display
+    : "";
 }
 
 const LINEAR_URL_RE =
@@ -560,18 +664,29 @@ export function normalizeExternalResultsTarget(
   raw: string,
 ): { canonical: string; display: string } | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (
+    !trimmed ||
+    runeLength(trimmed) > MAX_EXTERNAL_TARGET_RUNES ||
+    /[\s\r\n\0\p{Cc}]/u.test(trimmed)
+  ) {
+    return null;
+  }
   if (mode === "linear_issue") {
-    const urlMatch = LINEAR_URL_RE.exec(trimmed);
-    const candidate = urlMatch ? urlMatch[1]! : trimmed;
+    const withoutPrefix = trimmed.replace(/^linear:/iu, "");
+    const urlMatch = LINEAR_URL_RE.exec(withoutPrefix);
+    const candidate = urlMatch ? urlMatch[1]! : withoutPrefix;
     const safe = sanitizeExternalTargetDisplay(candidate, "linear_issue");
     if (!safe) return null;
-    return { canonical: `linear:${safe}`, display: safe };
+    const canonical = `linear:${safe}`;
+    if (runeLength(canonical) > MAX_EXTERNAL_TARGET_RUNES) return null;
+    return { canonical, display: safe };
   }
   if (mode === "external_channel") {
     const safe = sanitizeExternalTargetDisplay(trimmed, "external_channel");
     if (!safe) return null;
-    return { canonical: `channel:${safe}`, display: safe };
+    const canonical = `channel:${safe}`;
+    if (runeLength(canonical) > MAX_EXTERNAL_TARGET_RUNES) return null;
+    return { canonical, display: safe };
   }
   return null;
 }

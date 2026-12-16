@@ -26,6 +26,10 @@ import { cn } from "@/lib/cn";
 import { formatEventRuleChip } from "./routine-cadence";
 import { DIALOG_SMALL_FIELD_CLASS } from "./routine-dialog-editors";
 import {
+  formatProvisioningStatus,
+  sanitizeProvisioningHint,
+} from "./routine-dialog-helpers";
+import {
   defaultEventRuleForSource,
   EVENT_LISTENER_SOURCE_CATALOG,
   type EventRuleSourceKey,
@@ -59,6 +63,7 @@ export interface RoutineEventListenerEditorProps {
   readonly onChange: (rules: TeamHubRoutineEventRule[]) => void;
   readonly provisioning?: readonly TeamHubRoutineWebhookProvisioningSummary[];
   readonly rules: readonly TeamHubRoutineEventRule[];
+  readonly rulesChanged?: boolean;
   readonly tenantId?: string;
 }
 
@@ -75,27 +80,20 @@ function countRuleFilters(rule: TeamHubRoutineEventRule): number {
 }
 
 function provisioningTone(
-  status: TeamHubRoutineWebhookProvisioningSummary["status"],
-): "success" | "warning" | "neutral" {
-  if (status === "active" || status === "reused") return "success";
-  if (status === "air_gapped_blocked") return "neutral";
+  status: string,
+): "success" | "warning" | "neutral" | "danger" {
+  const norm = status.trim().toLowerCase();
+  if (norm === "active" || norm === "reused") return "success";
+  if (norm === "air_gapped_blocked") return "neutral";
+  if (norm === "forbidden" || norm === "failed") return "danger";
   return "warning";
 }
 
 function provisioningStatusLabel(
-  status: TeamHubRoutineWebhookProvisioningSummary["status"],
+  status: string,
   t: ReturnType<typeof useT>,
 ): string {
-  switch (status) {
-    case "active":
-      return t(pm.webhookProvisionStatusActive);
-    case "reused":
-      return t(pm.webhookProvisionStatusReused);
-    case "air_gapped_blocked":
-      return t(pm.webhookProvisionStatusAirgapBlocked);
-    default:
-      return t(pm.webhookProvisionStatusManualRequired);
-  }
+  return formatProvisioningStatus(status, t);
 }
 
 export function RoutineEventListenerEditor({
@@ -106,6 +104,7 @@ export function RoutineEventListenerEditor({
   onChange,
   provisioning,
   rules,
+  rulesChanged = true,
   tenantId,
 }: RoutineEventListenerEditorProps) {
   const t = useT();
@@ -603,7 +602,7 @@ export function RoutineEventListenerEditor({
                         key={`${WEBHOOK_INDEX_PREFIX}${whIdx}`}
                         value={`${WEBHOOK_INDEX_PREFIX}${whIdx}`}
                       >
-                        {wh.safeName ??
+                        {sanitizeWebhookDisplayName(wh.safeName) ??
                           t(pm.filterWebhookHiddenName, { index: whIdx + 1 })}
                       </SelectItem>
                     ))}
@@ -875,11 +874,12 @@ export function RoutineEventListenerEditor({
                 {provisioningStatusLabel(entry.status, t)}
               </StatusPill>
               <span className="font-medium text-foreground">
-                {providerDisplay(entry.provider)} · {entry.target}
+                {providerDisplay(entry.provider)} ·{" "}
+                {sanitizeProvisioningHint(entry.target)}
               </span>
               {entry.hint ? (
                 <span className="text-[11px] text-muted-foreground">
-                  {entry.hint}
+                  {sanitizeProvisioningHint(entry.hint)}
                 </span>
               ) : null}
             </div>
@@ -896,8 +896,12 @@ export function RoutineEventListenerEditor({
             size={14}
           />
           <div className="flex min-w-0 flex-1 flex-col gap-1 leading-4">
-            {airgap.enabled ? (
-              <span>
+            {isEditing && !rulesChanged ? (
+              <span data-testid="event-listener-rename-noop-hint">
+                {t(pm.webhookProvisionRenameNoOpHint)}
+              </span>
+            ) : airgap.enabled ? (
+              <span data-testid="event-listener-airgap-provision-hint">
                 {t(pm.webhookProvisionAirgapHint, {
                   providers: oauthProvidersUsed.map(providerDisplay).join(", "),
                 })}
@@ -905,7 +909,10 @@ export function RoutineEventListenerEditor({
             ) : (
               <>
                 {connectedOauthProviders.length > 0 ? (
-                  <span className="text-foreground/85">
+                  <span
+                    className="text-foreground/85"
+                    data-testid="event-listener-auto-attempt-hint"
+                  >
                     {t(pm.webhookProvisionAutoReady, {
                       providers: connectedOauthProviders
                         .map(providerDisplay)

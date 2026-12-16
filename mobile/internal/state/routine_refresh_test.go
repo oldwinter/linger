@@ -78,3 +78,121 @@ func TestRoutineRefreshScope(t *testing.T) {
 		}
 	}
 }
+
+func TestF11SlowFetchRoutineForEditDoesNotRollbackOrRevive(t *testing.T) {
+	var revision atomic.Int32
+	var deleted atomic.Bool
+	var pauseNextEditRead atomic.Bool
+	editReadStarted := make(chan struct{}, 2)
+	releaseEditRead := make(chan struct{}, 2)
+	revision.Store(1)
+
+	f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, "/routines") {
+			return false
+		}
+		if deleted.Load() {
+			_ = json.NewEncoder(w).Encode(api.RoutineList{Items: []api.Routine{}})
+			return true
+		}
+		rev := int64(revision.Load())
+		if pauseNextEditRead.CompareAndSwap(true, false) {
+			editReadStarted <- struct{}{}
+			<-releaseEditRead
+		}
+		items := []api.Routine{{
+			ID:          "rt_race",
+			RoomID:      "room_general",
+			Name:        "Rev " + string(rune('0'+rev)),
+			Instruction: "Run",
+			Enabled:     true,
+			Revision:    rev,
+			Cadence:     json.RawMessage(`{"kind":"once_wait","timezone":"UTC","run_at":"2026-12-20T09:00:00Z","wait_event_source":"webhook","wait_event_key":"wh_0123456789abcdef0123456789abcdef"}`),
+		}}
+		_ = json.NewEncoder(w).Encode(api.RoutineList{Items: items})
+		return true
+	})
+	f.connected(t)
+
+	client := f.store.Client()
+	if client == nil {
+		t.Fatal("expected connected client")
+	}
+
+	// Case A: Slow edit read observes revision 1 while concurrent refresh advances cache to revision 2.
+	pauseNextEditRead.Store(true)
+	type fetchOut struct {
+		rt    api.Routine
+		found bool
+		err   error
+	}
+	doneUpdate := make(chan fetchOut, 1)
+	go func() {
+		rt, found, err := f.store.FetchRoutineForEdit(t.Context(), client, "room_general", "rt_race")
+		doneUpdate <- fetchOut{rt: rt, found: found, err: err}
+	}()
+
+	<-editReadStarted
+	// Advance server to revision 2 and refresh cache before slow edit read returns.
+	revision.Store(2)
+	if err := f.store.RefreshRoutines(t.Context()); err != nil {
+		t.Fatalf("RefreshRoutines rev 2: %v", err)
+	}
+	releaseEditRead <- struct{}{}
+
+	resA := <-doneUpdate
+	if resA.err != nil || !resA.found || resA.rt.Revision != 1 {
+		t.Fatalf("expected transient edit read rev 1, got %+v", resA)
+	}
+	// Transient live owner return MUST preserve raw webhook key in memory.
+	if !strings.Contains(string(resA.rt.Cadence), "wh_0123456789abcdef0123456789abcdef") {
+		t.Fatalf("expected live unmasked owner routine, got %s", string(resA.rt.Cadence))
+	}
+	// Cache (both in-memory snapshot and SQLite) MUST remain at revision 2 (no rollback).
+	snapA := f.store.Snapshot().Routines
+	if len(snapA) != 1 || snapA[0].Revision != 2 {
+		t.Fatalf("slow FetchRoutineForEdit rolled back in-memory snapshot: %+v", snapA)
+	}
+	if cs := f.store.Cache(); cs != nil {
+		cached, err := cs.ListRoutines(t.Context())
+		if err != nil || len(cached) != 1 || cached[0].Revision != 2 {
+			t.Fatalf("slow FetchRoutineForEdit rolled back SQLite routines table: %+v err=%v", cached, err)
+		}
+		pages, err := cs.RoutinePages(t.Context(), f.store.Snapshot().TenantID)
+		if err != nil || len(pages["room_general"]) != 1 || pages["room_general"][0].Revision != 2 {
+			t.Fatalf("slow FetchRoutineForEdit rolled back SQLite routine_pages: %+v err=%v", pages, err)
+		}
+	}
+
+	// Case B: Slow edit read observes revision 2 while concurrent delete removes the routine.
+	pauseNextEditRead.Store(true)
+	doneDelete := make(chan fetchOut, 1)
+	go func() {
+		rt, found, err := f.store.FetchRoutineForEdit(t.Context(), client, "room_general", "rt_race")
+		doneDelete <- fetchOut{rt: rt, found: found, err: err}
+	}()
+
+	<-editReadStarted
+	deleted.Store(true)
+	f.store.ApplyRoutineChange(t.Context(), client, "rt_race", nil)
+	releaseEditRead <- struct{}{}
+
+	resB := <-doneDelete
+	if resB.err != nil || !resB.found {
+		t.Fatalf("expected transient edit read before delete, got %+v", resB)
+	}
+	// Cache MUST NOT revive the deleted row in snapshot or SQLite.
+	if snapB := f.store.Snapshot().Routines; len(snapB) != 0 {
+		t.Fatalf("slow FetchRoutineForEdit revived deleted routine in snapshot: %+v", snapB)
+	}
+	if cs := f.store.Cache(); cs != nil {
+		cached, err := cs.ListRoutines(t.Context())
+		if err != nil || len(cached) != 0 {
+			t.Fatalf("slow FetchRoutineForEdit revived deleted routine in SQLite routines: %+v err=%v", cached, err)
+		}
+		pages, err := cs.RoutinePages(t.Context(), f.store.Snapshot().TenantID)
+		if err != nil || len(pages["room_general"]) != 0 {
+			t.Fatalf("slow FetchRoutineForEdit revived deleted routine in SQLite routine_pages: %+v err=%v", pages, err)
+		}
+	}
+}

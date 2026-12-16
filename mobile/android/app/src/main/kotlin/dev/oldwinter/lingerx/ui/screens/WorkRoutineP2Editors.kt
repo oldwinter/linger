@@ -10,9 +10,11 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -41,17 +43,21 @@ import dev.oldwinter.lingerx.core.RoutineEventListenerCodec
 import dev.oldwinter.lingerx.core.RoutineEventRuleDraft
 import dev.oldwinter.lingerx.core.RoutineExternalDeliveryStatus
 import dev.oldwinter.lingerx.core.RoutineExternalTargetCodec
+import dev.oldwinter.lingerx.core.RoutineProvisioningAlertState
 import dev.oldwinter.lingerx.core.RoutineRRuleCodec
 import dev.oldwinter.lingerx.core.RoutineRRuleError
 import dev.oldwinter.lingerx.core.RoutineRRuleSummaryLabels
 import dev.oldwinter.lingerx.core.RoutineResultsToMode
 import dev.oldwinter.lingerx.core.RoutineWebhookOptionDto
 import dev.oldwinter.lingerx.core.RoutineWebhookProvisioningSummaryDto
+import dev.oldwinter.lingerx.core.RoutineWebhooksLoadState
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
+import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
@@ -62,6 +68,9 @@ internal fun RoutineEventListenerEditorSection(
     redactedLocked: Boolean,
     provisioning: List<RoutineWebhookProvisioningSummaryDto>,
     availableWebhooks: List<RoutineWebhookOptionDto> = emptyList(),
+    webhooksLoadState: RoutineWebhooksLoadState = RoutineWebhooksLoadState.IDLE,
+    webhooksError: String? = null,
+    onRetryWebhooks: (() -> Unit)? = null,
     enabled: Boolean,
     onRulesChange: (List<RoutineEventRuleDraft>) -> Unit,
 ) {
@@ -81,17 +90,7 @@ internal fun RoutineEventListenerEditorSection(
         )
 
         if (provisioning.isNotEmpty()) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                provisioning.forEach { entry ->
-                    TownBadge(
-                        label = webhookProvisioningBadgeLabel(entry),
-                        dotColor = webhookProvisioningDotColor(entry),
-                    )
-                }
-            }
+            RoutineProvisioningSummaryList(entries = provisioning)
         }
 
         if (redactedLocked) {
@@ -258,7 +257,7 @@ internal fun RoutineEventListenerEditorSection(
                     val enabledWebhooks = availableWebhooks.filter { it.enabled && it.id.isNotBlank() }
                     val matchesKnownWebhook = rule.webhookId.isNotBlank() &&
                         enabledWebhooks.any { it.id == rule.webhookId }
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             text = stringResource(R.string.work_routines_filter_webhook_label),
                             style = TownTheme.typography.eyebrow,
@@ -300,6 +299,36 @@ internal fun RoutineEventListenerEditorSection(
                                     },
                                 )
                             }
+                        }
+                        when (webhooksLoadState) {
+                            RoutineWebhooksLoadState.LOADING -> {
+                                Text(
+                                    text = stringResource(R.string.work_routines_filter_webhook_loading),
+                                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                                    color = colors.inkMuted,
+                                )
+                            }
+                            RoutineWebhooksLoadState.UNAVAILABLE_PAIRED,
+                            RoutineWebhooksLoadState.FAILED,
+                            -> {
+                                val fallbackMsg = if (webhooksLoadState == RoutineWebhooksLoadState.UNAVAILABLE_PAIRED) {
+                                    stringResource(R.string.work_routines_filter_webhook_unavailable_paired)
+                                } else {
+                                    stringResource(R.string.work_routines_filter_webhook_load_failed)
+                                }
+                                TownNoticeBanner(
+                                    message = webhooksError?.takeIf { it.isNotBlank() } ?: fallbackMsg,
+                                    isError = false,
+                                    isWarning = true,
+                                    actionLabel = if (onRetryWebhooks != null) {
+                                        stringResource(R.string.work_routines_filter_webhook_retry)
+                                    } else {
+                                        null
+                                    },
+                                    onAction = onRetryWebhooks,
+                                )
+                            }
+                            else -> Unit
                         }
                         Text(
                             text = if (rule.webhookId.isNotBlank()) {
@@ -963,14 +992,157 @@ internal fun rememberRRuleSummaryLabels(): RoutineRRuleSummaryLabels {
 }
 
 @Composable
-internal fun webhookProvisioningBadgeLabel(entry: RoutineWebhookProvisioningSummaryDto): String {
-    val provider = eventSourceDisplayLabel(entry.provider)
-    val status = when (entry.status.trim().lowercase()) {
+internal fun RoutineProvisioningSummaryList(
+    entries: List<RoutineWebhookProvisioningSummaryDto>,
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    val shape = TownTheme.shapes.card
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        entries.forEach { entry ->
+            val target = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.target)
+            val hint = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.hint)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(colors.surface)
+                    .border(0.75.dp, colors.borderHairline, shape)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (target.isNotEmpty()) {
+                            "${eventSourceDisplayLabel(entry.provider)} · $target"
+                        } else {
+                            eventSourceDisplayLabel(entry.provider)
+                        },
+                        style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+                        color = colors.ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TownBadge(
+                        label = webhookProvisioningStatusLabel(entry.status),
+                        dotColor = webhookProvisioningDotColor(entry),
+                    )
+                }
+                if (hint.isNotEmpty()) {
+                    Text(
+                        text = hint,
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                        color = colors.inkMuted,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun WorkRoutineProvisioningDetailsSheet(
+    alertState: RoutineProvisioningAlertState,
+    onClose: () -> Unit,
+    onDismissAlert: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val shape = TownTheme.shapes.card
+    TownModalSheet(
+        onDismissRequest = onClose,
+        title = stringResource(R.string.work_routines_webhook_alert_sheet_title),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (alertState.routineName.isNotBlank()) {
+                Text(
+                    text = alertState.routineName,
+                    style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.ink,
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                alertState.items.forEach { item ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(colors.muted)
+                            .border(0.75.dp, colors.borderHairline, shape)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "${eventSourceDisplayLabel(item.provider)} · ${item.target}",
+                                style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TownBadge(
+                                label = item.statusLabel,
+                                dotColor = webhookProvisioningDotColor(
+                                    RoutineWebhookProvisioningSummaryDto(status = item.status),
+                                ),
+                                backgroundColor = colors.surface,
+                            )
+                        }
+                        if (item.hint.isNotEmpty()) {
+                            Text(
+                                text = item.hint,
+                                style = TownTheme.typography.meta,
+                                color = colors.inkSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+            TownPrimaryButton(
+                label = stringResource(R.string.work_routines_webhook_alert_dismiss_btn),
+                onClick = onDismissAlert,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun webhookProvisioningStatusLabel(status: String): String =
+    when (status.trim().lowercase()) {
         "active", "reused" -> stringResource(R.string.work_routines_webhook_status_auto)
         "air_gapped_blocked" -> stringResource(R.string.work_routines_webhook_status_airgap)
+        "forbidden" -> stringResource(R.string.work_routines_webhook_status_forbidden)
+        "failed" -> stringResource(R.string.work_routines_webhook_status_failed)
         else -> stringResource(R.string.work_routines_webhook_status_manual)
     }
-    return "$provider · $status"
+
+@Composable
+internal fun webhookProvisioningBadgeLabel(entry: RoutineWebhookProvisioningSummaryDto): String {
+    val provider = eventSourceDisplayLabel(entry.provider)
+    val target = RoutineExternalTargetCodec.sanitizeDeliveryDetail(entry.target)
+    val status = webhookProvisioningStatusLabel(entry.status)
+    return if (target.isNotEmpty()) "$provider ($target) · $status" else "$provider · $status"
 }
 
 @Composable
@@ -978,6 +1150,7 @@ internal fun webhookProvisioningDotColor(entry: RoutineWebhookProvisioningSummar
     val colors = TownTheme.colors
     return when (entry.status.trim().lowercase()) {
         "active", "reused" -> colors.successDot
+        "forbidden", "failed" -> colors.dangerDot
         "manual_required" -> colors.warn
         else -> colors.inkSubtle
     }

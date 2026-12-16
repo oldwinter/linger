@@ -116,18 +116,27 @@ export const routineP2Messages = defineMessages("routineP2", {
     "Check your event trigger rules and filters before saving.",
   // OAuth automatic webhook provisioning status
   webhookProvisionAutoReady:
-    "Automatic webhook setup is ready for {providers}. LingerX will configure it when you save.",
+    "When the event owner saves applicable {providers} rules, LingerX will attempt automatic webhook setup (may fall back to manual setup depending on connection permissions or flight mode).",
+  webhookProvisionRenameNoOpHint:
+    "Automatic webhook setup is only attempted when the event owner saves rule changes; renaming alone does not reconfigure webhooks.",
   webhookProvisionGithubScopeRequired:
-    "Add a GitHub repository (owner/repo) in More filters for automatic webhook setup, or configure a webhook manually.",
+    "Add a GitHub repository (owner/repo) in More filters to attempt automatic webhook setup, or configure a webhook manually.",
   webhookProvisionManualHint:
     "{providers} is not connected yet. Connect it in Apps or configure a manual webhook.",
   webhookProvisionAirgapHint:
-    "Flight mode is active. Automatic webhook setup for {providers} is paused until you go back online.",
+    "Flight mode is active. Automatic webhook setup for {providers} is blocked while offline and will not activate automatically after reconnecting. Save again once online to retry, or configure a webhook manually.",
   webhookProvisionStatusActive: "Auto-connected",
   webhookProvisionStatusReused: "Auto-connected",
   webhookProvisionStatusManualRequired: "Manual setup needed",
   webhookProvisionStatusAirgapBlocked: "Paused in flight mode",
+  webhookProvisionStatusForbidden: "Permission denied",
+  webhookProvisionStatusFailed: "Setup failed",
   webhookProvisionTitle: "Webhook connection",
+  webhookProvisionNoticeHeading: {
+    one: "Webhook setup needs attention ({count} target)",
+    other: "Webhook setup needs attention ({count} targets)",
+  },
+  webhookProvisionNoticeDismiss: "Dismiss",
   webhookProvisionToastSummary: "{provider} webhook: {status}",
   webhookProvisionTargetEntry: "{provider} ({target}): {status}",
   webhookProvisionTargetEntryWithHint:

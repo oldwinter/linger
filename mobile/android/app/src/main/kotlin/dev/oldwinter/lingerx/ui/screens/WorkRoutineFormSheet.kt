@@ -48,6 +48,7 @@ import dev.oldwinter.lingerx.core.RoutineResultsToMode
 import dev.oldwinter.lingerx.core.RoutineRunsInMode
 import dev.oldwinter.lingerx.core.RoutineWaitEventSource
 import dev.oldwinter.lingerx.core.RoutineWebhookOptionDto
+import dev.oldwinter.lingerx.core.RoutineWebhooksLoadState
 import dev.oldwinter.lingerx.core.WorkItemRecordDto
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownFilterChip
@@ -69,6 +70,9 @@ internal fun WorkRoutineFormSheet(
     availableAgents: List<ActorDto>,
     availableWorkItems: List<WorkItemRecordDto>,
     availableWebhooks: List<RoutineWebhookOptionDto> = emptyList(),
+    webhooksLoadState: RoutineWebhooksLoadState = RoutineWebhooksLoadState.IDLE,
+    webhooksError: String? = null,
+    onRetryWebhooks: (() -> Unit)? = null,
     saving: Boolean,
     serverError: String?,
     onDismiss: () -> Unit,
@@ -117,6 +121,7 @@ internal fun WorkRoutineFormSheet(
         RoutineFormError.ONCE_DATE_INVALID -> stringResource(R.string.work_routines_err_date)
         RoutineFormError.WAIT_SOURCE_INVALID -> stringResource(R.string.work_routines_err_wait_source)
         RoutineFormError.WAIT_KEY_REQUIRED -> stringResource(R.string.work_routines_err_wait_key)
+        RoutineFormError.WAIT_KEY_REDACTED -> stringResource(R.string.work_routines_err_wait_key_redacted)
         RoutineFormError.WAIT_KINDS_INVALID -> stringResource(R.string.work_routines_err_wait_kinds)
         RoutineFormError.MISSED_GRACE_INVALID -> stringResource(R.string.work_routines_err_grace)
         RoutineFormError.MODEL_OVERRIDE_INVALID -> stringResource(R.string.work_routines_err_model_override)
@@ -239,7 +244,14 @@ internal fun WorkRoutineFormSheet(
                                 selected = draft.kind == kind,
                                 onClick = {
                                     localError = null
-                                    draft = draft.copy(kind = kind)
+                                    draft = draft.copy(
+                                        kind = kind,
+                                        rruleUntilDraftText = if (kind == RoutineCadenceKind.RRULE) {
+                                            draft.rruleUntilDraftText
+                                        } else {
+                                            null
+                                        },
+                                    )
                                 },
                             )
                         }
@@ -366,6 +378,9 @@ internal fun WorkRoutineFormSheet(
                         redactedLocked = draft.eventRulesRedactedLocked,
                         provisioning = draft.webhookProvisioning,
                         availableWebhooks = availableWebhooks,
+                        webhooksLoadState = webhooksLoadState,
+                        webhooksError = webhooksError,
+                        onRetryWebhooks = onRetryWebhooks,
                         enabled = !saving && !draft.isReadOnly,
                         onRulesChange = { nextRules ->
                             localError = null
@@ -439,7 +454,13 @@ internal fun WorkRoutineFormSheet(
                 }
 
                 RoutineCadenceKind.ONCE_WAIT -> {
-                    if (!draft.isReadOnly) {
+                    if (!draft.isReadOnly && draft.waitEventKeyRedactedLocked) {
+                        TownNoticeBanner(
+                            message = stringResource(R.string.work_routines_wait_key_redacted_hint),
+                            isError = false,
+                            isWarning = true,
+                        )
+                    } else if (!draft.isReadOnly) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 text = stringResource(R.string.work_routines_wait_source_label),

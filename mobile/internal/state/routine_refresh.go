@@ -217,7 +217,8 @@ func (s *AppStore) publishRoutines(ctx context.Context, client *api.Client, sess
 
 // FetchRoutineForEdit performs a fresh live owner fetch for one routine before
 // opening the edit form, bypassing sanitized SQLite caches. The live response
-// is returned transiently in memory while any cache sync remains sanitized.
+// is returned transiently in memory without mutating the cached list state, so
+// a slow read can never roll back a newer revision or revive a deleted routine.
 func (s *AppStore) FetchRoutineForEdit(ctx context.Context, client *api.Client, roomID, routineID string) (api.Routine, bool, error) {
 	if client == nil {
 		return api.Routine{}, false, errors.New(i18n.T("state.err.not_connected"))
@@ -228,8 +229,6 @@ func (s *AppStore) FetchRoutineForEdit(ctx context.Context, client *api.Client, 
 	}
 	for _, rt := range items {
 		if rt.ID == routineID {
-			// Refresh cached metadata safely without persisting raw wh_ IDs.
-			s.ApplyRoutineChange(ctx, client, rt.ID, &rt)
 			return rt, true, nil
 		}
 	}

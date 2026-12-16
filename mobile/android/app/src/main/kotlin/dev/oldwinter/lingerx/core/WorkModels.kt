@@ -565,6 +565,23 @@ data class RoutineRecordDto(
             cadenceKind() !is RoutineCadenceKind.UNKNOWN &&
             !hasUnsupportedScheduleParameters
 
+    /**
+     * Schedules whose cached SQLite representation may mask sensitive owner fields
+     * (`event_listener` rules or `once_wait` opaque wait keys) require a live owner
+     * read before opening for cadence edits so masked placeholders can never be
+     * written back as real trigger keys.
+     */
+    val requiresLiveOwnerFetchForEdit: Boolean
+        get() {
+            val kind = cadenceKind()
+            if (kind == RoutineCadenceKind.EVENT_LISTENER || kind == RoutineCadenceKind.ONCE_WAIT) {
+                return true
+            }
+            val cad = parsedCadence() ?: return false
+            return RoutineEventListenerCodec.hasRedactedJson(cad.eventRules) ||
+                RoutineEventListenerCodec.containsRedactedMarker(cad.waitEventKey)
+        }
+
     fun parsedListener(): RoutineListenerDto? {
         val raw = listener ?: return null
         if (raw is JsonNull) return null
@@ -731,6 +748,7 @@ enum class RoutineFormError {
     ONCE_DATE_INVALID,
     WAIT_SOURCE_INVALID,
     WAIT_KEY_REQUIRED,
+    WAIT_KEY_REDACTED,
     WAIT_KINDS_INVALID,
     MISSED_GRACE_INVALID,
     MODEL_OVERRIDE_INVALID,
@@ -762,6 +780,7 @@ data class RoutineFormDraft(
     val timezone: String = "UTC",
     val waitEventSource: String = RoutineWaitEventSource.GITHUB.apiValue,
     val waitEventKey: String = "",
+    val waitEventKeyRedactedLocked: Boolean = false,
     val waitEventKindsText: String = "",
     val mentionActorId: String = "",
     val modelOverride: String = "",
@@ -824,7 +843,11 @@ data class RoutineFormDraft(
     val isReadOnly: Boolean get() = kind.isReadOnly || isWatchPr || isQuotaReset || hasUnsupportedScheduleParameters
 
     val isCadenceKindLocked: Boolean
-        get() = isEditing && (kind == RoutineCadenceKind.EVENT_LISTENER || kind == RoutineCadenceKind.RRULE)
+        get() = isEditing && (
+            kind == RoutineCadenceKind.EVENT_LISTENER ||
+                kind == RoutineCadenceKind.RRULE ||
+                waitEventKeyRedactedLocked
+            )
 
     val hasRRuleCadenceChanged: Boolean
         get() {
@@ -876,14 +899,16 @@ data class RoutineFormDraft(
                         minute != initialMinute ||
                         (initialRunAt == null && initialRunAtDate.isNotEmpty())
                 RoutineCadenceKind.ONCE_WAIT ->
-                    tzChanged ||
-                        onceDate.trim() != initialOnceDate?.trim() ||
-                        hour != initialHour ||
-                        minute != initialMinute ||
-                        (initialRunAt == null && initialRunAtDate.isNotEmpty()) ||
-                        waitEventSource.trim().lowercase() != initialWaitEventSource?.trim()?.lowercase() ||
-                        waitEventKey.trim() != initialWaitEventKey?.trim() ||
-                        RoutineCadenceCodec.parseWaitEventKinds(waitEventKindsText) != initialWaitEventKinds
+                    !waitEventKeyRedactedLocked && (
+                        tzChanged ||
+                            onceDate.trim() != initialOnceDate?.trim() ||
+                            hour != initialHour ||
+                            minute != initialMinute ||
+                            (initialRunAt == null && initialRunAtDate.isNotEmpty()) ||
+                            waitEventSource.trim().lowercase() != initialWaitEventSource?.trim()?.lowercase() ||
+                            waitEventKey.trim() != initialWaitEventKey?.trim() ||
+                            RoutineCadenceCodec.parseWaitEventKinds(waitEventKindsText) != initialWaitEventKinds
+                        )
                 RoutineCadenceKind.APP_LISTENER, is RoutineCadenceKind.UNKNOWN -> false
             }
         }

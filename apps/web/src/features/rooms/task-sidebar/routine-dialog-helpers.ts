@@ -176,7 +176,17 @@ export function applyMentionGuardrails(
   return next;
 }
 
-function formatProvisioningProvider(provider: string, t: Translate): string {
+export interface RoutineProvisioningOutcomeItem {
+  readonly provider: string;
+  readonly target: string;
+  readonly status: string;
+  readonly hint: string;
+}
+
+export function formatProvisioningProvider(
+  provider: string,
+  t: Translate,
+): string {
   return provider === "github"
     ? t(pm.eventListenerSourceGithub)
     : provider === "linear"
@@ -184,23 +194,48 @@ function formatProvisioningProvider(provider: string, t: Translate): string {
       : provider;
 }
 
-function formatProvisioningStatus(status: string, t: Translate): string {
-  return status === "active"
-    ? t(pm.webhookProvisionStatusActive)
-    : status === "reused"
-      ? t(pm.webhookProvisionStatusReused)
-      : status === "air_gapped_blocked"
-        ? t(pm.webhookProvisionStatusAirgapBlocked)
-        : t(pm.webhookProvisionStatusManualRequired);
+export function formatProvisioningStatus(status: string, t: Translate): string {
+  switch (status.trim().toLowerCase()) {
+    case "active":
+      return t(pm.webhookProvisionStatusActive);
+    case "reused":
+      return t(pm.webhookProvisionStatusReused);
+    case "air_gapped_blocked":
+      return t(pm.webhookProvisionStatusAirgapBlocked);
+    case "forbidden":
+      return t(pm.webhookProvisionStatusForbidden);
+    case "failed":
+      return t(pm.webhookProvisionStatusFailed);
+    default:
+      return t(pm.webhookProvisionStatusManualRequired);
+  }
 }
 
-function sanitizeProvisioningHint(raw: string | undefined): string {
+export function sanitizeProvisioningHint(raw: string | undefined): string {
   const trimmed = raw?.trim() ?? "";
   if (!trimmed) return "";
   return trimmed.replace(
     new RegExp(SENSITIVE_RULE_VALUE_RE.source, "giu"),
     "[redacted]",
   );
+}
+
+export function collectNonSuccessProvisioningItems(
+  saved: TeamHubRoutine,
+): RoutineProvisioningOutcomeItem[] {
+  const entries = saved.webhook_provisioning ?? [];
+  const out: RoutineProvisioningOutcomeItem[] = [];
+  for (const entry of entries) {
+    const status = entry.status?.trim().toLowerCase() ?? "";
+    if (status === "active" || status === "reused") continue;
+    out.push({
+      provider: entry.provider?.trim() || "webhook",
+      target: sanitizeProvisioningHint(entry.target),
+      status: status || "manual_required",
+      hint: sanitizeProvisioningHint(entry.hint),
+    });
+  }
+  return out;
 }
 
 export function buildWebhookProvisioningToast(
@@ -220,7 +255,7 @@ export function buildWebhookProvisioningToast(
     const formatted = failedOrManual.map((entry) => {
       const provider = formatProvisioningProvider(entry.provider, t);
       const status = formatProvisioningStatus(entry.status, t);
-      const target = entry.target?.trim();
+      const target = sanitizeProvisioningHint(entry.target);
       const hint = sanitizeProvisioningHint(entry.hint);
       if (target && hint) {
         return t(pm.webhookProvisionTargetEntryWithHint, {
@@ -238,7 +273,7 @@ export function buildWebhookProvisioningToast(
     return {
       message: formatted.join("; "),
       tone: "danger",
-      durationMs: 8_000,
+      durationMs: 0,
     };
   }
 

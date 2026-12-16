@@ -405,6 +405,13 @@
     <string name="work_routines_webhook_status_auto">已自动接入</string>
     <string name="work_routines_webhook_status_manual">需手动配置</string>
     <string name="work_routines_webhook_status_airgap">飞行模式下暂停</string>
+    <string name="work_routines_webhook_status_forbidden">权限不足</string>
+    <string name="work_routines_webhook_status_failed">配置失败</string>
+    <string name="work_routines_webhook_alert_summary">Webhook 配置需要处理（%1$d 个目标）</string>
+    <string name="work_routines_webhook_alert_summary_one">Webhook 配置需要处理（1 个目标）</string>
+    <string name="work_routines_webhook_alert_details_btn">查看详情</string>
+    <string name="work_routines_webhook_alert_sheet_title">Webhook 配置详情</string>
+    <string name="work_routines_webhook_alert_dismiss_btn">关闭</string>
     <string name="work_routines_event_rules_heading">触发规则</string>
     <string name="work_routines_event_rules_hint">满足任一规则即触发（多条规则为“或”关系，单条内多条件为“且”关系）。</string>
     <string name="work_routines_event_rules_redacted_hint">部分触发条件已脱敏隐藏。你仍可修改名称、指令或发送位置，原有规则将保持不变。</string>
@@ -437,6 +444,11 @@
     <string name="work_routines_filter_webhook_hidden_name">已隐藏名称的 Webhook #%1$d</string>
     <string name="work_routines_filter_webhook_kept">已保留原有 Webhook 配置，界面不展示密钥。</string>
     <string name="work_routines_filter_webhook_any_hint">匹配任意已配置的入站 Webhook，界面不展示密钥。</string>
+    <string name="work_routines_filter_webhook_loading">正在加载命名 Webhook 列表…</string>
+    <string name="work_routines_filter_webhook_unavailable_paired">当前配对连接无法加载命名 Webhook 列表。你仍可选择“任意已配置的 Webhook”、保留既有配置，或点击重试。</string>
+    <string name="work_routines_filter_webhook_load_failed">无法加载命名 Webhook 列表。原有配置已保留，请重试或选择“任意已配置的 Webhook”。</string>
+    <string name="work_routines_filter_webhook_retry">重试</string>
+    <string name="work_routines_wait_key_redacted_hint">该事件等待键在本地缓存中已脱敏隐藏。你仍可修改名称或指令（触发条件保持不变），或恢复联机后重新打开以编辑调度。</string>
     <string name="work_routines_webhook_toast_entry">%1$s（%2$s）：%3$s</string>
     <string name="work_routines_webhook_toast_entry_hint">%1$s（%2$s）：%3$s — %4$s</string>
     <string name="work_routines_source_feishu_mail">飞书邮箱</string>
@@ -536,6 +548,7 @@
     <string name="work_routines_err_rrule_too_frequent">重复规则的执行间隔不可短于 10 分钟。</string>
     <string name="work_routines_err_event_rules_invalid">请检查事件触发规则与筛选条件（需 1–8 条规则）。</string>
     <string name="work_routines_err_event_rules_redacted">已脱敏隐藏的触发规则无法在当前界面覆盖。</string>
+    <string name="work_routines_err_wait_key_redacted">已脱敏隐藏的事件等待键无法从缓存覆盖。请恢复联机并重新打开后再编辑调度。</string>
     <string name="work_routines_err_external_target_invalid">请输入合法的外部渠道标识或 Linear 工单号（例如 ENG-123）。</string>
     <string name="work_routines_detail_rrule_section">高级重复规则</string>
     <string name="work_routines_detail_event_rules_section">事件触发规则</string>

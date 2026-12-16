@@ -121,10 +121,8 @@ export function RoutineRRuleEditor({
   const effectiveRawOpen = rawOpen || !losslesslyVisualizable;
 
   function clearBufferedUntil() {
-    if (bufferedUntil !== null) {
-      setBufferedUntil(null);
-      onDraftErrorChange?.(null);
-    }
+    setBufferedUntil(null);
+    onDraftErrorChange?.(null);
   }
 
   function applyVisualPatch(patch: Partial<RRuleVisualState>) {

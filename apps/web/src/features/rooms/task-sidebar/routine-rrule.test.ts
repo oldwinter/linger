@@ -87,7 +87,7 @@ describe("RFC 5545 RRULE visual codec & validator", () => {
         "FREQ=MONTHLY;BYMONTHDAY=-1,1;BYHOUR=0,23;BYMINUTE=0,55",
       ),
     ).toMatch(/10 minutes/i);
-    // Valid sparse rules must NOT be falsely rejected.
+    // Valid sparse unbounded rules must NOT be falsely rejected.
     expect(
       validateRRuleClient("FREQ=HOURLY;BYHOUR=9;BYMINUTE=0,55"),
     ).toBeNull();
@@ -101,6 +101,21 @@ describe("RFC 5545 RRULE visual codec & validator", () => {
     ).toBeNull();
     expect(
       validateRRuleClient("FREQ=DAILY;BYHOUR=0,23;BYMINUTE=0,55;COUNT=1"),
+    ).toBeNull();
+    // F05: Finite COUNT / UNTIL windows depend on TeamHub's authoritative anchor,
+    // timezone, remaining fire count, and UNTIL horizon — never misreject locally.
+    expect(
+      validateRRuleClient("FREQ=DAILY;BYHOUR=9;BYMINUTE=0,5;COUNT=2"),
+    ).toBeNull();
+    expect(
+      validateRRuleClient(
+        "FREQ=DAILY;BYHOUR=9;BYMINUTE=0,5;UNTIL=20261216T090400Z",
+      ),
+    ).toBeNull();
+    expect(
+      validateRRuleClient(
+        "FREQ=DAILY;BYHOUR=0,23;BYMINUTE=0,55;UNTIL=20261216T235000Z",
+      ),
     ).toBeNull();
     expect(validateRRuleClient("FREQ=HOURLY;BYMINUTE=0,15,30,45")).toBeNull();
     expect(
@@ -227,36 +242,82 @@ describe("Event listener rule codec & cross-channel target normalizer", () => {
     expect(ghPrMerged.from).toEqual(["alice"]);
   });
 
-  it("detects [REDACTED] case-insensitively, guards webhook names, and validates GitHub auto-provision scopes", () => {
-    expect(
-      hasRedactedEventRules([
-        { source: "slack", event: "message", contains: "[REDACTED]" },
-      ]),
-    ).toBe(true);
+  it("detects [REDACTED] and [redacted-path] case-insensitively, guards all webhook secret families, and separates filter vs auto-provision GitHub repo rules", () => {
+    // F01: Both TeamHub placeholders ([REDACTED] and [redacted-path]), mixed case, embedded, nested.
+    for (const marker of [
+      "[REDACTED]",
+      "[redacted]",
+      "[redacted-path]",
+      "[Redacted-Path]",
+      "check [redacted-path]/build.log output",
+      "prefix [ReDaCtEd] suffix",
+    ]) {
+      expect(
+        hasRedactedEventRules([
+          { source: "slack", event: "message", contains: marker },
+          { source: "github", event: "pr_opened", in: ["org/repo"] },
+        ]),
+      ).toBe(true);
+      expect(
+        validateEventRulesClient([
+          { source: "slack", event: "message", contains: marker },
+          { source: "github", event: "pr_opened", in: ["org/repo"] },
+        ]),
+      ).not.toBeNull();
+    }
     expect(
       hasRedactedEventRules([
         {
           source: "github",
           event: "comment",
-          custom_nested: { secret: "prefix [ReDaCtEd] suffix" },
+          custom_nested: { path: "log at [Redacted-Path]/out.txt" },
         } as never,
       ]),
     ).toBe(true);
+
+    // F03: Aligned synthetic webhook display name guard across all backend secret families.
+    expect(sanitizeWebhookDisplayName("Deploy Hook")).toBe("Deploy Hook");
+    expect(sanitizeWebhookDisplayName("Basic Alerts")).toBe("Basic Alerts");
+    for (const sensitive of [
+      "Bearer-prod-token-12345",
+      "bearer-short",
+      "Bearer supersecrettoken123",
+      "xapp-1-a0123456789-0123456789abcdef",
+      "XApp-2-A0987654321-AbCdEf0123456789",
+      "th_pat_abcdef1234567890",
+      "th_agent_0123456789abcdef",
+      "wh_0123456789abcdef",
+      "/webhooks/secret-hook",
+      "/hooks/v1/wh_abc12345678",
+      "whsec_abcdef123456",
+      "ghp_1234567890abcdef",
+      "Basic dXNlcjpwYXNz",
+      "AIzaSyDummySyntheticKey1234567890abc",
+      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.sig123456",
+    ]) {
+      expect(sanitizeWebhookDisplayName(sensitive)).toBeNull();
+    }
+
+    // F10: GitHub filter contract accepts dot-prefixed repos like `org/.github`
+    // while stricter auto-provision predicate treats `org/.github` as manual setup.
     expect(
       validateEventRulesClient([
-        { source: "slack", event: "message", contains: "[REDACTED]" },
+        { source: "github", event: "pr_opened", in: ["org/.github"] },
+        { source: "slack", event: "message", in: ["ops"] },
+      ]),
+    ).toBeNull();
+    expect(
+      validateEventRulesClient([
+        { source: "github", event: "pr_opened", in: ["just-a-repo"] },
       ]),
     ).not.toBeNull();
-
-    // Webhook display name guard rejects secrets and ingest paths.
-    expect(sanitizeWebhookDisplayName("Deploy Hook")).toBe("Deploy Hook");
-    expect(sanitizeWebhookDisplayName("wh_0123456789abcdef")).toBeNull();
-    expect(sanitizeWebhookDisplayName("/webhooks/secret-hook")).toBeNull();
-    expect(sanitizeWebhookDisplayName("/hooks/v1/wh_abc12345678")).toBeNull();
-    expect(sanitizeWebhookDisplayName("ghp_1234567890abcdef")).toBeNull();
-    expect(sanitizeWebhookDisplayName("Bearer supersecrettoken123")).toBeNull();
-
-    // GitHub OAuth auto-webhook eligibility requires owner/repo scope.
+    expect(
+      hasGitHubAutoProvisionScope({
+        source: "github",
+        event: "pr_opened",
+        in: ["org/.github"],
+      }),
+    ).toBe(false);
     expect(
       hasGitHubAutoProvisionScope({
         source: "github",
@@ -302,7 +363,7 @@ describe("Event listener rule codec & cross-channel target normalizer", () => {
     ).not.toBeNull();
   });
 
-  it("normalizes external_channel and linear_issue targets and rejects credentials", () => {
+  it("F13 parity: normalizes external_channel and linear_issue targets, optional scoped #, per-segment secret prefixes, and final canonical <=256 limit", () => {
     expect(
       normalizeExternalResultsTarget("external_channel", "C0123456"),
     ).toEqual({
@@ -315,6 +376,40 @@ describe("Event listener rule codec & cross-channel target normalizer", () => {
       canonical: "channel:T1:C9",
       display: "T1:C9",
     });
+    // Optional scoped hash normalized identically to TeamHub external_delivery.go:272-284.
+    expect(
+      normalizeExternalResultsTarget(
+        "external_channel",
+        "channel:team:#general",
+      ),
+    ).toEqual({
+      canonical: "channel:team:general",
+      display: "team:general",
+    });
+    expect(
+      normalizeExternalResultsTarget("external_channel", "team:#general"),
+    ).toEqual({
+      canonical: "channel:team:general",
+      display: "team:general",
+    });
+    // Long Linear key and long ordinary scoped channel stay valid.
+    expect(
+      normalizeExternalResultsTarget("linear_issue", "linear:ENG-123456789"),
+    ).toEqual({
+      canonical: "linear:ENG-123456789",
+      display: "ENG-123456789",
+    });
+    const longScope = `W${"a".repeat(100)}`;
+    const longChan = `C${"b".repeat(100)}`;
+    expect(
+      normalizeExternalResultsTarget(
+        "external_channel",
+        `channel:${longScope}:${longChan}`,
+      ),
+    ).toEqual({
+      canonical: `channel:${longScope}:${longChan}`,
+      display: `${longScope}:${longChan}`,
+    });
     expect(
       normalizeExternalResultsTarget(
         "linear_issue",
@@ -323,6 +418,46 @@ describe("Event listener rule codec & cross-channel target normalizer", () => {
     ).toEqual({
       canonical: "linear:ENG-42",
       display: "ENG-42",
+    });
+    // Per-segment secret prefix restrictions reject `bearer_` in scope or channel.
+    expect(
+      normalizeExternalResultsTarget(
+        "external_channel",
+        "channel:bearer_example:C123",
+      ),
+    ).toBeNull();
+    expect(
+      normalizeExternalResultsTarget(
+        "linear_issue",
+        "linear:bearer_example:ENG-123",
+      ),
+    ).toBeNull();
+    expect(
+      normalizeExternalResultsTarget(
+        "external_channel",
+        "channel:team:xapp-1-a0123456789-0123456789abc",
+      ),
+    ).toBeNull();
+    expect(
+      normalizeExternalResultsTarget(
+        "external_channel",
+        "channel:team:th_pat_abcdef1234567890",
+      ),
+    ).toBeNull();
+    // 250-char unprefixed scoped body expands to 258 chars with "channel:" -> must reject (>256).
+    const unprefixedTooLong = `${"a".repeat(124)}:${"b".repeat(125)}`;
+    expect(unprefixedTooLong.length).toBe(250);
+    expect(
+      normalizeExternalResultsTarget("external_channel", unprefixedTooLong),
+    ).toBeNull();
+    // 248-char unprefixed scoped body expands to exactly 256 chars -> must pass.
+    const unprefixedExact = `${"a".repeat(123)}:${"b".repeat(124)}`;
+    expect(`channel:${unprefixedExact}`.length).toBe(256);
+    expect(
+      normalizeExternalResultsTarget("external_channel", unprefixedExact),
+    ).toEqual({
+      canonical: `channel:${unprefixedExact}`,
+      display: unprefixedExact,
     });
     expect(
       normalizeExternalResultsTarget("external_channel", "wh_secret_12345"),

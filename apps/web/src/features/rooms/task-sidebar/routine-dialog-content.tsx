@@ -86,6 +86,7 @@ import {
 import { RoutineExternalDeliveryField } from "./routine-external-delivery-field";
 import { deleteRoomRoutine } from "./routine-mutations";
 import { routineP2Messages as pm } from "./routine-p2.messages";
+import { recordRoutineProvisioningNotice } from "./routine-provisioning-store";
 import { RoutineQuietAndUpgradeSection } from "./routine-quiet-contract-fields";
 import { RRULE_PRESET_EXPRESSIONS, stripRRulePrefix } from "./routine-rrule";
 import { RoutineRRuleEditor } from "./routine-rrule-editor";
@@ -517,6 +518,17 @@ function RoutineDialogForm({
           throw new Error(translate(m.instructionRequired));
         }
         const nextName = name.trim() || deriveRoutineName(draft);
+        // If baseline event rules carried any TeamHub redaction placeholder
+        // ([REDACTED] or [redacted-path]), keep rules locked for the entire
+        // edit session and omit cadence on metadata-only edits.
+        if (
+          isEditingEventListener &&
+          !initialEventRulesRedacted &&
+          cadenceChanged &&
+          hasRedactedEventRules(draft.eventRules)
+        ) {
+          throw new Error(translate(pm.eventListenerValidationRedacted));
+        }
         const canEditEventRules =
           isEditingEventListener &&
           !initialEventRulesRedacted &&
@@ -607,9 +619,12 @@ function RoutineDialogForm({
       if (!baselineRoutine || isDirty) {
         completed?.("routines", saved.id + ":" + saved.revision);
       }
-      const provisionToast = buildWebhookProvisioningToast(saved, t);
-      if (provisionToast) {
-        showToast(provisionToast);
+      const provisioningNotice = recordRoutineProvisioningNotice(saved);
+      if (!provisioningNotice) {
+        const provisionToast = buildWebhookProvisioningToast(saved, t);
+        if (provisionToast) {
+          showToast(provisionToast);
+        }
       }
       return onSaved(saved);
     },
@@ -661,6 +676,14 @@ function RoutineDialogForm({
     if (!busy) {
       setConfirmingDelete(false);
       setError(null);
+      if (
+        (patch.kind !== undefined && patch.kind !== "rrule") ||
+        (patch.mode !== undefined &&
+          patch.mode !== "rrule" &&
+          patch.kind === undefined)
+      ) {
+        setRruleDraftError(null);
+      }
       setDraft((current) => ({ ...current, ...patch }));
     }
   }
@@ -1110,6 +1133,10 @@ function RoutineDialogForm({
                 onChange={(eventRules) => update({ eventRules })}
                 provisioning={baselineRoutine?.webhook_provisioning}
                 rules={draft.eventRules}
+                rulesChanged={
+                  !isEditingEventListener ||
+                  hasCadenceDraftChanged(initial, draft)
+                }
                 tenantId={tenantId}
               />
             ) : draft.mode === "rrule" ? (

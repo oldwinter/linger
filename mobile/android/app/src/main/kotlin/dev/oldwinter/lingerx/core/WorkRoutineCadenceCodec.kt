@@ -211,6 +211,8 @@ object RoutineCadenceCodec {
         val resolvedWaitSource = cad.waitEventSource?.trim()?.lowercase().orEmpty()
             .ifEmpty { if (kind == RoutineCadenceKind.ONCE_WAIT) "" else RoutineWaitEventSource.GITHUB.apiValue }
         val resolvedWaitKey = cad.waitEventKey?.trim().orEmpty()
+        val waitKeyRedactedLocked = kind == RoutineCadenceKind.ONCE_WAIT &&
+            RoutineEventListenerCodec.containsRedactedMarker(resolvedWaitKey)
         val resolvedWaitKinds = cad.waitEventKinds
             .map { it.trim().lowercase() }
             .filter { it.isNotEmpty() }
@@ -230,6 +232,7 @@ object RoutineCadenceCodec {
             timezone = tz,
             waitEventSource = resolvedWaitSource,
             waitEventKey = resolvedWaitKey,
+            waitEventKeyRedactedLocked = waitKeyRedactedLocked,
             waitEventKindsText = cad.waitEventKinds.joinToString(", "),
             initialKind = kind,
             initialTimezone = tz,
@@ -294,11 +297,17 @@ object RoutineCadenceCodec {
                     if (!dateValid) return RoutineFormError.ONCE_DATE_INVALID
                 }
                 RoutineCadenceKind.ONCE_WAIT -> {
+                    if (draft.waitEventKeyRedactedLocked) {
+                        return RoutineFormError.WAIT_KEY_REDACTED
+                    }
                     val src = RoutineWaitEventSource.fromApi(draft.waitEventSource)
                     if (src == null || src == RoutineWaitEventSource.QUOTA_RESET) {
                         return RoutineFormError.WAIT_SOURCE_INVALID
                     }
                     val key = draft.waitEventKey.trim()
+                    if (RoutineEventListenerCodec.containsRedactedMarker(key)) {
+                        return RoutineFormError.WAIT_KEY_REDACTED
+                    }
                     if (key.isEmpty() || key.length > 512 || key.any { it.isWhitespace() || it.isISOControl() }) {
                         return RoutineFormError.WAIT_KEY_REQUIRED
                     }
@@ -398,7 +407,9 @@ object RoutineCadenceCodec {
                 rrule = RoutineRRuleCodec.stripPrefix(draft.rruleExpression),
             )
             RoutineCadenceKind.EVENT_LISTENER -> {
-                if (draft.eventRulesRedactedLocked) return null
+                if (draft.eventRulesRedactedLocked || RoutineEventListenerCodec.hasRedactedDrafts(draft.eventRules)) {
+                    return null
+                }
                 val rulesJson = RoutineEventListenerCodec.toJsonList(draft.eventRules)
                 if (rulesJson.isEmpty() || RoutineEventListenerCodec.hasRedactedJson(rulesJson)) return null
                 RoutineCadenceDto(
@@ -413,6 +424,11 @@ object RoutineCadenceCodec {
                 runAt = resolveRunAtIso(draft, tz, h, m),
             )
             RoutineCadenceKind.ONCE_WAIT -> {
+                if (draft.waitEventKeyRedactedLocked ||
+                    RoutineEventListenerCodec.containsRedactedMarker(draft.waitEventKey)
+                ) {
+                    return null
+                }
                 val kinds = parseWaitEventKinds(draft.waitEventKindsText)
                 RoutineCadenceDto(
                     kind = "once_wait",
