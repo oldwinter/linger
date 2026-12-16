@@ -185,14 +185,19 @@ func isBareShellTeamHub(word string) bool {
 // prose, and reads the raw command because a heredoc or a nested shell hides
 // the script from parseShell.
 var (
-	tccutilCommand  = regexp.MustCompile(`(^|[^A-Za-z0-9_.-])tccutil([^A-Za-z0-9_.-]|$)`)
-	privacySettings = []string{"System Settings", "System Preferences", "com.apple.preference.security", "com.apple.systempreferences", "x-apple.systempreferences"}
+	tccutilCommand       = regexp.MustCompile(`(^|[^A-Za-z0-9_.-])tccutil([^A-Za-z0-9_.-]|$)`)
+	privacyCommandQuotes = strings.NewReplacer("\\\n", "", "\\", "", "'", "", "\"", "")
+	privacySettings      = []string{"system settings", "system preferences", "com.apple.preference.security", "com.apple.systempreferences", "x-apple.systempreferences"}
 )
 
 // SystemPrivacyUI reports whether a shell command changes macOS privacy
 // grants or drives the System Settings app, which only the user may do.
 func SystemPrivacyUI(command string) bool {
-	if tccutilCommand.MatchString(command) {
+	// macOS application and executable names are case-insensitive on the
+	// default volume. Inspect joined literal fragments even in nested scripts.
+	raw := strings.ToLower(command)
+	command = privacyCommandQuotes.Replace(raw)
+	if tccutilCommand.MatchString(raw) || tccutilCommand.MatchString(command) {
 		return true
 	}
 	if !strings.Contains(command, "osascript") {
