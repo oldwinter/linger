@@ -351,20 +351,23 @@ func (o *OptionalInt) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// RoutineCadence describes a scheduled or event-wait Routine's trigger rule.
+// RoutineCadence describes a scheduled, RRULE, event-wait, or event-listener Automation trigger rule.
 type RoutineCadence struct {
-	Kind            string     `json:"kind"` // "daily" | "weekly" | "every_n_hours" | "every_n_minutes" | "once" | "cron" | "once_wait"
-	Timezone        string     `json:"timezone"`
-	Hour            *int       `json:"hour,omitempty"`
-	Minute          *int       `json:"minute,omitempty"`
-	Weekdays        []string   `json:"weekdays,omitempty"`
-	RunAt           *time.Time `json:"run_at,omitempty"`
-	IntervalHours   *int       `json:"interval_hours,omitempty"`
-	IntervalMinutes *int       `json:"interval_minutes,omitempty"`
-	CronExpression  *string    `json:"cron_expression,omitempty"`
-	WaitEventSource *string    `json:"wait_event_source,omitempty"`
-	WaitEventKey    *string    `json:"wait_event_key,omitempty"`
-	WaitEventKinds  []string   `json:"wait_event_kinds,omitempty"`
+	Kind            string            `json:"kind"` // "daily" | "weekly" | "every_n_hours" | "every_n_minutes" | "once" | "cron" | "rrule" | "once_wait" | "event_listener"
+	Timezone        string            `json:"timezone"`
+	Hour            *int              `json:"hour,omitempty"`
+	Minute          *int              `json:"minute,omitempty"`
+	Weekdays        []string          `json:"weekdays,omitempty"`
+	RunAt           *time.Time        `json:"run_at,omitempty"`
+	IntervalHours   *int              `json:"interval_hours,omitempty"`
+	IntervalMinutes *int              `json:"interval_minutes,omitempty"`
+	CronExpression  *string           `json:"cron_expression,omitempty"`
+	RRule           *string           `json:"rrule,omitempty"`
+	RRuleDtstart    *string           `json:"rrule_dtstart,omitempty"`
+	WaitEventSource *string           `json:"wait_event_source,omitempty"`
+	WaitEventKey    *string           `json:"wait_event_key,omitempty"`
+	WaitEventKinds  []string          `json:"wait_event_kinds,omitempty"`
+	EventRules      []json.RawMessage `json:"event_rules,omitempty"`
 }
 
 // RoutineCreateInput creates a Routine via POST /v0/rooms/:roomId/routines.
@@ -380,6 +383,7 @@ type RoutineCreateInput struct {
 	MissedRunGraceMinutes   *int           `json:"missed_run_grace_minutes,omitempty"`
 	RunsInMode              *string        `json:"runs_in_mode,omitempty"`
 	ResultsToMode           *string        `json:"results_to_mode,omitempty"`
+	ResultsToTarget         *string        `json:"results_to_target,omitempty"`
 	PrecheckCommand         *string        `json:"precheck_command,omitempty"`
 	QuietWhenUnchanged      *bool          `json:"quiet_when_unchanged,omitempty"`
 	FailLoudOnMissingSource *bool          `json:"fail_loud_on_missing_source,omitempty"`
@@ -399,6 +403,7 @@ type RoutineUpdateInput struct {
 	MissedRunGraceMinutes   OptionalInt
 	RunsInMode              *string
 	ResultsToMode           *string
+	ResultsToTarget         OptionalString
 	PrecheckCommand         OptionalString
 	QuietWhenUnchanged      *bool
 	FailLoudOnMissingSource *bool
@@ -443,6 +448,9 @@ func (in RoutineUpdateInput) MarshalJSON() ([]byte, error) {
 	if in.ResultsToMode != nil {
 		m["results_to_mode"] = *in.ResultsToMode
 	}
+	if in.ResultsToTarget.Set {
+		m["results_to_target"] = in.ResultsToTarget.Value
+	}
 	if in.PrecheckCommand.Set {
 		m["precheck_command"] = in.PrecheckCommand.Value
 	}
@@ -471,6 +479,7 @@ func (in *RoutineUpdateInput) UnmarshalJSON(data []byte) error {
 		MissedRunGraceMinutes   OptionalInt     `json:"missed_run_grace_minutes"`
 		RunsInMode              *string         `json:"runs_in_mode"`
 		ResultsToMode           *string         `json:"results_to_mode"`
+		ResultsToTarget         OptionalString  `json:"results_to_target"`
 		PrecheckCommand         OptionalString  `json:"precheck_command"`
 		QuietWhenUnchanged      *bool           `json:"quiet_when_unchanged"`
 		FailLoudOnMissingSource *bool           `json:"fail_loud_on_missing_source"`
@@ -490,6 +499,7 @@ func (in *RoutineUpdateInput) UnmarshalJSON(data []byte) error {
 	in.MissedRunGraceMinutes = raw.MissedRunGraceMinutes
 	in.RunsInMode = raw.RunsInMode
 	in.ResultsToMode = raw.ResultsToMode
+	in.ResultsToTarget = raw.ResultsToTarget
 	in.PrecheckCommand = raw.PrecheckCommand
 	in.QuietWhenUnchanged = raw.QuietWhenUnchanged
 	in.FailLoudOnMissingSource = raw.FailLoudOnMissingSource

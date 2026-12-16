@@ -49,8 +49,10 @@ import dev.oldwinter.lingerx.core.ActorDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoutineCadenceCodec
 import dev.oldwinter.lingerx.core.RoutineCadenceKind
+import dev.oldwinter.lingerx.core.RoutineExternalTargetCodec
 import dev.oldwinter.lingerx.core.RoutineFormDraft
 import dev.oldwinter.lingerx.core.RoutineFormError
+import dev.oldwinter.lingerx.core.RoutineRRuleCodec
 import dev.oldwinter.lingerx.core.RoutineReasoningEffort
 import dev.oldwinter.lingerx.core.RoutineRecordDto
 import dev.oldwinter.lingerx.core.RoutineResultsToMode
@@ -504,6 +506,21 @@ private fun WorkRoutineRow(
                         dotColor = colors.warn,
                     )
                 }
+                if (routine.parsedResultsToMode().isExternal) {
+                    val mode = routine.parsedResultsToMode()
+                    val display = RoutineExternalTargetCodec.sanitizeDisplay(routine.resultsToTarget, mode)
+                    val modeLabel = resultsToModeLabel(mode)
+                    TownBadge(
+                        label = if (!display.isNullOrBlank()) "$modeLabel · $display" else modeLabel,
+                        dotColor = colors.infoDot,
+                    )
+                }
+                routine.webhookProvisioning.forEach { entry ->
+                    TownBadge(
+                        label = webhookProvisioningBadgeLabel(entry),
+                        dotColor = webhookProvisioningDotColor(entry),
+                    )
+                }
                 if (!modelReasoningLabel.isNullOrBlank()) {
                     TownBadge(label = modelReasoningLabel)
                 }
@@ -596,6 +613,7 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
     val fri = stringResource(R.string.work_weekday_fri)
     val sat = stringResource(R.string.work_weekday_sat)
     val sun = stringResource(R.string.work_weekday_sun)
+    val rruleSummaryLabels = rememberRRuleSummaryLabels()
 
     return remember(
         appListener,
@@ -626,6 +644,7 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
         fri,
         sat,
         sun,
+        rruleSummaryLabels,
     ) {
         RoutineSummaryLabels(
             appListener = appListener,
@@ -668,6 +687,17 @@ private fun rememberRoutineSummaryLabels(): RoutineSummaryLabels {
                     "webhook" -> srcWebhook
                     "quota_reset" -> srcQuota
                     else -> src.trim()
+                }
+            },
+            formatRRule = { expr, tz ->
+                RoutineRRuleCodec.formatSummary(expr, rruleSummaryLabels)
+                    ?: if (tz.isNotBlank()) "$expr ($tz)" else expr
+            },
+            formatEventListener = { chips, count ->
+                when {
+                    chips.isEmpty() -> custom
+                    count <= 1 -> chips.first()
+                    else -> "${chips.first()} (+${count - 1})"
                 }
             },
         )

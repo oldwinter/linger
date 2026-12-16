@@ -38,11 +38,13 @@ import {
 } from "../room-queries";
 import { formatCompactFutureTime } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
 import {
+  cadenceLabel,
   formatEventRuleChip,
   isCompletedOneShotRoutine,
   isEditableRoutine,
   isScheduled,
   routineEventRules,
+  sanitizeExternalTargetDisplay,
   waitEventSourceLabel,
 } from "../task-sidebar/routine-cadence";
 import { RoutineDialog } from "../task-sidebar/routine-dialog";
@@ -136,7 +138,12 @@ export function selectLiveCenterAutomations({
         roomName,
         listenerApp,
         safeTrim(routine.cadence?.wait_event_source),
+        safeTrim(routine.cadence?.rrule),
         safeTrim(routine.watch_pr?.pr_subject),
+        sanitizeExternalTargetDisplay(
+          routine.results_to_target,
+          routine.results_to_mode,
+        ) ?? "",
         ...eventRuleTokens,
       ]
         .filter(Boolean)
@@ -445,16 +452,25 @@ function LiveCenterAutomationsSectionConnected({
                       : "";
             const editable = scheduled && isEditableRoutine(routine);
             const isBusy = busyRoutineIds.has(routine.id);
-            const subtitle =
+            const isRrule = cadenceKind === "rrule";
+            const rruleSummary =
+              isRrule && scheduled ? cadenceLabel(routine.cadence, t) : "";
+            const externalTarget =
+              routine.results_to_mode === "external_channel" ||
+              routine.results_to_mode === "linear_issue"
+                ? sanitizeExternalTargetDisplay(
+                    routine.results_to_target,
+                    routine.results_to_mode,
+                  )
+                : null;
+            const subtitleParts = [
               listener && listenerApp
-                ? roomName
-                  ? `${listenerApp} · ${roomName}`
-                  : listenerApp
-                : eventRuleChip
-                  ? roomName
-                    ? `${eventRuleChip} · ${roomName}`
-                    : eventRuleChip
-                  : roomName;
+                ? listenerApp
+                : eventRuleChip || rruleSummary || "",
+              externalTarget ?? "",
+              roomName,
+            ].filter(Boolean);
+            const subtitle = subtitleParts.join(" · ");
 
             return (
               <div

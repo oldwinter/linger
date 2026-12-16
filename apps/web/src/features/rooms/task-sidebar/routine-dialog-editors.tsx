@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+
 import { Select, SelectItem } from "@/components/ui/select";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import type { Message } from "@/i18n/messages";
@@ -20,6 +22,8 @@ import {
   type WorkflowConclusion,
 } from "./routine-cadence";
 import { RoutineTimeField } from "./routine-time-field";
+import { routineP2Messages as pm } from "./routine-p2.messages";
+import { RRULE_PRESET_EXPRESSIONS } from "./routine-rrule";
 import { routinesMessages as m } from "./routines.messages";
 
 export type OnceMode = "today" | "tomorrow" | "date";
@@ -30,6 +34,7 @@ type RecurringWhen =
   | "weekly"
   | "hours"
   | "minutes"
+  | "rrule"
   | "cron";
 
 const RECURRING_WHENS: readonly (readonly [RecurringWhen, Message<string>])[] =
@@ -39,6 +44,7 @@ const RECURRING_WHENS: readonly (readonly [RecurringWhen, Message<string>])[] =
     ["weekly", m.whenWeekly],
     ["hours", m.whenHours],
     ["minutes", m.whenMinutes],
+    ["rrule", pm.whenRrule],
     ["cron", m.whenCron],
   ];
 
@@ -82,6 +88,7 @@ export function localDay(offset = 0) {
 }
 
 function recurringWhenOf(draft: RoutineDraft): RecurringWhen {
+  if (draft.kind === "rrule" || draft.mode === "rrule") return "rrule";
   if (draft.kind === "every_n_hours") return "hours";
   if (draft.kind === "every_n_minutes") return "minutes";
   if (draft.kind === "cron") return "cron";
@@ -93,22 +100,29 @@ function recurringWhenOf(draft: RoutineDraft): RecurringWhen {
 }
 
 export function RecurringEditor({
+  allowRruleSelection = true,
   cronPreview,
   cronValidationError,
   disabled,
   draft,
+  rruleSlot,
   timezoneEdited = false,
   update,
 }: {
+  allowRruleSelection?: boolean;
   cronPreview: string | null;
   cronValidationError: string | null;
   disabled: boolean;
   draft: RoutineDraft;
+  rruleSlot?: ReactNode;
   timezoneEdited?: boolean;
   update: (patch: Partial<RoutineDraft>) => void;
 }) {
   const t = useT();
   const when = recurringWhenOf(draft);
+  const whenOptions = allowRruleSelection
+    ? RECURRING_WHENS
+    : RECURRING_WHENS.filter(([value]) => value !== "rrule");
 
   function choose(next: RecurringWhen) {
     const localClockTimezone =
@@ -116,11 +130,17 @@ export function RecurringEditor({
         ? { timezone: browserTimeZone() }
         : {};
     if (next === "daily") {
-      update({ kind: "daily", ...localClockTimezone });
+      update({ mode: "recurring", kind: "daily", ...localClockTimezone });
     } else if (next === "weekdays") {
-      update({ kind: "weekly", weekdays: [...MON_FRI], ...localClockTimezone });
+      update({
+        mode: "recurring",
+        kind: "weekly",
+        weekdays: [...MON_FRI],
+        ...localClockTimezone,
+      });
     } else if (next === "weekly") {
       update({
+        mode: "recurring",
         kind: "weekly",
         weekdays:
           when === "weekly"
@@ -130,6 +150,7 @@ export function RecurringEditor({
       });
     } else if (next === "hours") {
       update({
+        mode: "recurring",
         kind: "every_n_hours",
         intervalHours: Math.max(draft.intervalHours, 2),
       });
@@ -138,9 +159,22 @@ export function RecurringEditor({
         10,
         Math.min(10_080, Math.round(draft.intervalMinutes / 10) * 10 || 30),
       );
-      update({ kind: "every_n_minutes", intervalMinutes: snapped });
+      update({
+        mode: "recurring",
+        kind: "every_n_minutes",
+        intervalMinutes: snapped,
+      });
+    } else if (next === "rrule") {
+      update({
+        mode: "rrule",
+        kind: "rrule",
+        rruleExpression:
+          draft.rruleExpression.trim() ||
+          RRULE_PRESET_EXPRESSIONS.every_weekday,
+      });
     } else {
       update({
+        mode: "recurring",
         kind: "cron",
         cronExpression: draft.cronExpression.trim() || "0 9 * * 1-5",
       });
@@ -161,7 +195,7 @@ export function RecurringEditor({
         }}
         value={when}
       >
-        {RECURRING_WHENS.map(([value, label]) => (
+        {whenOptions.map(([value, label]) => (
           <SelectItem key={value} value={value}>
             {t(label)}
           </SelectItem>
@@ -259,6 +293,8 @@ export function RecurringEditor({
             </span>
           </label>
         </div>
+      ) : draft.kind === "rrule" ? (
+        (rruleSlot ?? null)
       ) : draft.kind === "cron" ? (
         <div className="flex flex-col gap-2">
           <label className="flex flex-col gap-1 text-xs">

@@ -270,3 +270,140 @@ func TestWorkRoutineBridgeConflictPaginationValidationAndI18n(t *testing.T) {
 		t.Fatalf("expected zh-Hans localized gateway message without legacy Routine copy, got %q", gwMsg)
 	}
 }
+
+func TestWorkRoutineP2EventListenerRRuleExternalDeliveryAndFoldedRuns(t *testing.T) {
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	roomID := srv.Rooms[0].ID
+	c2 := srv.C2State()
+
+	// 1. Reject redacted event_rules submission and precheck_command on event_listener.
+	code, _ := dispatchWorkTestActionExpectError(t, rt, "work.routine.create", map[string]any{
+		"room_id":     roomID,
+		"name":        "Redacted rule",
+		"instruction": "Should fail",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{"source": "webhook", "event": "call", "webhook_id": "[redacted]"},
+			},
+		},
+	})
+	if code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for [redacted] event_rules, got %q", code)
+	}
+
+	code, _ = dispatchWorkTestActionExpectError(t, rt, "work.routine.create", map[string]any{
+		"room_id":          roomID,
+		"name":             "Event listener with precheck",
+		"instruction":      "Should fail",
+		"precheck_command": "gh pr list",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{"source": "slack", "event": "message"},
+			},
+		},
+	})
+	if code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for precheck_command on event_listener, got %q", code)
+	}
+
+	// 2. Reject external_channel with new_thread or missing target.
+	code, _ = dispatchWorkTestActionExpectError(t, rt, "work.routine.create", map[string]any{
+		"room_id":         roomID,
+		"name":            "Bad external combo",
+		"instruction":     "Should fail",
+		"cadence":         map[string]any{"kind": "daily", "timezone": "UTC", "hour": 9, "minute": 0},
+		"runs_in_mode":    "new_thread",
+		"results_to_mode": "external_channel",
+	})
+	if code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD for new_thread + external_channel, got %q", code)
+	}
+
+	// 3. Create event_listener preserving unknown future keys + external_channel target.
+	createdWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.create", map[string]any{
+		"room_id":           roomID,
+		"name":              "Multi-source listener",
+		"instruction":       "Triage incoming signals",
+		"mention_actor_id":  "act_agent_1",
+		"results_to_mode":   "external_channel",
+		"results_to_target": "channel:T_ACME:C_OPS",
+		"cadence": map[string]any{
+			"kind":     "event_listener",
+			"timezone": "UTC",
+			"event_rules": []map[string]any{
+				{"source": "Slack", "event": "Reaction", "on": "mine", "future_cli_key": "keep"},
+			},
+		},
+	})
+	if createdWrap.Routine.ResultsToTarget == nil || *createdWrap.Routine.ResultsToTarget != "channel:T_ACME:C_OPS" {
+		t.Fatalf("expected results_to_target saved, got %+v", createdWrap.Routine.ResultsToTarget)
+	}
+	if !strings.Contains(string(createdWrap.Routine.Cadence), `"future_cli_key":"keep"`) {
+		t.Fatalf("expected unknown event_rules field preserved losslessly, got %s", string(createdWrap.Routine.Cadence))
+	}
+
+	// 4. Create RRULE routine and clear results_to_target via PATCH null.
+	rruleWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.create", map[string]any{
+		"room_id":           roomID,
+		"name":              "Monthly close",
+		"instruction":       "Compile report",
+		"results_to_mode":   "linear_issue",
+		"results_to_target": "linear:ENG-123",
+		"cadence": map[string]any{
+			"kind":     "rrule",
+			"timezone": "Asia/Shanghai",
+			"rrule":    "FREQ=MONTHLY;BYMONTHDAY=-1;BYHOUR=18;BYMINUTE=0",
+		},
+	})
+	if rruleWrap.Routine.ResultsToTarget == nil || *rruleWrap.Routine.ResultsToTarget != "linear:ENG-123" {
+		t.Fatalf("expected linear_issue results_to_target saved, got %+v", rruleWrap.Routine.ResultsToTarget)
+	}
+
+	clearedWrap := dispatchWorkTestAction[struct {
+		Routine api.Routine `json:"routine"`
+	}](t, rt, "work.routine.update", map[string]any{
+		"routine_id":        rruleWrap.Routine.ID,
+		"expected_revision": rruleWrap.Routine.Revision,
+		"results_to_mode":   "room",
+		"results_to_target": nil,
+	})
+	if clearedWrap.Routine.ResultsToTarget != nil {
+		t.Fatalf("expected results_to_target cleared to nil, got %+v", clearedWrap.Routine.ResultsToTarget)
+	}
+
+	// 5. Verify folded_event_count and external_delivery_status survive work.routine.runs.
+	folded := 5
+	extStatus := "delivered"
+	extDetail := "Posted to Linear ENG-123"
+	now := time.Now().UTC()
+	c2.RoutineRuns[createdWrap.Routine.ID] = []api.RoutineRun{{
+		ID:                     "rr_p2_folded",
+		TenantID:               srv.TenantID,
+		RoomID:                 roomID,
+		RoutineID:              createdWrap.Routine.ID,
+		TriggerKind:            "event_listener",
+		Status:                 "succeeded",
+		StartedAt:              now,
+		FoldedEventCount:       &folded,
+		ExternalDeliveryStatus: &extStatus,
+		ExternalDeliveryDetail: &extDetail,
+		CreatedAt:              now,
+		UpdatedAt:              now,
+	}}
+	runsOut := dispatchWorkTestAction[WorkRoutineRunListResultDTO](t, rt, "work.routine.runs", map[string]any{
+		"routine_id": createdWrap.Routine.ID,
+		"limit":      10,
+	})
+	if len(runsOut.Items) != 1 || runsOut.Items[0].FoldedEventCount == nil || *runsOut.Items[0].FoldedEventCount != 5 ||
+		runsOut.Items[0].ExternalDeliveryStatus == nil || *runsOut.Items[0].ExternalDeliveryStatus != "delivered" {
+		t.Fatalf("expected P2 folded run fields through bridge, got %+v", runsOut.Items)
+	}
+}

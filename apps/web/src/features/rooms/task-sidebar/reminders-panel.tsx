@@ -51,6 +51,7 @@ import {
   isInspectableRoutine,
   isScheduled,
   routineEventRules,
+  sanitizeExternalTargetDisplay,
   waitEventSourceLabel,
 } from "./routine-cadence";
 import { laterTodayRunAt } from "./later-today";
@@ -995,6 +996,20 @@ function InspectableRoutineRow({
                         : m.badgeEventWait,
                 )}
               </StatusPill>
+              {routine.results_to_mode === "external_channel" ||
+              routine.results_to_mode === "linear_issue" ? (
+                <StatusPill tone="info">
+                  {sanitizeExternalTargetDisplay(
+                    routine.results_to_target,
+                    routine.results_to_mode,
+                  ) ??
+                    t(
+                      routine.results_to_mode === "linear_issue"
+                        ? m.resultsToLinearIssue
+                        : m.resultsToExternalChannel,
+                    )}
+                </StatusPill>
+              ) : null}
             </span>
             <span className="mt-0.5 block truncate text-xs leading-[17px] text-muted-foreground">
               {description}

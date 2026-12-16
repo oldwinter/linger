@@ -82,6 +82,7 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 		MissedRunGraceMinutes   *int               `json:"missed_run_grace_minutes,omitempty"`
 		RunsInMode              *string            `json:"runs_in_mode,omitempty"`
 		ResultsToMode           *string            `json:"results_to_mode,omitempty"`
+		ResultsToTarget         *string            `json:"results_to_target,omitempty"`
 		PrecheckCommand         *string            `json:"precheck_command,omitempty"`
 		QuietWhenUnchanged      *bool              `json:"quiet_when_unchanged,omitempty"`
 		FailLoudOnMissingSource *bool              `json:"fail_loud_on_missing_source,omitempty"`
@@ -108,8 +109,15 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 	workItemPtr := trimOptionalStringPtr(p.WorkItemID)
 	runsInPtr := trimLowerOptionalStringPtr(p.RunsInMode)
 	resultsToPtr := trimLowerOptionalStringPtr(p.ResultsToMode)
+	resultsToTargetPtr := trimOptionalStringPtr(p.ResultsToTarget)
 	precheckPtr := trimOptionalStringPtr(p.PrecheckCommand)
+	if cadence.Kind == "event_listener" && precheckPtr != nil {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: precheck_command is not supported on event_listener cadences")
+	}
 	if err := validateRoutineOrchestrationModes(runsInPtr, resultsToPtr); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	if err := validateRoutineExternalTarget(resultsToPtr, resultsToTargetPtr, true); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
 	if err := validateRoutineOptionalFields(modelPtr, precheckPtr); err != nil {
@@ -151,6 +159,7 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 			MissedRunGraceMinutes:   p.MissedRunGraceMinutes,
 			RunsInMode:              runsInPtr,
 			ResultsToMode:           resultsToPtr,
+			ResultsToTarget:         resultsToTargetPtr,
 			PrecheckCommand:         precheckPtr,
 			QuietWhenUnchanged:      &quietWhenUnchanged,
 			FailLoudOnMissingSource: &failLoud,
@@ -181,6 +190,7 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 		MissedRunGraceMinutes:   p.MissedRunGraceMinutes,
 		RunsInMode:              runsInPtr,
 		ResultsToMode:           resultsToPtr,
+		ResultsToTarget:         resultsToTargetPtr,
 		PrecheckCommand:         precheckPtr,
 		QuietWhenUnchanged:      p.QuietWhenUnchanged,
 		FailLoudOnMissingSource: p.FailLoudOnMissingSource,
@@ -209,6 +219,7 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		MissedRunGraceMinutes   api.OptionalInt     `json:"missed_run_grace_minutes"`
 		RunsInMode              *string             `json:"runs_in_mode,omitempty"`
 		ResultsToMode           *string             `json:"results_to_mode,omitempty"`
+		ResultsToTarget         api.OptionalString  `json:"results_to_target"`
 		PrecheckCommand         api.OptionalString  `json:"precheck_command"`
 		QuietWhenUnchanged      *bool               `json:"quiet_when_unchanged,omitempty"`
 		FailLoudOnMissingSource *bool               `json:"fail_loud_on_missing_source,omitempty"`
@@ -251,7 +262,14 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 	precheckOpt := normalizeOptionalString(p.PrecheckCommand, false)
 	runsInPtr := trimLowerOptionalStringPtr(p.RunsInMode)
 	resultsToPtr := trimLowerOptionalStringPtr(p.ResultsToMode)
+	resultsToTargetOpt := normalizeOptionalString(p.ResultsToTarget, false)
+	if cadPtr != nil && cadPtr.Kind == "event_listener" && precheckOpt.Value != nil {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: precheck_command is not supported on event_listener cadences")
+	}
 	if err := validateRoutineOrchestrationModes(runsInPtr, resultsToPtr); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	if err := validateRoutineExternalTarget(resultsToPtr, resultsToTargetOpt.Value, resultsToPtr != nil && resultsToTargetOpt.Set); err != nil {
 		return nil, "INVALID_PAYLOAD", err
 	}
 	if err := validateRoutineOptionalFields(modelOpt.Value, precheckOpt.Value); err != nil {
@@ -259,7 +277,8 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 	}
 	hasField := namePtr != nil || instrPtr != nil || cadPtr != nil || p.Enabled != nil ||
 		mentionOpt.Set || modelOpt.Set || effortOpt.Set || workItemOpt.Set ||
-		p.MissedRunGraceMinutes.Set || runsInPtr != nil || resultsToPtr != nil || precheckOpt.Set ||
+		p.MissedRunGraceMinutes.Set || runsInPtr != nil || resultsToPtr != nil ||
+		resultsToTargetOpt.Set || precheckOpt.Set ||
 		p.QuietWhenUnchanged != nil || p.FailLoudOnMissingSource != nil
 	if !hasField {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: work.routine.update requires at least one field")
@@ -306,6 +325,9 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 				if resultsToPtr != nil {
 					demo.routines[i].ResultsToMode = resultsToPtr
 				}
+				if resultsToTargetOpt.Set {
+					demo.routines[i].ResultsToTarget = resultsToTargetOpt.Value
+				}
 				if precheckOpt.Set {
 					demo.routines[i].PrecheckCommand = precheckOpt.Value
 				}
@@ -345,6 +367,7 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 		MissedRunGraceMinutes:   p.MissedRunGraceMinutes,
 		RunsInMode:              runsInPtr,
 		ResultsToMode:           resultsToPtr,
+		ResultsToTarget:         resultsToTargetOpt,
 		PrecheckCommand:         precheckOpt,
 		QuietWhenUnchanged:      p.QuietWhenUnchanged,
 		FailLoudOnMissingSource: p.FailLoudOnMissingSource,
@@ -597,6 +620,11 @@ func normalizeRoutineCadence(cad api.RoutineCadence) (api.RoutineCadence, error)
 	if cad.Timezone == "" {
 		cad.Timezone = "UTC"
 	}
+	cad.RRule = trimOptionalStringPtr(cad.RRule)
+	cad.RRuleDtstart = trimOptionalStringPtr(cad.RRuleDtstart)
+	if cad.Kind == "rrule" && cad.RRule == nil {
+		return api.RoutineCadence{}, errors.New("corebridge: cadence.rrule is required when kind=rrule")
+	}
 	cad.WaitEventSource = trimLowerOptionalStringPtr(cad.WaitEventSource)
 	cad.WaitEventKey = trimOptionalStringPtr(cad.WaitEventKey)
 	if len(cad.WaitEventKinds) > 0 {
@@ -609,7 +637,65 @@ func normalizeRoutineCadence(cad api.RoutineCadence) (api.RoutineCadence, error)
 		}
 		cad.WaitEventKinds = cleaned
 	}
+	if cad.Kind == "event_listener" {
+		if len(cad.EventRules) == 0 || len(cad.EventRules) > 8 {
+			return api.RoutineCadence{}, errors.New("corebridge: event_listener cadence requires between 1 and 8 event_rules")
+		}
+		normalizedRules := make([]json.RawMessage, 0, len(cad.EventRules))
+		for idx, rawRule := range cad.EventRules {
+			cleanRule, err := normalizeRoutineEventRuleRaw(rawRule)
+			if err != nil {
+				return api.RoutineCadence{}, fmt.Errorf("corebridge: event_rules[%d]: %w", idx, err)
+			}
+			normalizedRules = append(normalizedRules, cleanRule)
+		}
+		cad.EventRules = normalizedRules
+	}
 	return cad, nil
+}
+
+func normalizeRoutineEventRuleRaw(raw json.RawMessage) (json.RawMessage, error) {
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) == 0 {
+		return nil, errors.New("must be a JSON object")
+	}
+	src, _ := fields["source"].(string)
+	evt, _ := fields["event"].(string)
+	src = strings.ToLower(strings.TrimSpace(src))
+	evt = strings.ToLower(strings.TrimSpace(evt))
+	if src == "" || evt == "" {
+		return nil, errors.New("source and event are required")
+	}
+	fields["source"] = src
+	fields["event"] = evt
+	if containsRedactedMarker(fields) {
+		return nil, errors.New("redacted event_rules placeholder cannot be submitted")
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(encoded), nil
+}
+
+func containsRedactedMarker(value any) bool {
+	switch v := value.(type) {
+	case string:
+		return strings.Contains(strings.ToLower(v), "[redacted]")
+	case []any:
+		for _, item := range v {
+			if containsRedactedMarker(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, item := range v {
+			if containsRedactedMarker(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func trimOptionalStringPtr(v *string) *string {
@@ -648,11 +734,28 @@ func validateRoutineOrchestrationModes(runsIn, resultsTo *string) error {
 	if runsIn == nil || resultsTo == nil {
 		return nil
 	}
-	if *runsIn == "new_thread" && (*resultsTo == "room" || *resultsTo == "none") {
+	if *runsIn == "new_thread" && (*resultsTo == "room" || *resultsTo == "none" || *resultsTo == "external_channel" || *resultsTo == "linear_issue") {
 		return errors.New("corebridge: runs_in_mode=new_thread requires results_to_mode=thread")
 	}
 	if *runsIn == "fresh_session" && *resultsTo == "thread" {
 		return errors.New("corebridge: runs_in_mode=fresh_session cannot be combined with results_to_mode=thread")
+	}
+	return nil
+}
+
+func validateRoutineExternalTarget(resultsTo, target *string, requireTarget bool) error {
+	if resultsTo == nil {
+		return nil
+	}
+	if *resultsTo == "external_channel" || *resultsTo == "linear_issue" {
+		if requireTarget && target == nil {
+			return errors.New("corebridge: results_to_target is required for external delivery modes")
+		}
+		if target != nil {
+			if utf8.RuneCountInString(*target) > 256 || strings.ContainsAny(*target, "\r\n\x00 \t") {
+				return errors.New("corebridge: results_to_target cannot contain whitespace or control characters")
+			}
+		}
 	}
 	return nil
 }

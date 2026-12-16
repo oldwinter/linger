@@ -54,7 +54,7 @@ class WorkRoutineP1AuditFixesTest {
         val getEditableKinds = companion.javaClass.getMethod("getEditableKinds")
         val editable = getEditableKinds.invoke(companion) as List<*>
 
-        assertEquals(7, editable.size)
+        assertEquals(9, editable.size)
         assertTrue("editableKinds must contain zero nulls on cold start", editable.none { it == null })
         assertEquals(dailyInstance, editable.first())
 
@@ -66,8 +66,10 @@ class WorkRoutineP1AuditFixesTest {
                 RoutineCadenceKind.EVERY_N_HOURS,
                 RoutineCadenceKind.EVERY_N_MINUTES,
                 RoutineCadenceKind.CRON,
+                RoutineCadenceKind.RRULE,
                 RoutineCadenceKind.ONCE,
                 RoutineCadenceKind.ONCE_WAIT,
+                RoutineCadenceKind.EVENT_LISTENER,
             ),
             RoutineCadenceKind.editableKinds,
         )

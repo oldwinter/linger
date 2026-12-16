@@ -34,7 +34,10 @@ import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.RoutineCadenceCodec
 import dev.oldwinter.lingerx.core.RoutineCadenceKind
+import dev.oldwinter.lingerx.core.RoutineEventListenerCodec
+import dev.oldwinter.lingerx.core.RoutineExternalTargetCodec
 import dev.oldwinter.lingerx.core.RoutineFireStatus
+import dev.oldwinter.lingerx.core.RoutineRRuleCodec
 import dev.oldwinter.lingerx.core.RoutineRecordDto
 import dev.oldwinter.lingerx.core.RoutineResultsToMode
 import dev.oldwinter.lingerx.core.RoutineRunDto
@@ -240,6 +243,89 @@ internal fun WorkRoutineDetailSheet(
                 }
             }
 
+            // Event listener rules & webhook provisioning details
+            if (kind == RoutineCadenceKind.EVENT_LISTENER && cadence != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(TownTheme.shapes.card)
+                        .background(colors.muted)
+                        .border(0.75.dp, colors.borderHairline, TownTheme.shapes.card)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.work_routines_detail_event_rules_section),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        cadence.eventRules.forEach { rule ->
+                            TownBadge(
+                                label = RoutineEventListenerCodec.formatRedactedChip(rule),
+                                backgroundColor = colors.surface,
+                            )
+                        }
+                    }
+                    if (routine.webhookProvisioning.isNotEmpty()) {
+                        Text(
+                            text = stringResource(R.string.work_routines_detail_webhook_section),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            routine.webhookProvisioning.forEach { entry ->
+                                TownBadge(
+                                    label = webhookProvisioningBadgeLabel(entry),
+                                    dotColor = webhookProvisioningDotColor(entry),
+                                    backgroundColor = colors.surface,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // RRULE expression card
+            if (kind == RoutineCadenceKind.RRULE && !cadence?.rrule.isNullOrBlank()) {
+                val rawRrule = cadence?.rrule.orEmpty()
+                val rruleLabels = rememberRRuleSummaryLabels()
+                val readable = RoutineRRuleCodec.formatSummary(rawRrule, rruleLabels)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(TownTheme.shapes.card)
+                        .background(colors.muted)
+                        .border(0.75.dp, colors.borderHairline, TownTheme.shapes.card)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.work_routines_detail_rrule_section),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                    )
+                    if (!readable.isNullOrBlank()) {
+                        Text(
+                            text = readable,
+                            style = TownTheme.typography.rowTitle,
+                            color = colors.ink,
+                        )
+                    }
+                    Text(
+                        text = rawRrule,
+                        style = TownTheme.typography.meta.copy(fontFamily = FontFamily.Monospace),
+                        color = colors.inkSecondary,
+                    )
+                }
+            }
+
             // Once-wait event filter details (non-watch-pr)
             if (kind == RoutineCadenceKind.ONCE_WAIT && !routine.isWatchPr && cadence != null) {
                 Column(
@@ -323,8 +409,19 @@ internal fun WorkRoutineDetailSheet(
                         }
                         if (!routine.isAppListener) {
                             val runsInText = routine.unknownRunsInModeRaw ?: runsInModeLabel(routine.parsedRunsInMode())
-                            val resultsToText = routine.unknownResultsToModeRaw
-                                ?: resultsToModeLabel(routine.parsedResultsToMode())
+                            val resultsMode = routine.parsedResultsToMode()
+                            val sanitizedExtTarget = if (resultsMode.isExternal) {
+                                RoutineExternalTargetCodec.sanitizeDisplay(routine.resultsToTarget, resultsMode)
+                            } else {
+                                null
+                            }
+                            val resultsToText = routine.unknownResultsToModeRaw ?: buildString {
+                                append(resultsToModeLabel(resultsMode))
+                                if (!sanitizedExtTarget.isNullOrBlank()) {
+                                    append(" · ")
+                                    append(sanitizedExtTarget)
+                                }
+                            }
                             TownBadge(
                                 label = stringResource(
                                     R.string.work_routines_badge_runs_in,
@@ -336,6 +433,7 @@ internal fun WorkRoutineDetailSheet(
                                     R.string.work_routines_badge_results_to,
                                     resultsToText,
                                 ),
+                                dotColor = if (resultsMode.isExternal) colors.infoDot else null,
                             )
                             if (routine.effectiveQuietWhenUnchanged) {
                                 TownBadge(label = stringResource(R.string.work_routines_badge_quiet_mode))
@@ -576,6 +674,24 @@ private fun RoutineRunHistoryRow(
                     label = routineRunTriggerLabel(run.parsedTriggerKind),
                     backgroundColor = colors.surface,
                 )
+                if (run.foldedEventCount > 0) {
+                    TownBadge(
+                        label = if (run.foldedEventCount == 1) {
+                            stringResource(R.string.work_routines_run_folded_event_one)
+                        } else {
+                            stringResource(R.string.work_routines_run_folded_events, run.foldedEventCount)
+                        },
+                        dotColor = colors.infoDot,
+                        backgroundColor = colors.surface,
+                    )
+                }
+                run.parsedExternalDeliveryStatus?.let { extStatus ->
+                    TownBadge(
+                        label = externalDeliveryStatusLabel(extStatus),
+                        dotColor = externalDeliveryStatusDotColor(extStatus),
+                        backgroundColor = colors.surface,
+                    )
+                }
                 if (run.isCancellationRequested) {
                     TownBadge(
                         label = stringResource(R.string.work_routines_run_cancel_requested),
@@ -627,6 +743,15 @@ private fun RoutineRunHistoryRow(
                 color = colors.inkSecondary,
             )
         }
+        RoutineExternalTargetCodec.sanitizeDeliveryDetail(run.externalDeliveryDetail)
+            .takeIf { it.isNotBlank() }
+            ?.let { detail ->
+                Text(
+                    text = detail,
+                    style = TownTheme.typography.meta,
+                    color = colors.inkSecondary,
+                )
+            }
         run.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
             Text(
                 text = err,
@@ -644,8 +769,10 @@ internal fun routineKindLabel(kind: RoutineCadenceKind): String = when (kind) {
     RoutineCadenceKind.EVERY_N_HOURS -> stringResource(R.string.work_routines_cadence_hours)
     RoutineCadenceKind.EVERY_N_MINUTES -> stringResource(R.string.work_routines_cadence_minutes)
     RoutineCadenceKind.CRON -> stringResource(R.string.work_routines_cadence_cron)
+    RoutineCadenceKind.RRULE -> stringResource(R.string.work_routines_cadence_rrule)
     RoutineCadenceKind.ONCE -> stringResource(R.string.work_routines_cadence_once)
     RoutineCadenceKind.ONCE_WAIT -> stringResource(R.string.work_routines_cadence_once_wait)
+    RoutineCadenceKind.EVENT_LISTENER -> stringResource(R.string.work_routines_cadence_event_listener)
     RoutineCadenceKind.APP_LISTENER -> stringResource(R.string.work_routines_cadence_app_listener)
     is RoutineCadenceKind.UNKNOWN -> if (kind.raw.isNotBlank()) {
         stringResource(R.string.work_routines_cadence_unknown, kind.raw)
@@ -665,7 +792,9 @@ internal fun routineTypeBadgeDotColor(routine: RoutineRecordDto): Color {
     val colors = TownTheme.colors
     if (routine.isWatchPr) return colors.infoDot
     return when (routine.cadenceKind()) {
-        RoutineCadenceKind.ONCE_WAIT -> colors.infoDot
+        RoutineCadenceKind.ONCE_WAIT,
+        RoutineCadenceKind.EVENT_LISTENER,
+        -> colors.infoDot
         RoutineCadenceKind.APP_LISTENER -> colors.successDot
         is RoutineCadenceKind.UNKNOWN -> colors.warn
         else -> colors.inkSubtle
@@ -708,13 +837,17 @@ internal fun fireStatusLabel(status: RoutineFireStatus): String = when (status) 
     RoutineFireStatus.FAILED_MISSING_SOURCE -> stringResource(R.string.work_routines_fire_failed_missing_source)
     RoutineFireStatus.EVENT_TRIGGERED -> stringResource(R.string.work_routines_fire_event_triggered)
     RoutineFireStatus.DEADLINE_TRIGGERED -> stringResource(R.string.work_routines_fire_deadline_triggered)
+    RoutineFireStatus.RRULE_COMPLETED -> stringResource(R.string.work_routines_fire_rrule_completed)
 }
 
 @Composable
 internal fun fireStatusDotColor(status: RoutineFireStatus): Color {
     val colors = TownTheme.colors
     return when (status) {
-        RoutineFireStatus.FIRED, RoutineFireStatus.EVENT_TRIGGERED -> colors.successDot
+        RoutineFireStatus.FIRED,
+        RoutineFireStatus.EVENT_TRIGGERED,
+        RoutineFireStatus.RRULE_COMPLETED,
+        -> colors.successDot
         RoutineFireStatus.DEADLINE_TRIGGERED -> colors.infoDot
         RoutineFireStatus.FAILED_MISSING_SOURCE -> colors.dangerDot
         RoutineFireStatus.SKIPPED_PRECHECK,
@@ -740,6 +873,8 @@ internal fun resultsToModeLabel(mode: RoutineResultsToMode): String = when (mode
     RoutineResultsToMode.ROOM -> stringResource(R.string.work_routines_results_to_room)
     RoutineResultsToMode.THREAD -> stringResource(R.string.work_routines_results_to_thread)
     RoutineResultsToMode.NONE -> stringResource(R.string.work_routines_results_to_none)
+    RoutineResultsToMode.EXTERNAL_CHANNEL -> stringResource(R.string.work_routines_results_to_external_channel)
+    RoutineResultsToMode.LINEAR_ISSUE -> stringResource(R.string.work_routines_results_to_linear_issue)
 }
 
 @Composable
@@ -799,5 +934,6 @@ internal fun routineRunTriggerLabel(kind: RoutineRunTriggerKind): String = when 
     RoutineRunTriggerKind.WATCH_PR -> stringResource(R.string.work_routines_trigger_watch_pr)
     RoutineRunTriggerKind.WEBHOOK -> stringResource(R.string.work_routines_trigger_webhook)
     RoutineRunTriggerKind.APP_LISTENER -> stringResource(R.string.work_routines_trigger_app_listener)
+    RoutineRunTriggerKind.EVENT_LISTENER -> stringResource(R.string.work_routines_trigger_event_listener)
     RoutineRunTriggerKind.UNKNOWN -> stringResource(R.string.work_routines_run_status_unknown)
 }

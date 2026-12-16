@@ -31,11 +31,13 @@ import {
   roomRoutinesQueryOptions,
 } from "../../room-queries";
 import {
+  cadenceLabel,
   formatEventRuleChip,
   isCompletedOneShotRoutine,
   isEditableRoutine,
   isScheduled,
   routineEventRules,
+  sanitizeExternalTargetDisplay,
   waitEventSourceLabel,
 } from "../routine-cadence";
 import { RoutineDialog } from "../routine-dialog";
@@ -255,12 +257,27 @@ export function AgentTaskAutomationsSection({
                     : "";
           const editable =
             !roomArchived && scheduled && isEditableRoutine(routine);
-          const tooltip =
+          const isRrule = scheduled && routine.cadence?.kind === "rrule";
+          const externalTarget =
+            routine.results_to_mode === "external_channel" ||
+            routine.results_to_mode === "linear_issue"
+              ? sanitizeExternalTargetDisplay(
+                  routine.results_to_target,
+                  routine.results_to_mode,
+                )
+              : null;
+          const tooltipParts = [
+            title,
             listener && listenerApp
-              ? `${title} · ${listenerApp}`
+              ? listenerApp
               : firstEventRule
-                ? `${title} · ${formatEventRuleChip(firstEventRule)}`
-                : title;
+                ? formatEventRuleChip(firstEventRule)
+                : isRrule && scheduled
+                  ? cadenceLabel(routine.cadence, t)
+                  : "",
+            externalTarget ?? "",
+          ].filter(Boolean);
+          const tooltip = tooltipParts.join(" · ");
 
           return (
             <div

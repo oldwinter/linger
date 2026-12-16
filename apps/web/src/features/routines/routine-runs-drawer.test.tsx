@@ -539,4 +539,68 @@ describe("RoutineRunsDrawer", () => {
       within(plainRow).queryByText(/Folded \d+ follow-up event/),
     ).toBeNull();
   });
+
+  it("renders external delivery status pills and redacts token-shaped fragments from external_delivery_detail", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/routines/{routineId}/runs", () => ({
+      items: [
+        makeRun("run-ext-ok", {
+          status: "succeeded",
+          trigger_kind: "event_listener",
+          folded_event_count: 2,
+          external_delivery_status: "delivered",
+          external_delivery_detail: "Posted to Slack #ops-alerts",
+        }),
+        makeRun("run-ext-airgap", {
+          status: "succeeded",
+          trigger_kind: "scheduled",
+          external_delivery_status: "blocked_airgap",
+          external_delivery_detail:
+            "Blocked in flight mode (token wh_0123456789abcdef /ingest/secret-path)",
+        }),
+      ],
+      page: { has_more: false },
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RoutineRunsDrawer
+            client={runtime.client}
+            onClose={vi.fn()}
+            routine={sampleRoutine()}
+            tenantId={TENANT_ID}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const drawer = await screen.findByTestId("routine-runs-drawer-rt-1");
+    const okRow = await within(drawer).findByTestId(
+      "routine-run-row-run-ext-ok",
+    );
+    expect(
+      within(okRow).getByTestId("routine-run-folded-run-ext-ok"),
+    ).toHaveTextContent("Folded 2 follow-up events");
+    expect(
+      within(okRow).getByTestId("routine-run-external-delivery-run-ext-ok"),
+    ).toHaveTextContent("Delivered externally");
+    expect(
+      within(okRow).getByText("Posted to Slack #ops-alerts"),
+    ).toBeVisible();
+
+    const airgapRow = within(drawer).getByTestId(
+      "routine-run-row-run-ext-airgap",
+    );
+    expect(
+      within(airgapRow).getByTestId(
+        "routine-run-external-delivery-run-ext-airgap",
+      ),
+    ).toHaveTextContent("Delivery blocked (Air-Gapped)");
+    expect(airgapRow.textContent).not.toContain("wh_0123456789abcdef");
+    expect(airgapRow.textContent).not.toContain("/ingest/secret-path");
+  });
 });

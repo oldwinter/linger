@@ -151,24 +151,34 @@ internal fun WorkController.saveRoutineImpl(
 ) {
     if (_state.value.routineSaveBusy) return
     if (RoutineCadenceCodec.validateForm(draft) != null) return
-    val cadence = RoutineCadenceCodec.buildCadence(draft) ?: return
+    val cadence = if (!draft.isEditing || draft.shouldSendCadenceOnUpdate) {
+        RoutineCadenceCodec.buildCadence(draft) ?: return
+    } else {
+        null
+    }
     val cleanName = draft.name.trim()
     val cleanInstr = draft.instruction.trim()
     val cleanMention = draft.mentionActorId.trim().takeIf { it.isNotEmpty() }
     val cleanModel = draft.modelOverride.trim().takeIf { it.isNotEmpty() }
     val cleanEffort = draft.reasoningEffortOverride.trim().lowercase().takeIf { it.isNotEmpty() }
     val cleanWorkItem = draft.workItemId.trim().takeIf { it.isNotEmpty() }
-    val cleanGrace = draft.missedRunGraceMinutesText.trim().toIntOrNull()
-    val cleanPrecheck = draft.precheckCommand.trim().takeIf { it.isNotEmpty() }
+    val isEventListener = draft.kind == RoutineCadenceKind.EVENT_LISTENER
+    val cleanGrace = if (isEventListener) null else draft.missedRunGraceMinutesText.trim().toIntOrNull()
+    val cleanPrecheck = if (isEventListener) null else draft.precheckCommand.trim().takeIf { it.isNotEmpty() }
+    val cleanResultsToTarget = if (draft.preservedUnknownResultsToMode == null) {
+        draft.canonicalExternalTarget
+    } else {
+        null
+    }
 
     if (!gateway.isActive) {
-        val cadenceEl = CoreBridgeJson.encodeToJsonElement(cadence)
+        val cadenceEl = cadence?.let { CoreBridgeJson.encodeToJsonElement(it) }
         val saved = if (draft.isEditing) {
             val existing = _state.value.routines.firstOrNull { it.id == draft.editingId }
             (existing ?: RoutineRecordDto(id = draft.editingId, roomId = draft.roomId)).copy(
                 name = cleanName,
                 instruction = cleanInstr,
-                cadence = cadenceEl,
+                cadence = cadenceEl ?: existing?.cadence,
                 mentionActorId = cleanMention,
                 modelOverride = cleanModel,
                 reasoningEffortOverride = cleanEffort,
@@ -176,6 +186,7 @@ internal fun WorkController.saveRoutineImpl(
                 missedRunGraceMinutes = cleanGrace,
                 runsInMode = draft.effectiveRunsInModeApiValue,
                 resultsToMode = draft.effectiveResultsToModeApiValue,
+                resultsToTarget = cleanResultsToTarget,
                 precheckCommand = cleanPrecheck,
                 revision = draft.editingRevision + 1,
                 updatedAt = Instant.now().toString(),
@@ -197,6 +208,7 @@ internal fun WorkController.saveRoutineImpl(
                 missedRunGraceMinutes = cleanGrace,
                 runsInMode = draft.effectiveRunsInModeApiValue,
                 resultsToMode = draft.effectiveResultsToModeApiValue,
+                resultsToTarget = cleanResultsToTarget,
                 precheckCommand = cleanPrecheck,
                 createdAt = Instant.now().toString(),
                 updatedAt = Instant.now().toString(),

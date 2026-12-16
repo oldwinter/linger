@@ -118,6 +118,22 @@ describe("Routine schedules in the language on screen", () => {
     expect(translate(agentTaskSidebarMessages.newRoutine)).toBe(
       "\u65b0\u5efa\u81ea\u52a8\u5316",
     );
+    expect(
+      Object.values(zhCN.routineP2).every((entry) => {
+        const values =
+          typeof entry === "string" ? [entry] : Object.values(entry);
+        return values.every(
+          (text) => !/\u4f8b\u7a0b|\bRoutines?\b/iu.test(text),
+        );
+      }),
+    ).toBe(true);
+    expect(
+      cadenceLabel({
+        kind: "rrule",
+        timezone: "UTC",
+        rrule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+      }),
+    ).toContain("\u7b2c 1 \u4e2a");
     expect(translate(modeMessages.routines)).toBe("\u81ea\u52a8\u5316");
     expect(translate(modeMessages.schedule)).toBe(
       "\u8bbe\u4e3a\u81ea\u52a8\u5316",

@@ -150,6 +150,14 @@ function runStatusPresentation(run: TeamHubRoutineRun): {
   }
 }
 
+const REDACTED_TOKEN_PATTERN =
+  /\b(?:wh_[a-zA-Z0-9_-]{8,}|xox[abprs]-[a-zA-Z0-9-]+|gh[pousr]_[a-zA-Z0-9_]+|lin_api_[a-zA-Z0-9_-]+|Bearer\s+\S+)\b|\/ingest\/[^\s,;)]+/giu;
+
+function sanitizeDeliveryDetail(detail: string | undefined): string {
+  if (!detail) return "";
+  return detail.replace(REDACTED_TOKEN_PATTERN, "[redacted]").trim();
+}
+
 function externalDeliveryPresentation(
   status: NonNullable<TeamHubRoutineRun["external_delivery_status"]>,
 ): {
@@ -509,26 +517,32 @@ export default function RoutineRunsDrawerContent({
                           {t(triggerMsg)}
                         </span>
                         {(run.folded_event_count ?? 0) > 0 ? (
-                          <StatusPill tone="info">
-                            {t(m.foldedEventsBadge, {
-                              count: run.folded_event_count ?? 0,
-                            })}
-                          </StatusPill>
+                          <span data-testid={`routine-run-folded-${run.id}`}>
+                            <StatusPill tone="info">
+                              {t(m.foldedEventsBadge, {
+                                count: run.folded_event_count ?? 0,
+                              })}
+                            </StatusPill>
+                          </span>
                         ) : null}
                         {run.external_delivery_status ? (
-                          <StatusPill
-                            tone={
-                              externalDeliveryPresentation(
-                                run.external_delivery_status,
-                              ).tone
-                            }
+                          <span
+                            data-testid={`routine-run-external-delivery-${run.id}`}
                           >
-                            {t(
-                              externalDeliveryPresentation(
-                                run.external_delivery_status,
-                              ).label,
-                            )}
-                          </StatusPill>
+                            <StatusPill
+                              tone={
+                                externalDeliveryPresentation(
+                                  run.external_delivery_status,
+                                ).tone
+                              }
+                            >
+                              {t(
+                                externalDeliveryPresentation(
+                                  run.external_delivery_status,
+                                ).label,
+                              )}
+                            </StatusPill>
+                          </span>
                         ) : null}
                         <time
                           className="tabular-nums text-[11px] text-muted-foreground"
@@ -604,7 +618,7 @@ export default function RoutineRunsDrawerContent({
                           {t(m.externalDeliveryDetailLabel)}
                         </span>
                         <p className="whitespace-pre-wrap leading-4 text-muted-foreground [overflow-wrap:anywhere]">
-                          {run.external_delivery_detail}
+                          {sanitizeDeliveryDetail(run.external_delivery_detail)}
                         </p>
                       </div>
                     ) : null}

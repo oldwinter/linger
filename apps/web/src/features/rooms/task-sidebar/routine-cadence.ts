@@ -10,6 +10,15 @@ import type {
 import { type Translate, formatLocale, translate } from "@/i18n/language";
 
 import { routineFallbackMessages as fallbackMessages } from "@/features/routines/routine-fallback.messages";
+import {
+  sanitizeEventRulesForSubmit,
+  validateEventRulesClient,
+} from "./routine-event-rules";
+import {
+  describeRRuleExpression,
+  stripRRulePrefix,
+  validateRRuleClient,
+} from "./routine-rrule";
 import { routinesMessages as m } from "./routines.messages";
 
 export const WEEKDAYS = [
@@ -129,6 +138,7 @@ export interface RoutineDraft {
   missedRunGraceMinutes: string;
   runsInMode: RunsInModeValue;
   resultsToMode: ResultsToModeValue;
+  resultsToTarget: string;
   workItemId: string;
 }
 
@@ -165,6 +175,7 @@ export const emptyRoutineDraft = (): RoutineDraft => ({
   missedRunGraceMinutes: "",
   runsInMode: "room",
   resultsToMode: "room",
+  resultsToTarget: "",
   workItemId: "",
 });
 
@@ -989,6 +1000,10 @@ export function draftFromRoutine(
         : "",
     runsInMode,
     resultsToMode,
+    resultsToTarget:
+      typeof routine.results_to_target === "string"
+        ? routine.results_to_target.trim()
+        : "",
     workItemId:
       typeof routine.work_item_id === "string"
         ? routine.work_item_id
@@ -1128,17 +1143,26 @@ export function cadenceFromDraft(
     };
   }
   if (draft.kind === "rrule") {
+    const rruleError = validateRRuleClient(draft.rruleExpression);
+    if (rruleError) {
+      throw new Error(rruleError);
+    }
     return {
       kind: "rrule",
       timezone,
-      rrule: draft.rruleExpression.trim() || "FREQ=DAILY",
+      rrule: stripRRulePrefix(draft.rruleExpression),
     };
   }
   if (draft.kind === "event_listener") {
+    const cleanedRules = sanitizeEventRulesForSubmit(draft.eventRules);
+    const rulesError = validateEventRulesClient(cleanedRules);
+    if (rulesError) {
+      throw new Error(rulesError);
+    }
     return {
       kind: "event_listener",
       timezone,
-      event_rules: draft.eventRules,
+      event_rules: cleanedRules,
     };
   }
   if (draft.kind === "once_wait") {
@@ -1204,15 +1228,13 @@ export function hasCadenceDraftChanged(
   initial: RoutineDraft,
   current: RoutineDraft,
 ): boolean {
-  if (
-    initial.mode === "rrule" ||
-    current.mode === "rrule" ||
-    current.kind === "rrule"
-  ) {
-    return false;
-  }
   if (initial.mode !== current.mode) return true;
-  if (initial.timezone.trim() !== current.timezone.trim()) return true;
+  if (
+    current.kind !== "event_listener" &&
+    initial.timezone.trim() !== current.timezone.trim()
+  ) {
+    return true;
+  }
   if (current.mode === "watch_pr") {
     return (
       initial.watchPrDurationPreset !== current.watchPrDurationPreset ||
@@ -1221,6 +1243,11 @@ export function hasCadenceDraftChanged(
   }
   if (initial.kind !== current.kind) return true;
   switch (current.kind) {
+    case "rrule":
+      return (
+        stripRRulePrefix(initial.rruleExpression).toUpperCase() !==
+        stripRRulePrefix(current.rruleExpression).toUpperCase()
+      );
     case "daily":
       return initial.time !== current.time;
     case "weekly": {
@@ -1334,6 +1361,8 @@ export function cadenceLabel(
     });
   }
   if (cadence.kind === "rrule") {
+    const described = describeRRuleExpression(cadence.rrule, t);
+    if (described) return described;
     return t(m.rruleSchedule, {
       expression: cadence.rrule ?? "FREQ=DAILY",
     });

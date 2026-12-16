@@ -10,6 +10,7 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Select, SelectItem } from "@/components/ui/select";
+import { showToast } from "@/components/ui/toast-store";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
@@ -38,13 +39,9 @@ import {
   cadenceFromDraft,
   cadenceLabel,
   describeCronExpression,
-  draftFromRoutine,
-  emptyRoutineDraft,
-  formatEventRuleChip,
   formatWhen,
   hasCadenceDraftChanged,
   KNOWN_RESULTS_TO_MODES,
-  KNOWN_RUNS_IN_MODES,
   normalizeGitHubPrReference,
   normalizeGitHubWorkflowRunKey,
   resolveWatchPrDeadlineIso,
@@ -58,7 +55,6 @@ import {
   DIALOG_FIELD_CLASS as FIELD,
   DIALOG_SMALL_FIELD_CLASS as SMALL_FIELD,
   EventWaitEditor,
-  formatExternalResultsToOptionLabel,
   localDay,
   OnceEditor,
   type OnceMode,
@@ -66,16 +62,35 @@ import {
   RoutineWorkItemSelector,
   WatchPrEditor,
 } from "./routine-dialog-editors";
+import {
+  applyMentionGuardrails,
+  buildInitialRoutineDraft,
+  buildWebhookProvisioningToast,
+  COMMON_TIMEZONES,
+  countConfiguredAdvanced,
+  CUSTOM_TZ_OPTION,
+  deriveRoutineName,
+  GRACE_PRESETS,
+  NONE_OPTION,
+  parseOptionalGraceMinutes,
+  type PrimaryModeTab,
+  type RoutineDialogPrefill,
+} from "./routine-dialog-helpers";
+import { RoutineEventListenerEditor } from "./routine-event-listener-editor";
+import {
+  defaultEventRuleForSource,
+  hasRedactedEventRules,
+  normalizeExternalResultsTarget,
+} from "./routine-event-rules";
+import { RoutineExternalDeliveryField } from "./routine-external-delivery-field";
 import { deleteRoomRoutine } from "./routine-mutations";
+import { routineP2Messages as pm } from "./routine-p2.messages";
 import { RoutineQuietAndUpgradeSection } from "./routine-quiet-contract-fields";
+import { RRULE_PRESET_EXPRESSIONS, stripRRulePrefix } from "./routine-rrule";
+import { RoutineRRuleEditor } from "./routine-rrule-editor";
 import { routinesMessages as m } from "./routines.messages";
 
-export interface RoutineDialogPrefill {
-  readonly name?: string;
-  readonly instruction?: string;
-  readonly mode?: AutomationEditorMode;
-  readonly banner?: ReactNode;
-}
+export type { RoutineDialogPrefill } from "./routine-dialog-helpers";
 
 export interface RoutineDialogProps {
   meetingRoom?: string;
@@ -95,107 +110,6 @@ export interface RoutineDialogProps {
   tenantId?: string;
 }
 
-const GRACE_PRESETS: readonly (readonly [string, string])[] = [
-  ["", ""],
-  ["15", "15m"],
-  ["60", "1h"],
-  ["360", "6h"],
-];
-const COMMON_TIMEZONES = [
-  "UTC",
-  "Asia/Shanghai",
-  "Asia/Tokyo",
-  "Asia/Singapore",
-  "Asia/Hong_Kong",
-  "Asia/Seoul",
-  "Asia/Kolkata",
-  "Europe/London",
-  "Europe/Berlin",
-  "Europe/Paris",
-  "America/New_York",
-  "America/Chicago",
-  "America/Denver",
-  "America/Los_Angeles",
-  "Australia/Sydney",
-  "Pacific/Auckland",
-];
-
-const NONE_OPTION = "__none__";
-const CUSTOM_TZ_OPTION = "__custom__";
-
-function initialDraft(routine?: TeamHubScheduledRoutine): RoutineDraft {
-  return routine ? draftFromRoutine(routine) : emptyRoutineDraft();
-}
-
-function routineName(draft: RoutineDraft) {
-  if (draft.mode === "watch_pr") {
-    const normalized =
-      normalizeGitHubPrReference(draft.watchPr) ?? draft.watchPr.trim();
-    return normalized ? `Watch PR ${normalized}`.slice(0, 120) : "";
-  }
-  return draft.instruction.trim().split("\n")[0]!.slice(0, 60).trim();
-}
-
-type PrimaryModeTab = "recurring" | "once" | "once_wait";
-
-function countConfiguredAdvanced(
-  draft: RoutineDraft,
-  options: {
-    readonly isCreatingWatchPr: boolean;
-    readonly isEventListener: boolean;
-  },
-): number {
-  let count = 0;
-  if (
-    !options.isEventListener &&
-    draft.timezone &&
-    draft.timezone !== browserTimeZone()
-  )
-    count += 1;
-  if (draft.modelOverride.trim()) count += 1;
-  if (draft.reasoningEffortOverride) count += 1;
-  if (draft.workItemId.trim()) count += 1;
-  if (!options.isCreatingWatchPr) {
-    if (!options.isEventListener && draft.precheckCommand.trim()) count += 1;
-    if (!options.isEventListener && draft.missedRunGraceMinutes.trim())
-      count += 1;
-    if (draft.runsInMode !== "room") count += 1;
-    if (draft.resultsToMode !== "room") count += 1;
-  }
-  return count;
-}
-
-function parseOptionalGraceMinutes(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (!/^\d+$/u.test(trimmed)) {
-    throw new Error(translate(m.missedRunGraceInvalid));
-  }
-  const value = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(value) || value < 1 || value > 10_080) {
-    throw new Error(translate(m.missedRunGraceInvalid));
-  }
-  return value;
-}
-
-function applyMentionGuardrails(
-  draft: RoutineDraft,
-  hasMention: boolean,
-): RoutineDraft {
-  if (hasMention) return draft;
-  let next = draft;
-  if (next.runsInMode === "fresh_session") {
-    next = { ...next, runsInMode: "room" };
-  }
-  if (next.resultsToMode === "none") {
-    next = {
-      ...next,
-      resultsToMode: next.runsInMode === "new_thread" ? "thread" : "room",
-    };
-  }
-  return next;
-}
-
 export default function RoutineDialogContent({
   agentScoped = false,
   meetingRoom,
@@ -213,24 +127,7 @@ export default function RoutineDialogContent({
   const t = useT();
   const completed = useInterfaceMode()?.completed;
   const [initial] = useState<RoutineDraft>(() =>
-    meetingRoom && !routine
-      ? {
-          ...emptyRoutineDraft(),
-          mode: "recurring",
-          instruction: t(modeMessages.instruction),
-          kind: "weekly",
-          weekdays: ["friday"],
-          time: "17:00",
-        }
-      : !routine && initialPrefill
-        ? {
-            ...emptyRoutineDraft(),
-            ...(initialPrefill.mode ? { mode: initialPrefill.mode } : {}),
-            ...(initialPrefill.instruction
-              ? { instruction: initialPrefill.instruction }
-              : {}),
-          }
-        : initialDraft(routine),
+    buildInitialRoutineDraft(routine, meetingRoom, initialPrefill, t),
   );
   const [draft, setDraft] = useState<RoutineDraft>(() => initial);
   const [name, setName] = useState(
@@ -426,6 +323,31 @@ export default function RoutineDialogContent({
       const initialResultsTo =
         routine?.results_to_mode?.trim() ||
         (initialRunsIn === "new_thread" ? "thread" : "room");
+      const isExternalResultsTo =
+        draft.resultsToMode === "external_channel" ||
+        draft.resultsToMode === "linear_issue";
+      const resultsToModeChanged = draft.resultsToMode !== initialResultsTo;
+      const resultsToTargetChanged =
+        draft.resultsToTarget.trim() !==
+        (routine?.results_to_target ?? "").trim();
+      const shouldValidateExternalTarget =
+        isExternalResultsTo &&
+        (!routine || resultsToModeChanged || resultsToTargetChanged);
+      const normalizedExternalTarget = shouldValidateExternalTarget
+        ? normalizeExternalResultsTarget(
+            draft.resultsToMode,
+            draft.resultsToTarget,
+          )
+        : null;
+      if (shouldValidateExternalTarget && !normalizedExternalTarget) {
+        throw new Error(
+          t(
+            draft.resultsToMode === "linear_issue"
+              ? pm.externalTargetLinearInvalid
+              : pm.externalTargetChannelInvalid,
+          ),
+        );
+      }
 
       const advancedPatch: Partial<TeamHubRoutineUpdateRequest> = routine
         ? {
@@ -452,7 +374,7 @@ export default function RoutineDialogContent({
                   runs_in_mode: draft.runsInMode as TeamHubRoutineRunsInMode,
                 }
               : {}),
-            ...(draft.resultsToMode !== initialResultsTo
+            ...(resultsToModeChanged
               ? {
                   results_to_mode:
                     draft.resultsToMode as TeamHubRoutineResultsToMode,
@@ -461,6 +383,9 @@ export default function RoutineDialogContent({
                     ? { results_to_target: null }
                     : {}),
                 }
+              : {}),
+            ...(normalizedExternalTarget
+              ? { results_to_target: normalizedExternalTarget.canonical }
               : {}),
             ...(trimmedWorkItem !==
             (routine.work_item_id ??
@@ -536,11 +461,17 @@ export default function RoutineDialogContent({
         if (!trimmedInstruction) {
           throw new Error(translate(m.instructionRequired));
         }
-        const nextName = name.trim() || routineName(draft);
+        const nextName = name.trim() || deriveRoutineName(draft);
+        const canEditEventRules =
+          isEditingEventListener &&
+          !hasRedactedEventRules(routine.cadence.event_rules) &&
+          !hasRedactedEventRules(draft.eventRules);
         const nextCadence =
           !isEditingEventListener && cadenceChanged
             ? cadenceFromDraft(draft)
-            : undefined;
+            : canEditEventRules && cadenceChanged
+              ? cadenceFromDraft(draft)
+              : undefined;
         if (
           nextCadence &&
           nextCadence.kind === "once" &&
@@ -578,7 +509,7 @@ export default function RoutineDialogContent({
       if (!draft.instruction.trim()) {
         throw new Error(translate(m.instructionRequired));
       }
-      const nextName = name.trim() || routineName(draft);
+      const nextName = name.trim() || deriveRoutineName(draft);
 
       return teamHubData(
         client.api.POST("/v0/rooms/{roomId}/routines", {
@@ -609,6 +540,9 @@ export default function RoutineDialogContent({
                     draft.resultsToMode as TeamHubRoutineResultsToMode,
                 }
               : {}),
+            ...(normalizedExternalTarget
+              ? { results_to_target: normalizedExternalTarget.canonical }
+              : {}),
             ...(trimmedWorkItem ? { work_item_id: trimmedWorkItem } : {}),
           },
         }),
@@ -617,6 +551,10 @@ export default function RoutineDialogContent({
     onSuccess: (saved) => {
       if (!routine || isDirty) {
         completed?.("routines", saved.id + ":" + saved.revision);
+      }
+      const provisionToast = buildWebhookProvisioningToast(saved, t);
+      if (provisionToast) {
+        showToast(provisionToast);
       }
       return onSaved(saved);
     },
@@ -688,9 +626,22 @@ export default function RoutineDialogContent({
       update({
         mode: "recurring",
         kind:
-          draft.kind === "once" || draft.kind === "once_wait"
+          draft.kind === "once" ||
+          draft.kind === "once_wait" ||
+          draft.kind === "event_listener" ||
+          draft.kind === "rrule"
             ? "daily"
             : draft.kind,
+      });
+      return;
+    }
+    if (nextMode === "rrule") {
+      update({
+        mode: "rrule",
+        kind: "rrule",
+        rruleExpression:
+          draft.rruleExpression.trim() ||
+          RRULE_PRESET_EXPRESSIONS.every_weekday,
       });
       return;
     }
@@ -713,6 +664,17 @@ export default function RoutineDialogContent({
       });
       return;
     }
+    if (nextMode === "event_listener") {
+      update({
+        mode: "event_listener",
+        kind: "event_listener",
+        eventRules:
+          draft.eventRules.length > 0
+            ? draft.eventRules
+            : [defaultEventRuleForSource("slack")],
+      });
+      return;
+    }
     update({
       mode: "watch_pr",
       kind: "once_wait",
@@ -732,7 +694,11 @@ export default function RoutineDialogContent({
   function handleRunsInChange(nextRunsIn: RunsInModeValue) {
     if (busy) return;
     if (nextRunsIn === "new_thread") {
-      update({ runsInMode: nextRunsIn, resultsToMode: "thread" });
+      update({
+        runsInMode: nextRunsIn,
+        resultsToMode: "thread",
+        resultsToTarget: "",
+      });
       return;
     }
     if (nextRunsIn === "fresh_session") {
@@ -983,7 +949,9 @@ export default function RoutineDialogContent({
           {/* Mode-specific trigger / schedule section */}
           <div>
             {!routine &&
-            (draft.mode === "once_wait" || draft.mode === "watch_pr") ? (
+            (draft.mode === "once_wait" ||
+              draft.mode === "event_listener" ||
+              draft.mode === "watch_pr") ? (
               <div className="mb-3 flex flex-col gap-1.5">
                 <div
                   aria-label={t(m.modeEventWait)}
@@ -1000,6 +968,15 @@ export default function RoutineDialogContent({
                     {t(m.waitModeSingleEvent)}
                   </button>
                   <button
+                    aria-pressed={draft.mode === "event_listener"}
+                    className="select-pill"
+                    data-testid="routine-wait-type-event-listener"
+                    onClick={() => handleModeChange("event_listener")}
+                    type="button"
+                  >
+                    {t(pm.waitModeContinuousListener)}
+                  </button>
+                  <button
                     aria-pressed={draft.mode === "watch_pr"}
                     className="select-pill"
                     data-testid="routine-wait-type-watch-pr"
@@ -1013,16 +990,30 @@ export default function RoutineDialogContent({
                   <p className="text-[11px] leading-4 text-muted-foreground">
                     {t(m.waitModeTrackPrHint)}
                   </p>
+                ) : draft.mode === "event_listener" ? (
+                  <p className="text-[11px] leading-4 text-muted-foreground">
+                    {t(pm.waitModeContinuousListenerHint)}
+                  </p>
                 ) : null}
               </div>
             ) : null}
 
-            {draft.mode === "recurring" ? (
+            {draft.mode === "recurring" ||
+            (!routine && draft.mode === "rrule") ? (
               <RecurringEditor
+                allowRruleSelection={!routine}
                 cronPreview={cronPreview}
                 cronValidationError={cronValidationError}
                 disabled={busy}
                 draft={draft}
+                rruleSlot={
+                  <RoutineRRuleEditor
+                    disabled={busy}
+                    expression={draft.rruleExpression}
+                    isUntouchedExisting={false}
+                    onChange={(rruleExpression) => update({ rruleExpression })}
+                  />
+                }
                 timezoneEdited={timezoneEdited}
                 update={update}
               />
@@ -1043,33 +1034,26 @@ export default function RoutineDialogContent({
                 update={update}
               />
             ) : draft.mode === "event_listener" ? (
-              <div
-                className="flex flex-col gap-2 rounded-lg border border-border bg-app-surface-soft/60 p-3"
-                data-testid="routine-event-listener-rules-readonly"
-              >
-                <div className="flex flex-wrap gap-1.5">
-                  {draft.eventRules.map((rule, index) => (
-                    <code
-                      className="inline-flex max-w-full items-center break-all rounded-md border border-border bg-card px-2 py-0.5 font-mono text-[11px] text-foreground"
-                      key={`${rule.source}.${rule.event}-${index}`}
-                    >
-                      {formatEventRuleChip(rule)}
-                    </code>
-                  ))}
-                </div>
-                <p className="text-[11px] leading-4 text-muted-foreground">
-                  {t(m.eventListenerEditHint)}
-                </p>
-              </div>
+              <RoutineEventListenerEditor
+                client={client}
+                disabled={busy}
+                isEditing={isEditingEventListener}
+                onChange={(eventRules) => update({ eventRules })}
+                provisioning={routine?.webhook_provisioning}
+                rules={draft.eventRules}
+                tenantId={tenantId}
+              />
             ) : draft.mode === "rrule" ? (
-              <div
-                className="flex flex-col gap-2 rounded-lg border border-border bg-app-surface-soft/60 p-3"
-                data-testid="routine-rrule-readonly"
-              >
-                <code className="inline-flex max-w-full items-center break-all rounded-md border border-border bg-card px-2 py-1 font-mono text-[11px] text-foreground">
-                  {draft.rruleExpression}
-                </code>
-              </div>
+              <RoutineRRuleEditor
+                disabled={busy}
+                expression={draft.rruleExpression}
+                isUntouchedExisting={
+                  isEditingRrule &&
+                  stripRRulePrefix(initial.rruleExpression).toUpperCase() ===
+                    stripRRulePrefix(draft.rruleExpression).toUpperCase()
+                }
+                onChange={(rruleExpression) => update({ rruleExpression })}
+              />
             ) : (
               <WatchPrEditor
                 disabled={busy}
@@ -1225,7 +1209,7 @@ export default function RoutineDialogContent({
                       <Select
                         aria-label={t(m.timezoneLabel)}
                         className="h-8 w-full text-xs font-normal"
-                        disabled={busy || isEditingRrule}
+                        disabled={busy}
                         onValueChange={(value) => {
                           if (value === CUSTOM_TZ_OPTION) {
                             setCustomTimezoneMode(true);
@@ -1357,99 +1341,30 @@ export default function RoutineDialogContent({
                         </div>
                       </>
                     ) : null}
-                    {/* Orchestration modes: runs_in_mode + results_to_mode */}
-                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                      <div className="flex flex-col gap-1 text-xs">
-                        <span className="font-medium text-foreground">
-                          {t(m.runsInModeLabel)}
-                        </span>
-                        <Select
-                          aria-label={t(m.runsInModeLabel)}
-                          className="h-8 w-full text-xs font-normal"
-                          disabled={busy}
-                          onValueChange={(value) => handleRunsInChange(value)}
-                          value={draft.runsInMode}
-                        >
-                          <SelectItem value="room">
-                            {t(m.runsInRoom)}
-                          </SelectItem>
-                          <SelectItem value="new_thread">
-                            {t(m.runsInNewThread)}
-                          </SelectItem>
-                          <SelectItem
-                            disabled={!effectiveHasMention}
-                            value="fresh_session"
-                          >
-                            {t(m.runsInFreshSession)}
-                          </SelectItem>
-                          {draft.runsInMode &&
-                          !KNOWN_RUNS_IN_MODES.has(draft.runsInMode) ? (
-                            <SelectItem value={draft.runsInMode}>
-                              {draft.runsInMode}
-                            </SelectItem>
-                          ) : null}
-                        </Select>
-                      </div>
-
-                      <div className="flex flex-col gap-1 text-xs">
-                        <span className="font-medium text-foreground">
-                          {t(m.resultsToModeLabel)}
-                        </span>
-                        <Select
-                          aria-label={t(m.resultsToModeLabel)}
-                          className="h-8 w-full text-xs font-normal"
-                          disabled={busy || draft.runsInMode === "new_thread"}
-                          onValueChange={(value) =>
-                            update({
-                              resultsToMode: value,
-                            })
-                          }
-                          value={draft.resultsToMode}
-                        >
-                          <SelectItem
-                            disabled={draft.runsInMode === "new_thread"}
-                            value="room"
-                          >
-                            {t(m.resultsToRoom)}
-                          </SelectItem>
-                          <SelectItem
-                            disabled={draft.runsInMode === "fresh_session"}
-                            value="thread"
-                          >
-                            {t(m.resultsToThread)}
-                          </SelectItem>
-                          <SelectItem
-                            disabled={
-                              draft.runsInMode === "new_thread" ||
-                              !effectiveHasMention
-                            }
-                            value="none"
-                          >
-                            {t(m.resultsToNone)}
-                          </SelectItem>
-                          {draft.resultsToMode &&
-                          !KNOWN_RESULTS_TO_MODES.has(draft.resultsToMode) ? (
-                            <SelectItem value={draft.resultsToMode}>
-                              {formatExternalResultsToOptionLabel(
-                                draft.resultsToMode,
-                                routine?.results_to_target,
-                                t,
-                              )}
-                            </SelectItem>
-                          ) : null}
-                        </Select>
-                      </div>
-                    </div>
-
-                    {draft.runsInMode === "new_thread" ? (
-                      <p className="text-[11px] leading-4 text-muted-foreground">
-                        {t(m.resultsToNewThreadLockedHint)}
-                      </p>
-                    ) : !effectiveHasMention ? (
-                      <p className="text-[11px] leading-4 text-muted-foreground">
-                        {t(m.orchestrationRequiresAgentHint)}
-                      </p>
-                    ) : null}
+                    {/* Orchestration modes: runs_in_mode + results_to_mode + external delivery */}
+                    <RoutineExternalDeliveryField
+                      busy={busy}
+                      client={client}
+                      effectiveHasMention={effectiveHasMention}
+                      mentionActorId={mention}
+                      onResultsToModeChange={(resultsToMode) =>
+                        update({
+                          resultsToMode,
+                          ...(resultsToMode !== "external_channel" &&
+                          resultsToMode !== "linear_issue"
+                            ? { resultsToTarget: "" }
+                            : {}),
+                        })
+                      }
+                      onResultsToTargetChange={(resultsToTarget) =>
+                        update({ resultsToTarget })
+                      }
+                      onRunsInChange={handleRunsInChange}
+                      resultsToMode={draft.resultsToMode}
+                      resultsToTarget={draft.resultsToTarget}
+                      runsInMode={draft.runsInMode}
+                      tenantId={tenantId}
+                    />
                   </>
                 )}
 
