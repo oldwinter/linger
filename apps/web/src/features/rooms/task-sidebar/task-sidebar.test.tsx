@@ -26,7 +26,6 @@ import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import type {
-  TeamHubActor,
   TeamHubActorRef,
   TeamHubDocument,
   TeamHubMessage,
@@ -39,6 +38,15 @@ import { panelTabKey, type PanelTab } from "./panel-tab-types";
 import type { PanelCreateChoice } from "./panel-tab-strip";
 import { readPanelSidebarWidth } from "./panel-width";
 import { RoomTaskSidebarImpl } from "./room-task-sidebar-impl";
+import {
+  threadTab,
+  titles,
+  taskFor,
+  codex,
+  codexActor,
+  message,
+  threadTestRuntime,
+} from "./task-sidebar.fixtures";
 import { TaskSidebar } from "./task-sidebar";
 
 describe("TaskSidebar", () => {
@@ -1126,6 +1134,17 @@ describe("TaskSidebar", () => {
       ["Collaboration", "collaboration"],
       ["Terminals", "terminals"],
     ] as const;
+    const more = within(launcher).getByText("More views");
+    const views = more.closest("details");
+    expect(views).not.toHaveAttribute("open");
+    const files = within(launcher).getByRole("button", { name: "Files" });
+    expect(files).toBeVisible();
+    expect(
+      within(files).getByText("Browse files shared in this conversation"),
+    ).toBeVisible();
+    expect(within(launcher).getByText("Automations")).not.toBeVisible();
+    fireEvent.click(more);
+    expect(views).toHaveAttribute("open");
     const launcherLabels = within(launcher)
       .getAllByRole("button")
       .map((b) => b.getAttribute("aria-label"));
@@ -1148,9 +1167,20 @@ describe("TaskSidebar", () => {
       ),
     ).toBeVisible();
     for (const [label, kind] of entries) {
-      fireEvent.click(screen.getByRole("button", { name: label }));
+      const button = screen.getByRole("button", { name: label });
+      expect(button).toBeVisible();
+      fireEvent.click(button);
       expect(onCreate).toHaveBeenCalledWith(kind);
     }
+    const terminal = within(launcher).getByRole("button", {
+      name: "Terminals",
+    });
+    terminal.focus();
+    fireEvent.keyDown(terminal, { key: "Escape" });
+    expect(views).not.toHaveAttribute("open");
+    expect(more).toHaveFocus();
+    expect(terminal).not.toBeVisible();
+    expect(files).toBeVisible();
   });
 
   it("renders the room Routines tab and opens it from Room settings", async () => {
@@ -2104,65 +2134,4 @@ function wrapSidebar(
       </TeamHubRuntimeProvider>
     </QueryClientProvider>
   );
-}
-
-function threadTab(
-  messageId: string,
-  title: string,
-  lastActivatedAt: number,
-): PanelTab {
-  return {
-    id: panelTabKey("thread", { anchorMessageId: messageId }),
-    kind: "thread",
-    anchorMessageId: messageId,
-    title,
-    lastActivatedAt,
-  };
-}
-
-const titles: Record<string, string> = {
-  "msg-a": "Alpha task",
-  "msg-b": "Beta task",
-  "msg-c": "Gamma task",
-  "msg-d": "Delta task",
-  "msg-e": "Epsilon task",
-};
-
-function taskFor(id: string) {
-  return {
-    anchorMessage: message(id, titles[id] ?? id),
-  };
-}
-
-const codex: TeamHubActorRef = {
-  display_name: "Codex",
-  id: "actor-codex",
-  kind: "agent",
-  tenant_id: "tenant-1",
-};
-
-const codexActor: TeamHubActor = {
-  ...codex,
-  created_at: "2026-07-23T10:00:00Z",
-};
-
-function message(id: string, body: string): TeamHubMessage {
-  return {
-    attachments: [],
-    author: codex,
-    created_at: "2026-07-23T10:00:00Z",
-    id,
-    message_kind: "conversation",
-    raw_message: body,
-    room_id: "room-1",
-    segments: [{ content: body, type: "text" }],
-    tenant_id: "tenant-1",
-  };
-}
-
-// Thread tabs create-or-get their Thread Room as soon as they mount.
-function threadTestRuntime() {
-  const runtime = createDocumentTestRuntime();
-  acceptRoomMessages(runtime);
-  return runtime;
 }

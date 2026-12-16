@@ -35,6 +35,8 @@ export const modeMessages = defineMessages("interfaceMode", {
   exampleText:
     "Turn these meeting notes into a short list of tasks with owners and deadlines. Alex will review the copy by Wednesday. Sam will send the test invitations by Friday. Flag anything unclear.",
   schedule: "Set as an Automation",
+  blankAutomation: "Start with a blank automation",
+  dismissAutomation: "Don't suggest automations in this chat",
   routineName: "Summarize meeting tasks",
   instruction:
     "Summarize meeting notes posted in this chat over the past week. List tasks, owners and deadlines. Only use messages from this chat. Reply here. If there are no notes, say so.",

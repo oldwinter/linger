@@ -1,7 +1,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { actorRef, messageEvent } from "@/test/teamhub-seed";
 
 import {
@@ -12,9 +19,16 @@ import {
   testQueryClient,
 } from "./room-chat.fixtures";
 
+const mode = vi.hoisted(() => ({ pending: 0 }));
+afterEach(() => {
+  mode.pending = 0;
+  localStorage.clear();
+});
+
 vi.mock("../interface-mode/workspace-context", () => ({
   useInterfaceMode: () => ({
     simple: true,
+    pending: mode.pending,
     anotherMeRoomId: "room-another-me",
     ComposerTools: () => null,
     Invitation: () => null,
@@ -82,7 +96,7 @@ describe("Simple first chat", () => {
     );
   });
 
-  it("only offers automation after the attachment gets an answer and remembers dismissal", async () => {
+  function fileTurn() {
     const runtime = createTestTeamHubRuntime();
     const roomId = "room-dm-codex";
     const request = {
@@ -104,8 +118,18 @@ describe("Simple first chat", () => {
     };
     runtime.seed.messagesByRoom.set(roomId, [request]);
     runtime.seed.eventsByRoom.set(roomId, [messageEvent(request, 1)]);
+    const answer = {
+      ...message("reply", "Here are the next steps."),
+      room_id: roomId,
+      created_at: "2026-07-23T10:00:01Z",
+    };
+    return { runtime, request, answer, roomId };
+  }
+
+  it("only offers automation after the attachment gets an answer and remembers dismissal", async () => {
+    const { runtime, answer, roomId } = fileTurn();
     const cache = testQueryClient();
-    await renderRoomChat(
+    const router = await renderRoomChat(
       runtime,
       cache,
       "/t/tenant-northstar/rooms/room-dm-codex/chat",
@@ -113,15 +137,18 @@ describe("Simple first chat", () => {
     expect(await screen.findByText("Organize these notes")).toBeVisible();
     const offer = { name: "Set as an Automation" };
     expect(screen.queryByRole("button", offer)).toBeNull();
-    const answer = {
-      ...message("reply", "Here are the next steps."),
-      room_id: roomId,
-      created_at: "2026-07-23T10:00:01Z",
-    };
+    runtime.seed.messagesByRoom.get(roomId)!.push(answer);
+    runtime.seed.eventsByRoom.get(roomId)!.push(messageEvent(answer, 2));
     appendCommittedMessage(cache, answer);
     expect(await screen.findByText("Here are the next steps.")).toBeVisible();
     const schedule = await screen.findByRole("button", offer);
+    expect(schedule).toHaveAttribute("data-voice-risk", "never");
     fireEvent.click(schedule);
+    const meeting = screen.getByRole("menuitem", {
+      name: "Summarize meeting tasks",
+    });
+    expect(meeting).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(meeting);
     expect(await screen.findByLabelText("Instruction")).toBeVisible();
     // Native Escape dispatches cancel on the owning dialog.
     fireEvent(
@@ -132,9 +159,16 @@ describe("Simple first chat", () => {
       expect(screen.queryByLabelText("Instruction")).toBeNull(),
     );
     expect(screen.getByText("Here are the next steps.")).toBeVisible();
-    fireEvent.click(
-      within(schedule.parentElement!).getByRole("button", { name: "Close" }),
+    const dismiss = within(screen.getByTestId("automation-offer")).getByRole(
+      "button",
+      {
+        name: "Don't suggest automations in this chat",
+      },
     );
+    expect(dismiss).toHaveAttribute("data-voice-risk", "never");
+    expect(dismiss).not.toHaveAttribute("data-voice-close");
+    fireEvent.click(dismiss);
+    expect(screen.getByLabelText("Message Room")).toHaveFocus();
     expect(screen.queryByRole("button", offer)).toBeNull();
     expect(
       runtime.server.requestsTo("POST", "/v0/rooms/{roomId}/routines"),
@@ -144,7 +178,126 @@ describe("Simple first chat", () => {
         "linger.meeting-routine.v1:account-jenny:tenant-northstar:room-dm-codex:dismissed",
       ),
     ).toBe("1");
+    await act(() => router.navigate("/t/tenant-northstar/documents/document"));
+    expect(await screen.findByText("Unified Document")).toBeVisible();
+    await act(() => router.navigate(-1));
+    expect(await screen.findByText("Here are the next steps.")).toBeVisible();
+    expect(screen.queryByRole("button", offer)).toBeNull();
   });
+
+  it("offers a blank editor for an existing receipt result and yields to drafts and approvals", async () => {
+    const { runtime, roomId, request, answer } = fileTurn();
+    request.attachments[0]!.filename = "receipt.pdf";
+    request.raw_message = "Check this receipt";
+    request.segments = message("receipt", request.raw_message).segments;
+    runtime.seed.messagesByRoom.set(roomId, [request, answer]);
+    runtime.seed.eventsByRoom.set(roomId, [
+      messageEvent(request, 1),
+      messageEvent(answer, 2),
+    ]);
+    await renderRoomChat(
+      runtime,
+      testQueryClient(),
+      "/t/tenant-northstar/rooms/room-dm-codex/chat",
+    );
+    const offer = { name: "Set as an Automation" };
+    expect(await screen.findByRole("button", offer)).toBeVisible();
+    const composer = screen.getByLabelText("Message Room");
+    fireEvent.change(composer, { target: { value: "Keep my draft" } });
+    await waitFor(() => expect(screen.queryByRole("button", offer)).toBeNull());
+    mode.pending = 1;
+    fireEvent.change(composer, { target: { value: "" } });
+    expect(screen.queryByRole("button", offer)).toBeNull();
+    mode.pending = 0;
+    fireEvent.change(composer, { target: { value: "x" } });
+    fireEvent.change(composer, { target: { value: "" } });
+    fireEvent.click(await screen.findByRole("button", offer));
+    const blank = screen.getByRole("menuitem", {
+      name: "Start with a blank automation",
+    });
+    expect(blank).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(blank);
+    expect(await screen.findByLabelText("Instruction")).toHaveValue("");
+    expect(screen.queryByText(/past week.*Results go to/)).toBeNull();
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Close" }),
+    );
+    expect(screen.queryByLabelText("Instruction")).toBeNull();
+    expect(screen.getByText("Here are the next steps.")).toBeVisible();
+    expect(
+      runtime.server.requestsTo("POST", "/v0/rooms/{roomId}/routines"),
+    ).toHaveLength(0);
+    expect(
+      runtime.server.requestsTo("PATCH", "/v0/routines/{routineId}"),
+    ).toHaveLength(0);
+  });
+
+  it.each([false, true])(
+    "removes a staged file exactly once and keeps the draft (cleanup fails=%s)",
+    async (fails) => {
+      const runtime = createTestTeamHubRuntime();
+      const route =
+        "/v0/rooms/{roomId}/message-attachment-uploads/{attachmentUploadId}";
+      runtime.server.on("DELETE", route, () =>
+        fails
+          ? teamHubErrorResponse(
+              500,
+              "cleanup_failed",
+              "Temporary cleanup failure",
+            )
+          : undefined,
+      );
+      vi.spyOn(runtime.client, "uploadMessageAttachment").mockResolvedValue({
+        id: "staged",
+        room_id: "room-dm-codex",
+        status: "available",
+        sha256: "a".repeat(64),
+        created_at: "2026-07-23T10:00:00Z",
+        expires_at: "2026-07-24T10:00:00Z",
+        filename: "notes.txt",
+        media_type: "text/plain",
+        size_bytes: 5,
+      });
+      await renderRoomChat(
+        runtime,
+        testQueryClient(),
+        "/t/tenant-northstar/rooms/room-dm-codex/chat",
+      );
+      const field = await screen.findByLabelText("Message Room");
+      fireEvent.change(field, { target: { value: "Keep my draft" } });
+      fireEvent.change(screen.getByLabelText("Choose message attachments"), {
+        target: {
+          files: [new File(["notes"], "notes.txt", { type: "text/plain" })],
+        },
+      });
+      const remove = await screen.findByRole("button", {
+        name: "Remove notes.txt",
+      });
+      await waitFor(() =>
+        expect(runtime.client.uploadMessageAttachment).toHaveBeenCalledOnce(),
+      );
+      fireEvent.click(remove);
+      await waitFor(() =>
+        expect(runtime.server.requestsTo("DELETE", route)).toHaveLength(1),
+      );
+      if (fails) {
+        expect(
+          await screen.findByText(
+            /Attachment cleanup failed.*Temporary cleanup failure/,
+          ),
+        ).toBeVisible();
+      } else {
+        expect(screen.queryByText(/Attachment cleanup failed/)).toBeNull();
+      }
+      expect(field).toHaveValue("Keep my draft");
+      expect(remove).not.toBeInTheDocument();
+      expect(
+        runtime.server
+          .requestsTo("DELETE", route)
+          .map((request) => new URL(request.url).pathname),
+      ).toEqual(["/v0/rooms/room-dm-codex/message-attachment-uploads/staged"]);
+    },
+  );
 
   it("shows the dedicated helper and scopes starter drafts to its brief", async () => {
     await openEmptyRoom("room-dm-codex");

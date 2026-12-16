@@ -52,7 +52,7 @@ import {
   SimpleSettingsReturnBar,
 } from "@/features/onboarding-lx/simple-settings-guard";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
-import { networkMessages } from "@/features/system-monitor/network-activity.messages";
+import { searchSettings, type SettingsNavItem } from "./settings-search";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -253,14 +253,6 @@ export function SettingsLayout() {
   const modelsStatusDot = getAmbientStatusDotTone(localHealthSummary.data);
   const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
 
-  interface SettingsNavItem {
-    readonly count?: number;
-    readonly icon: ReactNode;
-    readonly label: string;
-    readonly statusDot?: "danger" | "warning";
-    readonly to: string;
-  }
-
   const common: SettingsNavItem[] = [
     {
       icon: <Icon icon={UserIcon} size={14} />,
@@ -424,16 +416,7 @@ export function SettingsLayout() {
   const activeNonEssentialItem = onNonEssentialSegment
     ? items.find((item) => item.to === sectionSegment)
     : undefined;
-  const results = term
-    ? [
-        ...items,
-        {
-          to: "system?tab=network",
-          label: t(networkMessages.title),
-          icon: <Icon icon={Activity01Icon} size={14} />,
-        },
-      ].filter((item) => item.label.toLocaleLowerCase().includes(term))
-    : [];
+  const results = searchSettings(items, term, t);
   const onNavKeyDown: KeyboardEventHandler<HTMLElement> = (event) => {
     if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
     if (term) {

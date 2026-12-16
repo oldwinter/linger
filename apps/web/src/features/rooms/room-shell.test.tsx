@@ -1,8 +1,4 @@
-import {
-  QueryClient,
-  QueryClientProvider,
-  useSuspenseQuery,
-} from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -17,7 +13,6 @@ import {
   Link,
   RouterProvider,
   useOutletContext,
-  useParams,
 } from "react-router";
 import { afterEach, describe, expect, it, type Mock, vi } from "vitest";
 
@@ -54,12 +49,12 @@ import {
   readPocketNoteHold,
   registerPocketNoteClose,
 } from "./pocket-notes/pocket-note-hold";
+import { VoiceTargetProbe, SuspendingRoomContent } from "./room-shell.fixtures";
 import {
   voiceNavigate,
   voiceSearch,
   voiceSearchResults,
 } from "./chat/voice-mode/voice-ui-bridge";
-import { useOptionalVoiceControl } from "./voice-control/voice-control-context";
 
 const mentionNotification = vi.hoisted(() => ({
   open: undefined as ((roomId: string, messageId?: string) => void) | undefined,
@@ -1747,25 +1742,3 @@ describe("Room shell Tenant transition", () => {
     expect(screen.getByRole("button", { name: "Account menu" })).toBeVisible();
   });
 });
-
-function VoiceTargetProbe() {
-  return (
-    <p>
-      Voice target: {useOptionalVoiceControl()?.targetRoomId ?? "unresolved"}
-    </p>
-  );
-}
-
-function SuspendingRoomContent({
-  loadContent,
-}: {
-  loadContent: (roomId: string) => Promise<string>;
-}) {
-  const roomId = useParams().roomId!;
-  const { data } = useSuspenseQuery({
-    queryFn: () => loadContent(roomId),
-    queryKey: ["deferred-room-content", roomId],
-  });
-
-  return <p>{data}</p>;
-}

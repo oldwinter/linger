@@ -3,13 +3,11 @@ package dev.oldwinter.lingerx.ui.screens
 import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -42,11 +40,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.BuildConfig
@@ -1299,59 +1294,6 @@ private fun DeviceRow(
             )
         }
     }
-}
-
-@Composable
-private fun SettingsDisclosure(label: String, expanded: Boolean, onToggle: () -> Unit) {
-    val state = stringResource(if (expanded) R.string.mode_expanded else R.string.mode_collapsed)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = TownTheme.spacing.touchTarget)
-            .semantics { stateDescription = state }
-            .clickable(role = Role.Button, onClick = onToggle)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, modifier = Modifier.weight(1f), style = TownTheme.typography.rowTitle, color = TownTheme.colors.ink)
-        TownIcon(
-            resId = if (expanded) R.drawable.ic_town_chevron_up else R.drawable.ic_town_chevron_down,
-            contentDescription = null,
-            size = 16.dp,
-            tint = TownTheme.colors.inkMuted,
-        )
-    }
-}
-
-@Composable
-private fun SectionEyebrow(text: String) {
-    Text(
-        text = text,
-        style = TownTheme.typography.eyebrow,
-        color = TownTheme.colors.inkMuted,
-        modifier = Modifier.padding(start = 2.dp, top = 6.dp),
-    )
-}
-
-@Composable
-private fun SettingsCard(
-    verticalPadding: Dp,
-    horizontalPadding: Dp = 14.dp,
-    spacing: Dp = 0.dp,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    val colors = TownTheme.colors
-    val shape = TownTheme.shapes.card
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.surface)
-            .border(0.75.dp, colors.borderHairline, shape)
-            .padding(horizontal = horizontalPadding, vertical = verticalPadding),
-        verticalArrangement = Arrangement.spacedBy(spacing),
-        content = content,
-    )
 }
 
 @Composable

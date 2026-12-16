@@ -92,7 +92,6 @@ import { RoomHeaderIdentityPill } from "./room-header-identity";
 import { useAgentComputerDirectory } from "./use-agent-computer-directory";
 import {
   RoomChromeProvider,
-  type OpenPanelTabInput,
   type RoomOutletContext,
 } from "./room-connectivity";
 import { RoomHeaderMenu } from "./room-header-menu";
@@ -119,6 +118,7 @@ import {
 } from "./use-room-panel-sidebar";
 import { useRoomPresence } from "./use-room-presence";
 import { readPanelTabState } from "./task-sidebar/panel-tab-store";
+import { useSyncAgentInfoPanelTitle } from "./use-sync-agent-info-panel-title";
 import {
   PANEL_COLLECTION_TAB_IDS,
   PANEL_COLLECTION_TAB_TITLES,
@@ -266,71 +266,6 @@ export function RoomSurface() {
       tenantId={tenantId}
     />
   );
-}
-
-function useSyncAgentInfoPanelTitle({
-  agentProfileActor,
-  directAgent,
-  directPeer,
-  openPanelTab,
-  scope,
-}: {
-  agentProfileActor: TeamHubActor | undefined;
-  directAgent: TeamHubTenantAgent | undefined;
-  directPeer: TeamHubRoom["direct_peer"];
-  openPanelTab: (input: OpenPanelTabInput) => void;
-  scope: PanelTabScope;
-}) {
-  useLayoutEffect(() => {
-    if (!agentProfileActor) return;
-    openPanelTab({
-      kind: "agentInfo",
-      actorId: agentProfileActor.id,
-      title: agentProfileActor.display_name,
-    });
-  }, [agentProfileActor, openPanelTab]);
-  const agentInfoActorId = useRef<string | undefined>(undefined);
-  const agentInfoTitle = useRef<string | undefined>(undefined);
-  useLayoutEffect(() => {
-    const agent =
-      directAgent?.actor ??
-      (directPeer?.kind === "agent" ? directPeer : undefined);
-    if (!agent) return;
-    const title = agent.display_name;
-    if (
-      agentInfoActorId.current === agent.id &&
-      agentInfoTitle.current === title
-    ) {
-      return;
-    }
-    if (!agentInfoActorId.current) {
-      agentInfoActorId.current = agent.id;
-      agentInfoTitle.current = title;
-      return;
-    }
-    if (agentInfoActorId.current === agent.id) {
-      agentInfoActorId.current = agent.id;
-      agentInfoTitle.current = title;
-      const tabId = panelTabKey("agentInfo", { actorId: agent.id });
-      if (readPanelTabState(scope).tabs[tabId]) {
-        openPanelTab({
-          kind: "agentInfo",
-          actorId: agent.id,
-          preserveAgentInfoActivity: true,
-          title,
-        });
-      }
-      return;
-    }
-    agentInfoActorId.current = agent.id;
-    agentInfoTitle.current = title;
-    openPanelTab({
-      kind: "agentInfo",
-      actorId: agent.id,
-      preserveAgentInfoActivity: true,
-      title,
-    });
-  }, [directAgent, directPeer, openPanelTab, scope]);
 }
 
 interface RoomSurfaceContentProps {
@@ -1243,7 +1178,7 @@ function RoomHeader({
   const archivedSideChats = standardSideChats.filter((item) =>
     Boolean(item.archived_at),
   );
-  const showHeaderSideChatButton =
+  const offerSideChat =
     canCreateSideChat &&
     !isSideChat &&
     !sideChatsQuery.isPending &&
@@ -1288,6 +1223,7 @@ function RoomHeader({
     room.direct_peer?.kind === "agent" ? room.direct_peer : undefined;
   const headerRef = useRef<HTMLElement>(null);
   const [compact, setCompact] = useState(false);
+  const showHeaderSideChatButton = !compact && offerSideChat;
 
   useLayoutEffect(() => {
     const header = headerRef.current;
@@ -1446,7 +1382,7 @@ function RoomHeader({
           compact ? "gap-1" : "gap-3",
         )}
       >
-        {!simple && !compact && showHeaderSideChatButton ? (
+        {!simple && showHeaderSideChatButton ? (
           <SideChatHeaderButton
             compact={compact}
             creating={creatingSideChat}
@@ -1567,7 +1503,7 @@ function RoomHeader({
         {simple ? <OnboardingLxChecklistPill /> : null}
         <RoomHeaderMenu
           actions={[
-            ...(compact && !simple && showHeaderSideChatButton
+            ...(compact && !simple && offerSideChat
               ? [
                   {
                     disabled: creatingSideChat,

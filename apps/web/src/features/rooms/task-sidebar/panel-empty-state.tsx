@@ -133,13 +133,21 @@ export function PanelEmptyState({
               size={14}
             />
           </button>
-          {documentCount > 0 && files}
-          <details>
+          {files}
+          <details
+            onKeyDownCapture={(event) => {
+              const section = event.currentTarget;
+              if (event.key !== "Escape" || !section.open) return;
+              event.preventDefault();
+              event.stopPropagation();
+              section.open = false;
+              section.querySelector("summary")?.focus();
+            }}
+          >
             <summary className="cursor-pointer rounded-lg px-3 py-2 text-sm font-medium text-app-muted hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring">
               {t(m.moreViews)}
             </summary>
             <div className="mt-2 space-y-2">
-              {documentCount === 0 && files}
               {routinesEnabled && (
                 <button
                   aria-label={t(routinesMessages.routines)}

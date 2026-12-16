@@ -73,6 +73,7 @@ import { RoomComposerDock } from "./room-composer-dock";
 import { composerMessages } from "./composer.messages";
 import type { RoomChatData } from "./use-room-chat-data";
 import type { RoomChatConversationState } from "./use-room-chat-conversation-state";
+import { hasAnsweredFileRequest } from "./answered-file-request";
 import type { RoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 
 const MeetingRoutine = lazy(async () => ({
@@ -822,21 +823,6 @@ export function RoomChatComposerSection({
     mode?.simple &&
     orderedMessages.some((message) => message.author.id === currentActorId);
   const last = orderedMessages.at(-1);
-  const request = orderedMessages.at(-2);
-  // Only a delivered human turn followed by a normal reply can be reused.
-  // Cards, setup prompts, queued sends and failed attempts are not results.
-  const answered = Boolean(
-    directAgentPeer &&
-    last?.author.id === directAgentPeer.id &&
-    last.message_kind === "conversation" &&
-    !last.card &&
-    last.segments?.length &&
-    request &&
-    request.author.id === currentActorId &&
-    request.message_kind === "conversation" &&
-    !request.card &&
-    request.attachments?.length,
-  );
   const onboarding = useOptionalOnboardingLx();
   const registerOnboardingComposer = onboarding?.registerComposer;
   const recordOnboardingMilestone = onboarding?.recordMilestone;
@@ -915,7 +901,15 @@ export function RoomChatComposerSection({
       </Suspense>
     );
   }
-  const offerRoutine = routinesEnabled && answered && !busy;
+  const offerRoutine =
+    routinesEnabled &&
+    !busy &&
+    hasAnsweredFileRequest(
+      orderedMessages,
+      agentStreaming.runStatuses,
+      currentActorId,
+      directAgentPeer?.id,
+    );
   const offerMode = Boolean(mode?.simple && (mode.reason || mode.invitation));
   const allowOtherSuggestions =
     !busy && !initialChat && !offerRoutine && orderedMessages.length > 0;
@@ -1070,6 +1064,7 @@ export function RoomChatComposerSection({
           <MeetingRoutine
             key={JSON.stringify([draftScope.accountId, tenantId, roomId])}
             suggest={offerRoutine}
+            onDismiss={() => interactions.composerRef.current?.focus()}
             busy={busy}
             accountId={draftScope.accountId}
             roomId={roomId}

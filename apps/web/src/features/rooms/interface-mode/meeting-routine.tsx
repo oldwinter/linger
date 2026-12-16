@@ -1,6 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { commonMessages } from "@/i18n/common.messages";
+import { ArrowDown01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
+import { ActionMenu } from "@/components/ui/action-menu";
+import { Icon } from "@/components/ui/icon";
 import { Button } from "@/components/ui/button";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -26,9 +28,11 @@ export function MeetingRoutine({
   tenantId,
   roomName,
   agent,
+  onDismiss,
   suggest = true,
   busy = false,
 }: {
+  onDismiss?: () => void;
   suggest?: boolean;
   busy?: boolean;
   accountId: string;
@@ -54,6 +58,7 @@ export function MeetingRoutine({
   });
   function dismiss() {
     setDismissed(true);
+    onDismiss?.();
     try {
       localStorage.setItem(dismissKey, "1");
     } catch {
@@ -61,6 +66,7 @@ export function MeetingRoutine({
     }
   }
   const [editing, setEditing] = useState<{
+    meeting?: boolean;
     routine?: TeamHubScheduledRoutine;
   }>();
   const [savedId, setSavedId] = useState(() => {
@@ -83,32 +89,76 @@ export function MeetingRoutine({
         when: cadenceLabel(routine.cadence, t),
       })
     : "";
-  if (!editing && (busy || (!routine && (!suggest || dismissed)))) return null;
+  if (
+    !editing &&
+    (busy ||
+      (savedId && query.isLoading) ||
+      (!routine && (!suggest || dismissed)))
+  )
+    return null;
   return (
-    <div className="mb-1 flex min-w-0 items-center justify-end gap-2 text-xs text-app-muted">
+    <div
+      data-testid="automation-offer"
+      className="room-readable mb-1 flex min-w-0 items-center gap-2 text-xs text-app-muted"
+    >
       {routine && (
         <span className="truncate" title={summary}>
           {routine.enabled ? summary : t(m.paused, { summary })}
         </span>
       )}
-      <Button
-        size="compact"
-        tone="ghost"
-        disabled={Boolean(savedId && query.isLoading)}
-        onClick={() => setEditing({ routine })}
-      >
-        {t(routine ? m.manage : m.schedule)}
-      </Button>
-      {!routine && (
-        <Button size="compact" tone="ghost" onClick={dismiss}>
-          {t(commonMessages.close)}
+      {routine ? (
+        <Button
+          data-voice-risk="never"
+          size="compact"
+          tone="ghost"
+          onClick={() => setEditing({ routine })}
+        >
+          {t(m.manage)}
         </Button>
+      ) : (
+        <>
+          <ActionMenu
+            label={t(m.schedule)}
+            data-voice-risk="never"
+            buttonClassName="flex min-h-9 min-w-0 items-center gap-1 rounded-lg px-2 font-medium hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring"
+            placement="top-start"
+            trigger={
+              <>
+                {t(m.schedule)}
+                <Icon icon={ArrowDown01Icon} size={14} />
+              </>
+            }
+            items={[
+              {
+                label: t(m.blankAutomation),
+                voiceRisk: "never",
+                onSelect: () => setEditing({}),
+              },
+              {
+                label: t(m.routineName),
+                voiceRisk: "never",
+                onSelect: () => setEditing({ meeting: true }),
+              },
+            ]}
+          />
+          <Button
+            aria-label={t(m.dismissAutomation)}
+            title={t(m.dismissAutomation)}
+            data-voice-risk="never"
+            className="size-9 shrink-0"
+            size="compact"
+            tone="ghost"
+            onClick={dismiss}
+          >
+            <Icon icon={Cancel01Icon} size={14} />
+          </Button>
+        </>
       )}
       {editing && (
         <RoutineDialog
           client={client}
           key={`${roomId}:${editing.routine?.id ?? "new"}`}
-          meetingRoom={roomName}
+          meetingRoom={editing.meeting ? roomName : undefined}
           mentionActorId={agent.id}
           mentionOptions={[agent]}
           roomId={roomId}

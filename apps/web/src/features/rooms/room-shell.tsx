@@ -43,10 +43,7 @@ import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
 import { AirgapProvider } from "@/features/airgap/airgap-context";
-import {
-  CoreModulesProvider,
-  useCoreModuleEnabled,
-} from "@/features/core-modules/core-modules-context";
+import { CoreModulesProvider } from "@/features/core-modules/core-modules-context";
 import { ExperimentalFeaturesProvider } from "@/features/labs/use-labs";
 import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
 import { TeachTaskProvider } from "@/features/teach-task/entry";
@@ -111,12 +108,8 @@ import { requestPocketNoteClose } from "./pocket-notes/pocket-note-hold";
 import { shouldAutoCollapseRoomList } from "./task-sidebar/panel-width";
 import { RoomShellBridges } from "./room-shell-bridges";
 import { VoiceControlProvider } from "./voice-control/voice-backend-provider";
-import { useOptionalVoiceControl } from "./voice-control/voice-control-context";
-import { useRecordingWindow } from "./voice-control/recording-window-store";
-import {
-  useOptionalVoiceModeSession,
-  VoiceModeSessionProvider,
-} from "./chat/voice-mode/voice-mode-session";
+
+import { VoiceModeSessionProvider } from "./chat/voice-mode/voice-mode-session";
 import { registerVoiceShell } from "./chat/voice-mode/voice-shell-registry";
 import { RoomNavigation } from "./room-navigation";
 import { navigationMessages } from "./room-navigation.messages";
@@ -146,13 +139,13 @@ import {
   RoomShellHelpersHost,
   useRoomShellHelpers,
 } from "@/features/helpers/room-shell-helpers-host";
+import {
+  VoiceModeWindowHost,
+  RecordingWindowHost,
+} from "./voice-control/room-voice-windows";
 import { VoiceCallCapsuleHost } from "./chat/voice-mode/voice-call-capsule-host";
 
 // Opened on demand, so these stay off the initial JavaScript graph.
-const VoiceModeMiniWindow = lazy(
-  () => import("./chat/voice-mode/voice-mode-mini-window"),
-);
-const RecordingWindow = lazy(() => import("./voice-control/recording-window"));
 const PocketNoteHost = lazy(() =>
   import("./pocket-notes/pocket-note-host").then((module) => ({
     default: module.PocketNoteHost,
@@ -531,51 +524,6 @@ function RoomShellReady({
     </AirgapProvider>
   );
 }
-
-/** Loads the floating voice window only while a Voice Mode session runs. */
-function VoiceModeWindowHost(props: {
-  anotherMeActorId?: string;
-  currentActorId?: string;
-}) {
-  const voiceEnabled = useCoreModuleEnabled("voice-transcription");
-  const session = useOptionalVoiceModeSession()?.session;
-  if (!voiceEnabled || !session) return null;
-  return (
-    <Suspense fallback={null}>
-      <VoiceModeMiniWindow {...props} />
-    </Suspense>
-  );
-}
-
-/**
- * Loads the Recording window while it is open or a recording is running,
- * whichever page is showing, so leaving a page never ends a recording. A
- * stopped recording saves in the background without reopening the window.
- */
-function RecordingWindowHost({ tenantId }: { tenantId: string }) {
-  const livekit = useOptionalVoiceControl();
-  const { open } = useRecordingWindow();
-  const status = livekit?.captureState?.status;
-  const running = Boolean(status && !notRunningStatuses.has(status));
-  if (!open && !running) return null;
-  return (
-    <Suspense fallback={null}>
-      <RecordingWindow tenantId={tenantId} />
-    </Suspense>
-  );
-}
-
-const notRunningStatuses = new Set<string>([
-  "idle",
-  "completed",
-  "failed",
-  "finalizing",
-  "recovering",
-  "permission_blocked",
-  "processing",
-  "processing_failed",
-  "stop_pending",
-]);
 
 /** The Profile names the space after the Account's Actor; the rail matches it. */
 function spaceOwnerNameFor(identity: TeamHubCurrentIdentity, tenantId: string) {
@@ -1256,14 +1204,7 @@ function RoomShellContent({
                     SimpleNonChatBar on /settings/* to avoid stacking two return bars. */}
                   {settingsOpen ? null : <SimpleNonChatBar />}
                   <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
-                  {location.pathname === `/t/${tenantId}/library` &&
-                    !needsYouCount &&
-                    !onConnectComputer &&
-                    !logout.error &&
-                    !actionCenterOpen &&
-                    !changingPage &&
-                    !searchOpen &&
-                    !rightPanelOpen && <WrappedBanner />}
+                  <WrappedBanner />
                   {onConnectComputer ? (
                     <div
                       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"
@@ -1447,6 +1388,8 @@ function RoomShellContent({
         archivedHelpersCount: shellHelpers.archivedHelpersCount,
         busy:
           inert ||
+          changingPage ||
+          Boolean(onConnectComputer || logout.error) ||
           actionCenterOpen ||
           needsYouCount > 0 ||
           createRoomOpen ||
