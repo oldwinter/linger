@@ -126,6 +126,20 @@ export function reportsCodingAssistant(terminal?: HerdrCoreTerminal) {
   );
 }
 
+/**
+ * Only local coding-assistant terminals have structured conversation transcripts;
+ * remote (`machine/id`) terminals fall back to raw PTY transcript output.
+ */
+export function supportsConversationView(
+  terminal?: HerdrCoreTerminal,
+): boolean {
+  return Boolean(
+    terminal &&
+    reportsCodingAssistant(terminal) &&
+    !terminal.address.includes("/"),
+  );
+}
+
 export function terminalStatusWord(
   terminal: Pick<HerdrCoreTerminal, "status">,
 ): string | null {

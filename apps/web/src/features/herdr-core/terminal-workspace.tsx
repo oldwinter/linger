@@ -75,7 +75,7 @@ import {
   isTerminalControl,
   writePreference,
 } from "./terminal-project";
-import { reportsCodingAssistant, terminalDisplayName } from "./tree";
+import { supportsConversationView, terminalDisplayName } from "./tree";
 import { useHerdrInterfaceMode } from "./use-herdr-interface-mode";
 import type { DesktopHerdrCoreApi, HerdrCoreTerminal } from "./types";
 import { recoverKept, useWorkbenchLayout } from "./workbench-layout";
@@ -957,7 +957,7 @@ export function TerminalWorkspace({
                   items.push({
                     id: "view-transcript",
                     label: t(
-                      reportsCodingAssistant(term)
+                      supportsConversationView(term)
                         ? m.conversationTitle
                         : m.paneViewTranscript,
                     ),
@@ -1146,7 +1146,7 @@ export function TerminalWorkspace({
                         type="button"
                       >
                         {t(
-                          reportsCodingAssistant(term)
+                          supportsConversationView(term)
                             ? m.conversationTitle
                             : m.paneViewTranscript,
                         )}
