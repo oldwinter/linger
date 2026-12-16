@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -31,15 +32,26 @@ func (p *recordingVoicePlane) CreateVoiceSession(_ context.Context, request voic
 
 type blockedSpeechGateway struct {
 	roomagent.LocalComputerManagement
+	mu       sync.Mutex
 	commands []roomagent.LocalSpeechActionCommand
 	stopped  error
 }
 
 func (g *blockedSpeechGateway) ActOnLocalSpeech(ctx context.Context, command roomagent.LocalSpeechActionCommand) (*roomagent.LocalSpeechActionRefusal, error) {
+	g.mu.Lock()
 	g.commands = append(g.commands, command)
+	g.mu.Unlock()
 	<-ctx.Done()
+	g.mu.Lock()
 	g.stopped = ctx.Err()
+	g.mu.Unlock()
 	return nil, ctx.Err()
+}
+
+func (g *blockedSpeechGateway) snapshot() ([]roomagent.LocalSpeechActionCommand, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]roomagent.LocalSpeechActionCommand(nil), g.commands...), g.stopped
 }
 
 func TestMeetingSpeechPreload(t *testing.T) {
@@ -88,26 +100,28 @@ func TestMeetingSpeechPreload(t *testing.T) {
 				start := time.Now()
 				a.createVoiceSession(c)
 				synctest.Wait()
-				if response.Code != wantStatus || gateway.stopped != nil {
-					t.Fatalf("session returned %d, gateway already finished: %v", response.Code, gateway.stopped)
+				commands, stopped := gateway.snapshot()
+				if response.Code != wantStatus || stopped != nil {
+					t.Fatalf("session returned %d, gateway already finished: %v", response.Code, stopped)
 				}
 				if !tc.wantLoad {
-					if len(gateway.commands) != 0 {
+					if len(commands) != 0 {
 						t.Fatal("unexpected model load")
 					}
 					return
 				}
-				if len(gateway.commands) != 1 {
-					t.Fatalf("got %d loads", len(gateway.commands))
+				if len(commands) != 1 {
+					t.Fatalf("got %d loads", len(commands))
 				}
-				cmd := gateway.commands[0]
+				cmd := commands[0]
 				if cmd.Action != "load" || cmd.TenantID != dispatch.TenantID || cmd.OwnerActorID != dispatch.OwnerActorID ||
 					cmd.ComputerID != dispatch.ComputerID || cmd.ModelID != dispatch.ModelID || cmd.UseGPU == nil || *cmd.UseGPU ||
 					cmd.RequestID == "" || !cmd.ExpiresAt.After(start) || cmd.KeepLoadedSeconds != nil {
 					t.Fatalf("unexpected command: %+v", cmd)
 				}
 				a.workerWG.Wait()
-				if !errors.Is(gateway.stopped, context.DeadlineExceeded) || len(gateway.commands) != 1 || time.Since(start) > 5*time.Second {
+				commands, stopped = gateway.snapshot()
+				if !errors.Is(stopped, context.DeadlineExceeded) || len(commands) != 1 || time.Since(start) > 5*time.Second {
 					t.Fatal("a slow load must time out without retry")
 				}
 			})

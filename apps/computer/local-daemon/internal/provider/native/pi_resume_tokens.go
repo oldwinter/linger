@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -67,7 +68,7 @@ func EstimatePiResumeTokens(ctx context.Context, prompt string, spec RunSpec) (i
 		entries[entry.ID] = &entry
 		leaf = entry.ID
 	}
-	if err != io.EOF || ctx.Err() != nil {
+	if !errors.Is(err, io.EOF) || ctx.Err() != nil {
 		return 0, false
 	}
 	// Branches can share ancestors, but revisiting an ID in the same walk
