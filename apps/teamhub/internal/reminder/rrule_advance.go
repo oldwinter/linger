@@ -6,6 +6,21 @@ import (
 	"time"
 )
 
+// Hourly anchors are whole seconds. Use Unix seconds for the index and
+// offset so an old DTSTART cannot saturate Sub or overflow nanoseconds.
+// Years 1..9999 and the bounded search windows fit comfortably in int64.
+func hourlyIndex(base, at time.Time, interval int) int64 {
+	return (at.Unix() - base.Unix()) / (int64(interval) * 3600)
+}
+
+func hourlyAt(base time.Time, index int64, interval int) time.Time {
+	return time.Unix(base.Unix()+index*int64(interval)*3600, 0).UTC()
+}
+
+// Sparse filters can skip many periods per occurrence. Stop validation
+// conservatively if a finite rule cannot be checked within this budget.
+const maxRRuleScanSteps = 2 * maxRRuleCount
+
 // hourlyStepSlots returns all valid occurrence instants in ascending UTC order
 // for one pure-hourly step anchored at hourUTC in loc.
 //
@@ -110,11 +125,17 @@ func findDSTTransitionDaysBetween(start, end time.Time, loc *time.Location) []ti
 	}
 	localStart := start.In(loc)
 	localEnd := end.In(loc)
-	day := time.Date(localStart.Year(), localStart.Month(), localStart.Day(), 12, 0, 0, 0, loc).AddDate(0, 0, -1)
-	endDay := time.Date(localEnd.Year(), localEnd.Month(), localEnd.Day(), 12, 0, 0, 0, loc).AddDate(0, 0, 2)
-	_, prevOffset := day.Zone()
+	// Walk UTC calendar dates. A local date can be skipped entirely by a
+	// time zone change, in which case local AddDate can repeat an instant.
+	day := calendarDateOf(localStart).AddDate(0, 0, -1)
+	endDay := calendarDateOf(localEnd).AddDate(0, 0, 2)
+	noon := func(d time.Time) time.Time {
+		return time.Date(d.Year(), d.Month(), d.Day(), 12, 0, 0, 0, loc)
+	}
+	_, prevOffset := noon(day).Zone()
 	var transitions []time.Time
-	for cur := day.AddDate(0, 0, 1); !cur.After(endDay); cur = cur.AddDate(0, 0, 1) {
+	for d := day.AddDate(0, 0, 1); !d.After(endDay); d = d.AddDate(0, 0, 1) {
+		cur := noon(d)
 		_, off := cur.Zone()
 		if off != prevOffset {
 			transitions = append(transitions, cur.UTC())
@@ -159,21 +180,12 @@ func (r RRuleSchedule) countHourlyInRange(
 	count := 0
 
 	if len(r.ByHour) == 0 && len(r.ByDay) == 0 && len(r.ByMonthDay) == 0 {
-		step := time.Duration(r.Interval) * time.Hour
 		baseHour := localHourStart(dtstartUTC, loc)
 		if endUTC.Before(baseHour) {
 			return 0
 		}
-		var kStart int64
-		if afterUTC.After(baseHour) {
-			kStart = int64(afterUTC.Sub(baseHour) / step)
-			if kStart >= 2 {
-				kStart -= 2
-			} else {
-				kStart = 0
-			}
-		}
-		kEnd := int64(endUTC.Sub(baseHour)/step) + 2
+		kStart := max(hourlyIndex(baseHour, afterUTC, r.Interval)-2, 0)
+		kEnd := hourlyIndex(baseHour, endUTC, r.Interval) + 2
 		transitions := findDSTTransitionDaysBetween(afterUTC, endUTC, loc)
 		trIdx := 0
 		var (
@@ -182,7 +194,7 @@ func (r RRuleSchedule) countHourlyInRange(
 		)
 
 		for k := kStart; k <= kEnd; {
-			hourUTC := baseHour.Add(time.Duration(k) * step)
+			hourUTC := hourlyAt(baseHour, k, r.Interval)
 			if hourUTC.After(endUTC.Add(2 * time.Hour)) {
 				break
 			}
@@ -202,8 +214,8 @@ func (r RRuleSchedule) countHourlyInRange(
 					}
 				}
 				if !nearTransition && !hourUTC.After(segEnd) {
-					fullHours := int64(segEnd.Sub(hourUTC)/step) + 1
-					lastHourUTC := hourUTC.Add(time.Duration(fullHours-1) * step)
+					fullHours := hourlyIndex(hourUTC, segEnd, r.Interval) + 1
+					lastHourUTC := hourlyAt(hourUTC, fullHours-1, r.Interval)
 					_, offStart := hourUTC.In(loc).Zone()
 					_, offEnd := lastHourUTC.In(loc).Zone()
 					firstSlot := hourUTC.Add(time.Duration(minutes[0]) * time.Minute)
@@ -502,8 +514,11 @@ func (r RRuleSchedule) violatesMinIntervalExactCountAfter(
 				k = max(diff/r.Interval-1, 0)
 			}
 		}
-		for ; ; k++ {
+		for steps := 0; ; k, steps = k+1, steps+1 {
 			day := anchorDay.AddDate(0, 0, k*r.Interval)
+			if steps >= maxRRuleScanSteps || day.Year() > 9999 {
+				return true
+			}
 			if day.After(calendarDateOf(lastAnchor().In(loc)).AddDate(rruleSearchYears, 0, 2)) {
 				return false
 			}
@@ -529,8 +544,11 @@ func (r RRuleSchedule) violatesMinIntervalExactCountAfter(
 		if !afterUTC.IsZero() && afterUTC.After(dtstartUTC) {
 			k = rruleWeeklyInitialStep(anchorWeekStart, startOfWeek(calendarDateOf(afterUTC.In(loc)), r.Wkst), r.Interval)
 		}
-		for ; ; k++ {
+		for steps := 0; ; k, steps = k+1, steps+1 {
 			weekStart := anchorWeekStart.AddDate(0, 0, k*r.Interval*7)
+			if steps >= maxRRuleScanSteps || weekStart.Year() > 9999 {
+				return true
+			}
 			if weekStart.After(calendarDateOf(lastAnchor().In(loc)).AddDate(rruleSearchYears, 0, 2)) {
 				return false
 			}
@@ -562,10 +580,13 @@ func (r RRuleSchedule) violatesMinIntervalExactCountAfter(
 				k = max(diff/r.Interval-1, 0)
 			}
 		}
-		for ; ; k++ {
+		for steps := 0; ; k, steps = k+1, steps+1 {
 			ym := anchorYM + k*r.Interval
 			year := ym / 12
 			month := time.Month(ym%12 + 1)
+			if steps >= maxRRuleScanSteps || year > 9999 {
+				return true
+			}
 			horizonLocal := lastAnchor().In(loc).AddDate(rruleSearchYears, 0, 2)
 			if ym > horizonLocal.Year()*12+int(horizonLocal.Month()-1)+1 {
 				return false
@@ -603,7 +624,6 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 	minutes := r.effectiveMinutes(dtstartLocal)
 
 	if len(r.ByHour) == 0 && len(r.ByDay) == 0 && len(r.ByMonthDay) == 0 {
-		step := time.Duration(r.Interval) * time.Hour
 		baseHour := localHourStart(dtstartUTC, loc)
 		var (
 			transitions   []time.Time
@@ -611,16 +631,8 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 			trIdx         int
 			intraGapSmall bool
 			wrapGapSmall  bool
-			kStart        int64
 		)
-		if !afterUTC.IsZero() && afterUTC.After(baseHour) {
-			kStart = int64(afterUTC.Sub(baseHour) / step)
-			if kStart >= 2 {
-				kStart -= 2
-			} else {
-				kStart = 0
-			}
-		}
+		kStart := max(hourlyIndex(baseHour, afterUTC, r.Interval)-2, 0)
 		for i := 1; i < len(minutes); i++ {
 			if minutes[i]-minutes[i-1] < minMinutes {
 				intraGapSmall = true
@@ -629,8 +641,12 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 		}
 		wrapGapSmall = (r.Interval*60-minutes[len(minutes)-1])+minutes[0] < minMinutes
 
-		for k := kStart; ; {
-			hourUTC := baseHour.Add(time.Duration(k) * step)
+		k := kStart
+		for steps := 0; ; steps++ {
+			hourUTC := hourlyAt(baseHour, k, r.Interval)
+			if steps >= maxRRuleScanSteps || hourUTC.Year() > 9999 {
+				return true
+			}
 			if hourUTC.After(lastAnchor().AddDate(rruleSearchYears, 0, 2)) {
 				return false
 			}
@@ -649,7 +665,7 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 						for trIdx < len(transitions) && transitions[trIdx].Before(hourUTC.Add(-26*time.Hour)) {
 							trIdx++
 						}
-						segEnd := hourUTC.Add(time.Duration(segHours-1) * step)
+						segEnd := hourlyAt(hourUTC, segHours-1, r.Interval)
 						if maxWin := trWindowEnd.Add(-48 * time.Hour); segEnd.After(maxWin) {
 							segEnd = maxWin
 						}
@@ -665,11 +681,14 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 						if nearTransition || segEnd.Before(hourUTC) {
 							segHours = 0
 						} else {
-							segHours = int64(segEnd.Sub(hourUTC)/step) + 1
+							segHours = hourlyIndex(hourUTC, segEnd, r.Interval) + 1
 						}
 					}
 					if segHours >= 2 {
-						lastHourUTC := hourUTC.Add(time.Duration(segHours-1) * step)
+						lastHourUTC := hourlyAt(hourUTC, segHours-1, r.Interval)
+						if lastHourUTC.Year() > 9999 {
+							return true
+						}
 						_, offStart := hourUTC.In(loc).Zone()
 						_, offEnd := lastHourUTC.In(loc).Zone()
 						if offStart == offEnd && lastHourUTC.In(loc).Minute() == 0 {
@@ -718,7 +737,10 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 			startDay = candidateDay
 		}
 	}
-	for day := startDay; ; day = day.AddDate(0, 0, 1) {
+	for day, steps := startDay, 0; ; day, steps = day.AddDate(0, 0, 1), steps+1 {
+		if steps >= maxRRuleScanSteps || day.Year() > 9999 {
+			return true
+		}
 		if day.After(calendarDateOf(lastAnchor().In(loc)).AddDate(rruleSearchYears, 0, 2)) {
 			return false
 		}

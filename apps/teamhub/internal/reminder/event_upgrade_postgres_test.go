@@ -42,7 +42,7 @@ func TestRoutineEventUpgradePostgres(t *testing.T) {
 				t.Errorf("clean up %s: %v", table, err)
 			}
 		}
-		exec("DELETE FROM command_replays WHERE scope=$1", "agent:"+bot)
+		exec("DELETE FROM command_replays WHERE scope=$1", "agent:"+alice)
 		exec("DELETE FROM accounts WHERE id IN ($1,$2)", alice, bob)
 	}()
 	exec(`INSERT INTO accounts(id,email,password_hash) VALUES ($1,$1||'@example.com','x'),($2,$2||'@example.com','x')`, alice, bob)
@@ -144,8 +144,11 @@ func TestRoutineEventUpgradePostgres(t *testing.T) {
 	if err != nil || current.Value.Enabled || current.Value.NextRunAt != nil || current.Value.Cadence.Kind != "every_n_minutes" || current.Value.PrecheckCommand == nil || *current.Value.PrecheckCommand != precheck {
 		t.Fatalf("paused rollback = %+v, %v", current.Value, err)
 	}
+	if _, err := svc.ReportSourceFailure(ctx, agent, id, "webhook", "missing", "attempt", hash[:]); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unbound protected routine accepted foreign report: %v", err)
+	}
 	report := func(digest []byte) (RoutineRun, error) {
-		return svc.ReportSourceFailure(ctx, agent, id, "webhook", "missing", "attempt", digest)
+		return svc.ReportSourceFailure(ctx, auth, id, "webhook", "missing", "attempt", digest)
 	}
 	first, err := report(hash[:])
 	if err != nil {

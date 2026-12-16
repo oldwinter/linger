@@ -164,6 +164,7 @@ func TestCrossAgentRoutineTargetSelection(t *testing.T) {
 
 func TestAgentRoutineExternalNonOwnerOmitsPrivateEventMetadata(t *testing.T) {
 	value := reminder.Reminder{ID: "routine", CreatedByActorID: "alice", EventOwnerActorID: "alice",
+		LastFireDetail: "private endpoint", Instruction: "Check private endpoint",
 		Cadence: reminder.Cadence{Kind: "event_listener", Timezone: "UTC", EventRules: []reminder.EventRule{
 			{Source: "webhook", Event: "call", WebhookID: "wh_0123456789abcdef", Contains: "private"},
 			{Source: "gmail", Event: "new_mail", From: []string{"private@example.com"}, Subject: "confidential"},
@@ -175,7 +176,7 @@ func TestAgentRoutineExternalNonOwnerOmitsPrivateEventMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"event_rules", "event_upgrade_suggestion", "wh_", "private", "confidential"} {
+	for _, key := range []string{"event_rules", "event_upgrade_suggestion", "last_fire_detail", "wh_", "private", "confidential"} {
 		if strings.Contains(string(raw), key) {
 			t.Fatalf("unexpected %s in response %s", key, raw)
 		}
