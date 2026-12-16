@@ -16,10 +16,12 @@ export interface AgentMemoryProjection {
 
 export function createMemoryProjection(
   client: MemoryClient,
+  onActivation?: (agentId: string) => void,
 ): AgentMemoryProjection {
   return {
     async prepare(agentId, signal) {
       const document = await client.read(agentId, signal);
+      onActivation?.(agentId);
       const journals = document.journals ?? {};
       const journalEntries = Object.entries(journals);
       const retiredEntries = document.retired_entries;
