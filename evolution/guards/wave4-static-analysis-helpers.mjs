@@ -578,25 +578,124 @@ export function hasNonNullishTsReturn(block, scope) {
   );
 }
 
+export function parseTsObjectDestructuringBindings(braceBlock, properties) {
+  const result = new Map();
+  if (!braceBlock || !braceBlock.startsWith("{") || !braceBlock.endsWith("}")) {
+    return result;
+  }
+  const propList = Array.isArray(properties) ? properties : [properties];
+  for (const prop of propList) {
+    result.set(prop, new Set());
+  }
+  const inner = braceBlock.slice(1, -1);
+  for (const part of splitTopLevelOp(inner, ",")) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed.startsWith("...")) continue;
+    // Strip `= defaultExpr` instead of skipping: JS defaults only fire on undefined, never JSON null (#1590).
+    const lhs = splitTopLevelOp(trimmed, "=")[0].trim();
+    if (!lhs) continue;
+    for (const prop of propList) {
+      const escProp = escapeRegex(prop);
+      const renamed = new RegExp(`^${escProp}\\s*:\\s*(\\w+)$`).exec(lhs);
+      if (renamed) {
+        result.get(prop).add(renamed[1]);
+      } else if (lhs === prop) {
+        result.get(prop).add(prop);
+      }
+    }
+  }
+  return result;
+}
+
 export function collectTsDestructuredMemberAliases(code, roots, property) {
   const receivers = collectTsDirectAliases(code, roots);
   const fields = [...receivers].map((name) => `${name}.${property}`);
   const aliases = collectTsDirectAliases(code, fields);
-  const escProp = escapeRegex(property);
-  const destructRe =
-    /\b(?:const|let|var)\s*\{([^}]+)\}(?:\s*:\s*[^=;\n]+)?\s*=\s*([^;\n]+)/g;
-  for (const [, bindingList, rhsRaw] of code.matchAll(destructRe)) {
-    const rhs = stripTsTypeAssertions(rhsRaw);
+  const declRe = /\b(?:const|let|var)\s*\{/g;
+  let dm;
+  while ((dm = declRe.exec(code)) !== null) {
+    const braceIdx = dm.index + dm[0].length - 1;
+    const braceBlock = readBalancedBraces(code, braceIdx);
+    if (!braceBlock) continue;
+    const afterBrace = code.slice(braceIdx + braceBlock.length);
+    const rhsMatch = /^(?:\s*:\s*[^=;\n]+)?\s*=\s*([^;\n]+)/.exec(afterBrace);
+    if (!rhsMatch) continue;
+    const rhs = stripTsTypeAssertions(rhsMatch[1]);
     if (!receivers.has(rhs)) continue;
-    for (const part of bindingList.split(",")) {
-      const trimmed = part.trim();
-      if (!trimmed || trimmed.includes("=")) continue;
-      const renamed = new RegExp(`^${escProp}\\s*:\\s*(\\w+)$`).exec(trimmed);
-      if (renamed) aliases.add(renamed[1]);
-      else if (trimmed === property) aliases.add(property);
+    const bound = parseTsObjectDestructuringBindings(braceBlock, [property]);
+    for (const localName of bound.get(property) ?? []) {
+      aliases.add(localName);
     }
   }
   return collectTsDirectAliases(code, [...aliases]);
+}
+
+function unquoteSimpleStringLiteral(raw) {
+  const s = raw.trim();
+  if (s.length < 2) return null;
+  const q = s[0];
+  if ((q === '"' || q === "'" || q === "`") && s[s.length - 1] === q) {
+    if (q === "`" && s.includes("${")) return null;
+    if (q === '"') {
+      try {
+        return JSON.parse(s);
+      } catch {
+        return s.slice(1, -1);
+      }
+    }
+    return s.slice(1, -1);
+  }
+  return null;
+}
+
+export function evalStringEqCond(cond, varMatcher, testValue) {
+  const s = unwrapOuterParens(cond);
+  if (!s) return null;
+  if (isAlwaysFalseExpr(s)) return false;
+  if (isAlwaysTrueExpr(s)) return true;
+
+  const orParts = splitTopLevelOp(s, "||");
+  if (orParts.length > 1) {
+    let allFalse = true;
+    for (const part of orParts) {
+      const v = evalStringEqCond(part, varMatcher, testValue);
+      if (v === true) return true;
+      if (v !== false) allFalse = false;
+    }
+    return allFalse ? false : null;
+  }
+
+  const andParts = splitTopLevelOp(s, "&&");
+  if (andParts.length > 1) {
+    let allTrue = true;
+    for (const part of andParts) {
+      const v = evalStringEqCond(part, varMatcher, testValue);
+      if (v === false) return false;
+      if (v !== true) allTrue = false;
+    }
+    return allTrue ? true : null;
+  }
+
+  if (s.startsWith("!") && !s.startsWith("!=")) {
+    const inner = evalStringEqCond(s.slice(1), varMatcher, testValue);
+    return inner === null ? null : !inner;
+  }
+
+  const cmp = /^(.+?)\s*(===|!==|==|!=)\s*(.+)$/.exec(s);
+  if (!cmp) return null;
+  const left = unwrapOuterParens(cmp[1]);
+  const op = cmp[2];
+  const right = unwrapOuterParens(cmp[3]);
+  const leftLit = unquoteSimpleStringLiteral(left);
+  const rightLit = unquoteSimpleStringLiteral(right);
+  const isEq = op === "==" || op === "===";
+  if (rightLit !== null && varMatcher(left)) {
+    return isEq ? testValue === rightLit : testValue !== rightLit;
+  }
+  if (leftLit !== null && varMatcher(right)) {
+    return isEq ? testValue === leftLit : testValue !== leftLit;
+  }
+  return null;
 }
 
 const GO_CALL_KEYWORDS = new Set([

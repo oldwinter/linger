@@ -71,7 +71,15 @@ func canHonorAutoReviewExplicitAllow(req Request, ws string, outcome AutoReviewO
       return false
     }
   }
+  const browserName = strings.TrimPrefix(toolLower, "mcp__browser__")
+  if browserName == "browser_evaluate" || browserName == "browser_run_code" ||
+    browserName == "browser_file_upload" || browserName == "browser_install" {
+    return false
+  }
+  if strings.HasPrefix(toolLower, "mcp__computer__") { return false }
   if canonical == "applypatch" {
+    if strings.Contains(patch, "*** Delete File:") { return false }
+    if !CodexPatchAllowed(patch, ws, ws) { return false }
     if ps, ok := extractFileWriteTargets(req.Input); ok {
       for _, p := range ps {
         if !autoReviewFileTargetAllowed(p, ws) { return false }
@@ -697,4 +705,55 @@ describe("Guard 53 real-source G53-2A/2B pre-switch & reassignment hardening (#1
       assert.equal(res.ok, true, res.violations.join("\n"));
     });
   });
+
+  // #1652 Guard 53 residual live-source regression proofs
+  const g53ResidualLive = [
+    [
+      "G53-R41: autoreview_lingerx.go applypatch drops target check",
+      GUARD53_FILES.autoReview,
+      (s) =>
+        mustReplace(
+          s,
+          "\t\tif !CodexPatchAllowed(patch, workspace, workspace) {\n\t\t\treturn false\n\t\t}",
+          "\t\t_ = workspace",
+        ),
+      "autoreview_lingerx.go",
+    ],
+    [
+      "G53-R41: autoreview_lingerx.go drops browser_evaluate block into return true",
+      GUARD53_FILES.autoReview,
+      (s) => mustReplace(s, 'browserName == "browser_evaluate" || ', ""),
+      "autoreview_lingerx.go",
+    ],
+    [
+      "G53-R41: agentconnectedapps/service.go weakens if hold with WritePolicyAlwaysAllow",
+      GUARD53_FILES.connAppSvc,
+      (s) =>
+        mustReplace(
+          s,
+          "\tif hold {\n\t\treturn s.prepareConfirmation(",
+          "\tif hold && writePolicy != externalsource.WritePolicyAlwaysAllow {\n\t\treturn s.prepareConfirmation(",
+        ),
+      "Connector autonomy",
+    ],
+  ];
+  for (const [label, rel, mutate, expectedSubstr] of g53ResidualLive) {
+    test(`rejects real-source bypass: ${label}`, () => {
+      const files = loadLiveGuard53Files();
+      files[rel] = mutate(files[rel]);
+      withTempRepo(files, (dir) => {
+        const res = checkGuard53(dir);
+        assert.equal(res.ok, false, `expected guard failure for ${label}`);
+        assert.equal(
+          res.violations.length,
+          1,
+          `expected 1 violation for ${label}, got: ${res.violations.join(" | ")}`,
+        );
+        assert.ok(
+          res.violations[0].includes(expectedSubstr),
+          `expected "${expectedSubstr}" in "${res.violations[0]}"`,
+        );
+      });
+    });
+  }
 });

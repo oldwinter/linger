@@ -246,6 +246,126 @@ func (d *Daemon) handleProviderPrepare(ctx Context, stream Stream, cmd Command) 
       },
       "desktop-deferred-upgrade:single-reload-without-double-navigation",
     ],
+    // #1652 Guard 55 8/8 structural bypass proofs (G55-1A..1C, G55-2A..2E)
+    [
+      "G55-1A #1621 narrows pressure check to critical only (skips warning)",
+      {
+        [G55_FILES.providerPrepare]: makeHardenedG55Fixture()[
+          G55_FILES.providerPrepare
+        ].replace(
+          'if pressure != "" && pressure != "normal"',
+          'if pressure == "critical"',
+        ),
+      },
+      "daemon-memory-pressure:prepare-provider-skips-under-host-pressure",
+    ],
+    [
+      "G55-1B #1621 always-false contradiction pressure == empty && pressure != normal",
+      {
+        [G55_FILES.providerPrepare]: makeHardenedG55Fixture()[
+          G55_FILES.providerPrepare
+        ].replace(
+          'if pressure != "" && pressure != "normal"',
+          'if pressure == "" && pressure != "normal"',
+        ),
+      },
+      "daemon-memory-pressure:prepare-provider-skips-under-host-pressure",
+    ],
+    [
+      "G55-1C #1621 memory_pressure.go discards Load() and always returns normal",
+      {
+        [G55_FILES.memoryPressure]: `package daemon
+func (d *Daemon) CurrentHostMemoryPressure() string {
+  _ = d.lastHostMemoryPressure.Load()
+  return "normal"
+}
+`,
+      },
+      "daemon-memory-pressure:prepare-provider-skips-under-host-pressure",
+    ],
+    [
+      "G55-2A #1622 deferBackendNavigation De Morgan inverted polarity returns false",
+      {
+        [G55_FILES.deferredWiring]: makeHardenedG55Fixture()[
+          G55_FILES.deferredWiring
+        ].replace(
+          'reason !== "resume_ready" && reason !== "resume_revived" && reason !== "port_moved"',
+          'reason !== "resume_ready" || reason !== "resume_revived" || reason !== "port_moved"',
+        ),
+      },
+      "desktop-deferred-upgrade:single-reload-without-double-navigation",
+    ],
+    [
+      "G55-2B #1622 deferBackendNavigation drops port_moved reason",
+      {
+        [G55_FILES.deferredWiring]: makeHardenedG55Fixture()[
+          G55_FILES.deferredWiring
+        ].replace(' && reason !== "port_moved"', ""),
+      },
+      "desktop-deferred-upgrade:single-reload-without-double-navigation",
+    ],
+    [
+      "G55-2C #1622 onSwitchCompleted calls both loadServer and reloadIgnoringCache",
+      {
+        [G55_FILES.deferredWiring]: makeHardenedG55Fixture()[
+          G55_FILES.deferredWiring
+        ].replace(
+          "await reloadForBackendUpgrade(windows, backendOrigin);",
+          'windows.loadServer("resume_revived"); windows.webContents()?.reloadIgnoringCache();',
+        ),
+      },
+      "desktop-deferred-upgrade:single-reload-without-double-navigation",
+    ],
+    [
+      "G55-2D #1622 Path B drops defer hook and calls contents.reload()",
+      {
+        [G55_FILES.deferredWiring]: (() => {
+          const base = makeHardenedG55Fixture()[G55_FILES.deferredWiring];
+          return base
+            .replace(
+              "windows.deferBackendNavigation = (origin: string, reason: string) => {",
+              "const _noop = (origin: string, reason: string) => {",
+            )
+            .replace(
+              "await reloadForBackendUpgrade(windows, backendOrigin);",
+              "windows.webContents()?.reload();",
+            );
+        })(),
+      },
+      "desktop-deferred-upgrade:single-reload-without-double-navigation",
+    ],
+    [
+      "G55-2E #1622 deferBackendNavigation assigned AFTER await applyDeferredSourceUpgrade",
+      {
+        [G55_FILES.deferredWiring]: `async function reloadForBackendUpgrade(windows: any, origin: string) {
+  const contents = windows.webContents();
+  if (sameOrigin(contents.getURL(), origin)) { contents.reloadIgnoringCache(); return; }
+  windows.loadServer("resume_revived");
+}
+export function createDesktopDeferredUpgradeCoordinator(options: any) {
+  const { windows } = options;
+  let backendOrigin: string | undefined;
+  return new DeferredBackgroundUpgradeCoordinator({
+    applyDeferredBackendUpgrade: async () => {
+      try {
+        await options.localServer.applyDeferredSourceUpgrade();
+        windows.deferBackendNavigation = (origin: string, reason: string) => {
+          if (reason !== "resume_ready" && reason !== "resume_revived" && reason !== "port_moved") return false;
+          backendOrigin = origin; return true;
+        };
+      } finally {
+        windows.deferBackendNavigation = undefined;
+      }
+    },
+    onSwitchCompleted: async ({ components }: { components: string[] }) => {
+      if (components.includes("backend") && backendOrigin) await reloadForBackendUpgrade(windows, backendOrigin);
+    },
+  });
+}
+`,
+      },
+      "desktop-deferred-upgrade:single-reload-without-double-navigation",
+    ],
   ];
 
   for (const [label, overrides, expectedGap] of spoofCases) {

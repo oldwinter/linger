@@ -922,6 +922,29 @@ test("B47-4: production Markdown wrappers and Side Chat consume the protected va
       `sanitizePromptMarkdownText(step.${field})`,
       `step.${field}`,
     ]),
+    // #1652 Guard 47 residual vectors: parameter destructuring, draft destructuring,
+    // and unsanitized requiredAccounts / successCriteria / fallbackHandling.
+    [
+      SKILL_GEN_REL,
+      "    .map((step, index) => {\n      const heading = sanitizePromptMarkdownText(step.title);\n      const detail = sanitizePromptMarkdownText(step.detail);",
+      "    .map(({ title: heading, detail, ...step }, index) => {",
+    ],
+    [
+      SKILL_GEN_REL,
+      "  const safeTitle = sanitizePromptMarkdownText(draft.title) || safeSlug;\n  const safeScenario =\n    sanitizePromptMarkdownText(draft.scenarioAndTriggers) ||\n    t(m.defaultScenarioGeneric);",
+      "  const { title, scenarioAndTriggers } = draft;\n  const safeTitle = title || safeSlug;\n  const safeScenario = scenarioAndTriggers || t(m.defaultScenarioGeneric);",
+    ],
+    [
+      SKILL_GEN_REL,
+      "const label = sanitizePromptMarkdownText(item.label);",
+      "const label = item.label;",
+    ],
+    [SKILL_GEN_REL, "sanitizePromptMarkdownText(line)", "line"],
+    [
+      SKILL_GEN_REL,
+      ".map((line) => `- ${sanitizePromptMarkdownText(line)}`)",
+      ".map((line) => `- ${line}`)",
+    ],
   ]) {
     const changed = files[file].replace(from, replacement);
     assert.notEqual(changed, files[file], "production fixture drift");
