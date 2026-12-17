@@ -229,8 +229,11 @@ func PreferIPv4(addrs []netip.Addr) []netip.Addr {
 	return netaddr.PreferIPv4(addrs)
 }
 
+// LookupNetIPFunc resolves a hostname to netip.Addr values.
+type LookupNetIPFunc = func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
 type dialDeps struct {
-	lookupNetIP   func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	lookup        LookupNetIPFunc
 	hasTUNFakeIP  func() bool
 	airgapEnabled func() bool
 	rawDial       func(ctx context.Context, network, address string) (net.Conn, error)
@@ -319,7 +322,7 @@ func dialContextWithDeps(
 	timeout time.Duration,
 	deps dialDeps,
 ) func(ctx context.Context, network, address string) (net.Conn, error) {
-	lookup := deps.lookupNetIP
+	lookup := deps.lookup
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupNetIP
 	}

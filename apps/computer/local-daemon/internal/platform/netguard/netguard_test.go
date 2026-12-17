@@ -250,7 +250,7 @@ func TestDialContextTUNFakeIPPolicy1756(t *testing.T) {
 	t.Run("allows DNS-resolved 198.18.0.0/15 for validated public hostname when active TUN and requirePrivate=false", func(t *testing.T) {
 		var dialed []string
 		dial := dialContextWithDeps(false, time.Second, dialDeps{
-			lookupNetIP: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			lookup: func(_ context.Context, _, host string) ([]netip.Addr, error) {
 				if host != "api.openai.com" {
 					t.Fatalf("unexpected lookup host %q", host)
 				}
@@ -277,7 +277,7 @@ func TestDialContextTUNFakeIPPolicy1756(t *testing.T) {
 
 	t.Run("rejects DNS-resolved 198.18.0.0/15 when no active TUN interface exists", func(t *testing.T) {
 		dial := dialContextWithDeps(false, time.Second, dialDeps{
-			lookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 				return []netip.Addr{fakeIP}, nil
 			},
 			hasTUNFakeIP:  func() bool { return false },
@@ -310,7 +310,7 @@ func TestDialContextTUNFakeIPPolicy1756(t *testing.T) {
 
 	t.Run("rejects 198.18.x.x when requirePrivate=true (plain HTTP private endpoint)", func(t *testing.T) {
 		dial := dialContextWithDeps(true, time.Second, dialDeps{
-			lookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 				return []netip.Addr{fakeIP}, nil
 			},
 			hasTUNFakeIP:  func() bool { return true },
@@ -327,7 +327,7 @@ func TestDialContextTUNFakeIPPolicy1756(t *testing.T) {
 
 	t.Run("rejects 198.18.x.x for local, internal, single-label, and metadata hostnames even with TUN active", func(t *testing.T) {
 		dial := dialContextWithDeps(false, time.Second, dialDeps{
-			lookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 				return []netip.Addr{fakeIP}, nil
 			},
 			hasTUNFakeIP:  func() bool { return true },
@@ -350,7 +350,7 @@ func TestDialContextTUNFakeIPPolicy1756(t *testing.T) {
 	t.Run("rejects IMDS, link-local, multicast, and unspecified IPs even when TUN is active", func(t *testing.T) {
 		for _, badIP := range []string{"169.254.169.254", "100.100.100.200", "fd00:ec2::254", "fe80::1", "224.0.0.1", "0.0.0.0"} {
 			dial := dialContextWithDeps(false, time.Second, dialDeps{
-				lookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 					return []netip.Addr{netip.MustParseAddr(badIP)}, nil
 				},
 				hasTUNFakeIP:  func() bool { return true },
@@ -372,7 +372,7 @@ func TestDialContextTUNFakeIPPolicy1756(t *testing.T) {
 			_, _ = airgap.SetEnabled(false, "test-netguard-1756", false)
 		})
 		dial := dialContextWithDeps(false, time.Second, dialDeps{
-			lookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 				t.Fatal("must fail closed before DNS lookup when Air-Gap is ON")
 				return []netip.Addr{fakeIP}, nil
 			},

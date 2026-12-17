@@ -867,7 +867,7 @@ func TestPublicHubDialTUNFakeIPPolicy1756(t *testing.T) {
 		for _, host := range []string{"huggingface.co", "modelscope.cn"} {
 			var dialed []string
 			dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
-				lookupNetIP: func(_ context.Context, _, gotHost string) ([]netip.Addr, error) {
+				lookup: func(_ context.Context, _, gotHost string) ([]netip.Addr, error) {
 					if gotHost != host {
 						t.Fatalf("lookup host = %q, want %q", gotHost, host)
 					}
@@ -896,7 +896,7 @@ func TestPublicHubDialTUNFakeIPPolicy1756(t *testing.T) {
 
 	t.Run("rejects DNS-resolved 198.18.0.0/15 when no active TUN interface exists", func(t *testing.T) {
 		dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
-			lookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 				return []netip.Addr{fakeIP}, nil
 			},
 			hasTUNFakeIP:  func() bool { return false },
@@ -913,7 +913,7 @@ func TestPublicHubDialTUNFakeIPPolicy1756(t *testing.T) {
 
 	t.Run("rejects literal 198.18.x.x, alternative IPv4, internal hosts, and metadata hosts even when TUN is active", func(t *testing.T) {
 		dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
-			lookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 				return []netip.Addr{fakeIP}, nil
 			},
 			hasTUNFakeIP:  func() bool { return true },
@@ -942,7 +942,7 @@ func TestPublicHubDialTUNFakeIPPolicy1756(t *testing.T) {
 			"fe80::1", "224.0.0.1", "0.0.0.0", "100.64.0.1",
 		} {
 			dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
-				lookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 					return []netip.Addr{netip.MustParseAddr(badIP)}, nil
 				},
 				hasTUNFakeIP:  func() bool { return true },
@@ -960,7 +960,7 @@ func TestPublicHubDialTUNFakeIPPolicy1756(t *testing.T) {
 
 	t.Run("rejects TUN Fake-IP when Air-Gap mode is ON", func(t *testing.T) {
 		dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
-			lookupNetIP: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
 				t.Fatal("must fail closed before DNS lookup when Air-Gap is ON")
 				return []netip.Addr{fakeIP}, nil
 			},
