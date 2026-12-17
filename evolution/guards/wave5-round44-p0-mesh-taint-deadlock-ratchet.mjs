@@ -21,11 +21,15 @@ import {
 import { readTsFunctionBlock as extractTsFnG60 } from "./wave2-desktop-companion-idor-ratchet.mjs";
 import {
   REPO_ROOT_DEFAULT,
+  escapeRegex,
   loadGuardBaseline,
   loadSourceFiles,
   stripDeadFalseBranches,
 } from "./wave4-static-analysis-helpers.mjs";
-import { hasLiveTsIf } from "./wave5-round40-security-lock-ratchet.mjs";
+import {
+  hasLiveTsIf,
+  hasTopLevelDisjunct,
+} from "./wave5-round40-security-lock-ratchet.mjs";
 
 const GUARD_ID = "round44-p0-mesh-taint-deadlock-ratchet";
 const BASELINE_KEY = "round44_p0_mesh_taint_deadlock_legacy_gaps";
@@ -57,7 +61,7 @@ const VIOLATION_MESSAGES = {
   "static-host:strip-x-linger-headers":
     "apps/web/static-host.mjs createServiceProxy must strip inbound x-linger-* headers before proxying upstream so browsers/Mesh cannot spoof PHONE_ONLY companion headers (#1727).",
   "mesh-gateway:block-local-and-strip-x-linger":
-    "apps/desktop/src/main/mesh/gateway.ts must block /v0/local/* paths in #handleRequest and strip inbound x-linger-* headers in #buildUpstreamHeaders (#1727).",
+    "apps/desktop/src/main/mesh/gateway.ts must block /v0/local/* paths in both #handleRequest and #handleUpgrade and strip inbound x-linger-* headers in #buildUpstreamHeaders (#1727).",
   "agentauth:proactive-external-non-owner-denied":
     "apps/teamhub/internal/agentauth/action_policy.go must set ExternalNonOwnerAllowed: false (never true) on record_shadow_divergence, act_under_mandate, and list_proactive_subscriptions (#1728).",
   "voice-runtime:capture-recorder-drain-ffmpeg-stderr":
@@ -101,12 +105,30 @@ function collectCalledLocalHelperBodies(liveCode, fullStrippedSrc) {
 
 function hasHeaderStripForXLinger(liveCode, fullStrippedSrc) {
   const scope = `${liveCode}\n${collectCalledLocalHelperBodies(liveCode, fullStrippedSrc)}`;
-  const stripsByPrefix =
-    /\.startsWith\s*\(\s*["']x-linger-["']\s*\)/.test(scope) ||
-    /\/(?:\^)?x-linger-\/i?u?\.test\s*\(/.test(scope) ||
-    (/(?:["']x-linger-["'])/.test(fullStrippedSrc) &&
-      /\bSTRIPPED_[A-Z_]*PREFIXES\b/.test(scope) &&
-      /\.startsWith\s*\(/.test(scope));
+  const copiesSpreadHeaders = /\{\s*\.\.\.\s*(?:request|req)\.headers\b/.test(
+    liveCode,
+  );
+  const condTargetsXLinger = (c) => {
+    const matchesPrefix =
+      /\.startsWith\s*\(\s*["']x-linger-["']\s*\)/.test(c) ||
+      /\/(?:\^)?x-linger-\/i?u?\.test\s*\(/.test(c) ||
+      (/(?:["']x-linger-["'])/.test(fullStrippedSrc) &&
+        /\bSTRIPPED_[A-Z_]*PREFIXES\b/.test(c) &&
+        /\.startsWith\s*\(/.test(c));
+    if (!matchesPrefix) return false;
+    if (/\bclientLingerHeaders\.has\s*\(/.test(c)) {
+      return /!\s*clientLingerHeaders\.has\s*\(/.test(c);
+    }
+    return true;
+  };
+  const bodyDeletesHeader = (b) =>
+    /\bdelete\s+[A-Za-z_$][\w$]*\s*\[\s*[A-Za-z_$][\w$]*\s*\]/.test(b);
+  const bodySkipsCopy = (b) => !copiesSpreadHeaders && /\bcontinue\b/.test(b);
+  const stripsByPrefix = hasLiveTsIf(
+    scope,
+    condTargetsXLinger,
+    (b) => bodyDeletesHeader(b) || bodySkipsCopy(b),
+  );
   const stripsExplicitCompanion =
     /\bdelete\s+[A-Za-z_$][\w$]*\s*\[\s*["']x-linger-companion-device-id["']\s*\]/.test(
       scope,
@@ -117,55 +139,111 @@ function hasHeaderStripForXLinger(liveCode, fullStrippedSrc) {
   return stripsByPrefix || stripsExplicitCompanion;
 }
 
+function isTopLevelStatementCall(fnBody, callRe) {
+  const m = callRe.exec(fnBody);
+  if (!m) return false;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < m.index; i += 1) {
+    const ch = fnBody[i];
+    if (quote) {
+      if (quote !== "`" && ch === "\\") i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    else if (ch === "}" && depth > 0) depth -= 1;
+  }
+  if (depth !== 1) return false;
+  const lineStart = fnBody.lastIndexOf("\n", m.index) + 1;
+  const prefixOnLine = fnBody.slice(lineStart, m.index).trim();
+  return !/\bif\s*\(/.test(prefixOnLine);
+}
+
 function inspectStaticHostAndMeshGaps(loaded, gaps) {
-  // 1a & 1b. #1727 static-host.mjs XFF overwrite & x-linger-* stripping
+  // 1a & 1b. #1727 static-host.mjs XFF append (not overwrite) & x-linger-* stripping
   const shSrc = stripDeadFalseBranches(stripCStyleComments(loaded.staticHost));
   const proxyFn = liveTsFn(loaded.staticHost, "createServiceProxy");
+  const xffChainVar =
+    /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*[^;\n]*\brequest\.headers\s*\[\s*["']x-forwarded-for["']\s*\]/.exec(
+      proxyFn,
+    )?.[1];
+  const xffAssignedExpr =
+    /(?:["']x-forwarded-for["']\s*:\s*|headers\s*\[\s*["']x-forwarded-for["']\s*\]\s*=\s*)([^\n;,}]+)/.exec(
+      proxyFn,
+    )?.[1] ?? "";
+  const xffExprUsesPrior =
+    /request\.headers\s*\[\s*["']x-forwarded-for["']\s*\]/.test(
+      xffAssignedExpr,
+    ) ||
+    (Boolean(xffChainVar) &&
+      new RegExp(`\\b${escapeRegex(xffChainVar)}\\b`).test(xffAssignedExpr)) ||
+    /\b(?:appendForwardedFor|mergeForwardedFor|buildForwardedFor|buildProxyHeaders|sanitizeProxyHeaders)\s*\(/.test(
+      proxyFn,
+    );
   const unconditionalXffOverwrite =
     /["']x-forwarded-for["']\s*:\s*request\.socket(?:\?)?\.remoteAddress\s*(?:\?\?\s*["']["'])?\s*[,}]/.test(
       proxyFn,
     );
-  const readsIncomingXff =
-    /request\.headers\s*\[\s*["']x-forwarded-for["']\s*\]/.test(proxyFn) ||
-    /\b(?:appendForwardedFor|mergeForwardedFor|buildForwardedFor|buildProxyHeaders|sanitizeProxyHeaders)\s*\(/.test(
-      proxyFn,
-    );
-  if (!proxyFn || unconditionalXffOverwrite || !readsIncomingXff) {
+  if (!proxyFn || unconditionalXffOverwrite || !xffExprUsesPrior) {
     gaps.add("static-host:xff-append-not-overwrite");
   }
   if (!proxyFn || !hasHeaderStripForXLinger(proxyFn, shSrc)) {
     gaps.add("static-host:strip-x-linger-headers");
   }
 
-  // 1c. #1727 mesh/gateway.ts /v0/local/* blocking & x-linger-* stripping
+  // 1c. #1727 mesh/gateway.ts /v0/local/* blocking (#handleRequest AND #handleUpgrade) & x-linger-* stripping
   const meshSrc = stripDeadFalseBranches(
     stripCStyleComments(loaded.meshGateway),
   );
   const handleReqFn = liveTsMethod(loaded.meshGateway, "#handleRequest");
+  const handleUpgradeFn = liveTsMethod(loaded.meshGateway, "#handleUpgrade");
   const buildHdrsFn = liveTsMethod(loaded.meshGateway, "#buildUpstreamHeaders");
-  const meshHelpers = collectCalledLocalHelperBodies(handleReqFn, meshSrc);
-  const blocksLocalPath = hasLiveTsIf(
+  const localOnlyHelperFn = liveTsFn(loaded.meshGateway, "isLocalOnlyPath");
+  const localOnlyHelperValid =
+    Boolean(localOnlyHelperFn) &&
+    /\breturn\s+\/\^?\\\/v0\\\/local(?:\\\/|[^/\n])*\/[a-z]*\.test\s*\(/.test(
+      localOnlyHelperFn,
+    );
+  const isLocalPathCond = (c) =>
+    hasTopLevelDisjunct(
+      c,
+      (d) =>
+        !/&&/.test(d) &&
+        (/["']\/v0\/local(?:\/)?["']|\/(?:\^)?\\\/v0\\\/local/.test(d) ||
+          (localOnlyHelperValid && /^isLocalOnlyPath\s*\(/.test(d))),
+    );
+  const blocksLocalHttp = hasLiveTsIf(
     handleReqFn,
-    (c) =>
-      /["']\/v0\/local(?:\/)?["']|\/(?:\^)?\\\/v0\\\/local/.test(c) ||
-      (/\bisLocalOnlyPath\s*\(/.test(c) &&
-        /["']\/v0\/local(?:\/)?["']|\/(?:\^)?\\\/v0\\\/local/.test(
-          meshHelpers,
-        )),
+    isLocalPathCond,
     (b) =>
       /\b(?:sendJson|writeHead|statusCode)\b/.test(b) &&
       /\b(?:403|404)\b/.test(b) &&
       /\breturn\b/.test(b),
   );
+  const blocksLocalUpgrade =
+    !handleUpgradeFn ||
+    hasLiveTsIf(
+      handleUpgradeFn,
+      isLocalPathCond,
+      (b) =>
+        /\bsocket\.(?:end|destroy)\s*\(/.test(b) &&
+        (/\b(?:403|404)\b/.test(b) || /\bsocket\.destroy\s*\(/.test(b)) &&
+        /\breturn\b/.test(b),
+    );
   const stripsMeshXLinger =
     Boolean(buildHdrsFn) && hasHeaderStripForXLinger(buildHdrsFn, meshSrc);
-  if (!blocksLocalPath || !stripsMeshXLinger) {
+  if (!blocksLocalHttp || !blocksLocalUpgrade || !stripsMeshXLinger) {
     gaps.add("mesh-gateway:block-local-and-strip-x-linger");
   }
 }
 
 function inspectActionPolicyProactiveTaintGaps(loaded, gaps) {
-  // 2. #1728 action_policy.go proactive ExternalNonOwnerAllowed
+  // 2. #1728 action_policy.go proactive ExternalNonOwnerAllowed must be literal false (or omitted)
   const policySrc = stripGoSourceComments(loaded.actionPolicy);
   const proactiveActions = [
     "record_shadow_divergence",
@@ -181,7 +259,10 @@ function inspectActionPolicyProactiveTaintGaps(loaded, gaps) {
     }
     const openBrace = m.index + m[0].length - 1;
     const entryBlock = readBalancedBraces(policySrc, openBrace) ?? "";
-    if (/\bExternalNonOwnerAllowed\s*:\s*true\b/.test(entryBlock)) {
+    const extMatch = /\bExternalNonOwnerAllowed\s*:\s*([^,\n}]+)/.exec(
+      entryBlock,
+    );
+    if (extMatch && !/^\s*false\s*$/.test(extMatch[1])) {
       gaps.add("agentauth:proactive-external-non-owner-denied");
       return;
     }
@@ -189,7 +270,7 @@ function inspectActionPolicyProactiveTaintGaps(loaded, gaps) {
 }
 
 function inspectCaptureRecorderAndPointChatAndGraphGaps(loaded, gaps) {
-  // 3. #1730 capture-recorder.ts ffmpeg stderr deadlock
+  // 3. #1730 capture-recorder.ts ffmpeg stderr deadlock (must drain unconditionally at top-level of start())
   const startFn = liveTsMethod(loaded.captureRecorder, "start");
   const stdioMatch = /\bstdio\s*:\s*\[\s*([^\]]+)\s*\]/.exec(startFn);
   const stdioParts = stdioMatch
@@ -198,9 +279,10 @@ function inspectCaptureRecorderAndPointChatAndGraphGaps(loaded, gaps) {
   const stderrIgnored =
     stdioParts.length >= 3 && /^["']ignore["']$/.test(stdioParts[2]);
   const stderrDrained =
-    /\bffmpeg\.stderr(?:\?)?\.(?:on\s*\(\s*["']data["']|addListener\s*\(\s*["']data["']|resume\s*\(\s*\)|pipe\s*\()/.test(
+    isTopLevelStatementCall(
       startFn,
-    ) || /\bdrain(?:Ffmpeg)?Stderr\s*\(/.test(startFn);
+      /\bffmpeg\.stderr(?:\?)?\.(?:on\s*\(\s*["']data["']|addListener\s*\(\s*["']data["']|resume\s*\(\s*\)|pipe\s*\()/,
+    ) || isTopLevelStatementCall(startFn, /\bdrain(?:Ffmpeg)?Stderr\s*\(/);
   if (!startFn || (!stderrIgnored && !stderrDrained)) {
     gaps.add("voice-runtime:capture-recorder-drain-ffmpeg-stderr");
   }
@@ -214,16 +296,29 @@ function inspectCaptureRecorderAndPointChatAndGraphGaps(loaded, gaps) {
     /\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*sanitizeExternalHttpUrl\s*\(/.exec(
       openUrlFn,
     )?.[1];
-  const usesSanitizedUrl =
+  const openerCalls = [
+    ...openUrlFn.matchAll(
+      /\b(?:shell\.openExternal|openWithXdg|openSafeExternalUrl|openExternalUrl)\s*\(\s*([^,)\s]+)/g,
+    ),
+  ];
+  const allOpenersUseSanitized =
+    Boolean(sanitizedVar) &&
+    openerCalls.length > 0 &&
+    openerCalls.every((m) => m[1] === sanitizedVar);
+  const rejectsMissingSanitized =
     Boolean(sanitizedVar) &&
     hasLiveTsIf(
       openUrlFn,
-      (c) => new RegExp(`!\\s*${sanitizedVar}\\b`).test(c),
+      (c) =>
+        hasTopLevelDisjunct(
+          c,
+          (d) =>
+            !/&&/.test(d) &&
+            new RegExp(`^!\\s*${escapeRegex(sanitizedVar)}$`).test(d),
+        ),
       (b) => /\breturn\s+false\b/.test(b),
-    ) &&
-    new RegExp(
-      `\\b(?:shell\\.openExternal|openWithXdg|openSafeExternalUrl|openExternalUrl)\\s*\\(\\s*${sanitizedVar}\\b`,
-    ).test(openUrlFn);
+    );
+  const usesSanitizedUrl = rejectsMissingSanitized && allOpenersUseSanitized;
   const delegatesSafeOpener =
     /\breturn\s+(?:await\s+)?(?:openSafeExternalUrl|openExternalHttpUrl)\s*\(/.test(
       openUrlFn,
@@ -232,7 +327,7 @@ function inspectCaptureRecorderAndPointChatAndGraphGaps(loaded, gaps) {
     gaps.add("point-chat:external-url-sanitize");
   }
 
-  // 5. #1734 memory/graph/visualize.ts unpinned external CDN <script>
+  // 5. #1734 memory/graph/visualize.ts unpinned external/protocol-relative/dynamic CDN <script>
   const vizFn = liveTsFn(loaded.wikiGraphVisualize, "renderGraphVisualization");
   if (!vizFn) {
     gaps.add("wiki-graph:no-unpinned-external-cdn");
@@ -240,15 +335,16 @@ function inspectCaptureRecorderAndPointChatAndGraphGaps(loaded, gaps) {
   }
   const externalScriptTags = [
     ...vizFn.matchAll(
-      /<script\b[^>]*\bsrc\s*=\s*["']https?:\/\/[^"']+["'][^>]*>/gi,
+      /<script\b[^>]*\bsrc\s*=\s*["']?(?:https?:\/\/|\/\/|\$\{)[^>]*>/gi,
     ),
   ];
   for (const match of externalScriptTags) {
     const tag = match[0];
+    const hasDynamicSrc = /\bsrc\s*=\s*["']?[^"'>]*\$\{/.test(tag);
     const hasSri =
       /\bintegrity\s*=\s*["']sha(?:256|384|512)-[A-Za-z0-9+/=]+["']/i.test(tag);
     const hasCrossorigin = /\bcrossorigin(?:\s*=\s*["'][^"']*["'])?/i.test(tag);
-    if (!hasSri || !hasCrossorigin) {
+    if (hasDynamicSrc || !hasSri || !hasCrossorigin) {
       gaps.add("wiki-graph:no-unpinned-external-cdn");
       break;
     }
