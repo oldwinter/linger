@@ -53,12 +53,33 @@ describe("surprise me", () => {
     },
   ];
 
-  it("lands on a room and leaves threads, archived rooms, and left rooms out", () => {
+  it("lands on a room and leaves threads, archived rooms, archived/inactive direct peers, and left rooms out (#1771)", () => {
     const withInactive = [
       ...rooms,
       {
         ...room("archived", "Archived room"),
         archived_at: "2026-11-02T00:00:00Z",
+      },
+      {
+        ...room("archived-helper", "Archived Helper DM", "direct"),
+        direct_peer: {
+          display_name: "Archived Helper",
+          id: "actor-archived-helper",
+          kind: "agent" as const,
+          tenant_id: "tenant-northstar",
+        },
+        direct_peer_active: true,
+        direct_peer_archived: true,
+      },
+      {
+        ...room("inactive-helper", "Inactive Helper DM", "direct"),
+        direct_peer: {
+          display_name: "Inactive Helper",
+          id: "actor-inactive-helper",
+          kind: "agent" as const,
+          tenant_id: "tenant-northstar",
+        },
+        direct_peer_active: false,
       },
       { ...room("left", "Left room"), participation: "left" as const },
     ];
@@ -71,6 +92,10 @@ describe("surprise me", () => {
     expect(
       chooseSurprise([room("only", "Only thread", "thread")], () => 0),
     ).toBeUndefined();
+    expect(baseSurprisePool(withInactive).map((item) => item.id)).toEqual([
+      "codex",
+      "zeta",
+    ]);
   });
 
   it("filters modes, excludes snoozed/skipped/channels, avoids back-to-back repeats, and hides target from riffle frames", () => {

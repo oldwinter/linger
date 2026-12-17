@@ -396,6 +396,44 @@ export function formatCountryName(countryCode: string, locale = "en"): string {
   }
 }
 
+/**
+ * Formats a station's primary place label for display in `locale`.
+ * Missing-city catalog entries often fall back to the ISO country code or the
+ * English country name (e.g. "JP", "Japan", "Chile", "United Kingdom",
+ * "The Netherlands"); resolve those to the localized country name so headings
+ * never mix English and localized country labels.
+ */
+export function formatWorldRadioCityLabel(
+  station: Pick<WorldRadioStation, "city" | "countryCode">,
+  locale = "en",
+): string {
+  const rawCity = typeof station.city === "string" ? station.city.trim() : "";
+  const code =
+    typeof station.countryCode === "string"
+      ? station.countryCode.trim().toUpperCase()
+      : "";
+  const localizedCountry = code ? formatCountryName(code, locale) : "";
+  if (!rawCity) {
+    return localizedCountry || code;
+  }
+  if (!code) {
+    return rawCity;
+  }
+  const normalizedCity = rawCity.toLowerCase();
+  const normalizedWithoutThe = normalizedCity.replace(/^the\s+/u, "");
+  const englishCountry = formatCountryName(code, "en").trim().toLowerCase();
+  const localizedLower = localizedCountry.trim().toLowerCase();
+  if (
+    normalizedCity === code.toLowerCase() ||
+    normalizedCity === englishCountry ||
+    normalizedWithoutThe === englishCountry ||
+    normalizedCity === localizedLower
+  ) {
+    return localizedCountry;
+  }
+  return rawCity;
+}
+
 export function formatLanguageName(langCode: string, locale = "en"): string {
   const code = langCode.trim().toLowerCase();
   if (!/^[a-z]{2,3}$/u.test(code)) return code.toUpperCase();

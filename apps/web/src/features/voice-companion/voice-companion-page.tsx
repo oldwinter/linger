@@ -804,20 +804,22 @@ function VoiceCompanionPageContent({
       : []),
   ];
 
-  const isLoadingInitial = showMeetingCoach
-    ? briefingQuery.isLoading && coachQuery.isLoading
-    : briefingQuery.isLoading;
-  const allErrored = showMeetingCoach
-    ? briefingQuery.isError && coachQuery.isError
-    : briefingQuery.isError;
-  const primaryErrorObj = showMeetingCoach
-    ? (briefingQuery.error ?? coachQuery.error)
-    : briefingQuery.error;
-  const primaryLoadError = formatVoiceCompanionError(primaryErrorObj, t);
+  const isLoadingInitial = briefingQuery.isLoading;
+  const briefingErrored = briefingQuery.isError;
+  const primaryLoadError = formatVoiceCompanionError(briefingQuery.error, t);
   const tabRequiresVoiceCompanion =
     effectiveTab === "briefing" || effectiveTab === "studio";
   const isOptionalVoicePackUnavailable =
-    allErrored && isVoicePackUnavailableError(primaryErrorObj);
+    briefingErrored && isVoicePackUnavailableError(briefingQuery.error);
+
+  const coachErrored = showMeetingCoach && coachQuery.isError;
+  const coachErrorObj = coachQuery.error ?? briefingQuery.error;
+  const coachLoadError = formatVoiceCompanionError(coachErrorObj, t);
+  const isCoachOptionalVoicePackUnavailable =
+    (coachErrored && isVoicePackUnavailableError(coachQuery.error)) ||
+    (showMeetingCoach && !coachQuery.data && isOptionalVoicePackUnavailable);
+  const isCoachUnavailable =
+    coachErrored || (showMeetingCoach && !coachQuery.data && briefingErrored);
 
   const morningRoutineState: BriefingRoutineState | undefined = anotherMeRoomId
     ? {
@@ -947,7 +949,7 @@ function VoiceCompanionPageContent({
           >
             {t(m.tabMeetingCoach)}
           </Button>
-          {allErrored && tabRequiresVoiceCompanion ? (
+          {briefingErrored && tabRequiresVoiceCompanion ? (
             isOptionalVoicePackUnavailable ? (
               <span data-testid="voice-pack-optional-badge">
                 <StatusPill tone="neutral">
@@ -1008,120 +1010,6 @@ function VoiceCompanionPageContent({
             <Skeleton className="h-80 w-full rounded-xl" />
           ) : null}
         </div>
-      ) : allErrored ? (
-        <div className="flex min-w-0 flex-col gap-4">
-          <SegmentedTabs
-            items={workspaceTabs}
-            label={t(m.pageTitle)}
-            layout="responsive"
-            onChange={onSelectTab}
-            value={effectiveTab}
-          />
-          {effectiveTab === "bot-fm" ? (
-            <BotFmControls />
-          ) : effectiveTab === "world-radio" ? (
-            <Suspense
-              fallback={<Skeleton className="h-[620px] w-full rounded-2xl" />}
-            >
-              <LazyWorldRadioStage embedded tenantId={tenantId} />
-            </Suspense>
-          ) : isOptionalVoicePackUnavailable ? (
-            <section
-              className="flex flex-col gap-3 rounded-xl border border-app-border bg-card p-5"
-              data-testid="voice-pack-guidance-card"
-              role="status"
-            >
-              <div className="space-y-1">
-                <h2 className="text-sm font-semibold text-app-ink">
-                  {t(m.voicePackGuidanceTitle)}
-                </h2>
-                <p className="text-xs leading-relaxed text-app-muted">
-                  {t(m.voicePackGuidanceBody)}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {tenantId && inRouter ? (
-                  <>
-                    <Link
-                      className={buttonClassName({
-                        size: "compact",
-                        tone: "primary",
-                      })}
-                      data-testid="voice-pack-open-voice-settings"
-                      to={`/t/${encodeURIComponent(tenantId)}/settings/voice`}
-                    >
-                      {t(m.openVoiceSettingsLink)}
-                    </Link>
-                    <Link
-                      className={buttonClassName({
-                        size: "compact",
-                        tone: "secondary",
-                      })}
-                      data-testid="voice-pack-open-core-modules"
-                      to={`/t/${encodeURIComponent(tenantId)}/settings/modules`}
-                    >
-                      {t(m.openCoreModulesLink)}
-                    </Link>
-                  </>
-                ) : null}
-                <Button
-                  data-testid="voice-pack-switch-bot-fm"
-                  onClick={() => onSelectTab("bot-fm")}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  <Icon icon={AudioWave01Icon} size={13} />
-                  {t(m.switchToBotFmAction)}
-                </Button>
-                {worldRadioEnabled ? (
-                  <Button
-                    data-testid="voice-pack-switch-world-radio"
-                    onClick={() => onSelectTab("world-radio")}
-                    size="compact"
-                    tone="secondary"
-                    type="button"
-                  >
-                    <Icon icon={Globe02Icon} size={13} />
-                    {t(m.switchToWorldRadioAction)}
-                  </Button>
-                ) : null}
-                <Button
-                  data-voice-risk="confirm"
-                  onClick={() => {
-                    void briefingQuery.refetch();
-                    if (showMeetingCoach) {
-                      void coachQuery.refetch();
-                    }
-                  }}
-                  size="compact"
-                  tone="ghost"
-                  type="button"
-                >
-                  {t(m.retryButton)}
-                </Button>
-              </div>
-            </section>
-          ) : (
-            <div className="flex flex-col items-start gap-3">
-              <FormFeedback tone="danger">
-                {primaryLoadError || t(m.errorLoadingState)}
-              </FormFeedback>
-              <Button
-                data-voice-risk="confirm"
-                onClick={() => {
-                  void briefingQuery.refetch();
-                  if (showMeetingCoach) {
-                    void coachQuery.refetch();
-                  }
-                }}
-                tone="secondary"
-              >
-                {t(m.retryButton)}
-              </Button>
-            </div>
-          )}
-        </div>
       ) : (
         <div
           className={
@@ -1140,7 +1028,114 @@ function VoiceCompanionPageContent({
               value={effectiveTab}
             />
 
-            {effectiveTab === "briefing" ? (
+            {effectiveTab === "bot-fm" ? (
+              <BotFmControls />
+            ) : effectiveTab === "world-radio" ? (
+              <Suspense
+                fallback={<Skeleton className="h-[620px] w-full rounded-2xl" />}
+              >
+                <LazyWorldRadioStage embedded tenantId={tenantId} />
+              </Suspense>
+            ) : briefingErrored ? (
+              isOptionalVoicePackUnavailable ? (
+                <section
+                  className="flex flex-col gap-3 rounded-xl border border-app-border bg-card p-5"
+                  data-testid="voice-pack-guidance-card"
+                  role="status"
+                >
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-semibold text-app-ink">
+                      {t(m.voicePackGuidanceTitle)}
+                    </h2>
+                    <p className="text-xs leading-relaxed text-app-muted">
+                      {t(m.voicePackGuidanceBody)}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {tenantId && inRouter ? (
+                      <>
+                        <Link
+                          className={buttonClassName({
+                            size: "compact",
+                            tone: "primary",
+                          })}
+                          data-testid="voice-pack-open-voice-settings"
+                          to={`/t/${encodeURIComponent(tenantId)}/settings/voice`}
+                        >
+                          {t(m.openVoiceSettingsLink)}
+                        </Link>
+                        <Link
+                          className={buttonClassName({
+                            size: "compact",
+                            tone: "secondary",
+                          })}
+                          data-testid="voice-pack-open-core-modules"
+                          to={`/t/${encodeURIComponent(tenantId)}/settings/modules`}
+                        >
+                          {t(m.openCoreModulesLink)}
+                        </Link>
+                      </>
+                    ) : null}
+                    <Button
+                      data-testid="voice-pack-switch-bot-fm"
+                      onClick={() => onSelectTab("bot-fm")}
+                      size="compact"
+                      tone="secondary"
+                      type="button"
+                    >
+                      <Icon icon={AudioWave01Icon} size={13} />
+                      {t(m.switchToBotFmAction)}
+                    </Button>
+                    {worldRadioEnabled ? (
+                      <Button
+                        data-testid="voice-pack-switch-world-radio"
+                        onClick={() => onSelectTab("world-radio")}
+                        size="compact"
+                        tone="secondary"
+                        type="button"
+                      >
+                        <Icon icon={Globe02Icon} size={13} />
+                        {t(m.switchToWorldRadioAction)}
+                      </Button>
+                    ) : null}
+                    <Button
+                      data-voice-risk="confirm"
+                      onClick={() => {
+                        void briefingQuery.refetch();
+                        void voiceRegistryQuery.refetch();
+                        if (showMeetingCoach) {
+                          void coachQuery.refetch();
+                        }
+                      }}
+                      size="compact"
+                      tone="ghost"
+                      type="button"
+                    >
+                      {t(m.retryButton)}
+                    </Button>
+                  </div>
+                </section>
+              ) : (
+                <div className="flex flex-col items-start gap-3">
+                  <FormFeedback tone="danger">
+                    {primaryLoadError || t(m.errorLoadingState)}
+                  </FormFeedback>
+                  <Button
+                    data-voice-risk="confirm"
+                    onClick={() => {
+                      void briefingQuery.refetch();
+                      void voiceRegistryQuery.refetch();
+                      if (showMeetingCoach) {
+                        void coachQuery.refetch();
+                      }
+                    }}
+                    tone="secondary"
+                  >
+                    {t(m.retryButton)}
+                  </Button>
+                </div>
+              )
+            ) : effectiveTab === "briefing" ? (
               <CommutePodcastPlayer
                 bargeInReceipt={bargeInReceipt}
                 chapterAudioUrl={chapterAudioUrl}
@@ -1171,64 +1166,173 @@ function VoiceCompanionPageContent({
                 session={briefingQuery.data?.briefing ?? null}
                 tenantId={tenantId}
               />
-            ) : effectiveTab === "studio" ? (
-              voiceRegistryQuery.isLoading ? (
-                <Skeleton className="h-72 w-full rounded-xl" />
-              ) : (
-                <VoiceCloneStudio
-                  assignments={
-                    voiceRegistryQuery.data?.assignments ??
-                    EMPTY_VOICE_REGISTRY.assignments
-                  }
-                  errorMessage={
-                    formatVoiceCompanionError(registerVoice.error, t) ??
-                    formatVoiceCompanionError(assignVoiceRole.error, t) ??
-                    formatVoiceCompanionError(deleteVoice.error, t) ??
-                    formatVoiceCompanionError(voiceRegistryQuery.error, t)
-                  }
-                  isAssigning={assignVoiceRole.isPending}
-                  isDeleting={deleteVoice.isPending}
-                  isRegistering={registerVoice.isPending}
-                  onAssignRole={handleAssignVoiceRole}
-                  onDeleteVoice={handleDeleteVoice}
-                  onRegisterVoice={handleRegisterVoice}
-                  profiles={
-                    Array.isArray(voiceRegistryQuery.data?.profiles)
-                      ? voiceRegistryQuery.data.profiles
-                      : EMPTY_VOICE_REGISTRY.profiles
-                  }
-                />
-              )
-            ) : effectiveTab === "world-radio" ? (
-              <Suspense
-                fallback={<Skeleton className="h-[620px] w-full rounded-2xl" />}
-              >
-                <LazyWorldRadioStage embedded tenantId={tenantId} />
-              </Suspense>
+            ) : voiceRegistryQuery.isLoading ? (
+              <Skeleton className="h-72 w-full rounded-xl" />
             ) : (
-              <BotFmControls />
+              <VoiceCloneStudio
+                assignments={
+                  voiceRegistryQuery.data?.assignments ??
+                  EMPTY_VOICE_REGISTRY.assignments
+                }
+                errorMessage={
+                  formatVoiceCompanionError(registerVoice.error, t) ??
+                  formatVoiceCompanionError(assignVoiceRole.error, t) ??
+                  formatVoiceCompanionError(deleteVoice.error, t) ??
+                  formatVoiceCompanionError(voiceRegistryQuery.error, t)
+                }
+                isAssigning={assignVoiceRole.isPending}
+                isDeleting={deleteVoice.isPending}
+                isRegistering={registerVoice.isPending}
+                onAssignRole={handleAssignVoiceRole}
+                onDeleteVoice={handleDeleteVoice}
+                onRegisterVoice={handleRegisterVoice}
+                profiles={
+                  Array.isArray(voiceRegistryQuery.data?.profiles)
+                    ? voiceRegistryQuery.data.profiles
+                    : EMPTY_VOICE_REGISTRY.profiles
+                }
+              />
             )}
           </div>
 
           {/* Right docked Live Private Meeting Coach sidebar (toggled inline in the Briefing header) */}
           {showMeetingCoach ? (
-            <MeetingCoachSidebar
-              errorMessage={
-                formatVoiceCompanionError(toggleQuietMode.error, t) ??
-                formatVoiceCompanionError(pinCoachCard.error, t) ??
-                formatVoiceCompanionError(resetCoach.error, t) ??
-                formatVoiceCompanionError(coachQuery.error, t)
-              }
-              isUpdating={
-                toggleQuietMode.isPending ||
-                pinCoachCard.isPending ||
-                resetCoach.isPending
-              }
-              onReset={handleResetCoach}
-              onTogglePinCard={handleTogglePinCard}
-              onToggleQuietMode={handleToggleQuietMode}
-              state={coachQuery.data ?? FALLBACK_COACH_STATE}
-            />
+            isCoachOptionalVoicePackUnavailable ? (
+              <aside
+                aria-label={t(m.coachHeading)}
+                className="flex flex-col gap-3 rounded-xl border border-app-border bg-card p-4 shadow-sm"
+                data-testid="meeting-coach-voice-pack-guidance"
+                data-voice-companion-section="meeting-coach-sidebar"
+                role="status"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-app-ink">
+                      {t(m.coachHeading)}
+                    </h2>
+                    <p className="text-xs text-app-muted">
+                      {t(m.coachSubtitle)}
+                    </p>
+                  </div>
+                  <StatusPill tone="neutral">
+                    {t(m.voicePackOptionalBadge)}
+                  </StatusPill>
+                </div>
+                <div className="space-y-1">
+                  <p className="text-xs font-medium text-app-ink">
+                    {t(m.voicePackGuidanceTitle)}
+                  </p>
+                  <p className="text-xs leading-relaxed text-app-muted">
+                    {t(m.coachVoicePackGuidanceBody)}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {tenantId && inRouter ? (
+                    <>
+                      <Link
+                        className={buttonClassName({
+                          size: "compact",
+                          tone: "primary",
+                        })}
+                        data-testid="meeting-coach-open-voice-settings"
+                        to={`/t/${encodeURIComponent(tenantId)}/settings/voice`}
+                      >
+                        {t(m.openVoiceSettingsLink)}
+                      </Link>
+                      <Link
+                        className={buttonClassName({
+                          size: "compact",
+                          tone: "secondary",
+                        })}
+                        data-testid="meeting-coach-open-core-modules"
+                        to={`/t/${encodeURIComponent(tenantId)}/settings/modules`}
+                      >
+                        {t(m.openCoreModulesLink)}
+                      </Link>
+                    </>
+                  ) : null}
+                  <Button
+                    data-voice-risk="confirm"
+                    onClick={() => {
+                      void coachQuery.refetch();
+                      if (briefingErrored) {
+                        void briefingQuery.refetch();
+                        void voiceRegistryQuery.refetch();
+                      }
+                    }}
+                    size="compact"
+                    tone="ghost"
+                    type="button"
+                  >
+                    {t(m.retryButton)}
+                  </Button>
+                </div>
+              </aside>
+            ) : isCoachUnavailable ? (
+              <aside
+                aria-label={t(m.coachHeading)}
+                className="flex flex-col gap-3 rounded-xl border border-app-border bg-card p-4 shadow-sm"
+                data-testid="meeting-coach-unavailable-card"
+                data-voice-companion-section="meeting-coach-sidebar"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-app-ink">
+                      {t(m.coachHeading)}
+                    </h2>
+                    <p className="text-xs text-app-muted">
+                      {t(m.coachSubtitle)}
+                    </p>
+                  </div>
+                  <StatusPill tone="danger">
+                    {t(m.serviceUnavailableBadge)}
+                  </StatusPill>
+                </div>
+                <FormFeedback tone="danger">
+                  {coachLoadError || t(m.errorLoadingState)}
+                </FormFeedback>
+                <div>
+                  <Button
+                    data-voice-risk="confirm"
+                    onClick={() => {
+                      void coachQuery.refetch();
+                      if (briefingErrored) {
+                        void briefingQuery.refetch();
+                        void voiceRegistryQuery.refetch();
+                      }
+                    }}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    {t(m.retryButton)}
+                  </Button>
+                </div>
+              </aside>
+            ) : coachQuery.isLoading && !coachQuery.data ? (
+              <Skeleton
+                className="h-80 w-full rounded-xl"
+                data-testid="meeting-coach-loading-skeleton"
+              />
+            ) : (
+              <MeetingCoachSidebar
+                errorMessage={
+                  formatVoiceCompanionError(toggleQuietMode.error, t) ??
+                  formatVoiceCompanionError(pinCoachCard.error, t) ??
+                  formatVoiceCompanionError(resetCoach.error, t) ??
+                  formatVoiceCompanionError(coachQuery.error, t)
+                }
+                isUpdating={
+                  toggleQuietMode.isPending ||
+                  pinCoachCard.isPending ||
+                  resetCoach.isPending
+                }
+                onReset={handleResetCoach}
+                onTogglePinCard={handleTogglePinCard}
+                onToggleQuietMode={handleToggleQuietMode}
+                state={coachQuery.data ?? FALLBACK_COACH_STATE}
+              />
+            )
           ) : null}
         </div>
       )}

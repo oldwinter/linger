@@ -1160,17 +1160,11 @@ export async function applyWorldRadioAiTunePrompt(
       undefined,
       getLanguage(),
     );
-    setState({
+    const filterIsEmpty = isAiTuneFilterEmpty(result.filter);
+    const matched = filterWorldRadioStations({
+      ...state,
       aiTuneFilter: result.filter,
-      aiTuneChips: result.chips,
-      aiTuneBusy: false,
-      errorCode: null,
     });
-    const matched = filterWorldRadioStations(state);
-    if (matched.length === 0) {
-      setState({ errorCode: "no_matching_stations" });
-      return false;
-    }
     const promptLower = trimmed.toLowerCase();
     const cityOrNamePreferred = matched.filter((s) => {
       const cityLower = s.city.toLowerCase();
@@ -1179,6 +1173,24 @@ export async function applyWorldRadioAiTunePrompt(
         .toLowerCase()
         .split(/[^a-z0-9]+/u)
         .some((token) => token.length >= 4 && promptLower.includes(token));
+    });
+    if (
+      matched.length === 0 ||
+      (filterIsEmpty && cityOrNamePreferred.length === 0)
+    ) {
+      setState({
+        aiTuneFilter: filterIsEmpty ? {} : result.filter,
+        aiTuneChips: filterIsEmpty ? [] : result.chips,
+        aiTuneBusy: false,
+        errorCode: "no_matching_stations",
+      });
+      return false;
+    }
+    setState({
+      aiTuneFilter: result.filter,
+      aiTuneChips: result.chips,
+      aiTuneBusy: false,
+      errorCode: null,
     });
     const pickPool =
       cityOrNamePreferred.length > 0 ? cityOrNamePreferred : matched;
@@ -1192,10 +1204,18 @@ export async function applyWorldRadioAiTunePrompt(
 
 export function removeWorldRadioAiChip(chip: WorldRadioAiTuneChip): void {
   const nextFilter = removeAiTuneChip(state.aiTuneFilter, chip);
+  const empty = isAiTuneFilterEmpty(nextFilter);
   setState({
     aiTuneFilter: nextFilter,
     aiTuneChips: buildAiTuneChips(nextFilter, getLanguage()),
-    ...(isAiTuneFilterEmpty(nextFilter) ? { aiTunePrompt: "" } : {}),
+    ...(empty
+      ? {
+          aiTunePrompt: "",
+          ...(state.errorCode === "no_matching_stations"
+            ? { errorCode: null }
+            : {}),
+        }
+      : {}),
   });
 }
 

@@ -32,6 +32,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { isRoomArchivedOrInactiveDirectPeer } from "./action-center/action-center-summary";
 import {
   beginCatchUp,
   buildCatchUpEntries,
@@ -534,7 +535,7 @@ export function CatchUpPage() {
       allRooms.filter(
         (room) =>
           room.kind !== "thread" &&
-          !room.archived_at &&
+          !isRoomArchivedOrInactiveDirectPeer(room) &&
           room.participation !== "left" &&
           roomMarkReadCursor(room) !== undefined,
       ),

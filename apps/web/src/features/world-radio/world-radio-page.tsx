@@ -59,6 +59,7 @@ import {
   estimateLocalTime,
   formatCoordinates,
   formatCountryName,
+  formatWorldRadioCityLabel,
 } from "./geo-math";
 import {
   applyWorldRadioAiTunePrompt,
@@ -214,6 +215,7 @@ export function WorldRadioPage({
     const mins = Number(raw);
     if (Number.isFinite(mins) && mins >= 1 && mins <= 60) {
       breakQueryHandledRef.current = true;
+      setNowMs(Date.now());
       startWorldRadioBreak({
         durationMinutes: mins,
         recallOnAgentReady: activity.runningRoomIds.length > 0,
@@ -221,6 +223,11 @@ export function WorldRadioPage({
       });
     }
   }, [activity.runningRoomIds, searchParams]);
+
+  // Keep local AI tuner input in sync when cleared or updated from another surface.
+  useEffect(() => {
+    setAiInput(radio.aiTunePrompt);
+  }, [radio.aiTunePrompt]);
 
   // Sync vernier scale needle when current station changes.
   useEffect(() => {
@@ -410,12 +417,23 @@ export function WorldRadioPage({
   );
 
   const station = radio.currentStation;
+  const stationCityLabel = station
+    ? formatWorldRadioCityLabel(station, language)
+    : "";
+  const stationCountryLabel = station
+    ? formatCountryName(station.countryCode, language)
+    : "";
+  const showSecondaryCountry =
+    Boolean(stationCountryLabel) &&
+    stationCountryLabel.trim().toLowerCase() !==
+      stationCityLabel.trim().toLowerCase();
   const isPlaying =
     radio.sourceMode === "world-radio"
       ? radio.playbackStatus === "playing"
       : botFm.enabled;
   const playFirst =
-    radio.playbackStatus !== "playing" && bufferFill === 0
+    radio.sourceMode !== "world-radio" ||
+    (radio.playbackStatus !== "playing" && bufferFill === 0)
       ? t(m.translatePlayFirst)
       : undefined;
   const isFavorite = station
@@ -452,15 +470,29 @@ export function WorldRadioPage({
   const encodedTenant = encodeURIComponent(tenantId);
   const roomsHref = `/t/${encodedTenant}/rooms`;
   const radioHref = `/t/${encodedTenant}/radio`;
+  const breakStageHref = `${radioHref}?break=5`;
   const networkHref = `/t/${encodedTenant}/settings/system?tab=network`;
   const recallTargetHref = radio.breakState.recallRoomId
     ? `/t/${encodedTenant}/rooms/${encodeURIComponent(radio.breakState.recallRoomId)}/chat`
     : roomsHref;
 
+  const maxBreakDurationMs = Math.max(
+    0,
+    radio.breakState.durationMinutes * 60_000,
+  );
   const breakRemainingMs =
     radio.breakState.active && radio.breakState.endsAtMs
-      ? Math.max(0, radio.breakState.endsAtMs - nowMs)
+      ? Math.min(
+          maxBreakDurationMs,
+          Math.max(0, radio.breakState.endsAtMs - nowMs),
+        )
       : 0;
+  const hasAiTuneClearable = Boolean(
+    aiInput.trim() ||
+    radio.aiTunePrompt ||
+    radio.aiTuneChips.length > 0 ||
+    radio.errorCode === "no_matching_stations",
+  );
 
   function themeName(id: WorldRadioResolvedGlobeTheme): string {
     switch (id) {
@@ -539,7 +571,7 @@ export function WorldRadioPage({
               <Link
                 className="wr-hud-btn"
                 data-testid="world-radio-open-fullscreen"
-                to={radioHref}
+                to={breakStageHref}
               >
                 <Icon icon={ArrowUpRight01Icon} size={14} />
                 <span>{t(m.openBreakStage)}</span>
@@ -620,13 +652,14 @@ export function WorldRadioPage({
                 <button
                   className="wr-segmented-btn"
                   key={mins}
-                  onClick={() =>
+                  onClick={() => {
+                    setNowMs(Date.now());
                     startWorldRadioBreak({
                       durationMinutes: mins,
                       recallOnAgentReady: radio.breakState.recallOnAgentReady,
                       watchingRoomIds: activity.runningRoomIds,
-                    })
-                  }
+                    });
+                  }}
                   type="button"
                 >
                   {t(m.breakDurationMin, { minutes: mins })}
@@ -908,6 +941,9 @@ export function WorldRadioPage({
             className="wr-ai-bar"
             onSubmit={(event) => {
               event.preventDefault();
+              if (!aiInput.trim()) {
+                setAiInput("");
+              }
               void applyWorldRadioAiTunePrompt(aiInput);
             }}
           >
@@ -917,12 +953,38 @@ export function WorldRadioPage({
                 aria-label={t(m.aiTuneSubmit)}
                 className="wr-ai-input"
                 data-testid="world-radio-ai-tuner-input"
-                onChange={(event) => setAiInput(event.target.value)}
+                onChange={(event) => {
+                  const nextValue = event.target.value;
+                  setAiInput(nextValue);
+                  if (
+                    !nextValue.trim() &&
+                    (radio.aiTunePrompt ||
+                      radio.aiTuneChips.length > 0 ||
+                      radio.errorCode === "no_matching_stations")
+                  ) {
+                    clearWorldRadioAiTune();
+                  }
+                }}
                 placeholder={t(m.aiTunePlaceholder)}
                 ref={aiInputRef}
                 type="text"
                 value={aiInput}
               />
+              {hasAiTuneClearable ? (
+                <button
+                  aria-label={t(m.aiTuneClear)}
+                  className="wr-chip"
+                  data-testid="world-radio-ai-clear"
+                  onClick={() => {
+                    setAiInput("");
+                    clearWorldRadioAiTune();
+                  }}
+                  title={t(m.aiTuneClear)}
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={11} />
+                </button>
+              ) : null}
               <button
                 className="wr-chip"
                 data-active={Boolean(aiInput.trim())}
@@ -952,17 +1014,6 @@ export function WorldRadioPage({
                     </button>
                   );
                 })}
-                <button
-                  aria-label={t(m.aiTuneClear)}
-                  className="wr-chip"
-                  onClick={() => {
-                    setAiInput("");
-                    clearWorldRadioAiTune();
-                  }}
-                  type="button"
-                >
-                  {t(m.aiTuneClear)}
-                </button>
               </div>
             ) : null}
           </form>
@@ -1027,9 +1078,13 @@ export function WorldRadioPage({
             <div className="wr-masthead">
               <button
                 aria-label={
-                  isPlaying
-                    ? t(radioControls.pauseStation)
-                    : t(radioControls.playStation)
+                  radio.sourceMode === "local-ambient"
+                    ? isPlaying
+                      ? t(m.pauseLocalAmbient)
+                      : t(m.playLocalAmbient)
+                    : isPlaying
+                      ? t(radioControls.pauseStation)
+                      : t(radioControls.playStation)
                 }
                 className="wr-play-disc"
                 data-testid="world-radio-play-toggle"
@@ -1055,7 +1110,9 @@ export function WorldRadioPage({
                   <h1 className="wr-masthead-city">
                     {radio.sourceMode === "local-ambient"
                       ? t(m.sourceLocalAmbient)
-                      : (station?.city ?? t(radioControls.brandName))}
+                      : station
+                        ? stationCityLabel
+                        : t(radioControls.brandName)}
                   </h1>
                   {station &&
                   radio.sourceMode === "world-radio" &&
@@ -1074,7 +1131,10 @@ export function WorldRadioPage({
                   ) : null}
                 </div>
 
-                <p className="wr-masthead-station">
+                <p
+                  className="wr-masthead-station"
+                  role={radio.errorCode ? "status" : undefined}
+                >
                   {radio.errorCode === "all_streams_failed"
                     ? t(m.statusError)
                     : radio.errorCode === "air_gapped"
@@ -1090,12 +1150,9 @@ export function WorldRadioPage({
 
                 {station && radio.sourceMode === "world-radio" ? (
                   <div className="wr-masthead-telemetry">
-                    {formatCountryName(
-                      station.countryCode,
-                      language,
-                    ).toLowerCase() !== station.city.toLowerCase() ? (
+                    {showSecondaryCountry ? (
                       <span className="wr-mono-meta">
-                        {formatCountryName(station.countryCode, language)}
+                        {stationCountryLabel}
                       </span>
                     ) : null}
                     <span className="wr-mono-meta">

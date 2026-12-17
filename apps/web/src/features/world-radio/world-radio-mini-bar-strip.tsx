@@ -10,9 +10,9 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
 
-import { estimateLocalTime } from "./geo-math";
+import { estimateLocalTime, formatWorldRadioCityLabel } from "./geo-math";
 import {
   initWorldRadioSession,
   roamNextWorldRadioStation,
@@ -44,7 +44,7 @@ export function WorldRadioMiniBarEnhancement({
   accountId,
   tenantId,
 }: WorldRadioMiniBarEnhancementProps) {
-  const t = useT();
+  const { language, t } = useTranslation();
   const navigate = useNavigate();
   const radio = useWorldRadioState();
   const [clockTick, setClockTick] = useState(() => new Date());
@@ -107,7 +107,9 @@ export function WorldRadioMiniBarEnhancement({
           type="button"
         >
           <span className="wr-iso-keycap">{station.countryCode}</span>
-          <span className="wr-minibar-city">{station.city}</span>
+          <span className="wr-minibar-city">
+            {formatWorldRadioCityLabel(station, language)}
+          </span>
           {localClock ? (
             <span className="wr-minibar-clock">
               {"\u00b7 "}
