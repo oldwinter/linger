@@ -93,10 +93,15 @@ export function AgentSkillsManager({
   const [actionStatus, setActionStatus] = useState<string | null>(null);
   const [showLocalSection, setShowLocalSection] = useState(false);
 
-  const currentActorId = identityQuery.data?.actors.find(
-    (actor) => actor.tenant_id === tenantId,
-  )?.id;
-  const agents = agentsQuery.data?.items ?? [];
+  const currentActorId = Array.isArray(identityQuery.data?.actors)
+    ? identityQuery.data.actors.find((actor) => actor?.tenant_id === tenantId)
+        ?.id
+    : undefined;
+  const agents = Array.isArray(agentsQuery.data?.items)
+    ? agentsQuery.data.items.filter((item): item is NonNullable<typeof item> =>
+        Boolean(item && typeof item === "object" && item.actor),
+      )
+    : [];
   const agent = agents.find((item) => item.actor.id === agentId);
   const canEdit = Boolean(
     !agent?.created_by?.id ||
@@ -105,11 +110,23 @@ export function AgentSkillsManager({
   );
 
   const allAgentSkills = useMemo(
-    () => agent?.skill_bindings ?? [],
+    () =>
+      Array.isArray(agent?.skill_bindings)
+        ? agent.skill_bindings.filter(
+            (skill): skill is NonNullable<typeof skill> =>
+              Boolean(skill && typeof skill === "object"),
+          )
+        : [],
     [agent?.skill_bindings],
   );
   const explicitBindings = useMemo(
-    () => bindingsQuery.data?.items ?? [],
+    () =>
+      Array.isArray(bindingsQuery.data?.items)
+        ? bindingsQuery.data.items.filter(
+            (item): item is NonNullable<typeof item> =>
+              Boolean(item && typeof item === "object" && item.skill?.skill_id),
+          )
+        : [],
     [bindingsQuery.data?.items],
   );
   const explicitIds = useMemo(
@@ -125,7 +142,13 @@ export function AgentSkillsManager({
   );
 
   const manifests = useMemo(
-    () => manifestsQuery.data ?? [],
+    () =>
+      Array.isArray(manifestsQuery.data)
+        ? manifestsQuery.data.filter(
+            (manifest): manifest is TeamHubSkillManifest =>
+              Boolean(manifest && typeof manifest === "object"),
+          )
+        : [],
     [manifestsQuery.data],
   );
   const manifestsBySkillVersion = useMemo(

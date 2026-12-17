@@ -1,6 +1,6 @@
 import "@/app/library-surface.css";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -30,17 +30,27 @@ export function AwayFromWifiSection() {
   const queryClient = useQueryClient();
   const nodes = useQuery(relayNodesQueryOptions(client));
   const [guideOpen, setGuideOpen] = useState(false);
+  const toggleInFlightRef = useRef(false);
 
   const toggle = useMutation({
     mutationFn: (nextEnabled: boolean) => setRelaysEnabled(client, nextEnabled),
     onSuccess: (updated) => {
       queryClient.setQueryData(relayNodesQueryKey(), updated);
     },
-    onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: relayNodesQueryKey() }),
+    onSettled: async () => {
+      try {
+        await queryClient.invalidateQueries({ queryKey: relayNodesQueryKey() });
+      } finally {
+        toggleInFlightRef.current = false;
+      }
+    },
   });
 
-  const relayItems = Array.isArray(nodes.data?.items) ? nodes.data.items : [];
+  const relayItems = Array.isArray(nodes.data?.items)
+    ? nodes.data.items.filter((node): node is NonNullable<typeof node> =>
+        Boolean(node && typeof node === "object"),
+      )
+    : [];
   const unavailable = Boolean(
     nodes.data && (nodes.data.links_off || relayItems.length === 0),
   );
@@ -111,6 +121,8 @@ export function AwayFromWifiSection() {
                   className="agent-connector-switch"
                   disabled={switchDisabled}
                   onChange={(event) => {
+                    if (toggleInFlightRef.current || toggle.isPending) return;
+                    toggleInFlightRef.current = true;
                     toggle.reset();
                     toggle.mutate(event.target.checked);
                   }}

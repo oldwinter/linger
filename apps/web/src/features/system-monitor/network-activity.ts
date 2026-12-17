@@ -33,11 +33,20 @@ export function byteLabel(n: number) {
   if (n < 1024 ** 2) return (n / 1024).toFixed(1) + " KiB";
   return (n / 1024 ** 2).toFixed(1) + " MiB";
 }
+function validActivityEvents(
+  events: readonly (ActivityEvent | null | undefined)[] | undefined,
+): ActivityEvent[] {
+  if (!Array.isArray(events)) return [];
+  return events.filter((event): event is ActivityEvent =>
+    Boolean(event && typeof event === "object" && typeof event.at === "number"),
+  );
+}
+
 export function totals(events: ActivityEvent[]) {
   let up = 0,
     down = 0,
     estimate = false;
-  for (const event of events) {
+  for (const event of validActivityEvents(events)) {
     up += event.sent;
     down += event.received;
     estimate ||= event.estimated && (event.sent > 0 || event.received > 0);
@@ -62,7 +71,9 @@ export function activityWindow(
   turnOnly: boolean,
   outside: boolean,
 ) {
-  const all = events.filter((e) => e.at <= at && e.at > at - 60_000);
+  const all = validActivityEvents(events).filter(
+    (e) => e.at <= at && e.at > at - 60_000,
+  );
   const filtered = all.filter(
     (e) =>
       (!turnOnly || inTurn(e, selection)) &&
@@ -272,22 +283,22 @@ export function useActivity(
           : null;
       const cutoff = Date.now() - 900_000;
       const keep = (events: ActivityEvent[] | undefined) =>
-        events?.filter((e) => e.at > cutoff) ?? [];
-      const nextBrowser = browserRecords();
+        validActivityEvents(events).filter((e) => e.at > cutoff);
+      const nextBrowser = validActivityEvents(browserRecords());
       const nextServer = Array.isArray(server?.events)
-        ? server.events
+        ? validActivityEvents(server.events)
         : keep(prior?.server);
       const nextUpdates =
         server === null
           ? []
           : Array.isArray(shell?.updates)
-            ? shell.updates
+            ? validActivityEvents(shell.updates)
             : keep(prior?.updates);
       const nextDaemon =
         server === null
           ? []
           : Array.isArray(shell?.daemon)
-            ? shell.daemon
+            ? validActivityEvents(shell.daemon)
             : keep(prior?.daemon);
       const eventsUnchanged =
         prior !== null &&

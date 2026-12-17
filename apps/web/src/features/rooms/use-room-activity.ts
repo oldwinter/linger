@@ -28,9 +28,12 @@ const emptyRunningTasksByRoom: ReadonlyMap<
 export function indexFailedRoomsById(
   failedRooms: readonly TenantFailedRoomRun[],
 ): ReadonlyMap<string, TenantFailedRoomRun> {
-  if (failedRooms.length === 0) return emptyFailedRoomsByRoomId;
+  if (!Array.isArray(failedRooms) || failedRooms.length === 0) {
+    return emptyFailedRoomsByRoomId;
+  }
   const indexed = new Map<string, TenantFailedRoomRun>();
   for (const failed of failedRooms) {
+    if (!failed || typeof failed !== "object" || !failed.room_id) continue;
     indexed.set(failed.room_id, failed);
     if (failed.status_room_id && failed.status_room_id !== failed.room_id) {
       indexed.set(failed.status_room_id, failed);
@@ -47,7 +50,9 @@ export function indexFailedRoomsById(
 export function groupRunningTasksByRoom(
   tasks: readonly TenantRunningTask[],
 ): ReadonlyMap<string, readonly TenantRunningTask[]> {
-  if (tasks.length === 0) return emptyRunningTasksByRoom;
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    return emptyRunningTasksByRoom;
+  }
   const grouped = new Map<string, TenantRunningTask[]>();
   const seenByRoom = new Map<string, Set<string>>();
 
@@ -69,6 +74,7 @@ export function groupRunningTasksByRoom(
   };
 
   for (const task of tasks) {
+    if (!task || typeof task !== "object") continue;
     attach(task.origin_room_id, task);
     if (
       task.assignee_room_id &&
@@ -110,18 +116,34 @@ export function useRoomActivity(
     !activity.isPaused &&
     Boolean(activity.data);
 
-  const runningRoomIds = healthy
-    ? (activity.data?.running_room_ids ?? emptyRoomIds)
-    : emptyRoomIds;
-  const rawFailedRoomIds = healthy
-    ? (activity.data?.failed_room_ids ?? emptyRoomIds)
-    : emptyRoomIds;
-  const rawFailedRooms = healthy
-    ? (activity.data?.failed_rooms ?? emptyFailedRooms)
-    : emptyFailedRooms;
-  const runningTasks = healthy
-    ? (activity.data?.running_tasks ?? emptyRunningTasks)
-    : emptyRunningTasks;
+  const runningRoomIds = useMemo(() => {
+    const raw = healthy ? activity.data?.running_room_ids : undefined;
+    if (!Array.isArray(raw) || raw.length === 0) return emptyRoomIds;
+    const filtered = raw.filter((id): id is string => typeof id === "string");
+    return filtered.length > 0 ? filtered : emptyRoomIds;
+  }, [activity.data?.running_room_ids, healthy]);
+  const rawFailedRoomIds = useMemo(() => {
+    const raw = healthy ? activity.data?.failed_room_ids : undefined;
+    if (!Array.isArray(raw) || raw.length === 0) return emptyRoomIds;
+    const filtered = raw.filter((id): id is string => typeof id === "string");
+    return filtered.length > 0 ? filtered : emptyRoomIds;
+  }, [activity.data?.failed_room_ids, healthy]);
+  const rawFailedRooms = useMemo(() => {
+    const raw = healthy ? activity.data?.failed_rooms : undefined;
+    if (!Array.isArray(raw) || raw.length === 0) return emptyFailedRooms;
+    const filtered = raw.filter((item): item is TenantFailedRoomRun =>
+      Boolean(item && typeof item === "object" && item.room_id),
+    );
+    return filtered.length > 0 ? filtered : emptyFailedRooms;
+  }, [activity.data?.failed_rooms, healthy]);
+  const runningTasks = useMemo(() => {
+    const raw = healthy ? activity.data?.running_tasks : undefined;
+    if (!Array.isArray(raw) || raw.length === 0) return emptyRunningTasks;
+    const filtered = raw.filter((task): task is TenantRunningTask =>
+      Boolean(task && typeof task === "object"),
+    );
+    return filtered.length > 0 ? filtered : emptyRunningTasks;
+  }, [activity.data?.running_tasks, healthy]);
 
   const failedRoomIds = useMemo(() => {
     if (rawFailedRoomIds.length === 0) return emptyRoomIds;

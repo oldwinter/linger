@@ -104,7 +104,11 @@ export function useLogout({ returnTo }: { returnTo?: string } = {}) {
         // deletion reaches them and cannot reopen without the Session. A copy
         // that fails to delete goes at the account's next logout.
         await deleteRoomDocumentLocalCopies({
-          actorIds: identity.actors.map((actor) => actor.id),
+          actorIds: Array.isArray(identity.actors)
+            ? identity.actors.flatMap((actor) =>
+                actor && typeof actor.id === "string" ? [actor.id] : [],
+              )
+            : [],
         }).catch(() => undefined);
         announceTeamHubAuthenticationRequired();
       } finally {

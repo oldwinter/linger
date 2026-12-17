@@ -7,6 +7,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -83,12 +84,24 @@ export function AgentConnectors({
       </SettingsGroup>
     );
   const visible = establishedExternalConnections(
-    connections.data?.connections ?? [],
+    Array.isArray(connections.data?.connections)
+      ? connections.data.connections.filter(
+          (conn): conn is TeamHubExternalConnection =>
+            Boolean(conn && typeof conn === "object"),
+        )
+      : [],
   );
   const connected = (
     Array.isArray(apps.data?.apps) ? apps.data.apps : []
   ).flatMap((app) => {
-    if (!app.capabilities.includes("agent_tools")) return [];
+    if (
+      !app ||
+      typeof app !== "object" ||
+      !Array.isArray(app.capabilities) ||
+      !app.capabilities.includes("agent_tools")
+    ) {
+      return [];
+    }
     const accounts = visible.filter(
       (connection) => connection.provider === app.key,
     );
@@ -160,6 +173,7 @@ function AgentConnectionAccess({
     ...externalConnectionAgentAccessQueryOptions(client, connection.id),
     enabled: connection.status === "active",
   });
+  const updateInFlightRef = useRef(false);
   const update = useMutation({
     mutationFn: ({
       granted,
@@ -182,14 +196,28 @@ function AgentConnectionAccess({
             { requireActive: true },
           ),
     onSettled: async () => {
-      await queryClient.invalidateQueries({
-        queryKey: externalConnectionAgentAccessQueryKey(connection.id),
-      });
+      try {
+        await queryClient.invalidateQueries({
+          queryKey: externalConnectionAgentAccessQueryKey(connection.id),
+        });
+      } finally {
+        updateInFlightRef.current = false;
+      }
     },
   });
-  const agent = access.data?.agents.find(
+  const submitUpdate = (input: {
+    granted: boolean;
+    writePolicy?: TeamHubExternalConnectionWritePolicy;
+  }) => {
+    if (updateInFlightRef.current || update.isPending) return;
+    updateInFlightRef.current = true;
+    update.mutate(input);
+  };
+  const agent = (
+    Array.isArray(access.data?.agents) ? access.data.agents : []
+  ).find(
     (item) =>
-      item.agent_actor_id === agentActorId && item.tenant_id === tenantId,
+      item?.agent_actor_id === agentActorId && item?.tenant_id === tenantId,
   );
   const inactive = connection.status !== "active";
   const failure = update.error ?? access.error;
@@ -253,7 +281,7 @@ function AgentConnectionAccess({
               className="min-h-0 h-7 shrink-0 rounded-md border border-input bg-background px-2 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
               disabled={update.isPending}
               onValueChange={(next) =>
-                update.mutate({
+                submitUpdate({
                   granted: true,
                   writePolicy: next as TeamHubExternalConnectionWritePolicy,
                 })
@@ -279,7 +307,7 @@ function AgentConnectionAccess({
             checked={agent?.granted ?? false}
             disabled={!agent || update.isPending}
             onChange={(event) =>
-              update.mutate({ granted: event.target.checked })
+              submitUpdate({ granted: event.target.checked })
             }
             className="agent-connector-switch"
           />

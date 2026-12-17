@@ -5,7 +5,7 @@ import {
   PlusSignIcon,
   ShieldAlertIcon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -133,6 +133,14 @@ export function PrivacyAirlockControls({
   >(null);
   const [lastRemovedGlossaryEntry, setLastRemovedGlossaryEntry] =
     useState<GlossaryEntry | null>(null);
+  const submittedGlossaryTermRef = useRef<string | null>(null);
+  const purgeConfirmedRef = useRef(false);
+
+  useEffect(() => {
+    if (!isUpdatingGlossary && newTerm === "") {
+      submittedGlossaryTermRef.current = null;
+    }
+  }, [isUpdatingGlossary, newTerm]);
 
   const policyMode: PrivacyPolicyMode =
     policy && isPrivacyPolicyMode(policy.mode) ? policy.mode : "standard";
@@ -173,20 +181,22 @@ export function PrivacyAirlockControls({
   }
 
   function handleAddGlossaryTerm() {
+    if (isUpdatingGlossary) return;
     const trimmed = newTerm.trim();
     if (trimmed.length < 2) return;
+    const normalized = trimmed.toLowerCase();
+    if (submittedGlossaryTermRef.current === normalized) return;
     const exists = safeGlossary.some(
-      (entry) => entry.term.toLowerCase() === trimmed.toLowerCase(),
+      (entry) => entry.term.toLowerCase() === normalized,
     );
     if (exists) {
       setNewTerm("");
       return;
     }
-    if (
-      lastRemovedGlossaryEntry?.term.toLowerCase() === trimmed.toLowerCase()
-    ) {
+    if (lastRemovedGlossaryEntry?.term.toLowerCase() === normalized) {
       setLastRemovedGlossaryEntry(null);
     }
+    submittedGlossaryTermRef.current = normalized;
     onUpdateGlossary([
       ...safeGlossary,
       { term: trimmed, category: newCategory, whole_word: true },
@@ -195,6 +205,8 @@ export function PrivacyAirlockControls({
   }
 
   function handleRemoveGlossaryTerm(entry: GlossaryEntry) {
+    if (isUpdatingGlossary) return;
+    submittedGlossaryTermRef.current = null;
     setLastRemovedGlossaryEntry(entry);
     onUpdateGlossary(
       safeGlossary.filter((current) => current.term !== entry.term),
@@ -331,7 +343,10 @@ export function PrivacyAirlockControls({
               data-privacy-purge-vault="true"
               data-voice-risk="never"
               loading={isPurging}
-              onClick={() => setConfirmPurgeOpen(true)}
+              onClick={() => {
+                purgeConfirmedRef.current = false;
+                setConfirmPurgeOpen(true);
+              }}
               size="compact"
               tone="danger"
             >
@@ -346,6 +361,8 @@ export function PrivacyAirlockControls({
               description={t(m.shieldPurgeConfirmDescription)}
               onCancel={() => setConfirmPurgeOpen(false)}
               onConfirm={() => {
+                if (purgeConfirmedRef.current || isPurging) return;
+                purgeConfirmedRef.current = true;
                 setConfirmPurgeOpen(false);
                 onPurgeSession(sessionId);
               }}
@@ -492,7 +509,10 @@ export function PrivacyAirlockControls({
           <div className="min-w-0 flex-1 basis-40">
             <Field
               label={t(m.glossaryTermLabel)}
-              onChange={(event) => setNewTerm(event.target.value)}
+              onChange={(event) => {
+                submittedGlossaryTermRef.current = null;
+                setNewTerm(event.target.value);
+              }}
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing || event.keyCode === 229) {
                   return;

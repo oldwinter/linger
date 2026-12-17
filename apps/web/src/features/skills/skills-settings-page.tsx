@@ -11,7 +11,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -104,11 +104,15 @@ export function SkillsSettingsPage() {
 
   const currentActorId = (
     Array.isArray(identityQuery.data?.actors) ? identityQuery.data.actors : []
-  ).find((actor) => actor.tenant_id === tenantId)?.id;
+  ).find((actor) => actor?.tenant_id === tenantId)?.id;
 
   const allAgents = useMemo(
     () =>
-      Array.isArray(agentsQuery.data?.items) ? agentsQuery.data.items : [],
+      Array.isArray(agentsQuery.data?.items)
+        ? agentsQuery.data.items.filter((agent): agent is TeamHubTenantAgent =>
+            Boolean(agent && typeof agent === "object" && agent.actor),
+          )
+        : [],
     [agentsQuery.data?.items],
   );
   const ownedAgents = useMemo(
@@ -142,7 +146,12 @@ export function SkillsSettingsPage() {
       if (data) {
         map.set(agent.actor.id, {
           bindingVersion: data.binding_version,
-          items: Array.isArray(data.items) ? data.items : [],
+          items: Array.isArray(data.items)
+            ? data.items.filter(
+                (binding): binding is TeamHubAgentSkillBinding =>
+                  Boolean(binding && typeof binding === "object"),
+              )
+            : [],
         });
       }
     });
@@ -175,7 +184,12 @@ export function SkillsSettingsPage() {
     >();
 
     const manifests = Array.isArray(manifestsQuery.data)
-      ? manifestsQuery.data
+      ? manifestsQuery.data.filter(
+          (manifest): manifest is TeamHubSkillManifest =>
+            Boolean(
+              manifest && typeof manifest === "object" && manifest.skill_id,
+            ),
+        )
       : [];
     for (const manifest of manifests) {
       let group = groups.get(manifest.skill_id);
@@ -336,6 +350,8 @@ export function SkillsSettingsPage() {
     return ownedAgents[0]?.actor.id;
   }, [activeSkill, bindingsByAgentId, ownedAgents]);
 
+  const bindingInFlightRef = useRef(false);
+
   const agentBindingMutation = useMutation({
     mutationFn: async (input: {
       readonly action: "bind" | "toggle" | "unbind";
@@ -395,7 +411,21 @@ export function SkillsSettingsPage() {
         error instanceof Error ? error.message : t(m.bindingActionFailed),
       );
     },
+    onSettled: () => {
+      bindingInFlightRef.current = false;
+    },
   });
+
+  function handleAgentBindingMutation(input: {
+    readonly action: "bind" | "toggle" | "unbind";
+    readonly agent: TeamHubTenantAgent;
+    readonly manifestVersion: string;
+    readonly skillId: string;
+  }) {
+    if (bindingInFlightRef.current || agentBindingMutation.isPending) return;
+    bindingInFlightRef.current = true;
+    agentBindingMutation.mutate(input);
+  }
 
   function scopeLabel(group: CatalogSkillGroup): string {
     if (group.isDefault || group.accessScope === "platform") {
@@ -744,7 +774,7 @@ export function SkillsSettingsPage() {
                                           agentBindingMutation.isPending
                                         }
                                         onClick={() =>
-                                          agentBindingMutation.mutate({
+                                          handleAgentBindingMutation({
                                             action: "toggle",
                                             agent,
                                             manifestVersion:
@@ -768,7 +798,7 @@ export function SkillsSettingsPage() {
                                           agentBindingMutation.isPending
                                         }
                                         onClick={() =>
-                                          agentBindingMutation.mutate({
+                                          handleAgentBindingMutation({
                                             action: "unbind",
                                             agent,
                                             manifestVersion:
@@ -790,7 +820,7 @@ export function SkillsSettingsPage() {
                                         activeVersion.availability !== "active"
                                       }
                                       onClick={() =>
-                                        agentBindingMutation.mutate({
+                                        handleAgentBindingMutation({
                                           action: "bind",
                                           agent,
                                           manifestVersion:

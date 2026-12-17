@@ -186,4 +186,33 @@ describe("resolveContextualRailTools", () => {
       });
     },
   );
+
+  it("hides task-board and dashboard view switches when work-dashboard is disabled (#1767)", () => {
+    expect(
+      resolveContextualRailTools({
+        activeRoomId: "room-42",
+        activeRouteItemId: "messages",
+        dashboardEnabled: false,
+        pathname: "/t/tenant-northstar/rooms/room-42",
+        search: "",
+        tenantId,
+      }),
+    ).toEqual({
+      reveal: { scope: "messages" },
+      viewSwitch: null,
+    });
+
+    expect(
+      resolveContextualRailTools({
+        activeRouteItemId: "dashboard",
+        dashboardEnabled: false,
+        pathname: "/t/tenant-northstar/dashboard",
+        search: "?view=list",
+        tenantId,
+      }),
+    ).toEqual({
+      reveal: null,
+      viewSwitch: null,
+    });
+  });
 });

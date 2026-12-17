@@ -284,36 +284,72 @@ export function AgentProfileContent({
   const [profileDialogOpen, setProfileDialogOpen] = useState<
     false | "profile" | "instructions"
   >(false);
+  const deleteInFlightRef = useRef(false);
+  const updateInFlightRef = useRef(false);
   const { identity, tenantAgents, tenantAgentAvailability } =
     useAgentProfileData(client, tenantId);
-  const currentActorId = identity.actors.find(
-    (candidate) => candidate.tenant_id === tenantId,
-  )?.id;
-  const agentRegistration = tenantAgents.items.find(
-    (registration) => registration.actor.id === actor.id,
-  );
-  const agentSnapshot = tenantAgentAvailability.items.find(
-    (snapshot) => snapshot.actor_id === actor.id,
-  );
+  const currentActorId = (
+    Array.isArray(identity.actors) ? identity.actors : []
+  ).find((candidate) => candidate?.tenant_id === tenantId)?.id;
+  const agentRegistration = (
+    Array.isArray(tenantAgents.items) ? tenantAgents.items : []
+  ).find((registration) => registration?.actor?.id === actor.id);
+  const agentSnapshot = (
+    Array.isArray(tenantAgentAvailability.items)
+      ? tenantAgentAvailability.items
+      : []
+  ).find((snapshot) => snapshot?.actor_id === actor.id);
   const agentAvailability = agentSnapshot?.availability;
-  const deleteAgent = useAgentDeletion(tenantId, actor.id, () => {
+  const deleteAgentMutation = useAgentDeletion(tenantId, actor.id, () => {
     setDeleteDialogOpen(false);
     onAfterDelete?.();
   });
+  const deleteAgent = {
+    error: deleteAgentMutation.error,
+    isPending: deleteAgentMutation.isPending,
+    mutate: () => {
+      if (deleteInFlightRef.current || deleteAgentMutation.isPending) return;
+      deleteInFlightRef.current = true;
+      deleteAgentMutation.mutate(undefined, {
+        onSettled: () => {
+          deleteInFlightRef.current = false;
+        },
+      });
+    },
+  };
   const submitUpdate = useAgentConfigurationUpdate(
     client,
     tenantId,
     actor.id,
     agentRegistration,
   );
-  const updateAgent = useMutation({
+  const updateAgentMutation = useMutation({
     mutationFn: submitUpdate,
     onSuccess: async () => {
       setRuntimeDialogOpen(false);
       setProfileDialogOpen(false);
       await invalidateAgentProfileQueries(queryClient, tenantId);
     },
+    onSettled: () => {
+      updateInFlightRef.current = false;
+    },
   });
+  const updateAgent = {
+    error: updateAgentMutation.error,
+    isPending: updateAgentMutation.isPending,
+    mutate: (
+      input:
+        | { name: string }
+        | { instructions: string }
+        | AgentRuntimeUpdateInput,
+    ) => {
+      if (updateInFlightRef.current || updateAgentMutation.isPending) return;
+      updateInFlightRef.current = true;
+      updateAgentMutation.mutate(input);
+    },
+    mutateAsync: updateAgentMutation.mutateAsync,
+    reset: updateAgentMutation.reset,
+  };
   const {
     canDeleteAgent,
     canEditAgent,

@@ -1,5 +1,5 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -98,6 +98,11 @@ export function useLiveCenterActions({
   const [markingReadRoomIds, setMarkingReadRoomIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const busyWorkItemIdsRef = useRef<Set<string>>(new Set());
+  const stoppingRoomIdsRef = useRef<Set<string>>(new Set());
+  const stoppingTaskIdsRef = useRef<Set<string>>(new Set());
+  const markingReadRoomIdsRef = useRef<Set<string>>(new Set());
+  const refreshingRef = useRef(false);
 
   useEffect(() => {
     if (!actionStatus) return;
@@ -124,6 +129,8 @@ export function useLiveCenterActions({
 
   const withBusyWorkItem = useCallback(
     async (itemId: string, action: () => Promise<void>) => {
+      if (busyWorkItemIdsRef.current.has(itemId)) return;
+      busyWorkItemIdsRef.current.add(itemId);
       setBusyWorkItemIds((current) => {
         const next = new Set(current);
         next.add(itemId);
@@ -132,6 +139,7 @@ export function useLiveCenterActions({
       try {
         await action();
       } finally {
+        busyWorkItemIdsRef.current.delete(itemId);
         setBusyWorkItemIds((current) => {
           const next = new Set(current);
           next.delete(itemId);
@@ -233,7 +241,8 @@ export function useLiveCenterActions({
 
   const handleStopBackgroundTask = useCallback(
     async (task: TenantRunningTask) => {
-      if (!runtime || stoppingTaskIds.has(task.task_id)) return;
+      if (!runtime || stoppingTaskIdsRef.current.has(task.task_id)) return;
+      stoppingTaskIdsRef.current.add(task.task_id);
       setActionError(null);
       markIgnoredTask(task.task_id);
       onTaskCanceled?.(task.task_id);
@@ -274,6 +283,7 @@ export function useLiveCenterActions({
         onTaskCancelFailed?.(task.task_id);
         setActionError(t(m.stopTaskFailed));
       } finally {
+        stoppingTaskIdsRef.current.delete(task.task_id);
         setStoppingTaskIds((current) => {
           const next = new Set(current);
           next.delete(task.task_id);
@@ -287,7 +297,6 @@ export function useLiveCenterActions({
       onTaskCancelFailed,
       queryClient,
       runtime,
-      stoppingTaskIds,
       t,
       tenantId,
       unignoreTask,
@@ -296,7 +305,8 @@ export function useLiveCenterActions({
 
   const handleStopRoomRuns = useCallback(
     async (roomId: string) => {
-      if (!runtime || stoppingRoomIds.has(roomId)) return;
+      if (!runtime || stoppingRoomIdsRef.current.has(roomId)) return;
+      stoppingRoomIdsRef.current.add(roomId);
       setActionError(null);
       setStoppingRoomIds((current) => {
         const next = new Set(current);
@@ -336,6 +346,7 @@ export function useLiveCenterActions({
       } catch {
         setActionError(t(m.stopRunFailed));
       } finally {
+        stoppingRoomIdsRef.current.delete(roomId);
         setStoppingRoomIds((current) => {
           const next = new Set(current);
           next.delete(roomId);
@@ -343,15 +354,20 @@ export function useLiveCenterActions({
         });
       }
     },
-    [queryClient, runtime, stoppingRoomIds, t, tenantId],
+    [queryClient, runtime, t, tenantId],
   );
 
   const handleMarkRoomRead = useCallback(
     async (room: TeamHubRoomListItem) => {
       const cursor = markReadCursorForRoom(room);
-      if (!runtime || cursor === undefined || markingReadRoomIds.has(room.id)) {
+      if (
+        !runtime ||
+        cursor === undefined ||
+        markingReadRoomIdsRef.current.has(room.id)
+      ) {
         return;
       }
+      markingReadRoomIdsRef.current.add(room.id);
       setActionError(null);
       setMarkingReadRoomIds((current) => {
         const next = new Set(current);
@@ -371,6 +387,7 @@ export function useLiveCenterActions({
       } catch {
         setActionError(t(m.markAsReadFailed));
       } finally {
+        markingReadRoomIdsRef.current.delete(room.id);
         setMarkingReadRoomIds((current) => {
           const next = new Set(current);
           next.delete(room.id);
@@ -378,10 +395,12 @@ export function useLiveCenterActions({
         });
       }
     },
-    [markingReadRoomIds, queryClient, runtime, t, tenantId],
+    [queryClient, runtime, t, tenantId],
   );
 
   const handleRefreshAll = useCallback(async () => {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
     setActionError(null);
     setRefreshing(true);
     try {
@@ -407,6 +426,7 @@ export function useLiveCenterActions({
       }
       await Promise.allSettled(tasks);
     } finally {
+      refreshingRef.current = false;
       setRefreshing(false);
     }
   }, [canFetch, inbox, queryClient, refetchWorkItems, tenantId]);
