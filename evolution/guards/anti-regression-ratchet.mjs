@@ -87,6 +87,8 @@ import { checkRound41SecurityHardeningLock } from "./wave5-round41-security-lock
 import { checkRound42RRuleOAuthWrappedRatchet } from "./wave5-round42-rrule-oauth-wrapped-ratchet.mjs";
 import { checkRound43WebAccessAuthAndRRuleLock } from "./wave5-round43-webaccess-auth-rrule-lock-ratchet.mjs";
 import { checkRound44P0MeshTaintDeadlockRatchet } from "./wave5-round44-p0-mesh-taint-deadlock-ratchet.mjs";
+import { checkRound45CompanionHmacNulOfflineLock } from "./wave5-round45-companion-hmac-nul-offline-lock-ratchet.mjs";
+import { checkRound45WebNullPayloadCrashRatchet } from "./wave5-round45-web-null-payload-crash-ratchet.mjs";
 import { checkRoutineSourceFailureAndPrecheckPolicyBoundary } from "./wave5-routine-source-precheck-ratchet.mjs";
 import {
   checkCredentialVaultFillNotRevealAndKeychainBoundary,
@@ -1044,6 +1046,8 @@ export function runAllAntiRegressionRatchets(
     checkRound42RRuleOAuthWrappedRatchet(repoRoot, baseline),
     checkRound43WebAccessAuthAndRRuleLock(repoRoot),
     checkRound44P0MeshTaintDeadlockRatchet(repoRoot, baseline),
+    checkRound45CompanionHmacNulOfflineLock(repoRoot),
+    checkRound45WebNullPayloadCrashRatchet(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
