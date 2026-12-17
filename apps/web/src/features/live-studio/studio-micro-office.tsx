@@ -21,6 +21,7 @@ import {
 } from "@/features/rooms/members/agent-avatar";
 import { AgentAvatarPortrait } from "@/features/rooms/members/agent-avatar-portrait";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import {
   classifyHandoffSpotlight,
@@ -474,6 +475,7 @@ export function StudioMicroOffice({
   useEffect(() => {
     if (hoveredActorId === null && activeLaneIndex === null) return;
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposition(event)) return;
       if (event.key === "Escape" && !event.defaultPrevented) {
         setHoveredActorId(null);
         setActiveLaneIndex(null);

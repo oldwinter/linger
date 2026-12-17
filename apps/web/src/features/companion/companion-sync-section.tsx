@@ -299,10 +299,16 @@ export function CompanionSyncSection({
       : t(m.syncVaultNotInitialized);
 
   const conflicts = Array.isArray(conflictsQuery.data?.items)
-    ? conflictsQuery.data.items
+    ? conflictsQuery.data.items.filter(
+        (conflict): conflict is NonNullable<typeof conflict> =>
+          Boolean(conflict && typeof conflict === "object" && conflict.id),
+      )
     : [];
   const snapshots = Array.isArray(snapshotsQuery.data?.items)
-    ? snapshotsQuery.data.items
+    ? snapshotsQuery.data.items.filter(
+        (snapshot): snapshot is NonNullable<typeof snapshot> =>
+          Boolean(snapshot && typeof snapshot === "object" && snapshot.id),
+      )
     : [];
 
   return (

@@ -392,13 +392,22 @@ function VerboseHardwareDetails({
         : t(m.coolingPassive);
 
   const cpuClusters = Array.isArray(hardware.cpu?.clusters)
-    ? hardware.cpu.clusters
+    ? hardware.cpu.clusters.filter(
+        (cluster): cluster is NonNullable<typeof cluster> =>
+          Boolean(cluster && typeof cluster === "object"),
+      )
     : [];
   const cpuLoadAvg = Array.isArray(hardware.cpu?.load_avg)
-    ? hardware.cpu.load_avg
+    ? hardware.cpu.load_avg.filter(
+        (value): value is number =>
+          typeof value === "number" && Number.isFinite(value),
+      )
     : [];
   const loadedModels = Array.isArray(inference?.loaded_models)
-    ? inference.loaded_models
+    ? inference.loaded_models.filter(
+        (model): model is SystemTelemetryLoadedModel =>
+          Boolean(model && typeof model === "object"),
+      )
     : [];
 
   return (

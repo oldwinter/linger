@@ -7,7 +7,7 @@ import {
   Wifi01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -102,6 +102,10 @@ export function CompanionRemoteSection({
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [relayNotice, setRelayNotice] = useState<string | null>(null);
   const [deviceNotice, setDeviceNotice] = useState<string | null>(null);
+  const toggleRelayInFlightRef = useRef(false);
+  const refreshRelayInFlightRef = useRef(false);
+  const approvingPhoneIdsRef = useRef<Set<string>>(new Set());
+  const revokingPhoneIdsRef = useRef<Set<string>>(new Set());
 
   const phonesQuery = useQuery(pairedPhonesQueryOptions(client));
   const localClient = isLocalClient(client.api);
@@ -121,6 +125,7 @@ export function CompanionRemoteSection({
     let sent = 0;
     let received = 0;
     for (const event of events) {
+      if (!event || typeof event !== "object") continue;
       if (event.source === "relay") {
         sent += event.sent;
         received += event.received;
@@ -133,6 +138,9 @@ export function CompanionRemoteSection({
     mutationFn: (nextEnabled: boolean) =>
       updateCompanionConfig(client, tenantId, { relay_enabled: nextEnabled }),
     onSuccess: () => void invalidateCompanionQueries(queryClient, tenantId),
+    onSettled: () => {
+      toggleRelayInFlightRef.current = false;
+    },
   });
 
   const refreshRelayMutation = useMutation({
@@ -141,12 +149,18 @@ export function CompanionRemoteSection({
       setRelayNotice(t(m.remoteRelayRefreshed));
       void invalidateCompanionQueries(queryClient, tenantId);
     },
+    onSettled: () => {
+      refreshRelayInFlightRef.current = false;
+    },
   });
 
   const approvePhoneMutation = useMutation({
     mutationFn: (phoneId: string) => approvePairedPhone(client, phoneId),
     onSuccess: () =>
       void queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() }),
+    onSettled: (_data, _error, phoneId) => {
+      approvingPhoneIdsRef.current.delete(phoneId);
+    },
   });
 
   const revokePhoneMutation = useMutation({
@@ -156,18 +170,30 @@ export function CompanionRemoteSection({
       setDeviceNotice(t(m.remoteDeviceRevoked));
       void queryClient.invalidateQueries({ queryKey: pairedPhonesQueryKey() });
     },
+    onSettled: (_data, _error, phoneId) => {
+      revokingPhoneIdsRef.current.delete(phoneId);
+    },
   });
 
   const relay = status.relay ?? null;
   const lanAddresses = Array.isArray(relay?.lan_addresses)
-    ? relay.lan_addresses
+    ? relay.lan_addresses.filter(
+        (addr): addr is string => typeof addr === "string",
+      )
     : [];
   const tailscaleAddresses = Array.isArray(relay?.tailscale_addresses)
-    ? relay.tailscale_addresses
+    ? relay.tailscale_addresses.filter(
+        (addr): addr is string => typeof addr === "string",
+      )
     : [];
-  const spkiPins = Array.isArray(relay?.spki_pins) ? relay.spki_pins : [];
+  const spkiPins = Array.isArray(relay?.spki_pins)
+    ? relay.spki_pins.filter((pin): pin is string => typeof pin === "string")
+    : [];
   const phones = Array.isArray(phonesQuery.data?.items)
-    ? phonesQuery.data.items
+    ? phonesQuery.data.items.filter(
+        (phone): phone is NonNullable<typeof phone> =>
+          Boolean(phone && typeof phone === "object" && phone.id),
+      )
     : [];
 
   const relaySwitchDisabled =
@@ -289,7 +315,16 @@ export function CompanionRemoteSection({
           }
           icon={<Icon icon={Shield01Icon} size={18} />}
           label={t(m.remoteRelayToggleLabel)}
-          onChange={(checked) => toggleRelayMutation.mutate(checked)}
+          onChange={(checked) => {
+            if (
+              toggleRelayInFlightRef.current ||
+              toggleRelayMutation.isPending
+            ) {
+              return;
+            }
+            toggleRelayInFlightRef.current = true;
+            toggleRelayMutation.mutate(checked);
+          }}
         />
 
         <CompanionRow
@@ -321,7 +356,16 @@ export function CompanionRemoteSection({
             <Button
               disabled={status.air_gapped || status.mode === "local_only"}
               loading={refreshRelayMutation.isPending}
-              onClick={() => refreshRelayMutation.mutate()}
+              onClick={() => {
+                if (
+                  refreshRelayInFlightRef.current ||
+                  refreshRelayMutation.isPending
+                ) {
+                  return;
+                }
+                refreshRelayInFlightRef.current = true;
+                refreshRelayMutation.mutate();
+              }}
               size="compact"
               tone="ghost"
             >
@@ -384,7 +428,13 @@ export function CompanionRemoteSection({
                       <Button
                         data-voice-risk="confirm"
                         loading={approvePhoneMutation.isPending}
-                        onClick={() => approvePhoneMutation.mutate(phone.id)}
+                        onClick={() => {
+                          if (approvingPhoneIdsRef.current.has(phone.id)) {
+                            return;
+                          }
+                          approvingPhoneIdsRef.current.add(phone.id);
+                          approvePhoneMutation.mutate(phone.id);
+                        }}
                         size="compact"
                         tone="primary"
                       >
@@ -404,7 +454,13 @@ export function CompanionRemoteSection({
                         <Button
                           data-voice-risk="confirm"
                           loading={revokePhoneMutation.isPending}
-                          onClick={() => revokePhoneMutation.mutate(phone.id)}
+                          onClick={() => {
+                            if (revokingPhoneIdsRef.current.has(phone.id)) {
+                              return;
+                            }
+                            revokingPhoneIdsRef.current.add(phone.id);
+                            revokePhoneMutation.mutate(phone.id);
+                          }}
                           size="compact"
                           tone="danger"
                         >

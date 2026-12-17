@@ -1,7 +1,7 @@
 import { Alert02Icon } from "@hugeicons/core-free-icons";
 import LockIcon from "@hugeicons/core-free-icons/LockIcon";
 import Shield01Icon from "@hugeicons/core-free-icons/Shield01Icon";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -121,6 +121,9 @@ export default function NetworkActivityPanel({
   }>();
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string>();
+  const clearInFlightRef = useRef(false);
+  const confirmInFlightRef = useRef(false);
+  const airgapInFlightRef = useRef(false);
   const activity = useActivity(client, tenantId, {
     pollIntervalMs: paused ? false : 1000,
   });
@@ -129,15 +132,16 @@ export default function NetworkActivityPanel({
   const data = paused?.data ?? live;
   const observedAt = paused?.at ?? (activity.observedAt || Date.now());
   const at = observedAt - offset * 1000;
-  const current = data?.events
+  const rawEvents = Array.isArray(data?.events) ? data.events : [];
+  const current = rawEvents
     .slice()
     .reverse()
-    .find((e) => e.turn && e.room);
+    .find((e) => e?.turn && e?.room);
   const selection = state?.room
     ? state
     : { room: current?.room, turn: current?.turn };
   const { filtered, global, rate } = activityWindow(
-    data?.events ?? [],
+    rawEvents,
     at,
     selection,
     turnOnly,
@@ -147,15 +151,15 @@ export default function NetworkActivityPanel({
   const chosen = groups.find((group) => group.key === selected);
   const rows = requests(chosen?.samples ?? filtered);
   const recent = offset
-    ? activityWindow(
-        data?.events ?? [],
-        observedAt,
-        selection,
-        turnOnly,
-        outside,
-      ).filtered
+    ? activityWindow(rawEvents, observedAt, selection, turnOnly, outside)
+        .filtered
     : filtered;
   const server = live?.server;
+  const pendingRequests = Array.isArray(server?.pending)
+    ? server.pending.filter((req): req is NonNullable<typeof req> =>
+        Boolean(req && typeof req === "object" && req.id),
+      )
+    : [];
   const reset = () => {
     setPaused(undefined);
     setOffset(0);
@@ -173,9 +177,23 @@ export default function NetworkActivityPanel({
         <h1 className="text-xl font-medium">{t(m.title)}</h1>
         <span className="text-muted-foreground">
           {t(m.device)} ·{" "}
-          {t(!local ? m.remote : live?.interrupted ? m.interrupted : m.partial)}
+          {t(
+            !local
+              ? m.remote
+              : live?.interrupted || query.isError
+                ? m.interrupted
+                : m.partial,
+          )}
         </span>
       </div>
+      {query.isError ? (
+        <p
+          className="rounded-xl border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-[var(--app-status-warning-text)]"
+          role="alert"
+        >
+          {t(m.interrupted)}
+        </p>
+      ) : null}
       {airgap.available ? (
         <div
           className={
@@ -222,7 +240,21 @@ export default function NetworkActivityPanel({
               disabled={
                 airgap.busy || (airgap.orgPolicyLocked && airgap.enabled)
               }
-              onClick={() => void airgap.toggle("network-panel")}
+              onClick={() => {
+                if (
+                  airgapInFlightRef.current ||
+                  airgap.busy ||
+                  (airgap.orgPolicyLocked && airgap.enabled)
+                ) {
+                  return;
+                }
+                airgapInFlightRef.current = true;
+                void Promise.resolve(airgap.toggle("network-panel")).finally(
+                  () => {
+                    airgapInFlightRef.current = false;
+                  },
+                );
+              }}
               size="compact"
               tone={airgap.enabled ? "secondary" : "primary"}
             >
@@ -253,7 +285,7 @@ export default function NetworkActivityPanel({
           </p>
         </div>
       ) : null}
-      {(Array.isArray(server?.pending) ? server.pending : []).map((e) => (
+      {pendingRequests.map((e) => (
         <Approval key={e.id} activity={activity} request={e} />
       ))}
       <div className="grid grid-cols-2 gap-2 sm:gap-3">
@@ -353,9 +385,18 @@ export default function NetworkActivityPanel({
             size="compact"
             disabled={control.isPending}
             onClick={() => {
+              if (clearInFlightRef.current || control.isPending) return;
+              clearInFlightRef.current = true;
               reset();
               setSelected(undefined);
-              control.mutate({ action: "clear" });
+              control.mutate(
+                { action: "clear" },
+                {
+                  onSettled: () => {
+                    clearInFlightRef.current = false;
+                  },
+                },
+              );
             }}
           >
             {t(m.clear)}
@@ -379,11 +420,20 @@ export default function NetworkActivityPanel({
               disabled={control.isPending}
               data-voice-risk="never"
               checked={server.confirm}
-              onChange={(e) =>
-                control.mutate({
-                  action: e.target.checked ? "enable" : "disable",
-                })
-              }
+              onChange={(e) => {
+                if (confirmInFlightRef.current || control.isPending) return;
+                confirmInFlightRef.current = true;
+                control.mutate(
+                  {
+                    action: e.target.checked ? "enable" : "disable",
+                  },
+                  {
+                    onSettled: () => {
+                      confirmInFlightRef.current = false;
+                    },
+                  },
+                );
+              }}
             />
             {t(m.confirm)}
           </label>

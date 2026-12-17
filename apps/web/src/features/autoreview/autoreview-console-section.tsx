@@ -110,6 +110,9 @@ export interface AutoreviewConsoleSectionProps {
  * Natural-Language Rules, and 3-Run Graduated Autonomy console rendered inside
  * Settings -> Privacy & Safety.
  */
+const WRAPPABLE_STATUS_PILL_CLASSES =
+  "[&>.town-badge]:h-auto! [&>.town-badge]:min-h-[22px]! [&>.town-badge]:min-w-0! [&>.town-badge]:max-w-full! [&>.town-badge]:shrink! [&>.town-badge]:py-0.5! [&>.town-badge]:whitespace-normal! [&>.town-badge]:break-words!";
+
 export function AutoreviewConsoleSection({
   client: clientOverride,
   computerId,
@@ -348,7 +351,7 @@ export function AutoreviewConsoleSection({
       className="flex min-w-0 flex-col gap-4 rounded-2xl border border-border bg-app-surface p-5"
       data-testid="autoreview-console-section"
     >
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h2 className="text-base font-semibold text-app-ink">
             {t(m.sectionTitle)}
@@ -357,12 +360,15 @@ export function AutoreviewConsoleSection({
             {t(m.sectionSubtitle)}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
           {modelStatus.ready ? (
-            <span data-testid="autoreview-local-model-ready-pill">
+            <span
+              className={`inline-flex min-w-0 max-w-full ${WRAPPABLE_STATUS_PILL_CLASSES}`}
+              data-testid="autoreview-local-model-ready-pill"
+            >
               <StatusPill tone="success">
-                <Icon icon={ShieldCheckIcon} size={12} />
-                <span>
+                <Icon className="shrink-0" icon={ShieldCheckIcon} size={12} />
+                <span className="min-w-0 break-words">
                   {t(m.localModelReadyBadge, {
                     model: modelStatus.model_id ?? "local",
                     provider: modelStatus.provider ?? "local",
@@ -371,10 +377,15 @@ export function AutoreviewConsoleSection({
               </StatusPill>
             </span>
           ) : (
-            <span data-testid="autoreview-fallback-pill">
+            <span
+              className={`inline-flex min-w-0 max-w-full ${WRAPPABLE_STATUS_PILL_CLASSES}`}
+              data-testid="autoreview-fallback-pill"
+            >
               <StatusPill tone="neutral">
-                <Icon icon={ShieldCheckIcon} size={12} />
-                <span>{t(m.localModelFallbackBadge)}</span>
+                <Icon className="shrink-0" icon={ShieldCheckIcon} size={12} />
+                <span className="min-w-0 break-words">
+                  {t(m.localModelFallbackBadge)}
+                </span>
               </StatusPill>
             </span>
           )}
@@ -398,10 +409,12 @@ export function AutoreviewConsoleSection({
           className="flex flex-col gap-2 rounded-xl border border-border bg-muted/40 p-3.5 text-xs"
           data-testid="autoreview-enterprise-lock-banner"
         >
-          <div className="flex flex-wrap items-center gap-2">
+          <div
+            className={`flex min-w-0 max-w-full flex-wrap items-center gap-2 ${WRAPPABLE_STATUS_PILL_CLASSES}`}
+          >
             <StatusPill tone="warning">
-              <Icon icon={LockIcon} size={12} />
-              <span>
+              <Icon className="shrink-0" icon={LockIcon} size={12} />
+              <span className="min-w-0 break-words">
                 {t(m.enterpriseLockTitle, {
                   version: entLock.policy_version || "v1",
                 })}

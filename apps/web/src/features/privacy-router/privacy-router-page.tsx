@@ -75,6 +75,9 @@ export function PrivacyRouterPage({
   const [decisionNotice, setDecisionNotice] = useState<string | null>(null);
   const submittingDecisionIdsRef = useRef<Set<string>>(new Set());
   const dryRunPendingRef = useRef(false);
+  const policyInFlightRef = useRef(false);
+  const glossaryInFlightRef = useRef(false);
+  const purgeInFlightRef = useRef(false);
 
   const queryComputerId = searchParams.get("computer")?.trim() || undefined;
   const highlightVault = searchParams.get("section") === "vault";
@@ -197,6 +200,7 @@ export function PrivacyRouterPage({
   }
 
   function handlePolicyModeChange(mode: PrivacyPolicyMode) {
+    if (policyInFlightRef.current || updatePolicy.isPending) return;
     setMutationError(null);
     if (
       enterpriseLock?.active &&
@@ -210,23 +214,46 @@ export function PrivacyRouterPage({
       );
       return;
     }
-    updatePolicy.mutate({ mode }, { onError: reportMutationError });
+    policyInFlightRef.current = true;
+    updatePolicy.mutate(
+      { mode },
+      {
+        onError: reportMutationError,
+        onSettled: () => {
+          policyInFlightRef.current = false;
+        },
+      },
+    );
   }
 
   function handleLocalClassifierChange(enabled: boolean) {
+    if (policyInFlightRef.current || updatePolicy.isPending) return;
+    policyInFlightRef.current = true;
     setMutationError(null);
     updatePolicy.mutate(
       {
         local_classifier_enabled: enabled,
         classifier_engine: enabled ? "hot_llm" : "l1_only",
       },
-      { onError: reportMutationError },
+      {
+        onError: reportMutationError,
+        onSettled: () => {
+          policyInFlightRef.current = false;
+        },
+      },
     );
   }
 
   function handlePurgeSession(sessionId: string) {
+    if (purgeInFlightRef.current || purgeSession.isPending) return;
+    purgeInFlightRef.current = true;
     setMutationError(null);
-    purgeSession.mutate(sessionId, { onError: reportMutationError });
+    purgeSession.mutate(sessionId, {
+      onError: reportMutationError,
+      onSettled: () => {
+        purgeInFlightRef.current = false;
+      },
+    });
   }
 
   function handleSubmitDecision(decisionId: string, choice: DecisionChoice) {
@@ -247,6 +274,7 @@ export function PrivacyRouterPage({
   }
 
   function handleUpdateGlossary(entries: readonly GlossaryEntry[]) {
+    if (glossaryInFlightRef.current || updateGlossary.isPending) return;
     setMutationError(null);
     if (enterpriseLock?.active && enterpriseLock.orgGlossary.length > 0) {
       const lockedTerms = new Set(
@@ -263,7 +291,13 @@ export function PrivacyRouterPage({
         return;
       }
     }
-    updateGlossary.mutate(entries, { onError: reportMutationError });
+    glossaryInFlightRef.current = true;
+    updateGlossary.mutate(entries, {
+      onError: reportMutationError,
+      onSettled: () => {
+        glossaryInFlightRef.current = false;
+      },
+    });
   }
 
   function handleSelectReferenceModel(modelId: string) {

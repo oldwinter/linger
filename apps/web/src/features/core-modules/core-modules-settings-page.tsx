@@ -34,6 +34,7 @@ import {
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 
 import type {
   CoreModuleCategory,
@@ -179,6 +180,9 @@ export function CoreModulesSettingsPage() {
   const { tenantId } = useParams();
   const modules = useCoreModules();
   const searchRef = useRef<HTMLInputElement>(null);
+  const searchComposingRef = useRef(false);
+  const resetInFlightRef = useRef(false);
+  const [resetting, setResetting] = useState(false);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState<FilterCategory>("all");
 
@@ -218,22 +222,30 @@ export function CoreModulesSettingsPage() {
   }
 
   async function handleResetDefaults() {
-    const previous = await modules.resetDefaults();
-    if (previous.length === 0) return;
-    showToast({
-      action: {
-        label: t(m.undo),
-        onClick: () => {
-          void modules.restoreDisabled(previous);
+    if (resetInFlightRef.current || modules.disabledCount === 0) return;
+    resetInFlightRef.current = true;
+    setResetting(true);
+    try {
+      const previous = await modules.resetDefaults();
+      if (previous.length === 0) return;
+      showToast({
+        action: {
+          label: t(m.undo),
+          onClick: () => {
+            void modules.restoreDisabled(previous);
+          },
         },
-      },
-      durationMs: 6_000,
-      message:
-        previous.length === 1
-          ? t(m.resetToastOne)
-          : t(m.resetToastMany, { count: previous.length }),
-      tone: "neutral",
-    });
+        durationMs: 6_000,
+        message:
+          previous.length === 1
+            ? t(m.resetToastOne)
+            : t(m.resetToastMany, { count: previous.length }),
+        tone: "neutral",
+      });
+    } finally {
+      resetInFlightRef.current = false;
+      setResetting(false);
+    }
   }
 
   return (
@@ -242,7 +254,8 @@ export function CoreModulesSettingsPage() {
         <Button
           data-testid="core-modules-reset"
           data-voice-risk="confirm"
-          disabled={modules.disabledCount === 0}
+          disabled={modules.disabledCount === 0 || resetting}
+          loading={resetting}
           onClick={() => void handleResetDefaults()}
           size="compact"
           tone="secondary"
@@ -289,6 +302,24 @@ export function CoreModulesSettingsPage() {
             className="h-9 w-full rounded-lg border border-border bg-background pr-9 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
             data-testid="core-modules-search"
             onChange={(event) => setQuery(event.target.value)}
+            onCompositionEnd={() => {
+              searchComposingRef.current = false;
+            }}
+            onCompositionStart={() => {
+              searchComposingRef.current = true;
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" && event.code !== "Escape") return;
+              if (searchComposingRef.current || isImeComposition(event)) {
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+              }
+              if (query) {
+                event.preventDefault();
+                setQuery("");
+              }
+            }}
             placeholder={t(m.searchPlaceholder)}
             ref={searchRef}
             type="search"

@@ -122,7 +122,10 @@ export function AgentPackageExportView({
   });
 
   const actors = Array.isArray(identityQuery.data?.actors)
-    ? identityQuery.data.actors
+    ? identityQuery.data.actors.filter(
+        (actor): actor is NonNullable<typeof actor> =>
+          Boolean(actor && typeof actor === "object"),
+      )
     : [];
   const currentActorId = actors.find(
     (actor) => actor.tenant_id === tenantId,
@@ -132,7 +135,10 @@ export function AgentPackageExportView({
 
   const exportableAgents = useMemo(() => {
     const items = Array.isArray(agentsQuery.data?.items)
-      ? agentsQuery.data.items
+      ? agentsQuery.data.items.filter(
+          (agent): agent is NonNullable<typeof agent> =>
+            Boolean(agent && typeof agent === "object" && agent.actor),
+        )
       : [];
     const owned = items.filter((agent) => {
       if (!currentActorId) return true;
@@ -156,13 +162,19 @@ export function AgentPackageExportView({
 
   const routineCountByAgent = useMemo(() => {
     const counts = new Map<string, number>();
+    const safeRooms = Array.isArray(roomsQuery.data?.items)
+      ? roomsQuery.data.items.filter((room): room is NonNullable<typeof room> =>
+          Boolean(room && typeof room === "object" && room.id),
+        )
+      : [];
     const roomsById = new Map(
-      (Array.isArray(roomsQuery.data?.items) ? roomsQuery.data.items : []).map(
-        (room) => [room.id, room] as const,
-      ),
+      safeRooms.map((room) => [room.id, room] as const),
     );
     const routines = Array.isArray(routinesQuery.data?.items)
-      ? routinesQuery.data.items
+      ? routinesQuery.data.items.filter(
+          (routine): routine is NonNullable<typeof routine> =>
+            Boolean(routine && typeof routine === "object"),
+        )
       : [];
     for (const routine of routines) {
       const targetActorId =

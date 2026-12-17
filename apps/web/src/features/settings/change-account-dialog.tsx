@@ -41,6 +41,7 @@ export function ChangeAccountDialog({
   const t = useT();
   const formId = useId();
   const emailRef = useRef<HTMLInputElement>(null);
+  const submitInFlightRef = useRef(false);
   const [newEmail, setNewEmail] = useState(isDefaultEmail ? "" : currentEmail);
   const [currentPassword, setCurrentPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -53,6 +54,9 @@ export function ChangeAccountDialog({
     onSuccess: (result) => {
       onChanged(result.email);
       onClose();
+    },
+    onSettled: () => {
+      submitInFlightRef.current = false;
     },
   });
 
@@ -75,7 +79,7 @@ export function ChangeAccountDialog({
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (mutation.isPending) return;
+    if (submitInFlightRef.current || mutation.isPending) return;
     const normalized = newEmail.trim().toLowerCase();
     if (!isValidEmailAddress(normalized)) {
       setValidationError(t(accountSettingsMessages.enterValidEmail));
@@ -89,6 +93,7 @@ export function ChangeAccountDialog({
     }
     if (!currentPassword) return;
     setValidationError("");
+    submitInFlightRef.current = true;
     mutation.mutate(normalized);
   }
 
