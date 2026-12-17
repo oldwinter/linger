@@ -164,6 +164,11 @@ func TestValidateDocPreviewURLSecurityPolicy(t *testing.T) {
 		{"data scheme blocked", "data:text/html,<h1>x</h1>", "https://hub.example.com", true, false},
 		{"linger scheme blocked", "linger://room/r1", "https://hub.example.com", true, false},
 		{"empty blocked", "", "https://hub.example.com", true, false},
+		{"userinfo credentials blocked", "https://attacker:secret@hub.example.com/v0/preview/1", "https://hub.example.com", false, false},
+		{"userinfo empty user blocked", "https://@hub.example.com/v0/preview/1", "https://hub.example.com", false, false},
+		{"empty hostBaseURL fails closed on external url", "https://evil.attacker.invalid/phish", "", false, false},
+		{"whitespace hostBaseURL fails closed", "https://hub.example.com/v0/preview/1", "   ", false, false},
+		{"hostBaseURL with userinfo blocked", "https://hub.example.com/v0/preview/1", "https://user:pass@hub.example.com", false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

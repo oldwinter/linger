@@ -58,6 +58,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { pairedPhonesQueryOptions } from "./phone-queries";
@@ -211,7 +212,7 @@ export function SettingsLayout() {
         !(event.metaKey || event.ctrlKey) ||
         event.altKey ||
         event.shiftKey ||
-        event.isComposing ||
+        isImeComposition(event) ||
         (event.key !== "\\" && event.code !== "Backslash")
       ) {
         return;
@@ -435,7 +436,13 @@ export function SettingsLayout() {
     : undefined;
   const results = searchSettings(items, term, t);
   const onNavKeyDown: KeyboardEventHandler<HTMLElement> = (event) => {
-    if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+    if (
+      event.key !== "Escape" ||
+      isImeComposition(event) ||
+      event.keyCode === 229
+    ) {
+      return;
+    }
     if (term) {
       event.preventDefault();
       event.stopPropagation();
@@ -489,7 +496,8 @@ export function SettingsLayout() {
               if (
                 event.key === "Escape" &&
                 filter &&
-                !event.nativeEvent.isComposing
+                !isImeComposition(event) &&
+                event.keyCode !== 229
               ) {
                 event.preventDefault();
                 event.stopPropagation();

@@ -223,8 +223,8 @@ fun MoreScreen(
                         onClick = onOpenHelpers,
                     )
                 }
+                TownHairline()
                 if (modes.session.simple) {
-                    TownHairline()
                     TownSheetActionRow(
                         R.drawable.ic_town_live, stringResource(R.string.mode_live), { modes.tool(RootTab.LIVE) },
                         trailingText = modes.pending.takeIf { it > 0 }?.let { stringResource(R.string.mode_pending, it) },
@@ -411,6 +411,8 @@ fun MoreScreen(
             SettingsDisclosure(stringResource(R.string.workspace_more_section), desktopToolsOpen) {
                 desktopToolsOpen = !desktopToolsOpen
             }
+        } else {
+            SectionEyebrow(stringResource(R.string.workspace_more_section))
         }
         if (desktopToolsOpen || core.blockedTerminalCount > 0) {
             SettingsCard(verticalPadding = 4.dp, horizontalPadding = 4.dp) {
@@ -701,6 +703,7 @@ fun MoreScreen(
                 SettingsDisclosure(stringResource(R.string.mode_workspace_options), workspaceOpen) {
                     workspaceOpen = !workspaceOpen
                 }
+                TownHairline()
             }
             entries.filter { workspaceOpen || activeDetail || it.first in direct }
                 .forEachIndexed { idx, (section, iconRes, textPair) ->

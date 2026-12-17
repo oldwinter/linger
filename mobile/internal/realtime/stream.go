@@ -230,6 +230,37 @@ func (m *StreamManager) isPaused() bool {
 	return !m.online || m.suspended
 }
 
+func (m *StreamManager) pauseIfNeeded() bool {
+	m.mu.Lock()
+	if m.online && !m.suspended {
+		m.mu.Unlock()
+		return false
+	}
+	emit := m.state != StatePaused
+	m.state = StatePaused
+	cb := m.callbacks.OnState
+	m.mu.Unlock()
+	if emit && cb != nil {
+		cb(StatePaused, nil)
+	}
+	return true
+}
+
+func (m *StreamManager) setStateIfActive(ctx context.Context, st StreamState, err error) bool {
+	m.mu.Lock()
+	if ctx.Err() != nil || !m.online || m.suspended {
+		m.mu.Unlock()
+		return false
+	}
+	m.state = st
+	cb := m.callbacks.OnState
+	m.mu.Unlock()
+	if cb != nil {
+		cb(st, err)
+	}
+	return true
+}
+
 func (m *StreamManager) setState(st StreamState, err error) {
 	m.mu.Lock()
 	m.state = st
@@ -266,8 +297,7 @@ func (m *StreamManager) Run(ctx context.Context) error {
 			m.setState(StateDisconnected, nil)
 			return ctx.Err()
 		}
-		if m.isPaused() {
-			m.setState(StatePaused, nil)
+		if m.pauseIfNeeded() {
 			select {
 			case <-ctx.Done():
 				m.setState(StateDisconnected, nil)
@@ -277,16 +307,39 @@ func (m *StreamManager) Run(ctx context.Context) error {
 			}
 		}
 
-		if attempt == 0 {
-			m.setState(StateConnecting, nil)
-		} else {
-			m.setState(StateReconnecting, nil)
+		nextState := StateConnecting
+		if attempt > 0 {
+			nextState = StateReconnecting
 		}
 
 		streamCtx, cancel := context.WithCancel(ctx)
 		m.mu.Lock()
+		if !m.online || m.suspended {
+			m.mu.Unlock()
+			cancel()
+			attempt = 0
+			continue
+		}
 		m.streamDrop = cancel
+		m.state = nextState
+		cb := m.callbacks.OnState
 		m.mu.Unlock()
+		if cb != nil {
+			cb(nextState, nil)
+		}
+
+		if streamCtx.Err() != nil || m.isPaused() {
+			cancel()
+			m.mu.Lock()
+			m.streamDrop = nil
+			m.mu.Unlock()
+			if ctx.Err() != nil {
+				m.setState(StateDisconnected, nil)
+				return ctx.Err()
+			}
+			attempt = 0
+			continue
+		}
 
 		healthy, expired, err := m.runOnce(streamCtx)
 		cancel()
@@ -324,7 +377,14 @@ func (m *StreamManager) Run(ctx context.Context) error {
 
 		attempt++
 		delay := m.backoffDelay(attempt)
-		m.setState(StateReconnecting, err)
+		if !m.setStateIfActive(ctx, StateReconnecting, err) {
+			if ctx.Err() != nil {
+				m.setState(StateDisconnected, nil)
+				return ctx.Err()
+			}
+			attempt = 0
+			continue
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -358,6 +418,9 @@ func (m *StreamManager) backoffDelay(attempt int) time.Duration {
 }
 
 func (m *StreamManager) runOnce(ctx context.Context) (healthy bool, expired bool, err error) {
+	if ctx.Err() != nil || m.isPaused() {
+		return false, false, ctx.Err()
+	}
 	resp, err := m.client.OpenSSE(ctx, m.BuildStreamPath())
 	if err != nil {
 		if errors.Is(err, api.ErrUnauthorized) {
@@ -372,7 +435,9 @@ func (m *StreamManager) runOnce(ctx context.Context) (healthy bool, expired bool
 
 	connectedAt := time.Now()
 	receivedFrame := false
-	m.setState(StateConnected, nil)
+	if !m.setStateIfActive(ctx, StateConnected, nil) {
+		return false, false, ctx.Err()
+	}
 
 	var sessionExpiredErr error
 	readErr := ReadSSE(resp.Body, func(frame SSEEvent) bool {

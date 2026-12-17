@@ -18,7 +18,7 @@
     <string name="mode_default">设为默认</string>
     <string name="mode_stay">保持极简</string>
     <string name="mode_explore">看看完整工作台</string>
-    <string name="mode_why_routine">想把自动化和任务放在手边吗？专家模式下点「工作」就能打开。</string>
+    <string name="mode_why_routine">想随时跟进自动化运行吗？专家模式会常驻实时入口，任务与自动化在「更多」里就能打开。</string>
     <string name="mode_why_terminal">想快速打开终端、查看运行中的任务吗？专家模式会常驻实时入口。</string>
     <string name="mode_why_jury">想随时找到智能体、跟进协作进度吗？专家模式会常驻实时入口。</string>
     <string name="mode_chats">对话</string>

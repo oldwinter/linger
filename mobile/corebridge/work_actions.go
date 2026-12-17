@@ -1342,6 +1342,7 @@ func (r *Runtime) handleWorkPocketSave(ctx context.Context, payload json.RawMess
 	var p struct {
 		Text              string  `json:"text"`
 		ExpectedUpdatedAt *string `json:"expected_updated_at,omitempty"`
+		ExpectedTenantID  string  `json:"expected_tenant_id,omitempty"`
 		ForceOverwrite    bool    `json:"force_overwrite,omitempty"`
 		Append            bool    `json:"append,omitempty"`
 	}
@@ -1397,6 +1398,9 @@ func (r *Runtime) handleWorkPocketSave(ctx context.Context, payload json.RawMess
 	tenantID, client := session.TenantID, session.Client
 	if tenantID == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: pocket note tenant unavailable")
+	}
+	if expectedTenant := strings.TrimSpace(p.ExpectedTenantID); expectedTenant != "" && expectedTenant != tenantID {
+		return nil, "TENANT_MISMATCH", errors.New("corebridge: pocket note tenant changed before save")
 	}
 	today := ws.today()
 	drafts, err := loadPocketDrafts(ctx, session)

@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -43,6 +45,35 @@ object PreviewWorkCoreGateway : WorkCoreGateway {
 
 fun workCoreGateway(nativeCoreActive: Boolean): WorkCoreGateway =
     if (nativeCoreActive) NativeWorkCoreGateway else PreviewWorkCoreGateway
+
+/**
+ * Identity scope that owns a [WorkController] instance and its unsaved Pocket draft.
+ * Any host, tenant, account, actor, demo-mode, or native-core transition invalidates
+ * in-flight work coroutines and suppresses cross-scope draft flushes on disposal.
+ */
+data class WorkIdentityScopeKey(
+    val nativeCoreActive: Boolean,
+    val demoMode: Boolean,
+    val hostId: String?,
+    val tenantId: String?,
+    val accountId: String?,
+    val actorId: String?,
+) {
+    companion object {
+        fun from(
+            nativeCoreActive: Boolean,
+            core: CoreScopeDto?,
+            currentActorId: String? = core?.currentActorId(),
+        ): WorkIdentityScopeKey = WorkIdentityScopeKey(
+            nativeCoreActive = nativeCoreActive,
+            demoMode = core?.demoMode == true,
+            hostId = core?.activeHost?.id?.takeIf { it.isNotBlank() },
+            tenantId = (core?.tenantId ?: core?.activeHost?.tenantId)?.takeIf { it.isNotBlank() },
+            accountId = (core?.identity?.account?.id ?: core?.activeHost?.accountId)?.takeIf { it.isNotBlank() },
+            actorId = currentActorId?.takeIf { it.isNotBlank() },
+        )
+    }
+}
 
 /**
  * Display status for today's Pocket Note scratchpad, distinguishing quiet local
@@ -86,6 +117,7 @@ data class WorkUiState(
     val routineBusyId: String? = null,
     val routineRunBusyId: String? = null,
     internal val routineScopeToken: Long = 0L,
+    internal val workScopeToken: Long = 0L,
     val routineSaveBusy: Boolean = false,
     val routineSaveError: String? = null,
     val routineEditLoading: Boolean = false,
@@ -159,15 +191,79 @@ class WorkController(
     internal val beginRoutine: () -> ActionReceipt? = { null },
     internal val strings: (Int) -> String = { "" },
     internal val routineScope: CoroutineScope = scope,
+    internal val boundScopeKey: WorkIdentityScopeKey? = null,
+    internal val currentScopeKeyProvider: () -> WorkIdentityScopeKey? = { boundScopeKey },
 ) {
     internal val _state = MutableStateFlow(WorkUiState())
     val state: StateFlow<WorkUiState> = _state.asStateFlow()
 
     private var pocketDebounceJob: Job? = null
-    private var pocketSaveSeq: Long = 0L
+    private val pocketSaveSeq = AtomicLong(0L)
     internal var previewSeq: Int = 100
+    private val workScopeTokenGen = AtomicLong(0L)
+    private val activeWorkJobs = ConcurrentHashMap.newKeySet<Job>()
     private val routineRunsGenerationById = ConcurrentHashMap<String, AtomicLong>()
     private val routineWebhooksLoadGen = AtomicLong(0L)
+
+    // CoreBridge dispatch is synchronous and may finish after scope disposal or identity switch.
+    // Verify the work scope token, coroutine liveness, and live identity before dispatch, after
+    // dispatch, inside every atomic state update, and again on the UI thread before callbacks.
+    private class WorkOperation(private val controller: WorkController) {
+        private val token = controller.currentWorkScopeToken()
+
+        fun isCurrentScope(state: WorkUiState = controller._state.value): Boolean =
+            controller.scope.isActive &&
+                controller.currentWorkScopeToken() == token &&
+                state.workScopeToken == token &&
+                controller.isSameActiveScope()
+
+        fun launch(
+            dispatcher: CoroutineDispatcher? = controller.ioDispatcher,
+            block: suspend () -> Unit,
+        ): Job = controller.launchTrackedWorkJob(token, dispatcher) {
+            if (isCurrentScope()) block()
+        }
+
+        fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+            if (!isCurrentScope()) throw CancellationException("Work scope changed")
+            val response = controller.gateway.dispatch(type, payload)
+            if (!isCurrentScope()) throw CancellationException("Work scope changed")
+            return response
+        }
+
+        fun update(transform: (WorkUiState) -> WorkUiState) {
+            controller._state.update { if (isCurrentScope(it)) transform(it) else it }
+        }
+
+        suspend fun onMain(block: () -> Unit) {
+            withContext(controller.mainDispatcher) {
+                if (isCurrentScope()) block()
+            }
+        }
+    }
+
+    internal fun currentWorkScopeToken(): Long = workScopeTokenGen.get()
+
+    internal fun isSameActiveScope(): Boolean =
+        boundScopeKey == null || currentScopeKeyProvider() == boundScopeKey
+
+    private fun launchTrackedWorkJob(
+        token: Long,
+        dispatcher: CoroutineDispatcher?,
+        block: suspend () -> Unit,
+    ): Job {
+        val job = if (dispatcher != null) {
+            scope.launch(dispatcher) { block() }
+        } else {
+            scope.launch { block() }
+        }
+        activeWorkJobs.add(job)
+        job.invokeOnCompletion { activeWorkJobs.remove(job) }
+        if (workScopeTokenGen.get() != token || !isSameActiveScope()) {
+            job.cancel()
+        }
+        return job
+    }
 
     internal fun nextRoutineWebhooksLoadGen(): Long = routineWebhooksLoadGen.incrementAndGet()
 
@@ -187,6 +283,82 @@ class WorkController(
         refreshIssues()
         refreshRoutines()
         refreshPocketNotes(syncOutbox = true)
+    }
+
+    internal fun resetWorkScope() {
+        pocketDebounceJob?.cancel()
+        pocketDebounceJob = null
+        pocketSaveSeq.incrementAndGet()
+        val nextToken = workScopeTokenGen.incrementAndGet()
+        activeWorkJobs.toList().forEach { it.cancel() }
+        activeWorkJobs.clear()
+        _state.update {
+            it.copy(
+                workScopeToken = nextToken,
+                issues = emptyList(),
+                issuesLoading = false,
+                issuesLoaded = false,
+                issuesOffline = false,
+                issuesError = null,
+                issueAvatars = emptyMap(),
+                issueCreateBusy = false,
+                issueCreateError = null,
+                selectedIssueId = null,
+                detail = null,
+                detailLoading = false,
+                detailActionBusy = false,
+                commentBusy = false,
+                detailError = null,
+                pendingArchiveUndo = null,
+                pocketNotes = emptyList(),
+                pocketDraft = "",
+                pocketDirty = false,
+                pocketExpectedUpdatedAt = null,
+                pocketSaveStatus = PocketSaveStatus.SAVED,
+                pocketOutboxPending = 0,
+                pocketServerText = "",
+                pocketError = null,
+                pocketLoading = false,
+                pocketLoaded = false,
+                pocketStructureBusy = false,
+                pocketStructuredPreview = null,
+                pocketSendBusy = false,
+            )
+        }
+    }
+
+    /**
+     * Disposes all routine and non-routine work scopes. Only flushes an unsaved
+     * debounced Pocket draft when the live active identity scope still matches
+     * this controller's [boundScopeKey] (for example, navigating to another tab
+     * under the same tenant/account/actor); never flushes across an account,
+     * tenant, host, or actor switch.
+     */
+    fun dispose() {
+        val pendingJob = pocketDebounceJob
+        val hasPendingDraft = pendingJob != null && pendingJob.isActive
+        val draftSnapshot = if (hasPendingDraft && isSameActiveScope()) _state.value else null
+        val expectedTenantId = boundScopeKey?.tenantId?.trim()?.takeIf { it.isNotEmpty() }
+
+        pendingJob?.cancel()
+        pocketDebounceJob = null
+
+        resetRoutineScope()
+        resetWorkScope()
+
+        if (draftSnapshot != null && gateway.isActive && isSameActiveScope()) {
+            val payload = buildJsonObject {
+                put("text", draftSnapshot.pocketDraft)
+                put("force_overwrite", false)
+                draftSnapshot.pocketExpectedUpdatedAt?.let { put("expected_updated_at", it) }
+                if (expectedTenantId != null) put("expected_tenant_id", expectedTenantId)
+            }
+            CoroutineScope(ioDispatcher).launch {
+                if (isSameActiveScope()) {
+                    runCatching { gateway.dispatch("work.pocket.save", payload) }
+                }
+            }
+        }
     }
 
     internal fun resetRoutineScope() {
@@ -225,7 +397,7 @@ class WorkController(
 
     fun onDirty(dirty: List<String>) {
         if (dirty.any { it == "work" }) {
-            if (!gateway.isActive) return
+            if (!gateway.isActive || !isSameActiveScope()) return
             refreshIssues()
             refreshRoutines()
             refreshPocketNotes(syncOutbox = false)
@@ -254,13 +426,15 @@ class WorkController(
     }
 
     fun refreshIssues() {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         if (!gateway.isActive) {
-            _state.update { it.copy(issuesLoading = false, issuesLoaded = true, issuesError = null) }
+            op.update { it.copy(issuesLoading = false, issuesLoaded = true, issuesError = null) }
             return
         }
-        _state.update { it.copy(issuesLoading = true, issuesError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(issuesLoading = true, issuesError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.listFiltered",
                 buildJsonObject {
                     put("include_archived", true)
@@ -271,7 +445,7 @@ class WorkController(
                 val decoded = runCatching {
                     CoreBridgeJson.decodeFromJsonElement<WorkItemListResultDto>(resp.data)
                 }.getOrNull()
-                _state.update { prev ->
+                op.update { prev ->
                     if (decoded != null) {
                         prev.copy(
                             issues = decoded.items,
@@ -286,7 +460,7 @@ class WorkController(
                     }
                 }
             } else {
-                _state.update {
+                op.update {
                     it.copy(
                         issuesLoading = false,
                         issuesLoaded = true,
@@ -307,6 +481,8 @@ class WorkController(
         successToast: (Long) -> String,
         onSuccess: (WorkItemRecordDto) -> Unit = {},
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty()) return
         val cleanDesc = description.trim()
@@ -326,20 +502,22 @@ class WorkController(
                 createdAt = Instant.now().toString(),
                 updatedAt = Instant.now().toString(),
             )
-            _state.update { prev ->
+            op.update { prev ->
                 prev.copy(
                     issues = listOf(created) + prev.issues,
                     issueCreateBusy = false,
                     issueCreateError = null,
                 )
             }
-            onToast(successToast(created.number), false)
-            onSuccess(created)
+            if (op.isCurrentScope()) {
+                onToast(successToast(created.number), false)
+                onSuccess(created)
+            }
             return
         }
 
-        _state.update { it.copy(issueCreateBusy = true, issueCreateError = null) }
-        scope.launch(ioDispatcher) {
+        op.update { it.copy(issueCreateBusy = true, issueCreateError = null) }
+        op.launch {
             val payload = buildJsonObject {
                 put("kind", kind)
                 put("title", cleanTitle)
@@ -352,26 +530,26 @@ class WorkController(
                 }
                 if (cleanOrigin != null) put("origin_room_id", cleanOrigin)
             }
-            val resp = gateway.dispatch("work.create", payload)
+            val resp = op.dispatch("work.create", payload)
             val created = resp.data?.let {
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkItemMutationResultDto>(it).workItem }.getOrNull()
             }
             if (resp.ok && created != null) {
-                _state.update { prev ->
+                op.update { prev ->
                     prev.copy(
                         issues = upsertWorkItem(prev.issues, created, prepend = true),
                         issueCreateBusy = false,
                         issueCreateError = null,
                     )
                 }
-                withContext(mainDispatcher) {
+                op.onMain {
                     onToast(successToast(created.number), false)
                     onSuccess(created)
                 }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not create item"
-                _state.update { it.copy(issueCreateBusy = false, issueCreateError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(issueCreateBusy = false, issueCreateError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
@@ -408,14 +586,16 @@ class WorkController(
     }
 
     fun refreshIssueDetail(workItemId: String, kindHint: String = "") {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val cleanId = workItemId.trim()
         if (cleanId.isEmpty() || !gateway.isActive) {
-            _state.update { it.copy(detailLoading = false) }
+            op.update { it.copy(detailLoading = false) }
             return
         }
-        _state.update { it.copy(detailLoading = true, detailError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(detailLoading = true, detailError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.detail",
                 buildJsonObject {
                     put("work_item_id", cleanId)
@@ -426,7 +606,7 @@ class WorkController(
                 val decoded = runCatching {
                     CoreBridgeJson.decodeFromJsonElement<WorkItemDetailDto>(resp.data)
                 }.getOrNull()
-                _state.update { prev ->
+                op.update { prev ->
                     if (prev.selectedIssueId != cleanId) {
                         prev
                     } else if (decoded != null) {
@@ -443,7 +623,7 @@ class WorkController(
                     }
                 }
             } else {
-                _state.update { prev ->
+                op.update { prev ->
                     if (prev.selectedIssueId != cleanId) {
                         prev
                     } else {
@@ -465,6 +645,8 @@ class WorkController(
         successToast: String,
         onSuccess: () -> Unit = {},
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty()) return
         val cleanDesc = description.trim()
@@ -477,15 +659,17 @@ class WorkController(
                 version = item.version + 1,
                 updatedAt = Instant.now().toString(),
             )
-            applyUpdatedWorkItem(updated)
-            onToast(successToast, false)
-            onSuccess()
+            applyUpdatedWorkItem(op, updated)
+            if (op.isCurrentScope()) {
+                onToast(successToast, false)
+                onSuccess()
+            }
             return
         }
 
-        _state.update { it.copy(detailActionBusy = true, detailError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(detailActionBusy = true, detailError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.update",
                 buildJsonObject {
                     put("work_item_id", item.id)
@@ -499,16 +683,16 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkItemMutationResultDto>(it).workItem }.getOrNull()
             }
             if (resp.ok && updated != null) {
-                applyUpdatedWorkItem(updated)
-                _state.update { it.copy(detailActionBusy = false) }
-                withContext(mainDispatcher) {
+                applyUpdatedWorkItem(op, updated)
+                op.update { it.copy(detailActionBusy = false) }
+                op.onMain {
                     onToast(successToast, false)
                     onSuccess()
                 }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update item"
-                _state.update { it.copy(detailActionBusy = false, detailError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(detailActionBusy = false, detailError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
@@ -519,6 +703,8 @@ class WorkController(
         resolution: String? = null,
         successToast: String,
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         if (!gateway.isActive) {
             val updated = item.copy(
                 state = nextState,
@@ -526,14 +712,14 @@ class WorkController(
                 version = item.version + 1,
                 updatedAt = Instant.now().toString(),
             )
-            applyUpdatedWorkItem(updated)
-            onToast(successToast, false)
+            applyUpdatedWorkItem(op, updated)
+            if (op.isCurrentScope()) onToast(successToast, false)
             return
         }
 
-        _state.update { it.copy(detailActionBusy = true, detailError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(detailActionBusy = true, detailError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.transition",
                 buildJsonObject {
                     put("work_item_id", item.id)
@@ -546,14 +732,16 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkItemMutationResultDto>(it).workItem }.getOrNull()
             }
             if (resp.ok && updated != null) {
-                applyUpdatedWorkItem(updated)
-                _state.update { it.copy(detailActionBusy = false) }
-                refreshIssueDetail(updated.id, kindHint = updated.kind)
-                withContext(mainDispatcher) { onToast(successToast, false) }
+                applyUpdatedWorkItem(op, updated)
+                op.update { it.copy(detailActionBusy = false) }
+                if (op.isCurrentScope()) {
+                    refreshIssueDetail(updated.id, kindHint = updated.kind)
+                }
+                op.onMain { onToast(successToast, false) }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update status"
-                _state.update { it.copy(detailActionBusy = false, detailError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(detailActionBusy = false, detailError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
@@ -564,6 +752,8 @@ class WorkController(
         undoLabel: String = "",
         undoSuccessToast: String = "",
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val archiving = !item.isArchived
         if (!gateway.isActive) {
             val updated = item.copy(
@@ -571,8 +761,9 @@ class WorkController(
                 version = item.version + 1,
                 updatedAt = Instant.now().toString(),
             )
-            applyUpdatedWorkItem(updated)
+            applyUpdatedWorkItem(op, updated)
             emitArchiveFeedback(
+                op = op,
                 archiving = archiving,
                 updated = updated,
                 successToast = successToast,
@@ -582,10 +773,10 @@ class WorkController(
             return
         }
 
-        _state.update { it.copy(detailActionBusy = true, detailError = null) }
-        scope.launch(ioDispatcher) {
+        op.update { it.copy(detailActionBusy = true, detailError = null) }
+        op.launch {
             val action = if (archiving) "work.archive" else "work.unarchive"
-            val resp = gateway.dispatch(
+            val resp = op.dispatch(
                 action,
                 buildJsonObject {
                     put("work_item_id", item.id)
@@ -596,10 +787,11 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkItemMutationResultDto>(it).workItem }.getOrNull()
             }
             if (resp.ok && updated != null) {
-                applyUpdatedWorkItem(updated)
-                _state.update { it.copy(detailActionBusy = false) }
-                withContext(mainDispatcher) {
+                applyUpdatedWorkItem(op, updated)
+                op.update { it.copy(detailActionBusy = false) }
+                op.onMain {
                     emitArchiveFeedback(
+                        op = op,
                         archiving = archiving,
                         updated = updated,
                         successToast = successToast,
@@ -609,35 +801,39 @@ class WorkController(
                 }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update archive status"
-                _state.update { it.copy(detailActionBusy = false, detailError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(detailActionBusy = false, detailError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
 
     private fun emitArchiveFeedback(
+        op: WorkOperation,
         archiving: Boolean,
         updated: WorkItemRecordDto,
         successToast: String,
         undoLabel: String,
         undoSuccessToast: String,
     ) {
+        if (!op.isCurrentScope()) return
         if (!archiving) {
-            _state.update { it.copy(pendingArchiveUndo = null) }
+            op.update { it.copy(pendingArchiveUndo = null) }
             onToast(successToast, false)
             return
         }
         val actionCallback = onActionToast
         if (actionCallback != null && undoLabel.isNotBlank()) {
-            _state.update { it.copy(pendingArchiveUndo = null) }
+            op.update { it.copy(pendingArchiveUndo = null) }
             actionCallback(successToast, undoLabel) {
-                toggleArchiveIssue(
-                    item = updated,
-                    successToast = undoSuccessToast.ifBlank { successToast },
-                )
+                if (op.isCurrentScope()) {
+                    toggleArchiveIssue(
+                        item = updated,
+                        successToast = undoSuccessToast.ifBlank { successToast },
+                    )
+                }
             }
         } else if (undoLabel.isNotBlank()) {
-            _state.update { it.copy(pendingArchiveUndo = updated) }
+            op.update { it.copy(pendingArchiveUndo = updated) }
         } else {
             onToast(successToast, false)
         }
@@ -648,6 +844,8 @@ class WorkController(
         actor: ActorDto,
         successToast: String,
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         if (!gateway.isActive) {
             if (item.assignees.any { it.actor.id == actor.id }) return
             val updated = item.copy(
@@ -662,14 +860,14 @@ class WorkController(
                 ),
                 version = item.version + 1,
             )
-            applyUpdatedWorkItem(updated)
-            onToast(successToast, false)
+            applyUpdatedWorkItem(op, updated)
+            if (op.isCurrentScope()) onToast(successToast, false)
             return
         }
 
-        _state.update { it.copy(detailActionBusy = true, detailError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(detailActionBusy = true, detailError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.assign",
                 buildJsonObject {
                     put("work_item_id", item.id)
@@ -680,14 +878,16 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkAssignResultDto>(it) }.getOrNull()
             }
             if (resp.ok) {
-                decoded?.workItem?.let { applyUpdatedWorkItem(it) }
-                _state.update { it.copy(detailActionBusy = false) }
-                refreshIssueDetail(item.id, kindHint = item.kind)
-                withContext(mainDispatcher) { onToast(successToast, false) }
+                decoded?.workItem?.let { applyUpdatedWorkItem(op, it) }
+                op.update { it.copy(detailActionBusy = false) }
+                if (op.isCurrentScope()) {
+                    refreshIssueDetail(item.id, kindHint = item.kind)
+                }
+                op.onMain { onToast(successToast, false) }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not assign member"
-                _state.update { it.copy(detailActionBusy = false, detailError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(detailActionBusy = false, detailError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
@@ -697,19 +897,21 @@ class WorkController(
         actorId: String,
         successToast: String,
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         if (!gateway.isActive) {
             val updated = item.copy(
                 assignees = item.assignees.filterNot { it.actor.id == actorId },
                 version = item.version + 1,
             )
-            applyUpdatedWorkItem(updated)
-            onToast(successToast, false)
+            applyUpdatedWorkItem(op, updated)
+            if (op.isCurrentScope()) onToast(successToast, false)
             return
         }
 
-        _state.update { it.copy(detailActionBusy = true, detailError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(detailActionBusy = true, detailError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.unassign",
                 buildJsonObject {
                     put("work_item_id", item.id)
@@ -720,14 +922,16 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkAssignResultDto>(it) }.getOrNull()
             }
             if (resp.ok) {
-                decoded?.workItem?.let { applyUpdatedWorkItem(it) }
-                _state.update { it.copy(detailActionBusy = false) }
-                refreshIssueDetail(item.id, kindHint = item.kind)
-                withContext(mainDispatcher) { onToast(successToast, false) }
+                decoded?.workItem?.let { applyUpdatedWorkItem(op, it) }
+                op.update { it.copy(detailActionBusy = false) }
+                if (op.isCurrentScope()) {
+                    refreshIssueDetail(item.id, kindHint = item.kind)
+                }
+                op.onMain { onToast(successToast, false) }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not remove assignee"
-                _state.update { it.copy(detailActionBusy = false, detailError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(detailActionBusy = false, detailError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
@@ -737,6 +941,8 @@ class WorkController(
         body: String,
         onSuccess: () -> Unit = {},
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val cleanBody = body.trim()
         if (cleanBody.isEmpty()) return
 
@@ -751,17 +957,17 @@ class WorkController(
                 createdAt = Instant.now().toString(),
                 updatedAt = Instant.now().toString(),
             )
-            _state.update { prev ->
+            op.update { prev ->
                 val cur = prev.detail ?: return@update prev
                 if (cur.workItemId != workItemId) prev else prev.copy(detail = cur.copy(comments = cur.comments + cm))
             }
-            onSuccess()
+            if (op.isCurrentScope()) onSuccess()
             return
         }
 
-        _state.update { it.copy(commentBusy = true, detailError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(commentBusy = true, detailError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.comment.create",
                 buildJsonObject {
                     put("work_item_id", workItemId)
@@ -772,7 +978,7 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkCommentMutationResultDto>(it).comment }.getOrNull()
             }
             if (resp.ok && created != null) {
-                _state.update { prev ->
+                op.update { prev ->
                     val cur = prev.detail
                     val nextDetail = if (cur != null && cur.workItemId == workItemId) {
                         cur.copy(comments = cur.comments + created)
@@ -781,11 +987,11 @@ class WorkController(
                     }
                     prev.copy(detail = nextDetail, commentBusy = false)
                 }
-                withContext(mainDispatcher) { onSuccess() }
+                op.onMain { onSuccess() }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not post comment"
-                _state.update { it.copy(commentBusy = false, detailError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(commentBusy = false, detailError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
@@ -796,19 +1002,21 @@ class WorkController(
         newBody: String,
         onSuccess: () -> Unit = {},
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val cleanBody = newBody.trim()
         if (cleanBody.isEmpty()) return
 
         if (!gateway.isActive) {
             val edited = comment.copy(body = cleanBody, version = comment.version + 1, updatedAt = Instant.now().toString())
-            replaceDetailComment(workItemId, edited)
-            onSuccess()
+            replaceDetailComment(op, workItemId, edited)
+            if (op.isCurrentScope()) onSuccess()
             return
         }
 
-        _state.update { it.copy(commentBusy = true, detailError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(commentBusy = true, detailError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.comment.update",
                 buildJsonObject {
                     put("work_item_id", workItemId)
@@ -821,13 +1029,13 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkCommentMutationResultDto>(it).comment }.getOrNull()
             }
             if (resp.ok && updated != null) {
-                replaceDetailComment(workItemId, updated)
-                _state.update { it.copy(commentBusy = false) }
-                withContext(mainDispatcher) { onSuccess() }
+                replaceDetailComment(op, workItemId, updated)
+                op.update { it.copy(commentBusy = false) }
+                op.onMain { onSuccess() }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update comment"
-                _state.update { it.copy(commentBusy = false, detailError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(commentBusy = false, detailError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
@@ -837,15 +1045,17 @@ class WorkController(
         comment: WorkItemCommentDto,
         onSuccess: () -> Unit = {},
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         if (!gateway.isActive) {
-            replaceDetailComment(workItemId, comment.copy(deletedAt = Instant.now().toString()))
-            onSuccess()
+            replaceDetailComment(op, workItemId, comment.copy(deletedAt = Instant.now().toString()))
+            if (op.isCurrentScope()) onSuccess()
             return
         }
 
-        _state.update { it.copy(commentBusy = true, detailError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(commentBusy = true, detailError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.comment.delete",
                 buildJsonObject {
                     put("work_item_id", workItemId)
@@ -857,13 +1067,13 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkCommentMutationResultDto>(it).comment }.getOrNull()
             }
             if (resp.ok) {
-                replaceDetailComment(workItemId, deleted ?: comment.copy(deletedAt = Instant.now().toString()))
-                _state.update { it.copy(commentBusy = false) }
-                withContext(mainDispatcher) { onSuccess() }
+                replaceDetailComment(op, workItemId, deleted ?: comment.copy(deletedAt = Instant.now().toString()))
+                op.update { it.copy(commentBusy = false) }
+                op.onMain { onSuccess() }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not delete comment"
-                _state.update { it.copy(commentBusy = false, detailError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(commentBusy = false, detailError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
@@ -936,14 +1146,16 @@ class WorkController(
     }
 
     fun refreshPocketNotes(syncOutbox: Boolean = true, reloadLatest: Boolean = false) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         if (!gateway.isActive) {
-            _state.update { it.copy(pocketLoading = false, pocketLoaded = true, pocketError = null) }
+            op.update { it.copy(pocketLoading = false, pocketLoaded = true, pocketError = null) }
             return
         }
-        val startSeq = pocketSaveSeq
-        _state.update { it.copy(pocketLoading = true) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        val startSeq = pocketSaveSeq.get()
+        op.update { it.copy(pocketLoading = true) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.pocket.list",
                 buildJsonObject {
                     put("limit", 30)
@@ -956,7 +1168,7 @@ class WorkController(
                     CoreBridgeJson.decodeFromJsonElement<WorkPocketListResultDto>(resp.data)
                 }.getOrNull()
                 if (decoded != null) {
-                    _state.update { prev ->
+                    op.update { prev ->
                         val status = WorkPocketLogic.parseSaveStatus(
                             decoded.saveState,
                             conflict = decoded.conflict,
@@ -967,7 +1179,7 @@ class WorkController(
                             (decoded.todayText == prev.pocketDraft ||
                                 decoded.items.any { it.date == prev.pocketToday && it.text == prev.pocketDraft })
                         val shouldPreserveLocal = !reloadLatest &&
-                            (pocketSaveSeq != startSeq ||
+                            (pocketSaveSeq.get() != startSeq ||
                                 (prev.isPocketProtected && !queuedDraftRecovered && status != PocketSaveStatus.CONFLICT))
                         val nextDraft = if (shouldPreserveLocal) prev.pocketDraft else decoded.todayText
                         val nextDirty = if (shouldPreserveLocal) prev.pocketDirty else (status == PocketSaveStatus.CONFLICT || decoded.outboxPending > 0)
@@ -990,7 +1202,7 @@ class WorkController(
                     return@launch
                 }
             }
-            _state.update { prev ->
+            op.update { prev ->
                 prev.copy(
                     pocketLoading = false,
                     pocketLoaded = true,
@@ -1001,11 +1213,12 @@ class WorkController(
     }
 
     fun onPocketDraftChanged(newText: String) {
-        pocketSaveSeq += 1
-        val seq = pocketSaveSeq
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
+        val seq = pocketSaveSeq.incrementAndGet()
         // Keep pocketSaveStatus out of SAVING while debouncing so the status pill shows
         // quiet "Unsaved" instead of flickering "Saving" on every keystroke.
-        _state.update {
+        op.update {
             it.copy(
                 pocketDraft = newText,
                 pocketDirty = true,
@@ -1018,9 +1231,9 @@ class WorkController(
             )
         }
         pocketDebounceJob?.cancel()
-        pocketDebounceJob = scope.launch {
+        pocketDebounceJob = op.launch(dispatcher = null) {
             delay(pocketDebounceMs)
-            if (pocketSaveSeq == seq) {
+            if (op.isCurrentScope() && pocketSaveSeq.get() == seq) {
                 executePocketSave(text = newText, seq = seq, forceOverwrite = false)
             }
         }
@@ -1031,18 +1244,21 @@ class WorkController(
         if (pendingJob != null && pendingJob.isActive) {
             pendingJob.cancel()
             pocketDebounceJob = null
+            val op = WorkOperation(this)
+            if (!op.isCurrentScope()) return
             val cur = _state.value
-            executePocketSave(text = cur.pocketDraft, seq = pocketSaveSeq, forceOverwrite = false)
+            executePocketSave(text = cur.pocketDraft, seq = pocketSaveSeq.get(), forceOverwrite = false)
         }
     }
 
     fun savePocketNow() {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         pocketDebounceJob?.cancel()
         pocketDebounceJob = null
-        pocketSaveSeq += 1
-        val seq = pocketSaveSeq
+        val seq = pocketSaveSeq.incrementAndGet()
         val draft = _state.value.pocketDraft
-        _state.update {
+        op.update {
             it.copy(
                 pocketDirty = true,
                 pocketSaveStatus = PocketSaveStatus.SAVING,
@@ -1053,14 +1269,15 @@ class WorkController(
     }
 
     fun quickAddPocketNote(line: String) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val clean = line.trim()
         if (clean.isEmpty()) return
         val nextDraft = WorkPocketLogic.appendQuickLine(_state.value.pocketDraft, clean)
         pocketDebounceJob?.cancel()
         pocketDebounceJob = null
-        pocketSaveSeq += 1
-        val seq = pocketSaveSeq
-        _state.update {
+        val seq = pocketSaveSeq.incrementAndGet()
+        op.update {
             it.copy(
                 pocketDraft = nextDraft,
                 pocketDirty = true,
@@ -1072,12 +1289,13 @@ class WorkController(
     }
 
     fun forceOverwritePocketNote() {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         pocketDebounceJob?.cancel()
         pocketDebounceJob = null
-        pocketSaveSeq += 1
-        val seq = pocketSaveSeq
+        val seq = pocketSaveSeq.incrementAndGet()
         val draft = _state.value.pocketDraft
-        _state.update {
+        op.update {
             it.copy(
                 pocketSaveStatus = PocketSaveStatus.SAVING,
                 pocketError = null,
@@ -1087,18 +1305,22 @@ class WorkController(
     }
 
     fun reloadLatestPocketNote() {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         pocketDebounceJob?.cancel()
         pocketDebounceJob = null
-        pocketSaveSeq += 1
+        pocketSaveSeq.incrementAndGet()
         refreshPocketNotes(syncOutbox = false, reloadLatest = true)
     }
 
     private fun executePocketSave(text: String, seq: Long, forceOverwrite: Boolean) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         if (!gateway.isActive) {
             val today = _state.value.pocketToday
             val updatedNote = PocketNoteRecordDto(date = today, text = text, updatedAt = Instant.now().toString())
-            _state.update { prev ->
-                if (pocketSaveSeq != seq) {
+            op.update { prev ->
+                if (pocketSaveSeq.get() != seq) {
                     prev
                 } else {
                     prev.copy(
@@ -1114,8 +1336,8 @@ class WorkController(
             return
         }
 
-        _state.update { prev ->
-            if (pocketSaveSeq != seq) {
+        op.update { prev ->
+            if (pocketSaveSeq.get() != seq) {
                 prev
             } else {
                 prev.copy(pocketSaveStatus = PocketSaveStatus.SAVING, pocketError = null)
@@ -1123,18 +1345,20 @@ class WorkController(
         }
 
         val expected = if (forceOverwrite) null else _state.value.pocketExpectedUpdatedAt
-        scope.launch(ioDispatcher) {
+        val expectedTenantId = boundScopeKey?.tenantId?.trim()?.takeIf { it.isNotEmpty() }
+        op.launch {
             val payload = buildJsonObject {
                 put("text", text)
                 put("force_overwrite", forceOverwrite)
                 if (expected != null) put("expected_updated_at", expected)
+                if (expectedTenantId != null) put("expected_tenant_id", expectedTenantId)
             }
-            val resp = gateway.dispatch("work.pocket.save", payload)
+            val resp = op.dispatch("work.pocket.save", payload)
             val decoded = resp.data?.let {
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkPocketSaveResultDto>(it) }.getOrNull()
             }
-            _state.update { prev ->
-                if (pocketSaveSeq != seq) return@update prev
+            op.update { prev ->
+                if (pocketSaveSeq.get() != seq) return@update prev
                 if (resp.ok && decoded != null) {
                     val status = WorkPocketLogic.parseSaveStatus(
                         decoded.saveState,
@@ -1167,46 +1391,50 @@ class WorkController(
     }
 
     fun deletePocketNote(noteDate: String, deletedToast: String) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val cleanDate = noteDate.trim()
         if (cleanDate.isEmpty()) return
         if (!gateway.isActive) {
-            _state.update { prev ->
+            op.update { prev ->
                 prev.copy(pocketNotes = prev.pocketNotes.filterNot { it.date == cleanDate })
             }
-            onToast(deletedToast, false)
+            if (op.isCurrentScope()) onToast(deletedToast, false)
             return
         }
 
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.launch {
+            val resp = op.dispatch(
                 "work.pocket.delete",
                 buildJsonObject { put("date", cleanDate) },
             )
             if (resp.ok) {
-                _state.update { prev ->
+                op.update { prev ->
                     prev.copy(pocketNotes = prev.pocketNotes.filterNot { it.date == cleanDate })
                 }
-                withContext(mainDispatcher) { onToast(deletedToast, false) }
+                op.onMain { onToast(deletedToast, false) }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not delete note"
-                _state.update { it.copy(pocketError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(pocketError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
 
     fun structurePocketDraft() {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val draft = _state.value.pocketDraft.trim()
         if (draft.isEmpty() || _state.value.pocketStructureBusy) return
         if (!gateway.isActive) {
             val structured = WorkPocketLogic.localPreviewStructure(draft)
-            _state.update { it.copy(pocketStructuredPreview = structured, pocketStructureBusy = false) }
+            op.update { it.copy(pocketStructuredPreview = structured, pocketStructureBusy = false) }
             return
         }
 
-        _state.update { it.copy(pocketStructureBusy = true, pocketError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(pocketStructureBusy = true, pocketError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.pocket.structure",
                 buildJsonObject { put("text", draft) },
             )
@@ -1214,11 +1442,11 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<StructuredPocketNoteDto>(it) }.getOrNull()
             }
             if (resp.ok && decoded != null) {
-                _state.update { it.copy(pocketStructureBusy = false, pocketStructuredPreview = decoded) }
+                op.update { it.copy(pocketStructureBusy = false, pocketStructuredPreview = decoded) }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not structure note"
-                _state.update { it.copy(pocketStructureBusy = false, pocketError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(pocketStructureBusy = false, pocketError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
@@ -1228,13 +1456,14 @@ class WorkController(
     }
 
     fun applyStructuredPreview(appliedToast: String) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val structured = _state.value.pocketStructuredPreview ?: return
         val nextText = WorkPocketLogic.applyStructuredNote(structured)
         pocketDebounceJob?.cancel()
         pocketDebounceJob = null
-        pocketSaveSeq += 1
-        val seq = pocketSaveSeq
-        _state.update {
+        val seq = pocketSaveSeq.incrementAndGet()
+        op.update {
             it.copy(
                 pocketDraft = nextText,
                 pocketDirty = true,
@@ -1243,7 +1472,7 @@ class WorkController(
                 pocketError = null,
             )
         }
-        onToast(appliedToast, false)
+        if (op.isCurrentScope()) onToast(appliedToast, false)
         executePocketSave(text = nextText, seq = seq, forceOverwrite = false)
     }
 
@@ -1251,19 +1480,24 @@ class WorkController(
         sentToast: String,
         onOpenRoom: (String) -> Unit,
     ) {
+        val op = WorkOperation(this)
+        if (!op.isCurrentScope()) return
         val text = _state.value.pocketDraft.trim()
         if (text.isEmpty() || _state.value.pocketSendBusy) return
         flushPocketDraft()
+        if (!op.isCurrentScope()) return
 
         if (!gateway.isActive) {
-            onToast(sentToast, false)
-            onOpenRoom("room_scout")
+            if (op.isCurrentScope()) {
+                onToast(sentToast, false)
+                onOpenRoom("room_scout")
+            }
             return
         }
 
-        _state.update { it.copy(pocketSendBusy = true, pocketError = null) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
+        op.update { it.copy(pocketSendBusy = true, pocketError = null) }
+        op.launch {
+            val resp = op.dispatch(
                 "work.pocket.sendToAnotherMe",
                 buildJsonObject { put("text", text) },
             )
@@ -1271,23 +1505,23 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<PocketSendToAnotherMeResultDto>(it) }.getOrNull()
             }
             if (resp.ok && decoded != null && decoded.roomId.isNotBlank()) {
-                _state.update { it.copy(pocketSendBusy = false) }
-                withContext(mainDispatcher) {
+                op.update { it.copy(pocketSendBusy = false) }
+                op.onMain {
                     onToast(sentToast, false)
                     onOpenRoom(decoded.roomId)
                 }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not send to Another Me"
-                _state.update { it.copy(pocketSendBusy = false, pocketError = msg) }
-                withContext(mainDispatcher) { onToast(msg, true) }
+                op.update { it.copy(pocketSendBusy = false, pocketError = msg) }
+                op.onMain { onToast(msg, true) }
             }
         }
     }
 
     // --- Internal List Helpers ---
 
-    private fun applyUpdatedWorkItem(updated: WorkItemRecordDto) {
-        _state.update { prev ->
+    private fun applyUpdatedWorkItem(op: WorkOperation, updated: WorkItemRecordDto) {
+        op.update { prev ->
             val nextDetail = prev.detail?.let { d ->
                 if (d.workItemId == updated.id) d.copy(item = updated) else d
             }
@@ -1298,8 +1532,8 @@ class WorkController(
         }
     }
 
-    private fun replaceDetailComment(workItemId: String, updated: WorkItemCommentDto) {
-        _state.update { prev ->
+    private fun replaceDetailComment(op: WorkOperation, workItemId: String, updated: WorkItemCommentDto) {
+        op.update { prev ->
             val cur = prev.detail ?: return@update prev
             if (cur.workItemId != workItemId) return@update prev
             val nextComments = cur.comments.map { if (it.id == updated.id) updated else it }

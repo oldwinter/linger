@@ -1371,7 +1371,8 @@ func canonicalDocOriginTuple(u *url.URL) (string, string, bool) {
 }
 
 // validateDocPreviewURL ensures a signed document preview URL uses an allowed
-// scheme and matches the connected Linger host origin (blocking file://,
+// scheme, contains no embedded userinfo, and matches the connected Linger host
+// origin (failing closed when hostBaseURL is empty and blocking file://,
 // javascript:, data:, linger://, and arbitrary external origins).
 func validateDocPreviewURL(previewURL, hostBaseURL string, allowPlainHTTP bool) error {
 	raw := strings.TrimSpace(previewURL)
@@ -1381,6 +1382,9 @@ func validateDocPreviewURL(previewURL, hostBaseURL string, allowPlainHTTP bool) 
 	u, err := url.Parse(raw)
 	if err != nil {
 		return fmt.Errorf("corebridge: invalid document preview URL: %w", err)
+	}
+	if u.User != nil {
+		return errors.New("corebridge: document preview URL must not contain userinfo")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
@@ -1396,15 +1400,20 @@ func validateDocPreviewURL(previewURL, hostBaseURL string, allowPlainHTTP bool) 
 	if !ok1 {
 		return errors.New("corebridge: document preview URL is missing host")
 	}
-	if strings.TrimSpace(hostBaseURL) != "" {
-		base, bErr := url.Parse(strings.TrimSpace(hostBaseURL))
-		if bErr != nil {
-			return errors.New("corebridge: invalid connected host base URL")
-		}
-		s2, h2, ok2 := canonicalDocOriginTuple(base)
-		if !ok2 || s1 != s2 || h1 != h2 {
-			return errors.New("corebridge: document preview URL does not match connected host origin")
-		}
+	trimmedBase := strings.TrimSpace(hostBaseURL)
+	if trimmedBase == "" {
+		return errors.New("corebridge: connected host base URL is required to validate document preview URL")
+	}
+	base, bErr := url.Parse(trimmedBase)
+	if bErr != nil {
+		return errors.New("corebridge: invalid connected host base URL")
+	}
+	if base.User != nil {
+		return errors.New("corebridge: connected host base URL must not contain userinfo")
+	}
+	s2, h2, ok2 := canonicalDocOriginTuple(base)
+	if !ok2 || s1 != s2 || h1 != h2 {
+		return errors.New("corebridge: document preview URL does not match connected host origin")
 	}
 	return nil
 }

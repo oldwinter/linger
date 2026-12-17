@@ -847,7 +847,8 @@ function devicesAndToolsSubmenu(
           },
         ]
       : []),
-    ...(!disabled.has("terminal-workspace") && !state.activity?.terminals.length
+    ...(!disabled.has("terminal-workspace") &&
+    !state.activity?.terminals?.length
       ? [terminalsMenuItem(state, isMac, t)]
       : []),
     ...(radioSubmenu ? [radioSubmenu] : []),
@@ -1121,7 +1122,7 @@ export const trayMenu = (
     ...(checkupItem ? [checkupItem] : []),
     airgapModeItem(state, t),
     ...(!disabledModules.has("terminal-workspace") &&
-    state.activity?.terminals.length
+    state.activity?.terminals?.length
       ? [terminalsMenuItem(state, isMac, t)]
       : []),
     devicesAndToolsSubmenu(
