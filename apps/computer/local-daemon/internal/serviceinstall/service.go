@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 const (
@@ -70,6 +72,7 @@ type ExecRunner struct{}
 // Run executes name with args under ctx and captures stdout, stderr, and exit code.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) (CommandResult, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	process.HideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

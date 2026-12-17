@@ -620,6 +620,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       {
         status,
         preventSleep: power.alwaysOn(),
+        closedLid: power.closedLid,
         enrolled: !!config.computerId,
         platform: process.platform,
         now: this.#options.now?.() ?? Date.now(),

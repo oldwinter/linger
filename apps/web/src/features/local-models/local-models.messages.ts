@@ -831,8 +831,7 @@ export const localModelsMessages = defineMessages("localModels", {
   multimodalDownloadProgressBytes: "{done} / {total}",
 
   // Decoupled localmodels kit updates.
-  kitUpdateBannerRegion: "Local models engine update",
-  kitUpdateAvailableTitle: "New update available",
+  kitRuntimeVersionLabel: "Version",
   kitUpdateAvailableSummaryFallback:
     "Faster local inference and runtime stability improvements.",
   kitUpdateActionUpdate: "Update",
@@ -840,10 +839,34 @@ export const localModelsMessages = defineMessages("localModels", {
   kitUpdateActionCheck: "Check for updates",
   kitUpdateActionChecking: "Checking…",
   kitUpdateActionRetry: "Retry",
-  kitUpdateActionDismiss: "Dismiss",
+  kitUpdateActionRollback: "Roll back",
+  kitUpdateActionRollingBack: "Rolling back…",
+  kitUpdateActionReleaseNotes: "Release notes",
+  kitUpdateAutoUpdatedTitle: "Automatically updated to v{version}",
+  kitUpdateAutoUpdatedTitleGeneric: "Local runtime automatically updated",
+  kitUpdateAutoUpdatedFrom: "from v{previousVersion}",
+  kitUpdateAutoUpdatedBodyFallback:
+    "Signed open-source runtime update applied with no restart.",
+  kitAutoUpdateSectionTitle: "Local runtime",
+  kitAutoUpdateTitle: "Automatic runtime updates",
+  kitAutoUpdateVersion: "v{version}",
+  kitAutoUpdatePrivacyNote:
+    "Installs signed open-source runtime updates in the background without restarting LingerX. Only fetches public release files — never uploads local data.",
+  kitAutoUpdateEnvForcedNote:
+    "Managed by LINGER_LOCALMODELS_KIT_AUTO_UPDATE on this computer.",
+  kitAutoUpdateManualHint:
+    "Manual updates only — LingerX checks for updates and lets you install them.",
+  kitAutoUpdateRollbackHint:
+    "Previous version v{version} is ready if you need to roll back.",
+  kitAutoUpdateRollbackHintGeneric:
+    "The previous runtime version is ready if you need to roll back.",
+  kitAutoUpdateSkipBackoff:
+    "Automatic update paused after a download error and will retry later.",
+  kitAutoUpdateSkipSuppressed:
+    "Automatic update skipped this version after a failed check. You can still update manually.",
   kitUpdateIncompatibleTitle: "Engine update requires a newer LingerX",
   kitUpdateIncompatibleBody:
-    "Update LingerX to {minVersion} or newer to install this update.",
+    "Update LingerX to v{minVersion} or newer to install this update.",
   kitUpdateIncompatibleBodyGeneric:
     "Update LingerX on this computer to install this update.",
   kitUpdateDownloadingTitle: "Downloading engine update…",
@@ -857,17 +880,17 @@ export const localModelsMessages = defineMessages("localModels", {
   kitUpdateActivatingBody:
     "Applying the updated runtime without restarting LingerX.",
   kitUpdateRolledBackTitle:
-    "Rolled back local models engine from {from} to {to}",
+    "Rolled back local models engine from v{from} to v{to}",
   kitUpdateRolledBackTitleGeneric:
     "Rolled back local models engine to the previous version",
   kitUpdateRolledBackBody:
     "The new engine did not pass the live health check, so LingerX restored the previous version automatically.",
   kitUpdateManualRolledBackTitle:
-    "Reverted local models engine from {from} to {to}",
+    "Reverted local models engine from v{from} to v{to}",
   kitUpdateManualRolledBackTitleGeneric:
     "Reverted local models engine to the previous version",
   kitUpdateManualRolledBackBody:
-    "Version {from} will be skipped until a newer release is available.",
+    "Version v{from} will be skipped until a newer release is available.",
   kitUpdateManualRolledBackBodyGeneric:
     "The previous local models engine version is now active.",
   kitUpdateFailedTitle: "Engine update failed",
@@ -876,17 +899,8 @@ export const localModelsMessages = defineMessages("localModels", {
   kitStateIdle: "Ready",
   kitStateChecking: "Checking for updates…",
   kitStateUpToDate: "Up to date",
-  kitStateAvailable: "Update {version} available",
+  kitStateAvailable: "Update v{version} available",
   kitStateAvailableGeneric: "Update available",
-  kitStateIncompatible: "Requires LingerX {minVersion}+",
-  kitStateIncompatibleGeneric: "Requires newer LingerX",
-  kitStateDownloading: "Downloading update…",
-  kitStateVerifying: "Verifying update…",
-  kitStateWaitingForJobs: "Waiting for active tasks…",
-  kitStateActivating: "Activating update…",
-  kitStateRolledBack: "Rolled back to {version}",
-  kitStateRolledBackGeneric: "Rolled back",
-  kitStateFailed: "Last update failed",
   kitStateDisabled: "Updates disabled",
   kitRefusalOffline:
     "This computer is offline. Reconnect it in Computers settings, then try again.",

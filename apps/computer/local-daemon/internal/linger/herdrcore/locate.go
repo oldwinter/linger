@@ -21,6 +21,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // DefaultSession is the session name herdr-core uses when HC_SESSION is unset.
@@ -137,7 +139,7 @@ func (i Installation) Version(ctx context.Context) string {
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, i.Executable, "--version")
-	hideSubprocessWindow(cmd)
+	process.HideWindow(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -184,7 +186,7 @@ func (i Installation) ProbeStatus(ctx context.Context) (*StatusResult, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, i.Executable, "server", "status", "--json")
-	hideSubprocessWindow(cmd)
+	process.HideWindow(cmd)
 	if i.Session != "" && i.Session != DefaultSession {
 		cmd.Env = append(os.Environ(), "HC_SESSION="+i.Session)
 	}

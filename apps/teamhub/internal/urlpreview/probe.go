@@ -420,6 +420,16 @@ func checkPage(page *url.URL) (*url.URL, error) {
 	return page, nil
 }
 
+// IsPublicAddress reports whether addr is a non-zoned public unicast address,
+// unmapping IPv4-mapped IPv6 literals before checking loopback, private,
+// link-local, shared, documentation, translated, or reserved ranges.
+func IsPublicAddress(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	return publicAddress(addr.Unmap())
+}
+
 // publicAddress reports whether addr is a public unicast address, delegating
 // to the shared secguard-go/netaddr classifier.
 func publicAddress(addr netip.Addr) bool {

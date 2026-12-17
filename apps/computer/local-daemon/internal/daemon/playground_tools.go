@@ -239,6 +239,7 @@ func (d *Daemon) runAgentCLI(ctx context.Context, installation clicredential.Ins
 	}
 	defer cleanup()
 	command := exec.CommandContext(ctx, program, arguments...)
+	process.HideWindow(command)
 	command.Dir = home
 	command.Env = append(cardCLIEnvironment(os.Environ()), "TEAMHUB_CONFIG="+configPath, "TEAMHUB_PROFILE=live")
 	process.Prepare(command)

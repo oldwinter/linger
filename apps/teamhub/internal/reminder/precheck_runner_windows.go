@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 )
 
 var windowsAllowedPrecheckKeys = map[string]string{
@@ -44,11 +46,11 @@ var windowsAllowedPrecheckKeys = map[string]string{
 }
 
 func buildPrecheckCommand(command string) *exec.Cmd {
-	cmd := exec.Command("cmd", "/C", command)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
+	cmd := voicemedia.NewCommandContext(context.Background(), "cmd", "/C", command)
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	cmd.SysProcAttr.CreationFlags |= syscall.CREATE_NEW_PROCESS_GROUP
 	return cmd
 }
 
@@ -58,7 +60,7 @@ func killProcessGroup(proc *os.Process) {
 	}
 	killCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := exec.CommandContext(killCtx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(proc.Pid)).Run(); err != nil {
+	if err := voicemedia.NewCommandContext(killCtx, "taskkill", "/T", "/F", "/PID", strconv.Itoa(proc.Pid)).Run(); err != nil {
 		_ = proc.Kill()
 	}
 }

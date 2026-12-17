@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -68,6 +69,7 @@ func runCommandBounded(ctx context.Context, timeout time.Duration, name string, 
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, name, args...)
+	process.HideWindow(cmd)
 	configureSubprocess(cmd)
 	var out bytes.Buffer
 	cmd.Stdout = &out

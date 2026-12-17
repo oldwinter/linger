@@ -78,6 +78,7 @@ export function desktopEsbuildConfigs({
         ".html": "text",
         ".png": "binary",
         ".svg": "binary",
+        ".webp": "binary",
         ".woff2": "binary",
       },
     },

@@ -581,6 +581,7 @@ async function runGit(
         maxBuffer: GIT_MAX_BUFFER,
         encoding: "utf8",
         env: hardenedGitEnv(),
+        windowsHide: true,
       },
     );
     return { ok: true, stdout };

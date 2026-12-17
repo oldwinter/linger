@@ -92,7 +92,7 @@ func BuildIsolatedExecCommand(opts IsolatedExecOptions, stdin, stdout, stderr *o
 		flags := uint32(windows.CREATE_NEW_PROCESS_GROUP)
 		if !opts.Windowed {
 			sys.HideWindow = true
-			flags |= windows.DETACHED_PROCESS
+			flags |= windows.CREATE_NO_WINDOW
 		}
 		sys.CreationFlags = flags
 	} else if !opts.Windowed {

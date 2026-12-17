@@ -268,6 +268,7 @@ describe("local plan", () => {
       "check-teamhub-cli",
       "check-installer",
       "check-desktop",
+      "check-scripts-fast",
       "check-web",
       "check-node-services",
       "check-computer",
@@ -280,6 +281,7 @@ describe("local plan", () => {
     ).toEqual([
       "check-repository",
       "check-docs",
+      "check-scripts-fast",
       "check-node-services",
       "check-computer",
     ]);

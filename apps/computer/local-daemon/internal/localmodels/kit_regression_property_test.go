@@ -117,7 +117,7 @@ func TestPropertyKitUpdater5962bceb6RollbackContextCancellation(t *testing.T) {
 		}
 		doneCh := make(chan commitRes, 1)
 		go func() {
-			st, err := updater.commitActivationLocked(context.Background(), cand, staged, false)
+			st, err := updater.commitActivationLocked(context.Background(), cand, staged, false, false)
 			doneCh <- commitRes{status: st, err: err}
 		}()
 

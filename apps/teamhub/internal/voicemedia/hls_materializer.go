@@ -80,7 +80,7 @@ func withFallbackTimeout(ctx context.Context, fallback time.Duration) (context.C
 func runBoundedCombinedOutput(ctx context.Context, fallbackTimeout time.Duration, name string, args ...string) ([]byte, error) {
 	cmdCtx, cancel := withFallbackTimeout(ctx, fallbackTimeout)
 	defer cancel()
-	command := exec.CommandContext(cmdCtx, name, args...)
+	command := newCommandContext(cmdCtx, name, args...)
 	command.WaitDelay = voiceMediaCmdWaitDelay
 	out := &limitedOutputBuffer{limit: maxFFmpegOutputBytes}
 	command.Stdout = out
@@ -92,7 +92,7 @@ func runBoundedCombinedOutput(ctx context.Context, fallbackTimeout time.Duration
 func runBoundedStdout(ctx context.Context, fallbackTimeout time.Duration, maxStdout int, name string, args ...string) ([]byte, []byte, error) {
 	cmdCtx, cancel := withFallbackTimeout(ctx, fallbackTimeout)
 	defer cancel()
-	command := exec.CommandContext(cmdCtx, name, args...)
+	command := newCommandContext(cmdCtx, name, args...)
 	command.WaitDelay = voiceMediaCmdWaitDelay
 	stdout := &limitedOutputBuffer{limit: maxStdout}
 	stderr := &limitedOutputBuffer{limit: maxFFmpegOutputBytes}

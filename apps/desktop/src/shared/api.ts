@@ -138,6 +138,7 @@ export interface DesktopSettings {
   readonly displayName: string;
   readonly preventSleep: boolean;
   readonly autoInstallUpdatesWhenIdle: boolean;
+  readonly closedLid?: "off" | "starting" | "active" | "failed";
 }
 
 export const DEFAULT_QUICK_NOTE_ACCELERATOR = "CommandOrControl+Alt+Shift+N";

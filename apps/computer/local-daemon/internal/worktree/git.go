@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 const (
@@ -68,7 +70,7 @@ func runGit(ctx context.Context, cwd string, args ...string) (string, string, er
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
-	hideSubprocessWindow(cmd)
+	process.HideWindow(cmd)
 	cmd.Dir = cwd
 	cmd.Env = hardenedGitEnv()
 	cmd.WaitDelay = defaultWaitDelay
@@ -90,7 +92,7 @@ func runGitDiffBounded(ctx context.Context, cwd string, maxCaptureBytes int, arg
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
-	hideSubprocessWindow(cmd)
+	process.HideWindow(cmd)
 	cmd.Dir = cwd
 	cmd.Env = hardenedGitEnv()
 	cmd.WaitDelay = defaultWaitDelay
@@ -442,7 +444,7 @@ func defaultDetectPRCtx(parent context.Context, timeout time.Duration, dirReal s
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "gh", "pr", "view", "--json", "number,title,url,state,headRefName,baseRefName,isDraft")
-	hideSubprocessWindow(cmd)
+	process.HideWindow(cmd)
 	cmd.Dir = dirReal
 	cmd.WaitDelay = defaultWaitDelay
 	cmd.Env = append(hardenedGitEnv(),

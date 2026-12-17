@@ -123,7 +123,11 @@ import { wirePointChat } from "./point-chat/wire.js";
 import { wireTeachTask } from "./teach-task/wire.js";
 import { PinnedCardsModule } from "./pinned-cards.js";
 import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
-import { PowerGuardModule, type PowerApi } from "./power-guard.js";
+import {
+  closedLidHelper,
+  PowerGuardModule,
+  type PowerApi,
+} from "./power-guard.js";
 import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
 import { ReleaseOrchestratorModule } from "./release-orchestrator.js";
@@ -1533,14 +1537,13 @@ function daemonExecutable(): string {
       : "linger-computer-daemon";
   if (process.env.LINGER_COMPUTER_DAEMON)
     return path.resolve(process.env.LINGER_COMPUTER_DAEMON);
+  return path.join(shellComputerDirectory(), name);
+}
+
+function shellComputerDirectory(): string {
   return app.isPackaged
-    ? path.join(process.resourcesPath, "computer", name)
-    : path.join(
-        here,
-        "../computer",
-        `${process.platform}-${process.arch}`,
-        name,
-      );
+    ? path.join(process.resourcesPath, "computer")
+    : path.join(here, "../computer", `${process.platform}-${process.arch}`);
 }
 
 // Shell-bundled computer tools (CuaDriver.app, Playwright, QuickJS). Kept in
@@ -1574,15 +1577,31 @@ function isLoopbackOrigin(origin: string): boolean {
 
 function electronPower(): PowerApi {
   return {
+    closedLidHelper: closedLidHelper(
+      process.platform,
+      shellComputerDirectory(),
+    ),
     block: () => powerSaveBlocker.start("prevent-app-suspension"),
     unblock: (id) => powerSaveBlocker.stop(id),
     onPowerEvent: (listener) => {
       const suspend = (): void => listener("suspend");
       const resume = (): void => listener("resume");
+      const ac = (): void => listener("on-ac");
+      const battery = (): void => listener("on-battery");
+      const lock = (): void => listener("lock-screen");
+      const unlock = (): void => listener("unlock-screen");
       powerMonitor.on("suspend", suspend);
+      powerMonitor.on("on-ac", ac);
+      powerMonitor.on("on-battery", battery);
+      powerMonitor.on("lock-screen", lock);
+      powerMonitor.on("unlock-screen", unlock);
       powerMonitor.on("resume", resume);
       return () => {
         powerMonitor.off("suspend", suspend);
+        powerMonitor.off("on-ac", ac);
+        powerMonitor.off("on-battery", battery);
+        powerMonitor.off("lock-screen", lock);
+        powerMonitor.off("unlock-screen", unlock);
         powerMonitor.off("resume", resume);
       };
     },
@@ -1661,6 +1680,10 @@ async function daemonEnv(
     env.LINGER_APP_VERSION = appVersion;
   const kitFeedUrl = process.env.LINGER_LOCALMODELS_KIT_FEED_URL?.trim();
   if (kitFeedUrl) env.LINGER_LOCALMODELS_KIT_FEED_URL = kitFeedUrl;
+  const kitAutoUpdate = process.env.LINGER_LOCALMODELS_KIT_AUTO_UPDATE?.trim();
+  if (kitAutoUpdate) {
+    env.LINGER_LOCALMODELS_KIT_AUTO_UPDATE = kitAutoUpdate;
+  }
   Object.assign(env, buildStagedRuntimeEnv(runtimeRefs));
   if (runtimeRefs.optionalPacksDir)
     env.LINGER_OPTIONAL_PACKS_DIR = runtimeRefs.optionalPacksDir;

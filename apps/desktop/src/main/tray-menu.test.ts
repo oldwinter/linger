@@ -286,7 +286,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     expect(devicesSub!.items).toContainEqual({
       kind: "action",
       action: "toggle-prevent-sleep",
-      label: "Keep Awake While Idle",
+      label: "Keep Online",
       checked: true,
     });
     expect(devicesSub!.items).toContainEqual({
@@ -578,6 +578,24 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
         i.kind === "action" && i.action === "open-network-activity",
     );
     expect(winPrivacy?.label).toBe("Privacy & Network · 2 Approvals Pending");
+  });
+
+  it("warns to leave the lid open without unchecking idle protection", () => {
+    expect(
+      flattenItems(
+        menu({
+          status: { tone: "online", label: "Online" },
+          preventSleep: true,
+          enrolled: true,
+          closedLid: "failed",
+        }),
+      ),
+    ).toContainEqual({
+      kind: "action",
+      action: "toggle-prevent-sleep",
+      checked: true,
+      label: "Keep Online (Leave Lid Open)",
+    });
   });
 
   it("offers Send Diagnostics only while a receiver is set up", () => {

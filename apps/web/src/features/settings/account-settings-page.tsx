@@ -225,7 +225,7 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
           </SettingRow>
         ) : null}
         <DesktopNotificationsSettings accountId={accountId} embedded />
-        <DesktopPreventSleep hint={null} />
+        <DesktopPreventSleep />
       </SettingsCard>
       {navCustomizerOpen && !mode?.simple ? (
         <Suspense fallback={null}>

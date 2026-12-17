@@ -649,6 +649,7 @@ export class DesktopIpcModule implements Module {
         displayName: config.displayName ?? this.#defaultDisplayName,
         preventSleep: power.alwaysOn(),
         autoInstallUpdatesWhenIdle: isAutoInstallUpdatesWhenIdle(config),
+        closedLid: power.closedLid,
       };
     };
     const handle = (

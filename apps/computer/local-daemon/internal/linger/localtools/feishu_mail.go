@@ -300,6 +300,7 @@ func (m *FeishuMail) loginWait(ctx context.Context, binary string, arguments jso
 // its message.
 func (m *FeishuMail) run(ctx context.Context, binary string, args []string, stdin []byte) ([]byte, map[string]any) {
 	command := exec.CommandContext(ctx, binary, args...)
+	process.HideWindow(command)
 	command.Env = append(append([]string(nil), m.env...), "LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1", "LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1")
 	process.Prepare(command)
 	if stdin != nil {
