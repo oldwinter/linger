@@ -14,11 +14,14 @@ import {
   rememberBoundedSetEntry,
   sameRoomCasFields,
   type OutboundEventProgress,
+  type OutboundInFlightIntent,
   type OutboundRunnerState,
 } from "./outbound-delivery-helpers.js";
 import {
+  extractActiveDbIntentFromBinding,
   syncAuthoritativeBindingCooldown,
   type ForeignOutboundIntentWatch,
+  type OutboundIntentRecoveryLedger,
   type PendingOutboundIntentSettlement,
 } from "./outbound-intent-ledger.js";
 import {
@@ -43,6 +46,7 @@ import {
   isPendingCardNewerThanEventSeq,
   isPendingCardSuperseded,
   shouldClearSupersededPendingCardAtWatermark,
+  syncRunnerAdapterCardSnapshot,
 } from "./supervisor-card-state.js";
 import type {
   EnabledBindingsSnapshot,
@@ -51,10 +55,12 @@ import type {
 } from "./teamhub-client.js";
 
 export {
+  buildCardActionDeferralProbe,
   buildExpectedCardTarget,
   checkCardActionTargetState,
   detectSupersededCardActionBlock,
   findSupersedingQuestionWalForCard,
+  hasMatchingUnhydratedActiveCardRef,
   hasPendingZeroSendWalCleanup,
   hasRecoverableQuestionWal,
   hasRecoverableSentQuestionWal,
@@ -65,9 +71,11 @@ export {
   isPendingCardSupersededByOutboundProgress,
   isRunnerOutboundCardSettled,
   isTipEventCardPersisted,
+  parseRunnerPersistedCardRef,
   resolveQuestionDeliveryTargetForRunner,
   shouldClearSupersededPendingCardAtWatermark,
   shouldDeferRunnerCardCallback,
+  syncRunnerAdapterCardSnapshot,
   type WatermarkSupersededCardClear,
 } from "./supervisor-card-state.js";
 
@@ -249,15 +257,19 @@ export function hydrateInitialRunnerStartupState(
   binding: InternalIMChannelBinding,
   adapter: Pick<ChannelAdapter, "syncRateLimitUntil">,
   foreignWatchEntry?: PendingOutboundIntentSettlement,
+  ownedIntentVerified?: boolean,
 ): HydratedRunnerStartupState {
   const hydrated = hydrateInitialRunnerRoomState(binding);
   const initialRoomEpoch = normalizeRoomEpoch(binding.outbound_room_epoch);
-  const outboundProgress =
-    foreignWatchEntry &&
+  const unprovenLiveIntent =
     hydrated.outboundProgress?.inFlightIntent &&
-    !hydrated.outboundProgress.ambiguousDelivery
-      ? undefined
-      : hydrated.outboundProgress;
+    !hydrated.outboundProgress.ambiguousDelivery &&
+    (foreignWatchEntry !== undefined || ownedIntentVerified === false)
+      ? hydrated.outboundProgress.inFlightIntent
+      : undefined;
+  const outboundProgress = unprovenLiveIntent
+    ? undefined
+    : hydrated.outboundProgress;
   const activeOutboundRateLimitErrorCode =
     binding.runtime_status === "cooldown" &&
     isRateLimitErrorCode(binding.runtime_error_code)
@@ -277,8 +289,17 @@ export function hydrateInitialRunnerStartupState(
   const foreignIntentWatch: ForeignOutboundIntentWatch | undefined =
     foreignWatchEntry
       ? {
-          ...(foreignWatchEntry.foreignIntentId
+          ...(foreignWatchEntry.state === "foreign_intent_watch" &&
+          foreignWatchEntry.foreignIntentId
             ? { intentId: foreignWatchEntry.foreignIntentId }
+            : {}),
+          ...(foreignWatchEntry.state === "needs_readback"
+            ? {
+                pendingReadback: true,
+                ...(foreignWatchEntry.intentId
+                  ? { conflictedIntentId: foreignWatchEntry.intentId }
+                  : {}),
+              }
             : {}),
           roomId: foreignWatchEntry.roomId,
           roomSeq: foreignWatchEntry.roomSeq,
@@ -286,7 +307,20 @@ export function hydrateInitialRunnerStartupState(
             ? { roomEpoch: foreignWatchEntry.roomEpoch }
             : {}),
         }
-      : undefined;
+      : unprovenLiveIntent
+        ? {
+            ...(unprovenLiveIntent.intentId
+              ? { intentId: unprovenLiveIntent.intentId }
+              : {}),
+            roomId: unprovenLiveIntent.roomId,
+            roomSeq: unprovenLiveIntent.roomSeq,
+            ...(initialRoomEpoch !== undefined
+              ? { roomEpoch: initialRoomEpoch }
+              : unprovenLiveIntent.roomEpoch !== undefined
+                ? { roomEpoch: unprovenLiveIntent.roomEpoch }
+                : {}),
+          }
+        : undefined;
   return {
     ...hydrated,
     outboundProgress,
@@ -295,6 +329,37 @@ export function hydrateInitialRunnerStartupState(
     activeOutboundRateLimitErrorCode,
     activeOutboundRateLimitCooldownUntil,
   };
+}
+
+/**
+ * Reconciles startup intent ownership against `intentLedger` and hydrates the
+ * runner's initial room, epoch, cooldown, and foreign-intent watch state.
+ */
+export function hydrateInitialRunnerStartupStateWithLedger(
+  binding: InternalIMChannelBinding,
+  adapter: Pick<ChannelAdapter, "syncRateLimitUntil">,
+  intentLedger: Pick<
+    OutboundIntentRecoveryLedger,
+    "reconcileStartupBindingSnapshot" | "hasOwnedIntentProof"
+  >,
+): HydratedRunnerStartupState {
+  const startupWatch = intentLedger.reconcileStartupBindingSnapshot(binding);
+  const { dbEpoch: startupEpoch, activeIntent: startupLiveIntent } =
+    extractActiveDbIntentFromBinding(binding);
+  const ownedIntentVerified = startupLiveIntent
+    ? intentLedger.hasOwnedIntentProof(
+        binding.id,
+        startupLiveIntent.intentId,
+        startupLiveIntent.roomId,
+        startupEpoch ?? startupLiveIntent.roomEpoch,
+      )
+    : undefined;
+  return hydrateInitialRunnerStartupState(
+    binding,
+    adapter,
+    startupWatch,
+    ownedIntentVerified,
+  );
 }
 
 export function normalizeRoomEpoch(raw: unknown): number | undefined {
@@ -504,7 +569,9 @@ export function resetRunnerRoomState(
   runner.outboundSeq = 0;
   runner.outboundProgress = undefined;
   runner.armedCardProgressKey = undefined;
-  runner.foreignIntentWatch = undefined;
+  if (runner.foreignIntentWatch?.roomId !== newRoomId) {
+    runner.foreignIntentWatch = undefined;
+  }
   runner.pendingCardTransition = undefined;
   runner.pendingQuestionDelivery = undefined;
   runner.initialActiveCardRef = undefined;
@@ -513,17 +580,46 @@ export function resetRunnerRoomState(
   runner.adapter.syncPendingCard?.(undefined);
 }
 
+function watchMatchesRoomEpoch(
+  watch:
+    | {
+        readonly roomId: string;
+        readonly roomEpoch?: number | undefined;
+      }
+    | undefined,
+  roomId: string | undefined,
+  roomEpoch: number | undefined,
+): boolean {
+  return Boolean(
+    watch &&
+    (!roomId || watch.roomId === roomId) &&
+    (roomEpoch === undefined ||
+      watch.roomEpoch === undefined ||
+      watch.roomEpoch === roomEpoch),
+  );
+}
+
 /**
  * Merges a non-stale reconciled binding snapshot's room, epoch, watermark, and
- * room-scoped WAL state into an existing active runner.
+ * room-scoped WAL state into an existing active runner while isolating any
+ * foreign live `inFlightIntent` into read-only `foreignIntentWatch` and never
+ * clearing a watch already scoped to the destination room/epoch.
  */
 export function applyReconciledBindingRoomUpdate(
   runner: OutboundRunnerState,
   next: InternalIMChannelBinding,
   confirmed?: ConfirmedBindingEpoch,
+  ledgerWatchEntry?: PendingOutboundIntentSettlement,
+  isOwnedIntent?: (
+    intent: OutboundInFlightIntent,
+    roomEpoch: number | undefined,
+  ) => boolean,
 ): {
   readonly roomSwitched: boolean;
   readonly observedServerEpoch: boolean;
+  readonly detectedForeignIntent?: OutboundInFlightIntent | undefined;
+  readonly detectedForeignRoomEpoch?: number | undefined;
+  readonly clearOlderForeignWatch?: boolean | undefined;
 } {
   if (shouldIgnoreReconcileBindingSnapshot(runner, next, confirmed)) {
     return { roomSwitched: false, observedServerEpoch: false };
@@ -531,7 +627,12 @@ export function applyReconciledBindingRoomUpdate(
   const nextRoomId = next.another_me_room_id || next.outbound_room_id;
   const roomSwitched =
     Boolean(nextRoomId && runner.roomId) && nextRoomId !== runner.roomId;
+  const prevEpoch = runner.outboundRoomEpoch;
   const incomingEpoch = normalizeRoomEpoch(next.outbound_room_epoch);
+  const epochAdvanced =
+    incomingEpoch !== undefined &&
+    prevEpoch !== undefined &&
+    incomingEpoch > prevEpoch;
   const snapshotEpochCurrent =
     incomingEpoch !== undefined
       ? runner.outboundRoomEpoch === undefined ||
@@ -551,6 +652,9 @@ export function applyReconciledBindingRoomUpdate(
   }
   if (roomSwitched) {
     const hasMatchingPersistedWatermark = next.outbound_room_id === nextRoomId;
+    const nextWatermark = hasMatchingPersistedWatermark
+      ? next.outbound_room_seq
+      : 0;
     const nextTransition = parsePendingCardTransition(
       next.adapter_state?.pending_card_transition,
     );
@@ -560,16 +664,73 @@ export function applyReconciledBindingRoomUpdate(
     const nextProgress = parseOutboundEventProgress(
       next.adapter_state?.outbound_progress,
     );
-    runner.roomId = nextRoomId;
-    runner.outboundSeq = hasMatchingPersistedWatermark
-      ? next.outbound_room_seq
-      : 0;
-    runner.outboundProgress =
+    const matchingNextProgress =
       nextProgress && nextProgress.roomId === nextRoomId
         ? nextProgress
         : undefined;
+    const liveForeignNewRoomIntent =
+      matchingNextProgress &&
+      matchingNextProgress.roomSeq > nextWatermark &&
+      !matchingNextProgress.ambiguousDelivery
+        ? matchingNextProgress.inFlightIntent
+        : undefined;
+    const ledgerWatchMatchesNewRoom = watchMatchesRoomEpoch(
+      ledgerWatchEntry,
+      nextRoomId,
+      incomingEpoch,
+    );
+    const runnerWatchMatchesNewRoom = watchMatchesRoomEpoch(
+      runner.foreignIntentWatch,
+      nextRoomId,
+      incomingEpoch,
+    );
+    runner.roomId = nextRoomId;
+    runner.outboundSeq = nextWatermark;
     runner.armedCardProgressKey = undefined;
-    runner.foreignIntentWatch = undefined;
+    let detectedForeignIntent: OutboundInFlightIntent | undefined;
+    let clearOlderForeignWatch = false;
+    if (liveForeignNewRoomIntent) {
+      detectedForeignIntent = liveForeignNewRoomIntent;
+      runner.outboundProgress = undefined;
+      runner.foreignIntentWatch = {
+        ...(liveForeignNewRoomIntent.intentId
+          ? { intentId: liveForeignNewRoomIntent.intentId }
+          : {}),
+        roomId: liveForeignNewRoomIntent.roomId,
+        roomSeq: liveForeignNewRoomIntent.roomSeq,
+        ...(incomingEpoch !== undefined ? { roomEpoch: incomingEpoch } : {}),
+      };
+    } else if (ledgerWatchMatchesNewRoom && ledgerWatchEntry) {
+      runner.outboundProgress =
+        matchingNextProgress?.inFlightIntent &&
+        !matchingNextProgress.ambiguousDelivery
+          ? undefined
+          : matchingNextProgress;
+      runner.foreignIntentWatch = {
+        ...(ledgerWatchEntry.state === "foreign_intent_watch" &&
+        ledgerWatchEntry.foreignIntentId
+          ? { intentId: ledgerWatchEntry.foreignIntentId }
+          : {}),
+        ...(ledgerWatchEntry.state === "needs_readback"
+          ? { pendingReadback: true }
+          : {}),
+        roomId: ledgerWatchEntry.roomId,
+        roomSeq: ledgerWatchEntry.roomSeq,
+        ...(ledgerWatchEntry.roomEpoch !== undefined
+          ? { roomEpoch: ledgerWatchEntry.roomEpoch }
+          : {}),
+      };
+    } else if (runnerWatchMatchesNewRoom) {
+      runner.outboundProgress =
+        matchingNextProgress?.inFlightIntent &&
+        !matchingNextProgress.ambiguousDelivery
+          ? undefined
+          : matchingNextProgress;
+    } else {
+      runner.outboundProgress = matchingNextProgress;
+      runner.foreignIntentWatch = undefined;
+      clearOlderForeignWatch = true;
+    }
     runner.pendingCardTransition =
       nextTransition && nextTransition.roomId === nextRoomId
         ? nextTransition
@@ -590,20 +751,65 @@ export function applyReconciledBindingRoomUpdate(
     runner.pendingCard = hasMatchingPersistedWatermark
       ? parsePendingCardState(next.pending_card)
       : undefined;
-    const syncedCard = isPendingCardSuperseded(runner, runner.pendingCard)
-      ? undefined
-      : runner.pendingCard;
-    if (syncedCard) {
-      runner.adapter.syncAdapterCardState?.(next.adapter_state);
-    }
-    runner.adapter.syncPendingCard?.(syncedCard);
+    syncRunnerAdapterCardSnapshot(
+      runner,
+      next.adapter_state,
+      runner.pendingCard,
+      runner.initialActiveCardRef,
+      { syncAdapterBeforePendingCard: true },
+    );
     runner.anotherMeActorId = next.another_me_actor_id;
     runner.humanActorId = next.human_actor_id;
     syncAuthoritativeBindingCooldown(runner, next);
-    return { roomSwitched: true, observedServerEpoch };
+    return {
+      roomSwitched: true,
+      observedServerEpoch,
+      ...(detectedForeignIntent
+        ? {
+            detectedForeignIntent,
+            ...(incomingEpoch !== undefined
+              ? { detectedForeignRoomEpoch: incomingEpoch }
+              : {}),
+          }
+        : {}),
+      clearOlderForeignWatch,
+    };
   }
   runner.roomId = nextRoomId;
   syncAuthoritativeBindingCooldown(runner, next);
+  let detectedSameRoomForeignIntent: OutboundInFlightIntent | undefined;
+  if (epochAdvanced) {
+    const nextProgress = parseOutboundEventProgress(
+      next.adapter_state?.outbound_progress,
+    );
+    const sameRoomWatermark =
+      !nextRoomId || next.outbound_room_id === nextRoomId
+        ? Math.max(runner.outboundSeq, next.outbound_room_seq)
+        : runner.outboundSeq;
+    const liveEpochIntent =
+      nextProgress &&
+      (!nextRoomId || nextProgress.roomId === nextRoomId) &&
+      nextProgress.roomSeq > sameRoomWatermark &&
+      !nextProgress.ambiguousDelivery &&
+      nextProgress.inFlightIntent &&
+      nextProgress.inFlightIntent.intentId !==
+        runner.outboundProgress?.inFlightIntent?.intentId
+        ? nextProgress.inFlightIntent
+        : undefined;
+    if (liveEpochIntent) {
+      detectedSameRoomForeignIntent = liveEpochIntent;
+      runner.outboundProgress = undefined;
+      runner.armedCardProgressKey = undefined;
+      runner.foreignIntentWatch = {
+        ...(liveEpochIntent.intentId
+          ? { intentId: liveEpochIntent.intentId }
+          : {}),
+        roomId: liveEpochIntent.roomId,
+        roomSeq: liveEpochIntent.roomSeq,
+        ...(incomingEpoch !== undefined ? { roomEpoch: incomingEpoch } : {}),
+      };
+    }
+  }
   if (
     snapshotEpochCurrent &&
     (!nextRoomId || next.outbound_room_id === nextRoomId) &&
@@ -629,12 +835,28 @@ export function applyReconciledBindingRoomUpdate(
         : undefined;
 
     runner.outboundSeq = nextSeq;
-    const safeDbProgress =
-      runner.foreignIntentWatch &&
+    const effectiveEpoch = incomingEpoch ?? runner.outboundRoomEpoch;
+    const unownedLiveIntent =
       nextProgress?.inFlightIntent &&
-      !nextProgress.ambiguousDelivery
-        ? undefined
-        : nextProgress;
+      !nextProgress.ambiguousDelivery &&
+      (runner.foreignIntentWatch !== undefined ||
+        ledgerWatchEntry !== undefined ||
+        (isOwnedIntent !== undefined &&
+          !isOwnedIntent(nextProgress.inFlightIntent, effectiveEpoch)))
+        ? nextProgress.inFlightIntent
+        : undefined;
+    const safeDbProgress = unownedLiveIntent ? undefined : nextProgress;
+    if (unownedLiveIntent && nextProgress && nextProgress.roomSeq > nextSeq) {
+      detectedSameRoomForeignIntent = unownedLiveIntent;
+      runner.foreignIntentWatch = {
+        ...(unownedLiveIntent.intentId
+          ? { intentId: unownedLiveIntent.intentId }
+          : {}),
+        roomId: unownedLiveIntent.roomId,
+        roomSeq: unownedLiveIntent.roomSeq,
+        ...(effectiveEpoch !== undefined ? { roomEpoch: effectiveEpoch } : {}),
+      };
+    }
     pruneSupersededSameRoomOutboundProgress(runner, {
       roomId: nextRoomId,
       coveredSeq: nextSeq,
@@ -759,6 +981,18 @@ export function applyReconciledBindingRoomUpdate(
         } else {
           runner.pendingCard = nextCard;
         }
+      } else if (!nextCard && nextActiveCardRef) {
+        // R15-P1-5: Clear obsolete old card first, then sync and preserve ref-only Card C.
+        const keepMatchingCard = Boolean(
+          runner.pendingCard &&
+          cardRefMatchesPendingCard(nextActiveCardRef, runner.pendingCard),
+        );
+        if (!keepMatchingCard) {
+          runner.pendingCard = undefined;
+          runner.adapter.syncPendingCard?.(undefined);
+        }
+        runner.initialActiveCardRef = nextActiveCardRef;
+        runner.adapter.syncAdapterCardState?.(next.adapter_state);
       } else if (runner.pendingCard) {
         runner.initialActiveCardRef = undefined;
         runner.pendingCard = undefined;
@@ -768,7 +1002,18 @@ export function applyReconciledBindingRoomUpdate(
   }
   runner.anotherMeActorId = next.another_me_actor_id;
   runner.humanActorId = next.human_actor_id;
-  return { roomSwitched: false, observedServerEpoch };
+  return {
+    roomSwitched: false,
+    observedServerEpoch,
+    ...(detectedSameRoomForeignIntent
+      ? {
+          detectedForeignIntent: detectedSameRoomForeignIntent,
+          ...(incomingEpoch !== undefined
+            ? { detectedForeignRoomEpoch: incomingEpoch }
+            : {}),
+        }
+      : {}),
+  };
 }
 
 /**
@@ -796,6 +1041,7 @@ export function applyCommittedWatermarkCleanup(
   }
   if (flags.clearCard) {
     runner.pendingCard = undefined;
+    runner.initialActiveCardRef = undefined;
     runner.adapter.syncPendingCard?.(undefined);
   }
 }
@@ -1106,6 +1352,71 @@ export function collectWantedEnabledBindings(
     wanted.set(binding.id, binding);
   }
   return wanted;
+}
+
+export type ReconcileRetryReason =
+  | "stale_epoch"
+  | "revoke_race"
+  | "retirement_settled";
+
+export interface ReconcileRetryCounters {
+  staleRetries: number;
+  revokeRetries: number;
+  retirementRetries: number;
+}
+
+/**
+ * Evaluates retry caps and backoff exponent for `#reconcileLoop`, mutating
+ * `counters` in place and returning whether to retry or break.
+ */
+export function resolveReconcileLoopRetry(
+  retryReason: ReconcileRetryReason | undefined,
+  counters: ReconcileRetryCounters,
+  caps: {
+    readonly maxStaleRetries: number;
+    readonly maxRevokeRetries: number;
+    readonly maxRetirementRetries: number;
+  },
+  cursor: SnapshotEpochCursor,
+  logger: JsonLogger,
+):
+  | { readonly action: "retry"; readonly backoffStep?: number }
+  | { readonly action: "stop" }
+  | { readonly action: "settled" } {
+  if (retryReason === "stale_epoch") {
+    counters.staleRetries += 1;
+    if (counters.staleRetries > caps.maxStaleRetries) {
+      logger.log("warn", "channels.reconcile_stale_retry_capped", {
+        current_epoch: cursor.epoch,
+        ...(cursor.instanceId ? { instance_id: cursor.instanceId } : {}),
+        attempts: counters.staleRetries,
+      });
+      return { action: "stop" };
+    }
+    return { action: "retry", backoffStep: counters.staleRetries - 1 };
+  }
+  if (retryReason === "revoke_race") {
+    counters.revokeRetries += 1;
+    if (counters.revokeRetries > caps.maxRevokeRetries) {
+      return { action: "stop" };
+    }
+    return counters.revokeRetries > 1
+      ? { action: "retry", backoffStep: counters.revokeRetries - 2 }
+      : { action: "retry" };
+  }
+  if (retryReason === "retirement_settled") {
+    counters.retirementRetries += 1;
+    if (counters.retirementRetries > caps.maxRetirementRetries) {
+      return { action: "stop" };
+    }
+    return counters.retirementRetries > 1
+      ? { action: "retry", backoffStep: counters.retirementRetries - 2 }
+      : { action: "retry" };
+  }
+  counters.staleRetries = 0;
+  counters.revokeRetries = 0;
+  counters.retirementRetries = 0;
+  return { action: "settled" };
 }
 
 export { buildAdapterStatusReport, rememberBoundedSetEntry };

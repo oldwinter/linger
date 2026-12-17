@@ -15,6 +15,13 @@ import {
   type SendOutcome,
 } from "./adapter.js";
 import {
+  channelCardDecisionTag,
+  parseAnyMessageId,
+  sameChannelMessageId,
+} from "./card-ref.js";
+import {
+  captureRunnerCardStateSnapshot,
+  hasRunnerCardStateDrifted,
   reportStatusDetailedOrFallback,
   type ForeignOutboundIntentWatch,
   type OutboundIntentRecoveryLedger,
@@ -662,6 +669,63 @@ export function cardRefMatchesPendingCard(
   return true;
 }
 
+export function ensureActiveCardRefTag(
+  rawRef: Record<string, unknown>,
+): Record<string, unknown> {
+  const existingTag = typeof rawRef.tag === "string" ? rawRef.tag.trim() : "";
+  if (existingTag) {
+    return rawRef;
+  }
+  const decisionId =
+    typeof rawRef.decisionId === "string" ? rawRef.decisionId.trim() : "";
+  if (!decisionId) {
+    return rawRef;
+  }
+  return {
+    ...rawRef,
+    tag: channelCardDecisionTag(decisionId),
+  };
+}
+
+/**
+ * Synchronizes a recovered or delayed-backfill `active_card_ref` (including
+ * deterministic `tag` and external `messageId`) back into the live channel
+ * adapter whenever the adapter does not yet know that message ID (for example
+ * after persistent 503 cold-start recovery), so valid interactive buttons are
+ * never misclassified as stale and removed.
+ */
+export function syncRecoveredActiveCardRefToAdapter(
+  runner: OutboundRunnerState,
+  targetCard: PendingCardState,
+  rawRef: Record<string, unknown> | undefined,
+): void {
+  if (!rawRef || !cardRefMatchesPendingCard(rawRef, targetCard)) {
+    return;
+  }
+  const normalizedRef = ensureActiveCardRefTag(rawRef);
+  const targetMessageId = parseAnyMessageId(normalizedRef.messageId);
+  if (targetMessageId === undefined) {
+    return;
+  }
+  const liveRef = extractActiveCardRef(
+    runner.adapter.getPendingCardStatePatch?.(targetCard),
+  );
+  const liveMessageId = parseAnyMessageId(liveRef?.messageId);
+  if (
+    liveRef &&
+    cardRefMatchesPendingCard(liveRef, targetCard) &&
+    sameChannelMessageId(liveMessageId, targetMessageId)
+  ) {
+    return;
+  }
+  runner.adapter.syncAdapterCardState?.({
+    active_card_ref: normalizedRef,
+  });
+  if (isSamePendingCardStep(runner.pendingCard, targetCard)) {
+    runner.adapter.syncPendingCard?.(runner.pendingCard);
+  }
+}
+
 export function resolveAtomicCardWrite(
   runner: OutboundRunnerState,
   originalCard: PendingCardState,
@@ -688,7 +752,7 @@ export function resolveAtomicCardWrite(
       cardRefMatchesPendingCard(extractActiveCardRef(livePatch), currentCard)
         ? livePatch
         : originalRef && cardRefMatchesPendingCard(originalRef, currentCard)
-          ? { active_card_ref: originalRef }
+          ? { active_card_ref: ensureActiveCardRefTag(originalRef) }
           : undefined;
     const effectiveRefPatch =
       matchingPatch ??
@@ -853,6 +917,7 @@ export async function deliverCardChanged(
     ...(clearOutboundProgress ? { outbound_progress: null } : {}),
     ...(clearActiveCard || shouldClear ? { active_card_ref: null } : {}),
   };
+  const preClearSnapshot = captureRunnerCardStateSnapshot(runner);
   const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
     ...sameRoomCasFields(runner, eventRoomId),
     outbound_room_seq: event.room_seq,
@@ -868,8 +933,18 @@ export async function deliverCardChanged(
       ? { adapter_state_patch: statePatch }
       : {}),
   });
-  if (!ok || runner.roomId !== eventRoomId) return false;
-  runner.outboundSeq = event.room_seq;
+  if (
+    !ok ||
+    !isRunnerActive(runner, eventRoomId) ||
+    runner.outboundRoomEpoch !== preClearSnapshot.roomEpoch
+  ) {
+    return false;
+  }
+  const stateDrifted = hasRunnerCardStateDrifted(runner, preClearSnapshot);
+  runner.outboundSeq = Math.max(runner.outboundSeq, event.room_seq);
+  if (stateDrifted) {
+    return false;
+  }
   if (clearQuestionDelivery) {
     runner.pendingQuestionDelivery = undefined;
   }
@@ -881,8 +956,20 @@ export async function deliverCardChanged(
     runner.armedCardProgressKey = undefined;
   }
   if (clearActiveCard) {
+    const preservedRef =
+      !clearUnconditionally &&
+      runner.initialActiveCardRef &&
+      typeof runner.initialActiveCardRef.decisionId === "string" &&
+      runner.initialActiveCardRef.decisionId.trim() !== "" &&
+      runner.initialActiveCardRef.decisionId.trim() !== clearDecisionId
+        ? runner.initialActiveCardRef
+        : undefined;
     runner.pendingCard = undefined;
+    runner.initialActiveCardRef = preservedRef;
     runner.adapter.syncPendingCard?.(undefined);
+    if (preservedRef) {
+      runner.adapter.syncAdapterCardState?.({ active_card_ref: preservedRef });
+    }
   }
   return true;
 }
@@ -1253,14 +1340,25 @@ export async function advanceEmptyOutboundEvent(
       : {}),
     ...(superseded.clearOutboundProgress ? { outbound_progress: null } : {}),
   };
+  const preClearSnapshot = captureRunnerCardStateSnapshot(runner);
   const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
     ...sameRoomCasFields(runner, eventRoomId),
     outbound_room_seq: roomSeq,
     ...(superseded.clearCard ? { clear_pending_card: true } : {}),
     ...(Object.keys(patch).length > 0 ? { adapter_state_patch: patch } : {}),
   });
-  if (!ok || runner.roomId !== eventRoomId) return false;
-  runner.outboundSeq = roomSeq;
+  if (
+    !ok ||
+    !isRunnerActive(runner, eventRoomId) ||
+    runner.outboundRoomEpoch !== preClearSnapshot.roomEpoch
+  ) {
+    return false;
+  }
+  const stateDrifted = hasRunnerCardStateDrifted(runner, preClearSnapshot);
+  runner.outboundSeq = Math.max(runner.outboundSeq, roomSeq);
+  if (stateDrifted) {
+    return false;
+  }
   if (clearTransition) {
     runner.pendingCardTransition = undefined;
   }
@@ -1273,6 +1371,7 @@ export async function advanceEmptyOutboundEvent(
   }
   if (superseded.clearCard) {
     runner.pendingCard = undefined;
+    runner.initialActiveCardRef = undefined;
     runner.adapter.syncPendingCard?.(undefined);
   }
   return true;
@@ -1348,6 +1447,14 @@ export async function reconcileConcurrentPendingCardChange(
     return;
   }
   if (runner.pendingCard === undefined) {
+    const liveRefId =
+      typeof runner.initialActiveCardRef?.decisionId === "string" &&
+      runner.initialActiveCardRef.decisionId.trim()
+        ? runner.initialActiveCardRef.decisionId.trim()
+        : undefined;
+    if (liveRefId && liveRefId !== persistedCard.decisionId) {
+      return;
+    }
     await ctx.teamHub.reportStatus(runner.bindingId, {
       ...sameRoomCasFields(runner, eventRoomId),
       clear_pending_card: true,

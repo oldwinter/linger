@@ -5309,6 +5309,16 @@ export interface components {
       runtime_error_code?: string;
       /** @description Authoritative persisted cooldown_until timestamp after applying the update (omitted when absent). */
       cooldown_until?: components["schemas"]["Timestamp"];
+      /** @description Authoritative persisted pending_card after applying the update (omitted when absent). */
+      pending_card?: {
+        [key: string]: unknown;
+      };
+      /** @description Authoritative persisted adapter_state.active_card_ref object after applying the update (omitted when absent). */
+      active_card_ref?: {
+        [key: string]: unknown;
+      };
+      /** @description True when the response carries the authoritative post-update pending_card and active_card_ref snapshot. */
+      card_state_authoritative?: boolean;
     };
     InternalIMChannelInboundRequest: {
       external_id: string;

@@ -233,10 +233,13 @@ type StatusUpdate struct {
 // StatusReportResult carries the authoritative post-update runtime snapshot
 // returned by ReportStatusWithResult.
 type StatusReportResult struct {
-	RuntimeCleared   bool
-	RuntimeStatus    string
-	RuntimeErrorCode string
-	CooldownUntil    *time.Time
+	RuntimeCleared         bool
+	RuntimeStatus          string
+	RuntimeErrorCode       string
+	CooldownUntil          *time.Time
+	PendingCard            map[string]any
+	ActiveCardRef          map[string]any
+	CardStateAuthoritative bool
 }
 
 // InboundInput carries one inbound IM message from Node Services.
@@ -865,10 +868,13 @@ func (s *Service) ReportStatusWithResult(ctx context.Context, bindingID string, 
 		s.watchRoom(params.OutboundRoomID.String)
 	}
 	return StatusReportResult{
-		RuntimeCleared:   row.RuntimeCleared,
-		RuntimeStatus:    row.RuntimeStatus,
-		RuntimeErrorCode: row.RuntimeErrorCode.String,
-		CooldownUntil:    nullableTime(row.CooldownUntil),
+		RuntimeCleared:         row.RuntimeCleared,
+		RuntimeStatus:          row.RuntimeStatus,
+		RuntimeErrorCode:       row.RuntimeErrorCode.String,
+		CooldownUntil:          nullableTime(row.CooldownUntil),
+		PendingCard:            decodeOptionalObjectJSON(row.PendingCardJson),
+		ActiveCardRef:          decodeOptionalObjectJSON(row.ActiveCardRefJson),
+		CardStateAuthoritative: true,
 	}, nil
 }
 

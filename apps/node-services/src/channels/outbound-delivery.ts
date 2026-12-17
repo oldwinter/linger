@@ -1,23 +1,12 @@
-import {
-  channelChunks,
-  channelText,
-  formatPendingCard,
-  formatUnsupportedCardNotice,
-  isCardPlaceholderMessage,
-  type DecisionCardLike,
-  type PendingCardState,
-} from "@linger/service-kit/channel-bridge";
+import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 
-import {
-  extractHtmlPageAttachments,
-  type HtmlPageAttachment,
-} from "./html-page-attachment.js";
 import {
   advanceEmptyOutboundEvent,
   captureOutboundRateLimitSnapshot,
   clearInFlightOutboundProgress,
   commitConditionalRateLimitClear,
   deliverCardChanged,
+  extractActiveCardRef,
   isAbortedSendOutcome,
   isConfirmedNotSentOutcome,
   isPermanentSendRejection,
@@ -32,6 +21,7 @@ import {
   sendCardWithRetry,
   sendTextWithRetry,
   stripActiveCardRef,
+  syncRecoveredActiveCardRefToAdapter,
   type AmbiguousOutboundStage,
   type OutboundDeliveryContext,
   type OutboundEventProgress,
@@ -39,14 +29,24 @@ import {
   type OutboundSendAuth,
   type OutboundSendFailure,
 } from "./outbound-delivery-helpers.js";
-import { deliverOutboundTrailingMedia } from "./outbound-delivery-media.js";
 import {
+  deliverOutboundTrailingMedia,
+  projectOutboundEventPayload,
+} from "./outbound-delivery-media.js";
+import {
+  applyPostCommitLocalCardState,
+  buildExpectedPendingCardTransition,
+  commitNonDeferredOutboundWatermark,
+  handleOutboundCardCommitConflict,
+  prepareLocalCardStepForPersist,
+  reconcileForeignIntentWatchForRunner,
+  resolvePostCommitSupersededCardPlan,
+  resolveProvablySupersededOldCardId,
   settleClosedOutboundDecisionCard,
   skipPermanentlyRejectedOutboundEvent,
   suspendUncertainOutboundQuestionWal,
 } from "./outbound-delivery-terminal.js";
 import {
-  buildConflictDeps,
   buildIntentRoomCas,
   clearAbortedOutboundIntent,
   createOutboundDeliveryStepWal,
@@ -55,22 +55,17 @@ import {
   reportOutboundFailureAndPause,
 } from "./outbound-delivery-wal.js";
 import {
-  handleOutboundIntentConflict,
-  reconcileForeignIntentWatchForRunner,
+  captureRunnerCardStateSnapshot,
+  hasRunnerCardStateDrifted,
   reportStatusDetailedOrFallback,
 } from "./outbound-intent-ledger.js";
 import {
-  attachPendingCardOriginMeta,
   hasAdvancedQuestionDeliveryForCard,
   isPendingCardAlreadyAdvanced,
   isQuestionDeliveryProtectedForEvent,
   isSamePendingCardTransition,
-  type PendingCardTransition,
 } from "./pending-card-codec.js";
-import {
-  attachPendingApprovalReactionMeta,
-  extractPendingApprovalReactionMeta,
-} from "./reaction-approval-lingerx.js";
+import { attachPendingApprovalReactionMeta } from "./reaction-approval-lingerx.js";
 import {
   isPendingCardNewerThanEventSeq,
   shouldClearSupersededPendingCardAtWatermark,
@@ -109,6 +104,24 @@ export async function deliverChannelEvent(
 ): Promise<boolean> {
   if (!isRunnerActive(runner, eventRoomId)) return false;
   if (event.room_seq <= runner.outboundSeq) return true;
+
+  // R16-P1-2: Live read-only disk check for any confirmed settlement written
+  // after this ledger was constructed so settlement replay runs before delivery
+  // or ambiguous promotion.
+  const preIntent =
+    !ctx.intentLedger?.hasPendingForBinding(runner.bindingId) &&
+    runner.outboundProgress &&
+    !runner.outboundProgress.ambiguousDelivery
+      ? runner.outboundProgress.inFlightIntent
+      : undefined;
+  if (preIntent?.intentId) {
+    ctx.intentLedger?.syncPersistedSettlementForIntent(
+      runner.bindingId,
+      preIntent.intentId,
+      preIntent.roomId,
+      preIntent.roomEpoch ?? runner.outboundRoomEpoch,
+    );
+  }
 
   if (ctx.intentLedger?.hasPendingForBinding(runner.bindingId)) {
     const settled = await ctx.intentLedger.settlePendingForRunner(runner, {
@@ -173,6 +186,16 @@ export async function deliverChannelEvent(
   }
 
   const roomCas = () => sameRoomCasFields(runner, eventRoomId);
+  const initialEpoch = runner.outboundRoomEpoch;
+  const isEventCoveredAfterIntentConflict = (): boolean =>
+    Boolean(
+      caps.commitWatermarkAfterDelivery && caps.persistInFlightIntentBeforeSend,
+    ) &&
+    isRunnerActive(runner, eventRoomId) &&
+    runner.outboundRoomEpoch === initialEpoch &&
+    runner.outboundSeq >= event.room_seq &&
+    !runner.foreignIntentWatch &&
+    !ctx.intentLedger?.hasPendingForBinding(runner.bindingId);
 
   const isAnotherMe =
     event.author_actor_id === runner.anotherMeActorId &&
@@ -188,89 +211,16 @@ export async function deliverChannelEvent(
   }
 
   const caps = runner.adapter.capabilities;
-  const chunks: string[] = [];
-  let htmlAttachments: readonly HtmlPageAttachment[] = [];
-  let nextPendingCard: PendingCardState | undefined;
-  let interactiveCardPrompt: string | undefined;
-  const card = event.card as DecisionCardLike | undefined;
-
-  if (
-    event.raw_message?.trim() &&
-    !(card && isCardPlaceholderMessage(event.raw_message, card))
-  ) {
-    let outboundText = event.raw_message;
-    if (runner.adapter.sendMedia) {
-      const extracted = extractHtmlPageAttachments(event.raw_message);
-      if (extracted.extracted) {
-        outboundText = extracted.text;
-        htmlAttachments = extracted.attachments;
-      }
-    }
-    if (outboundText.trim()) {
-      chunks.push(
-        ...(runner.adapter.splitText
-          ? runner.adapter.splitText(outboundText)
-          : runner.adapter.formatText
-            ? channelChunks(
-                runner.adapter.formatText(outboundText),
-                caps.maxTextChars,
-              )
-            : channelText(outboundText, caps.maxTextChars)),
-      );
-    }
-  }
-
-  let firstCardChunkIndex = chunks.length;
-  if (card) {
-    const formatted = formatPendingCard(card, runner.humanActorId);
-    if (formatted) {
-      const basePending = event.message_id
-        ? { ...formatted.state, messageId: event.message_id }
-        : formatted.state;
-      nextPendingCard = attachPendingCardOriginMeta(
-        attachPendingApprovalReactionMeta(
-          basePending,
-          extractPendingApprovalReactionMeta(event.card),
-        ),
-        {
-          ...(eventRoomId ? { roomId: eventRoomId } : {}),
-          roomSeq: event.room_seq,
-        },
-      );
-      firstCardChunkIndex = chunks.length;
-      if (runner.adapter.sendCard) {
-        const cardChunks = runner.adapter.splitPlainText
-          ? runner.adapter.splitPlainText(formatted.text)
-          : runner.adapter.splitText
-            ? runner.adapter.splitText(formatted.text)
-            : channelText(formatted.text, caps.maxTextChars);
-        if (cardChunks.length > 1) {
-          chunks.push(...cardChunks.slice(0, -1));
-          interactiveCardPrompt = cardChunks[cardChunks.length - 1];
-        } else {
-          interactiveCardPrompt = cardChunks[0] ?? formatted.text;
-        }
-      } else {
-        chunks.push(...channelText(formatted.text, caps.maxTextChars));
-      }
-    } else {
-      const notice = formatUnsupportedCardNotice(card, undefined);
-      if (notice) {
-        chunks.push(...channelText(notice, caps.maxTextChars));
-      }
-    }
-  }
-
-  const documents = event.documents ?? [];
-  const hasTrailingMedia = documents.length > 0 || htmlAttachments.length > 0;
-  if (
-    chunks.length === 0 &&
-    !interactiveCardPrompt &&
-    !hasTrailingMedia &&
-    event.has_html_fragment
-  ) {
-    chunks.push("Interactive content is available in Linger.");
-  }
+  const projected = projectOutboundEventPayload(runner, event, eventRoomId);
+  const {
+    chunks,
+    htmlAttachments,
+    documents,
+    interactiveCardPrompt,
+    firstCardChunkIndex,
+    hasTrailingMedia,
+  } = projected;
+  let nextPendingCard: PendingCardState | undefined = projected.nextPendingCard;
 
   if (chunks.length === 0 && !interactiveCardPrompt && !hasTrailingMedia) {
     return advanceEmptyOutboundEvent(
@@ -285,6 +235,11 @@ export async function deliverChannelEvent(
   const deferredWatermark = Boolean(caps.commitWatermarkAfterDelivery);
   let progress: OutboundEventProgress | undefined;
   if (deferredWatermark) {
+    const existingNewerSameRoomProgress = Boolean(
+      runner.outboundProgress &&
+      runner.outboundProgress.roomId === eventRoomId &&
+      runner.outboundProgress.roomSeq > event.room_seq,
+    );
     const reuseExistingProgress = Boolean(
       runner.outboundProgress &&
       runner.outboundProgress.roomId === eventRoomId &&
@@ -301,9 +256,11 @@ export async function deliverChannelEvent(
           sentHtmlAttachments: 0,
           sentDocuments: 0,
         };
-    runner.outboundProgress = progress;
-    if (!reuseExistingProgress) {
-      runner.armedCardProgressKey = undefined;
+    if (!existingNewerSameRoomProgress) {
+      runner.outboundProgress = progress;
+      if (!reuseExistingProgress) {
+        runner.armedCardProgressKey = undefined;
+      }
     }
   }
 
@@ -328,9 +285,46 @@ export async function deliverChannelEvent(
     deferredWatermark &&
     (runner.initialOutboundSynced === false ||
       Boolean(runner.pendingCardTransition) ||
-      Boolean(progress && (progress.cardSent || progress.sentChunks > 0))) &&
+      Boolean(
+        progress &&
+        (progress.cardSent ||
+          progress.sentChunks > 0 ||
+          progress.inFlightIntent ||
+          progress.checkpointPersistPending ||
+          progress.ambiguousPersistPending),
+      )) &&
     ctx.teamHub.checkDecisionOpen
   ) {
+    // R15-P1-2/R15-P1-3/R16-P1-2: Never run closed-card settlement over another
+    // live writer's unproven `inFlightIntent` or an un-replayed disk settlement;
+    // hand off to `handlePausedAmbiguousOutbound` which isolates foreign writes
+    // into read-only `foreign_watch` and replays persisted 2xx settlements first.
+    const activeIntent = progress?.inFlightIntent;
+    const activeIntentEpoch =
+      activeIntent?.roomEpoch ?? runner.outboundRoomEpoch;
+    const activeIntentState =
+      activeIntent && ctx.intentLedger
+        ? ctx.intentLedger.resolveOwnedIntentState(
+            runner.bindingId,
+            activeIntent.intentId,
+            activeIntent.roomId,
+            activeIntentEpoch,
+          )
+        : undefined;
+    if (
+      progress &&
+      (activeIntentState === "unowned" ||
+        activeIntentState === "pending_settlement")
+    ) {
+      return handlePausedAmbiguousOutbound(
+        runner,
+        event,
+        ctx,
+        eventRoomId,
+        progress,
+        roomCas(),
+      );
+    }
     const openState = await ctx.teamHub.checkDecisionOpen(
       runner.bindingId,
       nextPendingCard.decisionId,
@@ -347,32 +341,78 @@ export async function deliverChannelEvent(
     }
   }
 
-  if (cardDecisionClosed && nextPendingCard) {
-    const hasOlderSupersededCard = Boolean(
-      runner.pendingCard &&
-      runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
-      !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq),
+  const hasRemainingTrailingMedia = Boolean(
+    (progress?.sentHtmlAttachments ?? 0) < htmlAttachments.length ||
+    (progress?.sentDocuments ?? 0) < documents.length,
+  );
+  const resumeClosedCardTrailingMedia = Boolean(
+    cardDecisionClosed &&
+    nextPendingCard &&
+    progress &&
+    (progress.cardSent ||
+      progress.sentChunks > 0 ||
+      progress.sentHtmlAttachments > 0 ||
+      progress.sentDocuments > 0) &&
+    hasRemainingTrailingMedia,
+  );
+
+  const settleClosedCard = (resumeTrailingMedia: boolean): Promise<boolean> => {
+    const supersededDecisionId = resolveProvablySupersededOldCardId(
+      runner,
+      eventRoomId,
+      event.room_seq,
+      nextPendingCard!.decisionId,
+      Boolean(progress?.cardPersisted),
     );
     return settleClosedOutboundDecisionCard(
       runner,
       event,
       ctx,
       eventRoomId,
-      nextPendingCard,
+      nextPendingCard!,
       {
         progress,
         deferredWatermark,
         hasAdvancedQuestionWal,
-        hasOlderSupersededCard,
+        hasOlderSupersededCard: Boolean(supersededDecisionId),
+        supersededDecisionId,
         roomCas: roomCas(),
+        ...(resumeTrailingMedia ? { resumeTrailingMedia: true } : {}),
       },
     );
+  };
+
+  if (cardDecisionClosed && nextPendingCard && !resumeClosedCardTrailingMedia) {
+    return settleClosedCard(false);
+  }
+  // R16-P1-3: Prior text/content sent + card step armed + trailing media still
+  // pending + decision closed offline -> settle ONLY the armed card step under
+  // original `expected_outbound_intent_id` CAS (protecting any newer Card C),
+  // then resume delivering remaining trailing attachments from sent counts.
+  if (
+    resumeClosedCardTrailingMedia &&
+    nextPendingCard &&
+    progress &&
+    !progress.ambiguousDelivery &&
+    progress.inFlightIntent?.stage === "card"
+  ) {
+    if (
+      !(await settleClosedCard(true)) ||
+      !isRunnerActive(runner, eventRoomId)
+    ) {
+      return false;
+    }
+    progress = runner.outboundProgress;
+    if (!progress || progress.inFlightIntent || progress.ambiguousDelivery) {
+      return false;
+    }
   }
 
   // If cold-start recovery hydrated an uncertain `dispatching_question` WAL for
   // a higher step of this card even though Q1 was missing from pending_card,
   // suspend safely without resending Q1 or Q2 and clear any pre-transition card.
   if (
+    !resumeClosedCardTrailingMedia &&
     hasAdvancedQuestionWal &&
     nextPendingCard &&
     runner.pendingQuestionDelivery?.phase === "dispatching_question" &&
@@ -390,7 +430,10 @@ export async function deliverChannelEvent(
     );
   }
 
-  const skipCardSend = cardAlreadyAdvanced || hasAdvancedQuestionWal;
+  const skipCardSend =
+    cardAlreadyAdvanced ||
+    hasAdvancedQuestionWal ||
+    resumeClosedCardTrailingMedia;
 
   if (progress?.ambiguousDelivery || progress?.inFlightIntent) {
     return handlePausedAmbiguousOutbound(
@@ -436,7 +479,10 @@ export async function deliverChannelEvent(
 
   // Check adapter pre-flight readiness BEFORE advancing outbound_room_seq so
   // local cooldowns or an unknown recipient never permanently burn messages.
-  if (!skipCardSend && runner.adapter.canSend) {
+  if (
+    (!skipCardSend || resumeClosedCardTrailingMedia) &&
+    runner.adapter.canSend
+  ) {
     const preflight = runner.adapter.canSend();
     if (!preflight.ok) {
       if (!isRunnerActive(runner, eventRoomId)) return false;
@@ -460,79 +506,18 @@ export async function deliverChannelEvent(
   }
 
   if (!deferredWatermark) {
-    // Advance watermark at-most-once so restarts never replay sent messages.
-    // Only clear an older pending card when a new card supersedes it (or when
-    // a newer card's WAL/transition already superseded it at <= room_seq);
-    // ordinary follow-up text leaves an unanswered pending card armed.
-    const hasOlderSupersededCard = Boolean(
-      nextPendingCard &&
-      runner.pendingCard &&
-      runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
-      !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq),
+    const committed = await commitNonDeferredOutboundWatermark(
+      runner,
+      event,
+      ctx,
+      eventRoomId,
+      {
+        nextPendingCard,
+        skipCardSend,
+        roomCas: roomCas(),
+      },
     );
-    const nonCardSuperseded = !nextPendingCard
-      ? shouldClearSupersededPendingCardAtWatermark(
-          runner,
-          eventRoomId,
-          event.room_seq,
-          false,
-        )
-      : undefined;
-    const clearSuperseded = Boolean(
-      (nextPendingCard && (!skipCardSend || hasOlderSupersededCard)) ||
-      nonCardSuperseded?.clearCard,
-    );
-    const clearSupersededQuestionDelivery = nextPendingCard
-      ? clearSuperseded &&
-        !isQuestionDeliveryProtectedForEvent(
-          runner.pendingQuestionDelivery,
-          eventRoomId,
-          event.room_seq,
-          {
-            currentDecisionId: nextPendingCard.decisionId,
-            allowSelf: false,
-            initialOutboundSynced: runner.initialOutboundSynced,
-          },
-        )
-      : Boolean(nonCardSuperseded?.clearQuestionDelivery);
-    const committed = await ctx.teamHub.reportStatus(runner.bindingId, {
-      ...roomCas(),
-      outbound_room_seq: event.room_seq,
-      ...(clearSuperseded
-        ? {
-            clear_pending_card: true,
-            adapter_state_patch: {
-              active_card_ref: null,
-              ...(clearSupersededQuestionDelivery
-                ? { pending_question_delivery: null }
-                : {}),
-              ...(nonCardSuperseded?.clearOutboundProgress
-                ? { outbound_progress: null }
-                : {}),
-            },
-          }
-        : {}),
-    });
-    if (!committed) {
-      ctx.logger.log("warn", "channels.outbound_watermark_commit_failed", {
-        binding_id: runner.bindingId,
-        room_seq: event.room_seq,
-      });
-      return false;
-    }
-    if (!isRunnerActive(runner, eventRoomId)) return false;
-    runner.outboundSeq = event.room_seq;
-    if (clearSuperseded) {
-      runner.pendingCard = undefined;
-      if (clearSupersededQuestionDelivery) {
-        runner.pendingQuestionDelivery = undefined;
-      }
-      if (nonCardSuperseded?.clearOutboundProgress) {
-        runner.outboundProgress = undefined;
-        runner.armedCardProgressKey = undefined;
-      }
-      runner.adapter.syncPendingCard?.(undefined);
-    }
+    if (!committed) return false;
   }
 
   ctx.setTypingBestEffort(runner, false);
@@ -546,20 +531,17 @@ export async function deliverChannelEvent(
 
   const cardPreviouslySent = Boolean(progress?.cardSent);
   const cardPreviouslyPersisted = Boolean(progress?.cardPersisted);
-  const expectedTransition: PendingCardTransition | undefined =
-    deferredWatermark && nextPendingCard
-      ? {
-          roomId: eventRoomId,
-          roomSeq: event.room_seq,
-          decisionId: nextPendingCard.decisionId,
-          version: nextPendingCard.version,
-          cardKind: nextPendingCard.kind,
-          ...(nextPendingCard.kind === "question"
-            ? { stepIndex: nextPendingCard.currentIndex }
-            : {}),
-          ...(event.message_id ? { messageId: event.message_id } : {}),
-        }
-      : undefined;
+  const { capturedSupersededCardId, expectedTransition } =
+    buildExpectedPendingCardTransition({
+      runner,
+      eventRoomId,
+      roomSeq: event.room_seq,
+      messageId: event.message_id,
+      deferredWatermark,
+      nextPendingCard,
+      cardPreviouslySent,
+      cardPreviouslyPersisted,
+    });
   const initialTransitionPersisted =
     !expectedTransition ||
     cardPreviouslySent ||
@@ -670,7 +652,7 @@ export async function deliverChannelEvent(
       if (!outcome.ok) {
         if (outcome.intentCasConflict) {
           clearActiveArmedIntent();
-          return false;
+          return isEventCoveredAfterIntentConflict();
         }
         if (isAbortedSendOutcome(outcome)) {
           progress = await clearAbortedOutboundIntent(
@@ -683,7 +665,7 @@ export async function deliverChannelEvent(
             roomCas(),
           );
           clearActiveArmedIntent();
-          return false;
+          return isEventCoveredAfterIntentConflict();
         }
         if (isPermanentSendRejection(outcome)) {
           return skipPermanentlyRejectedEvent(outcome);
@@ -763,7 +745,7 @@ export async function deliverChannelEvent(
     if (!cardOutcome.ok) {
       if (cardOutcome.intentCasConflict) {
         clearActiveArmedIntent();
-        return false;
+        return isEventCoveredAfterIntentConflict();
       }
       if (isAbortedSendOutcome(cardOutcome)) {
         progress = await clearAbortedOutboundIntent(
@@ -776,7 +758,7 @@ export async function deliverChannelEvent(
           roomCas(),
         );
         clearActiveArmedIntent();
-        return false;
+        return isEventCoveredAfterIntentConflict();
       }
       if (isPermanentSendRejection(cardOutcome)) {
         return skipPermanentlyRejectedEvent(cardOutcome);
@@ -838,56 +820,28 @@ export async function deliverChannelEvent(
     });
   }
 
-  // Separate cardSent (avoid duplicate Telegram sends) from cardPersisted
+  // Separate cardSent (avoid duplicate channel sends) from cardPersisted
   // (TeamHub confirmed durable pending_card + active_card_ref persistence).
-  // Never overwrite an already-persisted/advanced card on trailing media retry
-  // or cold-start replay, never leave a superseded earlier card (C1) armed
-  // when replaying or advancing past a newer card (C2), and never advance the
-  // watermark until settled.
-  const cardArmedKey = nextPendingCard
-    ? `${eventRoomId}:${String(event.room_seq)}:${nextPendingCard.decisionId}:${String(nextPendingCard.version)}`
-    : undefined;
-  const currentCardIsSupersededPreCard = Boolean(
-    nextPendingCard &&
-    runner.pendingCard &&
-    runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
-    !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq),
-  );
-  let cardPersisted =
-    (cardPreviouslyPersisted && !currentCardIsSupersededPreCard) ||
-    (cardAlreadyAdvanced && !cardPreviouslySent) ||
-    (hasAdvancedQuestionWal &&
-      !cardPreviouslySent &&
-      runner.armedCardProgressKey !== cardArmedKey &&
-      isSamePendingCardStep(runner.pendingCard, nextPendingCard));
-  let cardSuperseded = cardAlreadyAdvanced;
+  const preparedCard = prepareLocalCardStepForPersist({
+    runner,
+    eventRoomId,
+    roomSeq: event.room_seq,
+    nextPendingCard,
+    originalCardStatePatch,
+    cardPreviouslySent,
+    cardPreviouslyPersisted,
+    cardAlreadyAdvanced,
+    hasAdvancedQuestionWal,
+    resumeClosedCardTrailingMedia,
+    capturedSupersededCardId,
+  });
+  const { supersededPreCardDecisionId, cardSuperseded } = preparedCard;
+  let { cardPersisted } = preparedCard;
   if (
     nextPendingCard &&
     !cardPersisted &&
     isRunnerActive(runner, eventRoomId)
   ) {
-    if (cardAlreadyAdvanced) {
-      cardSuperseded = true;
-    } else if (!cardPreviouslySent) {
-      runner.pendingCard = nextPendingCard;
-      runner.adapter.syncPendingCard?.(nextPendingCard);
-      runner.armedCardProgressKey = cardArmedKey;
-    } else if (runner.armedCardProgressKey === cardArmedKey) {
-      if (!isSamePendingCardStep(runner.pendingCard, nextPendingCard)) {
-        cardSuperseded = true;
-      }
-    } else if (
-      runner.pendingCard === undefined ||
-      isSamePendingCardStep(runner.pendingCard, nextPendingCard) ||
-      !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq)
-    ) {
-      runner.pendingCard = nextPendingCard;
-      runner.adapter.syncPendingCard?.(nextPendingCard);
-      runner.armedCardProgressKey = cardArmedKey;
-    } else {
-      cardSuperseded = true;
-    }
-
     if (hasTrailingMedia) {
       const persistedProgress: OutboundEventProgress | undefined = progress
         ? {
@@ -917,11 +871,22 @@ export async function deliverChannelEvent(
           runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
           isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq),
         );
+        const clearStalePreCardId =
+          !atomic.pendingCard && !hasNewerActiveCard
+            ? (supersededPreCardDecisionId ??
+              resolveProvablySupersededOldCardId(
+                runner,
+                eventRoomId,
+                event.room_seq,
+                nextPendingCard.decisionId,
+                cardPreviouslyPersisted,
+                capturedSupersededCardId,
+              ))
+            : undefined;
         const clearStalePreCard = Boolean(
-          !atomic.pendingCard &&
-          !hasNewerActiveCard &&
+          clearStalePreCardId &&
           runner.pendingCard !== undefined &&
-          runner.pendingCard.decisionId !== nextPendingCard.decisionId,
+          runner.pendingCard.decisionId === clearStalePreCardId,
         );
         const clearStaleQuestionDelivery =
           runner.pendingQuestionDelivery !== undefined &&
@@ -973,15 +938,27 @@ export async function deliverChannelEvent(
           : roomCas();
         return {
           writtenCard: atomic.pendingCard,
+          writtenCardRef: extractActiveCardRef(atomic.cardRefPatch),
           clearedStalePreCard: clearStalePreCard,
+          clearedStalePreCardId: clearStalePreCardId,
           clearedStaleQuestionDelivery: clearStaleQuestionDelivery,
+          clearedTransition: deferredWatermark && !hasNewerTransition,
           rateLimitClear,
           cardStepIntent,
           report: {
             ...cardCas,
             ...rateLimitClear.fields,
             touch_outbound: true,
-            ...(clearStalePreCard ? { clear_pending_card: true } : {}),
+            ...(clearStalePreCard
+              ? {
+                  clear_pending_card: true,
+                  ...(clearStalePreCardId
+                    ? {
+                        clear_pending_card_decision_id: clearStalePreCardId,
+                      }
+                    : {}),
+                }
+              : {}),
             ...(atomic.pendingCard
               ? {
                   pending_card: atomic.pendingCard as unknown as Record<
@@ -1002,13 +979,16 @@ export async function deliverChannelEvent(
         cardAttempt.clearedStalePreCard ||
         deferredWatermark
       ) {
+        const preCardEpoch = runner.outboundRoomEpoch;
+        const preCardSnapshot = captureRunnerCardStateSnapshot(runner);
         const reportCardStatus = (report: InternalIMChannelStatusReport) =>
           reportStatusDetailedOrFallback(ctx.teamHub, runner.bindingId, report);
         let cardRes = await reportCardStatus(cardAttempt.report);
         if (
           !cardRes.ok &&
           cardRes.reason === "uncertain" &&
-          isRunnerActive(runner, eventRoomId)
+          isRunnerActive(runner, eventRoomId) &&
+          runner.outboundRoomEpoch === preCardEpoch
         ) {
           cardAttempt = buildCardReport();
           cardRes = await reportCardStatus(cardAttempt.report);
@@ -1016,12 +996,24 @@ export async function deliverChannelEvent(
         cardPersisted = cardRes.ok;
         if (cardRes.ok) {
           if (cardAttempt.cardStepIntent?.intentId) {
-            ctx.intentLedger?.clearIntent(
+            ctx.intentLedger?.clearIntentForRoomEpoch(
               runner.bindingId,
               cardAttempt.cardStepIntent.intentId,
+              cardAttempt.cardStepIntent.roomId,
+              cardAttempt.report.expected_outbound_room_epoch,
             );
           }
           clearActiveArmedIntent();
+          if (
+            !isRunnerActive(runner, eventRoomId) ||
+            runner.outboundRoomEpoch !== preCardEpoch
+          ) {
+            return false;
+          }
+          const cardStateDrifted = hasRunnerCardStateDrifted(
+            runner,
+            preCardSnapshot,
+          );
           await commitConditionalRateLimitClear(
             runner,
             ctx.teamHub,
@@ -1029,18 +1021,29 @@ export async function deliverChannelEvent(
             roomCas(),
             cardRes.runtimeCleared,
           );
+          if (
+            cardStateDrifted &&
+            runner.outboundSeq > preCardSnapshot.watermark
+          ) {
+            return false;
+          }
           if (persistedProgress) {
             progress = persistedProgress;
             runner.outboundProgress = persistedProgress;
           }
-          runner.armedCardProgressKey = undefined;
+          if (!cardStateDrifted) {
+            runner.armedCardProgressKey = undefined;
+          }
           if (
+            !cardStateDrifted &&
             cardAttempt.clearedStalePreCard &&
             runner.pendingCard &&
-            runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
+            runner.pendingCard.decisionId ===
+              cardAttempt.clearedStalePreCardId &&
             !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq)
           ) {
             runner.pendingCard = undefined;
+            runner.initialActiveCardRef = undefined;
             runner.adapter.syncPendingCard?.(undefined);
           }
           if (
@@ -1052,6 +1055,7 @@ export async function deliverChannelEvent(
             runner.pendingCardTransition = undefined;
           }
           if (
+            !cardStateDrifted &&
             cardAttempt.clearedStaleQuestionDelivery &&
             !isQuestionDeliveryProtectedForEvent(
               runner.pendingQuestionDelivery,
@@ -1068,6 +1072,20 @@ export async function deliverChannelEvent(
           }
           adapterStatePatch = undefined;
           if (cardAttempt.writtenCard) {
+            if (!cardStateDrifted) {
+              if (
+                runner.initialActiveCardRef &&
+                runner.initialActiveCardRef.decisionId !==
+                  cardAttempt.writtenCard.decisionId
+              ) {
+                runner.initialActiveCardRef = undefined;
+              }
+              syncRecoveredActiveCardRefToAdapter(
+                runner,
+                cardAttempt.writtenCard,
+                cardAttempt.writtenCardRef,
+              );
+            }
             await reconcileConcurrentPendingCardChange(
               runner,
               ctx,
@@ -1078,18 +1096,35 @@ export async function deliverChannelEvent(
           ctx.onTipCardPersisted?.();
         } else if (cardRes.reason === "conflict") {
           clearActiveArmedIntent();
-          await handleOutboundIntentConflict(
+          const conflictOutcome = await handleOutboundCardCommitConflict(
             runner,
-            buildConflictDeps(runner, ctx),
+            event,
+            ctx,
+            eventRoomId,
             {
+              mode: "card_persist",
               intentId: cardAttempt.cardStepIntent?.intentId,
-              roomId: eventRoomId,
-              roomSeq: event.room_seq,
               roomEpoch: cardAttempt.report.expected_outbound_room_epoch,
-              source: "card_persist",
+              nextPendingCard,
+              supersededPreCardDecisionId,
+              deferredWatermark,
+              roomCas: roomCas(),
+              adapterStatePatch,
+              persistedProgress,
+              clearTransition: cardAttempt.clearedTransition,
+              clearStaleQuestionDelivery:
+                cardAttempt.clearedStaleQuestionDelivery,
+              onSettled: (settledProgress) => {
+                cardPersisted = true;
+                progress = settledProgress;
+                adapterStatePatch = undefined;
+              },
             },
           );
-          return false;
+          if (conflictOutcome !== "settled_own_intent") {
+            return false;
+          }
+          ctx.onTipCardPersisted?.();
         } else if (deferredWatermark) {
           if (persistInFlightIntent && progress && getActiveArmedIntent()) {
             recordPost2xxPendingCheckpoint(progress, adapterStatePatch);
@@ -1122,7 +1157,7 @@ export async function deliverChannelEvent(
     reportFailureAndPause,
   });
   if (!trailingOk) {
-    return false;
+    return isEventCoveredAfterIntentConflict();
   }
 
   if (!isRunnerActive(runner, eventRoomId)) {
@@ -1148,20 +1183,6 @@ export async function deliverChannelEvent(
           true,
         )
       : {};
-    const hasNewerActiveCard = Boolean(
-      nextPendingCard &&
-      runner.pendingCard &&
-      runner.pendingCard.decisionId !== nextPendingCard.decisionId &&
-      isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq),
-    );
-    const clearSupersededPreCard = Boolean(
-      nextPendingCard &&
-      !atomic.pendingCard &&
-      !hasNewerActiveCard &&
-      ((runner.pendingCard !== undefined &&
-        runner.pendingCard.decisionId !== nextPendingCard.decisionId) ||
-        (runner.pendingCard === undefined && !cardPersisted)),
-    );
     const hasNewerTransition = Boolean(
       runner.pendingCardTransition &&
       runner.pendingCardTransition.roomId === eventRoomId &&
@@ -1185,8 +1206,24 @@ export async function deliverChannelEvent(
           hasDueSameRoomTransition,
         )
       : undefined;
-    const clearSupersededCard =
-      clearSupersededPreCard || Boolean(nonCardSuperseded?.clearCard);
+    const {
+      clearSupersededPreCard,
+      clearClosedResumedCard,
+      clearSupersededCard,
+      clearScopedDecisionId,
+    } = resolvePostCommitSupersededCardPlan({
+      runner,
+      eventRoomId,
+      roomSeq: event.room_seq,
+      nextPendingCard,
+      hasAtomicPendingCard: Boolean(atomic.pendingCard),
+      cardPersisted,
+      cardPreviouslyPersisted,
+      resumeClosedCardTrailingMedia,
+      supersededPreCardDecisionId,
+      capturedSupersededCardId,
+      nonCardClearCard: Boolean(nonCardSuperseded?.clearCard),
+    });
     const clearStaleQuestionDelivery = nextPendingCard
       ? Boolean(
           (runner.pendingQuestionDelivery || clearSupersededPreCard) &&
@@ -1234,7 +1271,10 @@ export async function deliverChannelEvent(
       : roomCas();
     return {
       writtenCard: atomic.pendingCard,
+      writtenCardRef: extractActiveCardRef(atomic.cardRefPatch),
       clearedSupersededCard: clearSupersededCard,
+      clearedScopedDecisionId: clearScopedDecisionId,
+      clearedClosedResumedCard: clearClosedResumedCard,
       clearedStaleQuestionDelivery: clearStaleQuestionDelivery,
       clearedTransition: clearTransition,
       rateLimitClear,
@@ -1244,7 +1284,14 @@ export async function deliverChannelEvent(
         ...rateLimitClear.fields,
         ...(deferredWatermark ? { outbound_room_seq: event.room_seq } : {}),
         touch_outbound: true,
-        ...(clearSupersededCard ? { clear_pending_card: true } : {}),
+        ...(clearSupersededCard
+          ? {
+              clear_pending_card: true,
+              ...(clearScopedDecisionId
+                ? { clear_pending_card_decision_id: clearScopedDecisionId }
+                : {}),
+            }
+          : {}),
         ...(atomic.pendingCard
           ? {
               pending_card: atomic.pendingCard as unknown as Record<
@@ -1258,6 +1305,8 @@ export async function deliverChannelEvent(
     };
   };
 
+  const prePostEpoch = runner.outboundRoomEpoch;
+  const prePostCardSnapshot = captureRunnerCardStateSnapshot(runner);
   let postAttempt = buildPostReport();
   const reportPostAttempt = (report: InternalIMChannelStatusReport) =>
     reportStatusDetailedOrFallback(ctx.teamHub, runner.bindingId, report);
@@ -1268,7 +1317,8 @@ export async function deliverChannelEvent(
     (Boolean(postAttempt.writtenCard) ||
       postAttempt.clearedSupersededCard ||
       deferredWatermark) &&
-    isRunnerActive(runner, eventRoomId)
+    isRunnerActive(runner, eventRoomId) &&
+    runner.outboundRoomEpoch === prePostEpoch
   ) {
     // Re-read current card step on retry so an in-flight Q1 -> Q2 advance is
     // never overwritten by a stale Q1 payload.
@@ -1278,21 +1328,44 @@ export async function deliverChannelEvent(
   const saved = postRes.ok;
   if (saved) {
     if (postAttempt.postStepIntent?.intentId) {
-      ctx.intentLedger?.clearIntent(
+      ctx.intentLedger?.clearIntentForRoomEpoch(
         runner.bindingId,
         postAttempt.postStepIntent.intentId,
+        postAttempt.postStepIntent.roomId,
+        postAttempt.report.expected_outbound_room_epoch,
       );
     }
     clearActiveArmedIntent();
+    if (
+      !isRunnerActive(runner, eventRoomId) ||
+      runner.outboundRoomEpoch !== prePostEpoch
+    ) {
+      return false;
+    }
   } else if (postRes.reason === "conflict") {
     clearActiveArmedIntent();
-    await handleOutboundIntentConflict(runner, buildConflictDeps(runner, ctx), {
-      intentId: postAttempt.postStepIntent?.intentId,
-      roomId: eventRoomId,
-      roomSeq: event.room_seq,
-      roomEpoch: postAttempt.report.expected_outbound_room_epoch,
-      source: "post_commit",
-    });
+    const conflictOutcome = await handleOutboundCardCommitConflict(
+      runner,
+      event,
+      ctx,
+      eventRoomId,
+      {
+        mode: "post_commit",
+        intentId: postAttempt.postStepIntent?.intentId,
+        roomEpoch: postAttempt.report.expected_outbound_room_epoch,
+        nextPendingCard,
+        supersededPreCardDecisionId,
+        deferredWatermark,
+        roomCas: roomCas(),
+        adapterStatePatch,
+        persistedProgress: progress,
+        clearTransition: postAttempt.clearedTransition,
+        clearStaleQuestionDelivery: postAttempt.clearedStaleQuestionDelivery,
+      },
+    );
+    if (conflictOutcome === "settled_own_intent") {
+      return isRunnerActive(runner, eventRoomId);
+    }
     return false;
   } else if (
     deferredWatermark &&
@@ -1303,11 +1376,26 @@ export async function deliverChannelEvent(
     recordPost2xxPendingCheckpoint(progress, adapterStatePatch);
     return false;
   }
+  const postCardStateDrifted = saved
+    ? hasRunnerCardStateDrifted(runner, prePostCardSnapshot)
+    : false;
   if (deferredWatermark) {
-    if (!saved || !isRunnerActive(runner, eventRoomId)) return false;
-    runner.outboundSeq = event.room_seq;
-    runner.outboundProgress = undefined;
-    runner.armedCardProgressKey = undefined;
+    if (
+      !saved ||
+      !isRunnerActive(runner, eventRoomId) ||
+      runner.outboundRoomEpoch !== prePostEpoch
+    ) {
+      return false;
+    }
+    runner.outboundSeq = Math.max(runner.outboundSeq, event.room_seq);
+    if (
+      !runner.outboundProgress ||
+      runner.outboundProgress.roomId !== eventRoomId ||
+      runner.outboundProgress.roomSeq <= event.room_seq
+    ) {
+      runner.outboundProgress = undefined;
+      runner.armedCardProgressKey = undefined;
+    }
   }
   if (saved) {
     await commitConditionalRateLimitClear(
@@ -1317,48 +1405,21 @@ export async function deliverChannelEvent(
       roomCas(),
       postRes.runtimeCleared,
     );
-    runner.armedCardProgressKey = undefined;
-    if (
-      postAttempt.clearedSupersededCard &&
-      runner.pendingCard &&
-      (!nextPendingCard ||
-        runner.pendingCard.decisionId !== nextPendingCard.decisionId) &&
-      !isPendingCardNewerThanEventSeq(runner, eventRoomId, event.room_seq)
-    ) {
-      runner.pendingCard = undefined;
-      runner.adapter.syncPendingCard?.(undefined);
-    }
-    if (
-      postAttempt.clearedTransition &&
-      runner.pendingCardTransition &&
-      runner.pendingCardTransition.roomId === eventRoomId &&
-      runner.pendingCardTransition.roomSeq <= event.room_seq
-    ) {
-      runner.pendingCardTransition = undefined;
-    }
-    if (
-      postAttempt.clearedStaleQuestionDelivery &&
-      !isQuestionDeliveryProtectedForEvent(
-        runner.pendingQuestionDelivery,
-        eventRoomId,
-        event.room_seq,
-        {
-          currentDecisionId: nextPendingCard?.decisionId,
-          allowSelf: false,
-          initialOutboundSynced: runner.initialOutboundSynced,
-        },
-      )
-    ) {
-      runner.pendingQuestionDelivery = undefined;
-    }
-    if (postAttempt.writtenCard) {
-      await reconcileConcurrentPendingCardChange(
-        runner,
-        ctx,
-        eventRoomId,
-        postAttempt.writtenCard,
-      );
-    }
+    await applyPostCommitLocalCardState(runner, event, ctx, eventRoomId, {
+      prePostEpoch,
+      prePostCardSnapshot,
+      cardStateDrifted: postCardStateDrifted,
+      nextPendingCard,
+      supersededPreCardDecisionId,
+      postRes,
+      clearedSupersededCard: postAttempt.clearedSupersededCard,
+      clearedScopedDecisionId: postAttempt.clearedScopedDecisionId,
+      clearedClosedResumedCard: postAttempt.clearedClosedResumedCard,
+      clearedTransition: postAttempt.clearedTransition,
+      clearedStaleQuestionDelivery: postAttempt.clearedStaleQuestionDelivery,
+      writtenCard: postAttempt.writtenCard,
+      writtenCardRef: postAttempt.writtenCardRef,
+    });
   }
   return isRunnerActive(runner, eventRoomId);
 }

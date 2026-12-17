@@ -23,8 +23,10 @@ import {
   type OutboundSendFailure,
   type PendingOutboundFailureReport,
 } from "./outbound-delivery-helpers.js";
+import { handleOutboundIntentConflict } from "./outbound-intent-conflict.js";
 import {
-  handleOutboundIntentConflict,
+  captureRunnerCardStateSnapshot,
+  hasRunnerCardStateDrifted,
   reportStatusDetailedOrFallback,
 } from "./outbound-intent-ledger.js";
 import type { PendingCardTransition } from "./pending-card-codec.js";
@@ -54,22 +56,93 @@ export async function handlePausedAmbiguousOutbound(
   eventRoomId: string,
   progress: OutboundEventProgress,
   roomCas: OutboundRoomCasFields,
-): Promise<false> {
-  if (runner.foreignIntentWatch) {
-    // Strictly read-only while watching another writer's live intent; never
-    // promote or CAS-clear a foreign `inFlightIntent`.
+): Promise<boolean> {
+  if (
+    runner.foreignIntentWatch ||
+    ctx.intentLedger?.isReadOnlyWatching(runner.bindingId)
+  ) {
+    // Strictly read-only while watching another writer's live intent or
+    // awaiting 409 conflict read-back; never promote or CAS-clear it.
     return false;
   }
   let current = progress;
   if (!current.ambiguousDelivery && current.inFlightIntent) {
+    const intent = current.inFlightIntent;
+    const effectiveEpoch =
+      intent.roomEpoch ?? roomCas.expected_outbound_room_epoch;
+    if (ctx.intentLedger) {
+      const ownership = ctx.intentLedger.resolveOwnedIntentState(
+        runner.bindingId,
+        intent.intentId,
+        intent.roomId,
+        effectiveEpoch,
+      );
+      if (ownership === "pending_settlement") {
+        // R16-P1-2: Disk/ledger holds a confirmed settlement (e.g. written by B
+        // after this instance was constructed). Replay that confirmed 2xx/revoke
+        // settlement first and NEVER mark a confirmed delivery as ambiguous.
+        const settled = await ctx.intentLedger.settlePendingForRunner(runner, {
+          teamHub: ctx.teamHub,
+          logger: ctx.logger,
+          ...(ctx.reconcileBestEffort
+            ? { reconcileBestEffort: ctx.reconcileBestEffort }
+            : {}),
+          ...(ctx.scheduleRetry
+            ? {
+                scheduleRetry: (delayMs: number) => {
+                  ctx.scheduleRetry?.(runner, delayMs);
+                },
+              }
+            : {}),
+          onFailureReportCommitted: (failureReport) => {
+            recordRunnerSendFailureRateLimitState(runner, failureReport);
+          },
+        });
+        if (!settled || !isRunnerActive(runner, eventRoomId)) {
+          return false;
+        }
+        if (event.room_seq <= runner.outboundSeq) {
+          return true;
+        }
+        ctx.scheduleRetry?.(runner, 50);
+        return false;
+      }
+      if (ownership === "unowned") {
+        // R14-P1-4: Never CAS-promote an unproven active `inFlightIntent` to
+        // `ambiguousDelivery` (for example, on an empty-ledger cold start seeing
+        // another live instance's `tok2`). Enter strictly read-only watch instead.
+        ctx.intentLedger.markForeignIntentWatch({
+          bindingId: runner.bindingId,
+          foreignIntentId: intent.intentId,
+          roomId: intent.roomId,
+          roomSeq: intent.roomSeq,
+          roomEpoch: effectiveEpoch,
+        });
+        runner.foreignIntentWatch = {
+          ...(intent.intentId ? { intentId: intent.intentId } : {}),
+          roomId: intent.roomId,
+          roomSeq: intent.roomSeq,
+          ...(effectiveEpoch !== undefined
+            ? { roomEpoch: effectiveEpoch }
+            : {}),
+        };
+        runner.outboundProgress = undefined;
+        runner.armedCardProgressKey = undefined;
+        ctx.scheduleRetry?.(
+          runner,
+          ctx.intentLedger.nextForeignIntentWatchDelayMs(runner.bindingId),
+        );
+        return false;
+      }
+    }
     const errorCode =
       runner.adapter.provider === "discord"
         ? "DISCORD_AMBIGUOUS_DELIVERY"
         : "CHANNEL_AMBIGUOUS_DELIVERY";
     const promoted = withAmbiguousOutboundProgress(
       current,
-      current.inFlightIntent.stage,
-      current.inFlightIntent.index,
+      intent.stage,
+      intent.index,
       errorCode,
       true,
     );
@@ -83,6 +156,7 @@ export async function handlePausedAmbiguousOutbound(
     return false;
   }
   if (current.ambiguousPersistPending && isRunnerActive(runner, eventRoomId)) {
+    const preEpoch = runner.outboundRoomEpoch;
     const failure = {
       errorCode: ambiguous.errorCode,
       runtimeStatus: "error" as const,
@@ -102,13 +176,21 @@ export async function handlePausedAmbiguousOutbound(
       expectedCas,
     );
     if (outcome.ok) {
-      recordRunnerSendFailureRateLimitState(runner, failure);
       if (current.ambiguousIntentId) {
-        ctx.intentLedger?.clearIntent(
+        ctx.intentLedger?.clearIntentForRoomEpoch(
           runner.bindingId,
           current.ambiguousIntentId,
+          eventRoomId,
+          roomCas.expected_outbound_room_epoch,
         );
       }
+      if (
+        !isRunnerActive(runner, eventRoomId) ||
+        runner.outboundRoomEpoch !== preEpoch
+      ) {
+        return false;
+      }
+      recordRunnerSendFailureRateLimitState(runner, failure);
       if (runner.outboundProgress === current) {
         const {
           ambiguousPersistPending: _pending,
@@ -251,6 +333,8 @@ async function revokeUnpostedOutboundIntent(
       outbound_progress: serializeOutboundEventProgress(cleaned),
     },
   };
+  const preRoomId = runner.roomId;
+  const preEpoch = runner.outboundRoomEpoch;
   const res = await reportStatusDetailedOrFallback(
     ctx.teamHub,
     runner.bindingId,
@@ -259,10 +343,17 @@ async function revokeUnpostedOutboundIntent(
   );
   if (res.ok) {
     if (intent.intentId) {
-      ctx.intentLedger?.clearIntent(runner.bindingId, intent.intentId);
+      ctx.intentLedger?.clearIntentForRoomEpoch(
+        runner.bindingId,
+        intent.intentId,
+        intent.roomId,
+        effectiveEpoch,
+      );
     }
     const currentLocal = runner.outboundProgress;
     if (
+      runner.roomId === preRoomId &&
+      runner.outboundRoomEpoch === preEpoch &&
       currentLocal &&
       currentLocal.roomId === progressWithIntent.roomId &&
       currentLocal.roomSeq === progressWithIntent.roomSeq &&
@@ -357,6 +448,30 @@ export async function persistOutboundInFlightIntent(
   if (callSignal?.aborted || !isRunnerActive(runner, eventRoomId)) {
     return undefined;
   }
+  const preRoomId = runner.roomId;
+  const preEpoch = runner.outboundRoomEpoch;
+  const preArmSnapshot = captureRunnerCardStateSnapshot(runner);
+  const effectiveIntentEpoch =
+    intent?.roomEpoch ?? roomCas.expected_outbound_room_epoch;
+  if (intent?.intentId && ctx.intentLedger) {
+    const ownerProofSaved = ctx.intentLedger.recordOwnerArmed({
+      bindingId: runner.bindingId,
+      intentId: intent.intentId,
+      roomId: intent.roomId,
+      roomSeq: intent.roomSeq,
+      roomEpoch: effectiveIntentEpoch,
+    });
+    if (!ownerProofSaved) {
+      ctx.logger.log("warn", "channels.outbound_in_flight_intent_wal_failed", {
+        binding_id: runner.bindingId,
+        room_seq: intent.roomSeq,
+        stage: intent.stage,
+        index: intent.index,
+        owner_proof_failed: true,
+      });
+      return undefined;
+    }
+  }
   const nextProgress = intent
     ? withInFlightOutboundProgress(progress, intent)
     : progress;
@@ -374,6 +489,7 @@ export async function persistOutboundInFlightIntent(
   const armSignal = combineOptionalAbortSignals(runner.signal, callSignal);
   let walSaved: boolean;
   let walUncertain: boolean;
+  let walConflict = false;
   if (ctx.teamHub.reportStatusDetailed) {
     const res = await ctx.teamHub.reportStatusDetailed(
       runner.bindingId,
@@ -382,12 +498,73 @@ export async function persistOutboundInFlightIntent(
     );
     walSaved = res.ok;
     walUncertain = !res.ok && res.reason === "uncertain";
+    walConflict = !res.ok && res.reason === "conflict";
   } else {
     walSaved = await ctx.teamHub.reportStatus(runner.bindingId, armReport);
     walUncertain = !walSaved;
   }
+  if (walConflict) {
+    if (intent?.intentId) {
+      ctx.intentLedger?.clearOwnerArmed(
+        runner.bindingId,
+        intent.intentId,
+        intent.roomId,
+        effectiveIntentEpoch,
+      );
+    }
+    const conflictOutcome = await handleOutboundIntentConflict(
+      runner,
+      buildConflictDeps(runner, ctx),
+      {
+        roomId: intent?.roomId ?? eventRoomId,
+        roomSeq: intent?.roomSeq ?? progress.roomSeq,
+        roomEpoch: roomCas.expected_outbound_room_epoch,
+        source: intent ? "arm_intent" : "arm_transition",
+      },
+    );
+    if (
+      conflictOutcome === "cleared" &&
+      runner.roomId === preRoomId &&
+      runner.outboundRoomEpoch === preEpoch &&
+      runner.outboundSeq < progress.roomSeq &&
+      !runner.outboundProgress?.ambiguousDelivery
+    ) {
+      const cooldownMs = runner.activeOutboundRateLimitCooldownUntil
+        ? Date.parse(runner.activeOutboundRateLimitCooldownUntil)
+        : Number.NaN;
+      if (!Number.isFinite(cooldownMs) || cooldownMs <= Date.now()) {
+        ctx.scheduleRetry?.(runner, 250);
+      }
+    }
+    ctx.logger.log(
+      "warn",
+      intent
+        ? "channels.outbound_in_flight_intent_wal_failed"
+        : "channels.pending_card_transition_wal_failed",
+      {
+        binding_id: runner.bindingId,
+        room_seq: intent?.roomSeq ?? pendingTransition?.roomSeq,
+        ...(intent ? { stage: intent.stage, index: intent.index } : {}),
+        ...(pendingTransition
+          ? { decision_id: pendingTransition.decisionId }
+          : {}),
+        conflict: true,
+      },
+    );
+    return undefined;
+  }
+  const stateDrifted = hasRunnerCardStateDrifted(runner, preArmSnapshot);
+  const supersededDuringArm =
+    stateDrifted &&
+    (runner.outboundSeq !== preArmSnapshot.watermark ||
+      runner.pendingCard !== undefined ||
+      runner.initialActiveCardRef !== undefined);
   const abortedOrInactive =
-    Boolean(callSignal?.aborted) || !isRunnerActive(runner, eventRoomId);
+    Boolean(callSignal?.aborted) ||
+    !isRunnerActive(runner, eventRoomId) ||
+    runner.roomId !== preRoomId ||
+    runner.outboundRoomEpoch !== preEpoch ||
+    supersededDuringArm;
   if (!walSaved || abortedOrInactive) {
     if (intent && (walSaved || walUncertain)) {
       await revokeUnpostedOutboundIntent(
@@ -396,6 +573,13 @@ export async function persistOutboundInFlightIntent(
         nextProgress,
         adapterStatePatch,
         roomCas,
+      );
+    } else if (intent?.intentId) {
+      ctx.intentLedger?.clearOwnerArmed(
+        runner.bindingId,
+        intent.intentId,
+        intent.roomId,
+        effectiveIntentEpoch,
       );
     }
     ctx.logger.log(
@@ -418,6 +602,7 @@ export async function persistOutboundInFlightIntent(
   if (pendingTransition) {
     runner.pendingCardTransition = pendingTransition;
     if (
+      !stateDrifted &&
       runner.pendingCard &&
       runner.pendingCard.decisionId !== pendingTransition.decisionId
     ) {
@@ -469,6 +654,7 @@ export async function persistCleanOutboundProgressCheckpointDetailed(
     progress.pendingCheckpointPatch || adapterStatePatch
       ? { ...progress.pendingCheckpointPatch, ...adapterStatePatch }
       : undefined;
+  const preEpoch = runner.outboundRoomEpoch;
   const res = await reportStatusDetailedOrFallback(
     ctx.teamHub,
     runner.bindingId,
@@ -494,9 +680,17 @@ export async function persistCleanOutboundProgressCheckpointDetailed(
   );
   if (res.ok) {
     if (expectedIntentId) {
-      ctx.intentLedger?.clearIntent(runner.bindingId, expectedIntentId);
+      ctx.intentLedger?.clearIntentForRoomEpoch(
+        runner.bindingId,
+        expectedIntentId,
+        eventRoomId,
+        roomCas.expected_outbound_room_epoch,
+      );
     }
-    if (!isRunnerActive(runner, eventRoomId)) {
+    if (
+      !isRunnerActive(runner, eventRoomId) ||
+      runner.outboundRoomEpoch !== preEpoch
+    ) {
       return { status: "uncertain" };
     }
     runner.outboundProgress = cleaned;
@@ -1005,6 +1199,16 @@ export async function reportOutboundFailureAndPause(
       ? { ...failure, runtimeStatus: failure.runtimeStatus ?? "error" }
       : failure,
   );
+  const stripOutboundProgressKey = (
+    patch: Record<string, unknown> | undefined,
+  ): Record<string, unknown> | undefined => {
+    if (!patch) return undefined;
+    if (!Object.prototype.hasOwnProperty.call(patch, "outbound_progress")) {
+      return patch;
+    }
+    const { outbound_progress: _omitted, ...rest } = patch;
+    return Object.keys(rest).length > 0 ? rest : undefined;
+  };
   let nextProgress = progress;
   if (deferredWatermark && progress) {
     if (preserveInFlightAmbiguity) {
@@ -1021,13 +1225,23 @@ export async function reportOutboundFailureAndPause(
       nextProgress = stripTransientOutboundProgressFields(progress);
     }
   }
-  const failurePatch =
-    deferredWatermark && nextProgress
-      ? {
-          ...adapterStatePatch,
-          outbound_progress: serializeOutboundEventProgress(nextProgress),
-        }
-      : adapterStatePatch;
+  // When in-flight intent CAS is enabled (`persistInFlightIntent === true`),
+  // NEVER write `outbound_progress` unless THIS caller currently owns an armed
+  // `originalIntent` (cleared under `expected_outbound_intent_id` CAS). When an
+  // earlier short-429 disarm already revoked our intent before sleeping (or no
+  // intent was armed before a pre-send cooldown/failure), write ZERO
+  // `outbound_progress` so another writer's live `tok2` can never be clobbered.
+  const shouldWriteOutboundProgress = Boolean(
+    deferredWatermark &&
+    nextProgress &&
+    (!persistInFlightIntent || originalIntent !== undefined),
+  );
+  const failurePatch = shouldWriteOutboundProgress
+    ? {
+        ...adapterStatePatch,
+        outbound_progress: serializeOutboundEventProgress(nextProgress!),
+      }
+    : stripOutboundProgressKey(adapterStatePatch);
   const baseCas = originalIntent
     ? buildIntentRoomCas(originalIntent, roomCas)
     : roomCas;
@@ -1038,6 +1252,7 @@ export async function reportOutboundFailureAndPause(
           expected_outbound_intent_id: originalIntent.intentId,
         }
       : baseCas;
+  const preEpoch = runner.outboundRoomEpoch;
   const outcome = await reportSendFailureDetailed(
     ctx,
     runner.bindingId,
@@ -1049,9 +1264,20 @@ export async function reportOutboundFailureAndPause(
   clearActiveArmedIntent();
   if (outcome.ok) {
     if (originalIntent?.intentId) {
-      ctx.intentLedger?.clearIntent(runner.bindingId, originalIntent.intentId);
+      ctx.intentLedger?.clearIntentForRoomEpoch(
+        runner.bindingId,
+        originalIntent.intentId,
+        originalIntent.roomId,
+        baseCas.expected_outbound_room_epoch,
+      );
     }
-    if (deferredWatermark && nextProgress) {
+    if (
+      !isRunnerActive(runner, eventRoomId) ||
+      runner.outboundRoomEpoch !== preEpoch
+    ) {
+      return false;
+    }
+    if (shouldWriteOutboundProgress && nextProgress) {
       let settled = nextProgress;
       if (isAmbiguous && settled.ambiguousPersistPending) {
         const {
@@ -1081,11 +1307,16 @@ export async function reportOutboundFailureAndPause(
   }
   if (outcome.reason === "not_found" || outcome.reason === "invalid") {
     if (originalIntent?.intentId) {
-      ctx.intentLedger?.clearIntent(runner.bindingId, originalIntent.intentId);
+      ctx.intentLedger?.clearIntentForRoomEpoch(
+        runner.bindingId,
+        originalIntent.intentId,
+        originalIntent.roomId,
+        baseCas.expected_outbound_room_epoch,
+      );
     }
     return false;
   }
-  if (deferredWatermark && nextProgress) {
+  if (shouldWriteOutboundProgress && nextProgress) {
     if (preserveInFlightAmbiguity) {
       setProgress(nextProgress);
       runner.outboundProgress = nextProgress;

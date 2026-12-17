@@ -451,6 +451,7 @@ export interface PendingCardTransition {
   readonly cardKind: "approval" | "question";
   readonly stepIndex?: number;
   readonly messageId?: string;
+  readonly supersededCardId?: string;
 }
 
 export function parsePendingCardTransition(
@@ -476,6 +477,10 @@ export function parsePendingCardTransition(
     typeof raw.messageId === "string" && raw.messageId.trim()
       ? raw.messageId.trim()
       : undefined;
+  const supersededCardId =
+    typeof raw.supersededCardId === "string" && raw.supersededCardId.trim()
+      ? raw.supersededCardId.trim()
+      : undefined;
   if (
     !roomId ||
     !Number.isSafeInteger(roomSeq) ||
@@ -495,6 +500,7 @@ export function parsePendingCardTransition(
     cardKind,
     ...(stepIndex !== undefined ? { stepIndex } : {}),
     ...(messageId ? { messageId } : {}),
+    ...(supersededCardId ? { supersededCardId } : {}),
   };
 }
 

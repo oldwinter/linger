@@ -245,6 +245,19 @@ export class DiscordPreSendAirgapError extends AirgapBlockedError {
   }
 }
 
+export class DiscordPreSendRateLimitError extends Error {
+  readonly cooldownUntilMs: number;
+  readonly confirmedNotSent = true;
+
+  constructor(cooldownUntilMs: number) {
+    super(
+      `Discord request blocked before send by active rate-limit cooldown until ${new Date(cooldownUntilMs).toISOString()}`,
+    );
+    this.name = "DiscordPreSendRateLimitError";
+    this.cooldownUntilMs = cooldownUntilMs;
+  }
+}
+
 export class DiscordAmbiguousDeliveryError extends Error {
   constructor(message: string) {
     super(message);

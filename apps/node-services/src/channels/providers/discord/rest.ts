@@ -26,6 +26,7 @@ import {
   DiscordApiError,
   DiscordIntentConflictError,
   DiscordPreSendAirgapError,
+  DiscordPreSendRateLimitError,
   DiscordRequestAbortedError,
   isValidDiscordBotToken,
   redactDiscordToken,
@@ -72,11 +73,27 @@ export interface DiscordRestCallOptions {
    */
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
   /**
+   * Optional synchronous rate-limit gate checked before `beforeAttempt`, before
+   * `beforePhysicalSend`, and immediately before invoking physical `fetchImpl()`
+   * (with zero awaits in between). Returns the active cooldown deadline in Unix
+   * ms when rate-limited, or `undefined` when clear to send.
+   */
+  readonly getActiveCooldownUntilMs?: () => number | undefined;
+  /**
    * True for non-idempotent message/card creation POSTs: once an HTTP 2xx
    * status line arrives, ANY body read, abort, size-limit, or JSON failure
    * MUST classify as `DiscordAmbiguousDeliveryError` so callers never re-POST.
    */
   readonly nonIdempotentDelivery?: boolean;
+}
+
+function assertNotRateLimitedNow(
+  getActiveCooldownUntilMs: (() => number | undefined) | undefined,
+): void {
+  const untilMs = getActiveCooldownUntilMs?.();
+  if (untilMs !== undefined && Number.isFinite(untilMs)) {
+    throw new DiscordPreSendRateLimitError(untilMs);
+  }
 }
 
 function buildDiscordGuardedSignal(
@@ -181,6 +198,7 @@ async function discordRestCallOnce<T>(
   if (options.abortSignal?.aborted) {
     throw new DiscordRequestAbortedError("Discord request aborted", true);
   }
+  assertNotRateLimitedNow(options.getActiveCooldownUntilMs);
   const url = buildDiscordApiUrl(
     options.baseOrigin,
     options.path,
@@ -398,11 +416,13 @@ export async function discordRestCall<T>(
   const sleepFn = options.sleepImpl ?? sleep;
 
   for (let attempt = 0; ; attempt += 1) {
+    assertNotRateLimitedNow(options.getActiveCooldownUntilMs);
     await assertBeforeDiscordAttempt(
       options.activityKind,
       options.abortSignal,
       options.beforeAttempt,
     );
+    assertNotRateLimitedNow(options.getActiveCooldownUntilMs);
     if (options.beforePhysicalSend) {
       const armed = await options
         .beforePhysicalSend(options.abortSignal)
@@ -424,6 +444,7 @@ export async function discordRestCall<T>(
         );
       }
     }
+    assertNotRateLimitedNow(options.getActiveCooldownUntilMs);
     try {
       return await discordRestCallOnce<T>(options);
     } catch (err) {
@@ -515,12 +536,15 @@ export async function discordUploadMultipart(options: {
   readonly fetchImpl: typeof fetch;
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
   readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
+  readonly getActiveCooldownUntilMs?: () => number | undefined;
 }): Promise<DiscordMessage> {
+  assertNotRateLimitedNow(options.getActiveCooldownUntilMs);
   await assertBeforeDiscordAttempt(
     "media",
     options.abortSignal,
     options.beforeAttempt,
   );
+  assertNotRateLimitedNow(options.getActiveCooldownUntilMs);
   if (options.beforePhysicalSend) {
     const armed = await options
       .beforePhysicalSend(options.abortSignal)
@@ -538,6 +562,7 @@ export async function discordUploadMultipart(options: {
       );
     }
   }
+  assertNotRateLimitedNow(options.getActiveCooldownUntilMs);
   const path = `/channels/${encodeURIComponent(options.channelId)}/messages`;
   const url = buildDiscordApiUrl(
     options.baseOrigin,
@@ -734,6 +759,7 @@ export async function openDiscordDmChannel(params: {
   readonly sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly maxInlineRateLimitWaitMs?: number;
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
+  readonly getActiveCooldownUntilMs?: () => number | undefined;
 }): Promise<string> {
   const res = await discordRestCall<DiscordDmChannel>({
     baseOrigin: params.baseOrigin,
@@ -750,6 +776,9 @@ export async function openDiscordDmChannel(params: {
       ? { maxInlineRateLimitWaitMs: params.maxInlineRateLimitWaitMs }
       : {}),
     ...(params.beforeAttempt ? { beforeAttempt: params.beforeAttempt } : {}),
+    ...(params.getActiveCooldownUntilMs
+      ? { getActiveCooldownUntilMs: params.getActiveCooldownUntilMs }
+      : {}),
   });
   const id = isRecord(res) && typeof res.id === "string" ? res.id.trim() : "";
   if (!id) {
@@ -772,6 +801,7 @@ export async function postDiscordChannelMessage(params: {
   readonly beforeAttempt?: (signal?: AbortSignal) => Promise<boolean>;
   readonly beforePhysicalSend?: (signal?: AbortSignal) => Promise<boolean>;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
+  readonly getActiveCooldownUntilMs?: () => number | undefined;
 }): Promise<DiscordMessage> {
   const res = await discordRestCall<DiscordMessage>({
     baseOrigin: params.baseOrigin,
@@ -797,6 +827,9 @@ export async function postDiscordChannelMessage(params: {
       : {}),
     ...(params.disarmPhysicalSend
       ? { disarmPhysicalSend: params.disarmPhysicalSend }
+      : {}),
+    ...(params.getActiveCooldownUntilMs
+      ? { getActiveCooldownUntilMs: params.getActiveCooldownUntilMs }
       : {}),
   });
   const id = isRecord(res) && typeof res.id === "string" ? res.id.trim() : "";
