@@ -68,26 +68,45 @@ func runMockWanHelperProcess(args []string) {
 	prompt := ""
 	outputPath := ""
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--fps":
+		arg := args[i]
+		if arg == "--fps" || strings.HasPrefix(arg, "--fps=") {
 			_, _ = fmt.Fprintln(os.Stderr, "unrecognized arguments: --fps")
 			os.Exit(2)
-		case "--guidance":
+		}
+		if arg == "--guidance" || strings.HasPrefix(arg, "--guidance=") {
 			_, _ = fmt.Fprintln(os.Stderr, "unrecognized arguments: --guidance (use --guide-scale)")
 			os.Exit(2)
-		case "--output":
+		}
+		if arg == "--output" || strings.HasPrefix(arg, "--output=") {
 			_, _ = fmt.Fprintln(os.Stderr, "unrecognized arguments: --output (use --output-path)")
 			os.Exit(2)
+		}
+		if val, ok := strings.CutPrefix(arg, "--prompt="); ok {
+			prompt = val
+			continue
+		}
+		if _, ok := strings.CutPrefix(arg, "--negative-prompt="); ok {
+			continue
+		}
+		switch arg {
 		case "--model-dir":
 			if i+1 < len(args) {
 				modelDir = args[i+1]
 				i++
 			}
 		case "--prompt":
-			if i+1 < len(args) {
-				prompt = args[i+1]
-				i++
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				_, _ = fmt.Fprintln(os.Stderr, "argument --prompt: expected one argument")
+				os.Exit(2)
 			}
+			prompt = args[i+1]
+			i++
+		case "--negative-prompt":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				_, _ = fmt.Fprintln(os.Stderr, "argument --negative-prompt: expected one argument")
+				os.Exit(2)
+			}
+			i++
 		case "--output-path":
 			if i+1 < len(args) {
 				outputPath = args[i+1]
@@ -307,6 +326,12 @@ func TestWanVideoOneShotSubprocessAcquiresExclusiveLeaseAndExitsImmediately(t *t
 	}
 	if !slices.Contains(wanArgs, "--model-dir") || !slices.Contains(wanArgs, modelDir) {
 		t.Fatalf("expected --model-dir %q in args, got %v", modelDir, wanArgs)
+	}
+	if !slices.Contains(wanArgs, "--prompt=snow falling softly over cedar trees") || slices.Contains(wanArgs, "--prompt") {
+		t.Fatalf("expected single-token --prompt=<value> in args, got %v", wanArgs)
+	}
+	if !slices.Contains(wanArgs, "--negative-prompt=blurry") || slices.Contains(wanArgs, "--negative-prompt") {
+		t.Fatalf("expected single-token --negative-prompt=<value> in args, got %v", wanArgs)
 	}
 	if !slices.Contains(wanArgs, "--output-path") || !slices.Contains(wanArgs, "--num-frames") || !slices.Contains(wanArgs, "49") {
 		t.Fatalf("expected --output-path and --num-frames 49 in args, got %v", wanArgs)
@@ -593,5 +618,116 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(pidRaw))); convErr == nil && pid > 0 {
 			assertGrandchildReaped(t, pid, 2*time.Second)
 		}
+	}
+}
+
+func TestWanLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
+	preset := BuiltinVideoPresets()[0]
+	cases := []struct {
+		name           string
+		prompt         string
+		negativePrompt string
+	}{
+		{name: "dash_word", prompt: "-minimalist"},
+		{name: "double_dash_help", prompt: "--help"},
+		{name: "triple_dash_divider", prompt: "---"},
+		{name: "single_char_flag", prompt: "-q"},
+		{name: "unicode_dash_prompt", prompt: "-\u8d5b\u535a\u670b\u514b"},
+		{name: "negative_dash_blurry", prompt: "ocean waves at sunrise", negativePrompt: "-blurry"},
+		{name: "both_leading_hyphen", prompt: "-minimalist", negativePrompt: "-blurry"},
+		{name: "leading_hyphen_with_equals", prompt: "-style=cinematic", negativePrompt: "--no-artifacts=1"},
+		{name: "normal_prompt_and_negative", prompt: "snow falling softly over cedar trees", negativePrompt: "blurry, lowres"},
+	}
+
+	for _, tc := range cases {
+		t.Run("builder/"+tc.name, func(t *testing.T) {
+			args := buildWanCLIArgs(preset, VideoGenerateRequest{
+				Model:          preset.ID,
+				Prompt:         tc.prompt,
+				NegativePrompt: tc.negativePrompt,
+				Width:          preset.DefaultWidth,
+				Height:         preset.DefaultHeight,
+				FPS:            preset.DefaultFPS,
+				NumFrames:      49,
+				Steps:          preset.DefaultSteps,
+			}, "/tmp/wan-model", "/tmp/out.mp4", nil)
+
+			wantPrompt := "--prompt=" + tc.prompt
+			if !slices.Contains(args, wantPrompt) {
+				t.Fatalf("expected single token %q in args %v", wantPrompt, args)
+			}
+			if slices.Contains(args, "--prompt") {
+				t.Fatalf("must not emit bare separate --prompt token in args %v", args)
+			}
+			if tc.negativePrompt != "" {
+				wantNeg := "--negative-prompt=" + tc.negativePrompt
+				if !slices.Contains(args, wantNeg) {
+					t.Fatalf("expected single token %q in args %v", wantNeg, args)
+				}
+				if slices.Contains(args, "--negative-prompt") {
+					t.Fatalf("must not emit bare separate --negative-prompt token in args %v", args)
+				}
+			} else if propMMHasFlag(args, "--negative-prompt") {
+				t.Fatalf("unexpected --negative-prompt flag when NegativePrompt is empty: %v", args)
+			}
+		})
+	}
+
+	// End-to-end one-shot CLI execution through the argparse-like mock helper.
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	probeDir := t.TempDir()
+	argsFile := filepath.Join(probeDir, "wan_hyphen_args.json")
+	adapter, err := NewWanVideoAdapter(WanVideoConfig{
+		BinaryPath: testBin,
+		ModelDir:   filepath.Join(probeDir, "Wan2.1-T2V-1.3B-MLX"),
+		Env: []string{
+			"LINGER_TEST_WAN_HELPER=1",
+			"LINGER_TEST_ARGS_PROBE_FILE=" + argsFile,
+		},
+		RequestTimeout:      10 * time.Second,
+		GracefulStopTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close(context.Background()) }()
+
+	for _, tc := range cases {
+		t.Run("oneshot/"+tc.name, func(t *testing.T) {
+			res, genErr := adapter.Generate(t.Context(), VideoGenerateRequest{
+				Model:          PresetWan21T2V13BID,
+				Prompt:         tc.prompt,
+				NegativePrompt: tc.negativePrompt,
+			})
+			if genErr != nil {
+				t.Fatalf("Generate(prompt=%q, neg=%q) failed: %v", tc.prompt, tc.negativePrompt, genErr)
+			}
+			if res.ContentType != "video/mp4" || res.SizeBytes != len(tinyMP4) {
+				t.Fatalf("unexpected video result: %+v", res)
+			}
+			rawArgs, readErr := os.ReadFile(argsFile)
+			if readErr != nil {
+				t.Fatalf("read wan args probe: %v", readErr)
+			}
+			var gotArgs []string
+			if err := json.Unmarshal(rawArgs, &gotArgs); err != nil {
+				t.Fatalf("decode wan args probe: %v", err)
+			}
+			wantPrompt := "--prompt=" + tc.prompt
+			if !slices.Contains(gotArgs, wantPrompt) || slices.Contains(gotArgs, "--prompt") {
+				t.Fatalf("expected exact single token %q without bare --prompt, got %v", wantPrompt, gotArgs)
+			}
+			if tc.negativePrompt != "" {
+				wantNeg := "--negative-prompt=" + tc.negativePrompt
+				if !slices.Contains(gotArgs, wantNeg) || slices.Contains(gotArgs, "--negative-prompt") {
+					t.Fatalf("expected exact single token %q without bare --negative-prompt, got %v", wantNeg, gotArgs)
+				}
+			} else if propMMHasFlag(gotArgs, "--negative-prompt") {
+				t.Fatalf("unexpected --negative-prompt flag when NegativePrompt is empty: %v", gotArgs)
+			}
+		})
 	}
 }

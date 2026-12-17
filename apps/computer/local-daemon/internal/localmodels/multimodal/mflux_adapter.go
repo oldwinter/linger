@@ -889,6 +889,9 @@ func buildMFluxCLIArgs(
 	return buildMFluxCLIArgsWithPath(preset, req, outputPath, refImagePath, "", extra)
 }
 
+// buildMFluxCLIArgsWithPath passes user prompts via `--prompt=<value>` (single
+// token) so Python argparse never misinterprets leading-hyphen prompts (such as
+// `-minimalist`, `--help`, `---`, or `-q`) as CLI options.
 func buildMFluxCLIArgsWithPath(
 	preset ImagePreset,
 	req ImageGenerateRequest,
@@ -899,6 +902,7 @@ func buildMFluxCLIArgsWithPath(
 ) []string {
 	args := make([]string, 0, 22+len(extra))
 	hasLocalPath := strings.TrimSpace(localModelPath) != ""
+	promptArg := "--prompt=" + req.Prompt
 	switch preset.ID {
 	case PresetFlux2Klein4BID:
 		args = append(args, "--model", preset.UpstreamModel)
@@ -909,7 +913,7 @@ func buildMFluxCLIArgsWithPath(
 			args = append(args, "--image-paths", refImagePath)
 		}
 		args = append(args,
-			"--prompt", req.Prompt,
+			promptArg,
 			"--width", strconv.Itoa(req.Width),
 			"--height", strconv.Itoa(req.Height),
 			"--steps", strconv.Itoa(req.Steps),
@@ -930,7 +934,7 @@ func buildMFluxCLIArgsWithPath(
 			args = append(args, "--path", localModelPath)
 		}
 		args = append(args,
-			"--prompt", req.Prompt,
+			promptArg,
 			"--width", strconv.Itoa(req.Width),
 			"--height", strconv.Itoa(req.Height),
 			"--steps", strconv.Itoa(req.Steps),
@@ -948,7 +952,7 @@ func buildMFluxCLIArgsWithPath(
 			args = append(args, "--path", localModelPath)
 		}
 		args = append(args,
-			"--prompt", req.Prompt,
+			promptArg,
 			"--width", strconv.Itoa(req.Width),
 			"--height", strconv.Itoa(req.Height),
 			"--steps", strconv.Itoa(req.Steps),
