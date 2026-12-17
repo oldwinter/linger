@@ -51,21 +51,28 @@ function withMutatedRepoG66(mutations, fn) {
   }
 }
 
+const LEGACY_BASELINE_G66 = {
+  round47_mesh_enterprise_airgap_legacy_gaps: [
+    "enterprise-audit-ingest:restrict-member-writes",
+    "enterprise-rbac:inference-token-can-manage-role",
+    "enterprise-zero-egress:block-external-askers-and-threads",
+    "enterprise-zero-egress:block-google-direct",
+    "local-identity:require-local-display",
+    "mesh-gateway:reject-non-origin-form-request-target",
+  ],
+};
+
 describe("Guard 66: Round 47 P1 Mesh Absolute-Form, Enterprise RBAC/Zero-Egress & Upstream Air-Gap Funnel ratchet (#1762/#1763/PR #1776)", () => {
   const baseline = loadBaselineG66();
 
-  test("passes cleanly against live repo with exact 6 tracked #1762/#1763 gaps and zero Air-Gap regressions", () => {
+  test("passes cleanly against live repo at zero debt (0 tracked gaps and 0 Air-Gap regressions)", () => {
     const res = runGuard66(REPO_ROOT, baseline);
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.equal(res.measured.gapCount, 6);
+    assert.equal(res.measured.gapCount, 0);
+    assert.deepEqual(res.measured.observedGaps, []);
     assert.deepEqual(res.violations, []);
     assert.deepEqual(res.ratchetDownCandidates, []);
-  });
-
-  test("fails with all 6 violations under zero-debt baseline on unfixed live repo", () => {
-    const res = runGuard66(REPO_ROOT, ZERO_BASELINE_G66);
-    assert.equal(res.ok, false);
-    assert.equal(res.violations.length, 6);
+    assert.deepEqual(baseline.round47_mesh_enterprise_airgap_legacy_gaps, []);
   });
 
   test("fails closed immediately at zero debt if PR #1776 webaccess Air-Gap or SSRF guards regress", () => {
@@ -118,64 +125,74 @@ describe("Guard 66: Round 47 P1 Mesh Absolute-Form, Enterprise RBAC/Zero-Egress 
     );
   });
 
-  test("emits ratchetDownCandidates when #1762 and #1763 fixes land cleanly", () => {
+  test("fails with all 6 violations under zero-debt baseline if #1762 and #1763 fixes regress, and emits ratchetDownCandidates against legacy baseline on live repo", () => {
+    const legacyRes = runGuard66(REPO_ROOT, LEGACY_BASELINE_G66);
+    assert.equal(legacyRes.ok, true);
+    assert.equal(legacyRes.measured.gapCount, 0);
+    assert.equal(legacyRes.ratchetDownCandidates.length, 6);
+
     withMutatedRepoG66(
       {
         "apps/desktop/src/main/mesh/gateway.ts": (src) =>
           src
             .replace(
-              'function isLocalOnlyPath(rawUrl = "/"): boolean {\n  try {',
-              'function isLocalOnlyPath(rawUrl = "/"): boolean {\n  if (!rawUrl.startsWith("/")) return true;\n  try {',
+              'if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {\n    return true;\n  }',
+              "",
             )
             .replace(
+              'const rawUrl = req.url;\n    if (\n      typeof rawUrl !== "string" ||\n      !rawUrl.startsWith("/") ||\n      rawUrl.startsWith("//") ||\n      /[\\r\\n\\0\\\\]/u.test(rawUrl)\n    ) {\n      sendJson(res, 400, { ok: false, error: "INVALID_REQUEST_TARGET" });\n      return;\n    }\n\n    const pathname = rawUrl.split("?", 1)[0] ?? "/";',
               'const pathname = (req.url ?? "/").split("?", 1)[0] ?? "/";',
-              'if (typeof req.url !== "string" || !req.url.startsWith("/")) {\n      sendJson(res, 400, { ok: false, error: "INVALID_REQUEST_TARGET" });\n      return;\n    }\n    const pathname = req.url.split("?", 1)[0] ?? "/";',
+            )
+            .replace(
+              'const rawUrl = req.url;\n    if (\n      typeof rawUrl !== "string" ||\n      !rawUrl.startsWith("/") ||\n      rawUrl.startsWith("//") ||\n      /[\\r\\n\\0\\\\]/u.test(rawUrl)\n    ) {\n      socket.end("HTTP/1.1 400 Bad Request\\r\\nconnection: close\\r\\n\\r\\n");\n      return;\n    }',
+              "",
             ),
         "apps/teamhub/internal/app/handlers_local_identity.go": (src) =>
           src
             .replace(
-              "func (a *App) proveLocalIdentity(c *gin.Context) {",
-              'func (a *App) proveLocalIdentity(c *gin.Context) {\n\tif !localDisplay(c.Request) {\n\t\ta.writeError(c, http.StatusForbidden, "FORBIDDEN", "local only")\n\t\treturn\n\t}',
+              '\tif !localDisplay(c.Request) {\n\t\ta.writeError(c, http.StatusForbidden, "FORBIDDEN", "local identity is available on this computer only")\n\t\treturn\n\t}\n',
+              "",
             )
             .replace(
-              "func (a *App) createLocalSession(c *gin.Context) {",
-              'func (a *App) createLocalSession(c *gin.Context) {\n\tif !localDisplay(c.Request) {\n\t\ta.writeError(c, http.StatusForbidden, "FORBIDDEN", "local only")\n\t\treturn\n\t}',
+              '\tif !localDisplay(c.Request) {\n\t\ta.writeError(c, http.StatusForbidden, "FORBIDDEN", "local session is available on this computer only")\n\t\treturn\n\t}\n',
+              "",
             ),
         "apps/teamhub/internal/enterprise/service/inference_pool_service.go": (
           src,
         ) =>
           src
             .replace(
-              "if targetMember.Status != MemberStatusActive {",
-              "if targetAccountID != actor.AccountID && !CanManageRole(actor.Role, targetMember.Role) {\n\t\treturn CreatedInferenceToken{}, ErrForbidden\n\t}\n\tif targetMember.Status != MemberStatusActive {",
+              "\tif targetAccountID != actor.AccountID && !CanManageRole(actor.Role, targetMember.Role) {\n\t\treturn CreatedInferenceToken{}, ErrForbidden\n\t}\n",
+              "",
             )
             .replace(
-              "} else if actor.Role != RoleOwner && actor.Role != RoleAdmin && actor.Role != RoleSecurityAdmin {\n\t\treturn ErrForbidden\n\t}",
-              "} else if !CanManageRole(actor.Role, targetMember.Role) {\n\t\treturn ErrForbidden\n\t}",
+              "\t\t} else if !CanManageRole(actor.Role, targetMember.Role) {\n\t\t\treturn ErrForbidden\n\t\t}\n",
+              "\t\t}\n",
             ),
         "apps/teamhub/internal/app/feature_enterprise.go": (src) =>
           src
             .replace(
-              'engine.POST("/v0/tenants/:tenantId/enterprise/audit/ingest",\n\t\tsession, entMode, a.requireNotAuditor(), a.ingestEnterpriseAuditEvents)',
-              'engine.POST("/v0/tenants/:tenantId/enterprise/audit/ingest",\n\t\tsession, entMode, a.requireOrgRole(ent.RoleOwner, ent.RoleAdmin, ent.RoleSecurityAdmin), a.ingestEnterpriseAuditEvents)',
+              '\tengine.POST("/v0/tenants/:tenantId/enterprise/audit/ingest",\n\t\tsession, entMode,\n\t\ta.requireOrgRole(ent.RoleOwner, ent.RoleAdmin, ent.RoleSecurityAdmin),\n\t\ta.ingestEnterpriseAuditEvents)',
+              '\tengine.POST("/v0/tenants/:tenantId/enterprise/audit/ingest",\n\t\tsession, entMode, a.requireNotAuditor(), a.ingestEnterpriseAuditEvents)',
             )
             .replace(
-              'case strings.HasPrefix(path, "/v0/external-connections") || path == "/v0/external-apps/provider-key":',
-              'case strings.HasPrefix(path, "/v0/external-connections") || path == "/v0/external-apps/provider-key" || strings.Contains(path, "/connectors/google-direct"):',
+              '\t\t\tstrings.Contains(path, "/connectors/google-direct"):',
+              '\t\t\tpath == "/v0/external-apps/provider-key":',
             )
             .replace(
-              'case strings.HasPrefix(path, "/v0/channels") || strings.Contains(path, "/external-channels"):',
-              'case strings.HasPrefix(path, "/v0/channels") || strings.Contains(path, "/external-channels") || strings.Contains(path, "/external-askers") || strings.Contains(path, "/external-threads"):',
+              '\t\t\tstrings.Contains(path, "/external-askers") ||\n\t\t\tstrings.Contains(path, "/external-threads"):',
+              '\t\t\tstrings.Contains(path, "/external-channels"):',
             ),
       },
       (dir) => {
         const zeroRes = runGuard66(dir, ZERO_BASELINE_G66);
-        assert.equal(zeroRes.ok, true, zeroRes.violations.join("\n"));
-        assert.equal(zeroRes.measured.gapCount, 0);
+        assert.equal(zeroRes.ok, false);
+        assert.equal(zeroRes.measured.gapCount, 6);
+        assert.equal(zeroRes.violations.length, 6);
 
-        const baseRes = runGuard66(dir, baseline);
-        assert.equal(baseRes.ok, true);
-        assert.equal(baseRes.ratchetDownCandidates.length, 6);
+        const baseRes = runGuard66(dir, LEGACY_BASELINE_G66);
+        assert.equal(baseRes.ok, true, baseRes.violations.join("\n"));
+        assert.equal(baseRes.ratchetDownCandidates.length, 0);
       },
     );
   });

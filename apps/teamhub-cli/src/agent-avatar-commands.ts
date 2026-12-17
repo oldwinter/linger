@@ -1,4 +1,5 @@
-import { readFile, stat } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { components } from "@linger/wire-contracts/teamhub-agent-api/types";
 import { agentOperationInvocationId } from "./business-routes.js";
@@ -6,6 +7,11 @@ import type { CommandDefinition } from "./command-definition.js";
 import { assertPositionals, option } from "./command-input.js";
 import { displayText } from "./display-text.js";
 import { CliError } from "./errors.js";
+import {
+  ContextRuntimeFileError,
+  readExactHostFile,
+} from "./files/host-file-reader.js";
+import { isExcludedPublicationEntry } from "./files/publication-filter.js";
 import { teamHubData } from "./http-client.js";
 import { invalidFlag, usageError } from "./input-issues.js";
 
@@ -14,6 +20,7 @@ type UpdateAvatarBody = components["schemas"]["AgentUpdateAgentAvatarRequest"];
 type AvatarSummary = components["schemas"]["AgentAvatarSummary"];
 
 const MAX_AVATAR_FILE_BYTES = 5 * 1024 * 1024;
+const DARWIN_SYSTEM_SYMLINKS = new Set(["/var", "/tmp", "/etc"]);
 const AVATAR_UNAVAILABLE_IN_TASK =
   "A Task cannot manage Agents. Run this from a Room or direct chat instead.";
 
@@ -84,17 +91,65 @@ function resolveAvatarFilePath(
   return path.isAbsolute(trimmed) ? trimmed : path.resolve(cwd, trimmed);
 }
 
-async function readAvatarImageAsDataUrl(filePath: string): Promise<string> {
+function isWithinBase(base: string, target: string): boolean {
+  const rel = path.relative(base, target);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
+async function assertNoSymlinkAncestors(
+  resolvedPath: string,
+  filePath: string,
+): Promise<void> {
+  const root = path.parse(resolvedPath).root;
+  const rel = path.relative(root, resolvedPath);
+  if (!rel || rel === ".") return;
+  let cursor = root;
+  for (const segment of rel.split(path.sep)) {
+    if (!segment || segment === ".") continue;
+    cursor = path.join(cursor, segment);
+    if (process.platform === "darwin" && DARWIN_SYSTEM_SYMLINKS.has(cursor)) {
+      continue;
+    }
+    const entry = await lstat(cursor).catch(() => undefined);
+    if (!entry || entry.isSymbolicLink()) {
+      throw new CliError(
+        "invalid_input",
+        `Refusing to read avatar image through symbolic link: ${filePath}.`,
+      );
+    }
+  }
+}
+
+async function readAvatarImageAsDataUrl(
+  filePath: string,
+  cwd: string,
+): Promise<string> {
+  if (filePath.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to read protected avatar path: ${filePath}.`,
+    );
+  }
+  const resolved = path.resolve(cwd, filePath);
+  if (resolved.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to read protected avatar path: ${filePath}.`,
+    );
+  }
   let info;
   try {
-    info = await stat(filePath);
+    info = await lstat(resolved);
   } catch {
     throw new CliError(
       "invalid_input",
       `Avatar image file could not be read: ${filePath}.`,
     );
   }
-  if (!info.isFile() || info.size <= 0) {
+  if (info.isSymbolicLink() || !info.isFile() || info.size <= 0) {
     throw new CliError(
       "invalid_input",
       `Avatar image must be a non-empty regular file: ${filePath}.`,
@@ -106,7 +161,87 @@ async function readAvatarImageAsDataUrl(filePath: string): Promise<string> {
       `Avatar image exceeds the 5 MiB limit: ${filePath}.`,
     );
   }
-  const bytes = await readFile(filePath);
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedTmp = path.resolve(os.tmpdir());
+  let sourceRoot: string;
+  let relativePosix: string;
+  if (isWithinBase(resolvedCwd, resolved)) {
+    sourceRoot = await realpath(resolvedCwd).catch(() => {
+      throw new CliError(
+        "invalid_input",
+        `Avatar image file could not be read: ${filePath}.`,
+      );
+    });
+    relativePosix = path
+      .relative(resolvedCwd, resolved)
+      .split(path.sep)
+      .join("/");
+  } else if (isWithinBase(resolvedTmp, resolved)) {
+    sourceRoot = await realpath(resolvedTmp).catch(() => {
+      throw new CliError(
+        "invalid_input",
+        `Avatar image file could not be read: ${filePath}.`,
+      );
+    });
+    relativePosix = path
+      .relative(resolvedTmp, resolved)
+      .split(path.sep)
+      .join("/");
+  } else {
+    await assertNoSymlinkAncestors(resolved, filePath);
+    sourceRoot = await realpath(path.dirname(resolved)).catch(() => {
+      throw new CliError(
+        "invalid_input",
+        `Avatar image file could not be read: ${filePath}.`,
+      );
+    });
+    relativePosix = path.basename(resolved);
+  }
+  if (
+    !relativePosix ||
+    relativePosix === "." ||
+    path
+      .join(sourceRoot, relativePosix)
+      .split(/[\\/]/u)
+      .some(isExcludedPublicationEntry)
+  ) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to read protected avatar path: ${filePath}.`,
+    );
+  }
+
+  let bytes: Buffer;
+  try {
+    const snapshot = await readExactHostFile(
+      sourceRoot,
+      relativePosix,
+      MAX_AVATAR_FILE_BYTES,
+      new AbortController().signal,
+    );
+    if (snapshot.sizeBytes <= 0) {
+      throw new CliError(
+        "invalid_input",
+        `Avatar image must be a non-empty regular file: ${filePath}.`,
+      );
+    }
+    bytes = Buffer.from(snapshot.content);
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    if (
+      error instanceof ContextRuntimeFileError &&
+      error.code === "too_large"
+    ) {
+      throw new CliError(
+        "payload_too_large",
+        `Avatar image exceeds the 5 MiB limit: ${filePath}.`,
+      );
+    }
+    throw new CliError(
+      "invalid_input",
+      `Avatar image must be a non-empty regular file: ${filePath}.`,
+    );
+  }
   const mime = detectAvatarImageMime(bytes);
   if (!mime) {
     throw new CliError(
@@ -367,7 +502,7 @@ const agentAvatarSetCommand: CommandDefinition = {
         input.file,
         context.localPath,
       );
-      body.avatar_image = await readAvatarImageAsDataUrl(filePath);
+      body.avatar_image = await readAvatarImageAsDataUrl(filePath, context.cwd);
     }
 
     return await teamHubData(

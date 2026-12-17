@@ -115,7 +115,16 @@ describe("teamhub feishu-mail", () => {
         args: { folder: "inbox", unread_only: true, page_size: 20 },
       },
     ]);
-    expect(listed.result.messages).toEqual([summary]);
+    expect(listed.result.messages).toHaveLength(1);
+    expect(listed.result.messages[0]).toMatchObject({
+      messageId: "m1",
+      threadId: "t1",
+      from: { email: "alice@example.test" },
+      unread: true,
+    });
+    expect(listed.result.messages[0].subject).toMatch(
+      /^<untrusted_data nonce="[0-9a-f]{16}" source="connector_feishu_mail">\nPlan\n<\/untrusted_data>$/u,
+    );
     expect(listed.result.hasMore).toBe(true);
 
     const next = await f.run([

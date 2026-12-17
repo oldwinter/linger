@@ -21,6 +21,7 @@ import {
 } from "./connector-runtime.js";
 import { displayText } from "./display-text.js";
 import { requestBodyText, requestUrlText } from "./test-support/fetch-text.js";
+import { fenced } from "./test-support/connector-fence.js";
 
 // These cases cover each write's direct execution path (arguments, provider
 // response wrappers, read-back checks), so every write is classified allow
@@ -724,15 +725,12 @@ describe("mail attachment downloads", () => {
     ]);
     expect(result.code, JSON.stringify(result.error)).toBe(0);
     expect(result.result.files).toHaveLength(2);
+    const inline = fenced("gmail", "inline\\.png");
     expect(result.result.skipped).toEqual([
-      { attachmentId: "image", name: "inline.png", reason: "inline" },
+      { attachmentId: "image", name: inline, reason: "inline" },
     ]);
-    expect(
-      await readFile(
-        path.join(f.cwd, "attachments", "Propuesta ñ.pdf"),
-        "utf8",
-      ),
-    ).toBe("one");
+    const saved = path.join(f.cwd, "attachments", "Propuesta ñ.pdf");
+    expect(await readFile(saved, "utf8")).toBe("one");
     expect(result.result.files[0].sha256).toMatch(/^[a-f0-9]{64}$/);
   });
   it("rejects unsafe batch filenames before downloading any attachment", async () => {
@@ -2657,8 +2655,10 @@ describe("GitHub commands", () => {
       number: 42,
       kind: "pull_request",
       labels: ["bug"],
-      body: "Steps",
-      comments: [{ commentId: "7", author: "bob", body: "LGTM" }],
+      body: fenced("github", "Steps"),
+      comments: [
+        { commentId: "7", author: "bob", body: fenced("github", "LGTM") },
+      ],
       commentsComplete: true,
       head: "fix",
       base: "main",
@@ -2879,13 +2879,13 @@ describe("outlook-calendar connector", () => {
     expect(cals.result.calendars).toEqual([
       {
         calendarId: "cal_primary",
-        name: "Calendar",
+        name: fenced("outlook", "Calendar"),
         accessRole: "writer",
         primary: true,
       },
       {
         calendarId: "cal_team",
-        name: "Team",
+        name: fenced("outlook", "Team"),
         accessRole: "reader",
         primary: false,
       },
@@ -2904,7 +2904,7 @@ describe("outlook-calendar connector", () => {
       {
         eventId: "evt_day",
         calendarId: "primary",
-        title: "Morning standup",
+        title: fenced("outlook", "Morning standup"),
         status: "busy",
         start: {
           dateTime: "2026-11-21T09:30:00+08:00",
@@ -2935,7 +2935,7 @@ describe("outlook-calendar connector", () => {
     expect(byQuery.result.events[0]).toMatchObject({
       eventId: "evt_query",
       calendarId: "cal_team",
-      title: "O'Reilly review",
+      title: fenced("outlook", "O'Reilly review"),
     });
   });
 

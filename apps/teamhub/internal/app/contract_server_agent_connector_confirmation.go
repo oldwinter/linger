@@ -13,7 +13,51 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
+	"github.com/simplexai-labs/linger/secguard-go/fence"
 )
+
+const maxConnectedAppSanitizeDepth = 64
+
+// neutralizeConnectedAppData recursively neutralizes reserved prompt-fence XML
+// tags (e.g. `</untrusted_data>`, `<system-reminder>`) in untrusted external
+// connector payloads while preserving wire structures, base64 bytes, URLs, and IDs.
+func neutralizeConnectedAppData(value any, depth int) any {
+	if depth >= maxConnectedAppSanitizeDepth {
+		return value
+	}
+	switch typed := value.(type) {
+	case string:
+		return fence.NeutralizeTags(typed)
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for k, v := range typed {
+			out[fence.NeutralizeTags(k)] = neutralizeConnectedAppData(v, depth+1)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, v := range typed {
+			out[i] = neutralizeConnectedAppData(v, depth+1)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(typed))
+		for i, v := range typed {
+			if converted, ok := neutralizeConnectedAppData(v, depth+1).(map[string]any); ok {
+				out[i] = converted
+			}
+		}
+		return out
+	case []string:
+		out := make([]string, len(typed))
+		for i, v := range typed {
+			out[i] = fence.NeutralizeTags(v)
+		}
+		return out
+	default:
+		return value
+	}
+}
 
 // writeConnectedAppResult answers a connected app call: the tool's data, or,
 // for a write that needs the sponsor's confirmation, the receipt of the card
@@ -22,7 +66,7 @@ import (
 func (a *App) writeConnectedAppResult(c *gin.Context, token string, result agentconnectedapps.Result) {
 	c.Header("Cache-Control", "no-store")
 	if result.Confirmation == nil {
-		c.JSON(http.StatusOK, gin.H{"data": result.Data})
+		c.JSON(http.StatusOK, gin.H{"data": neutralizeConnectedAppData(result.Data, 0)})
 		return
 	}
 	prepared := *result.Confirmation
