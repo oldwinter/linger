@@ -52,23 +52,23 @@ var allowedWindowsConsoleSpawns = map[string]string{
 	"internal/linger/webaccess/headless.go:startHeadlessBrowser":                "Launches GUI-subsystem Chrome/Edge in --headless=new via process.RunWindowed",
 
 	// Delegated builders whose sole callers enforce CREATE_NO_WINDOW + HideWindow.
-	"internal/computercli/launcher.go:startDetachedDaemon":   "Builder closure passed to startDetached (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)",
-	"internal/selfupdate/windows_stager.go:command":          "Builder passed to startInstaller (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)",
-	"internal/linger/localtools/client.go:startClientWith":   "Passes cmd directly to run (process.Run or process.RunDirectChild)",
+	"internal/computercli/launcher.go:startDetachedDaemon": "Builder closure passed to startDetached (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)",
+	"internal/selfupdate/windows_stager.go:command":        "Builder passed to startInstaller (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)",
+	"internal/linger/localtools/client.go:startClientWith": "Passes cmd directly to run (process.Run or process.RunDirectChild)",
 
 	// Cross-platform files with individual functions runtime-guarded to POSIX.
-	"internal/selfupdate/stager.go:runInstaller":                                 "Unix bash ScriptStager; Windows uses WindowsStager",
-	"internal/runtimesetup/oauth_flows.go:startAntigravityPTYOAuth":              "openPTY returns errPTYUnsupported on Windows before exec.CommandContext",
-	"internal/linger/localtools/agent_browser.go:launchAgentSafari":              "macOS /usr/bin/open everyday browser helper",
-	"internal/linger/localtools/agent_browser.go:agentFirefoxOpen":               "macOS Firefox launch helper",
-	"internal/linger/localtools/agent_chrome.go:agentChromeOpen":                 "macOS /usr/bin/open Chrome helper",
-	"internal/linger/localtools/agent_chrome.go:agentChromePID":                  "macOS /bin/ps helper",
-	"internal/linger/localtools/computer_permission.go:openURL":                  "macOS /usr/bin/open permission settings helper",
-	"internal/linger/localtools/cua.go:frontmostPID":                             "macOS /usr/bin/lsappinfo helper",
-	"internal/linger/localtools/cua.go:lsappPID":                                 "macOS /usr/bin/lsappinfo helper",
-	"internal/linger/localtools/cua.go:setClipboard":                             "macOS /usr/bin/osascript pasteboard helper",
-	"internal/linger/localtools/cua.go:runMacOpen":                               "macOS /usr/bin/open helper",
-	"internal/linger/localtools/focus.go:processCommand":                         "macOS /bin/ps helper",
+	"internal/selfupdate/stager.go:runInstaller":                    "Unix bash ScriptStager; Windows uses WindowsStager",
+	"internal/runtimesetup/oauth_flows.go:startAntigravityPTYOAuth": "openPTY returns errPTYUnsupported on Windows before exec.CommandContext",
+	"internal/linger/localtools/agent_browser.go:launchAgentSafari": "macOS /usr/bin/open everyday browser helper",
+	"internal/linger/localtools/agent_browser.go:agentFirefoxOpen":  "macOS Firefox launch helper",
+	"internal/linger/localtools/agent_chrome.go:agentChromeOpen":    "macOS /usr/bin/open Chrome helper",
+	"internal/linger/localtools/agent_chrome.go:agentChromePID":     "macOS /bin/ps helper",
+	"internal/linger/localtools/computer_permission.go:openURL":     "macOS /usr/bin/open permission settings helper",
+	"internal/linger/localtools/cua.go:frontmostPID":                "macOS /usr/bin/lsappinfo helper",
+	"internal/linger/localtools/cua.go:lsappPID":                    "macOS /usr/bin/lsappinfo helper",
+	"internal/linger/localtools/cua.go:setClipboard":                "macOS /usr/bin/osascript pasteboard helper",
+	"internal/linger/localtools/cua.go:runMacOpen":                  "macOS /usr/bin/open helper",
+	"internal/linger/localtools/focus.go:processCommand":            "macOS /bin/ps helper",
 }
 
 var allowedDetachedProcessFlags = map[string]string{

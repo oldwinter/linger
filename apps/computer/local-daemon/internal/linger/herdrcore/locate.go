@@ -140,6 +140,7 @@ func (i Installation) Version(ctx context.Context) string {
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, i.Executable, "--version")
 	process.HideWindow(cmd)
+	hideSubprocessWindow(cmd)
 	output, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -187,6 +188,7 @@ func (i Installation) ProbeStatus(ctx context.Context) (*StatusResult, error) {
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, i.Executable, "server", "status", "--json")
 	process.HideWindow(cmd)
+	hideSubprocessWindow(cmd)
 	if i.Session != "" && i.Session != DefaultSession {
 		cmd.Env = append(os.Environ(), "HC_SESSION="+i.Session)
 	}

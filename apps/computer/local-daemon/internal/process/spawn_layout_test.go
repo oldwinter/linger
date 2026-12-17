@@ -43,14 +43,14 @@ type spawnAllowEntry struct {
 // raw spawns fail immediately and retired entries cannot go stale.
 var frozenSpawnAllowlist = map[string]spawnAllowEntry{
 	// internal/process implementation internals.
-	"internal/process/exec_isolated_windows.go#BuildIsolatedExecCommand":  {count: 1, reason: "Windows sandboxed exec helper constructs isolated command directly"},
-	"internal/process/managed_service_unix.go#startManagedProcess":        {count: 1, reason: "Unix managed service sets Setpgid directly"},
-	"internal/process/managed_service_unix.go#inspectManagedProcess":       {count: 1, reason: "macOS /bin/ps process identity probe"},
+	"internal/process/exec_isolated_windows.go#BuildIsolatedExecCommand":      {count: 1, reason: "Windows sandboxed exec helper constructs isolated command directly"},
+	"internal/process/managed_service_unix.go#startManagedProcess":            {count: 1, reason: "Unix managed service sets Setpgid directly"},
+	"internal/process/managed_service_unix.go#inspectManagedProcess":          {count: 1, reason: "macOS /bin/ps process identity probe"},
 	"internal/process/managed_service_windows.go#newManagedSupervisorCommand": {count: 1, reason: "Windows managed service supervisor configures HideWindow and CREATE_NO_WINDOW directly"},
-	"internal/process/sandbox/sandbox_darwin.go#probeDarwinSeatbelt":      {count: 1, reason: "macOS sandbox-exec capability probe"},
-	"internal/process/sandbox/sandbox_darwin.go#WrapCommand":              {count: 1, reason: "macOS sandbox-exec command wrapper"},
-	"internal/process/sandbox/sandbox_linux.go#probeBwrapBinary":          {count: 1, reason: "Linux bwrap capability probe"},
-	"internal/process/sandbox/sandbox_linux.go#WrapCommand":               {count: 1, reason: "Linux bwrap command wrapper"},
+	"internal/process/sandbox/sandbox_darwin.go#probeDarwinSeatbelt":          {count: 1, reason: "macOS sandbox-exec capability probe"},
+	"internal/process/sandbox/sandbox_darwin.go#WrapCommand":                  {count: 1, reason: "macOS sandbox-exec command wrapper"},
+	"internal/process/sandbox/sandbox_linux.go#probeBwrapBinary":              {count: 1, reason: "Linux bwrap capability probe"},
+	"internal/process/sandbox/sandbox_linux.go#WrapCommand":                   {count: 1, reason: "Linux bwrap command wrapper"},
 
 	// Shared command builders whose callers apply process.Prepare* / process.Start* / process.Run*.
 	"internal/linger/localtools/client.go#startClientWith": {count: 1, reason: "Executes command via caller-supplied process.Run or process.RunDirectChild"},

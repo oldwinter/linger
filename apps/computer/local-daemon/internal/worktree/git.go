@@ -71,6 +71,7 @@ func runGit(ctx context.Context, cwd string, args ...string) (string, string, er
 
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
 	process.HideWindow(cmd)
+	hideSubprocessWindow(cmd)
 	cmd.Dir = cwd
 	cmd.Env = hardenedGitEnv()
 	cmd.WaitDelay = defaultWaitDelay
@@ -93,6 +94,7 @@ func runGitDiffBounded(ctx context.Context, cwd string, maxCaptureBytes int, arg
 
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
 	process.HideWindow(cmd)
+	hideSubprocessWindow(cmd)
 	cmd.Dir = cwd
 	cmd.Env = hardenedGitEnv()
 	cmd.WaitDelay = defaultWaitDelay
@@ -445,6 +447,7 @@ func defaultDetectPRCtx(parent context.Context, timeout time.Duration, dirReal s
 
 	cmd := exec.CommandContext(ctx, "gh", "pr", "view", "--json", "number,title,url,state,headRefName,baseRefName,isDraft")
 	process.HideWindow(cmd)
+	hideSubprocessWindow(cmd)
 	cmd.Dir = dirReal
 	cmd.WaitDelay = defaultWaitDelay
 	cmd.Env = append(hardenedGitEnv(),
