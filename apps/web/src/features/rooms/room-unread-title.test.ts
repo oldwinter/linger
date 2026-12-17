@@ -3,7 +3,7 @@ import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
-import { setLanguage, translate } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
@@ -21,6 +21,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetLanguageForTest();
   document.title = originalTitle;
 });
 
@@ -149,11 +150,37 @@ describe("route-aware window title resolution", () => {
     ["/t/tenant-northstar/briefing", "Bot FM & Briefing"],
     ["/t/tenant-northstar/radio", "World Radio"],
     ["/t/tenant-northstar/studio", "Live Studio"],
+    ["/t/tenant-northstar/evolution", "Evolution Atlas"],
+    ["/t/tenant-northstar/wrapped", "LingerX Wrapped"],
     ["/t/tenant-northstar", null],
   ])("maps %s to %s", (pathname, expected) => {
     expect(
       resolveShellPageTitle({ pathname, rooms: sampleRooms, t: translate }),
     ).toBe(expected);
+  });
+
+  it("shows localized Evolution Atlas and Wrapped titles alongside the workspace (#1745)", async () => {
+    await setLanguage("zh-CN");
+    const evolutionTitle = resolveShellPageTitle({
+      pathname: "/t/tenant-northstar/evolution",
+      t: translate,
+    });
+    const wrappedTitle = resolveShellPageTitle({
+      pathname: "/t/tenant-northstar/wrapped",
+      t: translate,
+    });
+
+    const { rerender } = renderHook(
+      ({ pageTitle }: { pageTitle: string | null }) =>
+        useRoomWindowTitle({ baseTitle: "Northstar", pageTitle, rooms: [] }),
+      { initialProps: { pageTitle: evolutionTitle } },
+    );
+    expect(document.title).toBe(`${zhCN.evolutionAtlas.pageTitle} · Northstar`);
+
+    rerender({ pageTitle: wrappedTitle });
+    expect(document.title).toBe(
+      `${zhCN.wrappedLingerx.entryTitle} · Northstar`,
+    );
   });
 
   it("shows the localized agent capabilities label alongside the workspace", async () => {

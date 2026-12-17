@@ -32,6 +32,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { companionMessages as m } from "./companion.messages";
+import { formatCompanionError } from "./companion-error";
 import {
   formatCompanionBytes,
   invalidateCompanionQueries,
@@ -280,7 +281,7 @@ export function CompanionRemoteSection({
               {toggleRelayMutation.isError ? (
                 <div className="mt-2">
                   <FormFeedback tone="danger">
-                    {toggleRelayMutation.error.message}
+                    {formatCompanionError(toggleRelayMutation.error, t)}
                   </FormFeedback>
                 </div>
               ) : null}
@@ -308,7 +309,7 @@ export function CompanionRemoteSection({
             ) : refreshRelayMutation.isError ? (
               <div className="mt-2">
                 <FormFeedback tone="danger">
-                  {refreshRelayMutation.error.message}
+                  {formatCompanionError(refreshRelayMutation.error, t)}
                 </FormFeedback>
               </div>
             ) : null

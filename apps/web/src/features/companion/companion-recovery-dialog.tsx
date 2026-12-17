@@ -19,6 +19,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { companionMessages as m } from "./companion.messages";
+import { formatCompanionError } from "./companion-error";
 import {
   desktopCompanion,
   initializeCompanionRecoveryPhrase,
@@ -260,7 +261,13 @@ export function CompanionRecoveryDialog({
             { id: "generate", label: t(m.recoveryTabGenerate) },
             { id: "unlock", label: t(m.recoveryTabUnlock) },
           ]}
-          onChange={setMode}
+          onChange={(nextMode) => {
+            generateMutation.reset();
+            unlockMutation.reset();
+            saveKitMutation.reset();
+            setSaveMessage(null);
+            setMode(nextMode);
+          }}
           value={mode}
         />
 
@@ -373,7 +380,7 @@ export function CompanionRecoveryDialog({
               </p>
               {generateMutation.isError ? (
                 <FormFeedback tone="danger">
-                  {generateMutation.error.message}
+                  {formatCompanionError(generateMutation.error, t)}
                 </FormFeedback>
               ) : null}
             </div>
@@ -396,7 +403,10 @@ export function CompanionRecoveryDialog({
                 className="min-h-24 w-full rounded-lg border border-border bg-background px-3 py-2 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={unlockMutation.isPending || unlockSuccess}
                 id={unlockInputId}
-                onChange={(event) => setUnlockInput(event.target.value)}
+                onChange={(event) => {
+                  unlockMutation.reset();
+                  setUnlockInput(event.target.value);
+                }}
                 placeholder={t(m.recoveryPhraseInputPlaceholder)}
                 rows={4}
                 value={unlockInput}
@@ -414,7 +424,10 @@ export function CompanionRecoveryDialog({
                 className="h-9 w-full rounded-lg border border-border bg-background px-3 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 disabled={unlockMutation.isPending || unlockSuccess}
                 id={unlockVaultIdInputId}
-                onChange={(event) => setUnlockVaultId(event.target.value)}
+                onChange={(event) => {
+                  unlockMutation.reset();
+                  setUnlockVaultId(event.target.value);
+                }}
                 placeholder={t(m.recoveryVaultIdInputPlaceholder)}
                 spellCheck={false}
                 type="text"
@@ -426,7 +439,7 @@ export function CompanionRecoveryDialog({
             </div>
             {unlockMutation.isError ? (
               <FormFeedback tone="danger">
-                {unlockMutation.error.message}
+                {formatCompanionError(unlockMutation.error, t)}
               </FormFeedback>
             ) : null}
             {unlockSuccess ? (

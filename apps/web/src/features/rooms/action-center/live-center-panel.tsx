@@ -265,6 +265,7 @@ export function LiveCenterPanel({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [activeTerminal, setActiveTerminal] =
     useState<TeamHubNeedsYouHerdrTerminalItem | null>(null);
+  const [hasActionHomeContent, setHasActionHomeContent] = useState(false);
   const [nowMs, setNowMs] = useState(Date.now);
 
   const filterPopoverRef = useRef<HTMLDivElement>(null);
@@ -724,6 +725,7 @@ export function LiveCenterPanel({
     hasOpenAllViewContent || model.groups.closed.length > 0;
   const hasLiveViewContent =
     hasInProgressContent || effectiveRecentlyCompleted.length > 0;
+  const actionHomeActive = canFetch && !filterActive && hasActionHomeContent;
 
   const showInitialSkeleton =
     (inbox.isLoading &&
@@ -1240,6 +1242,7 @@ export function LiveCenterPanel({
                 {canFetch && !filterActive ? (
                   <Suspense fallback={null}>
                     <LazyLiveCenterActionHomeStrip
+                      onHasItemsChange={setHasActionHomeContent}
                       onNavigate={handleExplicitJump}
                       tenantId={tenantId}
                     />
@@ -1251,7 +1254,7 @@ export function LiveCenterPanel({
                 {renderWorkGroupBlock("planned")}
                 {renderSnoozedExtrasBlock()}
 
-                {!hasAllViewContent ? (
+                {!hasAllViewContent && !actionHomeActive ? (
                   <LiveCenterEmptyState
                     description={
                       filterActive
@@ -1316,6 +1319,7 @@ export function LiveCenterPanel({
                 {canFetch && !filterActive ? (
                   <Suspense fallback={null}>
                     <LazyLiveCenterActionHomeStrip
+                      onHasItemsChange={setHasActionHomeContent}
                       onNavigate={handleExplicitJump}
                       tenantId={tenantId}
                     />
@@ -1323,7 +1327,9 @@ export function LiveCenterPanel({
                 ) : null}
                 {renderNeedsYouBlock()}
                 {renderSnoozedExtrasBlock()}
-                {!hasNeedsYouContent && !hasSnoozedExtras ? (
+                {!hasNeedsYouContent &&
+                !hasSnoozedExtras &&
+                !actionHomeActive ? (
                   <LiveCenterEmptyState
                     actionLabel={
                       model.counts.live > 0 && !filterActive

@@ -13,11 +13,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import {
   createTestTeamHubRuntime,
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import type {
   CompanionSnapshotSummary,
@@ -239,6 +242,7 @@ function renderCompanionPage(
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
 });
 
@@ -993,5 +997,166 @@ describe("CompanionSettingsPage", () => {
     } finally {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }
+  });
+
+  it("shows truthful unlocked vault label, gates local-only desktop auto-sync and voucher redemption, localizes errors in zh-CN, and resets stale errors on edit/tab switch (#1744)", async () => {
+    await setLanguage("zh-CN");
+    const m = zhCN.companion;
+    const runtime = createTestTeamHubRuntime();
+    mockCompanionServer(runtime, {
+      status: baseStatus({
+        authenticated: false,
+        configured: false,
+        endpoint_url: "",
+        mode: "local_only",
+        open_conflict_count: 0,
+        relay_enabled: false,
+        sync_enabled: false,
+        vault_id: "cmpv_4e26f0000000000021060baa",
+        vault_unlocked: true,
+      }),
+    });
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      companion: {
+        clearVaultKey: vi.fn(async () => ({ ok: true })),
+        getSettings: vi.fn(async () => ({
+          airGapped: false,
+          companionAutoSync: true,
+          effectiveAutoSync: true,
+          encryptionAvailable: true,
+          hasCachedEntitlement: false,
+          hasCachedVaultKey: true,
+        })),
+        saveRecoveryKit: vi.fn(async () => ({ ok: true, path: "/tmp/kit" })),
+        updateSettings: vi.fn(async () => ({
+          airGapped: false,
+          companionAutoSync: false,
+          effectiveAutoSync: false,
+          encryptionAvailable: true,
+          hasCachedEntitlement: false,
+          hasCachedVaultKey: true,
+        })),
+      },
+    };
+
+    runtime.server
+      .on("POST", "/v0/tenants/{tenantId}/companion/entitlement/redeem", () =>
+        teamHubErrorResponse(
+          400,
+          "INVALID_REQUEST",
+          "invalid LGRENT1 entitlement token format",
+        ),
+      )
+      .on("PATCH", "/v0/tenants/{tenantId}/companion/config", () =>
+        teamHubErrorResponse(
+          400,
+          "INVALID_REQUEST",
+          "invalid companion configuration: endpoint_url must be a public absolute http or https URL without credentials, query, or fragment",
+        ),
+      )
+      .on("POST", "/v0/tenants/{tenantId}/companion/recovery-phrase", () =>
+        teamHubErrorResponse(
+          400,
+          "INVALID_REQUEST",
+          "invalid companion configuration: recovery phrase contains an unknown BIP-39 word: word 1",
+        ),
+      );
+
+    renderCompanionPage(runtime, { simple: false });
+
+    // 1. Unlocked vault displays truthful Manage recovery phrase label (not Unlock with 24-word phrase).
+    expect(
+      await screen.findByRole("button", { name: m.syncManageVaultAction }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: m.syncUnlockVaultAction }),
+    ).toBeNull();
+
+    // 2. Desktop background auto-sync switch is disabled in local_only mode with clear hint.
+    const desktopAutoSyncSwitch = await screen.findByRole("switch", {
+      name: m.syncDesktopAutoSyncLabel,
+    });
+    expect(desktopAutoSyncSwitch).toBeDisabled();
+    expect(desktopAutoSyncSwitch).not.toBeChecked();
+    expect(screen.getByText(m.syncDesktopAutoSyncLocalOnlyHint)).toBeVisible();
+
+    // 3. Voucher redemption stays disabled in local_only mode with a hint, while offline LGRENT1 remains usable.
+    const voucherInput = screen.getByLabelText(m.planRedeemCodeLabel);
+    fireEvent.change(voucherInput, { target: { value: "LGRX-TEST-0000" } });
+    expect(
+      screen.getByRole("button", { name: m.planRedeemCodeAction }),
+    ).toBeDisabled();
+    expect(screen.getByText(m.planRedeemCodeLocalOnlyHint)).toBeVisible();
+
+    const tokenInput = screen.getByLabelText(m.planRedeemTokenLabel);
+    fireEvent.change(tokenInput, {
+      target: { value: "INVALID_TOKEN_TEST_123456" },
+    });
+    const installTokenButton = screen.getByRole("button", {
+      name: m.planRedeemTokenAction,
+    });
+    expect(installTokenButton).toBeEnabled();
+    fireEvent.click(installTokenButton);
+
+    // 4. Invalid LGRENT1 error renders localized in zh-CN (no raw English) and clears when input is edited/cleared.
+    expect(
+      await screen.findByText(m.errorInvalidEntitlementFormat),
+    ).toBeVisible();
+    expect(document.body).not.toHaveTextContent(
+      /invalid LGRENT1 entitlement token format/i,
+    );
+    fireEvent.change(tokenInput, { target: { value: "" } });
+    expect(screen.queryByText(m.errorInvalidEntitlementFormat)).toBeNull();
+
+    // 5. Endpoint validation error renders localized in zh-CN and resets on input change.
+    const endpointInput = screen.getByLabelText(m.planEndpointUrlLabel);
+    fireEvent.change(endpointInput, { target: { value: "http://127.0.0.1" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: m.planSaveConfigAction }),
+    );
+    expect(await screen.findByText(m.errorInvalidEndpointUrl)).toBeVisible();
+    expect(document.body).not.toHaveTextContent(/endpoint_url must be/i);
+    fireEvent.change(endpointInput, { target: { value: "" } });
+    expect(screen.queryByText(m.errorInvalidEndpointUrl)).toBeNull();
+
+    // 6. Recovery phrase dialog localizes unknown BIP-39 word error and resets on edit & tab switch.
+    fireEvent.click(
+      screen.getByRole("button", { name: m.syncManageVaultAction }),
+    );
+    const dialog = screen.getByRole("dialog", {
+      name: m.recoveryDialogUnlockTitle,
+    });
+    const phraseInput = within(dialog).getByLabelText(
+      m.recoveryPhraseInputLabel,
+    );
+    fireEvent.change(phraseInput, { target: { value: TEST_MNEMONIC } });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: m.recoveryUnlockButton }),
+    );
+    const expectedBip39Error = m.errorMnemonicUnknownWordAt.replace(
+      "{index}",
+      "1",
+    );
+    expect(await within(dialog).findByText(expectedBip39Error)).toBeVisible();
+    expect(dialog).not.toHaveTextContent(/unknown BIP-39 word/i);
+
+    // Editing phrase input clears the error immediately.
+    fireEvent.change(phraseInput, { target: { value: "" } });
+    expect(within(dialog).queryByText(expectedBip39Error)).toBeNull();
+
+    // Trigger error again, then switch tabs -> error clears on tab switch.
+    fireEvent.change(phraseInput, { target: { value: TEST_MNEMONIC } });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: m.recoveryUnlockButton }),
+    );
+    expect(await within(dialog).findByText(expectedBip39Error)).toBeVisible();
+    fireEvent.click(
+      within(dialog).getByRole("tab", { name: m.recoveryTabGenerate }),
+    );
+    fireEvent.click(
+      within(dialog).getByRole("tab", { name: m.recoveryTabUnlock }),
+    );
+    expect(within(dialog).queryByText(expectedBip39Error)).toBeNull();
   });
 });

@@ -560,9 +560,52 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
     expect(
       document.querySelector('[data-action-home-variant="home"]'),
     ).toBeNull();
-    expect(screen.getAllByText(/All clear for today/i).length).toBeGreaterThan(
-      0,
+    expect(
+      document.querySelector('[data-action-home-variant="live-center"]'),
+    ).toBeNull();
+    expect(screen.getAllByText(/All clear for today/i)).toHaveLength(1);
+  });
+
+  it("keeps live-center quiet when empty (or muted-only / receipt-only) so it never renders a contradictory calm banner (#1716)", async () => {
+    const mutedRule: ActionHomeMuteRule = {
+      category: "code_health",
+      label: "Cleanup tips",
+      muted_at: "2026-12-15T09:00:00Z",
+      rule_key: "look_around.code_health",
+      source: "look_around",
+    };
+    const mutedHarness = createHarness([], [mutedRule]);
+    const mutedView = mutedHarness.renderWithProviders(
+      <LiveCenterActionHomeStrip tenantId="tenant_1" />,
     );
+
+    expect(
+      await screen.findByTestId("action-home-manage-mutes"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("action-home-section")).toBeNull();
+    expect(screen.queryByTestId("action-home-calm-empty")).toBeNull();
+    expect(screen.queryByText(/All clear for today/i)).toBeNull();
+    expect(
+      document.querySelector('[data-action-home-state="calm"]'),
+    ).toBeNull();
+    expect(
+      document.querySelector('[data-action-home-state="muted"]'),
+    ).toBeInTheDocument();
+    mutedView.unmount();
+
+    const singleItemHarness = createHarness([sampleItems()[3]!]);
+    singleItemHarness.renderWithProviders(
+      <LiveCenterActionHomeStrip tenantId="tenant_1" />,
+    );
+    fireEvent.click(
+      await screen.findByTestId("action-home-primary-tracking:trk_1"),
+    );
+    expect(await screen.findByTestId("action-home-receipt")).toBeVisible();
+    expect(screen.queryByTestId("action-home-calm-empty")).toBeNull();
+    expect(screen.queryByText(/All clear for today/i)).toBeNull();
+    expect(
+      document.querySelector('[data-action-home-state="calm"]'),
+    ).toBeNull();
   });
 
   it("renders cards with unknown forward source enum and null mute items without crashing (#1520)", async () => {

@@ -1,5 +1,5 @@
 import { QueryClientContext } from "@tanstack/react-query";
-import { useContext } from "react";
+import { useContext, useEffect } from "react";
 import { useInRouterContext } from "react-router";
 
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -13,6 +13,7 @@ function ActionHomeHostInner({
   className,
   client,
   limit,
+  onHasItemsChange,
   onNavigate,
   tenantId,
   variant,
@@ -20,6 +21,7 @@ function ActionHomeHostInner({
   readonly className?: string;
   readonly client: TeamHubClient;
   readonly limit?: number;
+  readonly onHasItemsChange?: (hasItems: boolean) => void;
   readonly onNavigate?: () => void;
   readonly tenantId: string;
   readonly variant: ActionHomeVariant;
@@ -30,6 +32,12 @@ function ActionHomeHostInner({
     onNavigate,
     tenantId,
   });
+  const hasActiveContent =
+    controller.items.length > 0 || Boolean(controller.receipt);
+  useEffect(() => {
+    onHasItemsChange?.(hasActiveContent);
+    return () => onHasItemsChange?.(false);
+  }, [hasActiveContent, onHasItemsChange]);
   return (
     <ActionHomeFeed
       className={className}
@@ -44,12 +52,14 @@ function ActionHomeHostInner({
 function ActionHomeConnectedGuard({
   className,
   limit,
+  onHasItemsChange,
   onNavigate,
   tenantId,
   variant,
 }: {
   readonly className?: string;
   readonly limit?: number;
+  readonly onHasItemsChange?: (hasItems: boolean) => void;
   readonly onNavigate?: () => void;
   readonly tenantId: string;
   readonly variant: ActionHomeVariant;
@@ -71,6 +81,7 @@ function ActionHomeConnectedGuard({
       className={className}
       client={runtime.client}
       limit={limit}
+      onHasItemsChange={onHasItemsChange}
       onNavigate={onNavigate}
       tenantId={tenantId}
       variant={variant}
@@ -126,15 +137,18 @@ export function BriefingActionHomeBar({
 
 /** Compact Action Desk section mounted at the top of the Live Center feed. */
 export function LiveCenterActionHomeStrip({
+  onHasItemsChange,
   onNavigate,
   tenantId,
 }: {
+  readonly onHasItemsChange?: (hasItems: boolean) => void;
   readonly onNavigate?: () => void;
   readonly tenantId: string;
 }) {
   return (
     <ActionHomeConnectedGuard
       limit={8}
+      onHasItemsChange={onHasItemsChange}
       onNavigate={onNavigate}
       tenantId={tenantId}
       variant="live-center"
