@@ -313,6 +313,25 @@ func (RuntimeDiagnostic) RequiredFields() []string {
 	return []string{"type", "status", "protocol", "checked_at", "models"}
 }
 
+// HostMemoryPressurePolicy mirrors the HostMemoryPressurePolicy schema shape.
+type HostMemoryPressurePolicy struct {
+	StaggerEnabled          bool     `json:"stagger_enabled"`
+	SwapWarningBytes        *uint64  `json:"swap_warning_bytes,omitempty"`
+	SwapWarningExitBytes    *uint64  `json:"swap_warning_exit_bytes,omitempty"`
+	SwapCriticalBytes       *uint64  `json:"swap_critical_bytes,omitempty"`
+	SwapCriticalExitBytes   *uint64  `json:"swap_critical_exit_bytes,omitempty"`
+	RamWarningAvailPct      *float64 `json:"ram_warning_avail_pct,omitempty"`
+	RamWarningExitAvailPct  *float64 `json:"ram_warning_exit_avail_pct,omitempty"`
+	RamCriticalAvailPct     *float64 `json:"ram_critical_avail_pct,omitempty"`
+	RamCriticalExitAvailPct *float64 `json:"ram_critical_exit_avail_pct,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a HostMemoryPressurePolicy.
+func (HostMemoryPressurePolicy) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a HostMemoryPressurePolicy must carry.
+func (HostMemoryPressurePolicy) RequiredFields() []string { return []string{"stagger_enabled"} }
+
 // RuntimeRegistrationObservation mirrors the RuntimeRegistrationObservation schema shape.
 type RuntimeRegistrationObservation struct {
 	TenantID           string          `json:"tenant_id"`
@@ -4065,17 +4084,18 @@ func (RuntimeRegistrationObserved) RequiredFields() []string {
 
 // RunnerHeartbeat mirrors the RunnerHeartbeat schema shape.
 type RunnerHeartbeat struct {
-	Type                  string           `json:"type"`
-	ProtocolVersion       string           `json:"protocol_version"`
-	RunnerID              string           `json:"runner_id"`
-	SentAt                string           `json:"sent_at"`
-	ActiveOperationIDs    []string         `json:"active_operation_ids"`
-	ManagedServices       []ManagedService `json:"managed_services,omitempty"`
-	Draining              *bool            `json:"draining,omitempty"`
-	HostMemoryPressure    string           `json:"host_memory_pressure,omitempty"`
-	HostSwapUsedBytes     *uint64          `json:"host_swap_used_bytes,omitempty"`
-	HostRamTotalBytes     *uint64          `json:"host_ram_total_bytes,omitempty"`
-	HostRamAvailableBytes *uint64          `json:"host_ram_available_bytes,omitempty"`
+	Type                     string                    `json:"type"`
+	ProtocolVersion          string                    `json:"protocol_version"`
+	RunnerID                 string                    `json:"runner_id"`
+	SentAt                   string                    `json:"sent_at"`
+	ActiveOperationIDs       []string                  `json:"active_operation_ids"`
+	ManagedServices          []ManagedService          `json:"managed_services,omitempty"`
+	Draining                 *bool                     `json:"draining,omitempty"`
+	HostMemoryPressure       string                    `json:"host_memory_pressure,omitempty"`
+	HostSwapUsedBytes        *uint64                   `json:"host_swap_used_bytes,omitempty"`
+	HostRamTotalBytes        *uint64                   `json:"host_ram_total_bytes,omitempty"`
+	HostRamAvailableBytes    *uint64                   `json:"host_ram_available_bytes,omitempty"`
+	HostMemoryPressurePolicy *HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerHeartbeat.

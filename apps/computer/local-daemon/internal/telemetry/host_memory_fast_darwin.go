@@ -21,6 +21,7 @@ func sampleHostMemoryFastPlatform() HostMemorySnapshot {
 	if pressure, ok := darwinSysctlMemoryPressure(); ok {
 		snap.Pressure = pressure
 		snap.HasPressure = true
+		snap.NativePressure = true
 	}
 	if used, _, ok := darwinSysctlSwapUsage(); ok && used <= math.MaxInt64 {
 		snap.SwapUsedBytes = int64(used)

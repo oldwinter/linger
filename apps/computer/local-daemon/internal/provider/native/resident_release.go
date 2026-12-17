@@ -7,7 +7,88 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
+
+// ParkedResidentSnapshot describes one currently parked idle resident process
+// for lightweight Resource Manager observability without inspecting process handles.
+type ParkedResidentSnapshot struct {
+	Provider    string
+	AgentID     string
+	ContextKey  string
+	LineageOpID string
+	RuntimeHome string
+	Prestart    bool
+}
+
+// LiveResidentSnapshot describes any currently live resident process — whether
+// parked idle in a resident table OR checked out and actively serving an
+// Operation — so Resource Manager and operation hygiene never misclassify a
+// reused resident as an orphan.
+type LiveResidentSnapshot struct {
+	PID          int
+	Provider     string
+	AgentID      string
+	ContextKey   string
+	LineageOpID  string
+	ConsumerOpID string
+	RuntimeHome  string
+	Parked       bool
+	Prestart     bool
+}
+
+// LiveResidentSnapshots returns metadata for all currently live (parked or
+// actively leased) resident processes across all providers.
+func LiveResidentSnapshots() []LiveResidentSnapshot {
+	liveResidentMu.Lock()
+	candidates := make([]*residency, 0, len(liveResidentEntries))
+	for r := range liveResidentEntries {
+		candidates = append(candidates, r)
+	}
+	liveResidentMu.Unlock()
+
+	var dead []*residency
+	out := make([]LiveResidentSnapshot, 0, len(candidates))
+	for _, r := range candidates {
+		if r.isConfirmedStopped() {
+			dead = append(dead, r)
+			continue
+		}
+		r.mu.Lock()
+		pid := r.pid
+		provider := r.provider
+		agentID := r.agentID
+		contextKey := r.contextKey
+		lineageOpID := r.lineageOpID
+		consumerOpID := r.consumerOpID
+		runtimeHome := r.runtimeHome
+		parked := r.parked
+		prestart := r.prestart
+		aliveFn := r.aliveFn
+		r.mu.Unlock()
+		if aliveFn != nil && !aliveFn() {
+			dead = append(dead, r)
+			continue
+		}
+		out = append(out, LiveResidentSnapshot{
+			PID:          pid,
+			Provider:     provider,
+			AgentID:      agentID,
+			ContextKey:   contextKey,
+			LineageOpID:  lineageOpID,
+			ConsumerOpID: consumerOpID,
+			RuntimeHome:  runtimeHome,
+			Parked:       parked,
+			Prestart:     prestart,
+		})
+	}
+	if len(dead) > 0 {
+		for _, r := range dead {
+			r.unregisterLineageOp()
+		}
+	}
+	return out
+}
 
 type idleResidentCandidate struct {
 	store         residentStore
@@ -27,8 +108,8 @@ type residentStore interface {
 	// count and a wait that confirms their exit.
 	retireHome(reason, homePath string) (int, func() error)
 	// retireIdle marks every currently parked non-retiring entry retiring and
-	// returns the count and a wait that stops them.
-	retireIdle(reason string) (int, func() error)
+	// returns the requested count and a wait returning confirmed stops.
+	retireIdle(reason string) (int, func() (int, error))
 	// idleCandidates lists currently parked non-retiring entries for daemon-wide cap checks.
 	idleCandidates() []idleResidentCandidate
 	// evictIdleCandidate retires one parked entry asynchronously if key and parkSeq still match.
@@ -44,6 +125,10 @@ type residentStore interface {
 	// prestartIdleSeqFor returns the idle timer generation of a live,
 	// non-retiring parked prestart for a Context without mutating any timer.
 	prestartIdleSeqFor(contextKey string) uint64
+	// setParkedIdle updates the run-parked idle TTL for future and re-armed parks.
+	setParkedIdle(idle time.Duration) time.Duration
+	// parkedSnapshots returns metadata for currently parked non-retiring residents.
+	parkedSnapshots() []ParkedResidentSnapshot
 }
 
 func cleanRuntimeHome(home string) string {
@@ -155,7 +240,7 @@ func enforceSharedResidentIdleCap(justParked residentStore, justParkedKey string
 }
 
 func enforceSharedResidentIdleCapAcross(stores []residentStore, limit int, justParked residentStore, justParkedKey string) {
-	if limit <= 0 || len(stores) == 0 {
+	if limit < 0 || len(stores) == 0 {
 		return
 	}
 	var all []idleResidentCandidate
@@ -171,7 +256,7 @@ func enforceSharedResidentIdleCapAcross(stores []residentStore, limit int, justP
 	}
 	victims := make([]idleResidentCandidate, 0, len(all))
 	for _, c := range all {
-		if c.store == justParked && c.key == justParkedKey {
+		if limit > 0 && justParked != nil && c.store == justParked && c.key == justParkedKey {
 			continue
 		}
 		victims = append(victims, c)
@@ -334,37 +419,78 @@ func HasParkedResidentForHome(provider, homePath string) bool {
 	return false
 }
 
-// EvictIdleResidents stops all currently parked idle residents across all
-// providers (for example under host memory pressure) without interrupting
-// active turns or advancing global release fences.
-func EvictIdleResidents(reason string) (int, error) {
+// EvictIdleResidentsDetailed stops all currently parked idle residents across
+// all providers and returns (requested, confirmed, err) so callers can
+// distinguish partial or failed evictions truthfully.
+func EvictIdleResidentsDetailed(reason string) (int, int, error) {
 	if strings.TrimSpace(reason) == "" {
 		reason = "idle_evict"
 	}
 	type pending struct {
 		count int
-		wait  func() error
+		wait  func() (int, error)
 	}
 	var marked []pending
+	requested := 0
 	for _, store := range residentStores() {
 		count, wait := store.retireIdle(reason)
 		if count > 0 {
+			requested += count
 			marked = append(marked, pending{count: count, wait: wait})
 		}
 	}
 	if len(marked) == 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
-	total := 0
+	confirmed := 0
 	var errs []error
 	for _, entry := range marked {
-		total += entry.count
-		if err := entry.wait(); err != nil {
+		done, err := entry.wait()
+		confirmed += done
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
-	slog.Info("runner.resident.idle_evicted", "reason", reason, "evicted", total)
-	return total, errors.Join(errs...)
+	slog.Info("runner.resident.idle_evicted", "reason", reason, "requested", requested, "evicted", confirmed)
+	return requested, confirmed, errors.Join(errs...)
+}
+
+// EvictIdleResidents stops all currently parked idle residents across all
+// providers (for example under host memory pressure) without interrupting
+// active turns or advancing global release fences.
+func EvictIdleResidents(reason string) (int, error) {
+	_, confirmed, err := EvictIdleResidentsDetailed(reason)
+	return confirmed, err
+}
+
+// SetResidentIdleTTL updates the idle reclamation TTL across all resident
+// provider tables and future tables created in this daemon process.
+func SetResidentIdleTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = DefaultResidentIdleTTL
+	}
+	sharedResidentIdleTTL.Store(int64(ttl))
+	for _, store := range residentStores() {
+		store.setParkedIdle(ttl)
+	}
+}
+
+// ResidentIdleTTL returns the active daemon-wide parked resident idle TTL.
+func ResidentIdleTTL() time.Duration {
+	if ttl := time.Duration(sharedResidentIdleTTL.Load()); ttl > 0 {
+		return ttl
+	}
+	return DefaultResidentIdleTTL
+}
+
+// ParkedResidentSnapshots returns metadata for all currently parked residents
+// across every provider table without signaling or inspecting OS processes.
+func ParkedResidentSnapshots() []ParkedResidentSnapshot {
+	var out []ParkedResidentSnapshot
+	for _, store := range residentStores() {
+		out = append(out, store.parkedSnapshots()...)
+	}
+	return out
 }
 
 // StopAllParkedResidents stops every parked process of every provider. The

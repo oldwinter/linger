@@ -912,7 +912,7 @@ func streamLibraryAction(ctx context.Context, tool Tool, environment map[string]
 	_ = output.Close()
 	exited := make(chan int, 1)
 	go func() {
-		waitErr := cmd.Wait()
+		waitErr := process.Wait(cmd)
 		code := -1
 		if cmd.ProcessState != nil {
 			code = cmd.ProcessState.ExitCode()

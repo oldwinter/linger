@@ -324,7 +324,7 @@ func startAntigravityModelSession(
 		return nil, err
 	}
 	proc.releaseTemp = releaseResources
-	proc.res.bind(sessionDir, Profile{Program: program, Env: childEnv, Logger: runtime.Logger})
+	proc.res.bindLive(sessionDir, Profile{Program: program, Env: childEnv, Logger: runtime.Logger}, "", proc.pid, "antigravity_print", proc.alive)
 	reportedModel := ""
 	if runtime.Model != "" && runtime.Model != antigravityDefaultModel {
 		reportedModel = runtime.Model

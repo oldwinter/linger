@@ -580,6 +580,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.browserPairing.Store(slices.Contains(command.ServiceFeatures, serviceFeatureBrowserPairing))
 	d.runnerDraining.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRunnerDraining))
 	d.hostMemoryPressureFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressure))
+	d.hostMemoryPressurePolicyFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressurePolicy))
 	localModels := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModels)
 	localModelsKit := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitUpdate)
 	d.localModelsKitCurrentEngines.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitCurrentEngines))
@@ -1354,6 +1355,10 @@ const serviceFeatureRunnerDraining = "runner_draining"
 // the Agent Service accepts optional host memory pressure fields on runner.heartbeat.
 const serviceFeatureHostMemoryPressure = "host_memory_pressure"
 
+// serviceFeatureHostMemoryPressurePolicy in runner.welcome's service_features
+// says the Agent Service accepts host_memory_pressure_policy on runner.heartbeat.
+const serviceFeatureHostMemoryPressurePolicy = "host_memory_pressure_policy"
+
 func (d *Daemon) applyHostMemoryPressure(effectivePressure string) {
 	d.lastHostMemoryPressure.Store(effectivePressure)
 	if effectivePressure == "" || effectivePressure == "normal" {
@@ -1373,27 +1378,8 @@ func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, int
 		return
 	}
 	send := func(now time.Time) {
-		type heartbeatPayload struct {
-			ActiveOperationIDs    []string `json:"active_operation_ids"`
-			Draining              *bool    `json:"draining,omitempty"`
-			HostMemoryPressure    string   `json:"host_memory_pressure,omitempty"`
-			HostSwapUsedBytes     *uint64  `json:"host_swap_used_bytes,omitempty"`
-			HostRAMTotalBytes     *uint64  `json:"host_ram_total_bytes,omitempty"`
-			HostRAMAvailableBytes *uint64  `json:"host_ram_available_bytes,omitempty"`
-		}
-		payload := heartbeatPayload{ActiveOperationIDs: d.activeOperationIDs()}
-		if d.runnerDraining.Load() {
-			draining := d.IsDraining()
-			payload.Draining = &draining
-		}
-		pressure, swapUsed, ramTotal, ramAvail, effectivePressure := d.sampleHostMemorySnapshot()
+		payload, effectivePressure := d.buildHeartbeatPayload()
 		d.applyHostMemoryPressure(effectivePressure)
-		if d.hostMemoryPressureFeature.Load() {
-			payload.HostMemoryPressure = pressure
-			payload.HostSwapUsedBytes = swapUsed
-			payload.HostRAMTotalBytes = ramTotal
-			payload.HostRAMAvailableBytes = ramAvail
-		}
 		_ = stream.Send(ctx, protocol.Event{
 			Type: protocol.EventRunnerHeartbeat, ProtocolVersion: d.protocolVersion,
 			RunnerID: d.computerID, SentAt: now.UTC(), Payload: mustJSON(payload),

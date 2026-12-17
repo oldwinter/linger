@@ -33,6 +33,7 @@ var (
 	errPiNotAdmitted   = errors.New("Pi turn no longer admits input")
 	errPiProcessBusy   = errors.New("Pi process is not idle")
 	errPiProbeMismatch = errors.New("Pi process is not idle for reuse")
+	errPiModelMismatch = errors.New("Pi resolved model does not match requested model")
 )
 
 // piTreeCheck replaces the process-tree emptiness check in tests.
@@ -99,6 +100,7 @@ type piProcess struct {
 	mu                sync.Mutex
 	pending           map[string]chan piReply
 	turn              *piTurn
+	expectedModel     string
 	lastModel         string
 	lastContextWindow int
 	lastMaxTokens     int
@@ -177,7 +179,7 @@ func piLaunch(profile Profile, cmd *exec.Cmd) (*piProcess, error) {
 // run starts the process waiter, the stdout reader, and the stderr drainer.
 func (p *piProcess) run() {
 	go func() {
-		p.waitErr = p.cmd.Wait()
+		p.waitErr = process.Wait(p.cmd)
 		close(p.exited)
 	}()
 	go p.read()
@@ -204,6 +206,7 @@ func (p *piProcess) resetStderr() {
 }
 
 func (p *piProcess) residency() *residency { return &p.res }
+func (p *piProcess) residentPID() int      { return p.pid }
 
 func (p *piProcess) residentAttrs() []any {
 	return []any{"pid", p.pid, "session_id", p.sessionID}
@@ -246,6 +249,24 @@ func (p *piProcess) boundTurn() *piTurn {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.turn
+}
+
+// setExpectedModel records the concrete model selector pinned for this process
+// so every get_state check validates the actual active model against it.
+func (p *piProcess) setExpectedModel(model string) {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == piDefaultModel || trimmed == "default" {
+		trimmed = ""
+	}
+	p.mu.Lock()
+	p.expectedModel = trimmed
+	p.mu.Unlock()
+}
+
+func (p *piProcess) requestedModel() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.expectedModel
 }
 
 // setModel records an explicit provider model passed to Pi when not using Pi's default.
@@ -482,8 +503,16 @@ func piText(raw json.RawMessage) string {
 	return strings.TrimSpace(string(raw))
 }
 
-// sessionState asks Pi for its state and checks the session identity.
+// sessionState asks Pi for its state and checks the session identity and
+// expected model.
 func (p *piProcess) sessionState(ctx context.Context) (piState, error) {
+	return p.sessionStateForModel(ctx, p.requestedModel())
+}
+
+// sessionStateForModel asks Pi for its state and checks session identity,
+// managed provider membership, non-empty model ID, and exact match against
+// expectedModel whenever a concrete model was requested/leased.
+func (p *piProcess) sessionStateForModel(ctx context.Context, expectedModel string) (piState, error) {
 	reply, err := p.call(ctx, "get_state", nil, nil)
 	if err != nil {
 		return piState{}, fmt.Errorf("Pi get_state failed: %w", err)
@@ -498,6 +527,10 @@ func (p *piProcess) sessionState(ctx context.Context) (piState, error) {
 	}
 	if !IsManagedPiProvider(state.Model.Provider) {
 		return state, fmt.Errorf("%w: Pi only runs Linger-managed local models and BYOK providers (%q); configure a local model or BYOK in Settings > Models", ErrPiModelAuthenticationRequired, piQualifiedModel(state.Model.Provider, state.Model.ID))
+	}
+	reported := piQualifiedModel(state.Model.Provider, state.Model.ID)
+	if strings.TrimSpace(state.Model.ID) == "" || !piModelMatchesRequested(expectedModel, reported) {
+		return state, fmt.Errorf("%w: got %q, want %q", errPiModelMismatch, reported, strings.TrimSpace(expectedModel))
 	}
 	p.observeStateModel(state.Model)
 	return state, nil
@@ -525,7 +558,11 @@ func (p *piProcess) probeIdle(ctx context.Context) error {
 // on-disk transcript. A pre-started new session has no transcript until its
 // first message is flushed.
 func (p *piProcess) probeIdleWithTranscript(ctx context.Context, validateTranscript bool) error {
-	state, err := p.sessionState(ctx)
+	return p.probeIdleWithTranscriptForModel(ctx, validateTranscript, p.requestedModel())
+}
+
+func (p *piProcess) probeIdleWithTranscriptForModel(ctx context.Context, validateTranscript bool, expectedModel string) error {
+	state, err := p.sessionStateForModel(ctx, expectedModel)
 	if err != nil {
 		return err
 	}

@@ -1123,7 +1123,7 @@ func run(args []string) (resultErr error) {
 		localModelsStateDir: localModelsStateDir,
 		kitUpdater:          kitUpdater,
 	}
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler())
 	if err != nil {
 		return err
 	}

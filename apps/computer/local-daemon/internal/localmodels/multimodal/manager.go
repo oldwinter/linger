@@ -382,7 +382,7 @@ func (m *Manager) Status(ctx context.Context) (ManagerStatus, error) {
 	if err := process.Start(cmd); err != nil {
 		return ManagerStatus{}, fmt.Errorf("start multimodal status: %w", err)
 	}
-	waitErr := cmd.Wait()
+	waitErr := process.Wait(cmd)
 	process.Release(cmd)
 	if waitErr != nil {
 		return ManagerStatus{}, fmt.Errorf("multimodal status failed: %s", formatCLIExitError(waitErr, stderr.String()))
@@ -534,7 +534,7 @@ func (m *Manager) runSyncAction(ctx context.Context, req ManagerActionRequest) e
 	if err := process.Start(cmd); err != nil {
 		return &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
 	}
-	waitErr := cmd.Wait()
+	waitErr := process.Wait(cmd)
 	process.Release(cmd)
 
 	var resp struct {
@@ -594,7 +594,7 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 	if m.closed {
 		m.mu.Unlock()
 		_ = process.Signal(cmd, syscall.SIGTERM)
-		_ = cmd.Wait()
+		_ = process.Wait(cmd)
 		process.Release(cmd)
 		return &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
 	}
@@ -632,7 +632,7 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 			ackCh <- firstEvent{eof: true}
 		}
 		_, _ = io.Copy(io.Discard, stdoutPipe)
-		waitErr := cmd.Wait()
+		waitErr := process.Wait(cmd)
 		process.Release(cmd)
 		m.mu.Lock()
 		delete(m.activeChildren, cmd)

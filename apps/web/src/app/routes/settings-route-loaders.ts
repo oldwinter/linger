@@ -21,6 +21,7 @@ export type SettingsRouteKey =
   | "voice"
   | "services"
   | "system"
+  | "resources"
   | "privacy-router"
   | "enterprise"
   | "modules"
@@ -137,6 +138,12 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/system-monitor/system-monitor-page")
         ).SystemMonitorPage,
+      };
+    case "resources":
+      return {
+        Component: (
+          await import("@/features/resource-manager/resources-settings-route")
+        ).ResourcesSettingsPage,
       };
     case "privacy-router":
       return {

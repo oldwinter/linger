@@ -28,6 +28,7 @@ const (
 	piResidentCompactResponseEnv     = "PI_RESIDENT_COMPACT_RESPONSE"
 	piResidentMessageCountEnv        = "PI_RESIDENT_MESSAGE_COUNT"
 	piResidentStateModelEnv          = "PI_RESIDENT_STATE_MODEL"
+	piResidentStateModelFileEnv      = "PI_RESIDENT_STATE_MODEL_FILE"
 	piResidentStreamingFileEnv       = "PI_RESIDENT_STREAMING_FILE"
 )
 
@@ -107,6 +108,16 @@ func piResidentFake(args []string) int {
 		}
 		if json.Unmarshal(line, &command) != nil {
 			return 22
+		}
+		if path := os.Getenv(piFakeLogEnv); path != "" {
+			if log, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+				entry := command.Type
+				if command.Level != "" {
+					entry += ":" + command.Level
+				}
+				_, _ = log.WriteString(entry + "\n")
+				_ = log.Close()
+			}
 		}
 		if code := f.handle(command.ID, command.Type, command.Message, command.Level, command.CustomInstructions); code >= 0 {
 			return code
@@ -284,7 +295,16 @@ func (f *piResidentFakeState) handle(id, kind, message, level, customInstruction
 		if _, err := os.Stat(f.sessionPath()); err == nil {
 			state["sessionFile"] = f.sessionPath()
 		}
-		if os.Getenv(piResidentThinkingEnv) != "" {
+		if modelFile := os.Getenv(piResidentStateModelFileEnv); modelFile != "" {
+			if rawOverride, err := os.ReadFile(modelFile); err == nil {
+				trimmed := strings.TrimSpace(string(rawOverride))
+				if provider, modelID, ok := strings.Cut(trimmed, "/"); ok {
+					state["model"] = map[string]any{"provider": provider, "id": modelID}
+				} else {
+					state["model"] = map[string]any{"provider": "localmodels", "id": trimmed}
+				}
+			}
+		} else if os.Getenv(piResidentThinkingEnv) != "" {
 			state["thinkingLevel"] = "off"
 			state["model"] = map[string]any{
 				"provider":         "localmodels-byok",

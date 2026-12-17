@@ -237,10 +237,11 @@ type Library struct {
 	activity map[string]*modelActivity
 	// piInstances keeps a stable identity for each continuous model load.
 	piInstances map[string]*PiModelInstance
-	// unloading tracks model IDs currently being unloaded by the idle sweeper
-	// so EnsureLoaded and IsLoadedHealthy never take the cached-loaded fast path
-	// against a model server that is shutting down.
-	unloading map[string]struct{}
+	// unloading tracks per-model reference-counted unload reservations so
+	// concurrent unloads, load --unload, resets, and lease acquisition share
+	// one atomic barrier under mu.
+	unloading    map[string]int
+	unloadWaitCh chan struct{}
 	// pendingEngineUpgrades queues owner-requested in-place engine upgrades
 	// deferred until the last active inference lease for that model releases.
 	pendingEngineUpgrades map[string]pendingEngineUpgrade
@@ -369,7 +370,7 @@ func New(options Options) *Library {
 		causes:            make(map[string]*wire.LocalModelError),
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
 		changed: make(chan struct{}), leaseChanged: make(chan struct{}), idlePreempt: make(map[string][]*idleWarmupHandle), jobEnded: make(map[string]uint64), ensures: make(map[string]*ensureLoad),
-		activity: make(map[string]*modelActivity), unloading: make(map[string]struct{}),
+		activity: make(map[string]*modelActivity), unloading: make(map[string]int),
 		piInstances:           make(map[string]*PiModelInstance),
 		pendingEngineUpgrades: make(map[string]pendingEngineUpgrade),
 		engineUpgrades:        make(map[string]*engineUpgradeOverlay),
@@ -484,6 +485,7 @@ func (l *Library) Close() {
 	l.stop()
 	l.mu.Lock()
 	l.closed = true
+	l.notifyLifecycleWaitersLocked()
 	if l.progressTimer != nil {
 		l.progressTimer.Stop()
 		l.progressTimer = nil
@@ -1758,8 +1760,19 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 		case <-l.ctx.Done():
 			return
 		}
-		l.cancelProbe(modelID)
 		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			<-ensure.turn
+			return
+		}
+		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, false)
+		if reserveErr != nil {
+			l.mu.Unlock()
+			<-ensure.turn
+			slog.Info("local_models.unload_all_skipped_busy", "model", modelID)
+			continue
+		}
 		targetRow := wire.LocalModel{ID: modelID}
 		if l.current != nil {
 			if row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID }); row != nil {
@@ -1767,14 +1780,12 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 			}
 		}
 		l.cancelPrefixWarmupLocked(modelID)
-		l.unloading[modelID] = struct{}{}
 		l.mu.Unlock()
+		l.cancelProbe(modelID)
 
 		backend := l.idleUnloadBackendFor(targetRow)
 		if backend == nil && !hasLegacyTool {
-			l.mu.Lock()
-			delete(l.unloading, modelID)
-			l.mu.Unlock()
+			releaseUnload()
 			<-ensure.turn
 			continue
 		}
@@ -1790,19 +1801,16 @@ func (l *Library) UnloadAllLoaded(ctx context.Context) {
 		}
 		cancel()
 
-		l.mu.Lock()
-		delete(l.unloading, modelID)
-		l.mu.Unlock()
-		<-ensure.turn
-
 		if err == nil && exitCode == 0 {
+			l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
 			unloadedIDs[modelID] = struct{}{}
 		} else {
 			slog.Warn("local_models.unload_failed", "model", modelID, "exit_code", exitCode, "error", err)
 		}
+		releaseUnload()
+		<-ensure.turn
 	}
 	if len(unloadedIDs) > 0 {
-		l.finalizeUnloadedModels(unloadedIDs)
 		l.scheduleBackgroundRefresh()
 	}
 }
@@ -2257,7 +2265,7 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 	}
 	if action.Name == ActionUnload {
 		if backend, engine := l.backendForModelUnload(action.Model); backend != nil {
-			return l.runBackendUnloadAction(ctx, action.Model, backend, engine, deadline)
+			return l.runBackendUnloadAction(ctx, action, backend, engine, deadline)
 		}
 	}
 	tool := l.currentTool()
@@ -2310,10 +2318,6 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 		}
 		return l.runAction(ctx, action, deadline)
 	case ActionUnload, ActionRemove:
-		l.mu.Lock()
-		delete(l.pendingEngineUpgrades, action.Model)
-		delete(l.engineUpgradeNotices, action.Model)
-		l.mu.Unlock()
 		return l.runAction(ctx, action, deadline)
 	}
 	return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "unknown local model action"}, true
@@ -2363,22 +2367,27 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 		defer l.wg.Done()
 		cancelledProbe := false
 		marksUnloading := action.Name == ActionUnload || action.Name == ActionRemove
-		clearUnloading := func() {
-			if !marksUnloading {
+		releaseUnload := func() {}
+		if marksUnloading {
+			force := action.Force || action.ForceTerminate || action.Name == ActionRemove
+			l.mu.Lock()
+			var reserveErr error
+			releaseUnload, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, force)
+			if reserveErr != nil {
+				l.mu.Unlock()
+				answer.give(&wire.LocalModelActionRefusal{
+					Code:   CodeModelBusy,
+					Detail: "model has active inference requests or an unload in progress",
+				})
 				return
 			}
-			l.mu.Lock()
-			delete(l.unloading, action.Model)
-			l.mu.Unlock()
-		}
-		if marksUnloading {
-			cancelledProbe = l.cancelProbe(action.Model)
-			l.mu.Lock()
+			delete(l.pendingEngineUpgrades, action.Model)
+			delete(l.engineUpgradeNotices, action.Model)
 			l.cancelPrefixWarmupLocked(action.Model)
 			l.evictThinkingControlsForModelLocked(action.Model)
-			l.unloading[action.Model] = struct{}{}
 			l.mu.Unlock()
-			defer clearUnloading()
+			defer releaseUnload()
+			cancelledProbe = l.cancelProbe(action.Model)
 		}
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		defer cancel()
@@ -2396,14 +2405,14 @@ func (l *Library) runAction(ctx context.Context, action Action, deadline time.Ti
 			if marksUnloading {
 				l.persistStandbyResumeIfIdle(snap)
 			}
-			clearUnloading()
+			releaseUnload()
 			answer.give(nil)
 			if action.Name != ActionCancel {
 				l.runtimeChanged()
 			}
 			return
 		}
-		clearUnloading()
+		releaseUnload()
 		answer.give(refusal)
 		if answer.missed() || cancelledProbe {
 			// Nobody heard the refusal, or an active concurrency probe was
@@ -2508,11 +2517,12 @@ func (l *Library) backendForModelUnload(modelID string) (IdleUnloadableBackend, 
 
 func (l *Library) runBackendUnloadAction(
 	ctx context.Context,
-	modelID string,
+	action Action,
 	backend IdleUnloadableBackend,
 	engine string,
 	deadline time.Time,
 ) (*wire.LocalModelActionRefusal, bool) {
+	modelID := action.Model
 	if !l.track(1) {
 		refusal := closedRefusal
 		return &refusal, true
@@ -2520,17 +2530,22 @@ func (l *Library) runBackendUnloadAction(
 	answer := newPendingAnswer()
 	go func() {
 		defer l.wg.Done()
-		cancelledProbe := l.cancelProbe(modelID)
-		clearUnloading := func() {
-			l.mu.Lock()
-			delete(l.unloading, modelID)
-			l.mu.Unlock()
-		}
 		l.mu.Lock()
+		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, action.Force || action.ForceTerminate)
+		if reserveErr != nil {
+			l.mu.Unlock()
+			answer.give(&wire.LocalModelActionRefusal{
+				Code:   CodeModelBusy,
+				Detail: "model has active inference requests or an unload in progress",
+			})
+			return
+		}
+		delete(l.pendingEngineUpgrades, modelID)
+		delete(l.engineUpgradeNotices, modelID)
 		l.cancelPrefixWarmupLocked(modelID)
-		l.unloading[modelID] = struct{}{}
 		l.mu.Unlock()
-		defer clearUnloading()
+		defer releaseUnload()
+		cancelledProbe := l.cancelProbe(modelID)
 
 		runCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 		err := backend.UnloadModel(runCtx, modelID)
@@ -2549,12 +2564,12 @@ func (l *Library) runBackendUnloadAction(
 			l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
 			snap := l.Refresh(l.ctx)
 			l.persistStandbyResumeIfIdle(snap)
-			clearUnloading()
+			releaseUnload()
 			answer.give(nil)
 			l.runtimeChanged()
 			return
 		}
-		clearUnloading()
+		releaseUnload()
 		answer.give(refusal)
 		if answer.missed() || cancelledProbe {
 			l.Refresh(l.ctx)
@@ -2705,8 +2720,63 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 			answer.give(fenced)
 			return
 		}
+		var releaseUnloadFirst func()
+		unloadFirstTransferred := false
+		defer func() {
+			if !unloadFirstTransferred && releaseUnloadFirst != nil {
+				releaseUnloadFirst()
+			}
+		}()
+		// Per contracts/runner-gateway/envelope.schema.json, load.force ONLY
+		// overrides memory safety limits; it MUST NEVER bypass active
+		// inference use leases when unloading UnloadFirst targets or resetting
+		// a HEALTH_CHECK_FAILED model before reload.
+		const forceBypassLeases = false
+		if len(action.UnloadFirst) > 0 {
+			l.mu.Lock()
+			release, reserveErr := l.tryReserveUnloadLocked(action.UnloadFirst, forceBypassLeases)
+			if reserveErr != nil {
+				l.mu.Unlock()
+				answer.give(&wire.LocalModelActionRefusal{
+					Code:   CodeModelBusy,
+					Detail: "model has active inference requests or an unload in progress",
+				})
+				return
+			}
+			for _, unloadID := range action.UnloadFirst {
+				l.cancelPrefixWarmupLocked(unloadID)
+			}
+			l.mu.Unlock()
+			releaseUnloadFirst = release
+			for _, unloadID := range action.UnloadFirst {
+				l.cancelProbe(unloadID)
+			}
+		}
 		refreshOnRefusal := false
-		if l.needsUnloadBeforeLoad(launchCtx, action.Model) {
+		l.mu.Lock()
+		needsReset := l.needsUnloadBeforeLoadLocked(action.Model)
+		var releaseReset func()
+		if needsReset {
+			if !slices.Contains(action.UnloadFirst, action.Model) {
+				var reserveErr error
+				releaseReset, reserveErr = l.tryReserveUnloadLocked([]string{action.Model}, forceBypassLeases)
+				if reserveErr != nil {
+					l.mu.Unlock()
+					answer.give(&wire.LocalModelActionRefusal{
+						Code:   CodeModelBusy,
+						Detail: "model has active inference requests or an unload in progress",
+					})
+					return
+				}
+			}
+			l.cancelPrefixWarmupLocked(action.Model)
+		}
+		l.mu.Unlock()
+		if needsReset {
+			if releaseReset != nil {
+				defer releaseReset()
+			}
+			l.cancelProbe(action.Model)
 			unloadCtx, cancel := context.WithTimeout(launchCtx, l.actionTimeout)
 			stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: action.Model})
 			cancel()
@@ -2724,9 +2794,14 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 				}
 				return
 			}
+			l.finalizeUnloadedModels(map[string]struct{}{action.Model: {}})
+			if releaseReset != nil {
+				releaseReset()
+			}
 			refreshOnRefusal = true
 		}
-		l.launchJob(launchCtx, action, answer, refreshOnRefusal, gen)
+		unloadFirstTransferred = true
+		l.launchJob(launchCtx, action, answer, refreshOnRefusal, gen, releaseUnloadFirst)
 	}()
 	return answer.await(ctx, deadline)
 }
@@ -2741,7 +2816,7 @@ func (l *Library) startJob(ctx context.Context, action Action, deadline time.Tim
 	go func() {
 		defer l.wg.Done()
 		defer l.leavePreLaunch()
-		l.launchJob(launchCtx, action, answer, false, gen)
+		l.launchJob(launchCtx, action, answer, false, gen, nil)
 	}()
 	return answer.await(ctx, deadline)
 }
@@ -2750,7 +2825,13 @@ func (l *Library) startJob(ctx context.Context, action Action, deadline time.Tim
 // the first refusal or acceptance to answer. When refreshOnRefusal is true (a
 // reset-unload already changed state on disk), any refusal refreshes the
 // snapshot and signals runtimeChanged so the idle state is published.
-func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pendingAnswer, refreshOnRefusal bool, gen uint64) {
+func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pendingAnswer, refreshOnRefusal bool, gen uint64, releaseUnloadFirst func()) {
+	unloadFirstTransferred := false
+	defer func() {
+		if !unloadFirstTransferred && releaseUnloadFirst != nil {
+			releaseUnloadFirst()
+		}
+	}()
 	if fenced := l.checkLaunchAllowed(gen); fenced != nil {
 		answer.give(fenced)
 		return
@@ -2831,8 +2912,12 @@ func (l *Library) launchJob(launchCtx context.Context, action Action, answer *pe
 		defer l.wg.Done()
 		ended <- l.tail(action, output.Name(), exited, events)
 	}()
+	unloadFirstTransferred = true
 	go func() {
 		defer l.wg.Done()
+		if releaseUnloadFirst != nil {
+			defer releaseUnloadFirst()
+		}
 		l.superviseJob(action, events, ended, answer, refreshOnRefusal)
 	}()
 }
@@ -3622,7 +3707,10 @@ type ensureLoad struct {
 // stops waiting leaves the load running, so the next Run finds the model
 // loaded; concurrent callers for one model share one load.
 func (l *Library) EnsureLoaded(ctx context.Context, piModel string) error {
-	if piModel == "" || !l.hasAnySource() {
+	if piModel == "" {
+		return l.WaitPendingUnloads(ctx)
+	}
+	if !l.hasAnySource() {
 		return nil
 	}
 	tool := l.currentTool()
@@ -4057,115 +4145,8 @@ func loadCodeOf(err error) string {
 	return ""
 }
 
-// AcquireUse holds an active use lease for the local library model whose
-// pi_model is piModel, preventing idle auto-unload while a Run or model_invoke
-// uses it. An empty piModel leases every loaded library model, because a Pi
-// call that names no model answers with whichever one is loaded. The returned
-// release function is idempotent and updates lastUsedAt when the final active
-// lease for a model is released.
-func (l *Library) AcquireUse(piModel string) func() {
-	l.mu.Lock()
-	var ids []string
-	if piModel == "" {
-		if l.current != nil {
-			for _, model := range l.current.Models {
-				if model.State == "loaded" {
-					ids = append(ids, model.ID)
-				}
-			}
-		}
-	} else if row := l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, piModel) }); row != nil {
-		ids = []string{row.ID}
-	} else if l.current == nil {
-		if tool := l.currentTool(); tool != nil && tool.StateDirectory != "" {
-			// Release mu around disk I/O; on-disk lookup is fast, and we re-lock
-			// below.
-			stateDir := tool.StateDirectory
-			l.mu.Unlock()
-			if _, rec, found := findDiskModelByPiModel(stateDir, piModel); found {
-				ids = []string{rec.ID}
-			}
-			l.mu.Lock()
-		}
-	}
-	var preemptCancels []context.CancelFunc
-	for _, id := range ids {
-		act := l.activity[id]
-		if act == nil {
-			act = &modelActivity{}
-			l.activity[id] = act
-		}
-		act.activeLeases++
-		// Preempt any in-flight oMLX background prefill so a live user Run or
-		// model_invoke never queues behind speculative warmup on a 24 GB Mac.
-		if active, ok := l.prefixWarmups[id]; ok && active.fp.WarmupMode == PrefixWarmupModeOMLXPrefill {
-			active.cancel()
-			delete(l.prefixWarmups, id)
-		}
-		preemptCancels = append(preemptCancels, l.takeIdlePreemptLocked(id)...)
-	}
-	l.mu.Unlock()
-	for _, cancel := range preemptCancels {
-		cancel()
-	}
-	if len(ids) == 0 {
-		return func() {}
-	}
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			var deferred []deferredEngineUpgradeLaunch
-			l.mu.Lock()
-			for _, id := range ids {
-				current := l.activity[id]
-				if current == nil {
-					continue
-				}
-				if current.activeLeases > 0 {
-					current.activeLeases--
-				}
-				if current.activeLeases == 0 {
-					current.lastUsedAt = l.now()
-					l.broadcastLeaseIdleLocked()
-					if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
-						delete(l.pendingEngineUpgrades, id)
-						if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
-							deferred = append(deferred, *launch)
-						}
-					}
-				}
-			}
-			l.mu.Unlock()
-			for _, item := range deferred {
-				if item.overlayID != 0 {
-					l.publishEngineUpgradeSnapshot(true)
-				}
-				l.launchDeferredEngineUpgrade(item.action, item.overlayID)
-			}
-		})
-	}
-}
-
-// IsStandbyModel reports whether piModel names a catalog-eligible local
-// library model that is not currently loaded (for example idle on standby,
-// loading, or retryably failed). Models outside the catalog return false.
-func (l *Library) IsStandbyModel(piModel string) bool {
-	if piModel == "" {
-		return false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.current == nil || !l.current.Available {
-		return false
-	}
-	row := l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, piModel) })
-	return row != nil && InPiCatalog(*row) && (row.State != "loaded" || l.isUnloadingLocked(row.ID))
-}
-
 func (l *Library) isUnloadingLocked(id string) bool {
-	_, ok := l.unloading[id]
-	return ok
+	return l.unloading[id] > 0
 }
 
 // WillLoad reports whether EnsureLoaded will load or wait on a load for
@@ -4206,8 +4187,11 @@ func (l *Library) WillLoad(piModel string) bool {
 // be read, true when the library model is loaded and healthy, and false when
 // the library model is unloaded or unhealthy. Never starts a load.
 func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
+	if piModel == "" {
+		return !l.HasPendingUnload()
+	}
 	tool := l.currentTool()
-	if piModel == "" || ((tool == nil || !tool.installed()) && len(l.backends) == 0) {
+	if (tool == nil || !tool.installed()) && len(l.backends) == 0 {
 		return true
 	}
 	l.mu.Lock()
@@ -4675,14 +4659,14 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		return
 	}
 	targetRow := *row
-	l.cancelPrefixWarmupLocked(id)
-	l.unloading[id] = struct{}{}
-	l.mu.Unlock()
-	defer func() {
-		l.mu.Lock()
-		delete(l.unloading, id)
+	releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{id}, false)
+	if reserveErr != nil {
 		l.mu.Unlock()
-	}()
+		return
+	}
+	l.cancelPrefixWarmupLocked(id)
+	l.mu.Unlock()
+	defer releaseUnload()
 
 	unloadCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
 	if backend := l.idleUnloadBackendFor(targetRow); backend != nil {

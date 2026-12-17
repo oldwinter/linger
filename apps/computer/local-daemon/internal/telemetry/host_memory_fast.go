@@ -5,11 +5,16 @@ import "sync"
 // HostMemorySnapshot is a lightweight, zero-fork point-in-time snapshot of
 // host memory pressure, swap usage, and RAM capacity/availability.
 type HostMemorySnapshot struct {
-	Pressure          string // "normal", "warning", "critical", or "" when unknown
+	// Pressure carries an authoritative native OS kernel pressure signal
+	// ("normal", "warning", "critical") when NativePressure is true, or "" when
+	// the platform does not expose a native kernel pressure level (so policy
+	// evaluators derive pressure strictly from configured RAM/swap thresholds).
+	Pressure          string
 	SwapUsedBytes     int64
 	RAMTotalBytes     int64
 	RAMAvailableBytes int64
 	HasPressure       bool
+	NativePressure    bool
 	HasSwap           bool
 	HasRAMTotal       bool
 	HasRAMAvailable   bool

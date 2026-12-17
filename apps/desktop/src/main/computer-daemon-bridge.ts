@@ -30,6 +30,9 @@ export interface DaemonChild {
   // over the desktop control socket in socket mode).
   stop(): void;
   kill(): void;
+  // OS process ID of the spawned child when available (used as launch proof
+  // on explicit restarts).
+  readonly pid?: number;
   // Transport mode; omitted defaults to "stdio" for existing test doubles.
   readonly mode?: "stdio" | "socket";
   // Detaches from a socket-managed daemon without terminating it (used on
@@ -453,6 +456,21 @@ export function isSafeExecutablePath(
       : path.isAbsolute(cleaned);
   if (!isAbs) return false;
   return !cleaned.split(/[\\/]/).includes("..");
+}
+
+export type DaemonRestartResult = { readonly launchedPid?: number } | void;
+
+export function positiveChildPid(pid: number | undefined): number | undefined {
+  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0
+    ? pid
+    : undefined;
+}
+
+export function childPidProp(pid: number | undefined): {
+  readonly pid?: number;
+} {
+  const safe = positiveChildPid(pid);
+  return safe !== undefined ? { pid: safe } : {};
 }
 
 export function isSafeKillableChildPid(pid: number | undefined): pid is number {

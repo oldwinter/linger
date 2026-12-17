@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	piSessionFixtureRecordEnv = "PI_MODEL_SESSION_FAKE_RECORD"
-	piSessionFixtureModeEnv   = "PI_MODEL_SESSION_FAKE_MODE"
-	piSessionFixtureWindowEnv = "PI_MODEL_SESSION_FAKE_WINDOW"
+	piSessionFixtureRecordEnv         = "PI_MODEL_SESSION_FAKE_RECORD"
+	piSessionFixtureModeEnv           = "PI_MODEL_SESSION_FAKE_MODE"
+	piSessionFixtureWindowEnv         = "PI_MODEL_SESSION_FAKE_WINDOW"
+	piSessionFixtureStateModelEnv     = "PI_MODEL_SESSION_FAKE_STATE_MODEL"
+	piSessionFixtureStateModelFileEnv = "PI_MODEL_SESSION_FAKE_STATE_MODEL_FILE"
 )
 
 func piModelSessionFixture(args []string) int {
@@ -61,6 +63,15 @@ func piModelSessionFixture(args []string) int {
 	if !hasSlash {
 		providerName = "localmodels-byok"
 		modelID = model
+	}
+	if override, hasOverride := os.LookupEnv(piSessionFixtureStateModelEnv); hasOverride {
+		if p, id, ok := strings.Cut(strings.TrimSpace(override), "/"); ok {
+			providerName = p
+			modelID = id
+		} else {
+			providerName = "localmodels"
+			modelID = strings.TrimSpace(override)
+		}
 	}
 	contextWindow := 65536
 	if raw := strings.TrimSpace(os.Getenv(piSessionFixtureWindowEnv)); raw != "" {
@@ -111,8 +122,32 @@ func piModelSessionFixture(args []string) int {
 		if json.Unmarshal(scanner.Bytes(), &cmd) != nil {
 			continue
 		}
+		if path := os.Getenv(piFakeLogEnv); path != "" {
+			if log, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
+				entry := cmd.Type
+				if cmd.Level != "" {
+					entry += ":" + cmd.Level
+				}
+				_, _ = log.WriteString(entry + "\n")
+				_ = log.Close()
+			}
+		}
 		switch cmd.Type {
 		case "get_state":
+			curProvider := providerName
+			curModelID := modelID
+			if modelFile := os.Getenv(piSessionFixtureStateModelFileEnv); modelFile != "" {
+				if rawOverride, err := os.ReadFile(modelFile); err == nil {
+					trimmed := strings.TrimSpace(string(rawOverride))
+					if p, id, ok := strings.Cut(trimmed, "/"); ok {
+						curProvider = p
+						curModelID = id
+					} else {
+						curProvider = "localmodels"
+						curModelID = trimmed
+					}
+				}
+			}
 			emit(map[string]any{
 				"type":    "response",
 				"id":      cmd.ID,
@@ -123,8 +158,8 @@ func piModelSessionFixture(args []string) int {
 					"isStreaming":   false,
 					"thinkingLevel": thinking,
 					"model": map[string]any{
-						"provider":      providerName,
-						"id":            modelID,
+						"provider":      curProvider,
+						"id":            curModelID,
 						"reasoning":     true,
 						"contextWindow": contextWindow,
 						"maxTokens":     4096,
@@ -345,7 +380,7 @@ func TestPiModelSessionsReuseRotateAbortAndLimits(t *testing.T) {
 
 	for _, reason := range []string{"error", "length"} {
 		t.Run("sanitized_stop_"+reason, func(t *testing.T) {
-			logs := &strings.Builder{}
+			logs := &codexTestLog{}
 			sessions := &PiModelSessions{}
 			defer sessions.Close()
 			rt := PiModelRuntime{

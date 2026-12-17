@@ -91,6 +91,7 @@ func claudeShapeEnv(env []string) []string {
 }
 
 func (p *claudeProcess) residency() *residency { return &p.res }
+func (p *claudeProcess) residentPID() int      { return p.pid }
 
 func (p *claudeProcess) residentAttrs() []any {
 	p.mu.Lock()

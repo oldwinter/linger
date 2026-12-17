@@ -51,15 +51,8 @@ func sampleHostMemoryFastPlatform() HostMemorySnapshot {
 			snap.HasSwap = true
 		}
 	}
-	availPct := float64(avail) / float64(info.MemTotal) * 100
-	switch {
-	case availPct < 8:
-		snap.Pressure = "critical"
-	case availPct < 15:
-		snap.Pressure = "warning"
-	default:
-		snap.Pressure = "normal"
-	}
-	snap.HasPressure = true
+	// Linux /proc/meminfo provides raw RAM and swap counters without a native
+	// kernel pressure level. Do not synthesize a hardcoded ratio pressure here:
+	// policy evaluators compute pressure from user-configured RAM/swap thresholds.
 	return snap
 }

@@ -1,0 +1,1218 @@
+package localmodels
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"math"
+	"strings"
+	"sync"
+	"time"
+
+	lmredact "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+)
+
+// ManagedPiDefaultModel returns the configured default provider/model pair from
+// the managed Pi profile's settings.json, or "" when unset.
+func ManagedPiDefaultModel(stateDir string) string {
+	if strings.TrimSpace(stateDir) == "" {
+		return ""
+	}
+	settings := readManagedPiSettings(ManagedPiDir(stateDir))
+	providerID := strings.TrimSpace(settings.DefaultProvider)
+	modelID := strings.TrimSpace(settings.DefaultModel)
+	if providerID == "" || modelID == "" {
+		return ""
+	}
+	return providerID + "/" + modelID
+}
+
+// IdleModelUnloadFailure records why one target model could not be unloaded.
+type IdleModelUnloadFailure struct {
+	ModelID string
+	Code    string
+	Reason  string
+}
+
+// IdleModelUnloadReport summarizes a safe lock-checked idle model unload pass.
+type IdleModelUnloadReport struct {
+	Requested      int
+	Confirmed      int
+	SkippedBusy    int
+	Failed         int
+	ReclaimedBytes int64
+	Failures       []IdleModelUnloadFailure
+}
+
+func (l *Library) rowByIDLocked(modelID string) *wire.LocalModel {
+	return l.rowLocked(func(item wire.LocalModel) bool { return item.ID == modelID })
+}
+
+func (l *Library) rowByPiModelLocked(piModel string) *wire.LocalModel {
+	return l.rowLocked(func(item wire.LocalModel) bool {
+		return sameLocalPiModel(item.PiModel, piModel)
+	})
+}
+
+// ErrModelInUse reports that a local model cannot be unloaded or reset because
+// it has active inference use leases or another unload reservation is already
+// in progress for the same model.
+var ErrModelInUse = errors.New("model has active inference requests or an unload in progress")
+
+func (l *Library) markUnloadingLocked(id string) {
+	if l.unloading == nil {
+		l.unloading = make(map[string]int)
+	}
+	l.unloading[id]++
+}
+
+func (l *Library) notifyLifecycleWaitersLocked() {
+	if l.unloadWaitCh != nil {
+		close(l.unloadWaitCh)
+		l.unloadWaitCh = nil
+	}
+}
+
+func (l *Library) hasPendingLifecycleTransitionLocked() bool {
+	if len(l.unloading) > 0 {
+		return true
+	}
+	for _, overlay := range l.engineUpgrades {
+		if overlay != nil && overlay.restarting {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *Library) clearUnloadingLocked(id string) {
+	if l.unloading == nil {
+		return
+	}
+	if count := l.unloading[id]; count > 1 {
+		l.unloading[id] = count - 1
+		return
+	}
+	delete(l.unloading, id)
+	l.notifyLifecycleWaitersLocked()
+}
+
+// tryReserveUnloadLocked atomically verifies active use leases and single-flight
+// unload exclusivity under l.mu for all modelIDs together. When force is false,
+// any active lease rejects the reservation with ErrModelInUse. Any already
+// in-flight unload reservation for the same model is also rejected so two
+// concurrent unloads never collide or prematurely clear each other's barrier.
+func (l *Library) tryReserveUnloadLocked(modelIDs []string, force bool) (func(), error) {
+	unique := make([]string, 0, len(modelIDs))
+	seen := make(map[string]struct{}, len(modelIDs))
+	for _, raw := range modelIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return func() {}, nil
+	}
+	for _, id := range unique {
+		if !force && l.hasActiveLeasesLocked(id) {
+			return nil, ErrModelInUse
+		}
+		if l.unloading[id] > 0 {
+			return nil, ErrModelInUse
+		}
+	}
+	if l.unloading == nil {
+		l.unloading = make(map[string]int, len(unique))
+	}
+	for _, id := range unique {
+		l.unloading[id]++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			for _, id := range unique {
+				l.clearUnloadingLocked(id)
+			}
+			l.mu.Unlock()
+		})
+	}, nil
+}
+
+// HasPendingUnload reports whether any local model is currently reserved for
+// unloading or engine restart so callers never race into a shutting-down or
+// restarting model server.
+func (l *Library) HasPendingUnload() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.hasPendingLifecycleTransitionLocked()
+}
+
+// WaitPendingUnloads blocks until all currently reserved model unloads and
+// engine restarts have finished updating state and syncing pi-profile, or ctx
+// is canceled.
+func (l *Library) WaitPendingUnloads(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	for {
+		l.mu.Lock()
+		if l.closed || !l.hasPendingLifecycleTransitionLocked() {
+			l.mu.Unlock()
+			return nil
+		}
+		if l.unloadWaitCh == nil {
+			l.unloadWaitCh = make(chan struct{})
+		}
+		waitCh := l.unloadWaitCh
+		l.mu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func isDefaultPiSelector(piModel string) bool {
+	trimmed := strings.TrimSpace(piModel)
+	return trimmed == "" || trimmed == "pi-default" || trimmed == "default"
+}
+
+// ResolveDefaultLocalPiModel resolves the concrete local library Pi model
+// selector for an empty or "pi-default" Pi request using the managed Pi
+// default, configured local model-source overlay, active loaded model, or
+// catalog-eligible idle local model (e.g. right after the last model unloaded).
+// Returns "" when explicitly configured for a non-local mode (BYOK/subscription)
+// or when no local model is available.
+func (l *Library) ResolveDefaultLocalPiModel() string {
+	if l == nil {
+		return ""
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return ""
+	}
+	stateDir := l.effectiveStateDir()
+	var loadedModel, fallbackLoaded, catalogModel string
+	if l.current != nil {
+		for _, m := range l.current.Models {
+			if m.PiModel == "" {
+				continue
+			}
+			if m.State == "loaded" {
+				if !l.isUnloadingLocked(m.ID) && !l.isEngineRestartingLocked(m.ID) && loadedModel == "" {
+					loadedModel = NormalizeLocalPiModel(m.PiModel)
+				} else if fallbackLoaded == "" {
+					fallbackLoaded = NormalizeLocalPiModel(m.PiModel)
+				}
+			} else if catalogModel == "" && InPiCatalog(m) {
+				catalogModel = NormalizeLocalPiModel(m.PiModel)
+			}
+		}
+	}
+	l.mu.Unlock()
+
+	if stateDir != "" {
+		piDefault := ManagedPiDefaultModel(stateDir)
+		if IsLocalRuntimeModel(piDefault) {
+			return NormalizeLocalPiModel(piDefault)
+		}
+		overlay := ReadOverlay(stateDir)
+		if overlay != nil {
+			if overlay.Mode == "local" {
+				if IsLocalRuntimeModel(overlay.RuntimeModel) {
+					return NormalizeLocalPiModel(overlay.RuntimeModel)
+				}
+			} else if overlay.Mode != "" {
+				return ""
+			}
+		}
+		if piDefault != "" {
+			return ""
+		}
+	}
+	if loadedModel != "" {
+		return loadedModel
+	}
+	if fallbackLoaded != "" {
+		return fallbackLoaded
+	}
+	return catalogModel
+}
+
+// RequiresUseLease reports whether piModel targets a known local library model
+// (or, when piModel is empty / "pi-default" / "default", whether any local
+// model is configured, loaded, catalog-eligible after unload, or undergoing an
+// unload/restart transition) so callers must hold an active use lease before
+// invoking the model.
+func (l *Library) RequiresUseLease(piModel string) bool {
+	if l == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(piModel)
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	if isDefaultPiSelector(trimmed) {
+		pending := l.hasPendingLifecycleTransitionLocked()
+		hasLoaded := false
+		hasCatalogLocal := false
+		if l.current != nil {
+			for _, model := range l.current.Models {
+				if model.State == "loaded" {
+					hasLoaded = true
+					break
+				}
+				if InPiCatalog(model) {
+					hasCatalogLocal = true
+				}
+			}
+		}
+		stateDir := l.effectiveStateDir()
+		l.mu.Unlock()
+		if stateDir != "" {
+			piDefault := ManagedPiDefaultModel(stateDir)
+			if IsLocalRuntimeModel(piDefault) {
+				return true
+			}
+			if overlay := ReadOverlay(stateDir); overlay != nil {
+				if overlay.Mode == "local" {
+					return true
+				}
+				if overlay.Mode != "" {
+					return false
+				}
+			}
+			if piDefault != "" {
+				return false
+			}
+		}
+		return pending || hasLoaded || hasCatalogLocal
+	}
+	if l.rowByPiModelLocked(trimmed) != nil {
+		l.mu.Unlock()
+		return true
+	}
+	knownSnapshot := l.current != nil && l.current.Available
+	tool := l.currentTool()
+	l.mu.Unlock()
+	if IsLocalRuntimeModel(trimmed) {
+		return true
+	}
+	if knownSnapshot {
+		return false
+	}
+	if tool != nil && tool.StateDirectory != "" {
+		if _, _, found := findDiskModelByPiModel(tool.StateDirectory, trimmed); found {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *Library) hasActiveLeasesLocked(modelID string) bool {
+	if modelID == "" {
+		return false
+	}
+	act := l.activity[modelID]
+	return act != nil && act.activeLeases > 0
+}
+
+// CanWakeModel reports whether piModel refers to a local library model that is
+// already loaded or can be loaded on demand (via the localmodels tool or a
+// pluggable LoadableBackend).
+func (l *Library) CanWakeModel(piModel string) bool {
+	if l == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(piModel)
+	if trimmed == "" || isDefaultPiSelector(trimmed) {
+		return false
+	}
+	tool := l.currentTool()
+	hasLegacyTool := tool != nil && tool.installed()
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return false
+	}
+	if row := l.rowByPiModelLocked(trimmed); row != nil {
+		if row.State == "loaded" {
+			return true
+		}
+		return InPiCatalog(*row) && (hasLegacyTool || l.loadBackendFor(*row) != nil)
+	}
+	if l.current == nil {
+		return hasLegacyTool || l.hasLoadableBackend()
+	}
+	return false
+}
+
+// AcquireUse holds an active use lease for the local library model whose
+// pi_model is piModel, preventing idle auto-unload while a Run or model_invoke
+// uses it. An empty piModel leases every loaded library model once no unload
+// or engine restart transition is active, because a Pi call that names no
+// model answers with whichever one is loaded.
+// The returned release function is idempotent and updates lastUsedAt when the
+// final active lease for a model is released.
+func (l *Library) AcquireUse(piModel string) func() {
+	_, release, _ := l.AcquireUseChecked(piModel)
+	return release
+}
+
+// AcquireUseChecked acquires an active use lease for a currently loaded,
+// non-unloading, non-restarting local model and returns the concrete pinned
+// local Pi model ID together with its idempotent release function. It never
+// grants an active lease to an idle or otherwise non-loaded model row.
+func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
+	trimmed := strings.TrimSpace(piModel)
+	l.mu.Lock()
+	var ids []string
+	leasedPiModel := ""
+	if isDefaultPiSelector(trimmed) {
+		// Never grant a partial default-model lease while any local model is
+		// reserved for unloading or engine restart; callers wait for the
+		// transition to settle and reselect under l.mu.
+		if l.hasPendingLifecycleTransitionLocked() {
+			l.mu.Unlock()
+			return "", func() {}, false
+		}
+		if l.current != nil && l.current.Available {
+			for _, model := range l.current.Models {
+				if model.State == "loaded" && !l.isUnloadingLocked(model.ID) && !l.isEngineRestartingLocked(model.ID) {
+					ids = append(ids, model.ID)
+					if leasedPiModel == "" && strings.TrimSpace(model.PiModel) != "" {
+						leasedPiModel = NormalizeLocalPiModel(model.PiModel)
+					}
+				}
+			}
+		}
+	} else if l.current != nil {
+		// When a snapshot exists, strictly require it to be Available and carry
+		// a loaded, non-unloading, non-restarting row.
+		if l.current.Available {
+			if row := l.rowByPiModelLocked(trimmed); row != nil {
+				if row.State == "loaded" && !l.isUnloadingLocked(row.ID) && !l.isEngineRestartingLocked(row.ID) {
+					ids = []string{row.ID}
+					if strings.TrimSpace(row.PiModel) != "" {
+						leasedPiModel = NormalizeLocalPiModel(row.PiModel)
+					} else {
+						leasedPiModel = NormalizeLocalPiModel(trimmed)
+					}
+				}
+			}
+		}
+	} else if l.current == nil {
+		if tool := l.currentTool(); tool != nil && tool.StateDirectory != "" {
+			// Release mu around disk I/O; on-disk lookup is fast, and we re-lock
+			// below. Only loaded disk records are eligible for an active lease.
+			stateDir := tool.StateDirectory
+			l.mu.Unlock()
+			_, rec, found := findDiskModelByPiModel(stateDir, trimmed)
+			l.mu.Lock()
+			if found && rec.State == "loaded" {
+				// Re-check against l.current in case a Refresh completed while unlocked.
+				stillLoaded := true
+				if l.current != nil {
+					if !l.current.Available {
+						stillLoaded = false
+					} else if row := l.rowByIDLocked(rec.ID); row == nil || row.State != "loaded" {
+						stillLoaded = false
+					}
+				}
+				if stillLoaded && !l.isUnloadingLocked(rec.ID) && !l.isEngineRestartingLocked(rec.ID) {
+					ids = []string{rec.ID}
+					if strings.TrimSpace(rec.PiModel) != "" {
+						leasedPiModel = NormalizeLocalPiModel(rec.PiModel)
+					} else {
+						leasedPiModel = NormalizeLocalPiModel(trimmed)
+					}
+				}
+			}
+		}
+	}
+	var preemptCancels []context.CancelFunc
+	leased := make([]string, 0, len(ids))
+	for _, id := range ids {
+		// Never grant a use lease to a model that is not loaded or is reserved
+		// for unloading/restarting under the same l.mu mutex.
+		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
+			continue
+		}
+		if l.current != nil {
+			if !l.current.Available {
+				continue
+			}
+			if row := l.rowByIDLocked(id); row == nil || row.State != "loaded" {
+				continue
+			}
+		}
+		act := l.activity[id]
+		if act == nil {
+			act = &modelActivity{}
+			l.activity[id] = act
+		}
+		act.activeLeases++
+		leased = append(leased, id)
+		// Preempt any in-flight oMLX background prefill so a live user Run or
+		// model_invoke never queues behind speculative warmup on a 24 GB Mac.
+		if active, ok := l.prefixWarmups[id]; ok && active.fp.WarmupMode == PrefixWarmupModeOMLXPrefill {
+			active.cancel()
+			delete(l.prefixWarmups, id)
+		}
+		preemptCancels = append(preemptCancels, l.takeIdlePreemptLocked(id)...)
+	}
+	l.mu.Unlock()
+	for _, cancel := range preemptCancels {
+		cancel()
+	}
+	if len(leased) == 0 {
+		return "", func() {}, false
+	}
+
+	var once sync.Once
+	return leasedPiModel, func() {
+		once.Do(func() {
+			var deferred []deferredEngineUpgradeLaunch
+			l.mu.Lock()
+			for _, id := range leased {
+				current := l.activity[id]
+				if current == nil {
+					continue
+				}
+				if current.activeLeases > 0 {
+					current.activeLeases--
+				}
+				if current.activeLeases == 0 {
+					current.lastUsedAt = l.now()
+					l.broadcastLeaseIdleLocked()
+					if pending, ok := l.pendingEngineUpgrades[id]; ok && !l.closed && l.stoppingCount == 0 {
+						delete(l.pendingEngineUpgrades, id)
+						if launch := l.prepareDeferredEngineUpgradeLocked(id, pending); launch != nil {
+							deferred = append(deferred, *launch)
+						}
+					}
+				}
+			}
+			l.mu.Unlock()
+			for _, item := range deferred {
+				if item.overlayID != 0 {
+					l.publishEngineUpgradeSnapshot(true)
+				}
+				l.launchDeferredEngineUpgrade(item.action, item.overlayID)
+			}
+		})
+	}, true
+}
+
+// IsStandbyModel reports whether piModel names a catalog-eligible local
+// library model that is not currently loaded (for example idle on standby,
+// loading, or retryably failed). Models outside the catalog return false.
+func (l *Library) IsStandbyModel(piModel string) bool {
+	if piModel == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.current == nil || !l.current.Available {
+		return false
+	}
+	row := l.rowByPiModelLocked(piModel)
+	return row != nil && InPiCatalog(*row) && (row.State != "loaded" || l.isUnloadingLocked(row.ID) || l.isEngineRestartingLocked(row.ID))
+}
+
+// IsModelLoadedReady positively verifies that the local model identified by
+// piModelOrID (matching either PiModel or internal model ID) currently exists
+// in an available library snapshot with State == "loaded" and is neither
+// reserved for unloading nor undergoing an engine restart. Missing rows,
+// unavailable snapshots, and any non-loaded state return false. When no
+// in-memory snapshot has been populated yet (cold-start disk fast path), it
+// accepts only a loaded disk record with a verified cached health URL.
+func (l *Library) IsModelLoadedReady(piModelOrID string) bool {
+	trimmed := strings.TrimSpace(piModelOrID)
+	if l == nil || trimmed == "" || isDefaultPiSelector(trimmed) {
+		return false
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	if l.current != nil {
+		if !l.current.Available {
+			l.mu.Unlock()
+			return false
+		}
+		row := l.rowByPiModelLocked(trimmed)
+		if row == nil {
+			row = l.rowByIDLocked(trimmed)
+		}
+		ready := row != nil && row.State == "loaded" && !l.isUnloadingLocked(row.ID) && !l.isEngineRestartingLocked(row.ID)
+		l.mu.Unlock()
+		return ready
+	}
+	tool := l.currentTool()
+	l.mu.Unlock()
+	if tool == nil || tool.StateDirectory == "" {
+		return false
+	}
+	_, rec, found := findDiskModelByPiModel(tool.StateDirectory, trimmed)
+	if !found {
+		_, rec, found = findDiskModelByID(tool.StateDirectory, trimmed)
+	}
+	if !found || rec.State != "loaded" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return false
+	}
+	if l.current != nil {
+		if !l.current.Available {
+			return false
+		}
+		row := l.rowByIDLocked(rec.ID)
+		return row != nil && row.State == "loaded" && !l.isUnloadingLocked(row.ID) && !l.isEngineRestartingLocked(row.ID)
+	}
+	return strings.TrimSpace(l.healthURLs[rec.ID].healthURL) != "" && !l.isUnloadingLocked(rec.ID) && !l.isEngineRestartingLocked(rec.ID)
+}
+
+func isUnloadTimeoutError(ctx context.Context, err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+// CanUnloadIdle reports whether modelID is currently loaded, unpinned, and free
+// of active use leases or in-flight lifecycle work.
+func (l *Library) CanUnloadIdle(modelID string) bool {
+	if l == nil || strings.TrimSpace(modelID) == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.current == nil {
+		return false
+	}
+	row := l.rowByIDLocked(modelID)
+	if row == nil || row.State != "loaded" {
+		return false
+	}
+	return l.idleUnloadBlockReasonLocked(modelID) == ""
+}
+
+func (l *Library) idleUnloadBlockReasonLocked(id string) string {
+	if l.isModelPinnedByBackend(id) {
+		return "model_pinned"
+	}
+	if _, running := l.jobs[id]; running {
+		return "model_busy"
+	}
+	if _, probing := l.probes[id]; probing {
+		return "model_busy"
+	}
+	if _, warming := l.prefixWarmups[id]; warming {
+		return "model_busy"
+	}
+	if l.isUnloadingLocked(id) {
+		return "model_busy"
+	}
+	if l.hasPendingOrActiveEngineUpgradeLocked(id) {
+		return "model_busy"
+	}
+	if act := l.activity[id]; act != nil && act.activeLeases > 0 {
+		return "model_busy"
+	}
+	return ""
+}
+
+// UnloadIdleModels unloads either one exact targetModelID (when non-empty) or
+// every currently loaded idle model under lock protection, strictly skipping
+// pinned models and models with active use leases (including standalone
+// model_invoke leases) or in-flight load/probe/warmup/upgrade work.
+func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) IdleModelUnloadReport {
+	var report IdleModelUnloadReport
+	if l == nil {
+		return report
+	}
+	targetModelID = strings.TrimSpace(targetModelID)
+	tool := l.currentTool()
+	hasLegacyTool := tool != nil && tool.installed()
+	if !hasLegacyTool && !l.hasIdleUnloadableBackend() {
+		if targetModelID != "" {
+			report.Requested = 1
+			report.Failed = 1
+			report.Failures = append(report.Failures, IdleModelUnloadFailure{
+				ModelID: targetModelID,
+				Code:    "backend_unavailable",
+				Reason:  "No local model unload backend available",
+			})
+		}
+		return report
+	}
+
+	l.mu.Lock()
+	if l.closed || l.current == nil {
+		l.mu.Unlock()
+		return report
+	}
+	var candidateIDs []string
+	for _, m := range l.current.Models {
+		if targetModelID != "" {
+			if m.ID == targetModelID {
+				candidateIDs = append(candidateIDs, m.ID)
+				break
+			}
+			continue
+		}
+		if m.State == "loaded" {
+			candidateIDs = append(candidateIDs, m.ID)
+		}
+	}
+	l.mu.Unlock()
+
+	if targetModelID != "" && len(candidateIDs) == 0 {
+		report.Requested = 1
+		report.Failed = 1
+		report.Failures = append(report.Failures, IdleModelUnloadFailure{
+			ModelID: targetModelID,
+			Code:    "model_not_found",
+			Reason:  "Target local model is not loaded",
+		})
+		return report
+	}
+	if len(candidateIDs) == 0 {
+		return report
+	}
+
+	unloadedIDs := make(map[string]struct{}, len(candidateIDs))
+	for _, modelID := range candidateIDs {
+		report.Requested++
+
+		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			break
+		}
+		ensure := l.ensures[modelID]
+		if ensure == nil {
+			ensure = &ensureLoad{turn: make(chan struct{}, 1)}
+			l.ensures[modelID] = ensure
+		}
+		l.mu.Unlock()
+
+		// Never block behind or tear down an incoming EnsureLoaded turn.
+		select {
+		case ensure.turn <- struct{}{}:
+		default:
+			report.SkippedBusy++
+			if targetModelID != "" {
+				report.Failed++
+				report.Failures = append(report.Failures, IdleModelUnloadFailure{
+					ModelID: modelID,
+					Code:    "model_busy",
+					Reason:  "Model is currently loading or in active use",
+				})
+			}
+			continue
+		}
+
+		l.mu.Lock()
+		if l.closed || l.current == nil {
+			l.mu.Unlock()
+			<-ensure.turn
+			break
+		}
+		row := l.rowByIDLocked(modelID)
+		if row == nil || row.State != "loaded" {
+			l.mu.Unlock()
+			<-ensure.turn
+			if targetModelID != "" {
+				report.Failed++
+				report.Failures = append(report.Failures, IdleModelUnloadFailure{
+					ModelID: modelID,
+					Code:    "model_not_loaded",
+					Reason:  "Model is not currently loaded",
+				})
+			}
+			continue
+		}
+		if blockCode := l.idleUnloadBlockReasonLocked(modelID); blockCode != "" {
+			l.mu.Unlock()
+			<-ensure.turn
+			report.SkippedBusy++
+			if targetModelID != "" {
+				report.Failed++
+				reason := "Model is currently in active use"
+				if blockCode == "model_pinned" {
+					reason = "Model is pinned and cannot be unloaded as idle"
+				}
+				report.Failures = append(report.Failures, IdleModelUnloadFailure{
+					ModelID: modelID,
+					Code:    blockCode,
+					Reason:  reason,
+				})
+			}
+			continue
+		}
+		targetRow := *row
+		releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, false)
+		if reserveErr != nil {
+			l.mu.Unlock()
+			<-ensure.turn
+			report.SkippedBusy++
+			if targetModelID != "" {
+				report.Failed++
+				report.Failures = append(report.Failures, IdleModelUnloadFailure{
+					ModelID: modelID,
+					Code:    "model_busy",
+					Reason:  "Model is currently in active use",
+				})
+			}
+			continue
+		}
+		l.mu.Unlock()
+
+		backend := l.idleUnloadBackendFor(targetRow)
+		if backend == nil && !hasLegacyTool {
+			releaseUnload()
+			<-ensure.turn
+			report.Failed++
+			report.Failures = append(report.Failures, IdleModelUnloadFailure{
+				ModelID: modelID,
+				Code:    "backend_unavailable",
+				Reason:  "No unload backend for model",
+			})
+			continue
+		}
+
+		unloadCtx, cancel := context.WithTimeout(ctx, l.actionTimeout)
+		var (
+			stdout   []byte
+			exitCode int
+			err      error
+		)
+		if backend != nil {
+			err = backend.UnloadModel(unloadCtx, modelID)
+		} else {
+			stdout, exitCode, err = l.runOnceWithTool(unloadCtx, tool, Action{Name: ActionUnload, Model: modelID})
+		}
+		cancel()
+
+		var refusal *wire.LocalModelActionRefusal
+		if backend == nil {
+			refusal = documentRefusal(stdout, exitCode, err)
+		}
+		if err == nil && exitCode == 0 && refusal == nil {
+			// Retain l.unloading[modelID] AND ensure.turn across final state
+			// writeback and pi-profile sync so a concurrent EnsureLoaded cannot
+			// reload modelID and then be overwritten by stale unloaded state.
+			l.finalizeUnloadedModels(map[string]struct{}{modelID: {}})
+			unloadedIDs[modelID] = struct{}{}
+			report.Confirmed++
+			if targetRow.MemoryBytes <= math.MaxInt64 {
+				report.ReclaimedBytes += int64(targetRow.MemoryBytes)
+			}
+		} else {
+			report.Failed++
+			code := "model_unload_failed"
+			reason := "Failed to unload local model"
+			if isUnloadTimeoutError(ctx, err) {
+				code = "model_unload_timeout"
+				reason = "Timed out waiting for local model unload"
+			} else if refusal != nil {
+				if refusal.Code != "" {
+					code = refusal.Code
+				}
+				if strings.TrimSpace(refusal.Detail) != "" {
+					reason = clip(lmredact.Text(strings.TrimSpace(refusal.Detail)), 200)
+				}
+			} else if err != nil {
+				reason = clip(lmredact.Text(err.Error()), 200)
+			}
+			report.Failures = append(report.Failures, IdleModelUnloadFailure{
+				ModelID: modelID,
+				Code:    code,
+				Reason:  reason,
+			})
+			slog.Warn("local_models.idle_unload_action_failed", "model", modelID, "code", code, "exit_code", exitCode, "error", err)
+		}
+
+		releaseUnload()
+		<-ensure.turn
+	}
+
+	if len(unloadedIDs) > 0 {
+		l.scheduleBackgroundRefresh()
+	}
+	return report
+}
+
+// SidecarIdleUnloadResult summarizes an atomic idle unload attempt against the
+// local Speech (STT) or TTS library.
+type SidecarIdleUnloadResult struct {
+	ActiveModel    string
+	Requested      int
+	Confirmed      int
+	SkippedBusy    int
+	Failed         int
+	ReclaimedBytes int64
+	FailureCode    string
+	FailureReason  string
+}
+
+func clampedUint64Bytes(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
+func (s *SpeechLibrary) activeJobCountLocked() int {
+	count := 0
+	for _, active := range s.jobs {
+		if active > 0 {
+			count += active
+		}
+	}
+	if s.activeLoad != nil && s.jobs[s.activeLoad.model] == 0 {
+		count++
+	}
+	if s.current != nil && s.current.Available {
+		for _, model := range s.current.Models {
+			if model.State != "downloading" && model.State != "loading" {
+				continue
+			}
+			if s.jobs[model.ID] == 0 {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func (s *SpeechLibrary) isBusyLocked() bool {
+	return s.activeJobCountLocked() > 0 || s.activeTranscribes > 0 || s.unloading
+}
+
+// ActiveJobCount reports the number of active speech CLI download, load, or
+// adopted jobs. Active loopback transcription requests are intentionally
+// excluded.
+func (s *SpeechLibrary) ActiveJobCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeJobCountLocked()
+}
+
+// IsBusy reports whether local speech has any active download/load job,
+// in-flight transcription request, or unload in progress.
+func (s *SpeechLibrary) IsBusy() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isBusyLocked()
+}
+
+// UnloadIdleByID atomically verifies exact model identity and idle state under
+// the speech library's locks before executing the unload so concurrent loads,
+// transcriptions, or unloads cannot race between check and act.
+func (s *SpeechLibrary) UnloadIdleByID(ctx context.Context, exactModelID string, requireExact bool, deadline time.Time) SidecarIdleUnloadResult {
+	exactModelID = strings.TrimSpace(exactModelID)
+	if requireExact && exactModelID == "" {
+		return SidecarIdleUnloadResult{
+			Requested:     1,
+			Failed:        1,
+			FailureCode:   "invalid_model_id",
+			FailureReason: "Target local speech model ID is required",
+		}
+	}
+	if s == nil {
+		if requireExact {
+			return SidecarIdleUnloadResult{
+				ActiveModel:   exactModelID,
+				Requested:     1,
+				Failed:        1,
+				FailureCode:   "model_not_found",
+				FailureReason: "Local speech runtime is unavailable",
+			}
+		}
+		return SidecarIdleUnloadResult{}
+	}
+
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+
+	s.mu.Lock()
+	if s.closed || s.current == nil || s.current.Runtime == nil || strings.TrimSpace(s.current.Runtime.ActiveModel) == "" {
+		s.mu.Unlock()
+		if requireExact {
+			return SidecarIdleUnloadResult{
+				ActiveModel:   exactModelID,
+				Requested:     1,
+				Failed:        1,
+				FailureCode:   "model_not_found",
+				FailureReason: "Target local speech model is not loaded",
+			}
+		}
+		return SidecarIdleUnloadResult{}
+	}
+	activeModel := strings.TrimSpace(s.current.Runtime.ActiveModel)
+	if requireExact && activeModel != exactModelID {
+		s.mu.Unlock()
+		return SidecarIdleUnloadResult{
+			ActiveModel:   exactModelID,
+			Requested:     1,
+			Failed:        1,
+			FailureCode:   "model_not_found",
+			FailureReason: "Target local speech model does not match active model",
+		}
+	}
+	if s.isBusyLocked() {
+		s.mu.Unlock()
+		res := SidecarIdleUnloadResult{
+			ActiveModel: activeModel,
+			Requested:   1,
+			SkippedBusy: 1,
+		}
+		if requireExact {
+			res.Failed = 1
+			res.FailureCode = "model_busy"
+			res.FailureReason = "Local speech model is currently busy"
+		}
+		return res
+	}
+	memBytes := clampedUint64Bytes(s.current.Runtime.VramUsedBytes + s.current.Runtime.RamUsedBytes)
+	s.unloading = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.unloading = false
+		s.mu.Unlock()
+	}()
+
+	refusal, answered := s.unloadWhileHoldingStartMu(ctx, deadline)
+	if !answered || refusal != nil {
+		code := "model_unload_failed"
+		reason := "Local speech unload failed or timed out"
+		if refusal != nil {
+			if refusal.Code != "" {
+				code = refusal.Code
+			}
+			if strings.TrimSpace(refusal.Detail) != "" {
+				reason = strings.TrimSpace(refusal.Detail)
+			}
+		}
+		return SidecarIdleUnloadResult{
+			ActiveModel:   activeModel,
+			Requested:     1,
+			Failed:        1,
+			FailureCode:   code,
+			FailureReason: reason,
+		}
+	}
+	return SidecarIdleUnloadResult{
+		ActiveModel:    activeModel,
+		Requested:      1,
+		Confirmed:      1,
+		ReclaimedBytes: memBytes,
+	}
+}
+
+func (s *SpeechLibrary) trackActiveTranscribe() func() {
+	s.mu.Lock()
+	s.activeTranscribes++
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		if s.activeTranscribes > 0 {
+			s.activeTranscribes--
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (t *TtsLibrary) activeJobCountLocked() int {
+	count := 0
+	for _, active := range t.jobs {
+		if active > 0 {
+			count += active
+		}
+	}
+	if t.activeLoad != nil && t.jobs[t.activeLoad.model] == 0 {
+		count++
+	}
+	if t.current != nil && t.current.Available {
+		for _, model := range t.current.Models {
+			if model.State != "downloading" && model.State != "loading" {
+				continue
+			}
+			if t.jobs[model.ID] == 0 {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func (t *TtsLibrary) isBusyLocked() bool {
+	return t.activeJobCountLocked() > 0 || t.activeSynthesizes > 0 || t.unloading
+}
+
+// ActiveJobCount reports the number of active TTS CLI download, load, or
+// adopted jobs. Active loopback synthesis requests are intentionally excluded.
+func (t *TtsLibrary) ActiveJobCount() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.activeJobCountLocked()
+}
+
+// IsBusy reports whether local TTS has any active download/load job,
+// in-flight synthesis request, or unload in progress.
+func (t *TtsLibrary) IsBusy() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.isBusyLocked()
+}
+
+// UnloadIdleByID atomically verifies exact model identity and idle state under
+// the TTS library's locks before executing the unload so concurrent loads,
+// syntheses, or unloads cannot race between check and act.
+func (t *TtsLibrary) UnloadIdleByID(ctx context.Context, exactModelID string, requireExact bool, deadline time.Time) SidecarIdleUnloadResult {
+	exactModelID = strings.TrimSpace(exactModelID)
+	if requireExact && exactModelID == "" {
+		return SidecarIdleUnloadResult{
+			Requested:     1,
+			Failed:        1,
+			FailureCode:   "invalid_model_id",
+			FailureReason: "Target local TTS model ID is required",
+		}
+	}
+	if t == nil {
+		if requireExact {
+			return SidecarIdleUnloadResult{
+				ActiveModel:   exactModelID,
+				Requested:     1,
+				Failed:        1,
+				FailureCode:   "model_not_found",
+				FailureReason: "Local TTS runtime is unavailable",
+			}
+		}
+		return SidecarIdleUnloadResult{}
+	}
+
+	t.startMu.Lock()
+	defer t.startMu.Unlock()
+
+	t.mu.Lock()
+	if t.closed || t.current == nil || t.current.Runtime == nil || strings.TrimSpace(t.current.Runtime.ActiveModel) == "" {
+		t.mu.Unlock()
+		if requireExact {
+			return SidecarIdleUnloadResult{
+				ActiveModel:   exactModelID,
+				Requested:     1,
+				Failed:        1,
+				FailureCode:   "model_not_found",
+				FailureReason: "Target local TTS model is not loaded",
+			}
+		}
+		return SidecarIdleUnloadResult{}
+	}
+	activeModel := strings.TrimSpace(t.current.Runtime.ActiveModel)
+	if requireExact && activeModel != exactModelID {
+		t.mu.Unlock()
+		return SidecarIdleUnloadResult{
+			ActiveModel:   exactModelID,
+			Requested:     1,
+			Failed:        1,
+			FailureCode:   "model_not_found",
+			FailureReason: "Target local TTS model does not match active model",
+		}
+	}
+	if t.isBusyLocked() {
+		t.mu.Unlock()
+		res := SidecarIdleUnloadResult{
+			ActiveModel: activeModel,
+			Requested:   1,
+			SkippedBusy: 1,
+		}
+		if requireExact {
+			res.Failed = 1
+			res.FailureCode = "model_busy"
+			res.FailureReason = "Local TTS model is currently busy"
+		}
+		return res
+	}
+	memBytes := clampedUint64Bytes(t.current.Runtime.VramUsedBytes + t.current.Runtime.RamUsedBytes)
+	t.unloading = true
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.unloading = false
+		t.mu.Unlock()
+	}()
+
+	refusal, answered := t.unloadWhileHoldingStartMu(ctx, deadline)
+	if !answered || refusal != nil {
+		code := "model_unload_failed"
+		reason := "Local TTS unload failed or timed out"
+		if refusal != nil {
+			if refusal.Code != "" {
+				code = refusal.Code
+			}
+			if strings.TrimSpace(refusal.Detail) != "" {
+				reason = strings.TrimSpace(refusal.Detail)
+			}
+		}
+		return SidecarIdleUnloadResult{
+			ActiveModel:   activeModel,
+			Requested:     1,
+			Failed:        1,
+			FailureCode:   code,
+			FailureReason: reason,
+		}
+	}
+	return SidecarIdleUnloadResult{
+		ActiveModel:    activeModel,
+		Requested:      1,
+		Confirmed:      1,
+		ReclaimedBytes: memBytes,
+	}
+}
+
+func (t *TtsLibrary) trackActiveSynthesize() func() {
+	t.mu.Lock()
+	t.activeSynthesizes++
+	t.mu.Unlock()
+	return func() {
+		t.mu.Lock()
+		if t.activeSynthesizes > 0 {
+			t.activeSynthesizes--
+		}
+		t.mu.Unlock()
+	}
+}

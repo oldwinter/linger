@@ -581,3 +581,69 @@ func TestClaudeUnconfirmedTrees(t *testing.T) {
 		t.Fatal("confirmed settle kept the entry")
 	}
 }
+
+func TestClaudeLaunchPublishesNonZeroPIDBeforeFirstPark(t *testing.T) {
+	claudeEnableResidency(t, 4)
+	tmpDir := t.TempDir()
+	fakeCLI := filepath.Join(tmpDir, "fake-claude")
+	if err := os.WriteFile(fakeCLI, []byte("#!/bin/sh\nsleep 30\n"), 0o700); err != nil {
+		t.Fatalf("write fake-claude: %v", err)
+	}
+	runtimeHome := filepath.Join(tmpDir, "rt-home")
+	if err := os.MkdirAll(runtimeHome, 0o700); err != nil {
+		t.Fatalf("mkdir runtimeHome: %v", err)
+	}
+
+	rt := &claudeRuntime{
+		profile: Profile{
+			Program:    fakeCLI,
+			TempBase:   tmpDir,
+			TaskID:     "op-claude-pre-park",
+			AgentID:    "agent-claude",
+			ContextKey: "ctx-claude",
+			Env: map[string]string{
+				"LINGERX_MANAGED": "1",
+				"LINGERX_OP_ID":   "op-claude-pre-park",
+			},
+			Logger: claudeQuietLogger(),
+		},
+	}
+	launch := claudeLaunch{
+		resolved:   fakeCLI,
+		root:       runtimeHome,
+		launchArgs: nil,
+		shape:      &claudeShape{},
+	}
+	proc, err := rt.launchProcess(RunSpec{Dir: tmpDir, RuntimeHome: runtimeHome}, launch, nil, []byte(`{"mcpServers":{}}`), claudeQuietLogger())
+	if err != nil {
+		t.Fatalf("launchProcess() error = %v", err)
+	}
+	t.Cleanup(func() {
+		proc.stop()
+		claudeResidents.forget(proc)
+	})
+
+	if proc.pid <= 1 {
+		t.Fatalf("expected non-zero proc.pid immediately after launch, got %d", proc.pid)
+	}
+
+	// Immediately after launchProcess (before any park), LiveResidentSnapshots
+	// MUST already expose the real non-zero PID, provider, op IDs, and home.
+	var matched *LiveResidentSnapshot
+	for _, snap := range LiveResidentSnapshots() {
+		if snap.LineageOpID == "op-claude-pre-park" {
+			copied := snap
+			matched = &copied
+			break
+		}
+	}
+	if matched == nil {
+		t.Fatalf("expected unparked Claude resident in LiveResidentSnapshots immediately after launch")
+	}
+	if matched.PID != proc.pid {
+		t.Fatalf("LiveResidentSnapshot.PID = %d, want %d (must not publish PID 0 before park)", matched.PID, proc.pid)
+	}
+	if matched.Provider != "claude" || matched.Parked || matched.ConsumerOpID != "op-claude-pre-park" || matched.RuntimeHome == "" {
+		t.Fatalf("unexpected pre-park LiveResidentSnapshot: %+v", *matched)
+	}
+}

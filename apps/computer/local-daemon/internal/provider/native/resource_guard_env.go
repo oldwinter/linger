@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
@@ -30,11 +31,37 @@ type ChildResourceGuardLimits struct {
 	GoMaxProcs        int
 }
 
+var childResourceGuardOverride atomic.Value // string ("", "off", "conservative", "balanced")
+
+// SetChildResourceGuardOverride updates the runtime default child resource
+// guard mode without mutating process environment variables. Passing an empty
+// string clears the override so environment/default resolution applies.
+func SetChildResourceGuardOverride(mode string) {
+	trimmed := strings.TrimSpace(mode)
+	if trimmed == "" {
+		childResourceGuardOverride.Store("")
+		return
+	}
+	childResourceGuardOverride.Store(normalizeChildResourceGuardMode(trimmed))
+}
+
+// ChildResourceGuardOverride returns the active runtime override mode, or empty
+// string when unset.
+func ChildResourceGuardOverride() string {
+	if v, ok := childResourceGuardOverride.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
 // ResolveChildResourceGuardMode resolves LINGERX_CHILD_RESOURCE_GUARD from env
-// first, falling back to the daemon's own process environment, defaulting to
-// "balanced".
+// first, then the runtime override configured by Resource Manager policy, then
+// the daemon's own process environment, defaulting to "balanced".
 func ResolveChildResourceGuardMode(env map[string]string) string {
 	raw := lookupEnvCaseInsensitive(env, EnvChildResourceGuard)
+	if raw == "" {
+		raw = ChildResourceGuardOverride()
+	}
 	if raw == "" {
 		raw = strings.TrimSpace(os.Getenv(EnvChildResourceGuard))
 	}

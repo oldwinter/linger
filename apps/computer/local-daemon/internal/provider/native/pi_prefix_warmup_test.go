@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -553,4 +554,173 @@ func TestWarmupPiPrefixEffortAndDiskPin(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWarmupPiPrefixRejectsModelMismatchAndBadStateWithoutPrompt(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := t.TempDir()
+	extPath := filepath.Join(temp, "pi-mcp.mjs")
+	if err := os.WriteFile(extPath, []byte("// fake extension\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	instructionsPath := filepath.Join(temp, "meta.md")
+	if err := os.WriteFile(instructionsPath, []byte("Static"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pin := StrataPinSpec{Name: "linger-meta", PrefillOnly: true, Resident: "ram"}
+
+	for _, tc := range []struct {
+		name           string
+		omlx           bool
+		mode           string
+		requestedModel string
+		effort         string
+		reportedModel  string
+		wantMismatch   bool
+		wantErrSub     string
+	}{
+		{
+			name:           "omlx_model_mismatch_without_effort",
+			omlx:           true,
+			mode:           "prefix-warmup-length",
+			requestedModel: "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+			reportedModel:  "localmodels/test-qwen",
+			wantMismatch:   true,
+		},
+		{
+			name:           "strata_model_mismatch_without_effort",
+			mode:           "prefix-warmup",
+			requestedModel: "localmodels-lib-qwen3-model-a/Qwen3-Model-A",
+			reportedModel:  "localmodels-lib-qwen3-model-b/Qwen3-Model-B",
+			wantMismatch:   true,
+		},
+		{
+			name:           "strata_empty_model_id_without_effort",
+			mode:           "prefix-warmup",
+			requestedModel: "localmodels/test-qwen",
+			reportedModel:  "localmodels/",
+			wantMismatch:   true,
+		},
+		{
+			name:           "strata_model_mismatch_with_explicit_effort",
+			mode:           "prefix-warmup-reasoning",
+			requestedModel: "localmodels-lib-qwen3-model-a/Qwen3-Model-A",
+			effort:         "xhigh",
+			reportedModel:  "localmodels-lib-qwen3-model-b/Qwen3-Model-B",
+			wantMismatch:   true,
+		},
+		{
+			name:           "strata_bad_get_state_json_without_effort",
+			mode:           "prefix-warmup-bad-state",
+			requestedModel: "localmodels/test-qwen",
+			wantErrSub:     "could not be parsed",
+		},
+		{
+			name:           "omlx_bad_get_state_json_without_effort",
+			omlx:           true,
+			mode:           "prefix-warmup-bad-state",
+			requestedModel: "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e",
+			wantErrSub:     "could not be parsed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recPath := filepath.Join(temp, tc.name+"-record.json")
+			env := map[string]string{
+				piFakeEnv:       tc.mode,
+				piFakeRecordEnv: recPath,
+			}
+			if tc.reportedModel != "" {
+				env["PI_FAKE_STATE_MODEL"] = tc.reportedModel
+			}
+			profile := Profile{
+				Program:             program,
+				ManagedMCPExtension: extPath,
+				Env:                 env,
+			}
+			var runErr error
+			if tc.omlx {
+				runErr = WarmupPiOMLXPrefix(t.Context(), profile, temp, instructionsPath, tc.requestedModel, nil, PiOMLXWarmupOptions{ContextWindow: 64 * 1024})
+			} else {
+				runErr = WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, tc.requestedModel, tc.effort, pin, nil)
+			}
+			if runErr == nil {
+				t.Fatalf("expected fail-closed error for %s, got nil", tc.name)
+			}
+			if tc.wantMismatch && !errors.Is(runErr, errPiModelMismatch) {
+				t.Fatalf("err = %v, want errPiModelMismatch", runErr)
+			}
+			if tc.wantErrSub != "" && !strings.Contains(runErr.Error(), tc.wantErrSub) {
+				t.Fatalf("err = %v, want substring %q", runErr, tc.wantErrSub)
+			}
+			if _, statErr := os.Stat(recPath); !os.IsNotExist(statErr) {
+				t.Fatalf("warm-up sent prompt despite %s failure", tc.name)
+			}
+		})
+	}
+
+	t.Run("rejects_unresolved_default_aliases_without_prompt", func(t *testing.T) {
+		for _, alias := range []string{"default", " default ", "DEFAULT", "pi-default", " pi-default ", "PI-DEFAULT"} {
+			for _, omlx := range []bool{false, true} {
+				kind := "strata"
+				if omlx {
+					kind = "omlx"
+				}
+				t.Run(kind+"_"+strings.TrimSpace(alias), func(t *testing.T) {
+					recPath := filepath.Join(temp, kind+"-alias-"+strings.ReplaceAll(strings.TrimSpace(alias), " ", "_")+"-record.json")
+					profile := Profile{
+						Program:             program,
+						ManagedMCPExtension: extPath,
+						Env: map[string]string{
+							piFakeEnv:             "prefix-warmup",
+							piFakeRecordEnv:       recPath,
+							"PI_FAKE_STATE_MODEL": "localmodels/B",
+						},
+					}
+					var runErr error
+					if omlx {
+						runErr = WarmupPiOMLXPrefix(t.Context(), profile, temp, instructionsPath, alias, nil, PiOMLXWarmupOptions{ContextWindow: 64 * 1024})
+					} else {
+						runErr = WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, alias, "", pin, nil)
+					}
+					if runErr == nil || !strings.Contains(runErr.Error(), "requires a resolved model") {
+						t.Fatalf("warm-up(%s, %q) error = %v, want resolved-model rejection", kind, alias, runErr)
+					}
+					if _, statErr := os.Stat(recPath); !os.IsNotExist(statErr) {
+						t.Fatalf("warm-up(%s, %q) sent prompt despite unresolved default alias", kind, alias)
+					}
+					if valErr := validateWarmupStateModel(piCatalogModel{Provider: "localmodels", ID: "B"}, alias); !errors.Is(valErr, errPiModelMismatch) {
+						t.Fatalf("validateWarmupStateModel(%q) error = %v, want errPiModelMismatch", alias, valErr)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("explicit_effort_rejects_model_drift_after_set_thinking_level", func(t *testing.T) {
+		stateFile := filepath.Join(temp, "drift-state-model.txt")
+		if err := os.WriteFile(stateFile, []byte("localmodels-lib-qwen3-model-a/Qwen3-Model-A"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		recPath := filepath.Join(temp, "drift-after-thinking-record.json")
+		profile := Profile{
+			Program:             program,
+			ManagedMCPExtension: extPath,
+			Env: map[string]string{
+				piFakeEnv:                  "prefix-warmup-reasoning",
+				piFakeRecordEnv:            recPath,
+				"PI_FAKE_STATE_MODEL_FILE": stateFile,
+				"PI_FAKE_DRIFT_STATE_MODEL_AFTER_SET_THINKING": "localmodels-lib-qwen3-model-b/Qwen3-Model-B",
+			},
+		}
+		err := WarmupPiPrefix(t.Context(), profile, temp, instructionsPath, "localmodels-lib-qwen3-model-a/Qwen3-Model-A", "xhigh", pin, nil)
+		if !errors.Is(err, errPiModelMismatch) {
+			t.Fatalf("err = %v, want errPiModelMismatch", err)
+		}
+		if _, statErr := os.Stat(recPath); !os.IsNotExist(statErr) {
+			t.Fatal("warm-up sent prompt despite model drift after set_thinking_level")
+		}
+	})
 }

@@ -49,9 +49,10 @@ import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
 import { TeachTaskProvider } from "@/features/teach-task/entry";
 import { isBriefingSourceRoomEligible } from "@/features/pinned-widgets/tear-off";
 
-const LazyAirgapCapsule = lazy(
-  () => import("@/features/airgap/airgap-capsule"),
-);
+import {
+  ShellMemoryPressureBanner,
+  ShellTopbarCapsules,
+} from "@/features/resource-manager/shell-topbar-capsules";
 import { TearOffHost } from "@/features/pinned-widgets/tear-off-host";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";
@@ -826,9 +827,10 @@ function RoomShellContent({
           void navigate(`/t/${encodeURIComponent(tenantId)}/evolution`);
           return;
         }
-        if (path === "/settings/network") {
+        if (path === "/settings/network" || path === "/settings/resources") {
+          const tab = path === "/settings/resources" ? "resources" : "network";
           void navigate(
-            `/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`,
+            `/t/${encodeURIComponent(tenantId)}/settings/system?tab=${tab}`,
           );
           return;
         }
@@ -1178,9 +1180,7 @@ function RoomShellContent({
                         name: spaceOwnerNameFor(identity, tenantId),
                       })}
                     </span>
-                    <Suspense fallback={null}>
-                      <LazyAirgapCapsule compact tenantId={tenantId} />
-                    </Suspense>
+                    <ShellTopbarCapsules compact tenantId={tenantId} />
                   </div>
                 )}
                 {/* Pages without their own header row put their title in this bar
@@ -1192,10 +1192,8 @@ function RoomShellContent({
                       className="flex min-w-0 flex-1"
                       ref={setFrameTitleSlot}
                     />
-                    <div className="mr-2" data-desktop-no-drag>
-                      <Suspense fallback={null}>
-                        <LazyAirgapCapsule tenantId={tenantId} />
-                      </Suspense>
+                    <div className="mr-2 hidden md:block" data-desktop-no-drag>
+                      {!roomOpen && <ShellTopbarCapsules tenantId={tenantId} />}
                     </div>
                   </div>
                 ) : null}
@@ -1205,6 +1203,7 @@ function RoomShellContent({
                   {settingsOpen ? null : <SimpleNonChatBar />}
                   <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
                   <WrappedBanner />
+                  <ShellMemoryPressureBanner tenantId={tenantId} />
                   {onConnectComputer ? (
                     <div
                       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"

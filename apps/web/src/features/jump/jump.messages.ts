@@ -39,6 +39,8 @@ export const jumpMessages = defineMessages("jump", {
   placeSettingsDetail: "Account & preferences",
   placeDataMigrationTitle: "Data & Migration",
   placeComputersTitle: "Computers",
+  placeResourcesTitle: "Resources & Processes",
+  placeResourcesDetail: "Memory health, active tasks & cleanup",
   placeModelsTitle: "Models",
   placeRecoveryTitle: "Local Mirror & Recovery",
   placeRecoveryDetail: "Readable files & Time Machine snapshots",
