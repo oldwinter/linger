@@ -56,6 +56,7 @@ export interface RunnerCardStateSnapshot {
   readonly watermark: number;
   readonly pendingCardKey: string | undefined;
   readonly activeCardRefKey: string | undefined;
+  readonly adapterCardRefKey?: string | undefined;
 }
 
 function pendingCardIdentityKey(
@@ -64,7 +65,7 @@ function pendingCardIdentityKey(
   if (!card) return undefined;
   return `${card.decisionId}\0${card.kind}\0${String(card.version)}\0${
     card.kind === "question" ? String(card.currentIndex) : ""
-  }`;
+  }\0${card.messageId ?? ""}`;
 }
 
 function activeCardRefIdentityKey(
@@ -95,10 +96,21 @@ function activeCardRefIdentityKey(
   return `${decisionId}\0${kind}\0${version}\0${step}\0${msgId}`;
 }
 
+function resolveLiveAdapterCardRefKey(
+  runner: Pick<IntentLedgerRunnerTarget, "pendingCard" | "adapter">,
+): string | undefined {
+  if (!runner.pendingCard) return undefined;
+  const liveRef = extractPersistedActiveCardRef(
+    runner.adapter?.getPendingCardStatePatch?.(runner.pendingCard),
+  );
+  return activeCardRefIdentityKey(liveRef);
+}
+
 /**
- * Samples `(roomId, roomEpoch, watermark, pendingCardIdentity, activeCardRefIdentity)`
- * right before an async card-clear/settlement write so a delayed 200 OK can
- * NEVER clear or overwrite a newer Card D aligned concurrently in the same room/epoch.
+ * Samples `(roomId, roomEpoch, watermark, pendingCardIdentity, activeCardRefIdentity,
+ * adapterCardRefIdentity)` right before an async card-clear/settlement write so a
+ * delayed 200 OK can NEVER clear or overwrite a newer Card D aligned concurrently in
+ * the same room/epoch or regress the outbound watermark.
  */
 export function captureRunnerCardStateSnapshot(
   runner: Pick<
@@ -108,6 +120,7 @@ export function captureRunnerCardStateSnapshot(
     | "outboundSeq"
     | "pendingCard"
     | "initialActiveCardRef"
+    | "adapter"
   >,
 ): RunnerCardStateSnapshot {
   return {
@@ -116,13 +129,16 @@ export function captureRunnerCardStateSnapshot(
     watermark: runner.outboundSeq,
     pendingCardKey: pendingCardIdentityKey(runner.pendingCard),
     activeCardRefKey: activeCardRefIdentityKey(runner.initialActiveCardRef),
+    adapterCardRefKey: resolveLiveAdapterCardRefKey(runner),
   };
 }
 
 /**
- * Returns true when `runner` has moved to a different room/epoch, advanced
- * beyond `maxAllowedWatermark`, or changed its aligned `pendingCard` /
- * `initialActiveCardRef` identity since `snapshot` was sampled.
+ * Returns true when `runner` has moved to a different room/epoch, changed its
+ * watermark outside `[snapshot.watermark, maxAllowedWatermark]` (or moved from
+ * `snapshot.watermark` when `maxAllowedWatermark` is omitted), or changed its
+ * aligned `pendingCard`, `initialActiveCardRef`, or live adapter card ref since
+ * `snapshot` was sampled.
  */
 export function hasRunnerCardStateDrifted(
   runner: Pick<
@@ -132,22 +148,41 @@ export function hasRunnerCardStateDrifted(
     | "outboundSeq"
     | "pendingCard"
     | "initialActiveCardRef"
+    | "adapter"
   >,
   snapshot: RunnerCardStateSnapshot,
-  maxAllowedWatermark: number = snapshot.watermark,
+  maxAllowedWatermark?: number,
 ): boolean {
   if (
     runner.roomId !== snapshot.roomId ||
-    runner.outboundRoomEpoch !== snapshot.roomEpoch ||
+    runner.outboundRoomEpoch !== snapshot.roomEpoch
+  ) {
+    return true;
+  }
+  if (maxAllowedWatermark === undefined) {
+    if (runner.outboundSeq !== snapshot.watermark) {
+      return true;
+    }
+  } else if (
+    runner.outboundSeq < snapshot.watermark ||
     runner.outboundSeq > maxAllowedWatermark
   ) {
     return true;
   }
-  return (
+  if (
     pendingCardIdentityKey(runner.pendingCard) !== snapshot.pendingCardKey ||
     activeCardRefIdentityKey(runner.initialActiveCardRef) !==
       snapshot.activeCardRefKey
-  );
+  ) {
+    return true;
+  }
+  if (
+    "adapterCardRefKey" in snapshot &&
+    resolveLiveAdapterCardRefKey(runner) !== snapshot.adapterCardRefKey
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export type PendingOutboundIntentSettlementKind =
@@ -475,6 +510,136 @@ function applyAuthoritativeCardSnapshotToRunner(
   );
 }
 
+export interface UnpersistedSentCardGuard {
+  readonly roomId: string;
+  readonly roomSeq: number;
+  readonly decisionId: string;
+  readonly supersededDecisionId?: string | undefined;
+}
+
+/**
+ * Derives an unpersisted sent-card guard for a progress-only
+ * `post_2xx_checkpoint` settlement (where only `outbound_progress` is written
+ * and TeamHub still holds prior Card A), so authoritative responses carrying
+ * proven-superseded old Card A never overwrite live Card B while genuinely
+ * newer Card C or advanced step Q2 still sync normally.
+ */
+export function resolveUnpersistedSentCardGuard(
+  runner: Pick<IntentLedgerRunnerTarget, "pendingCardTransition">,
+  entry: Pick<
+    PendingOutboundIntentSettlement,
+    | "kind"
+    | "roomId"
+    | "roomSeq"
+    | "confirmedProgress"
+    | "clearOutboundProgress"
+    | "closedDecisionId"
+    | "clearActiveCardRef"
+  >,
+): UnpersistedSentCardGuard | undefined {
+  if (
+    entry.kind !== "post_2xx_checkpoint" ||
+    entry.clearOutboundProgress ||
+    entry.closedDecisionId ||
+    entry.clearActiveCardRef ||
+    !entry.confirmedProgress.cardSent ||
+    entry.confirmedProgress.cardPersisted
+  ) {
+    return undefined;
+  }
+  const progressRef = extractPersistedActiveCardRef(
+    entry.confirmedProgress.cardStatePatch,
+  );
+  const matchingTransition =
+    runner.pendingCardTransition &&
+    runner.pendingCardTransition.roomId === entry.roomId &&
+    runner.pendingCardTransition.roomSeq <= entry.roomSeq
+      ? runner.pendingCardTransition
+      : undefined;
+  const refDecisionId =
+    typeof progressRef?.decisionId === "string" && progressRef.decisionId.trim()
+      ? progressRef.decisionId.trim()
+      : undefined;
+  const decisionId =
+    refDecisionId ??
+    (matchingTransition?.roomSeq === entry.roomSeq
+      ? matchingTransition.decisionId
+      : undefined);
+  if (!decisionId) {
+    return undefined;
+  }
+  const supersededDecisionId =
+    matchingTransition?.decisionId === decisionId &&
+    matchingTransition.supersededCardId?.trim()
+      ? matchingTransition.supersededCardId.trim()
+      : undefined;
+  return {
+    roomId: entry.roomId,
+    roomSeq: entry.roomSeq,
+    decisionId,
+    ...(supersededDecisionId ? { supersededDecisionId } : {}),
+  };
+}
+
+function isAuthoritativeCardSupersededByUnpersistedSentCard(
+  runner: IntentLedgerRunnerTarget,
+  authCard: PendingCardState | undefined,
+  authRef: Record<string, unknown> | undefined,
+  guard: UnpersistedSentCardGuard,
+): boolean {
+  if (
+    !runner.pendingCard ||
+    runner.pendingCard.decisionId !== guard.decisionId
+  ) {
+    return false;
+  }
+  const authRefDecisionId =
+    typeof authRef?.decisionId === "string" && authRef.decisionId.trim()
+      ? authRef.decisionId.trim()
+      : undefined;
+  if (authCard) {
+    if (authCard.decisionId === guard.decisionId) {
+      return false;
+    }
+    const origin = readPendingCardOriginMeta(authCard);
+    const isForeignRoom = Boolean(
+      origin.roomId && origin.roomId !== guard.roomId,
+    );
+    const isStrictlyNewerByOrigin = Boolean(
+      !isForeignRoom &&
+      origin.roomSeq !== undefined &&
+      origin.roomSeq > guard.roomSeq,
+    );
+    const isOlderOrEqualByOrigin = Boolean(
+      !isForeignRoom &&
+      origin.roomSeq !== undefined &&
+      origin.roomSeq <= guard.roomSeq,
+    );
+    const matchesCapturedSuperseded = Boolean(
+      guard.supersededDecisionId &&
+      authCard.decisionId === guard.supersededDecisionId,
+    );
+    const authCardProvenSuperseded =
+      !isStrictlyNewerByOrigin &&
+      (isForeignRoom || isOlderOrEqualByOrigin || matchesCapturedSuperseded);
+    if (!authCardProvenSuperseded) {
+      return false;
+    }
+    return (
+      !authRefDecisionId ||
+      authRefDecisionId === authCard.decisionId ||
+      authRefDecisionId === guard.decisionId
+    );
+  }
+  if (authRefDecisionId) {
+    return Boolean(
+      guard.supersededDecisionId &&
+      authRefDecisionId === guard.supersededDecisionId,
+    );
+  }
+  return false;
+}
+
 /**
  * Synchronizes local runner and adapter card caches with TeamHub's authoritative
  * post-settlement `pending_card` and `active_card_ref` state so a SQL CAS that
@@ -494,6 +659,7 @@ export async function syncAuthoritativePostSettlementCardState(
     readonly isStillValid?: () => boolean;
     readonly attemptedCardClear: boolean;
     readonly clearedDecisionIds: ReadonlySet<string>;
+    readonly unpersistedSentCard?: UnpersistedSentCardGuard | undefined;
     readonly preserveFallbackCard?: boolean | undefined;
     readonly fallbackBinding?: InternalIMChannelBinding | undefined;
     readonly teamHub?: Pick<
@@ -548,6 +714,17 @@ export async function syncAuthoritativePostSettlementCardState(
         })
       : undefined;
     if (authCard || authRef) {
+      if (
+        options.unpersistedSentCard &&
+        isAuthoritativeCardSupersededByUnpersistedSentCard(
+          runner,
+          authCard,
+          authRef,
+          options.unpersistedSentCard,
+        )
+      ) {
+        return;
+      }
       applyAuthoritativeCardSnapshotToRunner(runner, authCard, authRef);
       return;
     }

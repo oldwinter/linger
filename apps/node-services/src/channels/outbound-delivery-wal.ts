@@ -24,7 +24,11 @@ import {
   type PendingOutboundFailureReport,
 } from "./outbound-delivery-helpers.js";
 import { handleOutboundIntentConflict } from "./outbound-intent-conflict.js";
-import { reportStatusDetailedOrFallback } from "./outbound-intent-ledger.js";
+import {
+  captureRunnerCardStateSnapshot,
+  hasRunnerCardStateDrifted,
+  reportStatusDetailedOrFallback,
+} from "./outbound-intent-ledger.js";
 import type { PendingCardTransition } from "./pending-card-codec.js";
 import type {
   InternalIMChannelOutboundEvent,
@@ -446,6 +450,7 @@ export async function persistOutboundInFlightIntent(
   }
   const preRoomId = runner.roomId;
   const preEpoch = runner.outboundRoomEpoch;
+  const preArmSnapshot = captureRunnerCardStateSnapshot(runner);
   const effectiveIntentEpoch =
     intent?.roomEpoch ?? roomCas.expected_outbound_room_epoch;
   if (intent?.intentId && ctx.intentLedger) {
@@ -548,11 +553,18 @@ export async function persistOutboundInFlightIntent(
     );
     return undefined;
   }
+  const stateDrifted = hasRunnerCardStateDrifted(runner, preArmSnapshot);
+  const supersededDuringArm =
+    stateDrifted &&
+    (runner.outboundSeq !== preArmSnapshot.watermark ||
+      runner.pendingCard !== undefined ||
+      runner.initialActiveCardRef !== undefined);
   const abortedOrInactive =
     Boolean(callSignal?.aborted) ||
     !isRunnerActive(runner, eventRoomId) ||
     runner.roomId !== preRoomId ||
-    runner.outboundRoomEpoch !== preEpoch;
+    runner.outboundRoomEpoch !== preEpoch ||
+    supersededDuringArm;
   if (!walSaved || abortedOrInactive) {
     if (intent && (walSaved || walUncertain)) {
       await revokeUnpostedOutboundIntent(
@@ -590,6 +602,7 @@ export async function persistOutboundInFlightIntent(
   if (pendingTransition) {
     runner.pendingCardTransition = pendingTransition;
     if (
+      !stateDrifted &&
       runner.pendingCard &&
       runner.pendingCard.decisionId !== pendingTransition.decisionId
     ) {

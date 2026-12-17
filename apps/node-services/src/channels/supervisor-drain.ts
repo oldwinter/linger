@@ -25,6 +25,8 @@ import {
 import { runConditionalAdapterStatusClear } from "./outbound-delivery-wal.js";
 import { reconcileForeignIntentWatchForRunner } from "./outbound-intent-conflict.js";
 import {
+  captureRunnerCardStateSnapshot,
+  hasRunnerCardStateDrifted,
   readAuthoritativeBindingForIntentReconcile,
   reportStatusDetailedOrFallback,
   ShutdownFlushIncompleteError,
@@ -142,6 +144,7 @@ async function confirmRoomSwitch(
     nextSeq,
     clearStaleTransition,
   );
+  const preSnapshot = captureRunnerCardStateSnapshot(runner);
   runner.inFlightRoomSwitchTarget = targetRoomId;
   let ok: boolean;
   try {
@@ -155,6 +158,15 @@ async function confirmRoomSwitch(
     deps.reconcileBestEffort();
     return false;
   }
+  const epochMatchesSwitch =
+    runner.outboundRoomEpoch === preSnapshot.roomEpoch ||
+    runner.outboundRoomEpoch === committedEpoch;
+  const stateDrifted =
+    !epochMatchesSwitch ||
+    hasRunnerCardStateDrifted(runner, {
+      ...preSnapshot,
+      roomEpoch: runner.outboundRoomEpoch,
+    });
   const transitioned = recordCommittedRoomSwitchOnRunner(
     runner,
     deps.confirmedBindingEpochs,
@@ -171,6 +183,9 @@ async function confirmRoomSwitch(
     return false;
   }
   runner.outboundSeq = Math.max(runner.outboundSeq, nextSeq);
+  if (stateDrifted) {
+    return false;
+  }
   applyCommittedWatermarkCleanup(runner, {
     clearTransition: clearStaleTransition,
     clearCard: clearSupersededCard,
@@ -187,7 +202,7 @@ async function advanceWatermarkAndClearTransition(
   nextSeq: number,
   clearTransition: boolean,
 ): Promise<boolean> {
-  const requestedEpoch = runner.outboundRoomEpoch;
+  const preSnapshot = captureRunnerCardStateSnapshot(runner);
   const {
     report,
     clearPreTransitionCard,
@@ -202,15 +217,19 @@ async function advanceWatermarkAndClearTransition(
   const ok = await deps.teamHub.reportStatus(runner.bindingId, report);
   if (
     !ok ||
+    deps.isStopped() ||
+    runner.controller.signal.aborted ||
     runner.roomId !== eventRoomId ||
-    (requestedEpoch !== undefined &&
-      runner.outboundRoomEpoch !== undefined &&
-      runner.outboundRoomEpoch > requestedEpoch)
+    runner.outboundRoomEpoch !== preSnapshot.roomEpoch
   ) {
     return false;
   }
-  runner.outboundSeq = nextSeq;
+  const stateDrifted = hasRunnerCardStateDrifted(runner, preSnapshot);
+  runner.outboundSeq = Math.max(runner.outboundSeq, nextSeq);
   runner.persistedOutboundRoomId = eventRoomId;
+  if (stateDrifted) {
+    return false;
+  }
   applyCommittedWatermarkCleanup(runner, {
     clearTransition,
     clearCard: clearPreTransitionCard,

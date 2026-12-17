@@ -49,11 +49,13 @@ import {
 } from "./pending-card-codec.js";
 import {
   buildExpectedPendingCardTransition,
+  prepareLocalCardStepForPersist,
   resolvePostCommitSupersededCardPlan,
   resolveProvablySupersededOldCardId,
 } from "./supervisor-card-state.js";
 export {
   buildExpectedPendingCardTransition,
+  prepareLocalCardStepForPersist,
   resolvePostCommitSupersededCardPlan,
   resolveProvablySupersededOldCardId,
 };
@@ -115,7 +117,7 @@ export async function commitNonDeferredOutboundWatermark(
         },
       )
     : Boolean(nonCardSuperseded?.clearQuestionDelivery);
-  const preEpoch = runner.outboundRoomEpoch;
+  const preClearSnapshot = captureRunnerCardStateSnapshot(runner);
   const committed = await ctx.teamHub.reportStatus(runner.bindingId, {
     ...roomCas,
     outbound_room_seq: event.room_seq,
@@ -143,13 +145,18 @@ export async function commitNonDeferredOutboundWatermark(
   }
   if (
     !isRunnerActive(runner, eventRoomId) ||
-    runner.outboundRoomEpoch !== preEpoch
+    runner.outboundRoomEpoch !== preClearSnapshot.roomEpoch
   ) {
     return false;
   }
-  runner.outboundSeq = event.room_seq;
+  const stateDrifted = hasRunnerCardStateDrifted(runner, preClearSnapshot);
+  runner.outboundSeq = Math.max(runner.outboundSeq, event.room_seq);
+  if (stateDrifted) {
+    return false;
+  }
   if (clearSuperseded) {
     runner.pendingCard = undefined;
+    runner.initialActiveCardRef = undefined;
     if (clearSupersededQuestionDelivery) {
       runner.pendingQuestionDelivery = undefined;
     }
@@ -565,7 +572,7 @@ export async function suspendUncertainOutboundQuestionWal(
     decision_id: nextPendingCard.decisionId,
     step_index: runner.pendingQuestionDelivery?.stepIndex,
   });
-  const preEpoch = runner.outboundRoomEpoch;
+  const preClearSnapshot = captureRunnerCardStateSnapshot(runner);
   const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
     ...roomCas,
     outbound_room_seq: event.room_seq,
@@ -584,11 +591,15 @@ export async function suspendUncertainOutboundQuestionWal(
   if (
     !ok ||
     !isRunnerActive(runner, eventRoomId) ||
-    runner.outboundRoomEpoch !== preEpoch
+    runner.outboundRoomEpoch !== preClearSnapshot.roomEpoch
   ) {
     return false;
   }
-  runner.outboundSeq = event.room_seq;
+  const stateDrifted = hasRunnerCardStateDrifted(runner, preClearSnapshot);
+  runner.outboundSeq = Math.max(runner.outboundSeq, event.room_seq);
+  if (stateDrifted) {
+    return false;
+  }
   runner.outboundProgress = undefined;
   runner.armedCardProgressKey = undefined;
   if (
@@ -600,6 +611,7 @@ export async function suspendUncertainOutboundQuestionWal(
   }
   runner.pendingQuestionDelivery = undefined;
   runner.pendingCard = undefined;
+  runner.initialActiveCardRef = undefined;
   runner.adapter.syncPendingCard?.(undefined);
   await sendTextWithRetry(
     runner,
@@ -726,7 +738,7 @@ export async function skipPermanentlyRejectedOutboundEvent(
       : {}),
   };
   recordRunnerSendFailureRateLimitState(runner, failure);
-  const preEpoch = runner.outboundRoomEpoch;
+  const preClearSnapshot = captureRunnerCardStateSnapshot(runner);
   const baseCas = intent ? buildIntentRoomCas(intent, roomCas) : roomCas;
   const outcome = await reportStatusDetailedOrFallback(
     ctx.teamHub,
@@ -758,7 +770,7 @@ export async function skipPermanentlyRejectedOutboundEvent(
     }
     if (
       !isRunnerActive(runner, eventRoomId) ||
-      runner.outboundRoomEpoch !== preEpoch
+      runner.outboundRoomEpoch !== preClearSnapshot.roomEpoch
     ) {
       return false;
     }
@@ -805,17 +817,50 @@ export async function skipPermanentlyRejectedOutboundEvent(
     }
     return false;
   }
+  const stateDrifted = hasRunnerCardStateDrifted(runner, preClearSnapshot);
+  if (deferredWatermark) {
+    runner.outboundSeq = Math.max(runner.outboundSeq, event.room_seq);
+  }
+  if (stateDrifted) {
+    return false;
+  }
   if (clearSupersededCard) {
-    runner.pendingCard = undefined;
     if (clearSupersededQuestionDelivery) {
       runner.pendingQuestionDelivery = undefined;
     }
-    runner.adapter.syncPendingCard?.(undefined);
+    if (
+      outcome.cardStateAuthoritative &&
+      (outcome.pendingCard || outcome.activeCardRef)
+    ) {
+      const clearedIds = new Set<string>();
+      if (runner.pendingCard) clearedIds.add(runner.pendingCard.decisionId);
+      if (nextPendingCard) clearedIds.add(nextPendingCard.decisionId);
+      await syncAuthoritativePostSettlementCardState(runner, outcome, {
+        expectedRoomId: eventRoomId,
+        expectedRoomEpoch: preClearSnapshot.roomEpoch,
+        preRequestSnapshot: preClearSnapshot,
+        postSettlementWatermark: runner.outboundSeq,
+        isStillValid: () =>
+          isRunnerActive(runner, eventRoomId) &&
+          runner.outboundRoomEpoch === preClearSnapshot.roomEpoch,
+        attemptedCardClear: true,
+        clearedDecisionIds: clearedIds,
+      });
+    } else {
+      runner.pendingCard = undefined;
+      runner.initialActiveCardRef = undefined;
+      runner.adapter.syncPendingCard?.(undefined);
+    }
   }
   if (deferredWatermark) {
-    runner.outboundSeq = event.room_seq;
-    runner.outboundProgress = undefined;
-    runner.armedCardProgressKey = undefined;
+    if (
+      !runner.outboundProgress ||
+      runner.outboundProgress.roomId !== eventRoomId ||
+      runner.outboundProgress.roomSeq <= event.room_seq
+    ) {
+      runner.outboundProgress = undefined;
+      runner.armedCardProgressKey = undefined;
+    }
     if (
       runner.pendingCardTransition &&
       runner.pendingCardTransition.roomId === eventRoomId &&
@@ -1242,7 +1287,9 @@ export async function applyPostCommitLocalCardState(
     writtenCard,
     writtenCardRef,
   } = params;
-  runner.armedCardProgressKey = undefined;
+  if (!cardStateDrifted) {
+    runner.armedCardProgressKey = undefined;
+  }
   if (
     !cardStateDrifted &&
     clearedSupersededCard &&
@@ -1309,13 +1356,26 @@ export async function applyPostCommitLocalCardState(
   }
   if (writtenCard) {
     if (!cardStateDrifted) {
+      if (
+        runner.initialActiveCardRef &&
+        runner.initialActiveCardRef.decisionId !== writtenCard.decisionId
+      ) {
+        runner.initialActiveCardRef = undefined;
+      }
       syncRecoveredActiveCardRefToAdapter(runner, writtenCard, writtenCardRef);
     }
-    await reconcileConcurrentPendingCardChange(
-      runner,
-      ctx,
-      eventRoomId,
-      writtenCard,
+    const watermarkMovedAhead = Boolean(
+      cardStateDrifted &&
+      prePostCardSnapshot &&
+      runner.outboundSeq > prePostCardSnapshot.watermark,
     );
+    if (!watermarkMovedAhead) {
+      await reconcileConcurrentPendingCardChange(
+        runner,
+        ctx,
+        eventRoomId,
+        writtenCard,
+      );
+    }
   }
 }

@@ -8,6 +8,7 @@ import {
   hasRunnerCardStateDrifted,
   LEDGER_RETRY_DELAY_MS,
   reportStatusDetailedOrFallback,
+  resolveUnpersistedSentCardGuard,
   syncAuthoritativePostSettlementCardState,
   type IntentLedgerRunnerTarget,
   type PendingOutboundIntentSettlement,
@@ -1086,6 +1087,10 @@ export async function settleOwnConflictedIntentFromReadback(
       const clearedDecisionIds = new Set<string>();
       if (fallback?.decisionId) clearedDecisionIds.add(fallback.decisionId);
       if (closedDecisionId) clearedDecisionIds.add(closedDecisionId);
+      const unpersistedSentCard = resolveUnpersistedSentCardGuard(
+        runner,
+        settlementInput,
+      );
       await syncAuthoritativePostSettlementCardState(runner, outcome, {
         expectedRoomId: ownIntent.roomId,
         expectedRoomEpoch: preEpoch,
@@ -1097,6 +1102,7 @@ export async function settleOwnConflictedIntentFromReadback(
           runner.roomId === ownIntent.roomId,
         attemptedCardClear: Boolean(decisionClosed && !preserveDbCard),
         clearedDecisionIds,
+        ...(unpersistedSentCard ? { unpersistedSentCard } : {}),
         preserveFallbackCard: preserveDbCard,
         fallbackBinding: binding,
         teamHub: deps.teamHub,

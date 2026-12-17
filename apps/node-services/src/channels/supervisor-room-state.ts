@@ -1041,6 +1041,7 @@ export function applyCommittedWatermarkCleanup(
   }
   if (flags.clearCard) {
     runner.pendingCard = undefined;
+    runner.initialActiveCardRef = undefined;
     runner.adapter.syncPendingCard?.(undefined);
   }
 }

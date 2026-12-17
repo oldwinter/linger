@@ -11,6 +11,7 @@ import {
   LEDGER_RETRY_DELAY_MS,
   readAuthoritativeBindingForIntentReconcile,
   reportStatusDetailedOrFallback,
+  resolveUnpersistedSentCardGuard,
   syncAuthoritativePostSettlementCardState,
   type AuthoritativeReadbackApplyResult,
   type IntentLedgerFlushDeps,
@@ -286,6 +287,10 @@ export async function settlePendingEntriesForRunner(
             if (entry.closedDecisionId) {
               clearedDecisionIds.add(entry.closedDecisionId);
             }
+            const unpersistedSentCard = resolveUnpersistedSentCardGuard(
+              runner,
+              entry,
+            );
             await syncAuthoritativePostSettlementCardState(runner, outcome, {
               expectedRoomId: entry.roomId,
               expectedRoomEpoch: preWriteEpoch,
@@ -299,6 +304,7 @@ export async function settlePendingEntriesForRunner(
                 entry.closedDecisionId || entry.clearActiveCardRef,
               ),
               clearedDecisionIds,
+              ...(unpersistedSentCard ? { unpersistedSentCard } : {}),
               teamHub: deps.teamHub,
             });
           }
