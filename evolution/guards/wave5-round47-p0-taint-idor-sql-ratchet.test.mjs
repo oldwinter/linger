@@ -52,18 +52,51 @@ function withMutatedRepoG65(mutations, fn) {
 describe("Guard 65: Round 47 P0 External-Taint, Task IDOR & SQL Routing Column ratchet (#1759/#1760/#1761/#1764)", () => {
   const baseline = loadBaselineG65();
 
-  test("passes cleanly against live repo with exact 13 tracked gaps and zero ratchet-down candidates", () => {
+  test("passes cleanly against live repo at zero debt (0 gaps, 0 violations, 0 ratchet-down candidates)", () => {
+    assert.deepEqual(baseline.round47_p0_taint_idor_sql_legacy_gaps, []);
     const res = runGuard65(REPO_ROOT, baseline);
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.equal(res.measured.gapCount, 13);
+    assert.equal(res.measured.gapCount, 0);
+    assert.deepEqual(res.measured.observedGaps, []);
     assert.deepEqual(res.violations, []);
     assert.deepEqual(res.ratchetDownCandidates, []);
   });
 
-  test("fails with all 13 violations under zero-debt baseline on unfixed live repo", () => {
-    const res = runGuard65(REPO_ROOT, ZERO_BASELINE_G65);
-    assert.equal(res.ok, false);
-    assert.equal(res.violations.length, 13);
+  test("catches unfixed #1759/#1760/#1761/#1764 regressions under zero-debt baseline", () => {
+    withMutatedRepoG65(
+      {
+        "apps/teamhub/internal/agentauth/action_policy.go": (src) =>
+          src
+            .replace(
+              '"search_knowledge": {\n\t\tTier:                    ActionTierLegacy,\n\t\tReadOnlySweepAllowed:    true,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: false,',
+              '"search_knowledge": {\n\t\tTier:                    ActionTierLegacy,\n\t\tReadOnlySweepAllowed:    true,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: true,',
+            )
+            .replace(
+              '"send_task": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      false,\n\t\tExternalNonOwnerAllowed: false,',
+              '"send_task": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      false,\n\t\tExternalNonOwnerAllowed: true,',
+            ),
+        "apps/teamhub/internal/taskdelegation/manage.go": (src) =>
+          src.replaceAll(
+            "if authorization.ExternalAttribution.ExternalNonOwner {\n\t\t\t\treturn ChangeResult{}, ErrForbidden\n\t\t\t}",
+            "",
+          ),
+        "apps/teamhub/internal/store/queries/work_item_room.sql": (src) =>
+          src.replace(
+            "item.created_by_actor_id = caller.id",
+            "item.created_by_actor_id = caller.id\n        OR item.assignee_actor_id = caller.id",
+          ),
+      },
+      (dir) => {
+        const res = runGuard65(dir, ZERO_BASELINE_G65);
+        assert.equal(res.ok, false);
+        assert.deepEqual(res.measured.observedGaps, [
+          "action-policy:external-non-owner-denied:search_knowledge",
+          "action-policy:external-non-owner-denied:send_task",
+          "work-item-room-sql:no-nonexistent-assignee-actor-id-column",
+        ]);
+        assert.equal(res.violations.length, 3);
+      },
+    );
   });
 
   test("fails immediately at zero debt if any currently-denied action flips ExternalNonOwnerAllowed to true", () => {
@@ -88,17 +121,18 @@ describe("Guard 65: Round 47 P0 External-Taint, Task IDOR & SQL Routing Column r
     );
   });
 
-  test("rejects fake SQL OR true bypass and arbitrary && narrowing in taskdelegation/manage.go", () => {
+  test("rejects fake SQL OR true bypass and unguarded same-tenant work_item.sql queries", () => {
     withMutatedRepoG65(
       {
         "apps/teamhub/internal/store/queries/work_item.sql": (src) =>
           src.replace(
-            "AND caller.kind='human'\n  );",
-            "AND caller.kind='human'\n        AND (wi.created_by_actor_id=caller.id OR EXISTS (SELECT 1 FROM work_item_room_links l JOIN active_room_members m ON m.room_id=l.room_id) OR true)\n  );",
+            "OR wi.created_by_actor_id=caller.id",
+            "OR wi.created_by_actor_id=caller.id OR true",
           ),
       },
       (dir) => {
         const res = runGuard65(dir, ZERO_BASELINE_G65);
+        assert.equal(res.ok, false);
         assert.ok(
           res.measured.observedGaps.includes(
             "work-item-sql:get-work-item-for-human-task-idor",
@@ -108,31 +142,17 @@ describe("Guard 65: Round 47 P0 External-Taint, Task IDOR & SQL Routing Column r
     );
   });
 
-  test("emits ratchetDownCandidates when #1759, #1760, #1761, and #1764 fixes land", () => {
-    withMutatedRepoG65(
-      {
-        "apps/teamhub/internal/agentauth/action_policy.go": (src) =>
-          src
-            .replace(
-              '"search_knowledge": {\n\t\tTier:                    ActionTierLegacy,\n\t\tReadOnlySweepAllowed:    true,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: true,',
-              '"search_knowledge": {\n\t\tTier:                    ActionTierLegacy,\n\t\tReadOnlySweepAllowed:    true,\n\t\tTaskContextAllowed:      true,\n\t\tExternalNonOwnerAllowed: false,',
-            )
-            .replace(
-              '"send_task": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      false,\n\t\tExternalNonOwnerAllowed: true,',
-              '"send_task": {\n\t\tTier:                    ActionTierLegacy,\n\t\tTaskContextAllowed:      false,\n\t\tExternalNonOwnerAllowed: false,',
-            ),
-        "apps/teamhub/internal/store/queries/work_item_room.sql": (src) =>
-          src.replace(
-            "OR item.assignee_actor_id = caller.id",
-            "OR EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = item.id AND a.actor_id = caller.id)",
-          ),
-      },
-      (dir) => {
-        const res = runGuard65(dir, baseline);
-        assert.equal(res.ok, true, res.violations.join("\n"));
-        assert.equal(res.measured.gapCount, 10);
-        assert.equal(res.ratchetDownCandidates.length, 3);
-      },
-    );
+  test("emits ratchetDownCandidates when a stale legacy baseline still lists fixed gaps", () => {
+    const staleBaseline = {
+      round47_p0_taint_idor_sql_legacy_gaps: [
+        "action-policy:external-non-owner-denied:search_knowledge",
+        "action-policy:external-non-owner-denied:send_task",
+        "work-item-room-sql:no-nonexistent-assignee-actor-id-column",
+      ],
+    };
+    const res = runGuard65(REPO_ROOT, staleBaseline);
+    assert.equal(res.ok, true, res.violations.join("\n"));
+    assert.equal(res.measured.gapCount, 0);
+    assert.equal(res.ratchetDownCandidates.length, 3);
   });
 });

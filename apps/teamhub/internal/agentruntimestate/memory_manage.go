@@ -1,6 +1,7 @@
 package agentruntimestate
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -460,11 +461,12 @@ func decodeMemoryHistoryCursor(raw string) (memoryHistoryCursor, bool, error) {
 		return memoryHistoryCursor{}, false, nil
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return memoryHistoryCursor{}, false, err
+	if err != nil || bytes.IndexByte(decoded, 0) >= 0 || !utf8.Valid(decoded) {
+		return memoryHistoryCursor{}, false, ErrInvalid
 	}
 	var cursor memoryHistoryCursor
-	if err := json.Unmarshal(decoded, &cursor); err != nil || cursor.ID == "" || cursor.CreatedAt.IsZero() {
+	if err := json.Unmarshal(decoded, &cursor); err != nil || cursor.ID == "" || cursor.CreatedAt.IsZero() ||
+		strings.ContainsRune(cursor.ID, 0) || !utf8.ValidString(cursor.ID) {
 		return memoryHistoryCursor{}, false, ErrInvalid
 	}
 	return cursor, true, nil

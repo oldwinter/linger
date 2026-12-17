@@ -35,6 +35,9 @@ func (a *App) askAgentUser(c *gin.Context) {
 	}
 	ctx := c.Request.Context()
 	auth, err := a.agentAuth.Authorize(ctx, token, "ask_user")
+	if err == nil && auth.ExternalAttribution.ExternalNonOwner {
+		err = agentauth.ErrExternalNonOwnerForbidden
+	}
 	if a.writeAgentAuthError(c, "ask user", err) {
 		return
 	}

@@ -1,12 +1,14 @@
 package taskexecution
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -122,7 +124,7 @@ func parsePresentationCursor(taskID string, cursor *string) (presentationCursorP
 		return presentationCursorPosition{}, true
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(*cursor)
-	if err != nil {
+	if err != nil || bytes.IndexByte(decoded, 0) >= 0 || !utf8.Valid(decoded) {
 		return presentationCursorPosition{}, false
 	}
 	parts := strings.Split(string(decoded), "\n")

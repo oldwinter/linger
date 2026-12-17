@@ -1,10 +1,13 @@
 package agentregistry
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strings"
+	"unicode/utf8"
 
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
@@ -55,11 +58,15 @@ func DecodeSkillCursor(cursor string) (string, string, bool) {
 		return "", "", true
 	}
 	data, err := base64.RawURLEncoding.DecodeString(cursor)
-	if err != nil {
+	if err != nil || bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
 		return "", "", false
 	}
 	var values []string
 	if json.Unmarshal(data, &values) != nil || len(values) != 2 || values[0] == "" || values[1] == "" {
+		return "", "", false
+	}
+	if strings.ContainsRune(values[0], 0) || strings.ContainsRune(values[1], 0) ||
+		!utf8.ValidString(values[0]) || !utf8.ValidString(values[1]) {
 		return "", "", false
 	}
 	return values[0], values[1], true

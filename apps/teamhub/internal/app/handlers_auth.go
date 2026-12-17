@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -18,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/account"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -212,12 +214,33 @@ func (a *App) getCurrentIdentity(c *gin.Context) {
 	})
 }
 
+var errJSONContainsNUL = errors.New("JSON payload must not contain NUL bytes")
+
 func decodeJSON(c *gin.Context, target any) error {
 	return decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20), target, "request body must contain one JSON object")
 }
 
+// hasDedicatedNULValidation reports request targets whose handlers perform
+// recursive NUL/UTF-8 validation to emit a domain-specific 400 error code
+// (such as INVALID_CARD for typed-card decision responses).
+func hasDedicatedNULValidation(target any) bool {
+	switch target.(type) {
+	case *httpapi.DecisionRequest, *teamhubinternal.InternalIMChannelDecisionRequest:
+		return true
+	default:
+		return false
+	}
+}
+
 func decodeStrictJSON(reader io.Reader, target any, multipleValueMessage string) error {
-	decoder := json.NewDecoder(reader)
+	if reader == nil {
+		return io.EOF
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		if key := agentExecutionClaimFromDecodeError(err); key != "" {
@@ -227,6 +250,9 @@ func decodeStrictJSON(reader io.Reader, target any, multipleValueMessage string)
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return errors.New(multipleValueMessage)
+	}
+	if !hasDedicatedNULValidation(target) && jsonContainsNUL(data) {
+		return errJSONContainsNUL
 	}
 	return nil
 }

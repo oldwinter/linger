@@ -11,6 +11,7 @@ func TestTaskActivityCursorIsScopedAndPositive(t *testing.T) {
 	for _, raw := range []string{
 		"other-task\n3\nrun-1", "task\n0\nrun-1", "task\n-1\nrun-1", "task\nbad\nrun-1",
 		"task\n9223372036854775808\nrun-1", "task\n42\n", "task\n42",
+		"task\n42\nrun-\x00bad", "task\n42\nrun-\xffbad",
 	} {
 		cursor := base64.RawURLEncoding.EncodeToString([]byte(raw))
 		if _, valid := parsePresentationCursor("task", &cursor); valid {
