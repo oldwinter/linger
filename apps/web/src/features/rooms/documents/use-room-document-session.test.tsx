@@ -355,6 +355,49 @@ describe("useRoomDocumentSession lifecycle", () => {
     });
     clear.mockRestore();
   });
+
+  it("ignores null entries in document.from when validating room bindings (#1732)", async () => {
+    const credential = {
+      collaboration_credential: "credential-room-null-from",
+      document_id: "doc-null-from",
+      expires_at: "2099-01-01T00:00:00Z",
+    };
+    const { client } = sessionClient(oneActorIdentity, (server) =>
+      server.on("POST", "/v0/documents/{documentId}/open", () => ({
+        document: {
+          ...nativeDocument({
+            draftCapability: "write",
+            id: "doc-null-from",
+            write: true,
+          }),
+          from: [null, { binding_kind: "room", context_id: "room-one" }],
+        },
+        collaboration_credential: credential,
+      })),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(
+      () =>
+        useRoomDocumentSession({
+          client,
+          documentId: "doc-null-from",
+          documentRuntimeUrl: "wss://runtime.test",
+          roomId: "room-one",
+          tenantId: "tenant-one",
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.session).not.toBeNull());
+    expect(result.current.error).toBeUndefined();
+    expect(result.current.document?.id).toBe("doc-null-from");
+  });
 });
 
 function writableClient() {

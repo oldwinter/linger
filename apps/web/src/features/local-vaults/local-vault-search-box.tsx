@@ -18,7 +18,11 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
-import { searchMountedLocalVaults } from "./api";
+import {
+  filterLocalVaultSearchHits,
+  filterLocalVaultStatuses,
+  searchMountedLocalVaults,
+} from "./api";
 import { desktopLocalVaults, isMacPlatform } from "./desktop-bridge";
 import { formatActionError } from "./local-vault-error";
 import { localVaultsMessages as m } from "./local-vaults.messages";
@@ -53,19 +57,19 @@ export function LocalVaultSearchBox({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const searchId = useRef(0);
+  const searchingRef = useRef(false);
 
   const desktop = desktopLocalVaults();
-  const safeVaults: readonly LocalVaultStatus[] = Array.isArray(vaults)
-    ? vaults
-    : [];
+  const safeVaults = filterLocalVaultStatuses(vaults);
   const vaultLabelById = new Map(
     safeVaults.map((v) => [v.vault_id, v.label || v.vault_name]),
   );
-  const resultHits = Array.isArray(result?.hits) ? result.hits : [];
+  const resultHits = filterLocalVaultSearchHits(result?.hits);
 
   const resetResults = () => {
     // Desktop IPC searches cannot be aborted. Ignore any outstanding response.
     searchId.current++;
+    searchingRef.current = false;
     setSearching(false);
     setResult(null);
     setErrorText(null);
@@ -80,7 +84,8 @@ export function LocalVaultSearchBox({
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = query.trim();
-    if (!trimmed || searching) return;
+    if (!trimmed || searchingRef.current || searching) return;
+    searchingRef.current = true;
     const id = ++searchId.current;
     setSearching(true);
     setErrorText(null);
@@ -99,7 +104,10 @@ export function LocalVaultSearchBox({
         setErrorText(formatActionError(error, t));
       }
     } finally {
-      if (id === searchId.current) setSearching(false);
+      if (id === searchId.current) {
+        searchingRef.current = false;
+        setSearching(false);
+      }
     }
   };
 
@@ -208,7 +216,9 @@ export function LocalVaultSearchBox({
             resultHits.map((hit, idx) => {
               const key = `${hit.vault_id}:${hit.rel_path}:${String(hit.start_line)}:${String(idx)}`;
               const hitTags: readonly string[] = Array.isArray(hit.tags)
-                ? hit.tags
+                ? hit.tags.filter(
+                    (tag): tag is string => typeof tag === "string",
+                  )
                 : [];
               return (
                 <article

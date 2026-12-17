@@ -187,7 +187,7 @@ export function WikiDirectory({
       .filter(
         (page) =>
           Array.isArray(page?.from) &&
-          page.from.some((source) => source.binding_kind === "wiki_page") &&
+          page.from.some((source) => source?.binding_kind === "wiki_page") &&
           !/\/index\.md$/i.test(wikiPagePath(page)),
       ) ?? [];
   const collectionPages = allWikiPages.filter(

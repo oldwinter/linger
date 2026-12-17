@@ -8,8 +8,20 @@ export function spokenRoomFace(
   members: readonly TeamHubActorRef[],
   author: TeamHubActorRef | undefined,
 ): TeamHubActorRef[] {
-  if (!author || members.length === 0 || members[0]?.id === author.id) {
-    return [...members];
+  if (!Array.isArray(members)) {
+    return [];
   }
-  return [author, ...members.filter((member) => member.id !== author.id)];
+  const safeMembers = members.filter(
+    (member): member is TeamHubActorRef =>
+      Boolean(member && typeof member === "object") && !Array.isArray(member),
+  );
+  if (
+    !author ||
+    typeof author !== "object" ||
+    safeMembers.length === 0 ||
+    safeMembers[0]?.id === author.id
+  ) {
+    return [...safeMembers];
+  }
+  return [author, ...safeMembers.filter((member) => member.id !== author.id)];
 }

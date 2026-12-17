@@ -614,4 +614,67 @@ describe("Direct Room assigned background Work Items", () => {
       "town-badge town-badge-warning",
     );
   });
+
+  it("ignores null work-items entries in helpers, partitioning, and panel rendering (#1732)", async () => {
+    const validItem = makeWorkItem({
+      id: "wi-safe-1",
+      origin_room_id: "room-all",
+      origin_room_name: "Release War Room",
+      title: "Survive malformed null work-item payload",
+    });
+
+    expect(isRoomWorkItemExecuting(null as unknown as TeamHubWorkItem)).toBe(
+      false,
+    );
+    expect(isRoomWorkItemActive(null as unknown as TeamHubWorkItem)).toBe(
+      false,
+    );
+    expect(
+      isRoomWorkItemRecentlyFinished(null as unknown as TeamHubWorkItem),
+    ).toBe(false);
+    expect(roomWorkItemStatusKind(null as unknown as TeamHubWorkItem)).toBe(
+      "open",
+    );
+
+    const partitioned = partitionDirectRoomWorkItems([
+      null as unknown as TeamHubWorkItem,
+      undefined as unknown as TeamHubWorkItem,
+      validItem,
+    ]);
+    expect(partitioned.active.map((item) => item.id)).toEqual(["wi-safe-1"]);
+    expect(partitioned.all.map((item) => item.id)).toEqual(["wi-safe-1"]);
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/work-items", () => ({
+      items: [null, validItem],
+      page: { has_more: false },
+    }));
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <DirectRoomWorkItemsPanel
+              roomId="room-dm-codex"
+              tenantId="tenant-northstar"
+            />
+          ),
+          path: "/",
+        },
+      ],
+      { initialEntries: ["/"] },
+    );
+
+    render(
+      <QueryClientProvider client={testQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText("Survive malformed null work-item payload"),
+    ).toBeVisible();
+  });
 });

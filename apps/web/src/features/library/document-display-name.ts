@@ -18,14 +18,15 @@ export function documentRepresentationFormat(
   document: DocumentDisplayNameInput,
 ) {
   return (
-    document.representation_format ??
-    (document.format === "blocknote" ? "markdown" : document.format)
+    document?.representation_format ??
+    (document?.format === "blocknote" ? "markdown" : document?.format)
   );
 }
 
 export function documentLogicalTitle(document: DocumentDisplayNameInput) {
-  const title = document.title.trim();
-  if (document.draft_capability === "none") return title;
+  const title =
+    typeof document?.title === "string" ? document.title.trim() : "";
+  if (!document || document.draft_capability === "none") return title;
   const extension =
     extensionByRepresentation[documentRepresentationFormat(document)];
   const suffix = extension ? `.${extension}` : "";

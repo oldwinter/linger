@@ -216,17 +216,24 @@ function useCarouselEdges(contents: number) {
  * Where a Document is visible. "No linked context" only says something when
  * some Document beside it does have a source, so a list where none do omits it.
  */
+function validDocumentSources(from: LibraryRowDocument["from"]) {
+  return Array.isArray(from)
+    ? from.filter((source) => Boolean(source && typeof source === "object"))
+    : [];
+}
+
 function documentContext(
   document: LibraryRowDocument,
   showUnlinked: boolean,
   t: Translate,
 ) {
   if (!Array.isArray(document.from)) return "";
-  if (document.from.length)
+  const sources = validDocumentSources(document.from);
+  if (sources.length)
     return t(m.visibleIn, {
       // Room and Task names, listed as they are, and the Personal Wiki.
-      places: documentSourceLabels(document.from, t, (source) =>
-        documentSourceKindLabel(source.binding_kind, t),
+      places: documentSourceLabels(sources, t, (source) =>
+        documentSourceKindLabel(source?.binding_kind, t),
       ).join(", "),
     });
   return showUnlinked ? t(m.noLinkedContext) : "";
@@ -234,7 +241,7 @@ function documentContext(
 
 function anyLinked(documents: readonly LibraryRowDocument[]) {
   return documents.some(
-    (document) => Array.isArray(document.from) && document.from.length > 0,
+    (document) => validDocumentSources(document.from).length > 0,
   );
 }
 

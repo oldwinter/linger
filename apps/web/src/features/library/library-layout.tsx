@@ -71,7 +71,7 @@ export function LibraryLayout() {
     (documentId !== undefined &&
       Array.isArray(openDocument.data?.from) &&
       openDocument.data.from.some(
-        (source) => source.binding_kind === "wiki_page",
+        (source) => source?.binding_kind === "wiki_page",
       ));
   const wikiRoute = section === "wiki" || holdsWikiPage;
   const isWikiSidebar = wikiRoute && wikiEnabled;

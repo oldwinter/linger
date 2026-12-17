@@ -86,12 +86,7 @@
   "daemon_desktop_stability_legacy_gaps": [],
   "round42_rrule_oauth_wrapped_legacy_gaps": [],
   "round44_p0_mesh_taint_deadlock_legacy_gaps": [],
-  "round45_web_null_payload_crash_legacy_gaps": [
-    "web-documents:document-from-null-source-guard",
-    "web-library:document-logical-title-null-guard",
-    "web-rooms:spoken-face-null-member-guard",
-    "web-rooms:work-items-null-entry-guard"
-  ],
+  "round45_web_null_payload_crash_legacy_gaps": [],
   "round46_local_ai_control_dispatch_parity_legacy_gaps": [],
   "round46_strict_schema_and_proactive_nul_legacy_gaps": [
     "proactive-nul:agent-route:/api/agent/v1/proactive/acts",

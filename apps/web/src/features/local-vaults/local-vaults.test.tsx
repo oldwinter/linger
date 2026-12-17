@@ -26,6 +26,7 @@ import {
   setPendingDeepLinkAsk,
 } from "./deep-link-store";
 import { LocalVaultCitationsCard } from "./local-vault-citations-card";
+import { LocalVaultSearchBox } from "./local-vault-search-box";
 import { LocalVaultsPanel } from "./local-vaults-panel";
 import { LocalVaultsSettingsPage } from "./local-vaults-settings-page";
 import {
@@ -1184,5 +1185,87 @@ describe("local-vaults types, citations, UI, and deep-link safety", () => {
     } finally {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }
+  });
+
+  it("filters null entries in remote local-vaults items and search hits without crashing (#1750)", async () => {
+    const validHit = {
+      vault_id: SAMPLE_VAULT.vault_id,
+      vault_name: SAMPLE_VAULT.vault_name,
+      is_obsidian_vault: true,
+      rel_path: "Architecture/Safety.md",
+      title: "Null-Safe Vault Hit",
+      heading_path: "Resilience",
+      start_line: 3,
+      end_line: 9,
+      snippet: "Filters malformed null array items cleanly.",
+      tags: ["safety", null as unknown as string],
+      score: -0.9,
+    };
+    const fakeApi = {
+      GET: vi.fn().mockResolvedValue({
+        data: {
+          online: true,
+          supported: true,
+          items: [null, "bad-entry", { label: "missing-id" }, SAMPLE_VAULT],
+        },
+        response: new Response(null, { status: 200 }),
+      }),
+      POST: vi.fn().mockResolvedValue({
+        data: {
+          query: "safety",
+          total_hits: 3,
+          duration_ms: 4,
+          hits: [null, {}, validHit],
+        },
+        response: new Response(null, { status: 200 }),
+      }),
+      PATCH: vi.fn(),
+      DELETE: vi.fn(),
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider
+          runtime={
+            {
+              client: { api: fakeApi },
+              events: { subscribe: vi.fn(() => () => undefined) },
+              runStatuses: { subscribe: vi.fn(() => () => undefined) },
+            } as never
+          }
+        >
+          <LocalVaultsPanel computerId="comp-1" tenantId="ten_1" />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Research Vault")).toBeVisible();
+
+    const searchInput = screen.getByPlaceholderText(/Search notes/i);
+    fireEvent.change(searchInput, { target: { value: "safety" } });
+    fireEvent.click(
+      document.querySelector(
+        '[data-local-vault-search-submit="true"]',
+      ) as HTMLButtonElement,
+    );
+
+    expect(await screen.findByText("Null-Safe Vault Hit")).toBeVisible();
+    expect(screen.getByText("1 hit in 4 ms")).toBeVisible();
+  });
+
+  it("defensively filters null vaults passed directly to LocalVaultSearchBox (#1750)", () => {
+    renderWithProviders(
+      <LocalVaultSearchBox
+        computerId="comp-1"
+        tenantId="ten_1"
+        vaults={[null as unknown as LocalVaultStatus, SAMPLE_VAULT]}
+      />,
+    );
+
+    expect(
+      document.querySelector('[data-local-vault-search-box="true"]'),
+    ).toBeTruthy();
   });
 });
