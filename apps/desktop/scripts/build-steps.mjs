@@ -228,6 +228,9 @@ export async function buildInstallerBundle({
   const voiceTools = value.voiceTools ?? [];
   if (!Array.isArray(voiceTools))
     throw new Error(`${distribution}: voiceTools must be a list`);
+  const searchTools = value.searchTools ?? [];
+  if (!Array.isArray(searchTools))
+    throw new Error(`${distribution}: searchTools must be a list`);
 
   const packageProfile = resolvePackageProfile(
     env.LINGER_PACKAGE_PROFILE,
@@ -235,7 +238,11 @@ export async function buildInstallerBundle({
   );
   const bundledVoiceTools = packageProfile === "slim" ? [] : voiceTools;
   const missingNative = [];
-  for (const source of [...value.nativeSources, ...bundledVoiceTools]) {
+  for (const source of [
+    ...value.nativeSources,
+    ...bundledVoiceTools,
+    ...searchTools,
+  ]) {
     if (source.file === undefined) continue;
     if (
       typeof source.file !== "string" ||
@@ -288,6 +295,7 @@ export async function buildInstallerBundle({
     nativeSources: value.nativeSources,
     voiceTools: bundledVoiceTools,
     ...(value.optionalPacks ? { optionalPacks: value.optionalPacks } : {}),
+    ...(searchTools.length > 0 ? { searchTools } : {}),
   };
   await writeFile(
     path.join(targetDir, "distribution.json"),

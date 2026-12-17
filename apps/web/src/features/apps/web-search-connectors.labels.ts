@@ -1,16 +1,20 @@
-import type {
-  TeamHubWebFreeSearchSource,
-  TeamHubWebLocalSearchEngine,
-} from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
 import { connectorMessages as m } from "./connectors.messages";
 
-const labels: Record<
-  TeamHubWebLocalSearchEngine | TeamHubWebFreeSearchSource,
-  Message
-> = {
+type WebSearchSourceKey =
+  | "google"
+  | "bing"
+  | "baidu"
+  | "brave_web"
+  | "sogou"
+  | "yahoo"
+  | "yandex"
+  | "duckduckgo"
+  | "you";
+
+const labels: Record<WebSearchSourceKey, Message> = {
   google: m.localSearchEngineGoogle,
   bing: m.localSearchEngineBing,
   baidu: m.localSearchEngineBaidu,

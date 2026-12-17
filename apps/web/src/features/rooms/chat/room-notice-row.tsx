@@ -352,7 +352,6 @@ function NoticeLine({
       );
     }
     case "web_local_search_updated": {
-      const href = webSearchConnectorsPath(tenantId);
       const engines = searchSources(notice.sources);
       const sources = engines.length
         ? engines
@@ -379,10 +378,6 @@ function NoticeLine({
               values={{ author: actorDisplayName(author, t) }}
             />
           )}
-          <Separator />
-          <WebSearchLink href={href}>
-            {t(chatMessages.noticeWebSearchOpenLink)}
-          </WebSearchLink>
         </Pill>
       );
     }

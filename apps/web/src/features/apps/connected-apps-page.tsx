@@ -135,8 +135,8 @@ function matchesConnectorQuery(
 
 export function ConnectedAppsPage() {
   const { client } = useTeamHubRuntime();
+  const { tenantId } = useParams();
   const t = useT();
-  const { tenantId } = useParams<{ tenantId?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedApp = searchParams.get("app");
   const requestedTab = searchParams.get("tab") ?? searchParams.get("category");
@@ -145,7 +145,7 @@ export function ConnectedAppsPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const apps = useQuery(externalAppsQueryOptions(client));
   const connections = useQuery(externalConnectionsQueryOptions(client));
-  const webSearch = useQuery(webSearchBackendsQueryOptions(client, tenantId));
+  const webSearch = useQuery(webSearchBackendsQueryOptions(client));
   const tenantsQuery = useQuery({
     enabled: !tenantId,
     queryFn: () => teamHubData(client.api.GET("/v0/tenants")),
@@ -568,7 +568,6 @@ export function ConnectedAppsPage() {
                 className={showApps ? "mt-7" : undefined}
                 heading={!searchFilter}
                 list={webSearch}
-                tenantId={tenantId}
               />
             ) : null}
             {showDirectGoogle ? (
