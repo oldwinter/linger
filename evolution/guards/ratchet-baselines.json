@@ -113,12 +113,5 @@
     "strict-schema:apps/teamhub/internal/proactive/triage.go:triageOutputSchema:missing-required:tracking_title"
   ],
   "round47_p0_taint_idor_sql_legacy_gaps": [],
-  "round47_mesh_enterprise_airgap_legacy_gaps": [
-    "enterprise-audit-ingest:restrict-member-writes",
-    "enterprise-rbac:inference-token-can-manage-role",
-    "enterprise-zero-egress:block-external-askers-and-threads",
-    "enterprise-zero-egress:block-google-direct",
-    "local-identity:require-local-display",
-    "mesh-gateway:reject-non-origin-form-request-target"
-  ]
+  "round47_mesh_enterprise_airgap_legacy_gaps": []
 }
