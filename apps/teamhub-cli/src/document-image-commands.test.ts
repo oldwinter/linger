@@ -504,4 +504,121 @@ describe("docs image commands", () => {
       readFile(path.join(hooksDir, "post-checkout")),
     ).rejects.toThrow();
   });
+
+  it("refuses symlinked files, symlinked directories, and protected files in docs image put and docs file put (#1765)", async () => {
+    if (process.platform === "win32") return;
+    const cwd = await createTempDir("docs-put-cwd-");
+    const outside = await createTempDir("docs-put-outside-");
+    const secretPng = path.join(outside, "secret.png");
+    const secretTxt = path.join(outside, "secret.txt");
+    await writeFile(secretPng, png);
+    await writeFile(secretTxt, "TOP_SECRET_OUTSIDE_CWD_CONTENT");
+
+    await symlink(secretPng, path.join(cwd, "link.png"));
+    await symlink(secretTxt, path.join(cwd, "link.txt"));
+    await symlink(outside, path.join(cwd, "escape-dir"));
+    await writeFile(path.join(cwd, ".env"), "SECRET=1");
+
+    await expect(
+      normalize(
+        cwd,
+        ["docs", "image", "put"],
+        ["document_one", "link.png", "--after", "block_a"],
+      ),
+    ).rejects.toThrow("regular image file");
+    await expect(
+      normalize(
+        cwd,
+        ["docs", "image", "put"],
+        ["document_one", "escape-dir/secret.png", "--after", "block_a"],
+      ),
+    ).rejects.toThrow("regular image file");
+    await expect(
+      normalize(
+        cwd,
+        ["docs", "file", "put"],
+        ["document_one", "link.txt", "--after", "block_a"],
+      ),
+    ).rejects.toThrow("regular file");
+    await expect(
+      normalize(
+        cwd,
+        ["docs", "file", "put"],
+        ["document_one", "escape-dir/secret.txt", "--after", "block_a"],
+      ),
+    ).rejects.toThrow("regular file");
+    await expect(
+      normalize(
+        cwd,
+        ["docs", "file", "put"],
+        ["document_one", ".env", "--after", "block_a"],
+      ),
+    ).rejects.toThrow(/protected/i);
+
+    // Even if replaced by a symlink between normalize and execute, execute fails closed.
+    const regularFile = path.join(cwd, "swap.png");
+    await writeFile(regularFile, png);
+    const normalized = await normalize(
+      cwd,
+      ["docs", "image", "put"],
+      ["document_one", "swap.png", "--after", "block_a"],
+    );
+    await rm(regularFile);
+    await symlink(secretPng, regularFile);
+    const request = vi.fn();
+    await expect(
+      definition("docs", "image", "put").execute!(normalized.input, {
+        client: { request, api: { POST: vi.fn() } },
+        cwd,
+        stateRoot: cwd,
+        operationId: "op-swap",
+      } as unknown as CommandExecutionContext),
+    ).rejects.toThrow("regular image file");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("enforces bounded memory reads when downloading document assets (#1765)", async () => {
+    const cwd = await createTempDir("docs-get-bounded-");
+    const get = definition("docs", "file", "get");
+    const normalized = await normalize(
+      cwd,
+      ["docs", "file", "get"],
+      ["document_one", "block_huge"],
+    );
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new Uint8Array(1024 * 1024);
+        for (let i = 0; i < 51; i += 1) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    const request = vi.fn(async (endpoint: string) =>
+      endpoint.endsWith("format=blocks")
+        ? Response.json({
+            schema_version: 1,
+            blocks: [
+              {
+                id: "block_huge",
+                type: "file",
+                props: { url: "document-asset:document_asset_huge" },
+              },
+            ],
+          })
+        : new Response(oversizedStream, {
+            headers: {
+              "x-document-filename":
+                Buffer.from("huge.bin").toString("base64url"),
+            },
+          }),
+    );
+    await expect(
+      get.execute!(normalized.input, {
+        client: { request },
+        cwd,
+        stateRoot: cwd,
+      } as unknown as CommandExecutionContext),
+    ).rejects.toThrow(/larger than/i);
+  });
 });

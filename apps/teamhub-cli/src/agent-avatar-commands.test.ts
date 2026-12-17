@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -243,4 +243,32 @@ describe("teamhub agent avatar CLI", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses symlinked files, symlinked directories, and protected files in agent avatar set --file (#1765)",
+    async () => {
+      const cwd = await makeTempDir();
+      const outside = await makeTempDir();
+      const outsidePng = path.join(outside, "secret.png");
+      await writeFile(outsidePng, PNG_1X1);
+      await symlink(outsidePng, path.join(cwd, "avatar-link.png"));
+      await symlink(outside, path.join(cwd, "outside-dir"));
+      await writeFile(path.join(cwd, ".env"), PNG_1X1);
+
+      const fetchMock = vi.fn<typeof fetch>();
+      for (const candidate of [
+        "./avatar-link.png",
+        "./outside-dir/secret.png",
+        "./.env",
+      ]) {
+        const run = makeDeps(cwd, fetchMock);
+        const code = await runCli(
+          ["agent", "avatar", "set", "--file", candidate],
+          run.deps,
+        );
+        expect(code, candidate).toBe(2);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 });

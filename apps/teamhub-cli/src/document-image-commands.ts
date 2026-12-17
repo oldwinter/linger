@@ -1,6 +1,6 @@
-import { operationHeaders, teamHubData } from "./http-client.js";
-import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { operationHeaders, readBounded, teamHubData } from "./http-client.js";
+import { lstat, realpath } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import type {
@@ -11,9 +11,15 @@ import { assertPositionals, oneOf, option } from "./command-input.js";
 import { CliError } from "./errors.js";
 import { displayText } from "./display-text.js";
 import {
+  ContextRuntimeFileError,
+  readExactHostFile,
+  type RuntimeFileSnapshot,
+} from "./files/host-file-reader.js";
+import {
   assertOutputSegments,
   assertPublicPath,
 } from "./files/protected-output.js";
+import { isExcludedPublicationEntry } from "./files/publication-filter.js";
 
 // Images and files in a Native Document: upload a local image and place it
 // after a block or in place of an image block, save an image block's
@@ -22,7 +28,121 @@ import {
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const maxImageBytes = 10 << 20;
 const maxFileBytes = 15 << 20;
+const maxAssetDownloadBytes = 50 << 20;
+const DARWIN_SYSTEM_SYMLINKS = new Set(["/var", "/tmp", "/etc"]);
 const inputError = (message: string) => new CliError("invalid_input", message);
+
+function isWithinBase(base: string, target: string): boolean {
+  const rel = path.relative(base, target);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
+async function assertNoSymlinkAncestors(
+  resolvedPath: string,
+  regularMessage: string,
+): Promise<void> {
+  const root = path.parse(resolvedPath).root;
+  const rel = path.relative(root, resolvedPath);
+  if (!rel || rel === ".") return;
+  let cursor = root;
+  for (const segment of rel.split(path.sep)) {
+    if (!segment || segment === ".") continue;
+    cursor = path.join(cursor, segment);
+    if (process.platform === "darwin" && DARWIN_SYSTEM_SYMLINKS.has(cursor)) {
+      continue;
+    }
+    const entry = await lstat(cursor).catch(() => undefined);
+    if (!entry || entry.isSymbolicLink()) {
+      throw inputError(regularMessage);
+    }
+  }
+}
+
+async function readRegularUploadFile(
+  filePath: string,
+  cwd: string,
+  maxBytes: number,
+  messages: { readonly regular: string; readonly size: string },
+): Promise<RuntimeFileSnapshot> {
+  if (filePath.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
+    throw inputError(`Refusing to read protected path ${filePath}.`);
+  }
+  const resolved = path.resolve(cwd, filePath);
+  if (resolved.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
+    throw inputError(`Refusing to read protected path ${filePath}.`);
+  }
+  const info = await lstat(resolved).catch(() => undefined);
+  if (!info || !info.isFile() || info.isSymbolicLink()) {
+    throw inputError(messages.regular);
+  }
+  if (info.size < 1 || info.size > maxBytes) {
+    throw inputError(messages.size);
+  }
+
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedTmp = path.resolve(os.tmpdir());
+  let sourceRoot: string;
+  let relativePosix: string;
+  if (isWithinBase(resolvedCwd, resolved)) {
+    sourceRoot = await realpath(resolvedCwd).catch(() => {
+      throw inputError(messages.regular);
+    });
+    relativePosix = path
+      .relative(resolvedCwd, resolved)
+      .split(path.sep)
+      .join("/");
+  } else if (isWithinBase(resolvedTmp, resolved)) {
+    sourceRoot = await realpath(resolvedTmp).catch(() => {
+      throw inputError(messages.regular);
+    });
+    relativePosix = path
+      .relative(resolvedTmp, resolved)
+      .split(path.sep)
+      .join("/");
+  } else {
+    await assertNoSymlinkAncestors(resolved, messages.regular);
+    sourceRoot = await realpath(path.dirname(resolved)).catch(() => {
+      throw inputError(messages.regular);
+    });
+    relativePosix = path.basename(resolved);
+  }
+
+  if (
+    !relativePosix ||
+    relativePosix === "." ||
+    path
+      .join(sourceRoot, relativePosix)
+      .split(/[\\/]/u)
+      .some(isExcludedPublicationEntry)
+  ) {
+    throw inputError(`Refusing to read protected path ${filePath}.`);
+  }
+
+  let snapshot: RuntimeFileSnapshot;
+  try {
+    snapshot = await readExactHostFile(
+      sourceRoot,
+      relativePosix,
+      maxBytes,
+      new AbortController().signal,
+    );
+  } catch (error) {
+    if (
+      error instanceof ContextRuntimeFileError &&
+      error.code === "too_large"
+    ) {
+      throw inputError(messages.size);
+    }
+    throw inputError(messages.regular);
+  }
+  if (snapshot.sizeBytes < 1 || snapshot.sizeBytes > maxBytes) {
+    throw inputError(messages.size);
+  }
+  return snapshot;
+}
 
 function id(value: unknown, kind: string): string {
   if (typeof value !== "string" || !idPattern.test(value))
@@ -225,7 +345,7 @@ async function saveAsset(
   const response = await context.client.request(
     `/api/agent/v1/files/${documentId}/assets/${assetId}/content`,
   );
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const bytes = await readBounded(response, maxAssetDownloadBytes);
   const encoded = response.headers.get("x-document-filename") ?? "";
   const named = path.basename(
     Buffer.from(encoded, "base64url").toString("utf8"),
@@ -289,11 +409,15 @@ export const documentImageCommandDefinitions: readonly CommandDefinition[] = [
           "Caption must be one line of at most 1000 characters.",
         );
       const file = reader.localPath(args.positionals[1]!);
-      const info = await stat(file).catch(() => undefined);
-      if (!info?.isFile()) throw inputError("Provide a regular image file.");
-      if (info.size < 1 || info.size > maxImageBytes)
-        throw inputError("Image must be 1 byte to 10 MiB.");
-      const bytes = await readFile(file);
+      const snapshot = await readRegularUploadFile(
+        file,
+        reader.cwd,
+        maxImageBytes,
+        {
+          regular: "Provide a regular image file.",
+          size: "Image must be 1 byte to 10 MiB.",
+        },
+      );
       const documentId = id(args.positionals[0], "Document");
       return {
         input: {
@@ -304,7 +428,7 @@ export const documentImageCommandDefinitions: readonly CommandDefinition[] = [
           file,
           filename: path.basename(file),
           // Identifies the bytes so a retry with the same file replays.
-          sha256: createHash("sha256").update(bytes).digest("hex"),
+          sha256: snapshot.sha256,
         },
         target: { type: "document", id: documentId },
         scope: { kind: "document", id: documentId },
@@ -313,9 +437,18 @@ export const documentImageCommandDefinitions: readonly CommandDefinition[] = [
     async execute(input, context) {
       if (!context.operationId)
         throw inputError("Image placement requires an operation identity.");
-      const bytes = await readFile(String(input.file));
-      if (createHash("sha256").update(bytes).digest("hex") !== input.sha256)
+      const snapshot = await readRegularUploadFile(
+        String(input.file),
+        context.cwd,
+        maxImageBytes,
+        {
+          regular: "Provide a regular image file.",
+          size: "Image must be 1 byte to 10 MiB.",
+        },
+      );
+      if (snapshot.sha256 !== input.sha256)
         throw inputError("The image file changed; run the command again.");
+      const bytes = Buffer.from(snapshot.content);
       const documentId = String(input.document_id);
       const assetId = await uploadAsset(
         context,
@@ -468,11 +601,15 @@ export const documentImageCommandDefinitions: readonly CommandDefinition[] = [
       if (after === undefined)
         throw new CliError("usage", "Provide --after <block-id>.");
       const file = reader.localPath(args.positionals[1]!);
-      const info = await stat(file).catch(() => undefined);
-      if (!info?.isFile()) throw inputError("Provide a regular file.");
-      if (info.size < 1 || info.size > maxFileBytes)
-        throw inputError("File must be 1 byte to 15 MiB.");
-      const bytes = await readFile(file);
+      const snapshot = await readRegularUploadFile(
+        file,
+        reader.cwd,
+        maxFileBytes,
+        {
+          regular: "Provide a regular file.",
+          size: "File must be 1 byte to 15 MiB.",
+        },
+      );
       const documentId = id(args.positionals[0], "Document");
       return {
         input: {
@@ -481,7 +618,7 @@ export const documentImageCommandDefinitions: readonly CommandDefinition[] = [
           file,
           filename: path.basename(file),
           // Identifies the bytes so a retry with the same file replays.
-          sha256: createHash("sha256").update(bytes).digest("hex"),
+          sha256: snapshot.sha256,
         },
         target: { type: "document", id: documentId },
         scope: { kind: "document", id: documentId },
@@ -490,9 +627,18 @@ export const documentImageCommandDefinitions: readonly CommandDefinition[] = [
     async execute(input, context) {
       if (!context.operationId)
         throw inputError("File placement requires an operation identity.");
-      const bytes = await readFile(String(input.file));
-      if (createHash("sha256").update(bytes).digest("hex") !== input.sha256)
+      const snapshot = await readRegularUploadFile(
+        String(input.file),
+        context.cwd,
+        maxFileBytes,
+        {
+          regular: "Provide a regular file.",
+          size: "File must be 1 byte to 15 MiB.",
+        },
+      );
+      if (snapshot.sha256 !== input.sha256)
         throw inputError("The file changed; run the command again.");
+      const bytes = Buffer.from(snapshot.content);
       const documentId = String(input.document_id);
       const filename = String(input.filename);
       const assetId = await uploadAsset(context, documentId, filename, bytes);

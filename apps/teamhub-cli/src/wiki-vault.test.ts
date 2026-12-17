@@ -1,16 +1,29 @@
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   classifyVaultSyncPage,
+  discoverLocalMarkdownFiles,
   markdownLinksToObsidian,
   obsidianLinksToMarkdown,
   parseVaultMarkdown,
+  readVaultManifest,
+  readVaultMarkdownFile,
   renderVaultMarkdown,
   resolveSafeVaultPath,
   scanTextForPotentialSecrets,
   sha256Hex,
+  VAULT_MANIFEST_FILENAME,
   validateVaultPageKey,
 } from "./wiki-vault.js";
+
+const tempDirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+});
 
 describe("wiki-vault Obsidian & frontmatter helpers", () => {
   it("converts relative Markdown links to Obsidian wikilinks and back while preserving code fences, inline code, images, and external URLs", () => {
@@ -210,5 +223,70 @@ describe("wiki-vault Obsidian & frontmatter helpers", () => {
     expect(serialized).not.toContain(fakeGh);
     expect(serialized).not.toContain(fakeAgent);
     expect(serialized).not.toContain("syntheticPass99");
+  });
+
+  it("rejects null, array, malformed, and symlinked vault manifests and markdown files (#1765)", async () => {
+    const vaultDir = await mkdtemp(path.join(os.tmpdir(), "wiki-vault-sec-"));
+    const outsideDir = await mkdtemp(
+      path.join(os.tmpdir(), "wiki-vault-outside-"),
+    );
+    tempDirs.push(vaultDir, outsideDir);
+
+    const manifestPath = path.join(vaultDir, VAULT_MANIFEST_FILENAME);
+    for (const badJson of [
+      "null",
+      "[]",
+      "not json",
+      JSON.stringify({ schema_version: 1, pages: [null] }),
+      JSON.stringify({ schema_version: 1, pages: { "topics/a.md": null } }),
+      JSON.stringify({
+        schema_version: 1,
+        pages: { "topics/a.md": { document_id: 123 } },
+      }),
+    ]) {
+      await writeFile(manifestPath, badJson, "utf8");
+      await expect(readVaultManifest(vaultDir), badJson).rejects.toThrow(
+        /Unsupported vault manifest format/i,
+      );
+    }
+
+    if (process.platform !== "win32") {
+      // Symlinked manifest pointing outside the vault must fail closed without leaking.
+      await rm(manifestPath, { force: true });
+      const outsideSecret = path.join(outsideDir, "secret.json");
+      await writeFile(
+        outsideSecret,
+        JSON.stringify({
+          schema_version: 1,
+          wiki_revision_id: "LEAKED_FROM_OUTSIDE",
+          link_format: "markdown",
+          updated_at: "2026-12-17T00:00:00Z",
+          pages: {},
+        }),
+        "utf8",
+      );
+      await symlink(outsideSecret, manifestPath);
+      await expect(readVaultManifest(vaultDir)).rejects.toThrow(
+        /symbolic link/i,
+      );
+
+      // Symlinked vault root must be refused by discoverLocalMarkdownFiles and readVaultManifest.
+      const vaultLink = path.join(outsideDir, "vault-link");
+      await symlink(vaultDir, vaultLink);
+      expect(await discoverLocalMarkdownFiles(vaultLink)).toEqual([]);
+      await expect(readVaultManifest(vaultLink)).rejects.toThrow(
+        /symbolic link/i,
+      );
+
+      // Symlinked markdown file inside vault must be refused by readVaultMarkdownFile.
+      const topicsDir = path.join(vaultDir, "topics");
+      await mkdir(topicsDir, { recursive: true });
+      const outsideMd = path.join(outsideDir, "secret.md");
+      await writeFile(outsideMd, "# Secret\n", "utf8");
+      await symlink(outsideMd, path.join(topicsDir, "leaked.md"));
+      await expect(
+        readVaultMarkdownFile(vaultDir, "topics/leaked.md"),
+      ).rejects.toThrow(/symbolic link/i);
+    }
   });
 });

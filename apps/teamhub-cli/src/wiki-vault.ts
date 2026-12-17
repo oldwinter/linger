@@ -1,10 +1,17 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
+import { CliError } from "./errors.js";
+import {
+  ContextRuntimeFileError,
+  readExactHostFile,
+} from "./files/host-file-reader.js";
 import { writeProtectedFileNoFollow } from "./files/protected-output.js";
 
 export const VAULT_MANIFEST_FILENAME = ".linger-wiki-sync.json";
 export const VAULT_MANIFEST_SCHEMA_VERSION = 1 as const;
+const MAX_VAULT_MANIFEST_BYTES = 10 * 1024 * 1024;
+export const MAX_VAULT_MARKDOWN_BYTES = 10 * 1024 * 1024;
 
 export type VaultLinkFormat = "markdown" | "obsidian";
 
@@ -676,37 +683,188 @@ export function classifyVaultSyncPage(input: {
   return local!.canonicalSha256 === remote!.sha256 ? "unchanged" : "conflict";
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseVaultManifestEntry(
+  key: string,
+  value: unknown,
+  manifestPath: string,
+): VaultManifestEntry {
+  if (
+    key === "__proto__" ||
+    key === "constructor" ||
+    key === "prototype" ||
+    !isPlainRecord(value)
+  ) {
+    throw new CliError(
+      "invalid_input",
+      `Unsupported vault manifest format in ${manifestPath}`,
+    );
+  }
+  const safeKey = validateVaultPageKey(key);
+  const {
+    document_id,
+    page_key,
+    title,
+    collection,
+    remote_version_id,
+    remote_sha256,
+    local_file_sha256,
+    link_format,
+    synced_at,
+  } = value;
+  if (
+    typeof document_id !== "string" ||
+    typeof page_key !== "string" ||
+    typeof title !== "string" ||
+    typeof collection !== "string" ||
+    typeof remote_version_id !== "string" ||
+    typeof remote_sha256 !== "string" ||
+    typeof local_file_sha256 !== "string" ||
+    typeof synced_at !== "string"
+  ) {
+    throw new CliError(
+      "invalid_input",
+      `Unsupported vault manifest format in ${manifestPath}`,
+    );
+  }
+  return {
+    document_id,
+    page_key: validateVaultPageKey(page_key || safeKey),
+    title,
+    collection,
+    remote_version_id,
+    remote_sha256,
+    local_file_sha256,
+    link_format: link_format === "obsidian" ? "obsidian" : "markdown",
+    synced_at,
+  };
+}
+
 export async function readVaultManifest(
   rootDir: string,
 ): Promise<VaultManifest | null> {
-  const manifestPath = path.join(
-    path.resolve(rootDir),
-    VAULT_MANIFEST_FILENAME,
-  );
-  let raw: string;
+  const resolvedRoot = path.resolve(rootDir);
+  const manifestPath = path.join(resolvedRoot, VAULT_MANIFEST_FILENAME);
+  let rootInfo;
   try {
-    raw = await readFile(manifestPath, "utf8");
+    rootInfo = await lstat(resolvedRoot);
   } catch (error) {
     if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
       return null;
     }
     throw error;
   }
-  const parsed = JSON.parse(raw) as Partial<VaultManifest>;
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to read vault manifest from symbolic link or non-directory: ${resolvedRoot}.`,
+    );
+  }
+  const canonicalRoot = await realpath(resolvedRoot);
+  const canonicalManifest = path.join(canonicalRoot, VAULT_MANIFEST_FILENAME);
+  let manifestInfo;
+  try {
+    manifestInfo = await lstat(canonicalManifest);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+  if (manifestInfo.isSymbolicLink() || !manifestInfo.isFile()) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to read symbolic link or special file at ${manifestPath}.`,
+    );
+  }
+  let raw: string;
+  try {
+    const snapshot = await readExactHostFile(
+      canonicalRoot,
+      VAULT_MANIFEST_FILENAME,
+      MAX_VAULT_MANIFEST_BYTES,
+      new AbortController().signal,
+    );
+    raw = Buffer.from(snapshot.content).toString("utf8");
+  } catch (error) {
+    if (error instanceof ContextRuntimeFileError) {
+      throw new CliError(
+        "invalid_input",
+        `Refusing to read invalid or oversized vault manifest at ${manifestPath}.`,
+      );
+    }
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new CliError(
+      "invalid_input",
+      `Unsupported vault manifest format in ${manifestPath}`,
+    );
+  }
   if (
+    !isPlainRecord(parsed) ||
     parsed.schema_version !== VAULT_MANIFEST_SCHEMA_VERSION ||
-    typeof parsed.pages !== "object" ||
-    parsed.pages === null
+    !isPlainRecord(parsed.pages)
   ) {
-    throw new Error(`Unsupported vault manifest format in ${manifestPath}`);
+    throw new CliError(
+      "invalid_input",
+      `Unsupported vault manifest format in ${manifestPath}`,
+    );
+  }
+  const pages: Record<string, VaultManifestEntry> = {};
+  for (const [key, entry] of Object.entries(parsed.pages)) {
+    const validated = parseVaultManifestEntry(key, entry, manifestPath);
+    pages[validated.page_key] = validated;
   }
   return {
     schema_version: VAULT_MANIFEST_SCHEMA_VERSION,
-    wiki_revision_id: String(parsed.wiki_revision_id ?? ""),
+    wiki_revision_id:
+      typeof parsed.wiki_revision_id === "string"
+        ? parsed.wiki_revision_id
+        : "",
     link_format: parsed.link_format === "obsidian" ? "obsidian" : "markdown",
-    updated_at: String(parsed.updated_at ?? ""),
-    pages: { ...parsed.pages },
+    updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : "",
+    pages,
   };
+}
+
+export async function readVaultMarkdownFile(
+  rootDir: string,
+  pageKey: string,
+): Promise<string> {
+  const safeKey = validateVaultPageKey(pageKey);
+  const resolvedRoot = path.resolve(rootDir);
+  const rootInfo = await lstat(resolvedRoot).catch(() => undefined);
+  if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to read vault file from symbolic link or non-directory: ${resolvedRoot}.`,
+    );
+  }
+  const canonicalRoot = await realpath(resolvedRoot);
+  try {
+    const snapshot = await readExactHostFile(
+      canonicalRoot,
+      safeKey,
+      MAX_VAULT_MARKDOWN_BYTES,
+      new AbortController().signal,
+    );
+    return Buffer.from(snapshot.content).toString("utf8");
+  } catch (error) {
+    if (error instanceof ContextRuntimeFileError) {
+      throw new CliError(
+        "invalid_input",
+        `Refusing to read symbolic link, special, or oversized vault file: ${safeKey}.`,
+      );
+    }
+    throw error;
+  }
 }
 
 export async function writeFileAtomic(
@@ -760,8 +918,8 @@ export async function discoverLocalMarkdownFiles(
 ): Promise<readonly string[]> {
   const resolvedRoot = path.resolve(rootDir);
   try {
-    const info = await stat(resolvedRoot);
-    if (!info.isDirectory()) return [];
+    const info = await lstat(resolvedRoot);
+    if (info.isSymbolicLink() || !info.isDirectory()) return [];
   } catch {
     return [];
   }

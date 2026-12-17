@@ -558,4 +558,62 @@ describe("teamhub wiki sync & export-garden commands", () => {
       expect(await readdir(hooksDir)).toEqual([]);
     }
   });
+
+  it("handles null/array manifests cleanly and refuses symlinked manifest during wiki sync (#1765)", async () => {
+    const env = await createEnv(async () =>
+      Response.json({
+        wiki_revision_id: "rev_1",
+        published_at: "2026-12-17T00:00:00Z",
+        pages: [],
+      }),
+    );
+    const vaultDir = path.join(env.cwd, "vault");
+    await mkdir(vaultDir, { recursive: true });
+    const manifestPath = path.join(vaultDir, VAULT_MANIFEST_FILENAME);
+
+    for (const payload of [
+      "null",
+      JSON.stringify({ schema_version: 1, pages: [null] }),
+    ]) {
+      await writeFile(manifestPath, payload, "utf8");
+      const res = await env.run([
+        "wiki",
+        "sync",
+        "--dir",
+        vaultDir,
+        "--mode",
+        "export",
+      ]);
+      expect(res.code, payload).toBe(2);
+      expect(res.stderr).not.toContain("TypeError");
+      expect(res.stderr).toMatch(/Unsupported vault manifest format/i);
+    }
+
+    if (process.platform !== "win32") {
+      await rm(manifestPath, { force: true });
+      const outsideSecret = path.join(env.cwd, "outside.json");
+      await writeFile(
+        outsideSecret,
+        JSON.stringify({
+          schema_version: 1,
+          wiki_revision_id: "LEAKED_FROM_OUTSIDE",
+          link_format: "markdown",
+          updated_at: "2026-12-17T00:00:00Z",
+          pages: {},
+        }),
+        "utf8",
+      );
+      await symlink(outsideSecret, manifestPath);
+      const res = await env.run([
+        "wiki",
+        "sync",
+        "--dir",
+        vaultDir,
+        "--mode",
+        "export",
+      ]);
+      expect(res.code).toBe(2);
+      expect(res.stdout + res.stderr).not.toContain("LEAKED_FROM_OUTSIDE");
+    }
+  });
 });

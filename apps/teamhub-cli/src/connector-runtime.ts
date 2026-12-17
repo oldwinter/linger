@@ -30,6 +30,11 @@ import {
 } from "./input-issues.js";
 import type { ConnectorFile } from "./connector-files.js";
 import { accountIdentityText, displayText } from "./display-text.js";
+import {
+  generateFenceNonce,
+  neutralizeFenceTags,
+  wrapUntrustedData,
+} from "@linger/service-kit/prompt-fence";
 
 export type { Json };
 export interface ConnectorBinding {
@@ -414,13 +419,17 @@ export function connectorDefinition(spec: ConnectorSpec): CommandDefinition {
       try {
         const result = await spec.execute(input, runtime);
         if (runtime.confirmation) return confirmation();
-        const output = { account: accountOutput(runtime), ...result };
-        if (!(await validateSchema(outputSchema, output)))
+        const rawOutput = { account: accountOutput(runtime), ...result };
+        if (!(await validateSchema(outputSchema, rawOutput)))
           throw new CliError(
             "incomplete_response",
             "The application result does not satisfy this command's output schema.",
           );
-        return output;
+        const app = spec.app?.(input) ?? spec.command[0]!;
+        if (spec.readOnly) {
+          return fenceConnectorReadOutput(rawOutput, app);
+        }
+        return neutralizeConnectorOutput(rawOutput);
       } catch (error) {
         if (runtime.confirmation) return confirmation();
         if (runtime.completedWrites)
@@ -806,35 +815,159 @@ function label(key: string): string {
     .replace(/\bId\b/gu, "ID")
     .replace(/^./u, (x) => x.toUpperCase());
 }
+const UNTRUSTED_CONNECTOR_TEXT_KEYS = new Set([
+  "subject",
+  "snippet",
+  "bodyText",
+  "bodyHtml",
+  "text",
+  "body",
+  "markdown",
+  "title",
+  "description",
+  "location",
+  "bio",
+  "company",
+  "name",
+  "parentPath",
+  "message",
+  "characters",
+  "patch",
+  "summary",
+  "content",
+]);
+
+const OPAQUE_CONNECTOR_STRING_KEYS = new Set([
+  "nextCursor",
+  "sha256",
+  "path",
+  "connectionId",
+  "receivedAt",
+  "createdAt",
+  "updatedAt",
+  "closedAt",
+  "pushedAt",
+  "mergedAt",
+  "lastModified",
+  "last_edited_time",
+  "modifiedAt",
+  "date",
+  "dateTime",
+  "timeZone",
+]);
+
+const rawConnectorOutputs = new WeakMap<
+  Json,
+  { readonly raw: Json; readonly app: string }
+>();
+
+function connectorFenceSource(app: string): string {
+  const normalized = app
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/gu, "_")
+    .replace(/^_+|_+$/gu, "");
+  return normalized ? `connector_${normalized}` : "connector";
+}
+
+function sanitizeAccountOutput(account: unknown): unknown {
+  if (!account || typeof account !== "object" || Array.isArray(account)) {
+    return account;
+  }
+  const src = account as Json;
+  return {
+    ...src,
+    ...(typeof src.displayName === "string"
+      ? { displayName: neutralizeFenceTags(src.displayName) }
+      : {}),
+    ...(typeof src.identityLabel === "string"
+      ? { identityLabel: neutralizeFenceTags(src.identityLabel) }
+      : {}),
+  };
+}
+
+function transformConnectorValue(
+  key: string,
+  value: unknown,
+  fence: { readonly nonce: string; readonly source: string } | undefined,
+): unknown {
+  if (typeof value === "string") {
+    if (OPAQUE_CONNECTOR_STRING_KEYS.has(key)) return value;
+    if (fence && UNTRUSTED_CONNECTOR_TEXT_KEYS.has(key) && value.length > 0) {
+      return wrapUntrustedData(value, fence);
+    }
+    return neutralizeFenceTags(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => transformConnectorValue(key, item, fence));
+  }
+  if (value && typeof value === "object") {
+    const out: Json = {};
+    for (const [childKey, childValue] of Object.entries(value as Json)) {
+      out[childKey] = transformConnectorValue(childKey, childValue, fence);
+    }
+    return out;
+  }
+  return value;
+}
+
+function fenceConnectorReadOutput(rawOutput: Json, app: string): Json {
+  const fence = {
+    nonce: generateFenceNonce(),
+    source: connectorFenceSource(app),
+  };
+  const fenced: Json = {};
+  for (const [key, value] of Object.entries(rawOutput)) {
+    fenced[key] =
+      key === "account"
+        ? sanitizeAccountOutput(value)
+        : transformConnectorValue(key, value, fence);
+  }
+  rawConnectorOutputs.set(fenced, { raw: rawOutput, app });
+  return fenced;
+}
+
+function neutralizeConnectorOutput(rawOutput: Json): Json {
+  const sanitized: Json = {};
+  for (const [key, value] of Object.entries(rawOutput)) {
+    sanitized[key] =
+      key === "account"
+        ? sanitizeAccountOutput(value)
+        : transformConnectorValue(key, value, undefined);
+  }
+  return sanitized;
+}
+
 export function renderConnectorResult(result: Json): string {
-  const account = record(result.account);
-  const lines = [
-    `Account: ${clean(accountIdentityText(account.name, account.identityLabel) || account.displayName)} (${clean(account.connectionId)})`,
-  ];
-  const submitted = record(result.result ?? {});
+  const tracked = rawConnectorOutputs.get(result);
+  const sourceResult = tracked ? tracked.raw : result;
+  const account = record(sourceResult.account);
+  const header = `Account: ${neutralizeFenceTags(clean(accountIdentityText(account.name, account.identityLabel) || account.displayName))} (${neutralizeFenceTags(clean(account.connectionId))})`;
+  const submitted = record(sourceResult.result ?? {});
   if (submitted.action === "confirmation_requested") {
     const confirmation = record(submitted.confirmation);
-    lines.push(
-      `Confirmation requested: the sponsor must approve this on the card in the chat (card ${clean(confirmation.messageId)}).`,
+    return [
+      header,
+      `Confirmation requested: the sponsor must approve this on the card in the chat (card ${neutralizeFenceTags(clean(confirmation.messageId))}).`,
       "TeamHub runs it after approval and sends you the result; a denial comes with its reason, and an unapproved card expires after 24 hours.",
       "Do not run this command again, and do not try another way to do the same thing; continue with other work.",
-    );
-    return lines.join("\n");
+    ].join("\n");
   }
+  const bodyLines: string[] = [];
   const visit = (key: string, value: unknown, depth: number) => {
     if (value === undefined) return;
     const indent = "  ".repeat(depth);
     if (Array.isArray(value)) {
-      lines.push(`${indent}${label(key)}: ${value.length}`);
+      bodyLines.push(`${indent}${label(key)}: ${value.length}`);
       value.forEach((row, index) => {
         if (row && typeof row === "object") {
-          lines.push(`${indent}  [${index + 1}]`);
+          bodyLines.push(`${indent}  [${index + 1}]`);
           for (const [name, item] of Object.entries(row))
             visit(name, item, depth + 2);
-        } else lines.push(`${indent}  ${clean(row)}`);
+        } else bodyLines.push(`${indent}  ${clean(row)}`);
       });
     } else if (value && typeof value === "object") {
-      lines.push(`${indent}${label(key)}:`);
+      bodyLines.push(`${indent}${label(key)}:`);
       for (const [name, item] of Object.entries(value))
         visit(name, item, depth + 1);
     } else if (
@@ -844,13 +977,19 @@ export function renderConnectorResult(result: Json): string {
           key,
         ))
     ) {
-      lines.push(`${indent}${label(key)}:`, clean(value));
+      bodyLines.push(`${indent}${label(key)}:`, clean(value));
     } else
-      lines.push(
+      bodyLines.push(
         `${indent}${label(key)}: ${typeof value === "boolean" ? (value ? "yes" : "no") : clean(value)}`,
       );
   };
-  for (const [key, value] of Object.entries(result))
+  for (const [key, value] of Object.entries(sourceResult))
     if (key !== "account") visit(key, value, 0);
-  return lines.join("\n");
+  if (bodyLines.length === 0) return header;
+  const appName =
+    tracked?.app ?? (typeof account.name === "string" ? account.name : "");
+  const fencedBody = wrapUntrustedData(bodyLines.join("\n"), {
+    source: connectorFenceSource(appName),
+  });
+  return `${header}\n${fencedBody}`;
 }

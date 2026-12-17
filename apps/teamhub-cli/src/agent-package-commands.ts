@@ -1,13 +1,19 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import type { components } from "@linger/wire-contracts/teamhub-agent-api/types";
 import type { CommandDefinition } from "./command-definition.js";
 import { assertPositionals, option } from "./command-input.js";
 import { displayText } from "./display-text.js";
 import { CliError } from "./errors.js";
+import {
+  ContextRuntimeFileError,
+  readExactHostFile,
+} from "./files/host-file-reader.js";
 import { assertPublicPath } from "./files/protected-output.js";
-import { teamHubData } from "./http-client.js";
+import { isExcludedPublicationEntry } from "./files/publication-filter.js";
+import { readBounded, teamHubData } from "./http-client.js";
 import { invalidFlag, usageError } from "./input-issues.js";
 
 type Json = Record<string, unknown>;
@@ -18,6 +24,8 @@ type WorkspaceMergePolicy =
   components["schemas"]["AgentPackageWorkspaceMergePolicy"];
 
 const MAX_PACKAGE_ARCHIVE_BYTES = 48 * 1024 * 1024;
+const MAX_PASSPHRASE_FILE_BYTES = 4096;
+const DARWIN_SYSTEM_SYMLINKS = new Set(["/var", "/tmp", "/etc"]);
 const VALID_CONFLICT_POLICIES = new Set<string>([
   "rename",
   "skip",
@@ -54,20 +62,149 @@ function resolvePath(cwd: string, flag: string, raw: string): string {
   return path.isAbsolute(trimmed) ? trimmed : path.resolve(cwd, trimmed);
 }
 
+function isWithinBase(base: string, target: string): boolean {
+  const rel = path.relative(base, target);
+  return (
+    rel === "" ||
+    (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
+async function assertNoSymlinkAncestors(
+  resolvedPath: string,
+  errorMessage: string,
+): Promise<void> {
+  const root = path.parse(resolvedPath).root;
+  const rel = path.relative(root, resolvedPath);
+  if (!rel || rel === ".") return;
+  let cursor = root;
+  for (const segment of rel.split(path.sep)) {
+    if (!segment || segment === ".") continue;
+    cursor = path.join(cursor, segment);
+    if (process.platform === "darwin" && DARWIN_SYSTEM_SYMLINKS.has(cursor)) {
+      continue;
+    }
+    const entry = await lstat(cursor).catch(() => undefined);
+    if (!entry || entry.isSymbolicLink()) {
+      throw new CliError("invalid_input", errorMessage);
+    }
+  }
+}
+
+async function readRegularLocalBytes(
+  filePath: string,
+  cwd: string,
+  maxBytes: number,
+  messages: {
+    readonly unreadable: string;
+    readonly nonRegular: string;
+    readonly tooLarge: string;
+  },
+): Promise<Buffer> {
+  if (filePath.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to read protected path: ${filePath}.`,
+    );
+  }
+  const resolved = path.resolve(cwd, filePath);
+  if (resolved.split(/[\\/]/u).some(isExcludedPublicationEntry)) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to read protected path: ${filePath}.`,
+    );
+  }
+  let info;
+  try {
+    info = await lstat(resolved);
+  } catch {
+    throw new CliError("invalid_input", messages.unreadable);
+  }
+  if (info.isSymbolicLink() || !info.isFile() || info.size <= 0) {
+    throw new CliError("invalid_input", messages.nonRegular);
+  }
+  if (info.size > maxBytes) {
+    throw new CliError("invalid_input", messages.tooLarge);
+  }
+  const resolvedCwd = path.resolve(cwd);
+  const resolvedTmp = path.resolve(os.tmpdir());
+  let sourceRoot: string;
+  let relativePosix: string;
+  if (isWithinBase(resolvedCwd, resolved)) {
+    sourceRoot = await realpath(resolvedCwd).catch(() => {
+      throw new CliError("invalid_input", messages.unreadable);
+    });
+    relativePosix = path
+      .relative(resolvedCwd, resolved)
+      .split(path.sep)
+      .join("/");
+  } else if (isWithinBase(resolvedTmp, resolved)) {
+    sourceRoot = await realpath(resolvedTmp).catch(() => {
+      throw new CliError("invalid_input", messages.unreadable);
+    });
+    relativePosix = path
+      .relative(resolvedTmp, resolved)
+      .split(path.sep)
+      .join("/");
+  } else {
+    await assertNoSymlinkAncestors(resolved, messages.nonRegular);
+    sourceRoot = await realpath(path.dirname(resolved)).catch(() => {
+      throw new CliError("invalid_input", messages.unreadable);
+    });
+    relativePosix = path.basename(resolved);
+  }
+  if (
+    !relativePosix ||
+    relativePosix === "." ||
+    path
+      .join(sourceRoot, relativePosix)
+      .split(/[\\/]/u)
+      .some(isExcludedPublicationEntry)
+  ) {
+    throw new CliError(
+      "invalid_input",
+      `Refusing to read protected path: ${filePath}.`,
+    );
+  }
+  try {
+    const snapshot = await readExactHostFile(
+      sourceRoot,
+      relativePosix,
+      maxBytes,
+      new AbortController().signal,
+    );
+    if (snapshot.sizeBytes <= 0) {
+      throw new CliError("invalid_input", messages.nonRegular);
+    }
+    return Buffer.from(snapshot.content);
+  } catch (error) {
+    if (error instanceof CliError) throw error;
+    if (
+      error instanceof ContextRuntimeFileError &&
+      error.code === "too_large"
+    ) {
+      throw new CliError("invalid_input", messages.tooLarge);
+    }
+    throw new CliError("invalid_input", messages.nonRegular);
+  }
+}
+
 async function readPassphraseFile(
   cwd: string,
   rawPath: string,
 ): Promise<string> {
   const filePath = resolvePath(cwd, "--passphrase-file", rawPath);
-  let raw: string;
-  try {
-    raw = await readFile(filePath, "utf8");
-  } catch {
-    throw new CliError(
-      "invalid_input",
-      `Passphrase file could not be read: ${filePath}.`,
-    );
-  }
+  const bytes = await readRegularLocalBytes(
+    filePath,
+    cwd,
+    MAX_PASSPHRASE_FILE_BYTES,
+    {
+      unreadable: `Passphrase file could not be read: ${filePath}.`,
+      nonRegular: `Passphrase file must be a non-empty regular file: ${filePath}.`,
+      tooLarge: `Passphrase file exceeds the ${MAX_PASSPHRASE_FILE_BYTES}-byte limit: ${filePath}.`,
+    },
+  );
+  const raw = bytes.toString("utf8");
   const firstLine = raw.split(/\r?\n/u)[0]?.trim() ?? "";
   if (firstLine.length === 0) {
     throw new CliError(
@@ -441,7 +578,7 @@ const packageExportCommand: CommandDefinition = {
         body: JSON.stringify(body),
       },
     );
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = await readBounded(response, MAX_PACKAGE_ARCHIVE_BYTES);
     const filename = parseFilenameFromContentDisposition(
       response.headers.get("content-disposition"),
     );
@@ -706,28 +843,16 @@ const packageImportCommand: CommandDefinition = {
   },
   execute: async (input, context) => {
     const filePath = resolvePath(context.cwd, "--file", String(input.file));
-    let info;
-    try {
-      info = await stat(filePath);
-    } catch {
-      throw new CliError(
-        "invalid_input",
-        `Package file could not be read: ${filePath}.`,
-      );
-    }
-    if (!info.isFile() || info.size <= 0) {
-      throw new CliError(
-        "invalid_input",
-        `Package file must be a non-empty regular file: ${filePath}.`,
-      );
-    }
-    if (info.size > MAX_PACKAGE_ARCHIVE_BYTES) {
-      throw new CliError(
-        "invalid_input",
-        `Package archive exceeds the 48 MiB limit: ${filePath}.`,
-      );
-    }
-    const bytes = await readFile(filePath);
+    const bytes = await readRegularLocalBytes(
+      filePath,
+      context.cwd,
+      MAX_PACKAGE_ARCHIVE_BYTES,
+      {
+        unreadable: `Package file could not be read: ${filePath}.`,
+        nonRegular: `Package file must be a non-empty regular file: ${filePath}.`,
+        tooLarge: `Package archive exceeds the 48 MiB limit: ${filePath}.`,
+      },
+    );
     const body: CliImportBody = {
       archive_base64: bytes.toString("base64"),
       dry_run: input.dry_run === true,
