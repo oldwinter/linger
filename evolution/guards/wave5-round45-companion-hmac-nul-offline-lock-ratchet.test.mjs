@@ -79,13 +79,14 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
     );
   });
 
-  test("catches Companion HMAC drop, localDisplay loop bypass, signingKey OR bypass, and loopback host bypass (#1727)", () => {
+  test("closes #1769 G61-1..G61-4 Companion HMAC, localDisplay, signingKey, and loopback Host probes", () => {
+    // G61-1: !hmac.Equal(...) && len(signature) > 0
     withMutatedLiveRepoG61(
       {
         "apps/teamhub/internal/app/handlers_mobile_phones.go": (src) =>
           src.replace(
             "if !hmac.Equal(signature, mac.Sum(nil)) {",
-            "if !hmac.Equal(signature, mac.Sum(nil)) && false {",
+            "if !hmac.Equal(signature, mac.Sum(nil)) && len(signature) > 0 {",
           ),
       },
       (dir) => {
@@ -96,12 +97,13 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
         );
       },
     );
+    // G61-2: localDisplay marker loop body neutralized
     withMutatedLiveRepoG61(
       {
         "apps/teamhub/internal/app/feature_network_activity.go": (src) =>
           src.replace(
             "if len(r.Header.Values(name)) != 0 {\n\t\t\treturn false\n\t\t}",
-            "if len(r.Header.Values(name)) != 0 {\n\t\t\t_ = name\n\t\t}",
+            "_ = r.Header.Values(name)",
           ),
       },
       (dir) => {
@@ -110,12 +112,13 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
         assert.ok(res.violations.some((v) => v.includes("localDisplay")));
       },
     );
+    // G61-3: signingKey OR delegated bypass
     withMutatedLiveRepoG61(
       {
         "apps/desktop/src/main/companion/gateway.ts": (src) =>
           src.replace(
             "isLoopbackHost(new URL(teamhubBase).hostname)",
-            "(isLoopbackHost(new URL(teamhubBase).hostname) || true)",
+            'isLoopbackHost(new URL(teamhubBase).hostname) || session.session_mode === "delegated"',
           ),
       },
       (dir) => {
@@ -126,12 +129,13 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
         );
       },
     );
+    // G61-4: isAllowedHostHeader loopback return OR bypass
     withMutatedLiveRepoG61(
       {
         "apps/desktop/src/main/companion/network.ts": (src) =>
           src.replace(
             'return isLoopbackHost(options.peerAddress ?? "");',
-            "return true;",
+            'return isLoopbackHost(options.peerAddress ?? "") || options.localIps.size >= 0;',
           ),
       },
       (dir) => {
@@ -144,13 +148,14 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
     );
   });
 
-  test("catches proactive AllowsOwnerAction OR bypass, jsonContainsNUL bypass, NUL route unwiring, and web/open breaker regression (#1728, #1729)", () => {
+  test("closes #1769 G61-5..G61-7 & G61-10 proactive AllowsOwnerAction, NUL middleware, and web/open overwrite probes", () => {
+    // G61-5: AllowsOwnerAction OR TaskID bypass
     withMutatedLiveRepoG61(
       {
         "apps/teamhub/internal/proactive/service.go": (src) =>
           src.replace(
             "!auth.ExternalAttribution.ExternalNonOwner",
-            "!auth.ExternalAttribution.ExternalNonOwner || true",
+            '!auth.ExternalAttribution.ExternalNonOwner || auth.TaskID != ""',
           ),
       },
       (dir) => {
@@ -159,6 +164,22 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
         assert.ok(res.violations.some((v) => v.includes("AllowsOwnerAction")));
       },
     );
+    // G61-6: mandate.go !AllowsOwnerAction && extra conjunct bypass
+    withMutatedLiveRepoG61(
+      {
+        "apps/teamhub/internal/proactive/mandate.go": (src) =>
+          src.replace(
+            "if !AllowsOwnerAction(auth) {",
+            'if !AllowsOwnerAction(auth) && input.RuleID == "strict" {',
+          ),
+      },
+      (dir) => {
+        const res = runGuard61(dir);
+        assert.equal(res.ok, false);
+        assert.ok(res.violations.some((v) => v.includes("AllowsOwnerAction")));
+      },
+    );
+    // G61-7a: jsonContainsNUL returns false
     withMutatedLiveRepoG61(
       {
         "apps/teamhub/internal/app/middleware_text.go": (src) =>
@@ -175,12 +196,13 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
         );
       },
     );
+    // G61-7b: invalidWorkItemCursor returns false after decoding
     withMutatedLiveRepoG61(
       {
-        "apps/teamhub/internal/app/routes_public.go": (src) =>
+        "apps/teamhub/internal/app/middleware_text.go": (src) =>
           src.replace(
-            'route(http.MethodGet, "/v0/rooms/:roomId/work-items", httpapi.ListRoomWorkItemsParams{}, a.validateWorkItemCursor, session, a.listRoomWorkItems)',
-            'route(http.MethodGet, "/v0/rooms/:roomId/work-items", httpapi.ListRoomWorkItemsParams{}, session, a.listRoomWorkItems)',
+            "return err != nil || jsonContainsNUL(data)",
+            "_ = err; _ = jsonContainsNUL(data); return false",
           ),
       },
       (dir) => {
@@ -191,12 +213,13 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
         );
       },
     );
+    // G61-10: CommandOpen guardTarget overwritten after open: prefix assignment
     withMutatedLiveRepoG61(
       {
         "apps/teamhub/internal/websearch/websearch.go": (src) =>
           src.replace(
             'guardTarget = outboundguard.WebSearchTargetPrefix + "open:" + norm',
-            "guardTarget = norm",
+            'guardTarget = outboundguard.WebSearchTargetPrefix + "open:" + norm\n\t\t\tguardTarget = outboundguard.WebSearchTargetPrefix + norm',
           ),
       },
       (dir) => {
@@ -209,13 +232,14 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
     );
   });
 
-  test("catches offline Wiki graph CDN re-introduction, Air-Gap auto-toggle or confirmation drop, and voice/jury null guard drops (#1733, #1734, #1742)", () => {
+  test("closes #1769 G61-8, G61-9, and G61-11 offline CSP ///*, voice/jury OR bypass, and split Air-Gap fetch probes", () => {
+    // G61-8a: protocol-relative // and wildcard * in Go CSP
     withMutatedLiveRepoG61(
       {
         "apps/teamhub/internal/app/handlers_personal_wiki.go": (src) =>
           src.replace(
             "script-src 'unsafe-inline';",
-            "script-src 'unsafe-inline' https://cdn.jsdelivr.net;",
+            "script-src 'unsafe-inline' //cdn.evil.test *;",
           ),
       },
       (dir) => {
@@ -224,47 +248,66 @@ describe("Guard 61: Round 45 Companion HMAC, NUL Middleware & Offline CSP lock",
         assert.ok(res.violations.some((v) => v.includes("offline-only CSP")));
       },
     );
+    // G61-8b: protocol-relative // and wildcard * in TS graphPolicy
     withMutatedLiveRepoG61(
       {
-        "apps/web/src/features/local-vaults/deep-link-bridge.tsx": (src) =>
+        "apps/web/src/features/memory/wiki-graph-page.tsx": (src) =>
           src.replace(
-            'void navigate(resolveSettingsSectionPath(tenantId, "airgap"));',
-            'void fetch("/v0/local/airgap", { method: "PUT" });',
+            "script-src 'unsafe-inline';",
+            "script-src 'unsafe-inline' //cdn.evil.test *;",
           ),
       },
       (dir) => {
         const res = runGuard61(dir);
         assert.equal(res.ok, false);
-        assert.ok(
-          res.violations.some((v) => v.includes("deep-link-bridge.tsx")),
-        );
+        assert.ok(res.violations.some((v) => v.includes("offline-only CSP")));
       },
     );
-    withMutatedLiveRepoG61(
-      {
-        "apps/web/src/features/local-vaults/deep-link-bridge.tsx": (src) =>
-          src.replace('event.action === "toggle"', "false"),
-      },
-      (dir) => {
-        const res = runGuard61(dir);
-        assert.equal(res.ok, false);
-        assert.ok(
-          res.violations.some((v) => v.includes("deep-link-bridge.tsx")),
-        );
-      },
-    );
+    // G61-9a: voice-inventory OR null bypass
     withMutatedLiveRepoG61(
       {
         "apps/web/src/features/voice-settings/voice-inventory.ts": (src) =>
           src.replace(
             'typeof entry?.id === "string" && entry.id.length > 0',
-            "entry.id.length > 0",
+            '(typeof entry?.id === "string" || entry === null) && entry.id.length > 0',
           ),
       },
       (dir) => {
         const res = runGuard61(dir);
         assert.equal(res.ok, false);
         assert.ok(res.violations.some((v) => v.includes("voice-inventory.ts")));
+      },
+    );
+    // G61-9b: jury-api OR bypass
+    withMutatedLiveRepoG61(
+      {
+        "apps/web/src/features/local-jury/jury-api.ts": (src) =>
+          src.replace(
+            "Boolean(juror) && MAGI_PRESET_ID_SET.has(juror.persona_id)",
+            "(Boolean(juror) || juror === null) && MAGI_PRESET_ID_SET.has(juror.persona_id)",
+          ),
+      },
+      (dir) => {
+        const res = runGuard61(dir);
+        assert.equal(res.ok, false);
+        assert.ok(res.violations.some((v) => v.includes("jury-api.ts")));
+      },
+    );
+    // G61-11: concatenated string fetch("/v0/" + "local/airgap", ...)
+    withMutatedLiveRepoG61(
+      {
+        "apps/web/src/features/local-vaults/deep-link-bridge.tsx": (src) =>
+          src.replace(
+            'void navigate(resolveSettingsSectionPath(tenantId, "airgap"));',
+            'void fetch("/v0/" + "local/airgap", { method: "PUT" });\n          void navigate(resolveSettingsSectionPath(tenantId, "airgap"));',
+          ),
+      },
+      (dir) => {
+        const res = runGuard61(dir);
+        assert.equal(res.ok, false);
+        assert.ok(
+          res.violations.some((v) => v.includes("deep-link-bridge.tsx")),
+        );
       },
     );
   });

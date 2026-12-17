@@ -369,7 +369,16 @@ function verifyCompanionHmacAndLocalDisplayLocks(loaded, violations) {
           (d) =>
             !/&&/.test(d) && /\bisLoopbackHost\s*\(\s*bareHost\s*\)/.test(d),
         ),
-      (b) => /\breturn\s+isLoopbackHost\s*\(\s*options\.peerAddress\b/.test(b),
+      (b) => {
+        const retExpr = /\breturn\s+([^;\n}]+)/.exec(b)?.[1]?.trim() ?? "";
+        const unwrapped = unwrapOuterParens(retExpr);
+        return (
+          unwrapped.length > 0 &&
+          splitTopLevelOp(unwrapped, "||").length === 1 &&
+          !/\|\|/.test(unwrapped) &&
+          /^isLoopbackHost\s*\(\s*options\.peerAddress\b/.test(unwrapped)
+        );
+      },
     );
   if (!desktopCompanionLocked) {
     violations.push(
@@ -491,6 +500,7 @@ function verifyProactiveNulAndWebOpenLocks(loaded, violations) {
         /\breturn\b/.test(b),
     ) &&
     /\bbase64\.RawURLEncoding\.DecodeString\s*\(\s*value\s*\)/.test(cursorFn) &&
+    !/\breturn\s+false\b/.test(cursorFn) &&
     standaloneDisjunct(cursorReturnExpr, /\berr\s*!=\s*nil\b/) &&
     standaloneDisjunct(
       cursorReturnExpr,
@@ -546,25 +556,33 @@ function verifyProactiveNulAndWebOpenLocks(loaded, violations) {
     );
   }
 
-  // 2c. websearch/websearch.go CommandOpen per-host Retry-After prefix (#1729)
+  // 2c. websearch/websearch.go CommandOpen per-host Retry-After prefix (#1729, G61-10)
   const runBackendFn = liveGoFn(loaded.websearch, "runSingleBackend");
-  const webOpenPrefixOk = hasLiveGoIf(
-    runBackendFn,
-    (c) => {
-      const conj = splitTopLevelOp(unwrapOuterParens(stripGoInitG61(c)), "&&");
-      return (
-        conj.length === 2 &&
-        conj.some((p) => /\brequest\.Command\s*==\s*CommandOpen\b/.test(p)) &&
-        conj.some((p) =>
-          /\bstrings\.TrimSpace\s*\(\s*request\.URL\s*\)\s*!=\s*""/.test(p),
-        )
-      );
-    },
-    (b) =>
-      /\bguardTarget\s*=\s*outboundguard\.WebSearchTargetPrefix\s*\+\s*"open:"\s*\+\s*norm\b/.test(
-        b,
-      ),
-  );
+  const openIfMatch =
+    /\bif\s+request\.Command\s*==\s*CommandOpen\s*&&\s*strings\.TrimSpace\s*\(\s*request\.URL\s*\)\s*!=\s*""\s*\{/.exec(
+      runBackendFn,
+    );
+  const openIfOpenIdx = openIfMatch
+    ? runBackendFn.indexOf("{", openIfMatch.index)
+    : -1;
+  const openIfBlock =
+    openIfOpenIdx >= 0
+      ? (readBalancedBraces(runBackendFn, openIfOpenIdx) ?? "")
+      : "";
+  const afterOpenIf =
+    openIfOpenIdx >= 0
+      ? runBackendFn.slice(openIfOpenIdx + openIfBlock.length)
+      : "";
+  const openAssignRe =
+    /\bguardTarget\s*=\s*outboundguard\.WebSearchTargetPrefix\s*\+\s*"open:"\s*\+\s*norm\b/;
+  const openAssignMatch = openAssignRe.exec(openIfBlock);
+  const afterAssignInIf = openAssignMatch
+    ? openIfBlock.slice(openAssignMatch.index + openAssignMatch[0].length)
+    : "";
+  const webOpenPrefixOk =
+    Boolean(openAssignMatch) &&
+    !/\bguardTarget\s*=/.test(afterAssignInIf) &&
+    !/\bguardTarget\s*=/.test(afterOpenIf);
   if (!webOpenPrefixOk) {
     violations.push(
       `[${GUARD_ID}] websearch/websearch.go runSingleBackend must prefix CommandOpen guardTarget with outboundguard.WebSearchTargetPrefix + "open:" so single 429s honor Retry-After (#1729).`,
@@ -573,7 +591,11 @@ function verifyProactiveNulAndWebOpenLocks(loaded, violations) {
 }
 
 function verifyOfflineGraphDeepLinkAndVoiceNullLocks(loaded, violations) {
-  // 3a. Personal Wiki Knowledge Graph offline CSP (#1734)
+  // 3a. Personal Wiki Knowledge Graph offline CSP (#1734, G61-8)
+  const isStrictOfflineCsp = (policy) =>
+    policy.includes("default-src 'none'") &&
+    policy.includes("connect-src 'none'") &&
+    !/https?:|wss?:|\/\/|(?:\s|^)\*(?:\s|;|$)|cdn\.jsdelivr\.net/i.test(policy);
   const wikiSrc = stripGoSourceComments(loaded.personalWiki);
   const cspVal =
     /\bconst\s+personalWikiGraphCSP\s*=\s*"([^"]+)"/.exec(wikiSrc)?.[1] ?? "";
@@ -581,13 +603,15 @@ function verifyOfflineGraphDeepLinkAndVoiceNullLocks(loaded, violations) {
     loaded.personalWiki,
     "getPersonalKnowledgeGraphVisualization",
   );
+  const cspHeaderCalls = [
+    ...graphHandlerFn.matchAll(
+      /\bc\.Header\s*\(\s*"Content-Security-Policy"\s*,([^)]+)\)/g,
+    ),
+  ];
   const serverCspOk =
-    cspVal.includes("default-src 'none'") &&
-    cspVal.includes("connect-src 'none'") &&
-    !/https?:|cdn\.jsdelivr\.net/i.test(cspVal) &&
-    /\bc\.Header\s*\(\s*"Content-Security-Policy"\s*,\s*personalWikiGraphCSP\s*\)/.test(
-      graphHandlerFn,
-    );
+    isStrictOfflineCsp(cspVal) &&
+    cspHeaderCalls.length > 0 &&
+    cspHeaderCalls.every((m) => m[1].trim() === "personalWikiGraphCSP");
 
   const graphPageSrc = stripDeadFalseBranches(
     stripCStyleComments(loaded.wikiGraphPage),
@@ -595,9 +619,7 @@ function verifyOfflineGraphDeepLinkAndVoiceNullLocks(loaded, violations) {
   const pagePolicy =
     /\bconst\s+graphPolicy\s*=\s*`([^`]+)`/.exec(graphPageSrc)?.[1] ?? "";
   const pageCspOk =
-    pagePolicy.includes("default-src 'none'") &&
-    pagePolicy.includes("connect-src 'none'") &&
-    !/https?:|cdn\.jsdelivr\.net/i.test(pagePolicy) &&
+    isStrictOfflineCsp(pagePolicy) &&
     /sandbox\s*=\s*"allow-scripts"/.test(graphPageSrc) &&
     /referrerPolicy\s*=\s*"no-referrer"/.test(graphPageSrc) &&
     /\$\{graphPolicy\}/.test(graphPageSrc);
@@ -658,7 +680,7 @@ function verifyOfflineGraphDeepLinkAndVoiceNullLocks(loaded, violations) {
     /\bresolveSettingsSectionPath\s*\(\s*tenantId\s*,\s*"airgap"\s*\)/.test(
       airgapCase,
     ) &&
-    !/\/v0\/local\/airgap|\bsetAirgap\b|\btoggleAirgap\b|\bfetch\s*\(/i.test(
+    !/\/v0\/local\/airgap|local\/airgap|\bsetAirgap\b|\btoggleAirgap\b|\bfetch\s*\(|\bXMLHttpRequest\b|\bsendBeacon\b|\bclient\.api\./i.test(
       airgapCase,
     );
   if (!airgapSafe) {
@@ -667,13 +689,66 @@ function verifyOfflineGraphDeepLinkAndVoiceNullLocks(loaded, violations) {
     );
   }
 
-  // 3c. Voice inventory & Jury null-element guards (#1733)
+  // 3c. Voice inventory & Jury null-element guards (#1733, G61-9)
   const voiceInvFn = liveTsFn(loaded.voiceInventory, "voiceInventoryItems");
+  const filterCallIdx = voiceInvFn.indexOf(".filter(");
+  const filterArgs =
+    filterCallIdx >= 0
+      ? (readBalancedParens(
+          voiceInvFn,
+          voiceInvFn.indexOf("(", filterCallIdx),
+        ) ?? "")
+      : "";
+  const voiceArrow =
+    /^\(\s*(?:\(\s*([A-Za-z_$]\w*)[^)]*\)|([A-Za-z_$]\w*))\s*=>\s*([\s\S]+)\)$/.exec(
+      filterArgs.trim(),
+    );
+  const voiceParam = voiceArrow?.[1] ?? voiceArrow?.[2] ?? "";
+  const voiceExpr = unwrapOuterParens((voiceArrow?.[3] ?? "").trim());
+  const voiceConj = splitTopLevelOp(voiceExpr, "&&");
+  const voiceFilterOk =
+    Boolean(voiceParam) &&
+    splitTopLevelOp(voiceExpr, "||").length === 1 &&
+    voiceConj.every((p) => !/\|\|/.test(p)) &&
+    voiceConj.some((p) =>
+      new RegExp(
+        `\\btypeof\\s+${voiceParam}\\?\\.\\s*id\\s*===\\s*"string"`,
+      ).test(p),
+    ) &&
+    voiceConj.some((p) =>
+      new RegExp(`\\b${voiceParam}\\.id\\.length\\s*>\\s*0\\b`).test(p),
+    );
+
   const magiCardFn = liveTsFn(loaded.juryApi, "isMagiReadingCard");
-  const nullGuardsOk =
-    /\btypeof\s+entry\?\.\s*id\s*===\s*"string"/.test(voiceInvFn) &&
-    /\bBoolean\s*\(\s*juror\s*\)\s*&&/.test(magiCardFn);
-  if (!nullGuardsOk) {
+  const someCallIdx = magiCardFn.indexOf(".some(");
+  const someArgs =
+    someCallIdx >= 0
+      ? (readBalancedParens(magiCardFn, magiCardFn.indexOf("(", someCallIdx)) ??
+        "")
+      : "";
+  const magiArrow =
+    /^\(\s*(?:\(\s*([A-Za-z_$]\w*)[^)]*\)|([A-Za-z_$]\w*))\s*=>\s*([\s\S]+)\)$/.exec(
+      someArgs.trim(),
+    );
+  const magiParam = magiArrow?.[1] ?? magiArrow?.[2] ?? "";
+  const magiExpr = unwrapOuterParens((magiArrow?.[3] ?? "").trim());
+  const magiConj = splitTopLevelOp(magiExpr, "&&");
+  const magiSomeOk =
+    Boolean(magiParam) &&
+    splitTopLevelOp(magiExpr, "||").length === 1 &&
+    magiConj.every((p) => !/\|\|/.test(p)) &&
+    magiConj.some((p) =>
+      new RegExp(
+        `^(?:Boolean\\s*\\(\\s*${magiParam}\\s*\\)|${magiParam}\\s*!==?\\s*null|${magiParam})$`,
+      ).test(unwrapOuterParens(p)),
+    ) &&
+    magiConj.some((p) =>
+      new RegExp(
+        `\\bMAGI_PRESET_ID_SET\\.has\\s*\\(\\s*${magiParam}\\.persona_id\\s*\\)`,
+      ).test(p),
+    );
+
+  if (!voiceFilterOk || !magiSomeOk) {
     violations.push(
       `[${GUARD_ID}] voice-inventory.ts and local-jury/jury-api.ts must preserve null-safe entry filtering before reading entry.id / juror.persona_id (#1733).`,
     );

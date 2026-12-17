@@ -53,6 +53,10 @@ const CONTRACT_FILES = {
     "contracts/runner-gateway",
     "envelope.schema.json",
   ),
+  generatedGatewayTypes: path.posix.join(
+    "contracts/generated/typescript/src/generated/runner-gateway",
+    "types.ts",
+  ),
   openApiLab: path.posix.join(
     "contracts/openapi/components",
     "local-ai-lab.yaml",
@@ -356,7 +360,7 @@ function parseOpenApiActions(raw, violations) {
   return actions;
 }
 
-function parseGatewayTypeActions(raw, violations) {
+function parseGatewayTypeActions(raw, generatedTypesRaw, violations) {
   const stripped = stripCStyleComments(raw);
   const match =
     /\bexport\s+type\s+LocalAiControlActionName\s*=([\s\S]*?);/.exec(stripped);
@@ -366,9 +370,35 @@ function parseGatewayTypeActions(raw, violations) {
     );
     return new Set();
   }
+  const rhs = match[1].trim();
   const actions = new Set();
-  for (const m of match[1].matchAll(/"([a-z0-9_]+)"/g)) {
-    actions.add(m[1]);
+  if (/^LocalAiControlAction$/.test(rhs)) {
+    const imported =
+      /\bimport\s+type\s*\{[^}]*\bLocalAiControlAction\b[^}]*\}\s*from\s*["']@linger\/wire-contracts\/runner-gateway(?:\/types)?["']/.test(
+        stripped,
+      );
+    if (!imported) {
+      violations.push(
+        `[${GUARD_ID}] ${CONTRACT_FILES.gatewayMgmt} aliases LocalAiControlActionName = LocalAiControlAction without importing LocalAiControlAction from @linger/wire-contracts/runner-gateway.`,
+      );
+      return actions;
+    }
+    const genStripped = stripCStyleComments(generatedTypesRaw);
+    const genMatch =
+      /\bexport\s+type\s+LocalAiControlAction\s*=([\s\S]*?);/.exec(genStripped);
+    if (!genMatch) {
+      violations.push(
+        `[${GUARD_ID}] Missing export type LocalAiControlAction in ${CONTRACT_FILES.generatedGatewayTypes}.`,
+      );
+      return actions;
+    }
+    for (const m of genMatch[1].matchAll(/"([a-z0-9_]+)"/g)) {
+      actions.add(m[1]);
+    }
+  } else {
+    for (const m of rhs.matchAll(/"([a-z0-9_]+)"/g)) {
+      actions.add(m[1]);
+    }
   }
   if (actions.size === 0) {
     violations.push(
@@ -381,7 +411,9 @@ function parseGatewayTypeActions(raw, violations) {
 function parseHttpAllowlistAndVerifyGate(raw, violations) {
   const stripped = stripDeadFalseBranches(stripCStyleComments(raw));
   const decl =
-    /\bconst\s+VALID_LOCAL_AI_CONTROL_ACTIONS\s*=\s*new\s+Set\b/.exec(stripped);
+    /\bconst\s+VALID_LOCAL_AI_CONTROL_ACTIONS\b[^=]*=\s*new\s+Set\b/.exec(
+      stripped,
+    );
   if (!decl) {
     violations.push(
       `[${GUARD_ID}] Missing VALID_LOCAL_AI_CONTROL_ACTIONS in ${CONTRACT_FILES.httpExecutor}.`,
@@ -391,8 +423,41 @@ function parseHttpAllowlistAndVerifyGate(raw, violations) {
   const parenIdx = stripped.indexOf("(", decl.index);
   const argsBlock = parenIdx >= 0 ? readBalancedParens(stripped, parenIdx) : "";
   const actions = new Set();
-  for (const m of (argsBlock ?? "").matchAll(/"([a-z0-9_]+)"/g)) {
-    actions.add(m[1]);
+  const objKeysMatch =
+    /\bObject\.keys\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/.exec(argsBlock ?? "");
+  if (objKeysMatch) {
+    const regName = objKeysMatch[1];
+    const regMatch = new RegExp(`\\bconst\\s+${regName}\\s*=\\s*\\{`).exec(
+      stripped,
+    );
+    if (!regMatch) {
+      violations.push(
+        `[${GUARD_ID}] Could not locate ${regName} registry referenced by VALID_LOCAL_AI_CONTROL_ACTIONS in ${CONTRACT_FILES.httpExecutor}.`,
+      );
+    } else {
+      const openIdx = stripped.indexOf("{", regMatch.index);
+      const regBlock = readBalancedBraces(stripped, openIdx) ?? "";
+      const afterReg = stripped.slice(
+        openIdx + regBlock.length,
+        openIdx + regBlock.length + 120,
+      );
+      if (
+        !/^\s*as\s+const\s+satisfies\s+Record<\s*LocalAiControlActionName\s*,\s*true\s*>/.test(
+          afterReg,
+        )
+      ) {
+        violations.push(
+          `[${GUARD_ID}] ${CONTRACT_FILES.httpExecutor} ${regName} must retain "as const satisfies Record<LocalAiControlActionName, true>" compile-time exhaustiveness lock.`,
+        );
+      }
+      for (const m of regBlock.matchAll(/\b([a-z0-9_]+)\s*:\s*true\b/g)) {
+        actions.add(m[1]);
+      }
+    }
+  } else {
+    for (const m of (argsBlock ?? "").matchAll(/"([a-z0-9_]+)"/g)) {
+      actions.add(m[1]);
+    }
   }
   if (actions.size === 0) {
     violations.push(
@@ -467,6 +532,7 @@ export function checkRound46LocalAiControlDispatchParity(
     openApiActions = parseOpenApiActions(loaded.openApiLab, violations);
     gatewayTypeActions = parseGatewayTypeActions(
       loaded.gatewayMgmt,
+      loaded.generatedGatewayTypes,
       violations,
     );
     httpActions = parseHttpAllowlistAndVerifyGate(
