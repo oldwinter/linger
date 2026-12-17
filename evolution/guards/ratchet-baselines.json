@@ -46,7 +46,7 @@
     "apps/computer/local-daemon/internal/process/managed_service_unix.go": 1,
     "apps/computer/local-daemon/internal/telemetry/host_darwin.go": 1
   },
-  "daemon_spawn_allowlist_max_entries": 60,
+  "daemon_spawn_allowlist_max_entries": 50,
   "runtime_status_event_db_check_legacy_gaps": {
     "agent_runtime_status_events_metadata_check": [],
     "agent_runtime_status_events_type_check": []
@@ -116,5 +116,28 @@
     "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewOperationSchemaVariants.upsert_scenario.payload:missing-required:group_key",
     "strict-schema:apps/teamhub/internal/proactive/triage.go:triageOutputSchema:missing-required:summary",
     "strict-schema:apps/teamhub/internal/proactive/triage.go:triageOutputSchema:missing-required:tracking_title"
+  ],
+  "round47_p0_taint_idor_sql_legacy_gaps": [
+    "action-policy:external-non-owner-denied:ask_user",
+    "action-policy:external-non-owner-denied:check_task",
+    "action-policy:external-non-owner-denied:get_agent",
+    "action-policy:external-non-owner-denied:list_available_agents",
+    "action-policy:external-non-owner-denied:list_connected_apps",
+    "action-policy:external-non-owner-denied:read_knowledge",
+    "action-policy:external-non-owner-denied:search_knowledge",
+    "action-policy:external-non-owner-denied:send_task",
+    "action-policy:external-non-owner-denied:stop_task",
+    "action-policy:external-non-owner-denied:update_task",
+    "work-item-room-sql:no-nonexistent-assignee-actor-id-column",
+    "work-item-sql:get-work-item-for-human-task-idor",
+    "work-item-sql:list-work-items-for-human-task-idor"
+  ],
+  "round47_mesh_enterprise_airgap_legacy_gaps": [
+    "enterprise-audit-ingest:restrict-member-writes",
+    "enterprise-rbac:inference-token-can-manage-role",
+    "enterprise-zero-egress:block-external-askers-and-threads",
+    "enterprise-zero-egress:block-google-direct",
+    "local-identity:require-local-display",
+    "mesh-gateway:reject-non-origin-form-request-target"
   ]
 }

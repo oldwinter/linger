@@ -91,6 +91,8 @@ import { checkRound45CompanionHmacNulOfflineLock } from "./wave5-round45-compani
 import { checkRound45WebNullPayloadCrashRatchet } from "./wave5-round45-web-null-payload-crash-ratchet.mjs";
 import { checkRound46LocalAiControlDispatchParity } from "./wave5-round46-local-ai-control-parity-ratchet.mjs";
 import { checkRound46StrictSchemaAndProactiveNul } from "./wave5-round46-strict-schema-and-proactive-nul-ratchet.mjs";
+import { checkRound47MeshEnterpriseAirgapRatchet } from "./wave5-round47-mesh-enterprise-airgap-ratchet.mjs";
+import { checkRound47P0TaintIdorSqlRatchet } from "./wave5-round47-p0-taint-idor-sql-ratchet.mjs";
 import { checkRoutineSourceFailureAndPrecheckPolicyBoundary } from "./wave5-routine-source-precheck-ratchet.mjs";
 import {
   checkCredentialVaultFillNotRevealAndKeychainBoundary,
@@ -1052,6 +1054,8 @@ export function runAllAntiRegressionRatchets(
     checkRound45WebNullPayloadCrashRatchet(repoRoot, baseline),
     checkRound46LocalAiControlDispatchParity(repoRoot, baseline),
     checkRound46StrictSchemaAndProactiveNul(repoRoot, baseline),
+    checkRound47P0TaintIdorSqlRatchet(repoRoot, baseline),
+    checkRound47MeshEnterpriseAirgapRatchet(repoRoot, baseline),
   ];
   const violations = checks.flatMap((check) => check.violations);
   const ratchetDownCandidates = checks.flatMap(
