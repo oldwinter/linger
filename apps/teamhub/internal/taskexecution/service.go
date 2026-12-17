@@ -329,8 +329,37 @@ func (s *Service) GetExecution(ctx context.Context, taskID string) (Execution, e
 	return execution, nil
 }
 
-// GetExecutionForHuman authorizes through the Work Item visibility rule, then
-// loads the Task ledger from one repeatable-read snapshot for product queries.
+// authorizeTaskReadForHuman verifies that accountID can access taskID as an
+// authorized Task reader via both Work Item visibility and Room/Sponsor access.
+func authorizeTaskReadForHuman(
+	ctx context.Context,
+	queries *store.Queries,
+	accountID, taskID string,
+) (store.WorkItem, error) {
+	item, err := queries.GetWorkItemForHuman(ctx, store.GetWorkItemForHumanParams{
+		ID: taskID, AccountID: accountID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (item.Kind != "task" || !item.TaskExecutionGeneration.Valid)) {
+		return store.WorkItem{}, ErrNotFound
+	}
+	if err != nil {
+		return store.WorkItem{}, err
+	}
+	allowed, err := queries.CanAccountAccessWorkItemForRouting(ctx, store.CanAccountAccessWorkItemForRoutingParams{
+		TenantID: item.TenantID, WorkItemID: taskID, AccountID: accountID,
+	})
+	if err != nil {
+		return store.WorkItem{}, err
+	}
+	if !allowed {
+		return store.WorkItem{}, ErrNotFound
+	}
+	return item, nil
+}
+
+// GetExecutionForHuman authorizes through the Work Item visibility and Room or
+// Sponsor ownership rules, then loads the Task ledger from one repeatable-read
+// snapshot for product queries.
 func (s *Service) GetExecutionForHuman(
 	ctx context.Context,
 	accountID, taskID string,
@@ -344,13 +373,7 @@ func (s *Service) GetExecutionForHuman(
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	item, err := queries.GetWorkItemForHuman(ctx, store.GetWorkItemForHumanParams{
-		ID: taskID, AccountID: accountID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (item.Kind != "task" || !item.TaskExecutionGeneration.Valid)) {
-		return Execution{}, ErrNotFound
-	}
-	if err != nil {
+	if _, err := authorizeTaskReadForHuman(ctx, queries, accountID, taskID); err != nil {
 		return Execution{}, err
 	}
 	execution, err := getExecution(ctx, queries, taskID)

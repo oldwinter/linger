@@ -116,6 +116,9 @@ func (s *Service) Check(
 	if err != nil {
 		return CheckResult{}, err
 	}
+	if authorization.ExternalAttribution.ExternalNonOwner {
+		return CheckResult{}, ErrForbidden
+	}
 	queries := store.New(tx)
 	var result CheckResult
 	if taskID == "" {
@@ -215,6 +218,9 @@ func (s *Service) Send(
 	}
 	return s.change(ctx, token, sendTaskTool, input.InvocationID, input.TaskID, requestHash, true,
 		func(tx pgx.Tx, queries *store.Queries, authorization agentauth.Authorization, task store.GetDelegatedTaskForCoordinatorRow) (ChangeResult, error) {
+			if authorization.ExternalAttribution.ExternalNonOwner {
+				return ChangeResult{}, ErrForbidden
+			}
 			if task.AssigneeAgentID != "" && task.AssigneeAgentID != authorization.AgentActorID {
 				if _, err := resolveSponsorSpecialistInTx(ctx, queries, authorization, task.AssigneeAgentID); err != nil {
 					return ChangeResult{}, err
@@ -260,6 +266,9 @@ func (s *Service) Stop(
 	}
 	return s.change(ctx, token, stopTaskTool, invocationID, taskID, requestHash, false,
 		func(tx pgx.Tx, queries *store.Queries, authorization agentauth.Authorization, _ store.GetDelegatedTaskForCoordinatorRow) (ChangeResult, error) {
+			if authorization.ExternalAttribution.ExternalNonOwner {
+				return ChangeResult{}, ErrForbidden
+			}
 			revision, err := StopTask(ctx, tx, queries, authorization.TenantID, taskID, authorization.AgentActorID)
 			if err != nil {
 				return ChangeResult{}, err
@@ -347,6 +356,9 @@ func (s *Service) Update(
 	authorization, err := s.authorizeRoomMeta(ctx, tx, token, updateTaskTool)
 	if err != nil {
 		return UpdateResult{}, err
+	}
+	if authorization.ExternalAttribution.ExternalNonOwner {
+		return UpdateResult{}, ErrForbidden
 	}
 	receipt, replay, err := agentauth.LookupReceipt(ctx, tx, authorization.Principal, updateTaskTool, input.InvocationID, requestHash)
 	if errors.Is(err, agentauth.ErrReceiptConflict) {
@@ -559,7 +571,8 @@ func (s *Service) change(
 		if err != nil {
 			return ChangeResult{}, err
 		}
-		if preflight.Target.Kind != "room" || preflight.RoomID == "" || preflight.ParticipantTaskID != "" {
+		if preflight.Target.Kind != "room" || preflight.RoomID == "" || preflight.ParticipantTaskID != "" ||
+			preflight.ExternalAttribution.ExternalNonOwner {
 			return ChangeResult{}, ErrForbidden
 		}
 		lockedCallerActorID = preflight.AgentActorID
@@ -652,7 +665,8 @@ func (s *Service) authorizeRoomMeta(
 	if err != nil {
 		return agentauth.Authorization{}, err
 	}
-	if authorization.Target.Kind != "room" || authorization.RoomID == "" || authorization.ParticipantTaskID != "" {
+	if authorization.Target.Kind != "room" || authorization.RoomID == "" || authorization.ParticipantTaskID != "" ||
+		authorization.ExternalAttribution.ExternalNonOwner {
 		return agentauth.Authorization{}, ErrForbidden
 	}
 	return authorization, nil

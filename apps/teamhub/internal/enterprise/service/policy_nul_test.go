@@ -81,6 +81,10 @@ func TestEnterpriseNULByteValidationAndPG22021Mapping(t *testing.T) {
 	if mapped := mapPGError(pg22021); !errors.Is(mapped, ErrInvalidInput) {
 		t.Fatalf("mapPGError(22021) = %v, want ErrInvalidInput", mapped)
 	}
+	pg22P05 := &pgconn.PgError{Code: "22P05", Message: `unsupported Unicode escape sequence`}
+	if mapped := mapPGError(pg22P05); !errors.Is(mapped, ErrInvalidInput) {
+		t.Fatalf("mapPGError(22P05) = %v, want ErrInvalidInput", mapped)
+	}
 
 	svc := &Service{}
 	ctx := context.Background()

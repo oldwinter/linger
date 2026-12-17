@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -212,12 +213,21 @@ func (a *App) getCurrentIdentity(c *gin.Context) {
 	})
 }
 
+var errJSONContainsNUL = errors.New("JSON payload must not contain NUL bytes")
+
 func decodeJSON(c *gin.Context, target any) error {
 	return decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20), target, "request body must contain one JSON object")
 }
 
 func decodeStrictJSON(reader io.Reader, target any, multipleValueMessage string) error {
-	decoder := json.NewDecoder(reader)
+	if reader == nil {
+		return io.EOF
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		if key := agentExecutionClaimFromDecodeError(err); key != "" {
@@ -227,6 +237,9 @@ func decodeStrictJSON(reader io.Reader, target any, multipleValueMessage string)
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return errors.New(multipleValueMessage)
+	}
+	if jsonContainsNUL(data) {
+		return errJSONContainsNUL
 	}
 	return nil
 }

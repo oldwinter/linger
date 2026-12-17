@@ -59,6 +59,9 @@ func (a *App) agentKnowledge(c *gin.Context, tool string) {
 	if err == nil && auth.Principal == nil {
 		err = agentauth.ErrCredentialInvalid
 	}
+	if err == nil && auth.ExternalAttribution.ExternalNonOwner {
+		err = agentauth.ErrExternalNonOwnerForbidden
+	}
 	if a.writeAgentAuthError(c, "authorize current knowledge source", err) {
 		return
 	}

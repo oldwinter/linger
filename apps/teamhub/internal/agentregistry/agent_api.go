@@ -30,6 +30,11 @@ type AgentChange struct {
 	Confirm *typedcard.AgentChangeDecision
 }
 
+// ReadOnlySweepRedactedPrompt replaces private specialist system prompts when
+// get_agent runs under policy_mode=read_only_sweep while preserving the
+// non-empty OpenAPI contract on AgentAgentProfile.prompt.
+const ReadOnlySweepRedactedPrompt = "[redacted in read_only_sweep]"
+
 // GetSponsorAgent reads an active General Agent of the caller's Sponsor.
 func (s *Service) GetSponsorAgent(ctx context.Context, authorizer agentauth.Authorizer, token, actorID string) (api.AgentAgentProfile, error) {
 	tx, err := s.pool.Begin(ctx)
@@ -41,6 +46,9 @@ func (s *Service) GetSponsorAgent(ctx context.Context, authorizer agentauth.Auth
 	if err != nil {
 		return api.AgentAgentProfile{}, err
 	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		return api.AgentAgentProfile{}, agentauth.ErrExternalNonOwnerForbidden
+	}
 	target, err := lockSponsorAgent(ctx, store.New(tx), auth.TenantID, auth.SponsorActorID, actorID)
 	if err != nil {
 		return api.AgentAgentProfile{}, err
@@ -48,9 +56,13 @@ func (s *Service) GetSponsorAgent(ctx context.Context, authorizer agentauth.Auth
 	if err := tx.Commit(ctx); err != nil {
 		return api.AgentAgentProfile{}, err
 	}
+	prompt := target.registration.Instructions
+	if auth.IsReadOnlySweep() {
+		prompt = ReadOnlySweepRedactedPrompt
+	}
 	profile := api.AgentAgentProfile{
 		ActorId: target.registration.ActorID, Name: target.name,
-		Description: target.registration.Description, Prompt: target.registration.Instructions,
+		Description: target.registration.Description, Prompt: prompt,
 	}
 	if target.registration.AvatarKey.Valid && target.registration.AvatarKey.String != "" {
 		key := target.registration.AvatarKey.String

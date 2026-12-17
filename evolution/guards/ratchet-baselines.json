@@ -112,21 +112,7 @@
     "strict-schema:apps/teamhub/internal/proactive/triage.go:triageOutputSchema:missing-required:summary",
     "strict-schema:apps/teamhub/internal/proactive/triage.go:triageOutputSchema:missing-required:tracking_title"
   ],
-  "round47_p0_taint_idor_sql_legacy_gaps": [
-    "action-policy:external-non-owner-denied:ask_user",
-    "action-policy:external-non-owner-denied:check_task",
-    "action-policy:external-non-owner-denied:get_agent",
-    "action-policy:external-non-owner-denied:list_available_agents",
-    "action-policy:external-non-owner-denied:list_connected_apps",
-    "action-policy:external-non-owner-denied:read_knowledge",
-    "action-policy:external-non-owner-denied:search_knowledge",
-    "action-policy:external-non-owner-denied:send_task",
-    "action-policy:external-non-owner-denied:stop_task",
-    "action-policy:external-non-owner-denied:update_task",
-    "work-item-room-sql:no-nonexistent-assignee-actor-id-column",
-    "work-item-sql:get-work-item-for-human-task-idor",
-    "work-item-sql:list-work-items-for-human-task-idor"
-  ],
+  "round47_p0_taint_idor_sql_legacy_gaps": [],
   "round47_mesh_enterprise_airgap_legacy_gaps": [
     "enterprise-audit-ingest:restrict-member-writes",
     "enterprise-rbac:inference-token-can-manage-role",

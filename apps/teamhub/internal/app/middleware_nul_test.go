@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -203,5 +205,55 @@ func TestRejectJSONNULPreservesLiteralEscapes(t *testing.T) {
 	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"text":"literal \\u0000"}`)))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("literal escape rejected: %d", rec.Code)
+	}
+}
+
+func TestDecodeStrictJSONRejectsNULAcrossFieldsAndNestedJSONB(t *testing.T) {
+	t.Parallel()
+
+	type payload struct {
+		Text         string         `json:"text,omitempty"`
+		HardwareInfo map[string]any `json:"hardware_info,omitempty"`
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"top_level_escaped_nul", `{"text":"hello\u0000world"}`},
+		{"nested_jsonb_value_nul", `{"hardware_info":{"gpu":"H100\u0000bad"}}`},
+		{"nested_jsonb_key_nul", `{"hardware_info":{"gpu\u0000key":"H100"}}`},
+		{"deep_slice_nul", `{"hardware_info":{"tags":["ok","bad\u0000tag"]}}`},
+		{"raw_nul_byte", "{\"text\":\"raw\x00nul\"}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dst payload
+			err := decodeStrictJSON(strings.NewReader(tc.raw), &dst, "one object")
+			if err == nil {
+				t.Fatalf("decodeStrictJSON(%s) = nil, want error", tc.raw)
+			}
+		})
+	}
+
+	var clean payload
+	if err := decodeStrictJSON(strings.NewReader(`{"text":"literal \\u0000","hardware_info":{"gpu":"H100"}}`), &clean, "one object"); err != nil {
+		t.Fatalf("decodeStrictJSON rejected clean payload with literal escape: %v", err)
+	}
+	if clean.Text != `literal \u0000` {
+		t.Fatalf("clean.Text = %q, want literal \\u0000", clean.Text)
+	}
+
+	var empty payload
+	if err := decodeStrictJSON(strings.NewReader(""), &empty, "one object"); !errors.Is(err, io.EOF) {
+		t.Fatalf("empty body err = %v, want io.EOF", err)
+	}
+
+	var over payload
+	rec := httptest.NewRecorder()
+	limited := http.MaxBytesReader(rec, io.NopCloser(strings.NewReader(`{"text":"01234567890123456789"}`)), 8)
+	err := decodeStrictJSON(limited, &over, "one object")
+	var maxBytesErr *http.MaxBytesError
+	if !errors.As(err, &maxBytesErr) {
+		t.Fatalf("oversized body err = %v, want *http.MaxBytesError", err)
 	}
 }

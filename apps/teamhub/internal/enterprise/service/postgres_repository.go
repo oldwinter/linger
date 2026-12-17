@@ -44,7 +44,7 @@ func mapPGError(err error) error {
 		switch pgErr.Code {
 		case "23505":
 			return fmt.Errorf("%w: %s", ErrConflict, pgErr.ConstraintName)
-		case "23514", "22P02", "22021":
+		case "23514", "22P02", "22021", "22P05":
 			return fmt.Errorf("%w: %s", ErrInvalidInput, pgErr.Message)
 		}
 	}
