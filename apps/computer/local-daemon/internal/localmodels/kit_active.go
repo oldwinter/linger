@@ -79,24 +79,26 @@ func NormalizeKitManifestSource(raw string) KitManifestSource {
 
 // ActiveKitSnapshot stores one signed manifest and its unpacked kit directory.
 type ActiveKitSnapshot struct {
-	ManifestRaw string            `json:"manifestRaw"`
-	Signature   string            `json:"signature"`
-	Target      string            `json:"target"`
-	KitDir      string            `json:"kitDir"`
-	UpdatedAt   string            `json:"updatedAt"`
-	Source      KitManifestSource `json:"source,omitempty"`
+	ManifestRaw      string            `json:"manifestRaw"`
+	Signature        string            `json:"signature"`
+	Target           string            `json:"target"`
+	KitDir           string            `json:"kitDir"`
+	UpdatedAt        string            `json:"updatedAt"`
+	Source           KitManifestSource `json:"source,omitempty"`
+	RequestedChannel string            `json:"requestedChannel,omitempty"`
 }
 
 // ActiveKitRecord is the persisted <toolsRoot>/active.json pointer.
 type ActiveKitRecord struct {
-	Schema      string             `json:"schema"`
-	ManifestRaw string             `json:"manifestRaw"`
-	Signature   string             `json:"signature"`
-	Target      string             `json:"target"`
-	KitDir      string             `json:"kitDir"`
-	UpdatedAt   string             `json:"updatedAt"`
-	Source      KitManifestSource  `json:"source,omitempty"`
-	Previous    *ActiveKitSnapshot `json:"previous,omitempty"`
+	Schema           string             `json:"schema"`
+	ManifestRaw      string             `json:"manifestRaw"`
+	Signature        string             `json:"signature"`
+	Target           string             `json:"target"`
+	KitDir           string             `json:"kitDir"`
+	UpdatedAt        string             `json:"updatedAt"`
+	Source           KitManifestSource  `json:"source,omitempty"`
+	RequestedChannel string             `json:"requestedChannel,omitempty"`
+	Previous         *ActiveKitSnapshot `json:"previous,omitempty"`
 }
 
 // EffectiveSource returns the normalized discovery source ("channel", "npm",
@@ -124,6 +126,10 @@ type ResolveEffectiveKitOptions struct {
 	// When empty, ResolveEffectiveKit reads bundled.VersionFromDisk() unless
 	// bundled already points at the verified active kit directory.
 	BundledVersion string
+	// UpdateChannel configures the allowed release channel policy ("stable" or
+	// "next"; Desktop "beta"/"canary" values map to "next"). Empty or unknown
+	// values fail closed to "stable".
+	UpdateChannel string
 	// RetireStale deletes active.json when it is overtaken by bundled, uses a
 	// disallowed channel, or fails compatibility for the current Linger/Daemon.
 	RetireStale bool
@@ -342,12 +348,13 @@ func WriteActiveKitRecord(toolsRoot string, record ActiveKitRecord) error {
 		return fmt.Errorf("unsupported active kit record schema %q", record.Schema)
 	}
 	if err := validateActiveKitSnapshot(cleanRoot, ActiveKitSnapshot{
-		ManifestRaw: record.ManifestRaw,
-		Signature:   record.Signature,
-		Target:      record.Target,
-		KitDir:      record.KitDir,
-		UpdatedAt:   record.UpdatedAt,
-		Source:      record.Source,
+		ManifestRaw:      record.ManifestRaw,
+		Signature:        record.Signature,
+		Target:           record.Target,
+		KitDir:           record.KitDir,
+		UpdatedAt:        record.UpdatedAt,
+		Source:           record.Source,
+		RequestedChannel: record.RequestedChannel,
 	}); err != nil {
 		return err
 	}
@@ -391,6 +398,9 @@ func validateActiveKitSnapshot(cleanRoot string, snap ActiveKitSnapshot) error {
 	expectedDir := filepath.Join(cleanRoot, filepath.Base(cleanKitDir))
 	if !samePathOrResolvedParent(cleanKitDir, expectedDir) {
 		return errors.New("active kitDir escapes tools root")
+	}
+	if snap.RequestedChannel != "" && snap.RequestedChannel != KitChannelStable && snap.RequestedChannel != KitChannelNext {
+		return fmt.Errorf("active kit requestedChannel %q is invalid", snap.RequestedChannel)
 	}
 	return nil
 }
@@ -458,6 +468,9 @@ func ReadVerifiedActiveKit(toolsRoot string, opts VerifyKitManifestOptions) (*Ve
 	}
 	if record.Schema != ActiveKitRecordSchema {
 		return nil, fmt.Errorf("unsupported active.json schema %q", record.Schema)
+	}
+	if record.RequestedChannel != "" && record.RequestedChannel != KitChannelStable && record.RequestedChannel != KitChannelNext {
+		return nil, fmt.Errorf("active.json requestedChannel %q is invalid", record.RequestedChannel)
 	}
 	if _, err := time.Parse(time.RFC3339, record.UpdatedAt); err != nil {
 		return nil, errors.New("active.json updatedAt is invalid")
@@ -945,34 +958,44 @@ func ResolveEffectiveKit(toolsRoot string, bundled *Tool, opts ResolveEffectiveK
 	}
 
 	bundledVersion := strings.TrimSpace(opts.BundledVersion)
+	matchesConfigured := false
 	if bundledVersion == "" && effectiveBundled != nil {
 		if _, configuredKitDir, ok := KitDirFromTool(effectiveBundled); ok && samePathOrResolvedParent(configuredKitDir, active.KitDir) {
-			activeTool := buildActiveTool(active, effectiveBundled)
-			return EffectiveKitResolution{
-				Tool:        activeTool,
-				BundledTool: cloneTool(effectiveBundled),
-				Origin:      KitOriginActive,
-				Active:      active,
-				Reason:      "active_matches_configured",
-			}
+			matchesConfigured = true
 		}
 		bundledVersion = effectiveBundled.VersionFromDisk()
 	}
 
-	if bundledVersion != "" {
-		if !IsChannelAllowedForBaseline(active.Manifest.Channel, active.Manifest.Version, bundledVersion) {
-			retired := false
-			if opts.RetireStale && ClearActiveKitRecord(toolsRoot) == nil {
-				retired = true
-			}
-			return EffectiveKitResolution{
-				Tool:         cloneTool(effectiveBundled),
-				BundledTool:  cloneTool(effectiveBundled),
-				Origin:       KitOriginBundled,
-				RetiredStale: retired,
-				Reason:       "active_channel_disallowed",
-			}
+	effectivePolicy := ResolveConfiguredKitChannel(opts.UpdateChannel, nil)
+	if effectivePolicy != KitChannelNext && active.Record.RequestedChannel == KitChannelNext && active.Manifest.Channel == KitChannelNext {
+		effectivePolicy = KitChannelNext
+	}
+	if !IsChannelAllowedForPolicy(active.Manifest.Channel, active.Manifest.Version, bundledVersion, effectivePolicy) {
+		retired := false
+		if opts.RetireStale && ClearActiveKitRecord(toolsRoot) == nil {
+			retired = true
 		}
+		return EffectiveKitResolution{
+			Tool:         cloneTool(effectiveBundled),
+			BundledTool:  cloneTool(effectiveBundled),
+			Origin:       KitOriginBundled,
+			RetiredStale: retired,
+			Reason:       "active_channel_disallowed",
+		}
+	}
+
+	if matchesConfigured {
+		activeTool := buildActiveTool(active, effectiveBundled)
+		return EffectiveKitResolution{
+			Tool:        activeTool,
+			BundledTool: cloneTool(effectiveBundled),
+			Origin:      KitOriginActive,
+			Active:      active,
+			Reason:      "active_matches_configured",
+		}
+	}
+
+	if bundledVersion != "" {
 		cmp, cmpErr := CompareKitVersion(active.Manifest.Version, bundledVersion)
 		if cmpErr != nil || cmp <= 0 {
 			retired := false

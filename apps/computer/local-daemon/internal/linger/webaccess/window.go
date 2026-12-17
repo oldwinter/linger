@@ -191,7 +191,7 @@ func anonymousWindowBrowserArgs(profileDir, targetURL, proxyURL string) []string
 
 type windowLaunch struct {
 	executable, profileDir, targetURL string
-	args, env                         []string
+	args, coldStartArgs, env          []string
 	isSERP, keepExisting              bool
 }
 
@@ -204,9 +204,12 @@ func openAndReadAnonymousWindow(ctx context.Context, executable, profileDir, tar
 }
 
 func openAndReadLoggedInWindow(ctx context.Context, executable, targetURL string, env []string) (windowSnapshot, error) {
+	profileDirName := everydayBrowserProfileDir(executable, env)
 	launch := windowLaunch{
 		executable: executable, targetURL: targetURL,
-		args: loggedInWindowBrowserArgs(targetURL), env: env, keepExisting: true,
+		args:          loggedInWindowBrowserArgs(targetURL, profileDirName),
+		coldStartArgs: loggedInWindowBaseArgs(profileDirName),
+		env:           env, keepExisting: true,
 	}
 	if runtime.GOOS != "darwin" {
 		launch.profileDir = "everyday:" + strings.ToLower(filepath.Base(executable))

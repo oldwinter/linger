@@ -65,8 +65,8 @@ import {
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
 import {
   isRunInterruption,
-  runtimeFailureLineReason,
   runtimeFailureMessage,
+  runtimeFailureReason,
 } from "../runtime-status/runtime-failure-message";
 import {
   RestartResumePill,
@@ -531,7 +531,7 @@ function resolveAgentRuntimeStatusSegment({
   // message once it has gone out (an output closes its Segment).
   const queue = statusLineQueue(marks, activities, t);
   const failureReason =
-    state === "Failed" ? runtimeFailureLineReason(t, failure) : undefined;
+    state === "Failed" ? runtimeFailureReason(t, failure) : undefined;
   const failedText = failureReason
     ? t(m.runFailedWith, { reason: failureReason })
     : t(m.runFailed);

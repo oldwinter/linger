@@ -64,7 +64,8 @@ function isReasoningEffortNotOfferedDetail(detail?: string): boolean {
 }
 
 /** The cause of a failed Run in words, when the client knows its code. The
- * Runtime and its version stay out of it: the reader acts on the cause. */
+ * Runtime, its version and its raw error stay out of it: the reader acts on
+ * the cause, and the Activity panel keeps the raw error for diagnosis. */
 export function runtimeFailureReason(
   t: Translate,
   failure?: RuntimeExecutionFailure,
@@ -77,28 +78,6 @@ export function runtimeFailureReason(
     return t(m.failureReasoningEffortNotOffered);
   }
   return t(messages[failure.code]);
-}
-
-/** Codes whose words say only that something broke, not what. */
-const unspecificCodes: ReadonlySet<string> = new Set([
-  "execution_failed",
-  "unclassified",
-]);
-
-/**
- * The cause a failed Run's status line names. When the code says only that
- * something broke, the failure's redacted detail, such as a model service
- * refusing a request parameter, tells the reader what to change. A specific
- * code keeps its own advice.
- */
-export function runtimeFailureLineReason(
-  t: Translate,
-  failure?: RuntimeExecutionFailure,
-): string | undefined {
-  const reason = runtimeFailureReason(t, failure);
-  const detail = failure?.detail?.trim();
-  if (!failure || !detail) return reason;
-  return reason && !unspecificCodes.has(failure.code) ? reason : detail;
 }
 
 /**
