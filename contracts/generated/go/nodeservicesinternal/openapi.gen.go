@@ -1070,6 +1070,15 @@ func (e InternalErrorCode) Valid() bool {
 // Defines values for LocalAiControlRequestAction.
 const (
 	AirlockStatus               LocalAiControlRequestAction = "airlock_status"
+	AutoreviewDeleteRule        LocalAiControlRequestAction = "autoreview_delete_rule"
+	AutoreviewEvaluate          LocalAiControlRequestAction = "autoreview_evaluate"
+	AutoreviewRecordApproval    LocalAiControlRequestAction = "autoreview_record_approval"
+	AutoreviewResetBreaker      LocalAiControlRequestAction = "autoreview_reset_breaker"
+	AutoreviewRevokeAutonomy    LocalAiControlRequestAction = "autoreview_revoke_autonomy"
+	AutoreviewStatus            LocalAiControlRequestAction = "autoreview_status"
+	AutoreviewUpdateConfig      LocalAiControlRequestAction = "autoreview_update_config"
+	AutoreviewUpsertRule        LocalAiControlRequestAction = "autoreview_upsert_rule"
+	FlushEnterpriseAudit        LocalAiControlRequestAction = "flush_enterprise_audit"
 	LocalBenchmarkCancel        LocalAiControlRequestAction = "local_benchmark_cancel"
 	LocalBenchmarkStart         LocalAiControlRequestAction = "local_benchmark_start"
 	LocalBenchmarkStatus        LocalAiControlRequestAction = "local_benchmark_status"
@@ -1097,11 +1106,13 @@ const (
 	LocalVaultStatus            LocalAiControlRequestAction = "local_vault_status"
 	LocalVaultUpdateAccess      LocalAiControlRequestAction = "local_vault_update_access"
 	MeshStatus                  LocalAiControlRequestAction = "mesh_status"
+	OrgPolicyStatus             LocalAiControlRequestAction = "org_policy_status"
 	PrivacyCompare              LocalAiControlRequestAction = "privacy_compare"
 	PurgeVault                  LocalAiControlRequestAction = "purge_vault"
 	SetGameMode                 LocalAiControlRequestAction = "set_game_mode"
 	SubmitDecision              LocalAiControlRequestAction = "submit_decision"
 	UpdateGlossary              LocalAiControlRequestAction = "update_glossary"
+	UpdateOrgPolicy             LocalAiControlRequestAction = "update_org_policy"
 	UpdatePolicy                LocalAiControlRequestAction = "update_policy"
 )
 
@@ -1109,6 +1120,24 @@ const (
 func (e LocalAiControlRequestAction) Valid() bool {
 	switch e {
 	case AirlockStatus:
+		return true
+	case AutoreviewDeleteRule:
+		return true
+	case AutoreviewEvaluate:
+		return true
+	case AutoreviewRecordApproval:
+		return true
+	case AutoreviewResetBreaker:
+		return true
+	case AutoreviewRevokeAutonomy:
+		return true
+	case AutoreviewStatus:
+		return true
+	case AutoreviewUpdateConfig:
+		return true
+	case AutoreviewUpsertRule:
+		return true
+	case FlushEnterpriseAudit:
 		return true
 	case LocalBenchmarkCancel:
 		return true
@@ -1164,6 +1193,8 @@ func (e LocalAiControlRequestAction) Valid() bool {
 		return true
 	case MeshStatus:
 		return true
+	case OrgPolicyStatus:
+		return true
 	case PrivacyCompare:
 		return true
 	case PurgeVault:
@@ -1173,6 +1204,8 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case SubmitDecision:
 		return true
 	case UpdateGlossary:
+		return true
+	case UpdateOrgPolicy:
 		return true
 	case UpdatePolicy:
 		return true
@@ -14613,6 +14646,7 @@ type ExecuteLocalComputerAiControlResponse struct {
 	JSON200      *LocalAiControlResponse
 	JSON400      *BadRequest
 	JSON401      *Unauthenticated
+	JSON403      *Forbidden
 	JSON404      *NotFound
 	JSON409      *Conflict
 	JSON502      *BadGateway
@@ -19120,6 +19154,13 @@ func ParseExecuteLocalComputerAiControlResponse(rsp *http.Response) (*ExecuteLoc
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
 		var dest NotFound

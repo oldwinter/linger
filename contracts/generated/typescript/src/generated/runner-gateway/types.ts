@@ -411,7 +411,18 @@ export type LocalAiControlAction =
   | "local_vault_status"
   | "local_vault_reindex"
   | "local_vault_search"
-  | "local_vault_update_access";
+  | "local_vault_update_access"
+  | "autoreview_status"
+  | "autoreview_update_config"
+  | "autoreview_upsert_rule"
+  | "autoreview_delete_rule"
+  | "autoreview_reset_breaker"
+  | "autoreview_record_approval"
+  | "autoreview_revoke_autonomy"
+  | "autoreview_evaluate"
+  | "update_org_policy"
+  | "org_policy_status"
+  | "flush_enterprise_audit";
 /**
  * Runs a Computer-Owner-authorized read-only Antigravity status inspection on the host Computer without transmitting raw OAuth credentials.
  */
