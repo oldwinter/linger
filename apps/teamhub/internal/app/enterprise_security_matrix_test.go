@@ -886,3 +886,126 @@ func TestEnterpriseSSOStartRejectsUntrustedRedirectURI(t *testing.T) {
 		t.Fatalf("expected canonical derived redirect_uri in authorization_url, got %s", okRec.Body.String())
 	}
 }
+
+func TestEnterpriseRBACZeroEgressAndAuditIngestHardening1763(t *testing.T) {
+	h := newEnterpriseTestHarness(t, true, false)
+	h.seedUser("owner", "owner@acme.local", ent.RoleOwner)
+	h.seedUser("admin", "admin@acme.local", ent.RoleAdmin)
+	h.seedUser("secadmin", "secadmin@acme.local", ent.RoleSecurityAdmin)
+	h.seedUser("member", "member@acme.local", ent.RoleMember)
+	h.seedUser("auditor", "auditor@acme.local", ent.RoleAuditor)
+
+	base := "/v0/tenants/" + h.tenantID + "/enterprise"
+
+	// Lock airgap_zero_egress: true via security policy.
+	polRec := h.do("owner", http.MethodPut, base+"/security-policy", map[string]any{
+		"airgap_zero_egress":           true,
+		"allow_web_search":             false,
+		"allow_external_mcp":           false,
+		"allow_mobile_relay":           false,
+		"allow_skill_external_install": false,
+		"max_session_ttl_hours":        24,
+		"audit_retention_days":         365,
+		"dlp_redact_secrets":           true,
+	})
+	if polRec.Code != http.StatusOK {
+		t.Fatalf("save zero-egress policy: status=%d body=%s", polRec.Code, polRec.Body.String())
+	}
+
+	// 1. RoleAdmin and RoleSecurityAdmin cannot mint or revoke inference pool tokens targeting RoleOwner (#1763).
+	ownerTokRec := h.do("owner", http.MethodPost, base+"/inference-pool/tokens", map[string]any{
+		"account_id": h.accountIDs["owner"],
+		"label":      "owner-token",
+	})
+	if ownerTokRec.Code != http.StatusCreated {
+		t.Fatalf("owner create self token: status=%d body=%s", ownerTokRec.Code, ownerTokRec.Body.String())
+	}
+	var createdOwnerTok struct {
+		Token struct {
+			ID string `json:"id"`
+		} `json:"token"`
+	}
+	if err := json.Unmarshal(ownerTokRec.Body.Bytes(), &createdOwnerTok); err != nil || createdOwnerTok.Token.ID == "" {
+		t.Fatalf("decode owner token: err=%v body=%s", err, ownerTokRec.Body.String())
+	}
+
+	for _, actor := range []string{"admin", "secadmin"} {
+		mintRec := h.do(actor, http.MethodPost, base+"/inference-pool/tokens", map[string]any{
+			"account_id": h.accountIDs["owner"],
+			"label":      "escalated-by-" + actor,
+		})
+		if mintRec.Code != http.StatusForbidden {
+			t.Fatalf("%s minting owner inference token: status=%d want 403 body=%s", actor, mintRec.Code, mintRec.Body.String())
+		}
+		revokeRec := h.do(actor, http.MethodDelete, base+"/inference-pool/tokens/"+createdOwnerTok.Token.ID, nil)
+		if revokeRec.Code != http.StatusForbidden {
+			t.Fatalf("%s revoking owner inference token: status=%d want 403 body=%s", actor, revokeRec.Code, revokeRec.Body.String())
+		}
+	}
+
+	// Admin can still mint and revoke a RoleMember's token.
+	memberTokRec := h.do("admin", http.MethodPost, base+"/inference-pool/tokens", map[string]any{
+		"account_id": h.accountIDs["member"],
+		"label":      "member-token-by-admin",
+	})
+	if memberTokRec.Code != http.StatusCreated {
+		t.Fatalf("admin minting member token: status=%d body=%s", memberTokRec.Code, memberTokRec.Body.String())
+	}
+	var createdMemberTok struct {
+		Token struct {
+			ID string `json:"id"`
+		} `json:"token"`
+	}
+	if err := json.Unmarshal(memberTokRec.Body.Bytes(), &createdMemberTok); err != nil || createdMemberTok.Token.ID == "" {
+		t.Fatalf("decode member token: err=%v body=%s", err, memberTokRec.Body.String())
+	}
+	if revokeRec := h.do("secadmin", http.MethodDelete, base+"/inference-pool/tokens/"+createdMemberTok.Token.ID, nil); revokeRec.Code != http.StatusNoContent {
+		t.Fatalf("secadmin revoking member token: status=%d body=%s", revokeRec.Code, revokeRec.Body.String())
+	}
+
+	// 2 & 3. airgap_zero_egress blocks /connectors/google-direct, /external-askers, and /external-threads with 403 POLICY_LOCKED (#1763).
+	for _, actor := range []string{"member", "owner"} {
+		for _, tc := range []struct {
+			name   string
+			method string
+			path   string
+			body   any
+		}{
+			{"put_google_direct", http.MethodPut, "/v0/tenants/" + h.tenantID + "/connectors/google-direct", map[string]any{"client_id": "cid", "client_secret": "csec"}},
+			{"delete_google_direct", http.MethodDelete, "/v0/tenants/" + h.tenantID + "/connectors/google-direct", nil},
+			{"post_external_askers", http.MethodPost, "/v0/tenants/" + h.tenantID + "/agents/actor_agent_1/external-askers", map[string]any{"channel": "slack", "external_user_id": "U1"}},
+			{"delete_external_asker", http.MethodDelete, "/v0/tenants/" + h.tenantID + "/agents/actor_agent_1/external-askers/eask_1", nil},
+			{"leave_external_thread", http.MethodPost, "/v0/tenants/" + h.tenantID + "/agents/actor_agent_1/external-threads/link_1/leave", map[string]any{}},
+			{"bind_external_thread", http.MethodPost, "/v0/tenants/" + h.tenantID + "/agents/actor_agent_1/external-threads/link_1/bind-work-item", map[string]any{"work_item_id": "wi_1"}},
+		} {
+			rec := h.do(actor, tc.method, tc.path, tc.body)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "POLICY_LOCKED") {
+				t.Fatalf("[%s/%s] %s %s: status=%d body=%s, want 403 POLICY_LOCKED", actor, tc.name, tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// 4. POST /v0/tenants/:tenantId/enterprise/audit/ingest rejects RoleMember and RoleAuditor, allows Owner/Admin/SecurityAdmin (#1763).
+	ingestPayload := map[string]any{
+		"events": []map[string]any{{
+			"event_type":    "egress.attempt",
+			"computer_id":   "comp_1",
+			"action":        "egress.qa_test_entry",
+			"outcome":       "denied",
+			"domain_class":  "internet",
+			"airgap_locked": true,
+		}},
+	}
+	for _, denied := range []string{"member", "auditor"} {
+		rec := h.do(denied, http.MethodPost, base+"/audit/ingest", ingestPayload)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s POST audit/ingest: status=%d want 403 body=%s", denied, rec.Code, rec.Body.String())
+		}
+	}
+	for _, allowed := range []string{"owner", "admin", "secadmin"} {
+		rec := h.do(allowed, http.MethodPost, base+"/audit/ingest", ingestPayload)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s POST audit/ingest: status=%d want 200 body=%s", allowed, rec.Code, rec.Body.String())
+		}
+	}
+}

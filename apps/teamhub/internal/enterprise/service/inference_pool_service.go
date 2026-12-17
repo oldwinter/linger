@@ -729,6 +729,9 @@ func (s *Service) CreateInferenceToken(ctx context.Context, tenantID string, in 
 	if err != nil {
 		return CreatedInferenceToken{}, err
 	}
+	if targetAccountID != actor.AccountID && !CanManageRole(actor.Role, targetMember.Role) {
+		return CreatedInferenceToken{}, ErrForbidden
+	}
 	if targetMember.Status != MemberStatusActive {
 		return CreatedInferenceToken{}, ErrForbidden
 	}
@@ -798,8 +801,23 @@ func (s *Service) RevokeInferenceToken(ctx context.Context, tenantID, tokenID st
 	reason := "admin_revoked"
 	if tok.AccountID == actor.AccountID {
 		reason = "user_revoked"
-	} else if actor.Role != RoleOwner && actor.Role != RoleAdmin && actor.Role != RoleSecurityAdmin {
-		return ErrForbidden
+	} else {
+		if actor.Role != RoleOwner && actor.Role != RoleAdmin && actor.Role != RoleSecurityAdmin {
+			return ErrForbidden
+		}
+		targetMember, err := s.repo.GetMembershipByOrgAndAccount(ctx, org.ID, tok.AccountID)
+		if err != nil {
+			if !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			if actor.Role != RoleOwner {
+				return ErrForbidden
+			}
+		} else {
+			if !CanManageRole(actor.Role, targetMember.Role) {
+				return ErrForbidden
+			}
+		}
 	}
 
 	revoked, err := s.repo.RevokeInferenceToken(ctx, org.ID, tokenID, actor.AccountID, reason)

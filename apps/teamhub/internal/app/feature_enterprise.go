@@ -88,7 +88,9 @@ func (a *App) registerEnterpriseAuxiliaryRoutes(engine *gin.Engine) {
 	engine.POST("/v0/enterprise/invitations/accept", a.acceptEnterpriseMemberInvitation)
 
 	engine.POST("/v0/tenants/:tenantId/enterprise/audit/ingest",
-		session, entMode, a.requireNotAuditor(), a.ingestEnterpriseAuditEvents)
+		session, entMode,
+		a.requireOrgRole(ent.RoleOwner, ent.RoleAdmin, ent.RoleSecurityAdmin),
+		a.ingestEnterpriseAuditEvents)
 	engine.POST("/v0/tenants/:tenantId/enterprise/audit/report",
 		session, entMode,
 		a.requireOrgRole(ent.RoleOwner, ent.RoleAdmin, ent.RoleSecurityAdmin, ent.RoleAuditor),
@@ -256,13 +258,18 @@ func (a *App) enforceEnterprisePublicRouteAccess(c *gin.Context, p principal) bo
 		}
 		actor := enterpriseActorFromPrincipal(c, p)
 		switch {
-		case strings.HasPrefix(path, "/v0/external-connections") || path == "/v0/external-apps/provider-key":
+		case strings.HasPrefix(path, "/v0/external-connections") ||
+			path == "/v0/external-apps/provider-key" ||
+			strings.Contains(path, "/connectors/google-direct"):
 			if err := a.enterprise.EnforceExternalCapability(c.Request.Context(), tenantID, policy.CapabilityExternalApps, actor); err != nil {
 				a.writeEnterpriseError(c, "enforce external apps policy", err)
 				c.Abort()
 				return false
 			}
-		case strings.HasPrefix(path, "/v0/channels") || strings.Contains(path, "/external-channels"):
+		case strings.HasPrefix(path, "/v0/channels") ||
+			strings.Contains(path, "/external-channels") ||
+			strings.Contains(path, "/external-askers") ||
+			strings.Contains(path, "/external-threads"):
 			if err := a.enterprise.EnforceExternalCapability(c.Request.Context(), tenantID, policy.CapabilityExternalChannels, actor); err != nil {
 				a.writeEnterpriseError(c, "enforce external channels policy", err)
 				c.Abort()
