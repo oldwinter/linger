@@ -243,3 +243,34 @@ func TestLiveResidentSnapshotsAndTableEvictionRaceFree(t *testing.T) {
 	close(stop)
 	readerWG.Wait()
 }
+
+func TestResidentBindLivePreservesAntigravityCredentialInvalidation(t *testing.T) {
+	t.Parallel()
+	table := newResidentTable[*fakeResident]("antigravity")
+	table.limit = 2
+
+	prof := Profile{
+		TaskID:                "op-ag-cred-1",
+		AgentID:               "agent-ag",
+		ContextKey:            "ctx-ag",
+		AntigravityCredential: "cred-old",
+	}
+	p := newFakeResident("ag-key", nil)
+	p.res.bindLive("ag-key", prof, "", 54321, "antigravity", p.alive)
+	t.Cleanup(func() {
+		p.stop()
+		table.forget(p)
+	})
+
+	if p.res.credential != "cred-old" {
+		t.Fatalf("bindLive dropped AntigravityCredential: got %q, want %q", p.res.credential, "cred-old")
+	}
+
+	table.mu.Lock()
+	table.retiredCredential = "cred-old"
+	table.mu.Unlock()
+
+	if table.park(p, captureReleaseFence(prof), false, quietLogger(), nil) {
+		t.Fatal("expected park to reject resident bound via bindLive with retired credential")
+	}
+}

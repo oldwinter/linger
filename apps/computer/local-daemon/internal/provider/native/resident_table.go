@@ -213,6 +213,7 @@ func (r *residency) bindLive(key string, profile Profile, runtimeHome string, pi
 	r.key = key
 	r.contextKey = profile.ContextKey
 	r.agentID = profile.AgentID
+	r.credential = profile.AntigravityCredential
 	r.lineageOpID = opID
 	r.consumerOpID = opID
 	r.parked = false

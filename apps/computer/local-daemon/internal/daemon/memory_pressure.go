@@ -186,3 +186,42 @@ func (d *Daemon) sampleHostMemorySnapshot() (pressure string, swapUsed, ramTotal
 	}
 	return pressure, swapUsed, ramTotal, ramAvail, effectivePressure
 }
+
+type heartbeatPayload struct {
+	ActiveOperationIDs    []string                       `json:"active_operation_ids"`
+	Draining              *bool                          `json:"draining,omitempty"`
+	HostMemoryPressure    string                         `json:"host_memory_pressure,omitempty"`
+	HostSwapUsedBytes     *uint64                        `json:"host_swap_used_bytes,omitempty"`
+	HostRAMTotalBytes     *uint64                        `json:"host_ram_total_bytes,omitempty"`
+	HostRAMAvailableBytes *uint64                        `json:"host_ram_available_bytes,omitempty"`
+	PressurePolicy        *wire.HostMemoryPressurePolicy `json:"host_memory_pressure_policy,omitempty"`
+}
+
+func (d *Daemon) buildHeartbeatPayload() (heartbeatPayload, string) {
+	payload := heartbeatPayload{ActiveOperationIDs: d.activeOperationIDs()}
+	if d.runnerDraining.Load() {
+		draining := d.IsDraining()
+		payload.Draining = &draining
+	}
+	policy := CurrentMemoryPressurePolicy()
+	pressure, swapUsed, ramTotal, ramAvail, effectivePressure := d.sampleHostMemorySnapshot()
+	if d.hostMemoryPressurePolicyFeature.Load() {
+		// Policy-aware Agent Service: transmit full raw memory metrics together
+		// with host_memory_pressure_policy so host-admission evaluates custom
+		// thresholds and hysteresis directly.
+		payload.HostMemoryPressure = pressure
+		payload.HostSwapUsedBytes = swapUsed
+		payload.HostRAMTotalBytes = ramTotal
+		payload.HostRAMAvailableBytes = ramAvail
+		payload.PressurePolicy = policy.ToWire()
+	} else if d.hostMemoryPressureFeature.Load() {
+		// Legacy Agent Service without host_memory_pressure_policy support:
+		// transmit only the daemon-evaluated effective pressure tier (and
+		// ram_total_bytes) while omitting raw swap_used / ram_available so the
+		// old peer's hardcoded 8% RAM / 8 GiB swap rules cannot override custom
+		// thresholds or staggerEnabled=false.
+		payload.HostMemoryPressure = effectivePressure
+		payload.HostRAMTotalBytes = ramTotal
+	}
+	return payload, effectivePressure
+}
