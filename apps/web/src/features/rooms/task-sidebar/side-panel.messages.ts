@@ -38,6 +38,7 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   // The "Add panel view" menu and the launcher.
   documents: "Documents",
   agentInfo: "Agent info",
+  moreViews: "More views",
   launcherTitle: "Conversation details",
   agentInfoHint: "{name} · Settings & activity",
   agentTasksHint: "Live work items, decisions, and automations",

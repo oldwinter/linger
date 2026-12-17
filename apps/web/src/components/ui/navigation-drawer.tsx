@@ -15,6 +15,29 @@ const mobileQueries = {
   md: "(width < 48rem)",
 };
 
+export function useMobileViewport(
+  mobileBreakpoint: keyof typeof mobileQueries,
+) {
+  const mobileQuery = mobileQueries[mobileBreakpoint];
+  const subscribeToMobileViewport = useCallback(
+    (onChange: () => void) => {
+      const viewport = window.matchMedia(mobileQuery);
+      viewport.addEventListener("change", onChange);
+      return () => viewport.removeEventListener("change", onChange);
+    },
+    [mobileQuery],
+  );
+  const isMobileViewport = useCallback(
+    () => window.matchMedia(mobileQuery).matches,
+    [mobileQuery],
+  );
+  return useSyncExternalStore(
+    subscribeToMobileViewport,
+    isMobileViewport,
+    () => false,
+  );
+}
+
 export function NavigationDrawer({
   ariaLabel,
   children,
@@ -30,24 +53,7 @@ export function NavigationDrawer({
   onClose: () => void;
   open: boolean;
 }) {
-  const mobileQuery = mobileQueries[mobileBreakpoint];
-  const subscribeToMobileViewport = useCallback(
-    (onChange: () => void) => {
-      const viewport = window.matchMedia(mobileQuery);
-      viewport.addEventListener("change", onChange);
-      return () => viewport.removeEventListener("change", onChange);
-    },
-    [mobileQuery],
-  );
-  const isMobileViewport = useCallback(
-    () => window.matchMedia(mobileQuery).matches,
-    [mobileQuery],
-  );
-  const mobile = useSyncExternalStore(
-    subscribeToMobileViewport,
-    isMobileViewport,
-    () => false,
-  );
+  const mobile = useMobileViewport(mobileBreakpoint);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const modalOpenRef = useRef(false);
   const closeMobile = useEffectEvent(onClose);

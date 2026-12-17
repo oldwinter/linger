@@ -5,7 +5,12 @@
     <string name="mode_simple">Simple</string>
     <string name="mode_simple_hint">Focus on chats. Find tools in More.</string>
     <string name="mode_expert">Expert</string>
-    <string name="mode_expert_hint">Keep Live, Work, Library and room filters in reach.</string>
+    <string name="mode_expert_hint">Keep Live and Library nearby. Find Work in More and filters in Search.</string>
+    <string name="mode_search_filter">Search and filter rooms</string>
+    <string name="mode_close_search">Close search</string>
+    <string name="mode_workspace_options">Rules, integrations, AI, notifications and labs</string>
+    <string name="mode_expanded">Expanded</string>
+    <string name="mode_collapsed">Collapsed</string>
     <string name="mode_current">Default</string>
     <string name="mode_preview">Preview Expert mode</string>
     <string name="mode_previewing">Preview</string>

@@ -575,14 +575,6 @@ fun RoomChatScreen(
                         )
                     }
                 }
-                if (!simple) TownCompactIconButton(
-                    iconRes = R.drawable.ic_town_waveform,
-                    contentDescription = stringResource(R.string.chat_voice_a11y),
-                    onClick = {
-                        haptics?.tick()
-                        onStartVoice()
-                    },
-                )
                 TownCompactIconButton(
                     iconRes = R.drawable.ic_town_more_horiz,
                     contentDescription = stringResource(R.string.chat_more_a11y),
@@ -603,7 +595,7 @@ fun RoomChatScreen(
             }
             RunWatchChatBanner(runs = detail.runStatuses, onOpenRunWatch = onOpenRunWatch, nativeCoreActive = nativeCoreActive, onShowToast = { onShowToast(it, null, null) })
 
-            if (replay != null && (!simple || replay.active)) ReplayEntry(replay, detail, currentActorId)
+            if (replay != null && replay.active) ReplayEntry(replay, detail, currentActorId)
 
             // Message stream or quiet empty-room state (proportionally bounded for foldables)
             BoxWithConstraints(
@@ -1025,7 +1017,7 @@ fun RoomChatScreen(
     if (showOptionsSheet) {
         RoomOptionsSheet(
             replayEntry = {
-                if (simple && replay != null && !replay.active) ReplayEntry(replay, detail, currentActorId)
+                if (replay != null && !replay.active) ReplayEntry(replay, detail, currentActorId)
             },
             room = room,
             actorAvatars = detail.actorAvatars,

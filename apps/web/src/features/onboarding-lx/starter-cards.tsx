@@ -6,6 +6,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useState } from "react";
 
+import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -94,7 +95,7 @@ export function StarterCards({
     },
   ];
 
-  return (
+  const choices = (
     <div
       className={cn(
         "olx-starters-scope grid gap-2.5",
@@ -159,6 +160,25 @@ export function StarterCards({
           </button>
         );
       })}
+    </div>
+  );
+
+  if (variant === "modal") return choices;
+  return (
+    <div className="mt-3 text-center text-sm">
+      <button
+        type="button"
+        className="min-h-9 rounded-lg border border-border px-3 text-app-ink hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={() => onFillPrompt(t(modeMessages.exampleText))}
+      >
+        {t(modeMessages.example)}
+      </button>
+      <details className="mt-1 text-left">
+        <summary className="mx-auto w-fit cursor-pointer rounded-md px-2 py-2 text-xs text-app-muted focus-visible:ring-2 focus-visible:ring-ring">
+          {t(m.otherStarters)}
+        </summary>
+        {choices}
+      </details>
     </div>
   );
 }

@@ -232,6 +232,7 @@ export interface MessageComposerProps {
   mentionComputerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
   /** Fallback plain host computer display names keyed by Agent actor ID. */
   mentionComputerLabels?: ReadonlyMap<string, string>;
+  onHasFilesChange?: (hasFiles: boolean) => void;
   onDraftStateChange?: (draft: MessageComposerDraft) => void;
   /** Current room members. A mention of someone who leaves is lifted out. */
   roomMemberIds?: ReadonlySet<string>;
@@ -372,6 +373,7 @@ function useMessageComposer(
     onCancelAttachment,
     roomMemberIds,
     onDocumentQueryChange,
+    onHasFilesChange,
     onDraftStateChange,
     onLoadMoreDocuments,
     onManageSkills,
@@ -456,6 +458,11 @@ function useMessageComposer(
     submitting: draft.submitting,
     voiceModeEntered: voice.voiceMode.entered,
   });
+  const hasFiles = attachments.selectedFiles.length > 0;
+  useEffect(() => {
+    onHasFilesChange?.(hasFiles);
+  }, [hasFiles, onHasFilesChange]);
+
   const picker = useComposerPicker({
     directAgent,
     documentMentionsEnabled,
@@ -1015,7 +1022,7 @@ function ComposerEditor({
     !mentionQuery &&
     !slashPickerOpen;
   return (
-    <div className="message-composer-editor relative">
+    <div className="message-composer-editor group/editor relative">
       <textarea
         aria-label={ariaLabel}
         // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor
@@ -1147,7 +1154,7 @@ function ComposerCommandHints({
     : t(composerMessages.commandHintSlashAria);
   return (
     <div
-      className="composer-command-hints pointer-events-none absolute right-1.5 top-[4px] z-[2] flex items-center gap-1 select-none"
+      className="composer-command-hints invisible group-focus-within/editor:visible pointer-events-none absolute right-1.5 top-[4px] z-[2] flex items-center gap-1 select-none"
       data-composer-command-hints="true"
     >
       {showSlash ? (

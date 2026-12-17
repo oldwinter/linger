@@ -7,18 +7,25 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
 import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-features-store";
-import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
 import { applyTeamHubEventSignal } from "./event-sync";
+import { DEFAULT_PRIMARY_NAV_PREFERENCES } from "./primary-navigation/primary-nav-registry";
+import { writePrimaryNavPreferences } from "./primary-navigation/primary-nav-storage";
 import { RoomNavigation } from "./room-navigation";
+import {
+  navigationFixture,
+  renderNavigation,
+} from "./room-navigation.fixtures";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 
-const DEFAULT_PRIMARY_NAV_LABELS = [
+const DEFAULT_PRIMARY_NAV_LABELS = ["Messages", "Library"];
+const EXPANDED_LABELS = [
   "Messages",
   "Library",
   "Pulse",
@@ -588,6 +595,10 @@ describe("Room navigation", () => {
   it("draws a Hugeicons glyph for every product rail destination", async () => {
     const fixture = await navigationFixture();
 
+    writePrimaryNavPreferences(undefined, {
+      ...DEFAULT_PRIMARY_NAV_PREFERENCES,
+      hiddenIds: ["briefing", "studio"],
+    });
     renderNavigation(
       fixture,
       new QueryClient(),
@@ -600,7 +611,7 @@ describe("Room navigation", () => {
         screen.getByRole("navigation", { name: "Primary navigation" }),
       ).getAllByRole("link"),
     ).toHaveLength(7);
-    for (const label of DEFAULT_PRIMARY_NAV_LABELS) {
+    for (const label of EXPANDED_LABELS) {
       const link = screen.getByRole("link", { name: label });
       expect(link).toHaveAttribute("title", label);
       expect(link.querySelector("svg.room-rail-glyph")).not.toBeNull();
@@ -609,6 +620,7 @@ describe("Room navigation", () => {
       screen.getByRole("navigation", { name: "Primary navigation" }),
     ).getByRole("button", { name: "More" });
     expect(moreTrigger.querySelector("svg.room-rail-glyph")).not.toBeNull();
+    window.localStorage.clear();
   });
 
   it("renders every primary rail glyph as a direct child of .room-rail-link so Terminal aligns with sibling stops", async () => {
@@ -616,6 +628,10 @@ describe("Room navigation", () => {
     const primaryNavTest = () =>
       screen.getByRole("navigation", { name: "Primary navigation" });
 
+    writePrimaryNavPreferences(undefined, {
+      ...DEFAULT_PRIMARY_NAV_PREFERENCES,
+      hiddenIds: ["briefing", "studio"],
+    });
     renderNavigation(
       fixture,
       new QueryClient(),
@@ -623,6 +639,7 @@ describe("Room navigation", () => {
       undefined,
     );
 
+    fireEvent.keyDown(window, { ctrlKey: true, key: "`", code: "Backquote" });
     const railLinks = primaryNavTest().querySelectorAll(
       ".primary-navigation-items .room-rail-link",
     );
@@ -644,6 +661,7 @@ describe("Room navigation", () => {
     });
     expect(terminalBtn).toHaveAttribute("data-rail-item", "terminal");
     expect(terminalBtn).toHaveClass("relative");
+    window.localStorage.clear();
     expect(
       Array.from(terminalBtn.children).some(
         (child) => child.tagName.toLowerCase() === "svg",
@@ -686,6 +704,9 @@ describe("Room navigation", () => {
       "href",
       `/t/${fixture.tenant.id}/library`,
     );
+    expect(screen.queryByRole("link", { name: "Wiki" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Wiki" }));
     expect(screen.getByRole("link", { name: "Wiki" })).toHaveAttribute(
       "href",
       `/t/${fixture.tenant.id}/library/wiki`,
@@ -798,9 +819,7 @@ describe("Room navigation", () => {
         ).not.toHaveAttribute("aria-current");
       }
       if (activeLabel === "Library") {
-        expect(screen.getByRole("link", { name: "Wiki" })).not.toHaveAttribute(
-          "aria-current",
-        );
+        expect(screen.queryByRole("link", { name: "Wiki" })).toBeNull();
       }
     },
   );
@@ -823,9 +842,7 @@ describe("Room navigation", () => {
         "aria-current",
         "page",
       );
-      expect(screen.getByRole("link", { name: "Wiki" })).not.toHaveAttribute(
-        "aria-current",
-      );
+      expect(screen.queryByRole("link", { name: "Wiki" })).toBeNull();
 
       const toggle = screen.getByTestId("secondary-sidebar-toggle");
       expect(toggle).toHaveAttribute("data-sidebar-module", "library");
@@ -847,6 +864,8 @@ describe("Room navigation", () => {
 
     renderNavigation(fixture, new QueryClient());
 
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Tasks" }));
     const dashboardLink = screen.getByRole("link", { name: "Tasks" });
     expect(dashboardLink).toHaveAttribute(
       "href",
@@ -1239,9 +1258,7 @@ describe("Room navigation", () => {
           within(primary).getByRole("link", { name: "Library" }),
         ).toHaveAttribute("aria-current", "page"),
       );
-      expect(
-        within(primary).getByRole("link", { name: "Wiki" }),
-      ).not.toHaveAttribute("aria-current", "page");
+      expect(within(primary).queryByRole("link", { name: "Wiki" })).toBeNull();
     },
   );
 
@@ -1266,14 +1283,17 @@ describe("Room navigation", () => {
     fireEvent.click(within(primary).getByRole("button", { name: "More" }));
     const moreMenu = screen.getByRole("menu", { name: "More" });
     expect(
+      within(moreMenu).getByRole("menuitem", { name: "Terminal" }),
+    ).toBeVisible();
+    expect(
       within(moreMenu).getByRole("menuitem", { name: "Bot FM & Briefing" }),
     ).toBeVisible();
     expect(
       within(moreMenu).getByRole("menuitem", { name: "Live Studio" }),
     ).toBeVisible();
     expect(
-      within(moreMenu).queryByRole("menuitem", { name: "Connectors" }),
-    ).toBeNull();
+      within(moreMenu).getByRole("menuitem", { name: "Connectors" }),
+    ).toBeVisible();
 
     // Navigating to a hidden route temporarily pins an active pill in the rail.
     fireEvent.click(
@@ -1292,14 +1312,16 @@ describe("Room navigation", () => {
     );
 
     // Context menu hides a non-core destination from Main into More.
-    fireEvent.contextMenu(within(primary).getByRole("link", { name: "Wiki" }));
+    fireEvent.contextMenu(
+      within(primary).getByRole("link", { name: "Library" }),
+    );
     const contextMenu = screen.getByRole("menu", {
-      name: "Wiki navigation actions",
+      name: "Library navigation actions",
     });
     fireEvent.click(
       within(contextMenu).getByRole("menuitem", { name: "Hide in More" }),
     );
-    expect(within(primary).queryByRole("link", { name: "Wiki" })).toBeNull();
+    expect(within(primary).queryByRole("link", { name: "Library" })).toBeNull();
 
     // Customizer dialog pins Live Studio to Main, moves Action Center into More,
     // keeps Messages locked visible, and resets back to default.
@@ -1359,16 +1381,7 @@ describe("Room navigation", () => {
       within(primary)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual([
-      "Messages",
-      "Library",
-      "Pulse",
-      "Wiki",
-      "Tasks",
-      "Automations",
-      "Connectors",
-      "Live Studio",
-    ]);
+    ).toEqual(["Messages", "Library", "Live Studio"]);
     window.localStorage.clear();
   });
 
@@ -1507,91 +1520,3 @@ describe("Room navigation", () => {
     );
   });
 });
-
-async function navigationFixture() {
-  const runtime = createTestTeamHubRuntime();
-
-  const tenant = runtime.seed.tenant;
-  const rooms = await teamHubData(
-    runtime.client.api.GET("/v0/tenants/{tenantId}/rooms", {
-      params: { path: { tenantId: tenant.id } },
-    }),
-  );
-  const otherTenant = {
-    ...tenant,
-    id: "tenant-southstar",
-    name: "Southstar",
-  };
-
-  return {
-    otherTenant,
-    rooms: rooms.items,
-    runtime,
-    tenant,
-  };
-}
-
-function renderNavigation(
-  fixture: Awaited<ReturnType<typeof navigationFixture>>,
-  queryClient: QueryClient,
-  initialEntry = `/t/${fixture.tenant.id}/rooms/${fixture.rooms[0]!.id}/chat`,
-  anotherMeRoomId?: string,
-  onOpenSearch?: () => void,
-  onCloseMobile: () => void = vi.fn(),
-  webTopBarHost?: HTMLElement | null,
-) {
-  const navigation = (
-    <>
-      <RoomNavigation
-        onOpenSearch={onOpenSearch}
-        username="jenny"
-        accountMenu={<button aria-label="Account menu test slot" />}
-        anotherMeRoomId={anotherMeRoomId}
-        mobileOpen
-        onCloseMobile={onCloseMobile}
-        onCreateRoom={vi.fn()}
-        rooms={fixture.rooms}
-        tenant={fixture.tenant}
-        webTopBarHost={webTopBarHost}
-      />
-      <LocationProbe />
-    </>
-  );
-
-  render(
-    <QueryClientProvider client={queryClient}>
-      <TeamHubRuntimeProvider runtime={fixture.runtime}>
-        <MemoryRouter initialEntries={[initialEntry]}>
-          <Routes>
-            <Route
-              element={navigation}
-              path="/t/:tenantId/rooms/:roomId/:view"
-            />
-            <Route element={navigation} path="/t/:tenantId/library/*" />
-            <Route
-              element={navigation}
-              path="/t/:tenantId/documents/:documentId"
-            />
-            <Route element={navigation} path="/t/:tenantId/wiki-preview" />
-            <Route element={navigation} path="/t/:tenantId/dashboard/*" />
-            <Route element={navigation} path="/t/:tenantId/work-items/*" />
-            <Route element={navigation} path="/t/:tenantId/briefing" />
-            <Route element={navigation} path="/t/:tenantId/studio" />
-            <Route element={navigation} path="/t/:tenantId/moments" />
-            <Route element={navigation} path="/t/:tenantId/ideas" />
-            <Route element={navigation} path="/t/:tenantId/goals" />
-            <Route element={navigation} path="/t/:tenantId/automations" />
-            <Route element={navigation} path="/t/:tenantId/routines" />
-            <Route element={navigation} path="/t/:tenantId/apps" />
-            <Route element={navigation} path="/t/:tenantId/computers" />
-            <Route element={navigation} path="/t/:tenantId/settings/*" />
-          </Routes>
-        </MemoryRouter>
-      </TeamHubRuntimeProvider>
-    </QueryClientProvider>,
-  );
-}
-
-function LocationProbe() {
-  return <output data-testid="location">{useLocation().pathname}</output>;
-}

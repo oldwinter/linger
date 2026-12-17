@@ -42,9 +42,20 @@ import {
   presentTeamHubMessageAttachments,
   TeamHubRuntimeProvider,
 } from "@/features/teamhub/teamhub-runtime";
+
 import * as markdown from "./message-markdown";
 import * as previewLoader from "../files/artifact-preview-loader";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import {
+  runtimeStatusRecord,
+  inputBlock,
+  runtimeActivityStartedRecord,
+  runtimeActivityUpdatedRecord,
+  runtimeActivityFinishedRecord,
+  runtimeOutputRecord,
+  runtimeMessageOutputRecord,
+  runtimeTerminalStatusRecord,
+} from "./runtime-presentation.fixtures";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
 let hasSavedClipboardDescriptor = false;
@@ -1165,6 +1176,43 @@ describe("Room Message timeline cards", () => {
     expect(screen.getByRole("button", { name: "Copy message" })).toBeVisible();
   });
 
+  it.each([chatMessages.copyText, chatMessages.copyAsQuote])(
+    "restores the message action trigger after a keyboard copy with %o",
+    async (choice) => {
+      const writeText = vi.fn(async () => undefined);
+      setClipboard({ writeText });
+      renderTimeline(ordinaryAgentMessage());
+      const trigger = screen.getByRole("button", {
+        name: "More message actions",
+      });
+      trigger.focus();
+      fireEvent.click(trigger, { detail: 0 });
+      const format = screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyFormat),
+      });
+      format.focus();
+      fireEvent.keyDown(format, { key: "ArrowRight" });
+      const first = screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyText),
+      });
+      expect(first).toHaveFocus();
+      fireEvent.keyDown(first, { key: "Escape" });
+      expect(format).toHaveFocus();
+      expect(writeText).not.toHaveBeenCalled();
+      fireEvent.keyDown(format, { key: "ArrowRight" });
+      const selected = screen.getByRole("menuitem", {
+        name: translate(choice),
+      });
+      if (choice === chatMessages.copyAsQuote)
+        fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      expect(selected).toHaveFocus();
+      fireEvent.click(selected, { detail: 0 });
+      await waitFor(() => expect(writeText).toHaveBeenCalledOnce());
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(trigger).toHaveFocus();
+    },
+  );
+
   it("copies a Message as a quoted block with its author and time", async () => {
     const writeText = vi.fn(async () => undefined);
     setClipboard({ writeText });
@@ -1175,8 +1223,14 @@ describe("Room Message timeline cards", () => {
     openMessageActions();
     fireEvent.click(
       screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyFormat),
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole("menuitem", {
         name: translate(chatMessages.copyAsQuote),
       }),
+      { detail: 1 },
     );
 
     await waitFor(() =>
@@ -1203,6 +1257,11 @@ describe("Room Message timeline cards", () => {
     document.execCommand = vi.fn(() => false);
     renderTimeline(ordinaryAgentMessage());
     openMessageActions();
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyFormat),
+      }),
+    );
     fireEvent.click(
       screen.getByRole("menuitem", {
         name: translate(chatMessages.copyAsQuote),
@@ -4824,11 +4883,23 @@ describe("Room Message timeline cards", () => {
       screen.getAllByRole("menuitem").map((item) => item.textContent),
     ).toEqual([
       "Copy link",
-      translate(chatMessages.copyText),
-      translate(chatMessages.copyAsQuote),
+      translate(chatMessages.copyFormat),
       "Forward message",
       "Reply to thread",
     ]);
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyFormat),
+      }),
+    );
+    expect(
+      screen.getByRole("menuitem", { name: translate(chatMessages.copyText) }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("menuitem", {
+        name: translate(chatMessages.copyAsQuote),
+      }),
+    ).toBeVisible();
   });
 
   it("keeps nested multi-Agent Runtime outputs in canonical Room order", () => {
@@ -5396,167 +5467,6 @@ function messageRow(message: TeamHubMessage): HTMLElement {
     .find((candidate) => within(candidate).queryByText(message.raw_message));
   expect(row).toBeDefined();
   return row!;
-}
-
-function runtimeStatusRecord(
-  eventOrdinal: string,
-  status: "queued" | "working" | "thinking",
-  title?: string,
-  segmentId = "segment-1",
-): TeamHubRuntimePresentationEventRecord {
-  return {
-    event: {
-      status,
-      ...(title === undefined ? {} : { title }),
-      type: "status.changed",
-    },
-    event_ordinal: eventOrdinal,
-    segment_id: segmentId,
-  };
-}
-
-function inputBlock(input: Record<string, unknown>) {
-  return [
-    { label: "Input", format: "json" as const, content: JSON.stringify(input) },
-  ];
-}
-
-function runtimeActivityStartedRecord(
-  eventOrdinal: string,
-  activityId: string,
-  kind: Extract<
-    TeamHubRuntimePresentationEventRecord["event"],
-    { type: "activity.started" }
-  >["kind"],
-  title: string,
-  segmentId = "segment-1",
-  content?: NonNullable<
-    Extract<
-      TeamHubRuntimePresentationEventRecord["event"],
-      { type: "activity.started" }
-    >["content"]
-  >,
-  progress?: NonNullable<
-    Extract<
-      TeamHubRuntimePresentationEventRecord["event"],
-      { type: "activity.started" }
-    >["progress"]
-  >,
-): TeamHubRuntimePresentationEventRecord {
-  return {
-    event: {
-      activity_id: activityId,
-      ...(content === undefined ? {} : { content }),
-      ...(progress === undefined ? {} : { progress }),
-      kind,
-      title,
-      type: "activity.started",
-    },
-    event_ordinal: eventOrdinal,
-    segment_id: segmentId,
-  };
-}
-
-function runtimeActivityUpdatedRecord(
-  eventOrdinal: string,
-  activityId: string,
-  detail: string,
-  segmentId = "segment-1",
-  progress?: NonNullable<
-    Extract<
-      TeamHubRuntimePresentationEventRecord["event"],
-      { type: "activity.updated" }
-    >["progress"]
-  >,
-): TeamHubRuntimePresentationEventRecord {
-  return {
-    event: {
-      activity_id: activityId,
-      detail,
-      ...(progress === undefined ? {} : { progress }),
-      type: "activity.updated",
-    },
-    event_ordinal: eventOrdinal,
-    segment_id: segmentId,
-  };
-}
-
-function runtimeActivityFinishedRecord(
-  eventOrdinal: string,
-  activityId: string,
-  outcome: Extract<
-    TeamHubRuntimePresentationEventRecord["event"],
-    { type: "activity.finished" }
-  >["outcome"],
-  segmentId = "segment-1",
-  content?: NonNullable<
-    Extract<
-      TeamHubRuntimePresentationEventRecord["event"],
-      { type: "activity.finished" }
-    >["content"]
-  >,
-): TeamHubRuntimePresentationEventRecord {
-  return {
-    event: {
-      activity_id: activityId,
-      ...(content === undefined ? {} : { content }),
-      outcome,
-      type: "activity.finished",
-    },
-    event_ordinal: eventOrdinal,
-    segment_id: segmentId,
-  };
-}
-
-function runtimeOutputRecord(
-  eventOrdinal: string,
-  messageId: string,
-  segmentId = "segment-1",
-): TeamHubRuntimePresentationEventRecord {
-  return {
-    event: {
-      output_id: messageId,
-      output_kind: "message",
-      surface: "room_timeline",
-      type: "presentation.output_created",
-    },
-    event_ordinal: eventOrdinal,
-    message_id: messageId,
-    segment_id: segmentId,
-  };
-}
-
-function runtimeMessageOutputRecord(
-  eventOrdinal: string,
-  outputId: string,
-  segmentId = "segment-1",
-): TeamHubRuntimePresentationEventRecord {
-  return {
-    event: {
-      output_id: outputId,
-      output_kind: "message",
-      surface: "room_timeline",
-      type: "presentation.output_created",
-    },
-    event_ordinal: eventOrdinal,
-    segment_id: segmentId,
-  };
-}
-
-function runtimeTerminalStatusRecord(
-  eventOrdinal: string,
-  outcome: "canceled" | "completed" | "failed",
-  segmentId = "segment-1",
-): TeamHubRuntimePresentationEventRecord {
-  return {
-    event: {
-      outcome,
-      status: "stopped",
-      type: "status.changed",
-    },
-    event_ordinal: eventOrdinal,
-    segment_id: segmentId,
-  };
 }
 
 function roomCreationCardMessage(): TeamHubMessage {

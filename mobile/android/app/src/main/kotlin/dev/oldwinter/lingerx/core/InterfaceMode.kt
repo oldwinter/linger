@@ -179,7 +179,10 @@ internal fun ActionResponseDto.confirmsTerminalAction(type: String): Boolean {
 }
 
 internal fun visibleDestinations(simple: Boolean, active: RootTab): List<RootTab> =
-    RootTab.entries.filter { !simple || it == RootTab.ROOMS || it == RootTab.MORE || it == active }
+    RootTab.entries.filter { tab ->
+        tab == active || tab == RootTab.ROOMS || tab == RootTab.MORE ||
+            (!simple && (tab == RootTab.LIVE || tab == RootTab.LIBRARY))
+    }
 
 internal fun LingerUiState.pendingCount(): Int =
     maxOf(

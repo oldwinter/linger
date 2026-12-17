@@ -998,6 +998,7 @@
     "serviceInstalling": "正在更新服务…",
     "serviceWaiting": "任务完成后更新服务",
     "settings": "设置…",
+    "logsAndDiagnostics": "日志与诊断",
     "showLogs": "查看日志",
     "signInFirst": "请先登录",
     "signInFirstDetail": "请先在窗口中登录 LingerX，然后再次选择“连接这台电脑”。",

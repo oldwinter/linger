@@ -14,6 +14,7 @@ export const chatMessages = defineMessages("chat", {
   replyToMessage: "Reply to message",
   replyToThread: "Reply to thread",
   addReaction: "Add reaction",
+  copyFormat: "Copy as…",
   copyMessage: "Copy message",
   copyLink: "Copy link",
   copyLinkToThisMessage: "Copy link to this message",

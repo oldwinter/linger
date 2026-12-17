@@ -47,6 +47,7 @@ export function PinnedMessagesControl({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const [openedRoom, setOpenedRoom] = useState<string>();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -190,6 +191,8 @@ export function PinnedMessagesControl({
     if (!filtering) scrollRef.current = event.currentTarget.scrollTop;
   }
   const pinnedCount = pins.length;
+  if (!open && openedRoom !== roomId && !isPending && !isError && !pins.length)
+    return null;
   return (
     <div className="relative" ref={rootRef}>
       <Button
@@ -197,7 +200,10 @@ export function PinnedMessagesControl({
         aria-haspopup="dialog"
         aria-label={t(m.pinnedMessages)}
         className="!rounded-lg border-0 text-app-muted"
-        onClick={() => setOpen((current) => !current)}
+        onClick={() => {
+          setOpenedRoom(roomId);
+          setOpen((current) => !current);
+        }}
         size="compactIcon"
         title={
           pinnedCount > 0

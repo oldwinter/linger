@@ -55,31 +55,31 @@ const DEFINITION_BY_ID: Readonly<
   pulse: {
     id: "pulse",
     kind: "route",
-    defaultPlacement: "primary",
+    defaultPlacement: "hidden",
     lockedVisible: false,
   },
   wiki: {
     id: "wiki",
     kind: "route",
-    defaultPlacement: "primary",
+    defaultPlacement: "hidden",
     lockedVisible: false,
   },
   dashboard: {
     id: "dashboard",
     kind: "route",
-    defaultPlacement: "primary",
+    defaultPlacement: "hidden",
     lockedVisible: false,
   },
   routines: {
     id: "routines",
     kind: "route",
-    defaultPlacement: "primary",
+    defaultPlacement: "hidden",
     lockedVisible: false,
   },
   connectors: {
     id: "connectors",
     kind: "route",
-    defaultPlacement: "primary",
+    defaultPlacement: "hidden",
     lockedVisible: false,
   },
   briefing: {

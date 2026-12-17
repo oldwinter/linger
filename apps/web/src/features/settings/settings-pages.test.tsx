@@ -80,6 +80,26 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+function expandGroups(nav: HTMLElement) {
+  expect(
+    within(nav)
+      .getAllByRole("link")
+      .map((item) => item.textContent),
+  ).toEqual(["General", "Models", "System", "Privacy Airlock", "Shortcuts"]);
+  for (const name of [
+    "Account & Workspace",
+    "Devices",
+    "AI & Voice",
+    "Data & recovery",
+    "Modules, experiments & about",
+  ]) {
+    const button = within(nav).getByRole("button", { name });
+    expect(button).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "true");
+  }
+}
+
 describe("Settings surfaces", () => {
   it("edits the display name in place on double-click without changing the overview", async () => {
     const runtime = await testRuntime();
@@ -190,6 +210,102 @@ describe("Settings surfaces", () => {
     );
   });
 
+  it.each([
+    ["en", "Find settings", "Search"],
+    ["zh-CN", zhCN.settings.search, zhCN.common.search],
+  ] as const)(
+    "uses a compact settings search prompt without shortening its accessible name in %s",
+    async (language, label, prompt) => {
+      const matchMedia = window.matchMedia.bind(window);
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        ...matchMedia(query),
+        matches: query === "(width < 48rem)",
+      }));
+      await setLanguage(language);
+      try {
+        renderSettings(await testRuntime());
+        const box = await screen.findByRole("searchbox", { name: label });
+        expect(box).toHaveAttribute("placeholder", prompt);
+      } finally {
+        resetLanguageForTest();
+      }
+    },
+  );
+
+  it("keeps a keyboard search selection focused after the result list unmounts", async () => {
+    renderSettings(await testRuntime());
+    const nav = await screen.findByRole("navigation", {
+      name: "Settings sections",
+    });
+    const box = screen.getByRole("searchbox", { name: "Find settings" });
+    expect(box).toHaveAttribute("placeholder", "Find settings");
+    for (const [query, target] of [
+      ["Voice", "Voice"],
+      ["Network activity", "System"],
+    ] as const) {
+      fireEvent.change(box, { target: { value: query } });
+      const result = within(nav).getByRole("link", { name: query });
+      result.focus();
+      fireEvent.click(result, { detail: 0 });
+      await waitFor(() => expect(box).toHaveValue(""));
+      const active = within(nav).getByRole("link", { name: target });
+      expect(active).toHaveAttribute("aria-current", "page");
+      expect(active).toHaveFocus();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Browser back" }));
+    await waitFor(() =>
+      expect(within(nav).getByRole("link", { name: "Voice" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      ),
+    );
+    expect(
+      within(nav).getByRole("button", { name: "AI & Voice" }),
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("searches collapsed sections, clears on Escape and follows the route through Back", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+    const nav = await screen.findByRole("navigation", {
+      name: "Settings sections",
+    });
+    const box = screen.getByRole("searchbox", { name: "Find settings" });
+    fireEvent.change(box, { target: { value: "network activity" } });
+    const network = within(nav).getByRole("link", { name: "Network activity" });
+    expect(network).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/system?tab=network",
+    );
+    fireEvent.keyDown(network, { key: "Escape" });
+    expect(box).toHaveFocus();
+    expect(box).toHaveValue("");
+    expect(within(nav).queryByRole("link", { name: "Voice" })).toBeNull();
+    const group = within(nav).getByRole("button", { name: "AI & Voice" });
+    fireEvent.click(group);
+    fireEvent.keyDown(within(nav).getByRole("link", { name: "Voice" }), {
+      key: "Escape",
+    });
+    expect(group).toHaveFocus();
+    expect(group).toHaveAttribute("aria-expanded", "false");
+    fireEvent.change(box, { target: { value: "voice" } });
+    fireEvent.click(within(nav).getByRole("link", { name: "Voice" }));
+    expect(
+      await screen.findByRole("heading", { name: "Voice", level: 1 }),
+    ).toBeVisible();
+    expect(box).toHaveValue("");
+    expect(
+      within(nav).getByRole("button", { name: "AI & Voice" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Browser back" }));
+    await waitFor(() =>
+      expect(
+        within(nav).getByRole("link", { name: "General" }),
+      ).toHaveAttribute("aria-current", "page"),
+    );
+    expect(within(nav).queryByRole("link", { name: "Voice" })).toBeNull();
+  });
+
   it("presents General with the profile card and preferences under the grouped v4 sidebar", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
@@ -208,30 +324,31 @@ describe("Settings surfaces", () => {
     ).toBeInTheDocument();
     expect(within(settingsNav).getByText("Devices")).toBeInTheDocument();
     expect(within(settingsNav).getByText("AI & Voice")).toBeInTheDocument();
+    expandGroups(settingsNav);
     expect(
       within(settingsNav)
         .getAllByRole("link")
         .map((link) => link.getAttribute("href")),
     ).toEqual([
       "/t/tenant-northstar/settings/general",
+      "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/system",
+      "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/my-rules",
       "/t/tenant-northstar/settings/skills",
-      "/t/tenant-northstar/settings/shortcuts",
-      "/t/tenant-northstar/settings/data",
-      "/t/tenant-northstar/settings/recovery",
-      "/t/tenant-northstar/settings/modules",
-      "/t/tenant-northstar/settings/companion",
-      "/t/tenant-northstar/settings/trust-network",
       "/t/tenant-northstar/settings/team-bots",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
-      "/t/tenant-northstar/settings/system",
-      "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/companion",
+      "/t/tenant-northstar/settings/trust-network",
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
-      "/t/tenant-northstar/settings/privacy-router",
       "/t/tenant-northstar/settings/knowledge-vaults",
+      "/t/tenant-northstar/settings/data",
+      "/t/tenant-northstar/settings/recovery",
+      "/t/tenant-northstar/settings/modules",
       "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
@@ -455,27 +572,28 @@ describe("Settings surfaces", () => {
     expect(nav).toHaveClass("flex-nowrap", "overflow-x-auto");
     expect(nav).not.toHaveClass("flex-wrap");
 
+    expandGroups(nav);
     const links = within(nav).getAllByRole("link");
     expect(links.map((link) => link.getAttribute("href"))).toEqual([
       "/t/tenant-northstar/settings/general",
+      "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/system",
+      "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/my-rules",
       "/t/tenant-northstar/settings/skills",
-      "/t/tenant-northstar/settings/shortcuts",
-      "/t/tenant-northstar/settings/data",
-      "/t/tenant-northstar/settings/recovery",
-      "/t/tenant-northstar/settings/modules",
-      "/t/tenant-northstar/settings/companion",
-      "/t/tenant-northstar/settings/trust-network",
       "/t/tenant-northstar/settings/team-bots",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
-      "/t/tenant-northstar/settings/system",
-      "/t/tenant-northstar/settings/models",
+      "/t/tenant-northstar/settings/companion",
+      "/t/tenant-northstar/settings/trust-network",
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
-      "/t/tenant-northstar/settings/privacy-router",
       "/t/tenant-northstar/settings/knowledge-vaults",
+      "/t/tenant-northstar/settings/data",
+      "/t/tenant-northstar/settings/recovery",
+      "/t/tenant-northstar/settings/modules",
       "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
@@ -734,13 +852,14 @@ describe("Browser preferences", () => {
     ).toBeEnabled();
   });
 
-  it("groups Computers, Phones, Channels, and System under Devices and Models, Background models, and Voice under AI & Voice", async () => {
+  it("groups related settings by purpose without duplicating common links", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
 
     const settingsNav = await screen.findByRole("complementary", {
       name: "Settings navigation",
     });
+    expandGroups(settingsNav);
     const accountWorkspace = within(settingsNav).getByText(
       "Account & Workspace",
     ).parentElement!;
@@ -748,18 +867,7 @@ describe("Browser preferences", () => {
       within(accountWorkspace)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual([
-      "General",
-      "My Rules",
-      "Skills",
-      "Shortcuts",
-      "Data & Migration",
-      "Local Mirror & Recovery",
-      "Core Modules",
-      "Companion",
-      "Trusted Network",
-      "Team Bots",
-    ]);
+    ).toEqual(["My Rules", "Skills", "Team Bots"]);
 
     const devices = within(settingsNav).getByText("Devices").parentElement!;
     expect(
@@ -770,7 +878,8 @@ describe("Browser preferences", () => {
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
-      "/t/tenant-northstar/settings/system",
+      "/t/tenant-northstar/settings/companion",
+      "/t/tenant-northstar/settings/trust-network",
     ]);
 
     const aiAndVoice =
@@ -779,13 +888,7 @@ describe("Browser preferences", () => {
       within(aiAndVoice)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual([
-      "Models",
-      "Background models",
-      "Voice",
-      "Privacy Airlock",
-      "Knowledge Vaults",
-    ]);
+    ).toEqual(["Background models", "Voice", "Knowledge Vaults"]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Services" }),
     ).toBeNull();
@@ -1072,6 +1175,9 @@ describe("Account API keys", () => {
     const settingsNav = screen.getByRole("complementary", {
       name: "Settings navigation",
     });
+    fireEvent.click(
+      within(settingsNav).getByRole("button", { name: "Devices" }),
+    );
     expect(
       within(settingsNav).getByRole("link", { name: "Phones" }),
     ).toBeVisible();
@@ -1229,6 +1335,7 @@ describe("Account API keys", () => {
     expect(viewport.scrollTop).toBe(480);
 
     const nav = screen.getByRole("navigation", { name: "Settings sections" });
+    fireEvent.click(within(nav).getByRole("button", { name: "AI & Voice" }));
     fireEvent.click(within(nav).getByRole("link", { name: "Voice" }));
     await waitFor(() => {
       expect(screen.getByTestId("location")).toHaveTextContent(
@@ -1265,6 +1372,7 @@ function renderSettings(
                   { element: <p>Models page</p>, path: "models" },
                   { element: <ShortcutsSettingsPage />, path: "shortcuts" },
                   { element: <VoiceSettingsPage />, path: "voice" },
+                  { element: <p>System page</p>, path: "system" },
                   { element: <ServicesSettingsPage />, path: "services" },
                   {
                     element: <p>Privacy router page</p>,

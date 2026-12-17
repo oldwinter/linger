@@ -13,17 +13,19 @@ import { roomSurfaceMessages } from "./room-surface.messages";
 /** The Room header's overflow menu. */
 export function RoomHeaderMenu({
   actions = [],
+  directAgentActorId,
   name,
   roomId,
   tenantId,
 }: {
   actions?: ActionMenuItem[];
+  directAgentActorId?: string;
   name: string;
   roomId: string;
   tenantId: string;
 }) {
   const t = useT();
-  const mode = useModeMenu();
+  const mode = useModeMenu(roomId, directAgentActorId);
   const link = useRoomClipboardCopy(() => roomChatPath(tenantId, roomId));
   return (
     <>

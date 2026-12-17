@@ -1,6 +1,7 @@
 import { Suspense, lazy } from "react";
 import { useLocation, useParams } from "react-router";
 
+import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { isWrappedBannerSeason } from "./wrapped-storage";
 
 const LazyWrappedGiftBanner = lazy(async () => ({
@@ -10,9 +11,11 @@ const LazyWrappedGiftBanner = lazy(async () => ({
 export function WrappedBanner({ now }: { readonly now?: Date }) {
   const location = useLocation();
   const { tenantId } = useParams();
+  const mode = useInterfaceMode();
   if (
     !tenantId ||
-    location.pathname.endsWith("/wrapped") ||
+    mode?.busy ||
+    location.pathname !== `/t/${tenantId}/library` ||
     !isWrappedBannerSeason(now)
   ) {
     return null;

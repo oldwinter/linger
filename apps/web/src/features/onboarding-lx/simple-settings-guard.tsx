@@ -9,10 +9,10 @@ import {
   SparklesIcon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
-import { NavLink, useNavigate } from "react-router";
+import { NavLink } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
-import { roomChatPath } from "@/features/rooms/room-routes";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -36,20 +36,10 @@ export function SimpleSettingsReturnBar({
 }) {
   const mode = useWorkspaceMode();
   const onboarding = useOptionalOnboardingLx();
-  const navigate = useNavigate();
+  const pairing = useCoreModuleEnabled("companion-mesh");
+
   const t = useT();
   if (!mode?.simple || !tenantId) return null;
-
-  const returnToChat = () => {
-    const firstRoom = mode.rooms.find(
-      (room) => !room.archived_at && room.kind !== "thread",
-    );
-    if (firstRoom) {
-      void navigate(roomChatPath(tenantId, firstRoom.id));
-    } else {
-      void navigate(`/t/${encodeURIComponent(tenantId)}/rooms`);
-    }
-  };
 
   return (
     <div
@@ -59,13 +49,13 @@ export function SimpleSettingsReturnBar({
       <button
         className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         data-testid="simple-settings-back-btn"
-        onClick={returnToChat}
+        onClick={mode.returnToChat}
         type="button"
       >
         <Icon icon={ArrowLeft02Icon} size={14} />
         <span>{t(m.settingsBackToSimple)}</span>
       </button>
-      {onboarding ? (
+      {onboarding && pairing ? (
         <div className="flex items-center gap-1.5">
           <button
             className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
@@ -97,6 +87,7 @@ export function SimpleSettingsEssentialsNav({
   readonly onToggleExpanded: () => void;
 }) {
   const onboarding = useOptionalOnboardingLx();
+  const pairing = useCoreModuleEnabled("companion-mesh");
   const t = useT();
 
   const linkClass = ({ isActive }: { isActive: boolean }) =>
@@ -123,15 +114,17 @@ export function SimpleSettingsEssentialsNav({
         <Icon icon={KeyboardIcon} size={14} />
         <span>{t(m.settingsEssentialShortcuts)}</span>
       </NavLink>
-      <NavLink className={linkClass} to="phones">
-        <Icon icon={SmartPhone01Icon} size={14} />
-        <span className="flex-1">{t(m.settingsEssentialPhones)}</span>
-        {phoneCount !== undefined && phoneCount > 0 ? (
-          <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
-            {phoneCount}
-          </span>
-        ) : null}
-      </NavLink>
+      {pairing && (
+        <NavLink className={linkClass} to="phones">
+          <Icon icon={SmartPhone01Icon} size={14} />
+          <span className="flex-1">{t(m.settingsEssentialPhones)}</span>
+          {phoneCount !== undefined && phoneCount > 0 ? (
+            <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+              {phoneCount}
+            </span>
+          ) : null}
+        </NavLink>
+      )}
       <NavLink className={linkClass} to="channels">
         <Icon icon={BubbleChatIcon} size={14} />
         <span>{t(m.settingsEssentialChannels)}</span>

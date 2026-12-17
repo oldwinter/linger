@@ -92,7 +92,6 @@ import { RoomHeaderIdentityPill } from "./room-header-identity";
 import { useAgentComputerDirectory } from "./use-agent-computer-directory";
 import {
   RoomChromeProvider,
-  type OpenPanelTabInput,
   type RoomOutletContext,
 } from "./room-connectivity";
 import { RoomHeaderMenu } from "./room-header-menu";
@@ -119,6 +118,7 @@ import {
 } from "./use-room-panel-sidebar";
 import { useRoomPresence } from "./use-room-presence";
 import { readPanelTabState } from "./task-sidebar/panel-tab-store";
+import { useSyncAgentInfoPanelTitle } from "./use-sync-agent-info-panel-title";
 import {
   PANEL_COLLECTION_TAB_IDS,
   PANEL_COLLECTION_TAB_TITLES,
@@ -266,71 +266,6 @@ export function RoomSurface() {
       tenantId={tenantId}
     />
   );
-}
-
-function useSyncAgentInfoPanelTitle({
-  agentProfileActor,
-  directAgent,
-  directPeer,
-  openPanelTab,
-  scope,
-}: {
-  agentProfileActor: TeamHubActor | undefined;
-  directAgent: TeamHubTenantAgent | undefined;
-  directPeer: TeamHubRoom["direct_peer"];
-  openPanelTab: (input: OpenPanelTabInput) => void;
-  scope: PanelTabScope;
-}) {
-  useLayoutEffect(() => {
-    if (!agentProfileActor) return;
-    openPanelTab({
-      kind: "agentInfo",
-      actorId: agentProfileActor.id,
-      title: agentProfileActor.display_name,
-    });
-  }, [agentProfileActor, openPanelTab]);
-  const agentInfoActorId = useRef<string | undefined>(undefined);
-  const agentInfoTitle = useRef<string | undefined>(undefined);
-  useLayoutEffect(() => {
-    const agent =
-      directAgent?.actor ??
-      (directPeer?.kind === "agent" ? directPeer : undefined);
-    if (!agent) return;
-    const title = agent.display_name;
-    if (
-      agentInfoActorId.current === agent.id &&
-      agentInfoTitle.current === title
-    ) {
-      return;
-    }
-    if (!agentInfoActorId.current) {
-      agentInfoActorId.current = agent.id;
-      agentInfoTitle.current = title;
-      return;
-    }
-    if (agentInfoActorId.current === agent.id) {
-      agentInfoActorId.current = agent.id;
-      agentInfoTitle.current = title;
-      const tabId = panelTabKey("agentInfo", { actorId: agent.id });
-      if (readPanelTabState(scope).tabs[tabId]) {
-        openPanelTab({
-          kind: "agentInfo",
-          actorId: agent.id,
-          preserveAgentInfoActivity: true,
-          title,
-        });
-      }
-      return;
-    }
-    agentInfoActorId.current = agent.id;
-    agentInfoTitle.current = title;
-    openPanelTab({
-      kind: "agentInfo",
-      actorId: agent.id,
-      preserveAgentInfoActivity: true,
-      title,
-    });
-  }, [directAgent, directPeer, openPanelTab, scope]);
 }
 
 interface RoomSurfaceContentProps {
@@ -1223,6 +1158,11 @@ function RoomHeader({
   const simple = isChatView && mode?.simple;
   const activity = useRoomActivity(tenantId, true);
   const { runningRoomIds } = activity;
+  const [taskShortcutRoom, setTaskShortcutRoom] = useState<string>();
+  const showTaskShortcut =
+    taskPanelOpen ||
+    runningRoomIds.includes(roomId) ||
+    taskShortcutRoom === roomId;
   const archiveRoom = useRoomArchive(tenantId, { showErrorToast: true });
   const t = useT();
   const isDirectRoom = room.kind === "direct";
@@ -1238,7 +1178,7 @@ function RoomHeader({
   const archivedSideChats = standardSideChats.filter((item) =>
     Boolean(item.archived_at),
   );
-  const showHeaderSideChatButton =
+  const offerSideChat =
     canCreateSideChat &&
     !isSideChat &&
     !sideChatsQuery.isPending &&
@@ -1283,6 +1223,7 @@ function RoomHeader({
     room.direct_peer?.kind === "agent" ? room.direct_peer : undefined;
   const headerRef = useRef<HTMLElement>(null);
   const [compact, setCompact] = useState(false);
+  const showHeaderSideChatButton = !compact && offerSideChat;
 
   useLayoutEffect(() => {
     const header = headerRef.current;
@@ -1498,30 +1439,34 @@ function RoomHeader({
               roomName={room.name}
               tenantId={tenantId}
             />
-            <Button
-              aria-label={t(
-                taskPanelOpen
-                  ? roomSurfaceMessages.hideTaskPanel
-                  : roomSurfaceMessages.showTaskPanel,
-              )}
-              aria-pressed={taskPanelOpen}
-              className={cn(
-                "!rounded-lg border-0",
-                taskPanelOpen ? "bg-accent text-foreground" : "text-app-muted",
-              )}
-              data-testid="room-header-task-sidebar-toggle"
-              data-voice-close={taskPanelOpen ? "true" : undefined}
-              onClick={onToggleTaskPanel}
-              size="compactIcon"
-              title={t(
-                taskPanelOpen
-                  ? roomSurfaceMessages.hideTaskPanel
-                  : roomSurfaceMessages.showTaskPanel,
-              )}
-              tone="ghost"
-            >
-              <Icon className="shrink-0" icon={CheckListIcon} size={16} />
-            </Button>
+            {showTaskShortcut && (
+              <Button
+                aria-label={t(
+                  taskPanelOpen
+                    ? roomSurfaceMessages.hideTaskPanel
+                    : roomSurfaceMessages.showTaskPanel,
+                )}
+                aria-pressed={taskPanelOpen}
+                className={cn(
+                  "!rounded-lg border-0",
+                  taskPanelOpen
+                    ? "bg-accent text-foreground"
+                    : "text-app-muted",
+                )}
+                data-testid="room-header-task-sidebar-toggle"
+                data-voice-close={taskPanelOpen ? "true" : undefined}
+                onClick={onToggleTaskPanel}
+                size="compactIcon"
+                title={t(
+                  taskPanelOpen
+                    ? roomSurfaceMessages.hideTaskPanel
+                    : roomSurfaceMessages.showTaskPanel,
+                )}
+                tone="ghost"
+              >
+                <Icon className="shrink-0" icon={CheckListIcon} size={16} />
+              </Button>
+            )}
           </>
         )}
         {!simple && !compact && canDeleteDeletedAgentRoom ? (
@@ -1557,7 +1502,19 @@ function RoomHeader({
         ) : null}
         {simple ? <OnboardingLxChecklistPill /> : null}
         <RoomHeaderMenu
+          directAgentActorId={
+            room.kind === "direct" ? headerPeer?.id : undefined
+          }
           actions={[
+            ...(compact && !simple && offerSideChat
+              ? [
+                  {
+                    disabled: creatingSideChat,
+                    label: t(sideChatMessages.newSideChatAria),
+                    onSelect: onCreateSideChat,
+                  },
+                ]
+              : []),
             ...(simple || compact
               ? [
                   {
@@ -1569,6 +1526,17 @@ function RoomHeader({
                 ]
               : []),
             ...roomActions,
+            ...(!simple && !showTaskShortcut
+              ? [
+                  {
+                    label: t(roomSurfaceMessages.showTaskPanel),
+                    onSelect: () => {
+                      setTaskShortcutRoom(roomId);
+                      onToggleTaskPanel();
+                    },
+                  },
+                ]
+              : []),
             ...helperMenuActions.editActions,
             ...archivedSideChatsMenuAction,
             ...helperMenuActions.lifecycleActions,

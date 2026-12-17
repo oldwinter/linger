@@ -60,21 +60,33 @@ export function ActionHomeFeed({
   const headingId = useId();
   const inRouter = useInRouterContext();
   const [expanded, setExpanded] = useState(false);
-  const [stripCollapsed, setStripCollapsed] = useState(
-    () =>
-      variant === "chat-strip" &&
-      typeof window !== "undefined" &&
-      typeof window.innerWidth === "number" &&
-      window.innerWidth > 0 &&
-      window.innerWidth < 640,
-  );
+  const [stripCollapsedPreference, setStripCollapsed] = useState<boolean>();
+  const collapseOnNarrowScreen =
+    variant === "chat-strip" &&
+    typeof window !== "undefined" &&
+    typeof window.innerWidth === "number" &&
+    window.innerWidth > 0 &&
+    window.innerWidth < 640;
 
   const isCompact = variant === "live-center" || variant === "chat-strip";
   const visibleLimit = DEFAULT_VISIBLE_LIMIT[variant];
   const totalItems = controller.items.length;
-  const visibleItems = expanded
-    ? controller.items
-    : controller.items.slice(0, visibleLimit);
+  // Conversation surfaces reserve the first view for decisions and alerts.
+  // Non-urgent suggestions remain in the existing expandable list.
+  const urgent =
+    variant === "home" || variant === "chat-strip"
+      ? controller.items.filter(
+          (item) =>
+            item.source === "needs_you" ||
+            item.source === "connector_alert" ||
+            item.priority === "high" ||
+            item.priority === "urgent",
+        )
+      : controller.items;
+  const stripCollapsed =
+    stripCollapsedPreference ?? (collapseOnNarrowScreen && !controller.error);
+  const preview = urgent.slice(0, visibleLimit);
+  const visibleItems = expanded ? controller.items : preview;
   const hiddenCount = Math.max(0, totalItems - visibleItems.length);
   const mutedCount = controller.mutedRules.length;
   const settingsMutesPath = `/t/${encodeURIComponent(tenantId)}/settings/general#action-home-mutes`;
@@ -131,10 +143,9 @@ export function ActionHomeFeed({
     );
   }
 
-  // Active chat-strip collapses down to a quiet single-line bar when empty.
+  // Keep the conversation clear when the desk has no action or receipt.
   if (
-    variant === "chat-strip" &&
-    !controller.isLoading &&
+    (variant === "chat-strip" || variant === "home") &&
     totalItems === 0 &&
     !controller.receipt &&
     !controller.error
@@ -234,7 +245,7 @@ export function ActionHomeFeed({
               aria-label={t(stripCollapsed ? m.expandStrip : m.collapseStrip)}
               className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid="action-home-strip-toggle"
-              onClick={() => setStripCollapsed((current) => !current)}
+              onClick={() => setStripCollapsed(!stripCollapsed)}
               type="button"
             >
               <Icon
@@ -402,7 +413,7 @@ export function ActionHomeFeed({
             </div>
           </div>
 
-          {hiddenCount > 0 || (expanded && totalItems > visibleLimit) ? (
+          {hiddenCount > 0 || (expanded && totalItems > preview.length) ? (
             <div className="flex shrink-0 justify-start">
               <button
                 aria-expanded={expanded}

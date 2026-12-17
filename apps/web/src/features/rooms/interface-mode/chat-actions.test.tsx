@@ -120,6 +120,9 @@ describe("Chat actions", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Set as an Automation" }),
     );
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Summarize meeting tasks" }),
+    );
     expect(
       await screen.findByText(/past week.*Results go to Project room/),
     ).toBeVisible();
@@ -137,7 +140,11 @@ describe("Chat actions", () => {
     fireEvent.change(await screen.findByLabelText("Instruction"), {
       target: { value: "Unsaved draft" },
     });
-    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent(
+      screen.getByRole("dialog"),
+      new Event("cancel", { cancelable: true }),
+    );
+    expect(screen.queryByLabelText("Instruction")).toBeNull();
     expect(patch).not.toHaveBeenCalled();
     first.unmount();
     const other = mount(runtime, component("other"));

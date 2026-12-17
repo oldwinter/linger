@@ -29,6 +29,7 @@ import { onboardingLxEntryMessages } from "@/features/onboarding-lx/onboarding-l
 import {
   teachTaskEntryMessages,
   useOptionalTeachTask,
+  useRoomTeachTask,
 } from "@/features/teach-task/entry";
 import { useInterfaceMode } from "./workspace-context";
 import { modeMessages as m } from "./mode.messages";
@@ -209,7 +210,8 @@ export function ComposerTools({ attach }: { attach: () => void }) {
   );
 }
 
-export function useModeMenu() {
+export function useModeMenu(roomId?: string, directAgentActorId?: string) {
+  const openTeachTask = useRoomTeachTask(roomId, directAgentActorId);
   const t = useT();
   const mode = useInterfaceMode();
   const onboarding = useOptionalOnboardingLx();
@@ -264,6 +266,12 @@ export function useModeMenu() {
           ? []
           : [{ label: t(m.preview), onSelect: () => mode.explore() }]),
       );
+    }
+    if (openTeachTask && !mode.simple) {
+      items.push({
+        label: t(teachTaskEntryMessages.actionLabel),
+        onSelect: () => openTeachTask("composer_menu"),
+      });
     }
     if (onboarding) {
       if (companionMeshEnabled) {

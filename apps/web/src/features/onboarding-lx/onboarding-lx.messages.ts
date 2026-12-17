@@ -68,6 +68,7 @@ export const onboardingLxMessages = defineMessages("onboardingLx", {
   bgDownloadCancel: "Cancel",
 
   // 3 everyday zero-jargon starter cards
+  otherStarters: "Other ways to start",
   starterOrganizeTitle: "Organize scattered thoughts",
   starterOrganizeDesc:
     "Drop in rough meeting points or to-dos and turn them into clear next steps.",

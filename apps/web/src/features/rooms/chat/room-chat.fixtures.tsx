@@ -207,7 +207,7 @@ export function appendCommittedMessage(
 ) {
   act(() => {
     queryClient.setQueryData<InfiniteData<TeamHubMessagePage>>(
-      roomMessagesQueryKey("tenant-northstar", "room-all"),
+      roomMessagesQueryKey(nextMessage.tenant_id, nextMessage.room_id),
       (current) => {
         if (!current?.pages[0]) {
           return current;

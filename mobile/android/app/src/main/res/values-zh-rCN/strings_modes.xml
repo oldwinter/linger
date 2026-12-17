@@ -5,7 +5,12 @@
     <string name="mode_simple">极简模式</string>
     <string name="mode_simple_hint">专注对话，工具收在「更多」里。</string>
     <string name="mode_expert">专家模式</string>
-    <string name="mode_expert_hint">常驻实时、工作、资料和房间筛选。</string>
+    <string name="mode_expert_hint">实时和资料常驻，工作在「更多」中，搜索时可筛选房间。</string>
+    <string name="mode_search_filter">搜索与筛选房间</string>
+    <string name="mode_close_search">关闭搜索</string>
+    <string name="mode_workspace_options">规则、连接、AI、通知与实验功能</string>
+    <string name="mode_expanded">已展开</string>
+    <string name="mode_collapsed">已收起</string>
     <string name="mode_current">默认</string>
     <string name="mode_preview">预览专家模式</string>
     <string name="mode_previewing">预览中</string>

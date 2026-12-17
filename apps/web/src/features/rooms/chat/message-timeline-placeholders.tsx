@@ -1,5 +1,6 @@
 import { Message01Icon } from "@hugeicons/core-free-icons";
 
+import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import type {
@@ -30,9 +31,11 @@ export function MessageTimelineEmptyState({
     0,
     (members?.length ?? 0) - visibleMembers.length,
   );
+  const primaryPrompt = t(chatMessages.emptyTimelineStarterPlan);
+  const select = (prompt: string) =>
+    onSelectStarterPrompt?.(scope ? `${scope}\n\n${prompt}` : prompt);
   const starterPrompts = [
     t(chatMessages.emptyTimelineStarterPriorities),
-    t(chatMessages.emptyTimelineStarterPlan),
     t(chatMessages.emptyTimelineStarterQuestions),
   ];
 
@@ -94,18 +97,20 @@ export function MessageTimelineEmptyState({
           data-testid="room-empty-state-starters"
           role="group"
         >
-          {starterPrompts.map((prompt) => (
-            <button
-              className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-app-ink shadow-2xs transition-colors hover:border-border-hover hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              key={prompt}
-              onClick={() =>
-                onSelectStarterPrompt(scope ? `${scope}\n\n${prompt}` : prompt)
-              }
-              type="button"
-            >
-              {prompt}
-            </button>
-          ))}
+          <button
+            className="min-h-9 rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-medium text-app-ink shadow-2xs transition-colors hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-app-focus"
+            onClick={() => select(primaryPrompt)}
+            type="button"
+          >
+            {primaryPrompt}
+          </button>
+          <ActionMenu
+            label={t(chatMessages.emptyTimelineStartersLabel)}
+            items={starterPrompts.map((prompt) => ({
+              label: prompt,
+              onSelect: () => select(prompt),
+            }))}
+          />
         </div>
       ) : null}
     </div>

@@ -11,7 +11,6 @@ export const roomListMessages = defineMessages("roomList", {
   channelTelegram: "Telegram",
   channelDiscord: "Discord",
   connectChannel: "Connect channel",
-  noChannelsConnected: "No channels connected",
   messages: "Messages",
   hideChatList: "Hide Chat list",
   hideChatListShortcut: "Hide Chat list ({shortcut})",

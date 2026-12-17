@@ -744,6 +744,7 @@ function devicesAndToolsSubmenu(
   state: TrayMenuState,
   anotherMeName: string | undefined,
   elevateConnectionAction: boolean,
+  isMac: boolean,
   disabled: ReadonlySet<CoreModuleId>,
   t: Translate,
 ): TrayMenuItem {
@@ -777,6 +778,9 @@ function devicesAndToolsSubmenu(
           },
         ]
       : []),
+    ...(!disabled.has("terminal-workspace") && !state.activity?.terminals.length
+      ? [terminalsMenuItem(state, isMac, t)]
+      : []),
     ...(radioSubmenu ? [radioSubmenu] : []),
     { kind: "separator" },
     {
@@ -785,6 +789,16 @@ function devicesAndToolsSubmenu(
       label: t(m.preventSleep),
       checked: state.preventSleep,
     },
+    ...(!disabled.has("companion-mesh")
+      ? [
+          {
+            kind: "action" as const,
+            action: "pair-phone" as const,
+            icon: "pair-phone" as const,
+            label: t(m.pairPhone),
+          },
+        ]
+      : []),
     ...(!disabled.has("companion-mesh")
       ? [
           {
@@ -802,6 +816,16 @@ function devicesAndToolsSubmenu(
             action: "enroll" as const,
             icon: "reconnect" as const,
             label: state.enrolled ? t(m.reconnect) : t(m.connect),
+          },
+        ]
+      : []),
+    ...(!disabled.has("hud-island")
+      ? [
+          {
+            kind: "action" as const,
+            action: "toggle-hud-island" as const,
+            label: t(m.hudIsland),
+            checked: Boolean(state.hudIslandVisible),
           },
         ]
       : []),
@@ -1013,36 +1037,18 @@ export const trayMenu = (
   // Group 3: Desktop synergy, privacy, local model checkup, air-gapped lock, terminal workspace & devices submenu.
   const checkupItem = localModelCheckupItem(state, isMac, t);
   const group3: TrayMenuItem[] = [
-    ...(!disabledModules.has("hud-island")
-      ? [
-          {
-            kind: "action" as const,
-            action: "toggle-hud-island" as const,
-            label: t(m.hudIsland),
-            checked: Boolean(state.hudIslandVisible),
-          },
-        ]
-      : []),
     privacyNetworkItem(state, isMac, t),
     ...(checkupItem ? [checkupItem] : []),
     airgapModeItem(state, t),
-    ...(!disabledModules.has("terminal-workspace")
+    ...(!disabledModules.has("terminal-workspace") &&
+    state.activity?.terminals.length
       ? [terminalsMenuItem(state, isMac, t)]
-      : []),
-    ...(!disabledModules.has("companion-mesh")
-      ? [
-          {
-            kind: "action" as const,
-            action: "pair-phone" as const,
-            icon: "pair-phone" as const,
-            label: t(m.pairPhone),
-          },
-        ]
       : []),
     devicesAndToolsSubmenu(
       state,
       anotherMeName,
       needsConnectionAttention,
+      isMac,
       disabledModules,
       t,
     ),
@@ -1079,7 +1085,7 @@ export const trayMenu = (
     },
   ];
 
-  // Group 5: Flat logs & diagnostics (Raycast bottom order).
+  // Group 5: Keep troubleshooting actions together.
   const group5: TrayMenuItem[] = [
     {
       kind: "action",
@@ -1130,7 +1136,12 @@ export const trayMenu = (
     { kind: "separator" },
     ...group4,
     { kind: "separator" },
-    ...group5,
+    {
+      kind: "submenu",
+      icon: "diagnostics",
+      label: t(m.logsAndDiagnostics),
+      items: group5,
+    },
     { kind: "separator" },
     ...group6,
   ];

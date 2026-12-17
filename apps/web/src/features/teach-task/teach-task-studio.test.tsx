@@ -21,7 +21,13 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { RoomHeaderMenu } from "@/features/rooms/room-header-menu";
+import {
+  TeachTaskContext,
+  useOptionalTeachTask,
+} from "./teach-task-context-value";
 import { TeachTaskProvider } from "./teach-task-context";
+import * as dryRunService from "./dry-run-service";
 import { clearAllTeachTaskStorage } from "./teach-task-storage";
 import { TEACH_TASK_MASK_PLACEHOLDER } from "./types";
 
@@ -189,6 +195,156 @@ afterEach(() => {
 });
 
 describe("Local Teach-a-Task Studio and all 3 entry points", () => {
+  it("keeps the Expert teaching target tied to the selected room across switches", async () => {
+    const runtime = createTestTeamHubRuntime();
+    setupTeamHubMocks(runtime);
+    const assistant = {
+      id: "actor-codex",
+      tenant_id: TENANT_ID,
+      kind: "agent" as const,
+      display_name: "Codex",
+    };
+    const rooms = [
+      ...sampleRooms(),
+      { ...sampleRooms()[0]!, id: "room-codex", direct_peer: assistant },
+    ];
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      page: { has_more: false },
+      items: rooms.map((room) => ({
+        actor: room.direct_peer,
+        created_by: room.created_by,
+        status: "active",
+      })),
+    }));
+    const openStudio = vi.fn();
+    const preview = dryRunService.executeSafeSampleDryRun;
+    const dryRun = vi
+      .spyOn(dryRunService, "executeSafeSampleDryRun")
+      .mockImplementation((input) => preview({ ...input, client: undefined }));
+    function Header({ roomId, agentId }: { roomId: string; agentId?: string }) {
+      const preferences = useInterfacePreferences("acc-1");
+      const studio = useOptionalTeachTask()!;
+      return (
+        <InterfaceContext
+          value={{
+            ...preferences,
+            simple: false,
+            ComposerTools,
+            Invitation: () => null,
+            rooms,
+            pending: 0,
+            openSearch: vi.fn(),
+            openActions: vi.fn(),
+            openSettings: vi.fn(),
+            createRoom: vi.fn(),
+            direct: Boolean(agentId),
+            inChat: true,
+            busy: false,
+          }}
+        >
+          <TeachTaskContext
+            value={{
+              ...studio,
+              openStudio: (request) => {
+                openStudio(request);
+                studio.openStudio(request);
+              },
+            }}
+          >
+            <RoomHeaderMenu
+              roomId={roomId}
+              directAgentActorId={agentId}
+              tenantId={TENANT_ID}
+              name="Current"
+            />
+          </TeachTaskContext>
+        </InterfaceContext>
+      );
+    }
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = (roomId: string, agentId?: string) => (
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <TeachTaskProvider
+              accountId="acc-1"
+              anotherMeActorId="actor-anotherme"
+              anotherMeRoomId="room-dm"
+              rooms={rooms}
+              tenantId={TENANT_ID}
+            >
+              <Header roomId={roomId} agentId={agentId} />
+            </TeachTaskProvider>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view("room-dm", "actor-anotherme"));
+    for (const [roomId, agentId] of [
+      ["room-dm", "actor-anotherme"],
+      ["room-codex", "actor-codex"],
+      ["room-group", undefined],
+    ] as const) {
+      rerender(view(roomId, agentId));
+      fireEvent.click(
+        screen.getByRole("button", { name: "More actions for Current" }),
+      );
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "Show Assistant How" }),
+      );
+      expect(openStudio).toHaveBeenLastCalledWith({
+        entry: "composer_menu",
+        roomId,
+        ...(agentId ? { targetAgentActorId: agentId } : {}),
+      });
+      const studio = await screen.findByTestId("teach-task-studio");
+      if (agentId !== "actor-anotherme") {
+        fireEvent.click(within(studio).getByTestId("teach-task-start-button"));
+        fireEvent.click(within(studio).getByTestId("teach-task-demo-export"));
+        fireEvent.click(
+          within(studio).getByTestId("teach-task-stop-generate-button"),
+        );
+        const target = await screen.findByLabelText("Save for Assistant");
+        expect(target).toHaveAttribute("value", agentId ?? "");
+        await waitFor(() => expect(target).toBeEnabled());
+        if (agentId) {
+          expect(target).toHaveTextContent("Codex");
+          fireEvent.click(screen.getByTestId("teach-task-next-verify-button"));
+          fireEvent.click(
+            await screen.findByTestId("teach-task-dry-run-button"),
+          );
+          await waitFor(() =>
+            expect(dryRun).toHaveBeenCalledWith(
+              expect.objectContaining({
+                roomId: "room-codex",
+                draft: expect.objectContaining({
+                  targetAgentActorId: "actor-codex",
+                }),
+              }),
+            ),
+          );
+        } else {
+          expect(target).not.toHaveTextContent(/Codex|Another Me/);
+          expect(
+            screen.getByTestId("teach-task-save-skill-button"),
+          ).toBeDisabled();
+        }
+      }
+      fireEvent(
+        screen.getByRole("dialog"),
+        new Event("cancel", { cancelable: true }),
+      );
+      await waitFor(() =>
+        expect(screen.queryByTestId("teach-task-studio")).toBeNull(),
+      );
+    }
+    expect(
+      runtime.server.requests.filter((request) => request.method === "POST"),
+    ).toHaveLength(0);
+  });
+
   it("exposes Show Assistant How in composer quick menu and isolated browser toolbar", async () => {
     const runtime = createTestTeamHubRuntime();
     setupTeamHubMocks(runtime);
