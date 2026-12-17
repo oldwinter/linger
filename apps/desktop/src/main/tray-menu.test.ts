@@ -584,7 +584,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     expect(
       flattenItems(
         menu({
-          status: { tone: "online", label: "Online" },
+          status: { tone: "online", label: "Online", running: 0 },
           preventSleep: true,
           enrolled: true,
           closedLid: "failed",
