@@ -66,12 +66,9 @@ var frozenSpawnAllowlist = map[string]spawnAllowEntry{
 	"internal/selfupdate/windows_stager.go#command":               {count: 1, reason: "Command builder passed to startInstaller (HideWindow + CREATE_NO_WINDOW + breakaway)"},
 
 	// Visible GUI browser launchers that must not hide windows or bind to a kill-on-close Job.
-	"internal/linger/localtools/agent_browser_win.go#windowsAgentBrowserLaunch":    {count: 1, reason: "Launches visible Windows GUI browser detached"},
-	"internal/linger/localtools/agent_browser_x11.go#linuxAgentBrowserLaunch":      {count: 1, reason: "Launches visible Linux X11 GUI browser detached"},
-	"internal/linger/localtools/browser_pairing.go#launchChromeURL":                {count: 1, reason: "Opens pairing URL in visible Chrome"},
-	"internal/linger/webaccess/window_darwin.go#launchDarwinEverydayBrowser":       {count: 1, reason: "Launches visible macOS everyday GUI browser detached"},
-	"internal/linger/webaccess/window_linux.go#waitLinuxEverydayBrowserSettle":     {count: 1, reason: "Launches visible Linux everyday GUI browser detached for cold-start settle"},
-	"internal/linger/webaccess/window_windows.go#waitWindowsEverydayBrowserSettle": {count: 1, reason: "Launches visible Windows everyday GUI browser detached for cold-start settle"},
+	"internal/linger/localtools/agent_browser_win.go#windowsAgentBrowserLaunch": {count: 1, reason: "Launches visible Windows GUI browser detached"},
+	"internal/linger/localtools/agent_browser_x11.go#linuxAgentBrowserLaunch":   {count: 1, reason: "Launches visible Linux X11 GUI browser detached"},
+	"internal/linger/localtools/browser_pairing.go#launchChromeURL":             {count: 1, reason: "Opens pairing URL in visible Chrome"},
 
 	// POSIX-only / macOS-only OS utility probes and native helpers.
 	"internal/googleoauth/keychain_darwin.go#readKeychain":                           {count: 1, reason: "macOS-only security keychain lookup"},

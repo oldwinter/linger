@@ -125,8 +125,6 @@ func TestWebSearchFailureMessageWithoutBackend(t *testing.T) {
 }
 
 func TestWriteDefaultSearchFailureRustXNGHappyPathAndFallback(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
 	makeItems := func(n int) []map[string]any {
 		items := make([]map[string]any, 0, n)
 		for i := 0; i < n; i++ {

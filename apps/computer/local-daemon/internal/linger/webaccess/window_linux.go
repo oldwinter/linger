@@ -98,6 +98,7 @@ func snapshotLinuxFrames(ctx context.Context, pythonBin, profileDir string, env 
 // excluded before CH4 opens its own --new-window.
 func waitLinuxEverydayBrowserSettle(ctx context.Context, executable, pythonBin, profileDir string, baseArgs, env []string) (string, error) {
 	coldCmd := exec.Command(executable, baseArgs...)
+	process.PrepareForeground(coldCmd)
 	coldCmd.Env = env
 	if err := coldCmd.Start(); err != nil {
 		return "", fmt.Errorf("launch linux zero-CDP browser: %w", err)

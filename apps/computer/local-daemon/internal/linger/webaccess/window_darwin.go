@@ -193,6 +193,7 @@ func launchDarwinEverydayBrowser(ctx context.Context, executable, bundle string,
 		return nil
 	}
 	directCmd := exec.Command(executable, args...)
+	process.PrepareForeground(directCmd)
 	directCmd.Env = env
 	if err := directCmd.Start(); err != nil {
 		return fmt.Errorf("launch macOS zero-CDP browser: %w", err)

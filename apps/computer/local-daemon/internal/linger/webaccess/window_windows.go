@@ -78,6 +78,7 @@ func handlesKey(handles []int) string {
 // is excluded before CH4 opens its own --new-window.
 func waitWindowsEverydayBrowserSettle(ctx context.Context, executable, profileB64 string, baseArgs, env []string) (int, []int, error) {
 	coldCmd := exec.Command(executable, baseArgs...)
+	process.PrepareForeground(coldCmd)
 	coldCmd.Env = env
 	if err := coldCmd.Start(); err != nil {
 		return 0, nil, fmt.Errorf("launch Windows zero-CDP browser: %w", err)
