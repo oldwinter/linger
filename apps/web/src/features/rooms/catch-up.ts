@@ -4,9 +4,11 @@ import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { translate, type Translate } from "@/i18n/language";
 
-import { isRoomArchivedOrInactiveDirectPeer } from "./action-center/action-center-summary";
 import { roomActionsMessages as m } from "./room-actions.messages";
-import { roomLastActivityMs } from "./room-deck/room-deck-reasons";
+import {
+  isRoomDeckEligibleRoom,
+  roomLastActivityMs,
+} from "./room-deck/room-deck-reasons";
 import type { TenantRunningTask } from "./use-room-activity";
 
 const previewLimit = 160;
@@ -47,12 +49,7 @@ export function beginCatchUp(
   return {
     index: 0,
     rooms: safeRooms.flatMap((room) => {
-      if (
-        !room?.id ||
-        room.kind === "thread" ||
-        isRoomArchivedOrInactiveDirectPeer(room) ||
-        room.participation === "left"
-      ) {
+      if (!isRoomDeckEligibleRoom(room)) {
         return [];
       }
       const unreadMessages = room.unread_message_count ?? 0;
