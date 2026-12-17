@@ -141,6 +141,9 @@ type codexOperation struct {
 	liveUsage         *codexUsage
 	lastUsage         *codexUsage
 	streamedLastUsage *codexUsage
+	streamedByGen     map[int]codexUsage
+	streamedLastGen   int
+	compactionGen     int
 	compactions       int64
 	// steers holds each steer that waits for Codex to show its user message,
 	// by the client id the steer sent.

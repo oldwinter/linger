@@ -932,6 +932,27 @@ func (e AgentRuntimeExecutionFailureCode) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeLastUsageSource.
+const (
+	AgentRuntimeLastUsageSourceContextUsed    AgentRuntimeLastUsageSource = "context_used"
+	AgentRuntimeLastUsageSourceNativeStep     AgentRuntimeLastUsageSource = "native_step"
+	AgentRuntimeLastUsageSourceTranscriptStep AgentRuntimeLastUsageSource = "transcript_step"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeLastUsageSource enum.
+func (e AgentRuntimeLastUsageSource) Valid() bool {
+	switch e {
+	case AgentRuntimeLastUsageSourceContextUsed:
+		return true
+	case AgentRuntimeLastUsageSourceNativeStep:
+		return true
+	case AgentRuntimeLastUsageSourceTranscriptStep:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimePlacementType.
 const (
 	Local AgentRuntimePlacementType = "local"
@@ -17320,6 +17341,9 @@ type AgentRuntimeExecutionFailureCode string
 // AgentRuntimeInt64 defines model for AgentRuntimeInt64.
 type AgentRuntimeInt64 = string
 
+// AgentRuntimeLastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
+type AgentRuntimeLastUsageSource string
+
 // AgentRuntimePersistedPresentationEvent defines model for AgentRuntimePersistedPresentationEvent.
 type AgentRuntimePersistedPresentationEvent struct {
 	union json.RawMessage
@@ -17426,19 +17450,22 @@ type AgentRuntimeUsageUpdatedEvent struct {
 	FirstItemAtUnixMs         *int64                                 `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
-	Granularity       *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
-	KvDegradedReason  *string                             `json:"kv_degraded_reason,omitempty"`
-	KvHitRatio        *float64                            `json:"kv_hit_ratio,omitempty"`
-	LastUsage         AgentRuntimeUsageTokenCounts        `json:"last_usage"`
-	Model             *string                             `json:"model,omitempty"`
-	RequestCount      int32                               `json:"request_count"`
-	RespondedAtUnixMs *int64                              `json:"responded_at_unix_ms,omitempty"`
-	StartedAtUnixMs   *int64                              `json:"started_at_unix_ms,omitempty"`
-	Steps             *[]AgentRuntimeTurnMetricsStep      `json:"steps,omitempty"`
-	ToolCount         int32                               `json:"tool_count"`
-	ToolErrorCount    int32                               `json:"tool_error_count"`
-	ToolTotalMs       int64                               `json:"tool_total_ms"`
-	Type              string                              `json:"type"`
+	Granularity      *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
+	KvDegradedReason *string                             `json:"kv_degraded_reason,omitempty"`
+	KvHitRatio       *float64                            `json:"kv_hit_ratio,omitempty"`
+	LastUsage        AgentRuntimeUsageTokenCounts        `json:"last_usage"`
+
+	// LastUsageSource Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
+	LastUsageSource   *AgentRuntimeLastUsageSource   `json:"last_usage_source,omitempty"`
+	Model             *string                        `json:"model,omitempty"`
+	RequestCount      int32                          `json:"request_count"`
+	RespondedAtUnixMs *int64                         `json:"responded_at_unix_ms,omitempty"`
+	StartedAtUnixMs   *int64                         `json:"started_at_unix_ms,omitempty"`
+	Steps             *[]AgentRuntimeTurnMetricsStep `json:"steps,omitempty"`
+	ToolCount         int32                          `json:"tool_count"`
+	ToolErrorCount    int32                          `json:"tool_error_count"`
+	ToolTotalMs       int64                          `json:"tool_total_ms"`
+	Type              string                         `json:"type"`
 }
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.

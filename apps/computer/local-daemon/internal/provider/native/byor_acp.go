@@ -773,20 +773,22 @@ type byorACPTurn struct {
 	emitMu       sync.RWMutex
 	eventsClosed bool
 
-	mu                      sync.Mutex
-	textID                  string
-	output                  strings.Builder
-	sawActivity             bool
-	tools                   map[string]BackgroundTool
-	transcript              acpTranscriptBuffer
-	requests                *modelRequestClock
-	sessionID               string
-	activeModel             string
-	switchingModel          bool
-	prompting               bool
-	discoveredContextWindow int
-	latestUsedTokens        *int64
-	toolCallCount           int
+	mu                        sync.Mutex
+	textID                    string
+	output                    strings.Builder
+	sawActivity               bool
+	tools                     map[string]BackgroundTool
+	transcript                acpTranscriptBuffer
+	requests                  *modelRequestClock
+	sessionID                 string
+	activeModel               string
+	switchingModel            bool
+	prompting                 bool
+	discoveredContextWindow   int
+	pendingContextWindowBySID map[string]int
+	pendingContextWindowAnon  int
+	latestUsedTokens          *int64
+	toolCallCount             int
 }
 
 func (t *byorACPTurn) transcriptSnapshot() []permission.TranscriptEntry {
@@ -880,15 +882,29 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	observed := time.Now()
 	if update.SessionUpdate == "usage_update" {
 		size, hasSize := parseAntigravityContextWindow(rawSize)
+		sid := strings.TrimSpace(envelope.SessionID)
 		t.mu.Lock()
-		if t.sessionID != "" && envelope.SessionID != "" && envelope.SessionID != t.sessionID {
-			t.mu.Unlock()
-			return
-		}
-		if hasSize && size > 0 && !t.switchingModel {
-			t.discoveredContextWindow = size
-			if t.activeModel != "" {
-				RecordBYORContextWindow(t.spec.Kind, t.activeModel, size)
+		if t.sessionID != "" {
+			if sid != "" && sid != t.sessionID {
+				t.mu.Unlock()
+				return
+			}
+			if hasSize && size > 0 && !t.switchingModel {
+				t.discoveredContextWindow = size
+				if t.activeModel != "" {
+					RecordBYORContextWindow(t.spec.Kind, t.activeModel, size)
+				}
+			}
+		} else if hasSize && size > 0 && !t.switchingModel {
+			// Isolate pre-bind context window sizes by sessionId so a foreign
+			// session or failed session/load cannot pollute a new session.
+			if sid != "" {
+				if t.pendingContextWindowBySID == nil {
+					t.pendingContextWindowBySID = map[string]int{}
+				}
+				t.pendingContextWindowBySID[sid] = size
+			} else {
+				t.pendingContextWindowAnon = size
 			}
 		}
 		if t.prompting && update.Used != nil {
@@ -1050,8 +1066,15 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 				session.SessionID = t.runSpec.ResumeID
 			}
 			resumed = true
-		} else if t.runSpec.ResumeRequired {
-			return Outcome{Status: statusFailed, ResumeRefused: true, Error: t.spec.DisplayName + " session resume failed: " + err.Error()}
+		} else {
+			t.mu.Lock()
+			t.discoveredContextWindow = 0
+			clear(t.pendingContextWindowBySID)
+			t.pendingContextWindowAnon = 0
+			t.mu.Unlock()
+			if t.runSpec.ResumeRequired {
+				return Outcome{Status: statusFailed, ResumeRefused: true, Error: t.spec.DisplayName + " session resume failed: " + err.Error()}
+			}
 		}
 	}
 
@@ -1077,6 +1100,15 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		(initialModel == "" || !strings.EqualFold(model, initialModel))
 	t.mu.Lock()
 	t.sessionID = session.SessionID
+	if preSize := t.pendingContextWindowBySID[session.SessionID]; preSize > 0 {
+		t.discoveredContextWindow = preSize
+	} else if t.pendingContextWindowAnon > 0 {
+		t.discoveredContextWindow = t.pendingContextWindowAnon
+	} else {
+		t.discoveredContextWindow = 0
+	}
+	clear(t.pendingContextWindowBySID)
+	t.pendingContextWindowAnon = 0
 	if t.discoveredContextWindow > 0 && initialModel != "" {
 		RecordBYORContextWindow(t.spec.Kind, initialModel, t.discoveredContextWindow)
 	}
@@ -1201,7 +1233,11 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 			lastUsageMap = map[string]TokenCount{usageModel: count}
 			if t.requests != nil {
 				now := time.Now()
-				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
+				msgID := ""
+				if observedUsed > 0 {
+					msgID = "usage-verified-step-1"
+				}
+				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: msgID, Usage: count}, now)
 				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
 			}
 		case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextWindow):

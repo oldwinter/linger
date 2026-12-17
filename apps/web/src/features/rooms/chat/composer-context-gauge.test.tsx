@@ -1,9 +1,16 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
 
-import type { TeamHubRoomContextTelemetryList } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubLocalRuntimeType,
+  TeamHubRoomContextTelemetryList,
+  TeamHubUsageUpdatedEvent,
+} from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
@@ -848,5 +855,205 @@ describe("ComposerContextGauge", () => {
     expect(
       screen.queryByTestId("composer-context-gauge-pct"),
     ).not.toBeInTheDocument();
+  });
+
+  it("matches shared cross-layer single-step vectors in active and idle states and downgrades legacy server exact 804K", async () => {
+    interface SharedVector {
+      readonly id: string;
+      readonly runtimeType: TeamHubLocalRuntimeType;
+      readonly configuredModel: string;
+      readonly contextWindow: number;
+      readonly wireUsageUpdated: TeamHubUsageUpdatedEvent;
+      readonly legacyUnverifiedWireUsageUpdated?: TeamHubUsageUpdatedEvent;
+      readonly expectedAvailability: "exact" | "unavailable";
+      readonly expectedContextUsedTokens: number;
+      readonly expectedOccupancyPct: number;
+      readonly expectedRoundedPct: number;
+    }
+    const fixturePath = resolve(
+      process.cwd(),
+      "../../contracts/fixtures/context-occupancy-single-step-vectors.json",
+    );
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      readonly vectors: readonly SharedVector[];
+    };
+
+    for (const vector of fixture.vectors) {
+      const cum = vector.wireUsageUpdated.cumulative_usage;
+      const cumTotal =
+        cum.input + cum.cache_read + cum.cache_write + cum.output;
+
+      // 1. Active turn: live overlay uses the exact wire usage.updated from RunTimeline.
+      const activeRender = renderGauge(
+        {
+          room_id: "room-1",
+          items: [
+            {
+              agent_actor_id: "actor-agent-1",
+              runtime_type: vector.runtimeType,
+              model: vector.configuredModel,
+              link: "subscription",
+              availability: "unavailable",
+              context_window: vector.contextWindow,
+              compaction_count: 0,
+              instruction_tier: "full",
+              is_local: false,
+            },
+          ],
+        },
+        {
+          agentWorking: true,
+          liveUsage: vector.wireUsageUpdated,
+        },
+      );
+      const activeTrigger = await screen.findByTestId(
+        "composer-context-gauge-trigger",
+      );
+      expect(
+        activeTrigger,
+        `active availability for ${vector.id}`,
+      ).toHaveAttribute("data-availability", vector.expectedAvailability);
+      if (vector.expectedAvailability === "exact") {
+        expect(activeTrigger).toHaveAttribute("data-live-mid-turn", "true");
+        fireEvent.click(activeTrigger);
+        expect(
+          screen.getByTestId("composer-context-gauge-pct"),
+        ).toHaveTextContent(`${vector.expectedRoundedPct}%`);
+      } else {
+        expect(activeTrigger).not.toHaveAttribute("data-live-mid-turn", "true");
+        expect(
+          screen.queryByTestId("composer-context-gauge-pct"),
+        ).not.toBeInTheDocument();
+      }
+      activeRender.unmount();
+
+      // 2. Idle state with TeamHub's verdict + same wire usage.updated.
+      const last = vector.wireUsageUpdated.last_usage;
+      const idleRender = renderGauge(
+        {
+          room_id: "room-1",
+          items: [
+            {
+              agent_actor_id: "actor-agent-1",
+              runtime_type: vector.runtimeType,
+              model: vector.configuredModel,
+              link: "subscription",
+              availability: vector.expectedAvailability,
+              context_window: vector.contextWindow,
+              compaction_count: 0,
+              instruction_tier: "full",
+              is_local: false,
+              ...(vector.expectedAvailability === "exact"
+                ? {
+                    last_usage: {
+                      input: last.input,
+                      cache_read: last.cache_read,
+                      cache_write: last.cache_write,
+                      output: last.output,
+                      context_used_tokens: vector.expectedContextUsedTokens,
+                      occupancy_pct: vector.expectedOccupancyPct,
+                    },
+                  }
+                : {}),
+              session_usage: {
+                input: cum.input,
+                cache_read: cum.cache_read,
+                cache_write: cum.cache_write,
+                output: cum.output,
+                reasoning: 0,
+                total_tokens: cumTotal,
+                run_count: 1,
+              },
+            },
+          ],
+        },
+        {
+          agentWorking: false,
+          liveUsage: vector.wireUsageUpdated,
+        },
+      );
+      const idleTrigger = await screen.findByTestId(
+        "composer-context-gauge-trigger",
+      );
+      expect(idleTrigger, `idle availability for ${vector.id}`).toHaveAttribute(
+        "data-availability",
+        vector.expectedAvailability,
+      );
+      if (vector.expectedAvailability === "exact") {
+        fireEvent.click(idleTrigger);
+        expect(
+          screen.getByTestId("composer-context-gauge-pct"),
+        ).toHaveTextContent(`${vector.expectedRoundedPct}%`);
+      } else {
+        expect(
+          screen.queryByTestId("composer-context-gauge-pct"),
+        ).not.toBeInTheDocument();
+      }
+      idleRender.unmount();
+
+      // 3. Mixed-version defense: if an older server still returns exact 804K
+      // alongside the unverified 2-req 6-tool liveUsage (either scrubbed or legacy),
+      // Web must downgrade it to unavailable in both active and idle states.
+      if (vector.legacyUnverifiedWireUsageUpdated) {
+        for (const livePayload of [
+          vector.wireUsageUpdated,
+          vector.legacyUnverifiedWireUsageUpdated,
+        ]) {
+          for (const working of [true, false]) {
+            const legacyServerRender = renderGauge(
+              {
+                room_id: "room-1",
+                items: [
+                  {
+                    agent_actor_id: "actor-agent-1",
+                    runtime_type: vector.runtimeType,
+                    model: vector.configuredModel,
+                    link: "subscription",
+                    availability: "exact",
+                    context_window: vector.contextWindow,
+                    compaction_count: 0,
+                    instruction_tier: "full",
+                    is_local: false,
+                    last_usage: {
+                      input: 40_000,
+                      cache_read: 760_000,
+                      cache_write: 0,
+                      output: 4_000,
+                      context_used_tokens: 804_000,
+                      occupancy_pct: 80.4,
+                    },
+                    session_usage: {
+                      input: cum.input,
+                      cache_read: cum.cache_read,
+                      cache_write: cum.cache_write,
+                      output: cum.output,
+                      reasoning: 0,
+                      total_tokens: cumTotal,
+                      run_count: 1,
+                    },
+                  },
+                ],
+              },
+              {
+                agentWorking: working,
+                liveUsage: livePayload,
+              },
+            );
+            const trigger = await screen.findByTestId(
+              "composer-context-gauge-trigger",
+            );
+            expect(trigger).toHaveAttribute("data-availability", "unavailable");
+            expect(
+              screen.queryByTestId("composer-context-gauge-pct"),
+            ).not.toBeInTheDocument();
+            fireEvent.click(trigger);
+            const popover = screen.getByTestId("composer-context-popover");
+            expect(popover).not.toHaveTextContent("80%");
+            expect(popover).not.toHaveTextContent("80.4%");
+            legacyServerRender.unmount();
+          }
+        }
+      }
+    }
   });
 });

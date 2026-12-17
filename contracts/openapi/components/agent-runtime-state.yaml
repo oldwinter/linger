@@ -1710,6 +1710,18 @@ components:
       description: >-
         Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity),
         block (first content block on Claude), or item (whole message item on Codex).
+    AgentRuntimeLastUsageSource:
+      type: string
+      enum: [native_step, transcript_step, context_used]
+      x-enum-varnames:
+        - AgentRuntimeLastUsageSourceNativeStep
+        - AgentRuntimeLastUsageSourceTranscriptStep
+        - AgentRuntimeLastUsageSourceContextUsed
+      description: >-
+        Verified single-step provenance of last_usage: native_step (per-request
+        response on non-ACP runtimes), transcript_step (per-step transcript
+        record on ACP runtimes), or context_used (single-step usage_update.used
+        context reading). Omitted when unverified or scrubbed.
     AgentRuntimeTurnMetricsStep:
       type: object
       additionalProperties: false
@@ -1835,6 +1847,8 @@ components:
           minimum: 0
         last_usage:
           $ref: "#/components/schemas/AgentRuntimeUsageTokenCounts"
+        last_usage_source:
+          $ref: "#/components/schemas/AgentRuntimeLastUsageSource"
         cumulative_usage:
           $ref: "#/components/schemas/AgentRuntimeUsageTokenCounts"
         request_count:

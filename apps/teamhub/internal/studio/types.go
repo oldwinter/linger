@@ -55,18 +55,20 @@ const (
 
 // AgentProfile holds the directory metadata for one visible Agent.
 type AgentProfile struct {
-	ActorID           string
-	AgentManagementID string
-	DisplayName       string
-	AvatarKey         string
-	Role              string
-	Description       string
-	AgentType         string
-	ComputerID        string
-	LocalRuntimeType  string
-	RuntimeModel      string
-	ContextWindow     int64
-	UpdatedAt         time.Time
+	ActorID            string
+	AgentManagementID  string
+	DisplayName        string
+	AvatarKey          string
+	Role               string
+	Description        string
+	AgentType          string
+	ComputerID         string
+	LocalRuntimeType   string
+	RuntimeModel       string
+	RuntimeDiagnostics []byte
+	LocalModelSnapshot []byte
+	ContextWindow      int64
+	UpdatedAt          time.Time
 }
 
 // NeedsYouSignal represents an unsnoozed pending approval, waiting-on-human

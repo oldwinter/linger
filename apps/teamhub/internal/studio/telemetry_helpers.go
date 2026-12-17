@@ -11,17 +11,29 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+func populateProfileContextMetadata(profile *AgentProfile, runtimeDiagnostics, localModelSnapshot []byte) {
+	if len(runtimeDiagnostics) > 0 {
+		profile.RuntimeDiagnostics = append([]byte(nil), runtimeDiagnostics...)
+	}
+	if len(localModelSnapshot) > 0 {
+		profile.LocalModelSnapshot = append([]byte(nil), localModelSnapshot...)
+	}
+	profile.ContextWindow = resolveAgentContextWindow(runtimeDiagnostics, localModelSnapshot, profile.LocalRuntimeType, profile.RuntimeModel, "")
+}
+
 func resolveAgentContextWindow(
 	runtimeDiagnostics []byte,
 	localModelSnapshot []byte,
 	runtimeType string,
 	runtimeModel string,
+	latestUsageModel string,
 ) int64 {
-	_, contextWindow, _, _ := agentruntimestate.ResolveModelMetadataFromDiagnostics(
+	_, contextWindow, _, _ := agentruntimestate.ResolveEffectiveModelMetadata(
 		runtimeDiagnostics,
 		localModelSnapshot,
 		runtimeType,
 		runtimeModel,
+		latestUsageModel,
 	)
 	return contextWindow
 }
@@ -150,14 +162,41 @@ func applyAgentContextTelemetry(
 	profile AgentProfile,
 	agentRuns []RunSignal,
 ) {
-	if profile.ContextWindow <= 0 {
-		return
+	hasDiagnostics := len(profile.RuntimeDiagnostics) > 0 || len(profile.LocalModelSnapshot) > 0
+	effectiveWindowForModel := func(latestUsageModel string) int64 {
+		if hasDiagnostics {
+			return resolveAgentContextWindow(
+				profile.RuntimeDiagnostics,
+				profile.LocalModelSnapshot,
+				profile.LocalRuntimeType,
+				profile.RuntimeModel,
+				latestUsageModel,
+			)
+		}
+		return profile.ContextWindow
 	}
-	cw := profile.ContextWindow
-	entry.ContextWindow = &cw
+
+	cw := effectiveWindowForModel("")
 	var latestCounts *agentruntimestate.RunTokenCounts
 	for _, run := range agentRuns {
 		if len(run.UsageRaw) > 0 {
+			selected := agentruntimestate.SelectRunContextUsageWithHint(
+				run.UsageRaw,
+				profile.LocalRuntimeType,
+				profile.RuntimeModel,
+				run.UsageUpdatedRaw,
+			)
+			if !selected.HasEntries {
+				continue
+			}
+			latestUsageModel := selected.Model
+			if latestUsageModel == "" {
+				latestUsageModel = selected.AnyModel
+			}
+			cw = effectiveWindowForModel(latestUsageModel)
+			if cw <= 0 {
+				return
+			}
 			resolved := agentruntimestate.ResolveRunSingleStepContextUsage(agentruntimestate.SingleStepContextResolutionInput{
 				RuntimeType:              profile.LocalRuntimeType,
 				ConfiguredModel:          profile.RuntimeModel,
@@ -166,9 +205,6 @@ func applyAgentContextTelemetry(
 				UsageUpdatedRaw:          run.UsageUpdatedRaw,
 				UsageUpdatedLookupFailed: run.UsageUpdatedLookupFailed,
 			})
-			if !resolved.Selected.HasEntries {
-				continue
-			}
 			// Stop at the latest run that recorded usage: reuse Room's exact
 			// single-step resolution and legacy cumulative degradation rules
 			// rather than resurrecting an older run's occupancy.
@@ -178,6 +214,9 @@ func applyAgentContextTelemetry(
 		if run.LastContextUsedTokens <= 0 && run.TotalTokens <= 0 {
 			continue
 		}
+		if cw <= 0 {
+			return
+		}
 		if run.LastContextUsedTokens > 0 && !(run.UsageUpdatedLookupFailed && agentruntimestate.IsACPRuntimeType(profile.LocalRuntimeType)) {
 			candidate := agentruntimestate.RunTokenCounts{Input: run.LastContextUsedTokens}
 			if !agentruntimestate.IsOverWindowContextUsage(candidate, cw) {
@@ -186,6 +225,10 @@ func applyAgentContextTelemetry(
 		}
 		break
 	}
+	if cw <= 0 {
+		return
+	}
+	entry.ContextWindow = &cw
 	if latestCounts == nil {
 		return
 	}

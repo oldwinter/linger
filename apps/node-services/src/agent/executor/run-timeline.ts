@@ -1,6 +1,7 @@
 import type { AgentLogger } from "../observability/agent-log.js";
 import type { RunEvent, RuntimeExecutionFailure } from "./provider.js";
 import type {
+  RuntimeLastUsageSource,
   RuntimeTurnMetricsGranularity,
   RuntimeTurnMetricsStep,
   RuntimeUsageTokenCounts,
@@ -19,6 +20,7 @@ const ACP_RUNTIME_TYPES = new Set([
   "hermes",
 ]);
 const TRANSCRIPT_STEP_MESSAGE_ID_PREFIX = "transcript-step-";
+const USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX = "usage-verified-step-";
 
 export function normalizeLocalRuntimeType(
   runtimeName: string | undefined,
@@ -127,6 +129,7 @@ export class RunTimeline {
   #returnedToolsAtLastMainResponse = 0;
   #wavesAtLastMainResponse = 0;
   #lastMainResponseTranscriptVerified = false;
+  #lastMainResponseUsageVerified = false;
   #firstStartedAtUnixMs: number | undefined;
   #firstItemAtUnixMs: number | undefined;
   #lastRespondedAtUnixMs: number | undefined;
@@ -247,6 +250,9 @@ export class RunTimeline {
             this.#lastMainResponseTranscriptVerified =
               typeof event.messageId === "string" &&
               event.messageId.startsWith(TRANSCRIPT_STEP_MESSAGE_ID_PREFIX);
+            this.#lastMainResponseUsageVerified =
+              typeof event.messageId === "string" &&
+              event.messageId.startsWith(USAGE_VERIFIED_STEP_MESSAGE_ID_PREFIX);
           }
           this.#lastUsage = usageRecord;
           this.#lastGranularity = event.granularity;
@@ -477,7 +483,12 @@ export class RunTimeline {
     if (!this.#lastUsage) return false;
     if (!isACPRuntimeType(this.#runtimeType)) return true;
     if (isUsedOnlyUsage(this.#lastUsage)) return true;
-    if (this.#lastMainResponseTranscriptVerified) return true;
+    if (
+      this.#lastMainResponseTranscriptVerified ||
+      this.#lastMainResponseUsageVerified
+    ) {
+      return true;
+    }
     const returnedAtLast = this.#returnedToolsAtLastMainResponse;
     if (returnedAtLast < 2 && this.#returnedToolsSincePrevMainResponse < 2) {
       return true;
@@ -495,6 +506,31 @@ export class RunTimeline {
     );
   }
 
+  #resolveLastUsageSource(
+    exposeLastUsage: boolean,
+  ): RuntimeLastUsageSource | undefined {
+    if (!exposeLastUsage || !this.#lastUsage) return undefined;
+    const total =
+      this.#lastUsage.input +
+      this.#lastUsage.cacheRead +
+      this.#lastUsage.cacheWrite +
+      this.#lastUsage.output;
+    if (total <= 0) return undefined;
+    if (this.#lastMainResponseTranscriptVerified) {
+      return "transcript_step";
+    }
+    if (
+      this.#lastMainResponseUsageVerified ||
+      isUsedOnlyUsage(this.#lastUsage)
+    ) {
+      return "context_used";
+    }
+    if (this.#runtimeType && !isACPRuntimeType(this.#runtimeType)) {
+      return "native_step";
+    }
+    return undefined;
+  }
+
   #snapshotUsageEvent(final: boolean): RuntimeUsageUpdatedEvent {
     const zeroUsage: RuntimeUsageTokenCounts = {
       input: 0,
@@ -503,6 +539,7 @@ export class RunTimeline {
       output: 0,
     };
     const exposeLastUsage = this.#hasTrustedSingleStepLastUsage();
+    const lastUsageSource = this.#resolveLastUsageSource(exposeLastUsage);
     const cumulativeUsage: RuntimeUsageTokenCounts = {
       input: this.#cumulativeInput,
       cacheRead: this.#cumulativeCacheRead,
@@ -527,6 +564,7 @@ export class RunTimeline {
         : { respondedAtUnixMs: this.#lastRespondedAtUnixMs }),
       lastUsage:
         exposeLastUsage && this.#lastUsage ? { ...this.#lastUsage } : zeroUsage,
+      ...(lastUsageSource === undefined ? {} : { lastUsageSource }),
       cumulativeUsage,
       requestCount: this.#requestCount,
       toolCount: this.#toolCount,

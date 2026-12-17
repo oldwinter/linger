@@ -1,6 +1,9 @@
 package agentruntimestate
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -734,6 +737,167 @@ func TestBuildRoomAgentContextTelemetryRejectsOverWindowAndLegacyACPCumulative(t
 		})
 		if lookupFailed.Availability != httpapi.RoomContextTelemetryAvailabilityUnavailable || lookupFailed.LastUsage != nil {
 			t.Fatalf("expected ACP UsageUpdatedLookupFailed to fail closed, got availability=%q last=%+v", lookupFailed.Availability, lookupFailed.LastUsage)
+		}
+
+		// 5. P2-2: Conflicting un-timestamped random UUIDv4s MUST NOT recover from an unmatched multi-step usage.updated hint.
+		unmatchedHint := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID:       "actor_claude",
+			RuntimeType:        "claude",
+			RuntimeModel:       "claude-sonnet-4-6",
+			RuntimeDiagnostics: claudeDiag,
+			HasContext:         true,
+			HasSession:         true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_uuid_unmatched_hint",
+				Status:     "succeeded",
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+				Usage:      unstampedRaw,
+			}},
+			UsageUpdatedByRunID: map[string][]byte{
+				"run_uuid_unmatched_hint": []byte(`{"type":"usage.updated","model":"claude-sonnet-4-6","request_count":3,"tool_count":0,"last_usage_source":"native_step","last_usage":{"input":10000,"cache_read":78000,"cache_write":0,"output":2000},"cumulative_usage":{"input":30000,"cache_read":234000,"cache_write":0,"output":6000}}`),
+			},
+		})
+		if unmatchedHint.Availability != httpapi.RoomContextTelemetryAvailabilityUnavailable || unmatchedHint.LastUsage != nil {
+			t.Fatalf("expected ambiguous UUIDv4s with unmatched usage.updated hint to fail closed (never recover 90K), got availability=%q last=%+v", unmatchedHint.Availability, unmatchedHint.LastUsage)
+		}
+	})
+
+	t.Run("p1_1_shared_cross_layer_single_step_vectors", func(t *testing.T) {
+		type sharedVector struct {
+			ID                               string          `json:"id"`
+			RuntimeType                      string          `json:"runtimeType"`
+			ConfiguredModel                  string          `json:"configuredModel"`
+			ContextWindow                    int64           `json:"contextWindow"`
+			WireUsageUpdated                 json.RawMessage `json:"wireUsageUpdated"`
+			LegacyUnverifiedWireUsageUpdated json.RawMessage `json:"legacyUnverifiedWireUsageUpdated"`
+			PersistedRunUsage                json.RawMessage `json:"persistedRunUsage"`
+			ExpectedAvailability             string          `json:"expectedAvailability"`
+			ExpectedContextUsedTokens        int64           `json:"expectedContextUsedTokens"`
+			ExpectedOccupancyPct             float64         `json:"expectedOccupancyPct"`
+		}
+		rawFixture, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "contracts", "fixtures", "context-occupancy-single-step-vectors.json"))
+		if err != nil {
+			t.Fatalf("read shared vectors: %v", err)
+		}
+		var fixture struct {
+			Vectors []sharedVector `json:"vectors"`
+		}
+		if err := json.Unmarshal(rawFixture, &fixture); err != nil {
+			t.Fatalf("decode shared vectors: %v", err)
+		}
+		if len(fixture.Vectors) < 3 {
+			t.Fatalf("expected at least 3 shared vectors, got %d", len(fixture.Vectors))
+		}
+		for _, vec := range fixture.Vectors {
+			t.Run(vec.ID, func(t *testing.T) {
+				payloads := []struct {
+					name string
+					raw  json.RawMessage
+				}{{name: "current_wire", raw: vec.WireUsageUpdated}}
+				if len(vec.LegacyUnverifiedWireUsageUpdated) > 0 {
+					payloads = append(payloads, struct {
+						name string
+						raw  json.RawMessage
+					}{name: "legacy_unverified_wire", raw: vec.LegacyUnverifiedWireUsageUpdated})
+				}
+				diag, err := json.Marshal([]map[string]any{{
+					"type":   vec.RuntimeType,
+					"status": "ready",
+					"models": []map[string]any{{
+						"id":             vec.ConfiguredModel,
+						"context_window": vec.ContextWindow,
+						"link":           "subscription",
+					}},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, payload := range payloads {
+					normalized, normErr := normalizeOfferedPresentationEvent(payload.raw)
+					if normErr != nil {
+						t.Fatalf("%s normalizeOfferedPresentationEvent failed: %v", payload.name, normErr)
+					}
+					got := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+						AgentActorID:       "actor_vec",
+						RuntimeType:        vec.RuntimeType,
+						RuntimeModel:       vec.ConfiguredModel,
+						RuntimeDiagnostics: diag,
+						HasContext:         true,
+						HasSession:         true,
+						Runs: []RoomContextRunUsageRow{{
+							RunID:      "run_vec",
+							Status:     "succeeded",
+							FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+							Usage:      vec.PersistedRunUsage,
+						}},
+						UsageUpdatedByRunID: map[string][]byte{
+							"run_vec": normalized.Payload,
+						},
+					})
+					if string(got.Availability) != vec.ExpectedAvailability {
+						t.Fatalf("%s availability = %q, want %q (last=%+v)", payload.name, got.Availability, vec.ExpectedAvailability, got.LastUsage)
+					}
+					if vec.ExpectedAvailability == "exact" {
+						if got.LastUsage == nil || got.LastUsage.ContextUsedTokens != vec.ExpectedContextUsedTokens {
+							t.Fatalf("%s LastUsage = %+v, want ContextUsedTokens=%d", payload.name, got.LastUsage, vec.ExpectedContextUsedTokens)
+						}
+						if got.LastUsage.OccupancyPct == nil || *got.LastUsage.OccupancyPct != vec.ExpectedOccupancyPct {
+							t.Fatalf("%s OccupancyPct = %v, want %v", payload.name, got.LastUsage.OccupancyPct, vec.ExpectedOccupancyPct)
+						}
+					} else if got.LastUsage != nil {
+						t.Fatalf("%s expected nil LastUsage, got %+v", payload.name, got.LastUsage)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("p2_3_codex_compaction_forbids_pre_compaction_cumulative_backfill_and_stale_usage_updated", func(t *testing.T) {
+		codexDiag := []byte(`[{"type":"codex","status":"ready","models":[{"id":"gpt-5.4","context_window":1000000,"link":"subscription"}]}]`)
+
+		// Compaction occurred and Daemon omitted LastUsage: must NOT backfill pre-compaction cumulative 500K
+		// and must NOT resurrect pre-compaction 200K from usage.updated.
+		compactedNoLast := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID:       "actor_codex",
+			RuntimeType:        "codex",
+			RuntimeModel:       "gpt-5.4",
+			RuntimeDiagnostics: codexDiag,
+			HasContext:         true,
+			HasSession:         true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_codex_compacted",
+				Status:     "succeeded",
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+				Usage:      []byte(`{"op_1":[{"model":"gpt-5.4","provider":"openai","input":95000,"cache_read":400000,"cache_write":0,"output":5000,"compaction_count":1}]}`),
+			}},
+			UsageUpdatedByRunID: map[string][]byte{
+				"run_codex_compacted": []byte(`{"type":"usage.updated","model":"gpt-5.4","request_count":2,"tool_count":1,"last_usage_source":"native_step","last_usage":{"input":48000,"cache_read":150000,"cache_write":0,"output":2000},"cumulative_usage":{"input":95000,"cache_read":400000,"cache_write":0,"output":5000}}`),
+			},
+		})
+		if compactedNoLast.Availability != httpapi.RoomContextTelemetryAvailabilityUnavailable || compactedNoLast.LastUsage != nil {
+			t.Fatalf("expected compacted Codex run without Last to fail closed (never backfill 500K or resurrect 200K), got availability=%q last=%+v", compactedNoLast.Availability, compactedNoLast.LastUsage)
+		}
+		if compactedNoLast.SessionUsage == nil || compactedNoLast.SessionUsage.TotalTokens != 500_000 {
+			t.Fatalf("expected session totals 500000 preserved, got %+v", compactedNoLast.SessionUsage)
+		}
+
+		// When a genuine post-compaction step produced explicit Last (45K), exact occupancy is preserved.
+		compactedWithPostLast := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID:       "actor_codex",
+			RuntimeType:        "codex",
+			RuntimeModel:       "gpt-5.4",
+			RuntimeDiagnostics: codexDiag,
+			HasContext:         true,
+			HasSession:         true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_codex_post",
+				Status:     "succeeded",
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+				Usage:      []byte(`{"op_1":[{"model":"gpt-5.4","provider":"openai","input":119000,"cache_read":420000,"cache_write":0,"output":6000,"compaction_count":1,"last":{"input":24000,"cache_read":20000,"cache_write":0,"output":1000}}]}`),
+			}},
+		})
+		if compactedWithPostLast.Availability != httpapi.RoomContextTelemetryAvailabilityExact || compactedWithPostLast.LastUsage == nil || compactedWithPostLast.LastUsage.ContextUsedTokens != 45_000 {
+			t.Fatalf("expected compacted Codex run with explicit post-compaction Last=45000 to stay exact, got availability=%q last=%+v", compactedWithPostLast.Availability, compactedWithPostLast.LastUsage)
 		}
 	})
 }

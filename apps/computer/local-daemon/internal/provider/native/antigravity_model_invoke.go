@@ -536,15 +536,16 @@ type antigravityTurnStreamStep struct {
 }
 
 type antigravityTurnStream struct {
-	model             string
-	streamed          string
-	overflowed        bool
-	stepUsage         antigravityPrintUsage
-	lastStepUsage     antigravityPrintUsage
-	stepUsageCount    int
-	distinctStepCount int
-	lastStepHasUsage  bool
-	finalResult       *antigravityPrintResult
+	model                   string
+	streamed                string
+	overflowed              bool
+	stepUsage               antigravityPrintUsage
+	lastStepUsage           antigravityPrintUsage
+	stepUsageCount          int
+	distinctStepCount       int
+	lastStepHasUsage        bool
+	earlierStepMissingUsage bool
+	finalResult             *antigravityPrintResult
 }
 
 func (s antigravityTurnStream) resolveSingleStepLastUsage(total antigravityPrintUsage) (TokenCount, bool) {
@@ -559,7 +560,14 @@ func (s antigravityTurnStream) resolveSingleStepLastUsage(total antigravityPrint
 	if !multiStep {
 		return total.count(), true
 	}
-	if !s.lastStepHasUsage || !s.lastStepUsage.nonzero() || s.lastStepUsage.totalInputTokens() <= 0 || extraUnrecordedSteps {
+	if !s.lastStepHasUsage || !s.lastStepUsage.nonzero() || s.lastStepUsage.totalInputTokens() <= 0 {
+		return TokenCount{}, false
+	}
+	// Distinguish earlier-step omissions from final-step omissions: if an
+	// earlier observed step omitted prompt usage while the final step reported
+	// complete prompt usage, result.usage naturally exceeds stepUsage without
+	// invalidating the final step's single-step occupancy.
+	if extraUnrecordedSteps && !s.earlierStepMissingUsage {
 		return TokenCount{}, false
 	}
 	return s.lastStepUsage.count(), true
@@ -645,11 +653,16 @@ func readAntigravityTurnStream(
 		}
 	}
 	out.distinctStepCount = len(steps)
-	for _, step := range steps {
+	for i, step := range steps {
 		if step.hasUsage && step.usage.nonzero() {
 			out.stepUsage = out.stepUsage.add(step.usage)
 			out.lastStepUsage = step.usage
 			out.stepUsageCount++
+			if i < len(steps)-1 && step.usage.totalInputTokens() <= 0 {
+				out.earlierStepMissingUsage = true
+			}
+		} else if i < len(steps)-1 {
+			out.earlierStepMissingUsage = true
 		}
 	}
 	if len(steps) > 0 {

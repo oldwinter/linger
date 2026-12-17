@@ -1,10 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
 
+import type { RunEvent } from "../../../src/agent/executor/provider.js";
 import {
   DEFAULT_MID_TURN_USAGE_THROTTLE_MS,
   RunTimeline,
   shouldCheckMidTurnUsage,
 } from "../../../src/agent/executor/run-timeline.js";
+import { createRuntimeStatusPublisher } from "../../../src/agent/executor/runtime-status.js";
+import type { TeamHubRuntimeStateClient } from "../../../src/agent/executor/teamhub-runtime-state-client.js";
 import type { AgentLogger } from "../../../src/agent/observability/agent-log.js";
 
 function createTestLogger(): {
@@ -416,6 +421,70 @@ describe("RunTimeline turn metrics and Pi KV diagnostics", () => {
       requestCount: 1,
       toolCount: 4,
       lastUsage: { input: 180_000, cacheRead: 0, cacheWrite: 0, output: 0 },
+      lastUsageSource: "context_used",
     });
+  });
+
+  it("produces exact wire usage.updated JSON matching shared cross-layer single-step vectors", async () => {
+    interface SharedVector {
+      readonly id: string;
+      readonly runtimeType: string;
+      readonly events: readonly RunEvent[];
+      readonly wireUsageUpdated: Record<string, unknown>;
+    }
+    const fixturePath = fileURLToPath(
+      new URL(
+        "../../../../../contracts/fixtures/context-occupancy-single-step-vectors.json",
+        import.meta.url,
+      ),
+    );
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      readonly vectors: readonly SharedVector[];
+    };
+    expect(fixture.vectors.length).toBeGreaterThanOrEqual(3);
+
+    for (const vector of fixture.vectors) {
+      const { logger } = createTestLogger();
+      const timeline = new RunTimeline(logger, `run-${vector.id}`, 1, {
+        midTurnThrottleMs: 0,
+        runtimeType: vector.runtimeType,
+      });
+      for (const event of vector.events) {
+        timeline.observe(event);
+      }
+      const finalUpdate = timeline.takeFinalUsageUpdate();
+      expect(finalUpdate, `finalUpdate for ${vector.id}`).toBeDefined();
+
+      const offered: unknown[] = [];
+      const client = {
+        openStatus: vi.fn(async () => ({ opened: true })),
+        offerPresentationEvents: vi.fn(
+          async (batch: { readonly events: readonly { event: unknown }[] }) => {
+            for (const item of batch.events) {
+              offered.push(item.event);
+            }
+          },
+        ),
+      } as unknown as TeamHubRuntimeStateClient;
+
+      const publisher = createRuntimeStatusPublisher({ client });
+      const session = await publisher.open({
+        executionId: `run-${vector.id}`,
+        ref: { kind: "meta", agentId: "agent_1", roomId: "room-1" },
+        epoch: "epoch-test",
+        sourceInboxIds: ["room:room-1"],
+      });
+      await session.publish([finalUpdate!]);
+
+      const serializedUsage = offered.find(
+        (ev): ev is Record<string, unknown> =>
+          typeof ev === "object" &&
+          ev !== null &&
+          (ev as { type?: unknown }).type === "usage.updated",
+      );
+      expect(serializedUsage, `wire usage.updated for ${vector.id}`).toEqual(
+        vector.wireUsageUpdated,
+      );
+    }
   });
 });

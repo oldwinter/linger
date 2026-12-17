@@ -395,6 +395,136 @@ func TestStudioContextTelemetryMatchesRoomDegradationRules(t *testing.T) {
 				runs[0].UsageUpdatedLookupFailed, runs[1].UsageUpdatedLookupFailed, runs[2].UsageUpdatedLookupFailed)
 		}
 	})
+
+	t.Run("p1_3_default_model_alias_window_selection_matches_room", func(t *testing.T) {
+		// Default model has 1M context window, actual executed model has 200K window.
+		// A dirty 300K reading must be rejected by BOTH Studio and Room (not shown as 30% of 1M),
+		// and a valid 100K reading must report 50% of 200K (not 10% of 1M).
+		diag := []byte(`[
+			{"type":"claude","status":"ready","models":[
+				{"id":"claude-opus-4-6[1m]","is_default":true,"context_window":1000000,"link":"subscription"},
+				{"id":"claude-sonnet-4-6","is_default":false,"context_window":200000,"link":"subscription"}
+			]}
+		]`)
+		baselineWindow := resolveAgentContextWindow(diag, nil, "claude", "claude-default", "")
+		if baselineWindow != 1_000_000 {
+			t.Fatalf("baseline default window = %d, want 1000000", baselineWindow)
+		}
+
+		subcases := []struct {
+			name        string
+			configModel string
+			usageRaw    []byte
+			wantWindow  int64
+			wantPct     *float64
+		}{
+			{
+				name:        "dirty_300k_on_actual_200k_model_rejected_under_default_alias",
+				configModel: "claude-default",
+				usageRaw:    []byte(`{"op_1":[{"model":"claude-sonnet-4-6","provider":"anthropic","input":50000,"cache_read":245000,"cache_write":0,"output":5000,"last":{"input":50000,"cache_read":245000,"cache_write":0,"output":5000}}]}`),
+				wantWindow:  200_000,
+				wantPct:     nil,
+			},
+			{
+				name:        "valid_100k_on_actual_200k_model_shows_50pct_not_10pct",
+				configModel: "claude-default",
+				usageRaw:    []byte(`{"op_1":[{"model":"claude-sonnet-4-6","provider":"anthropic","input":10000,"cache_read":88000,"cache_write":0,"output":2000,"last":{"input":10000,"cache_read":88000,"cache_write":0,"output":2000}}]}`),
+				wantWindow:  200_000,
+				wantPct:     float64Ptr(50.0),
+			},
+			{
+				name:        "empty_config_model_uses_actual_200k_window",
+				configModel: "",
+				usageRaw:    []byte(`{"op_1":[{"model":"claude-sonnet-4-6","provider":"anthropic","input":50000,"cache_read":245000,"cache_write":0,"output":5000,"last":{"input":50000,"cache_read":245000,"cache_write":0,"output":5000}}]}`),
+				wantWindow:  200_000,
+				wantPct:     nil,
+			},
+		}
+
+		for _, sc := range subcases {
+			t.Run(sc.name, func(t *testing.T) {
+				room := agentruntimestate.BuildRoomAgentContextTelemetry(agentruntimestate.RoomAgentContextTelemetryInput{
+					AgentActorID:       "actor_alias",
+					RuntimeType:        "claude",
+					RuntimeModel:       sc.configModel,
+					RuntimeDiagnostics: diag,
+					HasContext:         true,
+					HasSession:         true,
+					Runs: []agentruntimestate.RoomContextRunUsageRow{{
+						RunID:      "run_alias",
+						Status:     "succeeded",
+						FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+						Usage:      sc.usageRaw,
+					}},
+				})
+				snap := BuildSnapshot(SnapshotInput{
+					Now: now,
+					Agents: []AgentProfile{{
+						ActorID:            "actor_alias",
+						DisplayName:        "Alias Agent",
+						LocalRuntimeType:   "claude",
+						RuntimeModel:       sc.configModel,
+						RuntimeDiagnostics: diag,
+						ContextWindow:      resolveAgentContextWindow(diag, nil, "claude", sc.configModel, ""),
+						UpdatedAt:          now,
+					}},
+					Runs: []RunSignal{{
+						RunID:        "run_alias",
+						AgentActorID: "actor_alias",
+						Status:       "succeeded",
+						UsageRaw:     sc.usageRaw,
+						CreatedAt:    now.Add(-time.Minute),
+						UpdatedAt:    now,
+					}},
+				})
+				if room.ContextWindow == nil || *room.ContextWindow != sc.wantWindow {
+					t.Fatalf("room ContextWindow = %v, want %d", room.ContextWindow, sc.wantWindow)
+				}
+				if snap.Agents[0].ContextWindow == nil || *snap.Agents[0].ContextWindow != sc.wantWindow {
+					t.Fatalf("studio ContextWindow = %v, want %d (must match Room)", snap.Agents[0].ContextWindow, sc.wantWindow)
+				}
+				var roomPct *float64
+				if room.LastUsage != nil {
+					roomPct = room.LastUsage.OccupancyPct
+				}
+				studioPct := snap.Agents[0].ContextOccupancyPct
+				if !reflect.DeepEqual(studioPct, roomPct) {
+					t.Fatalf("studio/room occupancy mismatch: studio=%v room=%v", studioPct, roomPct)
+				}
+				if !reflect.DeepEqual(studioPct, sc.wantPct) {
+					t.Fatalf("studio ContextOccupancyPct = %v, want %v", studioPct, sc.wantPct)
+				}
+			})
+		}
+	})
+
+	t.Run("p2_3_codex_compaction_without_last_never_backfills_pre_compaction_total_in_studio", func(t *testing.T) {
+		codexDiag := []byte(`[{"type":"codex","status":"ready","models":[{"id":"gpt-5.4","context_window":1000000,"link":"subscription"}]}]`)
+		snap := BuildSnapshot(SnapshotInput{
+			Now: now,
+			Agents: []AgentProfile{{
+				ActorID:            "actor_codex",
+				DisplayName:        "Codex",
+				LocalRuntimeType:   "codex",
+				RuntimeModel:       "gpt-5.4",
+				RuntimeDiagnostics: codexDiag,
+				ContextWindow:      1_000_000,
+				UpdatedAt:          now,
+			}},
+			Runs: []RunSignal{{
+				RunID:           "run_codex_compact",
+				AgentActorID:    "actor_codex",
+				Status:          "succeeded",
+				UsageRaw:        []byte(`{"op_1":[{"model":"gpt-5.4","provider":"openai","input":95000,"cache_read":400000,"cache_write":0,"output":5000,"compaction_count":1}]}`),
+				UsageUpdatedRaw: []byte(`{"type":"usage.updated","model":"gpt-5.4","request_count":2,"tool_count":1,"last_usage_source":"native_step","last_usage":{"input":48000,"cache_read":150000,"cache_write":0,"output":2000},"cumulative_usage":{"input":95000,"cache_read":400000,"cache_write":0,"output":5000}}`),
+				CreatedAt:       now.Add(-time.Minute),
+				UpdatedAt:       now,
+			}},
+		})
+		if snap.Agents[0].ContextOccupancyPct != nil {
+			t.Fatalf("expected nil ContextOccupancyPct for compacted Codex op without Last, got %v", *snap.Agents[0].ContextOccupancyPct)
+		}
+	})
 }
 
 func float64Ptr(v float64) *float64 {

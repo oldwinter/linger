@@ -1,8 +1,14 @@
 package agentruntimestate
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
+	"sync"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestRunTokenCountsPreserveReasoningSubset(t *testing.T) {
@@ -195,5 +201,125 @@ func TestFilterLocalRunUsageRejectsForgedRecordedAtMsAndStampsMonotonic(t *testi
 	next := stampRunUsageRecordedAtMs(existing, []RunUsage{{Provider: "anthropic", Model: "claude-sonnet-4-6", RunTokenCounts: RunTokenCounts{Input: 2, Output: 1}}}, 4000)
 	if len(next) != 1 || next[0].RecordedAtMs != 5001 {
 		t.Fatalf("expected monotonic recorded_at_ms=5001 when clock lags existing 5000, got %+v", next)
+	}
+}
+
+type serializedRunUsageRowLocker struct {
+	mu       sync.Mutex
+	usage    []byte
+	queries  []string
+	held     chan struct{}
+	released chan struct{}
+}
+
+type fakeLockedRunRow struct {
+	status string
+	epoch  pgtype.Text
+	usage  []byte
+}
+
+func (r fakeLockedRunRow) Scan(dest ...any) error {
+	*(dest[0].(*string)) = r.status
+	*(dest[1].(*pgtype.Text)) = r.epoch
+	*(dest[2].(*[]byte)) = append([]byte(nil), r.usage...)
+	return nil
+}
+
+func (l *serializedRunUsageRowLocker) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.queries = append(l.queries, sql)
+	return fakeLockedRunRow{
+		status: "running",
+		epoch:  pgtype.Text{String: "epoch-1", Valid: true},
+		usage:  l.usage,
+	}
+}
+
+func TestStampLockedRunUsageLocksForUpdateAndPreventsSameMillisecondCollision(t *testing.T) {
+	t.Parallel()
+
+	// Simulate two concurrent RecordRunOperation transactions sharing the exact
+	// same wall-clock millisecond (5000): the FOR UPDATE row lock serializes
+	// them so writer 2 observes writer 1's committed usage and stamps 5001.
+	locker := &serializedRunUsageRowLocker{
+		usage:    []byte(`{}`),
+		held:     make(chan struct{}),
+		released: make(chan struct{}),
+	}
+	var rowLock sync.Mutex
+	fixedClock := func() int64 { return 5000 }
+
+	op1 := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	op2 := "00000000-0000-4000-8000-000000000001"
+	var ts1, ts2 int64
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		rowLock.Lock()
+		close(locker.held)
+		_, stamped, err := stampLockedRunUsage(t.Context(), locker, "ctx", "run-1", []RunUsage{{
+			Provider:       "anthropic",
+			Model:          "claude-sonnet-4-6",
+			RunTokenCounts: RunTokenCounts{Input: 100, Output: 20},
+			Last:           &RunTokenCounts{Input: 100, Output: 20},
+		}}, fixedClock)
+		if err != nil {
+			t.Errorf("writer 1 failed: %v", err)
+			rowLock.Unlock()
+			return
+		}
+		ts1 = stamped[0].RecordedAtMs
+		updatedMap := map[string][]RunUsage{op1: stamped}
+		raw, _ := json.Marshal(updatedMap)
+		locker.mu.Lock()
+		locker.usage = raw
+		locker.mu.Unlock()
+		rowLock.Unlock()
+		close(locker.released)
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-locker.held
+		rowLock.Lock()
+		defer rowLock.Unlock()
+		<-locker.released
+		_, stamped, err := stampLockedRunUsage(t.Context(), locker, "ctx", "run-1", []RunUsage{{
+			Provider:       "anthropic",
+			Model:          "claude-sonnet-4-6",
+			RunTokenCounts: RunTokenCounts{Input: 200, Output: 40},
+			Last:           &RunTokenCounts{Input: 200, Output: 40},
+		}}, fixedClock)
+		if err != nil {
+			t.Errorf("writer 2 failed: %v", err)
+			return
+		}
+		ts2 = stamped[0].RecordedAtMs
+		locker.mu.Lock()
+		existing := decodeRunUsageMap(locker.usage)
+		existing[op2] = stamped
+		raw, _ := json.Marshal(existing)
+		locker.usage = raw
+		locker.mu.Unlock()
+	}()
+
+	wg.Wait()
+	if ts1 != 5000 || ts2 != 5001 {
+		t.Fatalf("expected strictly monotonic timestamps (5000, 5001) across concurrent same-ms writers, got (%d, %d)", ts1, ts2)
+	}
+	selected := SelectRunContextUsage(locker.usage, "claude", "claude-sonnet-4-6")
+	if selected.AmbiguousOpOrder || selected.Last == nil || selected.Last.Input != 200 {
+		t.Fatalf("expected stamped op2 (ts=5001) to beat lexically larger op1 (ts=5000), got %+v", selected)
+	}
+	if len(locker.queries) != 2 {
+		t.Fatalf("expected 2 locking queries, got %d", len(locker.queries))
+	}
+	for i, q := range locker.queries {
+		if !strings.Contains(strings.ToUpper(q), "FOR UPDATE") {
+			t.Fatalf("query[%d] missing FOR UPDATE row lock: %s", i, q)
+		}
 	}
 }

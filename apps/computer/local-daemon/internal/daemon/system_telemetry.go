@@ -300,7 +300,12 @@ func (d *Daemon) recordOperationTerminalTelemetry(
 			)
 		}
 	} else if observedResponses > 0 && totalResultTokens > observedTokens {
-		d.telemetryTracker.AddSessionTokens(uint64(totalResultTokens - observedTokens))
+		remainder := uint64(totalResultTokens - observedTokens)
+		if len(models) == 1 {
+			d.telemetryTracker.AddTrackedModelTokens(models[0], remainder)
+		} else {
+			d.telemetryTracker.AddSessionTokens(remainder)
+		}
 	}
 	d.telemetryTracker.FinishRequest(command.OperationID)
 }

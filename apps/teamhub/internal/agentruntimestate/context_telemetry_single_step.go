@@ -166,6 +166,7 @@ type opUsageSelection struct {
 	last         *RunTokenCounts
 	total        RunTokenCounts
 	explicit     bool
+	compacted    bool
 	model        string
 	anyModel     string
 }
@@ -180,10 +181,17 @@ func buildOpUsageSelection(
 		opLast          *RunTokenCounts
 		opTotal         RunTokenCounts
 		opExplicit      bool
+		opCompacted     bool
 		opModel         string
 		opAnyModel      string
 		opFallbackTotal RunTokenCounts
 	)
+	for _, entry := range entries {
+		if entry.CompactionCount != nil && *entry.CompactionCount > 0 {
+			opCompacted = true
+			break
+		}
+	}
 	for _, entry := range entries {
 		entryModel := strings.TrimSpace(entry.Model)
 		if entryModel != "" && (opAnyModel == "" || sameTelemetryModel(runtimeType, entryModel, configuredModel)) {
@@ -194,7 +202,10 @@ func buildOpUsageSelection(
 		}
 		candidate := entry.Last
 		explicit := candidate != nil
-		if candidate == nil && allowCumulativeFallback && (entry.Input > 0 || entry.CacheRead > 0 || entry.CacheWrite > 0 || entry.Output > 0) {
+		// Never backfill cumulative RunTokenCounts after a compaction in the
+		// operation when explicit single-step Last was omitted (e.g., Codex or
+		// Claude post-compaction turn with lagging rollout).
+		if candidate == nil && allowCumulativeFallback && !opCompacted && (entry.Input > 0 || entry.CacheRead > 0 || entry.CacheWrite > 0 || entry.Output > 0) {
 			fallback := entry.RunTokenCounts
 			candidate = &fallback
 		}
@@ -216,6 +227,7 @@ func buildOpUsageSelection(
 		recordedAtMs: opMaxRecordedAtMs(entries),
 		last:         opLast,
 		explicit:     opExplicit,
+		compacted:    opCompacted,
 		anyModel:     opAnyModel,
 	}
 	if opLast != nil {
@@ -414,6 +426,7 @@ func SelectRunContextUsageWithHint(
 		AnyModel:         anyModel,
 		HasEntries:       true,
 		AmbiguousOpOrder: ambiguous,
+		Compacted:        chosen.compacted,
 	}
 }
 
@@ -459,6 +472,17 @@ func sameTelemetryModel(runtimeType, a, b string) bool {
 	return strings.EqualFold(left, right)
 }
 
+func (s persistedUsageUpdatedSnapshot) isVerifiedSingleStepSourceFor(runtimeType string) bool {
+	switch s.LastUsageSource {
+	case "transcript_step", "context_used":
+		return true
+	case "native_step":
+		return !IsACPRuntimeType(runtimeType)
+	default:
+		return false
+	}
+}
+
 func (s persistedUsageUpdatedSnapshot) hasReliableSingleStepLast(
 	runtimeType, expectedModel string,
 	contextWindow int64,
@@ -470,6 +494,9 @@ func (s persistedUsageUpdatedSnapshot) hasReliableSingleStepLast(
 		isConcreteTelemetryModel(runtimeType, expectedModel) &&
 		!sameTelemetryModel(runtimeType, s.Model, expectedModel) {
 		return false
+	}
+	if s.isVerifiedSingleStepSourceFor(runtimeType) {
+		return !IsOverWindowContextUsage(s.LastUsage, contextWindow)
 	}
 	if IsACPRuntimeType(runtimeType) {
 		if !isUsedOnlyTokenCounts(s.LastUsage) {
@@ -501,6 +528,11 @@ func isLegacyACPCumulativeAsLast(
 	if isConcreteTelemetryModel(runtimeType, updated.Model) &&
 		isConcreteTelemetryModel(runtimeType, expectedModel) &&
 		!sameTelemetryModel(runtimeType, updated.Model, expectedModel) {
+		return false
+	}
+	if updated.isVerifiedSingleStepSourceFor(runtimeType) &&
+		updated.HasLastUsage && tokenCountSum(updated.LastUsage) > 0 &&
+		sameCoreTokenCounts(updated.LastUsage, lastCounts) {
 		return false
 	}
 	if updated.ToolCount < 2 || updated.RequestCount <= 0 || updated.RequestCount > updated.ToolCount {
@@ -544,6 +576,17 @@ func ResolveRunSingleStepContextUsage(in SingleStepContextResolutionInput) Singl
 		expectedModel = configuredModel
 	}
 
+	if selected.AmbiguousOpOrder {
+		// Un-timestamped random UUIDv4 operations already failed disambiguation
+		// against UsageUpdatedRaw; never recover from an unmatched hint.
+		return SingleStepContextResolution{
+			Selected: selected,
+			Last:     nil,
+			Model:    expectedModel,
+			Degraded: true,
+		}
+	}
+
 	last := selected.Last
 	if in.UsageUpdatedLookupFailed && IsACPRuntimeType(runtimeType) && last != nil && !isUsedOnlyTokenCounts(*last) {
 		return SingleStepContextResolution{
@@ -563,7 +606,8 @@ func ResolveRunSingleStepContextUsage(in SingleStepContextResolutionInput) Singl
 		selected.Total,
 		updated,
 	)
-	if (overWindow || legacyACPCumulative || !selected.Explicit) &&
+	if !selected.Compacted &&
+		(overWindow || legacyACPCumulative || !selected.Explicit) &&
 		updated.hasReliableSingleStepLast(runtimeType, expectedModel, in.ContextWindow) {
 		recovered := updated.LastUsage
 		last = &recovered

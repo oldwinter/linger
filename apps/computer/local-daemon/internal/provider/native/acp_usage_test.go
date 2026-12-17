@@ -967,12 +967,35 @@ func TestCodexCompactionDeduplicatesRepeatedTotalAndRejectsStaleRollout(t *testi
 			"total": {"inputTokens": 44000, "cachedInputTokens": 20000, "outputTokens": 1000},
 			"last": {"inputTokens": 44000, "cachedInputTokens": 20000, "outputTokens": 1000}
 		}`))
-		// And even with the stale rollout still on disk, live streamedLast (45K) must NOT be clobbered by rollout 200K.
+		// And even with the stale rollout still on disk, live streamedLast (45K) must NOT be clobbered by rollout 200K,
+		// AND cumulative Usage must include BOTH pre-compaction rollout (500K) and post-compaction live (45K) = 545K.
 		var outLive Outcome
 		op.collectUsageContext(context.Background(), &outLive)
 		wantPost := TokenCount{Input: 24_000, CacheRead: 20_000, Output: 1_000}
 		if outLive.LastUsage["gpt-5.4"] != wantPost {
 			t.Fatalf("live post-compaction LastUsage = %+v, want %+v (must not be clobbered by stale rollout 200K)", outLive.LastUsage, wantPost)
+		}
+		wantReconciledTotal := TokenCount{Input: 119_000, CacheRead: 420_000, Output: 6_000}
+		if outLive.Usage["gpt-5.4"] != wantReconciledTotal {
+			t.Fatalf("lagging rollout + post-compaction live Usage = %+v, want %+v (500K pre + 45K post, must not drop 45K)", outLive.Usage, wantReconciledTotal)
+		}
+
+		// Once the rollout catches up with compaction + post-compaction 45K, generation reconciliation must NOT double-count 45K.
+		ts2 := time.Now().UTC().Add(2 * time.Second).Format(time.RFC3339Nano)
+		ts3 := time.Now().UTC().Add(3 * time.Second).Format(time.RFC3339Nano)
+		caughtUpRollout := laggingRollout +
+			`{"timestamp":"` + ts2 + `","type":"compacted","payload":{}}` + "\n" +
+			`{"timestamp":"` + ts3 + `","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":44000,"cached_input_tokens":20000,"output_tokens":1000},"last_token_usage":{"input_tokens":44000,"cached_input_tokens":20000,"output_tokens":1000}}}}` + "\n"
+		if err := os.WriteFile(filepath.Join(sessionsDir, "rollout-lag.jsonl"), []byte(caughtUpRollout), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var outCaughtUp Outcome
+		op.collectUsageContext(context.Background(), &outCaughtUp)
+		if outCaughtUp.Usage["gpt-5.4"] != wantReconciledTotal {
+			t.Fatalf("caught-up rollout Usage = %+v, want %+v (must not double-count post-compaction 45K)", outCaughtUp.Usage, wantReconciledTotal)
+		}
+		if outCaughtUp.LastUsage["gpt-5.4"] != wantPost {
+			t.Fatalf("caught-up rollout LastUsage = %+v, want %+v", outCaughtUp.LastUsage, wantPost)
 		}
 
 		op.closeStream()
@@ -984,6 +1007,39 @@ func TestCodexCompactionDeduplicatesRepeatedTotalAndRejectsStaleRollout(t *testi
 		}
 		if len(responses) != 2 {
 			t.Fatalf("emitted %d ModelResponse events, want 2 (pre-compaction + post-compaction, duplicate deduped): %+v", len(responses), responses)
+		}
+	})
+
+	t.Run("rollout_ahead_compaction_clears_stale_live_last", func(t *testing.T) {
+		home := t.TempDir()
+		sessionsDir := filepath.Join(home, "sessions")
+		if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now().UTC()
+		ts1 := start.Add(time.Second).Format(time.RFC3339Nano)
+		ts2 := start.Add(2 * time.Second).Format(time.RFC3339Nano)
+		rollout := strings.Join([]string{
+			`{"type":"session_meta","payload":{"id":"thread-ahead"}}`,
+			`{"timestamp":"` + ts1 + `","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":198000,"cached_input_tokens":150000,"output_tokens":2000},"last_token_usage":{"input_tokens":198000,"cached_input_tokens":150000,"output_tokens":2000}}}}`,
+			`{"timestamp":"` + ts2 + `","type":"compacted","payload":{}}`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(filepath.Join(sessionsDir, "rollout-ahead.jsonl"), []byte(rollout), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		proc := &codexProcess{home: home, threadID: "thread-ahead", model: "gpt-5.4"}
+		op := newCodexOperation(proc, Profile{}, RunSpec{Model: "gpt-5.4"}, "", 0, false, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		op.startedAt = start
+		op.streamedLastUsage = &codexUsage{Input: 198_000, Cached: 150_000, Output: 2_000}
+		op.streamedByGen = map[int]codexUsage{0: {Input: 198_000, Cached: 150_000, Output: 2_000}}
+
+		var out Outcome
+		op.collectUsageContext(context.Background(), &out)
+		if out.LastUsage != nil {
+			t.Fatalf("expected rollout-ahead compaction to clear stale pre-compaction live LastUsage, got %+v", out.LastUsage)
+		}
+		if out.CompactionCount == nil || *out.CompactionCount != 1 {
+			t.Fatalf("CompactionCount = %v, want 1", out.CompactionCount)
 		}
 	})
 
@@ -1090,6 +1146,68 @@ func TestAntigravityTurnStreamSparseUsageFrames(t *testing.T) {
 		}
 		if _, ok := parsed.resolveSingleStepLastUsage(delta); ok {
 			t.Fatal("expected session turn with missing final step usage to mark single-step last unavailable")
+		}
+	})
+
+	t.Run("p2_4_earlier_step_missing_usage_preserves_complete_final_step", func(t *testing.T) {
+		// Step 1 omitted usage (tool/sparse frame), while final step 2 reported complete prompt+output usage.
+		// result.usage (22.4K input) exceeds stepUsage (12.4K input) only because step 1 omitted usage.
+		stream := strings.Join([]string{
+			`{"event":"init","init":{"model":"gemini-4-neon"}}`,
+			`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","tool_name":"read_file"}}`,
+			`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","usage":{"input_tokens":2000,"cache_read_tokens":10400,"output_tokens":300,"thinking_tokens":50}}}`,
+			`{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":12000,"cache_read_tokens":10400,"output_tokens":700,"thinking_tokens":50}}}`,
+			"",
+		}, "\n")
+		parsed := readAntigravityTurnStream(bufio.NewReader(strings.NewReader(stream)), logger, 0, true, nil, func() {})
+		if !parsed.earlierStepMissingUsage || !parsed.lastStepHasUsage {
+			t.Fatalf("expected earlierStepMissingUsage=true lastStepHasUsage=true, got (%v, %v)", parsed.earlierStepMissingUsage, parsed.lastStepHasUsage)
+		}
+		wantLast := TokenCount{Input: 2_000, CacheRead: 10_400, Output: 300, Reasoning: 50}
+		gotLast, ok := parsed.resolveSingleStepLastUsage(*parsed.finalResult.Usage)
+		if !ok || gotLast != wantLast {
+			t.Fatalf("resolveSingleStepLastUsage = (%+v, %v), want (%+v, true)", gotLast, ok, wantLast)
+		}
+
+		// Earlier step with partial output-only usage (no prompt tokens) also must not veto complete final step.
+		partialEarlier := strings.Join([]string{
+			`{"event":"init","init":{"model":"gemini-4-neon"}}`,
+			`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","usage":{"output_tokens":400}}}`,
+			`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","usage":{"input_tokens":2000,"cache_read_tokens":10400,"output_tokens":300}}}`,
+			`{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":12000,"cache_read_tokens":10400,"output_tokens":700}}}`,
+			"",
+		}, "\n")
+		parsedPartial := readAntigravityTurnStream(bufio.NewReader(strings.NewReader(partialEarlier)), logger, 0, true, nil, func() {})
+		gotPartial, ok := parsedPartial.resolveSingleStepLastUsage(*parsedPartial.finalResult.Usage)
+		if !ok || gotPartial != (TokenCount{Input: 2_000, CacheRead: 10_400, Output: 300}) {
+			t.Fatalf("partial earlier step resolveSingleStepLastUsage = (%+v, %v), want complete final step", gotPartial, ok)
+		}
+
+		// Counter-example 1: All observed steps had complete prompt usage, yet result.usage has an
+		// unexplained extra step (silent final step omitted its frame) -> must still fail closed.
+		unexplainedFinal := strings.Join([]string{
+			`{"event":"init","init":{"model":"gemini-4-neon"}}`,
+			`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","usage":{"input_tokens":10000,"cache_read_tokens":0,"output_tokens":400}}}`,
+			`{"event":"result","result":{"status":"SUCCESS","response":"done","usage":{"input_tokens":22000,"cache_read_tokens":10400,"output_tokens":700}}}`,
+			"",
+		}, "\n")
+		parsedUnexplained := readAntigravityTurnStream(bufio.NewReader(strings.NewReader(unexplainedFinal)), logger, 0, true, nil, func() {})
+		if got, ok := parsedUnexplained.resolveSingleStepLastUsage(*parsedUnexplained.finalResult.Usage); ok {
+			t.Fatalf("expected unexplained extra final step to fail closed, got %+v", got)
+		}
+
+		// Counter-example 2: Both an earlier step AND the final step omitted usage -> must still fail closed.
+		bothMissing := strings.Join([]string{
+			`{"event":"init","init":{"model":"gemini-4-neon"}}`,
+			`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","tool_name":"read_file"}}`,
+			`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","usage":{"input_tokens":2000,"cache_read_tokens":10400,"output_tokens":300}}}`,
+			`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","text_delta":"final reply"}}`,
+			`{"event":"result","result":{"status":"SUCCESS","response":"final reply","usage":{"input_tokens":22000,"cache_read_tokens":20800,"output_tokens":1000}}}`,
+			"",
+		}, "\n")
+		parsedBoth := readAntigravityTurnStream(bufio.NewReader(strings.NewReader(bothMissing)), logger, 0, true, nil, func() {})
+		if got, ok := parsedBoth.resolveSingleStepLastUsage(*parsedBoth.finalResult.Usage); ok {
+			t.Fatalf("expected missing final step to fail closed even when earlier step also omitted usage, got %+v", got)
 		}
 	})
 }

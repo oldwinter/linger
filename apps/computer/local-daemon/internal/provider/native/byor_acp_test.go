@@ -476,12 +476,72 @@ func TestBYORACPHelperProcess(t *testing.T) {
 				})
 				continue
 			}
+			if mode == "load_fail_prebind_pollution" {
+				// Emit both a session-scoped size and an anonymous size during session/load
+				// before failing session/load so fallback to session/new must clear both.
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-old-load-fail",
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          0,
+							"size":          1048576,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          0,
+							"size":          1048576,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32004, "message": "session not found"},
+				})
+				continue
+			}
 			_ = encoder.Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
 				"error":   map[string]any{"code": -32601, "message": "session/load not supported"},
 			})
 		case "session/new":
+			if mode == "load_fail_prebind_pollution" {
+				// Emit a foreign session's size right before returning the new session
+				// (which has no usage_update of its own).
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-foreign-other",
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          0,
+							"size":          2097152,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"sessionId": "sess-new-isolated",
+						"models": map[string]any{
+							"currentModelId": "model-isolated-fresh",
+						},
+					},
+				})
+				continue
+			}
 			if mode == "internal_error" {
 				_ = encoder.Encode(map[string]any{
 					"jsonrpc": "2.0",

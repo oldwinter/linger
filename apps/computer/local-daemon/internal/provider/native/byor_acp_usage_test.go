@@ -395,4 +395,52 @@ func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
 			t.Fatalf("expected cumulative Usage preserved on switched model, got %+v", outcome2.Usage)
 		}
 	})
+
+	t.Run("p2_6_failed_session_load_and_foreign_prebind_size_do_not_pollute_new_session", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		inv := byorHelperInvocation(t, map[string]string{
+			"BYOR_ACP_MODE":       "load_fail_prebind_pollution",
+			"BYOR_ACP_EXPECT_ARG": "--acp",
+		})
+		byor := BYORSpec{
+			Kind:           "gemini",
+			DisplayName:    "Gemini CLI",
+			DefaultModelID: "gemini-default",
+			ACPArgs:        []string{"--acp"},
+		}
+		workDir := t.TempDir()
+		runCtx, runCancel := context.WithCancel(ctx)
+		turn := &byorACPTurn{
+			spec:     byor,
+			profile:  Profile{Env: invocationEnvMap(inv.Env)},
+			runSpec:  RunSpec{Dir: workDir, ResumeID: "sess-old-load-fail", ResumeRequired: false},
+			runCtx:   runCtx,
+			cancel:   runCancel,
+			events:   make(chan Event, 32),
+			outcome:  make(chan Outcome, 1),
+			tools:    map[string]BackgroundTool{},
+			requests: newModelRequestClock(GranularityDelta),
+		}
+		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
+		if err != nil {
+			runCancel()
+			t.Fatalf("startBYORACPProcess: %v", err)
+		}
+		turn.proc = proc
+		go turn.drive("hello isolated session", []any{})
+		for range turn.events {
+		}
+		outcome := <-turn.outcome
+		if outcome.Status != statusCompleted || outcome.SessionID != "sess-new-isolated" {
+			t.Fatalf("unexpected outcome: %+v", outcome)
+		}
+		if got := LookupBYORContextWindow("gemini", "model-isolated-fresh"); got != 0 {
+			t.Fatalf("LookupBYORContextWindow(model-isolated-fresh) = %d, want 0 (failed session/load and foreign pre-bind size must not pollute new session)", got)
+		}
+		if turn.discoveredContextWindow != 0 {
+			t.Fatalf("turn.discoveredContextWindow = %d, want 0", turn.discoveredContextWindow)
+		}
+	})
 }

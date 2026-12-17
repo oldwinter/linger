@@ -409,23 +409,118 @@ function isLiveUsageModelMismatch(
   );
 }
 
-function isUntrustedACPLiveUsage(
+function isVerifiedSingleStepLiveUsage(
+  liveUsage: TeamHubUsageUpdatedEvent,
+  runtimeType?: TeamHubLocalRuntimeType,
+): boolean {
+  if (
+    liveUsage.last_usage_source === "transcript_step" ||
+    liveUsage.last_usage_source === "context_used"
+  ) {
+    return true;
+  }
+  if (
+    liveUsage.last_usage_source === "native_step" &&
+    (!runtimeType || !ACP_RUNTIMES.has(runtimeType))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sameCoreTokenCounts(
+  a:
+    | {
+        readonly input: number;
+        readonly cache_read: number;
+        readonly cache_write: number;
+        readonly output: number;
+      }
+    | undefined,
+  b:
+    | {
+        readonly input: number;
+        readonly cache_read: number;
+        readonly cache_write: number;
+        readonly output: number;
+      }
+    | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    Math.max(0, a.input) === Math.max(0, b.input) &&
+    Math.max(0, a.cache_read) === Math.max(0, b.cache_read) &&
+    Math.max(0, a.cache_write) === Math.max(0, b.cache_write) &&
+    Math.max(0, a.output) === Math.max(0, b.output)
+  );
+}
+
+function hasUntrustedACPMultiToolRatio(
   liveUsage: TeamHubUsageUpdatedEvent,
   runtimeType?: TeamHubLocalRuntimeType,
 ): boolean {
   if (runtimeType && !ACP_RUNTIMES.has(runtimeType)) {
     return false;
   }
-  if (liveUsage.tool_count < 2) {
-    return false;
-  }
-  if (isUsedOnlyLiveUsage(liveUsage.last_usage)) {
+  if (isVerifiedSingleStepLiveUsage(liveUsage, runtimeType)) {
     return false;
   }
   return (
+    liveUsage.tool_count >= 2 &&
     liveUsage.request_count > 0 &&
     liveUsage.request_count <= liveUsage.tool_count
   );
+}
+
+function isUntrustedACPLiveUsage(
+  liveUsage: TeamHubUsageUpdatedEvent,
+  runtimeType?: TeamHubLocalRuntimeType,
+): boolean {
+  if (!hasUntrustedACPMultiToolRatio(liveUsage, runtimeType)) {
+    return false;
+  }
+  return !isUsedOnlyLiveUsage(liveUsage.last_usage);
+}
+
+function entryMatchesUntrustedACPLiveUsage(
+  entry: TeamHubRoomAgentContextTelemetry,
+  liveUsage: TeamHubUsageUpdatedEvent,
+  agentWorking: boolean,
+): boolean {
+  if (entry.availability !== "exact" || !entry.last_usage) {
+    return false;
+  }
+  if (isUsedOnlyLiveUsage(entry.last_usage)) {
+    return false;
+  }
+  if (!hasUntrustedACPMultiToolRatio(liveUsage, entry.runtime_type)) {
+    return false;
+  }
+  if (
+    sameCoreTokenCounts(liveUsage.last_usage, entry.last_usage) ||
+    sameCoreTokenCounts(liveUsage.cumulative_usage, entry.last_usage)
+  ) {
+    return true;
+  }
+  const liveLastTotal =
+    Math.max(0, liveUsage.last_usage.input) +
+    Math.max(0, liveUsage.last_usage.cache_read) +
+    Math.max(0, liveUsage.last_usage.cache_write) +
+    Math.max(0, liveUsage.last_usage.output);
+  const liveCumTotal =
+    Math.max(0, liveUsage.cumulative_usage.input) +
+    Math.max(0, liveUsage.cumulative_usage.cache_read) +
+    Math.max(0, liveUsage.cumulative_usage.cache_write) +
+    Math.max(0, liveUsage.cumulative_usage.output);
+  if (liveLastTotal === 0 && liveCumTotal > 0) {
+    if (sameCoreTokenCounts(liveUsage.cumulative_usage, entry.session_usage)) {
+      return true;
+    }
+    if (!agentWorking && entry.last_usage.context_used_tokens <= liveCumTotal) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function applyLiveUsageToEntry(
@@ -442,6 +537,17 @@ function applyLiveUsageToEntry(
   ) {
     return { entry, liveOverlayApplied: false };
   }
+  const sanitizedEntry = entryMatchesUntrustedACPLiveUsage(
+    entry,
+    liveUsage,
+    agentWorking,
+  )
+    ? {
+        ...entry,
+        availability: "unavailable" as const,
+        last_usage: undefined,
+      }
+    : entry;
   const liveCounts = liveUsage.last_usage;
   const input = Math.max(0, liveCounts.input);
   const cacheRead = Math.max(0, liveCounts.cache_read);
@@ -458,33 +564,40 @@ function applyLiveUsageToEntry(
         output,
         context_used_tokens: contextUsedTokens,
       },
-      entry.context_window,
+      sanitizedEntry.context_window,
     )
   ) {
-    return { entry, liveOverlayApplied: false };
+    return { entry: sanitizedEntry, liveOverlayApplied: false };
   }
-  const kvHitRatio = liveUsage.kv_hit_ratio ?? entry.last_usage?.kv_hit_ratio;
+  const kvHitRatio =
+    liveUsage.kv_hit_ratio ?? sanitizedEntry.last_usage?.kv_hit_ratio;
   const cumulativeKvHitRatio =
     liveUsage.cumulative_kv_hit_ratio ??
-    entry.last_usage?.cumulative_kv_hit_ratio;
+    sanitizedEntry.last_usage?.cumulative_kv_hit_ratio;
   const kvDegradedReason =
-    liveUsage.kv_degraded_reason ?? entry.last_usage?.kv_degraded_reason;
+    liveUsage.kv_degraded_reason ??
+    sanitizedEntry.last_usage?.kv_degraded_reason;
 
   // Overlay live tokens when actively running or when persisted telemetry has
   // no usage yet; otherwise still propagate Pi KV diagnostics cleanly.
-  if (!agentWorking && entry.availability === "exact" && entry.last_usage) {
+  if (
+    !agentWorking &&
+    sanitizedEntry.availability === "exact" &&
+    sanitizedEntry.last_usage
+  ) {
     if (
-      kvHitRatio === entry.last_usage.kv_hit_ratio &&
-      cumulativeKvHitRatio === entry.last_usage.cumulative_kv_hit_ratio &&
-      kvDegradedReason === entry.last_usage.kv_degraded_reason
+      kvHitRatio === sanitizedEntry.last_usage.kv_hit_ratio &&
+      cumulativeKvHitRatio ===
+        sanitizedEntry.last_usage.cumulative_kv_hit_ratio &&
+      kvDegradedReason === sanitizedEntry.last_usage.kv_degraded_reason
     ) {
-      return { entry, liveOverlayApplied: false };
+      return { entry: sanitizedEntry, liveOverlayApplied: false };
     }
     return {
       entry: {
-        ...entry,
+        ...sanitizedEntry,
         last_usage: {
-          ...entry.last_usage,
+          ...sanitizedEntry.last_usage,
           ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
           ...(cumulativeKvHitRatio !== undefined
             ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
@@ -496,29 +609,32 @@ function applyLiveUsageToEntry(
     };
   }
 
-  if (!agentWorking && entry.availability === "stale_post_compaction") {
-    return { entry, liveOverlayApplied: false };
+  if (
+    !agentWorking &&
+    sanitizedEntry.availability === "stale_post_compaction"
+  ) {
+    return { entry: sanitizedEntry, liveOverlayApplied: false };
   }
 
   // When idle, never override TeamHub's authoritative unavailable verdict once
   // persisted run totals exist for this room/context.
   if (
     !agentWorking &&
-    entry.availability === "unavailable" &&
-    ((entry.session_usage?.run_count ?? 0) > 0 ||
-      (entry.session_usage?.total_tokens ?? 0) > 0)
+    sanitizedEntry.availability === "unavailable" &&
+    ((sanitizedEntry.session_usage?.run_count ?? 0) > 0 ||
+      (sanitizedEntry.session_usage?.total_tokens ?? 0) > 0)
   ) {
-    return { entry, liveOverlayApplied: false };
+    return { entry: sanitizedEntry, liveOverlayApplied: false };
   }
 
   if (
     contextUsedTokens === 0 ||
-    isUntrustedACPLiveUsage(liveUsage, entry.runtime_type)
+    isUntrustedACPLiveUsage(liveUsage, sanitizedEntry.runtime_type)
   ) {
-    return { entry, liveOverlayApplied: false };
+    return { entry: sanitizedEntry, liveOverlayApplied: false };
   }
 
-  const contextWindow = entry.context_window;
+  const contextWindow = sanitizedEntry.context_window;
   const occupancyPct =
     contextWindow && contextWindow > 0
       ? Math.min(100, (contextUsedTokens / contextWindow) * 100)
@@ -529,7 +645,7 @@ function applyLiveUsageToEntry(
 
   return {
     entry: {
-      ...entry,
+      ...sanitizedEntry,
       availability: "exact",
       last_usage: {
         input,

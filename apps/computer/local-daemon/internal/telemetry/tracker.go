@@ -50,6 +50,7 @@ type Tracker struct {
 	ttftNext           int
 	ttftLiveMs         *float64
 	totalTokensSession uint64
+	trackedModelTokens map[string]uint64
 	lastModelActivity  map[string]time.Time
 	onRequestCompleted func(CompletedRequestMetric)
 	idleUnloadTTL      func() time.Duration
@@ -130,10 +131,11 @@ func NewTracker(now func() time.Time) *Tracker {
 		now = time.Now
 	}
 	return &Tracker{
-		now:               now,
-		inFlight:          make(map[string]*trackedRequest),
-		ttftRing:          make([]float64, 0, ttftRingCapacity),
-		lastModelActivity: make(map[string]time.Time),
+		now:                now,
+		inFlight:           make(map[string]*trackedRequest),
+		ttftRing:           make([]float64, 0, ttftRingCapacity),
+		trackedModelTokens: make(map[string]uint64),
+		lastModelActivity:  make(map[string]time.Time),
 	}
 }
 
@@ -308,7 +310,16 @@ func (t *Tracker) RecordModelResponseWithContextUsage(
 	if ttftMs != nil {
 		t.recordTTFTLocked(*ttftMs)
 	}
-	t.totalTokensSession += inTok + outTok
+	totalTracked := inTok + outTok
+	t.totalTokensSession += totalTracked
+	if totalTracked > 0 {
+		if t.trackedModelTokens == nil {
+			t.trackedModelTokens = make(map[string]uint64)
+		}
+		if key := normalizeTelemetryModelKey(modelID); key != "" {
+			t.trackedModelTokens[key] += totalTracked
+		}
+	}
 	t.lastModelActivity[modelID] = completedAt
 
 	doneAt := completedAt
@@ -382,13 +393,41 @@ func (t *Tracker) AddSessionTokens(tokens uint64) {
 	t.totalTokensSession += tokens
 }
 
+// AddTrackedModelTokens adds Daemon-attributed tokens for modelID (e.g.
+// terminal usage topups) so per-model backend sampling can deduplicate them
+// against loopback server counters.
+func (t *Tracker) AddTrackedModelTokens(modelID string, tokens uint64) {
+	if t == nil || tokens == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.totalTokensSession += tokens
+	if key := normalizeTelemetryModelKey(modelID); key != "" {
+		if t.trackedModelTokens == nil {
+			t.trackedModelTokens = make(map[string]uint64)
+		}
+		t.trackedModelTokens[key] += tokens
+	}
+}
+
+func normalizeTelemetryModelKey(modelID string) string {
+	key := strings.ToLower(strings.TrimSpace(modelID))
+	if rest, ok := strings.CutPrefix(key, "localmodels-library/"); ok && strings.HasPrefix(rest, "localmodels-lib-") {
+		return rest
+	}
+	return key
+}
+
 // TrackerSummary summarizes current tracker state without mutating history.
 type TrackerSummary struct {
 	TTFTLiveMs            *float64
 	TTFTP50Ms             *float64
 	TTFTP95Ms             *float64
 	TotalTokensSession    uint64
+	TrackedModelTokens    map[string]uint64
 	ActiveCount           uint64
+	ActiveModelIDs        []string
 	Requests              []wire.SystemTelemetryRequest
 	LastModelActivity     map[string]time.Time
 	KeepAliveRemainingSec map[string]uint64
@@ -398,8 +437,9 @@ type TrackerSummary struct {
 func (t *Tracker) Summary() TrackerSummary {
 	if t == nil {
 		return TrackerSummary{
-			Requests:          []wire.SystemTelemetryRequest{},
-			LastModelActivity: map[string]time.Time{},
+			TrackedModelTokens: map[string]uint64{},
+			Requests:           []wire.SystemTelemetryRequest{},
+			LastModelActivity:  map[string]time.Time{},
 		}
 	}
 	now := t.now()
@@ -512,12 +552,25 @@ func (t *Tracker) Summary() TrackerSummary {
 		}
 	}
 
+	trackedTokens := make(map[string]uint64, len(t.trackedModelTokens))
+	for k, v := range t.trackedModelTokens {
+		trackedTokens[k] = v
+	}
+	activeModelIDs := make([]string, 0, len(t.inFlight))
+	for _, req := range inFlightList {
+		if key := normalizeTelemetryModelKey(req.modelID); key != "" {
+			activeModelIDs = append(activeModelIDs, key)
+		}
+	}
+
 	return TrackerSummary{
 		TTFTLiveMs:            liveCopy,
 		TTFTP50Ms:             p50,
 		TTFTP95Ms:             p95,
 		TotalTokensSession:    t.totalTokensSession,
+		TrackedModelTokens:    trackedTokens,
 		ActiveCount:           uint64(len(t.inFlight)),
+		ActiveModelIDs:        activeModelIDs,
 		Requests:              requests,
 		LastModelActivity:     activity,
 		KeepAliveRemainingSec: keepAliveMap,

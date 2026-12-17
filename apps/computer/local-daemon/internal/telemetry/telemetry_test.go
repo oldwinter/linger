@@ -373,6 +373,146 @@ func TestCollectorWithLoopbackLlamaServer(t *testing.T) {
 	}
 }
 
+func TestCollectorDeduplicatesCompletedLocalLlamaRequestsWithoutDroppingExternalTraffic(t *testing.T) {
+	t.Run("completed_500_token_llama_request_between_samples_counts_once_not_1000", func(t *testing.T) {
+		var promptTotal, predTotal atomic.Int64
+		promptTotal.Store(100)
+		predTotal.Store(50)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/metrics":
+				_, _ = fmt.Fprintf(w, "llamacpp:prompt_tokens_total %d\nllamacpp:prompt_seconds_total 1.0\nllamacpp:tokens_predicted_total %d\nllamacpp:tokens_predicted_seconds_total 2.0\nllamacpp:requests_processing 0\n", promptTotal.Load(), predTotal.Load())
+			case "/slots":
+				_, _ = fmt.Fprint(w, `[]`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+		collector := NewCollector(Options{
+			Now:            func() time.Time { return now },
+			SampleCacheTTL: 1 * time.Millisecond,
+			SnapshotLocalModels: func() *wire.LocalModelsSnapshot {
+				return &wire.LocalModelsSnapshot{
+					Available: true,
+					Models: []wire.LocalModel{{
+						ID:            "qwen3-4b:Q4_K_M",
+						Name:          "Qwen3 4B",
+						PiModel:       "localmodels-lib-qwen3-4b/qwen3-4b",
+						Engine:        "llama.cpp",
+						State:         "loaded",
+						ContextTokens: 16384,
+						Endpoint:      &wire.LocalModelEndpoint{BaseURL: srv.URL + "/v1"},
+					}},
+				}
+			},
+		})
+
+		// Baseline sample establishes initial llama.cpp counters (150).
+		if _, err := collector.Sample(context.Background()); err != nil {
+			t.Fatalf("baseline Sample: %v", err)
+		}
+
+		// Between Sample 1 and Sample 2, a 500-token Daemon-tracked request runs and completes
+		// (using legacy localmodels-library/ prefix alias), so ActiveCount returns to 0.
+		now = now.Add(time.Second)
+		collector.Tracker().BeginRequest("op-llama-1", "Pi Agent", "pi", "pi", 0)
+		promptTotal.Add(400)
+		predTotal.Add(100)
+		collector.Tracker().RecordModelResponse(
+			"op-llama-1", "Pi Agent",
+			"localmodels-library/localmodels-lib-qwen3-4b/qwen3-4b", "Qwen3 4B",
+			now.Add(-500*time.Millisecond), now.Add(-300*time.Millisecond), now,
+			400, 200, 100, 0, 16384,
+		)
+
+		now = now.Add(time.Second)
+		snap2, err := collector.Sample(context.Background())
+		if err != nil {
+			t.Fatalf("second Sample: %v", err)
+		}
+		if snap2.Inference.ActiveRequestsCount != 0 {
+			t.Fatalf("ActiveRequestsCount = %d, want 0", snap2.Inference.ActiveRequestsCount)
+		}
+		if snap2.Inference.TotalTokensSession != 500 {
+			t.Fatalf("TotalTokensSession = %d, want 500 (must not double-count completed llama.cpp call as 1000)", snap2.Inference.TotalTokensSession)
+		}
+
+		// Next interval: BOTH a 500-token Daemon-tracked request AND a 300-token external bypass call
+		// hit the same llama.cpp server -> must count 500 + 300 = 800 additional tokens (total 1300).
+		now = now.Add(time.Second)
+		promptTotal.Add(650) // 400 tracked + 250 external
+		predTotal.Add(150)   // 100 tracked + 50 external
+		collector.Tracker().RecordModelResponse(
+			"op-llama-2", "Pi Agent",
+			"qwen3-4b:Q4_K_M", "Qwen3 4B",
+			now.Add(-500*time.Millisecond), now.Add(-300*time.Millisecond), now,
+			400, 100, 100, 0, 16384,
+		)
+		now = now.Add(time.Second)
+		snap3, err := collector.Sample(context.Background())
+		if err != nil {
+			t.Fatalf("third Sample: %v", err)
+		}
+		if snap3.Inference.TotalTokensSession != 1300 {
+			t.Fatalf("TotalTokensSession after mixed interval = %d, want 1300 (500 + 500 tracked + 300 external)", snap3.Inference.TotalTokensSession)
+		}
+
+		// Next interval: a 500-token cloud Claude call completes in Tracker while a 300-token
+		// external bypass call hits llama.cpp -> Claude tokens MUST NOT cancel llama.cpp external tokens.
+		now = now.Add(time.Second)
+		collector.Tracker().RecordModelResponse(
+			"op-claude-1", "Claude Code",
+			"claude-sonnet-4-6", "claude-sonnet-4-6",
+			now.Add(-400*time.Millisecond), now.Add(-200*time.Millisecond), now,
+			400, 300, 100, 0, 200000,
+		)
+		promptTotal.Add(250)
+		predTotal.Add(50)
+		now = now.Add(time.Second)
+		snap4, err := collector.Sample(context.Background())
+		if err != nil {
+			t.Fatalf("fourth Sample: %v", err)
+		}
+		if snap4.Inference.TotalTokensSession != 2100 {
+			t.Fatalf("TotalTokensSession after cross-backend interval = %d, want 2100 (1300 + 500 claude + 300 external llama)", snap4.Inference.TotalTokensSession)
+		}
+
+		// Next interval: in-flight llama.cpp request spans across Sample 5 (200 tok in llama by Sample 5,
+		// +300 tok by Sample 6, Tracker reports full 500 tok before Sample 6) -> total increases by exactly 500.
+		now = now.Add(time.Second)
+		collector.Tracker().BeginRequest("op-llama-span", "Pi Agent", "pi", "pi", 0)
+		promptTotal.Add(150)
+		predTotal.Add(50)
+		snap5, err := collector.Sample(context.Background())
+		if err != nil {
+			t.Fatalf("fifth Sample: %v", err)
+		}
+		if snap5.Inference.TotalTokensSession != 2100 {
+			t.Fatalf("TotalTokensSession while in-flight = %d, want 2100", snap5.Inference.TotalTokensSession)
+		}
+		now = now.Add(time.Second)
+		promptTotal.Add(250)
+		predTotal.Add(50)
+		collector.Tracker().RecordModelResponse(
+			"op-llama-span", "Pi Agent",
+			"localmodels-lib-qwen3-4b/qwen3-4b", "Qwen3 4B",
+			now.Add(-1500*time.Millisecond), now.Add(-1200*time.Millisecond), now,
+			400, 100, 100, 0, 16384,
+		)
+		now = now.Add(time.Second)
+		snap6, err := collector.Sample(context.Background())
+		if err != nil {
+			t.Fatalf("sixth Sample: %v", err)
+		}
+		if snap6.Inference.TotalTokensSession != 2600 {
+			t.Fatalf("TotalTokensSession after spanning request = %d, want 2600 (2100 + 500, no double count)", snap6.Inference.TotalTokensSession)
+		}
+	})
+}
+
 func TestParseNvidiaSMITemperature(t *testing.T) {
 	// Modern RTX 4060 Ti driver: reports both headroom T.Limit (41 C) and absolute Target Temperature (83 C).
 	rtx4060Ti := `==============NVSMI LOG==============

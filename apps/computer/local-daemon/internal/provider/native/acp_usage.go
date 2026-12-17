@@ -289,7 +289,11 @@ func (t *antigravityTurn) recordPromptUsage(
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	case len(scan.Steps) == 0 && scan.Checkpoints == 0 && acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextSize):
 		last[model] = count
-		response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
+		msgID := ""
+		if observedUsed > 0 {
+			msgID = "usage-verified-step-1"
+		}
+		response := t.requests.respond(ModelResponse{Model: model, MessageID: msgID, Usage: count}, now)
 		t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
 	case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextSize):
 		usedCount := TokenCount{Input: observedUsed}

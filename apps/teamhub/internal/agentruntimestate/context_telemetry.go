@@ -224,7 +224,7 @@ func ResolveModelMetadataFromDiagnostics(
 							break
 						}
 					}
-					if matched == nil && (resolvedModelID == "" || resolvedModelID == runtimeType+"-default") && len(models) > 0 {
+					if matched == nil && !isConcreteTelemetryModel(runtimeType, resolvedModelID) && len(models) > 0 {
 						for i := range models {
 							if models[i].IsDefault {
 								matched = &models[i]
@@ -243,7 +243,7 @@ func ResolveModelMetadataFromDiagnostics(
 
 	var reportedWindow int64
 	if matched != nil {
-		if resolvedModelID == "" || resolvedModelID == runtimeType+"-default" {
+		if !isConcreteTelemetryModel(runtimeType, resolvedModelID) {
 			resolvedModelID = strings.TrimSpace(matched.ID)
 		}
 		reportedWindow = matched.ContextWindow
@@ -253,6 +253,47 @@ func ResolveModelMetadataFromDiagnostics(
 	if runtimeType == "pi" {
 		_, inLocalLibrary := localModels[NormalizeLocalPiModel(resolvedModelID)]
 		isLocal = inLocalLibrary || IsLocalPiModel(resolvedModelID)
+	}
+	return resolvedModelID, contextWindow, link, isLocal
+}
+
+// ResolveEffectiveModelMetadata resolves model ID, effective context window,
+// link mode, and local-inference flag from stored diagnostics and local model
+// snapshot. Whenever configuredModel is empty or uses a default alias
+// ("default" or "<runtime>-default"), it prefers latestUsageModel so Room and
+// Live Studio evaluate occupancy against the actual executed model's window.
+func ResolveEffectiveModelMetadata(
+	rawDiagnostics, rawLocalSnapshot []byte,
+	runtimeType, configuredModel, latestUsageModel string,
+) (resolvedModelID string, contextWindow int64, link string, isLocal bool) {
+	runtimeType = strings.TrimSpace(runtimeType)
+	configuredModel = strings.TrimSpace(configuredModel)
+	latestUsageModel = strings.TrimSpace(latestUsageModel)
+
+	lookupModel := configuredModel
+	if !isConcreteTelemetryModel(runtimeType, lookupModel) && latestUsageModel != "" {
+		lookupModel = latestUsageModel
+	}
+	resolvedModelID, contextWindow, link, isLocal = ResolveModelMetadataFromDiagnostics(
+		rawDiagnostics,
+		rawLocalSnapshot,
+		runtimeType,
+		lookupModel,
+	)
+	if contextWindow == 0 && latestUsageModel != "" && latestUsageModel != lookupModel {
+		_, altWindow, altLink, altLocal := ResolveModelMetadataFromDiagnostics(
+			rawDiagnostics,
+			rawLocalSnapshot,
+			runtimeType,
+			latestUsageModel,
+		)
+		if altWindow > 0 {
+			contextWindow = altWindow
+		}
+		if link == "" && altLink != "" {
+			link = altLink
+		}
+		isLocal = isLocal || altLocal
 	}
 	return resolvedModelID, contextWindow, link, isLocal
 }
@@ -416,6 +457,7 @@ type SelectedRunContextUsage struct {
 	AnyModel         string
 	HasEntries       bool
 	AmbiguousOpOrder bool
+	Compacted        bool
 }
 
 // IsACPRuntimeType reports whether runtimeType uses ACP (Antigravity or BYOR),
@@ -521,37 +563,13 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		}
 	}
 
-	// Prefer the configured model when resolving diagnostics, or fall back to
-	// the model reported by the latest usage entry when configuration is empty
-	// or uses a legacy "<runtime>-default" alias.
-	lookupModel := configuredModel
-	if (lookupModel == "" || lookupModel == runtimeType+"-default") && latestUsageModel != "" {
-		lookupModel = latestUsageModel
-	}
-	resolvedModel, contextWindow, link, isLocal := ResolveModelMetadataFromDiagnostics(
+	resolvedModel, contextWindow, link, isLocal := ResolveEffectiveModelMetadata(
 		input.RuntimeDiagnostics,
 		input.LocalModelSnapshot,
 		runtimeType,
-		lookupModel,
+		configuredModel,
+		latestUsageModel,
 	)
-	// If the runtime reported usage for a different concrete model ID (for
-	// example an alias resolved to a concrete model with catalog metadata), try
-	// resolving contextWindow from latestUsageModel when still 0.
-	if contextWindow == 0 && latestUsageModel != "" && latestUsageModel != lookupModel {
-		_, altWindow, altLink, altLocal := ResolveModelMetadataFromDiagnostics(
-			input.RuntimeDiagnostics,
-			input.LocalModelSnapshot,
-			runtimeType,
-			latestUsageModel,
-		)
-		if altWindow > 0 {
-			contextWindow = altWindow
-		}
-		if link == "" && altLink != "" {
-			link = altLink
-		}
-		isLocal = isLocal || altLocal
-	}
 	displayModel := resolvedModel
 	if displayModel == "" {
 		displayModel = latestUsageModel
@@ -849,6 +867,7 @@ func IsOverWindowContextUsage(counts RunTokenCounts, contextWindow int64) bool {
 type persistedUsageUpdatedSnapshot struct {
 	Model              string
 	LastUsage          RunTokenCounts
+	LastUsageSource    string
 	CumulativeUsage    RunTokenCounts
 	HasLastUsage       bool
 	HasCumulativeUsage bool
@@ -863,6 +882,7 @@ func parsePersistedUsageUpdatedSnapshot(raw []byte) persistedUsageUpdatedSnapsho
 	var payload struct {
 		Model           string          `json:"model"`
 		LastUsage       *RunTokenCounts `json:"last_usage"`
+		LastUsageSource string          `json:"last_usage_source"`
 		CumulativeUsage *RunTokenCounts `json:"cumulative_usage"`
 		RequestCount    int32           `json:"request_count"`
 		ToolCount       int32           `json:"tool_count"`
@@ -871,9 +891,10 @@ func parsePersistedUsageUpdatedSnapshot(raw []byte) persistedUsageUpdatedSnapsho
 		return persistedUsageUpdatedSnapshot{}
 	}
 	out := persistedUsageUpdatedSnapshot{
-		Model:        strings.TrimSpace(payload.Model),
-		RequestCount: payload.RequestCount,
-		ToolCount:    payload.ToolCount,
+		Model:           strings.TrimSpace(payload.Model),
+		LastUsageSource: strings.TrimSpace(payload.LastUsageSource),
+		RequestCount:    payload.RequestCount,
+		ToolCount:       payload.ToolCount,
 	}
 	if payload.LastUsage != nil {
 		out.LastUsage = *payload.LastUsage

@@ -438,6 +438,7 @@ func (op *codexOperation) item(method string, item *codexItem) {
 			op.mu.Lock()
 			op.compactions++
 			if event.Status == "succeeded" {
+				op.compactionGen++
 				op.streamedLastUsage = nil
 			}
 			op.mu.Unlock()

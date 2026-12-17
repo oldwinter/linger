@@ -668,7 +668,7 @@ LIMIT 200`
 		if updatedAt.Valid {
 			profile.UpdatedAt = updatedAt.Time.UTC()
 		}
-		profile.ContextWindow = resolveAgentContextWindow(runtimeDiagnostics, localModelSnapshot, profile.LocalRuntimeType, profile.RuntimeModel)
+		populateProfileContextMetadata(&profile, runtimeDiagnostics, localModelSnapshot)
 		res.agents = append(res.agents, profile)
 		res.agentIDs = append(res.agentIDs, profile.ActorID)
 		res.visibleAgentSet[profile.ActorID] = struct{}{}

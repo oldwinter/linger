@@ -580,6 +580,7 @@ type usageUpdatedEvent struct {
 	FirstItemAtUnixMs         *int64                     `json:"first_item_at_unix_ms,omitempty"`
 	RespondedAtUnixMs         *int64                     `json:"responded_at_unix_ms,omitempty"`
 	LastUsage                 usageUpdatedTokenCounts    `json:"last_usage"`
+	LastUsageSource           *string                    `json:"last_usage_source,omitempty"`
 	CumulativeUsage           usageUpdatedTokenCounts    `json:"cumulative_usage"`
 	RequestCount              int32                      `json:"request_count"`
 	ToolCount                 int32                      `json:"tool_count"`
@@ -673,6 +674,10 @@ func validUsageUpdatedGranularity(value string) bool {
 	return value == "delta" || value == "block" || value == "item"
 }
 
+func validUsageUpdatedLastUsageSource(value string) bool {
+	return value == "native_step" || value == "transcript_step" || value == "context_used"
+}
+
 func validUsageUpdatedCounts(counts usageUpdatedTokenCounts) bool {
 	return counts.Input >= 0 && counts.CacheRead >= 0 && counts.CacheWrite >= 0 && counts.Output >= 0 &&
 		(counts.Reasoning == nil || *counts.Reasoning >= 0)
@@ -699,6 +704,9 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 		return false
 	}
 	if event.Granularity != nil && !validUsageUpdatedGranularity(*event.Granularity) {
+		return false
+	}
+	if event.LastUsageSource != nil && !validUsageUpdatedLastUsageSource(*event.LastUsageSource) {
 		return false
 	}
 	if event.StartedAtUnixMs != nil && *event.StartedAtUnixMs < 0 {
