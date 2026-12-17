@@ -528,8 +528,11 @@ describe("Telegram + Channels Round-6 final closure regressions (P0, P1-3)", () 
             report.clear_pending_card &&
             report.outbound_room_seq === 2
           ) {
-            // Verify unconditional clear (no clear_pending_card_decision_id) + active_card_ref=null.
-            expect(report.clear_pending_card_decision_id).toBeUndefined();
+            // Verify clear is strictly scoped to proven superseded old Card A + active_card_ref=null
+            // (never unconditional so concurrent newer Card C is protected under R13-P1-3).
+            expect(report.clear_pending_card_decision_id).toBe(
+              oldCardA.decisionId,
+            );
             expect(report.adapter_state_patch?.active_card_ref).toBeNull();
             expect(
               report.adapter_state_patch?.pending_card_transition,

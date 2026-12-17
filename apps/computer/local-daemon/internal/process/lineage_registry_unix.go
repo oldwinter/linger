@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -24,17 +25,60 @@ type lineageRegistryEntry struct {
 	DaemonInstance string    `json:"daemon_instance,omitempty"`
 	DaemonPID      int       `json:"daemon_pid,omitempty"`
 	RecordedAt     time.Time `json:"recorded_at"`
+	ancestorKeys   []string
 }
 
 type lineageRegistryStore struct {
-	mu        sync.Mutex
-	dir       string
-	loadedDir string
-	entries   map[string]lineageRegistryEntry
+	mu             sync.Mutex
+	dir            string
+	loadedDir      string
+	entries        map[string]lineageRegistryEntry
+	probeFn        func(pid int, startToken string) ProcessProbeStatus
+	activeOpsFn    func() map[string]bool
+	isOpActiveFn   func(opID string) bool
+	beforeLockHook func()
+	maxEntries     int
 }
 
 var lineageRegistry = &lineageRegistryStore{
 	entries: make(map[string]lineageRegistryEntry),
+}
+
+func (s *lineageRegistryStore) probe(pid int, startToken string) ProcessProbeStatus {
+	if s != nil && s.probeFn != nil {
+		return s.probeFn(pid, startToken)
+	}
+	return probeProcessIdentity(pid, startToken)
+}
+
+func (s *lineageRegistryStore) capLimit() int {
+	if s != nil && s.maxEntries > 0 {
+		return s.maxEntries
+	}
+	return lineageRegistryMaxEntries
+}
+
+func (s *lineageRegistryStore) liveActiveOps() map[string]bool {
+	if s != nil && s.activeOpsFn != nil {
+		return s.activeOpsFn()
+	}
+	return currentActiveOperationIDs()
+}
+
+// isOpActive queries live active operation state. Lock ordering invariant:
+// callers may invoke isOpActive while holding s.mu; the daemon activeOperations
+// mutex is a leaf lock and never acquires s.mu.
+func (s *lineageRegistryStore) isOpActive(opID string) bool {
+	if opID == "" {
+		return false
+	}
+	if s != nil && s.isOpActiveFn != nil {
+		return s.isOpActiveFn(opID)
+	}
+	if s != nil && s.activeOpsFn != nil {
+		return s.activeOpsFn()[opID]
+	}
+	return isOperationActive(opID)
 }
 
 func lineageEntryKey(pid int, startToken string) string {
@@ -76,8 +120,12 @@ func (s *lineageRegistryStore) loadLocked() {
 		if entry.PID <= 1 || entry.StartToken == "" {
 			continue
 		}
+		// Age expiry may drop an entry ONLY when probing positively confirms
+		// ProbeExited. ProbeAlive and ProbeUnknown entries MUST be retained.
 		if !entry.RecordedAt.IsZero() && entry.RecordedAt.Before(cutoff) {
-			continue
+			if s.probe(entry.PID, entry.StartToken) == ProbeExited {
+				continue
+			}
 		}
 		key := lineageEntryKey(entry.PID, entry.StartToken)
 		if _, exists := s.entries[key]; !exists {
@@ -93,9 +141,15 @@ func (s *lineageRegistryStore) persistLocked() {
 	entries := make([]lineageRegistryEntry, 0, len(s.entries))
 	cutoff := time.Now().UTC().Add(-lineageRegistryMaxAge)
 	for key, entry := range s.entries {
-		if entry.PID <= 1 || entry.StartToken == "" || (!entry.RecordedAt.IsZero() && entry.RecordedAt.Before(cutoff)) {
+		if entry.PID <= 1 || entry.StartToken == "" {
 			delete(s.entries, key)
 			continue
+		}
+		if !entry.RecordedAt.IsZero() && entry.RecordedAt.Before(cutoff) {
+			if s.probe(entry.PID, entry.StartToken) == ProbeExited {
+				delete(s.entries, key)
+				continue
+			}
 		}
 		entries = append(entries, entry)
 	}
@@ -131,17 +185,93 @@ func (s *lineageRegistryStore) persistLocked() {
 	}
 }
 
+func registryOwnershipConflicts(existing, incoming lineageRegistryEntry, isOpActive func(string) bool) bool {
+	if existing.DaemonInstance != "" && incoming.DaemonInstance != "" && existing.DaemonInstance != incoming.DaemonInstance {
+		return true
+	}
+	if existing.DaemonPID > 1 && incoming.DaemonPID > 1 && existing.DaemonPID != incoming.DaemonPID {
+		return true
+	}
+	if existing.DaemonPID > 1 && incoming.DaemonPID <= 1 {
+		return true
+	}
+	// Never overwrite an entry owned by another currently active operation
+	// (even within the same daemon) with another operation's snapshot or tag.
+	if existing.OperationID != "" && existing.OperationID != incoming.OperationID && isOpActive != nil && isOpActive(existing.OperationID) {
+		return true
+	}
+	return false
+}
+
+func processOwnedByDifferentOrMissingDaemon(p lineageProcessInfo, targetInstance string, targetPID int) bool {
+	if p.EnvTagConflict {
+		return true
+	}
+	ownerInst := p.envValue(EnvDaemonInstance)
+	rawOwnerPID := p.envValue(EnvDaemonPID)
+	if !p.isManaged() {
+		if rawOwnerPID != "" {
+			ownerPID, err := strconv.Atoi(rawOwnerPID)
+			if err != nil || ownerPID <= 1 {
+				return true
+			}
+			if targetPID > 1 && ownerPID != targetPID {
+				return true
+			}
+		}
+		if ownerInst != "" && targetInstance != "" && ownerInst != targetInstance {
+			return true
+		}
+		return false
+	}
+	ownerPID, err := strconv.Atoi(rawOwnerPID)
+	if err != nil || ownerPID <= 1 {
+		return true
+	}
+	if ownerInst != "" && targetInstance != "" && ownerInst != targetInstance {
+		return true
+	}
+	if targetPID > 1 && ownerPID != targetPID {
+		return true
+	}
+	return false
+}
+
+func (s *lineageRegistryStore) hasConflictingAncestorLocked(incoming lineageRegistryEntry) bool {
+	for _, ancKey := range incoming.ancestorKeys {
+		if ancKey == "" {
+			continue
+		}
+		ancEntry, ok := s.entries[ancKey]
+		if !ok {
+			continue
+		}
+		if registryOwnershipConflicts(ancEntry, incoming, s.isOpActive) {
+			return true
+		}
+	}
+	return false
+}
+
+// recordBatch persists lineage ownership records under s.mu while querying
+// live active operation status inside the critical section (never trusting a
+// pre-lock activeOps snapshot).
 func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
 	if len(entries) == 0 {
 		return
+	}
+	if s.beforeLockHook != nil {
+		s.beforeLockHook()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
 	changed := false
+	sweptDeadOnCap := false
+	capLimit := s.capLimit()
 	now := time.Now().UTC()
 	for _, entry := range entries {
-		if entry.PID <= 1 || entry.StartToken == "" {
+		if entry.PID <= 1 || entry.StartToken == "" || entry.DaemonPID <= 1 {
 			continue
 		}
 		if entry.RecordedAt.IsZero() {
@@ -150,26 +280,30 @@ func (s *lineageRegistryStore) recordBatch(entries []lineageRegistryEntry) {
 		key := lineageEntryKey(entry.PID, entry.StartToken)
 		existing, exists := s.entries[key]
 		if exists {
+			if registryOwnershipConflicts(existing, entry, s.isOpActive) {
+				// Never overwrite a foreign daemon's or another active operation's ownership record.
+				continue
+			}
 			if existing.OperationID == entry.OperationID &&
 				existing.DaemonInstance == entry.DaemonInstance &&
 				existing.DaemonPID == entry.DaemonPID {
 				continue
 			}
 		}
-		if !exists && len(s.entries) >= lineageRegistryMaxEntries {
-			// Evict oldest entry when bounded capacity is reached.
-			var oldestKey string
-			var oldestTime time.Time
+		if s.hasConflictingAncestorLocked(entry) {
+			continue
+		}
+		if !exists && len(s.entries) >= capLimit && !sweptDeadOnCap {
+			// Capacity pruning may remove ONLY positively confirmed ProbeExited
+			// entries; ProbeAlive and ProbeUnknown entries are never evicted.
+			sweptDeadOnCap = true
 			for k, v := range s.entries {
-				if oldestKey == "" || v.RecordedAt.Before(oldestTime) {
-					oldestKey = k
-					oldestTime = v.RecordedAt
+				if s.probe(v.PID, v.StartToken) == ProbeExited {
+					delete(s.entries, k)
 				}
 			}
-			if oldestKey != "" {
-				delete(s.entries, oldestKey)
-			}
 		}
+		entry.ancestorKeys = nil
 		s.entries[key] = entry
 		changed = true
 	}
@@ -189,22 +323,96 @@ func (s *lineageRegistryStore) snapshotEntries() []lineageRegistryEntry {
 	return out
 }
 
-func (s *lineageRegistryStore) pruneDead(liveByPID map[int]lineageProcessInfo, removeKeys map[string]bool) {
+// snapshotWith copies current tracked lineage entries and invokes fn inside the
+// same s.mu critical section so callers can read live active operations at the
+// exact same linearization point without any interleaved recordBatch writes.
+// Lock ordering invariant: s.mu -> activeOperations (never reversed).
+func (s *lineageRegistryStore) snapshotWith(fn func(entries []TrackedLineageEntry)) {
+	if fn == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
-	changed := false
-	for key, entry := range s.entries {
-		if removeKeys[key] {
-			delete(s.entries, key)
-			changed = true
+	out := make([]TrackedLineageEntry, 0, len(s.entries))
+	for _, entry := range s.entries {
+		out = append(out, TrackedLineageEntry{
+			PID:            entry.PID,
+			StartToken:     entry.StartToken,
+			OperationID:    entry.OperationID,
+			DaemonInstance: entry.DaemonInstance,
+			DaemonPID:      entry.DaemonPID,
+		})
+	}
+	fn(out)
+}
+
+func (s *lineageRegistryStore) snapshotWithActiveOps(activeOpsFn func() map[string]bool) ([]TrackedLineageEntry, map[string]bool) {
+	var entries []TrackedLineageEntry
+	var activeOps map[string]bool
+	s.snapshotWith(func(snap []TrackedLineageEntry) {
+		entries = snap
+		if activeOpsFn != nil {
+			activeOps = activeOpsFn()
+		} else {
+			activeOps = s.liveActiveOps()
+		}
+	})
+	return entries, activeOps
+}
+
+func (s *lineageRegistryStore) pruneDead(
+	liveByPID map[int]lineageProcessInfo,
+	protectedKeys map[string]bool,
+	probeFn func(pid int, startToken string) ProcessProbeStatus,
+) {
+	if probeFn == nil {
+		probeFn = probeProcessIdentity
+	}
+	s.mu.Lock()
+	s.ensureLoadedLocked()
+	snapshot := make([]lineageRegistryEntry, 0, len(s.entries))
+	for _, entry := range s.entries {
+		snapshot = append(snapshot, entry)
+	}
+	s.mu.Unlock()
+
+	toDelete := make(map[string]string)
+	for _, entry := range snapshot {
+		key := lineageEntryKey(entry.PID, entry.StartToken)
+		if protectedKeys[key] {
 			continue
 		}
 		if liveByPID != nil {
-			if p, ok := liveByPID[entry.PID]; !ok || p.StartToken != entry.StartToken {
-				delete(s.entries, key)
-				changed = true
+			if p, ok := liveByPID[entry.PID]; ok {
+				if p.StartToken != "" && p.StartToken != entry.StartToken {
+					// Positively observed the PID now belongs to a different process.
+					toDelete[key] = entry.StartToken
+				}
+				// Otherwise positively observed alive with matching StartToken (or
+				// unknown token): never delete.
+				continue
 			}
+		}
+		// Single-scan miss (!ok) or liveByPID==nil: deletion is permitted ONLY
+		// when direct identity probing positively returns ProbeExited (ESRCH,
+		// zombie, or a different StartToken). ProbeAlive and ProbeUnknown MUST
+		// preserve the survivor entry for future verification.
+		if probeFn(entry.PID, entry.StartToken) == ProbeExited {
+			toDelete[key] = entry.StartToken
+		}
+	}
+	if len(toDelete) == 0 {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for key, expectedToken := range toDelete {
+		if cur, exists := s.entries[key]; exists && cur.StartToken == expectedToken {
+			delete(s.entries, key)
+			changed = true
 		}
 	}
 	if changed {
@@ -212,12 +420,31 @@ func (s *lineageRegistryStore) pruneDead(liveByPID map[int]lineageProcessInfo, r
 	}
 }
 
-func trackLineageProcessPlatform(pid int, tags LineageTags) {
-	if pid <= 1 {
-		return
+func ancestorRegistryKeys(ancestors []lineageProcessInfo) []string {
+	if len(ancestors) == 0 {
+		return nil
 	}
-	startToken, ok := lookupProcessStartToken(pid)
-	if !ok {
+	keys := make([]string, 0, len(ancestors))
+	for _, anc := range ancestors {
+		if anc.PID > 1 && anc.StartToken != "" {
+			keys = append(keys, lineageEntryKey(anc.PID, anc.StartToken))
+		}
+	}
+	return keys
+}
+
+func trackLineageProcessPlatform(pid int, expectedStartToken string, tags LineageTags) {
+	trackLineageProcessIntoStore(pid, expectedStartToken, tags, inspectLiveLineageProcess, lineageRegistry)
+}
+
+func trackLineageProcessIntoStore(
+	pid int,
+	expectedStartToken string,
+	tags LineageTags,
+	inspectFn func(int) (lineageProcessInfo, bool),
+	store *lineageRegistryStore,
+) {
+	if pid <= 1 || inspectFn == nil || store == nil {
 		return
 	}
 	if tags.DaemonInstance == "" {
@@ -226,17 +453,57 @@ func trackLineageProcessPlatform(pid int, tags LineageTags) {
 	if tags.DaemonPID <= 1 {
 		tags.DaemonPID = os.Getpid()
 	}
-	lineageRegistry.recordBatch([]lineageRegistryEntry{{
+	liveProc, ok := inspectFn(pid)
+	if !ok || liveProc.StartToken == "" {
+		return
+	}
+	if expectedStartToken != "" && liveProc.StartToken != expectedStartToken {
+		return
+	}
+	if liveProc.EnvTagConflict {
+		return
+	}
+	if processOwnedByDifferentOrMissingDaemon(liveProc, tags.DaemonInstance, tags.DaemonPID) {
+		return
+	}
+	if tags.OperationID != "" && hasOtherOpEnv(liveProc, tags.OperationID) {
+		return
+	}
+	// Read registry entries and live activeOps atomically inside store.mu so no
+	// concurrent recordBatch can interleave between the two reads; recordBatch
+	// also re-checks live isOpActive under store.mu.
+	liveAncInfos, _ := walkLiveLineageAncestors(liveProc, inspectFn)
+	existingTracked, activeOps := store.snapshotWithActiveOps(nil)
+	regIndex := indexRegistryEntriesByIdentity(existingTracked)
+	if len(activeOps) > 0 {
+		if tags.OperationID == "" && hasOtherActiveOpEnv(liveProc, "", activeOps) {
+			return
+		}
+		if hasOtherActiveRegistryOp(liveProc.PID, liveProc.StartToken, tags.OperationID, activeOps, regIndex) {
+			return
+		}
+		for _, anc := range liveAncInfos {
+			if hasOtherActiveOpEnv(anc, tags.OperationID, activeOps) ||
+				hasOtherActiveRegistryOp(anc.PID, anc.StartToken, tags.OperationID, activeOps, regIndex) {
+				return
+			}
+		}
+	}
+	store.recordBatch([]lineageRegistryEntry{{
 		PID:            pid,
-		StartToken:     startToken,
+		StartToken:     liveProc.StartToken,
 		OperationID:    tags.OperationID,
 		DaemonInstance: tags.DaemonInstance,
 		DaemonPID:      tags.DaemonPID,
 		RecordedAt:     time.Now().UTC(),
+		ancestorKeys:   ancestorRegistryKeys(liveAncInfos),
 	}})
 }
 
-func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
+func snapshotLineageDescendantsPlatform(rootPID int, rootStartToken string, tags LineageTags) {
+	if rootStartToken == "" {
+		rootPID = 0
+	}
 	if rootPID <= 1 && tags.OperationID == "" {
 		return
 	}
@@ -244,16 +511,177 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 	if err != nil || len(snapshot) == 0 {
 		return
 	}
+	snapshotLineageDescendantsFromSnapshot(rootPID, rootStartToken, tags, os.Getpid(), snapshot, lineageRegistry)
+}
+
+func registryEntriesAsTracked(entries []lineageRegistryEntry) []TrackedLineageEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]TrackedLineageEntry, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, TrackedLineageEntry{
+			PID:            entry.PID,
+			StartToken:     entry.StartToken,
+			OperationID:    entry.OperationID,
+			DaemonInstance: entry.DaemonInstance,
+			DaemonPID:      entry.DaemonPID,
+		})
+	}
+	return out
+}
+
+func trackedEntriesForTarget(
+	regIndex map[lineageTargetKey][]TrackedLineageEntry,
+	pid int,
+	startToken string,
+) []TrackedLineageEntry {
+	if startToken == "" || len(regIndex) == 0 {
+		return nil
+	}
+	return regIndex[lineageTargetKey{pid: pid, startToken: startToken}]
+}
+
+func hasDifferentDaemonInstance(a, b string) bool {
+	return a != "" && b != "" && a != b
+}
+
+func hasForeignRegistryDaemon(
+	pid int,
+	startToken string,
+	targetInstance string,
+	targetPID int,
+	regIndex map[lineageTargetKey][]TrackedLineageEntry,
+) bool {
+	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
+		if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+			return true
+		}
+		if entry.DaemonPID > 1 && targetPID > 1 && entry.DaemonPID != targetPID {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotLineageDescendantsFromSnapshot(
+	rootPID int,
+	rootStartToken string,
+	tags LineageTags,
+	selfPID int,
+	snapshot []lineageProcessInfo,
+	store *lineageRegistryStore,
+) {
+	if (rootPID <= 1 && tags.OperationID == "") || len(snapshot) == 0 || store == nil {
+		return
+	}
 	byPID := make(map[int]lineageProcessInfo, len(snapshot))
 	for _, p := range snapshot {
 		byPID[p.PID] = p
 	}
-	selfPID := os.Getpid()
+	targetInstance := tags.DaemonInstance
+	if targetInstance == "" {
+		targetInstance = CurrentDaemonInstanceID()
+	}
+	targetPID := tags.DaemonPID
+	if targetPID <= 1 {
+		targetPID = selfPID
+	}
 	ancestors := buildAncestors(selfPID, byPID)
-	matched := make(map[int]lineageProcessInfo)
-	if rootPID > 1 {
-		if p, ok := byPID[rootPID]; ok && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() {
-			matched[p.PID] = p
+	// Read existing registry entries and live activeOps atomically inside
+	// store.mu; store.recordBatch also re-checks live isOpActive under store.mu.
+	existingEntries, activeOps := store.snapshotWithActiveOps(nil)
+	regIndex := indexRegistryEntriesByIdentity(existingEntries)
+
+	selfPGID := byPID[selfPID].PGID
+	targetDaemonPGID := byPID[targetPID].PGID
+	targetOpPGIDs := make(map[int]bool)
+	if tags.OperationID != "" {
+		for _, p := range snapshot {
+			if p.PGID <= 1 || p.PGID == selfPGID || p.PGID == targetDaemonPGID {
+				continue
+			}
+			if p.envKnown() && p.isManaged() && p.envValue(EnvOperationID) == tags.OperationID &&
+				!processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) &&
+				!hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) {
+				targetOpPGIDs[p.PGID] = true
+			}
+		}
+	}
+	otherActiveOpPGIDs := make(map[int]bool)
+	if len(activeOps) > 0 {
+		for _, p := range snapshot {
+			if p.PGID <= 1 || p.PGID == selfPGID || p.PGID == targetDaemonPGID {
+				continue
+			}
+			belongsToOtherActiveOp := hasOtherActiveOpEnv(p, tags.OperationID, activeOps) ||
+				hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex)
+			if !belongsToOtherActiveOp {
+				continue
+			}
+			if p.PID == p.PGID || !targetOpPGIDs[p.PGID] {
+				otherActiveOpPGIDs[p.PGID] = true
+			}
+		}
+	}
+
+	matched := make(map[int]matchedLineageTarget)
+	isForeignOrOtherOp := func(p lineageProcessInfo) bool {
+		if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) {
+			return true
+		}
+		if hasForeignRegistryDaemon(p.PID, p.StartToken, targetInstance, targetPID, regIndex) {
+			return true
+		}
+		if tags.OperationID != "" {
+			if hasOtherOpEnv(p, tags.OperationID) {
+				return true
+			}
+		} else if hasOtherActiveOpEnv(p, "", activeOps) {
+			return true
+		}
+		if hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) {
+			return true
+		}
+		if p.PGID > 1 && otherActiveOpPGIDs[p.PGID] {
+			return true
+		}
+		for _, anc := range collectAncestorInfos(p.PID, byPID) {
+			if processOwnedByDifferentOrMissingDaemon(anc, targetInstance, targetPID) {
+				return true
+			}
+			if hasForeignRegistryDaemon(anc.PID, anc.StartToken, targetInstance, targetPID, regIndex) {
+				return true
+			}
+			if hasOtherActiveOpEnv(anc, tags.OperationID, activeOps) {
+				return true
+			}
+			if hasOtherActiveRegistryOp(anc.PID, anc.StartToken, tags.OperationID, activeOps, regIndex) {
+				return true
+			}
+			if anc.PGID > 1 && otherActiveOpPGIDs[anc.PGID] {
+				return true
+			}
+		}
+		return false
+	}
+	// Never seed or expand through an exited or reused rootPID: rootPID is
+	// trusted ONLY when rootStartToken is non-empty and matches the live
+	// process's immutable birth StartToken.
+	isUnverifiedRoot := func(p lineageProcessInfo) bool {
+		return rootPID > 1 && p.PID == rootPID && !isVerifiedRootProcess(p, rootPID, rootStartToken)
+	}
+	if rootPID > 1 && rootStartToken != "" {
+		if p, ok := byPID[rootPID]; ok &&
+			isVerifiedRootProcess(p, rootPID, rootStartToken) &&
+			p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() && !isForeignOrOtherOp(p) {
+			var rootOps map[string]bool
+			if op := tags.OperationID; op != "" {
+				rootOps = map[string]bool{op: true}
+			} else if op := p.envValue(EnvOperationID); op != "" {
+				rootOps = map[string]bool{op: true}
+			}
+			matched[p.PID] = matchedLineageTarget{info: p, ownership: OwnershipNativeLease, matchedOps: rootOps}
 		}
 	}
 	if tags.OperationID != "" {
@@ -261,48 +689,117 @@ func snapshotLineageDescendantsPlatform(rootPID int, tags LineageTags) {
 			if p.PID <= 1 || p.PID == selfPID || ancestors[p.PID] || p.isDaemonBinary() {
 				continue
 			}
-			if p.isManaged() && p.envValue(EnvOperationID) == tags.OperationID {
-				matched[p.PID] = p
+			if !p.envKnown() || !p.isManaged() || p.envValue(EnvOperationID) != tags.OperationID {
+				continue
+			}
+			// Never match or relabel a process belonging to a foreign daemon,
+			// missing an authoritative local owner PID, or under another active op.
+			if isForeignOrOtherOp(p) {
+				continue
+			}
+			matched[p.PID] = matchedLineageTarget{
+				info:       p,
+				ownership:  OwnershipManagedEnv,
+				matchedOps: map[string]bool{tags.OperationID: true},
 			}
 		}
-		for _, entry := range lineageRegistry.snapshotEntries() {
+		for _, entry := range existingEntries {
 			if entry.OperationID != tags.OperationID {
 				continue
 			}
-			if p, ok := byPID[entry.PID]; ok && p.StartToken == entry.StartToken && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() {
-				matched[p.PID] = p
+			if entry.DaemonPID <= 1 || entry.DaemonPID != targetPID {
+				continue
+			}
+			if entry.DaemonInstance != "" && targetInstance != "" && entry.DaemonInstance != targetInstance {
+				continue
+			}
+			if p, ok := byPID[entry.PID]; ok && p.StartToken == entry.StartToken && p.PID != selfPID && !ancestors[p.PID] && !p.isDaemonBinary() && !isForeignOrOtherOp(p) {
+				matched[p.PID] = matchedLineageTarget{
+					info:       p,
+					ownership:  OwnershipNativeLease,
+					matchedOps: map[string]bool{tags.OperationID: true},
+				}
 			}
 		}
 	}
 	if len(matched) == 0 {
 		return
 	}
-	expandDescendants(snapshot, matched, selfPID, ancestors)
-	if tags.DaemonInstance == "" {
-		tags.DaemonInstance = CurrentDaemonInstanceID()
+	// Expand descendants strictly within the target daemon and operation boundary:
+	// never absorb a child whose environment could not be read (EnvReadFailed=true),
+	// a child tagged with a foreign daemon, missing ownerPID, another operation
+	// (via live env, lineage registry, ancestors, or PGID), or any descendant of
+	// an exited/reused rootPID.
+	allowChild := func(p lineageProcessInfo, parent matchedLineageTarget) bool {
+		if !p.envKnown() {
+			return false
+		}
+		if !canInheritFromParentOps(p, parent.matchedOps) {
+			return false
+		}
+		if isUnverifiedRoot(p) || isForeignOrOtherOp(p) {
+			return false
+		}
+		for _, anc := range collectAncestorInfos(p.PID, byPID) {
+			if isUnverifiedRoot(anc) {
+				return false
+			}
+		}
+		return true
 	}
-	if tags.DaemonPID <= 1 {
-		tags.DaemonPID = selfPID
-	}
+	expandDescendantsFiltered(snapshot, matched, selfPID, ancestors, allowChild)
 	now := time.Now().UTC()
 	batch := make([]lineageRegistryEntry, 0, len(matched))
-	for _, p := range matched {
+	for _, target := range matched {
+		p := target.info
+		if isUnverifiedRoot(p) || isForeignOrOtherOp(p) {
+			continue
+		}
+		// Never pre-register an unreadable-env non-root process from PPID/PGID
+		// proximity; only the birth-verified root itself or descendants with
+		// verified readable environment (EnvReadFailed=false) may be recorded.
+		if !p.envKnown() && !isVerifiedRootProcess(p, rootPID, rootStartToken) {
+			continue
+		}
 		batch = append(batch, lineageRegistryEntry{
 			PID:            p.PID,
 			StartToken:     p.StartToken,
 			OperationID:    tags.OperationID,
-			DaemonInstance: tags.DaemonInstance,
-			DaemonPID:      tags.DaemonPID,
+			DaemonInstance: targetInstance,
+			DaemonPID:      targetPID,
 			RecordedAt:     now,
+			ancestorKeys:   ancestorRegistryKeys(collectAncestorInfos(p.PID, byPID)),
 		})
 	}
-	lineageRegistry.recordBatch(batch)
+	store.recordBatch(batch)
 }
 
 func snapshotOperationLineagePlatform(opID string) {
-	snapshotLineageDescendantsPlatform(0, LineageTags{
+	snapshotLineageDescendantsPlatform(0, "", LineageTags{
 		DaemonInstance: CurrentDaemonInstanceID(),
 		DaemonPID:      os.Getpid(),
 		OperationID:    opID,
 	})
+}
+
+func snapshotTrackedLineageEntriesPlatform() []TrackedLineageEntry {
+	raw := lineageRegistry.snapshotEntries()
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]TrackedLineageEntry, 0, len(raw))
+	for _, entry := range raw {
+		out = append(out, TrackedLineageEntry{
+			PID:            entry.PID,
+			StartToken:     entry.StartToken,
+			OperationID:    entry.OperationID,
+			DaemonInstance: entry.DaemonInstance,
+			DaemonPID:      entry.DaemonPID,
+		})
+	}
+	return out
+}
+
+func snapshotTrackedLineageWithPlatform(fn trackedLineageVisitor) {
+	lineageRegistry.snapshotWith(fn)
 }

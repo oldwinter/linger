@@ -17,10 +17,10 @@ export function overnightWikiPage(
   yesterday.setDate(yesterday.getDate() - 1);
   const yesterdayKey = dayKey(yesterday);
   const waiting = pages.filter((page) => {
-    if (page.creator?.kind !== "agent") return false;
+    if (!page || page.creator?.kind !== "agent") return false;
     if (
       !Array.isArray(page.from) ||
-      !page.from.some((source) => source.binding_kind === "wiki_page")
+      !page.from.some((source) => source?.binding_kind === "wiki_page")
     ) {
       return false;
     }

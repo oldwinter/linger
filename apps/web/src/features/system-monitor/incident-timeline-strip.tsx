@@ -79,11 +79,21 @@ export function IncidentTimelineStrip({
   events,
 }: IncidentTimelineStripProps) {
   const { language, t } = useTranslation();
+  const safeEvents = useMemo(
+    () =>
+      Array.isArray(events)
+        ? events.filter((ev): ev is SystemTelemetryEvent =>
+            Boolean(ev && typeof ev === "object"),
+          )
+        : [],
+    [events],
+  );
   const alertCount = useMemo(
     () =>
-      events.filter((ev) => ev.severity === "warn" || ev.severity === "error")
-        .length,
-    [events],
+      safeEvents.filter(
+        (ev) => ev.severity === "warn" || ev.severity === "error",
+      ).length,
+    [safeEvents],
   );
   const [expanded, setExpanded] = useState<boolean>(
     defaultExpanded ?? alertCount > 0,
@@ -92,10 +102,10 @@ export function IncidentTimelineStrip({
 
   const filteredEvents = useMemo(() => {
     // Display newest events first.
-    return [...events]
+    return [...safeEvents]
       .sort((a, b) => b.timestamp_ms - a.timestamp_ms)
       .filter((ev) => matchesFilter(ev, filter));
-  }, [events, filter]);
+  }, [safeEvents, filter]);
 
   function kindLabel(kind: SystemTelemetryEventKind): string {
     switch (kind) {
@@ -160,7 +170,7 @@ export function IncidentTimelineStrip({
               {t(m.timelineTitle)}
             </h2>
             <span className="town-badge town-badge-neutral tabular-nums">
-              {t(m.timelineCountBadge, { count: events.length })}
+              {t(m.timelineCountBadge, { count: safeEvents.length })}
             </span>
             {alertCount > 0 ? (
               <span

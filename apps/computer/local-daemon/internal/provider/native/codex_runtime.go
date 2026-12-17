@@ -121,6 +121,9 @@ func (r *codexRuntime) startAttempt(overall context.Context, prompt string, spec
 	if err != nil {
 		return nil, err
 	}
+	if proc != nil {
+		proc.res.bindConsumer(profile)
+	}
 	fresh := proc == nil
 	var config json.RawMessage
 	if fresh {

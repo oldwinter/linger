@@ -76,7 +76,7 @@ export function AccountProfileHero({
   const identityActors = useQuery(teamHubIdentityQueryOptions(client)).data
     ?.actors;
   const actorId = Array.isArray(identityActors)
-    ? identityActors.find((actor) => actor.tenant_id === tenantId)?.id
+    ? identityActors.find((actor) => actor?.tenant_id === tenantId)?.id
     : undefined;
   const avatarInput = useRef<HTMLInputElement>(null);
   const backgroundInput = useRef<HTMLInputElement>(null);

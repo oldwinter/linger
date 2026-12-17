@@ -623,4 +623,102 @@ describe("teamhub agent package export & import commands", () => {
     expect(res.stdout).toContain('Review & enable stdio MCP "local-git"');
     expect(res.stdout).not.toContain("correct-passphrase-123");
   });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses symlinks and oversized inputs for package --file and --passphrase-file (#1765)",
+    async () => {
+      const cwd = await mkdtemp(path.join(tmpdir(), "cli-pkg-sym-cwd-"));
+      const outside = await mkdtemp(path.join(tmpdir(), "cli-pkg-sym-out-"));
+      tempDirs.push(cwd, outside);
+
+      const secretArchive = path.join(outside, "secret.zip");
+      const secretPass = path.join(outside, "secret.pass");
+      await writeFile(secretArchive, "TOP_SECRET_ARCHIVE");
+      await writeFile(secretPass, "TOP_SECRET_PASSPHRASE\n");
+      await writeFile(path.join(cwd, "valid.zip"), "valid-bytes");
+      await writeFile(path.join(cwd, "huge.pass"), "a".repeat(5000));
+      await symlink(secretArchive, path.join(cwd, "link.zip"));
+      await symlink(secretPass, path.join(cwd, "link.pass"));
+      await symlink(outside, path.join(cwd, "escape-dir"));
+
+      const fetchMock = vi.fn<typeof fetch>();
+
+      // Import --file leaf symlink & directory symlink
+      for (const badFile of ["link.zip", "escape-dir/secret.zip"]) {
+        const res = await runWithMock(
+          ["agent", "package", "import", "--file", badFile],
+          fetchMock,
+          cwd,
+        );
+        expect(res.code, badFile).toBe(2);
+      }
+
+      // Import --passphrase-file leaf symlink, dir symlink, and oversized file
+      for (const badPass of [
+        "link.pass",
+        "escape-dir/secret.pass",
+        "huge.pass",
+      ]) {
+        const res = await runWithMock(
+          [
+            "agent",
+            "package",
+            "import",
+            "--file",
+            "valid.zip",
+            "--passphrase-file",
+            badPass,
+          ],
+          fetchMock,
+          cwd,
+        );
+        expect(res.code, badPass).toBe(2);
+      }
+
+      // Export --passphrase-file leaf symlink and oversized file
+      for (const badPass of ["link.pass", "huge.pass"]) {
+        const res = await runWithMock(
+          [
+            "agent",
+            "package",
+            "export",
+            "--output",
+            "out.enc",
+            "--passphrase-file",
+            badPass,
+          ],
+          fetchMock,
+          cwd,
+        );
+        expect(res.code, badPass).toBe(2);
+      }
+
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("enforces bounded memory reads when downloading exported agent packages (#1765)", async () => {
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new Uint8Array(1024 * 1024);
+        for (let i = 0; i < 49; i += 1) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    const fetchMock = vi.fn<typeof fetch>(
+      async () =>
+        new Response(oversizedStream, {
+          status: 200,
+          headers: { "content-type": "application/zip" },
+        }),
+    );
+    const res = await runWithMock(
+      ["agent", "package", "export", "--output", "huge.zip"],
+      fetchMock,
+    );
+    expect(res.code).not.toBe(0);
+    expect(res.stderr).toMatch(/larger than/i);
+  });
 });

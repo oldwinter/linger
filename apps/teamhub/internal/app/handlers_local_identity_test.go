@@ -36,7 +36,8 @@ func localIdentityServer(key string) *gin.Engine {
 }
 
 func postLocalSession(engine *gin.Engine, body string) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(http.MethodPost, "/v0/local/session", strings.NewReader(body))
+	request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v0/local/session", strings.NewReader(body))
+	request.RemoteAddr = "127.0.0.1:4567"
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	engine.ServeHTTP(response, request)
@@ -44,7 +45,8 @@ func postLocalSession(engine *gin.Engine, body string) *httptest.ResponseRecorde
 }
 
 func proveLocalIdentity(engine *gin.Engine, body string) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(http.MethodPost, "/v0/local/identity", strings.NewReader(body))
+	request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v0/local/identity", strings.NewReader(body))
+	request.RemoteAddr = "127.0.0.1:4567"
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	engine.ServeHTTP(response, request)
@@ -149,5 +151,53 @@ func TestLocalSessionRejectsWrongProofSkewAndReplay(t *testing.T) {
 	replayBody := fmt.Sprintf(`{"nonce":%q,"timestamp":%d,"proof":%q}`, nonce, now.Unix(), validProof)
 	if response := postLocalSession(engine, replayBody); response.Code != http.StatusUnauthorized {
 		t.Fatalf("replayed nonce: status=%d body=%s", response.Code, response.Body)
+	}
+}
+
+func TestLocalIdentityAndSessionRejectNonLocalDisplay(t *testing.T) {
+	raw := make([]byte, 32)
+	raw[0] = 11
+	engine := localIdentityServer(base64.StdEncoding.EncodeToString(raw))
+	nonce := base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("r", 32)))
+	now := time.Now().UTC().Unix()
+	proof := localidentity.SessionProof(raw, nonce, now, "http://localhost:3000")
+
+	endpoints := []struct {
+		path string
+		body string
+	}{
+		{"/v0/local/identity", fmt.Sprintf(`{"nonce":%q}`, nonce)},
+		{"/v0/local/session", fmt.Sprintf(`{"nonce":%q,"timestamp":%d,"proof":%q}`, nonce, now, proof)},
+	}
+	cases := []struct {
+		name       string
+		host       string
+		remoteAddr string
+		headers    map[string]string
+	}{
+		{name: "remote_peer", host: "127.0.0.1", remoteAddr: "100.64.0.2:4567"},
+		{name: "foreign_host", host: "hub.tail1234.ts.net", remoteAddr: "127.0.0.1:4567"},
+		{name: "mesh_forwarded", host: "127.0.0.1", remoteAddr: "127.0.0.1:4567", headers: map[string]string{"X-Linger-Mesh-Forwarded": "1"}},
+		{name: "remote_forwarded", host: "127.0.0.1", remoteAddr: "127.0.0.1:4567", headers: map[string]string{"X-Linger-Remote-Forwarded": "1"}},
+		{name: "x_forwarded_for_tailscale", host: "127.0.0.1", remoteAddr: "127.0.0.1:4567", headers: map[string]string{"X-Forwarded-For": "100.64.0.2, 127.0.0.1"}},
+		{name: "rfc7239_forwarded", host: "127.0.0.1", remoteAddr: "127.0.0.1:4567", headers: map[string]string{"Forwarded": "for=127.0.0.1"}},
+		{name: "companion_header", host: "127.0.0.1", remoteAddr: "127.0.0.1:4567", headers: map[string]string{"X-Linger-Companion-Device-Name": "Phone"}},
+		{name: "cross_origin", host: "127.0.0.1", remoteAddr: "127.0.0.1:4567", headers: map[string]string{"Origin": "https://evil.example.com"}},
+	}
+
+	for _, ep := range endpoints {
+		for _, tc := range cases {
+			request := httptest.NewRequest(http.MethodPost, "http://"+tc.host+ep.path, strings.NewReader(ep.body))
+			request.RemoteAddr = tc.remoteAddr
+			request.Header.Set("Content-Type", "application/json")
+			for k, v := range tc.headers {
+				request.Header.Set(k, v)
+			}
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, request)
+			if response.Code != http.StatusForbidden {
+				t.Fatalf("%s (%s): status=%d want 403 body=%s", ep.path, tc.name, response.Code, response.Body)
+			}
+		}
 	}
 }

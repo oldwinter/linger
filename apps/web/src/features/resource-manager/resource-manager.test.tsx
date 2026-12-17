@@ -1,0 +1,1055 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { Suspense } from "react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
+import { buildCoreProductPlaces } from "@/features/jump/jump-places";
+import { SystemMonitorPage } from "@/features/system-monitor/system-monitor-page";
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
+import { MemoryPressureBanner } from "./memory-pressure-banner";
+import {
+  DEFAULT_RESOURCE_POLICY,
+  type ResourceHealth,
+  type ResourcePolicy,
+  type ResourceSnapshot,
+  type WebDesktopResourcesApi,
+} from "./resource-manager-client";
+import { formatActionFeedback } from "./resource-manager-format";
+import { ResourceHealthCapsule } from "./resource-health-capsule";
+import { ResourceManagerTab } from "./resource-manager-tab";
+import { ResourcesSettingsPage } from "./resources-settings-route";
+
+const REAL_NS_ORPHAN = "1797331200123456789";
+const REAL_NS_ORPHAN_REUSED = "1797331205987654321";
+const REAL_NS_CODEX = "1797331200123456790";
+const REAL_NS_VITEST = "1797331200123456791";
+
+afterEach(() => {
+  window.localStorage.clear();
+  resetLanguageForTest();
+  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+});
+
+const GIB = 1024 ** 3;
+const MIB = 1024 ** 2;
+
+function makeHealth(overrides: Partial<ResourceHealth> = {}): ResourceHealth {
+  return {
+    sampledAtMs: 1_700_000_000_000,
+    daemonReachable: true,
+    hostMemoryPressure: "normal",
+    hostRamTotalBytes: 24 * GIB,
+    hostRamAvailableBytes: 12.6 * GIB,
+    hostRamUsedBytes: 11.4 * GIB,
+    hostSwapUsedBytes: 512 * MIB,
+    hostSwapTotalBytes: 8 * GIB,
+    hostCompressedBytes: 1.5 * GIB,
+    loadAvg: [1.42, 1.35, 1.2],
+    activeOperationsCount: 1,
+    parkedResidentsCount: 1,
+    loadedModelsCount: 1,
+    knownOrphanCount: 0,
+    knownOrphanBytes: 0,
+    reclaimableEstimateBytes: 4.2 * GIB,
+    backpressureActive: false,
+    electronMemoryBytes: 380 * MIB,
+    nativeServicesMemoryBytes: 240 * MIB,
+    totalLingerXMemoryBytes: 5.5 * GIB,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(
+  overrides: Partial<ResourceSnapshot> = {},
+): ResourceSnapshot {
+  return {
+    sampledAtMs: 1_700_000_000_000,
+    daemonReachable: true,
+    host: {
+      platform: "darwin",
+      ramTotalBytes: 24 * GIB,
+      ramUsedBytes: 16.4 * GIB,
+      ramAvailableBytes: 7.6 * GIB,
+      compressedBytes: 2.3 * GIB,
+      swapUsedBytes: 4.5 * GIB,
+      swapTotalBytes: 8 * GIB,
+      memoryPressure: "warning",
+      backpressureActive: true,
+      loadAvg: [3.2, 2.8, 2.1],
+      cpuCores: 10,
+    },
+    summary: {
+      totalLingerXMemoryBytes: 6.4 * GIB,
+      activeTasksBytes: 1.2 * GIB,
+      localModelsBytes: 3.8 * GIB,
+      parkedResidentsBytes: 350 * MIB,
+      coreEngineBytes: 620 * MIB,
+      orphanBytes: 480 * MIB,
+      reclaimableEstimateBytes: 4.6 * GIB,
+      activeOperationsCount: 1,
+      orphanCount: 2,
+      parkedResidentsCount: 1,
+      loadedModelsCount: 1,
+      totalProcessCount: 6,
+    },
+    groups: [
+      {
+        id: "orphans",
+        memoryBytes: 480 * MIB,
+        processCount: 2,
+        orphanCount: 2,
+      },
+      {
+        id: "active_tasks",
+        memoryBytes: 1.2 * GIB,
+        processCount: 2,
+        orphanCount: 0,
+      },
+      {
+        id: "local_models",
+        memoryBytes: 3.8 * GIB,
+        processCount: 1,
+        orphanCount: 0,
+      },
+      {
+        id: "parked_residents",
+        memoryBytes: 350 * MIB,
+        processCount: 1,
+        orphanCount: 0,
+      },
+      {
+        id: "core_engine",
+        memoryBytes: 620 * MIB,
+        processCount: 2,
+        orphanCount: 0,
+      },
+    ],
+    coreServices: [
+      {
+        id: "computer-daemon",
+        label: "Local Computer Daemon",
+        labelKey: "core_service.computer_daemon",
+        source: "daemon",
+        pid: 500,
+        memoryBytes: 110 * MIB,
+        cpuPct: 0.6,
+        running: true,
+        canRestart: true,
+        restartServiceId: "computer-daemon",
+      },
+      {
+        id: "node-services",
+        label: "Agent & Workflow Runtime",
+        labelKey: "core_service.node_services",
+        source: "local-server",
+        pid: 501,
+        memoryBytes: 210 * MIB,
+        cpuPct: 1.2,
+        running: true,
+        canRestart: true,
+        restartServiceId: "node-services",
+      },
+      {
+        id: "postgres",
+        label: "Local Database (PostgreSQL)",
+        labelKey: "core_service.postgres",
+        source: "local-server",
+        pid: 502,
+        memoryBytes: 150 * MIB,
+        cpuPct: 0.3,
+        running: true,
+        canRestart: false,
+      },
+    ],
+    tasks: [
+      {
+        operationId: "op-100",
+        agentId: "agent-researcher",
+        workitemId: "workitem_88",
+        runtimeType: "codex",
+        elapsedMs: 125_000,
+        subtreeMemoryBytes: 1.2 * GIB,
+        cpuPct: 24.5,
+        processCount: 3,
+        rootPids: [601],
+        staggered: true,
+      },
+    ],
+    models: [
+      {
+        modelId: "qwen3-8b",
+        name: "Qwen3 8B",
+        kind: "llm",
+        engine: "omlx",
+        memoryBytes: 3.8 * GIB,
+        state: "loaded",
+        canUnload: true,
+      },
+    ],
+    processes: [
+      {
+        pid: 901,
+        ppid: 1,
+        pgid: 901,
+        startTimeNs: REAL_NS_ORPHAN,
+        name: "playwright-orphan",
+        role: "orphan",
+        category: "orphans",
+        attributionTier: 1,
+        ownershipSource: "managed_env",
+        commandSummary: "chromium --headless",
+        source: "daemon",
+        memoryBytes: 480 * MIB,
+        subtreeMemoryBytes: 480 * MIB,
+        cpuPct: 0.2,
+        elapsedMs: 600_000,
+        isOrphan: true,
+        canKill: true,
+        killScope: "tree",
+      },
+      {
+        pid: 601,
+        ppid: 500,
+        pgid: 601,
+        startTimeNs: REAL_NS_CODEX,
+        name: "codex",
+        role: "harness",
+        category: "active_tasks",
+        attributionTier: 1,
+        ownershipSource: "managed_env",
+        commandSummary: "codex exec",
+        source: "daemon",
+        operationId: "op-100",
+        agentId: "agent-researcher",
+        workitemId: "workitem_88",
+        runtimeType: "codex",
+        memoryBytes: 400 * MIB,
+        subtreeMemoryBytes: 1.2 * GIB,
+        cpuPct: 8.5,
+        elapsedMs: 125_000,
+        isOrphan: false,
+        canKill: true,
+        killScope: "operation",
+        children: [
+          {
+            pid: 602,
+            ppid: 601,
+            pgid: 601,
+            startTimeNs: REAL_NS_VITEST,
+            name: "vitest",
+            role: "build",
+            category: "active_tasks",
+            attributionTier: 2,
+            ownershipSource: "daemon_descendant",
+            commandSummary: "node vitest run",
+            source: "daemon",
+            operationId: "op-100",
+            agentId: "agent-researcher",
+            memoryBytes: 800 * MIB,
+            subtreeMemoryBytes: 800 * MIB,
+            cpuPct: 16.0,
+            elapsedMs: 90_000,
+            isOrphan: false,
+            canKill: true,
+            killScope: "operation",
+          },
+        ],
+      },
+    ],
+    policy: DEFAULT_RESOURCE_POLICY,
+    ...overrides,
+  };
+}
+
+function makeMockClient(
+  health: ResourceHealth = makeHealth(),
+  snapshot: ResourceSnapshot = makeSnapshot(),
+): WebDesktopResourcesApi {
+  return {
+    getHealth: vi.fn(async () => health),
+    getSnapshot: vi.fn(async () => snapshot),
+    runAction: vi.fn(async (req) => ({
+      ok: true,
+      action: req.action,
+      affectedCount: 2,
+      reclaimedBytesEstimate: 1.2 * GIB,
+      orphansReaped: 2,
+    })),
+    getPolicy: vi.fn(async () => snapshot.policy),
+    setPolicy: vi.fn(async (p: ResourcePolicy) => ({
+      ...p,
+      updatedAtMs: Date.now(),
+    })),
+    exportSnapshot: vi.fn(async () => ({
+      ok: true as const,
+      path: "/tmp/lingerx-resource-snapshot.json",
+      filename: "lingerx-resource-snapshot.json",
+      sizeBytes: 4096,
+    })),
+  };
+}
+
+function wrapWithInterfaceMode(simple: boolean, node: React.ReactNode) {
+  return (
+    <MemoryRouter>
+      <InterfaceContext
+        value={{
+          ComposerTools: () => null,
+          Invitation: () => null,
+          busy: false,
+          choose: vi.fn(),
+          completed: vi.fn(),
+          createRoom: vi.fn(),
+          direct: false,
+          explore: vi.fn(),
+          inChat: false,
+          invitation: undefined,
+          invite: vi.fn(),
+          markExplored: vi.fn(),
+          openActions: vi.fn(),
+          openSearch: vi.fn(),
+          openSettings: vi.fn(),
+          pending: 0,
+          preview: false,
+          reason: undefined,
+          request: undefined,
+          returnToChat: vi.fn(),
+          rooms: [],
+          setRequest: vi.fn(),
+          showExplore: false,
+          simple,
+        }}
+      >
+        {node}
+      </InterfaceContext>
+    </MemoryRouter>
+  );
+}
+
+describe("ResourceManagerTab", () => {
+  it("renders Simple Mode default view with strictly zero developer jargon", async () => {
+    const client = makeMockClient(makeHealth(), makeSnapshot());
+    const { container } = render(
+      wrapWithInterfaceMode(
+        true,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-minimal-view");
+    expect(screen.getByTestId("minimal-orphans-card")).toBeInTheDocument();
+    expect(screen.getByTestId("minimal-active-tasks-card")).toBeInTheDocument();
+    expect(screen.getByTestId("minimal-models-card")).toBeInTheDocument();
+    expect(screen.getByTestId("minimal-core-engine-card")).toBeInTheDocument();
+
+    const text = container.textContent ?? "";
+    const forbiddenJargon = [
+      /\bgit\b/i,
+      /\bworktree\b/i,
+      /\bPGID\b/,
+      /\bPPID\b/,
+      /\bRSS\b/,
+      /\bSwap\b/,
+      /\bSIGKILL\b/,
+      /\bSIGTERM\b/,
+      /\bPID\b/,
+    ];
+    for (const pattern of forbiddenJargon) {
+      expect(text).not.toMatch(pattern);
+    }
+
+    fireEvent.click(screen.getByTestId("minimal-one-click-relief"));
+    await waitFor(() => {
+      expect(client.runAction).toHaveBeenCalledWith({
+        action: "one_click_relief",
+      });
+    });
+  });
+
+  it("expands to Expert Mode process tree, supports two-step SIGKILL confirmation, core restart, export, and policy drawer", async () => {
+    const client = makeMockClient(makeHealth(), makeSnapshot());
+    render(
+      wrapWithInterfaceMode(
+        false,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-expert-view");
+    expect(screen.getByTestId("process-row-901")).toBeInTheDocument();
+    expect(screen.getByTestId("process-row-601")).toBeInTheDocument();
+    expect(screen.getByTestId("process-row-602")).toBeInTheDocument();
+
+    // Two-step SIGKILL confirmation passes exact real-machine nanosecond string.
+    fireEvent.click(screen.getByTestId("force-kill-901"));
+    expect(client.runAction).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("confirm-kill-901"));
+    await waitFor(() => {
+      expect(client.runAction).toHaveBeenCalledWith({
+        action: "kill_tree",
+        pid: 901,
+        startTimeNs: REAL_NS_ORPHAN,
+      });
+    });
+
+    // Core service restart button exists ONLY for allowlisted services (not postgres).
+    expect(
+      screen.getByTestId("restart-service-node-services"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("restart-service-postgres")).toBeNull();
+
+    // Diagnostic export calls redacted pipeline.
+    fireEvent.click(screen.getByTestId("expert-export-snapshot"));
+    await waitFor(() => {
+      expect(client.exportSnapshot).toHaveBeenCalledTimes(1);
+    });
+
+    // Policy drawer opens and persists updated policy.
+    fireEvent.click(screen.getByTestId("expert-open-policy"));
+    await screen.findByTestId("expert-policy-drawer");
+    fireEvent.click(screen.getByTestId("policy-save-button"));
+    await waitFor(() => {
+      expect(client.setPolicy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("degrades cleanly in pure Web browser without window.lingerDesktop", () => {
+    render(
+      wrapWithInterfaceMode(true, <ResourceManagerTab tenantId="tenant-1" />),
+    );
+    expect(
+      screen.getByTestId("resource-manager-web-fallback"),
+    ).toBeInTheDocument();
+  });
+
+  it("cancels SIGKILL confirmation automatically when PID is reused with a new startTimeNs across 2s polls (P1-06)", async () => {
+    const snap1 = makeSnapshot();
+    const snap2 = makeSnapshot({
+      sampledAtMs: snap1.sampledAtMs + 2_000,
+      processes: snap1.processes.map((proc) =>
+        proc.pid === 901
+          ? { ...proc, startTimeNs: REAL_NS_ORPHAN_REUSED }
+          : proc,
+      ),
+    });
+    const getSnapshot = vi
+      .fn<() => Promise<ResourceSnapshot>>()
+      .mockResolvedValueOnce(snap1)
+      .mockResolvedValue(snap2);
+    const client: WebDesktopResourcesApi = {
+      ...makeMockClient(makeHealth(), snap1),
+      getSnapshot,
+    };
+
+    render(
+      wrapWithInterfaceMode(
+        false,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("process-row-901");
+    fireEvent.click(screen.getByTestId("force-kill-901"));
+    expect(screen.getByTestId("confirm-kill-901")).toBeInTheDocument();
+
+    // Trigger refresh returning same PID 901 with a new startTimeNs generation.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByTestId("confirm-kill-reset-notice");
+    expect(screen.queryByTestId("confirm-kill-901")).toBeNull();
+    expect(client.runAction).not.toHaveBeenCalled();
+  });
+
+  it("preserves policy drawer draft and saved feedback across 2s polls and warns non-destructively on external update (P1-12, P2-14)", async () => {
+    const snap1 = makeSnapshot({ sampledAtMs: 1_700_000_000_000 });
+    const snap2 = makeSnapshot({
+      sampledAtMs: 1_700_000_002_000,
+      policy: { ...DEFAULT_RESOURCE_POLICY, updatedAtMs: 1_700_000_002_000 },
+    });
+    const snapExternal = makeSnapshot({
+      sampledAtMs: 1_700_000_004_000,
+      policy: {
+        ...DEFAULT_RESOURCE_POLICY,
+        swapWarningGb: 6,
+        swapCriticalGb: 10,
+        updatedAtMs: 1_700_000_004_000,
+      },
+    });
+    const getSnapshot = vi
+      .fn<() => Promise<ResourceSnapshot>>()
+      .mockResolvedValueOnce(snap1)
+      .mockResolvedValueOnce(snap2)
+      .mockResolvedValue(snapExternal);
+    const client: WebDesktopResourcesApi = {
+      ...makeMockClient(makeHealth(), snap1),
+      getSnapshot,
+    };
+
+    render(
+      wrapWithInterfaceMode(
+        false,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-expert-view");
+    fireEvent.click(screen.getByTestId("expert-open-policy"));
+    await screen.findByTestId("expert-policy-drawer");
+
+    // Edit Swap Warning to 5.5 GB; routine poll with identical logical policy
+    // MUST NOT wipe the user's draft.
+    const warnInput = screen.getByTestId<HTMLInputElement>(
+      "policy-swap-warn-input",
+    );
+    const critInput = screen.getByTestId<HTMLInputElement>(
+      "policy-swap-crit-input",
+    );
+    fireEvent.change(warnInput, { target: { value: "5.5" } });
+    expect(warnInput.value).toBe("5.5");
+
+    // Trigger refresh (snap2 has new object identity but identical policy values).
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(getSnapshot).toHaveBeenCalledTimes(2);
+    });
+    expect(warnInput.value).toBe("5.5");
+    expect(screen.queryByTestId("policy-external-update-banner")).toBeNull();
+
+    // Rounding collision check (P2-14): 4.01 and 4.04 both round to 4.0 -> rejected locally.
+    fireEvent.change(warnInput, { target: { value: "4.01" } });
+    fireEvent.change(critInput, { target: { value: "4.04" } });
+    fireEvent.click(screen.getByTestId("policy-save-button"));
+    expect(client.setPolicy).not.toHaveBeenCalled();
+
+    // Trigger refresh returning genuinely different external policy while dirty:
+    // draft stays intact and non-destructive reload banner appears.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByTestId("policy-external-update-banner");
+    expect(warnInput.value).toBe("4.01");
+
+    // Explicit click on "Reload Latest Policy" adopts external values.
+    fireEvent.click(screen.getByTestId("policy-reload-latest"));
+    expect(warnInput.value).toBe("6");
+    expect(critInput.value).toBe("10");
+  });
+
+  it("shows explicit retry error UI on initial load failure and catches IPC action rejections cleanly (P2-16)", async () => {
+    const snap = makeSnapshot();
+    const getSnapshot = vi
+      .fn<() => Promise<ResourceSnapshot>>()
+      .mockRejectedValueOnce(new Error("IPC disconnected"))
+      .mockResolvedValue(snap);
+    const runAction = vi
+      .fn<WebDesktopResourcesApi["runAction"]>()
+      .mockRejectedValueOnce(new Error("IPC channel closed"));
+    const client: WebDesktopResourcesApi = {
+      ...makeMockClient(makeHealth(), snap),
+      getSnapshot,
+      runAction,
+    };
+
+    render(
+      wrapWithInterfaceMode(
+        true,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-error-state");
+    fireEvent.click(screen.getByTestId("resource-manager-retry"));
+    await screen.findByTestId("resource-manager-minimal-view");
+
+    // Clicking relief when IPC rejects does not leave unhandled rejection or stuck spinner.
+    fireEvent.click(screen.getByTestId("minimal-one-click-relief"));
+    await screen.findByText(/Could not complete that action/i);
+    expect(screen.getByTestId("minimal-one-click-relief")).not.toBeDisabled();
+  });
+
+  it("renders Unavailable instead of 0 MB when core service memory is null and localizes all zh-CN surfaces with zero hardcoded English (P2-17, P2-18)", async () => {
+    await setLanguage("zh-CN");
+    const snap = makeSnapshot({
+      coreServices: [
+        {
+          id: "computer-daemon",
+          label: "Local Computer Daemon",
+          labelKey: "core_service.computer_daemon",
+          source: "daemon",
+          pid: 500,
+          memoryBytes: null,
+          cpuPct: null,
+          running: true,
+          canRestart: true,
+          restartServiceId: "computer-daemon",
+        },
+        {
+          id: "node-services",
+          label: "Agent & Workflow Runtime",
+          labelKey: "core_service.node_services",
+          source: "local-server",
+          pid: 501,
+          memoryBytes: 210 * MIB,
+          cpuPct: 1.2,
+          running: true,
+          canRestart: true,
+          restartServiceId: "node-services",
+        },
+      ],
+      tasks: [
+        {
+          operationId: "op-zh",
+          agentId: "",
+          runtimeType: "",
+          elapsedMs: 10_000,
+          subtreeMemoryBytes: 512 * MIB,
+          cpuPct: 4.2,
+          processCount: 1,
+          rootPids: [701],
+          staggered: false,
+        },
+      ],
+    });
+    const client = makeMockClient(
+      makeHealth({ hostMemoryPressure: "warning", knownOrphanCount: 2 }),
+      snap,
+    );
+    client.runAction = vi.fn(async (req) => ({
+      ok: true,
+      action: req.action,
+      affectedCount: 1,
+      reclaimedBytesEstimate: 0,
+      messageKey: "restart_core_service_ok",
+      serviceId: "node-services" as const,
+      message: "Restarted node-services",
+    }));
+
+    const { container } = render(
+      wrapWithInterfaceMode(
+        true,
+        <>
+          <ResourceHealthCapsule
+            client={client}
+            defaultOpen
+            modeOverride="simple"
+            tenantId="tenant-1"
+          />
+          <ResourceManagerTab client={client} tenantId="tenant-1" />
+        </>,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-minimal-view");
+    await screen.findByTestId("resource-health-popover");
+
+    // Expand Core Engine card to check localized service labels + null metric rendering.
+    fireEvent.click(screen.getByText(zhCN.resourceManager.coreEngineExpand));
+    expect(
+      screen.getByText(zhCN.resourceManager.coreServiceComputerDaemon),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(zhCN.resourceManager.metricUnavailable),
+    ).toBeInTheDocument();
+
+    const fullText = `${container.textContent ?? ""} ${document.body.textContent ?? ""}`;
+    for (const leakedEnglish of [
+      "Background Leftovers",
+      "Assistant Task",
+      "LingerX Core Engine",
+      "Local Computer Daemon",
+      "Agent & Workflow Runtime",
+    ]) {
+      expect(fullText).not.toContain(leakedEnglish);
+    }
+  });
+
+  it("prioritizes partial failure feedback even when ok is false (P1-08)", () => {
+    const feedback = formatActionFeedback(
+      { action: "reap_orphans" },
+      {
+        ok: false,
+        partial: true,
+        action: "reap_orphans",
+        affectedCount: 1,
+        confirmedCount: 1,
+        failedCount: 2,
+        reclaimedBytesEstimate: 0,
+        errorCode: "action_partial",
+        messageKey: "action_partial",
+      },
+      translate,
+    );
+    expect(feedback.tone).toBe("warning");
+    expect(feedback.text).toContain("1");
+    expect(feedback.text).toContain("2");
+  });
+
+  it("does not silently overwrite a clean open policy drawer on external update and preserves edits made while saving (P2-12)", async () => {
+    const snapInitial = makeSnapshot({ sampledAtMs: 1_700_000_000_000 });
+    const snapExternal = makeSnapshot({
+      sampledAtMs: 1_700_000_002_000,
+      policy: {
+        ...DEFAULT_RESOURCE_POLICY,
+        swapWarningGb: 8,
+        swapCriticalGb: 12,
+        updatedAtMs: 1_700_000_002_000,
+      },
+    });
+    const snapAfterSave = makeSnapshot({
+      sampledAtMs: 1_700_000_004_000,
+      policy: {
+        ...DEFAULT_RESOURCE_POLICY,
+        swapWarningGb: 5,
+        swapCriticalGb: 12,
+        updatedAtMs: 1_700_000_004_000,
+      },
+    });
+
+    let resolveSave!: (saved: ResourcePolicy) => void;
+    const setPolicy = vi.fn(
+      () =>
+        new Promise<ResourcePolicy>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const getSnapshot = vi
+      .fn<() => Promise<ResourceSnapshot>>()
+      .mockResolvedValueOnce(snapInitial)
+      .mockResolvedValueOnce(snapExternal)
+      .mockResolvedValue(snapAfterSave);
+    const client: WebDesktopResourcesApi = {
+      ...makeMockClient(makeHealth(), snapInitial),
+      getSnapshot,
+      setPolicy,
+    };
+
+    render(
+      wrapWithInterfaceMode(
+        false,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-expert-view");
+    fireEvent.click(screen.getByTestId("expert-open-policy"));
+    await screen.findByTestId("expert-policy-drawer");
+
+    const warnInput = screen.getByTestId<HTMLInputElement>(
+      "policy-swap-warn-input",
+    );
+    const initialWarn = warnInput.value;
+
+    // Drawer is clean (not edited yet): external poll update MUST NOT silently overwrite it.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByTestId("policy-external-update-banner");
+    expect(warnInput.value).toBe(initialWarn);
+
+    // Explicitly adopt latest policy.
+    fireEvent.click(screen.getByTestId("policy-reload-latest"));
+    expect(warnInput.value).toBe("8");
+
+    // Edit to 5 and trigger save.
+    fireEvent.change(warnInput, { target: { value: "5" } });
+    fireEvent.click(screen.getByTestId("policy-save-button"));
+    await waitFor(() => {
+      expect(setPolicy).toHaveBeenCalledTimes(1);
+    });
+
+    // User continues editing to 6.5 while the first save is still in flight.
+    fireEvent.change(warnInput, { target: { value: "6.5" } });
+    expect(warnInput.value).toBe("6.5");
+
+    // Resolving the stale save MUST NOT overwrite the newer 6.5 edit.
+    await act(async () => {
+      resolveSave({
+        ...DEFAULT_RESOURCE_POLICY,
+        swapWarningGb: 5,
+        swapCriticalGb: 12,
+        updatedAtMs: 1_700_000_004_000,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(getSnapshot).toHaveBeenCalledTimes(3);
+    });
+    expect(warnInput.value).toBe("6.5");
+  });
+
+  it("localizes Expert Process Tree node labels and role badges in zh-CN without raw English role names (P2-18)", async () => {
+    await setLanguage("zh-CN");
+    const base = makeSnapshot();
+    const snap = makeSnapshot({
+      processes: [
+        {
+          pid: 100,
+          ppid: 1,
+          pgid: 100,
+          startTimeNs: "1797331200123456700",
+          name: "electron-main",
+          labelKey: "core_service.electron_main",
+          role: "core",
+          roleKey: "process_role.core",
+          category: "core_engine",
+          attributionTier: 1,
+          commandSummary: "",
+          source: "electron",
+          memoryBytes: 120 * MIB,
+          subtreeMemoryBytes: 120 * MIB,
+          cpuPct: 1.0,
+          elapsedMs: 60_000,
+          isOrphan: false,
+          canKill: false,
+          killScope: "none",
+        },
+        {
+          pid: 101,
+          ppid: 100,
+          pgid: 101,
+          startTimeNs: "1797331200123456701",
+          name: "teamhub",
+          labelKey: "core_service.teamhub",
+          role: "core",
+          roleKey: "process_role.core",
+          category: "core_engine",
+          attributionTier: 1,
+          commandSummary: "",
+          source: "local-server",
+          memoryBytes: 80 * MIB,
+          subtreeMemoryBytes: 80 * MIB,
+          cpuPct: 0.4,
+          elapsedMs: 60_000,
+          isOrphan: false,
+          canKill: false,
+          killScope: "none",
+        },
+        ...base.processes,
+      ],
+    });
+    const client = makeMockClient(makeHealth(), snap);
+
+    const { container } = render(
+      wrapWithInterfaceMode(
+        false,
+        <ResourceManagerTab client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await screen.findByTestId("resource-manager-expert-view");
+    expect(screen.getByTestId("process-row-100")).toHaveTextContent(
+      zhCN.resourceManager.coreServiceElectronMain,
+    );
+    expect(screen.getByTestId("process-row-100")).toHaveTextContent(
+      zhCN.resourceManager.processRoleCore,
+    );
+    expect(screen.getByTestId("process-row-101")).toHaveTextContent(
+      zhCN.resourceManager.coreServiceTeamhub,
+    );
+    expect(screen.getByTestId("process-row-601")).toHaveTextContent(
+      zhCN.resourceManager.processRoleHarness,
+    );
+    expect(screen.getByTestId("process-row-602")).toHaveTextContent(
+      zhCN.resourceManager.processRoleBuild,
+    );
+    expect(screen.getByTestId("process-row-901")).toHaveTextContent(
+      zhCN.resourceManager.expertOrphanBadge,
+    );
+
+    const tableText = container.querySelector("table")?.textContent ?? "";
+    for (const leaked of [
+      "Desktop Shell (Main)",
+      "Local Server (TeamHub)",
+      "HARNESS",
+      "BUILD",
+      "CORE",
+    ]) {
+      expect(tableText).not.toContain(leaked);
+    }
+  });
+});
+
+describe("Direct Resource Manager routing independence (P1-11)", () => {
+  it("mounts /settings/resources and ?tab=resources immediately even when TeamHub computer inventory hangs or fails 500", async () => {
+    const mockDesktopResources = makeMockClient(makeHealth(), makeSnapshot());
+    (
+      window as { lingerDesktop?: { resources: WebDesktopResourcesApi } }
+    ).lingerDesktop = {
+      resources: mockDesktopResources,
+    };
+
+    // Case 1: TeamHub /local-computers permanently pending (never resolves).
+    const hangingFetch = vi.fn(() => new Promise<Response>(() => {}));
+    const hangingRuntime = createTestTeamHubRuntime();
+    hangingRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers",
+      () => hangingFetch(),
+    );
+    const qc1 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { unmount } = render(
+      <QueryClientProvider client={qc1}>
+        <TeamHubRuntimeProvider runtime={hangingRuntime}>
+          <MemoryRouter initialEntries={["/t/tenant-1/settings/resources"]}>
+            <Suspense
+              fallback={<div data-testid="outer-suspense">loading</div>}
+            >
+              <Routes>
+                <Route
+                  element={<ResourcesSettingsPage />}
+                  path="/t/:tenantId/settings/resources"
+                />
+              </Routes>
+            </Suspense>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("resource-manager-minimal-view");
+    expect(screen.queryByTestId("outer-suspense")).toBeNull();
+    expect(hangingFetch).not.toHaveBeenCalled();
+    unmount();
+
+    // Case 2: TeamHub returns HTTP 500 on /local-computers, yet ?tab=resources mounts cleanly.
+    const failingFetch = vi.fn(() =>
+      teamHubErrorResponse(500, "INTERNAL", "TeamHub down"),
+    );
+    const failingRuntime = createTestTeamHubRuntime();
+    failingRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers",
+      () => failingFetch(),
+    );
+    const qc2 = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc2}>
+        <TeamHubRuntimeProvider runtime={failingRuntime}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-1/settings/system?tab=resources"]}
+          >
+            <Suspense
+              fallback={<div data-testid="outer-suspense">loading</div>}
+            >
+              <Routes>
+                <Route
+                  element={<SystemMonitorPage />}
+                  path="/t/:tenantId/settings/system"
+                />
+              </Routes>
+            </Suspense>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("resource-manager-minimal-view");
+    expect(failingFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("Shared single in-flight health polling (P2-19)", () => {
+  it("deduplicates health polling to a single IPC call across simultaneous desktop capsule, mobile capsule, and banner mounts", async () => {
+    const client = makeMockClient(
+      makeHealth({ hostMemoryPressure: "critical", knownOrphanCount: 2 }),
+      makeSnapshot(),
+    );
+
+    render(
+      wrapWithInterfaceMode(
+        false,
+        <>
+          <ResourceHealthCapsule client={client} compact tenantId="tenant-1" />
+          <ResourceHealthCapsule client={client} tenantId="tenant-1" />
+          <MemoryPressureBanner client={client} tenantId="tenant-1" />
+        </>,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("resource-health-capsule")).toHaveLength(2);
+    });
+    expect(screen.getByTestId("memory-pressure-banner")).toBeInTheDocument();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(client.getHealth).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ResourceHealthCapsule adaptive visibility", () => {
+  it("stays completely hidden in Simple Mode when host is healthy and has 0 orphans", async () => {
+    const client = makeMockClient(
+      makeHealth({ hostMemoryPressure: "normal", knownOrphanCount: 0 }),
+    );
+    render(
+      wrapWithInterfaceMode(
+        true,
+        <ResourceHealthCapsule client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(client.getHealth).toHaveBeenCalled();
+    });
+    expect(screen.queryByTestId("resource-health-capsule")).toBeNull();
+  });
+
+  it("surfaces gently in Simple Mode when pressure is elevated or orphans exist, and opens popover with Top 3", async () => {
+    const client = makeMockClient(
+      makeHealth({ hostMemoryPressure: "warning", knownOrphanCount: 2 }),
+      makeSnapshot(),
+    );
+    render(
+      wrapWithInterfaceMode(
+        true,
+        <ResourceHealthCapsule client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    const capsule = await screen.findByTestId("resource-health-capsule");
+    expect(capsule).toBeInTheDocument();
+
+    fireEvent.click(capsule);
+    const popover = await screen.findByTestId("resource-health-popover");
+    expect(popover).toBeInTheDocument();
+    expect(screen.getByTestId("popover-one-click-relief")).toBeInTheDocument();
+    expect(screen.getByTestId("popover-view-all")).toBeInTheDocument();
+  });
+
+  it("stays visible as monospace GB pill in Expert Mode even when host is healthy", async () => {
+    const client = makeMockClient(
+      makeHealth({
+        hostMemoryPressure: "normal",
+        knownOrphanCount: 0,
+        hostRamUsedBytes: 11.4 * GIB,
+      }),
+    );
+    render(
+      wrapWithInterfaceMode(
+        false,
+        <ResourceHealthCapsule client={client} tenantId="tenant-1" />,
+      ),
+    );
+
+    const capsule = await screen.findByTestId("resource-health-capsule");
+    expect(capsule).toHaveTextContent("11.4 GB");
+  });
+
+  it("registers Cmd+K jump entry pointing to /settings/system?tab=resources", () => {
+    const places = buildCoreProductPlaces("tenant-1");
+    const entry = places.find((p) => p.id === "resources");
+    expect(entry?.path).toBe("/t/tenant-1/settings/system?tab=resources");
+  });
+});

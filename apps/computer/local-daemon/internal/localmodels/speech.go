@@ -193,6 +193,8 @@ type SpeechLibrary struct {
 	sidecarKeyFile    string
 	lastLoadedModel   string
 	activeLoad        *runningSpeechLoad
+	activeTranscribes int
+	unloading         bool
 	lastEffectiveDev  string
 	lastFallbackRsn   string
 	// transcribeFailing is true from a sidecar transcription failure until
@@ -314,37 +316,6 @@ func (s *SpeechLibrary) ResetKitCaches() {
 	s.probedToolVersion = ""
 	s.probedToolGen = 0
 	s.mu.Unlock()
-}
-
-// ActiveJobCount reports the number of active speech CLI download, load, or
-// adopted jobs. Active loopback transcription requests are intentionally
-// excluded.
-func (s *SpeechLibrary) ActiveJobCount() int {
-	if s == nil {
-		return 0
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	count := 0
-	for _, active := range s.jobs {
-		if active > 0 {
-			count += active
-		}
-	}
-	if s.activeLoad != nil && s.jobs[s.activeLoad.model] == 0 {
-		count++
-	}
-	if s.current != nil && s.current.Available {
-		for _, model := range s.current.Models {
-			if model.State != "downloading" && model.State != "loading" {
-				continue
-			}
-			if s.jobs[model.ID] == 0 {
-				count++
-			}
-		}
-	}
-	return count
 }
 
 // Close stops background supervision goroutines; detached jobs continue.
@@ -871,51 +842,70 @@ func (s *SpeechLibrary) Act(ctx context.Context, action SpeechAction, deadline t
 	if action.Name == SpeechActionLoad {
 		return s.loadSpeechModel(ctx, action, deadline)
 	}
-	if action.Name == SpeechActionUnload || action.Name == SpeechActionConfigure {
+	if action.Name == SpeechActionUnload {
+		s.startMu.Lock()
+		defer s.startMu.Unlock()
+		return s.unloadWhileHoldingStartMu(ctx, deadline)
+	}
+	if action.Name == SpeechActionConfigure {
 		s.startMu.Lock()
 		defer s.startMu.Unlock()
 		if s.requestExpired(ctx, deadline) {
 			return nil, false
 		}
-		if action.Name == SpeechActionUnload {
-			if !s.stopSupersededLoad(ctx, deadline) {
-				return nil, false
-			}
-			httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
-			ep, rt, outcome, ref := s.tryDirectUnload(httpCtx)
-			httpCancel()
-			switch outcome {
-			case sidecarHTTPContextDone:
-				return nil, false
-			case sidecarHTTPRefused:
-				return ref, true
-			case sidecarHTTPOK:
-				s.noteLiveSidecarRuntime(ep, &rt, true)
-				if _, st := s.applyLiveRuntimeAndPublishGuarded(ep, &rt, nil, true, nil); st == sidecarUpdateCommitted {
-					return nil, true
-				}
-				s.scheduleBoundedRefresh(ctx, deadline)
+		httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
+		ep, rt, outcome, ref := s.tryDirectConfigure(httpCtx, action)
+		httpCancel()
+		switch outcome {
+		case sidecarHTTPContextDone:
+			return nil, false
+		case sidecarHTTPRefused:
+			return ref, true
+		case sidecarHTTPOK:
+			s.noteLiveSidecarRuntime(ep, &rt, true)
+			if _, st := s.applyLiveRuntimeAndPublishGuarded(ep, &rt, &action, true, nil); st == sidecarUpdateCommitted {
 				return nil, true
 			}
-		} else if action.Name == SpeechActionConfigure {
-			httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
-			ep, rt, outcome, ref := s.tryDirectConfigure(httpCtx, action)
-			httpCancel()
-			switch outcome {
-			case sidecarHTTPContextDone:
-				return nil, false
-			case sidecarHTTPRefused:
-				return ref, true
-			case sidecarHTTPOK:
-				s.noteLiveSidecarRuntime(ep, &rt, true)
-				if _, st := s.applyLiveRuntimeAndPublishGuarded(ep, &rt, &action, true, nil); st == sidecarUpdateCommitted {
-					return nil, true
-				}
-				s.scheduleBoundedRefresh(ctx, deadline)
-				return nil, true
-			}
+			s.scheduleBoundedRefresh(ctx, deadline)
+			return nil, true
 		}
 	}
+	return s.runCLIAction(ctx, action, deadline)
+}
+
+func (s *SpeechLibrary) unloadWhileHoldingStartMu(ctx context.Context, deadline time.Time) (refusal *wire.LocalSpeechActionRefusal, answered bool) {
+	if s.currentTool() == nil {
+		return &wire.LocalSpeechActionRefusal{Code: CodeToolNotInstalled}, true
+	}
+	if detail, unsupported := s.cachedSpeechUnsupported(); unsupported {
+		return &wire.LocalSpeechActionRefusal{Code: CodeSpeechUnsupported, Detail: clip(detail, 4000)}, true
+	}
+	if s.requestExpired(ctx, deadline) {
+		return nil, false
+	}
+	if !s.stopSupersededLoad(ctx, deadline) {
+		return nil, false
+	}
+	httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
+	ep, rt, outcome, ref := s.tryDirectUnload(httpCtx)
+	httpCancel()
+	switch outcome {
+	case sidecarHTTPContextDone:
+		return nil, false
+	case sidecarHTTPRefused:
+		return ref, true
+	case sidecarHTTPOK:
+		s.noteLiveSidecarRuntime(ep, &rt, true)
+		if _, st := s.applyLiveRuntimeAndPublishGuarded(ep, &rt, nil, true, nil); st == sidecarUpdateCommitted {
+			return nil, true
+		}
+		s.scheduleBoundedRefresh(ctx, deadline)
+		return nil, true
+	}
+	return s.runCLIAction(ctx, SpeechAction{Name: SpeechActionUnload}, deadline)
+}
+
+func (s *SpeechLibrary) runCLIAction(ctx context.Context, action SpeechAction, deadline time.Time) (refusal *wire.LocalSpeechActionRefusal, answered bool) {
 	runCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	tool, toolGen := s.currentToolSnapshot()
@@ -946,6 +936,9 @@ func (s *SpeechLibrary) Act(ctx context.Context, action SpeechAction, deadline t
 		s.sidecarBaseURL = ""
 		s.sidecarKeyFile = ""
 		s.lastLoadedModel = ""
+		if s.current != nil && s.current.Runtime != nil {
+			s.current.Runtime.ActiveModel = ""
+		}
 		s.mu.Unlock()
 	}
 	s.scheduleBoundedRefresh(ctx, deadline)
@@ -1501,6 +1494,7 @@ func (s *SpeechLibrary) Transcribe(ctx context.Context, req SpeechTranscribeRequ
 			Message: "audio_wav_base64 is invalid",
 		}
 	}
+	defer s.trackActiveTranscribe()()
 	result, err := s.transcribeOnSidecar(ctx, audioBytes, req)
 	if err != nil {
 		if speechFailureChangesRuntime(err) && s.setTranscribeFailing(true) {

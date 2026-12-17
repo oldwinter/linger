@@ -580,6 +580,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.browserPairing.Store(slices.Contains(command.ServiceFeatures, serviceFeatureBrowserPairing))
 	d.runnerDraining.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRunnerDraining))
 	d.hostMemoryPressureFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressure))
+	d.hostMemoryPressurePolicyFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHostMemoryPressurePolicy))
 	localModels := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModels)
 	localModelsKit := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitUpdate)
 	d.localModelsKitCurrentEngines.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitCurrentEngines))
@@ -728,7 +729,7 @@ func (d *Daemon) updateRuntimeInventory(
 	}
 	nextState := antigravityIdentityStateFromJSON(diagnostics, nextAccountKeyHash)
 	nextState.cached = !freshAntigravityObservation
-	invalidateReason := d.reconcileAntigravityStateLocked(nextState, true)
+	reconcileAction := d.reconcileAntigravityStateLocked(nextState, true)
 	d.runtimes = append([]string(nil), runtimes...)
 	d.runtimeDiagnostics = append(json.RawMessage(nil), diagnostics...)
 	if observations != nil {
@@ -739,8 +740,8 @@ func (d *Daemon) updateRuntimeInventory(
 	payload := append(json.RawMessage(nil), d.runtimeDiagnostics...)
 	d.inventoryMu.Unlock()
 
-	if invalidateReason != "" {
-		d.InvalidateAntigravityResidents(invalidateReason)
+	if reconcileAction.reason != "" {
+		d.invalidateAntigravityForReconcile(reconcileAction)
 	}
 
 	d.connectionMu.Lock()
@@ -766,11 +767,48 @@ func (d *Daemon) updateRuntimeInventory(
 // clears single-account quota cooldowns and background model sessions when
 // credentials change.
 func (d *Daemon) InvalidateAntigravityResidents(reason string) {
+	d.invalidateAntigravityResidentsWithQuotaClear(reason, func(tracker *provider.QuotaCooldownTracker) {
+		tracker.ClearRuntime("antigravity")
+	})
+}
+
+// InvalidateAntigravityResidentsForCredentialSwitch stops parked Antigravity
+// residents and evicts retired cooldown entries while preserving cooldowns and
+// in-flight completions already belonging to currentCredFingerprint.
+func (d *Daemon) InvalidateAntigravityResidentsForCredentialSwitch(reason, previousCredFingerprint, currentCredFingerprint string) {
+	if previousCredFingerprint == "" || currentCredFingerprint == "" || previousCredFingerprint == currentCredFingerprint {
+		return
+	}
+	d.cancelProviderPrepares(func(entry *providerPrepare) bool {
+		return entry.runtimeType == "antigravity" && entry.credential == previousCredFingerprint
+	}, reason)
+	d.cancelSessionCompacts(func(entry *sessionCompact) bool {
+		return entry.runtimeType == "antigravity" && entry.credential == previousCredFingerprint
+	}, reason)
+	d.executor.QuotaCooldown.ClearRuntimeForCredentialSwitch("antigravity", previousCredFingerprint, currentCredFingerprint)
+	if closer, ok := d.modelInvoker.(interface{ CloseAntigravitySessionsForCredential(string) }); ok {
+		closer.CloseAntigravitySessionsForCredential(previousCredFingerprint)
+	}
+	if err := native.StopAntigravityResidentsForCredential(previousCredFingerprint); err != nil {
+		slog.Warn("runner.resident.stop_failed", "provider", "antigravity", "reason", reason, "error", err)
+	}
+}
+
+// InvalidateAntigravityResidentsForAccountSwitch stops parked Antigravity
+// residents and evicts cooldown entries not matching currentAccountKeyHash so
+// a newly switched account's cooldowns and in-flight completions survive.
+func (d *Daemon) InvalidateAntigravityResidentsForAccountSwitch(reason, currentAccountKeyHash string) {
+	d.invalidateAntigravityResidentsWithQuotaClear(reason, func(tracker *provider.QuotaCooldownTracker) {
+		tracker.ClearRuntimeExceptAccount("antigravity", currentAccountKeyHash)
+	})
+}
+
+func (d *Daemon) invalidateAntigravityResidentsWithQuotaClear(reason string, clearQuota func(*provider.QuotaCooldownTracker)) {
 	d.cancelProviderPrepares(providerPrepareForRuntime("antigravity"), reason)
 	d.cancelSessionCompacts(sessionCompactForRuntime("antigravity"), reason)
 	if reason == "credentials_changed" || reason == "account_switched" {
-		if d.executor.QuotaCooldown != nil {
-			d.executor.QuotaCooldown.ClearRuntime("antigravity")
+		if d.executor.QuotaCooldown != nil && clearQuota != nil {
+			clearQuota(d.executor.QuotaCooldown)
 		}
 		if closer, ok := d.modelInvoker.(interface{ CloseAntigravitySessions() }); ok {
 			closer.CloseAntigravitySessions()
@@ -782,10 +820,11 @@ func (d *Daemon) InvalidateAntigravityResidents(reason string) {
 }
 
 type runtimeDiagnosticSummary struct {
-	Type         string `json:"type"`
-	Status       string `json:"status"`
-	Version      string `json:"version"`
-	AccountEmail string `json:"account_email"`
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	Version            string `json:"version"`
+	AccountEmail       string `json:"account_email"`
+	ExecutableOverride string `json:"executable_override"`
 }
 
 func runtimeDiagnosticFor(raw json.RawMessage, runtimeType string) (runtimeDiagnosticSummary, bool) {
@@ -1316,6 +1355,10 @@ const serviceFeatureRunnerDraining = "runner_draining"
 // the Agent Service accepts optional host memory pressure fields on runner.heartbeat.
 const serviceFeatureHostMemoryPressure = "host_memory_pressure"
 
+// serviceFeatureHostMemoryPressurePolicy in runner.welcome's service_features
+// says the Agent Service accepts host_memory_pressure_policy on runner.heartbeat.
+const serviceFeatureHostMemoryPressurePolicy = "host_memory_pressure_policy"
+
 func (d *Daemon) applyHostMemoryPressure(effectivePressure string) {
 	d.lastHostMemoryPressure.Store(effectivePressure)
 	if effectivePressure == "" || effectivePressure == "normal" {
@@ -1335,27 +1378,8 @@ func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, int
 		return
 	}
 	send := func(now time.Time) {
-		type heartbeatPayload struct {
-			ActiveOperationIDs    []string `json:"active_operation_ids"`
-			Draining              *bool    `json:"draining,omitempty"`
-			HostMemoryPressure    string   `json:"host_memory_pressure,omitempty"`
-			HostSwapUsedBytes     *uint64  `json:"host_swap_used_bytes,omitempty"`
-			HostRAMTotalBytes     *uint64  `json:"host_ram_total_bytes,omitempty"`
-			HostRAMAvailableBytes *uint64  `json:"host_ram_available_bytes,omitempty"`
-		}
-		payload := heartbeatPayload{ActiveOperationIDs: d.activeOperationIDs()}
-		if d.runnerDraining.Load() {
-			draining := d.IsDraining()
-			payload.Draining = &draining
-		}
-		pressure, swapUsed, ramTotal, ramAvail, effectivePressure := d.sampleHostMemorySnapshot()
+		payload, effectivePressure := d.buildHeartbeatPayload()
 		d.applyHostMemoryPressure(effectivePressure)
-		if d.hostMemoryPressureFeature.Load() {
-			payload.HostMemoryPressure = pressure
-			payload.HostSwapUsedBytes = swapUsed
-			payload.HostRAMTotalBytes = ramTotal
-			payload.HostRAMAvailableBytes = ramAvail
-		}
 		_ = stream.Send(ctx, protocol.Event{
 			Type: protocol.EventRunnerHeartbeat, ProtocolVersion: d.protocolVersion,
 			RunnerID: d.computerID, SentAt: now.UTC(), Payload: mustJSON(payload),

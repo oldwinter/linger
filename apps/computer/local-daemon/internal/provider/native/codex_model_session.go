@@ -664,7 +664,7 @@ func startCodexModelServer(ctx context.Context, runtime CodexModelRuntime) (*cod
 	}
 	server := newCodexModelServer(newCodexTransport(stdin), cancel, stderr)
 	server.cmd = cmd
-	go server.serve(cmd.Wait, stdoutR)
+	go server.serve(func() error { return process.Wait(cmd) }, stdoutR)
 	if err := server.initialize(ctx); err != nil {
 		server.stop()
 		return nil, err

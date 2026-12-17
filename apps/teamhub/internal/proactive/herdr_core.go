@@ -115,6 +115,11 @@ func (c *HerdrCoreRuleCondition) Normalize() (*HerdrCoreRuleCondition, error) {
 	if c == nil {
 		return nil, nil
 	}
+	if !utf8.ValidString(c.Machine) || strings.ContainsRune(c.Machine, 0) ||
+		!utf8.ValidString(c.Cwd) || strings.ContainsRune(c.Cwd, 0) ||
+		!utf8.ValidString(c.App) || strings.ContainsRune(c.App, 0) {
+		return nil, ErrInvalidRule
+	}
 	const maxHerdrCoreWildcards = 16
 	machine := collapseWildcards(strings.TrimSpace(c.Machine))
 	cwd := collapseWildcards(strings.TrimSpace(c.Cwd))
@@ -132,6 +137,10 @@ func (c *HerdrCoreRuleCondition) Normalize() (*HerdrCoreRuleCondition, error) {
 	if len(c.Labels) > 0 {
 		labels = make(map[string]string, len(c.Labels))
 		for rawKey, rawValue := range c.Labels {
+			if !utf8.ValidString(rawKey) || strings.ContainsRune(rawKey, 0) ||
+				!utf8.ValidString(rawValue) || strings.ContainsRune(rawValue, 0) {
+				return nil, ErrInvalidRule
+			}
 			key := strings.TrimSpace(rawKey)
 			value := collapseWildcards(strings.TrimSpace(rawValue))
 			if key == "" || utf8.RuneCountInString(key) > 128 || value == "" || utf8.RuneCountInString(value) > 256 ||

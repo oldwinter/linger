@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { filterWikiGraph, isWikiPageHidden } from "./wiki-display-state";
+import {
+  filterWikiGraph,
+  isWikiPageHidden,
+  wikiCollection,
+  wikiPagePath,
+} from "./wiki-display-state";
+import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 import {
   nodeMoments,
   type WikiGraphData,
@@ -103,5 +109,24 @@ describe("Wiki display decisions", () => {
     );
     expect(empty.nodes).toEqual([]);
     expect(empty.edges).toEqual([]);
+  });
+
+  it("ignores null entries in document.from and null titles in wikiPagePath (#1732)", () => {
+    const doc = {
+      from: [
+        null,
+        { binding_kind: "wiki_page", page_key: "projects/alpha.md" },
+      ],
+      title: null,
+    } as unknown as TeamHubDocument;
+    expect(wikiPagePath(doc)).toBe("projects/alpha.md");
+    expect(wikiCollection(doc)).toBe("projects");
+
+    const fallback = {
+      from: [null],
+      title: null,
+    } as unknown as TeamHubDocument;
+    expect(wikiPagePath(fallback)).toBe("");
+    expect(wikiCollection(fallback)).toBeNull();
   });
 });

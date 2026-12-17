@@ -106,7 +106,8 @@ export type ServiceFeature =
   | "model_invoke_failure_code"
   | "local_health_tuning"
   | "host_memory_pressure"
-  | "runtime_identity_diagnostics";
+  | "runtime_identity_diagnostics"
+  | "host_memory_pressure_policy";
 export type JsonValue =
   | null
   | boolean
@@ -2652,6 +2653,48 @@ export interface RunnerHeartbeat {
    * Available or reclaimable host RAM in bytes at heartbeat time. Sent only when runner.welcome service_features names host_memory_pressure.
    */
   host_ram_available_bytes?: number;
+  host_memory_pressure_policy?: HostMemoryPressurePolicy;
+}
+/**
+ * Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.
+ */
+export interface HostMemoryPressurePolicy {
+  /**
+   * Whether host memory and swap pressure staggering is enabled for this Computer.
+   */
+  stagger_enabled: boolean;
+  /**
+   * Swap usage threshold in bytes to enter warning pressure.
+   */
+  swap_warning_bytes?: number;
+  /**
+   * Swap usage threshold in bytes below which warning pressure can relax to normal.
+   */
+  swap_warning_exit_bytes?: number;
+  /**
+   * Swap usage threshold in bytes to enter critical pressure.
+   */
+  swap_critical_bytes?: number;
+  /**
+   * Swap usage threshold in bytes below which critical pressure can relax to warning.
+   */
+  swap_critical_exit_bytes?: number;
+  /**
+   * Available host RAM percentage below which warning pressure enters.
+   */
+  ram_warning_avail_pct?: number;
+  /**
+   * Available host RAM percentage at or above which warning pressure can relax to normal.
+   */
+  ram_warning_exit_avail_pct?: number;
+  /**
+   * Available host RAM percentage below which critical pressure enters.
+   */
+  ram_critical_avail_pct?: number;
+  /**
+   * Available host RAM percentage at or above which critical pressure can relax to warning.
+   */
+  ram_critical_exit_avail_pct?: number;
 }
 export interface RunnerRuntimeDiagnostics {
   type: "runner.runtime_diagnostics";

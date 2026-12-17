@@ -26,8 +26,10 @@ import {
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
   FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
   FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
+  findRuntimeModel,
   isComputerVersionAtLeast,
   LocalComputerCapabilityError,
+  LocalComputerModelError,
   LocalComputerNotFoundError,
   LocalComputerOfflineError,
   type LocalAgentRunnerManagement,
@@ -61,6 +63,7 @@ import {
 } from "./local-computer-management.js";
 import { RunnerCliCredentials } from "./runner-cli-credentials.js";
 import {
+  isServingConnection,
   RunnerConnections,
   type OutdatedComputerHello,
   type OutdatedComputerWelcome,
@@ -125,6 +128,7 @@ import {
 } from "./runner-local-tts.js";
 import { RunnerOperationPreparation } from "./runner-operation-preparation.js";
 import type {
+  AntigravityModelRecoveryBudget,
   RunnerCapacityPermit,
   RunnerCapacityTarget,
 } from "./runner-operation.js";
@@ -154,7 +158,10 @@ import {
 } from "./runner-model-invocation.js";
 import { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import { RunnerLookAround } from "./runner-look-around.js";
-import { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
+import {
+  LocalAntigravityVaultError,
+  RunnerAntigravityVault,
+} from "./runner-antigravity-vault.js";
 import { RunnerGoogleDirect } from "./runner-google-direct.js";
 import { RunnerRoutinePrecheck } from "./runner-routine-precheck.js";
 import { RunnerLookAroundProbe } from "./runner-look-around-probe.js";
@@ -202,6 +209,7 @@ export {
   RunnerWorkspaceGrantUnavailableError,
 } from "./runner-operation-preparation.js";
 export type {
+  AntigravityModelRecoveryBudget,
   RunnerOperation,
   RunnerOperationDispatcher,
   RunnerOperationInput,
@@ -537,7 +545,238 @@ export class RunnerGateway
   async startOperation(
     target: RunnerOperationTarget,
   ): Promise<RunnerOperation> {
-    return this.#operations.startOperation(target);
+    try {
+      return await this.#operations.startOperation(target);
+    } catch (error) {
+      if (
+        !(error instanceof LocalComputerModelError) ||
+        target.request.runtime.type !== "antigravity" ||
+        target.request.runtime.model === undefined
+      ) {
+        throw error;
+      }
+      const recoveryEpoch = this.#connections.getConnection(
+        target.runnerId,
+      )?.connectionEpoch;
+      if (recoveryEpoch === undefined) throw error;
+      const recovered = await this.recoverAntigravityModelCatalog({
+        tenantId: target.tenantId,
+        ownerActorId: target.ownerActorId,
+        computerId: target.runnerId,
+        modelId: target.request.runtime.model,
+        agentId: target.agentId,
+        signal: target.signal,
+        preemptSignal: target.preemptSignal,
+        ...(target.antigravityModelRecoveryBudget
+          ? { budget: target.antigravityModelRecoveryBudget }
+          : {}),
+      });
+      if (
+        !recovered ||
+        !this.#connections.isCurrentConnection(target.runnerId, recoveryEpoch)
+      ) {
+        throw error;
+      }
+      // The failed attempt released any caller-supplied capacityPermit in its
+      // finally block; omit capacityPermit so the retry reserves fresh capacity.
+      return await this.#operations.startOperation(
+        {
+          ...target,
+          capacityPermit: undefined,
+        },
+        recoveryEpoch,
+      );
+    }
+  }
+
+  /**
+   * Performs one bounded recovery wait for a stale Antigravity model catalog
+   * (e.g. degraded `models=1` right after a local Orca account switch), nudging
+   * the Daemon via `antigravity_vault` `list` and waiting for the refreshed
+   * diagnostics plus any same-generation placement refresh to become ready on
+   * the same connection epoch. Callers may pass a shared `budget` so cold-start
+   * preflight, next-turn async preflight, and `startOperation` share one
+   * recovery attempt per turn.
+   */
+  async recoverAntigravityModelCatalog(options: {
+    readonly tenantId: string;
+    readonly ownerActorId?: string;
+    readonly computerId: string;
+    readonly modelId: string;
+    readonly agentId?: string;
+    readonly signal?: AbortSignal;
+    readonly preemptSignal?: AbortSignal;
+    readonly budget?: AntigravityModelRecoveryBudget;
+  }): Promise<boolean> {
+    if (options.budget?.consumed) {
+      return false;
+    }
+    if (
+      !options.ownerActorId ||
+      this.#context.antigravityModelRecoveryWaitMs <= 0
+    ) {
+      return false;
+    }
+    const waitSignal = options.preemptSignal
+      ? options.signal
+        ? AbortSignal.any([options.signal, options.preemptSignal])
+        : options.preemptSignal
+      : options.signal;
+    if (waitSignal?.aborted) {
+      return false;
+    }
+    const connection = this.#connections.getConnection(options.computerId);
+    if (
+      !isServingConnection(connection) ||
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
+      )
+    ) {
+      return false;
+    }
+    const beforeDiagnostic = connection.hello.runtime_diagnostics.find(
+      ({ type }) => type === "antigravity",
+    );
+    if (beforeDiagnostic?.status !== "ready") {
+      return false;
+    }
+    const connectionEpoch = connection.connectionEpoch;
+    const beforeRevision = connection.runtimeDiagnosticsRevision;
+    const beforeEmail =
+      beforeDiagnostic.account_email?.trim().toLowerCase() ?? "";
+    const placementState = (): "none" | "pending" | "ready" | "failed" =>
+      options.agentId
+        ? this.#lifecycle.placementObservationState(
+            options.computerId,
+            options.tenantId,
+            options.agentId,
+          )
+        : "none";
+    const modelOffered = (): boolean =>
+      findRuntimeModel(
+        this.#preparation.runtimeModelsForComputer(options.computerId),
+        "antigravity",
+        options.modelId,
+      ) !== undefined;
+    const readyToProceed = (): boolean => {
+      const current = this.#connections.getConnection(options.computerId);
+      return (
+        current?.connectionEpoch === connectionEpoch &&
+        (current.pendingDiagnosticsRefreshes ?? 0) === 0 &&
+        modelOffered() &&
+        placementState() !== "pending" &&
+        placementState() !== "failed"
+      );
+    };
+    const connectionStillValid = (): boolean => {
+      const current = this.#connections.getConnection(options.computerId);
+      return (
+        current?.connectionEpoch === connectionEpoch &&
+        isServingConnection(current) &&
+        placementState() !== "failed"
+      );
+    };
+    if (readyToProceed()) {
+      return true;
+    }
+    if (options.budget) {
+      options.budget.consumed = true;
+    }
+
+    const recoveryAbort = new AbortController();
+    const combinedSignal = waitSignal
+      ? AbortSignal.any([waitSignal, recoveryAbort.signal])
+      : recoveryAbort.signal;
+
+    // Subscribe to runtime_diagnostics and same-epoch placement readiness
+    // before nudging the Daemon so an in-flight probe cannot settle in between.
+    const diagnosticsWait = this.#context.runtimeDiagnosticsWaiters
+      .waitForUpdate(
+        options.computerId,
+        connectionEpoch,
+        connectionStillValid,
+        readyToProceed,
+        this.#context.antigravityModelRecoveryWaitMs,
+        combinedSignal,
+      )
+      .catch(() => false);
+
+    // Nudge the Daemon to check host credentials immediately and refresh
+    // Antigravity if the account switched; short-circuit early when the Daemon
+    // confirms the exact same known account and diagnostics revision.
+    const vaultCheck = this.executeAntigravityVault({
+      tenantId: options.tenantId,
+      ownerActorId: options.ownerActorId,
+      computerId: options.computerId,
+      action: "list",
+      signal: combinedSignal,
+    }).then(
+      (result) => {
+        // An Orca fallback can only describe the native seed, which may still
+        // belong to the previous account. This also covers older Daemons.
+        const currentAccount = result.snapshot.current_account;
+        if (
+          !currentAccount.present ||
+          (result.snapshot.orca_installed &&
+            result.snapshot.source === "native_single")
+        )
+          return;
+        const snapshotEmail = currentAccount.email?.trim().toLowerCase() ?? "";
+        const snapshotSubject = currentAccount.subject?.trim() ?? "";
+        const snapshotAccountId = currentAccount.account_id?.trim() ?? "";
+        const activeAccount =
+          result.snapshot.accounts.find((account) => account.is_active) ??
+          result.snapshot.accounts.find((account) => account.is_selected);
+        const activeEmail = activeAccount?.email?.trim().toLowerCase() ?? "";
+        const activeSubject = activeAccount?.subject?.trim() ?? "";
+        const activeId = activeAccount?.id?.trim() ?? "";
+        const snapshotConflictsWithActive =
+          activeAccount !== undefined &&
+          ((snapshotAccountId !== "" &&
+            activeId !== "" &&
+            snapshotAccountId !== activeId) ||
+            (snapshotSubject !== "" &&
+              activeSubject !== "" &&
+              snapshotSubject !== activeSubject) ||
+            (activeEmail !== "" && activeEmail !== snapshotEmail) ||
+            (activeEmail === "" &&
+              (snapshotSubject === "" || activeSubject === "")));
+        const currentConnection = this.#connections.getConnection(
+          options.computerId,
+        );
+        if (
+          beforeEmail !== "" &&
+          snapshotEmail !== "" &&
+          !snapshotConflictsWithActive &&
+          snapshotEmail === beforeEmail &&
+          currentConnection?.connectionEpoch === connectionEpoch &&
+          currentConnection.runtimeDiagnosticsRevision === beforeRevision &&
+          !modelOffered()
+        ) {
+          recoveryAbort.abort();
+        }
+      },
+      (vaultError) => {
+        if (
+          vaultError instanceof LocalAntigravityVaultError &&
+          !vaultError.retryable
+        ) {
+          recoveryAbort.abort();
+        }
+      },
+    );
+
+    try {
+      const recovered = await diagnosticsWait;
+      if (waitSignal?.aborted) {
+        throw waitSignal.reason;
+      }
+      return recovered && connectionStillValid() && readyToProceed();
+    } finally {
+      recoveryAbort.abort();
+      await vaultCheck.catch(() => undefined);
+    }
   }
 
   async authorizeLocalMcpRelay(options: {

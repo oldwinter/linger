@@ -400,47 +400,36 @@ export function RoomNavigation({
   const railExpanded = expanded || mobilePrimaryOnly;
   const coreModules = useCoreModules();
   const wikiEnabled = coreModules.isEnabled("personal-knowledge");
+  const dashboardEnabled = coreModules.isEnabled("work-dashboard");
+  const matchesSection = (slug: string) =>
+    effectivePathname === `${tenantPrefix}/${slug}` ||
+    effectivePathname.startsWith(`${tenantPrefix}/${slug}/`);
   const wikiRoute =
     (effectivePathname.startsWith(`${tenantPrefix}/library`) &&
       workspaceSection(effectivePathname) === "wiki") ||
     effectivePathname.startsWith(`${tenantPrefix}/wiki-preview`) ||
     (Boolean(documentId) &&
       Array.isArray(document.data?.from) &&
-      document.data.from.some((source) => source.binding_kind === "wiki_page"));
+      document.data.from.some((src) => src?.binding_kind === "wiki_page"));
   const wikiVisible = wikiRoute && wikiEnabled;
+  const onDashboardRoute = matchesSection("dashboard");
   const dashboardVisible =
-    effectivePathname === `${tenantPrefix}/dashboard` ||
-    effectivePathname.startsWith(`${tenantPrefix}/dashboard/`) ||
-    effectivePathname.startsWith(`${tenantPrefix}/work-items`);
+    dashboardEnabled &&
+    (onDashboardRoute ||
+      effectivePathname.startsWith(`${tenantPrefix}/work-items`));
   const routinesVisible =
-    effectivePathname === `${tenantPrefix}/automations` ||
-    effectivePathname.startsWith(`${tenantPrefix}/automations/`) ||
-    effectivePathname === `${tenantPrefix}/routines` ||
-    effectivePathname.startsWith(`${tenantPrefix}/routines/`);
-  const briefingVisible =
-    effectivePathname === `${tenantPrefix}/briefing` ||
-    effectivePathname.startsWith(`${tenantPrefix}/briefing/`);
-  const studioVisible =
-    effectivePathname === `${tenantPrefix}/studio` ||
-    effectivePathname.startsWith(`${tenantPrefix}/studio/`);
-  const momentsVisible =
-    effectivePathname === `${tenantPrefix}/moments` ||
-    effectivePathname.startsWith(`${tenantPrefix}/moments/`);
-  const ideasVisible =
-    effectivePathname === `${tenantPrefix}/ideas` ||
-    effectivePathname.startsWith(`${tenantPrefix}/ideas/`);
-  const goalsVisible =
-    effectivePathname === `${tenantPrefix}/goals` ||
-    effectivePathname.startsWith(`${tenantPrefix}/goals/`);
+    matchesSection("automations") || matchesSection("routines");
+  const briefingVisible = matchesSection("briefing");
+  const studioVisible = matchesSection("studio");
+  const momentsVisible = matchesSection("moments");
+  const ideasVisible = matchesSection("ideas");
+  const goalsVisible = matchesSection("goals");
   const pulseVisible = momentsVisible || ideasVisible || goalsVisible;
   const connectorsVisible = effectivePathname === `${tenantPrefix}/apps`;
-  const settingsVisible =
-    effectivePathname === `${tenantPrefix}/settings` ||
-    effectivePathname.startsWith(`${tenantPrefix}/settings/`);
+  const settingsVisible = matchesSection("settings");
   const workspaceVisible =
     !wikiRoute &&
-    (effectivePathname === `${tenantPrefix}/library` ||
-      effectivePathname.startsWith(`${tenantPrefix}/library/`) ||
+    (matchesSection("library") ||
       effectivePathname.startsWith(`${tenantPrefix}/documents/`));
 
   const activeRouteItemId: PrimaryNavItemId | null = roomNavigationVisible
@@ -463,9 +452,6 @@ export function RoomNavigation({
                     ? "connectors"
                     : null;
 
-  const onDashboardRoute =
-    effectivePathname === `${tenantPrefix}/dashboard` ||
-    effectivePathname.startsWith(`${tenantPrefix}/dashboard/`);
   const activeSidebarModule =
     activeRouteItemId === "messages" ||
     activeRouteItemId === "library" ||
@@ -549,6 +535,7 @@ export function RoomNavigation({
       resolveContextualRailTools({
         activeRoomId: effectiveRoomId,
         activeRouteItemId,
+        dashboardEnabled,
         documentId,
         pathname: effectivePathname,
         search: location.search,
@@ -556,6 +543,7 @@ export function RoomNavigation({
       }),
     [
       activeRouteItemId,
+      dashboardEnabled,
       documentId,
       effectivePathname,
       effectiveRoomId,

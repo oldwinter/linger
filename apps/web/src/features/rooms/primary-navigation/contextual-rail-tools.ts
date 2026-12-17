@@ -45,6 +45,7 @@ function buildDashboardViewTogglePath(
 export function resolveContextualRailTools({
   activeRoomId,
   activeRouteItemId,
+  dashboardEnabled = true,
   documentId,
   pathname,
   search,
@@ -52,6 +53,7 @@ export function resolveContextualRailTools({
 }: {
   readonly activeRoomId?: string;
   readonly activeRouteItemId: PrimaryNavItemId | null;
+  readonly dashboardEnabled?: boolean;
   readonly documentId?: string;
   readonly pathname: string;
   readonly search: string;
@@ -66,10 +68,12 @@ export function resolveContextualRailTools({
       const boardParams = new URLSearchParams({ view: "board" });
       return {
         reveal: activeRoomId ? { scope: "messages" } : null,
-        viewSwitch: {
-          id: "task-board",
-          to: `${dashboardPath(tenantId)}?${boardParams.toString()}`,
-        },
+        viewSwitch: dashboardEnabled
+          ? {
+              id: "task-board",
+              to: `${dashboardPath(tenantId)}?${boardParams.toString()}`,
+            }
+          : null,
       };
     }
 
@@ -105,6 +109,12 @@ export function resolveContextualRailTools({
     }
 
     case "dashboard": {
+      if (!dashboardEnabled) {
+        return {
+          reveal: null,
+          viewSwitch: null,
+        };
+      }
       const dashboardRoot = dashboardPath(tenantId);
       const onDashboardRoute =
         pathname === dashboardRoot || pathname.startsWith(`${dashboardRoot}/`);

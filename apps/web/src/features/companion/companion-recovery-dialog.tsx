@@ -100,6 +100,10 @@ export function CompanionRecoveryDialog({
     [unlockInput],
   );
 
+  const generateInFlightRef = useRef(false);
+  const unlockInFlightRef = useRef(false);
+  const saveKitInFlightRef = useRef(false);
+
   const generateMutation = useMutation({
     mutationFn: () =>
       initializeCompanionRecoveryPhrase(client, tenantId, {
@@ -110,6 +114,9 @@ export function CompanionRecoveryDialog({
       setWordsVisible(true);
       setSaveMessage(null);
       void invalidateCompanionQueries(queryClient, tenantId);
+    },
+    onSettled: () => {
+      generateInFlightRef.current = false;
     },
   });
 
@@ -131,6 +138,9 @@ export function CompanionRecoveryDialog({
     onSuccess: () => {
       setUnlockSuccess(true);
       void invalidateCompanionQueries(queryClient, tenantId);
+    },
+    onSettled: () => {
+      unlockInFlightRef.current = false;
     },
   });
 
@@ -167,7 +177,37 @@ export function CompanionRecoveryDialog({
         });
       }
     },
+    onSettled: () => {
+      saveKitInFlightRef.current = false;
+    },
   });
+
+  function handleGenerate() {
+    if (generateInFlightRef.current || generateMutation.isPending) return;
+    generateInFlightRef.current = true;
+    generateMutation.mutate();
+  }
+
+  function handleUnlock() {
+    if (
+      unlockInFlightRef.current ||
+      unlockMutation.isPending ||
+      unlockWordCount !== 24
+    ) {
+      return;
+    }
+    unlockInFlightRef.current = true;
+    unlockMutation.mutate({
+      mnemonic: unlockInput,
+      vaultId: unlockVaultId,
+    });
+  }
+
+  function handleSaveKit() {
+    if (saveKitInFlightRef.current || saveKitMutation.isPending) return;
+    saveKitInFlightRef.current = true;
+    saveKitMutation.mutate();
+  }
 
   const handleCopyPhrase = async () => {
     if (!generated?.mnemonic) return;
@@ -215,7 +255,7 @@ export function CompanionRecoveryDialog({
           {mode === "generate" && !generated ? (
             <Button
               loading={generateMutation.isPending}
-              onClick={() => generateMutation.mutate()}
+              onClick={handleGenerate}
               tone="primary"
             >
               <Icon icon={Key01Icon} size={14} />
@@ -229,12 +269,7 @@ export function CompanionRecoveryDialog({
             <Button
               disabled={unlockWordCount !== 24}
               loading={unlockMutation.isPending}
-              onClick={() =>
-                unlockMutation.mutate({
-                  mnemonic: unlockInput,
-                  vaultId: unlockVaultId,
-                })
-              }
+              onClick={handleUnlock}
               tone="primary"
             >
               <Icon icon={Shield01Icon} size={14} />
@@ -353,7 +388,7 @@ export function CompanionRecoveryDialog({
                   <Button
                     data-voice-risk="never"
                     loading={saveKitMutation.isPending}
-                    onClick={() => saveKitMutation.mutate()}
+                    onClick={handleSaveKit}
                     size="compact"
                     tone="primary"
                   >

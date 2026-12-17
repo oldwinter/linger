@@ -23,22 +23,58 @@ SELECT EXISTS (
       AND item.tenant_id = $3::text
       AND (
         item.created_by_actor_id = caller.id
-        OR item.assignee_actor_id = caller.id
-        OR NOT EXISTS (
+        OR EXISTS (
           SELECT 1
-          FROM work_item_room_links any_link
-          WHERE any_link.work_item_id = item.id
-            AND any_link.tenant_id = item.tenant_id
+          FROM work_item_assignments assignment
+          WHERE assignment.work_item_id = item.id
+            AND assignment.tenant_id = item.tenant_id
+            AND assignment.actor_id = caller.id
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM agent_registrations registration
+          WHERE registration.tenant_id = item.tenant_id
+            AND registration.created_by_actor_id = caller.id
+            AND (
+              registration.actor_id = item.created_by_actor_id
+              OR EXISTS (
+                SELECT 1
+                FROM work_item_assignments sponsored_assignment
+                WHERE sponsored_assignment.work_item_id = item.id
+                  AND sponsored_assignment.tenant_id = item.tenant_id
+                  AND sponsored_assignment.actor_id = registration.actor_id
+              )
+            )
+        )
+        OR (
+          item.kind <> 'task'
+          AND NOT EXISTS (
+            SELECT 1
+            FROM work_item_room_links any_link
+            WHERE any_link.work_item_id = item.id
+              AND any_link.tenant_id = item.tenant_id
+          )
         )
         OR EXISTS (
           SELECT 1
           FROM work_item_room_links link
+          JOIN rooms room
+            ON room.id = link.room_id
+           AND room.tenant_id = link.tenant_id
+           AND room.deleted_at IS NULL
+           AND room.deletion_started_at IS NULL
+          JOIN rooms access_room
+            ON access_room.id = COALESCE(room.parent_room_id, room.id)
+           AND access_room.tenant_id = link.tenant_id
+           AND access_room.deleted_at IS NULL
+           AND access_room.deletion_started_at IS NULL
           JOIN active_room_members member
-            ON member.room_id = link.room_id
+            ON member.room_id = access_room.id
            AND member.tenant_id = link.tenant_id
            AND member.actor_id = caller.id
           WHERE link.work_item_id = item.id
             AND link.tenant_id = item.tenant_id
+            AND room_actor_participating(room.id, caller.id)
         )
       )
 )::boolean

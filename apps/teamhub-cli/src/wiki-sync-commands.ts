@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { components } from "@linger/wire-contracts/teamhub-agent-api/types";
 import type { CommandDefinition } from "./command-definition.js";
@@ -23,6 +22,7 @@ import {
   classifyVaultSyncPage,
   discoverLocalMarkdownFiles,
   readVaultManifest,
+  readVaultMarkdownFile,
   renderVaultMarkdown,
   resolveSafeVaultPath,
   scanTextForPotentialSecrets,
@@ -382,8 +382,7 @@ const wikiSyncCommand: CommandDefinition = {
       if (collectionFilter && !key.startsWith(`${collectionFilter}/`)) {
         continue;
       }
-      const absPath = resolveSafeVaultPath(vaultDir, key);
-      const raw = await readFile(absPath, "utf8");
+      const raw = await readVaultMarkdownFile(vaultDir, key);
       localByKey.set(key, canonicalizeLocalVaultBody(raw, key, true));
     }
 

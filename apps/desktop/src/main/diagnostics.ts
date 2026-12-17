@@ -30,7 +30,7 @@ import {
 } from "./diagnostics-upload.js";
 import { isPathWithinRoot } from "./local-models-storage.js";
 import { LOCAL_INSTANCE, type Module, type ModuleContext } from "./modules.js";
-import { savedSecretValues } from "./provider-keys.js";
+import { savedSecretValues, savedSecretValuesAsync } from "./provider-keys.js";
 import type { StatusModule } from "./status.js";
 import {
   ROLLBACK_HISTORY_FILENAME,
@@ -677,6 +677,113 @@ export const readRecentRedactedLogs = async (
   const combined = sections.join("\n\n");
   return combined.length > maxBytes ? combined.slice(-maxBytes) : combined;
 };
+
+const NON_HOME_SENSITIVE_PATH_RE =
+  /(?:\\\\[^\\\s"'`]+\\[^\s"'`]+|[A-Za-z]:[\\/][^\s"'`]+|(?<![A-Za-z0-9._:])\/(?:Users|home)\/[^/\s"'`]+(?:\/[^\s"'`]*)?|(?<![A-Za-z0-9._:])\/(?:data|workspace|workspaces|Volumes|opt|srv|mnt|etc|var|private|root)\/[^\s"'`]+)/gi;
+
+const URL_CREDENTIALS_RE =
+  /([a-z][a-z0-9+.-]*:\/\/)([^\s/@:"'`]+(?::[^\s/@"'`]*)?@)/gi;
+
+export interface DiagnosticPayloadRedactionOptions {
+  readonly homes?: readonly string[];
+  readonly userHome?: string;
+  readonly extraSecrets?: readonly string[];
+}
+
+async function buildDiagnosticTextRedactor(
+  options: DiagnosticPayloadRedactionOptions,
+): Promise<(input: string) => string> {
+  const homes = [
+    ...new Set(
+      (options.homes ?? []).filter(Boolean).map((h) => path.resolve(h)),
+    ),
+  ];
+  const [providerSecrets, localModelSecrets] = await Promise.all([
+    Promise.all(
+      homes.map((home) => savedSecretValuesAsync(home, LOCAL_INSTANCE)),
+    ),
+    Promise.all(homes.map((home) => localmodelsSecretValues(home))),
+  ]);
+  const keys = [
+    ...new Set([
+      ...providerSecrets.flat(),
+      ...localModelSecrets.flat(),
+      ...(options.extraSecrets ?? []),
+    ]),
+  ]
+    .filter((value) => value.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  const withoutHome = homeRedactor(options.userHome ?? os.homedir());
+
+  return (text: string): string => {
+    let sanitized = text;
+    for (const key of keys) {
+      sanitized = sanitized.replaceAll(key, "[REDACTED]");
+    }
+    sanitized = withoutHome(redactServiceLogText(redactDiagnostics(sanitized)));
+    sanitized = sanitized.replace(URL_CREDENTIALS_RE, "$1[REDACTED]@");
+    sanitized = sanitized.replace(
+      NON_HOME_SENSITIVE_PATH_RE,
+      "[REDACTED_PATH]",
+    );
+    return sanitized;
+  };
+}
+
+function redactDiagnosticValueSync(
+  value: unknown,
+  redactText: (input: string) => string,
+  seen: WeakSet<object>,
+): unknown {
+  if (typeof value === "string") {
+    return redactText(value);
+  }
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return "[CIRCULAR]";
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      redactDiagnosticValueSync(item, redactText, seen),
+    );
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[redactText(k)] = redactDiagnosticValueSync(v, redactText, seen);
+  }
+  return out;
+}
+
+/**
+ * Recursively redacts a structured diagnostic payload BEFORE JSON serialization
+ * so raw secrets containing quotes, backslashes, newlines, or Unicode characters,
+ * Windows backslash/UNC paths, and non-home absolute paths are matched against
+ * their unescaped plaintext values and never slip past JSON escaping.
+ */
+export async function redactDiagnosticValue(
+  value: unknown,
+  options: DiagnosticPayloadRedactionOptions,
+): Promise<unknown> {
+  const redactText = await buildDiagnosticTextRedactor(options);
+  return redactDiagnosticValueSync(value, redactText, new WeakSet<object>());
+}
+
+/**
+ * Redacts standalone diagnostic payloads (such as Resource Manager exports)
+ * using the exact same full secret pipeline as `collectDiagnostics`: saved
+ * provider keys, localmodels secret files, service log redaction, diagnostic
+ * patterns, home directory masking, URL credentials, and non-home sensitive paths.
+ */
+export async function redactDiagnosticPayloadText(
+  text: string,
+  options: DiagnosticPayloadRedactionOptions,
+): Promise<string> {
+  const redactText = await buildDiagnosticTextRedactor(options);
+  return redactText(text);
+}
 
 // Writes linger-diagnostics-<time>.zip with every text redacted and
 // returns its path, entries and size.

@@ -1,8 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
+import { invalidateLocalComputersQuery } from "@/features/local-computer/local-computer-queries";
 import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -109,6 +110,7 @@ export function AntigravityAccountsCard({
   tenantId: string;
 }) {
   const t = useT();
+  const queryClient = useQueryClient();
   const { client } = useTeamHubRuntime();
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -211,7 +213,10 @@ export function AntigravityAccountsCard({
 
         <Button
           disabled={offline || query.isFetching}
-          onClick={() => void query.refetch()}
+          onClick={() => {
+            void query.refetch();
+            void invalidateLocalComputersQuery(queryClient, tenantId);
+          }}
           size="compact"
           tone="secondary"
         >

@@ -39,6 +39,36 @@ func TestInjectAndRecognizeLineageEnv(t *testing.T) {
 	if IsLineageEnvKey("PATH") || IsLineageEnvKey("LINGERX_CHILD_RESOURCE_GUARD") {
 		t.Fatal("unexpected IsLineageEnvKey match for non-lineage key")
 	}
+	for _, spoof := range []string{" LINGERX_OP_ID", "LINGERX_OP_ID ", "\tLINGERX_DAEMON_PID", " LINGERX_MANAGED "} {
+		if IsLineageEnvKey(spoof) || IsExactLineageEnvKey(spoof) {
+			t.Fatalf("whitespace-padded key %q must never match lineage env key", spoof)
+		}
+	}
+	if IsExactLineageEnvKey("lingerx_op_id") {
+		t.Fatal("lowercase key must not match exact POSIX lineage env key")
+	}
+}
+
+func TestRecordPOSIXTrackedEnvEntryRejectsWhitespaceAndConflicts(t *testing.T) {
+	var env map[string]string
+	envOK := true
+	conflict := false
+	for _, entry := range []string{"LINGERX_OP_ID=B", "BROKEN", " LINGERX_OP_ID=A"} {
+		RecordPOSIXTrackedEnvEntry(entry, &env, &envOK, &conflict)
+	}
+	if envOK || conflict || env[EnvOperationID] != "B" {
+		t.Fatalf("whitespace spoof = (env=%v, envOK=%v, conflict=%v), want op=B envOK=false conflict=false", env, envOK, conflict)
+	}
+
+	var env2 map[string]string
+	envOK2 := true
+	conflict2 := false
+	for _, entry := range []string{"LINGERX_OP_ID=B", "LINGERX_OP_ID=A"} {
+		RecordPOSIXTrackedEnvEntry(entry, &env2, &envOK2, &conflict2)
+	}
+	if envOK2 || !conflict2 || env2[EnvOperationID] != "B" {
+		t.Fatalf("duplicate conflict = (env=%v, envOK=%v, conflict=%v), want op=B envOK=false conflict=true", env2, envOK2, conflict2)
+	}
 }
 
 func TestExtractWorkitemID(t *testing.T) {

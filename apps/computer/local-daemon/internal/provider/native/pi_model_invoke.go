@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"path/filepath"
@@ -117,6 +118,35 @@ func InvokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	return invokePiModelStreaming(ctx, profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort, onDelta, nil)
 }
 
+const (
+	localModelsLibraryPrefix   = "localmodels-library/"
+	localModelsLibraryIDPrefix = "localmodels-lib-"
+)
+
+func normalizePiModelSelector(model string) string {
+	trimmed := strings.TrimSpace(model)
+	if rest, ok := strings.CutPrefix(trimmed, localModelsLibraryPrefix); ok {
+		if strings.HasPrefix(rest, localModelsLibraryIDPrefix) {
+			return rest
+		}
+	}
+	return trimmed
+}
+
+func isPiDefaultModelAlias(model string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	return normalized == "" || normalized == piDefaultModel || normalized == "default"
+}
+
+func piModelMatchesRequested(requested, reported string) bool {
+	req := normalizePiModelSelector(requested)
+	if isPiDefaultModelAlias(req) {
+		return true
+	}
+	rep := normalizePiModelSelector(reported)
+	return rep != "" && rep == req
+}
+
 func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort string, onDelta func(string), requiredEndpoint *piProviderEndpointMeta) (outcome Outcome, reportedModel string, err error) {
 	thinking, err := piThinkingLevel(effort)
 	if err != nil {
@@ -169,7 +199,7 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	proc.sessionDir, proc.cancel, proc.releaseTemp = residencyKey, stop, releaseTemp
 	proc.providerEndpoints = piLoadProviderEndpoints(piAgentDirFromEnv(childEnvironment(env)))
 	proc.strataPinActive = strings.TrimSpace(env[piStrataPinEnvKey]) != ""
-	proc.res.bind(residencyKey, profile)
+	proc.res.bindLive(residencyKey, profile, "", proc.pid, "pi", proc.alive)
 	proc.run()
 	defer func() {
 		confirmed := proc.stop()
@@ -193,6 +223,18 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 		cancelProbe()
 		return Outcome{}, "", ErrPiModelAuthenticationRequired
 	}
+	reportedModel = piQualifiedModel(catalog.Model.Provider, catalog.Model.ID)
+	if strings.TrimSpace(catalog.Model.ID) == "" || !piModelMatchesRequested(model, reportedModel) {
+		cancelProbe()
+		if requiredEndpoint != nil {
+			return Outcome{}, "", errors.New("Pi local reply model changed before the request")
+		}
+		return Outcome{}, "", fmt.Errorf("%w: Pi resolved model %q does not match requested model %q", errPiModelMismatch, reportedModel, strings.TrimSpace(model))
+	}
+	if requiredEndpoint != nil && (reportedModel != model || proc.providerEndpoints[catalog.Model.Provider] != *requiredEndpoint) {
+		cancelProbe()
+		return Outcome{}, "", errors.New("Pi local reply model changed before the request")
+	}
 	if clamped, ok := piStateThinkingLevel(catalog, thinking); ok {
 		if _, err := proc.call(probeCtx, "set_thinking_level", map[string]any{"level": clamped}, nil); err != nil {
 			cancelProbe()
@@ -200,10 +242,6 @@ func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 		}
 	}
 	cancelProbe()
-	reportedModel = piQualifiedModel(catalog.Model.Provider, catalog.Model.ID)
-	if requiredEndpoint != nil && (reportedModel != model || proc.providerEndpoints[catalog.Model.Provider] != *requiredEndpoint) {
-		return Outcome{}, "", errors.New("Pi local reply model changed before the request")
-	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	turn := newPiTurn(runCtx, cancel, proc, false, releaseFence{}, profile.Logger)

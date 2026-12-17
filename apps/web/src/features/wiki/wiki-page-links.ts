@@ -19,7 +19,7 @@ export function wikiPageHrefs(
   for (const document of documents) {
     const pageKey = Array.isArray(document?.from)
       ? document.from.find(
-          (source) => source.binding_kind === "wiki_page" && source.page_key,
+          (source) => source?.binding_kind === "wiki_page" && source.page_key,
         )?.page_key
       : undefined;
     if (pageKey)

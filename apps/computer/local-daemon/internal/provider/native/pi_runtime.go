@@ -140,6 +140,7 @@ func (p *piRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Ru
 			return nil, err
 		}
 		if proc != nil {
+			proc.res.bindConsumer(p.profile)
 			run, stale, err := p.reuse(ctx, proc, plan, adopted)
 			if err != nil || !stale {
 				return run, err
@@ -195,19 +196,27 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	validateTranscript := !(adopted && proc.pendingCreate)
 	proc.mu.Unlock()
 	probeCtx, probeCancel := context.WithTimeout(runCtx, piProbeBudget)
-	err = proc.probeIdleWithTranscript(probeCtx, validateTranscript)
+	err = proc.probeIdleWithTranscriptForModel(probeCtx, validateTranscript, plan.spec.Model)
 	probeCancel()
 	if err != nil {
 		cancel()
+		modelRejected := errors.Is(err, errPiModelMismatch) || errors.Is(err, ErrPiModelAuthenticationRequired)
 		if ctx.Err() == nil {
-			piResidents.note(proc.res.loggerOr(p.profile.Logger), proc, "recycled", "stale", nil, false)
-			plan.spec.Readiness.recycled("stale", nil)
+			reason := "stale"
+			if modelRejected {
+				reason = "model_mismatch"
+			}
+			piResidents.note(proc.res.loggerOr(p.profile.Logger), proc, "recycled", reason, nil, false)
+			plan.spec.Readiness.recycled(reason, nil)
 		}
 		if !piResidents.retire(proc) {
 			return nil, false, errResidentRecycleUnconfirmed
 		}
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
+		}
+		if modelRejected {
+			return nil, false, err
 		}
 		return nil, true, nil
 	}
@@ -240,6 +249,18 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 			return nil, true, nil
 		}
 		proc.deferExternalMCP = wantDefer
+		// Re-verify live model after dynamic MCP sync before sending the prompt.
+		recheckCtx, recheckCancel := context.WithTimeout(runCtx, piProbeBudget)
+		recheckErr := proc.probeIdleWithTranscriptForModel(recheckCtx, validateTranscript, plan.spec.Model)
+		recheckCancel()
+		if recheckErr != nil {
+			cancel()
+			piResidents.retire(proc)
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			return nil, false, recheckErr
+		}
 	} else {
 		if proc.front != nil {
 			if err := proc.front.Bind(plan.targets); err != nil {
@@ -253,6 +274,7 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	proc.mu.Lock()
 	proc.pendingCreate = plan.spec.AssignSessionID != ""
 	proc.mu.Unlock()
+	proc.setExpectedModel(plan.spec.Model)
 	proc.setModel(plan.spec.Model)
 	fail := func(err error) (*Run, bool, error) {
 		cancel()
@@ -261,6 +283,7 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	}
 	turn := newPiTurn(runCtx, cancel, proc, true, plan.fence, p.profile.Logger)
 	turn.operationID = p.profile.TaskID
+	turn.requestedModel = strings.TrimSpace(plan.spec.Model)
 	turn.activity = networkactivity.RoomScope(p.profile.ContextKey, p.profile.AgentID, p.profile.ExecutionRunRef)
 	turn.strataPinActive = proc.strataPinActive
 	turn.localEngine = normalizePiLocalEngine(p.profile.LocalEngine)
@@ -389,9 +412,9 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	proc.canSyncMCP = plan.canSyncMCP
 	proc.deferExternalMCP = usesMinimalSkillIndex(spec)
 	proc.pendingCreate = spec.AssignSessionID != ""
+	proc.setExpectedModel(plan.spec.Model)
 	proc.setModel(plan.spec.Model)
-	proc.res.bind(plan.sessionDir, p.profile)
-	proc.res.bindRuntimeHome(piRuntimeHomePath(spec.RuntimeHome, plan.sessionDir))
+	proc.res.bindLive(plan.sessionDir, p.profile, piRuntimeHomePath(spec.RuntimeHome, plan.sessionDir), proc.pid, "pi", proc.alive)
 	return proc, nil
 }
 
@@ -410,6 +433,7 @@ func (p *piRuntime) spawn(ctx context.Context, plan piLaunchPlan, lock *os.File)
 	turn.strataPinActive = proc.strataPinActive
 	turn.localEngine = normalizePiLocalEngine(p.profile.LocalEngine)
 	turn.contextWindow = spec.ContextWindow
+	turn.requestedModel = strings.TrimSpace(plan.spec.Model)
 	turn.requestedThinking = plan.thinking
 	turn.readiness = plan.spec.Readiness
 	turn.reviewer, turn.dir, turn.sharedTaskLink = spec.PermissionReviewer, spec.Dir, spec.SharedTaskLink

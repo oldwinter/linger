@@ -28,14 +28,23 @@ type QuotaCooldown struct {
 
 type observedAccountIdentity struct {
 	baseScope               string
+	executablePath          string
 	accountKeyHash          string
 	accountEmail            string
 	accountIdentityKnown    bool
 	supersededDiscoveryHash string
 	confirmed               bool
+	wrapper                 bool
 	hasAdoptionLineage      bool
 	adoptedFromGen          uint64
 	adoptedToGen            uint64
+}
+
+type credentialSwitchLineage struct {
+	fromGen uint64
+	toGen   uint64
+	authTag string
+	acctTag string
 }
 
 type quotaCooldownEntry struct {
@@ -59,6 +68,7 @@ type QuotaCooldownTracker struct {
 	entries            map[string]*quotaCooldownEntry
 	generations        map[string]uint64
 	observedIdentities map[string]observedAccountIdentity
+	switchLineages     map[string]credentialSwitchLineage
 }
 
 // NewQuotaCooldownTracker creates an empty tracker using optional clock `now`.
@@ -68,6 +78,7 @@ func NewQuotaCooldownTracker(now func() time.Time) *QuotaCooldownTracker {
 		entries:            make(map[string]*quotaCooldownEntry),
 		generations:        make(map[string]uint64),
 		observedIdentities: make(map[string]observedAccountIdentity),
+		switchLineages:     make(map[string]credentialSwitchLineage),
 	}
 }
 
@@ -153,7 +164,8 @@ func (t *QuotaCooldownTracker) recordWithGenerationCheck(scopeKey string, event 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if checkGeneration && expectedTarget != "" && t.generations[expectedTarget] != expectedGeneration {
-		if !t.matchesAdoptionLineageKeyLocked(expectedTarget, key, expectedGeneration) {
+		if !t.matchesAdoptionLineageKeyLocked(expectedTarget, key, expectedGeneration) &&
+			!t.matchesSwitchLineageKeyLocked(expectedTarget, key, expectedGeneration) {
 			return false, QuotaCooldown{}, false
 		}
 	}
@@ -266,7 +278,9 @@ func (t *QuotaCooldownTracker) clearWithGenerationCheck(scopeKey string, expecte
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if checkGeneration && expectedTarget != "" && t.generations[expectedTarget] != expectedGeneration {
-		return false
+		if !t.matchesSwitchLineageKeyLocked(expectedTarget, key, expectedGeneration) {
+			return false
+		}
 	}
 	if _, ok := t.entries[key]; !ok {
 		return false
@@ -295,7 +309,208 @@ func (t *QuotaCooldownTracker) ClearRuntime(runtime string) int {
 	}
 	t.generations[target]++
 	delete(t.observedIdentities, target)
+	delete(t.switchLineages, target)
 	return t.clearRuntimeEntriesLocked(target)
+}
+
+func antigravityAuthTag(credFingerprint string) string {
+	trimmed := strings.TrimSpace(credFingerprint)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return ":auth:" + hex.EncodeToString(sum[:6])
+}
+
+func antigravityAcctTag(accountKeyHash string) string {
+	trimmed := strings.TrimSpace(accountKeyHash)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return ":acct:" + hex.EncodeToString(sum[:6])
+}
+
+func scopeKeyHasSegment(scopeKey, segment string) bool {
+	if segment == "" || scopeKey == "" {
+		return false
+	}
+	return strings.Contains(scopeKey, segment+":") || strings.HasSuffix(scopeKey, segment)
+}
+
+// ClearRuntimeForCredentialSwitch evicts active cooldown entries belonging to
+// retired credentials while preserving cooldown entries and in-flight
+// completions that already belong to currentCredFingerprint. This prevents a
+// lagged host credential watcher from wiping Account B's cooldown or dropping
+// an in-flight Account B 429 after an A -> B switch.
+func (t *QuotaCooldownTracker) ClearRuntimeForCredentialSwitch(runtime, previousCredFingerprint, currentCredFingerprint string) int {
+	if t == nil {
+		return 0
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	if target == "" {
+		return 0
+	}
+	prevTag, nextTag := antigravityAuthTag(previousCredFingerprint), antigravityAuthTag(currentCredFingerprint)
+	if prevTag == "" || nextTag == "" || prevTag == nextTag {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.generations == nil {
+		t.generations = make(map[string]uint64)
+	}
+	prevGen := t.generations[target]
+	nextGen := prevGen + 1
+	t.generations[target] = nextGen
+
+	if obs, ok := t.observedIdentities[target]; ok {
+		switch {
+		case scopeKeyHasSegment(obs.baseScope, nextTag):
+			obs.adoptedToGen = nextGen
+			t.observedIdentities[target] = obs
+		case !scopeKeyHasSegment(obs.baseScope, prevTag):
+			// A later credential may already be active.
+		case obs.wrapper && obs.executablePath != "":
+			// Keep an explicit wrapper's adopted identity intact across host
+			// credential rotations so isolated home protection still recognizes
+			// wrapper B until discovery confirms a conflict or executable change.
+		default:
+			delete(t.observedIdentities, target)
+		}
+	}
+
+	if t.switchLineages == nil {
+		t.switchLineages = make(map[string]credentialSwitchLineage)
+	}
+	fromGen := prevGen
+	if existing, ok := t.switchLineages[target]; ok && existing.toGen == prevGen && existing.authTag == nextTag {
+		fromGen = existing.fromGen
+	}
+	t.switchLineages[target] = credentialSwitchLineage{
+		fromGen: fromGen,
+		toGen:   nextGen,
+		authTag: nextTag,
+	}
+
+	prefix := target + ":"
+	removed := 0
+	for key, entry := range t.entries {
+		if entry.runtime == target || key == target || strings.HasPrefix(key, prefix) {
+			if !scopeKeyHasSegment(key, prevTag) {
+				continue
+			}
+			delete(t.entries, key)
+			removed++
+		}
+	}
+	return removed
+}
+
+// ClearRuntimeExceptAccount evicts active cooldown entries for `runtime` that
+// do not belong to `currentAccountKeyHash`, preserving any cooldowns and
+// in-flight completions already attributed to the newly active account.
+func (t *QuotaCooldownTracker) ClearRuntimeExceptAccount(runtime, currentAccountKeyHash string) int {
+	if t == nil {
+		return 0
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	if target == "" {
+		return 0
+	}
+	nextAcct := strings.TrimSpace(currentAccountKeyHash)
+	nextAcctTag := antigravityAcctTag(nextAcct)
+	if nextAcctTag == "" {
+		return t.ClearRuntime(runtime)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.generations == nil {
+		t.generations = make(map[string]uint64)
+	}
+	prevGen := t.generations[target]
+	nextGen := prevGen + 1
+	t.generations[target] = nextGen
+
+	if obs, ok := t.observedIdentities[target]; ok {
+		if obs.accountKeyHash == nextAcct {
+			obs.adoptedToGen = nextGen
+			t.observedIdentities[target] = obs
+		} else {
+			delete(t.observedIdentities, target)
+		}
+	}
+
+	if t.switchLineages == nil {
+		t.switchLineages = make(map[string]credentialSwitchLineage)
+	}
+	fromGen := prevGen
+	if existing, ok := t.switchLineages[target]; ok && existing.toGen == prevGen && existing.acctTag == nextAcctTag {
+		fromGen = existing.fromGen
+	}
+	t.switchLineages[target] = credentialSwitchLineage{
+		fromGen: fromGen,
+		toGen:   nextGen,
+		acctTag: nextAcctTag,
+	}
+
+	prefix := target + ":"
+	removed := 0
+	for key, entry := range t.entries {
+		if entry.runtime == target || key == target || strings.HasPrefix(key, prefix) {
+			if scopeKeyHasSegment(key, nextAcctTag) {
+				continue
+			}
+			delete(t.entries, key)
+			removed++
+		}
+	}
+	return removed
+}
+
+// A wrapper can start out on the discovered account. Record ownership without
+// advancing the cooldown generation or losing an existing adoption lineage.
+func (t *QuotaCooldownTracker) confirmWrapperIdentity(executable string, pinned pinnedOperationIdentity, hash, email string) {
+	executable = strings.TrimSpace(executable)
+	if executable == "" || hash == "" || hash != pinned.accountKeyHash {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	const runtime = "antigravity"
+	if t.generations[runtime] != pinned.quotaGeneration {
+		return
+	}
+	obs := t.observedIdentities[runtime]
+	if obs.executablePath != executable || obs.accountKeyHash != hash {
+		obs = observedAccountIdentity{executablePath: executable, accountKeyHash: hash, baseScope: pinned.baseScope, accountEmail: email, accountIdentityKnown: true}
+	}
+	obs.wrapper, obs.confirmed = true, true
+	if t.observedIdentities == nil {
+		t.observedIdentities = make(map[string]observedAccountIdentity)
+	}
+	t.observedIdentities[runtime] = obs
+}
+
+// AdoptedAccountKeyHashForExecutable returns the currently adopted observed
+// account key hash bound to `executablePath` for `runtime`, or "" when none is
+// adopted for that executable.
+func (t *QuotaCooldownTracker) AdoptedAccountKeyHashForExecutable(runtime, executablePath string) string {
+	if t == nil {
+		return ""
+	}
+	target := strings.ToLower(strings.TrimSpace(runtime))
+	execPath := strings.TrimSpace(executablePath)
+	if target == "" || execPath == "" {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	obs, ok := t.observedIdentities[target]
+	if !ok || obs.accountKeyHash == "" || obs.executablePath == "" || obs.executablePath != execPath {
+		return ""
+	}
+	return obs.accountKeyHash
 }
 
 func (t *QuotaCooldownTracker) clearRuntimeEntriesLocked(target string) int {
@@ -311,32 +526,54 @@ func (t *QuotaCooldownTracker) clearRuntimeEntriesLocked(target string) int {
 }
 
 func (t *QuotaCooldownTracker) setObservedIdentityLocked(
-	target, baseScope, supersededDiscoveryHash, accountKeyHash, accountEmail string,
-	accountIdentityKnown bool,
+	target, baseScope, executablePath, supersededDiscoveryHash, accountKeyHash, accountEmail string,
+	accountIdentityKnown, wrapper bool,
 	adoptedFromGen, adoptedToGen uint64,
 ) {
 	if t.observedIdentities == nil {
 		t.observedIdentities = make(map[string]observedAccountIdentity)
 	}
 	scope := strings.TrimSpace(baseScope)
+	execPath := strings.TrimSpace(executablePath)
 	superseded := strings.TrimSpace(supersededDiscoveryHash)
 	if prev, ok := t.observedIdentities[target]; ok && prev.confirmed &&
-		prev.baseScope == scope && prev.accountKeyHash != "" &&
+		prev.baseScope == scope &&
+		(prev.executablePath == "" || execPath == "" || prev.executablePath == execPath) &&
+		prev.accountKeyHash != "" &&
 		superseded == prev.supersededDiscoveryHash {
 		superseded = prev.accountKeyHash
 	}
 	email := SanitizePublicAccountEmail(accountEmail)
 	t.observedIdentities[target] = observedAccountIdentity{
 		baseScope:               scope,
+		executablePath:          execPath,
 		accountKeyHash:          strings.TrimSpace(accountKeyHash),
 		accountEmail:            email,
 		accountIdentityKnown:    accountIdentityKnown || email != "",
 		supersededDiscoveryHash: superseded,
 		confirmed:               false,
+		wrapper:                 wrapper,
 		hasAdoptionLineage:      true,
 		adoptedFromGen:          adoptedFromGen,
 		adoptedToGen:            adoptedToGen,
 	}
+}
+
+func (t *QuotaCooldownTracker) matchesSwitchLineageKeyLocked(target, scopeKey string, expectedGeneration uint64) bool {
+	lin, ok := t.switchLineages[target]
+	if !ok {
+		return false
+	}
+	if t.generations[target] != lin.toGen || expectedGeneration < lin.fromGen || expectedGeneration >= lin.toGen {
+		return false
+	}
+	if lin.authTag != "" {
+		return scopeKeyHasSegment(scopeKey, lin.authTag)
+	}
+	if lin.acctTag != "" {
+		return scopeKeyHasSegment(scopeKey, lin.acctTag)
+	}
+	return false
 }
 
 func (t *QuotaCooldownTracker) matchesAdoptionLineageKeyLocked(target, scopeKey string, expectedGeneration uint64) bool {
@@ -369,6 +606,12 @@ func (t *QuotaCooldownTracker) matchesAdoptionLineageLocked(target, baseScope, a
 func (t *QuotaCooldownTracker) resolveObservedIdentity(
 	runtime, baseScope, discoveryAccountKeyHash string,
 ) (accountKeyHash, accountEmail string, accountIdentityKnown, adopted bool, generation uint64) {
+	return t.resolveObservedIdentityForExecutable(runtime, baseScope, "", discoveryAccountKeyHash)
+}
+
+func (t *QuotaCooldownTracker) resolveObservedIdentityForExecutable(
+	runtime, baseScope, executablePath, discoveryAccountKeyHash string,
+) (accountKeyHash, accountEmail string, accountIdentityKnown, adopted bool, generation uint64) {
 	discHash := strings.TrimSpace(discoveryAccountKeyHash)
 	if t == nil {
 		return discHash, "", false, false, 0
@@ -378,11 +621,13 @@ func (t *QuotaCooldownTracker) resolveObservedIdentity(
 		return discHash, "", false, false, 0
 	}
 	scope := strings.TrimSpace(baseScope)
+	execPath := strings.TrimSpace(executablePath)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	gen := t.generations[target]
 	if obs, ok := t.observedIdentities[target]; ok && obs.accountKeyHash != "" && obs.baseScope == scope {
-		if !obs.hasAdoptionLineage || gen == obs.adoptedToGen {
+		sameExecutable := obs.executablePath == "" || execPath == "" || obs.executablePath == execPath
+		if sameExecutable && (!obs.hasAdoptionLineage || gen == obs.adoptedToGen) {
 			if discHash == obs.supersededDiscoveryHash || discHash == obs.accountKeyHash {
 				return obs.accountKeyHash, obs.accountEmail, obs.accountIdentityKnown, true, gen
 			}
@@ -391,9 +636,9 @@ func (t *QuotaCooldownTracker) resolveObservedIdentity(
 	return discHash, "", false, false, gen
 }
 
-func (t *QuotaCooldownTracker) adoptObservedIdentityIfGeneration(
-	runtime, baseScope, supersededDiscoveryHash, accountKeyHash, accountEmail string,
-	accountIdentityKnown bool,
+func (t *QuotaCooldownTracker) adoptObservedIdentityForExecutableWithWrapperIfGeneration(
+	runtime, baseScope, executablePath, supersededDiscoveryHash, accountKeyHash, accountEmail string,
+	accountIdentityKnown, wrapper bool,
 	expectedGeneration uint64,
 ) bool {
 	if t == nil {
@@ -406,22 +651,38 @@ func (t *QuotaCooldownTracker) adoptObservedIdentityIfGeneration(
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.generations[target] != expectedGeneration {
-		return false
+	currGen := t.generations[target]
+	if currGen != expectedGeneration {
+		probeKey := quotaCooldownIdentityScopePrefix(baseScope, acctHash) + "all"
+		if !t.matchesSwitchLineageKeyLocked(target, probeKey, expectedGeneration) {
+			return false
+		}
 	}
 	if t.generations == nil {
 		t.generations = make(map[string]uint64)
 	}
-	nextGen := expectedGeneration + 1
+	nextGen := currGen + 1
 	t.generations[target] = nextGen
 	t.clearRuntimeEntriesLocked(target)
-	t.setObservedIdentityLocked(target, baseScope, supersededDiscoveryHash, acctHash, accountEmail, accountIdentityKnown, expectedGeneration, nextGen)
+	t.setObservedIdentityLocked(target, baseScope, executablePath, supersededDiscoveryHash, acctHash, accountEmail, accountIdentityKnown, wrapper, expectedGeneration, nextGen)
 	return true
 }
 
 func (t *QuotaCooldownTracker) adoptObservedAndRecordIfGeneration(
 	runtime, baseScope, supersededDiscoveryHash, accountKeyHash, accountEmail string,
 	accountIdentityKnown bool,
+	scopeKey string,
+	event QuotaLimitEvent,
+	expectedGeneration uint64,
+) (entered bool, active QuotaCooldown, applied bool) {
+	return t.adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
+		runtime, baseScope, "", supersededDiscoveryHash, accountKeyHash, accountEmail, accountIdentityKnown, false, scopeKey, event, expectedGeneration,
+	)
+}
+
+func (t *QuotaCooldownTracker) adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
+	runtime, baseScope, executablePath, supersededDiscoveryHash, accountKeyHash, accountEmail string,
+	accountIdentityKnown, wrapper bool,
 	scopeKey string,
 	event QuotaLimitEvent,
 	expectedGeneration uint64,
@@ -433,26 +694,30 @@ func (t *QuotaCooldownTracker) adoptObservedAndRecordIfGeneration(
 	acctHash := strings.TrimSpace(accountKeyHash)
 	key := strings.TrimSpace(scopeKey)
 	scope := strings.TrimSpace(baseScope)
+	execPath := strings.TrimSpace(executablePath)
 	if target == "" || acctHash == "" || key == "" {
 		return false, QuotaCooldown{}, false
 	}
 	now := t.currentTime()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.generations[target] != expectedGeneration {
-		if !t.matchesAdoptionLineageLocked(target, scope, acctHash, key, expectedGeneration) {
+	currGen := t.generations[target]
+	if currGen != expectedGeneration {
+		if t.matchesAdoptionLineageLocked(target, scope, acctHash, key, expectedGeneration) {
+			entered, active = t.recordEntryLocked(key, event, now)
+			return entered, active, true
+		}
+		if !t.matchesSwitchLineageKeyLocked(target, key, expectedGeneration) {
 			return false, QuotaCooldown{}, false
 		}
-		entered, active = t.recordEntryLocked(key, event, now)
-		return entered, active, true
 	}
 	if t.generations == nil {
 		t.generations = make(map[string]uint64)
 	}
-	nextGen := expectedGeneration + 1
+	nextGen := currGen + 1
 	t.generations[target] = nextGen
 	t.clearRuntimeEntriesLocked(target)
-	t.setObservedIdentityLocked(target, scope, supersededDiscoveryHash, acctHash, accountEmail, accountIdentityKnown, expectedGeneration, nextGen)
+	t.setObservedIdentityLocked(target, scope, execPath, supersededDiscoveryHash, acctHash, accountEmail, accountIdentityKnown, wrapper, expectedGeneration, nextGen)
 	entered, active = t.recordEntryLocked(key, event, now)
 	return entered, active, true
 }

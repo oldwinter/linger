@@ -270,10 +270,19 @@ export function AgentMcpServersSection({
   }
 
   const data = query.data;
-  const agentServers = Array.isArray(data?.servers) ? data.servers : [];
+  const agentServers = Array.isArray(data?.servers)
+    ? data.servers.filter((server): server is NonNullable<typeof server> =>
+        Boolean(server && typeof server === "object" && server.mcp_server_id),
+      )
+    : [];
   const inheritedServers = data?.inherit_shared_mcps
     ? Array.isArray(data.shared_servers)
-      ? data.shared_servers
+      ? data.shared_servers.filter(
+          (server): server is NonNullable<typeof server> =>
+            Boolean(
+              server && typeof server === "object" && server.mcp_server_id,
+            ),
+        )
       : []
     : [];
   const mutationError =

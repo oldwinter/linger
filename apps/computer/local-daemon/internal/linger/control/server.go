@@ -126,6 +126,7 @@ type Server struct {
 	vaultHandler           http.Handler
 	openKitchenHandler     http.Handler
 	credentialVaultHandler http.Handler
+	resourceManagerHandler http.Handler
 	server                 *http.Server
 	listener               net.Listener
 }
@@ -155,6 +156,12 @@ func (s *Server) SetCredentialVaultHandler(handler http.Handler) {
 	s.credentialVaultHandler = handler
 }
 
+// SetResourceManagerHandler mounts the owner-only Resource Manager handler
+// under /v1/resources on the control server.
+func (s *Server) SetResourceManagerHandler(handler http.Handler) {
+	s.resourceManagerHandler = handler
+}
+
 func New(stateDirectory string, controller Controller) (*Server, error) {
 	if controller == nil {
 		return nil, errors.New("control server requires a controller")
@@ -181,6 +188,10 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	}
 	if s.credentialVaultHandler != nil && strings.HasPrefix(request.URL.Path, "/credential-vault/") {
 		s.credentialVaultHandler.ServeHTTP(writer, request)
+		return
+	}
+	if s.resourceManagerHandler != nil && (request.URL.Path == "/v1/resources" || strings.HasPrefix(request.URL.Path, "/v1/resources/")) {
+		s.resourceManagerHandler.ServeHTTP(writer, request)
 		return
 	}
 	if request.ContentLength > 8192 {

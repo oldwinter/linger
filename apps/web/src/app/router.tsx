@@ -1124,6 +1124,7 @@ function createSettingsRoute(): RouteObject {
       // Services folded into Connectors; old bookmarks land on Connectors.
       { loader: openConnectors, path: "services" },
       { lazy: lazySettingsRoute("system"), path: "system" },
+      { lazy: lazySettingsRoute("resources"), path: "resources" },
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
       { lazy: lazySettingsRoute("enterprise"), path: "enterprise" },
       {

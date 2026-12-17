@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"time"
 
@@ -49,6 +50,7 @@ func startDaemonControlServer(
 	toolManager *ltools.Manager,
 	localVaults *vaults.Service,
 	credentialVault *credvault.Service,
+	resourceHandler http.Handler,
 ) (func(), error) {
 	server, err := ctrlserver.New(stateDir, controller)
 	if err != nil {
@@ -67,6 +69,9 @@ func startDaemonControlServer(
 	}
 	if credentialVault != nil {
 		server.SetCredentialVaultHandler(credentialVault.HTTPHandler())
+	}
+	if resourceHandler != nil {
+		server.SetResourceManagerHandler(resourceHandler)
 	}
 	if err := server.Start(); err != nil {
 		return nil, err

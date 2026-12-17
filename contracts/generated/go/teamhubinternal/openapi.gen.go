@@ -5857,8 +5857,17 @@ type InternalIMChannelStatusReport struct {
 
 // InternalIMChannelStatusReportResponse defines model for InternalIMChannelStatusReportResponse.
 type InternalIMChannelStatusReportResponse struct {
+	// ActiveCardRef Authoritative persisted adapter_state.active_card_ref object after applying the update (omitted when absent).
+	ActiveCardRef *map[string]interface{} `json:"active_card_ref,omitempty"`
+
+	// CardStateAuthoritative True when the response carries the authoritative post-update pending_card and active_card_ref snapshot.
+	CardStateAuthoritative *bool `json:"card_state_authoritative,omitempty"`
+
 	// CooldownUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	CooldownUntil *Timestamp `json:"cooldown_until,omitempty"`
+
+	// PendingCard Authoritative persisted pending_card after applying the update (omitted when absent).
+	PendingCard *map[string]interface{} `json:"pending_card,omitempty"`
 
 	// RuntimeCleared True when conditional_runtime_clear matched the persisted runtime snapshot and cleared runtime_status/runtime_error_code/cooldown_until.
 	RuntimeCleared bool `json:"runtime_cleared"`

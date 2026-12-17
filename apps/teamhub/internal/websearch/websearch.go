@@ -374,7 +374,35 @@ func (s *Service) RunRustXNG(ctx context.Context, request Request) (Outcome, boo
 	if s == nil || s.rustxng == nil || request.Command != CommandSearch {
 		return Outcome{}, false, nil
 	}
-	return s.rustxng.Search(ctx, request)
+	guardTarget := outboundguard.WebSearchTargetPrefix + string(RustXNG)
+	guardTenantID := strings.TrimSpace(request.TenantID)
+	if guardTenantID == "" {
+		guardTenantID = tenantIDFromContext(ctx)
+	}
+	if s.outboundGuard != nil {
+		if check := s.outboundGuard.CheckAndConsume(guardTenantID, guardTarget); !check.Allowed {
+			return Outcome{}, false, &Failure{
+				Code:       CodeRateLimited,
+				Backend:    RustXNG,
+				RetryAfter: check.RetryAfter,
+			}
+		}
+	}
+	outcome, passed, err := s.rustxng.Search(ctx, request)
+	if s.outboundGuard != nil {
+		var failure *Failure
+		switch {
+		case err == nil:
+			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 200, 0)
+		case errors.As(err, &failure) && failure.Code == CodeRateLimited:
+			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 429, failure.RetryAfter)
+		case errors.As(err, &failure) && failure.Code == CodeQuotaExhausted:
+			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 402, 0)
+		default:
+			s.outboundGuard.RecordOutcome(guardTenantID, guardTarget, 503, 0)
+		}
+	}
+	return outcome, passed, err
 }
 
 // CanSaveKeys reports whether the deployment has an encryption key to seal

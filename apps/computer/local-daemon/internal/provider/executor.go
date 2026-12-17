@@ -35,6 +35,8 @@ const reasoningFlushDelay = 1500 * time.Millisecond
 
 // OperationSpec binds one admitted operation to its runtime and negotiated features.
 type OperationSpec struct {
+	OnAntigravityCredentialPinned func(string) `json:"-"`
+
 	// A continuation prompt requires the exact native history of the interrupted Task.
 	ResumeAfterYield  bool
 	HumanInteractions bool
@@ -492,6 +494,9 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		return execution, nil
 	}
 	pinned := pinOperationIdentityStart(e, spec)
+	if spec.OnAntigravityCredentialPinned != nil {
+		spec.OnAntigravityCredentialPinned(pinned.credFingerprint)
+	}
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
 		if scopeKey, active, cooling := activeQuotaCooldownForSpecWithIdentity(e.QuotaCooldown, spec, pinned.credFingerprint, pinned.accountKeyHash); cooling {
 			return buildQuotaCooldownBlockedExecution(e, spec, scopeKey, active), nil
@@ -713,10 +718,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 	}
 	if e.RuntimeHomeRoot != "" && spec.Provider == "antigravity" {
-		antigravityHome, antigravityErr := localworkspace.PrepareAntigravityRuntimeHome(ctx, e.RuntimeHomeRoot, environment, localworkspace.RuntimeHomeIdentity{
-			TenantID: spec.TenantID, OwnerActorID: spec.OwnerActorID, AgentID: spec.AgentID,
-			ScopeID: spec.ScopeID, ProviderType: spec.Provider,
-		}, retireAntigravityResident)
+		antigravityHome, antigravityErr := prepareAntigravityOperationHome(ctx, e.RuntimeHomeRoot, environment, spec, pinned.accountKeyHash, resolveAntigravityAdoptedAccountHash(e.QuotaCooldown, spec, pinned), native.StopParkedAntigravityResidentForHome)
 		if antigravityErr != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
@@ -862,30 +864,31 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	environment = injectOperationLineageEnv(environment, spec)
 	backend, err := newBackend(spec.Provider, native.Profile{
-		Program:             spec.ExecutablePath,
-		ManagedMCPExtension: e.PiMCPExtension,
-		TeamHubCLIBin:       spec.TeamHubCLIBin,
-		IsLocalPiProxy:      spec.IsLocalPiProxy,
-		WindowsGitBashPath:  e.activeWindowsGitBashPath(),
-		Env:                 environment,
-		RetainProcessTemp:   retainProcessTemp,
-		TempBase:            e.TempBase,
-		ContextKey:          spec.ScopeID,
-		ExecutionRunRef:     spec.ExecutionRunRef,
-		AgentID:             spec.AgentID,
-		Logger:              logger,
-		TaskID:              spec.TaskID,
-		RuntimeID:           spec.RegistrationID,
-		ComputerVersion:     spec.DaemonVersion,
-		CodexConfigArgs:     codexConfigArgs,
-		CodexConfigDigest:   codexConfigDigest,
-		CodexModelProvider:  codexModelProvider,
-		PiConfigDigest:      piConfigDigest,
-		ResidentSkillDigest: residentSkillDigest,
-		LocalEngine:         spec.LocalEngine,
-		SandboxPolicy:       sandboxPolicy,
-		SandboxApplyOptions: sandboxOpts,
-		OnSandboxCleanup:    registerSandboxCleanup,
+		AntigravityCredential: pinned.credFingerprint,
+		Program:               spec.ExecutablePath,
+		ManagedMCPExtension:   e.PiMCPExtension,
+		TeamHubCLIBin:         spec.TeamHubCLIBin,
+		IsLocalPiProxy:        spec.IsLocalPiProxy,
+		WindowsGitBashPath:    e.activeWindowsGitBashPath(),
+		Env:                   environment,
+		RetainProcessTemp:     retainProcessTemp,
+		TempBase:              e.TempBase,
+		ContextKey:            spec.ScopeID,
+		ExecutionRunRef:       spec.ExecutionRunRef,
+		AgentID:               spec.AgentID,
+		Logger:                logger,
+		TaskID:                spec.TaskID,
+		RuntimeID:             spec.RegistrationID,
+		ComputerVersion:       spec.DaemonVersion,
+		CodexConfigArgs:       codexConfigArgs,
+		CodexConfigDigest:     codexConfigDigest,
+		CodexModelProvider:    codexModelProvider,
+		PiConfigDigest:        piConfigDigest,
+		ResidentSkillDigest:   residentSkillDigest,
+		LocalEngine:           spec.LocalEngine,
+		SandboxPolicy:         sandboxPolicy,
+		SandboxApplyOptions:   sandboxOpts,
+		OnSandboxCleanup:      registerSandboxCleanup,
 	})
 	if err != nil {
 		runSandboxCleanups()
@@ -1429,12 +1432,6 @@ func cloneEnvironment(input map[string]string) map[string]string {
 // like the Operation's LINGER_CLAUDE_SESSION_ROOT.
 func retireClaudeResident(home string) error {
 	return native.StopParkedClaudeResidentForCredentials(filepath.Join(home, "sessions"))
-}
-
-// retireAntigravityResident stops the parked Antigravity process of a Runtime
-// home before its seeded credentials or settings change.
-func retireAntigravityResident(home string) error {
-	return native.StopParkedAntigravityResidentForHome(home)
 }
 
 // codexDirectLocalTools gives Codex the Daemon's own computer and browser

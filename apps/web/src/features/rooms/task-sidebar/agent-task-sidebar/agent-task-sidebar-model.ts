@@ -185,7 +185,11 @@ function matchesSearchQuery(item: TeamHubWorkItem, rawQuery: string): boolean {
   ) {
     return true;
   }
-  if (item.title.toLowerCase().includes(trimmed)) return true;
+  if (
+    typeof item.title === "string" &&
+    item.title.toLowerCase().includes(trimmed)
+  )
+    return true;
   if (item.wait_reason?.toLowerCase().includes(trimmed)) return true;
   if (item.goal_title?.toLowerCase().includes(trimmed)) return true;
   return false;
@@ -211,11 +215,20 @@ export function buildAgentSidebarGroups({
   nowMs: number;
   roomId: string;
 }): AgentSidebarGroupedItems {
-  const visibleItems = items.filter((item) => !item.archived_at);
+  const visibleItems = Array.isArray(items)
+    ? items.filter(
+        (item): item is TeamHubWorkItem =>
+          Boolean(item && typeof item === "object") && !item.archived_at,
+      )
+    : [];
   const workItemIds = new Set(visibleItems.map((item) => item.id));
 
-  const relevantDecisions = (inbox?.decisions ?? []).filter((decision) =>
-    decisionMatchesAgentOrRoom(decision, roomId, agentActorId, workItemIds),
+  const relevantDecisions = (
+    Array.isArray(inbox?.decisions) ? inbox.decisions : []
+  ).filter(
+    (decision) =>
+      Boolean(decision && typeof decision === "object" && decision.card) &&
+      decisionMatchesAgentOrRoom(decision, roomId, agentActorId, workItemIds),
   );
   const decisionsById = new Map(
     relevantDecisions.map((decision) => [decision.decision_id, decision]),
@@ -226,13 +239,18 @@ export function buildAgentSidebarGroups({
     string,
     TeamHubNeedsYouDecisionItem[]
   >();
-  for (const waitingEntry of inbox?.waiting_work_items ?? []) {
+  for (const waitingEntry of Array.isArray(inbox?.waiting_work_items)
+    ? inbox.waiting_work_items
+    : []) {
+    if (!waitingEntry?.work_item) continue;
     const wiId = waitingEntry.work_item.id;
     if (waitingEntry.work_item.snoozed_until) {
       inboxSnoozeByWorkItemId.set(wiId, waitingEntry.work_item.snoozed_until);
     }
     const matchedDecisions: TeamHubNeedsYouDecisionItem[] = [];
-    for (const decisionId of waitingEntry.pending_decision_ids) {
+    for (const decisionId of Array.isArray(waitingEntry.pending_decision_ids)
+      ? waitingEntry.pending_decision_ids
+      : []) {
       const found = decisionsById.get(decisionId);
       if (found) matchedDecisions.push(found);
     }

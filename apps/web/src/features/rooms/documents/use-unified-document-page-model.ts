@@ -46,7 +46,7 @@ export function useUnifiedDocumentPageModel(sidebar?: {
   });
   const isWikiPage =
     Array.isArray(document?.from) &&
-    document.from.some((source) => source.binding_kind === "wiki_page");
+    document.from.some((source) => source?.binding_kind === "wiki_page");
   // A sent mail canvas is final: editing it no longer changes what went out.
   const [sentCanvasDocumentId, setSentCanvasDocumentId] = useState<string>();
   const canvasSent = sentCanvasDocumentId === documentId;
@@ -258,12 +258,12 @@ function useUnifiedDocumentData({
     tenantId,
   });
   const actor = currentIdentity?.actors.find(
-    (candidate) => candidate.tenant_id === document?.tenant_id,
+    (candidate) => candidate?.tenant_id === document?.tenant_id,
   );
   const isSharedDocument =
     document !== undefined &&
     actor !== undefined &&
-    document.owner.id !== actor.id;
+    document.owner?.id !== actor.id;
   const sharedTree = useQuery({
     enabled: isSharedDocument,
     queryFn: () =>
@@ -276,7 +276,8 @@ function useUnifiedDocumentData({
     staleTime: 60_000,
   });
   const roomId = Array.isArray(document?.from)
-    ? document.from.find((source) => source.binding_kind === "room")?.context_id
+    ? document.from.find((source) => source?.binding_kind === "room")
+        ?.context_id
     : undefined;
   return {
     actor,

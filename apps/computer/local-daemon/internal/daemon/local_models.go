@@ -278,20 +278,21 @@ func (d *Daemon) isLocalModelStandby(runtimeType, model string) bool {
 	return d.localModels.IsStandbyModel(model)
 }
 
-// isLocalModelLoadedHealthy reports whether a Pi Runtime model_invoke with
-// wake_local_model=false can run without loading a standby local model.
-func (d *Daemon) isLocalModelLoadedHealthy(ctx context.Context, runtimeType, model string) bool {
-	if d.localModels == nil || runtimeType != "pi" || model == "" {
-		return true
-	}
-	return d.localModels.IsLoadedHealthy(ctx, model)
-}
-
 // ensureLocalModel loads the library model a Pi Run names before the Run
 // starts, so a model a quit unloaded does not fail every Run until someone
-// loads it by hand. On failure it returns the public Run failure code.
+// loads it by hand. For empty-model Pi calls, it waits for any in-flight model
+// unload or engine restart reservation to settle before proceeding. On failure
+// it returns the public Run failure code.
 func (d *Daemon) ensureLocalModel(ctx context.Context, runtimeType, model string) (string, error) {
-	if d.localModels == nil || runtimeType != "pi" || model == "" {
+	if d.localModels == nil || runtimeType != "pi" {
+		return "", nil
+	}
+	if model == "" {
+		if guard, ok := d.localModels.(localModelUnloadGuard); ok {
+			if err := guard.WaitPendingUnloads(ctx); err != nil {
+				return "", err
+			}
+		}
 		return "", nil
 	}
 	willLoad := d.willLoadLocalModel(runtimeType, model)
@@ -318,14 +319,7 @@ func (d *Daemon) ensureLocalModel(ctx context.Context, runtimeType, model string
 		return "", err
 	}
 	slog.Warn("runner.local_model.unavailable", "runtime_type", runtimeType, "model", loadErr.ModelID, "code", loadErr.Code)
-	unavailableSupported := d.localModelUnavailable.Load()
-	if hasSnap {
-		unavailableSupported = snap.unavailable
-	}
-	if unavailableSupported {
-		return "local_model_unavailable", err
-	}
-	return "model_unavailable", err
+	return d.localModelUnavailableFailureCode(ctx), err
 }
 
 type localModelPiProfileProvider interface {

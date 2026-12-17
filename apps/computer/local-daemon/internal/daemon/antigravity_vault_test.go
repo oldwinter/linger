@@ -3,6 +3,9 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -190,5 +193,494 @@ func TestHandleAntigravityVaultCommandReadOnlyAuthAndOrcaStatus(t *testing.T) {
 	}
 	if len(resp.Snapshot.Accounts) != 1 || len(resp.Snapshot.Accounts[0].QuotaBuckets) != 2 {
 		t.Fatalf("unexpected accounts/buckets: %+v", resp.Snapshot.Accounts)
+	}
+}
+
+func TestHandleAntigravityVaultCommandNudgesRefreshWhenAccountChanged(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	orcaOutput := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [
+					{
+						"id": "acct-b",
+						"email": "bob@example.test",
+						"subject": "sub-bob",
+						"authMethod": "consumer"
+					}
+				],
+				"activeAccountId": "acct-b",
+				"selectedAccountId": "acct-b",
+				"currentAccount": {
+					"email": "bob@example.test",
+					"subject": "sub-bob",
+					"authMethod": "consumer"
+				}
+			}
+		}
+	}`)
+	inspector := provider.NewAntigravityAccountInspector(provider.AntigravityAccountInspectorOptions{
+		GOOS:        func() string { return "darwin" },
+		ResolveOrca: func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		RunOrcaList: func(context.Context, string, map[string]string) ([]byte, error) { return orcaOutput, nil },
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			return localworkspace.AntigravityStorageKeychain, "", true
+		},
+	})
+
+	refreshCalls := 0
+	d := &Daemon{
+		computerID:           "comp-1",
+		protocolVersion:      protocol.Version,
+		owners:               []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		antigravityInspector: inspector,
+		antigravityEnv: func() map[string]string {
+			return map[string]string{"HOME": t.TempDir(), "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
+		},
+		antigravityState: antigravityIdentityState{
+			present:      true,
+			status:       "ready",
+			accountEmail: "alice@example.test",
+		},
+		antigravityRefresh: func() {
+			refreshCalls++
+		},
+		now: func() time.Time { return now },
+	}
+
+	sendList := func(cmdID string) {
+		t.Helper()
+		frame := wire.CapabilityAntigravityVault{
+			ProtocolVersion: protocol.Version,
+			CommandID:       cmdID,
+			RunnerID:        "comp-1",
+			TenantID:        "tenant-1",
+			OwnerActorID:    "owner-1",
+			ConnectionEpoch: 1,
+			ExpiresAt:       now.Add(30 * time.Second).Format(time.RFC3339Nano),
+			Type:            wire.TypeExecute,
+			Kind:            wire.KindAntigravityVault,
+			Action:          "list",
+		}
+		payload, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := &lockedTestStream{}
+		if err := d.handleAntigravityVaultCommand(context.Background(), stream, protocol.Command{
+			Type:            protocol.CommandCapabilityAntigravityVault,
+			ProtocolVersion: protocol.Version,
+			CommandID:       frame.CommandID,
+			RunnerID:        frame.RunnerID,
+			TenantID:        frame.TenantID,
+			OwnerActorID:    frame.OwnerActorID,
+			ConnectionEpoch: frame.ConnectionEpoch,
+			Payload:         payload,
+		}); err != nil {
+			t.Fatalf("handleAntigravityVaultCommand: %v", err)
+		}
+	}
+
+	// Snapshot email (bob) differs from daemon state (alice) -> triggers refresh nudge.
+	sendList("cmd-diff")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d after account mismatch, want 1", refreshCalls)
+	}
+
+	// Once daemon state matches bob@example.test, steady-state list does NOT nudge refresh.
+	d.antigravityState.accountEmail = "bob@example.test"
+	sendList("cmd-same")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d after matching account, want 1", refreshCalls)
+	}
+}
+
+func TestHandleAntigravityVaultListSameSourceAndInFlightCoalescing(t *testing.T) {
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	orcaBob := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [
+					{"id": "acct-b", "email": "bob@example.test", "subject": "sub-bob", "authMethod": "consumer"}
+				],
+				"activeAccountId": "acct-b",
+				"selectedAccountId": "acct-b",
+				"currentAccount": {"email": "bob@example.test", "subject": "sub-bob", "authMethod": "consumer"}
+			}
+		}
+	}`)
+	orcaCharlie := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [
+					{"id": "acct-c", "email": "charlie@example.test", "subject": "sub-charlie", "authMethod": "consumer"}
+				],
+				"activeAccountId": "acct-c",
+				"selectedAccountId": "acct-c",
+				"currentAccount": {"email": "charlie@example.test", "subject": "sub-charlie", "authMethod": "consumer"}
+			}
+		}
+	}`)
+
+	var currentPayload = orcaBob
+	inspector := provider.NewAntigravityAccountInspector(provider.AntigravityAccountInspectorOptions{
+		GOOS:        func() string { return "darwin" },
+		ResolveOrca: func(string, map[string]string) string { return "/Applications/Orca.app/Contents/Resources/bin/orca" },
+		RunOrcaList: func(context.Context, string, map[string]string) ([]byte, error) { return currentPayload, nil },
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			return localworkspace.AntigravityStorageKeychain, "", true
+		},
+	})
+
+	refreshCalls := 0
+	d := &Daemon{
+		computerID:           "comp-1",
+		protocolVersion:      protocol.Version,
+		owners:               []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		antigravityInspector: inspector,
+		antigravityEnv: func() map[string]string {
+			return map[string]string{"HOME": t.TempDir(), "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1"}
+		},
+		antigravityState: antigravityIdentityState{
+			present:            true,
+			status:             "ready",
+			accountEmail:       "wrapper@example.test",
+			executableOverride: "~/.lingerx/tools/agy-locked",
+		},
+		antigravityRefresh: func() { refreshCalls++ },
+		now:                func() time.Time { return now },
+	}
+
+	sendList := func(cmdID string) {
+		t.Helper()
+		frame := wire.CapabilityAntigravityVault{
+			ProtocolVersion: protocol.Version,
+			CommandID:       cmdID,
+			RunnerID:        "comp-1",
+			TenantID:        "tenant-1",
+			OwnerActorID:    "owner-1",
+			ConnectionEpoch: 1,
+			ExpiresAt:       now.Add(30 * time.Second).Format(time.RFC3339Nano),
+			Type:            wire.TypeExecute,
+			Kind:            wire.KindAntigravityVault,
+			Action:          "list",
+		}
+		payload, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := &lockedTestStream{}
+		if err := d.handleAntigravityVaultCommand(context.Background(), stream, protocol.Command{
+			Type:            protocol.CommandCapabilityAntigravityVault,
+			ProtocolVersion: protocol.Version,
+			CommandID:       frame.CommandID,
+			RunnerID:        frame.RunnerID,
+			TenantID:        frame.TenantID,
+			OwnerActorID:    frame.OwnerActorID,
+			ConnectionEpoch: frame.ConnectionEpoch,
+			Payload:         payload,
+		}); err != nil {
+			t.Fatalf("handleAntigravityVaultCommand: %v", err)
+		}
+	}
+
+	// 1. Explicit executableOverride (locked wrapper) vs different host Orca account: 0 urgent refreshes.
+	sendList("cmd-wrapper-1")
+	sendList("cmd-wrapper-2")
+	if refreshCalls != 0 {
+		t.Fatalf("refreshCalls = %d with explicit wrapper override, want 0", refreshCalls)
+	}
+
+	// 2. Unlocked state mismatch triggers at most 1 refresh per list and coalesces concurrent/rapid list while in flight.
+	d.antigravityState.executableOverride = ""
+	sendList("cmd-unlocked-1")
+	sendList("cmd-unlocked-2-coalesced")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d for back-to-back mismatched list calls, want 1 (coalesced)", refreshCalls)
+	}
+
+	// 3. Reconciling a PATH-wrapper (runtime stays wrapper@example.test) settles the host target so repeated list calls stop probing.
+	d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{{
+		Type:         "antigravity",
+		Status:       "ready",
+		AccountEmail: "wrapper@example.test",
+	}})
+	sendList("cmd-path-wrapper-steady")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d after settling same host target, want 1", refreshCalls)
+	}
+
+	// 4. When host Orca genuinely switches to charlie@example.test, a fresh single refresh fires.
+	currentPayload = orcaCharlie
+	sendList("cmd-host-switched")
+	if refreshCalls != 2 {
+		t.Fatalf("refreshCalls = %d after host switched to charlie, want 2", refreshCalls)
+	}
+}
+
+func TestReconcileAntigravityDiscoverySkipsInconclusiveEmptyIdentity(t *testing.T) {
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	tracker := provider.NewQuotaCooldownTracker(func() time.Time { return now })
+	tracker.Record("antigravity:auth:abc:acct:def:bucket:gemini", provider.QuotaLimitEvent{
+		Runtime:      "antigravity",
+		ModelBucket:  provider.AntigravityQuotaBucketGemini,
+		AccountEmail: "alice@example.test",
+		ResetsAt:     now.Add(time.Hour),
+	})
+	d := &Daemon{
+		executor: provider.Executor{QuotaCooldown: tracker},
+		antigravityState: antigravityIdentityState{
+			present:        true,
+			status:         "ready",
+			version:        "1.5.26",
+			accountEmail:   "alice@example.test",
+			accountKeyHash: "hash-alice",
+		},
+		antigravityAccountKeyHash: "hash-alice",
+	}
+
+	// An inconclusive discovery carrying empty email/hash MUST NOT clear state
+	// or invalidate existing cooldowns.
+	d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{{
+		Type:                        "antigravity",
+		Status:                      "ready",
+		Version:                     "1.5.26",
+		AccountEmail:                "",
+		AccountKeyHash:              "",
+		AccountIdentityInconclusive: true,
+	}})
+
+	if d.antigravityState.accountEmail != "alice@example.test" || d.antigravityAccountKeyHash != "hash-alice" {
+		t.Fatalf("inconclusive discovery wiped Daemon identity: state=%+v hash=%q", d.antigravityState, d.antigravityAccountKeyHash)
+	}
+	if _, active := tracker.Active("antigravity:auth:abc:acct:def:bucket:gemini"); !active {
+		t.Fatal("inconclusive discovery wiped active Antigravity quota cooldown")
+	}
+}
+
+func TestAntigravityVaultMatchedFileSourceDoesNotFallbackToOrcaSnapshotAndSettlesByGeneration(t *testing.T) {
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	home := t.TempDir()
+	env := map[string]string{
+		"HOME":                             home,
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+	}
+	appData := localworkspace.AntigravityUserAppDataDir(env)
+	if err := os.MkdirAll(appData, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fileA := []byte(`{"access_token":"tok-a","refresh_token":"ref-a","email":"alice@example.test","sub":"sub-a"}`)
+	if err := os.WriteFile(filepath.Join(appData, "antigravity-oauth-token"), fileA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idA, ok := localworkspace.ParseAntigravityPublicIdentity(fileA)
+	if !ok {
+		t.Fatal("parse fileA failed")
+	}
+
+	orcaBob := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [
+					{"id": "acct-b", "email": "bob@example.test", "subject": "sub-bob", "authMethod": "consumer"}
+				],
+				"activeAccountId": "acct-b",
+				"selectedAccountId": "acct-b",
+				"currentAccount": {"email": "bob@example.test", "subject": "sub-bob", "authMethod": "consumer"}
+			}
+		}
+	}`)
+	inspector := provider.NewAntigravityAccountInspector(provider.AntigravityAccountInspectorOptions{
+		GOOS:        func() string { return "linux" },
+		ResolveOrca: func(string, map[string]string) string { return "/usr/local/bin/orca-ide" },
+		RunOrcaList: func(context.Context, string, map[string]string) ([]byte, error) { return orcaBob, nil },
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			return localworkspace.AntigravityStorageFileStore, "", true
+		},
+	})
+
+	refreshCalls := 0
+	d := &Daemon{
+		computerID:           "comp-1",
+		protocolVersion:      protocol.Version,
+		owners:               []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
+		antigravityInspector: inspector,
+		antigravityEnv:       func() map[string]string { return env },
+		antigravityState: antigravityIdentityState{
+			present:        true,
+			status:         "ready",
+			accountEmail:   "alice@example.test",
+			accountKeyHash: idA.AccountKeyHash,
+		},
+		antigravityAccountKeyHash: idA.AccountKeyHash,
+		antigravityRefresh:        func() { refreshCalls++ },
+		now:                       func() time.Time { return now },
+	}
+
+	sendList := func(cmdID string) {
+		t.Helper()
+		frame := wire.CapabilityAntigravityVault{
+			ProtocolVersion: protocol.Version,
+			CommandID:       cmdID,
+			RunnerID:        "comp-1",
+			TenantID:        "tenant-1",
+			OwnerActorID:    "owner-1",
+			ConnectionEpoch: 1,
+			ExpiresAt:       now.Add(30 * time.Second).Format(time.RFC3339Nano),
+			Type:            wire.TypeExecute,
+			Kind:            wire.KindAntigravityVault,
+			Action:          "list",
+		}
+		payload, err := json.Marshal(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.handleAntigravityVaultCommand(context.Background(), &lockedTestStream{}, protocol.Command{
+			Type:            protocol.CommandCapabilityAntigravityVault,
+			ProtocolVersion: protocol.Version,
+			CommandID:       frame.CommandID,
+			RunnerID:        frame.RunnerID,
+			TenantID:        frame.TenantID,
+			OwnerActorID:    frame.OwnerActorID,
+			ConnectionEpoch: frame.ConnectionEpoch,
+			Payload:         payload,
+		}); err != nil {
+			t.Fatalf("handleAntigravityVaultCommand: %v", err)
+		}
+	}
+
+	// 1. Authoritative host file A already matches Daemon state: MUST NOT fall
+	// back to Orca snapshot B or fire an urgent refresh.
+	sendList("cmd-matched-file-a")
+	if refreshCalls != 0 {
+		t.Fatalf("refreshCalls = %d when host file A already matched, want 0", refreshCalls)
+	}
+
+	// 2. When host file is absent (unknown pre-inspect) and Orca snapshot reports B,
+	// an urgent refresh fires with monotonic seq=1. Settling seq=1 on an unchanged
+	// monitor publish prevents post-TTL probe storms, and an older seq cannot settle
+	// a newer in-flight seq=2.
+	if err := os.Remove(filepath.Join(appData, "antigravity-oauth-token")); err != nil {
+		t.Fatal(err)
+	}
+	sendList("cmd-unknown-triggers-seq1")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d, want 1", refreshCalls)
+	}
+	seq1 := d.AntigravityUrgentRefreshSeq()
+	if seq1 != 1 {
+		t.Fatalf("AntigravityUrgentRefreshSeq() = %d, want 1", seq1)
+	}
+	d.SettleAntigravityUrgentRefresh(seq1, true)
+	if got := d.AntigravityUrgentRefreshSeq(); got != 0 {
+		t.Fatalf("AntigravityUrgentRefreshSeq() after settle = %d, want 0", got)
+	}
+	// Advance past the 15s coalesce TTL: settled target sub-bob MUST NOT re-trigger.
+	now = now.Add(30 * time.Second)
+	sendList("cmd-after-ttl-settled")
+	if refreshCalls != 1 {
+		t.Fatalf("refreshCalls = %d after TTL expiry on settled target, want 1 (no storm)", refreshCalls)
+	}
+
+	// Queue a newer urgent refresh seq=2 directly and verify stale seq=1 cannot settle it.
+	if !d.requestAntigravityRefreshCoalesced("sub:sub-charlie") {
+		t.Fatal("expected requestAntigravityRefreshCoalesced for seq2 to trigger")
+	}
+	seq2 := d.AntigravityUrgentRefreshSeq()
+	if seq2 != 2 {
+		t.Fatalf("seq2 = %d, want 2", seq2)
+	}
+	// A probe which captured seq1 publishes after seq2 was requested.
+	d.ReconcileAntigravityDiscoveryBeforeCatalog([]provider.RuntimeDiagnostic{{Type: "antigravity", Status: "ready", AccountKeyHash: "b"}})
+	d.SettleAntigravityUrgentRefresh(seq1, true)
+	if got := d.AntigravityUrgentRefreshSeq(); got != seq2 {
+		t.Fatalf("stale seq1 settled newer seq2: got %d, want %d", got, seq2)
+	}
+	d.SettleAntigravityUrgentRefresh(seq2, true)
+	if got := d.AntigravityUrgentRefreshSeq(); got != 0 {
+		t.Fatalf("seq2 remained unsettled: %d", got)
+	}
+}
+
+func TestAntigravityVaultPropagatesContextToHostIdentityCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell timeout test requires POSIX sh")
+	}
+	dir := t.TempDir()
+	slowOrca := filepath.Join(dir, "orca")
+	if err := os.WriteFile(slowOrca, []byte("#!/bin/sh\nsleep 10\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"HOME":             dir,
+		"PATH":             os.Getenv("PATH"),
+		"ORCA_CLI_COMMAND": slowOrca,
+	}
+	// Pre-canceled parent context must short-circuit RefreshAndReadAntigravityHostActiveIdentity
+	// without spawning or waiting on the slow Orca subprocess.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	started := time.Now()
+	d := &Daemon{
+		antigravityRefresh: func() {},
+		antigravityState: antigravityIdentityState{
+			present: true,
+			status:  "ready",
+		},
+	}
+	outcome := d.maybeRequestAntigravityRefreshBeforeInspect(canceledCtx, env)
+	if outcome != antigravityPreInspectUnknown {
+		t.Fatalf("outcome with canceled ctx = %v, want antigravityPreInspectUnknown", outcome)
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("maybeRequestAntigravityRefreshBeforeInspect ignored canceled ctx (took %v)", elapsed)
+	}
+}
+
+type credentialScopedInvoker struct {
+	*fakeModelInvoker
+	closed string
+}
+
+func (i *credentialScopedInvoker) CloseAntigravitySessionsForCredential(previous string) {
+	i.closed = previous
+}
+func (i *credentialScopedInvoker) CloseAntigravitySessions() { i.closed = "all" }
+
+func TestAntigravityCredentialSwitchRetiresOnlyPreviousFingerprint(t *testing.T) {
+	invoker := &credentialScopedInvoker{fakeModelInvoker: newFakeModelInvoker()}
+	d := &Daemon{modelInvoker: invoker, providerPrepares: map[string]*providerPrepare{}, sessionCompacts: map[string]*sessionCompact{}}
+	for _, fp := range []string{"a", "b"} {
+		d.providerPrepares[fp] = &providerPrepare{runtimeType: "antigravity", credential: fp, cancel: func() {}}
+		done := make(chan struct{})
+		d.sessionCompacts[fp] = &sessionCompact{runtimeType: "antigravity", credential: fp, cancel: func() { close(done) }, done: done}
+	}
+	d.InvalidateAntigravityResidentsForCredentialSwitch("credentials_changed", "a", "b")
+	if invoker.closed != "a" || !d.providerPrepares["a"].canceled || d.providerPrepares["b"].canceled {
+		t.Fatal("unscoped session or prepare cancellation")
+	}
+	select {
+	case <-d.sessionCompacts["a"].done:
+	default:
+		t.Fatal("A compaction not canceled")
+	}
+	select {
+	case <-d.sessionCompacts["b"].done:
+		t.Fatal("B compaction canceled")
+	default:
+	}
+}
+
+func TestAntigravityVaultWireDoesNotConfirmInconclusiveNativeEmail(t *testing.T) {
+	snapshot := wireAntigravityStatusSnapshot(provider.AntigravityStatusSnapshot{
+		Source: provider.AntigravityAccountSourceNativeSingle, OrcaInstalled: true, IdentityInconclusive: true, StorageMode: localworkspace.AntigravityStorageFileStore,
+		CurrentAccount: provider.AntigravityCurrentAccountInfo{Present: true, Email: "a@example.com"},
+	})
+	if snapshot.CurrentAccount.Present || snapshot.CurrentAccount.Email != "" || !snapshot.OrcaInstalled {
+		t.Fatal("unverified native identity escaped onto the wire")
 	}
 }

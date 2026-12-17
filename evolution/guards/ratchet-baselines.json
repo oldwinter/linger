@@ -46,7 +46,7 @@
     "apps/computer/local-daemon/internal/process/managed_service_unix.go": 1,
     "apps/computer/local-daemon/internal/telemetry/host_darwin.go": 1
   },
-  "daemon_spawn_allowlist_max_entries": 60,
+  "daemon_spawn_allowlist_max_entries": 50,
   "runtime_status_event_db_check_legacy_gaps": {
     "agent_runtime_status_events_metadata_check": [],
     "agent_runtime_status_events_type_check": []
@@ -86,35 +86,9 @@
   "daemon_desktop_stability_legacy_gaps": [],
   "round42_rrule_oauth_wrapped_legacy_gaps": [],
   "round44_p0_mesh_taint_deadlock_legacy_gaps": [],
-  "round45_web_null_payload_crash_legacy_gaps": [
-    "web-documents:document-from-null-source-guard",
-    "web-library:document-logical-title-null-guard",
-    "web-rooms:spoken-face-null-member-guard",
-    "web-rooms:work-items-null-entry-guard"
-  ],
+  "round45_web_null_payload_crash_legacy_gaps": [],
   "round46_local_ai_control_dispatch_parity_legacy_gaps": [],
-  "round46_strict_schema_and_proactive_nul_legacy_gaps": [
-    "proactive-nul:agent-route:/api/agent/v1/proactive/acts",
-    "proactive-nul:public-route:PATCH:/v0/tenants/:tenantId/me/proactive-rules/:ruleId",
-    "strict-schema:apps/node-services/src/agent/agent-features/agent-memory/prompts.ts:memoryOutputSchema.ops.items:missing-required:drop",
-    "strict-schema:apps/node-services/src/agent/agent-features/agent-memory/prompts.ts:memoryOutputSchema.ops.items:missing-required:keep",
-    "strict-schema:apps/node-services/src/agent/agent-features/agent-memory/prompts.ts:memoryOutputSchema.ops.items:missing-required:merged_text",
-    "strict-schema:apps/node-services/src/agent/agent-features/agent-memory/prompts.ts:memoryOutputSchema.ops.items:missing-required:month_key",
-    "strict-schema:apps/node-services/src/agent/agent-features/agent-memory/prompts.ts:memoryOutputSchema.ops.items:missing-required:reason",
-    "strict-schema:apps/node-services/src/agent/agent-features/agent-memory/prompts.ts:memoryOutputSchema.ops.items:missing-required:target",
-    "strict-schema:apps/node-services/src/agent/agent-features/agent-memory/prompts.ts:memoryOutputSchema:missing-required:ops",
-    "strict-schema:apps/node-services/src/wiki-lint-core.ts:WIKI_LINT_OUTPUT_SCHEMA.warnings.items:missing-required:source_line",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewDiagnosisOutputSchemaWithMode.out_of_scope_followups.items:missing-required:target_actor_id",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewDiagnosisOutputSchemaWithMode:missing-required:clarifying_question",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewDiagnosisOutputSchemaWithMode:missing-required:out_of_scope_followups",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewDiagnosisOutputSchemaWithMode:missing-required:suggested_focus_prompts",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewDiagnosisOutputSchemaWithMode:missing-required:uncertainty_note",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewDiagnosisOutputSchemaWithMode:missing-required:warm_note",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewOperationSchemaVariants.makeVariant.payload:missing-required:focus_area",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewOperationSchemaVariants.set_scenario_role.payload:missing-required:handoff_to_actor_id",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewOperationSchemaVariants.upsert_group.payload:missing-required:member_actor_ids",
-    "strict-schema:apps/teamhub/internal/crew/diagnoser.go:crewOperationSchemaVariants.upsert_scenario.payload:missing-required:group_key",
-    "strict-schema:apps/teamhub/internal/proactive/triage.go:triageOutputSchema:missing-required:summary",
-    "strict-schema:apps/teamhub/internal/proactive/triage.go:triageOutputSchema:missing-required:tracking_title"
-  ]
+  "round46_strict_schema_and_proactive_nul_legacy_gaps": [],
+  "round47_p0_taint_idor_sql_legacy_gaps": [],
+  "round47_mesh_enterprise_airgap_legacy_gaps": []
 }

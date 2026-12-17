@@ -303,7 +303,7 @@ func startClaudeModelSession(
 		return nil, err
 	}
 	proc.releaseTemp = releaseResources
-	proc.res.bind(opTemp.Path, Profile{Program: runtime.Executable, Env: runtime.Environment, Logger: logger})
+	proc.res.bindLive(opTemp.Path, Profile{Program: runtime.Executable, Env: runtime.Environment, Logger: logger}, "", proc.pid, "claude_model", proc.alive)
 	return &claudeModelSession{
 		structured: structured,
 		opTemp:     opTemp,
@@ -444,7 +444,7 @@ func startClaudeModelProcess(inv Invocation, dir string, logger *slog.Logger, ar
 		cancel:      cancel,
 	}
 	go func() {
-		waitErr := cmd.Wait()
+		waitErr := process.Wait(cmd)
 		p.waitMu.Lock()
 		p.waitErr = waitErr
 		p.waitMu.Unlock()
@@ -454,6 +454,7 @@ func startClaudeModelProcess(inv Invocation, dir string, logger *slog.Logger, ar
 }
 
 func (p *claudeModelProcess) residency() *residency { return &p.res }
+func (p *claudeModelProcess) residentPID() int      { return p.pid }
 
 func (p *claudeModelProcess) residentAttrs() []any { return []any{"pid", p.pid} }
 

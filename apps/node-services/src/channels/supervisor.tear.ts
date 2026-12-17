@@ -242,6 +242,133 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
         if (roomChanged && report.clear_pending_card_decision_id) {
           return false;
         }
+        if (
+          report.expected_outbound_intent_id === undefined &&
+          !roomChanged &&
+          report.adapter_state_patch &&
+          Object.prototype.hasOwnProperty.call(
+            report.adapter_state_patch,
+            "outbound_progress",
+          )
+        ) {
+          const curProg = app.persistedAdapterState.outbound_progress;
+          const curRec =
+            curProg && typeof curProg === "object" && !Array.isArray(curProg)
+              ? (curProg as Record<string, unknown>)
+              : undefined;
+          const curHasIntent = Boolean(
+            curRec?.inFlightIntent &&
+            typeof curRec.inFlightIntent === "object" &&
+            !Array.isArray(curRec.inFlightIntent),
+          );
+          const curHasAmbig = Boolean(
+            curRec?.ambiguousDelivery &&
+            typeof curRec.ambiguousDelivery === "object" &&
+            !Array.isArray(curRec.ambiguousDelivery),
+          );
+          if (curHasIntent && !curHasAmbig) {
+            return false;
+          }
+          const incomingProg = report.adapter_state_patch.outbound_progress;
+          const incomingRec =
+            incomingProg &&
+            typeof incomingProg === "object" &&
+            !Array.isArray(incomingProg)
+              ? (incomingProg as Record<string, unknown>)
+              : undefined;
+          const curProgSeq =
+            typeof curRec?.roomSeq === "number" ? curRec.roomSeq : 0;
+          const curProgRoom =
+            typeof curRec?.roomId === "string" ? curRec.roomId : "";
+          const curProgActiveSameRoom = Boolean(
+            curRec &&
+            (currentRoom === "" || curProgRoom === currentRoom) &&
+            curProgSeq > app.persistedOutboundSeq,
+          );
+          if (!incomingRec) {
+            if (
+              curProgActiveSameRoom &&
+              (report.outbound_room_seq === undefined ||
+                report.outbound_room_seq < curProgSeq)
+            ) {
+              return false;
+            }
+          } else {
+            const inProgSeq =
+              typeof incomingRec.roomSeq === "number"
+                ? incomingRec.roomSeq
+                : -1;
+            const inProgRoom =
+              typeof incomingRec.roomId === "string" ? incomingRec.roomId : "";
+            if (
+              inProgSeq <= app.persistedOutboundSeq ||
+              (currentRoom !== "" && inProgRoom !== currentRoom)
+            ) {
+              return false;
+            }
+            const inHasIntent = Boolean(
+              incomingRec.inFlightIntent &&
+              typeof incomingRec.inFlightIntent === "object" &&
+              !Array.isArray(incomingRec.inFlightIntent),
+            );
+            if (curHasAmbig && inHasIntent) {
+              return false;
+            }
+            if (curProgActiveSameRoom && curProgRoom === inProgRoom) {
+              if (inProgSeq < curProgSeq) {
+                return false;
+              }
+              if (inProgSeq > curProgSeq && curHasAmbig) {
+                return false;
+              }
+              if (inProgSeq === curProgSeq) {
+                const inHasAmbig = Boolean(
+                  incomingRec.ambiguousDelivery &&
+                  typeof incomingRec.ambiguousDelivery === "object" &&
+                  !Array.isArray(incomingRec.ambiguousDelivery),
+                );
+                if (curHasAmbig && !inHasAmbig) {
+                  return false;
+                }
+                const curChunks =
+                  typeof curRec?.sentChunks === "number"
+                    ? curRec.sentChunks
+                    : 0;
+                const inChunks =
+                  typeof incomingRec.sentChunks === "number"
+                    ? incomingRec.sentChunks
+                    : 0;
+                const curHtml =
+                  typeof curRec?.sentHtmlAttachments === "number"
+                    ? curRec.sentHtmlAttachments
+                    : 0;
+                const inHtml =
+                  typeof incomingRec.sentHtmlAttachments === "number"
+                    ? incomingRec.sentHtmlAttachments
+                    : 0;
+                const curDocs =
+                  typeof curRec?.sentDocuments === "number"
+                    ? curRec.sentDocuments
+                    : 0;
+                const inDocs =
+                  typeof incomingRec.sentDocuments === "number"
+                    ? incomingRec.sentDocuments
+                    : 0;
+                if (
+                  inChunks < curChunks ||
+                  (curRec?.cardSent === true &&
+                    incomingRec.cardSent !== true) ||
+                  (curRec?.cardPersisted === true &&
+                    incomingRec.cardPersisted !== true) ||
+                  inHtml < curHtml ||
+                  inDocs < curDocs
+                ) {
+                  return false;
+                }
+              }
+            }
+          }
+        }
         if (roomChanged) {
           delete app.persistedAdapterState.active_card_ref;
           for (const key of [
@@ -261,12 +388,24 @@ function createFakeTeamHub(app: SupervisorApp): ChannelsTeamHubClient {
           typeof app.persistedPendingCard?.decisionId === "string"
             ? app.persistedPendingCard.decisionId
             : undefined;
+        const curRefObj =
+          app.persistedAdapterState.active_card_ref &&
+          typeof app.persistedAdapterState.active_card_ref === "object"
+            ? (app.persistedAdapterState.active_card_ref as Record<
+                string,
+                unknown
+              >)
+            : undefined;
+        const curRefId =
+          typeof curRefObj?.decisionId === "string"
+            ? curRefObj.decisionId
+            : undefined;
         const ignoreActiveCardRefClear = Boolean(
           !roomChanged &&
           report.clear_pending_card &&
           report.clear_pending_card_decision_id &&
-          curCardId &&
-          curCardId !== report.clear_pending_card_decision_id,
+          ((curCardId && curCardId !== report.clear_pending_card_decision_id) ||
+            (curRefId && curRefId !== report.clear_pending_card_decision_id)),
         );
         if (report.adapter_state_patch) {
           for (const [key, value] of Object.entries(

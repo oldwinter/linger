@@ -141,7 +141,7 @@ func canceledProbeOutcome(err error) runtimeProbeOutcome {
 
 func authProbeFlightKey(runtimeType, executable string, environment map[string]string, timeout time.Duration, options probeOptions) string {
 	sum := sha256.New()
-	_, _ = fmt.Fprintf(sum, "type=%s\x00exe=%s\x00timeout=%d\x00home=%s\x00tmp=%s\x00skipCat=%t\x00skipWin=%t\x00",
+	_, _ = fmt.Fprintf(sum, "type=%s\x00exe=%s\x00timeout=%d\x00home=%s\x00tmp=%s\x00skipCat=%t\x00skipWin=%t\x00agyWrap=%t\x00",
 		runtimeType,
 		executable,
 		boundedAuthTimeout(timeout).Nanoseconds(),
@@ -149,6 +149,7 @@ func authProbeFlightKey(runtimeType, executable string, environment map[string]s
 		options.tempBase,
 		options.skipModelCatalog,
 		options.skipAntigravityContextWindows,
+		options.antigravityCustomWrapper,
 	)
 	if len(environment) > 0 {
 		keys := make([]string, 0, len(environment))

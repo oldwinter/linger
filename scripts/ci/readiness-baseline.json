@@ -78,7 +78,7 @@
     "apps/desktop/src/main/companion/gateway.ts": 2220,
     "apps/desktop/src/main/companion/workspace-inspector.ts": 2034,
     "apps/desktop/src/main/computer-daemon.test.ts": 4000,
-    "apps/desktop/src/main/computer-daemon.ts": 2776,
+    "apps/desktop/src/main/computer-daemon.ts": 2809,
     "apps/desktop/src/main/desktop-ipc.test.ts": 2409,
     "apps/desktop/src/main/desktop-ipc.ts": 1562,
     "apps/desktop/src/main/diagnostics.test.ts": 1714,

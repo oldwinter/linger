@@ -257,4 +257,73 @@ describe("useLibraryBulkActions", () => {
     expect(result.current.canMove).toBe(false);
     expect(result.current.canTrash).toBe(false);
   });
+
+  it("deduplicates same-frame double clicks on bulk delete and bulk move (#1768)", async () => {
+    const alpha = treeDocument("document-1", "Alpha");
+    const bravo = treeDocument("document-2", "Bravo");
+    const deleteResolvers: Array<() => void> = [];
+    const trashSpy = vi.fn(
+      () =>
+        new Promise<undefined>((resolve) => {
+          deleteResolvers.push(() => resolve(undefined));
+        }),
+    );
+    const moveResolvers: Array<() => void> = [];
+    const moveSpy = vi.fn(
+      () =>
+        new Promise<Record<string, unknown>>((resolve) => {
+          moveResolvers.push(() => resolve({ id: "placement-1" }));
+        }),
+    );
+
+    const { result } = setup(
+      (server) => {
+        server.on("DELETE", "/v0/documents/{documentId}", trashSpy);
+        server.on(
+          "PATCH",
+          "/v0/tenants/{tenantId}/me/document-placements/{placementId}",
+          moveSpy,
+        );
+      },
+      [alpha, bravo],
+    );
+
+    act(() => {
+      result.current.toggle(alpha.id);
+      result.current.toggle(bravo.id);
+    });
+    act(() => result.current.beginTrash());
+
+    let trashRun1!: Promise<void>;
+    let trashRun2!: Promise<void>;
+    act(() => {
+      trashRun1 = result.current.trash();
+      trashRun2 = result.current.trash();
+    });
+    await waitFor(() => expect(trashSpy).toHaveBeenCalledTimes(2));
+    for (const resolve of deleteResolvers) resolve();
+    await act(async () => {
+      await Promise.all([trashRun1, trashRun2]);
+    });
+    expect(trashSpy).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      result.current.toggle(alpha.id);
+      result.current.toggle(bravo.id);
+    });
+    act(() => result.current.beginMove());
+
+    let moveRun1!: Promise<void>;
+    let moveRun2!: Promise<void>;
+    act(() => {
+      moveRun1 = result.current.moveTo("folder-1");
+      moveRun2 = result.current.moveTo("folder-1");
+    });
+    await waitFor(() => expect(moveSpy).toHaveBeenCalledTimes(2));
+    for (const resolve of moveResolvers) resolve();
+    await act(async () => {
+      await Promise.all([moveRun1, moveRun2]);
+    });
+    expect(moveSpy).toHaveBeenCalledTimes(2);
+  });
 });

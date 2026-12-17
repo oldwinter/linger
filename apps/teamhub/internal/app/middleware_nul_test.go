@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -164,6 +166,8 @@ func TestRejectTextNULBeforeDatabaseAccess(t *testing.T) {
 		{http.MethodPost, "/api/agent/v1/proactive/subscriptions/drop", `{"subscription_id":"tsub_00000000000000000000000000000001","reason":"drop\u0000reason"}`},
 		{http.MethodPost, "/v0/work-items/w/subscriptions/tsub_00000000000000000000000000000001/drop", `{"reason":"drop\u0000reason"}`},
 		{http.MethodPost, "/api/agent/v1/proactive/shadow-divergences", `{"rule_id":"pr_1","matter":"a\u0000b","shadow_action":"track","taken_action":"notify"}`},
+		{http.MethodPost, "/api/agent/v1/proactive/acts", `{"rule_id":"pr_1","event_source":"custom\u0000src","event_external_id":"ext_1","title":"Check alert","brief":"Investigate"}`},
+		{http.MethodPatch, "/v0/tenants/t/me/proactive-rules/pr_1", `{"text":"Valid edited rule","herdr_core":{"machine":"mac\u0000bad","cwd":"/tmp\u0000x"}}`},
 		{http.MethodPost, "/v0/voice-captures/c/questions", `{"question":"a\u0000b"}`},
 		{http.MethodGet, "/v0/work-items/w%00bad/comments", ""},
 		{http.MethodGet, "/v0/tenants/t/work-items?assignee_actor_id=a%00bad", ""},
@@ -203,5 +207,55 @@ func TestRejectJSONNULPreservesLiteralEscapes(t *testing.T) {
 	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"text":"literal \\u0000"}`)))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("literal escape rejected: %d", rec.Code)
+	}
+}
+
+func TestDecodeStrictJSONRejectsNULAcrossFieldsAndNestedJSONB(t *testing.T) {
+	t.Parallel()
+
+	type payload struct {
+		Text         string         `json:"text,omitempty"`
+		HardwareInfo map[string]any `json:"hardware_info,omitempty"`
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"top_level_escaped_nul", `{"text":"hello\u0000world"}`},
+		{"nested_jsonb_value_nul", `{"hardware_info":{"gpu":"H100\u0000bad"}}`},
+		{"nested_jsonb_key_nul", `{"hardware_info":{"gpu\u0000key":"H100"}}`},
+		{"deep_slice_nul", `{"hardware_info":{"tags":["ok","bad\u0000tag"]}}`},
+		{"raw_nul_byte", "{\"text\":\"raw\x00nul\"}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dst payload
+			err := decodeStrictJSON(strings.NewReader(tc.raw), &dst, "one object")
+			if err == nil {
+				t.Fatalf("decodeStrictJSON(%s) = nil, want error", tc.raw)
+			}
+		})
+	}
+
+	var clean payload
+	if err := decodeStrictJSON(strings.NewReader(`{"text":"literal \\u0000","hardware_info":{"gpu":"H100"}}`), &clean, "one object"); err != nil {
+		t.Fatalf("decodeStrictJSON rejected clean payload with literal escape: %v", err)
+	}
+	if clean.Text != `literal \u0000` {
+		t.Fatalf("clean.Text = %q, want literal \\u0000", clean.Text)
+	}
+
+	var empty payload
+	if err := decodeStrictJSON(strings.NewReader(""), &empty, "one object"); !errors.Is(err, io.EOF) {
+		t.Fatalf("empty body err = %v, want io.EOF", err)
+	}
+
+	var over payload
+	rec := httptest.NewRecorder()
+	limited := http.MaxBytesReader(rec, io.NopCloser(strings.NewReader(`{"text":"01234567890123456789"}`)), 8)
+	err := decodeStrictJSON(limited, &over, "one object")
+	var maxBytesErr *http.MaxBytesError
+	if !errors.As(err, &maxBytesErr) {
+		t.Fatalf("oversized body err = %v, want *http.MaxBytesError", err)
 	}
 }

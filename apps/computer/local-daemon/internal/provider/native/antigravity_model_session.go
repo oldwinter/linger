@@ -48,15 +48,16 @@ func (e *AntigravityModelFailureError) Error() string { return e.Message }
 // AntigravityModelRuntime describes the installed Antigravity runtime for
 // resident structured model sessions.
 type AntigravityModelRuntime struct {
-	Executable      string
-	Version         string
-	Model           string
-	OfferedModels   []string
-	Environment     map[string]string
-	Dir             string
-	Root            string
-	AuthFingerprint string
-	Logger          *slog.Logger
+	Executable            string
+	Version               string
+	Model                 string
+	OfferedModels         []string
+	Environment           map[string]string
+	Dir                   string
+	Root                  string
+	AuthFingerprint       string
+	CredentialFingerprint string
+	Logger                *slog.Logger
 }
 
 // AntigravityModelCall is one structured turn in a resident Antigravity
@@ -180,6 +181,7 @@ func (s *AntigravityModelSessions) Run(
 		runtime.Logger = slog.Default()
 	}
 	cfg := s.poolConfig()
+	cfg.credential = runtime.CredentialFingerprint
 	entry, err := s.pool.acquire(
 		cfg,
 		call.Session,
@@ -217,6 +219,13 @@ func (s *AntigravityModelSessions) Run(
 		totalInput >= s.maxInput()
 	answer.SessionRetained, answer.SessionInstanceID = s.pool.release(cfg, entry, shouldRetire, nil)
 	return answer, err
+}
+
+// CloseCredential stops only sessions started with the retired credential.
+func (s *AntigravityModelSessions) CloseCredential(previous string) {
+	if previous != "" {
+		s.pool.closeCredential(previous, s.poolConfig().stop)
+	}
 }
 
 // Close stops every resident Antigravity session and cleans up its temporary
@@ -315,7 +324,7 @@ func startAntigravityModelSession(
 		return nil, err
 	}
 	proc.releaseTemp = releaseResources
-	proc.res.bind(sessionDir, Profile{Program: program, Env: childEnv, Logger: runtime.Logger})
+	proc.res.bindLive(sessionDir, Profile{Program: program, Env: childEnv, Logger: runtime.Logger}, "", proc.pid, "antigravity_print", proc.alive)
 	reportedModel := ""
 	if runtime.Model != "" && runtime.Model != antigravityDefaultModel {
 		reportedModel = runtime.Model

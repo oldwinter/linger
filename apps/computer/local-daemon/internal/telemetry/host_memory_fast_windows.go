@@ -31,15 +31,9 @@ func sampleHostMemoryFastPlatform() HostMemorySnapshot {
 			snap.RAMAvailableBytes = int64(avail)
 			snap.HasRAMAvailable = true
 		}
-		switch {
-		case mem.MemoryLoad >= 92:
-			snap.Pressure = "critical"
-		case mem.MemoryLoad >= 80:
-			snap.Pressure = "warning"
-		default:
-			snap.Pressure = "normal"
-		}
-		snap.HasPressure = true
+		// GlobalMemoryStatusEx reports raw RAM counters without a native kernel
+		// pressure level. Leave Pressure unset so policy evaluators govern enter
+		// and exit decisions strictly from configured RAM/swap thresholds.
 	}
 	if swapUsed, _, ok := sampleWindowsPagefile(); ok && swapUsed <= math.MaxInt64 {
 		snap.SwapUsedBytes = int64(swapUsed)

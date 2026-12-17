@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,9 +48,10 @@ func CurrentDaemonInstanceID() string {
 }
 
 // IsLineageEnvKey reports whether name is one of the per-Operation LingerX
-// lineage tracking environment variables.
+// lineage tracking environment variables (case-insensitive for cross-platform
+// stripping, never trimming whitespace).
 func IsLineageEnvKey(name string) bool {
-	switch strings.ToUpper(strings.TrimSpace(name)) {
+	switch strings.ToUpper(name) {
 	case EnvManaged, EnvDaemonInstance, EnvDaemonPID, EnvOperationID, EnvAgentID, EnvWorkitemID:
 		return true
 	default:
@@ -57,8 +59,53 @@ func IsLineageEnvKey(name string) bool {
 	}
 }
 
-func isWantedLineageEnvKey(name string) bool {
-	return IsLineageEnvKey(name) || strings.EqualFold(strings.TrimSpace(name), "PWD")
+// IsExactLineageEnvKey reports whether name is an exact POSIX LingerX lineage
+// tracking environment variable name (exact casing, no whitespace trimming).
+func IsExactLineageEnvKey(name string) bool {
+	switch name {
+	case EnvManaged, EnvDaemonInstance, EnvDaemonPID, EnvOperationID, EnvAgentID, EnvWorkitemID:
+		return true
+	default:
+		return false
+	}
+}
+
+// RecordPOSIXTrackedEnvEntry parses one NUL-delimited POSIX "KEY=VALUE" entry
+// into dst without trimming whitespace from KEY. Malformed entries and
+// non-exact whitespace/case-spoofed LINGERX_* keys mark envOK=false without
+// inserting or overwriting canonical tags. Duplicate exact LINGERX_* keys with
+// different values preserve the first value and mark conflict=true + envOK=false
+// so downstream authorization unconditionally vetoes the target.
+func RecordPOSIXTrackedEnvEntry(entry string, dst *map[string]string, envOK, conflict *bool) {
+	k, v, ok := strings.Cut(entry, "=")
+	if !ok || k == "" || strings.TrimSpace(k) == "" {
+		*envOK = false
+		return
+	}
+	if IsExactLineageEnvKey(k) {
+		if *dst == nil {
+			*dst = make(map[string]string, 7)
+		}
+		if prev, exists := (*dst)[k]; exists {
+			if prev != v {
+				*conflict = true
+				*envOK = false
+			}
+			return
+		}
+		(*dst)[k] = v
+		return
+	}
+	if k == "PWD" {
+		if *dst == nil {
+			*dst = make(map[string]string, 7)
+		}
+		(*dst)[k] = v
+		return
+	}
+	if IsLineageEnvKey(strings.TrimSpace(k)) {
+		*envOK = false
+	}
 }
 
 // LineageTags holds the lineage metadata injected into Operation child processes.
@@ -118,6 +165,225 @@ func ExtractWorkitemID(candidates ...string) string {
 	return ""
 }
 
+// OwnershipSource identifies how LingerX established association with a process.
+// Only OwnershipManagedEnv, OwnershipNativeLease, and OwnershipDaemonDescendant
+// constitute killable ownership; OwnershipPathHint and OwnershipPGIDHint are
+// display-only and MUST NOT be killed or auto-reaped.
+type OwnershipSource string
+
+// OwnershipSource values distinguishing killable LingerX ownership from
+// display-only correlation hints.
+const (
+	OwnershipNone             OwnershipSource = ""
+	OwnershipManagedEnv       OwnershipSource = "managed_env"
+	OwnershipNativeLease      OwnershipSource = "native_lease"
+	OwnershipDaemonDescendant OwnershipSource = "daemon_descendant"
+	OwnershipPGIDHint         OwnershipSource = "pgid_hint"
+	OwnershipPathHint         OwnershipSource = "path_hint"
+)
+
+// IsKillableOwnership reports whether source proves explicit LingerX-managed
+// ownership rather than display-only path or process-group correlation.
+func IsKillableOwnership(source OwnershipSource) bool {
+	switch source {
+	case OwnershipManagedEnv, OwnershipNativeLease, OwnershipDaemonDescendant:
+		return true
+	default:
+		return false
+	}
+}
+
+// TrackedLineageEntry exposes a persisted PID+StartToken ownership record from
+// the daemon lineage registry (surviving macOS SIP envp stripping).
+type TrackedLineageEntry struct {
+	PID            int
+	StartToken     string
+	OperationID    string
+	DaemonInstance string
+	DaemonPID      int
+}
+
+// SnapshotTrackedLineageEntries returns a point-in-time snapshot of tracked
+// LingerX process lineage entries.
+func SnapshotTrackedLineageEntries() []TrackedLineageEntry {
+	return snapshotTrackedLineageEntriesPlatform()
+}
+
+type trackedLineageVisitor = func([]TrackedLineageEntry)
+
+// SnapshotTrackedLineageWith invokes fn while holding the lineage registry
+// mutex, passing a point-in-time snapshot of tracked lineage entries. Callers
+// use this to read live active operations inside the exact same critical
+// section as the registry snapshot so no concurrent registration can interleave
+// between the two reads. Lock ordering invariant: lineageRegistry.mu ->
+// activeOperations (never acquire lineageRegistry.mu inside fn).
+func SnapshotTrackedLineageWith(fn func(entries []TrackedLineageEntry)) {
+	snapshotTrackedLineageWithPlatform(fn)
+}
+
+// ExecuteAtomicVerifiedSignal runs allow (final lineage registry + live
+// active-operation + live-resident checks) and send (microsecond non-blocking
+// signal delivery) inside the exact same lineageRegistry.mu critical section.
+//
+// Callers MUST finish all slow OS inspection (procfs/sysctl/pidfd_open) before
+// calling ExecuteAtomicVerifiedSignal and MUST NOT sleep or block inside allow
+// or send. Lock ordering invariant: lineageRegistry.mu -> activeOperations /
+// liveResidents (never reversed).
+func ExecuteAtomicVerifiedSignal(
+	allow func(entries []TrackedLineageEntry, activeOps map[string]bool) bool,
+	send func() error,
+) (sent bool, err error) {
+	return ExecuteAtomicVerifiedSignalWith(nil, nil, allow, send)
+}
+
+// ExecuteAtomicVerifiedSignalWith is the injectable form of
+// ExecuteAtomicVerifiedSignal for callers (such as Resource Manager and unit
+// tests) that supply custom synchronized registry-lock or active-op providers.
+func ExecuteAtomicVerifiedSignalWith(
+	snapshotWith func(fn func(entries []TrackedLineageEntry)),
+	activeOpsFn func() map[string]bool,
+	allow func(entries []TrackedLineageEntry, activeOps map[string]bool) bool,
+	send func() error,
+) (sent bool, err error) {
+	if send == nil {
+		return false, nil
+	}
+	if snapshotWith == nil {
+		snapshotWith = SnapshotTrackedLineageWith
+	}
+	if activeOpsFn == nil {
+		activeOpsFn = currentActiveOperationIDs
+	}
+	snapshotWith(func(entries []TrackedLineageEntry) {
+		liveActive := activeOpsFn()
+		if allow != nil && !allow(entries, liveActive) {
+			return
+		}
+		sent = true
+		err = send()
+	})
+	return sent, err
+}
+
+// PruneDeadLineageEntries removes confirmed-dead entries from the persisted
+// lineage registry after Resource Manager or hygiene reaping confirms exit.
+func PruneDeadLineageEntries(entries []TrackedLineageEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	pruneDeadLineageEntriesPlatform(entries)
+}
+
+// ProcessProbeStatus represents the tri-state result of probing whether an
+// exact (pid, start_token/start_time_ns) process instance is still running.
+type ProcessProbeStatus int
+
+const (
+	// ProbeUnknown indicates the target could not be conclusively verified due
+	// to a read/permission/parse error or missing birth identity. Callers must
+	// never treat ProbeUnknown as exited.
+	ProbeUnknown ProcessProbeStatus = iota
+	// ProbeAlive confirms the exact (pid, birth identity) process is still alive.
+	ProbeAlive
+	// ProbeExited confirms the original process is gone (ESRCH/ENOENT,
+	// zombie/dead state, or the PID now belongs to a different birth identity).
+	ProbeExited
+)
+
+// ProtectedResidentChecker reports whether a candidate target PID (with its
+// live opID and live ancestor PIDs) is currently protected by an active or
+// parked provider resident lease.
+type ProtectedResidentChecker func(pid int, opID string, ancestorPIDs []int) bool
+
+var protectedResidentChecker atomic.Pointer[ProtectedResidentChecker]
+
+// SetProtectedResidentChecker installs a process-wide live-resident guard used
+// by lineage reaping right before every signal. Passing nil clears the guard.
+func SetProtectedResidentChecker(fn ProtectedResidentChecker) {
+	if fn == nil {
+		protectedResidentChecker.Store(nil)
+		return
+	}
+	protectedResidentChecker.Store(&fn)
+}
+
+func isProtectedByLiveResident(pid int, opID string, ancestorPIDs []int) bool {
+	ptr := protectedResidentChecker.Load()
+	if ptr == nil || *ptr == nil {
+		return false
+	}
+	return (*ptr)(pid, opID, ancestorPIDs)
+}
+
+// LiveResidentPIDsProvider returns the OS PIDs of currently live (parked or
+// actively leased) provider resident processes so PGID exclusivity checks never
+// miss an unenumerated live resident.
+type LiveResidentPIDsProvider func() []int
+
+var liveResidentPIDsProvider atomic.Pointer[LiveResidentPIDsProvider]
+
+// SetLiveResidentPIDsProvider installs a process-wide lookup of live provider
+// resident PIDs. Passing nil clears the provider.
+func SetLiveResidentPIDsProvider(fn LiveResidentPIDsProvider) {
+	if fn == nil {
+		liveResidentPIDsProvider.Store(nil)
+		return
+	}
+	liveResidentPIDsProvider.Store(&fn)
+}
+
+func currentLiveResidentPIDs() []int {
+	ptr := liveResidentPIDsProvider.Load()
+	if ptr == nil || *ptr == nil {
+		return nil
+	}
+	return (*ptr)()
+}
+
+// ActiveOperationsProvider returns the set of currently active operation IDs
+// owned by the local daemon so lineage selection and pre-signal revalidation
+// never target a process belonging to another live operation.
+type ActiveOperationsProvider func() map[string]bool
+
+var activeOperationsProvider atomic.Pointer[ActiveOperationsProvider]
+
+// SetActiveOperationsProvider installs a process-wide live active-operation
+// lookup used during lineage selection and right before every termination
+// signal. Passing nil clears the provider.
+func SetActiveOperationsProvider(fn ActiveOperationsProvider) {
+	if fn == nil {
+		activeOperationsProvider.Store(nil)
+		return
+	}
+	activeOperationsProvider.Store(&fn)
+}
+
+func currentActiveOperationIDs() map[string]bool {
+	ptr := activeOperationsProvider.Load()
+	if ptr == nil || *ptr == nil {
+		return nil
+	}
+	return (*ptr)()
+}
+
+func isOperationActive(opID string) bool {
+	if opID == "" {
+		return false
+	}
+	active := currentActiveOperationIDs()
+	return active[opID]
+}
+
+// ReapSurvivor identifies a target process that remained alive or could not be
+// confirmed exited after reaping.
+type ReapSurvivor struct {
+	PID        int
+	StartToken string
+	Status     ProcessProbeStatus
+	Code       string
+	Reason     string
+}
+
 // ReapReport summarizes the outcome of a lineage or orphan reaping pass.
 type ReapReport struct {
 	Matched   int
@@ -125,19 +391,31 @@ type ReapReport struct {
 	Killed    int
 	Skipped   int
 	Remaining int
+	Survivors []ReapSurvivor
 }
 
 type lineageProcessInfo struct {
-	PID        int
-	PPID       int
-	PGID       int
-	UID        uint32
-	StartToken string
-	Name       string
-	ExecPath   string
-	Args       []string
-	Env        map[string]string
-	CWD        string
+	PID            int
+	PPID           int
+	PGID           int
+	UID            uint32
+	StartToken     string
+	Name           string
+	ExecPath       string
+	Args           []string
+	Env            map[string]string
+	EnvReadFailed  bool
+	EnvTagConflict bool
+	CWD            string
+}
+
+func (p lineageProcessInfo) envKnown() bool {
+	return !p.EnvReadFailed && !p.EnvTagConflict
+}
+
+type lineageSnapshotResult struct {
+	processes  []lineageProcessInfo
+	incomplete bool
 }
 
 func (p lineageProcessInfo) isManaged() bool {
@@ -206,7 +484,7 @@ func TrackOperationProcess(opID string, pid int) {
 	if opID == "" || pid <= 1 {
 		return
 	}
-	trackLineageProcessPlatform(pid, LineageTags{
+	trackLineageProcessPlatform(pid, "", LineageTags{
 		DaemonInstance: CurrentDaemonInstanceID(),
 		DaemonPID:      os.Getpid(),
 		OperationID:    opID,
@@ -228,13 +506,25 @@ func SnapshotOperationLineage(opID string) {
 func extractLineageTagsFromEnv(env []string) (LineageTags, bool) {
 	var tags LineageTags
 	managed := false
+	seen := make(map[string]string, 6)
 	for _, entry := range env {
 		k, v, ok := strings.Cut(entry, "=")
-		if !ok {
+		if !ok || k == "" {
+			continue
+		}
+		canon := strings.ToUpper(k)
+		if !IsLineageEnvKey(k) {
 			continue
 		}
 		v = strings.TrimSpace(v)
-		switch strings.ToUpper(strings.TrimSpace(k)) {
+		if prev, exists := seen[canon]; exists {
+			if prev != v {
+				return LineageTags{}, false
+			}
+			continue
+		}
+		seen[canon] = v
+		switch canon {
 		case EnvManaged:
 			if v == "1" {
 				managed = true
@@ -265,11 +555,10 @@ func extractLineageTagsFromEnv(env []string) (LineageTags, bool) {
 	return tags, true
 }
 
-// ReapOperationLineage terminates any surviving same-UID processes tagged with
-// LINGERX_MANAGED=1 and LINGERX_OP_ID=opID (including processes that escaped
-// into a separate PGID or session via setsid/setpgid), tracked PID/StartToken
-// entries for opID, processes anchored in an isolated workitem worktreePath,
-// and their descendants.
+// ReapOperationLineage terminates any surviving same-UID processes with
+// verifiable LingerX ownership for opID (explicit LINGERX_MANAGED=1 with
+// LINGERX_OP_ID=opID or persisted PID/StartToken registry entries for opID)
+// and their direct descendants. Untagged path-only processes are never reaped.
 func ReapOperationLineage(opID, worktreePath string) ReapReport {
 	opID = strings.TrimSpace(opID)
 	if opID == "" {
@@ -344,88 +633,6 @@ func hasWorkitemWtSegment(relPath string) bool {
 	parts := strings.Split(filepath.ToSlash(relPath), "/")
 	for i := 0; i+1 < len(parts); i++ {
 		if strings.HasPrefix(parts[i], "workitem_") && len(parts[i]) > len("workitem_") && parts[i+1] == "wt" {
-			return true
-		}
-	}
-	return false
-}
-
-func processTargetsManagedWorktree(p lineageProcessInfo, taskWorkspacesRoot string) bool {
-	if taskWorkspacesRoot == "" {
-		return false
-	}
-	if isManagedWorktreePath(p.CWD, taskWorkspacesRoot) {
-		return true
-	}
-	if isManagedWorktreePath(p.envValue("PWD"), taskWorkspacesRoot) {
-		return true
-	}
-	if isManagedWorktreePath(p.ExecPath, taskWorkspacesRoot) {
-		return true
-	}
-	for _, arg := range p.Args {
-		if isManagedWorktreePath(arg, taskWorkspacesRoot) {
-			return true
-		}
-		if _, rhs, ok := strings.Cut(arg, "="); ok && isManagedWorktreePath(rhs, taskWorkspacesRoot) {
-			return true
-		}
-	}
-	return false
-}
-
-func isIsolatedWorkitemWorktreePath(worktreePath string) bool {
-	trimmed := strings.TrimSpace(worktreePath)
-	if trimmed == "" {
-		return false
-	}
-	return hasWorkitemWtSegment(filepath.Clean(trimmed))
-}
-
-func pathWithinDirectory(candidate, dir string) bool {
-	candidate = strings.TrimSpace(candidate)
-	dir = strings.TrimSpace(dir)
-	if candidate == "" || dir == "" {
-		return false
-	}
-	roots := uniqueCleanRoots(dir)
-	cleanCandidate := filepath.Clean(candidate)
-	candidates := []string{cleanCandidate}
-	if resolved, err := filepath.EvalSymlinks(cleanCandidate); err == nil && resolved != "" && resolved != cleanCandidate {
-		candidates = append(candidates, filepath.Clean(resolved))
-	}
-	for _, r := range roots {
-		for _, c := range candidates {
-			rel, err := filepath.Rel(r, c)
-			if err != nil {
-				continue
-			}
-			if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func processTargetsExactWorktree(p lineageProcessInfo, worktreePath string) bool {
-	if !isIsolatedWorkitemWorktreePath(worktreePath) {
-		return false
-	}
-	if pathWithinDirectory(p.CWD, worktreePath) {
-		return true
-	}
-	if pathWithinDirectory(p.envValue("PWD"), worktreePath) {
-		return true
-	}
-	if pathWithinDirectory(p.ExecPath, worktreePath) {
-		return true
-	}
-	for _, arg := range p.Args {
-		if pathWithinDirectory(arg, worktreePath) {
-			return true
-		}
-		if _, rhs, ok := strings.Cut(arg, "="); ok && pathWithinDirectory(rhs, worktreePath) {
 			return true
 		}
 	}

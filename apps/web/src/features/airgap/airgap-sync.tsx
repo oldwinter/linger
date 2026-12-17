@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 import { parseEnterpriseCustomRules } from "@/features/enterprise/enterprise-discovery";
 import { isLocalClient } from "@/features/teamhub/network-observation";
@@ -83,6 +83,7 @@ export default function AirgapSyncController({
 }) {
   const runtime = useOptionalTeamHubRuntime();
   const desktopBridge = getDesktopAirgapBridge();
+  const setEnabledInFlightRef = useRef(false);
   const localHttpAvailable = Boolean(
     runtime && isLocalClient(runtime.client.api),
   );
@@ -185,6 +186,8 @@ export default function AirgapSyncController({
 
   const setEnabled = useCallback(
     async (nextEnabled: boolean, triggerSource = "web") => {
+      if (setEnabledInFlightRef.current) return;
+      setEnabledInFlightRef.current = true;
       onPatch({ busy: true });
       try {
         if (desktopBridge) {
@@ -220,6 +223,7 @@ export default function AirgapSyncController({
           onPatch({ orgPolicyLocked: true, enabled: true });
         }
       } finally {
+        setEnabledInFlightRef.current = false;
         onPatch({ busy: false });
       }
     },

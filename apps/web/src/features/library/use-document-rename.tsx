@@ -11,6 +11,7 @@ import type { TeamHubDocumentTreeSummary } from "@/features/teamhub/teamhub-type
 import { documentQueryKey } from "@/features/rooms/room-queries";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { isImeComposition } from "@/lib/ime";
 
 import {
   libraryDocumentsTenantQueryKey,
@@ -147,7 +148,10 @@ export function useDocumentRename(tenantId: string) {
               );
             }}
             onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+              if (isImeComposition(event)) {
+                if (event.key === "Enter" || event.code === "Enter") {
+                  event.preventDefault();
+                }
                 event.stopPropagation();
               }
             }}

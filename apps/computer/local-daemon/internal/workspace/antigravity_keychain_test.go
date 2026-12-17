@@ -19,24 +19,38 @@ func withAntigravityKeychainHooks(
 	antigravityKeychainHooksMu.Lock()
 	origGOOS := antigravityGOOS
 	origMeta := antigravityKeychainMetaFn
+	origMetaHooked := antigravityKeychainMetaHooked
 	origContainer := antigravityContainerCheckFn
+	origOrcaResolve := antigravityOrcaResolveExecFn
+	origOrcaRun := antigravityOrcaRunFn
+	origOrcaNow := antigravityOrcaNowFn
 	if goos != "" {
 		antigravityGOOS = func() string { return goos }
 	}
 	if metaFn != nil {
 		antigravityKeychainMetaFn = metaFn
+		antigravityKeychainMetaHooked = true
 	}
 	if containerFn != nil {
 		antigravityContainerCheckFn = containerFn
 	}
+	// Default Keychain unit tests disable live host Orca CLI discovery unless
+	// explicitly hooked by the test.
+	antigravityOrcaResolveExecFn = func(string, map[string]string) string { return "" }
 	antigravityKeychainHooksMu.Unlock()
+	resetAntigravityOrcaIdentityCache()
 
 	t.Cleanup(func() {
 		antigravityKeychainHooksMu.Lock()
 		antigravityGOOS = origGOOS
 		antigravityKeychainMetaFn = origMeta
+		antigravityKeychainMetaHooked = origMetaHooked
 		antigravityContainerCheckFn = origContainer
+		antigravityOrcaResolveExecFn = origOrcaResolve
+		antigravityOrcaRunFn = origOrcaRun
+		antigravityOrcaNowFn = origOrcaNow
 		antigravityKeychainHooksMu.Unlock()
+		resetAntigravityOrcaIdentityCache()
 	})
 }
 

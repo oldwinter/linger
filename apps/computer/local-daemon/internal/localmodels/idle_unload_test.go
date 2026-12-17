@@ -496,7 +496,7 @@ func TestLibraryWillLoad(t *testing.T) {
 		name      string
 		tool      *Tool
 		snapshot  *wire.LocalModelsSnapshot
-		unloading map[string]struct{}
+		unloading map[string]int
 		piModel   string
 		want      bool
 	}{
@@ -558,7 +558,7 @@ func TestLibraryWillLoad(t *testing.T) {
 				Available: true,
 				Models:    []wire.LocalModel{{ID: testModel, PiModel: testPiModel, State: "loaded"}},
 			},
-			unloading: map[string]struct{}{testModel: {}},
+			unloading: map[string]int{testModel: 1},
 			want:      true,
 		},
 		{
@@ -634,7 +634,7 @@ func TestLibraryWillLoad(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			unloading := tc.unloading
 			if unloading == nil {
-				unloading = map[string]struct{}{}
+				unloading = map[string]int{}
 			}
 			l := &Library{
 				toolHandle: NewToolHandle(tc.tool),

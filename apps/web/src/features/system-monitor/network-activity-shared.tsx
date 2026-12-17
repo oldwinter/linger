@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { Button } from "@/components/ui/button";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import { useT } from "@/i18n/use-translation";
@@ -79,6 +80,19 @@ export function Approval({
 }) {
   const t = useT();
   const { control } = activity;
+  const submittingRef = useRef(false);
+  const submitDecision = (action: "approve" | "deny") => {
+    if (submittingRef.current || control.isPending) return;
+    submittingRef.current = true;
+    control.mutate(
+      { action, id: request.id },
+      {
+        onSettled: () => {
+          submittingRef.current = false;
+        },
+      },
+    );
+  };
   return (
     <div
       className="space-y-2 rounded-xl border border-border bg-card p-3 text-xs"
@@ -97,7 +111,7 @@ export function Approval({
           data-voice-risk="never"
           size="compact"
           disabled={control.isPending}
-          onClick={() => control.mutate({ action: "deny", id: request.id })}
+          onClick={() => submitDecision("deny")}
         >
           {t(m.deny)}
         </Button>
@@ -106,7 +120,7 @@ export function Approval({
           size="compact"
           tone="primary"
           disabled={control.isPending}
-          onClick={() => control.mutate({ action: "approve", id: request.id })}
+          onClick={() => submitDecision("approve")}
         >
           {t(m.allow)}
         </Button>

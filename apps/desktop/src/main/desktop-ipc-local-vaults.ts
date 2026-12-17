@@ -9,13 +9,16 @@ import {
   type CredentialVaultIpcTarget,
 } from "./desktop-ipc-credential-vault.js";
 import { registerOpenKitchenIpcHandlers } from "./desktop-ipc-open-kitchen.js";
+import { registerResourceManagerIpcHandlers } from "./desktop-ipc-resource-manager.js";
 import type { LocalVaultsBridge } from "./local-vaults.js";
 import type { OpenKitchenBridge } from "./open-kitchen.js";
+import type { ResourceManagerBridge } from "./resource-manager.js";
 
 export interface DesktopLocalVaultsIpcHost {
   readonly localVaults: LocalVaultsBridge;
   readonly deepLinkRouter: DeepLinkRouter;
   readonly openKitchen?: OpenKitchenBridge;
+  readonly resourceManager?: ResourceManagerBridge;
   readonly setDeepLinkDeliverer: (deliver: (event: unknown) => boolean) => void;
   readonly markDaemonReady?: () => void;
   readonly createCredentialVault?: (
@@ -173,13 +176,22 @@ export function registerLocalVaultsIpcHandlers(
   setDeepLinkDeliverer(
     (event) => rendererReady && sendToWindow(IPC.deepLinkEvent, event),
   );
-  return registerOpenKitchenIpcHandlers(
+  const disposeOpenKitchen = registerOpenKitchenIpcHandlers(
     handleMainFrame,
     sendToWindow,
     rejectForbiddenKeys,
     host.openKitchen,
     getWebContents,
   );
+  const disposeResources = registerResourceManagerIpcHandlers(
+    handleMainFrame,
+    rejectForbiddenKeys,
+    host.resourceManager,
+  );
+  return () => {
+    disposeOpenKitchen();
+    disposeResources();
+  };
 }
 
 export function registerAgentPackagesIpcHandlers(

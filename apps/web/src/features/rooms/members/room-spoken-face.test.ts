@@ -28,4 +28,31 @@ describe("spoken room face", () => {
     expect(spokenRoomFace([jenny, codex], jenny)).toEqual([jenny, codex]);
     expect(spokenRoomFace([], codex)).toEqual([]);
   });
+
+  it("filters null and non-object entries in member_preview without throwing (#1732)", () => {
+    const malformed = [
+      null,
+      jenny,
+      undefined,
+      "invalid",
+      [],
+      codex,
+    ] as unknown as TeamHubActorRef[];
+
+    expect(spokenRoomFace(malformed, codex).map((member) => member.id)).toEqual(
+      ["actor-codex", "actor-jenny"],
+    );
+    expect(
+      spokenRoomFace(malformed, undefined).map((member) => member.id),
+    ).toEqual(["actor-jenny", "actor-codex"]);
+    expect(spokenRoomFace(malformed, jenny).map((member) => member.id)).toEqual(
+      ["actor-jenny", "actor-codex"],
+    );
+    expect(
+      spokenRoomFace([null] as unknown as TeamHubActorRef[], codex),
+    ).toEqual([]);
+    expect(spokenRoomFace(null as unknown as TeamHubActorRef[], codex)).toEqual(
+      [],
+    );
+  });
 });

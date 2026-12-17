@@ -2,7 +2,6 @@ package taskexecution
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -30,10 +29,7 @@ func (s *Service) GetConversationForHuman(ctx context.Context, accountID, taskID
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	item, err := queries.GetWorkItemForHuman(ctx, store.GetWorkItemForHumanParams{ID: taskID, AccountID: accountID})
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (item.Kind != "task" || !item.TaskExecutionGeneration.Valid)) {
-		return Conversation{}, ErrNotFound
-	}
+	item, err := authorizeTaskReadForHuman(ctx, queries, accountID, taskID)
 	if err != nil {
 		return Conversation{}, err
 	}

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
@@ -118,6 +119,24 @@ func AntigravityACPLogPath(runtimeHome string) string {
 	return filepath.Join(runtimeHome, "acp.log")
 }
 
+// AntigravityRuntimeHomeOptions configures Antigravity Runtime home token
+// reconciliation behavior.
+type AntigravityRuntimeHomeOptions struct {
+	// ExpectedAccountKeyHash holds the effective Antigravity account hash last
+	// observed for the active executable (such as a locked wrapper account).
+	// When an isolated home's token holds a different parseable account from
+	// the host seed file, reconciliation preserves it only if it matches
+	// ExpectedAccountKeyHash; otherwise it overwrites the drifted token from
+	// the host seed so unlocked mode self-heals after removing a wrapper.
+	ExpectedAccountKeyHash string
+	// AdoptedAccountKeyHash holds the account hash currently adopted for this
+	// exact executable (such as an account-locking wrapper). When non-empty and
+	// matching the isolated runtime home token, reconciliation preserves the
+	// isolated token even if the host has no token file (Keychain mode) or the
+	// host source digest changed.
+	AdoptedAccountKeyHash string
+}
+
 // PrepareAntigravityRuntimeHome claims an owner- and Context-scoped Runtime
 // home for Antigravity, ensures its private directory layout without following
 // symlinks, and reconciles the user's seed files into the isolated app data
@@ -130,6 +149,26 @@ func PrepareAntigravityRuntimeHome(
 	environment map[string]string,
 	identity RuntimeHomeIdentity,
 	retireResident func(home string) error,
+) (*RuntimeHome, error) {
+	return PrepareAntigravityRuntimeHomeWithOptions(
+		ctx,
+		root,
+		environment,
+		identity,
+		retireResident,
+		AntigravityRuntimeHomeOptions{},
+	)
+}
+
+// PrepareAntigravityRuntimeHomeWithOptions is PrepareAntigravityRuntimeHome
+// with explicit token reconciliation options.
+func PrepareAntigravityRuntimeHomeWithOptions(
+	ctx context.Context,
+	root string,
+	environment map[string]string,
+	identity RuntimeHomeIdentity,
+	retireResident func(home string) error,
+	options AntigravityRuntimeHomeOptions,
 ) (*RuntimeHome, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -235,7 +274,7 @@ func PrepareAntigravityRuntimeHome(
 		return nil
 	}
 
-	if err := reconcileAntigravityToken(homeRoot, appDataRel, tokenSource, retireOnce); err != nil {
+	if err := reconcileAntigravityToken(homeRoot, appDataRel, tokenSource, options.ExpectedAccountKeyHash, options.AdoptedAccountKeyHash, retireOnce); err != nil {
 		return nil, err
 	}
 	if err := reconcileAntigravitySettings(homeRoot, appDataRel, settingsSource, retireOnce); err != nil {
@@ -396,16 +435,13 @@ func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string)
 // `security find-generic-password` without `-w`, falling back to the file store
 // (`antigravity-oauth-token`) when Keychain is unavailable or absent (exit 44).
 func AntigravityCredentialRevision(environment map[string]string) string {
-	sourceDir := AntigravityUserAppDataDir(environment)
-	if sourceDir == "" {
-		return ""
-	}
+	_, revision, _ := AntigravityCredentialProbeContext(context.Background(), environment)
+	return revision
+}
+
+func antigravityCredentialRevision(environment map[string]string, sourceDir string, eligible bool, baseline AntigravityCredentialStorageMode, meta AntigravityKeychainMetadata, status AntigravityKeychainProbeStatus) string {
 	sum := sha256.New()
-	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
 	if eligible {
-		ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
-		meta, status, _ := probeAntigravityKeychainMetadata(ctx)
-		cancel()
 		switch status {
 		case AntigravityKeychainFound:
 			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
@@ -426,26 +462,126 @@ func AntigravityCredentialRevision(environment map[string]string) string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
-func writeAntigravityStableKeychainIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
-	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
-	if eligible {
-		ctx, cancel := context.WithTimeout(context.Background(), antigravityKeychainTimeout)
-		meta, status, _ := probeAntigravityKeychainMetadata(ctx)
-		cancel()
-		switch status {
-		case AntigravityKeychainFound:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
-				AntigravityStorageKeychain, meta.StableIdentityFingerprint())
-		case AntigravityKeychainNotFound:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00not_found\n",
-				AntigravityStorageFileStore)
-		default:
-			_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\n",
-				AntigravityStorageFileStore)
-		}
+type antigravityConfirmedKeychainSegment struct {
+	gen     uint64
+	segment string
+}
+
+var (
+	antigravityConfirmedKeychainMu       sync.Mutex
+	antigravityConfirmedKeychainSegments map[string]antigravityConfirmedKeychainSegment
+)
+
+func resetAntigravityConfirmedKeychainSegments() {
+	antigravityConfirmedKeychainMu.Lock()
+	antigravityConfirmedKeychainSegments = nil
+	antigravityConfirmedKeychainMu.Unlock()
+}
+
+func storeAntigravityConfirmedKeychainSegment(sourceDir string, observedGen uint64, segment string) {
+	if sourceDir == "" || segment == "" {
 		return
 	}
-	_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\n", baseline)
+	// Reject stale generation writes so an older in-flight observation can
+	// never overwrite a newer confirmed identity fallback segment.
+	antigravityOrcaCacheMu.Lock()
+	defer antigravityOrcaCacheMu.Unlock()
+	if observedGen != antigravityOrcaCacheGen {
+		return
+	}
+	antigravityConfirmedKeychainMu.Lock()
+	if antigravityConfirmedKeychainSegments == nil || len(antigravityConfirmedKeychainSegments) >= 64 {
+		antigravityConfirmedKeychainSegments = make(map[string]antigravityConfirmedKeychainSegment)
+	}
+	if existing, ok := antigravityConfirmedKeychainSegments[sourceDir]; ok && existing.gen > observedGen {
+		antigravityConfirmedKeychainMu.Unlock()
+		return
+	}
+	antigravityConfirmedKeychainSegments[sourceDir] = antigravityConfirmedKeychainSegment{
+		gen:     observedGen,
+		segment: segment,
+	}
+	antigravityConfirmedKeychainMu.Unlock()
+}
+
+func loadAntigravityConfirmedKeychainSegment(sourceDir string) (string, bool) {
+	if sourceDir == "" {
+		return "", false
+	}
+	antigravityConfirmedKeychainMu.Lock()
+	entry, ok := antigravityConfirmedKeychainSegments[sourceDir]
+	antigravityConfirmedKeychainMu.Unlock()
+	if !ok || entry.segment == "" {
+		return "", false
+	}
+	return entry.segment, true
+}
+
+func writeAntigravityStableKeychainIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
+	_ = writeAntigravityStableKeychainIdentityHashChecked(sum, environment, sourceDir, false)
+}
+
+func writeAntigravityStableKeychainIdentityHashChecked(
+	sum io.Writer,
+	environment map[string]string,
+	sourceDir string,
+	failOnInconclusive bool,
+) (inconclusive bool) {
+	probeGen := currentAntigravityOrcaCacheGen()
+	eligible, baseline := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
+	if eligible {
+		meta, status, orcaID, orcaStatus, observedGen := probeAntigravityKeychainAndOrcaContextWithGen(context.Background(), environment)
+		switch status {
+		case AntigravityKeychainFound:
+			switch orcaStatus {
+			case antigravityOrcaIdentityFound:
+				seg := fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s\x00orca\x00account\x00%s\n",
+					AntigravityStorageKeychain, meta.StableIdentityFingerprint(), orcaID.AccountKeyHash)
+				storeAntigravityConfirmedKeychainSegment(sourceDir, observedGen, seg)
+				_, _ = io.WriteString(sum, seg)
+			case antigravityOrcaIdentitySignedOut:
+				seg := fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s\x00orca\x00signed_out\n",
+					AntigravityStorageKeychain, meta.StableIdentityFingerprint())
+				storeAntigravityConfirmedKeychainSegment(sourceDir, observedGen, seg)
+				_, _ = io.WriteString(sum, seg)
+			case antigravityOrcaIdentityInconclusive:
+				if failOnInconclusive {
+					return true
+				}
+				if prev, ok := loadAntigravityConfirmedKeychainSegment(sourceDir); ok {
+					_, _ = io.WriteString(sum, prev)
+				} else {
+					_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00found\x00%s\n",
+						AntigravityStorageKeychain, meta.StableIdentityFingerprint())
+				}
+			default:
+				seg := fmt.Sprintf("storage\x00%s\x00keychain\x00found\x00%s\n",
+					AntigravityStorageKeychain, meta.StableIdentityFingerprint())
+				storeAntigravityConfirmedKeychainSegment(sourceDir, observedGen, seg)
+				_, _ = io.WriteString(sum, seg)
+			}
+		case AntigravityKeychainNotFound:
+			seg := fmt.Sprintf("storage\x00%s\x00keychain\x00not_found\n",
+				AntigravityStorageFileStore)
+			storeAntigravityConfirmedKeychainSegment(sourceDir, observedGen, seg)
+			_, _ = io.WriteString(sum, seg)
+		default:
+			if failOnInconclusive {
+				return true
+			}
+			if prev, ok := loadAntigravityConfirmedKeychainSegment(sourceDir); ok {
+				_, _ = io.WriteString(sum, prev)
+			} else {
+				_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00unavailable\n",
+					AntigravityStorageFileStore)
+			}
+		}
+		return false
+	}
+	seg := fmt.Sprintf("storage\x00%s\x00keychain\x00skipped\n", baseline)
+	storeAntigravityConfirmedKeychainSegment(sourceDir, probeGen, seg)
+	_, _ = io.WriteString(sum, seg)
+	return false
 }
 
 // AntigravityAccountIdentityFingerprint returns a zero-prompt SHA-256
@@ -470,6 +606,10 @@ func AntigravityAccountIdentityFingerprint(environment map[string]string) string
 
 func writeAntigravityStableTokenIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
 	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
+	writeStableTokenHash(sum, data, err)
+}
+
+func writeStableTokenHash(sum io.Writer, data []byte, err error) {
 	switch {
 	case err != nil:
 		_, _ = fmt.Fprintf(sum, "%s\x00error\n", antigravityOAuthTokenFile)
@@ -486,8 +626,7 @@ func writeAntigravityStableTokenIdentityHash(sum io.Writer, environment map[stri
 	}
 }
 
-func writeAntigravityResidentTokenIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
-	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
+func writeAntigravityResidentTokenIdentityHash(sum io.Writer, data []byte, err error) {
 	switch {
 	case err != nil:
 		_, _ = fmt.Fprintf(sum, "%s\x00error\n", antigravityOAuthTokenFile)
@@ -530,17 +669,27 @@ func writeAntigravitySanitizedSettingsHash(sum io.Writer, environment map[string
 // transitions, storage-mode changes, and settings edits still produce a
 // distinct fingerprint.
 func AntigravityAuthFingerprint(environment map[string]string) string {
+	auth, _ := AntigravitySessionFingerprints(environment)
+	return auth
+}
+
+// AntigravitySessionFingerprints derives the launch signature and the
+// monitor's account fingerprint from the very same host observation.
+func AntigravitySessionFingerprints(environment map[string]string) (string, string) {
 	sourceDir := AntigravityUserAppDataDir(environment)
 	if sourceDir == "" {
-		return ""
+		return "", ""
 	}
-	sum := sha256.New()
+	sum, account := sha256.New(), sha256.New()
 	_, _ = fmt.Fprintf(sum, "source\x00%s\n", sourceDir)
-	writeAntigravityStableKeychainIdentityHash(sum, environment, sourceDir)
-	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
-	writeAntigravityResidentTokenIdentityHash(sum, environment, sourceDir)
+	both := io.MultiWriter(sum, account)
+	writeAntigravityStableKeychainIdentityHash(both, environment, sourceDir)
+	writeAntigravityKeyringMarkerHash(both, environment, sourceDir)
+	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
+	writeStableTokenHash(account, data, err)
+	writeAntigravityResidentTokenIdentityHash(sum, data, err)
 	writeAntigravitySanitizedSettingsHash(sum, environment, sourceDir)
-	return hex.EncodeToString(sum.Sum(nil))
+	return hex.EncodeToString(sum.Sum(nil)), hex.EncodeToString(account.Sum(nil))
 }
 
 func writeAntigravityKeyringMarkerHash(sum io.Writer, environment map[string]string, sourceDir string) {
@@ -1050,7 +1199,7 @@ func antigravityAuthSourceDigest(source []byte) string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
-func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []byte, retireOnce func() error) error {
+func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []byte, expectedAccountKeyHash, adoptedAccountKeyHash string, retireOnce func() error) error {
 	tokenRel := filepath.Join(appDataRel, antigravityOAuthTokenFile)
 	markerRel := filepath.Join(appDataRel, antigravityAuthSourceFile)
 	sourceDigest := antigravityAuthSourceDigest(source)
@@ -1074,6 +1223,14 @@ func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []by
 		return destErr
 	}
 
+	// Protect an isolated token matching the currently adopted wrapper account
+	// for this executable regardless of whether the host has a token file
+	// (macOS Keychain fileless mode) or whether the host source digest changed.
+	if destExists && destInfo.Mode().IsRegular() && destInfo.Size() > 0 &&
+		antigravityTokenMatchesAccountHash(homeRoot, tokenRel, adoptedAccountKeyHash) {
+		return nil
+	}
+
 	if source == nil {
 		if !destExists && previousMarker == sourceDigest {
 			return nil
@@ -1095,9 +1252,13 @@ func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []by
 	}
 
 	// Keep the isolated token untouched when the user source digest matches so
-	// native OAuth refreshes survive and parked residents stay warm.
+	// native OAuth refreshes survive and parked residents stay warm, unless the
+	// isolated token drifted to an unexpected parseable account (for example
+	// leftover from a removed wrapper script).
 	if previousMarker == sourceDigest && destExists && destInfo.Mode().IsRegular() && (destInfo.Size() > 0 || len(source) == 0) {
-		return nil
+		if !antigravityTokenDriftedToDifferentAccount(homeRoot, tokenRel, source, expectedAccountKeyHash) {
+			return nil
+		}
 	}
 	if err := retireOnce(); err != nil {
 		return err
@@ -1106,6 +1267,45 @@ func reconcileAntigravityToken(homeRoot *os.Root, appDataRel string, source []by
 		return err
 	}
 	return replaceProjectionFile(homeRoot, markerRel, []byte(sourceDigest))
+}
+
+func antigravityTokenMatchesAccountHash(homeRoot *os.Root, tokenRel, accountKeyHash string) bool {
+	target := strings.TrimSpace(accountKeyHash)
+	if target == "" {
+		return false
+	}
+	destData, err := readAntigravitySeedFileFromRoot(homeRoot, tokenRel)
+	if err != nil || len(destData) == 0 {
+		return false
+	}
+	destIdentity, ok := ParseAntigravityPublicIdentity(destData)
+	if !ok {
+		return false
+	}
+	return strings.TrimSpace(destIdentity.AccountKeyHash) == target
+}
+
+func antigravityTokenDriftedToDifferentAccount(homeRoot *os.Root, tokenRel string, source []byte, expectedAccountKeyHash string) bool {
+	sourceIdentity, sourceOK := ParseAntigravityPublicIdentity(source)
+	if !sourceOK {
+		return false
+	}
+	destData, err := readAntigravitySeedFileFromRoot(homeRoot, tokenRel)
+	if err != nil || len(destData) == 0 {
+		return false
+	}
+	destIdentity, destOK := ParseAntigravityPublicIdentity(destData)
+	if !destOK {
+		return false
+	}
+	if !AntigravityConfirmedDifferentAccount(destIdentity, sourceIdentity) {
+		return false
+	}
+	expected := strings.TrimSpace(expectedAccountKeyHash)
+	if expected != "" && strings.TrimSpace(destIdentity.AccountKeyHash) == expected {
+		return false
+	}
+	return true
 }
 
 func reconcileAntigravitySettings(homeRoot *os.Root, appDataRel string, source []byte, retireOnce func() error) error {

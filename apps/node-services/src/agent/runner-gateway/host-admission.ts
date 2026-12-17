@@ -3,11 +3,25 @@ import { logAgentEvent } from "../observability/agent-log.js";
 
 export type HostMemoryPressureTier = "normal" | "warning" | "critical";
 
+export interface HostMemoryPressurePolicyInput {
+  readonly staggerEnabled: boolean;
+  readonly swapWarningBytes?: number;
+  readonly swapWarningExitBytes?: number;
+  readonly swapCriticalBytes?: number;
+  readonly swapCriticalExitBytes?: number;
+  readonly ramWarningAvailPct?: number;
+  readonly ramWarningExitAvailPct?: number;
+  readonly ramCriticalAvailPct?: number;
+  readonly ramCriticalExitAvailPct?: number;
+}
+
 export interface HostMemoryHeartbeatSample {
   readonly pressure?: HostMemoryPressureTier;
+  readonly pressureSource?: "native" | "derived";
   readonly swapUsedBytes?: number;
   readonly ramTotalBytes?: number;
   readonly ramAvailableBytes?: number;
+  readonly policy?: HostMemoryPressurePolicyInput;
 }
 
 export interface HostLoadSnapshot {
@@ -114,9 +128,132 @@ function computeAvailablePct(
   return Math.max(0, Math.min(100, pct));
 }
 
+interface EffectivePressureThresholds {
+  readonly swapWarningBytes: number;
+  readonly swapNormalExitBytes: number;
+  readonly swapCriticalBytes: number;
+  readonly swapCriticalExitBytes: number;
+  readonly ramWarningAvailPct: number;
+  readonly ramNormalExitAvailPct: number;
+  readonly ramCriticalAvailPct: number;
+  readonly ramCriticalExitAvailPct: number;
+}
+
+function finiteNonNeg(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value >= 0
+    ? value
+    : fallback;
+}
+
+function finitePct(value: number | undefined, fallback: number): number {
+  return value !== undefined &&
+    Number.isFinite(value) &&
+    value >= 1 &&
+    value <= 99
+    ? value
+    : fallback;
+}
+
+function resolveEffectiveThresholds(
+  policy: HostMemoryPressurePolicyInput | undefined,
+): EffectivePressureThresholds {
+  if (!policy) {
+    return {
+      swapWarningBytes: HOST_SWAP_WARNING_BYTES,
+      swapNormalExitBytes: HOST_SWAP_NORMAL_EXIT_BYTES,
+      swapCriticalBytes: HOST_SWAP_CRITICAL_BYTES,
+      swapCriticalExitBytes: HOST_SWAP_CRITICAL_EXIT_BYTES,
+      ramWarningAvailPct: HOST_AVAIL_PCT_WARNING,
+      ramNormalExitAvailPct: HOST_AVAIL_PCT_NORMAL_EXIT,
+      ramCriticalAvailPct: HOST_AVAIL_PCT_CRITICAL,
+      ramCriticalExitAvailPct: HOST_AVAIL_PCT_CRITICAL_EXIT,
+    };
+  }
+  const swapWarningBytes = finiteNonNeg(
+    policy.swapWarningBytes,
+    HOST_SWAP_WARNING_BYTES,
+  );
+  const rawSwapCritical = finiteNonNeg(
+    policy.swapCriticalBytes,
+    HOST_SWAP_CRITICAL_BYTES,
+  );
+  const swapCriticalBytes =
+    rawSwapCritical > swapWarningBytes
+      ? rawSwapCritical
+      : swapWarningBytes + GIB;
+  const defaultWarnExit = Math.max(0, Math.round(swapWarningBytes * 0.75));
+  const rawWarnExit = finiteNonNeg(
+    policy.swapWarningExitBytes,
+    defaultWarnExit,
+  );
+  const swapNormalExitBytes = Math.min(rawWarnExit, swapWarningBytes);
+
+  const defaultCritExit = Math.max(
+    swapNormalExitBytes,
+    Math.min(swapCriticalBytes, Math.round(swapCriticalBytes * 0.75)),
+  );
+  const rawCritExit = finiteNonNeg(
+    policy.swapCriticalExitBytes,
+    defaultCritExit,
+  );
+  const swapCriticalExitBytes = Math.min(rawCritExit, swapCriticalBytes);
+
+  const ramWarningAvailPct = finitePct(
+    policy.ramWarningAvailPct,
+    HOST_AVAIL_PCT_WARNING,
+  );
+  const rawRamCritical = finitePct(
+    policy.ramCriticalAvailPct,
+    HOST_AVAIL_PCT_CRITICAL,
+  );
+  const ramCriticalAvailPct =
+    rawRamCritical < ramWarningAvailPct
+      ? rawRamCritical
+      : Math.max(1, ramWarningAvailPct - 1);
+  const ramNormalExitAvailPct = Math.max(
+    ramWarningAvailPct,
+    finitePct(
+      policy.ramWarningExitAvailPct,
+      Math.min(99, ramWarningAvailPct + 5),
+    ),
+  );
+  const ramCriticalExitAvailPct = Math.max(
+    ramCriticalAvailPct,
+    Math.min(
+      ramNormalExitAvailPct,
+      finitePct(
+        policy.ramCriticalExitAvailPct,
+        Math.min(ramNormalExitAvailPct, ramCriticalAvailPct + 4),
+      ),
+    ),
+  );
+
+  return {
+    swapWarningBytes,
+    swapNormalExitBytes,
+    swapCriticalBytes,
+    swapCriticalExitBytes,
+    ramWarningAvailPct,
+    ramNormalExitAvailPct,
+    ramCriticalAvailPct,
+    ramCriticalExitAvailPct,
+  };
+}
+
+function nativePressureOf(
+  sample: HostMemoryHeartbeatSample,
+): HostMemoryPressureTier | undefined {
+  if (sample.pressureSource === "derived") {
+    return undefined;
+  }
+  return sample.pressure;
+}
+
 function rawTierFromSample(
   sample: HostMemoryHeartbeatSample,
+  thresholds: EffectivePressureThresholds,
 ): HostMemoryPressureTier {
+  const nativePressure = nativePressureOf(sample);
   const availPct = computeAvailablePct(sample);
   const swap =
     sample.swapUsedBytes !== undefined && Number.isFinite(sample.swapUsedBytes)
@@ -124,35 +261,39 @@ function rawTierFromSample(
       : undefined;
 
   if (
-    sample.pressure === "critical" ||
-    (swap !== undefined && swap >= HOST_SWAP_CRITICAL_BYTES) ||
-    (availPct !== undefined && availPct < HOST_AVAIL_PCT_CRITICAL)
+    nativePressure === "critical" ||
+    (swap !== undefined && swap >= thresholds.swapCriticalBytes) ||
+    (availPct !== undefined && availPct < thresholds.ramCriticalAvailPct)
   ) {
     return "critical";
   }
   if (
-    sample.pressure === "warning" ||
-    (swap !== undefined && swap >= HOST_SWAP_WARNING_BYTES) ||
-    (availPct !== undefined && availPct < HOST_AVAIL_PCT_WARNING)
+    nativePressure === "warning" ||
+    (swap !== undefined && swap >= thresholds.swapWarningBytes) ||
+    (availPct !== undefined && availPct < thresholds.ramWarningAvailPct)
   ) {
     return "warning";
   }
   return "normal";
 }
 
-function meetsNormalExitHysteresis(sample: HostMemoryHeartbeatSample): boolean {
-  if (sample.pressure === "warning" || sample.pressure === "critical") {
+function meetsNormalExitHysteresis(
+  sample: HostMemoryHeartbeatSample,
+  thresholds: EffectivePressureThresholds,
+): boolean {
+  const nativePressure = nativePressureOf(sample);
+  if (nativePressure === "warning" || nativePressure === "critical") {
     return false;
   }
   if (
     sample.swapUsedBytes !== undefined &&
     Number.isFinite(sample.swapUsedBytes) &&
-    sample.swapUsedBytes >= HOST_SWAP_NORMAL_EXIT_BYTES
+    sample.swapUsedBytes >= thresholds.swapNormalExitBytes
   ) {
     return false;
   }
   const availPct = computeAvailablePct(sample);
-  if (availPct !== undefined && availPct < HOST_AVAIL_PCT_NORMAL_EXIT) {
+  if (availPct !== undefined && availPct < thresholds.ramNormalExitAvailPct) {
     return false;
   }
   return true;
@@ -160,19 +301,21 @@ function meetsNormalExitHysteresis(sample: HostMemoryHeartbeatSample): boolean {
 
 function meetsCriticalExitHysteresis(
   sample: HostMemoryHeartbeatSample,
+  thresholds: EffectivePressureThresholds,
 ): boolean {
-  if (sample.pressure === "critical") {
+  const nativePressure = nativePressureOf(sample);
+  if (nativePressure === "critical") {
     return false;
   }
   if (
     sample.swapUsedBytes !== undefined &&
     Number.isFinite(sample.swapUsedBytes) &&
-    sample.swapUsedBytes >= HOST_SWAP_CRITICAL_EXIT_BYTES
+    sample.swapUsedBytes >= thresholds.swapCriticalExitBytes
   ) {
     return false;
   }
   const availPct = computeAvailablePct(sample);
-  if (availPct !== undefined && availPct < HOST_AVAIL_PCT_CRITICAL_EXIT) {
+  if (availPct !== undefined && availPct < thresholds.ramCriticalExitAvailPct) {
     return false;
   }
   return true;
@@ -225,7 +368,25 @@ export class HostAdmissionController implements HostAdmissionGate {
       existing && now - existing.updatedAt <= this.#stalenessMs
         ? existing.tier
         : "normal";
-    const raw = rawTierFromSample(sample);
+
+    // When the Computer's Resource Manager policy explicitly disables pressure
+    // staggering, never gate or queue admissions based on swap or RAM pressure.
+    if (sample.policy?.staggerEnabled === false) {
+      this.#hosts.set(computerId, {
+        tier: "normal",
+        updatedAt: now,
+        consecutiveNormalExitBeats: 0,
+        lastSample: sample,
+      });
+      return {
+        previousTier,
+        tier: "normal",
+        relaxed: previousTier !== "normal",
+      };
+    }
+
+    const thresholds = resolveEffectiveThresholds(sample.policy);
+    const raw = rawTierFromSample(sample, thresholds);
 
     let nextTier: HostMemoryPressureTier = previousTier;
     let consecutiveNormal = existing?.consecutiveNormalExitBeats ?? 0;
@@ -235,12 +396,14 @@ export class HostAdmissionController implements HostAdmissionGate {
       nextTier = raw;
       consecutiveNormal = 0;
     } else if (previousTier === "critical") {
-      if (meetsCriticalExitHysteresis(sample)) {
+      if (meetsCriticalExitHysteresis(sample, thresholds)) {
         nextTier = "warning";
-        consecutiveNormal = meetsNormalExitHysteresis(sample) ? 1 : 0;
+        consecutiveNormal = meetsNormalExitHysteresis(sample, thresholds)
+          ? 1
+          : 0;
         if (
           consecutiveNormal >= this.#normalExitConsecutiveBeats &&
-          meetsNormalExitHysteresis(sample)
+          meetsNormalExitHysteresis(sample, thresholds)
         ) {
           nextTier = "normal";
           consecutiveNormal = 0;
@@ -250,7 +413,7 @@ export class HostAdmissionController implements HostAdmissionGate {
         consecutiveNormal = 0;
       }
     } else if (previousTier === "warning") {
-      if (meetsNormalExitHysteresis(sample)) {
+      if (meetsNormalExitHysteresis(sample, thresholds)) {
         consecutiveNormal += 1;
         if (consecutiveNormal >= this.#normalExitConsecutiveBeats) {
           nextTier = "normal";
@@ -358,11 +521,24 @@ export class HostAdmissionController implements HostAdmissionGate {
   }
 }
 
+export interface HeartbeatMemoryPolicyFields {
+  readonly stagger_enabled: boolean;
+  readonly swap_warning_bytes?: number;
+  readonly swap_warning_exit_bytes?: number;
+  readonly swap_critical_bytes?: number;
+  readonly swap_critical_exit_bytes?: number;
+  readonly ram_warning_avail_pct?: number;
+  readonly ram_warning_exit_avail_pct?: number;
+  readonly ram_critical_avail_pct?: number;
+  readonly ram_critical_exit_avail_pct?: number;
+}
+
 export interface HeartbeatMemoryFields {
   readonly host_memory_pressure?: HostMemoryPressureTier;
   readonly host_swap_used_bytes?: number;
   readonly host_ram_total_bytes?: number;
   readonly host_ram_available_bytes?: number;
+  readonly host_memory_pressure_policy?: HeartbeatMemoryPolicyFields;
 }
 
 export function observeHostHeartbeat(
@@ -377,10 +553,41 @@ export function observeHostHeartbeat(
     envelope.host_memory_pressure === undefined &&
     envelope.host_swap_used_bytes === undefined &&
     envelope.host_ram_total_bytes === undefined &&
-    envelope.host_ram_available_bytes === undefined
+    envelope.host_ram_available_bytes === undefined &&
+    envelope.host_memory_pressure_policy === undefined
   ) {
     return;
   }
+  const rawPolicy = envelope.host_memory_pressure_policy;
+  const policy: HostMemoryPressurePolicyInput | undefined = rawPolicy
+    ? {
+        staggerEnabled: rawPolicy.stagger_enabled,
+        ...(rawPolicy.swap_warning_bytes !== undefined
+          ? { swapWarningBytes: rawPolicy.swap_warning_bytes }
+          : {}),
+        ...(rawPolicy.swap_warning_exit_bytes !== undefined
+          ? { swapWarningExitBytes: rawPolicy.swap_warning_exit_bytes }
+          : {}),
+        ...(rawPolicy.swap_critical_bytes !== undefined
+          ? { swapCriticalBytes: rawPolicy.swap_critical_bytes }
+          : {}),
+        ...(rawPolicy.swap_critical_exit_bytes !== undefined
+          ? { swapCriticalExitBytes: rawPolicy.swap_critical_exit_bytes }
+          : {}),
+        ...(rawPolicy.ram_warning_avail_pct !== undefined
+          ? { ramWarningAvailPct: rawPolicy.ram_warning_avail_pct }
+          : {}),
+        ...(rawPolicy.ram_warning_exit_avail_pct !== undefined
+          ? { ramWarningExitAvailPct: rawPolicy.ram_warning_exit_avail_pct }
+          : {}),
+        ...(rawPolicy.ram_critical_avail_pct !== undefined
+          ? { ramCriticalAvailPct: rawPolicy.ram_critical_avail_pct }
+          : {}),
+        ...(rawPolicy.ram_critical_exit_avail_pct !== undefined
+          ? { ramCriticalExitAvailPct: rawPolicy.ram_critical_exit_avail_pct }
+          : {}),
+      }
+    : undefined;
   const transition = owners.hostAdmission().observeHeartbeat(computerId, {
     ...(envelope.host_memory_pressure !== undefined
       ? { pressure: envelope.host_memory_pressure }
@@ -394,6 +601,7 @@ export function observeHostHeartbeat(
     ...(envelope.host_ram_available_bytes !== undefined
       ? { ramAvailableBytes: envelope.host_ram_available_bytes }
       : {}),
+    ...(policy !== undefined ? { policy } : {}),
   });
   if (transition.previousTier !== transition.tier) {
     logAgentEvent("info", "runner.host_memory_pressure.changed", {

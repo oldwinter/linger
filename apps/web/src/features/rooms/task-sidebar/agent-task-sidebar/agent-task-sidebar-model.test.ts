@@ -320,4 +320,34 @@ describe("agent-task-sidebar-model", () => {
       ),
     ).toBe("You are LingerX reviewer on duty with snake_case and docs.");
   });
+
+  it("filters null work items and inbox entries without throwing (#1732)", () => {
+    const nowMs = Date.parse("2026-12-12T09:30:00Z");
+    const validItem = makeWorkItem({
+      id: "wi-valid",
+      number: 88,
+      state: "in_progress",
+      title: "Valid work item",
+    });
+
+    const result = buildAgentSidebarGroups({
+      agentActorId: "actor-codex",
+      filter: DEFAULT_AGENT_SIDEBAR_FILTER,
+      inbox: {
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [null as unknown as TeamHubNeedsYouDecisionItem],
+        generated_at: "2026-12-12T09:30:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [null as unknown as never],
+      },
+      items: [null as unknown as TeamHubWorkItem, validItem],
+      nowMs,
+      roomId: "room-dm",
+    });
+
+    expect(result.groups.in_progress.map((entry) => entry.item.id)).toEqual([
+      "wi-valid",
+    ]);
+    expect(result.all).toHaveLength(1);
+  });
 });

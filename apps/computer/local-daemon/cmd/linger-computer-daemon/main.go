@@ -662,8 +662,8 @@ func run(args []string) (resultErr error) {
 		permissionOptions.Cua = toolManager
 	}
 	rejectedModels := provider.NewRejectedModels(runtimeCredentialFiles(providerEnvironment))
-	rejectedModels.SetFingerprint("antigravity", func() string {
-		return localworkspace.AntigravityAccountIdentityFingerprint(currentProviderEnvironment())
+	rejectedModels.SetCheckedFingerprint("antigravity", func() (string, bool) {
+		return localworkspace.AntigravityAccountIdentityFingerprintChecked(currentProviderEnvironment())
 	})
 	inventory, err := newRuntimeInventory(
 		computer,
@@ -916,13 +916,15 @@ func run(args []string) (resultErr error) {
 		Runtimes:           runtimes,
 		EnabledRuntimes:    computer.EnabledRuntimes,
 		RuntimeDiagnostics: diagnostics, WorkspaceGrants: encodedGrants,
-		WorkspaceGrantRoots:       workspaceGrants,
-		StateDirectory:            computer.StateDirectory,
-		RuntimeHomeRoot:           filepath.Join(computer.StateDirectory, "runtime-homes"),
-		AntigravityHome:           antigravityHome,
-		AntigravityAccountKeyHash: antigravityAccountKeyHashFromDiagnostics(discovered.Diagnostics),
-		RuntimeObservations:       runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
-		OnModelUnavailable:        inventory.reject,
+		WorkspaceGrantRoots:            workspaceGrants,
+		StateDirectory:                 computer.StateDirectory,
+		RuntimeHomeRoot:                filepath.Join(computer.StateDirectory, "runtime-homes"),
+		AntigravityHome:                antigravityHome,
+		AntigravityAccountKeyHash:      antigravityAccountKeyHashFromDiagnostics(discovered.Diagnostics),
+		RuntimeObservations:            runtimeObservations(computer, provider.GatewayDiagnostics(discovered.Diagnostics), runtimeObservationRevision),
+		OnModelUnavailable:             inventory.reject,
+		CaptureModelRejectionSnapshot:  inventory.captureRejectionSnapshot,
+		OnModelUnavailableWithSnapshot: inventory.rejectWithSnapshot,
 		OnRuntimeAuthFailure: func(runtimeType string) {
 			if runtimeType == "" {
 				return
@@ -959,15 +961,16 @@ func run(args []string) (resultErr error) {
 		CLICredentials:      cliCredentials,
 		TeamHubCLIBin:       teamhubBin,
 		HerdrPanes:          herdrPanes, HerdrCore: herdrCore, Worktrees: sharedWorktrees,
-		WindowsGitBash:           daemonWindowsGitBash,
-		LocalModels:              localModels,
-		LocalModelsStateDir:      localModelsStateDir,
-		BasePiAgentDir:           baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
-		DownloadSourceFile:       downloadSourceFile,
-		LegacyDownloadSourceFile: legacyDownloadSourceFile,
-		DownloadSourceEnv:        baseProviderEnvironment,
-		AntigravityEnv:           currentProviderEnvironment,
-		LocalSpeech:              localSpeech, LocalTts: localTts,
+		WindowsGitBash:                daemonWindowsGitBash,
+		LocalModels:                   localModels,
+		LocalModelsStateDir:           localModelsStateDir,
+		BasePiAgentDir:                baseNonManagedPiDir(baseProviderEnvironment, localModelsStateDir),
+		DownloadSourceFile:            downloadSourceFile,
+		LegacyDownloadSourceFile:      legacyDownloadSourceFile,
+		DownloadSourceEnv:             baseProviderEnvironment,
+		AntigravityEnv:                currentProviderEnvironment,
+		OnAntigravityRefreshRequested: antigravityRefreshRequester(runtimeRefreshTarget),
+		LocalSpeech:                   localSpeech, LocalTts: localTts,
 		ModelSource:     modelSource,
 		SystemTelemetry: telemetryCollector, TelemetryTracker: telemetryCollector.Tracker(),
 		RuntimeSetup: runtimeSetup,
@@ -1120,7 +1123,7 @@ func run(args []string) (resultErr error) {
 		localModelsStateDir: localModelsStateDir,
 		kitUpdater:          kitUpdater,
 	}
-	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault)
+	closeControlServer, err := startDaemonControlServer(computer.StateDirectory, controller, toolManager, localVaults, credentialVault, newDaemonResourceManager(computer.StateDirectory, localDaemon, localModels, localSpeech, localTts).HTTPHandler())
 	if err != nil {
 		return err
 	}
@@ -1191,20 +1194,14 @@ func run(args []string) (resultErr error) {
 			MemoryPressure: func() string { return currentDaemonMemoryPressure(localDaemon) },
 			QuotaCooldown:  localDaemon.QuotaCooldown(),
 			HasPendingAntigravityCredentialReconciliation: localDaemon.HasPendingAntigravityCredentialNotification,
-			Refresh:        runtimeRefresh,
-			RefreshRuntime: runtimeRefreshTarget,
-			OnCredentialsChanged: func(runtimeType string) {
-				if runtimeType != "antigravity" {
-					return
-				}
-				if localDaemon != nil {
-					localDaemon.NotifyAntigravityCredentialsChanged()
-				}
-				if inventory.rejected != nil && inventory.rejected.Expire() {
-					go inventory.republish()
-				}
-			},
-			OnCatalogObserved: inventory.reconcileOffered,
+			Refresh:                       runtimeRefresh,
+			RefreshRuntime:                runtimeRefreshTarget,
+			CheckCredentials:              startAntigravityCredentialCheckChannel(ctx, currentProviderEnvironment),
+			OnCredentialsChanged:          antigravityCredentialsChangedHandler(localDaemon, inventory),
+			OnAntigravityCredentialSwitch: antigravityCredentialSwitchHandler(localDaemon, inventory),
+			AntigravityRefreshGeneration:  localDaemon.AntigravityUrgentRefreshSeq,
+			OnAntigravityRefreshSettled:   localDaemon.SettleAntigravityUrgentRefresh,
+			OnCatalogObserved:             inventory.reconcileOffered,
 			OnChanged: func(next provider.DiscoveryResult) error {
 				return applyDiscovered(ctx, next)
 			},
@@ -1707,6 +1704,7 @@ func applyRuntimeDiscovery(
 	controller *controlController,
 	inventory *runtimeInventory,
 ) error {
+	next = inventory.preserveInconclusiveIdentities(next)
 	nextProviders, nextRuntimes := providerInstallations(next, environment, localModelsStateDir)
 	inventory.reconcileAntigravityBeforeCatalog(next.Diagnostics)
 	providerCatalog.Replace(nextProviders)

@@ -26,6 +26,7 @@ const (
 // execution Context. Its process is outside the resident table until done
 // closes, when it is parked back or retired.
 type sessionCompact struct {
+	credential  string
 	id          string
 	agentID     string
 	runtimeType string
@@ -85,6 +86,9 @@ func (d *Daemon) handleSessionCompact(ctx context.Context, stream transport.Stre
 	entry := &sessionCompact{
 		id: request.CompactID, agentID: command.AgentID, runtimeType: command.RuntimeType, contextKey: key, startedAt: receivedAt,
 		cancel: cancel, done: make(chan struct{}),
+	}
+	if scoped, ok := session.(interface{ AntigravityCredential() string }); ok {
+		entry.credential = scoped.AntigravityCredential()
 	}
 	d.sessionCompactMu.Lock()
 	d.sessionCompacts[key] = entry
@@ -159,12 +163,16 @@ func (d *Daemon) executeSessionCompact(ctx context.Context, runtimeType, instruc
 	if runtimeType == "pi" {
 		prepare = func(prepareCtx context.Context, modelID string) error {
 			_, err := d.ensureModelGateway(prepareCtx, "pi", modelID, false)
-			if err == nil && modelID != "" {
+			if err == nil && (modelID != "" || d.hasLocalModelUnloadGuard()) {
 				if releaseLocalModel != nil {
 					releaseLocalModel()
+					releaseLocalModel = nil
 				}
-				releaseLocalModel = d.acquireLocalModelUse("pi", modelID)
-				_, err = d.ensureLocalModel(prepareCtx, "pi", modelID)
+				var release func()
+				_, release, _, err = d.ensureAndAcquireLocalModelUse(prepareCtx, "pi", modelID)
+				if err == nil {
+					releaseLocalModel = release
+				}
 			}
 			return err
 		}

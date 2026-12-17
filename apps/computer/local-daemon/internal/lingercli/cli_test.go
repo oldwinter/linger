@@ -114,6 +114,10 @@ func TestJSONAsValueOrAfterTerminatorKeepsTextErrors(t *testing.T) {
 		"ask helper hello --timeout --json",
 		"open --unknown -- --json",
 		"bogus -- --json",
+		"-- --json",
+		"vault -- --json",
+		"agents -- --json",
+		"airgap -- --json",
 		"vault search notes --limit -5",
 	} {
 		t.Run(args, func(t *testing.T) {
@@ -612,6 +616,180 @@ func TestResolveAgentRefStripsLeadingAtOnBothSidesAndAlignsAgentsTable(t *testin
 		}
 		if headerPurposeCol <= headerHandleCol || headerNameCol <= headerStatusCol {
 			t.Fatalf("unexpected column header offsets:\n%s", out.String())
+		}
+	}
+}
+
+func TestDoubleDashTerminatorHelpAndValueFlags(t *testing.T) {
+	ctx := context.Background()
+
+	// Bug C: `linger --json help <cmd>` and `linger help --json <cmd>` print <cmd> usage.
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--json", "help", "vault"}, "linger vault search"},
+		{[]string{"help", "--json", "agents"}, "linger agents list"},
+		{[]string{"--json", "--help", "open"}, "linger open [agent]"},
+	} {
+		var out, errBuf bytes.Buffer
+		rt := &Runtime{Stdout: &out, Stderr: &errBuf}
+		if code := Run(ctx, tc.args, rt); code != 0 || !strings.Contains(out.String(), tc.want) || errBuf.Len() != 0 {
+			t.Fatalf("Run(%v) = %d stdout=%q stderr=%q, want %q", tc.args, code, out.String(), errBuf.String(), tc.want)
+		}
+	}
+
+	// Bug A: `--json` before `--` still emits JSON error, while `-- --json` emits text error.
+	{
+		var out, errBuf bytes.Buffer
+		rt := &Runtime{Stdout: &out, Stderr: &errBuf}
+		code := Run(ctx, []string{"--json", "--", "foo"}, rt)
+		if code != 2 || !strings.Contains(out.String(), `"UNKNOWN_COMMAND"`) || errBuf.Len() != 0 {
+			t.Fatalf("Run(--json -- foo) = %d stdout=%q stderr=%q, want JSON UNKNOWN_COMMAND", code, out.String(), errBuf.String())
+		}
+	}
+	{
+		var out, errBuf bytes.Buffer
+		rt := &Runtime{Stdout: &out, Stderr: &errBuf}
+		code := Run(ctx, []string{"--", "--json"}, rt)
+		if code != 2 || out.Len() != 0 || !strings.Contains(errBuf.String(), "Unknown command") {
+			t.Fatalf("Run(-- --json) = %d stdout=%q stderr=%q, want plain stderr rc=2", code, out.String(), errBuf.String())
+		}
+	}
+
+	// Bug B: `--` terminates option scanning across open, ask, vault, airgap, agents.
+	{
+		var out, errBuf bytes.Buffer
+		rt := &Runtime{Stdout: &out, Stderr: &errBuf}
+		if code := Run(ctx, []string{"open", "--print-url", "--", "-agent"}, rt); code != 0 || strings.TrimSpace(out.String()) != "linger://agent/-agent" {
+			t.Fatalf("open -- -agent = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+		}
+	}
+	{
+		var opened string
+		var out, errBuf bytes.Buffer
+		rt := &Runtime{
+			Stdout: &out,
+			Stderr: &errBuf,
+			OpenURI: func(_ context.Context, uri string) error {
+				opened = uri
+				return nil
+			},
+		}
+		if code := Run(ctx, []string{"ask", "--open", "helper", "--", "-prompt"}, rt); code != 0 || opened != "linger://ask?agent=helper&q=-prompt" {
+			t.Fatalf("ask helper -- -prompt = %d opened=%q stdout=%q stderr=%q", code, opened, out.String(), errBuf.String())
+		}
+	}
+	{
+		var gotSearch localvault.SearchRequest
+		mux := http.NewServeMux()
+		mux.HandleFunc("/vaults/search", func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&gotSearch)
+			_ = json.NewEncoder(w).Encode(localvault.SearchResponse{Query: gotSearch.Query})
+		})
+		mux.HandleFunc("/airgap", func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"enabled": false})
+		})
+		mux.HandleFunc("/vaults", func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []localvault.VaultStatus{}})
+		})
+
+		var out, errBuf bytes.Buffer
+		rt := &Runtime{Stdout: &out, Stderr: &errBuf, Control: &stubControlCaller{handler: mux}}
+		if code := Run(ctx, []string{"vault", "search", "--", "-foo"}, rt); code != 0 || gotSearch.Query != "-foo" {
+			t.Fatalf("vault search -- -foo = %d query=%q stdout=%q stderr=%q", code, gotSearch.Query, out.String(), errBuf.String())
+		}
+		// Other vault subcommands also accept `--` without treating it as an unknown flag.
+		for _, subArgs := range [][]string{
+			{"vault", "status", "--", "-dash-vault"},
+			{"vault", "reindex", "--", "-dash-vault"},
+			{"vault", "unmount", "--", "-dash-vault"},
+		} {
+			out.Reset()
+			errBuf.Reset()
+			if code := Run(ctx, subArgs, rt); code == 0 || !strings.Contains(errBuf.String(), `mounted vault "-dash-vault" not found`) {
+				t.Fatalf("Run(%v) = %d stdout=%q stderr=%q, want vault lookup for -dash-vault", subArgs, code, out.String(), errBuf.String())
+			}
+		}
+		out.Reset()
+		errBuf.Reset()
+		if code := Run(ctx, []string{"vault", "list", "--"}, rt); code != 0 {
+			t.Fatalf("vault list -- = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+		}
+
+		// Bug D on vault search: `--tag --help` passes `--help` as the tag value, not help.
+		gotSearch = localvault.SearchRequest{}
+		out.Reset()
+		errBuf.Reset()
+		if code := Run(ctx, []string{"vault", "search", "--tag", "--help"}, rt); code != 0 || len(gotSearch.Tags) != 1 || gotSearch.Tags[0] != "--help" {
+			t.Fatalf("vault search --tag --help = %d tags=%v stdout=%q stderr=%q", code, gotSearch.Tags, out.String(), errBuf.String())
+		}
+
+		// `airgap status --` succeeds cleanly while `airgap status -- extra` rejects extra arg.
+		out.Reset()
+		errBuf.Reset()
+		if code := Run(ctx, []string{"airgap", "status", "--"}, rt); code != 0 {
+			t.Fatalf("airgap status -- = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+		}
+		out.Reset()
+		errBuf.Reset()
+		if code := Run(ctx, []string{"airgap", "status", "--", "extra"}, rt); code == 0 || !strings.Contains(errBuf.String(), "unexpected argument") {
+			t.Fatalf("airgap status -- extra = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
+		}
+	}
+
+	// Bug D: `linger agents list --query --help` treats `--help` as value of `--query`, not help.
+	{
+		rawKey := make([]byte, 32)
+		if _, err := rand.Read(rawKey); err != nil {
+			t.Fatal(err)
+		}
+		encodedKey := base64.StdEncoding.EncodeToString(rawKey)
+		var serverURL string
+		var queries []string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v0/local/identity", func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Nonce string `json:"nonce"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"proof": computeLocalIdentityProof(rawKey, req.Nonce, serverURL),
+			})
+		})
+		mux.HandleFunc("/v0/local/session", func(w http.ResponseWriter, _ *http.Request) {
+			http.SetCookie(w, &http.Cookie{Name: "teamhub_session", Value: "tok", Path: "/"})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"identity": map[string]any{"actors": []map[string]string{{"tenant_id": "ten_1"}}},
+			})
+		})
+		mux.HandleFunc("/v0/auth/logout", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		})
+		mux.HandleFunc("/v0/tenants/ten_1/agents", func(w http.ResponseWriter, r *http.Request) {
+			queries = append(queries, r.URL.Query().Get("q"))
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "page": map[string]any{}})
+		})
+		ts := httptest.NewServer(mux)
+		defer ts.Close()
+		serverURL = ts.URL
+
+		env := map[string]string{"LINGER_SERVER_URL": ts.URL, "LINGER_LOCAL_IDENTITY_KEY": encodedKey}
+		for _, tc := range []struct {
+			args []string
+			want string
+		}{
+			{[]string{"agents", "list", "--query", "--help"}, "--help"},
+			{[]string{"agents", "list", "-q", "-h"}, "-h"},
+		} {
+			var out, errBuf bytes.Buffer
+			rt := &Runtime{Stdout: &out, Stderr: &errBuf, Env: env, HTTPClient: ts.Client()}
+			if code := Run(ctx, tc.args, rt); code != 0 || strings.Contains(out.String(), "Usage:") {
+				t.Fatalf("Run(%v) = %d stdout=%q stderr=%q, expected API call not usage", tc.args, code, out.String(), errBuf.String())
+			}
+		}
+		if len(queries) != 2 || queries[0] != "--help" || queries[1] != "-h" {
+			t.Fatalf("expected API queries [--help -h], got %v", queries)
 		}
 	}
 }

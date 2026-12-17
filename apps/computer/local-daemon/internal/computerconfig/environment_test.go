@@ -135,3 +135,10 @@ func TestValidateEnvPassthroughRejectsInvalidAndControlPlaneKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeEnvironmentRejectsUnlistedLocaleAndOrcaNames(t *testing.T) {
+	env := RuntimeEnvironment(map[string]string{"LC_CTYPE": "C", "LC_MESSAGES": "C", "LC_SECRET": "x", "LC_FUTURE": "x", "ORCA_SECRET_TOKEN": "x", "GEMINI_API_KEY": "x"}, "")
+	if len(env) != 2 || env["LC_CTYPE"] != "C" || env["LC_MESSAGES"] != "C" {
+		t.Fatal("unexpected ambient environment passthrough")
+	}
+}

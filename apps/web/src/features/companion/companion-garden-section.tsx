@@ -95,6 +95,9 @@ export function CompanionGardenSection({
     Record<string, CompanionGardenCustomDomainResponse>
   >({});
   const copyTimerRef = useRef<number | undefined>(undefined);
+  const publishInFlightRef = useRef(false);
+  const unpublishInFlightRef = useRef(false);
+  const customDomainInFlightRef = useRef(false);
 
   useEffect(
     () => () => {
@@ -157,6 +160,9 @@ export function CompanionGardenSection({
       }
       void invalidateCompanionQueries(queryClient, tenantId);
     },
+    onSettled: () => {
+      publishInFlightRef.current = false;
+    },
   });
 
   const unpublishMutation = useMutation({
@@ -166,6 +172,9 @@ export function CompanionGardenSection({
       setConfirmUnpublishSlug(null);
       setNotice(t(m.gardenUnpublishedDone));
       void invalidateCompanionQueries(queryClient, tenantId);
+    },
+    onSettled: () => {
+      unpublishInFlightRef.current = false;
     },
   });
 
@@ -187,7 +196,38 @@ export function CompanionGardenSection({
       setDomainResponses((prev) => ({ ...prev, [response.slug]: response }));
       void invalidateCompanionQueries(queryClient, tenantId);
     },
+    onSettled: () => {
+      customDomainInFlightRef.current = false;
+    },
   });
+
+  function handlePublish(options: {
+    readonly localOnly: boolean;
+    readonly slug?: string;
+    readonly title?: string;
+  }) {
+    if (publishInFlightRef.current || publishMutation.isPending) return;
+    publishInFlightRef.current = true;
+    publishMutation.mutate(options);
+  }
+
+  function handleUnpublish(slug: string) {
+    if (unpublishInFlightRef.current || unpublishMutation.isPending) return;
+    unpublishInFlightRef.current = true;
+    unpublishMutation.mutate(slug);
+  }
+
+  function handleCustomDomain(input: {
+    readonly domain: string;
+    readonly slug: string;
+    readonly verify: boolean;
+  }) {
+    if (customDomainInFlightRef.current || customDomainMutation.isPending) {
+      return;
+    }
+    customDomainInFlightRef.current = true;
+    customDomainMutation.mutate(input);
+  }
 
   const copyText = async (key: string, value: string) => {
     window.clearTimeout(copyTimerRef.current);
@@ -208,7 +248,11 @@ export function CompanionGardenSection({
     status.mode === "local_only" ||
     publishMutation.isPending;
 
-  const gardens = Array.isArray(status.gardens) ? status.gardens : [];
+  const gardens = Array.isArray(status.gardens)
+    ? status.gardens.filter((garden): garden is CompanionGardenDeployment =>
+        Boolean(garden && typeof garden === "object" && garden.slug),
+      )
+    : [];
 
   return (
     <CompanionSection
@@ -216,7 +260,7 @@ export function CompanionGardenSection({
         <>
           <Button
             loading={publishMutation.isPending}
-            onClick={() => publishMutation.mutate({ localOnly: true })}
+            onClick={() => handlePublish({ localOnly: true })}
             size="compact"
             tone="secondary"
           >
@@ -226,7 +270,7 @@ export function CompanionGardenSection({
           <Button
             disabled={hostedPublishDisabled}
             loading={publishMutation.isPending}
-            onClick={() => publishMutation.mutate({ localOnly: false })}
+            onClick={() => handlePublish({ localOnly: false })}
             size="compact"
             tone="primary"
           >
@@ -378,7 +422,7 @@ export function CompanionGardenSection({
                       <Button
                         disabled={hostedPublishDisabled}
                         onClick={() =>
-                          publishMutation.mutate({
+                          handlePublish({
                             localOnly: false,
                             slug: garden.slug,
                             title: garden.title,
@@ -403,9 +447,7 @@ export function CompanionGardenSection({
                           <Button
                             data-voice-risk="never"
                             loading={unpublishMutation.isPending}
-                            onClick={() =>
-                              unpublishMutation.mutate(garden.slug)
-                            }
+                            onClick={() => handleUnpublish(garden.slug)}
                             size="compact"
                             tone="danger"
                           >
@@ -463,7 +505,7 @@ export function CompanionGardenSection({
                               customDomainMutation.isPending
                             }
                             onClick={() =>
-                              customDomainMutation.mutate({
+                              handleCustomDomain({
                                 domain: domainInput,
                                 slug: garden.slug,
                                 verify: false,
@@ -482,7 +524,7 @@ export function CompanionGardenSection({
                             }
                             loading={customDomainMutation.isPending}
                             onClick={() =>
-                              customDomainMutation.mutate({
+                              handleCustomDomain({
                                 domain: activeDomain,
                                 slug: garden.slug,
                                 verify: true,

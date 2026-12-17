@@ -687,7 +687,7 @@ func (a *MFluxAdapter) runOneShotCLI(
 	if a.closed {
 		a.mu.Unlock()
 		go func() {
-			_ = cmd.Wait()
+			_ = process.Wait(cmd)
 			_ = process.Signal(cmd, syscall.SIGKILL)
 			_ = process.WaitEmpty(cmd, 2*time.Second)
 			process.Release(cmd)
@@ -704,7 +704,7 @@ func (a *MFluxAdapter) runOneShotCLI(
 	a.mu.Unlock()
 
 	go func() {
-		waitErr := cmd.Wait()
+		waitErr := process.Wait(cmd)
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		_ = process.WaitEmpty(cmd, 2*time.Second)
 		process.Release(cmd)

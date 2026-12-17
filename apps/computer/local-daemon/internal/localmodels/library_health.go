@@ -137,12 +137,11 @@ func (l *Library) cachedLoadedHealthy(ctx context.Context, row wire.LocalModel) 
 	return l.probeHealth(ctx, healthURL)
 }
 
-// needsUnloadBeforeLoad reports whether modelID holds a stale failed record
-// whose engine health check failed and must be reset to idle before reloading.
-func (l *Library) needsUnloadBeforeLoad(_ context.Context, modelID string) bool {
-	l.mu.Lock()
+// needsUnloadBeforeLoadLocked reports whether modelID holds a stale failed
+// record whose engine health check failed and must be reset to idle before
+// reloading. The caller must hold l.mu.
+func (l *Library) needsUnloadBeforeLoadLocked(modelID string) bool {
 	row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == modelID })
-	l.mu.Unlock()
 	if row == nil {
 		return false
 	}

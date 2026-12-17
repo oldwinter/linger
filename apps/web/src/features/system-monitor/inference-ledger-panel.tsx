@@ -43,16 +43,27 @@ function stageBadgeTone(
 function resolveDisplayedSlots(
   inference: SystemTelemetryInference,
 ): readonly SystemTelemetrySlot[] {
-  const slots = Array.isArray(inference.slots) ? inference.slots : [];
+  const slots = Array.isArray(inference.slots)
+    ? inference.slots.filter((slot): slot is SystemTelemetrySlot =>
+        Boolean(slot && typeof slot === "object"),
+      )
+    : [];
   if (slots.length > 0) {
     return slots.slice(0, 8);
   }
   if (!(inference.total_slots > 0)) {
     return [];
   }
-  const requests = Array.isArray(inference.requests) ? inference.requests : [];
+  const requests = Array.isArray(inference.requests)
+    ? inference.requests.filter((request): request is SystemTelemetryRequest =>
+        Boolean(request && typeof request === "object"),
+      )
+    : [];
   const loadedModels = Array.isArray(inference.loaded_models)
-    ? inference.loaded_models
+    ? inference.loaded_models.filter(
+        (model): model is NonNullable<typeof model> =>
+          Boolean(model && typeof model === "object"),
+      )
     : [];
   return Array.from(
     { length: Math.min(8, inference.total_slots) },
@@ -84,7 +95,11 @@ export function InferenceLedgerPanel({
   readonly inference: SystemTelemetryInference;
 }) {
   const { language, t } = useTranslation();
-  const requests = Array.isArray(inference.requests) ? inference.requests : [];
+  const requests = Array.isArray(inference.requests)
+    ? inference.requests.filter((request): request is SystemTelemetryRequest =>
+        Boolean(request && typeof request === "object"),
+      )
+    : [];
   const [expandedReqId, setExpandedReqId] = useState<string | null>(
     () => requests[0]?.id ?? null,
   );
@@ -147,7 +162,13 @@ function SlotStripGrid({
   const { t } = useTranslation();
   const deferredCount = inference.requests_deferred ?? 0;
 
-  if (slots.length === 0) {
+  const safeSlots = Array.isArray(slots)
+    ? slots.filter((slot): slot is SystemTelemetrySlot =>
+        Boolean(slot && typeof slot === "object"),
+      )
+    : [];
+
+  if (safeSlots.length === 0) {
     return (
       <div className="mt-3 space-y-2">
         <div className="rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
@@ -177,9 +198,12 @@ function SlotStripGrid({
   return (
     <div className="mt-3 space-y-2">
       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-        {slots.map((slot) => {
+        {safeSlots.map((slot) => {
           const loadedModels = Array.isArray(inference.loaded_models)
-            ? inference.loaded_models
+            ? inference.loaded_models.filter(
+                (model): model is NonNullable<typeof model> =>
+                  Boolean(model && typeof model === "object"),
+              )
             : [];
           const cap =
             slot.n_ctx && slot.n_ctx > 0

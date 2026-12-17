@@ -171,6 +171,16 @@ func TestExternalNonOwnerBlockedActions(t *testing.T) {
 		"list_external_askers",
 		"list_external_channel_bindings",
 		"list_external_conversation_links",
+		"check_task",
+		"send_task",
+		"stop_task",
+		"update_task",
+		"search_knowledge",
+		"read_knowledge",
+		"ask_user",
+		"list_available_agents",
+		"get_agent",
+		"list_connected_apps",
 	} {
 		if !externalNonOwnerBlockedAction(blocked) {
 			t.Errorf("externalNonOwnerBlockedAction(%q) = false, want true", blocked)
@@ -180,7 +190,6 @@ func TestExternalNonOwnerBlockedActions(t *testing.T) {
 		"send_message",
 		"execute_app_tool",
 		"prepare_external_reply",
-		"search_knowledge",
 		"create_task",
 	} {
 		if externalNonOwnerBlockedAction(allowedWithFurtherChecks) {

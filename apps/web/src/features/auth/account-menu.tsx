@@ -174,15 +174,14 @@ export function AccountMenu({
   const atmosphere = useLiveAtmosphere();
   const workspaceState = useDesktopLocalWorkspaceState();
   const isLocalWorkspace = workspaceState !== "remote";
-  const currentActor = identity.actors.find(
-    (actor) => actor.tenant_id === tenantId,
-  );
+  const currentActor = Array.isArray(identity.actors)
+    ? identity.actors.find((actor) => actor?.tenant_id === tenantId)
+    : undefined;
+  const accountEmail = identity.account?.email ?? "";
   const name =
     currentActor?.display_name?.trim() ||
-    (isLocalWorkspace ? t(m.localWorkspace) : identity.account.email);
-  const identifier = isLocalWorkspace
-    ? t(m.localWorkspace)
-    : identity.account.email;
+    (isLocalWorkspace ? t(m.localWorkspace) : accountEmail);
+  const identifier = isLocalWorkspace ? t(m.localWorkspace) : accountEmail;
   const desktop = useDesktopUpdate();
   const unseenEvolutionPulse = useSyncExternalStore(
     subscribeEvolutionAtlasChange,

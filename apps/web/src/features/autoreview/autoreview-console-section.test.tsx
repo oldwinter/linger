@@ -485,4 +485,40 @@ describe("AutoreviewConsoleSection", () => {
     );
     expect(offlineErr).toHaveTextContent(zhCN.autoreview.errorComputerOffline);
   });
+
+  it("allows header and enterprise-lock StatusPills to wrap within narrow 390px cards (#1768)", async () => {
+    const client = makeClient(
+      makeOverview({
+        enterprise_lock: {
+          disable_graduated_autonomy: true,
+          locked: true,
+          max_outbound_requests_per_hour: 60,
+          max_outbound_requests_per_minute: 10,
+          policy_version: "v3",
+        },
+        local_model_status: {
+          model_id: "qwen2.5-coder-32b-instruct-mlx-quantized",
+          provider: "ollama",
+          ready: false,
+          zero_egress_verified: true,
+        },
+      }),
+    );
+    renderConsole(client);
+
+    const fallbackPill = await screen.findByTestId("autoreview-fallback-pill");
+    expect(fallbackPill.className).toContain("max-w-full");
+    expect(fallbackPill.className).toContain("min-w-0");
+    expect(fallbackPill.className).toContain(
+      "[&>.town-badge]:whitespace-normal!",
+    );
+    expect(fallbackPill.className).toContain("[&>.town-badge]:max-w-full!");
+
+    const lockBanner = screen.getByTestId("autoreview-enterprise-lock-banner");
+    const lockPillRow = lockBanner.firstElementChild as HTMLElement;
+    expect(lockPillRow.className).toContain("max-w-full");
+    expect(lockPillRow.className).toContain(
+      "[&>.town-badge]:whitespace-normal!",
+    );
+  });
 });

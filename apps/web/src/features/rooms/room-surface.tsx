@@ -146,16 +146,14 @@ import {
 import { useRoomBtwCabin } from "./side-chat/use-room-btw-cabin";
 import { useSideChatShortcut } from "./side-chat/side-chat-shortcut";
 import { steerRunPath } from "./steer-run";
+import { RoomResourceCapsule } from "@/features/resource-manager/shell-topbar-capsules";
 import { useRoomActivity } from "./use-room-activity";
 
 // Share the after-chat warmup and immediate-open import. A warmed module renders
 // directly, avoiding React.lazy's first-render Suspense delay.
-let loadedRoomTaskSidebar:
-  | typeof import("./task-sidebar/room-task-sidebar").RoomTaskSidebar
-  | undefined;
-let roomTaskSidebarModule:
-  | Promise<typeof import("./task-sidebar/room-task-sidebar")>
-  | undefined;
+type RoomTaskSidebarModule = typeof import("./task-sidebar/room-task-sidebar");
+let loadedRoomTaskSidebar: RoomTaskSidebarModule["RoomTaskSidebar"] | undefined;
+let roomTaskSidebarModule: Promise<RoomTaskSidebarModule> | undefined;
 function loadRoomTaskSidebar() {
   roomTaskSidebarModule ??= import("./task-sidebar/room-task-sidebar").then(
     (module) => {
@@ -1382,6 +1380,7 @@ function RoomHeader({
           compact ? "gap-1" : "gap-3",
         )}
       >
+        <RoomResourceCapsule compact={compact} tenantId={tenantId} />
         {!simple && showHeaderSideChatButton ? (
           <SideChatHeaderButton
             compact={compact}

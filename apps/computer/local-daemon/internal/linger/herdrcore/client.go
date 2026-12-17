@@ -174,7 +174,7 @@ func startConnectStdio(ctx context.Context, executable, session string, extraEnv
 	_ = outWrite.Close()
 	waitDone := make(chan struct{})
 	go func() {
-		_ = cmd.Wait()
+		_ = process.Wait(cmd)
 		close(waitDone)
 	}()
 	return &stdioConn{

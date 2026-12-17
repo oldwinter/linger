@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	"log/slog"
 	"maps"
 	"slices"
@@ -9,6 +10,88 @@ import (
 
 	ws "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
+
+// IsCustomAntigravityWrapperPath reports whether overridePath points to a custom
+// Antigravity wrapper rather than the official agy executable.
+func IsCustomAntigravityWrapperPath(canonicalPath, overridePath string) bool {
+	return ws.IsCustomAntigravityWrapperPath(canonicalPath, overridePath)
+}
+
+func isAntigravityCustomWrapperDiagnostic(diagnostic RuntimeDiagnostic) bool {
+	return diagnostic.Type == "antigravity" && ws.IsCustomAntigravityWrapperPath(diagnostic.ExecutablePath, diagnostic.ExecutableOverride)
+}
+
+func resolveAntigravityAdoptedAccountHash(tracker *QuotaCooldownTracker, spec OperationSpec, pinned pinnedOperationIdentity) string {
+	if pinned.adoptedIdentity {
+		return pinned.accountKeyHash
+	}
+	if tracker != nil {
+		if adopted := tracker.AdoptedAccountKeyHashForExecutable(spec.Provider, spec.ExecutablePath); adopted != "" {
+			return adopted
+		}
+	}
+	// Discovery may already have verified the wrapper before its first Run.
+	if spec.AccountIdentityKnown && ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
+		return spec.AccountKeyHash
+	}
+	return ""
+}
+
+func prepareAntigravityOperationHome(
+	ctx context.Context,
+	runtimeHomeRoot string,
+	environment map[string]string,
+	spec OperationSpec,
+	expectedAccountKeyHash string,
+	adoptedAccountKeyHash string,
+	retire func(string) error,
+) (*ws.RuntimeHome, error) {
+	expected := strings.TrimSpace(expectedAccountKeyHash)
+	if expected == "" {
+		expected = strings.TrimSpace(spec.AccountKeyHash)
+	}
+	return ws.PrepareAntigravityRuntimeHomeWithOptions(
+		ctx,
+		runtimeHomeRoot,
+		environment,
+		ws.RuntimeHomeIdentity{
+			TenantID:     spec.TenantID,
+			OwnerActorID: spec.OwnerActorID,
+			AgentID:      spec.AgentID,
+			ScopeID:      spec.ScopeID,
+			ProviderType: spec.Provider,
+		},
+		retire,
+		ws.AntigravityRuntimeHomeOptions{
+			ExpectedAccountKeyHash: expected,
+			AdoptedAccountKeyHash:  strings.TrimSpace(adoptedAccountKeyHash),
+		},
+	)
+}
+
+func antigravityWatchPaths(env map[string]string) (sourceDir, keyringMarkerFile, keychainDBPath string) {
+	return ws.AntigravityUserAppDataDir(env), ws.AntigravityKeyringUnavailableFile, ws.AntigravityKeychainLoginDBPath(env)
+}
+
+func invalidateAntigravityOrcaCache() {
+	ws.InvalidateAntigravityOrcaIdentityCache()
+}
+
+// AntigravityHostActiveAccountChanged invalidates any cached Orca identity and
+// reports whether the live host Antigravity account differs from the cached
+// ready state (or whether the cached state is not ready while a host account
+// is active). It returns false when host identity lookup is inconclusive.
+func AntigravityHostActiveAccountChanged(env map[string]string, present bool, status, accountEmail, accountKeyHash string) bool {
+	ws.InvalidateAntigravityOrcaIdentityCache()
+	activeID, state, _ := ws.ReadAntigravityHostActivePublicIdentityState(env)
+	if state != ws.AntigravityIdentityKnown {
+		return false
+	}
+	if !present || status != "ready" {
+		return true
+	}
+	return AntigravityAccountIdentityChanged(accountEmail, accountKeyHash, activeID.Email, activeID.AccountKeyHash)
+}
 
 type pinnedOperationIdentity struct {
 	baseScope               string
@@ -19,6 +102,7 @@ type pinnedOperationIdentity struct {
 	adoptedEmail            string
 	adoptedIdentityKnown    bool
 	preRunRuntimeHomeHash   string
+	preRunRuntimeHomeState  ws.AntigravityAppDataTokenState
 	quotaGeneration         uint64
 	accountEmail            string
 	accountIdentityKnown    bool
@@ -26,24 +110,31 @@ type pinnedOperationIdentity struct {
 	overrideSource          string
 	hostIdentity            ws.AntigravityPublicIdentity
 	hasHostIdentity         bool
+	hostActiveIdentity      ws.AntigravityPublicIdentity
+	hasHostActiveIdentity   bool
+	hostKeychainActive      bool
 }
 
-func resolveRuntimeAccountIdentity(
+func resolveRuntimeAccountIdentityState(
 	runtimeType, probedEmail, probedKeyHash string,
 	probedIdentityKnown bool,
 	environment map[string]string,
-) (accountEmail, accountKeyHash string, identityKnown bool) {
+) (accountEmail, accountKeyHash string, identityKnown bool, inconclusive bool) {
 	accountEmail = SanitizePublicAccountEmail(probedEmail)
 	accountKeyHash = strings.TrimSpace(probedKeyHash)
 	if accountEmail != "" || accountKeyHash != "" || probedIdentityKnown {
-		return accountEmail, accountKeyHash, true
+		return accountEmail, accountKeyHash, true, false
 	}
 	if runtimeType == "antigravity" {
-		if identity, ok := ws.ReadAntigravityLocalPublicIdentity(environment); ok {
-			return SanitizePublicAccountEmail(identity.Email), strings.TrimSpace(identity.AccountKeyHash), true
+		identity, state, _ := ws.ReadAntigravityHostActivePublicIdentityState(environment)
+		switch state {
+		case ws.AntigravityIdentityKnown:
+			return SanitizePublicAccountEmail(identity.Email), strings.TrimSpace(identity.AccountKeyHash), true, false
+		case ws.AntigravityIdentityInconclusive:
+			return "", "", false, true
 		}
 	}
-	return "", "", false
+	return "", "", false, false
 }
 
 func resolveEffectiveOperationAccountEmail(spec OperationSpec, runtimeHomePath, cachedEmail string) string {
@@ -68,6 +159,12 @@ func resolveEffectiveOperationAccountIdentity(
 						return email, true
 					}
 				}
+				if active, activeOK := ws.ReadAntigravityHostActivePublicIdentity(spec.Environment); activeOK &&
+					ws.AntigravitySameAccount(isolated, active) {
+					if email := SanitizePublicAccountEmail(active.Email); email != "" {
+						return email, true
+					}
+				}
 				return "", true
 			}
 		}
@@ -83,7 +180,7 @@ func resolveEffectiveOperationAccountIdentity(
 		if spec.AccountIdentityKnown {
 			return "", true
 		}
-		if identity, ok := ws.ReadAntigravityLocalPublicIdentity(spec.Environment); ok {
+		if identity, ok := ws.ReadAntigravityHostActivePublicIdentity(spec.Environment); ok {
 			return SanitizePublicAccountEmail(identity.Email), true
 		}
 		return "", false
@@ -121,8 +218,21 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 		pinned.baseScope = quotaCooldownBaseScopeKey(spec, pinned.credFingerprint)
 		pinned.discoveryAccountKeyHash = strings.TrimSpace(spec.AccountKeyHash)
 		pinned.accountKeyHash, pinned.adoptedEmail, pinned.adoptedIdentityKnown, pinned.adoptedIdentity, pinned.quotaGeneration =
-			e.QuotaCooldown.resolveObservedIdentity(spec.Provider, pinned.baseScope, pinned.discoveryAccountKeyHash)
+			e.QuotaCooldown.resolveObservedIdentityForExecutable(spec.Provider, pinned.baseScope, spec.ExecutablePath, pinned.discoveryAccountKeyHash)
 		pinned.hostIdentity, pinned.hasHostIdentity = ws.ReadAntigravityLocalPublicIdentity(spec.Environment)
+		var hostActiveState ws.AntigravityIdentityLookupState
+		pinned.hostActiveIdentity, hostActiveState, pinned.hostKeychainActive = ws.ReadAntigravityHostActivePublicIdentityState(spec.Environment)
+		pinned.hasHostActiveIdentity = hostActiveState == ws.AntigravityIdentityKnown
+		if !pinned.adoptedIdentity &&
+			pinned.hasHostActiveIdentity &&
+			!ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) {
+			activeHash := strings.TrimSpace(pinned.hostActiveIdentity.AccountKeyHash)
+			if activeHash != "" && (pinned.discoveryAccountKeyHash == "" || pinned.discoveryAccountKeyHash != activeHash) {
+				pinned.accountKeyHash = activeHash
+				pinned.adoptedEmail = SanitizePublicAccountEmail(pinned.hostActiveIdentity.Email)
+				pinned.adoptedIdentityKnown = true
+			}
+		}
 		return pinned
 	}
 	pinned.quotaGeneration = e.QuotaCooldown.Generation(spec.Provider)
@@ -130,9 +240,24 @@ func pinOperationIdentityStart(e Executor, spec OperationSpec) pinnedOperationId
 }
 
 func runtimeHomeIdentityMatchesUntouchedHostSeed(
+	spec OperationSpec,
 	isolated ws.AntigravityPublicIdentity,
+	postState ws.AntigravityAppDataTokenState,
 	pinned pinnedOperationIdentity,
 ) bool {
+	if pinned.preRunRuntimeHomeState.ModifiedComparedTo(postState) ||
+		pinned.preRunRuntimeHomeState.KeyringMarkerCreatedComparedTo(postState) {
+		// Child process or wrapper created, replaced, or modified the isolated
+		// token file or keyring-unavailable marker during this run; always
+		// treat it as authoritative.
+		return false
+	}
+	if pinned.hostKeychainActive &&
+		!ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) &&
+		pinned.hasHostIdentity &&
+		ws.AntigravitySameAccount(isolated, pinned.hostIdentity) {
+		return true
+	}
 	if pinned.accountKeyHash == "" || !pinned.hasHostIdentity {
 		return false
 	}
@@ -154,9 +279,10 @@ func pinOperationRuntimeHomeIdentity(
 ) {
 	effectiveHomePath := runtimeHomePath
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && runtimeHomePath != "" {
+		pinned.preRunRuntimeHomeState = ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if preRun, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok {
 			pinned.preRunRuntimeHomeHash = strings.TrimSpace(preRun.AccountKeyHash)
-			if runtimeHomeIdentityMatchesUntouchedHostSeed(preRun, *pinned) {
+			if runtimeHomeIdentityMatchesUntouchedHostSeed(spec, preRun, pinned.preRunRuntimeHomeState, *pinned) {
 				effectiveHomePath = ""
 			}
 		}
@@ -173,8 +299,9 @@ func resolveCompletedOperationFailureIdentity(
 	var observed ws.AntigravityPublicIdentity
 	hasObserved := false
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && runtimeHomePath != "" {
+		postState := ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
-			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, pinned) {
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(spec, candidate, postState, pinned) {
 			observed = candidate
 			hasObserved = true
 		}
@@ -193,6 +320,11 @@ func resolveCompletedOperationFailureIdentityWithObserved(
 	if strings.EqualFold(strings.TrimSpace(spec.Provider), "antigravity") && hasObserved {
 		if email := SanitizePublicAccountEmail(observed.Email); email != "" {
 			return email, true, overridePath, overrideSource
+		}
+		if pinned.hasHostActiveIdentity && ws.AntigravitySameAccount(observed, pinned.hostActiveIdentity) {
+			if email := SanitizePublicAccountEmail(pinned.hostActiveIdentity.Email); email != "" {
+				return email, true, overridePath, overrideSource
+			}
 		}
 		if pinned.hasHostIdentity && ws.AntigravitySameAccount(observed, pinned.hostIdentity) {
 			if email := SanitizePublicAccountEmail(pinned.hostIdentity.Email); email != "" {
@@ -215,8 +347,9 @@ func applyCompletedOperationIdentityAndCooldown(
 	var observed ws.AntigravityPublicIdentity
 	hasObserved := false
 	if isAntigravity && runtimeHomePath != "" {
+		postState := ws.ReadAntigravityRuntimeHomeTokenState(runtimeHomePath)
 		if candidate, ok := ws.ReadAntigravityRuntimeHomePublicIdentity(runtimeHomePath); ok &&
-			!runtimeHomeIdentityMatchesUntouchedHostSeed(candidate, pinned) {
+			!runtimeHomeIdentityMatchesUntouchedHostSeed(spec, candidate, postState, pinned) {
 			observed = candidate
 			hasObserved = true
 		}
@@ -249,16 +382,25 @@ func applyCompletedOperationIdentityAndCooldown(
 			}
 		}
 	}
+	isWrapperObserved := isAntigravity && hasObserved &&
+		(ws.IsCustomAntigravityWrapperPath(spec.ExecutablePath, spec.ExecutableOverride) ||
+			(shouldAdoptObserved && (!pinned.hasHostIdentity || !ws.AntigravitySameAccount(observed, pinned.hostIdentity)) &&
+				(!pinned.hasHostActiveIdentity || !ws.AntigravitySameAccount(observed, pinned.hostActiveIdentity))))
+	if useSingleAccountCooldown && isWrapperObserved && !shouldAdoptObserved && !credChanged {
+		e.QuotaCooldown.confirmWrapperIdentity(spec.ExecutablePath, pinned, observed.AccountKeyHash, resolvedEmail)
+	}
 	if result.Status == "completed" {
 		if useSingleAccountCooldown && !credChanged {
 			if shouldAdoptObserved {
-				e.QuotaCooldown.adoptObservedIdentityIfGeneration(
+				e.QuotaCooldown.adoptObservedIdentityForExecutableWithWrapperIfGeneration(
 					spec.Provider,
 					pinned.baseScope,
+					spec.ExecutablePath,
 					pinned.discoveryAccountKeyHash,
 					effectiveAccountKeyHash,
 					resolvedEmail,
 					resolvedIdentityKnown,
+					isWrapperObserved,
 					pinned.quotaGeneration,
 				)
 				return
@@ -274,13 +416,15 @@ func applyCompletedOperationIdentityAndCooldown(
 	event, isQuota := classifyQuotaFailure(spec.Provider, "", *result, e.currentTime())
 	if !isQuota {
 		if useSingleAccountCooldown && !credChanged && shouldAdoptObserved {
-			e.QuotaCooldown.adoptObservedIdentityIfGeneration(
+			e.QuotaCooldown.adoptObservedIdentityForExecutableWithWrapperIfGeneration(
 				spec.Provider,
 				pinned.baseScope,
+				spec.ExecutablePath,
 				pinned.discoveryAccountKeyHash,
 				effectiveAccountKeyHash,
 				resolvedEmail,
 				resolvedIdentityKnown,
+				isWrapperObserved,
 				pinned.quotaGeneration,
 			)
 		}
@@ -303,13 +447,15 @@ func applyCompletedOperationIdentityAndCooldown(
 			applied bool
 		)
 		if shouldAdoptObserved {
-			entered, active, applied = e.QuotaCooldown.adoptObservedAndRecordIfGeneration(
+			entered, active, applied = e.QuotaCooldown.adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
 				spec.Provider,
 				pinned.baseScope,
+				spec.ExecutablePath,
 				pinned.discoveryAccountKeyHash,
 				effectiveAccountKeyHash,
 				resolvedEmail,
 				resolvedIdentityKnown,
+				isWrapperObserved,
 				scopeKey,
 				event,
 				pinned.quotaGeneration,
@@ -377,7 +523,7 @@ func antigravityObservationAccepted(rawObserved, final []RuntimeDiagnostic, prob
 		return false
 	}
 	if curr.Status == "ready" {
-		if curr.authProbeDegraded {
+		if curr.authProbeDegraded || curr.AccountIdentityInconclusive || raw.AccountIdentityInconclusive {
 			return false
 		}
 		if len(raw.Models) == 0 && len(curr.Models) > 0 {
@@ -419,9 +565,10 @@ func withAntigravityObservationCached(result DiscoveryResult, cached bool) Disco
 // ticks so neither a cached/timeout tick nor a failed Gateway publish can drop
 // a pending credential reconciliation or miss a subsequent fresh account switch.
 type antigravityMonitorTracker struct {
-	lastFresh            *RuntimeDiagnostic
-	pendingCredReconcile bool
-	lastApplyFailed      bool
+	lastFresh               *RuntimeDiagnostic
+	pendingCredReconcile    bool
+	awaitingHostObservation bool
+	lastApplyFailed         bool
 }
 
 func newAntigravityMonitorTracker(initial []RuntimeDiagnostic) antigravityMonitorTracker {
@@ -442,11 +589,20 @@ func (m *antigravityMonitorTracker) noteCredentialsNotified() {
 	m.pendingCredReconcile = true
 }
 
-func (m *antigravityMonitorTracker) notifyHostCredentialsChanged(onCredentialsChanged func(string)) {
-	if onCredentialsChanged == nil {
+func (m *antigravityMonitorTracker) notifyHostCredentialsChanged(
+	onCredentialsChanged func(string),
+	onCredentialSwitch func(previousFingerprint, currentFingerprint string),
+	previousFingerprint, currentFingerprint string,
+) {
+	switch {
+	case onCredentialSwitch != nil:
+		onCredentialSwitch(previousFingerprint, currentFingerprint)
+	case onCredentialsChanged != nil:
+		onCredentialsChanged("antigravity")
+	default:
 		return
 	}
-	onCredentialsChanged("antigravity")
+	m.awaitingHostObservation = true
 	m.noteCredentialsNotified()
 }
 
@@ -492,7 +648,7 @@ func (m *antigravityMonitorTracker) reconcilePostProbe(
 	if notifyAntigravityAccountSwitch(
 		m.previousFreshDiagnostics(),
 		next,
-		alreadyNotified,
+		alreadyNotified || m.awaitingHostObservation,
 		freshObservation,
 		observedConflict,
 		tracker,
@@ -501,6 +657,9 @@ func (m *antigravityMonitorTracker) reconcilePostProbe(
 		m.noteCredentialsNotified()
 	}
 	if freshObservation {
+		// A failed publish still consumes this observation. A later switch
+		// needs its own invalidation even while publication is pending.
+		m.awaitingHostObservation = false
 		m.noteFreshObservation(next)
 	}
 	return observedConflict, m.needsFreshReconciliation(freshObservation, hasExternalPending)
@@ -608,4 +767,16 @@ func buildQuotaCooldownBlockedExecution(e Executor, spec OperationSpec, scopeKey
 	}
 	close(resultCh)
 	return execution
+}
+
+// RefreshAndReadAntigravityHostActiveIdentity invalidates the cached Orca
+// identity and returns the host's currently active public Antigravity identity
+// when confirmed, propagating the caller's context.
+func RefreshAndReadAntigravityHostActiveIdentity(ctx context.Context, env map[string]string) (email, subject, accountKeyHash string, known bool) {
+	ws.InvalidateAntigravityOrcaIdentityCache()
+	activeID, lookupState, _ := ws.ReadAntigravityHostActivePublicIdentityStateContext(ctx, env)
+	if lookupState != ws.AntigravityIdentityKnown {
+		return "", "", "", false
+	}
+	return activeID.Email, activeID.Subject, activeID.AccountKeyHash, true
 }

@@ -15,9 +15,34 @@ func runtimeSupportsCatalogReconciliation(runtimeType string) bool {
 	return runtimeType == "antigravity"
 }
 
+func (i *runtimeInventory) captureRejectionSnapshot(runtimeType string) provider.RejectionSnapshot {
+	if i == nil || i.rejected == nil {
+		return provider.RejectionSnapshot{}
+	}
+	return i.rejected.Snapshot(runtimeType)
+}
+
 // reject runs on the Operation terminal path, so it publishes asynchronously.
 func (i *runtimeInventory) reject(runtimeType, modelID string) {
 	i.rejected.Reject(runtimeType, modelID)
+	i.afterModelRejected(runtimeType, modelID)
+}
+
+// rejectWithSnapshot records a model refusal only when the Runtime's
+// credential generation and fingerprint still match the operation start
+// snapshot, ignoring late refusals after an account switch.
+func (i *runtimeInventory) rejectWithSnapshot(runtimeType, modelID string, start provider.RejectionSnapshot) {
+	if i == nil || i.rejected == nil {
+		return
+	}
+	if !i.rejected.RejectIfCurrent(runtimeType, modelID, start) {
+		slog.Info("runner.runtime_model.rejection_ignored_stale", "runtime_type", runtimeType, "model", modelID)
+		return
+	}
+	i.afterModelRejected(runtimeType, modelID)
+}
+
+func (i *runtimeInventory) afterModelRejected(runtimeType, modelID string) {
 	slog.Info("runner.runtime_model.rejected", "runtime_type", runtimeType, "model", modelID)
 	if i.onRejected != nil && runtimeSupportsCatalogReconciliation(runtimeType) && i.hasCachedModel(runtimeType, modelID) {
 		i.onRejected(runtimeType)
@@ -62,7 +87,7 @@ func (i *runtimeInventory) reconcileDiscovery(observedAt time.Time, diagnostics 
 	}
 	reconciled := false
 	for _, diagnostic := range diagnostics {
-		if diagnostic.Status != "ready" || diagnostic.ModelCatalogError != "" || len(diagnostic.Models) == 0 {
+		if diagnostic.Status != "ready" || diagnostic.AccountIdentityInconclusive || diagnostic.AccountObservationCached || diagnostic.ModelCatalogError != "" || len(diagnostic.Models) == 0 {
 			continue
 		}
 		if i.reconcileOffered(diagnostic.Type, observedAt, diagnostic.Models) {

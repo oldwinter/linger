@@ -27,8 +27,14 @@ import {
   OPEN_KITCHEN_IPC,
   type DesktopOpenKitchenApi,
 } from "./open-kitchen-api.js";
+import {
+  RESOURCE_MANAGER_IPC,
+  type DesktopResourcesApi,
+} from "./resource-manager-api.js";
 export type * from "./local-vaults-api.js";
 export type * from "./open-kitchen-api.js";
+export type * from "./resource-manager-api.js";
+export { ALLOWED_RESTART_CORE_SERVICES } from "./resource-manager-api.js";
 export type * from "./update-state-types.js";
 import type {
   DeferredBackgroundUpgradeState,
@@ -1035,6 +1041,7 @@ export interface LingerDesktopApi {
   readonly worldRadio?: WorldRadioDesktopApi;
   readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
   readonly openKitchen?: DesktopOpenKitchenApi;
+  readonly resources?: DesktopResourcesApi;
   readonly teachTask?: import("./teach-task.js").DesktopTeachTaskApi;
   readonly wrapped?: import("./wrapped.js").DesktopWrappedApi;
 }
@@ -1466,4 +1473,5 @@ export const IPC = {
   credentialVaultDelete: "credential-vault.delete",
   credentialVaultClearAll: "credential-vault.clear-all",
   credentialVaultSubmitSecureForm: "credential-vault.submit-secure-form",
+  ...RESOURCE_MANAGER_IPC,
 } as const;

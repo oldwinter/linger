@@ -137,16 +137,27 @@ export function MagpieCockpit({
         });
 
   const deferredCount = inference.requests_deferred ?? 0;
-  const stalledModel = (
-    Array.isArray(inference.loaded_models) ? inference.loaded_models : []
-  ).find((model) => model.stalled === true);
+  const loadedModels = Array.isArray(inference.loaded_models)
+    ? inference.loaded_models.filter(
+        (model): model is NonNullable<typeof model> =>
+          Boolean(model && typeof model === "object"),
+      )
+    : [];
+  const stalledModel = loadedModels.find((model) => model.stalled === true);
 
   const history: readonly SystemTelemetryHistorySample[] = Array.isArray(
     snapshot.history,
   )
-    ? snapshot.history
+    ? snapshot.history.filter(
+        (sample): sample is SystemTelemetryHistorySample =>
+          Boolean(sample && typeof sample === "object"),
+      )
     : [];
-  const events = Array.isArray(snapshot.events) ? snapshot.events : [];
+  const events = Array.isArray(snapshot.events)
+    ? snapshot.events.filter((ev): ev is NonNullable<typeof ev> =>
+        Boolean(ev && typeof ev === "object"),
+      )
+    : [];
 
   const decodeSeries = history.map((sample) => sample.decode_tok_s);
   const ttftSeries = history.map((sample) => sample.ttft_ms);

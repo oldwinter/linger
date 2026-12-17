@@ -3,6 +3,7 @@ import type {
   CoreModuleId,
   DeferredBackgroundUpgradeState,
   DesktopInterfaceMode,
+  DesktopResourceHealth,
   DesktopSettings,
   UpdateScope,
   WorldRadioDesktopState,
@@ -31,6 +32,7 @@ export const ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH =
   "/__action-center?tab=needs-you";
 export const TERMINAL_WORKSPACE_NAVIGATE_PATH = "/__terminals";
 export const NETWORK_ACTIVITY_NAVIGATE_PATH = "/settings/network";
+export const RESOURCES_NAVIGATE_PATH = "/settings/resources";
 export const LOCAL_MODEL_CHECKUP_NAVIGATE_PATH = "/settings/models/checkup";
 export const PINNED_CARDS_NAVIGATE_PATH = "/library/pinned-cards";
 export const SETTINGS_NAVIGATE_PATH = "/settings";
@@ -55,6 +57,8 @@ export type TrayMenuIconName =
   | "quick-dispatch"
   | "privacy"
   | "privacy-alert"
+  | "resources"
+  | "resources-alert"
   | "local-model-checkup"
   | "local-model-checkup-alert"
   | "airgap"
@@ -94,6 +98,8 @@ export type TrayAction =
   | "open-terminal"
   | "open-terminal-workspace"
   | "open-network-activity"
+  | "open-resource-manager"
+  | "run-resource-relief"
   | "open-local-model-checkup"
   | "toggle-airgap"
   | "open-pinned-cards"
@@ -206,6 +212,8 @@ export interface TrayMenuState {
   readonly airgapBlockedCount?: number;
   // Built-in Core Modules currently turned off in Settings > Modules.
   readonly disabledCoreModules?: readonly CoreModuleId[];
+  // Lightweight host memory and orphan health summary (zero process scans).
+  readonly resourceHealth?: DesktopResourceHealth;
 }
 
 export interface TrayCounts {
@@ -553,6 +561,65 @@ function privacyNetworkItem(
     action: "open-network-activity",
     icon: "privacy",
     label: t(m.privacyNetwork),
+  };
+}
+
+function formatTrayGb(bytes: number): string {
+  const gb = sanitizeNonNegativeNumber(bytes) / 1024 ** 3;
+  return `${gb.toFixed(1)} GB`;
+}
+
+function resourceManagerItem(
+  state: TrayMenuState,
+  isMac: boolean,
+  t: Translate,
+): TrayMenuItem {
+  const health = state.resourceHealth;
+  const subItems: TrayMenuItem[] = [
+    {
+      kind: "action",
+      action: "open-resource-manager",
+      icon: "resources",
+      label: t(m.resourcesOpenManager),
+    },
+    {
+      kind: "action",
+      action: "run-resource-relief",
+      icon: "reconnect",
+      label: t(m.resourcesQuickRelief),
+    },
+  ];
+  if (!health) {
+    return {
+      kind: "submenu",
+      icon: "resources",
+      label: t(m.resourcesMenu),
+      items: subItems,
+    };
+  }
+  const used = formatTrayGb(health.hostRamUsedBytes);
+  const orphans = sanitizeNonNegativeInt(health.knownOrphanCount);
+  const elevated = health.hostMemoryPressure !== "normal" || orphans > 0;
+  if (elevated) {
+    return {
+      kind: "submenu",
+      icon: "resources-alert",
+      label: t(m.resourcesMenuHigh, { used }),
+      sublabel:
+        orphans > 0
+          ? t(m.resourcesSublabelOrphans, { count: orphans })
+          : t(m.resourcesSublabelPressure),
+      ...(isMac && orphans > 0
+        ? { badge: { type: "alerts" as const, count: orphans } }
+        : {}),
+      items: subItems,
+    };
+  }
+  return {
+    kind: "submenu",
+    icon: "resources",
+    label: t(m.resourcesMenuNormal, { used }),
+    items: subItems,
   };
 }
 
@@ -1050,6 +1117,7 @@ export const trayMenu = (
   const checkupItem = localModelCheckupItem(state, isMac, t);
   const group3: TrayMenuItem[] = [
     privacyNetworkItem(state, isMac, t),
+    resourceManagerItem(state, isMac, t),
     ...(checkupItem ? [checkupItem] : []),
     airgapModeItem(state, t),
     ...(!disabledModules.has("terminal-workspace") &&

@@ -34,6 +34,7 @@ type piTurn struct {
 	localEngine       string
 	contextWindow     int
 	maxTokens         int
+	requestedModel    string
 	requestedThinking string
 	fence             releaseFence
 	logger            *slog.Logger

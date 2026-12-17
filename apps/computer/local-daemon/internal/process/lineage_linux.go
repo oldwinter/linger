@@ -4,20 +4,29 @@ package process
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
+	res, err := snapshotLineageProcessesWithStatus()
+	return res.processes, err
+}
+
+func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil, err
+		return lineageSnapshotResult{incomplete: true}, err
 	}
 	ownUID := uint32(os.Getuid())
 	out := make([]lineageProcessInfo, 0, len(entries))
+	incomplete := false
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -29,18 +38,32 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 		procDir := filepath.Join("/proc", entry.Name())
 		fi, err := os.Stat(procDir)
 		if err != nil {
+			if !IsProcessGoneErr(err) {
+				incomplete = true
+			}
 			continue
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok || st.Uid != ownUID {
+		if !ok {
+			incomplete = true
+			continue
+		}
+		if st.Uid != ownUID {
 			continue
 		}
 		statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
 		if err != nil {
+			if !IsProcessGoneErr(err) {
+				incomplete = true
+			}
 			continue
 		}
 		name, state, ppid, pgid, startToken, ok := parseLinuxProcStat(string(statBytes))
-		if !ok || state == "Z" || state == "X" {
+		if !ok {
+			incomplete = true
+			continue
+		}
+		if state == "Z" || state == "X" {
 			continue
 		}
 		info := lineageProcessInfo{
@@ -60,12 +83,17 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 		if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil && len(cmdline) > 0 {
 			info.Args = parseNulSeparated(cmdline)
 		}
-		if envBytes, err := os.ReadFile(filepath.Join(procDir, "environ")); err == nil && len(envBytes) > 0 {
-			info.Env = parseLinuxEnviron(envBytes)
+		if envBytes, envErr := os.ReadFile(filepath.Join(procDir, "environ")); envErr != nil || len(envBytes) == 0 {
+			info.EnvReadFailed = true
+		} else {
+			env, envOK, envConflict := parseLinuxEnviron(envBytes)
+			info.Env = env
+			info.EnvReadFailed = !envOK
+			info.EnvTagConflict = envConflict
 		}
 		out = append(out, info)
 	}
-	return out, nil
+	return lineageSnapshotResult{processes: out, incomplete: incomplete}, nil
 }
 
 // parseLinuxProcStat extracts comm, state, ppid, pgid, and starttime from /proc/<pid>/stat.
@@ -101,29 +129,122 @@ func parseNulSeparated(raw []byte) []string {
 	return out
 }
 
-func parseLinuxEnviron(raw []byte) map[string]string {
-	var env map[string]string
-	for _, entry := range bytes.Split(raw, []byte{0}) {
+func parseLinuxEnviron(raw []byte) (env map[string]string, envOK bool, conflict bool) {
+	if len(raw) == 0 {
+		return nil, false, false
+	}
+	envOK = true
+	parts := bytes.Split(raw, []byte{0})
+	if raw[len(raw)-1] != 0 {
+		// Unterminated trailing entry indicates a truncated /proc/<pid>/environ
+		// buffer: drop the incomplete final chunk while keeping already-complete
+		// NUL-terminated tags and marking envOK=false (EnvReadFailed=true).
+		envOK = false
+		parts = parts[:len(parts)-1]
+	}
+	for _, entry := range parts {
 		if len(entry) == 0 {
 			continue
 		}
-		k, v, ok := strings.Cut(string(entry), "=")
-		if !ok || !isWantedLineageEnvKey(k) {
-			continue
-		}
-		if env == nil {
-			env = make(map[string]string, 6)
-		}
-		env[strings.ToUpper(k)] = v
+		RecordPOSIXTrackedEnvEntry(string(entry), &env, &envOK, &conflict)
 	}
-	return env
+	return env, envOK, conflict
+}
+
+func inspectLiveLineageProcess(pid int) (lineageProcessInfo, bool) {
+	if pid <= 1 {
+		return lineageProcessInfo{}, false
+	}
+	procDir := filepath.Join("/proc", strconv.Itoa(pid))
+	fi, err := os.Stat(procDir)
+	if err != nil {
+		return lineageProcessInfo{}, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Getuid()) {
+		return lineageProcessInfo{}, false
+	}
+	statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+	if err != nil {
+		return lineageProcessInfo{}, false
+	}
+	name, state, ppid, pgid, startToken, ok := parseLinuxProcStat(string(statBytes))
+	if !ok || state == "Z" || state == "X" {
+		return lineageProcessInfo{}, false
+	}
+	info := lineageProcessInfo{
+		PID:        pid,
+		PPID:       ppid,
+		PGID:       pgid,
+		UID:        st.Uid,
+		StartToken: startToken,
+		Name:       name,
+	}
+	if exe, err := os.Readlink(filepath.Join(procDir, "exe")); err == nil {
+		info.ExecPath = strings.TrimSuffix(exe, " (deleted)")
+	}
+	if cwd, err := os.Readlink(filepath.Join(procDir, "cwd")); err == nil {
+		info.CWD = cwd
+	}
+	if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil && len(cmdline) > 0 {
+		info.Args = parseNulSeparated(cmdline)
+	}
+	if envBytes, envErr := os.ReadFile(filepath.Join(procDir, "environ")); envErr != nil || len(envBytes) == 0 {
+		info.EnvReadFailed = true
+	} else {
+		env, envOK, envConflict := parseLinuxEnviron(envBytes)
+		info.Env = env
+		info.EnvReadFailed = !envOK
+		info.EnvTagConflict = envConflict
+	}
+	return info, true
+}
+
+func probeProcessIdentityPlatform(
+	pid int,
+	expectedStartToken string,
+) ProcessProbeStatus {
+	procDir := filepath.Join("/proc", strconv.Itoa(pid))
+	if _, err := os.Stat(procDir); err != nil {
+		if IsProcessGoneErr(err) {
+			return ProbeExited
+		}
+		return ProbeUnknown
+	}
+	statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+	if err != nil {
+		if IsProcessGoneErr(err) {
+			return ProbeExited
+		}
+		return ProbeUnknown
+	}
+	_, state, _, _, startToken, ok := parseLinuxProcStat(string(statBytes))
+	if !ok {
+		return ProbeUnknown
+	}
+	if startToken != expectedStartToken {
+		return ProbeExited
+	}
+	if state == "Z" || state == "X" {
+		return ProbeExited
+	}
+	return ProbeAlive
 }
 
 func lookupProcessStartToken(pid int) (string, bool) {
 	if pid <= 1 {
 		return "", false
 	}
-	statBytes, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	procDir := filepath.Join("/proc", strconv.Itoa(pid))
+	fi, err := os.Stat(procDir)
+	if err != nil {
+		return "", false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Getuid()) {
+		return "", false
+	}
+	statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
 	if err != nil {
 		return "", false
 	}
@@ -134,10 +255,63 @@ func lookupProcessStartToken(pid int) (string, bool) {
 	return startToken, true
 }
 
+func lookupProcessStartTokenPlatform(pid int) string {
+	tok, _ := lookupProcessStartToken(pid)
+	return tok
+}
+
 func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 	if pid <= 1 || expectedStartToken == "" {
 		return false
 	}
 	startToken, ok := lookupProcessStartToken(pid)
 	return ok && startToken == expectedStartToken
+}
+
+func signalVerifiedLineageProcessAtomic(
+	pid int,
+	expectedStartToken string,
+	sig syscall.Signal,
+	runCritical func(send func() bool) bool,
+) bool {
+	if pid <= 1 || expectedStartToken == "" {
+		return false
+	}
+	// Open pidfd FIRST so the kernel pins the target process while we verify
+	// UID, non-zombie state, exact birth token, and live ownership invariants.
+	pidfd, openErr := unix.PidfdOpen(pid, 0)
+	if openErr == nil {
+		defer func() { _ = unix.Close(pidfd) }()
+		if !verifyProcessIdentity(pid, expectedStartToken) {
+			return false
+		}
+		send := func() bool {
+			// Confirm pidfd still references a live task after reading /proc/<pid>
+			// so a reaped-and-reused PID cannot slip past the handle check.
+			if unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
+				return false
+			}
+			return unix.PidfdSendSignal(pidfd, sig, nil, 0) == nil
+		}
+		if runCritical != nil {
+			return runCritical(send)
+		}
+		return send()
+	}
+	if errors.Is(openErr, unix.ESRCH) {
+		return false
+	}
+	if errors.Is(openErr, unix.ENOSYS) || errors.Is(openErr, unix.EOPNOTSUPP) {
+		if !verifyProcessIdentity(pid, expectedStartToken) {
+			return false
+		}
+		send := func() bool {
+			return syscall.Kill(pid, sig) == nil
+		}
+		if runCritical != nil {
+			return runCritical(send)
+		}
+		return send()
+	}
+	return false
 }

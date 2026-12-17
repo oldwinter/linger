@@ -1,6 +1,8 @@
 package agentruntimestate
 
 import (
+	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -110,7 +112,17 @@ func TestMemoryHistoryCursorRoundTrip(t *testing.T) {
 	if err != nil || !hasCursor || decoded.ID != "amrev_123" || !decoded.CreatedAt.Equal(ts) {
 		t.Fatalf("decoded=%+v hasCursor=%v err=%v", decoded, hasCursor, err)
 	}
-	if _, _, err := decodeMemoryHistoryCursor("not-valid-base64!!!"); err == nil {
-		t.Fatal("expected invalid cursor to fail")
+	if _, _, err := decodeMemoryHistoryCursor("not-valid-base64!!!"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected invalid base64 cursor to return ErrInvalid, got %v", err)
+	}
+	for _, badJSON := range []string{
+		`{"created_at":"2026-12-04T10:00:00Z","id":"amrev_\u0000bad"}`,
+		"{\"created_at\":\"2026-12-04T10:00:00Z\",\"id\":\"amrev_\x00bad\"}",
+		"{\"created_at\":\"2026-12-04T10:00:00Z\",\"id\":\"amrev_\xffbad\"}",
+	} {
+		raw := base64.RawURLEncoding.EncodeToString([]byte(badJSON))
+		if _, _, err := decodeMemoryHistoryCursor(raw); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected NUL cursor %q to return ErrInvalid, got %v", badJSON, err)
+		}
 	}
 }

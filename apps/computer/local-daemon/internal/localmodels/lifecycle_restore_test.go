@@ -399,7 +399,7 @@ func TestRestoreOnStartupRespectsProbingUnloadingAndAuthoritativeRefreshOnFastPa
 		}
 		lib := newLibrary(t, fake, &recorder{}, time.Second)
 		lib.mu.Lock()
-		lib.unloading[testModel] = struct{}{}
+		lib.unloading[testModel] = 1
 		lib.mu.Unlock()
 		defer func() {
 			lib.mu.Lock()

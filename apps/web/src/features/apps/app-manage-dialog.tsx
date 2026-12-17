@@ -63,7 +63,11 @@ export function AppManageDialog({
     useState<TeamHubExternalConnection | null>(null);
   // Without a Composio key, Connect opens the key dialog on top of this one.
   const connectFlow = useConnectAppFlow();
-  const safeConnections = Array.isArray(connections) ? connections : [];
+  const safeConnections = Array.isArray(connections)
+    ? connections.filter((conn): conn is TeamHubExternalConnection =>
+        Boolean(conn && typeof conn === "object"),
+      )
+    : [];
   const established = establishedExternalConnections(safeConnections);
   // Accounts that need reconnecting or confirming stay listed so the Human
   // can repair them.
@@ -462,7 +466,7 @@ function ConnectionWritePolicies({
   });
   const grantedAgents = (
     Array.isArray(access.data?.agents) ? access.data.agents : []
-  ).filter((item) => item.granted);
+  ).filter((item) => Boolean(item && typeof item === "object" && item.granted));
   const rawDefaultPolicy: string =
     (updateDefault.isPending
       ? updateDefault.variables.policy

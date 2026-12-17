@@ -206,15 +206,27 @@ export function parseStringMessageId(raw: unknown): string | undefined {
   return trimmed || undefined;
 }
 
+/** Returns a validated persisted `active_card_ref` object from `adapterState`, if present. */
+export function extractPersistedActiveCardRef(
+  adapterState: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  return parseChannelPersistedCardRef(
+    adapterState?.active_card_ref,
+    parseAnyMessageId,
+  ) !== undefined
+    ? (adapterState?.active_card_ref as Record<string, unknown>)
+    : undefined;
+}
+
 export function parseChannelPersistedCardRef<TId extends ChannelMessageId>(
   raw: unknown,
   parseId: (v: unknown) => TId | undefined,
 ): ChannelPersistedCardRef<TId> | undefined {
   if (!isRecord(raw)) return undefined;
-  const tag = typeof raw.tag === "string" ? raw.tag.trim() : "";
   const decisionId =
     typeof raw.decisionId === "string" ? raw.decisionId.trim() : "";
-  if (!tag || !decisionId) return undefined;
+  if (!decisionId) return undefined;
+  const explicitTag = typeof raw.tag === "string" ? raw.tag.trim() : "";
   const kind =
     raw.kind === "approval" || raw.kind === "question" ? raw.kind : undefined;
   const version =
@@ -230,6 +242,15 @@ export function parseChannelPersistedCardRef<TId extends ChannelMessageId>(
       ? raw.stepIndex
       : undefined;
   const messageId = parseId(raw.messageId);
+  if (
+    !explicitTag &&
+    kind === undefined &&
+    version === undefined &&
+    messageId === undefined
+  ) {
+    return undefined;
+  }
+  const tag = explicitTag || channelCardDecisionTag(decisionId);
   const selectedCheckboxes = Array.isArray(raw.selectedCheckboxes)
     ? raw.selectedCheckboxes.filter(
         (idx): idx is number =>

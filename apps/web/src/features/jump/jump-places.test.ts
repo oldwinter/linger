@@ -110,6 +110,7 @@ describe("jump places", () => {
       "Settings",
       "Data & Migration",
       "Computers",
+      "Resources & Processes",
       "Models",
       "Local Mirror & Recovery",
     ]);

@@ -114,11 +114,18 @@ func Run(ctx context.Context, args []string, rt *Runtime) int {
 	name, rest := splitCommand(args)
 	switch name {
 	case "-h", "--help", "help":
-		if len(rest) > 0 {
-			if cmd, ok := rt.Registry.Lookup(rest[0]); ok {
+		for _, arg := range rest {
+			if arg == "--json" {
+				continue
+			}
+			if arg == "--" {
+				break
+			}
+			if cmd, ok := rt.Registry.Lookup(arg); ok {
 				_, _ = fmt.Fprintln(rt.Stdout, cmd.Usage())
 				return 0
 			}
+			break
 		}
 		printRootUsage(rt)
 		return 0
@@ -196,10 +203,21 @@ func failOpenURI(rt *Runtime, asJSON bool, uri string, err error) int {
 	)
 }
 
+func failUnexpectedArg(rt *Runtime, asJSON bool, arg string) int {
+	return failCLI(rt, asJSON, "INVALID_ARGS", fmt.Sprintf("unexpected argument %q", arg))
+}
+
 // splitCommand passes a leading --json through to the argument parser, even
-// when it precedes the command or subcommand. Never mutate the caller's argv.
+// when it precedes the command or subcommand, without consuming "--" as a
+// command name. Never mutate the caller's argv.
 func splitCommand(args []string) (string, []string) {
 	for i, arg := range args {
+		if arg == "--" {
+			if i == 0 {
+				return "--", args
+			}
+			return "--", slices.Concat(args[:1], args[i:])
+		}
 		if arg != "--json" {
 			if i == 0 {
 				return arg, args[1:]
@@ -228,13 +246,17 @@ func hasJSONFlag(args []string, valueFlags ...string) bool {
 	return false
 }
 
-func hasHelpFlag(args []string) bool {
-	for _, a := range args {
-		if a == "-h" || a == "--help" {
+func hasHelpFlag(args []string, valueFlags ...string) bool {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--":
+			return false
+		case "-h", "--help":
 			return true
-		}
-		if a == "--" {
-			break
+		default:
+			if slices.Contains(valueFlags, args[i]) {
+				i++
+			}
 		}
 	}
 	return false

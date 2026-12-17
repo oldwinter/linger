@@ -231,6 +231,8 @@ type TtsLibrary struct {
 	sidecarKeyFile     string
 	lastLoadedModel    string
 	activeLoad         *runningTtsLoad
+	activeSynthesizes  int
+	unloading          bool
 	lastEffectiveDev   string
 	lastFallbackRsn    string
 	synthesizeFailing  bool
@@ -329,36 +331,6 @@ func (t *TtsLibrary) ResetKitCaches() {
 	t.voicesCacheVersion = ""
 	t.voicesCache = make(map[string][]wire.LocalTtsVoice)
 	t.mu.Unlock()
-}
-
-// ActiveJobCount reports the number of active TTS CLI download, load, or
-// adopted jobs. Active loopback synthesis requests are intentionally excluded.
-func (t *TtsLibrary) ActiveJobCount() int {
-	if t == nil {
-		return 0
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	count := 0
-	for _, active := range t.jobs {
-		if active > 0 {
-			count += active
-		}
-	}
-	if t.activeLoad != nil && t.jobs[t.activeLoad.model] == 0 {
-		count++
-	}
-	if t.current != nil && t.current.Available {
-		for _, model := range t.current.Models {
-			if model.State != "downloading" && model.State != "loading" {
-				continue
-			}
-			if t.jobs[model.ID] == 0 {
-				count++
-			}
-		}
-	}
-	return count
 }
 
 // Close stops background supervision goroutines; detached jobs continue.
@@ -881,51 +853,70 @@ func (t *TtsLibrary) Act(ctx context.Context, action TtsAction, deadline time.Ti
 	if action.Name == TtsActionLoad {
 		return t.loadTtsModel(ctx, action, deadline)
 	}
-	if action.Name == TtsActionUnload || action.Name == TtsActionConfigure {
+	if action.Name == TtsActionUnload {
+		t.startMu.Lock()
+		defer t.startMu.Unlock()
+		return t.unloadWhileHoldingStartMu(ctx, deadline)
+	}
+	if action.Name == TtsActionConfigure {
 		t.startMu.Lock()
 		defer t.startMu.Unlock()
 		if t.requestExpired(ctx, deadline) {
 			return nil, false
 		}
-		if action.Name == TtsActionUnload {
-			if !t.stopSupersededLoad(ctx, deadline) {
-				return nil, false
-			}
-			httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
-			ep, rt, outcome, ref := t.tryDirectUnload(httpCtx)
-			httpCancel()
-			switch outcome {
-			case sidecarHTTPContextDone:
-				return nil, false
-			case sidecarHTTPRefused:
-				return ref, true
-			case sidecarHTTPOK:
-				t.noteLiveSidecarRuntime(ep, &rt, true)
-				if _, st := t.applyLiveRuntimeAndPublishGuarded(ep, &rt, nil, true, nil); st == sidecarUpdateCommitted {
-					return nil, true
-				}
-				t.scheduleBoundedRefresh(ctx, deadline)
+		httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
+		ep, rt, outcome, ref := t.tryDirectConfigure(httpCtx, action)
+		httpCancel()
+		switch outcome {
+		case sidecarHTTPContextDone:
+			return nil, false
+		case sidecarHTTPRefused:
+			return ref, true
+		case sidecarHTTPOK:
+			t.noteLiveSidecarRuntime(ep, &rt, true)
+			if _, st := t.applyLiveRuntimeAndPublishGuarded(ep, &rt, &action, true, nil); st == sidecarUpdateCommitted {
 				return nil, true
 			}
-		} else if action.Name == TtsActionConfigure {
-			httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
-			ep, rt, outcome, ref := t.tryDirectConfigure(httpCtx, action)
-			httpCancel()
-			switch outcome {
-			case sidecarHTTPContextDone:
-				return nil, false
-			case sidecarHTTPRefused:
-				return ref, true
-			case sidecarHTTPOK:
-				t.noteLiveSidecarRuntime(ep, &rt, true)
-				if _, st := t.applyLiveRuntimeAndPublishGuarded(ep, &rt, &action, true, nil); st == sidecarUpdateCommitted {
-					return nil, true
-				}
-				t.scheduleBoundedRefresh(ctx, deadline)
-				return nil, true
-			}
+			t.scheduleBoundedRefresh(ctx, deadline)
+			return nil, true
 		}
 	}
+	return t.runCLIAction(ctx, action, deadline)
+}
+
+func (t *TtsLibrary) unloadWhileHoldingStartMu(ctx context.Context, deadline time.Time) (refusal *wire.LocalTtsActionRefusal, answered bool) {
+	if t.currentTool() == nil {
+		return &wire.LocalTtsActionRefusal{Code: CodeToolNotInstalled}, true
+	}
+	if detail, unsupported := t.cachedTtsUnsupported(); unsupported {
+		return &wire.LocalTtsActionRefusal{Code: CodeTtsUnsupported, Detail: clip(detail, 4000)}, true
+	}
+	if t.requestExpired(ctx, deadline) {
+		return nil, false
+	}
+	if !t.stopSupersededLoad(ctx, deadline) {
+		return nil, false
+	}
+	httpCtx, httpCancel := context.WithDeadline(ctx, deadline)
+	ep, rt, outcome, ref := t.tryDirectUnload(httpCtx)
+	httpCancel()
+	switch outcome {
+	case sidecarHTTPContextDone:
+		return nil, false
+	case sidecarHTTPRefused:
+		return ref, true
+	case sidecarHTTPOK:
+		t.noteLiveSidecarRuntime(ep, &rt, true)
+		if _, st := t.applyLiveRuntimeAndPublishGuarded(ep, &rt, nil, true, nil); st == sidecarUpdateCommitted {
+			return nil, true
+		}
+		t.scheduleBoundedRefresh(ctx, deadline)
+		return nil, true
+	}
+	return t.runCLIAction(ctx, TtsAction{Name: TtsActionUnload}, deadline)
+}
+
+func (t *TtsLibrary) runCLIAction(ctx context.Context, action TtsAction, deadline time.Time) (refusal *wire.LocalTtsActionRefusal, answered bool) {
 	runCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	tool, toolGen := t.currentToolSnapshot()
@@ -956,6 +947,9 @@ func (t *TtsLibrary) Act(ctx context.Context, action TtsAction, deadline time.Ti
 		t.sidecarBaseURL = ""
 		t.sidecarKeyFile = ""
 		t.lastLoadedModel = ""
+		if t.current != nil && t.current.Runtime != nil {
+			t.current.Runtime.ActiveModel = ""
+		}
 		t.mu.Unlock()
 	}
 	t.scheduleBoundedRefresh(ctx, deadline)
@@ -1509,6 +1503,7 @@ func (t *TtsLibrary) Synthesize(ctx context.Context, req TtsSynthesizeRequest) (
 			Message: "input text is required",
 		}
 	}
+	defer t.trackActiveSynthesize()()
 	result, err := t.synthesizeOnSidecar(ctx, req)
 	if err != nil {
 		if ttsFailureChangesRuntime(err) && t.setSynthesizeFailing(true) {
@@ -1573,6 +1568,7 @@ func (t *TtsLibrary) SynthesizeStream(
 			Message: "stream chunk callback is required",
 		}
 	}
+	defer t.trackActiveSynthesize()()
 	result, err := t.synthesizeStreamOnSidecar(ctx, req, onChunk)
 	if err != nil {
 		if ctx.Err() == nil && ttsFailureChangesRuntime(err) && t.setSynthesizeFailing(true) {

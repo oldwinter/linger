@@ -41,7 +41,10 @@ VARIABLES
   fgQuiet,
   bgProbeActive,
   liveWaiter,
-  liveWorkKilledByStaleDisconnect
+  liveWorkKilledByStaleDisconnect,
+  opRecoveryPhase,
+  opRecoveryCount,
+  opRecoveryEpoch
 
 vars == <<
   connectCount, gwLastEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
@@ -52,7 +55,8 @@ vars == <<
   opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
   probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
   gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
-  liveWaiter, liveWorkKilledByStaleDisconnect
+  liveWaiter, liveWorkKilledByStaleDisconnect,
+  opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
 >>
 
 Init ==
@@ -94,6 +98,9 @@ Init ==
   /\ bgProbeActive = 0
   /\ liveWaiter = "none"
   /\ liveWorkKilledByStaleDisconnect = FALSE
+  /\ opRecoveryPhase = "idle"
+  /\ opRecoveryCount = 0
+  /\ opRecoveryEpoch = 0
 
 (* Helper: whether ModelQueue.#drain may admit one non-background waiter (op1 resuming or liveWaiter) *)
 CanAdmitNonBg(afterActive, gState, gHalfOpen) ==
@@ -137,7 +144,7 @@ ConnectFresh ==
        opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
        probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
        gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* RunnerConnections.#replaceConnection installs a new socket with strictly monotonic epoch, cleans up previous's in-flight calls (#cleanupConnectionWaiters), rejects remaining old ModelQueue waiters + clears kept/gate/fgQuiet (rejectWaitersForComputer), and closes previous.peer asynchronously *)
@@ -223,7 +230,7 @@ ReplaceConnection ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       qStrategy, liveWorkKilledByStaleDisconnect
+       qStrategy, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* RunnerOperations.completeOperationReconciliation + RunnerOperationState.reconnectCommands (keeps original connection_epoch immutable) + retries #resumeModelLease for retained running Operations whose resume wait was dropped by disconnect/replacement *)
@@ -282,7 +289,7 @@ ReconcileComplete ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       qStrategy, gateState, fgQuiet, bgProbeActive, liveWorkKilledByStaleDisconnect
+       qStrategy, gateState, fgQuiet, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* RunnerOperations.completeOperationReconciliation: !places && hasAssignedPlacement && !retainedByDaemon -> operation.abandon("host_restart") + #retireOperation -> lease.release (cancels pendingResume, extends fgQuiet only if active) *)
@@ -353,7 +360,7 @@ ReconcileAbandonHostRestart ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpAccepted, gwOpEpoch, gwOpPhase,
-       qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
+       qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Current connection drops: RunnerConnections.disconnect(current) -> #cleanupConnectionWaiters (rejectInFlightForConnection -> #drain) + rejectWaitersForComputer (rejectWaiters -> clears remaining waiters, kept, gate, fgQuiet, #prune) *)
@@ -433,7 +440,7 @@ ConnectionDrop ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       qStrategy, liveWorkKilledByStaleDisconnect
+       qStrategy, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Delayed WebSocket close on superseded socket runs RunnerConnections.disconnect(previous), which cleans only previous-epoch waiters and returns when #connections.get(runnerId) /= previous *)
@@ -449,7 +456,7 @@ StaleDisconnectFires ==
        opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
        probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
        gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Daemon process crashes and restarts with an empty MemoryLedger and welcomedEpochs *)
@@ -542,13 +549,135 @@ DaemonCrashRestart ==
        connectCount, gwLastEpoch, connEpoch, staleConnClosing,
        daemonExecCount, execAfterAccept,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       qStrategy, liveWorkKilledByStaleDisconnect
+       qStrategy, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
-(* RunnerOperations.startOperation -> ModelQueue.acquire -> #drain (#abortProbe / #abortBatchCohort; eligible during fgQuiet) -> #startReservedOperation *)
+(* LocalBackend cold-start preflight or prepareNextRun (resolveInstructionTier) misses an Antigravity model and enters one bounded same-epoch recoverAntigravityModelCatalog wait sharing the Run's single recovery budget *)
+GatewayPreflightRecover ==
+  /\ connPhase = "ready"
+  /\ gwOpState = "none"
+  /\ opRecoveryPhase = "idle"
+  /\ opRecoveryCount = 0
+  /\ opRecoveryPhase' = "waiting_preflight"
+  /\ opRecoveryCount' = opRecoveryCount + 1
+  /\ opRecoveryEpoch' = connEpoch
+  /\ UNCHANGED <<
+       connectCount, gwLastEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* Preflight recoverAntigravityModelCatalog finishes (recovered on same epoch, timed out, aborted early, or disconnected/replaced); the shared Run budget stays consumed so prepareNextRun and startOperation cannot wait a second time *)
+GatewayPreflightRecoverFinish ==
+  /\ opRecoveryPhase = "waiting_preflight"
+  /\ opRecoveryPhase' = "idle"
+  /\ opRecoveryEpoch' = 0
+  /\ UNCHANGED <<
+       connectCount, gwLastEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryCount
+     >>
+
+(* RunnerGateway.startOperation -> #operations.startOperation acquires lease (aborting probes) -> #startReservedOperation throws LocalComputerModelError -> lease.release(not_sent) & permit.release() -> recoverAntigravityModelCatalog consumes the shared Run budget *)
+GatewayStartOpRecover ==
+  /\ connPhase = "ready"
+  /\ gwOpState = "none"
+  /\ opRecoveryPhase = "idle"
+  /\ opRecoveryCount = 0
+  /\ qActive < 1
+  /\ (gateState = "none" \/ (gateState = "half_open" /\ gateHalfOpen = "none"))
+  /\ opRecoveryPhase' = "waiting_start"
+  /\ opRecoveryCount' = opRecoveryCount + 1
+  /\ opRecoveryEpoch' = connEpoch
+  /\ qProbing' = FALSE
+  /\ probeWave' = "none"
+  /\ probeWaveLeases' = 0
+  /\ batchCohort' = "none"
+  /\ cohortLeases' = 0
+  /\ cohortCompleted' = 0
+  /\ chainKept' = IF gateState /= "none" THEN FALSE ELSE chainKept
+  /\ UNCHANGED <<
+       connectCount, gwLastEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg,
+       gateState, gateHalfOpen, fgQuiet, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect
+     >>
+
+(* recoverAntigravityModelCatalog during startOperation observes refreshed diagnostics + placement readiness on the same connection epoch and authorizes one bounded retry *)
+GatewayStartOpRecoverSucceed ==
+  /\ opRecoveryPhase = "waiting_start"
+  /\ connPhase = "ready"
+  /\ connEpoch = opRecoveryEpoch
+  /\ opRecoveryPhase' = "retry_ready"
+  /\ opRecoveryEpoch' = opRecoveryEpoch
+  /\ UNCHANGED <<
+       connectCount, gwLastEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryCount
+     >>
+
+(* recoverAntigravityModelCatalog during startOperation aborts on timeout, unchanged-account vault check, disconnect, or epoch change without retrying *)
+GatewayStartOpRecoverAbort ==
+  /\ opRecoveryPhase = "waiting_start"
+  /\ opRecoveryPhase' = "idle"
+  /\ opRecoveryEpoch' = 0
+  /\ UNCHANGED <<
+       connectCount, gwLastEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryCount
+     >>
+
+(* The single bounded startOperation retry fails before dispatch (e.g. disconnect, epoch change, or model still absent) without re-entering recovery *)
+GatewayStartOpRetryFail ==
+  /\ opRecoveryPhase = "retry_ready"
+  /\ opRecoveryPhase' = "idle"
+  /\ opRecoveryEpoch' = 0
+  /\ UNCHANGED <<
+       connectCount, gwLastEpoch, connEpoch, connPhase, staleConnClosing, helloReportedActive,
+       daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
+       daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
+       daemonExecCount, execAfterAccept, wireStartEpoch,
+       gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
+       opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
+       probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
+       gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryCount
+     >>
+
+(* RunnerOperations.startOperation (initial dispatch or single bounded post-recovery retry) -> ModelQueue.acquire -> #drain (#abortProbe / #abortBatchCohort; eligible during fgQuiet) -> #startReservedOperation *)
 GatewayStartOp ==
   /\ connPhase = "ready"
   /\ gwOpState = "none"
+  /\ opRecoveryPhase \in {"idle", "retry_ready"}
+  /\ (opRecoveryPhase = "retry_ready" => connEpoch = opRecoveryEpoch)
   /\ qActive < 1
   /\ (gateState = "none" \/ (gateState = "half_open" /\ gateHalfOpen = "none"))
   /\ gwOpState' = "running"
@@ -556,6 +685,8 @@ GatewayStartOp ==
   /\ gwOpEpoch' = connEpoch
   /\ gwOpPhase' = "running"
   /\ opLeaseState' = "active"
+  /\ opRecoveryPhase' = "idle"
+  /\ opRecoveryEpoch' = opRecoveryEpoch
   /\ qActive' = qActive + 1
   /\ qActiveNonBg' = qActiveNonBg + 1
   /\ qProbing' = FALSE
@@ -572,7 +703,7 @@ GatewayStartOp ==
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept,
-       qStrategy, qSuspended, gateState, fgQuiet, bgProbeActive, liveWaiter, liveWorkKilledByStaleDisconnect
+       qStrategy, qSuspended, gateState, fgQuiet, bgProbeActive, liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryCount
      >>
 
 (* Daemon.handleOperationStart -> MemoryLedger.Begin -> finishStaleEpochStart / startAcceptedOperation *)
@@ -607,7 +738,7 @@ DaemonHandleStart ==
        opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
        probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
        gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Daemon.handleOperationStart while d.draining (update_install/host_restart): refuses start with retryable EXECUTION_NOT_ADMITTED without mutating ledger or executing *)
@@ -627,7 +758,7 @@ DaemonDrainRejectStart ==
        opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
        probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
        gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Daemon delivers operation.accepted -> RunnerOperations.receiveOperation -> RunnerOperationState.#acceptEnvelope *)
@@ -713,7 +844,7 @@ DeliverAccepted ==
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
-       gwOpEpoch, gwOpPhase, qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
+       gwOpEpoch, gwOpPhase, qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Daemon.finishOperation commits terminal in MemoryLedger *)
@@ -730,7 +861,7 @@ DaemonCompleteOp ==
        opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
        probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
        gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Daemon delivers terminal -> RunnerOperations.receiveOperation -> #retireOperation -> ModelLease.release (cancels pendingResume, clears gate on operation.completed, extends fgQuiet only if active) *)
@@ -812,7 +943,7 @@ DeliverTerminal ==
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
-       gwOpAccepted, gwOpEpoch, gwOpPhase, qStrategy, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
+       gwOpAccepted, gwOpEpoch, gwOpPhase, qStrategy, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Non-task RunnerOperationState.#cancel times out -> #complete -> #onSchedulingChange -> #retireOperation -> ModelLease.release (outcome="retired", cancels pendingResume, extends fgQuiet only if active) *)
@@ -878,7 +1009,7 @@ GatewayCancelTimeout ==
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
-       gwOpAccepted, gwOpEpoch, gwOpPhase, qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
+       gwOpAccepted, gwOpEpoch, gwOpPhase, qStrategy, gateState, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* run.background_waiting -> RunnerOperations.receiveOperation -> ModelLease.suspend (frees active slot OR cancels pendingResume; never extends fgQuiet) -> ModelQueue.#drain *)
@@ -928,7 +1059,7 @@ DeliverBgWaiting ==
        daemonBoot, daemonConnEpoch, daemonWelcomedEpochs,
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
-       gwOpState, gwOpAccepted, gwOpEpoch, qStrategy, gateState, chainKept, fgQuiet, bgProbeActive, liveWorkKilledByStaleDisconnect
+       gwOpState, gwOpAccepted, gwOpEpoch, qStrategy, gateState, chainKept, fgQuiet, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* run.background_resumed -> RunnerOperations.receiveOperation -> #resumeModelLease -> async ModelLease.resume (enqueues waiter with resumeLeaseId -> #drain aborts active probe/cohort and admits only within capacity & gate) *)
@@ -978,7 +1109,7 @@ DeliverBgResumed ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, qStrategy, gateState, fgQuiet, bgProbeActive,
-       liveWorkKilledByStaleDisconnect
+       liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Single non-probe background model_invoke admitted at confirmed=1 across all strategies (blocked during fgQuiet, non-bg waiters, and cooldown) *)
@@ -1002,7 +1133,7 @@ StartBackgroundCall ==
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
        opLeaseState, qStrategy, qSuspended, qActiveNonBg, qProbing,
        probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
-       gateState, fgQuiet, liveWaiter, liveWorkKilledByStaleDisconnect
+       gateState, fgQuiet, liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Latency strategy: ModelQueue.#drain starts a full silent background probe wave (confirmed=1 -> probing=2, filled=true, releasing kept; blocked by fgQuiet or resuming/waiting non-bg) *)
@@ -1029,7 +1160,7 @@ StartBackgroundProbe ==
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
        opLeaseState, qStrategy, qSuspended, qActiveNonBg,
        batchCohort, cohortLeases, cohortCompleted, gateState, gateHalfOpen, fgQuiet,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Latency strategy: ModelQueue.observe(..., { deferDrain: true }) ends limit.probing via promotion or failure before lease.release *)
@@ -1048,7 +1179,7 @@ ObserveEndProbe ==
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
        opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg,
        batchCohort, cohortLeases, cohortCompleted, gateState, gateHalfOpen, chainKept, fgQuiet, bgProbeActive,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Latency strategy: ModelQueue.#drain starts a partial silent background probe wave (1 waiter admitted, probeWave.filled=false) *)
@@ -1074,7 +1205,7 @@ StartBackgroundProbePartial ==
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
        opLeaseState, qStrategy, qSuspended, qActiveNonBg,
        batchCohort, cohortLeases, cohortCompleted, gateState, gateHalfOpen, fgQuiet,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Latency strategy: ModelQueue.#drain admits a second background call into an unfilled probe wave, marking probeWave.filled=true at target=2 *)
@@ -1103,7 +1234,7 @@ FillBackgroundProbeWave ==
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
        opLeaseState, qStrategy, qSuspended, qActiveNonBg, qProbing,
        batchCohort, cohortLeases, cohortCompleted, gateState, gateHalfOpen, chainKept, fgQuiet,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* BYOK batch_tps strategy: ModelQueue.#drain starts a trial BatchCohort (probing=2, targetSize=2, concurrency=2, releasing kept) *)
@@ -1133,7 +1264,7 @@ StartBatchCohortTrial ==
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
        opLeaseState, qStrategy, qSuspended, qActiveNonBg,
        probeWave, probeWaveLeases, gateState, gateHalfOpen, fgQuiet,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* BYOK batch_tps strategy: ModelQueue.observe(..., { type: "overload" }) aborts trial cohort/probe, releases kept, and activates shared EndpointCooldownGate *)
@@ -1154,7 +1285,7 @@ ObserveByokOverload ==
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
        opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg,
-       probeWave, probeWaveLeases, fgQuiet, bgProbeActive, liveWaiter, liveWorkKilledByStaleDisconnect
+       probeWave, probeWaveLeases, fgQuiet, bgProbeActive, liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* BYOK batch_tps strategy: cooldown timer fires (now >= cooldownUntil) -> enters half_open and admits at most one waiting probe (op1 resuming or liveWaiter) *)
@@ -1194,7 +1325,7 @@ GateCooldownExpire ==
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
        qStrategy, qProbing,
        probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
-       chainKept, fgQuiet, bgProbeActive, liveWorkKilledByStaleDisconnect
+       chainKept, fgQuiet, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* One background model_invoke completes -> ModelLease.release -> #releaseHalfOpenLease / #releaseBatchCohortLease / #releaseProbeWaveLease / #keepForChain -> #drain / #prune *)
@@ -1308,7 +1439,7 @@ FinishBackgroundProbe ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       qStrategy, fgQuiet, liveWorkKilledByStaleDisconnect
+       qStrategy, fgQuiet, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* CHAIN_NEXT_STEP_MS timer expires or chain AbortSignal aborts -> state.kept.release() -> #drain/#prune *)
@@ -1324,7 +1455,7 @@ ChainKeepExpire ==
        opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
        probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
        gateState, gateHalfOpen, fgQuiet, bgProbeActive,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS (20s) timer/clock expires -> #foregroundQuietUntil cleared -> #drain *)
@@ -1340,7 +1471,7 @@ FgQuietExpire ==
        opLeaseState, qStrategy, qActive, qSuspended, qActiveNonBg, qProbing,
        probeWave, probeWaveLeases, batchCohort, cohortLeases, cohortCompleted,
        gateState, gateHalfOpen, chainKept, bgProbeActive,
-       liveWaiter, liveWorkKilledByStaleDisconnect
+       liveWaiter, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* A second interactive Run queues on ModelQueue.acquire while ready (#drain aborts active probe/cohort; eligible during fgQuiet; priority < kept.priority bypasses kept) *)
@@ -1372,7 +1503,7 @@ QueueLiveWaiter ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       opLeaseState, qStrategy, qSuspended, gateState, fgQuiet, bgProbeActive, liveWorkKilledByStaleDisconnect
+       opLeaseState, qStrategy, qSuspended, gateState, fgQuiet, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* The admitted second interactive Run finishes and releases its ModelLease -> extends fgQuiet on constrained local endpoints -> #drain (may admit resuming op1) *)
@@ -1440,12 +1571,13 @@ ReleaseLiveWaiter ==
        daemonLedger, daemonLedgerEpoch, daemonAcceptedPending, daemonTerminalPending,
        daemonExecCount, execAfterAccept, wireStartEpoch,
        gwOpState, gwOpAccepted, gwOpEpoch, gwOpPhase,
-       qStrategy, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect
+       qStrategy, chainKept, bgProbeActive, liveWorkKilledByStaleDisconnect, opRecoveryPhase, opRecoveryCount, opRecoveryEpoch
      >>
 
 (* Settled end state: no operation or waiter is stuck; protocol may idle *)
 Quiescent ==
   /\ gwOpState \in {"none", "retired"}
+  /\ opRecoveryPhase = "idle"
   /\ liveWaiter = "none"
   /\ bgProbeActive = 0
   /\ wireStartEpoch = 0
@@ -1465,6 +1597,12 @@ Next ==
   \/ ConnectionDrop
   \/ StaleDisconnectFires
   \/ DaemonCrashRestart
+  \/ GatewayPreflightRecover
+  \/ GatewayPreflightRecoverFinish
+  \/ GatewayStartOpRecover
+  \/ GatewayStartOpRecoverSucceed
+  \/ GatewayStartOpRecoverAbort
+  \/ GatewayStartOpRetryFail
   \/ GatewayStartOp
   \/ DaemonHandleStart
   \/ DaemonDrainRejectStart
@@ -1544,5 +1682,12 @@ ProbeWaveConsistent ==
         /\ ~qProbing /\ probeWave = "none" /\ probeWaveLeases = 0
         /\ batchCohort = "none" /\ cohortLeases = 0
         /\ gateState = "none" /\ gateHalfOpen = "none")
+
+(* Across cold-start preflight, prepareNextRun, and startOperation, one Run performs at most one bounded Antigravity catalog recovery wait, holding no ModelQueue lease and sending no wire start while recovering *)
+BoundedAntigravityRecovery ==
+  /\ opRecoveryCount <= 1
+  /\ (opRecoveryPhase /= "idle" => (gwOpState = "none" /\ opLeaseState = "none" /\ wireStartEpoch = 0))
+  /\ (opRecoveryPhase \in {"waiting_preflight", "waiting_start", "retry_ready"} => opRecoveryEpoch > 0)
+  /\ (opRecoveryPhase = "idle" /\ opRecoveryEpoch > 0 => gwOpEpoch = opRecoveryEpoch)
 
 =============================================================================

@@ -610,7 +610,7 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 	b.mu.Unlock()
 
 	go func() {
-		_ = cmd.Wait()
+		_ = process.Wait(cmd)
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		_ = process.WaitEmpty(cmd, 2*time.Second)
 		process.Release(cmd)

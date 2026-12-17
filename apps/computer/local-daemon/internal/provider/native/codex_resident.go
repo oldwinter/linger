@@ -30,6 +30,7 @@ func codexResidentKey(home, runtimeID, executable string) string {
 }
 
 func (p *codexProcess) residency() *residency { return &p.res }
+func (p *codexProcess) residentPID() int      { return p.pid }
 
 func (p *codexProcess) residentAttrs() []any {
 	return []any{"pid", p.pid, "thread_id", p.boundThread(), "codex_home", p.home}

@@ -33,12 +33,22 @@ func (c *openCommand) Run(ctx context.Context, rt *Runtime, args []string) int {
 		return 0
 	}
 	var (
-		asJSON   = hasJSONFlag(args)
-		printURL bool
-		target   string
+		asJSON          = hasJSONFlag(args)
+		printURL        bool
+		target          string
+		afterDoubleDash bool
 	)
 	for _, arg := range args {
+		if afterDoubleDash {
+			if target != "" {
+				return failCLI(rt, asJSON, "INVALID_ARGS", "expected at most one agent argument")
+			}
+			target = strings.TrimSpace(arg)
+			continue
+		}
 		switch arg {
+		case "--":
+			afterDoubleDash = true
 		case "--json":
 			continue
 		case "--print-url":

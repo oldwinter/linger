@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 
+import { isRecord } from "@linger/service-kit";
 import {
   readBoundedBytes,
   type QuotedRoomMessageCandidate,
@@ -82,6 +83,9 @@ export type StatusReportOutcome =
       readonly ok: true;
       readonly runtimeCleared?: boolean;
       readonly runtimeState?: StatusReportRuntimeState;
+      readonly cardStateAuthoritative?: boolean;
+      readonly pendingCard?: Record<string, unknown> | undefined;
+      readonly activeCardRef?: Record<string, unknown> | undefined;
     }
   | {
       readonly ok: false;
@@ -580,12 +584,26 @@ export class HttpChannelsTeamHubClient implements ChannelsTeamHubClient {
                 : {}),
             }
           : undefined;
+        const cardStateAuthoritative = body.card_state_authoritative === true;
+        const pendingCard = isRecord(body.pending_card)
+          ? body.pending_card
+          : undefined;
+        const activeCardRef = isRecord(body.active_card_ref)
+          ? body.active_card_ref
+          : undefined;
         return {
           ok: true,
           ...(typeof body.runtime_cleared === "boolean"
             ? { runtimeCleared: body.runtime_cleared }
             : {}),
           ...(runtimeState ? { runtimeState } : {}),
+          ...(cardStateAuthoritative
+            ? {
+                cardStateAuthoritative: true,
+                ...(pendingCard ? { pendingCard } : {}),
+                ...(activeCardRef ? { activeCardRef } : {}),
+              }
+            : {}),
         };
       } catch {
         return { ok: true };

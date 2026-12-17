@@ -180,7 +180,9 @@ const dreamSchema = {
         properties: {
           matter: { type: "string", minLength: 1, maxLength: 120 },
           kind: { type: "string", maxLength: 60 },
-          time: { type: ["string", "null"], maxLength: 40 },
+          time: {
+            anyOf: [{ type: "string", maxLength: 40 }, { type: "null" }],
+          },
           leaning: { type: "string", enum: [...leanings] },
           seen: { type: "integer", minimum: 1 },
           last_seen: { type: "string" },

@@ -100,6 +100,9 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		"list_webhooks", "get_webhook", "list_webhook_deliveries",
 		"get_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion",
 		"list_external_askers", "list_external_channel_bindings", "list_external_conversation_links",
+		"check_task", "send_task", "stop_task", "update_task",
+		"search_knowledge", "read_knowledge", "ask_user",
+		"list_available_agents", "get_agent", "list_connected_apps",
 	} {
 		if policy, ok := LookupActionPolicy(extBlocked); !ok || policy.ExternalNonOwnerAllowed {
 			t.Fatalf("%s must forbid ExternalNonOwner: ok=%v policy=%+v", extBlocked, ok, policy)

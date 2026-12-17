@@ -209,6 +209,7 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 			return nil, err
 		}
 		if proc != nil {
+			proc.res.bindConsumer(r.profile)
 			run, stale, err := r.reuse(ctx, proc, prompt, spec, mcpConfig, directServers, targets, mcpEligible, wantShape, fence, adopted)
 			if err != nil || !stale {
 				return run, err
@@ -266,10 +267,9 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 		}
 		return nil, err
 	}
-	proc.res.bind(key, r.profile)
-	proc.res.bindEpoch(epoch)
 	proc.runtimeHome = launchEnv.runtimeHome
-	proc.res.bindRuntimeHome(cleanAntigravityRuntimeHome(spec.RuntimeHome))
+	proc.res.bindEpoch(epoch)
+	proc.res.bindLive(key, r.profile, cleanAntigravityRuntimeHome(spec.RuntimeHome), proc.pid, "antigravity", proc.alive)
 	proc.front = front
 	proc.hookEP = hookEP
 	proc.storeRoot = launchEnv.storeRoot

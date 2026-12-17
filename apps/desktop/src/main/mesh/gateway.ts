@@ -92,8 +92,15 @@ export function isAllowedMeshPeerIp(
 }
 
 function isLocalOnlyPath(rawUrl = "/"): boolean {
+  if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+    return true;
+  }
   try {
-    const path = decodeURIComponent(rawUrl.split("?", 1)[0] ?? "/");
+    const decoded = decodeURIComponent(rawUrl.split("?", 1)[0] ?? "/");
+    if (!decoded.startsWith("/") || decoded.startsWith("//")) {
+      return true;
+    }
+    const path = decoded.split(/[?#]/u, 1)[0] ?? "/";
     return /^\/v0\/local(?:\/|$)/u.test(posix.normalize(path));
   } catch {
     return true;
@@ -591,10 +598,21 @@ export class TailscaleMeshGateway {
       return;
     }
 
-    const pathname = (req.url ?? "/").split("?", 1)[0] ?? "/";
+    const rawUrl = req.url;
+    if (
+      typeof rawUrl !== "string" ||
+      !rawUrl.startsWith("/") ||
+      rawUrl.startsWith("//") ||
+      /[\r\n\0\\]/u.test(rawUrl)
+    ) {
+      sendJson(res, 400, { ok: false, error: "INVALID_REQUEST_TARGET" });
+      return;
+    }
+
+    const pathname = rawUrl.split("?", 1)[0] ?? "/";
 
     // Mesh is a remote display even via loopback Tailscale Serve.
-    if (isLocalOnlyPath(pathname)) {
+    if (isLocalOnlyPath(rawUrl)) {
       sendJson(res, 403, { ok: false, error: "MESH_PATH_FORBIDDEN" });
       return;
     }
@@ -656,7 +674,7 @@ export class TailscaleMeshGateway {
       hostname: upstream.hostname,
       port: upstream.port,
       method: req.method,
-      path: req.url,
+      path: rawUrl,
       headers,
     });
 
@@ -851,6 +869,16 @@ export class TailscaleMeshGateway {
       socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n");
       return;
     }
+    const rawUrl = req.url;
+    if (
+      typeof rawUrl !== "string" ||
+      !rawUrl.startsWith("/") ||
+      rawUrl.startsWith("//") ||
+      /[\r\n\0\\]/u.test(rawUrl)
+    ) {
+      socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
+      return;
+    }
     const upstreamOrigin = this.#options.getUpstreamOrigin();
     if (!upstreamOrigin) {
       socket.end(
@@ -881,7 +909,7 @@ export class TailscaleMeshGateway {
       hostname: upstream.hostname,
       port: upstream.port,
       method: req.method,
-      path: req.url,
+      path: rawUrl,
       headers,
     });
 

@@ -6,7 +6,7 @@ import {
   Ticket01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -79,10 +79,17 @@ export function CompanionPlanSection({
 
   const phonesQuery = useQuery(pairedPhonesQueryOptions(client));
   const pairedDevices = Array.isArray(phonesQuery.data?.items)
-    ? phonesQuery.data.items
+    ? phonesQuery.data.items.filter(
+        (phone): phone is NonNullable<typeof phone> =>
+          Boolean(phone && typeof phone === "object"),
+      )
     : [];
   const pairedDeviceCount = pairedDevices.length;
-  const gardens = Array.isArray(status.gardens) ? status.gardens : [];
+  const gardens = Array.isArray(status.gardens)
+    ? status.gardens.filter((garden): garden is NonNullable<typeof garden> =>
+        Boolean(garden && typeof garden === "object"),
+      )
+    : [];
   const activeGardenCount = gardens.filter(
     (garden) => garden.status === "published",
   ).length;
@@ -101,6 +108,9 @@ export function CompanionPlanSection({
   const [offlineToken, setOfflineToken] = useState("");
   const [configSavedNotice, setConfigSavedNotice] = useState(false);
   const [redeemNotice, setRedeemNotice] = useState(false);
+  const saveConfigInFlightRef = useRef(false);
+  const refreshEntitlementInFlightRef = useRef(false);
+  const redeemInFlightRef = useRef(false);
 
   useEffect(() => {
     setModeDraft(status.mode ?? "local_only");
@@ -129,11 +139,17 @@ export function CompanionPlanSection({
       setConfigSavedNotice(true);
       void invalidateCompanionQueries(queryClient, tenantId);
     },
+    onSettled: () => {
+      saveConfigInFlightRef.current = false;
+    },
   });
 
   const refreshEntitlementMutation = useMutation({
     mutationFn: () => refreshCompanionEntitlement(client, tenantId),
     onSuccess: () => void invalidateCompanionQueries(queryClient, tenantId),
+    onSettled: () => {
+      refreshEntitlementInFlightRef.current = false;
+    },
   });
 
   const redeemMutation = useMutation({
@@ -148,11 +164,39 @@ export function CompanionPlanSection({
       setRedeemNotice(true);
       void invalidateCompanionQueries(queryClient, tenantId);
     },
+    onSettled: () => {
+      redeemInFlightRef.current = false;
+    },
   });
+
+  function handleSaveConfig() {
+    if (saveConfigInFlightRef.current || saveConfigMutation.isPending) return;
+    saveConfigInFlightRef.current = true;
+    saveConfigMutation.mutate();
+  }
+
+  function handleRefreshEntitlement() {
+    if (
+      refreshEntitlementInFlightRef.current ||
+      refreshEntitlementMutation.isPending
+    ) {
+      return;
+    }
+    refreshEntitlementInFlightRef.current = true;
+    refreshEntitlementMutation.mutate();
+  }
+
+  function handleRedeem(payload: { code?: string; token?: string }) {
+    if (redeemInFlightRef.current || redeemMutation.isPending) return;
+    redeemInFlightRef.current = true;
+    redeemMutation.mutate(payload);
+  }
 
   const entitlement = status.entitlement ?? null;
   const entitlementFeatures = Array.isArray(entitlement?.features)
-    ? entitlement.features
+    ? entitlement.features.filter(
+        (feature): feature is string => typeof feature === "string",
+      )
     : [];
   const badge = entitlementBadge(entitlement);
   const quotas = {
@@ -408,7 +452,7 @@ export function CompanionPlanSection({
             <div className="flex justify-end">
               <Button
                 loading={saveConfigMutation.isPending}
-                onClick={() => saveConfigMutation.mutate()}
+                onClick={handleSaveConfig}
                 size="compact"
                 tone="primary"
               >
@@ -436,7 +480,7 @@ export function CompanionPlanSection({
               <Button
                 disabled={status.air_gapped || status.mode === "local_only"}
                 loading={refreshEntitlementMutation.isPending}
-                onClick={() => refreshEntitlementMutation.mutate()}
+                onClick={handleRefreshEntitlement}
                 size="compact"
                 tone="ghost"
               >
@@ -539,9 +583,7 @@ export function CompanionPlanSection({
                     redeemMutation.isPending
                   }
                   loading={redeemMutation.isPending}
-                  onClick={() =>
-                    redeemMutation.mutate({ code: voucherCode.trim() })
-                  }
+                  onClick={() => handleRedeem({ code: voucherCode.trim() })}
                   size="compact"
                   tone="primary"
                 >
@@ -573,9 +615,7 @@ export function CompanionPlanSection({
                   offlineToken.trim().length < 16 || redeemMutation.isPending
                 }
                 loading={redeemMutation.isPending}
-                onClick={() =>
-                  redeemMutation.mutate({ token: offlineToken.trim() })
-                }
+                onClick={() => handleRedeem({ token: offlineToken.trim() })}
                 size="compact"
                 tone="secondary"
               >

@@ -65,6 +65,11 @@ type RuntimeMonitorOptions struct {
 	// Runtime type (for example after a live operation fails with
 	// authentication_required), bypassing ready-state throttling and backoff.
 	RefreshRuntime <-chan string
+	// CheckCredentials wakes the monitor to re-evaluate external credential
+	// fingerprints (for example after a lightweight filesystem or Keychain-DB
+	// stat change) without running any CLI probes unless a credential
+	// fingerprint actually changed.
+	CheckCredentials <-chan struct{}
 	// InitialPublished is what the caller already published for Initial,
 	// such as the hello's diagnostics; nil publishes Shape(Initial).
 	InitialPublished *DiscoveryResult
@@ -81,6 +86,21 @@ type RuntimeMonitorOptions struct {
 	// revision changes between monitor ticks so the Daemon can immediately
 	// invalidate parked residents, quota cooldowns, and rejected models.
 	OnCredentialsChanged func(runtimeType string)
+	// OnAntigravityCredentialSwitch is the fingerprint-aware counterpart to
+	// OnCredentialsChanged for host Antigravity credential switches. When set,
+	// it receives both the retiring and newly active fingerprints so cooldowns
+	// and in-flight operations already running on the new account are preserved.
+	OnAntigravityCredentialSwitch func(previousFingerprint, currentFingerprint string)
+	// AntigravityRefreshGeneration optionally returns the monotonic sequence
+	// number of an in-flight urgent Antigravity refresh request (0 when idle),
+	// captured before probing so only probes started at or after that request
+	// can settle it.
+	AntigravityRefreshGeneration func() uint64
+	// OnAntigravityRefreshSettled is called after a fresh accepted Antigravity
+	// probe completes—even when diagnostics were unchanged and OnChanged was
+	// skipped—so the caller can settle the matching urgent refresh request
+	// generation and avoid repeated post-TTL urgent probe storms.
+	OnAntigravityRefreshSettled func(seq uint64, freshReady bool)
 	// OnCatalogObserved is called when a real, non-cached probe started at
 	// observedAt finishes with status "ready" and a fresh model catalog for
 	// runtimeType. Returning true tells the monitor that externally filtered
@@ -278,6 +298,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 	defer ticker.Stop()
 	for tick := 0; ; {
 		isTick := false
+		checkCredentialsOnly := false
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
@@ -290,6 +311,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			if kind != "" {
 				requestedRuntimes[kind] = true
 			}
+		case <-options.CheckCredentials:
+			checkCredentialsOnly = true
 		}
 		if options.RefreshAllowed != nil && !options.RefreshAllowed() {
 			continue
@@ -303,11 +326,17 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		nextAntigravityCred, hasNextAntigravityCred, antigravityCredInconclusive := observeAntigravityCred(current.Diagnostics, activeDiscovery)
 		antigravityCredChanged := !antigravityCredInconclusive && hasPrevAntigravityCred && hasNextAntigravityCred && nextAntigravityCred != prevAntigravityCred
 		if antigravityCredChanged {
+			previousAntigravityCred := prevAntigravityCred
 			prevAntigravityCred = nextAntigravityCred
 			backoff.reset("antigravity")
 			delete(lastReadyVerifiedAt, "antigravity")
-			requested = true
-			antigravityTracker.notifyHostCredentialsChanged(options.OnCredentialsChanged)
+			requestedRuntimes["antigravity"] = true
+			antigravityTracker.notifyHostCredentialsChanged(
+				options.OnCredentialsChanged,
+				options.OnAntigravityCredentialSwitch,
+				previousAntigravityCred,
+				nextAntigravityCred,
+			)
 		} else if !antigravityCredInconclusive && !hasPrevAntigravityCred && hasNextAntigravityCred {
 			prevAntigravityCred, hasPrevAntigravityCred = nextAntigravityCred, true
 		}
@@ -327,6 +356,10 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			delete(lastReadyVerifiedAt, kind)
 		}
 		executablesChanged := runtimeExecutablesChanged(current.Diagnostics)
+		if shouldSkipCredentialsOnlyMonitorWake(checkCredentialsOnly, requested, envChanged, executablesChanged, antigravityCredChanged, requestedRuntimes) {
+			continue
+		}
+		antigravityUrgentRefreshSeq := captureAntigravityRefreshGeneration(options.AntigravityRefreshGeneration)
 		scheduledFull := isTick && tick%options.FullRefreshEveryTicks == 0
 		fullAllowed := options.FullRefreshAllowed == nil || options.FullRefreshAllowed()
 		var resolvedEnv map[string]string
@@ -345,7 +378,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		var probedTypes []string
 		var rawObserved []RuntimeDiagnostic
 		antigravityFresh := false
-		forceFull := requested || envChanged || executablesChanged || antigravityCredChanged || terminalPathChanged
+		forceFull := requested || envChanged || executablesChanged || terminalPathChanged
 		busyUnderMemoryPressure := options.RuntimeBusy != nil && options.RuntimeBusy() &&
 			options.MemoryPressure != nil && isElevatedMemoryPressure(options.MemoryPressure())
 		if busyUnderMemoryPressure && !forceFull && len(requestedRuntimes) == 0 {
@@ -543,6 +576,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			// Retain internal probe provenance even when the public status did not
 			// change; only this provenance permits a safe auth-only recovery.
 			current = next
+			settleAntigravityUrgentRefresh(options.OnAntigravityRefreshSettled, antigravityFresh, antigravityUrgentRefreshSeq, next.Diagnostics)
 			if cred, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {
 				if !ok {
 					prevAntigravityCred, hasPrevAntigravityCred = "", false
@@ -561,6 +595,7 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			return err
 		}
 		antigravityTracker.recordPublishOutcome(antigravityFresh, nil)
+		settleAntigravityUrgentRefresh(options.OnAntigravityRefreshSettled, antigravityFresh, antigravityUrgentRefreshSeq, next.Diagnostics)
 		current, published = next, shaped
 		catalogReconciled = false
 		if cred, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {
@@ -647,6 +682,15 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 			if diagnostics[index].Status == "ready" {
 				diagnostics[index].authProbeDegraded = false
 			}
+		}
+		// Preserve the previously confirmed ready account identity when a fresh
+		// probe succeeded but host identity resolution was transiently
+		// inconclusive (e.g. Keychain or Orca IPC timeout).
+		if !envChanged && sameExecutable && previous.Status == "ready" &&
+			diagnostics[index].Status == "ready" && diagnostics[index].AccountIdentityInconclusive {
+			diagnostics[index].AccountEmail = previous.AccountEmail
+			diagnostics[index].AccountKeyHash = previous.AccountKeyHash
+			diagnostics[index].AccountIdentityKnown = previous.AccountIdentityKnown
 		}
 		// Keep the last known model list when a non-catalog error (such as an
 		// auth probe timeout during full discovery) fails for the same
@@ -1131,21 +1175,18 @@ func refreshRuntimeAuthenticationScheduled(
 			// validate a replacement executable, never an auth-only probe.
 			continue
 		}
-		if (diagnostic.Type == "codex" || diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "error" && diagnostic.ModelCatalogError != "" {
-			continue
-		}
-		if diagnostic.ExecutablePath == "" || (diagnostic.Status != "ready" && diagnostic.Status != "authentication_required" &&
-			!(retryFailed && diagnostic.Status == "error" && diagnostic.Version != "" && diagnostic.authProbeFailed && diagnostic.Error != nil && diagnostic.Error.Code == "RUNTIME_DIAGNOSTIC_FAILED")) {
+		isUrgent := urgent[diagnostic.Type]
+		if shouldSkipAuthDiagnosticRefresh(diagnostic, retryFailed, isUrgent) {
 			continue
 		}
 		policy := runtimeDetectionPolicies[diagnostic.Type]
 		if !policy.authenticationRefresh || policy.authenticationProbe == nil {
 			continue
 		}
-		if !urgent[diagnostic.Type] && backoff.shouldSkip(diagnostic.Type, now) {
+		if !isUrgent && backoff.shouldSkip(diagnostic.Type, now) {
 			continue
 		}
-		if readyRefreshInterval > 0 && !urgent[diagnostic.Type] && isHealthyReadyRuntime(&diagnostic, transientFailures, backoff) {
+		if readyRefreshInterval > 0 && !isUrgent && isHealthyReadyRuntime(&diagnostic, transientFailures, backoff) {
 			if !allowRoutineReadyRefresh || index != selectedHealthyIdx {
 				continue
 			}
@@ -1159,7 +1200,7 @@ func refreshRuntimeAuthenticationScheduled(
 		}
 		attempt := backoff.nextAttempt(diagnostic.Type, now, stabilityWindow)
 		probeStarted := time.Now()
-		outcome := refreshAuthenticationProbe(ctx, diagnostic, environment, options, attempt)
+		outcome := refreshAuthenticationProbe(ctx, diagnostic, environment, options, attempt, isUrgent)
 		probedTypes = append(probedTypes, diagnostic.Type)
 		diagnostic.Status = outcome.Status
 		diagnostic.authProbeFailed = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
@@ -1168,9 +1209,28 @@ func refreshRuntimeAuthenticationScheduled(
 		if outcome.Status == "ready" {
 			diagnostic.Error = nil
 			diagnostic.authProbeDegraded = false
-			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = resolveRuntimeAccountIdentity(diagnostic.Type, outcome.accountEmail, outcome.accountKeyHash, outcome.accountIdentityKnown, environment)
+			if outcome.accountIdentityInconclusive {
+				// Transient Keychain or Orca IPC timeout: preserve the
+				// previously confirmed identity on this ready diagnostic.
+				diagnostic.AccountIdentityInconclusive = true
+			} else {
+				email, keyHash, known, inconclusive := resolveRuntimeAccountIdentityState(
+					diagnostic.Type,
+					outcome.accountEmail,
+					outcome.accountKeyHash,
+					outcome.accountIdentityKnown,
+					environment,
+				)
+				if inconclusive {
+					diagnostic.AccountIdentityInconclusive = true
+				} else {
+					diagnostic.AccountIdentityInconclusive = false
+					diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = email, keyHash, known
+				}
+			}
 		} else {
 			diagnostic.AccountEmail, diagnostic.AccountKeyHash, diagnostic.AccountIdentityKnown = "", "", false
+			diagnostic.AccountIdentityInconclusive = false
 			diagnostic.Error = &DiagnosticError{Code: outcome.Code, Message: outcome.Message}
 		}
 		if (diagnostic.Type == "pi" || diagnostic.Type == "antigravity") && diagnostic.Status == "ready" {
@@ -1184,7 +1244,7 @@ func refreshRuntimeAuthenticationScheduled(
 			if diagnostic.ModelCatalogError != "" {
 				diagnostic.Status, diagnostic.authProbeFailed, diagnostic.authProbeTimedOut = "error", false, false
 				diagnostic.Error = &DiagnosticError{Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: diagnostic.ModelCatalogError}
-			} else {
+			} else if !diagnostic.AccountIdentityInconclusive {
 				catalogObservedAt = recordAuthCatalogObservation(catalogObservedAt, diagnostic.Type, probeStarted, diagnostic.Models)
 			}
 		}
@@ -1208,6 +1268,9 @@ func carryOrResolveModelLinks(ctx context.Context, kind string, environment map[
 	for i := range models {
 		if prev, ok := known[models[i].ID]; ok {
 			models[i].Link = prev.Link
+			if kind == "antigravity" && models[i].ContextWindow > 0 && models[i].ContextWindow <= maxModelContextWindow {
+				continue
+			}
 			if prev.ContextWindow > 0 {
 				models[i].ContextWindow = prev.ContextWindow
 			}
@@ -1233,15 +1296,14 @@ func hasResolvedModelLinks(models []RuntimeModel) bool {
 	return true
 }
 
-func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnostic, environment map[string]string, options DiscoveryOptions, attempt int) runtimeProbeOutcome {
+func refreshAuthenticationProbe(ctx context.Context, diagnostic RuntimeDiagnostic, environment map[string]string, options DiscoveryOptions, attempt int, urgent bool) runtimeProbeOutcome {
 	budget := boundedAuthTimeout(options.Timeout)
 	probeOpts := probeOptions{
-		runtimeHomeRoot: options.RuntimeHomeRoot,
-		tempBase:        options.TempBase,
-		attempt:         attempt,
-		skipAntigravityContextWindows: diagnostic.Type == "antigravity" &&
-			diagnostic.Status == "ready" &&
-			hasResolvedModelLinks(diagnostic.Models),
+		runtimeHomeRoot:               options.RuntimeHomeRoot,
+		tempBase:                      options.TempBase,
+		attempt:                       attempt,
+		skipAntigravityContextWindows: shouldSkipAntigravityContextWindowSweep(diagnostic, urgent),
+		antigravityCustomWrapper:      isAntigravityCustomWrapperDiagnostic(diagnostic),
 	}
 	if diagnostic.Type != "codex" {
 		return probeRuntimeAuthentication(ctx, diagnostic.Type, diagnostic.ExecutablePath, environment, budget, probeOpts)

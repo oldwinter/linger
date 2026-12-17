@@ -3,6 +3,7 @@ package agentregistry
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -96,6 +97,24 @@ func TestPrivateEditedSkillIdentity(t *testing.T) {
 	for _, other := range []string{privateEditedSkillID("other", "sponsor", "shared"), privateEditedSkillID("tenant", "other", "shared"), privateEditedSkillID("tenant", "sponsor", "other")} {
 		if first == other {
 			t.Fatal("private identity collision")
+		}
+	}
+}
+
+func TestDecodeSkillCursorRejectsNULAndInvalidUTF8(t *testing.T) {
+	valid := encodeSkillCursor("skill_alpha", "1.2.3")
+	if first, second, ok := DecodeSkillCursor(valid); !ok || first != "skill_alpha" || second != "1.2.3" {
+		t.Fatalf("DecodeSkillCursor(valid) = (%q, %q, %v)", first, second, ok)
+	}
+	for _, raw := range [][]byte{
+		[]byte("[\"skill_\x00bad\",\"1.0.0\"]"),
+		[]byte(`["skill_\u0000bad","1.0.0"]`),
+		[]byte(`["skill_ok","1.0.0\u0000"]`),
+		[]byte("[\"skill_\xffbad\",\"1.0.0\"]"),
+	} {
+		encoded := base64.RawURLEncoding.EncodeToString(raw)
+		if _, _, ok := DecodeSkillCursor(encoded); ok {
+			t.Fatalf("DecodeSkillCursor accepted bad cursor payload %q", raw)
 		}
 	}
 }

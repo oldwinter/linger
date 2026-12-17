@@ -568,6 +568,14 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.openKitchenClearSiteSession, domain),
     clearAllSessions: () => ipcRenderer.invoke(IPC.openKitchenClearAllSessions),
   },
+  resources: {
+    getHealth: () => ipcRenderer.invoke(IPC.resourcesGetHealth),
+    getSnapshot: () => ipcRenderer.invoke(IPC.resourcesGetSnapshot),
+    runAction: (request) => ipcRenderer.invoke(IPC.resourcesRunAction, request),
+    getPolicy: () => ipcRenderer.invoke(IPC.resourcesGetPolicy),
+    setPolicy: (policy) => ipcRenderer.invoke(IPC.resourcesSetPolicy, policy),
+    exportSnapshot: () => ipcRenderer.invoke(IPC.resourcesExportSnapshot),
+  },
   teachTask: {
     getState: () => ipcRenderer.invoke(TEACH_TASK_IPC.getState),
     startSession: (options) =>

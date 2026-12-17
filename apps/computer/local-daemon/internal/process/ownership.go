@@ -16,12 +16,14 @@ import (
 )
 
 type ownership struct {
-	mu             sync.Mutex
-	resource       platformResource
-	started        bool
-	lineageTracked bool
-	lineageRootPID int
-	lineageTags    LineageTags
+	mu               sync.Mutex
+	resource         platformResource
+	started          bool
+	rootExited       bool
+	lineageTracked   bool
+	lineageRootPID   int
+	lineageRootToken string
+	lineageTags      LineageTags
 }
 
 // Keys represent launches, not reusable operating-system process numbers.
@@ -56,34 +58,64 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		err = cmd.Start()
 	}
 	var trackedPID int
+	var trackedToken string
 	var trackedTags LineageTags
 	if err == nil {
 		err = lease.resource.attach(cmd)
 		lease.started = err == nil
 		if err == nil && cmd.Process != nil {
+			lease.lineageRootPID = cmd.Process.Pid
+			lease.lineageRootToken = lookupProcessStartTokenPlatform(cmd.Process.Pid)
 			if tags, ok := extractLineageTagsFromEnv(cmd.Env); ok {
 				lease.lineageTracked = true
-				lease.lineageRootPID = cmd.Process.Pid
 				lease.lineageTags = tags
 				trackedPID = cmd.Process.Pid
+				trackedToken = lease.lineageRootToken
 				trackedTags = tags
 			}
 		}
 	}
 	lease.mu.Unlock()
 	if trackedPID > 1 {
-		trackLineageProcessPlatform(trackedPID, trackedTags)
+		trackLineageProcessPlatform(trackedPID, trackedToken, trackedTags)
 	}
 	if err != nil {
 		// Wait must run outside the lock: it may wait for a concurrent Cancel.
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			_ = Wait(cmd)
 		}
 		Release(cmd)
 		return fmt.Errorf("start owned command: %w", err)
 	}
 	return nil
+}
+
+// MarkRootExited records that cmd's root process has been reaped so its
+// numeric PID may now be reused by the OS and must never again be trusted as
+// this launch's birth-verified root process.
+func MarkRootExited(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if v, ok := launches.Load(cmd); ok {
+		lease := v.(*ownership)
+		lease.mu.Lock()
+		lease.rootExited = true
+		lease.mu.Unlock()
+	}
+}
+
+// Wait waits for an owned command started via Start or StartDirectChild and
+// immediately invalidates its pinned root birth identity on exit so subsequent
+// Signal or WaitEmpty calls never treat a recycled PID as the original root.
+func Wait(cmd *exec.Cmd) error {
+	if cmd == nil {
+		return os.ErrProcessDone
+	}
+	err := cmd.Wait()
+	MarkRootExited(cmd)
+	return err
 }
 
 func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
@@ -99,17 +131,30 @@ func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
 	}
 	tracked := lease.lineageTracked
 	rootPID := lease.lineageRootPID
+	rootToken := lease.lineageRootToken
+	if lease.rootExited {
+		rootToken = ""
+	}
 	tags := lease.lineageTags
 	lease.mu.Unlock()
 	if tracked && (signal == syscall.SIGTERM || signal == syscall.SIGKILL) {
-		snapshotLineageDescendantsPlatform(rootPID, tags)
+		snapshotRootPID := rootPID
+		snapshotRootToken := rootToken
+		if snapshotRootToken == "" {
+			snapshotRootPID = 0
+		}
+		snapshotLineageDescendantsPlatform(snapshotRootPID, snapshotRootToken, tags)
 	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
 	if !lease.started {
 		return os.ErrProcessDone
 	}
-	return lease.resource.signal(signal)
+	rootToken = lease.lineageRootToken
+	if lease.rootExited {
+		rootToken = ""
+	}
+	return lease.resource.signal(signal, rootPID, rootToken, tracked, tags)
 }
 
 // WaitEmpty verifies the owned OS container. It does not infer successful
@@ -126,7 +171,11 @@ func WaitEmpty(cmd *exec.Cmd, budget time.Duration) bool {
 		}
 		lease := v.(*ownership)
 		lease.mu.Lock()
-		empty, err := lease.resource.empty()
+		rootToken := lease.lineageRootToken
+		if lease.rootExited {
+			rootToken = ""
+		}
+		empty, err := lease.resource.empty(lease.lineageRootPID, rootToken, lease.lineageTracked, lease.lineageTags)
 		started := lease.started
 		lease.mu.Unlock()
 		if !started || err != nil {
@@ -181,7 +230,9 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	}
 	defer Release(cmd)
 	finished := make(chan error, 1)
-	go func() { finished <- cmd.Wait() }()
+	go func() {
+		finished <- Wait(cmd)
+	}()
 	var result error
 	select {
 	case result = <-finished:

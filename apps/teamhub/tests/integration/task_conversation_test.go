@@ -72,11 +72,19 @@ func TestTaskConversationShowsOnlyItsAgentsInputs(t *testing.T) {
 		t.Fatalf("conversation=%s", body)
 	}
 
-	// Any Human in the Task's tenant reads it, Room membership or not; a Human
-	// of another tenant does not learn the Task exists.
+	// A same-tenant Human outside the Task's private Room and not Sponsor of its
+	// Agent cannot read the Task conversation (#1761); once added to the origin
+	// Room, the member can read it. A Human of another tenant does not learn the
+	// Task exists.
 	bob := seedPeerHuman(t, env)
+	if status, _, body := env.request(bob, http.MethodGet, "/v0/tasks/"+task.ID+"/conversation", nil, ""); status != http.StatusNotFound {
+		t.Fatalf("a Human of the tenant outside the Room status=%d want=404 body=%s", status, body)
+	}
+	if status, body := putRoomMember(t, env, alice, roomID, "actor_acme_bob", "member"); status != http.StatusOK {
+		t.Fatalf("add Bob to origin Room status=%d body=%s", status, body)
+	}
 	if status, _, body := env.request(bob, http.MethodGet, "/v0/tasks/"+task.ID+"/conversation", nil, ""); status != http.StatusOK {
-		t.Fatalf("a Human of the tenant outside the Room status=%d body=%s", status, body)
+		t.Fatalf("a Human member of the origin Room status=%d want=200 body=%s", status, body)
 	}
 	outsider := seedOtherTenantHuman(t, env)
 	if status, _, body := env.request(outsider, http.MethodGet, "/v0/tasks/"+task.ID+"/conversation", nil, ""); status != http.StatusNotFound {

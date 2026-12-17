@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -59,6 +59,7 @@ export function useLibraryBulkActions({
     selection.key === resetKey ? selection.ids : EMPTY_SELECTION;
   const [targets, setTargets] = useState<BulkTargets | null>(null);
   const [pending, setPending] = useState(false);
+  const runningRef = useRef(false);
   const [outcome, setOutcome] = useState<LibraryBulkOutcome | null>(null);
   const placements = useMemo(
     () =>
@@ -109,7 +110,8 @@ export function useLibraryBulkActions({
     request: (document: TeamHubDocumentTreeSummary) => Promise<unknown>,
   ) {
     const active = targets;
-    if (!active) return;
+    if (!active || runningRef.current) return;
+    runningRef.current = true;
     setTargets(null);
     setPending(true);
     try {
@@ -138,6 +140,7 @@ export function useLibraryBulkActions({
       setOutcome(describeOutcome(active.kind, active.documents.length, failed));
       await onChanged();
     } finally {
+      runningRef.current = false;
       setPending(false);
     }
   }

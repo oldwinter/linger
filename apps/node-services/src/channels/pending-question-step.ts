@@ -293,7 +293,9 @@ export async function handleNextQuestionStep(options: {
             sentHtmlAttachments: 0,
             sentDocuments: 0,
           }
-        : matchingStepWal.roomId && matchingStepWal.roomSeq !== undefined
+        : matchingStepWal.roomId &&
+            matchingStepWal.roomSeq !== undefined &&
+            matchingStepWal.roomSeq > runner.outboundSeq
           ? {
               roomId: matchingStepWal.roomId,
               roomSeq: matchingStepWal.roomSeq,

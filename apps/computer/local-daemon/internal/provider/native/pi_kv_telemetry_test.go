@@ -666,7 +666,7 @@ func TestPiTurnKVCacheTelemetryMultiTurnAndEngines(t *testing.T) {
 			t.Fatalf("records = %+v, want 1", records)
 		}
 		got := records[0]
-		if got.OperationID != "op-omlx-warmup-kv" || got.TurnIndex != 0 || got.Provider != "localmodels" || got.Model != "test-qwen" || got.Engine != "omlx" || got.InputTokens != 100 || got.CacheWriteTokens != 100 || got.PromptTokens != 200 || got.KVHitRatio != 0 || got.DeferredToolsLoaded {
+		if got.OperationID != "op-omlx-warmup-kv" || got.TurnIndex != 0 || got.Provider != "localmodels-lib-omlx-qwen" || got.Model != "Qwen3.5-9B-oQ4e" || got.Engine != "omlx" || got.InputTokens != 100 || got.CacheWriteTokens != 100 || got.PromptTokens != 200 || got.KVHitRatio != 0 || got.DeferredToolsLoaded {
 			t.Fatalf("omlx warmup record = %+v", got)
 		}
 		if degraded := parsePiKVCacheDegradedLogs(t, logs.String()); len(degraded) != 0 {

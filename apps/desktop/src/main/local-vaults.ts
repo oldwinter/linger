@@ -11,7 +11,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -40,10 +40,35 @@ export interface DaemonControlHttpResult {
 }
 
 export type DaemonControlRequester = (
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "PUT",
   requestPath: string,
   payload?: unknown,
 ) => Promise<DaemonControlHttpResult>;
+
+function computeWindowsControlPipePath(
+  absoluteStateDir: string,
+  ownerFileContent: string,
+): string {
+  const parsed = JSON.parse(ownerFileContent) as { nonce?: unknown };
+  if (typeof parsed.nonce !== "string" || !parsed.nonce) {
+    throw new Error("Local Daemon control pipe identity is unavailable");
+  }
+  const normalized = absoluteStateDir.replaceAll("\\", "/").toLowerCase();
+  const digest = createHash("sha256")
+    .update(`${normalized}\x00${parsed.nonce}`)
+    .digest("hex");
+  return `\\\\.\\pipe\\linger-computer-${digest}`;
+}
+
+function computeUnixControlSocketPath(absoluteStateDir: string): string {
+  const colocated = path.join(absoluteStateDir, "control.sock");
+  if (Buffer.byteLength(colocated) <= UNIX_CONTROL_SOCKET_MAX_BYTES) {
+    return colocated;
+  }
+  const uid = process.getuid?.() ?? 0;
+  const digest = createHash("sha256").update(absoluteStateDir).digest("hex");
+  return path.join("/tmp", `sx-c-${String(uid)}-${digest}`, "control.sock");
+}
 
 /**
  * Computes the Local Computer Daemon control socket / Windows named pipe path
@@ -56,24 +81,29 @@ export function resolveDaemonControlSocketPath(
   const absolute = path.resolve(stateDirectory);
   if (platform === "win32") {
     const ownerFile = path.join(absolute, "daemon.lock", "owner.json");
-    const raw = readFileSync(ownerFile, "utf8");
-    const parsed = JSON.parse(raw) as { nonce?: unknown };
-    if (typeof parsed.nonce !== "string" || !parsed.nonce) {
-      throw new Error("Local Daemon control pipe identity is unavailable");
-    }
-    const normalized = absolute.replaceAll("\\", "/").toLowerCase();
-    const digest = createHash("sha256")
-      .update(`${normalized}\x00${parsed.nonce}`)
-      .digest("hex");
-    return `\\\\.\\pipe\\linger-computer-${digest}`;
+    return computeWindowsControlPipePath(
+      absolute,
+      readFileSync(ownerFile, "utf8"),
+    );
   }
-  const colocated = path.join(absolute, "control.sock");
-  if (Buffer.byteLength(colocated) <= UNIX_CONTROL_SOCKET_MAX_BYTES) {
-    return colocated;
+  return computeUnixControlSocketPath(absolute);
+}
+
+/**
+ * Async variant of resolveDaemonControlSocketPath avoiding synchronous
+ * main-thread filesystem I/O when discovering the Windows control pipe nonce.
+ */
+export async function resolveDaemonControlSocketPathAsync(
+  stateDirectory: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string> {
+  const absolute = path.resolve(stateDirectory);
+  if (platform === "win32") {
+    const ownerFile = path.join(absolute, "daemon.lock", "owner.json");
+    const raw = await readFile(ownerFile, "utf8");
+    return computeWindowsControlPipePath(absolute, raw);
   }
-  const uid = process.getuid?.() ?? 0;
-  const digest = createHash("sha256").update(absolute).digest("hex");
-  return path.join("/tmp", `sx-c-${String(uid)}-${digest}`, "control.sock");
+  return computeUnixControlSocketPath(absolute);
 }
 
 export function createDaemonControlRequester(
@@ -82,7 +112,10 @@ export function createDaemonControlRequester(
 ): DaemonControlRequester {
   return async (method, requestPath, payload) => {
     const stateDir = resolveStateDirectory();
-    const socketPath = resolveDaemonControlSocketPath(stateDir, platform);
+    const socketPath = await resolveDaemonControlSocketPathAsync(
+      stateDir,
+      platform,
+    );
     const bodyText = payload !== undefined ? JSON.stringify(payload) : "";
     return await new Promise<DaemonControlHttpResult>((resolve, reject) => {
       const req = http.request(

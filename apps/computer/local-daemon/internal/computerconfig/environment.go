@@ -23,6 +23,20 @@ var baseRuntimeAllowlist = map[string]struct{}{
 	"NO_COLOR":    {},
 	"FORCE_COLOR": {},
 
+	"LC_ALL":            {},
+	"LC_CTYPE":          {},
+	"LC_MESSAGES":       {},
+	"LC_TIME":           {},
+	"LC_NUMERIC":        {},
+	"LC_COLLATE":        {},
+	"LC_MONETARY":       {},
+	"LC_PAPER":          {},
+	"LC_NAME":           {},
+	"LC_ADDRESS":        {},
+	"LC_TELEPHONE":      {},
+	"LC_MEASUREMENT":    {},
+	"LC_IDENTIFICATION": {},
+
 	// User identity, home, and temporary directories.
 	"USER":        {},
 	"LOGNAME":     {},
@@ -130,10 +144,8 @@ func isControlPlaneKey(upperKey string) bool {
 }
 
 func isAllowedBaseRuntimeKey(upperKey string) bool {
-	if _, ok := baseRuntimeAllowlist[upperKey]; ok {
-		return true
-	}
-	return strings.HasPrefix(upperKey, "LC_")
+	_, ok := baseRuntimeAllowlist[upperKey]
+	return ok
 }
 
 // ValidateEnvPassthrough validates explicit user-declared environment variable

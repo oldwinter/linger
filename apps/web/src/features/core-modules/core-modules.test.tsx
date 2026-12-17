@@ -1,6 +1,6 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadSecondaryRoute } from "@/app/routes/secondary-route-loaders";
 import { EXPERIMENTAL_FEATURE_IDS } from "@/features/labs/experimental-features";
@@ -304,5 +304,71 @@ describe("Core Modules Web feature", () => {
       ).toBeInTheDocument();
       unmount();
     }
+  });
+
+  it("locks Reset to defaults against same-frame double clicks and guards search Escape during IME composition (#1768)", async () => {
+    let resolveReset!: (previous: readonly "work-dashboard"[]) => void;
+    const resetDefaultsSpy = vi.fn(
+      () =>
+        new Promise<readonly "work-dashboard"[]>((resolve) => {
+          resolveReset = resolve;
+        }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/t/tenant_1/settings/modules"]}>
+        <AirgapProvider initialState={{ available: true, enabled: true }}>
+          <CoreModulesProvider
+            accountId="acc_1"
+            initialOverride={{
+              disabledIds: ["work-dashboard"],
+              resetDefaults: resetDefaultsSpy,
+            }}
+          >
+            <Routes>
+              <Route
+                element={<CoreModulesSettingsPage />}
+                path="/t/:tenantId/settings/modules"
+              />
+            </Routes>
+          </CoreModulesProvider>
+        </AirgapProvider>
+      </MemoryRouter>,
+    );
+
+    const resetBtn = screen.getByTestId("core-modules-reset");
+    fireEvent.click(resetBtn);
+    fireEvent.click(resetBtn);
+    await waitFor(() => expect(resetDefaultsSpy).toHaveBeenCalledTimes(1));
+    resolveReset(["work-dashboard"]);
+
+    const searchInput = screen.getByTestId("core-modules-search");
+    fireEvent.change(searchInput, { target: { value: "hud-ime" } });
+    expect(searchInput).toHaveValue("hud-ime");
+
+    // IME Escape (isComposing or keyCode 229) prevents default clear and preserves input value.
+    const composingEsc = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Escape",
+    });
+    Object.defineProperty(composingEsc, "isComposing", { value: true });
+    searchInput.dispatchEvent(composingEsc);
+    expect(composingEsc.defaultPrevented).toBe(true);
+    expect(searchInput).toHaveValue("hud-ime");
+
+    const keyCode229Esc = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Escape",
+      keyCode: 229,
+    });
+    searchInput.dispatchEvent(keyCode229Esc);
+    expect(keyCode229Esc.defaultPrevented).toBe(true);
+    expect(searchInput).toHaveValue("hud-ime");
+
+    // Non-composing Escape clears the search input.
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(searchInput).toHaveValue("");
   });
 });

@@ -1,4 +1,17 @@
-import type { HtmlPageAttachment } from "./html-page-attachment.js";
+import {
+  channelChunks,
+  channelText,
+  formatPendingCard,
+  formatUnsupportedCardNotice,
+  isCardPlaceholderMessage,
+  type DecisionCardLike,
+  type PendingCardState,
+} from "@linger/service-kit/channel-bridge";
+
+import {
+  extractHtmlPageAttachments,
+  type HtmlPageAttachment,
+} from "./html-page-attachment.js";
 import {
   clearInFlightOutboundProgress,
   deliverDocument,
@@ -22,7 +35,128 @@ import {
   type OutboundDeliveryStepWal,
   type OutboundRoomCasFields,
 } from "./outbound-delivery-wal.js";
+import { attachPendingCardOriginMeta } from "./pending-card-codec.js";
+import {
+  attachPendingApprovalReactionMeta,
+  extractPendingApprovalReactionMeta,
+} from "./reaction-approval-lingerx.js";
 import type { InternalIMChannelOutboundEvent } from "./teamhub-client.js";
+
+export interface ProjectedOutboundEventPayload {
+  readonly chunks: readonly string[];
+  readonly htmlAttachments: readonly HtmlPageAttachment[];
+  readonly documents: NonNullable<InternalIMChannelOutboundEvent["documents"]>;
+  readonly nextPendingCard: PendingCardState | undefined;
+  readonly interactiveCardPrompt: string | undefined;
+  readonly firstCardChunkIndex: number;
+  readonly hasTrailingMedia: boolean;
+}
+
+/**
+ * Projects a TeamHub outbound conversation event into ordered text chunks,
+ * optional interactive pending-card prompt/state, and trailing HTML/document
+ * attachments according to the runner adapter's capabilities.
+ */
+export function projectOutboundEventPayload(
+  runner: OutboundRunnerState,
+  event: InternalIMChannelOutboundEvent,
+  eventRoomId: string,
+): ProjectedOutboundEventPayload {
+  const caps = runner.adapter.capabilities;
+  const chunks: string[] = [];
+  let htmlAttachments: readonly HtmlPageAttachment[] = [];
+  let nextPendingCard: PendingCardState | undefined;
+  let interactiveCardPrompt: string | undefined;
+  const card = event.card as DecisionCardLike | undefined;
+
+  if (
+    event.raw_message?.trim() &&
+    !(card && isCardPlaceholderMessage(event.raw_message, card))
+  ) {
+    let outboundText = event.raw_message;
+    if (runner.adapter.sendMedia) {
+      const extracted = extractHtmlPageAttachments(event.raw_message);
+      if (extracted.extracted) {
+        outboundText = extracted.text;
+        htmlAttachments = extracted.attachments;
+      }
+    }
+    if (outboundText.trim()) {
+      chunks.push(
+        ...(runner.adapter.splitText
+          ? runner.adapter.splitText(outboundText)
+          : runner.adapter.formatText
+            ? channelChunks(
+                runner.adapter.formatText(outboundText),
+                caps.maxTextChars,
+              )
+            : channelText(outboundText, caps.maxTextChars)),
+      );
+    }
+  }
+
+  let firstCardChunkIndex = chunks.length;
+  if (card) {
+    const formatted = formatPendingCard(card, runner.humanActorId);
+    if (formatted) {
+      const basePending = event.message_id
+        ? { ...formatted.state, messageId: event.message_id }
+        : formatted.state;
+      nextPendingCard = attachPendingCardOriginMeta(
+        attachPendingApprovalReactionMeta(
+          basePending,
+          extractPendingApprovalReactionMeta(event.card),
+        ),
+        {
+          ...(eventRoomId ? { roomId: eventRoomId } : {}),
+          roomSeq: event.room_seq,
+        },
+      );
+      firstCardChunkIndex = chunks.length;
+      if (runner.adapter.sendCard) {
+        const cardChunks = runner.adapter.splitPlainText
+          ? runner.adapter.splitPlainText(formatted.text)
+          : runner.adapter.splitText
+            ? runner.adapter.splitText(formatted.text)
+            : channelText(formatted.text, caps.maxTextChars);
+        if (cardChunks.length > 1) {
+          chunks.push(...cardChunks.slice(0, -1));
+          interactiveCardPrompt = cardChunks[cardChunks.length - 1];
+        } else {
+          interactiveCardPrompt = cardChunks[0] ?? formatted.text;
+        }
+      } else {
+        chunks.push(...channelText(formatted.text, caps.maxTextChars));
+      }
+    } else {
+      const notice = formatUnsupportedCardNotice(card, undefined);
+      if (notice) {
+        chunks.push(...channelText(notice, caps.maxTextChars));
+      }
+    }
+  }
+
+  const documents = event.documents ?? [];
+  const hasTrailingMedia = documents.length > 0 || htmlAttachments.length > 0;
+  if (
+    chunks.length === 0 &&
+    !interactiveCardPrompt &&
+    !hasTrailingMedia &&
+    event.has_html_fragment
+  ) {
+    chunks.push("Interactive content is available in Linger.");
+  }
+
+  return {
+    chunks,
+    htmlAttachments,
+    documents,
+    nextPendingCard,
+    interactiveCardPrompt,
+    firstCardChunkIndex,
+    hasTrailingMedia,
+  };
+}
 
 /**
  * Delivers trailing HTML page attachments and TeamHub document attachments for

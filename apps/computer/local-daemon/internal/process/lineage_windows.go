@@ -8,11 +8,27 @@ package process
 
 func setLineageRegistryDirPlatform(string) {}
 
-func trackLineageProcessPlatform(int, LineageTags) {}
+func trackLineageProcessPlatform(int, string, LineageTags) {}
 
-func snapshotLineageDescendantsPlatform(int, LineageTags) {}
+func snapshotLineageDescendantsPlatform(int, string, LineageTags) {}
 
 func snapshotOperationLineagePlatform(string) {}
+
+func snapshotTrackedLineageEntriesPlatform() []TrackedLineageEntry {
+	return nil
+}
+
+func snapshotTrackedLineageWithPlatform(fn trackedLineageVisitor) {
+	if fn != nil {
+		fn(nil)
+	}
+}
+
+func lookupProcessStartTokenPlatform(int) string {
+	return ""
+}
+
+func pruneDeadLineageEntriesPlatform([]TrackedLineageEntry) {}
 
 func reapOperationLineagePlatform(string, string) ReapReport {
 	return ReapReport{}

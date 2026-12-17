@@ -67,7 +67,7 @@ export function useRoomDocumentSession({
       (roomId !== undefined &&
         !sources.some(
           (source) =>
-            source.binding_kind === "room" && source.context_id === roomId,
+            source?.binding_kind === "room" && source.context_id === roomId,
         ))
     ) {
       throw new TeamHubError({
@@ -191,7 +191,7 @@ export function useRoomDocumentSession({
     (Array.isArray(document?.from) &&
       document.from.some(
         (source) =>
-          source.binding_kind === "room" && source.context_id === roomId,
+          source?.binding_kind === "room" && source.context_id === roomId,
       ));
   const documentSchemaVersion =
     document?.format === "blocknote" &&

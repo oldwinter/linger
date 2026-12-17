@@ -377,7 +377,7 @@ func startAntigravityPrintProcess(
 		cancel: cancel,
 	}
 	go func() {
-		waitErr := cmd.Wait()
+		waitErr := process.Wait(cmd)
 		p.waitMu.Lock()
 		p.waitErr = waitErr
 		p.waitMu.Unlock()
@@ -387,6 +387,7 @@ func startAntigravityPrintProcess(
 }
 
 func (p *antigravityPrintProcess) residency() *residency { return &p.res }
+func (p *antigravityPrintProcess) residentPID() int      { return p.pid }
 
 func (p *antigravityPrintProcess) residentAttrs() []any { return []any{"pid", p.pid} }
 
@@ -713,7 +714,7 @@ func invokeAntigravityModelAttempt(
 	if residencyKey == "" {
 		residencyKey = opts.WorkDir
 	}
-	proc.res.bind(residencyKey, profile)
+	proc.res.bindLive(residencyKey, profile, "", proc.pid, "antigravity_print", proc.alive)
 
 	promptText := antigravityModelPrompt(opts.Instructions, opts.Input)
 	go func() {

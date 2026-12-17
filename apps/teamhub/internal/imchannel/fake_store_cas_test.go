@@ -163,6 +163,130 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	if len(arg.AdapterStatePatch) > 0 {
 		_ = json.Unmarshal(arg.AdapterStatePatch, &incomingPatch)
 	}
+	if !arg.ExpectedOutboundIntentID.Valid && !roomSwitched && incomingPatch != nil {
+		if rawIncomingProg, hasIncomingProg := incomingPatch["outbound_progress"]; hasIncomingProg {
+			curProg, curProgIsObj := existingState["outbound_progress"].(map[string]any)
+			var curHasAmbig bool
+			if curProgIsObj {
+				_, curHasIntent := curProg["inFlightIntent"].(map[string]any)
+				_, curHasAmbig = curProg["ambiguousDelivery"].(map[string]any)
+				if curHasIntent && !curHasAmbig {
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+				}
+				if incomingProg, incomingProgIsObj := rawIncomingProg.(map[string]any); incomingProgIsObj {
+					if _, incomingHasIntent := incomingProg["inFlightIntent"].(map[string]any); incomingHasIntent && curHasAmbig {
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+				}
+			}
+			incomingProg, incomingProgIsObj := rawIncomingProg.(map[string]any)
+			if !incomingProgIsObj {
+				// Clear outbound_progress (e.g. null): reject with 409 when DB holds an
+				// unfinished same-room outbound_progress at a higher seq than incoming
+				// outbound_room_seq (or when incoming omits outbound_room_seq).
+				if curProgIsObj {
+					curProgRoom := strings.TrimSpace(stringField(curProg, "roomId"))
+					curProgSeq, hasCurProgSeq := parseJSONNonNegInt(curProg, "roomSeq")
+					sameCurRoom := currentRoom == "" || curProgRoom == currentRoom
+					if sameCurRoom && hasCurProgSeq && curProgSeq > b.OutboundRoomSeq {
+						if !arg.OutboundRoomSeq.Valid || arg.OutboundRoomSeq.Int64 < curProgSeq {
+							return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+						}
+					}
+				}
+			} else {
+				// Object write (both ordinary progress writes AND arming a new inFlightIntent):
+				// enforce monotonic (roomSeq, step counters) CAS against watermark and DB progress.
+				progSeq, hasProgSeq := parseJSONNonNegInt(incomingProg, "roomSeq")
+				if !hasProgSeq || progSeq <= b.OutboundRoomSeq {
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+				}
+				progRoom := strings.TrimSpace(stringField(incomingProg, "roomId"))
+				if currentRoom != "" && progRoom != currentRoom {
+					return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+				}
+				if curProgIsObj {
+					curProgRoom := strings.TrimSpace(stringField(curProg, "roomId"))
+					curProgSeq, hasCurProgSeq := parseJSONNonNegInt(curProg, "roomSeq")
+					if curProgRoom == progRoom && hasCurProgSeq && curProgSeq > b.OutboundRoomSeq {
+						if progSeq < curProgSeq {
+							return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+						}
+						if progSeq > curProgSeq && curHasAmbig {
+							return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+						}
+						if progSeq == curProgSeq {
+							_, inHasAmbig := incomingProg["ambiguousDelivery"].(map[string]any)
+							if curHasAmbig && !inHasAmbig {
+								return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+							}
+							inChunks, _ := parseJSONNonNegInt(incomingProg, "sentChunks")
+							curChunks, _ := parseJSONNonNegInt(curProg, "sentChunks")
+							inHTML, _ := parseJSONNonNegInt(incomingProg, "sentHtmlAttachments")
+							curHTML, _ := parseJSONNonNegInt(curProg, "sentHtmlAttachments")
+							inDocs, _ := parseJSONNonNegInt(incomingProg, "sentDocuments")
+							curDocs, _ := parseJSONNonNegInt(curProg, "sentDocuments")
+							curCardSent, _ := curProg["cardSent"].(bool)
+							inCardSent, _ := incomingProg["cardSent"].(bool)
+							curCardPersisted, _ := curProg["cardPersisted"].(bool)
+							inCardPersisted, _ := incomingProg["cardPersisted"].(bool)
+							if inChunks < curChunks || (curCardSent && !inCardSent) || (curCardPersisted && !inCardPersisted) || inHTML < curHTML || inDocs < curDocs {
+								return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+							}
+						}
+					}
+				}
+				if incomingIntent, incomingHasIntent := incomingProg["inFlightIntent"].(map[string]any); incomingHasIntent {
+					intentSeq, hasIntentSeq := parseJSONNonNegInt(incomingIntent, "roomSeq")
+					if !hasIntentSeq || progSeq != intentSeq {
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+					intentRoom := strings.TrimSpace(stringField(incomingIntent, "roomId"))
+					if currentRoom != "" && intentRoom != currentRoom {
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+					stage := strings.TrimSpace(stringField(incomingIntent, "stage"))
+					stepIdx, hasStepIdx := parseJSONNonNegInt(incomingIntent, "index")
+					switch stage {
+					case "chunk", "card", "html_attachment", "html_fallback", "document", "document_fallback":
+					default:
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+					if !hasStepIdx {
+						return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+					}
+					if curProgIsObj {
+						curProgRoom := strings.TrimSpace(stringField(curProg, "roomId"))
+						curProgSeq, hasCurProgSeq := parseJSONNonNegInt(curProg, "roomSeq")
+						if curProgRoom == progRoom && hasCurProgSeq && curProgSeq > b.OutboundRoomSeq && progSeq == curProgSeq {
+							curChunks, _ := parseJSONNonNegInt(curProg, "sentChunks")
+							curHTML, _ := parseJSONNonNegInt(curProg, "sentHtmlAttachments")
+							curDocs, _ := parseJSONNonNegInt(curProg, "sentDocuments")
+							curCardSent, _ := curProg["cardSent"].(bool)
+							switch stage {
+							case "chunk":
+								if stepIdx < curChunks {
+									return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+								}
+							case "card":
+								if curCardSent {
+									return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+								}
+							case "html_attachment", "html_fallback":
+								if stepIdx < curHTML {
+									return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+								}
+							case "document", "document_fallback":
+								if stepIdx < curDocs {
+									return store.UpdateIMChannelRuntimeStateRow{}, pgx.ErrNoRows
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	rawIncomingRef, hasIncomingRefKey := incomingPatch["active_card_ref"]
 	incomingRef, incomingRefIsObj := rawIncomingRef.(map[string]any)
 
@@ -357,8 +481,10 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 	}
 	if len(arg.AdapterStatePatch) > 0 {
 		patchBytes := arg.AdapterStatePatch
+		cardMismatch := existingCard != nil && stringField(existingCard, "decisionId") != arg.ClearPendingCardDecisionID.String
+		refMismatch := existingRef != nil && stringField(existingRef, "decisionId") != arg.ClearPendingCardDecisionID.String
 		if !roomSwitched && arg.ClearPendingCard && arg.ClearPendingCardDecisionID.Valid &&
-			existingCard != nil && stringField(existingCard, "decisionId") != arg.ClearPendingCardDecisionID.String &&
+			(cardMismatch || refMismatch) &&
 			hasIncomingRefKey && rawIncomingRef == nil {
 			filtered := make(map[string]any, len(incomingPatch))
 			for k, v := range incomingPatch {
@@ -399,11 +525,18 @@ func (f *fakeStore) UpdateIMChannelRuntimeState(_ context.Context, arg store.Upd
 		}
 	}
 	f.bindings[arg.ID] = b
+	finalState := decodeObjectJSON(b.AdapterStateJson)
+	var activeCardRefBytes []byte
+	if finalRef, ok := finalState["active_card_ref"].(map[string]any); ok {
+		activeCardRefBytes, _ = json.Marshal(finalRef)
+	}
 	return store.UpdateIMChannelRuntimeStateRow{
-		RuntimeStatus:    b.RuntimeStatus,
-		RuntimeErrorCode: b.RuntimeErrorCode,
-		CooldownUntil:    b.CooldownUntil,
-		RuntimeCleared:   arg.ConditionalRuntimeClear && runtimeClearMatched,
+		RuntimeStatus:     b.RuntimeStatus,
+		RuntimeErrorCode:  b.RuntimeErrorCode,
+		CooldownUntil:     b.CooldownUntil,
+		RuntimeCleared:    arg.ConditionalRuntimeClear && runtimeClearMatched,
+		PendingCardJson:   append([]byte(nil), b.PendingCardJson...),
+		ActiveCardRefJson: activeCardRefBytes,
 	}, nil
 }
 

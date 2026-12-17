@@ -35,6 +35,7 @@ export function roomWorkItemsQueryKey(tenantId: string, roomId: string) {
 
 /** Reports whether a Work Item currently has a live running or awaiting-approval Task execution. */
 export function isRoomWorkItemExecuting(item: TeamHubWorkItem): boolean {
+  if (!item || typeof item !== "object") return false;
   const status = item.task_execution?.status;
   return status === "running" || status === "waiting_for_approval";
 }
@@ -46,7 +47,14 @@ export function isRoomWorkItemExecuting(item: TeamHubWorkItem): boolean {
  * active so stale tasks never masquerade as live work.
  */
 export function isRoomWorkItemActive(item: TeamHubWorkItem): boolean {
-  if (item.archived_at || item.state === "resolved") return false;
+  if (
+    !item ||
+    typeof item !== "object" ||
+    item.archived_at ||
+    item.state === "resolved"
+  ) {
+    return false;
+  }
   if (item.task_execution) {
     return isRoomWorkItemExecuting(item) || item.state === "waiting";
   }
@@ -55,7 +63,14 @@ export function isRoomWorkItemActive(item: TeamHubWorkItem): boolean {
 
 /** Reports whether a non-archived Work Item has recently completed or stopped. */
 export function isRoomWorkItemRecentlyFinished(item: TeamHubWorkItem): boolean {
-  if (item.archived_at || isRoomWorkItemActive(item)) return false;
+  if (
+    !item ||
+    typeof item !== "object" ||
+    item.archived_at ||
+    isRoomWorkItemActive(item)
+  ) {
+    return false;
+  }
   const execStatus = item.task_execution?.status;
   return (
     item.state === "resolved" ||
@@ -69,6 +84,7 @@ export function isRoomWorkItemRecentlyFinished(item: TeamHubWorkItem): boolean {
 export function roomWorkItemStatusKind(
   item: TeamHubWorkItem,
 ): RoomWorkItemStatusKind {
+  if (!item || typeof item !== "object") return "open";
   const execStatus = item.task_execution?.status;
   if (execStatus === "running") return "running";
   if (execStatus === "waiting_for_approval") return "waiting_for_approval";
@@ -109,8 +125,15 @@ export function partitionDirectRoomWorkItems(
   const active: TeamHubWorkItem[] = [];
   const recentlyCompleted: TeamHubWorkItem[] = [];
   const other: TeamHubWorkItem[] = [];
+  const safeItems: TeamHubWorkItem[] = [];
+
+  if (!Array.isArray(items)) {
+    return { active, all: safeItems, other, recentlyCompleted };
+  }
 
   for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    safeItems.push(item);
     if (item.archived_at) continue;
     if (isRoomWorkItemActive(item)) {
       active.push(item);
@@ -121,7 +144,7 @@ export function partitionDirectRoomWorkItems(
     }
   }
 
-  return { active, all: items, other, recentlyCompleted };
+  return { active, all: safeItems, other, recentlyCompleted };
 }
 
 /** Formats a Work Item's recent activity timestamp as compact relative or calendar text. */
@@ -181,10 +204,15 @@ export function useRoomWorkItems({
     enabled: enabled && Boolean(roomId),
     staleTime: 5_000,
     refetchInterval: (current) =>
-      current.state.data?.items.some(isRoomWorkItemExecuting) ? 10_000 : false,
+      Array.isArray(current.state.data?.items) &&
+      current.state.data.items.some(isRoomWorkItemExecuting)
+        ? 10_000
+        : false,
   });
 
-  const items = query.data?.items ?? EMPTY_WORK_ITEMS;
+  const items = Array.isArray(query.data?.items)
+    ? query.data.items
+    : EMPTY_WORK_ITEMS;
   const partitioned = useMemo(
     () => partitionDirectRoomWorkItems(items),
     [items],

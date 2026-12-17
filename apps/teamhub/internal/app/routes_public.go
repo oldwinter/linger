@@ -362,7 +362,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/tenants/:tenantId/me/pocket-notes/today", httpapi.PutTodayPocketNoteParams{}, a.rejectJSONNUL(1<<20), session, a.putTodayPocketNote),
 		route(http.MethodGet, "/v0/tenants/:tenantId/me/proactive-rules", nil, session, a.listProactiveRules),
 		route(http.MethodPost, "/v0/tenants/:tenantId/me/proactive-rules", nil, session, a.createProactiveRule),
-		route(http.MethodPatch, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, session, a.editProactiveRule),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, a.rejectJSONNUL(1<<20), session, a.editProactiveRule),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, session, a.deleteProactiveRule),
 		route(http.MethodPut, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId/pin", nil, session, a.updateProactiveRulePin),
 		route(http.MethodPut, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId/mandate", nil, session, a.updateProactiveRuleMandate),
