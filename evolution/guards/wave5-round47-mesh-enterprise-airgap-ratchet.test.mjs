@@ -166,8 +166,8 @@ describe("Guard 66: Round 47 P1 Mesh Absolute-Form, Enterprise RBAC/Zero-Egress 
               "",
             )
             .replace(
-              "\t\t\tif !CanManageRole(actor.Role, targetMember.Role) {\n\t\t\t\treturn ErrForbidden\n\t\t\t}\n",
-              "",
+              "\t\t} else if !CanManageRole(actor.Role, targetMember.Role) {\n\t\t\treturn ErrForbidden\n\t\t}\n",
+              "\t\t}\n",
             ),
         "apps/teamhub/internal/app/feature_enterprise.go": (src) =>
           src

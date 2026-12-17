@@ -100,7 +100,8 @@ function isLocalOnlyPath(rawUrl = "/"): boolean {
     if (!decoded.startsWith("/") || decoded.startsWith("//")) {
       return true;
     }
-    return /^\/v0\/local(?:\/|[?#]|$)/u.test(posix.normalize(decoded));
+    const path = decoded.split(/[?#]/u, 1)[0] ?? "/";
+    return /^\/v0\/local(?:\/|$)/u.test(posix.normalize(path));
   } catch {
     return true;
   }
@@ -864,7 +865,7 @@ export class TailscaleMeshGateway {
 
   #handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const gate = this.#checkPeerAndHost(req);
-    if (!gate.ok) {
+    if (!gate.ok || isLocalOnlyPath(req.url)) {
       socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n");
       return;
     }
@@ -876,10 +877,6 @@ export class TailscaleMeshGateway {
       /[\r\n\0\\]/u.test(rawUrl)
     ) {
       socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
-      return;
-    }
-    if (isLocalOnlyPath(rawUrl)) {
-      socket.end("HTTP/1.1 403 Forbidden\r\nconnection: close\r\n\r\n");
       return;
     }
     const upstreamOrigin = this.#options.getUpstreamOrigin();

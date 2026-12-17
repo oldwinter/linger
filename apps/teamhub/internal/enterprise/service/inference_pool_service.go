@@ -813,10 +813,8 @@ func (s *Service) RevokeInferenceToken(ctx context.Context, tenantID, tokenID st
 			if actor.Role != RoleOwner {
 				return ErrForbidden
 			}
-		} else {
-			if !CanManageRole(actor.Role, targetMember.Role) {
-				return ErrForbidden
-			}
+		} else if !CanManageRole(actor.Role, targetMember.Role) {
+			return ErrForbidden
 		}
 	}
 
