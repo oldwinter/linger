@@ -149,6 +149,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
     aiInput.trim() ||
     radio.aiTunePrompt ||
     radio.aiTuneChips.length > 0 ||
+    radio.aiTuneBusy ||
     radio.errorCode === "no_matching_stations",
   );
   const isPlaying =
@@ -385,6 +386,7 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
                     !nextValue.trim() &&
                     (radio.aiTunePrompt ||
                       radio.aiTuneChips.length > 0 ||
+                      radio.aiTuneBusy ||
                       radio.errorCode === "no_matching_stations")
                   ) {
                     clearWorldRadioAiTune();

@@ -33,6 +33,7 @@ import {
 import { formatWorldRadioCityLabel } from "./geo-math";
 import {
   applyWorldRadioAiTunePrompt,
+  clearWorldRadioAiTune,
   getWorldRadioState,
   initWorldRadioSession,
   resetWorldRadioForTest,
@@ -1189,6 +1190,86 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     expect(getWorldRadioState().aiTunePrompt).toBe("");
     expect(getWorldRadioState().errorCode).toBeNull();
     expect(popoverInput).toHaveValue("");
+  });
+
+  it("cancels in-flight AI tune requests on clear and preserves non-AI playback errors (#1773)", async () => {
+    const mockEngine = createDelayedSingletonAudioEngine(10);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+    initWorldRadioSession({
+      accountId: "acc-1773-clear-race",
+      labEnabled: true,
+    });
+
+    let resolveAiTune!: (res: Response) => void;
+    let aborted = false;
+    setWorldRadioFetchForTest((input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/world-radio/ai-tune")) {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+        });
+        return new Promise<Response>((resolve) => {
+          resolveAiTune = resolve;
+        });
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      worldRadio: {
+        getBridge: async () => ({
+          baseUrl: "http://127.0.0.1:4199",
+          token: "tok",
+        }),
+      },
+    };
+
+    const initialStation = FALLBACK_SEED_STATIONS[0]!;
+    await tuneWorldRadioStation(initialStation, { playStatic: false });
+    const baselinePlays = mockEngine.calls.playStream.length;
+
+    // 1. Clearing while an AI tune request is in-flight aborts and prevents late station switch.
+    const pendingTune = applyWorldRadioAiTunePrompt("Tokyo jazz");
+    await waitFor(() => expect(resolveAiTune).toBeDefined());
+    clearWorldRadioAiTune();
+    expect(aborted).toBe(true);
+    expect(getWorldRadioState().aiTuneBusy).toBe(false);
+    expect(getWorldRadioState().aiTunePrompt).toBe("");
+
+    resolveAiTune(
+      new Response(
+        JSON.stringify({ ok: true, filters: { countries: ["FR"] } }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      ),
+    );
+    expect(await pendingTune).toBe(false);
+    expect(mockEngine.calls.playStream.length).toBe(baselinePlays);
+    expect(getWorldRadioState().currentStation?.id).toBe(initialStation.id);
+    expect(getWorldRadioState().aiTuneChips).toEqual([]);
+
+    // 2. Clearing an AI draft must preserve playback errors such as all_streams_failed.
+    const failingEngine: WorldRadioAudioEngine = {
+      ...createDelayedSingletonAudioEngine(10),
+      playStream: async () => false,
+    };
+    setWorldRadioAudioEngineFactoryForTest(() => failingEngine);
+    resetWorldRadioForTest();
+    initWorldRadioSession({
+      accountId: "acc-1773-preserve-err",
+      labEnabled: true,
+    });
+    await tuneWorldRadioStation(initialStation, { playStatic: false });
+    expect(getWorldRadioState().errorCode).toBe("all_streams_failed");
+
+    clearWorldRadioAiTune();
+    expect(getWorldRadioState().errorCode).toBe("all_streams_failed");
   });
 
   it("localizes missing-city country fallback labels and deduplicates country metadata across Stage, Popover, and MiniBar (#1773)", async () => {

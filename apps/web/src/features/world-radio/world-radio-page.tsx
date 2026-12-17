@@ -491,6 +491,7 @@ export function WorldRadioPage({
     aiInput.trim() ||
     radio.aiTunePrompt ||
     radio.aiTuneChips.length > 0 ||
+    radio.aiTuneBusy ||
     radio.errorCode === "no_matching_stations",
   );
 
@@ -960,6 +961,7 @@ export function WorldRadioPage({
                     !nextValue.trim() &&
                     (radio.aiTunePrompt ||
                       radio.aiTuneChips.length > 0 ||
+                      radio.aiTuneBusy ||
                       radio.errorCode === "no_matching_stations")
                   ) {
                     clearWorldRadioAiTune();
