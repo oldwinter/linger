@@ -38,6 +38,7 @@ import {
   estimateLocalTime,
   formatCountryName,
   formatLanguageName,
+  formatWorldRadioCityLabel,
 } from "./geo-math";
 import {
   applyWorldRadioAiTunePrompt,
@@ -108,6 +109,10 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
   const [nowTick, setNowTick] = useState(() => new Date());
 
   useEffect(() => {
+    setAiInput(radio.aiTunePrompt);
+  }, [radio.aiTunePrompt]);
+
+  useEffect(() => {
     if (!radio.popoverOpen) return;
     const timer = setInterval(() => setNowTick(new Date()), 30_000);
     const onKeyDown = (event: KeyboardEvent) => {
@@ -130,6 +135,23 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
     appTheme,
   );
   const station = radio.currentStation;
+  const stationCityLabel = station
+    ? formatWorldRadioCityLabel(station, language)
+    : "";
+  const stationCountryLabel = station
+    ? formatCountryName(station.countryCode, language)
+    : "";
+  const showSecondaryCountry =
+    Boolean(stationCountryLabel) &&
+    stationCountryLabel.trim().toLowerCase() !==
+      stationCityLabel.trim().toLowerCase();
+  const hasAiTuneClearable = Boolean(
+    aiInput.trim() ||
+    radio.aiTunePrompt ||
+    radio.aiTuneChips.length > 0 ||
+    radio.aiTuneBusy ||
+    radio.errorCode === "no_matching_stations",
+  );
   const isPlaying =
     radio.sourceMode === "world-radio"
       ? radio.playbackStatus === "playing"
@@ -237,13 +259,15 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
           <div className="wr-popover-masthead">
             <div style={{ minWidth: 0, flex: 1 }}>
               <div className="wr-popover-meta-row">
-                {station ? (
+                {station && radio.sourceMode === "world-radio" ? (
                   <span className="wr-iso-keycap">{station.countryCode}</span>
                 ) : null}
                 <h2 className="wr-popover-city">
                   {radio.sourceMode === "local-ambient"
                     ? t(m.sourceLocalAmbient)
-                    : (station?.city ?? t(radioControls.brandName))}
+                    : station
+                      ? stationCityLabel
+                      : t(radioControls.brandName)}
                 </h2>
               </div>
               {station && radio.sourceMode === "world-radio" ? (
@@ -258,9 +282,13 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
             <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
               <button
                 aria-label={
-                  isPlaying
-                    ? t(radioControls.pauseStation)
-                    : t(radioControls.playStation)
+                  radio.sourceMode === "local-ambient"
+                    ? isPlaying
+                      ? t(m.pauseLocalAmbient)
+                      : t(m.playLocalAmbient)
+                    : isPlaying
+                      ? t(radioControls.pauseStation)
+                      : t(radioControls.playStation)
                 }
                 className="wr-chip"
                 data-active={isPlaying}
@@ -313,9 +341,9 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
                   <span>{localClock.hhmm}</span>
                 </span>
               ) : null}
-              <span className="wr-mono-meta">
-                {formatCountryName(station.countryCode, language)}
-              </span>
+              {showSecondaryCountry ? (
+                <span className="wr-mono-meta">{stationCountryLabel}</span>
+              ) : null}
               <button
                 aria-pressed={radio.weatherEnabled}
                 className="wr-chip wr-chip--quiet"
@@ -340,6 +368,9 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
           <form
             onSubmit={(event) => {
               event.preventDefault();
+              if (!aiInput.trim()) {
+                setAiInput("");
+              }
               void applyWorldRadioAiTunePrompt(aiInput);
             }}
           >
@@ -348,19 +379,33 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
               <input
                 aria-label={t(m.aiTuneSubmit)}
                 className="wr-ai-input"
-                onChange={(event) => setAiInput(event.target.value)}
+                onChange={(event) => {
+                  const nextValue = event.target.value;
+                  setAiInput(nextValue);
+                  if (
+                    !nextValue.trim() &&
+                    (radio.aiTunePrompt ||
+                      radio.aiTuneChips.length > 0 ||
+                      radio.aiTuneBusy ||
+                      radio.errorCode === "no_matching_stations")
+                  ) {
+                    clearWorldRadioAiTune();
+                  }
+                }}
                 placeholder={t(m.aiTunePlaceholder)}
                 type="text"
                 value={aiInput}
               />
-              {radio.aiTuneChips.length > 0 ? (
+              {hasAiTuneClearable ? (
                 <button
                   aria-label={t(m.aiTuneClear)}
                   className="wr-chip"
+                  data-testid="world-radio-popover-ai-clear"
                   onClick={() => {
                     setAiInput("");
                     clearWorldRadioAiTune();
                   }}
+                  title={t(m.aiTuneClear)}
                   type="button"
                 >
                   <Icon icon={Cancel01Icon} size={11} />
@@ -368,6 +413,17 @@ export function WorldRadioPopover({ tenantId }: WorldRadioPopoverProps) {
               ) : null}
             </div>
           </form>
+
+          {radio.errorCode === "no_matching_stations" ? (
+            <p
+              className="wr-mono-meta"
+              data-testid="world-radio-popover-no-match"
+              role="status"
+              style={{ margin: 0 }}
+            >
+              {t(m.statusNoMatch)}
+            </p>
+          ) : null}
 
           {radio.aiTuneChips.length > 0 ? (
             <div className="wr-chip-row">

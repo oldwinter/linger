@@ -10,6 +10,8 @@ export const worldRadioMessages = defineMessages("worldRadio", {
   backToWorkspace: "Back",
 
   // Playback & Controls
+  playLocalAmbient: "Play Local Ambient",
+  pauseLocalAmbient: "Pause Local Ambient",
   roamNext: "Roam next station",
   muteAudio: "Mute audio",
   unmuteAudio: "Unmute audio",

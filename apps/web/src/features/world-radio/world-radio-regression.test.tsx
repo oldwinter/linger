@@ -21,6 +21,7 @@ import { setExperimentalFeatureEnabled } from "@/features/labs/experimental-feat
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { setWorldRadioFetchForTest } from "@/features/teamhub/world-radio-client";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { buildAiTuneChips } from "./ai-tuner";
@@ -29,8 +30,10 @@ import {
   normalizeWorldRadioPlaceName,
   resetWorldRadioCatalogCacheForTest,
 } from "./catalog";
+import { formatWorldRadioCityLabel } from "./geo-math";
 import {
   applyWorldRadioAiTunePrompt,
+  clearWorldRadioAiTune,
   getWorldRadioState,
   initWorldRadioSession,
   resetWorldRadioForTest,
@@ -38,6 +41,9 @@ import {
   setWorldRadioCountryLock,
   setWorldRadioMuted,
   setWorldRadioPopoverOpen,
+  setWorldRadioSourceMode,
+  startWorldRadioBreak,
+  toggleWorldRadioPlayback,
   tuneWorldRadioStation,
 } from "./store";
 import {
@@ -53,6 +59,7 @@ import {
 } from "./world-radio-audio-engine";
 import { WorldRadioGlobe } from "./world-radio-globe";
 import { WorldRadioPage } from "./world-radio-page";
+import { WorldRadioPopover } from "./world-radio-popover";
 import {
   formatWorldRadioPostcardCopy,
   renderWorldRadioPostcard,
@@ -1087,5 +1094,363 @@ describe("World Radio regressions (#1128 audio race & #1100 1Hz canvas/i18n/A11y
     expect(screen.getByTestId("world-radio-favorites-empty")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Show all stations" }));
     expect(screen.queryByTestId("world-radio-favorites-empty")).toBeNull();
+  });
+
+  it("blocks random playback on unmatched AI tune prompts, syncs & clears stuck prompts across Stage and Popover (#1773)", async () => {
+    await setLanguage("zh-CN");
+    const mockEngine = createDelayedSingletonAudioEngine(10);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+    setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
+    initWorldRadioSession({ accountId: "acc-1773-ai", labEnabled: true });
+
+    const initialStation = FALLBACK_SEED_STATIONS[0]!;
+    await act(async () => {
+      await tuneWorldRadioStation(initialStation, { playStatic: false });
+    });
+    const baselinePlayCalls = mockEngine.calls.playStream.length;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/ten-1/radio"]}>
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <WorldRadioPage tenantId="ten-1" />
+                    <WorldRadioPopover tenantId="ten-1" />
+                  </>
+                }
+                path="/t/:tenantId/radio"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const stageInput = await screen.findByTestId("world-radio-ai-tuner-input");
+    const unmatchedPrompt =
+      "\u706b\u661f\u91cf\u5b50\u8d85\u7a7a\u95f4\u7535\u53f0";
+    fireEvent.change(stageInput, { target: { value: unmatchedPrompt } });
+    await act(async () => {
+      fireEvent.submit(stageInput.closest("form")!);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(getWorldRadioState().errorCode).toBe("no_matching_stations");
+    });
+    // Must keep current station and playback untouched (zero random playStream calls).
+    expect(mockEngine.calls.playStream.length).toBe(baselinePlayCalls);
+    expect(getWorldRadioState().currentStation?.id).toBe(initialStation.id);
+    expect(getWorldRadioState().aiTuneChips).toEqual([]);
+    expect(screen.getByText(zhCN.worldRadio.statusNoMatch)).toBeVisible();
+
+    // Clear button must appear on both Stage and Popover even with zero chips.
+    expect(screen.getByTestId("world-radio-ai-clear")).toBeVisible();
+    act(() => {
+      setWorldRadioPopoverOpen(true);
+    });
+    const popover = await screen.findByTestId("world-radio-popover");
+    const popoverInput = within(popover).getByRole("textbox", {
+      name: zhCN.worldRadio.aiTuneSubmit,
+    });
+    expect(popoverInput).toHaveValue(unmatchedPrompt);
+    expect(
+      within(popover).getByTestId("world-radio-popover-no-match"),
+    ).toHaveTextContent(zhCN.worldRadio.statusNoMatch);
+    expect(
+      within(popover).getByTestId("world-radio-popover-ai-clear"),
+    ).toBeVisible();
+
+    // Clicking Clear in Popover clears store state, errorCode, and syncs Stage input back to "".
+    fireEvent.click(
+      within(popover).getByTestId("world-radio-popover-ai-clear"),
+    );
+    expect(getWorldRadioState().aiTunePrompt).toBe("");
+    expect(getWorldRadioState().errorCode).toBeNull();
+    expect(popoverInput).toHaveValue("");
+    expect(stageInput).toHaveValue("");
+
+    // Manually deleting input to empty after a no-match prompt must also clear store aiTunePrompt.
+    fireEvent.change(stageInput, { target: { value: unmatchedPrompt } });
+    await act(async () => {
+      fireEvent.submit(stageInput.closest("form")!);
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(getWorldRadioState().aiTunePrompt).toBe(unmatchedPrompt);
+    });
+    fireEvent.change(stageInput, { target: { value: "" } });
+    expect(getWorldRadioState().aiTunePrompt).toBe("");
+    expect(getWorldRadioState().errorCode).toBeNull();
+    expect(popoverInput).toHaveValue("");
+  });
+
+  it("cancels in-flight AI tune requests on clear and preserves non-AI playback errors (#1773)", async () => {
+    const mockEngine = createDelayedSingletonAudioEngine(10);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+    initWorldRadioSession({
+      accountId: "acc-1773-clear-race",
+      labEnabled: true,
+    });
+
+    let resolveAiTune!: (res: Response) => void;
+    let aborted = false;
+    setWorldRadioFetchForTest((input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/world-radio/ai-tune")) {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+        });
+        return new Promise<Response>((resolve) => {
+          resolveAiTune = resolve;
+        });
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    });
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      worldRadio: {
+        getBridge: async () => ({
+          baseUrl: "http://127.0.0.1:4199",
+          token: "tok",
+        }),
+      },
+    };
+
+    const initialStation = FALLBACK_SEED_STATIONS[0]!;
+    await tuneWorldRadioStation(initialStation, { playStatic: false });
+    const baselinePlays = mockEngine.calls.playStream.length;
+
+    // 1. Clearing while an AI tune request is in-flight aborts and prevents late station switch.
+    const pendingTune = applyWorldRadioAiTunePrompt("Tokyo jazz");
+    await waitFor(() => expect(resolveAiTune).toBeDefined());
+    clearWorldRadioAiTune();
+    expect(aborted).toBe(true);
+    expect(getWorldRadioState().aiTuneBusy).toBe(false);
+    expect(getWorldRadioState().aiTunePrompt).toBe("");
+
+    resolveAiTune(
+      new Response(
+        JSON.stringify({ ok: true, filters: { countries: ["FR"] } }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      ),
+    );
+    expect(await pendingTune).toBe(false);
+    expect(mockEngine.calls.playStream.length).toBe(baselinePlays);
+    expect(getWorldRadioState().currentStation?.id).toBe(initialStation.id);
+    expect(getWorldRadioState().aiTuneChips).toEqual([]);
+
+    // 2. Clearing an AI draft must preserve playback errors such as all_streams_failed.
+    const failingEngine: WorldRadioAudioEngine = {
+      ...createDelayedSingletonAudioEngine(10),
+      playStream: async () => false,
+    };
+    setWorldRadioAudioEngineFactoryForTest(() => failingEngine);
+    resetWorldRadioForTest();
+    initWorldRadioSession({
+      accountId: "acc-1773-preserve-err",
+      labEnabled: true,
+    });
+    await tuneWorldRadioStation(initialStation, { playStatic: false });
+    expect(getWorldRadioState().errorCode).toBe("all_streams_failed");
+
+    clearWorldRadioAiTune();
+    expect(getWorldRadioState().errorCode).toBe("all_streams_failed");
+  });
+
+  it("localizes missing-city country fallback labels and deduplicates country metadata across Stage, Popover, and MiniBar (#1773)", async () => {
+    expect(
+      formatWorldRadioCityLabel({ city: "Japan", countryCode: "JP" }, "zh-CN"),
+    ).toBe("\u65e5\u672c");
+    expect(
+      formatWorldRadioCityLabel({ city: "Chile", countryCode: "CL" }, "zh-CN"),
+    ).toBe("\u667a\u5229");
+    expect(
+      formatWorldRadioCityLabel(
+        { city: "United Kingdom", countryCode: "GB" },
+        "zh-CN",
+      ),
+    ).toBe("\u82f1\u56fd");
+    expect(
+      formatWorldRadioCityLabel(
+        { city: "The Netherlands", countryCode: "NL" },
+        "zh-CN",
+      ),
+    ).toBe("\u8377\u5170");
+    expect(
+      formatWorldRadioCityLabel({ city: "JP", countryCode: "JP" }, "zh-CN"),
+    ).toBe("\u65e5\u672c");
+    expect(
+      formatWorldRadioCityLabel({ city: "", countryCode: "JP" }, "zh-CN"),
+    ).toBe("\u65e5\u672c");
+    expect(
+      formatWorldRadioCityLabel({ city: "Tokyo", countryCode: "JP" }, "zh-CN"),
+    ).toBe("Tokyo");
+
+    await setLanguage("zh-CN");
+    const mockEngine = createDelayedSingletonAudioEngine(10);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+    setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
+    initWorldRadioSession({ accountId: "acc-1773-city", labEnabled: true });
+
+    const missingCityStation: WorldRadioStation = {
+      ...makeTestStation("st-jp-country", "Antenna Web Tokyo", "JP"),
+      city: "Japan",
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/ten-1/briefing"]}>
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <WorldRadioPage embedded tenantId="ten-1" />
+                    <BotFmMiniBar tenantId="ten-1" />
+                  </>
+                }
+                path="/t/:tenantId/briefing"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const stage = await screen.findByTestId("world-radio-stage");
+    await act(async () => {
+      await tuneWorldRadioStation(missingCityStation, { playStatic: false });
+      setWorldRadioPopoverOpen(true);
+    });
+
+    expect(within(stage).getByRole("heading", { level: 1 })).toHaveTextContent(
+      "\u65e5\u672c",
+    );
+    expect(within(stage).queryByText("Japan")).toBeNull();
+    // Secondary country metadata must not duplicate localized country label.
+    expect(within(stage).getAllByText("\u65e5\u672c")).toHaveLength(1);
+
+    const popover = await screen.findByTestId("world-radio-popover");
+    expect(
+      within(popover).getByRole("heading", { level: 2 }),
+    ).toHaveTextContent("\u65e5\u672c");
+    expect(within(popover).queryByText("Japan")).toBeNull();
+    expect(within(popover).getAllByText("\u65e5\u672c")).toHaveLength(1);
+
+    const miniBarStation = await screen.findByTestId(
+      "world-radio-minibar-station",
+    );
+    expect(miniBarStation).toHaveTextContent("\u65e5\u672c");
+    expect(miniBarStation).not.toHaveTextContent("Japan");
+  });
+
+  it("links embedded stage to ?break=5, clamps 5m break countdown to 05:00, isolates Local Ambient controls, and keeps zh-CN free of English leaks (#1773)", async () => {
+    // 1. zh-CN localization audit for recallWatchingIdle & syncWorldRadioHint.
+    expect(zhCN.worldRadio.recallWatchingIdle).not.toContain("Needs You");
+    expect(zhCN.liveAtmosphere.syncWorldRadioHint).not.toContain("World Radio");
+
+    await setLanguage("zh-CN");
+    const mockEngine = createDelayedSingletonAudioEngine(10);
+    setWorldRadioAudioEngineFactoryForTest(() => mockEngine);
+    setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
+    initWorldRadioSession({ accountId: "acc-1773-break", labEnabled: true });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+
+    // 2. Embedded stage openBreakStage link includes ?break=5.
+    const embeddedView = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/ten-1/briefing"]}>
+            <WorldRadioPage embedded tenantId="ten-1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(
+      await screen.findByTestId("world-radio-open-fullscreen"),
+    ).toHaveAttribute("href", "/t/ten-1/radio?break=5");
+    embeddedView.unmount();
+
+    // 3. Break countdown starts cleanly at 05:00 even if store starts slightly after initial render.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-17T08:00:00.000Z"));
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/ten-1/radio"]}>
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <WorldRadioPage tenantId="ten-1" />
+                    <WorldRadioPopover tenantId="ten-1" />
+                  </>
+                }
+                path="/t/:tenantId/radio"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    // Advance clock 250ms before triggering break externally so endsAtMs - nowMs > 300_000 without clamp.
+    vi.setSystemTime(new Date("2026-12-17T08:00:00.250Z"));
+    act(() => {
+      startWorldRadioBreak({ durationMinutes: 5 });
+    });
+    expect(screen.getByText(/05:00/u)).toBeVisible();
+    expect(screen.queryByText(/05:01/u)).toBeNull();
+
+    // 4. Local Ambient mode disables 15s translate button even while playing and uses local-ambient aria-labels.
+    await act(async () => {
+      await setWorldRadioSourceMode("local-ambient");
+      setWorldRadioPopoverOpen(true);
+    });
+    const stagePlayBtn = screen.getByTestId("world-radio-play-toggle");
+    expect(stagePlayBtn).toHaveAccessibleName(zhCN.worldRadio.playLocalAmbient);
+    const popover = screen.getByTestId("world-radio-popover");
+    expect(
+      within(popover).getByRole("button", {
+        name: zhCN.worldRadio.playLocalAmbient,
+      }),
+    ).toBeVisible();
+
+    await act(async () => {
+      await toggleWorldRadioPlayback();
+    });
+    expect(getWorldRadioState().sourceMode).toBe("local-ambient");
+    expect(getWorldRadioState().playbackStatus).toBe("playing");
+    expect(screen.getByTestId("world-radio-translate-15s")).toBeDisabled();
+    expect(stagePlayBtn).toHaveAccessibleName(
+      zhCN.worldRadio.pauseLocalAmbient,
+    );
+    expect(
+      within(popover).getByRole("button", {
+        name: zhCN.worldRadio.pauseLocalAmbient,
+      }),
+    ).toBeVisible();
   });
 });

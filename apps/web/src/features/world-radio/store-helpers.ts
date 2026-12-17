@@ -179,6 +179,22 @@ export function filterWorldRadioStations(
   return pool;
 }
 
+/** Finds stations whose city or station-name tokens directly match a raw AI prompt. */
+export function findAiTuneCityOrNameMatches(
+  stations: readonly WorldRadioStation[],
+  prompt: string,
+): WorldRadioStation[] {
+  const promptLower = prompt.toLowerCase();
+  return stations.filter((s) => {
+    const cityLower = s.city.toLowerCase();
+    if (cityLower.length >= 3 && promptLower.includes(cityLower)) return true;
+    return s.name
+      .toLowerCase()
+      .split(/[^a-z0-9]+/u)
+      .some((token) => token.length >= 4 && promptLower.includes(token));
+  });
+}
+
 export function syncWorldRadioMediaSession(
   current: WorldRadioState,
   handlers: {

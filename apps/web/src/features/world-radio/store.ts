@@ -49,6 +49,7 @@ import { findNearestStation } from "./geo-math";
 import {
   createSessionUuid,
   filterWorldRadioStations,
+  findAiTuneCityOrNameMatches,
   formatDesktopRecallReason,
   isHttpsPage,
   isOfflineBrowser,
@@ -178,6 +179,8 @@ let autoRoamTimer: ReturnType<typeof setInterval> | null = null;
 let listeningMinuteTimer: ReturnType<typeof setInterval> | null = null;
 let breakCountdownTimer: ReturnType<typeof setTimeout> | null = null;
 let tuneGen = 0;
+let aiTuneGen = 0;
+let aiTuneAbort: AbortController | null = null;
 let recentStationIds: string[] = [];
 let desktopUnsubscribes: (() => void)[] = [];
 let openStageCommandHandler: ((breakMinutes?: number) => void) | undefined;
@@ -1148,63 +1151,88 @@ export async function applyWorldRadioAiTunePrompt(
     clearWorldRadioAiTune();
     return false;
   }
+  const myGen = ++aiTuneGen;
+  aiTuneAbort?.abort();
+  const controller = new AbortController();
+  aiTuneAbort = controller;
   setState({ aiTunePrompt: trimmed, aiTuneBusy: true });
   await ensureWorldRadioCatalogLoaded();
+  if (myGen !== aiTuneGen) return false;
   try {
     const bridge = await resolveDaemonBridge();
+    if (myGen !== aiTuneGen) return false;
     const result = await runAiTuneQuery(
       bridge,
       trimmed,
       state.skipKnownLanguages,
       new Date(),
-      undefined,
+      controller.signal,
       getLanguage(),
     );
+    if (myGen !== aiTuneGen) return false;
+    const filterIsEmpty = isAiTuneFilterEmpty(result.filter);
+    const matched = filterWorldRadioStations({
+      ...state,
+      aiTuneFilter: result.filter,
+    });
+    const cityOrNamePreferred = findAiTuneCityOrNameMatches(matched, trimmed);
+    if (
+      matched.length === 0 ||
+      (filterIsEmpty && cityOrNamePreferred.length === 0)
+    ) {
+      setState({
+        aiTuneFilter: filterIsEmpty ? {} : result.filter,
+        aiTuneChips: filterIsEmpty ? [] : result.chips,
+        aiTuneBusy: false,
+        errorCode: "no_matching_stations",
+      });
+      return false;
+    }
     setState({
       aiTuneFilter: result.filter,
       aiTuneChips: result.chips,
       aiTuneBusy: false,
       errorCode: null,
     });
-    const matched = filterWorldRadioStations(state);
-    if (matched.length === 0) {
-      setState({ errorCode: "no_matching_stations" });
-      return false;
-    }
-    const promptLower = trimmed.toLowerCase();
-    const cityOrNamePreferred = matched.filter((s) => {
-      const cityLower = s.city.toLowerCase();
-      if (cityLower.length >= 3 && promptLower.includes(cityLower)) return true;
-      return s.name
-        .toLowerCase()
-        .split(/[^a-z0-9]+/u)
-        .some((token) => token.length >= 4 && promptLower.includes(token));
-    });
     const pickPool =
       cityOrNamePreferred.length > 0 ? cityOrNamePreferred : matched;
     const pick = pickNextStationFromPool(pickPool, new Set()) ?? pickPool[0]!;
     return await tuneWorldRadioStation(pick, { playStatic: true });
   } catch {
-    setState({ aiTuneBusy: false });
+    if (myGen === aiTuneGen) setState({ aiTuneBusy: false });
     return false;
+  } finally {
+    if (aiTuneAbort === controller) aiTuneAbort = null;
   }
 }
 
 export function removeWorldRadioAiChip(chip: WorldRadioAiTuneChip): void {
   const nextFilter = removeAiTuneChip(state.aiTuneFilter, chip);
+  const empty = isAiTuneFilterEmpty(nextFilter);
   setState({
     aiTuneFilter: nextFilter,
     aiTuneChips: buildAiTuneChips(nextFilter, getLanguage()),
-    ...(isAiTuneFilterEmpty(nextFilter) ? { aiTunePrompt: "" } : {}),
+    ...(empty
+      ? {
+          aiTunePrompt: "",
+          ...(state.errorCode === "no_matching_stations"
+            ? { errorCode: null }
+            : {}),
+        }
+      : {}),
   });
 }
 
 export function clearWorldRadioAiTune(): void {
+  aiTuneGen += 1;
+  aiTuneAbort?.abort();
+  aiTuneAbort = null;
   setState({
     aiTunePrompt: "",
     aiTuneFilter: {},
     aiTuneChips: [],
-    errorCode: null,
+    aiTuneBusy: false,
+    ...(state.errorCode === "no_matching_stations" ? { errorCode: null } : {}),
   });
 }
 
@@ -1407,6 +1435,9 @@ export function readWorldRadioBufferFillRatio(): number {
 
 export function resetWorldRadioSession(): void {
   tuneGen += 1;
+  aiTuneGen += 1;
+  aiTuneAbort?.abort();
+  aiTuneAbort = null;
   clearStreamObservers();
   clearTimers();
   detachDeviceChangeListener();

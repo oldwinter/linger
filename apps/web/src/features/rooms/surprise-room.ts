@@ -2,6 +2,7 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { dayKey } from "@/lib/date-format";
 
 import {
+  isRoomDeckEligibleRoom,
   REVISIT_MIN_SEQ,
   REVISIT_QUIET_DAYS,
   roomActivityAgeDays,
@@ -29,15 +30,10 @@ export function surpriseRoomTitle(room: TeamHubRoomListItem) {
   return room.direct_peer?.display_name ?? room.name;
 }
 
-/** Threads, archived rooms, and left rooms are not places the spin should land. */
+/** Threads, archived/inactive direct-peer rooms, and left rooms are not places the spin should land. */
 export function roomsToSpin(rooms: readonly TeamHubRoomListItem[]) {
   return rooms
-    .filter(
-      (room) =>
-        room.kind !== "thread" &&
-        !room.archived_at &&
-        room.participation !== "left",
-    )
+    .filter((room) => isRoomDeckEligibleRoom(room))
     .slice()
     .sort((left, right) =>
       surpriseRoomTitle(left).localeCompare(surpriseRoomTitle(right)),

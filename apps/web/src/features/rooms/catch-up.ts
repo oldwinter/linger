@@ -5,7 +5,10 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { translate, type Translate } from "@/i18n/language";
 
 import { roomActionsMessages as m } from "./room-actions.messages";
-import { roomLastActivityMs } from "./room-deck/room-deck-reasons";
+import {
+  isRoomDeckEligibleRoom,
+  roomLastActivityMs,
+} from "./room-deck/room-deck-reasons";
 import type { TenantRunningTask } from "./use-room-activity";
 
 const previewLimit = 160;
@@ -38,7 +41,7 @@ export interface CatchUpQueueEntry {
   readonly cleared: boolean;
 }
 
-/** Chats with new messages or mentions, in list order. Thread, archived, and left rooms stay out. */
+/** Chats with new messages or mentions, in list order. Thread, archived/inactive direct-peer, and left rooms stay out. */
 export function beginCatchUp(
   rooms: readonly TeamHubRoomListItem[] | null | undefined,
 ): CatchUpWalk {
@@ -46,12 +49,7 @@ export function beginCatchUp(
   return {
     index: 0,
     rooms: safeRooms.flatMap((room) => {
-      if (
-        !room?.id ||
-        room.kind === "thread" ||
-        room.archived_at ||
-        room.participation === "left"
-      ) {
+      if (!isRoomDeckEligibleRoom(room)) {
         return [];
       }
       const unreadMessages = room.unread_message_count ?? 0;

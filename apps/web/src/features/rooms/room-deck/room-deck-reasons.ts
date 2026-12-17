@@ -6,6 +6,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 
+import { isRoomArchivedOrInactiveDirectPeer } from "../action-center/action-center-summary";
 import { agentAvatarAppearance } from "../members/agent-avatar";
 import type {
   TenantFailedRoomRun,
@@ -30,6 +31,18 @@ const TOWN_NATURE_SWATCHES = [
 export const DAY_MS = 86_400_000;
 export const REVISIT_QUIET_DAYS = 7;
 export const REVISIT_MIN_SEQ = 5;
+
+/** Threads, archived/inactive direct-peer rooms, and left rooms stay out of Room Deck queues. */
+export function isRoomDeckEligibleRoom(
+  room: TeamHubRoomListItem | null | undefined,
+): room is TeamHubRoomListItem {
+  return Boolean(
+    room?.id &&
+    room.kind !== "thread" &&
+    !isRoomArchivedOrInactiveDirectPeer(room) &&
+    room.participation !== "left",
+  );
+}
 
 export type TimeOfDayBand = "morning" | "afternoon" | "evening" | "lateNight";
 

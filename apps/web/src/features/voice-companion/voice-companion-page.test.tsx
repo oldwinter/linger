@@ -1383,7 +1383,7 @@ describe("VoiceCompanionPage", () => {
       expect(screen.getByTestId("world-radio-stage-globe")).toBeInTheDocument();
       expect(screen.getByTestId("world-radio-open-fullscreen")).toHaveAttribute(
         "href",
-        "/t/tenant-a/radio",
+        "/t/tenant-a/radio?break=5",
       );
       // Embedded stage renders as <section> so BriefingRoutePage keeps a single <main> landmark.
       expect(document.querySelectorAll("main")).toHaveLength(1);

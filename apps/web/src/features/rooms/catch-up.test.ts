@@ -185,6 +185,47 @@ describe("catch-up walk", () => {
     ).toEqual(["room-approval"]);
   });
 
+  it("excludes archived or inactive direct-peer helper rooms even when stale unreads remain (#1771)", () => {
+    const archivedPeer = room("dm-archived-helper", 5, 2, {
+      direct_peer: {
+        display_name: "Archived Helper",
+        id: "actor-archived-helper",
+        kind: "agent",
+        tenant_id: "tenant-northstar",
+      },
+      direct_peer_active: true,
+      direct_peer_archived: true,
+      kind: "direct",
+      name: "Archived Helper",
+    });
+    const inactivePeer = room("dm-inactive-helper", 3, 1, {
+      direct_peer: {
+        display_name: "Inactive Helper",
+        id: "actor-inactive-helper",
+        kind: "agent",
+        tenant_id: "tenant-northstar",
+      },
+      direct_peer_active: false,
+      kind: "direct",
+      name: "Inactive Helper",
+    });
+    const activePeer = room("dm-active-helper", 2, 0, {
+      direct_peer: {
+        display_name: "Active Helper",
+        id: "actor-active-helper",
+        kind: "agent",
+        tenant_id: "tenant-northstar",
+      },
+      direct_peer_active: true,
+      direct_peer_archived: false,
+      kind: "direct",
+      name: "Active Helper",
+    });
+
+    const walk = beginCatchUp([archivedPeer, inactivePeer, activePeer]);
+    expect(walk.rooms.map((item) => item.id)).toEqual(["dm-active-helper"]);
+  });
+
   it("tolerates Go JSON null raw_message, author, and display_name fields (#999)", () => {
     const nullRawMessageRoom = room("room-null-raw", 2, 0, {
       latest_message: {

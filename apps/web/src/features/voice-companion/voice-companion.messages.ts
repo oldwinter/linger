@@ -182,6 +182,8 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   switchToWorldRadioAction: "Open World Radio",
   voicePackGuidanceBody:
     "Commute Briefing and Voice Studio run on the optional offline Voice Pack, which is not bundled in the Slim installer. Install or enable it in Settings, or switch right away to Bot FM or World Radio.",
+  coachVoicePackGuidanceBody:
+    "Live Meeting Coach runs on the optional offline Voice Pack, which is not bundled in the Slim installer. Install or enable it in Settings to receive private on-device hints.",
   voicePackGuidanceTitle:
     "Optional local Voice Pack not installed or still starting",
   voicePackOptionalBadge: "Optional Voice Pack",
