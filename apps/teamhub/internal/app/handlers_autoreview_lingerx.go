@@ -189,7 +189,7 @@ func (a *App) getAutoReviewOverview(c *gin.Context) {
 	overview := defaultAutoReviewOverview(computer.ComputerID, online, true, entLock)
 
 	if online {
-		raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_status", nil)
+		raw, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "autoreview_status", nil)
 		if err == nil {
 			for k, v := range raw {
 				overview[k] = v
@@ -333,7 +333,7 @@ func (a *App) updateAutoReviewConfig(c *gin.Context) {
 				cb["max_cooldown_seconds"] = nextBreaker.MaxCooldownSeconds
 			}
 		}
-		if _, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_update_config", payload); err != nil {
+		if _, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "autoreview_update_config", payload); err != nil {
 			if a.writeAutoReviewDaemonError(c, err) {
 				return
 			}
@@ -378,7 +378,7 @@ func (a *App) upsertAutoReviewRule(c *gin.Context) {
 		return
 	}
 	payload, _ := convertJSON[map[string]any](req)
-	res, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_upsert_rule", payload)
+	res, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "autoreview_upsert_rule", payload)
 	if err != nil {
 		if a.writeAutoReviewDaemonError(c, err) {
 			return
@@ -407,7 +407,7 @@ func (a *App) deleteAutoReviewRule(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "Connect your Local Computer to delete personal Auto-review rules.")
 		return
 	}
-	res, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_delete_rule", map[string]any{
+	res, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "autoreview_delete_rule", map[string]any{
 		"rule_id": ruleID,
 	})
 	if err != nil {
@@ -453,7 +453,7 @@ func (a *App) resetAutoReviewCircuitBreaker(c *gin.Context) {
 		"circuit_breaker_targets": []any{},
 	}
 	if online {
-		if daemonRes, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_reset_breaker", map[string]any{
+		if daemonRes, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "autoreview_reset_breaker", map[string]any{
 			"target": target,
 		}); err == nil {
 			if daemonCleared, ok := daemonRes["cleared"].(float64); ok {
@@ -510,7 +510,7 @@ func (a *App) revokeAutoReviewAutonomy(c *gin.Context) {
 		"autonomy_categories": []any{},
 	}
 	if online {
-		if daemonRes, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_revoke_autonomy", map[string]any{
+		if daemonRes, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "autoreview_revoke_autonomy", map[string]any{
 			"category": category,
 		}); err == nil {
 			if dr, ok := daemonRes["revoked"].(bool); ok && dr {
@@ -541,7 +541,7 @@ func (a *App) evaluateAutoReviewDryRun(c *gin.Context) {
 		return
 	}
 	payload, _ := convertJSON[map[string]any](req)
-	res, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "autoreview_evaluate", payload)
+	res, err := a.dispatchLocalGatewayControl(c.Request.Context(), computer, "autoreview_evaluate", payload)
 	if err != nil {
 		if a.writeAutoReviewDaemonError(c, err) {
 			return
@@ -561,11 +561,14 @@ func (a *App) writeAutoReviewDaemonError(c *gin.Context, err error) bool {
 	var upErr *localGatewayUpstreamError
 	if errors.As(err, &upErr) {
 		switch upErr.Code {
-		case policy.ErrorCodePolicyLocked:
+		case policy.ErrorCodePolicyLocked, "AUTOREVIEW_POLICY_LOCKED":
 			a.writeError(c, http.StatusForbidden, policy.ErrorCodePolicyLocked, upErr.Message)
 			return true
 		case "AUTOREVIEW_NON_LOOPBACK_ENDPOINT", "AUTOREVIEW_INVALID":
 			a.writeError(c, http.StatusBadRequest, upErr.Code, upErr.Message)
+			return true
+		case "LOCAL_COMPUTER_OFFLINE":
+			a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", upErr.Message)
 			return true
 		}
 	}

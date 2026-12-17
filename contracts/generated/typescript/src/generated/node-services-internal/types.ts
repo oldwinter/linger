@@ -3886,7 +3886,18 @@ export interface components {
         | "local_vault_status"
         | "local_vault_reindex"
         | "local_vault_search"
-        | "local_vault_update_access";
+        | "local_vault_update_access"
+        | "autoreview_status"
+        | "autoreview_update_config"
+        | "autoreview_upsert_rule"
+        | "autoreview_delete_rule"
+        | "autoreview_reset_breaker"
+        | "autoreview_record_approval"
+        | "autoreview_revoke_autonomy"
+        | "autoreview_evaluate"
+        | "update_org_policy"
+        | "org_policy_status"
+        | "flush_enterprise_audit";
       payload?: {
         [key: string]: unknown;
       };
@@ -6132,6 +6143,7 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];

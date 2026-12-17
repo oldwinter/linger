@@ -1453,45 +1453,61 @@ export function registerLocalComputerSystemTelemetryRoutes(
   app.all(path, (context) => methodNotAllowed(context, "GET"));
 }
 
-const VALID_LOCAL_AI_CONTROL_ACTIONS = new Set<LocalAiControlActionName>([
-  "mesh_status",
-  "set_game_mode",
-  "airlock_status",
-  "update_policy",
-  "update_glossary",
-  "purge_vault",
-  "submit_decision",
-  "privacy_compare",
-  "escalation_prepare",
-  "escalation_resolve",
-  "escalation_rehydrate",
-  "local_gateway_status",
-  "local_gateway_models",
-  "local_gateway_takeover",
-  "local_gateway_restore",
-  "local_media_status",
-  "local_media_models",
-  "local_media_manage",
-  "local_benchmark_start",
-  "local_benchmark_status",
-  "local_benchmark_cancel",
-  "local_models_hub_search",
-  "local_perf_rollup",
-  "local_health_summary",
-  "local_health_overview",
-  "local_health_run_checkup",
-  "local_health_prepare_apply",
-  "local_health_apply_daemon",
-  "local_health_finalize_snapshot",
-  "local_health_rollback_daemon",
-  "local_health_dismiss",
-  "local_health_policy_update",
-  "local_vault_list",
-  "local_vault_status",
-  "local_vault_reindex",
-  "local_vault_search",
-  "local_vault_update_access",
-]);
+const LOCAL_AI_CONTROL_ACTION_REGISTRY = {
+  mesh_status: true,
+  set_game_mode: true,
+  airlock_status: true,
+  update_policy: true,
+  update_glossary: true,
+  purge_vault: true,
+  submit_decision: true,
+  privacy_compare: true,
+  escalation_prepare: true,
+  escalation_resolve: true,
+  escalation_rehydrate: true,
+  local_gateway_status: true,
+  local_gateway_models: true,
+  local_gateway_takeover: true,
+  local_gateway_restore: true,
+  local_media_status: true,
+  local_media_models: true,
+  local_media_manage: true,
+  local_benchmark_start: true,
+  local_benchmark_status: true,
+  local_benchmark_cancel: true,
+  local_models_hub_search: true,
+  local_perf_rollup: true,
+  local_health_summary: true,
+  local_health_overview: true,
+  local_health_run_checkup: true,
+  local_health_prepare_apply: true,
+  local_health_apply_daemon: true,
+  local_health_finalize_snapshot: true,
+  local_health_rollback_daemon: true,
+  local_health_dismiss: true,
+  local_health_policy_update: true,
+  local_vault_list: true,
+  local_vault_status: true,
+  local_vault_reindex: true,
+  local_vault_search: true,
+  local_vault_update_access: true,
+  autoreview_status: true,
+  autoreview_update_config: true,
+  autoreview_upsert_rule: true,
+  autoreview_delete_rule: true,
+  autoreview_reset_breaker: true,
+  autoreview_record_approval: true,
+  autoreview_revoke_autonomy: true,
+  autoreview_evaluate: true,
+  update_org_policy: true,
+  org_policy_status: true,
+  flush_enterprise_audit: true,
+} as const satisfies Record<LocalAiControlActionName, true>;
+
+export const VALID_LOCAL_AI_CONTROL_ACTIONS: ReadonlySet<LocalAiControlActionName> =
+  new Set(
+    Object.keys(LOCAL_AI_CONTROL_ACTION_REGISTRY) as LocalAiControlActionName[],
+  );
 
 function isLocalAiControlAction(
   value: unknown,
@@ -1538,21 +1554,24 @@ const localAiControlRequestError = (error: unknown): Error => {
 };
 
 const LOCAL_AI_CONTROL_400_CODES = new Set(
-  "LOCAL_AI_CONTROL_INVALID EXTGW_INVALID_REQUEST EXTGW_INVALID_PORT EXTGW_INVALID_RUNTIME INVALID_REQUEST INVALID_TARGET ENGINE_UNKNOWN MODEL_UNKNOWN ACTION_UNSUPPORTED LOCAL_BENCHMARK_INVALID HUB_SEARCH_INVALID LOCAL_HEALTH_INVALID".split(
+  "LOCAL_AI_CONTROL_INVALID EXTGW_INVALID_REQUEST EXTGW_INVALID_PORT EXTGW_INVALID_RUNTIME INVALID_REQUEST INVALID_TARGET ENGINE_UNKNOWN MODEL_UNKNOWN ACTION_UNSUPPORTED LOCAL_BENCHMARK_INVALID HUB_SEARCH_INVALID LOCAL_HEALTH_INVALID AUTOREVIEW_NON_LOOPBACK_ENDPOINT AUTOREVIEW_INVALID ORG_POLICY_INVALID".split(
     " ",
   ),
 );
 const LOCAL_AI_CONTROL_409_CODES = new Set(
-  "LOCAL_AI_CONTROL_UNSUPPORTED EXTGW_UNSUPPORTED_PROTOCOL PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL EXTGW_HERMES_IGNORE_USER_CONFIG EXTGW_UPSTREAM_UNAVAILABLE EXTGW_AIRLOCK_PROXY_REQUIRED JOB_RUNNING EXTERNAL_ENGINE_UNMANAGED EXTERNAL_MODEL_UNMANAGED PLATFORM_UNSUPPORTED DISK_INSUFFICIENT ENGINE_NOT_INSTALLED MANAGER_UNAVAILABLE PYTHON_NOT_FOUND LOCAL_BENCHMARK_ALREADY_RUNNING LOCAL_BENCHMARK_MODEL_NOT_LOADED LOCAL_BENCHMARK_MEMORY_PRESSURE LOCAL_BENCHMARK_NOT_RUNNING LOCAL_HEALTH_UNSUPPORTED APPLY_IN_PROGRESS CONFIG_DRIFTED MANUAL_DRIFT_DETECTED ROLLBACK_IN_PROGRESS".split(
+  "LOCAL_AI_CONTROL_UNSUPPORTED EXTGW_UNSUPPORTED_PROTOCOL PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL EXTGW_HERMES_IGNORE_USER_CONFIG EXTGW_UPSTREAM_UNAVAILABLE EXTGW_AIRLOCK_PROXY_REQUIRED JOB_RUNNING EXTERNAL_ENGINE_UNMANAGED EXTERNAL_MODEL_UNMANAGED PLATFORM_UNSUPPORTED DISK_INSUFFICIENT ENGINE_NOT_INSTALLED MANAGER_UNAVAILABLE PYTHON_NOT_FOUND LOCAL_BENCHMARK_ALREADY_RUNNING LOCAL_BENCHMARK_MODEL_NOT_LOADED LOCAL_BENCHMARK_MEMORY_PRESSURE LOCAL_BENCHMARK_NOT_RUNNING LOCAL_HEALTH_UNSUPPORTED APPLY_IN_PROGRESS CONFIG_DRIFTED MANUAL_DRIFT_DETECTED ROLLBACK_IN_PROGRESS HUB_SEARCH_AIRGAP_BLOCKED".split(
     " ",
   ),
 );
 const localAiControlErrorStatus = (code: string): LocalComputerHttpStatus => {
   if (
     code === "LOCAL_AI_CONTROL_TIMEOUT" ||
-    code === "LOCAL_AI_CONTROL_EXPIRED"
+    code === "LOCAL_AI_CONTROL_EXPIRED" ||
+    code === "HUB_SEARCH_TIMEOUT"
   )
     return 504;
+  if (code === "POLICY_LOCKED" || code === "AUTOREVIEW_POLICY_LOCKED")
+    return 403;
   if (code === "LOCAL_HEALTH_NOT_FOUND") return 404;
   if (code === "HUB_SEARCH_RATE_LIMITED") return 503;
   if (LOCAL_AI_CONTROL_400_CODES.has(code)) return 400;

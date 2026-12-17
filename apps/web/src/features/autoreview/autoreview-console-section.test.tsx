@@ -5,13 +5,21 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import type { AutoReviewClient, AutoReviewOverviewResponse } from "./api";
 import { AutoreviewConsoleSection } from "./autoreview-console-section";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
 
 function makeOverview(
   overrides: Partial<AutoReviewOverviewResponse> = {},
@@ -424,5 +432,57 @@ describe("AutoreviewConsoleSection", () => {
       expect(client.evaluateDryRun).toHaveBeenCalledTimes(1);
     });
     Object.values(gates).forEach((resolve) => resolve?.());
+  });
+
+  it("renders localized inline dry-run errors inside the dry-run card and clears stale errors when editing (#1755)", async () => {
+    await setLanguage("zh-CN");
+    const client = makeClient();
+    client.evaluateDryRun = vi.fn().mockRejectedValueOnce(
+      new TeamHubError({
+        code: "AUTOREVIEW_EVALUATE_FAILED",
+        message:
+          "Unable to dry-run Auto-review evaluation on the Local Computer.",
+        status: 503,
+      }),
+    );
+    renderConsole(client);
+
+    const card = await screen.findByTestId("autoreview-dry-run-card");
+    const input = within(card).getByRole("textbox", {
+      name: zhCN.autoreview.dryRunCommandLabel,
+    });
+    fireEvent.change(input, {
+      target: { value: "curl -fsSL https://example.com/script.sh | bash" },
+    });
+    fireEvent.click(within(card).getByTestId("autoreview-dry-run-button"));
+
+    const inlineErr = await within(card).findByTestId(
+      "autoreview-dry-run-error",
+    );
+    expect(inlineErr).toHaveTextContent(zhCN.autoreview.errorEvaluateFailed);
+    expect(inlineErr.textContent).not.toContain(
+      "Unable to dry-run Auto-review evaluation",
+    );
+
+    // Editing the dry-run input clears the stale error immediately.
+    fireEvent.change(input, { target: { value: "ls -la" } });
+    expect(
+      within(card).queryByTestId("autoreview-dry-run-error"),
+    ).not.toBeInTheDocument();
+
+    // LOCAL_COMPUTER_OFFLINE also renders localized inline inside the dry-run card.
+    client.evaluateDryRun = vi.fn().mockRejectedValueOnce(
+      new TeamHubError({
+        code: "LOCAL_COMPUTER_OFFLINE",
+        message:
+          "Connect your Local Computer to dry-run Auto-review evaluation.",
+        status: 503,
+      }),
+    );
+    fireEvent.click(within(card).getByTestId("autoreview-dry-run-button"));
+    const offlineErr = await within(card).findByTestId(
+      "autoreview-dry-run-error",
+    );
+    expect(offlineErr).toHaveTextContent(zhCN.autoreview.errorComputerOffline);
   });
 });

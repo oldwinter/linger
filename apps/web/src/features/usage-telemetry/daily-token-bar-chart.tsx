@@ -96,6 +96,7 @@ export function DailyTokenBarChart({
     [safeBuckets],
   );
   const rawMax = totals.reduce((acc, v) => Math.max(acc, v), 0);
+  const hasFailures = safeBuckets.some((b) => b.failures > 0);
   const ceiling = niceAxisCeiling(rawMax);
   const yTicks = [0, 0.5, 1];
 
@@ -132,6 +133,19 @@ export function DailyTokenBarChart({
               <span>{series.label}</span>
             </span>
           ))}
+          {hasFailures ? (
+            <span
+              className="inline-flex items-center gap-1.5"
+              data-testid="daily-token-chart-failure-legend"
+            >
+              <span
+                aria-hidden="true"
+                className="size-2 shrink-0 rounded-full"
+                style={{ backgroundColor: "var(--telemetry-bad)" }}
+              />
+              <span>{t(m.seriesHasFailures)}</span>
+            </span>
+          ) : null}
         </div>
 
         {hoveredBucket ? (
@@ -295,9 +309,17 @@ export function DailyTokenBarChart({
                   <circle
                     cx={centerX}
                     cy={Math.max(PAD_TOP + 3, cursorY - 5)}
+                    data-testid="daily-token-chart-failure-dot"
                     fill="var(--telemetry-bad)"
                     r={isDense ? 1.8 : 2.5}
-                  />
+                  >
+                    <title>
+                      {t(m.failureDotTitle, {
+                        count: bucket.failures,
+                        date: bucket.date,
+                      })}
+                    </title>
+                  </circle>
                 ) : null}
                 {showDateLabel ? (
                   <text

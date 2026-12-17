@@ -1163,4 +1163,16 @@ export const localModelsMessages = defineMessages("localModels", {
   hubSearchUnsupported:
     "Update Local Computer to browse HuggingFace and ModelScope with live memory fit grading.",
   hubSearchWarningBanner: "{hub} returned a partial warning: {detail}",
+  hubSearchErrorAirgap:
+    "Air-Gap mode is active. Turn off Air-Gap mode in Privacy & Safety to browse HuggingFace and ModelScope.",
+  hubSearchErrorNetworkBlocked:
+    "Outbound hub connection was blocked by network security policy. If you use a TUN proxy (FlClash / Clash / Mihomo / Surge), update Local Computer or verify your proxy DNS settings.",
+  hubSearchErrorRateLimited:
+    "Too many hub searches at once. Wait a few seconds and try again.",
+  hubSearchErrorTimeout:
+    "Community hub search timed out. Check your internet connection or proxy settings and try again.",
+  hubSearchErrorInvalid:
+    "Search query or filter is invalid. Shorten the query and try again.",
+  hubSearchErrorUpstream:
+    "Could not reach HuggingFace or ModelScope. Check your internet connection, proxy/TUN settings, or Air-Gap mode and try again.",
 });

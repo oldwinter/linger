@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const hubTokenSecret = "hf_supersecrettokenvalue"
@@ -848,10 +852,174 @@ func TestSearchCustomHubHTTPSecurityBoundaries(t *testing.T) {
 	})
 
 	t.Run("public_addrs_rejects_private_cgnat_imds_and_doc_ips", func(t *testing.T) {
-		for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "192.0.2.1"} {
+		for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "192.0.2.1", "198.18.0.1"} {
 			if _, err := publicHubAddrs(context.Background(), blocked); err == nil {
 				t.Fatalf("expected %s to be rejected by publicHubAddrs", blocked)
 			}
+		}
+	})
+}
+
+func TestPublicHubDialTUNFakeIPPolicy1756(t *testing.T) {
+	fakeIP := netip.MustParseAddr("198.18.0.88")
+
+	t.Run("allows DNS-resolved 198.18.0.0/15 for huggingface.co and modelscope.cn when active TUN exists and Air-Gap is OFF", func(t *testing.T) {
+		for _, host := range []string{"huggingface.co", "modelscope.cn"} {
+			var dialed []string
+			dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
+				lookup: func(_ context.Context, _, gotHost string) ([]netip.Addr, error) {
+					if gotHost != host {
+						t.Fatalf("lookup host = %q, want %q", gotHost, host)
+					}
+					// Simulate dual-stack Clash/FlClash Fake-IP returning IPv4 Fake-IP + ULA IPv6.
+					return []netip.Addr{fakeIP, netip.MustParseAddr("fc00::88")}, nil
+				},
+				hasTUNFakeIP:  func() bool { return true },
+				airgapEnabled: func() bool { return false },
+				rawDial: func(_ context.Context, _, address string) (net.Conn, error) {
+					dialed = append(dialed, address)
+					c1, c2 := net.Pipe()
+					_ = c2.Close()
+					return c1, nil
+				},
+			})
+			conn, err := dial(context.Background(), "tcp", net.JoinHostPort(host, "443"))
+			if err != nil {
+				t.Fatalf("%s: expected TUN Fake-IP dial to succeed, got %v", host, err)
+			}
+			_ = conn.Close()
+			if len(dialed) != 1 || dialed[0] != "198.18.0.88:443" {
+				t.Fatalf("%s: dialed = %v, want [198.18.0.88:443]", host, dialed)
+			}
+		}
+	})
+
+	t.Run("rejects DNS-resolved 198.18.0.0/15 when no active TUN interface exists", func(t *testing.T) {
+		dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{fakeIP}, nil
+			},
+			hasTUNFakeIP:  func() bool { return false },
+			airgapEnabled: func() bool { return false },
+			rawDial: func(_ context.Context, _, address string) (net.Conn, error) {
+				t.Fatalf("must not dial %s without active TUN", address)
+				return nil, nil
+			},
+		})
+		if _, err := dial(context.Background(), "tcp", "huggingface.co:443"); !errors.Is(err, errHubDialPrivateBlocked) {
+			t.Fatalf("err = %v, want errHubDialPrivateBlocked", err)
+		}
+	})
+
+	t.Run("rejects literal 198.18.x.x, alternative IPv4, internal hosts, and metadata hosts even when TUN is active", func(t *testing.T) {
+		dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{fakeIP}, nil
+			},
+			hasTUNFakeIP:  func() bool { return true },
+			airgapEnabled: func() bool { return false },
+			rawDial: func(_ context.Context, _, address string) (net.Conn, error) {
+				t.Fatalf("must not dial %s", address)
+				return nil, nil
+			},
+		})
+		for _, host := range []string{
+			"198.18.0.1", "198.19.1.2", "::ffff:198.18.0.1",
+			"3323068417", "0xc6120001", "0177.0.0.1",
+			"127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "100.100.100.200", "fd00:ec2::254",
+			"localhost", "api.localhost", "nas.local", "meta.internal", "metadata.google.internal", "router.home.arpa",
+		} {
+			if _, err := dial(context.Background(), "tcp", net.JoinHostPort(host, "443")); !errors.Is(err, errHubDialPrivateBlocked) {
+				t.Fatalf("dial(%q) err = %v, want errHubDialPrivateBlocked", host, err)
+			}
+		}
+	})
+
+	t.Run("rejects RFC1918, loopback, link-local, IMDS, multicast, and unspecified DNS answers even when TUN is active", func(t *testing.T) {
+		for _, badIP := range []string{
+			"127.0.0.1", "10.0.0.5", "172.16.0.5", "192.168.1.5",
+			"169.254.169.254", "100.100.100.200", "fd00:ec2::254",
+			"fe80::1", "224.0.0.1", "0.0.0.0", "100.64.0.1",
+		} {
+			dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
+				lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr(badIP)}, nil
+				},
+				hasTUNFakeIP:  func() bool { return true },
+				airgapEnabled: func() bool { return false },
+				rawDial: func(_ context.Context, _, address string) (net.Conn, error) {
+					t.Fatalf("must not dial non-public DNS answer %s", address)
+					return nil, nil
+				},
+			})
+			if _, err := dial(context.Background(), "tcp", "huggingface.co:443"); !errors.Is(err, errHubDialPrivateBlocked) {
+				t.Fatalf("DNS->%s err = %v, want errHubDialPrivateBlocked", badIP, err)
+			}
+		}
+	})
+
+	t.Run("rejects TUN Fake-IP when Air-Gap mode is ON", func(t *testing.T) {
+		dial := publicHubDialContextWithDeps(time.Second, hubDialDeps{
+			lookup: func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+				t.Fatal("must fail closed before DNS lookup when Air-Gap is ON")
+				return []netip.Addr{fakeIP}, nil
+			},
+			hasTUNFakeIP:  func() bool { return true },
+			airgapEnabled: func() bool { return true },
+			rawDial: func(_ context.Context, _, address string) (net.Conn, error) {
+				t.Fatalf("must not dial %s when Air-Gap is ON", address)
+				return nil, nil
+			},
+		})
+		if _, err := dial(context.Background(), "tcp", "huggingface.co:443"); !errors.Is(err, airgap.ErrBlocked) {
+			t.Fatalf("err = %v, want airgap.ErrBlocked", err)
+		}
+	})
+
+	t.Run("rejects redirects to literal 198.18.x.x", func(t *testing.T) {
+		origin, _ := url.Parse("https://huggingface.co/api/models")
+		target, _ := url.Parse("https://198.18.0.1/api/models")
+		if err := validateHubRedirect(target, origin); err == nil {
+			t.Fatal("expected redirect to literal 198.18.0.1 to be rejected")
+		}
+	})
+
+	t.Run("socket control blocks arbitrary Fake-IPs not allowlisted for this dial", func(t *testing.T) {
+		ctrl := publicHubDialControl(map[netip.Addr]struct{}{fakeIP: {}}, func() bool { return false })
+		if err := ctrl("tcp4", "198.18.0.88:443", nil); err != nil {
+			t.Fatalf("expected allowlisted Fake-IP to pass control, got %v", err)
+		}
+		if err := ctrl("tcp4", "198.18.0.99:443", nil); !errors.Is(err, errHubDialPrivateBlocked) {
+			t.Fatalf("expected non-allowlisted Fake-IP to fail control, got %v", err)
+		}
+		if err := ctrl("tcp4", "10.0.0.1:443", nil); !errors.Is(err, errHubDialPrivateBlocked) {
+			t.Fatalf("expected RFC1918 to fail control, got %v", err)
+		}
+	})
+
+	t.Run("classifies Air-Gap and private-dial failures into structured HubSearchError codes", func(t *testing.T) {
+		_, errAirgap := SearchCustomHub(context.Background(), CustomHubSearchRequest{
+			Hub:   "huggingface",
+			Query: "qwen",
+			roundTripper: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return nil, airgap.ErrBlocked
+			}),
+		})
+		var hubErr *HubSearchError
+		if !errors.As(errAirgap, &hubErr) || hubErr.Code != "hub_airgap_blocked" {
+			t.Fatalf("airgap err = %#v, want Code=hub_airgap_blocked", errAirgap)
+		}
+
+		_, errPriv := SearchCustomHub(context.Background(), CustomHubSearchRequest{
+			Hub:   "huggingface",
+			Query: "qwen",
+			roundTripper: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return nil, errHubDialPrivateBlocked
+			}),
+		})
+		hubErr = nil
+		if !errors.As(errPriv, &hubErr) || hubErr.Code != "hub_private_address_blocked" {
+			t.Fatalf("private err = %#v, want Code=hub_private_address_blocked", errPriv)
 		}
 	})
 }

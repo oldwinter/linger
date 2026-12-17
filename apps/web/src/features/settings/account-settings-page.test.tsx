@@ -7,6 +7,11 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
 
+import {
+  ATMOSPHERE_STORAGE_KEY,
+  resetLiveAtmosphereForTest,
+  setLiveAtmosphereCity,
+} from "@/app/live-atmosphere";
 import { resetThemeForTest, THEME_STORAGE_KEY } from "@/app/theme";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -45,7 +50,9 @@ function renderAccountSettings() {
 
 afterEach(() => {
   localStorage.removeItem(THEME_STORAGE_KEY);
+  localStorage.removeItem(ATMOSPHERE_STORAGE_KEY);
   resetThemeForTest();
+  resetLiveAtmosphereForTest();
   resetLanguageForTest();
 });
 
@@ -209,5 +216,29 @@ describe("AccountSettingsPage appearance", () => {
 
     // Browser preferences remains a separate section below Preferences.
     expect(screen.getByRole("region", { name: "This browser" })).toBeVisible();
+  });
+
+  it("localizes LiveAtmosphereSettingRow city caption in zh-CN (#1757)", async () => {
+    await setLanguage("zh-CN");
+    setLiveAtmosphereCity("shanghai");
+    renderAccountSettings();
+
+    const row = await screen.findByTestId("live-atmosphere-setting-row");
+    expect(row).toHaveTextContent(
+      `${zhCN.liveAtmosphere.cityShanghai} (UTC+8)`,
+    );
+    expect(row.textContent).not.toContain("Shanghai (UTC+8)");
+
+    const location = within(row).getByRole("combobox", {
+      name: zhCN.liveAtmosphere.locationLabel,
+    });
+    fireEvent.click(location);
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: `${zhCN.liveAtmosphere.cityTokyo} · UTC+9`,
+      }),
+    );
+    expect(row).toHaveTextContent(`${zhCN.liveAtmosphere.cityTokyo} (UTC+9)`);
+    expect(row.textContent).not.toContain("Tokyo (UTC+9)");
   });
 });

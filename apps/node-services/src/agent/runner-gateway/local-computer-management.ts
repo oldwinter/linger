@@ -36,6 +36,7 @@ import type {
   ByokModelList,
   ByokTestResult,
   ComputerPermissionStatus,
+  LocalAiControlAction,
   LocalModel,
   LocalModelsSnapshot,
   ModelSourceStatus,
@@ -805,44 +806,7 @@ export class LocalSystemTelemetryError extends Error {
   }
 }
 
-export type LocalAiControlActionName =
-  | "mesh_status"
-  | "set_game_mode"
-  | "airlock_status"
-  | "update_policy"
-  | "update_glossary"
-  | "purge_vault"
-  | "submit_decision"
-  | "privacy_compare"
-  | "escalation_prepare"
-  | "escalation_resolve"
-  | "escalation_rehydrate"
-  | "local_gateway_status"
-  | "local_gateway_models"
-  | "local_gateway_takeover"
-  | "local_gateway_restore"
-  | "local_media_status"
-  | "local_media_models"
-  | "local_media_manage"
-  | "local_benchmark_start"
-  | "local_benchmark_status"
-  | "local_benchmark_cancel"
-  | "local_models_hub_search"
-  | "local_perf_rollup"
-  | "local_health_summary"
-  | "local_health_overview"
-  | "local_health_run_checkup"
-  | "local_health_prepare_apply"
-  | "local_health_apply_daemon"
-  | "local_health_finalize_snapshot"
-  | "local_health_rollback_daemon"
-  | "local_health_dismiss"
-  | "local_health_policy_update"
-  | "local_vault_list"
-  | "local_vault_status"
-  | "local_vault_reindex"
-  | "local_vault_search"
-  | "local_vault_update_access";
+export type LocalAiControlActionName = LocalAiControlAction;
 
 export interface LocalAiControlCommand {
   readonly tenantId: string;

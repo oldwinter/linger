@@ -13,7 +13,11 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { systemTelemetryQueryOptions } from "@/features/system-monitor/system-monitor-queries";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
+import type { Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -73,6 +77,39 @@ function fitBadgeClass(fit: HubSearchFitGrade | null | undefined): string {
     default:
       return "town-badge town-badge-neutral";
   }
+}
+
+function formatHubSearchError(error: unknown, t: Translate): string {
+  if (error instanceof TeamHubTransportError) {
+    return t(m.hubSearchErrorUpstream);
+  }
+  if (error instanceof TeamHubError) {
+    switch (error.code) {
+      case "HUB_SEARCH_AIRGAP_BLOCKED":
+      case "AIRGAP_BLOCKED":
+        return t(m.hubSearchErrorAirgap);
+      case "HUB_SEARCH_NETWORK_BLOCKED":
+        return t(m.hubSearchErrorNetworkBlocked);
+      case "HUB_SEARCH_RATE_LIMITED":
+      case "RATE_LIMITED":
+        return t(m.hubSearchErrorRateLimited);
+      case "HUB_SEARCH_TIMEOUT":
+      case "LOCAL_AI_CONTROL_TIMEOUT":
+      case "LOCAL_AI_CONTROL_EXPIRED":
+        return t(m.hubSearchErrorTimeout);
+      case "LOCAL_COMPUTER_OFFLINE":
+        return t(m.hubSearchOffline);
+      case "HUB_SEARCH_INVALID":
+      case "INVALID_REQUEST":
+        return t(m.hubSearchErrorInvalid);
+      case "HUB_SEARCH_UPSTREAM_FAILED":
+      case "SERVICE_UNAVAILABLE":
+      case "BAD_GATEWAY":
+      default:
+        return t(m.hubSearchErrorUpstream);
+    }
+  }
+  return t(m.hubSearchErrorUpstream);
 }
 
 export interface HubSearchDrawerProps {
@@ -331,11 +368,11 @@ export function HubSearchDrawer({
 
         {/* Error / Offline / Unsupported / Loading / Results */}
         {searchQuery.isError ? (
-          <FormFeedback tone="danger">
-            {searchQuery.error instanceof TeamHubError
-              ? searchQuery.error.message
-              : String(searchQuery.error)}
-          </FormFeedback>
+          <div data-testid="hub-search-error">
+            <FormFeedback tone="danger">
+              {formatHubSearchError(searchQuery.error, t)}
+            </FormFeedback>
+          </div>
         ) : searchQuery.isPending ? (
           <div
             aria-busy="true"

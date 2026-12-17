@@ -9,7 +9,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -20,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 )
 
@@ -270,7 +268,7 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 				detail = strings.Join(parts, "; ")
 			}
 		}
-		return response, &HubSearchError{Code: "hub_unreachable", Message: scrubHubText(detail, tokens...)}
+		return response, &HubSearchError{Code: hubErrorCodeFromWarnings(response.Warnings), Message: scrubHubText(detail, tokens...)}
 	}
 	return response, nil
 }
@@ -331,10 +329,7 @@ func searchOneHub(ctx context.Context, client *http.Client, req CustomHubSearchR
 		}
 		return outcome
 	}
-	code := "HUB_UNREACHABLE"
-	if ctx.Err() != nil || isTimeoutError(lastErr) {
-		code = "HUB_TIMEOUT"
-	}
+	code := hubWarningCodeForError(ctx, lastErr)
 	if lastDetail == "" {
 		lastDetail = hub + " search failed"
 	}
@@ -423,87 +418,11 @@ func hubCheckRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-func publicHubDialContext(timeout time.Duration) func(ctx context.Context, network, address string) (net.Conn, error) {
-	dial := netguard.DialContext(false, timeout)
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		targets, err := publicHubAddrs(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		var lastErr error
-		for _, ip := range targets {
-			conn, dialErr := dial(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		if lastErr == nil {
-			return nil, errors.New("hub dial to a private address is not allowed")
-		}
-		return nil, lastErr
-	}
-}
-
-func publicHubAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if !netguard.IsPublicIP(ip) {
-			return nil, errors.New("hub dial to a private address is not allowed")
-		}
-		return []netip.Addr{ip.Unmap()}, nil
-	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	allowed := make([]netip.Addr, 0, len(ips))
-	for _, ip := range ips {
-		if !netguard.IsPublicIP(ip) {
-			continue
-		}
-		allowed = append(allowed, ip.Unmap())
-	}
-	if len(allowed) == 0 {
-		return nil, errors.New("hub dial to a private address is not allowed")
-	}
-	return allowed, nil
-}
-
 func sameHubOrigin(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
 	}
 	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
-}
-
-func validateHubRedirect(target, original *url.URL) error {
-	if target == nil || target.Hostname() == "" || target.User != nil {
-		return errors.New("hub redirect target is invalid")
-	}
-	private, err := netguard.ClassifyHost(target.Hostname())
-	if err != nil {
-		return err
-	}
-	originLoopback := original != nil && isLoopbackHostname(original.Hostname())
-	targetLoopback := isLoopbackHostname(target.Hostname())
-	if private && !(originLoopback && targetLoopback) {
-		return errors.New("hub redirect to a private address is not allowed")
-	}
-	switch strings.ToLower(target.Scheme) {
-	case "https":
-		return nil
-	case "http":
-		if originLoopback && targetLoopback {
-			return nil
-		}
-		return errors.New("hub redirect must use https")
-	default:
-		return errors.New("hub redirect scheme is not allowed")
-	}
 }
 
 type hubCall struct {
@@ -618,31 +537,6 @@ func modelScopeSearchTerm(query, format, platform, arch string) string {
 	default:
 		return query
 	}
-}
-
-func validateHubEndpoint(raw string, allowLoopbackHTTP bool) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
-		return errors.New("hub endpoint is invalid")
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.Opaque != "" {
-		return errors.New("hub endpoint is invalid")
-	}
-	if allowLoopbackHTTP && isLoopbackHostname(parsed.Hostname()) && (parsed.Scheme == "http" || parsed.Scheme == "https") {
-		return nil
-	}
-	if !strings.EqualFold(parsed.Scheme, "https") {
-		return errors.New("hub endpoint must use https")
-	}
-	private, err := netguard.ClassifyHost(parsed.Hostname())
-	if err != nil {
-		return err
-	}
-	if private {
-		return errors.New("hub endpoint must not target a private address")
-	}
-	return nil
 }
 
 func loopbackTestBase(req CustomHubSearchRequest, endpoint string) bool {

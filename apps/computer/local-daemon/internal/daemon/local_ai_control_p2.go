@@ -578,8 +578,17 @@ func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, raw
 	resp, err := searcher(searchCtx, searchReq)
 	if err != nil {
 		var hubErr *localmodelspkg.HubSearchError
-		if errors.As(err, &hubErr) && hubErr.Code == "invalid_request" {
-			return nil, &HubSearchControlError{Code: "HUB_SEARCH_INVALID", Message: hubErr.Message}
+		if errors.As(err, &hubErr) {
+			switch hubErr.Code {
+			case "invalid_request":
+				return nil, &HubSearchControlError{Code: "HUB_SEARCH_INVALID", Message: hubErr.Message}
+			case "hub_airgap_blocked":
+				return nil, &HubSearchControlError{Code: "HUB_SEARCH_AIRGAP_BLOCKED", Message: hubErr.Message}
+			case "hub_private_address_blocked":
+				return nil, &HubSearchControlError{Code: "HUB_SEARCH_NETWORK_BLOCKED", Message: hubErr.Message}
+			case "hub_timeout":
+				return nil, &HubSearchControlError{Code: "HUB_SEARCH_TIMEOUT", Message: hubErr.Message}
+			}
 		}
 		return nil, &HubSearchControlError{Code: "HUB_SEARCH_UPSTREAM_FAILED", Message: err.Error()}
 	}
