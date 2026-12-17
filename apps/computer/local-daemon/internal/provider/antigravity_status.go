@@ -4,14 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -66,11 +62,12 @@ type AntigravityAccountInfo struct {
 // AntigravityStatusSnapshot is the complete read-only, secret-free Antigravity
 // status view returned by AntigravityAccountInspector.
 type AntigravityStatusSnapshot struct {
-	Source         string                                          `json:"source"`
-	OrcaInstalled  bool                                            `json:"orca_installed"`
-	StorageMode    localworkspace.AntigravityCredentialStorageMode `json:"storage_mode"`
-	CurrentAccount AntigravityCurrentAccountInfo                   `json:"current_account"`
-	Accounts       []AntigravityAccountInfo                        `json:"accounts"`
+	IdentityInconclusive bool                                            `json:"-"`
+	Source               string                                          `json:"source"`
+	OrcaInstalled        bool                                            `json:"orca_installed"`
+	StorageMode          localworkspace.AntigravityCredentialStorageMode `json:"storage_mode"`
+	CurrentAccount       AntigravityCurrentAccountInfo                   `json:"current_account"`
+	Accounts             []AntigravityAccountInfo                        `json:"accounts"`
 }
 
 // AntigravityAccountInspectorOptions configures read-only Antigravity status
@@ -116,20 +113,13 @@ func NewAntigravityAccountInspector(opts AntigravityAccountInspectorOptions) *An
 	if runOrcaList == nil {
 		runOrcaList = defaultRunOrcaAccountList
 	}
-	probeNative := opts.ProbeNative
-	if probeNative == nil {
-		probeNative = localworkspace.AntigravityCredentialProbe
-	}
 	readIdentity := opts.ReadIdentity
-	if readIdentity == nil {
-		readIdentity = localworkspace.ReadAntigravityLocalPublicIdentity
-	}
 	return &AntigravityAccountInspector{
 		envFn:        opts.Environment,
 		goosFn:       goosFn,
 		resolveOrca:  resolveOrca,
 		runOrcaList:  runOrcaList,
-		probeNative:  probeNative,
+		probeNative:  opts.ProbeNative,
 		readIdentity: readIdentity,
 		logger:       opts.Logger,
 	}
@@ -175,34 +165,64 @@ func (i *AntigravityAccountInspector) Inspect(
 		callCtx, cancel := context.WithTimeout(ctx, orcaAccountListTimeout)
 		raw, err := i.runOrcaList(callCtx, orcaExecutable, resolvedEnv)
 		cancel()
+		if ctx.Err() != nil {
+			return AntigravityStatusSnapshot{}, ctx.Err()
+		}
 		if err == nil {
 			if snap, ok := parseOrcaAccountListSnapshot(raw); ok {
 				return snap, nil
 			}
 			i.log().Debug("antigravity.orca_inspect.unparseable_output")
-		} else {
-			if ctx.Err() != nil {
-				return AntigravityStatusSnapshot{}, ctx.Err()
-			}
-			i.log().Debug("antigravity.orca_inspect.unavailable", "error", err)
+			// A malformed account list is not evidence for the native seed.
+			return AntigravityStatusSnapshot{
+				IdentityInconclusive: true, Source: AntigravityAccountSourceOrca, OrcaInstalled: true,
+				StorageMode:    localworkspace.AntigravityStorageOrca,
+				CurrentAccount: AntigravityCurrentAccountInfo{StorageMode: localworkspace.AntigravityStorageOrca},
+				Accounts:       []AntigravityAccountInfo{},
+			}, nil
 		}
+		i.log().Debug("antigravity.orca_inspect.unavailable", "error", err)
 	}
 
-	return i.inspectNativeSingle(resolvedEnv, orcaInstalled), nil
+	snap := i.inspectNativeSingle(ctx, resolvedEnv, orcaInstalled)
+	if err := ctx.Err(); err != nil {
+		return AntigravityStatusSnapshot{}, err
+	}
+	return snap, nil
 }
 
 func (i *AntigravityAccountInspector) inspectNativeSingle(
+	ctx context.Context,
 	env map[string]string,
 	orcaInstalled bool,
 ) AntigravityStatusSnapshot {
-	mode, _, present := i.probeNative(env)
+	var mode localworkspace.AntigravityCredentialStorageMode
+	var present bool
+	if i.probeNative != nil {
+		mode, _, present = i.probeNative(env)
+	} else {
+		mode, _, present = localworkspace.AntigravityCredentialProbeContext(ctx, env)
+	}
+	if ctx.Err() != nil {
+		return AntigravityStatusSnapshot{}
+	}
 	mode = normalizeAntigravityInspectStorageMode(mode)
 
 	current := AntigravityCurrentAccountInfo{
 		Present:     present,
 		StorageMode: mode,
 	}
-	if identity, ok := i.readIdentity(env); ok {
+	var (
+		identity localworkspace.AntigravityPublicIdentity
+		ok       bool
+	)
+	if i.readIdentity != nil {
+		identity, ok = i.readIdentity(env)
+	} else if mode != localworkspace.AntigravityStorageKeychain && present {
+		// Reuse the observed storage mode. Never probe Keychain or Orca again.
+		identity, ok = localworkspace.ReadAntigravityLocalPublicIdentity(env)
+	}
+	if ok {
 		current.Present = true
 		current.Email = identity.Email
 		current.DisplayName = identity.DisplayName
@@ -211,11 +231,12 @@ func (i *AntigravityAccountInspector) inspectNativeSingle(
 	}
 
 	return AntigravityStatusSnapshot{
-		Source:         AntigravityAccountSourceNativeSingle,
-		OrcaInstalled:  orcaInstalled,
-		StorageMode:    mode,
-		CurrentAccount: current,
-		Accounts:       []AntigravityAccountInfo{},
+		IdentityInconclusive: orcaInstalled,
+		Source:               AntigravityAccountSourceNativeSingle,
+		OrcaInstalled:        orcaInstalled,
+		StorageMode:          mode,
+		CurrentAccount:       current,
+		Accounts:             []AntigravityAccountInfo{},
 	}
 }
 
@@ -235,84 +256,11 @@ func normalizeAntigravityInspectStorageMode(mode localworkspace.AntigravityCrede
 // defaultResolveOrcaExecutable locates the Orca CLI binary safely without ever
 // running bare `orca` on Linux (where /usr/bin/orca is the GNOME screen reader).
 func defaultResolveOrcaExecutable(goos string, env map[string]string) string {
-	if explicit := strings.TrimSpace(localworkspace.EnvLookup(env, "ORCA_CLI_COMMAND")); explicit != "" {
-		if isExecutableFile(explicit) {
-			return explicit
-		}
-		if found, err := exec.LookPath(explicit); err == nil {
-			return found
-		}
-	}
-
-	pathVal := localworkspace.EnvLookup(env, "PATH")
-	switch goos {
-	case "linux":
-		return lookPathInEnv("orca-ide", pathVal)
-	case "darwin":
-		if found := lookPathInEnv("orca", pathVal); found != "" {
-			return found
-		}
-		candidates := []string{"/Applications/Orca.app/Contents/Resources/bin/orca"}
-		if home := strings.TrimSpace(localworkspace.EnvLookup(env, "HOME")); home != "" {
-			candidates = append(candidates, filepath.Join(home, "Applications", "Orca.app", "Contents", "Resources", "bin", "orca"))
-		}
-		for _, candidate := range candidates {
-			if isExecutableFile(candidate) {
-				return candidate
-			}
-		}
-		return ""
-	default:
-		return lookPathInEnv("orca", pathVal)
-	}
-}
-
-func lookPathInEnv(name, pathEnv string) string {
-	trimmedPath := strings.TrimSpace(pathEnv)
-	if trimmedPath != "" {
-		for _, dir := range filepath.SplitList(trimmedPath) {
-			if dir == "" {
-				continue
-			}
-			candidate := filepath.Join(dir, name)
-			if isExecutableFile(candidate) {
-				return candidate
-			}
-			if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
-				if isExecutableFile(candidate + ".exe") {
-					return candidate + ".exe"
-				}
-			}
-		}
-	}
-	if found, err := exec.LookPath(name); err == nil {
-		return found
-	}
-	return ""
-}
-
-func isExecutableFile(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return info.Mode().IsRegular()
-	}
-	return info.Mode().IsRegular() && info.Mode()&0o111 != 0
+	return localworkspace.ResolveAntigravityOrcaExecutable(goos, env, true)
 }
 
 func defaultRunOrcaAccountList(ctx context.Context, executable string, env map[string]string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, executable, "account", "list", "--json")
-	process.Prepare(cmd)
-	if len(env) > 0 {
-		cmdEnv := make([]string, 0, len(env))
-		for k, v := range env {
-			cmdEnv = append(cmdEnv, k+"="+v)
-		}
-		cmd.Env = cmdEnv
-	}
-	return cmd.Output()
+	return localworkspace.RunBoundedOrcaCommand(ctx, executable, []string{"account", "list", "--json"}, env)
 }
 
 type orcaAccountListResponse struct {
@@ -370,6 +318,11 @@ type orcaRateLimitBucket struct {
 }
 
 func parseOrcaAccountListSnapshot(raw []byte) (AntigravityStatusSnapshot, bool) {
+	parsed := localworkspace.ParseOrcaAntigravityIdentity(raw)
+	if !parsed.HasAntigravitySection || (parsed.AccountsPresent && !parsed.AccountsValidArray) {
+		return AntigravityStatusSnapshot{}, false
+	}
+
 	var envelope orcaAccountListResponse
 	if err := json.Unmarshal(raw, &envelope); err != nil || !envelope.OK || envelope.Result == nil || envelope.Result.Antigravity == nil {
 		return AntigravityStatusSnapshot{}, false
@@ -399,8 +352,6 @@ func parseOrcaAccountListSnapshot(raw []byte) (AntigravityStatusSnapshot, bool) 
 	activeID := strings.TrimSpace(section.ActiveAccountID)
 	selectedID := strings.TrimSpace(section.SelectedAccountID)
 	accounts := make([]AntigravityAccountInfo, 0, len(section.Accounts))
-	var activeAccount *AntigravityAccountInfo
-	var selectedAccount *AntigravityAccountInfo
 	for _, acct := range section.Accounts {
 		id := strings.TrimSpace(acct.ID)
 		if id == "" {
@@ -429,52 +380,30 @@ func parseOrcaAccountListSnapshot(raw []byte) (AntigravityStatusSnapshot, bool) 
 			UpdatedAt:    unixMillisPtr(acct.UpdatedAt),
 		}
 		accounts = append(accounts, item)
-		if isActive {
-			copied := item
-			activeAccount = &copied
-		}
-		if isSelected {
-			copied := item
-			selectedAccount = &copied
-		}
 	}
 
+	// Populate CurrentAccount strictly from the shared validated identity so
+	// inconclusive / mid-switch payloads (e.g. activeAccountId=B while
+	// currentAccount=A, or dangling IDs) never splice cross-account fields.
 	current := AntigravityCurrentAccountInfo{
 		StorageMode: localworkspace.AntigravityStorageOrca,
 	}
-	if section.CurrentAccount != nil {
-		current.Email = strings.TrimSpace(section.CurrentAccount.Email)
-		current.Subject = strings.TrimSpace(section.CurrentAccount.Subject)
-		current.AuthMethod = strings.TrimSpace(section.CurrentAccount.AuthMethod)
-		current.Present = current.Email != "" || current.Subject != ""
-	}
-	effectiveActive := activeAccount
-	if effectiveActive == nil {
-		effectiveActive = selectedAccount
-	}
-	if effectiveActive != nil {
+	if parsed.State == localworkspace.AntigravityIdentityKnown {
 		current.Present = true
-		current.AccountID = effectiveActive.ID
-		if current.Email == "" {
-			current.Email = effectiveActive.Email
-		}
-		current.DisplayName = effectiveActive.DisplayName
-		if current.Subject == "" {
-			current.Subject = effectiveActive.Subject
-		}
-		if current.AuthMethod == "" {
-			current.AuthMethod = effectiveActive.AuthMethod
-		}
-	} else if current.Email != "" {
-		current.DisplayName = current.Email
+		current.AccountID = parsed.AccountID
+		current.Email = parsed.Identity.Email
+		current.DisplayName = parsed.Identity.DisplayName
+		current.Subject = parsed.Identity.Subject
+		current.AuthMethod = parsed.Identity.AuthMethod
 	}
 
 	return AntigravityStatusSnapshot{
-		Source:         AntigravityAccountSourceOrca,
-		OrcaInstalled:  true,
-		StorageMode:    localworkspace.AntigravityStorageOrca,
-		CurrentAccount: current,
-		Accounts:       accounts,
+		IdentityInconclusive: parsed.State == localworkspace.AntigravityIdentityInconclusive,
+		Source:               AntigravityAccountSourceOrca,
+		OrcaInstalled:        true,
+		StorageMode:          localworkspace.AntigravityStorageOrca,
+		CurrentAccount:       current,
+		Accounts:             accounts,
 	}, true
 }
 

@@ -7,11 +7,13 @@ import { render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { antigravityAccountsQueryKey } from "@/features/local-models/antigravity-accounts-queries";
 import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
 import { modelSourceQueryKey } from "@/features/local-models/model-source-queries";
 import { privacyRouterOverviewQueryKey } from "@/features/privacy-router/queries";
 import { teamHubDocumentsQueryKey } from "@/features/teamhub/document-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubRoomEvent } from "@/features/teamhub/teamhub-types";
 
 import { applyTeamHubEventSignal, TeamHubEventSync } from "./event-sync";
@@ -299,9 +301,16 @@ describe("TeamHub event signals", () => {
       queryClient,
       modelSourceQueryKey("tenant-a", "lab"),
     );
+    const antigravityAccounts = observe(
+      queryClient,
+      antigravityAccountsQueryKey("tenant-a", "lab"),
+    );
     await vi.waitFor(() => expect(lab.fetch).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(mac.fetch).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(modelSource.fetch).toHaveBeenCalledOnce());
+    await vi.waitFor(() =>
+      expect(antigravityAccounts.fetch).toHaveBeenCalledOnce(),
+    );
 
     await applyTeamHubEventSignal(queryClient, {
       hint: { id: "lab", resource: "local-models", tenant_id: "tenant-a" },
@@ -309,10 +318,13 @@ describe("TeamHub event signals", () => {
     });
 
     await vi.waitFor(() => expect(lab.fetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() =>
+      expect(antigravityAccounts.fetch).toHaveBeenCalledTimes(2),
+    );
     expect(mac.fetch).toHaveBeenCalledOnce();
     expect(modelSource.fetch).toHaveBeenCalledOnce();
 
-    // A Computer's connection and its Agents are part of every models view.
+    // A Computer's connection, diagnostics, and active Antigravity account stay in sync.
     await applyTeamHubEventSignal(queryClient, {
       hint: { id: "tenant-a", resource: "computers", tenant_id: "tenant-a" },
       type: "resource.invalidated",
@@ -321,9 +333,13 @@ describe("TeamHub event signals", () => {
     await vi.waitFor(() => expect(lab.fetch).toHaveBeenCalledTimes(3));
     await vi.waitFor(() => expect(mac.fetch).toHaveBeenCalledTimes(2));
     await vi.waitFor(() => expect(modelSource.fetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() =>
+      expect(antigravityAccounts.fetch).toHaveBeenCalledTimes(3),
+    );
     lab.stop();
     mac.stop();
     modelSource.stop();
+    antigravityAccounts.stop();
   });
 
   it("refreshes the directory, the Room members, the Room list, and local models it shows", async () => {
@@ -587,6 +603,65 @@ describe("TeamHub event signals", () => {
     rooms.stop();
     activity.stop();
     workItems.stop();
+  });
+
+  it("skips event-driven background refreshes for antigravity-accounts queries in permanent 403 or unsupported error state", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const lab = observe(queryClient, localModelsQueryKey("tenant-a", "lab"));
+    const forbiddenFetch = vi.fn().mockRejectedValue(
+      new TeamHubError({
+        code: "FORBIDDEN",
+        message: "forbidden",
+        status: 403,
+        retryable: false,
+      }),
+    );
+    const unsupportedFetch = vi.fn().mockRejectedValue(
+      new TeamHubError({
+        code: "ANTIGRAVITY_VAULT_UNSUPPORTED",
+        message: "unsupported",
+        status: 409,
+        retryable: false,
+      }),
+    );
+    const stopForbidden = new QueryObserver(queryClient, {
+      queryFn: forbiddenFetch,
+      queryKey: antigravityAccountsQueryKey("tenant-a", "lab"),
+      retry: false,
+      staleTime: Number.POSITIVE_INFINITY,
+    }).subscribe(() => undefined);
+    const stopUnsupported = new QueryObserver(queryClient, {
+      queryFn: unsupportedFetch,
+      queryKey: antigravityAccountsQueryKey("tenant-a", "mac"),
+      retry: false,
+      staleTime: Number.POSITIVE_INFINITY,
+    }).subscribe(() => undefined);
+
+    await vi.waitFor(() => expect(lab.fetch).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(forbiddenFetch).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(unsupportedFetch).toHaveBeenCalledOnce());
+
+    await applyTeamHubEventSignal(queryClient, {
+      hint: { id: "lab", resource: "local-models", tenant_id: "tenant-a" },
+      type: "resource.invalidated",
+    });
+    await vi.waitFor(() => expect(lab.fetch).toHaveBeenCalledTimes(2));
+    expect(forbiddenFetch).toHaveBeenCalledOnce();
+
+    await applyTeamHubEventSignal(queryClient, {
+      hint: { id: "tenant-a", resource: "computers", tenant_id: "tenant-a" },
+      type: "resource.invalidated",
+    });
+    await vi.waitFor(() => expect(lab.fetch).toHaveBeenCalledTimes(3));
+    expect(forbiddenFetch).toHaveBeenCalledOnce();
+    expect(unsupportedFetch).toHaveBeenCalledOnce();
+
+    lab.stop();
+    stopForbidden();
+    stopUnsupported();
+    queryClient.clear();
   });
 });
 

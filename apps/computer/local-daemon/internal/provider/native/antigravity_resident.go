@@ -158,6 +158,29 @@ func StopParkedAntigravityResidentsForCredentials() error {
 	return err
 }
 
+// StopAntigravityResidentsForCredential also fences late parking by the
+// retired credential. A switch back updates the fence to the other credential.
+func StopAntigravityResidentsForCredential(previous string) error {
+	if previous == "" {
+		return nil
+	}
+	antigravityResidents.mu.Lock()
+	antigravityResidents.retiredCredential = previous
+	antigravityResidents.mu.Unlock()
+	_, err := antigravityResidents.stopWhere("credentials_changed", func(p *acpProcess) bool {
+		return p.res.credential == previous
+	}, slog.Default())
+	return err
+}
+
+// AntigravityCredential identifies the process held for compaction.
+func (s *ParkedSession) AntigravityCredential() string {
+	if s.antigravity == nil {
+		return ""
+	}
+	return s.antigravity.res.credential
+}
+
 // StopParkedAntigravityResidentForHome stops any parked Antigravity resident
 // process bound to home before its seeded credentials or settings change.
 func StopParkedAntigravityResidentForHome(home string) error {

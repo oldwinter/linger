@@ -18,6 +18,10 @@ export type AntigravityNativeVaultView = Schemas["AntigravityNativeVaultView"];
 const antigravityAccountsPath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts";
 
+export function tenantAntigravityAccountsQueryKey(tenantId: string) {
+  return ["teamhub", tenantId, "antigravity-accounts"] as const;
+}
+
 export function antigravityAccountsQueryKey(
   tenantId: string,
   computerId: string,

@@ -1,3 +1,8 @@
+import {
+  RunPreparation,
+  type PrepareNextRun,
+  type ActiveRunObserver,
+} from "./run-preparation.js";
 import { randomUUID } from "node:crypto";
 import { QueuePositionUpdates } from "./queue-position-updates.js";
 import {
@@ -291,9 +296,7 @@ export class RunLoop {
   readonly #logger: AgentLogger;
   readonly #executionContextRef: ExecutionContextRef | undefined;
   readonly #taskSkillReminder: string | undefined;
-  readonly #onActiveRunContextChanged:
-    | ((context: ToolRunContext | null) => void)
-    | undefined;
+  readonly #preparation: RunPreparation;
   readonly #onActivityChanged: (() => void) | undefined;
   readonly #activationFinishedAtMs: (() => number | undefined) | undefined;
   readonly #onRunTerminal:
@@ -302,10 +305,6 @@ export class RunLoop {
   readonly #provider: AgentProvider;
   readonly #runtimeType: RuntimeExecutionFailure["runtime_type"] | undefined;
   readonly #runtimeSession: RuntimeSession;
-  readonly #prepareNextRun?: (
-    signal: AbortSignal,
-    options?: { readonly onLoadingLocalModel?: () => void },
-  ) => Promise<boolean>;
   readonly #beforeStartRun?: (runId: string) => Promise<void>;
   readonly #runtimeStatusPublisher: RuntimeStatusPublisher | undefined;
   readonly #state: ContextRuntimeStatePort;
@@ -391,10 +390,7 @@ export class RunLoop {
     readonly runtimeSession: RuntimeSession;
     readonly newSession?: boolean;
     readonly previousSession?: PreviousRuntimeSession;
-    readonly prepareNextRun?: (
-      signal: AbortSignal,
-      options?: { readonly onLoadingLocalModel?: () => void },
-    ) => Promise<boolean>;
+    readonly prepareNextRun?: PrepareNextRun;
     readonly beforeStartRun?: (runId: string) => Promise<void>;
     readonly runtimeStatusPublisher?: RuntimeStatusPublisher;
     readonly preOpenedStatusSession?: {
@@ -404,9 +400,7 @@ export class RunLoop {
         | Promise<RuntimeStatusSession | null>;
     };
     readonly state: ContextRuntimeStatePort;
-    readonly onActiveRunContextChanged?: (
-      context: ToolRunContext | null,
-    ) => void;
+    readonly onActiveRunContextChanged?: ActiveRunObserver;
     readonly onActivityChanged?: () => void;
     /** Wall-clock time this Context's latest activation finished. */
     readonly activationFinishedAtMs?: () => number | undefined;
@@ -464,7 +458,7 @@ export class RunLoop {
     ) {
       this.#taskSkillReminder = renderTaskSkillReminder(options.taskSkills);
     }
-    this.#onActiveRunContextChanged = options.onActiveRunContextChanged;
+    this.#preparation = new RunPreparation(options);
     this.#onActivityChanged = options.onActivityChanged;
     this.#activationFinishedAtMs = options.activationFinishedAtMs;
     this.#onRunTerminal = options.onRunTerminal;
@@ -485,7 +479,6 @@ export class RunLoop {
       options.newSession || runtimeSessionStartsFresh(options.runtimeSession),
     );
     this.#previousSession = options.previousSession;
-    this.#prepareNextRun = options.prepareNextRun;
     this.#beforeStartRun = options.beforeStartRun;
     this.#runtimeStatusPublisher = options.runtimeStatusPublisher;
     if (options.preOpenedStatusSession) {
@@ -680,6 +673,7 @@ export class RunLoop {
       active?.runId !== runId
     ) {
       this.#unstartedRequeues.delete(runId);
+      this.#preparation.settle(runId);
       this.#openedRuntimeStatusSessions.delete(runId);
       this.#preStartStatusRunIds.delete(runId);
       this.#pendingPreStartStatusSessions.delete(runId);
@@ -912,6 +906,7 @@ export class RunLoop {
             this.#pendingPreStartStatusSessions.size === 0
           ) {
             this.#unstartedRequeues.clear();
+            this.#preparation.clear();
             this.#openedRuntimeStatusSessions.clear();
             this.#preStartStatusRunIds.clear();
             this.#recoveryAbortErrors.clear();
@@ -998,10 +993,13 @@ export class RunLoop {
           try {
             if (
               !preparationFailure &&
-              this.#prepareNextRun &&
-              !(await this.#prepareNextRun(this.#capacityWait.signal, {
-                onLoadingLocalModel,
-              }))
+              this.#preparation.prepareNextRun &&
+              !(await this.#preparation.prepareNextRun(
+                this.#capacityWait.signal,
+                {
+                  onLoadingLocalModel,
+                },
+              ))
             ) {
               prepareSettled = true;
               if (this.#pendingPreStartStatusSessions.size > 0) {
@@ -1225,7 +1223,7 @@ export class RunLoop {
         ...documentReferenceContext(messages),
         sourceInboxIds: Object.freeze([...provenance.sourceInboxIds]),
       });
-      this.#reportActiveRunContext(toolRunContext(runId, provenance));
+      this.#preparation.report(toolRunContext(runId, provenance));
       const automationSession = resolveAutomationSessionState({
         baseSession: this.#runtimeSession,
         awaitsFirstRun: runtimeSessionAwaitsFirstRun(this.#runtimeSession),
@@ -1286,6 +1284,7 @@ export class RunLoop {
       }
     } finally {
       if (!this.#unstartedRequeues.has(runId)) {
+        this.#preparation.settle(runId);
         this.#openedRuntimeStatusSessions.delete(runId);
         this.#preStartStatusRunIds.delete(runId);
       }
@@ -1299,7 +1298,7 @@ export class RunLoop {
       if (this.#activeRunIntent?.runId === runId) {
         this.#activeRunIntent = null;
       }
-      this.#reportActiveRunContext(null);
+      this.#preparation.report(null);
     }
   }
 
@@ -2723,17 +2722,6 @@ export class RunLoop {
     ];
   }
 
-  #reportActiveRunContext(context: ToolRunContext | null): void {
-    try {
-      this.#onActiveRunContextChanged?.(context);
-    } catch (error) {
-      this.#logger.log("warn", "local_run.log_context_failed", {
-        ...(context ? { runId: context.runId } : {}),
-        error,
-      });
-    }
-  }
-
   /**
    * A Room Agent speaks only through TeamHub message writes, so a finished
    * Provider turn is not a succeeded Run when a Human who mentioned it is
@@ -2958,7 +2946,7 @@ export class RunLoop {
       if (messages.some(awaitsReply)) {
         target.stopHook.replyConfirmed = false;
       }
-      this.#reportActiveRunContext({
+      this.#preparation.report({
         runId: target.runId,
         sourceInboxIds: Object.freeze([...target.sourceInboxIds]),
       });

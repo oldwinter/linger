@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
@@ -230,5 +234,136 @@ func TestParseOrcaAccountListSnapshotFallsBackToSelectedAccountWhenActiveUnread(
 	}
 	if len(snap.Accounts[1].QuotaBuckets) != 1 || snap.Accounts[1].QuotaBuckets[0].UsedPercent != 23 {
 		t.Fatalf("quota buckets = %+v", snap.Accounts[1].QuotaBuckets)
+	}
+}
+
+func TestParseOrcaAccountListSnapshotRejectsNullAccountsAndNeverSplicesConflictingCurrentAccount(t *testing.T) {
+	t.Parallel()
+
+	// 1. `"accounts": null` must be rejected rather than treated as signed out.
+	nullAccounts := []byte(`{"ok": true, "result": {"antigravity": {"accounts": null}}}`)
+	if snap, ok := parseOrcaAccountListSnapshot(nullAccounts); ok {
+		t.Fatalf("parseOrcaAccountListSnapshot accepted accounts:null: %+v", snap)
+	}
+
+	// 2. Mid-switch conflict (activeAccountId=acct-b while currentAccount=alice)
+	// MUST NEVER splice active B's AccountID/DisplayName with current A's email.
+	midSwitch := []byte(`{
+		"ok": true,
+		"result": {
+			"antigravity": {
+				"accounts": [
+					{"id": "acct-a", "email": "alice@gmail.com", "subject": "sub-a"},
+					{"id": "acct-b", "email": "bob@gmail.com", "subject": "sub-b"}
+				],
+				"activeAccountId": "acct-b",
+				"selectedAccountId": "acct-b",
+				"currentAccount": {
+					"email": "alice@gmail.com",
+					"subject": "sub-a"
+				}
+			}
+		}
+	}`)
+	snap, ok := parseOrcaAccountListSnapshot(midSwitch)
+	if !ok {
+		t.Fatal("parseOrcaAccountListSnapshot returned ok=false for valid Orca mid-switch accounts list")
+	}
+	if snap.CurrentAccount.Present || snap.CurrentAccount.Email != "" || snap.CurrentAccount.AccountID != "" || snap.CurrentAccount.Subject != "" {
+		t.Fatalf("mid-switch CurrentAccount spliced accounts: %+v, want empty inconclusive CurrentAccount", snap.CurrentAccount)
+	}
+}
+
+func TestDefaultRunOrcaAccountListEnforcesOutputLimitPipeCleanupAndEnvAllowlist(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell subprocess bounds test requires POSIX sh")
+	}
+	dir := t.TempDir()
+
+	// 1. Output exceeding 1 MiB safety limit must abort promptly.
+	floodScript := filepath.Join(dir, "orca-flood")
+	if err := os.WriteFile(floodScript, []byte("#!/bin/sh\ndd if=/dev/zero bs=65536 count=40 2>/dev/null | tr '\\0' 'x'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctxFlood, cancelFlood := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelFlood()
+	if _, err := defaultRunOrcaAccountList(ctxFlood, floodScript, map[string]string{"PATH": os.Getenv("PATH"), "HOME": dir}); err == nil {
+		t.Fatal("defaultRunOrcaAccountList accepted >1 MiB stdout flood")
+	}
+
+	// 2. Background descendant holding stdout open must not hang beyond pipe cleanup bound.
+	pipeScript := filepath.Join(dir, "orca-pipe")
+	if err := os.WriteFile(pipeScript, []byte("#!/bin/sh\n(sleep 30) &\necho '{\"ok\":true}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctxPipe, cancelPipe := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelPipe()
+	started := time.Now()
+	_, err := defaultRunOrcaAccountList(ctxPipe, pipeScript, map[string]string{"PATH": os.Getenv("PATH"), "HOME": dir})
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("defaultRunOrcaAccountList hung on background pipe holder: %v (err=%v)", elapsed, err)
+	}
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("defaultRunOrcaAccountList(pipe): unexpected err=%v", err)
+	}
+
+	// 3. Sensitive API keys and tokens must NEVER reach the orca subprocess.
+	envScript := filepath.Join(dir, "orca-env")
+	if err := os.WriteFile(envScript, []byte("#!/bin/sh\n/usr/bin/env\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envOut, err := defaultRunOrcaAccountList(context.Background(), envScript, map[string]string{
+		"PATH":              os.Getenv("PATH"),
+		"HOME":              dir,
+		"GEMINI_API_KEY":    "secret-gemini",
+		"GOOGLE_API_KEY":    "secret-google",
+		"ANTHROPIC_API_KEY": "secret-anthropic",
+		"OPENAI_API_KEY":    "secret-openai",
+		"EXTRA_TOKEN":       "secret-token",
+	})
+	if err != nil {
+		t.Fatalf("defaultRunOrcaAccountList(env): %v", err)
+	}
+	rendered := string(envOut)
+	for _, secret := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "EXTRA_TOKEN", "secret-"} {
+		if strings.Contains(rendered, secret) {
+			t.Fatalf("defaultRunOrcaAccountList leaked %q:\n%s", secret, rendered)
+		}
+	}
+}
+
+func TestAntigravityInspectorNullAccountsDoesNotReadStaleNativeIdentity(t *testing.T) {
+	inspector := NewAntigravityAccountInspector(AntigravityAccountInspectorOptions{
+		ResolveOrca: func(string, map[string]string) string { return "/bin/orca" },
+		RunOrcaList: func(context.Context, string, map[string]string) ([]byte, error) {
+			return []byte(`{"ok":true,"result":{"antigravity":{"accounts":null,"currentAccount":{"email":"a@example.com"}}}}`), nil
+		},
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			t.Fatal("inconclusive Orca reply fell back to the native seed")
+			return "", "", false
+		},
+	})
+	snap, err := inspector.Inspect(context.Background(), nil)
+	if err != nil || !snap.IdentityInconclusive || snap.CurrentAccount.Present || snap.CurrentAccount.Email != "" || snap.Accounts == nil {
+		t.Fatal("expected inconclusive snapshot without native identity")
+	}
+}
+
+func TestAntigravityInspectorCancelDuringNativeProbeSkipsIdentityRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	inspector := NewAntigravityAccountInspector(AntigravityAccountInspectorOptions{
+		ResolveOrca: func(string, map[string]string) string { return "" },
+		ProbeNative: func(map[string]string) (localworkspace.AntigravityCredentialStorageMode, string, bool) {
+			cancel()
+			return localworkspace.AntigravityStorageFileStore, "", true
+		},
+		ReadIdentity: func(map[string]string) (localworkspace.AntigravityPublicIdentity, bool) {
+			t.Fatal("canceled fallback continued to identity read")
+			return localworkspace.AntigravityPublicIdentity{}, false
+		},
+	})
+	if _, err := inspector.Inspect(ctx, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Inspect error = %v", err)
 	}
 }

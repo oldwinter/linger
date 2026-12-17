@@ -25,6 +25,7 @@ func probeAntigravityAuthentication(ctx context.Context, executable string, envi
 			TempBase:           options.tempBase,
 			SkipModelCatalog:   options.skipModelCatalog,
 			SkipContextWindows: options.skipAntigravityContextWindows,
+			CustomWrapper:      options.antigravityCustomWrapper,
 		},
 	)
 	return antigravityProbeOutcome(probeCtx, started, probe, err, options.skipModelCatalog)
@@ -70,7 +71,13 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		}
 	}
 	if skipModelCatalog {
-		return runtimeProbeOutcome{Status: "ready"}
+		return runtimeProbeOutcome{
+			Status:                      "ready",
+			accountEmail:                probe.AccountEmail,
+			accountIdentityKnown:        probe.AccountIdentityKnown,
+			accountIdentityInconclusive: probe.AccountIdentityInconclusive,
+			accountKeyHash:              probe.AccountKeyHash,
+		}
 	}
 	if len(probe.Models.Models) == 0 {
 		logFailure("runner.runtime_auth.empty_catalog")
@@ -81,11 +88,12 @@ func antigravityProbeOutcome(ctx context.Context, started time.Time, probe nativ
 		}
 	}
 	return runtimeProbeOutcome{
-		Status:               "ready",
-		accountEmail:         probe.AccountEmail,
-		accountIdentityKnown: probe.AccountIdentityKnown,
-		accountKeyHash:       probe.AccountKeyHash,
-		catalog:              &probe.Models,
+		Status:                      "ready",
+		accountEmail:                probe.AccountEmail,
+		accountIdentityKnown:        probe.AccountIdentityKnown,
+		accountIdentityInconclusive: probe.AccountIdentityInconclusive,
+		accountKeyHash:              probe.AccountKeyHash,
+		catalog:                     &probe.Models,
 	}
 }
 

@@ -401,6 +401,10 @@ export class AgentRunnerLifecycle {
           connection
       ) {
         this.#settleAgentRunnerStateWaiters(outcome);
+        this.context.runtimeDiagnosticsWaiters.notify(
+          connection.runnerId,
+          connection.connectionEpoch,
+        );
       }
     } catch (error) {
       if (error instanceof AgentRunnerDesiredStateError) {
@@ -539,6 +543,19 @@ export class AgentRunnerLifecycle {
   /** Whether the Computer should hold a ready Runner for the Agent. */
   places(computerId: string, tenantId: string, agentId: string): boolean {
     return this.#agentRunners.places(computerId, tenantId, agentId);
+  }
+
+  /** Observation status of the Agent's desired ready placement on computerId. */
+  placementObservationState(
+    computerId: string,
+    tenantId: string,
+    agentId: string,
+  ): "none" | "pending" | "ready" | "failed" {
+    return this.#agentRunners.placementObservationState({
+      computerId,
+      tenantId,
+      agentId,
+    });
   }
 
   /**

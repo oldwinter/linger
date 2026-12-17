@@ -100,6 +100,7 @@ type residentProcess interface {
 // residency is the table-facing state every provider process carries.
 // key, contextKey and agentID are fixed at spawn.
 type residency struct {
+	credential  string
 	key         string
 	contextKey  string
 	agentID     string
@@ -132,6 +133,7 @@ type residentStopCall struct {
 // bind fixes the process's key and its Context and Agent scope.
 func (r *residency) bind(key string, profile Profile) {
 	r.key, r.contextKey, r.agentID = key, profile.ContextKey, profile.AgentID
+	r.credential = profile.AntigravityCredential
 	opID := lineageOpIDFromEnvMap(profile.Env)
 	if opID == "" {
 		opID = strings.TrimSpace(profile.TaskID)
@@ -335,13 +337,14 @@ func (e *residentEntry[P]) stopIdleTimerLocked() {
 type residentTable[P residentProcess] struct {
 	provider string
 
-	mu         sync.Mutex
-	limit      int
-	idle       time.Duration
-	parkedIdle time.Duration
-	seq        uint64
-	epoch      uint64
-	entries    map[string]*residentEntry[P]
+	mu                sync.Mutex
+	limit             int
+	idle              time.Duration
+	parkedIdle        time.Duration
+	seq               uint64
+	epoch             uint64
+	retiredCredential string
+	entries           map[string]*residentEntry[P]
 }
 
 func newResidentTable[P residentProcess](provider string) *residentTable[P] {
@@ -570,6 +573,10 @@ func (t *residentTable[P]) takeContext(contextKey string, logger *slog.Logger) (
 	return proc, fence, false
 }
 
+func (t *residentTable[P]) invalidatedLocked(res *residency) bool {
+	return (res.hasEpoch && res.epoch != t.epoch) || (res.credential != "" && res.credential == t.retiredCredential)
+}
+
 // park registers p under its key for a later take. prestart marks a process
 // a provider prepare parked; only such a process is reclaimed when idle.
 func (t *residentTable[P]) park(p P, fence releaseFence, prestart bool, logger *slog.Logger, counters *ReadinessCounters) bool {
@@ -585,7 +592,7 @@ func (t *residentTable[P]) park(p P, fence releaseFence, prestart bool, logger *
 		}
 	}()
 	t.mu.Lock()
-	if res.hasEpoch && res.epoch != t.epoch {
+	if t.invalidatedLocked(res) {
 		t.mu.Unlock()
 		t.note(res.loggerOr(logger), p, "recycled", "credentials_changed", nil, false)
 		counters.recycled("credentials_changed", nil)
@@ -614,7 +621,7 @@ func (t *residentTable[P]) park(p P, fence releaseFence, prestart bool, logger *
 		counters.recycled("released", nil)
 		return false
 	}
-	if res.hasEpoch && res.epoch != t.epoch {
+	if t.invalidatedLocked(res) {
 		t.mu.Unlock()
 		t.note(res.loggerOr(logger), p, "recycled", "credentials_changed", nil, false)
 		counters.recycled("credentials_changed", nil)
@@ -826,6 +833,7 @@ func (t *residentTable[P]) stopWhere(reason string, match func(P) bool, fallback
 func (t *residentTable[P]) invalidateAll(reason string, fallback *slog.Logger) (int, error) {
 	t.mu.Lock()
 	t.epoch++
+	t.retiredCredential = ""
 	var marked []P
 	for _, entry := range t.entries {
 		entry.stopIdleTimerLocked()

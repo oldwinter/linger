@@ -381,3 +381,22 @@ func TestModelSessionPoolIdleTimerSurvivesActiveSiblingTurn(t *testing.T) {
 	pool.release(cfg, eA2, false, nil)
 	pool.release(cfg, eC, false, nil)
 }
+
+func TestAntigravityModelSessionPoolRetiresOnlyOldCredentialWhileBusy(t *testing.T) {
+	var pool modelSessionPool[*fakePooledSession]
+	cfg := modelSessionPoolConfig[*fakePooledSession]{maxProcs: 4, stop: func(s *fakePooledSession) { s.stop() }}
+	defer pool.close(cfg.stop)
+	busy := map[string]*fakePooledSession{}
+	for _, fp := range []string{"a", "b"} {
+		cfg.credential = fp
+		entry, err := pool.acquire(cfg, fp, "", "sig", "", nil, func() (*fakePooledSession, error) { return &fakePooledSession{}, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		busy[fp] = entry.session
+	}
+	pool.closeCredential("a", cfg.stop)
+	if !busy["a"].stopped.Load() || busy["b"].stopped.Load() || pool.count() != 1 {
+		t.Fatal("selective close retired the wrong busy session")
+	}
+}

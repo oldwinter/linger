@@ -2,13 +2,129 @@ package workspace
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
+
+// AntigravityIdentityLookupState classifies the outcome of a zero-prompt
+// Antigravity identity lookup so callers distinguish confirmed absence from a
+// transient inconclusive probe (for example an OS Keychain or Orca IPC timeout).
+type AntigravityIdentityLookupState int
+
+const (
+	// AntigravityIdentityAbsent reports a confirmed absence of an active identity.
+	AntigravityIdentityAbsent AntigravityIdentityLookupState = iota
+	// AntigravityIdentityKnown reports a confirmed active identity.
+	AntigravityIdentityKnown
+	// AntigravityIdentityInconclusive reports a transient probe failure or
+	// inconsistent snapshot; callers must preserve previously confirmed identity.
+	AntigravityIdentityInconclusive
+)
+
+// AntigravityAppDataTokenState captures strictly non-secret metadata about
+// `<appDataDir>/antigravity-oauth-token` and the isolated keyring-unavailable
+// marker so callers detect file writes or replacements even when the written
+// bytes match the host seed digest.
+type AntigravityAppDataTokenState struct {
+	Exists             bool
+	Digest             string
+	ModTimeUnixNano    int64
+	Size               int64
+	KeyringUnavailable bool
+	info               os.FileInfo
+}
+
+// ModifiedComparedTo reports whether the isolated token file was created,
+// rewritten (changed digest, size, or mtime), or replaced (different file
+// identity via os.SameFile) between before and after.
+func (before AntigravityAppDataTokenState) ModifiedComparedTo(after AntigravityAppDataTokenState) bool {
+	if !after.Exists {
+		return false
+	}
+	if !before.Exists {
+		return true
+	}
+	if before.Digest != after.Digest || before.Size != after.Size || before.ModTimeUnixNano != after.ModTimeUnixNano {
+		return true
+	}
+	if before.info != nil && after.info != nil && !os.SameFile(before.info, after.info) {
+		return true
+	}
+	return false
+}
+
+// KeyringMarkerCreatedComparedTo reports whether the isolated
+// `cache/antigravity-keyring-unavailable` marker appeared between before and
+// after.
+func (before AntigravityAppDataTokenState) KeyringMarkerCreatedComparedTo(after AntigravityAppDataTokenState) bool {
+	return after.KeyringUnavailable && !before.KeyringUnavailable
+}
+
+// AntigravityProbeIdentitySignal carries structured credential-source signals
+// observed around an Antigravity probe so file-enforcing wrappers are never
+// hijacked by macOS Keychain even when the file bytes match the host seed,
+// while explicitly configured official `agy` binaries still follow live host
+// Keychain state.
+type AntigravityProbeIdentitySignal struct {
+	TokenModified             bool
+	KeyringUnavailableCreated bool
+	CustomWrapper             bool
+}
+
+// IsCustomAntigravityWrapperPath reports whether an explicitly configured
+// Antigravity executable represents a custom wrapper rather than the official
+// `agy` binary. Explicit paths pointing to the official native `agy` binary
+// (for example `--antigravity-path /opt/homebrew/bin/agy`) return false so
+// macOS Keychain remains authoritative unless the child actually mutates the
+// isolated token or keyring-unavailable marker.
+func IsCustomAntigravityWrapperPath(canonicalPath, overridePath string) bool {
+	trimmedOverride := strings.TrimSpace(overridePath)
+	if trimmedOverride == "" {
+		return false
+	}
+	// Discovery normally provides a canonical path. Resolve it here too for
+	// consumers that only have the configured alias (including parked runs).
+	executable := strings.TrimSpace(canonicalPath)
+	if executable == "" {
+		executable = trimmedOverride
+	}
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+		executable = resolved
+	}
+	return !isOfficialAntigravityExecutableName(executable) || isAntigravityScriptWrapperFile(executable)
+}
+
+func isOfficialAntigravityExecutableName(path string) bool {
+	// Normalize both POSIX and Windows separators so synthetic cross-platform
+	// paths (such as `~/.lingerx/tools/agy-locked`) resolve their basename cleanly.
+	normalized := strings.ReplaceAll(strings.TrimSpace(path), `\`, "/")
+	base := strings.ToLower(filepath.Base(normalized))
+	return base == "agy" || base == "agy.exe"
+}
+
+func isAntigravityScriptWrapperFile(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	var header [4]byte
+	n, err := file.Read(header[:])
+	if err != nil || n < 2 {
+		return false
+	}
+	// Shebang scripts (`#!`) wrapping `agy` under the same basename are custom
+	// wrappers, whereas compiled native binaries (Mach-O, ELF, PE) are treated
+	// as official `agy` binaries.
+	return strings.HasPrefix(string(header[:n]), "#!")
+}
 
 // AntigravityPublicIdentity holds strictly non-secret identity metadata
 // extracted from a local Antigravity token file without retaining any OAuth
@@ -95,6 +211,66 @@ func ReadAntigravityPublicIdentityInAppDataDir(appDataDir string) (AntigravityPu
 	return ParseAntigravityPublicIdentity(data)
 }
 
+// AntigravityAppDataTokenDigest returns a one-way SHA-256 hex digest of
+// `<appDataDir>/antigravity-oauth-token` without returning raw token contents,
+// and ok=false when the file is absent or unreadable. Callers use pre/post
+// digests to detect whether a child `agy` process or wrapper actually created
+// or modified the isolated token file.
+func AntigravityAppDataTokenDigest(appDataDir string) (string, bool) {
+	state := ReadAntigravityAppDataTokenState(appDataDir)
+	return state.Digest, state.Exists
+}
+
+// ReadAntigravityAppDataTokenState captures strictly non-secret digest, file
+// metadata, and isolated keyring-unavailable marker state for appDataDir.
+func ReadAntigravityAppDataTokenState(appDataDir string) AntigravityAppDataTokenState {
+	trimmed := strings.TrimSpace(appDataDir)
+	if trimmed == "" {
+		return AntigravityAppDataTokenState{}
+	}
+	root, err := openRealDirRoot(trimmed)
+	if err != nil || root == nil {
+		return AntigravityAppDataTokenState{}
+	}
+	defer root.Close()
+	var state AntigravityAppDataTokenState
+	if markerInfo, markerErr := root.Lstat(filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile)); markerErr == nil && markerInfo.Mode().IsRegular() {
+		state.KeyringUnavailable = true
+	}
+	info, statErr := root.Lstat(antigravityOAuthTokenFile)
+	if statErr != nil || !info.Mode().IsRegular() {
+		return state
+	}
+	data, err := readAntigravitySeedFileFromRoot(root, antigravityOAuthTokenFile)
+	if err != nil || data == nil {
+		return state
+	}
+	sum := sha256.Sum256(data)
+	state.Exists = true
+	state.Digest = hex.EncodeToString(sum[:])
+	state.ModTimeUnixNano = info.ModTime().UnixNano()
+	state.Size = info.Size()
+	state.info = info
+	return state
+}
+
+// AntigravityRuntimeHomeTokenDigest returns a one-way SHA-256 hex digest of
+// `<runtimeHome>/gemini/antigravity-cli/antigravity-oauth-token` when present.
+func AntigravityRuntimeHomeTokenDigest(runtimeHome string) (string, bool) {
+	state := ReadAntigravityRuntimeHomeTokenState(runtimeHome)
+	return state.Digest, state.Exists
+}
+
+// ReadAntigravityRuntimeHomeTokenState captures strictly non-secret token and
+// keyring-marker state for an isolated Antigravity Runtime home.
+func ReadAntigravityRuntimeHomeTokenState(runtimeHome string) AntigravityAppDataTokenState {
+	trimmed := strings.TrimSpace(runtimeHome)
+	if trimmed == "" {
+		return AntigravityAppDataTokenState{}
+	}
+	return ReadAntigravityAppDataTokenState(AntigravityAppDataDir(trimmed))
+}
+
 // ReadAntigravityRuntimeHomePublicIdentity reads strictly non-secret account
 // metadata from an isolated Antigravity Runtime home (`<runtimeHome>/gemini/antigravity-cli`).
 func ReadAntigravityRuntimeHomePublicIdentity(runtimeHome string) (AntigravityPublicIdentity, bool) {
@@ -120,6 +296,24 @@ func AntigravitySameAccount(left, right AntigravityPublicIdentity) bool {
 	return leftHash != "" && rightHash != "" && leftHash == rightHash
 }
 
+// AntigravityConfirmedDifferentAccount reports whether two non-secret
+// Antigravity identities carry comparable stable identifiers (OIDC subject or
+// email) that positively prove they belong to different accounts. When either
+// side lacks a comparable stable identifier (for example tokens containing only
+// access_token/refresh_token or a refresh that omitted id_token/sub), it
+// returns false so valid token rotations are never overwritten.
+func AntigravityConfirmedDifferentAccount(left, right AntigravityPublicIdentity) bool {
+	leftSub, rightSub := strings.TrimSpace(left.Subject), strings.TrimSpace(right.Subject)
+	if leftSub != "" && rightSub != "" {
+		return leftSub != rightSub
+	}
+	leftEmail, rightEmail := strings.TrimSpace(left.Email), strings.TrimSpace(right.Email)
+	if leftEmail != "" && rightEmail != "" {
+		return !strings.EqualFold(leftEmail, rightEmail)
+	}
+	return false
+}
+
 // ResolveAntigravityEffectivePublicIdentityInAppDataDir prefers the active
 // token observed inside appDataDir (which captures wrapper-enforced accounts).
 // When appDataDir holds a token without an email, the host identity's email is
@@ -132,18 +326,156 @@ func ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir string, en
 			if strings.TrimSpace(isolated.Email) != "" {
 				return isolated, true
 			}
-			if host, hostOK := ReadAntigravityLocalPublicIdentity(environment); hostOK &&
-				strings.TrimSpace(host.Email) != "" &&
-				AntigravitySameAccount(isolated, host) {
-				isolated.Email = host.Email
-				if isolated.DisplayName == "" {
-					isolated.DisplayName = host.DisplayName
+			for _, host := range antigravityHostIdentityCandidates(environment) {
+				if strings.TrimSpace(host.Email) != "" && AntigravitySameAccount(isolated, host) {
+					isolated.Email = host.Email
+					if isolated.DisplayName == "" {
+						isolated.DisplayName = host.DisplayName
+					}
+					break
 				}
 			}
 			return isolated, true
 		}
 	}
-	return ReadAntigravityLocalPublicIdentity(environment)
+	return ReadAntigravityHostActivePublicIdentity(environment)
+}
+
+// ResolveAntigravityProbePublicIdentity resolves the effective public identity
+// after an `agy acp` probe finishes. When the child process created or modified
+// `<appDataDir>/antigravity-oauth-token` (for example a wrapper such as
+// agy-locked enforcing a distinct account), appDataDir wins. When the seeded
+// file stayed untouched and macOS Keychain is active, the live host Keychain
+// identity (via Orca when available) is returned rather than any stale host
+// `antigravity-oauth-token` file that `agy` ignored.
+func ResolveAntigravityProbePublicIdentity(
+	appDataDir string,
+	appDataTokenModified bool,
+	environment map[string]string,
+) (AntigravityPublicIdentity, bool) {
+	id, state := ResolveAntigravityProbePublicIdentityState(
+		context.Background(),
+		appDataDir,
+		AntigravityProbeIdentitySignal{TokenModified: appDataTokenModified},
+		environment,
+	)
+	return id, state == AntigravityIdentityKnown
+}
+
+// ResolveAntigravityProbePublicIdentityState resolves the effective public
+// identity after an `agy acp` probe with full three-state reporting (`Known`,
+// `Absent`, or `Inconclusive`) and structured credential-source signals.
+func ResolveAntigravityProbePublicIdentityState(
+	ctx context.Context,
+	appDataDir string,
+	signal AntigravityProbeIdentitySignal,
+	environment map[string]string,
+) (AntigravityPublicIdentity, AntigravityIdentityLookupState) {
+	if signal.TokenModified || signal.KeyringUnavailableCreated {
+		if id, ok := ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, environment); ok {
+			return id, AntigravityIdentityKnown
+		}
+		return AntigravityPublicIdentity{}, AntigravityIdentityAbsent
+	}
+	if signal.CustomWrapper && strings.TrimSpace(appDataDir) != "" {
+		if _, ok := ReadAntigravityPublicIdentityInAppDataDir(appDataDir); ok {
+			if id, effOK := ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, environment); effOK {
+				return id, AntigravityIdentityKnown
+			}
+		}
+	}
+	hostID, hostState, keychainActive := ReadAntigravityHostActivePublicIdentityStateContext(ctx, environment)
+	if hostState == AntigravityIdentityInconclusive {
+		return AntigravityPublicIdentity{}, AntigravityIdentityInconclusive
+	}
+	if keychainActive {
+		return hostID, hostState
+	}
+	if id, ok := ResolveAntigravityEffectivePublicIdentityInAppDataDir(appDataDir, environment); ok {
+		return id, AntigravityIdentityKnown
+	}
+	return AntigravityPublicIdentity{}, AntigravityIdentityAbsent
+}
+
+// ReadAntigravityHostActivePublicIdentity resolves the host's currently active
+// Antigravity public identity without ever prompting OS Keychain or returning
+// OAuth secrets. When macOS Keychain is active, it prefers Orca's active
+// account metadata and never falls back to a stale local
+// `antigravity-oauth-token` file.
+func ReadAntigravityHostActivePublicIdentity(environment map[string]string) (AntigravityPublicIdentity, bool) {
+	identity, state, _ := ReadAntigravityHostActivePublicIdentityState(environment)
+	return identity, state == AntigravityIdentityKnown
+}
+
+// ReadAntigravityHostActivePublicIdentityWithMode returns the active host
+// Antigravity identity along with keychainActive=true when macOS Keychain is
+// the authoritative credential store for environment.
+func ReadAntigravityHostActivePublicIdentityWithMode(environment map[string]string) (identity AntigravityPublicIdentity, ok bool, keychainActive bool) {
+	id, state, kc := ReadAntigravityHostActivePublicIdentityState(environment)
+	return id, state == AntigravityIdentityKnown, kc
+}
+
+// ReadAntigravityHostActivePublicIdentityState returns the active host
+// Antigravity identity with explicit three-state classification (`Known`,
+// `Absent`, or `Inconclusive`) plus whether macOS Keychain is authoritative.
+func ReadAntigravityHostActivePublicIdentityState(environment map[string]string) (identity AntigravityPublicIdentity, state AntigravityIdentityLookupState, keychainActive bool) {
+	return ReadAntigravityHostActivePublicIdentityStateContext(context.Background(), environment)
+}
+
+// ReadAntigravityHostActivePublicIdentityStateContext is
+// ReadAntigravityHostActivePublicIdentityState with caller context propagation.
+func ReadAntigravityHostActivePublicIdentityStateContext(
+	ctx context.Context,
+	environment map[string]string,
+) (identity AntigravityPublicIdentity, state AntigravityIdentityLookupState, keychainActive bool) {
+	sourceDir := AntigravityUserAppDataDir(environment)
+	if sourceDir == "" {
+		return AntigravityPublicIdentity{}, AntigravityIdentityAbsent, false
+	}
+	eligible, _ := AntigravityKeychainEligibility(currentAntigravityGOOS(), environment, sourceDir)
+	if eligible {
+		// On macOS dev hosts, unit tests frequently pass a synthetic temp HOME
+		// without mocking Keychain. Only query the platform Keychain for active
+		// identity when running against the real host home, when ORCA_CLI_COMMAND
+		// is explicitly set, or when test Keychain hooks are installed.
+		useKeychainProbe := isAntigravityKeychainMetaHooked() ||
+			isAntigravityHostUserHome(environment) ||
+			strings.TrimSpace(EnvLookup(environment, "ORCA_CLI_COMMAND")) != ""
+		if useKeychainProbe {
+			_, status, orcaID, orcaStatus := probeAntigravityKeychainAndOrcaContext(ctx, environment)
+			switch status {
+			case AntigravityKeychainFound:
+				switch orcaStatus {
+				case antigravityOrcaIdentityFound:
+					return orcaID, AntigravityIdentityKnown, true
+				case antigravityOrcaIdentityInconclusive:
+					return AntigravityPublicIdentity{}, AntigravityIdentityInconclusive, true
+				default:
+					return AntigravityPublicIdentity{}, AntigravityIdentityAbsent, true
+				}
+			case AntigravityKeychainUnavailable:
+				return AntigravityPublicIdentity{}, AntigravityIdentityInconclusive, false
+			}
+		}
+	}
+	if localID, localOK := ReadAntigravityLocalPublicIdentity(environment); localOK {
+		return localID, AntigravityIdentityKnown, false
+	}
+	return AntigravityPublicIdentity{}, AntigravityIdentityAbsent, false
+}
+
+func antigravityHostIdentityCandidates(environment map[string]string) []AntigravityPublicIdentity {
+	var out []AntigravityPublicIdentity
+	if active, ok, keychainActive := ReadAntigravityHostActivePublicIdentityWithMode(environment); ok {
+		out = append(out, active)
+		if !keychainActive {
+			return out
+		}
+	}
+	if local, ok := ReadAntigravityLocalPublicIdentity(environment); ok {
+		out = append(out, local)
+	}
+	return out
 }
 
 // ReadAntigravityEffectivePublicIdentity prefers the active token actually

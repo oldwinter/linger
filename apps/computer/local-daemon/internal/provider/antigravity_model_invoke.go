@@ -231,15 +231,17 @@ func (m ModelInvoker) antigravitySessionInvoke(
 	instructions, schema := antigravityStructuredRequest(request)
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))
 	defer cancel()
+	auth, credential := localworkspace.AntigravitySessionFingerprints(environment)
 	answer, err := sessions.Run(invokeCtx, native.AntigravityModelRuntime{
-		Executable:      installed.ExecutablePath,
-		Version:         installed.Version,
-		Model:           requestedModel,
-		OfferedModels:   offeredModels,
-		Environment:     environment,
-		Dir:             work,
-		Root:            sessions.Root,
-		AuthFingerprint: localworkspace.AntigravityAuthFingerprint(environment),
+		Executable:            installed.ExecutablePath,
+		Version:               installed.Version,
+		Model:                 requestedModel,
+		OfferedModels:         offeredModels,
+		Environment:           environment,
+		Dir:                   work,
+		Root:                  sessions.Root,
+		AuthFingerprint:       auth,
+		CredentialFingerprint: credential,
 	}, native.AntigravityModelCall{
 		Session:                   request.SessionKey,
 		ExpectedSessionInstanceID: request.ExpectedSessionInstanceID,
@@ -365,4 +367,19 @@ func classifyAntigravityModelInvokeFailure(err error, answer native.Outcome) Mod
 		}
 	}
 	return classifyNativeModelInvokeFailure("Antigravity", err, answer, true)
+}
+
+// CloseAntigravitySessionsForCredential leaves replacement sessions running.
+func (m ModelInvoker) CloseAntigravitySessionsForCredential(previous string) {
+	if m.AntigravitySessions != nil {
+		m.AntigravitySessions.CloseCredential(previous)
+	}
+}
+
+// CloseAntigravitySessions stops resident Antigravity background model session
+// processes without disturbing Codex sessions.
+func (m ModelInvoker) CloseAntigravitySessions() {
+	if m.AntigravitySessions != nil {
+		m.AntigravitySessions.Close()
+	}
 }

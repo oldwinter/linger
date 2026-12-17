@@ -41,6 +41,7 @@ func providerPrepareTimeoutFor(runtimeType string) time.Duration {
 // finishes; its parked process is then owned by the native resident table and
 // lives like any parked process.
 type providerPrepare struct {
+	credential   string // guarded by providerPrepareMu
 	id           string
 	agentID      string
 	runtimeType  string
@@ -141,7 +142,7 @@ func (d *Daemon) handleProviderPrepare(ctx context.Context, stream transport.Str
 func (d *Daemon) runProviderPrepare(ctx context.Context, stream transport.Stream, command protocol.Command, request providerPrepareRequest, entry *providerPrepare) {
 	// A compaction holds the Context's parked process; the prepare runs after it.
 	d.interruptSessionCompact(ctx, entry.contextKey, "provider_prepare")
-	outcome, reason := d.executeProviderPrepare(ctx, command, request)
+	outcome, reason := d.executeProviderPrepare(ctx, command, request, entry)
 	// A parked process is detached from this context, so releasing it here
 	// only frees the deadline timer.
 	entry.cancel()
@@ -174,7 +175,7 @@ func (d *Daemon) runProviderPrepare(ctx context.Context, stream transport.Stream
 // as run.start, without input, and parks a resumed thread (Codex) or a
 // pre-started CLI (Claude, Pi, Antigravity). It never submits a turn and never
 // fails a real start.
-func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Command, request providerPrepareRequest) (outcome, reason string) {
+func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Command, request providerPrepareRequest, entry *providerPrepare) (outcome, reason string) {
 	if command.RuntimeType != "codex" && command.RuntimeType != "claude" && command.RuntimeType != "pi" && command.RuntimeType != "antigravity" {
 		return "not_eligible", "Provider prepare is supported only for Codex, Claude, Pi, and Antigravity"
 	}
@@ -200,6 +201,13 @@ func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Co
 		return "not_eligible", redact.Text(err.Error())
 	}
 	spec = bindOperationSpec(command, spec)
+	if command.RuntimeType == "antigravity" {
+		spec.OnAntigravityCredentialPinned = func(fp string) {
+			d.providerPrepareMu.Lock()
+			entry.credential = fp
+			d.providerPrepareMu.Unlock()
+		}
+	}
 	// A Claude or Pi pre-start may create its session. Codex and Antigravity
 	// also prepare blank rooms that have no retained session yet.
 	resumable := command.RuntimeType == "codex" || command.RuntimeType == "antigravity" || spec.ResumeSessionID != "" || spec.CreateProviderSessionID != ""
