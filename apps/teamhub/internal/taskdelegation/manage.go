@@ -571,8 +571,7 @@ func (s *Service) change(
 		if err != nil {
 			return ChangeResult{}, err
 		}
-		if preflight.Target.Kind != "room" || preflight.RoomID == "" || preflight.ParticipantTaskID != "" ||
-			preflight.ExternalAttribution.ExternalNonOwner {
+		if isForbiddenRoomMetaAuthorization(preflight) {
 			return ChangeResult{}, ErrForbidden
 		}
 		lockedCallerActorID = preflight.AgentActorID
@@ -665,11 +664,17 @@ func (s *Service) authorizeRoomMeta(
 	if err != nil {
 		return agentauth.Authorization{}, err
 	}
-	if authorization.Target.Kind != "room" || authorization.RoomID == "" || authorization.ParticipantTaskID != "" ||
-		authorization.ExternalAttribution.ExternalNonOwner {
+	if isForbiddenRoomMetaAuthorization(authorization) {
 		return agentauth.Authorization{}, ErrForbidden
 	}
 	return authorization, nil
+}
+
+func isForbiddenRoomMetaAuthorization(auth agentauth.Authorization) bool {
+	return auth.Target.Kind != "room" ||
+		auth.RoomID == "" ||
+		auth.ParticipantTaskID != "" ||
+		auth.ExternalAttribution.ExternalNonOwner
 }
 
 func coordinatedTask(

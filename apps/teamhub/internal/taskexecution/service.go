@@ -345,9 +345,10 @@ func authorizeTaskReadForHuman(
 	if err != nil {
 		return store.WorkItem{}, err
 	}
-	allowed, err := queries.CanAccountAccessWorkItemForRouting(ctx, store.CanAccountAccessWorkItemForRoutingParams{
+	routingCheck := store.CanAccountAccessWorkItemForRoutingParams{
 		TenantID: item.TenantID, WorkItemID: taskID, AccountID: accountID,
-	})
+	}
+	allowed, err := queries.CanAccountAccessWorkItemForRouting(ctx, routingCheck)
 	if err != nil {
 		return store.WorkItem{}, err
 	}
