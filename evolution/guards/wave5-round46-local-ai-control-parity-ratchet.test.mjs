@@ -25,6 +25,7 @@ function copyDirTree(src, dst) {
 
 const SINGLE_FILES_G63 = [
   "contracts/runner-gateway/envelope.schema.json",
+  "contracts/generated/typescript/src/generated/runner-gateway/types.ts",
   "contracts/openapi/components/local-ai-lab.yaml",
   "apps/node-services/src/agent/runner-gateway/local-computer-management.ts",
   "apps/node-services/src/agent/executor/http/local-computer-http.ts",
@@ -71,15 +72,15 @@ function withMutatedRepoG63(mutations, fn) {
   }
 }
 
-describe("Guard 63: Cross-stack LocalAiControlAction dispatch parity (#1755)", () => {
+describe("Guard 63: Cross-stack LocalAiControlAction dispatch parity (#1755 / PR #1758)", () => {
   const baseline = loadBaselineG63();
 
-  test("passes cleanly against live repository with exact #1755 monotonic baseline", () => {
+  test("passes cleanly at zero debt against live repository after PR #1758", () => {
     const res = runGuard63(REPO_ROOT, baseline);
     assert.equal(res.ok, true, res.violations.join("\n"));
     assert.equal(res.measured.daemonActionCount, 45);
     assert.ok(res.measured.teamhubActionCount >= 35);
-    assert.equal(res.measured.gapCount, 44);
+    assert.equal(res.measured.gapCount, 0);
     assert.deepEqual(res.violations, []);
     assert.deepEqual(res.ratchetDownCandidates, []);
   });
@@ -125,23 +126,25 @@ describe("Guard 63: Cross-stack LocalAiControlAction dispatch parity (#1755)", (
     );
   });
 
-  test("catches dropping an existing registered action from envelope, gateway type, HTTP allowlist, or OpenAPI", () => {
+  test("catches dropping a registered action from envelope, wire types, HTTP registry, or OpenAPI", () => {
     withMutatedRepoG63(
       {
         "contracts/runner-gateway/envelope.schema.json": (src) =>
-          src.replace('        "local_vault_list",\n', ""),
+          src.replace('        "autoreview_evaluate",\n', ""),
       },
       (dir) => {
         const res = runGuard63(dir, baseline);
         assert.equal(res.ok, false);
-        assert.ok(res.violations.some((v) => v.includes("local_vault_list")));
+        assert.ok(
+          res.violations.some((v) => v.includes("autoreview_evaluate")),
+        );
       },
     );
     withMutatedRepoG63(
       {
         "apps/node-services/src/agent/executor/http/local-computer-http.ts": (
           src,
-        ) => src.replace('  "mesh_status",\n', ""),
+        ) => src.replace("  mesh_status: true,\n", ""),
       },
       (dir) => {
         const res = runGuard63(dir, baseline);
@@ -151,13 +154,13 @@ describe("Guard 63: Cross-stack LocalAiControlAction dispatch parity (#1755)", (
     );
     withMutatedRepoG63(
       {
-        "apps/node-services/src/agent/runner-gateway/local-computer-management.ts":
-          (src) => src.replace('  | "airlock_status"\n', ""),
+        "contracts/generated/typescript/src/generated/runner-gateway/types.ts":
+          (src) => src.replace('  | "update_org_policy"\n', ""),
       },
       (dir) => {
         const res = runGuard63(dir, baseline);
         assert.equal(res.ok, false);
-        assert.ok(res.violations.some((v) => v.includes("airlock_status")));
+        assert.ok(res.violations.some((v) => v.includes("update_org_policy")));
       },
     );
     withMutatedRepoG63(
@@ -173,7 +176,23 @@ describe("Guard 63: Cross-stack LocalAiControlAction dispatch parity (#1755)", (
     );
   });
 
-  test("catches weakening isLocalAiControlAction gate in local-computer-http.ts", () => {
+  test("catches dropping satisfies exhaustiveness or weakening isLocalAiControlAction gate", () => {
+    withMutatedRepoG63(
+      {
+        "apps/node-services/src/agent/executor/http/local-computer-http.ts": (
+          src,
+        ) =>
+          src.replace(
+            "} as const satisfies Record<LocalAiControlActionName, true>;",
+            "} as const;",
+          ),
+      },
+      (dir) => {
+        const res = runGuard63(dir, baseline);
+        assert.equal(res.ok, false);
+        assert.ok(res.violations.some((v) => v.includes("satisfies")));
+      },
+    );
     withMutatedRepoG63(
       {
         "apps/node-services/src/agent/executor/http/local-computer-http.ts": (
@@ -190,42 +209,6 @@ describe("Guard 63: Cross-stack LocalAiControlAction dispatch parity (#1755)", (
         assert.ok(
           res.violations.some((v) => v.includes("isLocalAiControlAction")),
         );
-      },
-    );
-  });
-
-  test("emits ratchetDownCandidates when an #1755 action is registered across contracts and node-services", () => {
-    withMutatedRepoG63(
-      {
-        "contracts/runner-gateway/envelope.schema.json": (src) =>
-          src.replace(
-            '"local_vault_update_access"',
-            '"local_vault_update_access",\n        "autoreview_status"',
-          ),
-        "apps/node-services/src/agent/runner-gateway/local-computer-management.ts":
-          (src) =>
-            src.replace(
-              '| "local_vault_update_access";',
-              '| "local_vault_update_access"\n  | "autoreview_status";',
-            ),
-        "apps/node-services/src/agent/executor/http/local-computer-http.ts": (
-          src,
-        ) =>
-          src.replace(
-            '"local_vault_update_access",',
-            '"local_vault_update_access",\n  "autoreview_status",',
-          ),
-        "contracts/openapi/components/local-ai-lab.yaml": (src) =>
-          src.replace(
-            "- local_vault_update_access",
-            "- local_vault_update_access\n            - autoreview_status",
-          ),
-      },
-      (dir) => {
-        const res = runGuard63(dir, baseline);
-        assert.equal(res.ok, true, res.violations.join("\n"));
-        assert.equal(res.measured.gapCount, 40);
-        assert.ok(res.ratchetDownCandidates.length >= 1);
       },
     );
   });
