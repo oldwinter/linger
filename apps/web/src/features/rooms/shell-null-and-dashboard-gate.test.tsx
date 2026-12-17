@@ -37,7 +37,6 @@ describe("Shell [null] payload safety and work-dashboard Core Module gate (#1767
             id: "acc-1",
           },
           actors: [null as never],
-          tenants: [],
         }}
         isPending={false}
         onLogout={vi.fn()}

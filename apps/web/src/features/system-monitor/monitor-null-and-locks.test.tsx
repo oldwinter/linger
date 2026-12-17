@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AirgapProvider } from "@/features/airgap/airgap-context";
 import AirgapSyncController from "@/features/airgap/airgap-sync";
+import { browserRecords } from "@/features/teamhub/network-observation";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -114,6 +115,7 @@ function makeSnapshot(
         used_bytes: 14 * GiB,
       },
       os_label: "macOS",
+      platform: "darwin",
       power: {
         ane_w: null,
         cpu_w: null,
@@ -122,23 +124,27 @@ function makeSnapshot(
         package_w: 15,
       },
       thermal: {
+        cpu_speed_limit_pct: 100,
         fan_max_rpm: null,
         fan_pct: null,
         fan_rpm: null,
         gpu_temp_c: 48,
         soc_temp_c: 46,
+        state: "nominal",
         throttling: false,
       },
     },
     history: [null as never],
     inference,
-    timestamp_ms: Date.now(),
+    observed_at: "2026-12-17T00:00:00Z",
+    sample_interval_ms: 1000,
   };
 }
 
 describe("System Monitor & Network Activity [null] resilience and double-click locks (#1767 / #1768)", () => {
   afterEach(() => {
     cleanup();
+    browserRecords(true);
   });
 
   it("renders MagpieCockpit, IncidentTimelineStrip, InferenceLedgerPanel, and SiliconInspectorPanel safely with [null] arrays", () => {
@@ -176,6 +182,7 @@ describe("System Monitor & Network Activity [null] resilience and double-click l
   });
 
   it("filters [null] events in network-activity helpers and locks Allow Once, Clear Records, and Air-Gap toggle to 1x", async () => {
+    browserRecords(true);
     const now = Date.now();
     const validEvent = {
       at: now - 500,
@@ -267,6 +274,9 @@ describe("System Monitor & Network Activity [null] resilience and double-click l
     // Valid event is preserved (not dropped to 0) and pending approval renders alongside [null].
     const allowBtn = await screen.findByRole("button", { name: "Allow once" });
     expect(screen.getByText(/Request details · 1/i)).toBeInTheDocument();
+    expect(
+      screen.getAllByText("search.example.com").length,
+    ).toBeGreaterThanOrEqual(1);
 
     fireEvent.click(allowBtn);
     fireEvent.click(allowBtn);
