@@ -2,10 +2,10 @@
 // Pure Node.js zero-debt anti-regression ratchet for Guard 61 (Round 45 security & reliability lock, PRs #1736, #1737, #1738, #1742):
 // - Companion HMAC-SHA256 & localDisplay Mesh/Proxy Isolation (#1727 — PR #1738):
 //   * handlers_mobile_phones.go companionIdentity enforces loopback, no X-Linger-Mesh-Forwarded, +-60s timestamp window, HMAC-SHA256 + hmac.Equal, and callingPhone PHONE_ONLY 403
-//   * feature_network_activity.go localDisplay rejects Forwarded, X-Linger-Mesh-Forwarded, X-Linger-Remote-Forwarded, x-linger-companion-*, non-loopback XFF/Real-IP/Forwarded-Host, and cross-site
-//   * companion/gateway.ts blocks /v0/local/*, limits HMAC signing to dedicated /v0/me/phone/ on loopback; companion/network.ts binds loopback Host strictly to loopback peerAddress
+//   * feature_network_activity.go localDisplay enforces live loops rejecting non-loopback XFF/Real-IP/Forwarded-Host, Forwarded/Mesh/Remote markers, x-linger-companion-*, non-loopback Origin, and cross-site
+//   * companion/gateway.ts blocks /v0/local/*, limits HMAC signing strictly to dedicated /v0/me/phone/ on loopback; companion/network.ts binds loopback Host strictly to loopback peerAddress
 // - Proactive Owner Defense-in-Depth, NUL-Byte Validation & web/open 429 Breaker (#1728, #1729 — PR #1737):
-//   * proactive/service.go AllowsOwnerAction enforces Principal != nil, UserArtifactOwnerActorID != "", and !ExternalNonOwner; enforced in mandate.go, subscription.go, and handlers_proactive_rules.go
+//   * proactive/service.go AllowsOwnerAction enforces Principal != nil && UserArtifactOwnerActorID != "" && !ExternalNonOwner (zero || bypass); enforced as standalone disjunct across mandate.go, subscription.go, and handlers_proactive_rules.go
 //   * middleware_text.go jsonContainsNUL/rejectJSONNUL/invalidWorkItemCursor/validateWorkItemCursor wired across all 13 public & agent routes
 //   * websearch.go routes CommandOpen through WebSearchTargetPrefix + "open:" so single 429s never trip a 15m blackout
 // - Offline Wiki Graph CSP (#1734 — PR #1738), Air-Gap Deep-Link Non-Mutation (#1742), and Voice/Jury Null Guards (#1733 — PR #1736)
@@ -104,6 +104,18 @@ const FILES = {
   juryApi: path.posix.join("apps/web/src/features/local-jury", "jury-api.ts"),
 };
 
+function stripGoInitG61(cond) {
+  const parts = splitTopLevelOp(cond, ";");
+  return parts[parts.length - 1] ?? cond;
+}
+
+function standaloneDisjunct(cond, re) {
+  return hasTopLevelDisjunct(
+    stripGoInitG61(cond),
+    (d) => !/&&/.test(d) && re.test(d),
+  );
+}
+
 function liveGoFn(src, name) {
   const fn = readGoFnBlock(stripGoSourceComments(src), name);
   return fn ? stripDeadFalseBranches(fn) : "";
@@ -141,6 +153,30 @@ function liveTsMethod(src, name) {
   return fn ? stripDeadFalseBranches(fn) : "";
 }
 
+function hasGoForRangeSliceLoop(fnBody, requiredLiterals, bodyPredicate) {
+  const re = /\bfor\s+[^;\n{]*:=\s*range\s+\[\]string\s*\{([^}]+)\}\s*\{/g;
+  for (const match of fnBody.matchAll(re)) {
+    const sliceText = match[1];
+    if (!requiredLiterals.every((lit) => sliceText.includes(`"${lit}"`))) {
+      continue;
+    }
+    const loopOpenIdx = match.index + match[0].length - 1;
+    const loopBlock = readBalancedBraces(fnBody, loopOpenIdx);
+    if (loopBlock && bodyPredicate(loopBlock)) return true;
+  }
+  return false;
+}
+
+function hasRouteCallMiddleware(fnBody, routePath, mwRe) {
+  for (const match of fnBody.matchAll(/\broute\s*\(/g)) {
+    const call = readBalancedParens(fnBody, fnBody.indexOf("(", match.index));
+    if (call && call.includes(`"${routePath}"`) && mwRe.test(call)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function verifyCompanionHmacAndLocalDisplayLocks(loaded, violations) {
   // 1a. handlers_mobile_phones.go
   const compFn = liveGoFn(loaded.mobilePhones, "companionIdentity");
@@ -149,51 +185,46 @@ function verifyCompanionHmacAndLocalDisplayLocks(loaded, violations) {
     hasLiveGoIf(
       compFn,
       (c) =>
-        hasTopLevelDisjunct(
+        standaloneDisjunct(c, /!\s*isLoopbackRemoteAddr\s*\(/) &&
+        standaloneDisjunct(
           c,
-          (d) => !/&&/.test(d) && /!\s*isLoopbackRemoteAddr\s*\(/.test(d),
-        ) &&
-        hasTopLevelDisjunct(
-          c,
-          (d) =>
-            !/&&/.test(d) &&
-            /\blen\s*\(\s*r\.Header\.Values\s*\(\s*"X-Linger-Mesh-Forwarded"\s*\)\s*\)\s*!=\s*0\b/.test(
-              d,
-            ),
+          /\blen\s*\(\s*r\.Header\.Values\s*\(\s*"X-Linger-Mesh-Forwarded"\s*\)\s*\)\s*!=\s*0\b/,
         ),
       (b) => /\breturn\b[^;\n]*\bfalse\b/.test(b),
     ) &&
     hasLiveGoIf(
       compFn,
       (c) =>
-        hasTopLevelDisjunct(
+        standaloneDisjunct(
           c,
-          (d) =>
-            !/&&/.test(d) &&
-            /\bseconds\s*<\s*now\.Unix\s*\(\s*\)\s*-\s*60\b/.test(d),
+          /\bseconds\s*<\s*now\.Unix\s*\(\s*\)\s*-\s*60\b/,
         ) &&
-        hasTopLevelDisjunct(
+        standaloneDisjunct(
           c,
-          (d) =>
-            !/&&/.test(d) &&
-            /\bseconds\s*>\s*now\.Unix\s*\(\s*\)\s*\+\s*60\b/.test(d),
+          /\bseconds\s*>\s*now\.Unix\s*\(\s*\)\s*\+\s*60\b/,
         ),
       (b) => /\breturn\b[^;\n]*\bfalse\b/.test(b),
     ) &&
     /\bhmac\.New\s*\(\s*sha256\.New\s*,\s*key\s*\)/.test(compFn) &&
-    /"linger-companion-v1"/.test(compFn) &&
+    /\bmac\.Write\s*\([\s\S]*?"linger-companion-v1"[\s\S]*?\bcookie\.Value\b/.test(
+      compFn,
+    ) &&
     hasLiveGoIf(
       compFn,
       (c) =>
-        /!\s*hmac\.Equal\s*\(\s*signature\s*,\s*mac\.Sum\s*\(\s*nil\s*\)\s*\)/.test(
+        standaloneDisjunct(
           c,
+          /!\s*hmac\.Equal\s*\(\s*signature\s*,\s*mac\.Sum\s*\(\s*nil\s*\)\s*\)/,
         ),
       (b) => /\breturn\b[^;\n]*\bfalse\b/.test(b),
     ) &&
     hasLiveGoIf(
       callingFn,
       (c) =>
-        /\berrors\.Is\s*\(\s*err\s*,\s*pairedphone\.ErrNotFound\s*\)/.test(c),
+        standaloneDisjunct(
+          c,
+          /\berrors\.Is\s*\(\s*err\s*,\s*pairedphone\.ErrNotFound\s*\)/,
+        ),
       (b) =>
         /\bStatusForbidden\b/.test(b) &&
         /"PHONE_ONLY"/.test(b) &&
@@ -211,36 +242,56 @@ function verifyCompanionHmacAndLocalDisplayLocks(loaded, violations) {
     hasLiveGoIf(
       localFn,
       (c) =>
-        hasTopLevelDisjunct(
-          c,
-          (d) => !/&&/.test(d) && /!\s*isLoopbackRemoteAddr\s*\(/.test(d),
-        ) &&
-        hasTopLevelDisjunct(
-          c,
-          (d) => !/&&/.test(d) && /!\s*host\s*\(\s*r\.Host\s*\)/.test(d),
-        ),
+        standaloneDisjunct(c, /!\s*isLoopbackRemoteAddr\s*\(/) &&
+        standaloneDisjunct(c, /!\s*host\s*\(\s*r\.Host\s*\)/),
       (b) => /\breturn\s+false\b/.test(b),
     ) &&
-    /"X-Forwarded-For"/.test(localFn) &&
-    /"X-Real-IP"/.test(localFn) &&
-    /"X-Forwarded-Host"/.test(localFn) &&
-    /"Forwarded"/.test(localFn) &&
-    /"X-Linger-Mesh-Forwarded"/.test(localFn) &&
-    /"X-Linger-Remote-Forwarded"/.test(localFn) &&
+    hasGoForRangeSliceLoop(
+      localFn,
+      ["X-Forwarded-For", "X-Real-IP", "X-Forwarded-Host"],
+      (loopBody) =>
+        hasLiveGoIf(
+          loopBody,
+          (c) => standaloneDisjunct(c, /!\s*host\s*\(\s*h\s*\)/),
+          (b) => /\breturn\s+false\b/.test(b),
+        ),
+    ) &&
+    hasGoForRangeSliceLoop(
+      localFn,
+      ["Forwarded", "X-Linger-Mesh-Forwarded", "X-Linger-Remote-Forwarded"],
+      (loopBody) =>
+        hasLiveGoIf(
+          loopBody,
+          (c) =>
+            standaloneDisjunct(
+              c,
+              /\blen\s*\(\s*r\.Header\.Values\s*\(\s*name\s*\)\s*\)\s*!=\s*0\b/,
+            ),
+          (b) => /\breturn\s+false\b/.test(b),
+        ),
+    ) &&
     hasLiveGoIf(
       localFn,
       (c) =>
-        /\bstrings\.HasPrefix\s*\(\s*strings\.ToLower\s*\(\s*name\s*\)\s*,\s*"x-linger-companion-"\s*\)/.test(
+        standaloneDisjunct(
           c,
+          /\bstrings\.HasPrefix\s*\(\s*strings\.ToLower\s*\(\s*name\s*\)\s*,\s*"x-linger-companion-"\s*\)/,
         ),
       (b) => /\breturn\s+false\b/.test(b),
     ) &&
-    /\breturn\s+r\.Header\.Get\s*\(\s*"Sec-Fetch-Site"\s*\)\s*!=\s*"cross-site"/.test(
+    hasLiveGoIf(
+      localFn,
+      (c) =>
+        standaloneDisjunct(c, /\berr\s*!=\s*nil\b/) &&
+        standaloneDisjunct(c, /!\s*host\s*\(\s*u\.Hostname\s*\(\s*\)\s*\)/),
+      (b) => /\breturn\s+false\b/.test(b),
+    ) &&
+    /\breturn\s+r\.Header\.Get\s*\(\s*"Sec-Fetch-Site"\s*\)\s*!=\s*"cross-site"\s*(?:;|\n|\})/.test(
       localFn,
     );
   if (!localDisplayLocked) {
     violations.push(
-      `[${GUARD_ID}] app/feature_network_activity.go localDisplay must reject non-loopback peers/hops, Forwarded/Mesh/Remote markers, x-linger-companion-* headers, and cross-site fetches (#1727).`,
+      `[${GUARD_ID}] app/feature_network_activity.go localDisplay must reject non-loopback peers/hops/Origin, Forwarded/Mesh/Remote markers, x-linger-companion-* headers, and cross-site fetches (#1727).`,
     );
   }
 
@@ -253,6 +304,37 @@ function verifyCompanionHmacAndLocalDisplayLocks(loaded, violations) {
   const gatewaySrc = stripDeadFalseBranches(
     stripCStyleComments(loaded.companionGateway),
   );
+  const signingKeyMatch =
+    /\bconst\s+signingKey\s*=\s*([\s\S]*?)\?\s*([\s\S]*?):\s*([^;\n]+);/.exec(
+      gatewaySrc,
+    );
+  const signingCond = signingKeyMatch?.[1]?.trim() ?? "";
+  const signingElse = signingKeyMatch?.[3]?.trim() ?? "";
+  const signingCondNoOr =
+    signingCond.length > 0 &&
+    splitTopLevelOp(unwrapOuterParens(signingCond), "||").length === 1;
+  const signingConj = splitTopLevelOp(unwrapOuterParens(signingCond), "&&");
+  const signingKeyStrict =
+    signingCondNoOr &&
+    signingElse === "undefined" &&
+    signingConj.some(
+      (p) =>
+        !/\|\|/.test(p) &&
+        /\bpathname\.startsWith\s*\(\s*"\/v0\/me\/phone\/"\s*\)/.test(p),
+    ) &&
+    signingConj.some(
+      (p) =>
+        !/\|\|/.test(p) &&
+        /\bsession\.session_mode\s*===\s*"dedicated"/.test(p),
+    ) &&
+    signingConj.some(
+      (p) =>
+        !/\|\|/.test(p) &&
+        /\bisLoopbackHost\s*\(\s*new\s+URL\s*\(\s*teamhubBase\s*\)\.hostname\s*\)/.test(
+          p,
+        ),
+    );
+
   const allowedHostFn = liveTsFn(
     loaded.companionNetwork,
     "isAllowedHostHeader",
@@ -270,19 +352,23 @@ function verifyCompanionHmacAndLocalDisplayLocks(loaded, violations) {
         ),
       (b) => /\breturn\s+false\b/.test(b),
     ) &&
-    /pathname\.startsWith\s*\(\s*"\/v0\/me\/phone\/"\s*\)\s*&&\s*session\.session_mode\s*===\s*"dedicated"\s*&&\s*isLoopbackHost\s*\(/.test(
-      gatewaySrc,
-    ) &&
+    signingKeyStrict &&
     hasLiveTsIf(
       proxyReqFn,
       (c) => /^\s*signingKey\s*$/.test(c),
       (b) =>
-        /\bcreateHmac\s*\(\s*"sha256"\s*,\s*signingKey\s*,?\s*\)/.test(b) &&
-        /"linger-companion-v1"/.test(b),
+        /\bcreateHmac\s*\(\s*"sha256"\s*,\s*signingKey\s*,?\s*\)\s*\.update\s*\([\s\S]*?"linger-companion-v1"/.test(
+          b,
+        ),
     ) &&
     hasLiveTsIf(
       allowedHostFn,
-      (c) => /\bisLoopbackHost\s*\(\s*bareHost\s*\)/.test(c),
+      (c) =>
+        hasTopLevelDisjunct(
+          c,
+          (d) =>
+            !/&&/.test(d) && /\bisLoopbackHost\s*\(\s*bareHost\s*\)/.test(d),
+        ),
       (b) => /\breturn\s+isLoopbackHost\s*\(\s*options\.peerAddress\b/.test(b),
     );
   if (!desktopCompanionLocked) {
@@ -295,15 +381,24 @@ function verifyCompanionHmacAndLocalDisplayLocks(loaded, violations) {
 function verifyProactiveNulAndWebOpenLocks(loaded, violations) {
   // 2a. Proactive AllowsOwnerAction defense-in-depth (#1728)
   const allowsFn = liveGoFn(loaded.proactiveService, "AllowsOwnerAction");
-  const allowsCond = /\breturn\s+([^;\n}]+)/.exec(allowsFn)?.[1] ?? "";
+  const allowsCond = /\breturn\s+([^;\n}]+)/.exec(allowsFn)?.[1]?.trim() ?? "";
+  const allowsNoOr =
+    allowsCond.length > 0 &&
+    splitTopLevelOp(unwrapOuterParens(allowsCond), "||").length === 1;
   const allowsConj = splitTopLevelOp(unwrapOuterParens(allowsCond), "&&");
   const allowsDefOk =
-    allowsConj.some((p) => /\bauth\.Principal\s*!=\s*nil\b/.test(p)) &&
-    allowsConj.some((p) =>
-      /\bauth\.UserArtifactOwnerActorID\s*!=\s*""/.test(p),
+    allowsNoOr &&
+    allowsConj.some(
+      (p) => !/\|\|/.test(p) && /\bauth\.Principal\s*!=\s*nil\b/.test(p),
     ) &&
-    allowsConj.some((p) =>
-      /!\s*auth\.ExternalAttribution\.ExternalNonOwner\b/.test(p),
+    allowsConj.some(
+      (p) =>
+        !/\|\|/.test(p) && /\bauth\.UserArtifactOwnerActorID\s*!=\s*""/.test(p),
+    ) &&
+    allowsConj.some(
+      (p) =>
+        !/\|\|/.test(p) &&
+        /!\s*auth\.ExternalAttribution\.ExternalNonOwner\b/.test(p),
     );
 
   const actFn = liveGoFn(loaded.proactiveMandate, "Act");
@@ -317,22 +412,34 @@ function verifyProactiveNulAndWebOpenLocks(loaded, violations) {
     allowsDefOk &&
     hasLiveGoIf(
       actFn,
-      (c) => /!\s*AllowsOwnerAction\s*\(\s*auth\s*\)/.test(c),
+      (c) => standaloneDisjunct(c, /!\s*AllowsOwnerAction\s*\(\s*auth\s*\)/),
       (b) => /\breturn\b[^;\n]*\bagentauth\.ErrForbidden\b/.test(b),
     ) &&
     hasLiveGoIf(
       listSubFn,
-      (c) => /!\s*AllowsOwnerAction\s*\(\s*auth\s*\)/.test(c),
+      (c) => standaloneDisjunct(c, /!\s*AllowsOwnerAction\s*\(\s*auth\s*\)/),
       (b) => /\breturn\b[^;\n]*\bagentauth\.ErrForbidden\b/.test(b),
     ) &&
     hasLiveGoIf(
       dropSubFn,
-      (c) => /!\s*AllowsOwnerAction\s*\(\s*auth\s*\)/.test(c),
+      (c) => standaloneDisjunct(c, /!\s*AllowsOwnerAction\s*\(\s*auth\s*\)/),
       (b) => /\breturn\b[^;\n]*\bagentauth\.ErrForbidden\b/.test(b),
     ) &&
     hasLiveGoIf(
       divFn,
-      (c) => /!\s*proactive\.AllowsOwnerAction\s*\(\s*auth\s*\)/.test(c),
+      (c) => {
+        const conj = splitTopLevelOp(
+          unwrapOuterParens(stripGoInitG61(c)),
+          "&&",
+        );
+        return (
+          conj.length === 2 &&
+          conj.some((p) => /\berr\s*==\s*nil\b/.test(p)) &&
+          conj.some((p) =>
+            /!\s*proactive\.AllowsOwnerAction\s*\(\s*auth\s*\)/.test(p),
+          )
+        );
+      },
       (b) => /\berr\s*=\s*agentauth\.ErrForbidden\b/.test(b),
     );
   if (!proactiveEnforced) {
@@ -346,31 +453,52 @@ function verifyProactiveNulAndWebOpenLocks(loaded, violations) {
   const rejectNulFn = liveGoFn(loaded.middlewareText, "rejectJSONNUL");
   const cursorFn = liveGoFn(loaded.middlewareText, "invalidWorkItemCursor");
   const valCursorFn = liveGoFn(loaded.middlewareText, "validateWorkItemCursor");
+  const cursorReturnExpr =
+    /\breturn\s+([^;\n}]+)\s*\}\s*$/.exec(cursorFn.trim())?.[1] ?? "";
   const middlewareOk =
     hasLiveGoIf(
       jsonNulFn,
-      (c) => /\bbytes\.IndexByte\s*\(\s*data\s*,\s*0\s*\)\s*>=\s*0\b/.test(c),
+      (c) =>
+        standaloneDisjunct(
+          c,
+          /\bbytes\.IndexByte\s*\(\s*data\s*,\s*0\s*\)\s*>=\s*0\b/,
+        ),
       (b) => /\breturn\s+true\b/.test(b),
     ) &&
-    /`\\u0000`/.test(jsonNulFn) &&
-    /\bstrings\.ContainsRune\s*\(\s*text\s*,\s*0\s*\)/.test(jsonNulFn) &&
+    hasLiveGoIf(
+      jsonNulFn,
+      (c) =>
+        standaloneDisjunct(
+          c,
+          /!\s*bytes\.Contains\s*\(\s*data\s*,\s*\[\]byte\s*\(\s*`\\u0000`\s*\)\s*\)/,
+        ),
+      (b) => /\breturn\s+false\b/.test(b),
+    ) &&
+    hasLiveGoIf(
+      jsonNulFn,
+      (c) =>
+        /\bok\s*&&\s*strings\.ContainsRune\s*\(\s*text\s*,\s*0\s*\)/.test(
+          stripGoInitG61(c),
+        ),
+      (b) => /\breturn\s+true\b/.test(b),
+    ) &&
     hasLiveGoIf(
       rejectNulFn,
-      (c) =>
-        hasTopLevelDisjunct(
-          c,
-          (d) => !/&&/.test(d) && /\bjsonContainsNUL\s*\(\s*data\s*\)/.test(d),
-        ),
+      (c) => standaloneDisjunct(c, /\bjsonContainsNUL\s*\(\s*data\s*\)/),
       (b) =>
         /\bStatusBadRequest\b/.test(b) &&
         /\bc\.Abort\s*\(\s*\)/.test(b) &&
         /\breturn\b/.test(b),
     ) &&
     /\bbase64\.RawURLEncoding\.DecodeString\s*\(\s*value\s*\)/.test(cursorFn) &&
-    /\bjsonContainsNUL\s*\(\s*data\s*\)/.test(cursorFn) &&
+    standaloneDisjunct(cursorReturnExpr, /\berr\s*!=\s*nil\b/) &&
+    standaloneDisjunct(
+      cursorReturnExpr,
+      /\bjsonContainsNUL\s*\(\s*data\s*\)/,
+    ) &&
     hasLiveGoIf(
       valCursorFn,
-      (c) => /\binvalidWorkItemCursor\s*\(\s*value\s*\)/.test(c),
+      (c) => standaloneDisjunct(c, /\binvalidWorkItemCursor\s*\(\s*value\s*\)/),
       (b) =>
         /\bStatusBadRequest\b/.test(b) &&
         /\bc\.Abort\s*\(\s*\)/.test(b) &&
@@ -398,19 +526,19 @@ function verifyProactiveNulAndWebOpenLocks(loaded, violations) {
     "/v0/work-items/:workItemId/comments",
     "/v0/work-items/:workItemId/timeline",
   ];
-  const hasRouteMiddleware = (src, routePath, mwRe) =>
-    src
-      .split("\n")
-      .some((line) => line.includes(`"${routePath}"`) && mwRe.test(line));
   const routesWired =
     requiredAgentNulPaths.every((p) =>
-      hasRouteMiddleware(agentRoutesFn, p, /\ba\.rejectJSONNUL\s*\(/),
+      hasRouteCallMiddleware(agentRoutesFn, p, /\ba\.rejectJSONNUL\s*\(/),
     ) &&
     requiredPublicNulPaths.every((p) =>
-      hasRouteMiddleware(publicRoutesFn, p, /\ba\.rejectJSONNUL\s*\(/),
+      hasRouteCallMiddleware(publicRoutesFn, p, /\ba\.rejectJSONNUL\s*\(/),
     ) &&
     requiredCursorPaths.every((p) =>
-      hasRouteMiddleware(publicRoutesFn, p, /\ba\.validateWorkItemCursor\b/),
+      hasRouteCallMiddleware(
+        publicRoutesFn,
+        p,
+        /\ba\.validateWorkItemCursor\b/,
+      ),
     );
   if (!middlewareOk || !routesWired) {
     violations.push(
@@ -422,7 +550,16 @@ function verifyProactiveNulAndWebOpenLocks(loaded, violations) {
   const runBackendFn = liveGoFn(loaded.websearch, "runSingleBackend");
   const webOpenPrefixOk = hasLiveGoIf(
     runBackendFn,
-    (c) => /\brequest\.Command\s*==\s*CommandOpen\b/.test(c),
+    (c) => {
+      const conj = splitTopLevelOp(unwrapOuterParens(stripGoInitG61(c)), "&&");
+      return (
+        conj.length === 2 &&
+        conj.some((p) => /\brequest\.Command\s*==\s*CommandOpen\b/.test(p)) &&
+        conj.some((p) =>
+          /\bstrings\.TrimSpace\s*\(\s*request\.URL\s*\)\s*!=\s*""/.test(p),
+        )
+      );
+    },
     (b) =>
       /\bguardTarget\s*=\s*outboundguard\.WebSearchTargetPrefix\s*\+\s*"open:"\s*\+\s*norm\b/.test(
         b,
@@ -470,19 +607,63 @@ function verifyOfflineGraphDeepLinkAndVoiceNullLocks(loaded, violations) {
     );
   }
 
-  // 3b. Air-Gap deep link must route to settings, never auto-toggle (#1742)
+  // 3b. Air-Gap deep link must confirm off/toggle or route to settings, never auto-toggle (#1742)
   const bridgeFn = liveTsFn(loaded.deepLinkBridge, "DeepLinkShellBridge");
-  const airgapCase =
-    /\bcase\s+"airgap"\s*:([\s\S]*?)\bcase\s+"agent"\s*:/.exec(bridgeFn)?.[1] ??
-    "";
+  const swMatch = /\bswitch\s*\(\s*event\.kind\s*\)\s*\{/.exec(bridgeFn);
+  const swBlock = swMatch
+    ? (readBalancedBraces(bridgeFn, bridgeFn.indexOf("{", swMatch.index)) ?? "")
+    : "";
+  let airgapCase = "";
+  const agStart = /\bcase\s+"airgap"\s*:/.exec(swBlock);
+  if (agStart) {
+    const startIdx = agStart.index + agStart[0].length;
+    let depth = 0;
+    let endIdx = swBlock.length - 1;
+    for (let i = startIdx; i < swBlock.length - 1; i += 1) {
+      const ch = swBlock[i];
+      if (ch === "{") depth += 1;
+      else if (ch === "}") depth -= 1;
+      else if (
+        depth === 0 &&
+        (swBlock.startsWith("case ", i) || swBlock.startsWith("default:", i)) &&
+        !/[A-Za-z0-9_$]/.test(swBlock[i - 1] ?? " ")
+      ) {
+        endIdx = i;
+        break;
+      }
+    }
+    airgapCase = swBlock.slice(startIdx, endIdx);
+  }
+  const airgapConfirmLocked = hasLiveTsIf(
+    airgapCase,
+    (c) =>
+      hasTopLevelDisjunct(
+        c,
+        (d) => !/&&/.test(d) && /\bevent\.requiresConfirmation\b/.test(d),
+      ) &&
+      hasTopLevelDisjunct(
+        c,
+        (d) => !/&&/.test(d) && /\bevent\.action\s*===\s*"off"/.test(d),
+      ) &&
+      hasTopLevelDisjunct(
+        c,
+        (d) => !/&&/.test(d) && /\bevent\.action\s*===\s*"toggle"/.test(d),
+      ),
+    (b) =>
+      /\bsetPendingDeepLinkAirgapConfirmation\s*\(/.test(b) &&
+      /\breturn\b/.test(b),
+  );
   const airgapSafe =
+    airgapConfirmLocked &&
     /\bresolveSettingsSectionPath\s*\(\s*tenantId\s*,\s*"airgap"\s*\)/.test(
       airgapCase,
     ) &&
-    !/\/v0\/local\/airgap|\bsetAirgap\b|\btoggleAirgap\b/i.test(airgapCase);
+    !/\/v0\/local\/airgap|\bsetAirgap\b|\btoggleAirgap\b|\bfetch\s*\(/i.test(
+      airgapCase,
+    );
   if (!airgapSafe) {
     violations.push(
-      `[${GUARD_ID}] local-vaults/deep-link-bridge.tsx must route Air-Gap deep links via resolveSettingsSectionPath(tenantId, "airgap") and never toggle Air-Gap programmatically (#1742).`,
+      `[${GUARD_ID}] local-vaults/deep-link-bridge.tsx must gate Air-Gap off/toggle behind confirmation, route via resolveSettingsSectionPath(tenantId, "airgap"), and never mutate Air-Gap programmatically (#1742).`,
     );
   }
 
