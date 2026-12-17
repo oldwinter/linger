@@ -37,6 +37,7 @@ export const companionMessages = defineMessages("companion", {
   syncNowAction: "Sync now",
   syncingAction: "Syncing…",
   syncInitVaultAction: "Initialize E2EE Vault",
+  syncManageVaultAction: "Manage recovery phrase",
   syncUnlockVaultAction: "Unlock with 24-word phrase",
   syncResultSummary:
     "Synced {files} files (uploaded {uploaded} blobs, reused {reused} blobs, {conflicts} conflicts).",
@@ -63,6 +64,8 @@ export const companionMessages = defineMessages("companion", {
   syncDesktopAutoSyncLabel: "Desktop background auto-sync",
   syncDesktopAutoSyncDescription:
     "Keep encrypted incremental sync running in LingerX Desktop when Air-Gapped mode is off.",
+  syncDesktopAutoSyncLocalOnlyHint:
+    "Unavailable in Local only mode. Configure a Companion server to enable background auto-sync.",
   syncDesktopClearKeyAction: "Clear cached key",
   syncDesktopClearKeyConfirm: "Confirm clear key",
   syncDesktopClearKeyDone:
@@ -292,8 +295,66 @@ export const companionMessages = defineMessages("companion", {
   planRedeemCodeLabel: "Voucher code",
   planRedeemCodePlaceholder: "LGRX-XXXX-XXXX",
   planRedeemCodeAction: "Redeem code",
+  planRedeemCodeLocalOnlyHint:
+    "Redeeming a voucher code requires a configured Companion server. You can still install an offline LGRENT1 token below.",
   planRedeemTokenLabel: "Offline LGRENT1 token",
   planRedeemTokenPlaceholder: "LGRENT1.eyJ…",
   planRedeemTokenAction: "Install offline token",
   planRedeemSuccess: "Entitlement verified and saved locally.",
+
+  // Localized Companion errors.
+  errorActionFailed:
+    "The Companion request could not be completed. Check your settings and try again.",
+  errorUnavailable: "LingerX Companion service is currently unavailable.",
+  errorAirGapped:
+    "Outbound Companion traffic is blocked while Air-Gapped mode is enabled.",
+  errorEntitlementRequired:
+    "An active Companion entitlement is required for this cloud feature.",
+  errorUnauthenticated: "Sign in to your Companion server first.",
+  errorNotConfigured: "Configure a Companion server endpoint first.",
+  errorVaultLocked:
+    "Unlock your E2EE vault with your 24-word recovery phrase first.",
+  errorVaultNotFound:
+    "No initialized Companion E2EE vault was found. Generate a recovery phrase first or check the Vault ID.",
+  errorRecoveryPhraseMismatch:
+    "The 24-word recovery phrase does not match this vault.",
+  errorMnemonicWordCount:
+    "Recovery phrase must contain exactly 24 English BIP-39 words.",
+  errorMnemonicUnknownWord:
+    "Recovery phrase contains a word not in the BIP-39 English wordlist. Check the spelling and try again.",
+  errorMnemonicUnknownWordAt:
+    "Word {index} is not in the BIP-39 English wordlist. Check the spelling and try again.",
+  errorMnemonicChecksum:
+    "Recovery phrase checksum is invalid. Check the word order and spelling.",
+  errorInvalidEntitlementFormat:
+    "Invalid LGRENT1 entitlement token format. Paste the full LGRENT1 token and try again.",
+  errorUnknownEntitlementKey:
+    "This entitlement token was signed by an untrusted key ID.",
+  errorInvalidEntitlementSignature:
+    "Entitlement token Ed25519 signature verification failed.",
+  errorInvalidPublicKey:
+    "Invalid Ed25519 public key format. Provide a valid Base64 or hex 32-byte key.",
+  errorCustomPublicKeySelfHostedOnly:
+    "A custom entitlement public key is only allowed in Self-hosted Companion mode.",
+  errorInvalidEndpointUrl:
+    "Enter a valid public http:// or https:// Companion server URL without credentials, query parameters, or fragments.",
+  errorUnsupportedMode: "Selected Companion deployment mode is not supported.",
+  errorInvalidDeviceName: "Device name contains invalid characters.",
+  errorAuthCredentialsRequired: "Enter both email and password to continue.",
+  errorRedeemInputRequired: "Enter a voucher code or an offline LGRENT1 token.",
+  errorInvalidGardenDomain: "Enter a valid Public Garden custom domain name.",
+  errorInvalidRelayUrl: "The Companion server returned an invalid Relay URL.",
+  errorInvalidConfig:
+    "Companion configuration is invalid. Check your input and try again.",
+  errorConflictNotFound: "Sync conflict was not found.",
+  errorSnapshotNotFound: "Time Machine snapshot was not found.",
+  errorGardenNotFound: "Public Garden deployment was not found.",
+  errorCommitConflict:
+    "Concurrent sync conflict could not be settled after retries. Try syncing again.",
+  errorCloudUpstream:
+    "Companion server returned an error. Check the server connection and try again.",
+  errorSecretStorageUnavailable:
+    "Local secret encryption key is not configured on this host.",
+  errorOrgAdminRequired:
+    "Only organization administrators can configure a custom Companion endpoint.",
 });

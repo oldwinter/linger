@@ -17,6 +17,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { companionMessages as m } from "./companion.messages";
+import { formatCompanionError } from "./companion-error";
 import { CompanionGardenSection } from "./companion-garden-section";
 import { CompanionPlanSection } from "./companion-plan-section";
 import {
@@ -74,7 +75,7 @@ export function CompanionSettingsPage() {
       ) : statusQuery.isError || !status ? (
         <div className="flex flex-col items-start gap-3">
           <FormFeedback tone="danger">
-            {statusQuery.error?.message || t(m.loadFailed)}
+            {formatCompanionError(statusQuery.error, t, t(m.loadFailed))}
           </FormFeedback>
           <Button onClick={() => void statusQuery.refetch()}>
             {t(commonMessages.retry)}
@@ -167,7 +168,7 @@ export function CompanionSettingsPage() {
             {airGapMutation.isError ? (
               <div className="mt-2">
                 <FormFeedback tone="danger">
-                  {airGapMutation.error.message}
+                  {formatCompanionError(airGapMutation.error, t)}
                 </FormFeedback>
               </div>
             ) : null}

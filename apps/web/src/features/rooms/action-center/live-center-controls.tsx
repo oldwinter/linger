@@ -502,7 +502,10 @@ export function LiveCenterEmptyState({
 }) {
   const { t } = useTranslation();
   return (
-    <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/80 bg-app-surface-soft/35 px-4 py-8 text-center">
+    <div
+      className="flex flex-col items-center justify-center rounded-xl border border-dashed border-border/80 bg-app-surface-soft/35 px-4 py-8 text-center"
+      data-testid="live-center-empty-state"
+    >
       <div className="flex size-9 items-center justify-center rounded-full bg-app-surface-soft text-muted-foreground">
         <Icon icon={Pulse01Icon} size={16} />
       </div>

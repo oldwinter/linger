@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 
+import { evolutionAtlasMessages } from "@/features/evolution-atlas/evolution-atlas.messages";
 import { workspaceSection } from "@/features/library/library-section";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { radioControls as worldRadio } from "@/features/world-radio/world-radio-controls.messages";
+import { wrappedLingerxMessages } from "@/features/wrapped-lingerx/wrapped.messages";
 import type { Translate } from "@/i18n/language";
 
 import { agentInfoMessages } from "./members/agent-info.messages";
@@ -92,6 +94,8 @@ export function resolveShellPageTitle({
   if (section === "briefing") return t(navigationMessages.briefing);
   if (section === "radio") return t(worldRadio.brandName);
   if (section === "studio") return t(navigationMessages.studio);
+  if (section === "evolution") return t(evolutionAtlasMessages.pageTitle);
+  if (section === "wrapped") return t(wrappedLingerxMessages.entryTitle);
   if (section === "computers") {
     return t(roomSurfaceMessages.routeLocalComputers);
   }

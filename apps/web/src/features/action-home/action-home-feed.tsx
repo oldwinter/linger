@@ -91,65 +91,43 @@ export function ActionHomeFeed({
   const mutedCount = controller.mutedRules.length;
   const settingsMutesPath = `/t/${encodeURIComponent(tenantId)}/settings/general#action-home-mutes`;
 
-  // In live-center or active chat-strip, keep completely quiet when loading with
-  // zero items or when empty and no receipt is active so we never add noise.
+  // In live-center, active chat-strip, or simple home desk, stay quiet when
+  // loading with zero items or when empty and no receipt/error is active so we
+  // never add noise, contradict active Live Center attention items, or stack
+  // duplicate empty states.
   if (
-    variant === "live-center" &&
-    !controller.isLoading &&
+    (variant === "live-center" ||
+      variant === "chat-strip" ||
+      variant === "home") &&
     totalItems === 0 &&
     !controller.receipt &&
     !controller.error
   ) {
-    return (
-      <section
-        aria-labelledby={headingId}
-        className={cn(
-          "flex items-center justify-between gap-2 rounded-xl border border-border/70 bg-app-surface-soft/45 px-3 py-2",
-          className,
-        )}
-        data-action-home-state="calm"
-        data-action-home-variant={variant}
-        data-testid="action-home-section"
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          <Icon
-            className="shrink-0 text-app-success"
-            icon={CheckmarkCircle02Icon}
-            size={14}
-          />
-          <div className="min-w-0">
-            <h3
-              className="truncate text-xs font-medium text-foreground"
-              id={headingId}
-            >
-              {t(m.calmTitle)}
-            </h3>
-            <p className="truncate text-[11px] text-muted-foreground">
-              {t(m.calmDescription)}
-            </p>
-          </div>
-        </div>
-        {mutedCount > 0 && inRouter ? (
+    if (
+      variant === "live-center" &&
+      !controller.isLoading &&
+      mutedCount > 0 &&
+      inRouter
+    ) {
+      return (
+        <div
+          className={cn("flex items-center justify-end", className)}
+          data-action-home-state="muted"
+          data-action-home-variant={variant}
+        >
           <Link
-            className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="action-home-manage-mutes"
             onClick={onNavigate}
+            title={t(m.calmMutedHint, { count: mutedCount })}
             to={settingsMutesPath}
           >
             <Icon icon={BellOffIcon} size={11} />
-            <span className="tabular-nums">{mutedCount}</span>
+            <span>{t(m.calmMutedHint, { count: mutedCount })}</span>
           </Link>
-        ) : null}
-      </section>
-    );
-  }
-
-  // Keep the conversation clear when the desk has no action or receipt.
-  if (
-    (variant === "chat-strip" || variant === "home") &&
-    totalItems === 0 &&
-    !controller.receipt &&
-    !controller.error
-  ) {
+        </div>
+      );
+    }
     return null;
   }
 
@@ -172,7 +150,15 @@ export function ActionHomeFeed({
             : "w-full rounded-2xl border border-border/80 bg-app-surface-soft/45 p-3.5 sm:p-4",
         className,
       )}
-      data-action-home-state={totalItems === 0 ? "calm" : "active"}
+      data-action-home-state={
+        totalItems > 0
+          ? "active"
+          : variant === "live-center"
+            ? controller.error
+              ? "error"
+              : "receipt"
+            : "calm"
+      }
       data-action-home-variant={variant}
       data-testid="action-home-section"
     >
@@ -349,34 +335,36 @@ export function ActionHomeFeed({
           ) : null}
         </div>
       ) : totalItems === 0 ? (
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-card/85 px-3.5 py-3"
-          data-testid="action-home-calm-empty"
-        >
-          <div className="flex min-w-0 items-center gap-2.5">
-            <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/75 bg-app-surface-soft text-app-success">
-              <Icon icon={CheckmarkCircle02Icon} size={15} />
-            </span>
-            <div className="min-w-0">
-              <p className="text-[13px] leading-snug font-medium text-foreground">
-                {t(m.calmTitle)}
-              </p>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                {t(m.calmDescription)}
-              </p>
+        variant === "live-center" ? null : (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/70 bg-card/85 px-3.5 py-3"
+            data-testid="action-home-calm-empty"
+          >
+            <div className="flex min-w-0 items-center gap-2.5">
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-border/75 bg-app-surface-soft text-app-success">
+                <Icon icon={CheckmarkCircle02Icon} size={15} />
+              </span>
+              <div className="min-w-0">
+                <p className="text-[13px] leading-snug font-medium text-foreground">
+                  {t(m.calmTitle)}
+                </p>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t(m.calmDescription)}
+                </p>
+              </div>
             </div>
+            {mutedCount > 0 && inRouter ? (
+              <Link
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                onClick={onNavigate}
+                to={settingsMutesPath}
+              >
+                <Icon icon={BellOffIcon} size={12} />
+                <span>{t(m.manageMutesLink)}</span>
+              </Link>
+            ) : null}
           </div>
-          {mutedCount > 0 && inRouter ? (
-            <Link
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-              onClick={onNavigate}
-              to={settingsMutesPath}
-            >
-              <Icon icon={BellOffIcon} size={12} />
-              <span>{t(m.manageMutesLink)}</span>
-            </Link>
-          ) : null}
-        </div>
+        )
       ) : (
         <>
           <div

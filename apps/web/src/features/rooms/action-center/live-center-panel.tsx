@@ -265,6 +265,7 @@ export function LiveCenterPanel({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [activeTerminal, setActiveTerminal] =
     useState<TeamHubNeedsYouHerdrTerminalItem | null>(null);
+  const [hasActionHomeContent, setHasActionHomeContent] = useState(false);
   const [nowMs, setNowMs] = useState(Date.now);
 
   const filterPopoverRef = useRef<HTMLDivElement>(null);
@@ -724,6 +725,17 @@ export function LiveCenterPanel({
     hasOpenAllViewContent || model.groups.closed.length > 0;
   const hasLiveViewContent =
     hasInProgressContent || effectiveRecentlyCompleted.length > 0;
+  const actionHomeActive = canFetch && !filterActive && hasActionHomeContent;
+  const actionHomeStrip =
+    canFetch && !filterActive ? (
+      <Suspense fallback={null}>
+        <LazyLiveCenterActionHomeStrip
+          onHasItemsChange={setHasActionHomeContent}
+          onNavigate={handleExplicitJump}
+          tenantId={tenantId}
+        />
+      </Suspense>
+    ) : null;
 
   const showInitialSkeleton =
     (inbox.isLoading &&
@@ -1237,21 +1249,14 @@ export function LiveCenterPanel({
               />
             ) : view === "all" ? (
               <div className="flex flex-col gap-3.5">
-                {canFetch && !filterActive ? (
-                  <Suspense fallback={null}>
-                    <LazyLiveCenterActionHomeStrip
-                      onNavigate={handleExplicitJump}
-                      tenantId={tenantId}
-                    />
-                  </Suspense>
-                ) : null}
+                {actionHomeStrip}
                 {renderNeedsYouBlock()}
                 {renderInProgressBlock()}
                 {renderWorkGroupBlock("waiting")}
                 {renderWorkGroupBlock("planned")}
                 {renderSnoozedExtrasBlock()}
 
-                {!hasAllViewContent ? (
+                {!hasAllViewContent && !actionHomeActive ? (
                   <LiveCenterEmptyState
                     description={
                       filterActive
@@ -1313,17 +1318,12 @@ export function LiveCenterPanel({
               </div>
             ) : view === "needs-you" ? (
               <div className="flex flex-col gap-3.5">
-                {canFetch && !filterActive ? (
-                  <Suspense fallback={null}>
-                    <LazyLiveCenterActionHomeStrip
-                      onNavigate={handleExplicitJump}
-                      tenantId={tenantId}
-                    />
-                  </Suspense>
-                ) : null}
+                {actionHomeStrip}
                 {renderNeedsYouBlock()}
                 {renderSnoozedExtrasBlock()}
-                {!hasNeedsYouContent && !hasSnoozedExtras ? (
+                {!hasNeedsYouContent &&
+                !hasSnoozedExtras &&
+                !actionHomeActive ? (
                   <LiveCenterEmptyState
                     actionLabel={
                       model.counts.live > 0 && !filterActive

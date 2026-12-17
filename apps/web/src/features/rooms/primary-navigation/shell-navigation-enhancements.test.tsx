@@ -11,6 +11,8 @@ import { Suspense } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { CoreModuleRouteGate } from "@/features/core-modules/core-module-route-gate";
+import { writeDisabledCoreModules } from "@/features/core-modules/core-modules-store";
 import { LibraryLayout } from "@/features/library/library-layout";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -37,11 +39,19 @@ function createTestRouter(initialEntry: string) {
             children: [
               { element: <div>Library overview</div>, path: "library" },
               {
-                element: <div>Wiki home</div>,
+                element: (
+                  <CoreModuleRouteGate moduleId="personal-knowledge">
+                    <div>Wiki home</div>
+                  </CoreModuleRouteGate>
+                ),
                 path: "library/wiki",
               },
               {
-                element: <div>Wiki graph</div>,
+                element: (
+                  <CoreModuleRouteGate moduleId="personal-knowledge">
+                    <div>Wiki graph</div>
+                  </CoreModuleRouteGate>
+                ),
                 path: "library/wiki/graph",
               },
               {
@@ -332,5 +342,79 @@ describe("Shell navigation enhancements (P0, P1, P2)", () => {
     expect(
       screen.getByRole("link", { name: /Scan nightly benchmarks/ }),
     ).toBeVisible();
+  });
+
+  it("gates the top-bar Wiki sidebar toggle and left-rail Wiki contextual tools when personal-knowledge is disabled (#1745)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    writeDisabledCoreModules(runtime.seed.identity.account.id, [
+      "personal-knowledge",
+    ]);
+
+    const router = createTestRouter("/t/tenant-northstar/library/wiki");
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <Suspense fallback={null}>
+            <RouterProvider router={router} />
+          </Suspense>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByTestId("core-module-gate-personal-knowledge"),
+    ).toBeVisible();
+    const topbar = screen.getByTestId("shell-topbar");
+    expect(within(topbar).queryByTestId("secondary-sidebar-toggle")).toBeNull();
+    expect(screen.queryByTestId("rail-contextual-tools")).toBeNull();
+    expect(screen.queryByTestId("rail-reveal-current")).toBeNull();
+    expect(screen.queryByTestId("rail-contextual-view-switch")).toBeNull();
+
+    // Navigating to /library/wiki/graph while still disabled keeps controls gated.
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/library/wiki/graph");
+    });
+    expect(
+      await screen.findByTestId("core-module-gate-personal-knowledge"),
+    ).toBeVisible();
+    expect(within(topbar).queryByTestId("secondary-sidebar-toggle")).toBeNull();
+    expect(screen.queryByTestId("rail-contextual-tools")).toBeNull();
+
+    // Ordinary Library routes keep their sidebar toggle and contextual tools.
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/library");
+    });
+    expect(await screen.findByText("Library overview")).toBeVisible();
+    expect(
+      within(topbar).getByTestId("secondary-sidebar-toggle"),
+    ).toHaveAccessibleName("Hide Library sidebar");
+    expect(screen.getByTestId("rail-reveal-current")).toHaveAccessibleName(
+      "Reveal current document",
+    );
+
+    // Returning to /library/wiki and re-enabling Personal Wiki restores both controls.
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/library/wiki");
+    });
+    expect(
+      await screen.findByTestId("core-module-gate-personal-knowledge"),
+    ).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Enable Personal Wiki" }),
+    );
+    expect(await screen.findByText("Wiki home")).toBeVisible();
+    expect(
+      within(topbar).getByTestId("secondary-sidebar-toggle"),
+    ).toHaveAccessibleName("Hide Wiki sidebar");
+    expect(screen.getByTestId("rail-reveal-current")).toHaveAccessibleName(
+      "Reveal current Wiki page",
+    );
+    expect(
+      screen.getByTestId("rail-contextual-view-switch"),
+    ).toHaveAccessibleName("Knowledge graph");
   });
 });

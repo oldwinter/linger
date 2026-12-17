@@ -1089,4 +1089,140 @@ describe("LiveCenterPanel", () => {
       }),
     ).toBeVisible();
   });
+
+  it("omits contradictory Action Home calm banners above failed runs and avoids stacked empty states (#1716)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const ownerActor = runtime.seed.identity.actors[0]!;
+    const codexActor = {
+      display_name: "Codex",
+      id: "actor-codex",
+      kind: "agent" as const,
+      tenant_id: tenantId,
+    };
+    const rooms: TeamHubRoomListItem[] = [
+      {
+        created_at: "2026-12-01T00:00:00Z",
+        created_by: ownerActor,
+        direct_peer: codexActor,
+        id: "room-codex",
+        kind: "direct",
+        latest_room_seq: 5,
+        name: "Codex",
+        read_through_room_seq: 5,
+        tenant_id: tenantId,
+        unread_mention_count: 0,
+        unread_message_count: 0,
+        updated_at: "2026-12-12T10:00:00Z",
+      },
+    ];
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-12T12:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [{ actor: codexActor, created_by: ownerActor }],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }));
+
+    const failedRoomsByRoomId = new Map([
+      [
+        "room-codex",
+        {
+          agent_actor_id: codexActor.id,
+          agent_display_name: "Codex",
+          attempt_count: 1,
+          error_message: "Runner exited unexpectedly",
+          event_ordinal: 1,
+          failed_at: "2026-12-12T11:55:00Z",
+          room_id: "room-codex",
+          run_id: "run-failed-1",
+        },
+      ],
+    ]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={["room-codex"]}
+              failedRoomsByRoomId={failedRoomsByRoomId}
+              mode="sidebar"
+              rooms={rooms}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. With active failed runs and 0 Action Home items, never render a calm banner
+    //    above Needs you in either All or Needs you tabs.
+    expect(
+      await screen.findByTestId("live-center-group-needs-you"),
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-action-home-state="calm"]'),
+      ).toBeNull(),
+    );
+    expect(screen.queryByTestId("action-home-section")).toBeNull();
+    expect(screen.queryByText(/All clear for today/i)).toBeNull();
+
+    fireEvent.click(screen.getByTestId("live-center-tab-needs-you"));
+    expect(screen.getByTestId("live-center-group-needs-you")).toBeVisible();
+    expect(screen.queryByTestId("action-home-section")).toBeNull();
+    expect(screen.queryByText(/All clear for today/i)).toBeNull();
+
+    // 2. When both Action Home and Live Center are empty, show only one coherent
+    //    empty state instead of stacking a calm banner above LiveCenterEmptyState.
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterPanel
+              currentActorId={ownerActor.id}
+              failedRoomIds={[]}
+              mode="sidebar"
+              rooms={rooms}
+              runningRoomIds={[]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findAllByTestId("live-center-empty-state"),
+    ).toHaveLength(1);
+    expect(screen.queryByTestId("action-home-section")).toBeNull();
+    expect(screen.queryByTestId("action-home-calm-empty")).toBeNull();
+    expect(screen.queryByText(/All clear for today/i)).toBeNull();
+
+    fireEvent.click(screen.getByTestId("live-center-tab-all"));
+    expect(screen.getAllByTestId("live-center-empty-state")).toHaveLength(1);
+    expect(screen.queryByTestId("action-home-section")).toBeNull();
+    expect(screen.queryByText(/All clear for today/i)).toBeNull();
+  });
 });

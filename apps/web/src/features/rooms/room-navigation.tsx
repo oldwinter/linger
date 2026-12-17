@@ -398,13 +398,16 @@ export function RoomNavigation({
     });
   const mobilePrimaryOnly = mobileOpen && !secondaryNavigationVisible;
   const railExpanded = expanded || mobilePrimaryOnly;
-  const wikiVisible =
+  const coreModules = useCoreModules();
+  const wikiEnabled = coreModules.isEnabled("personal-knowledge");
+  const wikiRoute =
     (effectivePathname.startsWith(`${tenantPrefix}/library`) &&
       workspaceSection(effectivePathname) === "wiki") ||
     effectivePathname.startsWith(`${tenantPrefix}/wiki-preview`) ||
     (Boolean(documentId) &&
       Array.isArray(document.data?.from) &&
       document.data.from.some((source) => source.binding_kind === "wiki_page"));
+  const wikiVisible = wikiRoute && wikiEnabled;
   const dashboardVisible =
     effectivePathname === `${tenantPrefix}/dashboard` ||
     effectivePathname.startsWith(`${tenantPrefix}/dashboard/`) ||
@@ -435,7 +438,7 @@ export function RoomNavigation({
     effectivePathname === `${tenantPrefix}/settings` ||
     effectivePathname.startsWith(`${tenantPrefix}/settings/`);
   const workspaceVisible =
-    !wikiVisible &&
+    !wikiRoute &&
     (effectivePathname === `${tenantPrefix}/library` ||
       effectivePathname.startsWith(`${tenantPrefix}/library/`) ||
       effectivePathname.startsWith(`${tenantPrefix}/documents/`));
@@ -588,7 +591,6 @@ export function RoomNavigation({
   ]);
 
   const labs = useExperimentalFeaturesControl();
-  const coreModules = useCoreModules();
   const navZones = useMemo(() => {
     const resolved = resolvePrimaryNavZones(navPreferences, activeRouteItemId);
     const visible = (id: PrimaryNavItemId) =>

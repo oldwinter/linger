@@ -22,6 +22,7 @@ import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
 import { companionMessages as m } from "./companion.messages";
+import { formatCompanionError } from "./companion-error";
 import { downloadLocalGardenBundle } from "./companion-garden-export";
 import {
   bindCompanionGardenCustomDomain,
@@ -247,17 +248,17 @@ export function CompanionGardenSection({
       ) : null}
       {publishMutation.isError ? (
         <FormFeedback tone="danger">
-          {publishMutation.error.message}
+          {formatCompanionError(publishMutation.error, t)}
         </FormFeedback>
       ) : null}
       {unpublishMutation.isError ? (
         <FormFeedback tone="danger">
-          {unpublishMutation.error.message}
+          {formatCompanionError(unpublishMutation.error, t)}
         </FormFeedback>
       ) : null}
       {customDomainMutation.isError ? (
         <FormFeedback tone="danger">
-          {customDomainMutation.error.message}
+          {formatCompanionError(customDomainMutation.error, t)}
         </FormFeedback>
       ) : null}
 
@@ -443,12 +444,13 @@ export function CompanionGardenSection({
                         <Field
                           className="flex-1"
                           label={t(m.gardenCustomDomainLabel)}
-                          onChange={(event) =>
+                          onChange={(event) => {
+                            customDomainMutation.reset();
                             setDomainDrafts((prev) => ({
                               ...prev,
                               [garden.slug]: event.target.value,
-                            }))
-                          }
+                            }));
+                          }}
                           placeholder={t(m.gardenCustomDomainPlaceholder)}
                           type="text"
                           value={domainInput}

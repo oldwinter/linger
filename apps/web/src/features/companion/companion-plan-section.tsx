@@ -21,6 +21,7 @@ import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
 import { companionMessages as m } from "./companion.messages";
+import { formatCompanionError } from "./companion-error";
 import {
   formatCompanionBytes,
   invalidateCompanionQueries,
@@ -121,6 +122,9 @@ export function CompanionPlanSection({
         endpoint_url: endpointDraft.trim(),
         mode: modeDraft,
       }),
+    onMutate: () => {
+      setConfigSavedNotice(false);
+    },
     onSuccess: () => {
       setConfigSavedNotice(true);
       void invalidateCompanionQueries(queryClient, tenantId);
@@ -135,6 +139,9 @@ export function CompanionPlanSection({
   const redeemMutation = useMutation({
     mutationFn: (payload: { code?: string; token?: string }) =>
       redeemCompanionEntitlement(client, tenantId, payload),
+    onMutate: () => {
+      setRedeemNotice(false);
+    },
     onSuccess: () => {
       setVoucherCode("");
       setOfflineToken("");
@@ -169,6 +176,8 @@ export function CompanionPlanSection({
       : null;
   const devicePct = quotaPercent(pairedDeviceCount, quotas.max_devices);
   const gardenPct = quotaPercent(activeGardenCount, quotas.max_gardens);
+  const voucherRedeemUnavailable =
+    status.mode === "local_only" || !status.configured;
 
   return (
     <CompanionSection
@@ -331,6 +340,7 @@ export function CompanionPlanSection({
                   aria-label={t(m.planModeLabel)}
                   className="w-full"
                   onValueChange={(value) => {
+                    saveConfigMutation.reset();
                     setConfigSavedNotice(false);
                     setModeDraft(value as CompanionMode);
                   }}
@@ -351,6 +361,7 @@ export function CompanionPlanSection({
               <Field
                 label={t(m.planDeviceNameLabel)}
                 onChange={(event) => {
+                  saveConfigMutation.reset();
                   setConfigSavedNotice(false);
                   setDeviceNameDraft(event.target.value);
                 }}
@@ -364,6 +375,7 @@ export function CompanionPlanSection({
               <Field
                 label={t(m.planEndpointUrlLabel)}
                 onChange={(event) => {
+                  saveConfigMutation.reset();
                   setConfigSavedNotice(false);
                   setEndpointDraft(event.target.value);
                 }}
@@ -374,6 +386,7 @@ export function CompanionPlanSection({
               <Field
                 label={t(m.planPubKeyPinLabel)}
                 onChange={(event) => {
+                  saveConfigMutation.reset();
                   setConfigSavedNotice(false);
                   setPubKeyDraft(event.target.value);
                 }}
@@ -385,7 +398,7 @@ export function CompanionPlanSection({
 
             {saveConfigMutation.isError ? (
               <FormFeedback tone="danger">
-                {saveConfigMutation.error.message}
+                {formatCompanionError(saveConfigMutation.error, t)}
               </FormFeedback>
             ) : null}
             {configSavedNotice ? (
@@ -487,7 +500,7 @@ export function CompanionPlanSection({
 
             {refreshEntitlementMutation.isError ? (
               <FormFeedback tone="danger">
-                {refreshEntitlementMutation.error.message}
+                {formatCompanionError(refreshEntitlementMutation.error, t)}
               </FormFeedback>
             ) : null}
           </div>
@@ -504,33 +517,42 @@ export function CompanionPlanSection({
               </h3>
             </div>
 
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-              <Field
-                className="flex-1"
-                label={t(m.planRedeemCodeLabel)}
-                onChange={(event) => {
-                  setRedeemNotice(false);
-                  setVoucherCode(event.target.value);
-                }}
-                placeholder={t(m.planRedeemCodePlaceholder)}
-                type="text"
-                value={voucherCode}
-              />
-              <Button
-                disabled={
-                  status.air_gapped ||
-                  voucherCode.trim().length === 0 ||
-                  redeemMutation.isPending
-                }
-                loading={redeemMutation.isPending}
-                onClick={() =>
-                  redeemMutation.mutate({ code: voucherCode.trim() })
-                }
-                size="compact"
-                tone="primary"
-              >
-                {t(m.planRedeemCodeAction)}
-              </Button>
+            <div className="space-y-1.5">
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                <Field
+                  className="flex-1"
+                  label={t(m.planRedeemCodeLabel)}
+                  onChange={(event) => {
+                    redeemMutation.reset();
+                    setRedeemNotice(false);
+                    setVoucherCode(event.target.value);
+                  }}
+                  placeholder={t(m.planRedeemCodePlaceholder)}
+                  type="text"
+                  value={voucherCode}
+                />
+                <Button
+                  disabled={
+                    status.air_gapped ||
+                    voucherRedeemUnavailable ||
+                    voucherCode.trim().length === 0 ||
+                    redeemMutation.isPending
+                  }
+                  loading={redeemMutation.isPending}
+                  onClick={() =>
+                    redeemMutation.mutate({ code: voucherCode.trim() })
+                  }
+                  size="compact"
+                  tone="primary"
+                >
+                  {t(m.planRedeemCodeAction)}
+                </Button>
+              </div>
+              {voucherRedeemUnavailable ? (
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t(m.planRedeemCodeLocalOnlyHint)}
+                </p>
+              ) : null}
             </div>
 
             <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
@@ -538,6 +560,7 @@ export function CompanionPlanSection({
                 className="flex-1"
                 label={t(m.planRedeemTokenLabel)}
                 onChange={(event) => {
+                  redeemMutation.reset();
                   setRedeemNotice(false);
                   setOfflineToken(event.target.value);
                 }}
@@ -562,7 +585,7 @@ export function CompanionPlanSection({
 
             {redeemMutation.isError ? (
               <FormFeedback tone="danger">
-                {redeemMutation.error.message}
+                {formatCompanionError(redeemMutation.error, t)}
               </FormFeedback>
             ) : null}
             {redeemNotice ? (

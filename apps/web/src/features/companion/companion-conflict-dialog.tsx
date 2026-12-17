@@ -17,6 +17,7 @@ import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
 import { companionMessages as m } from "./companion.messages";
+import { formatCompanionError } from "./companion-error";
 import {
   invalidateCompanionQueries,
   resolveCompanionSyncConflict,
@@ -112,6 +113,7 @@ export function CompanionConflictDialog({
                 <Button
                   disabled={busy}
                   onClick={() => {
+                    resolveMutation.reset();
                     setMergedText(conflict.local_content);
                     setMergeMode(true);
                   }}
@@ -175,7 +177,7 @@ export function CompanionConflictDialog({
 
         {resolveMutation.isError ? (
           <FormFeedback tone="danger">
-            {resolveMutation.error.message}
+            {formatCompanionError(resolveMutation.error, t)}
           </FormFeedback>
         ) : null}
 
@@ -187,7 +189,10 @@ export function CompanionConflictDialog({
             <textarea
               className="min-h-[16rem] w-full rounded-lg border border-border bg-background px-3 py-2 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               disabled={busy}
-              onChange={(event) => setMergedText(event.target.value)}
+              onChange={(event) => {
+                resolveMutation.reset();
+                setMergedText(event.target.value);
+              }}
               rows={14}
               value={mergedText}
             />

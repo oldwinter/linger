@@ -25,6 +25,7 @@ import { formatDateTime } from "@/lib/date-format";
 
 import { companionMessages as m } from "./companion.messages";
 import { CompanionConflictDialog } from "./companion-conflict-dialog";
+import { formatCompanionError } from "./companion-error";
 import {
   authenticateCompanionCloud,
   companionConflictsQueryOptions,
@@ -279,6 +280,12 @@ export function CompanionSyncSection({
     status.authenticated &&
     status.vault_unlocked;
 
+  const desktopAutoSyncDisabled =
+    status.air_gapped ||
+    status.mode === "local_only" ||
+    Boolean(desktopSettings.data?.airGapped) ||
+    desktopAutoSyncMutation.isPending;
+
   const vaultInitialized = Boolean(status.vault_id);
   const vaultTone = status.vault_unlocked
     ? "success"
@@ -319,7 +326,7 @@ export function CompanionSyncSection({
             toggleSyncMutation.isError ? (
               <div className="mt-2">
                 <FormFeedback tone="danger">
-                  {toggleSyncMutation.error.message}
+                  {formatCompanionError(toggleSyncMutation.error, t)}
                 </FormFeedback>
               </div>
             ) : null
@@ -372,14 +379,14 @@ export function CompanionSyncSection({
               {status.last_sync_error ? (
                 <div className="mt-2">
                   <FormFeedback tone="danger">
-                    {status.last_sync_error}
+                    {formatCompanionError(status.last_sync_error, t)}
                   </FormFeedback>
                 </div>
               ) : null}
               {syncMutation.isError ? (
                 <div className="mt-2">
                   <FormFeedback tone="danger">
-                    {syncMutation.error.message}
+                    {formatCompanionError(syncMutation.error, t)}
                   </FormFeedback>
                 </div>
               ) : null}
@@ -409,16 +416,22 @@ export function CompanionSyncSection({
         >
           <Button
             onClick={() =>
-              setRecoveryMode(vaultInitialized ? "unlock" : "generate")
+              setRecoveryMode(
+                status.vault_unlocked || vaultInitialized
+                  ? "unlock"
+                  : "generate",
+              )
             }
             size="compact"
             tone="secondary"
           >
             <Icon icon={Key01Icon} size={14} />
             <span>
-              {vaultInitialized
-                ? t(m.syncUnlockVaultAction)
-                : t(m.syncInitVaultAction)}
+              {status.vault_unlocked
+                ? t(m.syncManageVaultAction)
+                : vaultInitialized
+                  ? t(m.syncUnlockVaultAction)
+                  : t(m.syncInitVaultAction)}
             </span>
           </Button>
           <Button
@@ -442,12 +455,24 @@ export function CompanionSyncSection({
         {desktopBridge && desktopSettings.data ? (
           <>
             <CompanionSwitchRow
-              checked={desktopSettings.data.effectiveAutoSync}
-              description={t(m.syncDesktopAutoSyncDescription)}
-              disabled={
-                status.air_gapped ||
-                desktopSettings.data.airGapped ||
-                desktopAutoSyncMutation.isPending
+              checked={
+                desktopSettings.data.effectiveAutoSync &&
+                status.mode !== "local_only"
+              }
+              description={
+                status.mode === "local_only"
+                  ? t(m.syncDesktopAutoSyncLocalOnlyHint)
+                  : t(m.syncDesktopAutoSyncDescription)
+              }
+              disabled={desktopAutoSyncDisabled}
+              footer={
+                desktopAutoSyncMutation.isError ? (
+                  <div className="mt-2">
+                    <FormFeedback tone="danger">
+                      {formatCompanionError(desktopAutoSyncMutation.error, t)}
+                    </FormFeedback>
+                  </div>
+                ) : null
               }
               icon={<Icon icon={RefreshIcon} size={18} />}
               label={t(m.syncDesktopAutoSyncLabel)}
@@ -535,7 +560,10 @@ export function CompanionSyncSection({
                   { id: "login", label: t(m.syncAuthModeLogin) },
                   { id: "register", label: t(m.syncAuthModeRegister) },
                 ]}
-                onChange={setAuthAction}
+                onChange={(nextAction) => {
+                  authMutation.reset();
+                  setAuthAction(nextAction);
+                }}
                 value={authAction}
               />
             </div>
@@ -543,7 +571,10 @@ export function CompanionSyncSection({
               <Field
                 autoComplete="email"
                 label={t(m.syncAuthEmailLabel)}
-                onChange={(event) => setAuthEmail(event.target.value)}
+                onChange={(event) => {
+                  authMutation.reset();
+                  setAuthEmail(event.target.value);
+                }}
                 placeholder={t(m.syncAuthEmailPlaceholder)}
                 type="email"
                 value={authEmail}
@@ -555,7 +586,10 @@ export function CompanionSyncSection({
                     : "current-password"
                 }
                 label={t(m.syncAuthPasswordLabel)}
-                onChange={(event) => setAuthPassword(event.target.value)}
+                onChange={(event) => {
+                  authMutation.reset();
+                  setAuthPassword(event.target.value);
+                }}
                 placeholder={t(m.syncAuthPasswordPlaceholder)}
                 type="password"
                 value={authPassword}
@@ -563,7 +597,7 @@ export function CompanionSyncSection({
             </div>
             {authMutation.isError ? (
               <FormFeedback tone="danger">
-                {authMutation.error.message}
+                {formatCompanionError(authMutation.error, t)}
               </FormFeedback>
             ) : null}
             <div className="flex justify-end">
@@ -629,7 +663,11 @@ export function CompanionSyncSection({
           {conflictsQuery.isError ? (
             <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
               <FormFeedback tone="danger">
-                {conflictsQuery.error?.message || t(m.syncConflictsLoadFailed)}
+                {formatCompanionError(
+                  conflictsQuery.error,
+                  t,
+                  t(m.syncConflictsLoadFailed),
+                )}
               </FormFeedback>
               <Button
                 onClick={() => void conflictsQuery.refetch()}
@@ -764,7 +802,10 @@ export function CompanionSyncSection({
                       snapshot.source === "cloud" &&
                       (status.air_gapped || !status.vault_unlocked)
                     }
-                    onClick={() => setRollbackTarget(snapshot)}
+                    onClick={() => {
+                      rollbackMutation.reset();
+                      setRollbackTarget(snapshot);
+                    }}
                     size="compact"
                     tone="secondary"
                   >
@@ -805,7 +846,10 @@ export function CompanionSyncSection({
             <>
               <Button
                 disabled={rollbackMutation.isPending}
-                onClick={() => setRollbackTarget(null)}
+                onClick={() => {
+                  rollbackMutation.reset();
+                  setRollbackTarget(null);
+                }}
                 tone="secondary"
               >
                 {t(commonMessages.cancel)}
@@ -825,7 +869,10 @@ export function CompanionSyncSection({
             </>
           }
           onClose={() => {
-            if (!rollbackMutation.isPending) setRollbackTarget(null);
+            if (!rollbackMutation.isPending) {
+              rollbackMutation.reset();
+              setRollbackTarget(null);
+            }
           }}
           size="sm"
           title={t(m.syncSnapshotRollbackTitle)}
@@ -840,7 +887,7 @@ export function CompanionSyncSection({
             </p>
             {rollbackMutation.isError ? (
               <FormFeedback tone="danger">
-                {rollbackMutation.error.message}
+                {formatCompanionError(rollbackMutation.error, t)}
               </FormFeedback>
             ) : null}
           </div>
