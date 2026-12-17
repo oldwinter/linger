@@ -18,10 +18,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/netguard"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -58,8 +62,9 @@ const (
 )
 
 var (
-	hubMoEParamPattern   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d+)x(\d+(?:\.\d+)?)\s*b(?:$|[^a-z0-9])`)
-	hubParamCountPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d+(?:\.\d+)?)\s*b(?:$|[^a-z0-9])`)
+	hubMoEParamPattern       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d+)x(\d+(?:\.\d+)?)\s*b(?:$|[^a-z0-9])`)
+	hubParamCountPattern     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d+(?:\.\d+)?)\s*b(?:$|[^a-z0-9])`)
+	errHubDialPrivateBlocked = errors.New("hub dial to a private address is not allowed")
 )
 
 // CustomHubSearchRequest is an in-memory hub search. Tokens are never logged
@@ -259,18 +264,43 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 	response.OK = reachedAny
 	if !reachedAny {
 		detail := "all requested hubs are unreachable"
+		errCode := "hub_unreachable"
 		if len(response.Warnings) > 0 {
 			parts := make([]string, 0, len(response.Warnings))
+			allPrivateBlocked := true
+			allTimeout := true
+			anyAirgapBlocked := false
 			for _, warning := range response.Warnings {
 				if warning.Detail != "" {
 					parts = append(parts, warning.Hub+": "+warning.Detail)
+				}
+				switch warning.Code {
+				case "HUB_AIRGAP_BLOCKED":
+					anyAirgapBlocked = true
+					allPrivateBlocked = false
+					allTimeout = false
+				case "HUB_PRIVATE_ADDRESS_BLOCKED":
+					allTimeout = false
+				case "HUB_TIMEOUT":
+					allPrivateBlocked = false
+				default:
+					allPrivateBlocked = false
+					allTimeout = false
 				}
 			}
 			if len(parts) > 0 {
 				detail = strings.Join(parts, "; ")
 			}
+			switch {
+			case anyAirgapBlocked:
+				errCode = "hub_airgap_blocked"
+			case allPrivateBlocked:
+				errCode = "hub_private_address_blocked"
+			case allTimeout:
+				errCode = "hub_timeout"
+			}
 		}
-		return response, &HubSearchError{Code: "hub_unreachable", Message: scrubHubText(detail, tokens...)}
+		return response, &HubSearchError{Code: errCode, Message: scrubHubText(detail, tokens...)}
 	}
 	return response, nil
 }
@@ -332,7 +362,12 @@ func searchOneHub(ctx context.Context, client *http.Client, req CustomHubSearchR
 		return outcome
 	}
 	code := "HUB_UNREACHABLE"
-	if ctx.Err() != nil || isTimeoutError(lastErr) {
+	switch {
+	case errors.Is(lastErr, airgap.ErrBlocked):
+		code = "HUB_AIRGAP_BLOCKED"
+	case errors.Is(lastErr, errHubDialPrivateBlocked) || errors.Is(lastErr, netguard.ErrDisallowedIP) || errors.Is(lastErr, netguard.ErrMetadataHost):
+		code = "HUB_PRIVATE_ADDRESS_BLOCKED"
+	case ctx.Err() != nil || isTimeoutError(lastErr):
 		code = "HUB_TIMEOUT"
 	}
 	if lastDetail == "" {
@@ -423,54 +458,173 @@ func hubCheckRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+type hubDialDeps struct {
+	lookupNetIP   func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	hasTUNFakeIP  func() bool
+	airgapEnabled func() bool
+	rawDial       func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+func publicHubDialControl(
+	allowedFakeIPs map[netip.Addr]struct{},
+	airgapEnabled func() bool,
+) func(string, string, syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		if airgapEnabled() {
+			return airgap.ErrBlocked
+		}
+		addrPort, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return errHubDialPrivateBlocked
+		}
+		addr := addrPort.Addr()
+		if netguard.IsPublicIP(addr) {
+			return nil
+		}
+		if len(allowedFakeIPs) > 0 && netguard.IsTUNFakeIP(addr) {
+			if _, ok := allowedFakeIPs[addr.Unmap()]; ok {
+				return nil
+			}
+		}
+		return errHubDialPrivateBlocked
+	}
+}
+
 func publicHubDialContext(timeout time.Duration) func(ctx context.Context, network, address string) (net.Conn, error) {
-	dial := netguard.DialContext(false, timeout)
+	return publicHubDialContextWithDeps(timeout, hubDialDeps{})
+}
+
+func publicHubDialContextWithDeps(
+	timeout time.Duration,
+	deps hubDialDeps,
+) func(ctx context.Context, network, address string) (net.Conn, error) {
+	airgapActive := deps.airgapEnabled
+	if airgapActive == nil {
+		airgapActive = airgap.Enabled
+	}
+	baseDialer := &net.Dialer{
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+		Control:   publicHubDialControl(nil, airgapActive),
+	}
+	rawDial := baseDialer.DialContext
+	if deps.rawDial != nil {
+		rawDial = deps.rawDial
+	}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if airgapActive() {
+			host, _, _ := net.SplitHostPort(address)
+			airgap.RecordBlocked(&networkactivity.Device, networkactivity.Scope{}, "model", "model_download", host)
+			return nil, airgap.ErrBlocked
+		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
 		}
-		targets, err := publicHubAddrs(ctx, host)
+		targets, allowedFakeIPs, err := resolvePublicHubAddrs(ctx, host, deps)
 		if err != nil {
 			return nil, err
 		}
+		dialFn := rawDial
+		if deps.rawDial == nil && len(allowedFakeIPs) > 0 {
+			perDial := &net.Dialer{
+				Timeout:   timeout,
+				KeepAlive: 30 * time.Second,
+				Control:   publicHubDialControl(allowedFakeIPs, airgapActive),
+			}
+			dialFn = perDial.DialContext
+		}
 		var lastErr error
-		for _, ip := range targets {
-			conn, dialErr := dial(ctx, network, net.JoinHostPort(ip.String(), port))
+		for _, ip := range netguard.PreferIPv4(targets) {
+			conn, dialErr := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
 			lastErr = dialErr
 		}
 		if lastErr == nil {
-			return nil, errors.New("hub dial to a private address is not allowed")
+			return nil, errHubDialPrivateBlocked
 		}
 		return nil, lastErr
 	}
 }
 
 func publicHubAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		if !netguard.IsPublicIP(ip) {
-			return nil, errors.New("hub dial to a private address is not allowed")
-		}
-		return []netip.Addr{ip.Unmap()}, nil
+	addrs, _, err := resolvePublicHubAddrs(ctx, host, hubDialDeps{})
+	return addrs, err
+}
+
+func resolvePublicHubAddrs(
+	ctx context.Context,
+	host string,
+	deps hubDialDeps,
+) ([]netip.Addr, map[netip.Addr]struct{}, error) {
+	airgapActive := deps.airgapEnabled
+	if airgapActive == nil {
+		airgapActive = airgap.Enabled
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if airgapActive() {
+		return nil, nil, airgap.ErrBlocked
+	}
+	cleanHost := netaddr.NormalizeHost(host)
+	if cleanHost == "" || strings.Contains(cleanHost, "%") {
+		return nil, nil, errHubDialPrivateBlocked
+	}
+	if ip, err := netip.ParseAddr(cleanHost); err == nil {
+		// Literal IPs (including literal 198.18.x.x) are never allowed through
+		// the DNS-resolved TUN Fake-IP path.
+		if !netguard.IsPublicIP(ip) {
+			return nil, nil, errHubDialPrivateBlocked
+		}
+		return []netip.Addr{ip.Unmap()}, nil, nil
+	}
+	if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
+		return nil, nil, errHubDialPrivateBlocked
+	}
+	lookup := deps.lookupNetIP
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
+	}
+	hasTUN := deps.hasTUNFakeIP
+	if hasTUN == nil {
+		hasTUN = netguard.HasActiveTUNFakeIPInterface
+	}
+	ips, err := lookup(ctx, "ip", host)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	canUseFakeIP := !airgapActive() && netguard.IsPublicHostname(host)
+	var checkedTUN, tunActive bool
+	tunOK := func() bool {
+		if !checkedTUN {
+			checkedTUN = true
+			tunActive = hasTUN()
+		}
+		return tunActive
 	}
 	allowed := make([]netip.Addr, 0, len(ips))
+	var allowedFakeIPs map[netip.Addr]struct{}
 	for _, ip := range ips {
-		if !netguard.IsPublicIP(ip) {
+		if netguard.IsPublicIP(ip) {
+			allowed = append(allowed, ip.Unmap())
 			continue
 		}
-		allowed = append(allowed, ip.Unmap())
+		// Narrow TUN Fake-IP allowance: only for validated non-IP public
+		// hostnames resolved via DNS when Air-Gap mode is OFF and this machine
+		// currently has an UP non-loopback 198.18.0.0/15 interface.
+		if canUseFakeIP && netguard.IsTUNFakeIP(ip) && tunOK() {
+			unmapped := ip.Unmap()
+			if allowedFakeIPs == nil {
+				allowedFakeIPs = make(map[netip.Addr]struct{}, len(ips))
+			}
+			allowedFakeIPs[unmapped] = struct{}{}
+			allowed = append(allowed, unmapped)
+		}
 	}
 	if len(allowed) == 0 {
-		return nil, errors.New("hub dial to a private address is not allowed")
+		return nil, nil, errHubDialPrivateBlocked
 	}
-	return allowed, nil
+	return allowed, allowedFakeIPs, nil
 }
 
 func sameHubOrigin(a, b *url.URL) bool {

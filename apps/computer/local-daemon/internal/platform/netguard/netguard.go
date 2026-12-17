@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/secguard-go/airgap"
@@ -26,7 +28,109 @@ var (
 	ErrDisallowedIP = errors.New("link-local, multicast, metadata and unspecified addresses are not allowed")
 	// ErrPlainHTTPPublic indicates a plain HTTP request targeted a non-private address.
 	ErrPlainHTTPPublic = errors.New("plain HTTP is allowed only for localhost and private network endpoints")
+
+	tunFakeIPPrefix = netip.MustParsePrefix("198.18.0.0/15")
+
+	tunFakeIPDetectorMu sync.RWMutex
+	tunFakeIPDetector   func() bool
 )
+
+// IsTUNFakeIP reports whether addr is an unzoned IPv4 address (or IPv4-mapped
+// IPv6 address) in the RFC 2544 TUN Fake-IP pool (198.18.0.0/15) used by
+// Clash / FlClash / Mihomo / Surge virtual TUN adapters.
+func IsTUNFakeIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	unmapped := addr.Unmap()
+	return unmapped.Is4() && tunFakeIPPrefix.Contains(unmapped)
+}
+
+// IsPublicHostname reports whether host is a validated non-IP public DNS
+// hostname (never an IP literal, alternative numeric IPv4, single-label
+// intranet name, localhost, .local, .internal, .home.arpa, or cloud metadata
+// hostname).
+func IsPublicHostname(host string) bool {
+	if host == "" {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] <= 0x20 || host[i] == 0x7f {
+			return false
+		}
+	}
+	if err := netaddr.ValidatePublicHostSyntax(host); err != nil {
+		return false
+	}
+	clean := netaddr.NormalizeHost(host)
+	if clean == "" || !strings.Contains(clean, ".") {
+		return false
+	}
+	if _, err := netip.ParseAddr(clean); err == nil {
+		return false
+	}
+	return true
+}
+
+// HasActiveTUNFakeIPInterface reports whether this machine currently has an UP,
+// non-loopback network interface holding an address in 198.18.0.0/15 (Clash /
+// FlClash / Mihomo / Surge TUN Fake-IP pool) using Go stdlib with zero
+// subprocesses.
+func HasActiveTUNFakeIPInterface() bool {
+	tunFakeIPDetectorMu.RLock()
+	fn := tunFakeIPDetector
+	tunFakeIPDetectorMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return detectActiveTUNFakeIPInterface()
+}
+
+// SetTUNFakeIPDetectorForTest overrides HasActiveTUNFakeIPInterface for unit
+// tests and returns a cleanup function that restores the previous detector.
+func SetTUNFakeIPDetectorForTest(fn func() bool) func() {
+	tunFakeIPDetectorMu.Lock()
+	prev := tunFakeIPDetector
+	tunFakeIPDetector = fn
+	tunFakeIPDetectorMu.Unlock()
+	return func() {
+		tunFakeIPDetectorMu.Lock()
+		tunFakeIPDetector = prev
+		tunFakeIPDetectorMu.Unlock()
+	}
+}
+
+func detectActiveTUNFakeIPInterface() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, rawAddr := range addrs {
+			var ip net.IP
+			switch v := rawAddr.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil {
+				continue
+			}
+			if addr, ok := netip.AddrFromSlice(ip); ok && IsTUNFakeIP(addr) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // IsDisallowedIP reports whether addr must never be dialed by outbound Daemon
 // probes or proxies (invalid, IPv6 zone-scoped, link-local, multicast,
@@ -125,13 +229,116 @@ func PreferIPv4(addrs []netip.Addr) []netip.Addr {
 	return netaddr.PreferIPv4(addrs)
 }
 
+type dialDeps struct {
+	lookupNetIP   func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	hasTUNFakeIP  func() bool
+	airgapEnabled func() bool
+	rawDial       func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+func dialControlForNetguard(
+	requirePrivate bool,
+	allowedFakeIPs map[netip.Addr]struct{},
+	airgapEnabled func() bool,
+) func(string, string, syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		addrPort, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return ErrDisallowedIP
+		}
+		addr := addrPort.Addr()
+		if err := ValidateDialAddr(addr, requirePrivate); err != nil {
+			if !requirePrivate && !airgapEnabled() && len(allowedFakeIPs) > 0 && IsTUNFakeIP(addr) {
+				if _, ok := allowedFakeIPs[addr.Unmap()]; ok {
+					return nil
+				}
+			}
+			return err
+		}
+		return nil
+	}
+}
+
+func filterDialAddrsWithFakeIP(
+	ips []netip.Addr,
+	requirePrivate bool,
+	allowTUNFakeIP bool,
+	hasTUN func() bool,
+) ([]netip.Addr, map[netip.Addr]struct{}, error) {
+	allowed := make([]netip.Addr, 0, len(ips))
+	var allowedFakeIPs map[netip.Addr]struct{}
+	var firstErr error
+	var checkedTUN, tunActive bool
+	tunOK := func() bool {
+		if !checkedTUN {
+			checkedTUN = true
+			tunActive = hasTUN()
+		}
+		return tunActive
+	}
+	for _, ip := range ips {
+		if err := ValidateDialAddr(ip, requirePrivate); err != nil {
+			// Narrow TUN Fake-IP allowance: only for validated non-IP public
+			// hostnames resolved via DNS when requirePrivate is false, Air-Gap
+			// mode is disabled, and an UP non-loopback 198.18.0.0/15 interface
+			// exists on this host.
+			if allowTUNFakeIP && IsTUNFakeIP(ip) && tunOK() {
+				unmapped := ip.Unmap()
+				if allowedFakeIPs == nil {
+					allowedFakeIPs = make(map[netip.Addr]struct{}, len(ips))
+				}
+				allowedFakeIPs[unmapped] = struct{}{}
+				allowed = append(allowed, unmapped)
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		allowed = append(allowed, ip.Unmap())
+	}
+	if len(allowed) == 0 {
+		if firstErr != nil {
+			return nil, nil, firstErr
+		}
+		return nil, nil, errors.New("no allowed IP addresses resolved")
+	}
+	return allowed, allowedFakeIPs, nil
+}
+
 // DialContext returns a net.Dialer.DialContext wrapper that resolves hostnames
 // and enforces ValidateDialAddr / FilterDialAddrs at connect time to prevent
 // DNS rebinding and SSRF.
 func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Context, network, address string) (net.Conn, error) {
-	dialer := &net.Dialer{
+	return dialContextWithDeps(requirePrivate, timeout, dialDeps{})
+}
+
+func dialContextWithDeps(
+	requirePrivate bool,
+	timeout time.Duration,
+	deps dialDeps,
+) func(ctx context.Context, network, address string) (net.Conn, error) {
+	lookup := deps.lookupNetIP
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupNetIP
+	}
+	hasTUN := deps.hasTUNFakeIP
+	if hasTUN == nil {
+		hasTUN = HasActiveTUNFakeIPInterface
+	}
+	airgapActive := deps.airgapEnabled
+	if airgapActive == nil {
+		airgapActive = airgap.Enabled
+	}
+	baseDialer := &net.Dialer{
 		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
+		Control:   dialControlForNetguard(requirePrivate, nil, airgapActive),
+	}
+	rawDial := baseDialer.DialContext
+	if deps.rawDial != nil {
+		rawDial = deps.rawDial
 	}
 	baseDial := func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
@@ -146,10 +353,12 @@ func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Co
 			return nil, ErrDisallowedIP
 		}
 		if ip, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+			// Literal IPs (including literal 198.18.x.x) never qualify for
+			// DNS-resolved TUN Fake-IP allowance.
 			if err := ValidateDialAddr(ip, requirePrivate); err != nil {
 				return nil, err
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			return rawDial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
 		}
 		if IsAlternativeIPv4Host(cleanHost) {
 			return nil, ErrDisallowedIP
@@ -157,20 +366,30 @@ func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Co
 		if netaddr.IsMetadataHostname(cleanHost) {
 			return nil, ErrMetadataHost
 		}
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		ips, err := lookup(ctx, "ip", host)
 		if err != nil {
 			return nil, err
 		}
 		if len(ips) == 0 {
 			return nil, fmt.Errorf("no IP addresses resolved for %s", host)
 		}
-		allowed, err := FilterDialAddrs(ips, requirePrivate)
+		allowTUNFakeIP := !requirePrivate && !airgapActive() && IsPublicHostname(host)
+		allowed, allowedFakeIPs, err := filterDialAddrsWithFakeIP(ips, requirePrivate, allowTUNFakeIP, hasTUN)
 		if err != nil {
 			return nil, err
 		}
+		dialFn := rawDial
+		if deps.rawDial == nil && len(allowedFakeIPs) > 0 {
+			perDial := &net.Dialer{
+				Timeout:   timeout,
+				KeepAlive: 30 * time.Second,
+				Control:   dialControlForNetguard(requirePrivate, allowedFakeIPs, airgapActive),
+			}
+			dialFn = perDial.DialContext
+		}
 		var lastErr error
 		for _, ip := range PreferIPv4(allowed) {
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, dialErr := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
