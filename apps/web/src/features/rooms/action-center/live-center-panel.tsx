@@ -726,6 +726,16 @@ export function LiveCenterPanel({
   const hasLiveViewContent =
     hasInProgressContent || effectiveRecentlyCompleted.length > 0;
   const actionHomeActive = canFetch && !filterActive && hasActionHomeContent;
+  const actionHomeStrip =
+    canFetch && !filterActive ? (
+      <Suspense fallback={null}>
+        <LazyLiveCenterActionHomeStrip
+          onHasItemsChange={setHasActionHomeContent}
+          onNavigate={handleExplicitJump}
+          tenantId={tenantId}
+        />
+      </Suspense>
+    ) : null;
 
   const showInitialSkeleton =
     (inbox.isLoading &&
@@ -1239,15 +1249,7 @@ export function LiveCenterPanel({
               />
             ) : view === "all" ? (
               <div className="flex flex-col gap-3.5">
-                {canFetch && !filterActive ? (
-                  <Suspense fallback={null}>
-                    <LazyLiveCenterActionHomeStrip
-                      onHasItemsChange={setHasActionHomeContent}
-                      onNavigate={handleExplicitJump}
-                      tenantId={tenantId}
-                    />
-                  </Suspense>
-                ) : null}
+                {actionHomeStrip}
                 {renderNeedsYouBlock()}
                 {renderInProgressBlock()}
                 {renderWorkGroupBlock("waiting")}
@@ -1316,15 +1318,7 @@ export function LiveCenterPanel({
               </div>
             ) : view === "needs-you" ? (
               <div className="flex flex-col gap-3.5">
-                {canFetch && !filterActive ? (
-                  <Suspense fallback={null}>
-                    <LazyLiveCenterActionHomeStrip
-                      onHasItemsChange={setHasActionHomeContent}
-                      onNavigate={handleExplicitJump}
-                      tenantId={tenantId}
-                    />
-                  </Suspense>
-                ) : null}
+                {actionHomeStrip}
                 {renderNeedsYouBlock()}
                 {renderSnoozedExtrasBlock()}
                 {!hasNeedsYouContent &&
