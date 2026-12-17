@@ -19,6 +19,10 @@ func (a *App) proveLocalIdentity(c *gin.Context) {
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "not a local installation")
 		return
 	}
+	if !localDisplay(c.Request) {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "local identity is available on this computer only")
+		return
+	}
 	key, err := localidentity.DecodeKey(a.cfg.LocalIdentityKey)
 	if err != nil {
 		a.internalError(c, "decode local identity key", err)
@@ -39,6 +43,10 @@ func (a *App) proveLocalIdentity(c *gin.Context) {
 func (a *App) createLocalSession(c *gin.Context) {
 	if a.cfg.LocalIdentityKey == "" {
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "not a local installation")
+		return
+	}
+	if !localDisplay(c.Request) {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "local session is available on this computer only")
 		return
 	}
 	key, err := localidentity.DecodeKey(a.cfg.LocalIdentityKey)
