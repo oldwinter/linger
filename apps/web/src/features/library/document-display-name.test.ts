@@ -10,7 +10,7 @@ describe("document-display-name", () => {
   it("strips matching representation extension for editable documents", () => {
     const doc = {
       format: "blocknote" as const,
-      representation_format: undefined,
+      representation_format: undefined as unknown as string,
       title: "  Release Plan.md  ",
     };
 

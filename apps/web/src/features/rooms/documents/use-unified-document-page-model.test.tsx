@@ -1,47 +1,29 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router";
-import { describe, expect, it, vi } from "vitest";
-import * as Y from "yjs";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { WorkspaceTreeContext } from "@/features/library/workspace-tree";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import type { RoomDocumentCollaborationSession } from "./room-document-collaboration";
 import { useUnifiedDocumentPageModel } from "./use-unified-document-page-model";
 
-vi.mock("./document-editor-preload", () => ({
-  preloadDocumentEditor: vi.fn(async () => undefined),
-}));
-
-vi.mock("./room-document-collaboration", async (loadOriginal) => {
-  const original =
-    await loadOriginal<typeof import("./room-document-collaboration")>();
-  return {
-    ...original,
-    openRoomDocumentSession: vi.fn(
-      async (input: {
-        readOnly: boolean;
-      }): Promise<RoomDocumentCollaborationSession> => ({
-        awareness: null,
-        destroy: vi.fn(async () => undefined),
-        document: new Y.Doc(),
-        getSaveSnapshot: () => ({ canEdit: !input.readOnly, status: "Saved" }),
-        readOnly: input.readOnly,
-        subscribeSaveState: () => () => undefined,
-        user: { actorId: "actor-jenny", color: "#000", name: "Jenny" },
-      }),
-    ),
-  };
-});
-
 describe("useUnifiedDocumentPageModel null document.from safety (#1732)", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
   it("resolves room and wiki bindings when document.from contains null entries", async () => {
     const runtime = createTestTeamHubRuntime();
     const tenantId = runtime.seed.tenant.id;
-    const actor = runtime.seed.humanActor;
+    const actor = {
+      display_name: "Jenny",
+      id: "actor-jenny",
+      kind: "human" as const,
+      tenant_id: tenantId,
+    };
 
     runtime.server
       .on("GET", "/v0/tenants/{tenantId}/me/document-tree", () => ({
@@ -84,13 +66,18 @@ describe("useUnifiedDocumentPageModel null document.from safety (#1732)", () => 
         },
       }));
 
+    const offlineRuntime = {
+      ...runtime,
+      documentRuntimeUrl: undefined,
+    };
+
     function renderModel(documentId: string) {
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
       });
       const wrapper = ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={queryClient}>
-          <TeamHubRuntimeProvider runtime={runtime}>
+          <TeamHubRuntimeProvider runtime={offlineRuntime}>
             <WorkspaceTreeContext.Provider
               value={{
                 desktopSidebarVisible: true,
@@ -119,6 +106,7 @@ describe("useUnifiedDocumentPageModel null document.from safety (#1732)", () => 
     const roomDoc = renderModel("doc-room");
     await waitFor(() => expect(roomDoc.result.current.roomId).toBe("room-42"));
     expect(roomDoc.result.current.isEditing).toBe(true);
+    roomDoc.unmount();
 
     const wikiDoc = renderModel("doc-wiki");
     await waitFor(() =>
@@ -126,5 +114,6 @@ describe("useUnifiedDocumentPageModel null document.from safety (#1732)", () => 
     );
     expect(wikiDoc.result.current.roomId).toBeUndefined();
     expect(wikiDoc.result.current.isEditing).toBe(false);
+    wikiDoc.unmount();
   });
 });
