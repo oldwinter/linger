@@ -67,11 +67,11 @@ export const coreModulesMessages = defineMessages("coreModules", {
     "Scheduled automated prompts, reminders, and proactive check-ins.",
   modRoutinesProactiveResource:
     "Pauses local reminder scheduler and proactive look-around sweeps when off.",
-  modRoomDeckTitle: "Room Deck & Multi-Pane",
+  modRoomDeckTitle: "Room Deck",
   modRoomDeckDescription:
-    "Split multi-room tiled deck layout for monitoring parallel threads.",
+    "Catch up on Rooms one card at a time, explore a random Room, or see which Agents are online.",
   modRoomDeckResource:
-    "Hides deck split controls and stays on single focused room view when off.",
+    "Hides shortcuts to catch up, explore a random Room, and find online Agents when off.",
   modPersonalKnowledgeTitle: "Personal Wiki",
   modPersonalKnowledgeDescription:
     "Structured knowledge base compiled from rooms, notes, and documents.",

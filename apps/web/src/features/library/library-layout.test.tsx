@@ -12,6 +12,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { CoreModuleRouteGate } from "@/features/core-modules/core-module-route-gate";
+import { CoreModulesProvider } from "@/features/core-modules/core-modules-context";
+import { writeDisabledCoreModules } from "@/features/core-modules/core-modules-store";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
@@ -144,6 +147,56 @@ describe("Library layout", () => {
       screen.queryByRole("navigation", { name: "Library mobile navigation" }),
     ).toBeNull();
   });
+
+  it.each(["wiki", "wiki/graph"])(
+    "shows just the gate on disabled %s routes and restores the sidebar on enable",
+    async (route) => {
+      writeDisabledCoreModules("account", ["personal-knowledge"]);
+      const router = createMemoryRouter(
+        [
+          {
+            path: "/t/:tenantId/library",
+            element: <LibraryLayout />,
+            children: [
+              {
+                path: "wiki/*",
+                element: (
+                  <CoreModuleRouteGate moduleId="personal-knowledge">
+                    <TestLibrarySurface>Wiki page</TestLibrarySurface>
+                  </CoreModuleRouteGate>
+                ),
+              },
+            ],
+          },
+        ],
+        { initialEntries: [`/t/tenant-northstar/library/${route}`] },
+      );
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={createTestTeamHubRuntime()}>
+            <CoreModulesProvider accountId="account" initialOverride={{}}>
+              <RouterProvider router={router} />
+            </CoreModulesProvider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      expect(
+        screen.getByTestId("core-module-gate-personal-knowledge"),
+      ).toBeVisible();
+      expect(screen.queryByRole("complementary", { hidden: true })).toBeNull();
+      expect(screen.queryByTestId("expand-library-sidebar")).toBeNull();
+      expect(screen.queryByRole("separator")).toBeNull();
+      expect(screen.queryByText("Wiki page")).toBeNull();
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Enable Personal Wiki" }),
+      );
+      expect(
+        await screen.findByRole("navigation", { name: "Wiki directory" }),
+      ).toBeVisible();
+      expect(screen.getByText("Wiki page")).toBeVisible();
+    },
+  );
 
   it("shows the persistent Wiki directory sidebar on Wiki routes", async () => {
     const runtime = createTestTeamHubRuntime();

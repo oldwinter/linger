@@ -267,8 +267,7 @@ export function resolveSettingsSectionPath(
     case "modules":
       return `${base}/modules`;
     case "airgap":
-      // Falls back cleanly to privacy-router until #126 registers /settings/airgap.
-      return `${base}/privacy-router?section=airgap`;
+      return `${base}/system?tab=network`;
     case "knowledge-vaults":
       return `${base}/knowledge-vaults`;
     case "appearance":

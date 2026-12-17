@@ -41,21 +41,21 @@ func (c *agentsCommand) Run(ctx context.Context, rt *Runtime, args []string) int
 		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
 		return 0
 	}
-	if args[0] != "list" {
-		return failCLI(rt, false, "INVALID_ARGS", fmt.Sprintf("unknown agents subcommand %q (expected 'list')", args[0]))
+	sub, rest := splitCommand(args)
+	if sub != "list" {
+		return failCLI(rt, hasJSONFlag(rest), "INVALID_ARGS", fmt.Sprintf("unknown agents subcommand %q (expected 'list')", sub))
 	}
 	var (
 		purpose string
 		status  string
 		query   string
-		asJSON  bool
+		asJSON  = hasJSONFlag(rest, "--purpose", "--status", "--query", "-q")
 	)
-	rest := args[1:]
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
 		switch arg {
 		case "--json":
-			asJSON = true
+			continue
 		case "--purpose":
 			if i+1 >= len(rest) {
 				return failCLI(rt, asJSON, "INVALID_ARGS", "--purpose requires a value")

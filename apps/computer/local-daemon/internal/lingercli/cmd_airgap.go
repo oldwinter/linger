@@ -31,12 +31,11 @@ func (c *airgapCommand) Run(ctx context.Context, rt *Runtime, args []string) int
 		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
 		return 0
 	}
-	action := strings.ToLower(strings.TrimSpace(args[0]))
-	var asJSON bool
-	for _, arg := range args[1:] {
-		if arg == "--json" {
-			asJSON = true
-		} else {
+	sub, rest := splitCommand(args)
+	action := strings.ToLower(strings.TrimSpace(sub))
+	asJSON := hasJSONFlag(rest)
+	for _, arg := range rest {
+		if arg != "--json" {
 			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
 		}
 	}

@@ -9,6 +9,8 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { useAirgap } from "@/features/airgap/airgap-context";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -195,7 +197,16 @@ export function DeepLinkAirgapConfirmBanner({
 }: DeepLinkAirgapConfirmBannerProps) {
   const t = useT();
   const { pendingAirgapConfirmation } = useDeepLinkStore();
+  const { available, enabled } = useAirgap();
   if (!pendingAirgapConfirmation) return null;
+
+  const alreadyOff =
+    available && !enabled && pendingAirgapConfirmation.action === "off";
+  const title = alreadyOff
+    ? m.airgapAlreadyOff
+    : pendingAirgapConfirmation.action === "toggle"
+      ? m.airgapToggleTitle
+      : m.airgapConfirmTitle;
 
   return (
     <div
@@ -208,11 +219,9 @@ export function DeepLinkAirgapConfirmBanner({
           <Icon icon={Shield01Icon} size={18} />
         </span>
         <div className="min-w-0 flex-1 space-y-2">
-          <h3 className="text-sm font-semibold text-foreground">
-            {t(m.airgapConfirmTitle)}
-          </h3>
+          <h3 className="text-sm font-semibold text-foreground">{t(title)}</h3>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            {t(m.airgapConfirmBody)}
+            {t(alreadyOff ? m.airgapUnchanged : m.airgapConfirmBody)}
           </p>
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <Button
@@ -234,7 +243,11 @@ export function DeepLinkAirgapConfirmBanner({
               tone="secondary"
               type="button"
             >
-              {t(m.airgapConfirmCancel)}
+              {t(
+                available && enabled
+                  ? m.airgapConfirmCancel
+                  : commonMessages.close,
+              )}
             </Button>
           </div>
         </div>

@@ -42,6 +42,15 @@ export const localVaultsMessages = defineMessages("localVaults", {
     "This only detaches the vault and clears LingerX's local search index cache. Your original Markdown files on disk will not be deleted.",
   unmountConfirmAction: "Unmount vault",
   unmountFailed: "Could not unmount vault.",
+  vaultInvalidPath: "Check the vault folder or file path and try again.",
+  vaultInvalidSubpath:
+    "Use a relative folder inside the vault. Avoid empty path segments, “.” and “..”.",
+  vaultSymlinkEscape:
+    "Choose a path inside the vault that does not pass through a symbolic link.",
+  vaultSensitivePath:
+    "Choose a path that avoids hidden, ignored or sensitive files and folders.",
+  vaultNotFound: "Vault not found. Check that the folder is still mounted.",
+  vaultActionFailed: "Couldn’t complete the vault operation. Try again.",
   localComputerUnavailable: "Local Computer is unavailable.",
   connectComputerFirst: "Connect a Local Computer before attaching a vault.",
   cliInstallFailed: "Could not install linger CLI.",
@@ -101,9 +110,15 @@ export const localVaultsMessages = defineMessages("localVaults", {
   deepLinkReplaceDraft: "Replace draft",
   deepLinkAppendDraft: "Append to draft",
   deepLinkDismiss: "Dismiss preview",
+  deepLinkAgentNotFound:
+    "Couldn’t find the Agent in this link. Check the name or handle and try again.",
+  deepLinkAgentUnavailable: "Couldn’t open this Agent’s chat. Try again.",
+  airgapAlreadyOff: "Air-Gap mode is already off",
+  airgapUnchanged: "The external link made no changes.",
+  airgapToggleTitle: "External link requested a change to Air-Gap mode",
   airgapConfirmTitle: "External link requested disabling Air-Gap mode",
   airgapConfirmBody:
-    "External linger:// links cannot silently unlock Air-Gap mode. Open Privacy & Air-Gap settings to confirm manually.",
+    "External links cannot change Air-Gap mode. You can change it manually in Settings › System › Network activity.",
   airgapConfirmReview: "Review Air-Gap settings",
   airgapConfirmCancel: "Keep Air-Gap locked",
 });

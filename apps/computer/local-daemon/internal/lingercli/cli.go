@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -110,10 +111,11 @@ func Run(ctx context.Context, args []string, rt *Runtime) int {
 		printRootUsage(rt)
 		return 0
 	}
-	switch args[0] {
+	name, rest := splitCommand(args)
+	switch name {
 	case "-h", "--help", "help":
-		if len(args) > 1 {
-			if cmd, ok := rt.Registry.Lookup(args[1]); ok {
+		if len(rest) > 0 {
+			if cmd, ok := rt.Registry.Lookup(rest[0]); ok {
 				_, _ = fmt.Fprintln(rt.Stdout, cmd.Usage())
 				return 0
 			}
@@ -125,12 +127,17 @@ func Run(ctx context.Context, args []string, rt *Runtime) int {
 		return 0
 	}
 
-	cmd, ok := rt.Registry.Lookup(args[0])
+	cmd, ok := rt.Registry.Lookup(name)
 	if !ok {
-		_, _ = fmt.Fprintf(rt.Stderr, "Unknown command %q. Run 'linger --help' for usage.\n", args[0])
+		message := fmt.Sprintf("Unknown command %q. Run 'linger --help' for usage.", name)
+		if hasJSONFlag(rest) {
+			failCLI(rt, true, "UNKNOWN_COMMAND", message)
+		} else {
+			_, _ = fmt.Fprintln(rt.Stderr, message)
+		}
 		return 2
 	}
-	return cmd.Run(ctx, rt, args[1:])
+	return cmd.Run(ctx, rt, rest)
 }
 
 func printRootUsage(rt *Runtime) {
@@ -187,6 +194,38 @@ func failOpenURI(rt *Runtime, asJSON bool, uri string, err error) int {
 		"OPEN_FAILED",
 		fmt.Sprintf("failed to open %s: %v", uri, err),
 	)
+}
+
+// splitCommand passes a leading --json through to the argument parser, even
+// when it precedes the command or subcommand. Never mutate the caller's argv.
+func splitCommand(args []string) (string, []string) {
+	for i, arg := range args {
+		if arg != "--json" {
+			if i == 0 {
+				return arg, args[1:]
+			}
+			return arg, slices.Concat(args[:1], args[i+1:])
+		}
+	}
+	return "", args
+}
+
+// Check output mode before validation can fail. Only skip values consumed by
+// this parser, so an unsupported flag cannot swallow a trailing --json.
+func hasJSONFlag(args []string, valueFlags ...string) bool {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--":
+			return false
+		case "--json":
+			return true
+		default:
+			if slices.Contains(valueFlags, args[i]) {
+				i++
+			}
+		}
+	}
+	return false
 }
 
 func hasHelpFlag(args []string) bool {

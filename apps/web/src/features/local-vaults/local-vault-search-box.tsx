@@ -20,6 +20,7 @@ import { writeClipboardText } from "@/lib/clipboard";
 
 import { searchMountedLocalVaults } from "./api";
 import { desktopLocalVaults, isMacPlatform } from "./desktop-bridge";
+import { formatActionError } from "./local-vault-error";
 import { localVaultsMessages as m } from "./local-vaults.messages";
 import {
   VAULT_LINE_CHIP_CLASS,
@@ -95,7 +96,7 @@ export function LocalVaultSearchBox({
       if (id === searchId.current) setResult(res);
     } catch (error) {
       if (id === searchId.current) {
-        setErrorText(error instanceof Error ? error.message : String(error));
+        setErrorText(formatActionError(error, t));
       }
     } finally {
       if (id === searchId.current) setSearching(false);

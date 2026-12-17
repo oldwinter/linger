@@ -33,14 +33,14 @@ func (c *openCommand) Run(ctx context.Context, rt *Runtime, args []string) int {
 		return 0
 	}
 	var (
-		asJSON   bool
+		asJSON   = hasJSONFlag(args)
 		printURL bool
 		target   string
 	)
 	for _, arg := range args {
 		switch arg {
 		case "--json":
-			asJSON = true
+			continue
 		case "--print-url":
 			printURL = true
 		default:
