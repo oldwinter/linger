@@ -482,7 +482,7 @@ function LiveAtmosphereSettingRow() {
           city: atmosphere.worldRadioStation.city,
         })
       : atmosphere.source === "city" && atmosphere.activeCity
-        ? `${atmosphere.activeCity.label} (${atmosphere.activeCity.region})`
+        ? `${offlineAtmosphereCityLabel(atmosphere.activeCity, t)} (${atmosphere.activeCity.region})`
         : atmosphere.source === "manual"
           ? t(liveAtmosphereMessages.sourceManual)
           : t(liveAtmosphereMessages.sourceLocal);

@@ -87,4 +87,26 @@ export const autoreviewMessages = defineMessages("autoreview", {
   computerOfflineHint:
     "Local Computer is offline. TeamHub outbound connector alerts remain visible below; reconnect to edit local rules.",
   loadFailed: "Unable to load Auto-review status right now.",
+  errorEvaluateFailed:
+    "Unable to run the Auto-review dry-run check on this computer. Check that it is online and up to date, then try again.",
+  errorConfigSyncFailed:
+    "Failed to sync Auto-review settings to this computer. Try again once it is connected.",
+  errorRuleSaveFailed:
+    "Unable to save this personal Auto-review rule. Try again.",
+  errorRuleDeleteFailed:
+    "Unable to delete this personal Auto-review rule. Try again.",
+  errorComputerOffline: "This computer is offline. Reconnect it and try again.",
+  errorPolicyLocked:
+    "Organization security policy locks this Auto-review control.",
+  errorNonLoopbackEndpoint:
+    "Local Auto-review model endpoint must be a loopback address (127.0.0.1 or localhost).",
+  errorInvalidRequest: "Check the Auto-review input and try again.",
+  errorUnsupported:
+    "Update Local Computer on this machine to use Auto-review controls.",
+  errorTimeout: "The Auto-review check timed out on this computer. Try again.",
+  errorForbidden:
+    "Only organization administrators can change this Auto-review setting.",
+  errorNetworkUnreachable:
+    "Could not reach TeamHub. Check your network connection and try again.",
+  errorGeneric: "Auto-review request failed. Try again.",
 });

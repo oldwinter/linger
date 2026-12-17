@@ -9,7 +9,10 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { HubSearchDrawer } from "./hub-search-drawer";
 import {
@@ -21,7 +24,10 @@ const GiB = 1024 ** 3;
 const tenantId = "tenant-northstar";
 const computerId = "computer-mac-24";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
 
 function makeHubSearchResponse(
   overrides?: Partial<LocalModelsHubSearchResponse>,
@@ -239,5 +245,57 @@ describe("HubSearchDrawer", () => {
         screen.getByText(/Update Local Computer to browse/u),
       ).toBeVisible();
     });
+  });
+
+  it("localizes structured hub search errors in zh-CN instead of dumping raw Go URL errors (#1756)", async () => {
+    await setLanguage("zh-CN");
+
+    const cases: readonly {
+      readonly code: string;
+      readonly expected: string;
+      readonly status: number;
+    }[] = [
+      {
+        code: "HUB_SEARCH_NETWORK_BLOCKED",
+        expected: zhCN.localModels.hubSearchErrorNetworkBlocked,
+        status: 502,
+      },
+      {
+        code: "HUB_SEARCH_AIRGAP_BLOCKED",
+        expected: zhCN.localModels.hubSearchErrorAirgap,
+        status: 409,
+      },
+      {
+        code: "HUB_SEARCH_RATE_LIMITED",
+        expected: zhCN.localModels.hubSearchErrorRateLimited,
+        status: 429,
+      },
+      {
+        code: "HUB_SEARCH_TIMEOUT",
+        expected: zhCN.localModels.hubSearchErrorTimeout,
+        status: 503,
+      },
+      {
+        code: "HUB_SEARCH_UPSTREAM_FAILED",
+        expected: zhCN.localModels.hubSearchErrorUpstream,
+        status: 502,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on("GET", localModelsHubSearchPath, () =>
+        teamHubErrorResponse(
+          testCase.status,
+          testCase.code,
+          'modelscope: Put "https://modelscope.cn/api/v1/dolphin/models": hub dial to a private address is not allowed',
+        ),
+      );
+      const { unmount } = renderDrawer(runtime);
+      const banner = await screen.findByTestId("hub-search-error");
+      expect(banner).toHaveTextContent(testCase.expected);
+      expect(banner.textContent).not.toContain('Put "https://modelscope.cn');
+      unmount();
+    }
   });
 });

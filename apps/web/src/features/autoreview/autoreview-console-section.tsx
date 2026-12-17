@@ -12,7 +12,12 @@ import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -49,6 +54,48 @@ function boundaryLabel(
     default:
       return m.boundaryUnknown;
   }
+}
+
+function formatAutoReviewError(err: unknown, t: Translate): string {
+  if (err instanceof TeamHubTransportError) {
+    return t(m.errorNetworkUnreachable);
+  }
+  if (err instanceof TeamHubError) {
+    switch (err.code) {
+      case "AUTOREVIEW_EVALUATE_FAILED":
+        return t(m.errorEvaluateFailed);
+      case "AUTOREVIEW_DAEMON_SYNC_FAILED":
+        return t(m.errorConfigSyncFailed);
+      case "AUTOREVIEW_RULE_SAVE_FAILED":
+        return t(m.errorRuleSaveFailed);
+      case "AUTOREVIEW_RULE_DELETE_FAILED":
+        return t(m.errorRuleDeleteFailed);
+      case "AUTOREVIEW_NON_LOOPBACK_ENDPOINT":
+        return t(m.errorNonLoopbackEndpoint);
+      case "AUTOREVIEW_INVALID":
+      case "INVALID_REQUEST":
+        return t(m.errorInvalidRequest);
+      case "POLICY_LOCKED":
+      case "AUTOREVIEW_POLICY_LOCKED":
+      case "ENTERPRISE_POLICY_LOCKED":
+        return t(m.errorPolicyLocked);
+      case "LOCAL_COMPUTER_OFFLINE":
+        return t(m.errorComputerOffline);
+      case "LOCAL_AI_CONTROL_UNSUPPORTED":
+        return t(m.errorUnsupported);
+      case "LOCAL_AI_CONTROL_TIMEOUT":
+      case "LOCAL_AI_CONTROL_EXPIRED":
+        return t(m.errorTimeout);
+      case "FORBIDDEN":
+        return t(m.errorForbidden);
+      case "SERVICE_UNAVAILABLE":
+      case "BAD_GATEWAY":
+        return t(m.errorEvaluateFailed);
+      default:
+        return err.message || t(m.errorGeneric);
+    }
+  }
+  return errorMessage(err) || t(m.errorGeneric);
 }
 
 export interface AutoreviewConsoleSectionProps {
@@ -110,6 +157,7 @@ export function AutoreviewConsoleSection({
   const [dryRunInput, setDryRunInput] = useState("");
   const [dryRunResult, setDryRunResult] =
     useState<AutoReviewEvaluateResponse | null>(null);
+  const [dryRunError, setDryRunError] = useState<string | null>(null);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
 
@@ -145,7 +193,7 @@ export function AutoreviewConsoleSection({
     },
     onError: (err) => {
       setFeedbackNotice(null);
-      setFeedbackError(errorMessage(err));
+      setFeedbackError(formatAutoReviewError(err, t));
     },
     onSettled: () => {
       saveConfigPendingRef.current = false;
@@ -168,7 +216,7 @@ export function AutoreviewConsoleSection({
       }),
     onError: (err) => {
       setFeedbackNotice(null);
-      setFeedbackError(errorMessage(err));
+      setFeedbackError(formatAutoReviewError(err, t));
     },
     onSettled: () => {
       upsertRulePendingRef.current = false;
@@ -185,7 +233,7 @@ export function AutoreviewConsoleSection({
     mutationFn: (ruleId: string) => client!.deleteRule(ruleId),
     onError: (err) => {
       setFeedbackNotice(null);
-      setFeedbackError(errorMessage(err));
+      setFeedbackError(formatAutoReviewError(err, t));
     },
     onSettled: () => {
       deleteRulePendingRef.current = false;
@@ -200,7 +248,7 @@ export function AutoreviewConsoleSection({
     mutationFn: (target?: string) => client!.resetBreaker(target),
     onError: (err) => {
       setFeedbackNotice(null);
-      setFeedbackError(errorMessage(err));
+      setFeedbackError(formatAutoReviewError(err, t));
     },
     onSettled: () => {
       resetBreakerPendingRef.current = false;
@@ -216,7 +264,7 @@ export function AutoreviewConsoleSection({
     mutationFn: (category: string) => client!.revokeAutonomy(category),
     onError: (err) => {
       setFeedbackNotice(null);
-      setFeedbackError(errorMessage(err));
+      setFeedbackError(formatAutoReviewError(err, t));
     },
     onSettled: () => {
       revokeAutonomyPendingRef.current = false;
@@ -246,13 +294,17 @@ export function AutoreviewConsoleSection({
       );
     },
     onError: (err) => {
-      setFeedbackError(errorMessage(err));
+      setDryRunResult(null);
+      setDryRunError(formatAutoReviewError(err, t));
+    },
+    onMutate: () => {
+      setDryRunError(null);
     },
     onSettled: () => {
       dryRunPendingRef.current = false;
     },
     onSuccess: (res) => {
-      setFeedbackError(null);
+      setDryRunError(null);
       setDryRunResult(res);
     },
   });
@@ -734,7 +786,10 @@ export function AutoreviewConsoleSection({
       </div>
 
       {/* Live Dry-run Evaluator */}
-      <div className="flex flex-col gap-2.5 rounded-xl border border-border/80 p-4">
+      <div
+        className="flex flex-col gap-2.5 rounded-xl border border-border/80 p-4"
+        data-testid="autoreview-dry-run-card"
+      >
         <h3 className="text-sm font-medium text-app-ink">
           {t(m.dryRunHeading)}
         </h3>
@@ -742,7 +797,10 @@ export function AutoreviewConsoleSection({
           <input
             aria-label={t(m.dryRunCommandLabel)}
             className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-app-surface px-3 font-mono text-xs text-app-ink"
-            onChange={(event) => setDryRunInput(event.target.value)}
+            onChange={(event) => {
+              setDryRunInput(event.target.value);
+              if (dryRunError) setDryRunError(null);
+            }}
             placeholder={t(m.dryRunCommandPlaceholder)}
             value={dryRunInput}
           />
@@ -771,6 +829,11 @@ export function AutoreviewConsoleSection({
             {t(m.dryRunSubmitAction)}
           </Button>
         </div>
+        {dryRunError ? (
+          <div data-testid="autoreview-dry-run-error">
+            <FormFeedback tone="danger">{dryRunError}</FormFeedback>
+          </div>
+        ) : null}
         {dryRunResult ? (
           <div
             className="flex flex-wrap items-center gap-2 rounded-lg bg-muted/30 px-3 py-2 text-xs"

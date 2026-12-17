@@ -36,6 +36,8 @@ export const usageTelemetryMessages = defineMessages("usageTelemetry", {
   seriesCloudCached: "Cloud Cached",
   seriesCloudUncached: "Cloud Uncached",
   seriesOutput: "Output",
+  seriesHasFailures: "Has failed runs",
+  failureDotTitle: "{date}: {count} failed runs",
   tooltipRuns: "{count} runs",
   tooltipCompactions: "{count} compactions",
   tooltipFailures: "{count} failed",

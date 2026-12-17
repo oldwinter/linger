@@ -418,4 +418,66 @@ describe("UsageTelemetryView", () => {
       "· 5c",
     );
   });
+
+  it("renders a failure red-dot legend and SVG title when buckets have failures, and omits the legend when zero failures exist (#1757)", async () => {
+    const withFailureBuckets = [
+      {
+        date: "2026-12-11",
+        local_tokens: 10_000,
+        cloud_cached_tokens: 4_000,
+        cloud_uncached_tokens: 1_000,
+        output_tokens: 2_000,
+        runs: 3,
+        compactions: 0,
+        failures: 0,
+      },
+      {
+        date: "2026-12-12",
+        local_tokens: 12_000,
+        cloud_cached_tokens: 5_000,
+        cloud_uncached_tokens: 2_000,
+        output_tokens: 3_000,
+        runs: 4,
+        compactions: 0,
+        failures: 2,
+      },
+    ];
+
+    const { rerender } = render(
+      <DailyTokenBarChart buckets={withFailureBuckets} />,
+    );
+    expect(
+      screen.getByTestId("daily-token-chart-failure-legend"),
+    ).toHaveTextContent("Has failed runs");
+    const dot = screen.getByTestId("daily-token-chart-failure-dot");
+    expect(dot.querySelector("title")).toHaveTextContent(
+      "2026-12-12: 2 failed runs",
+    );
+
+    // Localized zh-CN legend and SVG title.
+    await setLanguage("zh-CN");
+    rerender(<DailyTokenBarChart buckets={withFailureBuckets} />);
+    expect(
+      screen.getByTestId("daily-token-chart-failure-legend"),
+    ).toHaveTextContent(zhCN.usageTelemetry.seriesHasFailures);
+    expect(
+      screen
+        .getByTestId("daily-token-chart-failure-dot")
+        .querySelector("title"),
+    ).toHaveTextContent(
+      zhCN.usageTelemetry.failureDotTitle
+        .replace("{date}", "2026-12-12")
+        .replace("{count}", "2"),
+    );
+
+    // Zero failures hides the red-dot legend item.
+    rerender(
+      <DailyTokenBarChart
+        buckets={withFailureBuckets.map((b) => ({ ...b, failures: 0 }))}
+      />,
+    );
+    expect(
+      screen.queryByTestId("daily-token-chart-failure-legend"),
+    ).not.toBeInTheDocument();
+  });
 });
