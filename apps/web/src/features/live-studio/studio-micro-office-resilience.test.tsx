@@ -94,15 +94,12 @@ describe("StudioMicroOffice chaos resilience (#593 / #1402)", () => {
           ]}
           handoffEdges={[
             {
-              active: true,
-              age_seconds: 5,
-              count: 1,
               from_actor_id: "actor-a",
-              from_name: "Alpha Agent",
-              last_room_id: "room-1",
-              last_summary: "Handing off build report",
+              kind: "recent_handoff",
+              label: "Handing off build report",
+              occurred_at: "2026-12-17T00:00:00Z",
+              room_id: "room-1",
               to_actor_id: "actor-b",
-              to_name: "Beta Agent",
             },
           ]}
           lighting="day"

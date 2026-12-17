@@ -50,12 +50,16 @@ describe("useDocumentRename IME Enter guard (#1768)", () => {
         use_as_context: true,
         write: true,
       },
-      created_at: "2026-12-10T00:00:00Z",
       format: "pdf",
       id: "doc-1",
+      owner: {
+        display_name: "Owner",
+        id: "actor-owner",
+        kind: "human",
+        tenant_id: tenantId,
+      },
       representation_format: "pdf",
       status: "active",
-      tenant_id: tenantId,
       title: "Report.pdf",
       updated_at: "2026-12-10T00:00:00Z",
     };

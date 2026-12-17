@@ -118,8 +118,8 @@ function makeSnapshot(
         ane_w: null,
         cpu_w: null,
         gpu_w: null,
+        limit_w: null,
         package_w: 15,
-        system_w: 22,
       },
       thermal: {
         fan_max_rpm: null,
@@ -289,7 +289,7 @@ describe("System Monitor & Network Activity [null] resilience and double-click l
 
   it("locks AirgapSyncController setEnabled against same-frame duplicate PUT /v0/local/airgap", async () => {
     const runtime = createTestTeamHubRuntime();
-    let resolvePut!: (value: unknown) => void;
+    let resolvePut!: (value: Record<string, unknown>) => void;
     const putSpy = vi.fn(
       () =>
         new Promise<Record<string, unknown>>((resolve) => {

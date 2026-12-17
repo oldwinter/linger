@@ -500,6 +500,7 @@ describe("AutoreviewConsoleSection", () => {
           model_id: "qwen2.5-coder-32b-instruct-mlx-quantized",
           provider: "ollama",
           ready: false,
+          zero_egress_verified: true,
         },
       }),
     );

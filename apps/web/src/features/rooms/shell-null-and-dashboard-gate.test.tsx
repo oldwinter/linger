@@ -32,9 +32,9 @@ describe("Shell [null] payload safety and work-dashboard Core Module gate (#1767
       <AccountMenu
         identity={{
           account: {
+            created_at: "2026-12-01T00:00:00Z",
             email: "owner@example.com",
             id: "acc-1",
-            name: "Owner",
           },
           actors: [null as never],
           tenants: [],

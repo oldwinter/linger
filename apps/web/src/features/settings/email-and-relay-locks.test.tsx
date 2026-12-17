@@ -37,11 +37,13 @@ describe("AccountProfileHero, ChangeAccountDialog, and AwayFromWifiSection [null
         <TeamHubRuntimeProvider runtime={runtime}>
           <AccountProfileHero
             account={{
-              avatar_url: null,
-              background_url: null,
+              bio: "",
+              bio_user_managed: false,
               email: "owner@example.com",
-              id: "acc-1",
               name: "Owner",
+              name_user_managed: false,
+              organization: "",
+              organization_user_managed: false,
             }}
             client={runtime.client}
             onChangeAccountClick={vi.fn()}
