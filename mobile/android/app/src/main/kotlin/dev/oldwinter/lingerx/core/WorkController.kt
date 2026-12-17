@@ -6,7 +6,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -186,7 +185,7 @@ class WorkController(
     internal val onToast: (message: String, isError: Boolean) -> Unit = { _, _ -> },
     internal val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     internal val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
-    private val pocketDebounceMs: Long = 650L,
+    internal val pocketDebounceMs: Long = 650L,
     private val onActionToast: ((message: String, actionLabel: String, onAction: () -> Unit) -> Unit)? = null,
     internal val beginRoutine: () -> ActionReceipt? = { null },
     internal val strings: (Int) -> String = { "" },
@@ -197,8 +196,8 @@ class WorkController(
     internal val _state = MutableStateFlow(WorkUiState())
     val state: StateFlow<WorkUiState> = _state.asStateFlow()
 
-    private var pocketDebounceJob: Job? = null
-    private val pocketSaveSeq = AtomicLong(0L)
+    internal var pocketDebounceJob: Job? = null
+    internal val pocketSaveSeq = AtomicLong(0L)
     internal var previewSeq: Int = 100
     private val workScopeTokenGen = AtomicLong(0L)
     private val activeWorkJobs = ConcurrentHashMap.newKeySet<Job>()
@@ -208,7 +207,7 @@ class WorkController(
     // CoreBridge dispatch is synchronous and may finish after scope disposal or identity switch.
     // Verify the work scope token, coroutine liveness, and live identity before dispatch, after
     // dispatch, inside every atomic state update, and again on the UI thread before callbacks.
-    private class WorkOperation(private val controller: WorkController) {
+    internal class WorkOperation(private val controller: WorkController) {
         private val token = controller.currentWorkScopeToken()
 
         fun isCurrentScope(state: WorkUiState = controller._state.value): Boolean =
@@ -246,6 +245,9 @@ class WorkController(
 
     internal fun isSameActiveScope(): Boolean =
         boundScopeKey == null || currentScopeKeyProvider() == boundScopeKey
+
+    internal fun expectedTenantId(): String? =
+        boundScopeKey?.tenantId?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun launchTrackedWorkJob(
         token: Long,
@@ -338,7 +340,7 @@ class WorkController(
         val pendingJob = pocketDebounceJob
         val hasPendingDraft = pendingJob != null && pendingJob.isActive
         val draftSnapshot = if (hasPendingDraft && isSameActiveScope()) _state.value else null
-        val expectedTenantId = boundScopeKey?.tenantId?.trim()?.takeIf { it.isNotEmpty() }
+        val targetTenantId = expectedTenantId()
 
         pendingJob?.cancel()
         pocketDebounceJob = null
@@ -351,7 +353,7 @@ class WorkController(
                 put("text", draftSnapshot.pocketDraft)
                 put("force_overwrite", false)
                 draftSnapshot.pocketExpectedUpdatedAt?.let { put("expected_updated_at", it) }
-                if (expectedTenantId != null) put("expected_tenant_id", expectedTenantId)
+                if (targetTenantId != null) put("expected_tenant_id", targetTenantId)
             }
             CoroutineScope(ioDispatcher).launch {
                 if (isSameActiveScope()) {
@@ -1145,378 +1147,36 @@ class WorkController(
         _state.update { it.copy(pocketError = null) }
     }
 
-    fun refreshPocketNotes(syncOutbox: Boolean = true, reloadLatest: Boolean = false) {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        if (!gateway.isActive) {
-            op.update { it.copy(pocketLoading = false, pocketLoaded = true, pocketError = null) }
-            return
-        }
-        val startSeq = pocketSaveSeq.get()
-        op.update { it.copy(pocketLoading = true) }
-        op.launch {
-            val resp = op.dispatch(
-                "work.pocket.list",
-                buildJsonObject {
-                    put("limit", 30)
-                    put("sync_outbox", syncOutbox)
-                    put("reload_latest", reloadLatest)
-                },
-            )
-            if (resp.ok && resp.data != null) {
-                val decoded = runCatching {
-                    CoreBridgeJson.decodeFromJsonElement<WorkPocketListResultDto>(resp.data)
-                }.getOrNull()
-                if (decoded != null) {
-                    op.update { prev ->
-                        val status = WorkPocketLogic.parseSaveStatus(
-                            decoded.saveState,
-                            conflict = decoded.conflict,
-                            queuedOffline = decoded.outboxPending > 0,
-                        )
-                        val queuedDraftRecovered = prev.pocketOutboxPending > 0 &&
-                            status == PocketSaveStatus.SAVED && !decoded.offline &&
-                            (decoded.todayText == prev.pocketDraft ||
-                                decoded.items.any { it.date == prev.pocketToday && it.text == prev.pocketDraft })
-                        val shouldPreserveLocal = !reloadLatest &&
-                            (pocketSaveSeq.get() != startSeq ||
-                                (prev.isPocketProtected && !queuedDraftRecovered && status != PocketSaveStatus.CONFLICT))
-                        val nextDraft = if (shouldPreserveLocal) prev.pocketDraft else decoded.todayText
-                        val nextDirty = if (shouldPreserveLocal) prev.pocketDirty else (status == PocketSaveStatus.CONFLICT || decoded.outboxPending > 0)
-                        val nextExpected = if (shouldPreserveLocal) prev.pocketExpectedUpdatedAt else decoded.expectedUpdatedAt
-                        val nextStatus = if (shouldPreserveLocal) prev.pocketSaveStatus else status
-                        prev.copy(
-                            pocketToday = decoded.today.ifBlank { prev.pocketToday },
-                            pocketNotes = decoded.items,
-                            pocketDraft = nextDraft,
-                            pocketDirty = nextDirty,
-                            pocketExpectedUpdatedAt = nextExpected,
-                            pocketSaveStatus = nextStatus,
-                            pocketOutboxPending = if (shouldPreserveLocal) prev.pocketOutboxPending else decoded.outboxPending,
-                            pocketServerText = decoded.serverText.ifBlank { prev.pocketServerText },
-                            pocketError = decoded.error.takeIf { it.isNotBlank() },
-                            pocketLoading = false,
-                            pocketLoaded = true,
-                        )
-                    }
-                    return@launch
-                }
-            }
-            op.update { prev ->
-                prev.copy(
-                    pocketLoading = false,
-                    pocketLoaded = true,
-                    pocketError = resp.message?.takeIf { it.isNotBlank() },
-                )
-            }
-        }
-    }
+    fun refreshPocketNotes(syncOutbox: Boolean = true, reloadLatest: Boolean = false) =
+        refreshPocketNotesImpl(syncOutbox, reloadLatest)
 
-    fun onPocketDraftChanged(newText: String) {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        val seq = pocketSaveSeq.incrementAndGet()
-        // Keep pocketSaveStatus out of SAVING while debouncing so the status pill shows
-        // quiet "Unsaved" instead of flickering "Saving" on every keystroke.
-        op.update {
-            it.copy(
-                pocketDraft = newText,
-                pocketDirty = true,
-                pocketSaveStatus = if (it.pocketSaveStatus == PocketSaveStatus.CONFLICT) {
-                    PocketSaveStatus.CONFLICT
-                } else {
-                    PocketSaveStatus.SAVED
-                },
-                pocketError = null,
-            )
-        }
-        pocketDebounceJob?.cancel()
-        pocketDebounceJob = op.launch(dispatcher = null) {
-            delay(pocketDebounceMs)
-            if (op.isCurrentScope() && pocketSaveSeq.get() == seq) {
-                executePocketSave(text = newText, seq = seq, forceOverwrite = false)
-            }
-        }
-    }
+    fun onPocketDraftChanged(newText: String) = onPocketDraftChangedImpl(newText)
 
-    fun flushPocketDraft() {
-        val pendingJob = pocketDebounceJob
-        if (pendingJob != null && pendingJob.isActive) {
-            pendingJob.cancel()
-            pocketDebounceJob = null
-            val op = WorkOperation(this)
-            if (!op.isCurrentScope()) return
-            val cur = _state.value
-            executePocketSave(text = cur.pocketDraft, seq = pocketSaveSeq.get(), forceOverwrite = false)
-        }
-    }
+    fun flushPocketDraft() = flushPocketDraftImpl()
 
-    fun savePocketNow() {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        pocketDebounceJob?.cancel()
-        pocketDebounceJob = null
-        val seq = pocketSaveSeq.incrementAndGet()
-        val draft = _state.value.pocketDraft
-        op.update {
-            it.copy(
-                pocketDirty = true,
-                pocketSaveStatus = PocketSaveStatus.SAVING,
-                pocketError = null,
-            )
-        }
-        executePocketSave(text = draft, seq = seq, forceOverwrite = false)
-    }
+    fun savePocketNow() = savePocketNowImpl()
 
-    fun quickAddPocketNote(line: String) {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        val clean = line.trim()
-        if (clean.isEmpty()) return
-        val nextDraft = WorkPocketLogic.appendQuickLine(_state.value.pocketDraft, clean)
-        pocketDebounceJob?.cancel()
-        pocketDebounceJob = null
-        val seq = pocketSaveSeq.incrementAndGet()
-        op.update {
-            it.copy(
-                pocketDraft = nextDraft,
-                pocketDirty = true,
-                pocketSaveStatus = PocketSaveStatus.SAVING,
-                pocketError = null,
-            )
-        }
-        executePocketSave(text = nextDraft, seq = seq, forceOverwrite = false)
-    }
+    fun quickAddPocketNote(line: String) = quickAddPocketNoteImpl(line)
 
-    fun forceOverwritePocketNote() {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        pocketDebounceJob?.cancel()
-        pocketDebounceJob = null
-        val seq = pocketSaveSeq.incrementAndGet()
-        val draft = _state.value.pocketDraft
-        op.update {
-            it.copy(
-                pocketSaveStatus = PocketSaveStatus.SAVING,
-                pocketError = null,
-            )
-        }
-        executePocketSave(text = draft, seq = seq, forceOverwrite = true)
-    }
+    fun forceOverwritePocketNote() = forceOverwritePocketNoteImpl()
 
-    fun reloadLatestPocketNote() {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        pocketDebounceJob?.cancel()
-        pocketDebounceJob = null
-        pocketSaveSeq.incrementAndGet()
-        refreshPocketNotes(syncOutbox = false, reloadLatest = true)
-    }
+    fun reloadLatestPocketNote() = reloadLatestPocketNoteImpl()
 
-    private fun executePocketSave(text: String, seq: Long, forceOverwrite: Boolean) {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        if (!gateway.isActive) {
-            val today = _state.value.pocketToday
-            val updatedNote = PocketNoteRecordDto(date = today, text = text, updatedAt = Instant.now().toString())
-            op.update { prev ->
-                if (pocketSaveSeq.get() != seq) {
-                    prev
-                } else {
-                    prev.copy(
-                        pocketNotes = upsertPocketNote(prev.pocketNotes, updatedNote),
-                        pocketDirty = false,
-                        pocketSaveStatus = PocketSaveStatus.SAVED,
-                        pocketOutboxPending = 0,
-                        pocketServerText = text,
-                        pocketError = null,
-                    )
-                }
-            }
-            return
-        }
+    fun deletePocketNote(noteDate: String, deletedToast: String) =
+        deletePocketNoteImpl(noteDate, deletedToast)
 
-        op.update { prev ->
-            if (pocketSaveSeq.get() != seq) {
-                prev
-            } else {
-                prev.copy(pocketSaveStatus = PocketSaveStatus.SAVING, pocketError = null)
-            }
-        }
-
-        val expected = if (forceOverwrite) null else _state.value.pocketExpectedUpdatedAt
-        val expectedTenantId = boundScopeKey?.tenantId?.trim()?.takeIf { it.isNotEmpty() }
-        op.launch {
-            val payload = buildJsonObject {
-                put("text", text)
-                put("force_overwrite", forceOverwrite)
-                if (expected != null) put("expected_updated_at", expected)
-                if (expectedTenantId != null) put("expected_tenant_id", expectedTenantId)
-            }
-            val resp = op.dispatch("work.pocket.save", payload)
-            val decoded = resp.data?.let {
-                runCatching { CoreBridgeJson.decodeFromJsonElement<WorkPocketSaveResultDto>(it) }.getOrNull()
-            }
-            op.update { prev ->
-                if (pocketSaveSeq.get() != seq) return@update prev
-                if (resp.ok && decoded != null) {
-                    val status = WorkPocketLogic.parseSaveStatus(
-                        decoded.saveState,
-                        conflict = decoded.conflict,
-                        queuedOffline = decoded.queuedOffline,
-                    )
-                    val isCleanSaved = status == PocketSaveStatus.SAVED && decoded.outboxPending == 0
-                    val nextNotes = if (decoded.note.date.isNotBlank()) {
-                        upsertPocketNote(prev.pocketNotes, decoded.note)
-                    } else {
-                        prev.pocketNotes
-                    }
-                    prev.copy(
-                        pocketNotes = nextNotes,
-                        pocketDirty = !isCleanSaved,
-                        pocketExpectedUpdatedAt = decoded.expectedUpdatedAt ?: prev.pocketExpectedUpdatedAt,
-                        pocketSaveStatus = status,
-                        pocketOutboxPending = decoded.outboxPending,
-                        pocketServerText = decoded.serverText.ifBlank { prev.pocketServerText },
-                        pocketError = decoded.error.takeIf { it.isNotBlank() },
-                    )
-                } else {
-                    prev.copy(
-                        pocketSaveStatus = PocketSaveStatus.ERROR,
-                        pocketError = resp.message?.takeIf { it.isNotBlank() },
-                    )
-                }
-            }
-        }
-    }
-
-    fun deletePocketNote(noteDate: String, deletedToast: String) {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        val cleanDate = noteDate.trim()
-        if (cleanDate.isEmpty()) return
-        if (!gateway.isActive) {
-            op.update { prev ->
-                prev.copy(pocketNotes = prev.pocketNotes.filterNot { it.date == cleanDate })
-            }
-            if (op.isCurrentScope()) onToast(deletedToast, false)
-            return
-        }
-
-        op.launch {
-            val resp = op.dispatch(
-                "work.pocket.delete",
-                buildJsonObject { put("date", cleanDate) },
-            )
-            if (resp.ok) {
-                op.update { prev ->
-                    prev.copy(pocketNotes = prev.pocketNotes.filterNot { it.date == cleanDate })
-                }
-                op.onMain { onToast(deletedToast, false) }
-            } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not delete note"
-                op.update { it.copy(pocketError = msg) }
-                op.onMain { onToast(msg, true) }
-            }
-        }
-    }
-
-    fun structurePocketDraft() {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        val draft = _state.value.pocketDraft.trim()
-        if (draft.isEmpty() || _state.value.pocketStructureBusy) return
-        if (!gateway.isActive) {
-            val structured = WorkPocketLogic.localPreviewStructure(draft)
-            op.update { it.copy(pocketStructuredPreview = structured, pocketStructureBusy = false) }
-            return
-        }
-
-        op.update { it.copy(pocketStructureBusy = true, pocketError = null) }
-        op.launch {
-            val resp = op.dispatch(
-                "work.pocket.structure",
-                buildJsonObject { put("text", draft) },
-            )
-            val decoded = resp.data?.let {
-                runCatching { CoreBridgeJson.decodeFromJsonElement<StructuredPocketNoteDto>(it) }.getOrNull()
-            }
-            if (resp.ok && decoded != null) {
-                op.update { it.copy(pocketStructureBusy = false, pocketStructuredPreview = decoded) }
-            } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not structure note"
-                op.update { it.copy(pocketStructureBusy = false, pocketError = msg) }
-                op.onMain { onToast(msg, true) }
-            }
-        }
-    }
+    fun structurePocketDraft() = structurePocketDraftImpl()
 
     fun dismissStructuredPreview() {
         _state.update { it.copy(pocketStructuredPreview = null) }
     }
 
-    fun applyStructuredPreview(appliedToast: String) {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        val structured = _state.value.pocketStructuredPreview ?: return
-        val nextText = WorkPocketLogic.applyStructuredNote(structured)
-        pocketDebounceJob?.cancel()
-        pocketDebounceJob = null
-        val seq = pocketSaveSeq.incrementAndGet()
-        op.update {
-            it.copy(
-                pocketDraft = nextText,
-                pocketDirty = true,
-                pocketStructuredPreview = null,
-                pocketSaveStatus = PocketSaveStatus.SAVING,
-                pocketError = null,
-            )
-        }
-        if (op.isCurrentScope()) onToast(appliedToast, false)
-        executePocketSave(text = nextText, seq = seq, forceOverwrite = false)
-    }
+    fun applyStructuredPreview(appliedToast: String) = applyStructuredPreviewImpl(appliedToast)
 
     fun sendPocketToAnotherMe(
         sentToast: String,
         onOpenRoom: (String) -> Unit,
-    ) {
-        val op = WorkOperation(this)
-        if (!op.isCurrentScope()) return
-        val text = _state.value.pocketDraft.trim()
-        if (text.isEmpty() || _state.value.pocketSendBusy) return
-        flushPocketDraft()
-        if (!op.isCurrentScope()) return
-
-        if (!gateway.isActive) {
-            if (op.isCurrentScope()) {
-                onToast(sentToast, false)
-                onOpenRoom("room_scout")
-            }
-            return
-        }
-
-        op.update { it.copy(pocketSendBusy = true, pocketError = null) }
-        op.launch {
-            val resp = op.dispatch(
-                "work.pocket.sendToAnotherMe",
-                buildJsonObject { put("text", text) },
-            )
-            val decoded = resp.data?.let {
-                runCatching { CoreBridgeJson.decodeFromJsonElement<PocketSendToAnotherMeResultDto>(it) }.getOrNull()
-            }
-            if (resp.ok && decoded != null && decoded.roomId.isNotBlank()) {
-                op.update { it.copy(pocketSendBusy = false) }
-                op.onMain {
-                    onToast(sentToast, false)
-                    onOpenRoom(decoded.roomId)
-                }
-            } else {
-                val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not send to Another Me"
-                op.update { it.copy(pocketSendBusy = false, pocketError = msg) }
-                op.onMain { onToast(msg, true) }
-            }
-        }
-    }
+    ) = sendPocketToAnotherMeImpl(sentToast, onOpenRoom)
 
     // --- Internal List Helpers ---
 
@@ -1596,7 +1256,7 @@ class WorkController(
         return merged
     }
 
-    private fun upsertPocketNote(
+    internal fun upsertPocketNote(
         list: List<PocketNoteRecordDto>,
         note: PocketNoteRecordDto,
     ): List<PocketNoteRecordDto> {
