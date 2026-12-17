@@ -30,6 +30,7 @@ import {
   stripGoSourceComments,
 } from "./security-boundary-ratchet.mjs";
 import {
+  readBalancedBraces,
   readTsMethodBlock,
   stripCStyleComments,
 } from "./wave2-push-watermark-recovery-ratchet.mjs";
@@ -37,6 +38,7 @@ import { readTsFunctionBlock as extractTsFnG59 } from "./wave2-desktop-companion
 import {
   REPO_ROOT_DEFAULT,
   loadSourceFiles,
+  readBalancedParens,
   splitTopLevelOp,
   stripDeadFalseBranches,
   unwrapOuterParens,
@@ -163,14 +165,34 @@ function verifyWebAccessNetworkAndProxyLocks(loaded, violations) {
   const connectFn = liveGoFn(proxySrc, "handleConnect");
   const httpFn = liveGoFn(proxySrc, "handleHTTP");
 
+  const onChangeMatch =
+    /\bairgap\.OnChange\s*\(\s*func\s*\(\s*([A-Za-z_]\w*)\s+bool\s*\)\s*\{/.exec(
+      startFn,
+    );
+  const onChangeParam = onChangeMatch?.[1] ?? "";
+  const onChangeBody = onChangeMatch
+    ? (readBalancedBraces(
+        startFn,
+        onChangeMatch.index + onChangeMatch[0].length - 1,
+      ) ?? "")
+    : "";
+  const onChangeDisconnectsWhenEnabled =
+    Boolean(onChangeParam) &&
+    hasLiveGoIf(
+      stripDeadFalseBranches(onChangeBody),
+      (c) =>
+        new RegExp(`^\\s*${onChangeParam}\\s*$`).test(unwrapOuterParens(c)),
+      (b) => /\bp\.disconnect\s*\(/.test(b),
+    );
+  const proxyMutatedAfterInit = /\.Proxy\s*=\s*(?!nil\b)/.test(startFn);
   const startLocked =
     /\bProxy\s*:\s*nil\b/.test(startFn) &&
+    !proxyMutatedAfterInit &&
     /\bDialContext\s*:\s*publicOnlyDialContext\s*\(/.test(startFn) &&
-    /\bairgap\.OnChange\s*\(/.test(startFn) &&
-    /\bp\.disconnect\s*\(/.test(startFn);
+    onChangeDisconnectsWhenEnabled;
   if (!startLocked) {
     violations.push(
-      `[${GUARD_ID}] webaccess/public_proxy.go startProxyWithPeerCheck must set Proxy: nil, DialContext: publicOnlyDialContext, and subscribe airgap.OnChange -> disconnect (#1706).`,
+      `[${GUARD_ID}] webaccess/public_proxy.go startProxyWithPeerCheck must keep Proxy: nil unmodified, set DialContext: publicOnlyDialContext, and disconnect when airgap.OnChange(enabled) is true (#1706).`,
     );
   }
 
@@ -185,12 +207,20 @@ function verifyWebAccessNetworkAndProxyLocks(loaded, violations) {
     serveDispatchIdx > serveAuthIdx &&
     hasLiveGoIf(
       serveFn,
-      (c) => /\berr\s*!=\s*nil\b/.test(c),
+      (c) =>
+        hasTopLevelDisjunct(
+          splitTopLevelOp(c, ";").at(-1) ?? c,
+          (d) => !/&&/.test(d) && /\berr\s*!=\s*nil\b/.test(d),
+        ),
       (b) => /\bStatusForbidden\b/.test(b) && /\breturn\b/.test(b),
     ) &&
     hasLiveGoIf(
       serveFn,
-      (c) => /!\s*p\.authorize\s*\(\s*r\s*\)/.test(c),
+      (c) =>
+        hasTopLevelDisjunct(
+          splitTopLevelOp(c, ";").at(-1) ?? c,
+          (d) => !/&&/.test(d) && /^!\s*p\.authorize\s*\(\s*r\s*\)$/.test(d),
+        ),
       (b) => /\bStatusForbidden\b/.test(b) && /\breturn\b/.test(b),
     );
   if (!serveLocked) {
@@ -283,18 +313,33 @@ function verifySignedInWindowBridgeAndBudgetLocks(loaded, violations) {
     ) &&
     hasLiveGoIf(
       verifyFn,
-      (c) => /\bdecoded\.TenantID\s*!=\s*tenantID\b/.test(c),
-      (b) => /\breturn\b[^;\n]*\bErrSiteNotAuthorized\b/.test(b),
-    ) &&
-    hasLiveGoIf(
-      verifyFn,
-      (c) => /\bdecoded\.AgentID\s*!=\s*agentID\b/.test(c),
+      (c) =>
+        hasTopLevelDisjunct(
+          splitTopLevelOp(c, ";").at(-1) ?? c,
+          (d) => !/&&/.test(d) && /^decoded\.TenantID\s*!=\s*tenantID$/.test(d),
+        ),
       (b) => /\breturn\b[^;\n]*\bErrSiteNotAuthorized\b/.test(b),
     ) &&
     hasLiveGoIf(
       verifyFn,
       (c) =>
-        /\bdomain\s*!=\s*registrableDomainOfURL\s*\(\s*targetURL\s*\)/.test(c),
+        hasTopLevelDisjunct(
+          splitTopLevelOp(c, ";").at(-1) ?? c,
+          (d) => !/&&/.test(d) && /^decoded\.AgentID\s*!=\s*agentID$/.test(d),
+        ),
+      (b) => /\breturn\b[^;\n]*\bErrSiteNotAuthorized\b/.test(b),
+    ) &&
+    hasLiveGoIf(
+      verifyFn,
+      (c) =>
+        hasTopLevelDisjunct(
+          splitTopLevelOp(c, ";").at(-1) ?? c,
+          (d) =>
+            !/&&/.test(d) &&
+            /^domain\s*!=\s*registrableDomainOfURL\s*\(\s*targetURL\s*\)$/.test(
+              d,
+            ),
+        ),
       (b) => /\breturn\b[^;\n]*\bErrSiteNotAuthorized\b/.test(b),
     );
   if (!authLocked) {
@@ -328,11 +373,32 @@ function verifySignedInWindowBridgeAndBudgetLocks(loaded, violations) {
       ),
     (b) => /\breturn\s+""\s*,\s*ErrSiteNotAuthorized\b/.test(b),
   );
-  const consumeIdx = openFn.search(/\bBudgets\.Consume\s*\(/);
   const readWinIdx = openFn.search(/\bReadWindow\s*\(/);
+  const preReadSlice = readWinIdx >= 0 ? openFn.slice(0, readWinIdx) : "";
+  const consumeMatch =
+    /\b[A-Za-z_]\w*\s*,\s*[A-Za-z_]\w*\s*,\s*([A-Za-z_]\w*)\s*:?=\s*[^\n;]*\bBudgets\.Consume\s*\(/.exec(
+      preReadSlice,
+    );
+  const consumeErrVar = consumeMatch?.[1] ?? "";
+  const afterConsumeBeforeRead =
+    consumeMatch && consumeErrVar && consumeErrVar !== "_"
+      ? preReadSlice.slice(consumeMatch.index + consumeMatch[0].length)
+      : "";
+  const consumeErrChecked =
+    Boolean(afterConsumeBeforeRead) &&
+    hasLiveGoIf(
+      afterConsumeBeforeRead,
+      (c) =>
+        hasTopLevelDisjunct(
+          splitTopLevelOp(c, ";").at(-1) ?? c,
+          (d) =>
+            !/&&/.test(d) &&
+            new RegExp(`^${consumeErrVar}\\s*!=\\s*nil$`).test(d),
+        ),
+      (b) => /\breturn\b/.test(b),
+    );
   const openLocked =
-    consumeIdx >= 0 &&
-    readWinIdx > consumeIdx &&
+    consumeErrChecked &&
     hasLiveGoIf(
       openFn,
       (c) => /\brequireOnline\s*\(/.test(c) && /\berr\s*!=\s*nil\b/.test(c),
@@ -407,6 +473,33 @@ function verifyExtensionCdpAndCliFencingLocks(loaded, violations) {
     /"Network\.setRequestInterception"/.test(blockedMethodsBlock) &&
     /"Network\.continueInterceptedRequest"/.test(blockedMethodsBlock) &&
     /"Fetch\."/.test(blockedDomainsBlock) &&
+    /\bBLOCKED_CDP_METHODS_LOWER\b[\s\S]*?\bBLOCKED_CDP_METHODS\b/.test(
+      cdpSrc,
+    ) &&
+    /\bBLOCKED_CDP_DOMAINS_LOWER\b[\s\S]*?\bBLOCKED_CDP_DOMAINS\b/.test(
+      cdpSrc,
+    ) &&
+    hasLiveTsIf(
+      assertCdpFn,
+      (c) =>
+        hasTopLevelDisjunct(
+          c,
+          (d) =>
+            !/&&/.test(d) &&
+            /\bBLOCKED_CDP_METHODS_LOWER\.has\s*\(\s*normalizedMethod\s*\)/.test(
+              d,
+            ),
+        ) &&
+        hasTopLevelDisjunct(
+          c,
+          (d) =>
+            !/&&/.test(d) &&
+            /\bBLOCKED_CDP_DOMAINS_LOWER\.some\s*\([\s\S]*?normalizedMethod\.startsWith\s*\(/.test(
+              d,
+            ),
+        ),
+      (b) => /\bthrow\s+new\s+Error\b/.test(b),
+    ) &&
     hasLiveTsIf(
       assertCdpFn,
       (c) => /\btypeof\s+autoAttach\s*!==\s*"boolean"/.test(c),
@@ -492,15 +585,66 @@ function verifyExtensionCdpAndCliFencingLocks(loaded, violations) {
     /\bgenerateFenceNonce\s*\(\s*\)/.test(normSearchFn) &&
     /\bwrapUntrustedData\s*\(\s*item\.title\b/.test(normSearchFn) &&
     /\bwrapUntrustedData\s*\(\s*item\.snippet\b/.test(normSearchFn);
+  const loopbackReturnMatch = /\breturn\s*\(/.exec(loopbackFn);
+  const loopbackReturnParens = loopbackReturnMatch
+    ? readBalancedParens(
+        loopbackFn,
+        loopbackReturnMatch.index + loopbackReturnMatch[0].length - 1,
+      )
+    : null;
+  const loopbackConj = loopbackReturnParens
+    ? splitTopLevelOp(unwrapOuterParens(loopbackReturnParens), "&&").map((p) =>
+        unwrapOuterParens(p),
+      )
+    : [];
+  const hasLoopbackHostConj = loopbackConj.some((conj) => {
+    const disj = splitTopLevelOp(unwrapOuterParens(conj), "||").map((d) =>
+      unwrapOuterParens(d),
+    );
+    const allowedLoopbackAtom = (d) =>
+      /^parsed\.hostname\s*===\s*"(?:127\.0\.0\.1|localhost|\[::1\])"$/.test(d);
+    return (
+      disj.length >= 2 &&
+      disj.every(allowedLoopbackAtom) &&
+      disj.some((d) => /"127\.0\.0\.1"/.test(d)) &&
+      disj.some((d) => /"localhost"/.test(d))
+    );
+  });
+  const loopbackFnLocked =
+    loopbackConj.some((p) => /^parsed\.protocol\s*===\s*"http:"$/.test(p)) &&
+    loopbackConj.some((p) => /^!\s*parsed\.username$/.test(p)) &&
+    loopbackConj.some((p) => /^!\s*parsed\.password$/.test(p)) &&
+    loopbackConj.some((p) => /^parsed\.pathname\s*===\s*"\/"$/.test(p)) &&
+    hasLoopbackHostConj;
+
+  const hasUidOrMode0600Check = hasLiveTsIf(
+    readCfgFn,
+    (c) => {
+      const checkDisj = (expr) =>
+        hasTopLevelDisjunct(
+          expr,
+          (d) =>
+            !/&&/.test(d) &&
+            /^\(\s*stat\.mode\s*&\s*0o777\s*\)\s*!==\s*0o600$/.test(d),
+        ) &&
+        hasTopLevelDisjunct(
+          expr,
+          (d) =>
+            !/&&/.test(d) &&
+            /^stat\.uid\s*!==\s*process\.getuid\s*\(\s*\)$/.test(d),
+        );
+      if (checkDisj(c)) return true;
+      return splitTopLevelOp(unwrapOuterParens(c), "&&").some((conj) =>
+        checkDisj(unwrapOuterParens(conj)),
+      );
+    },
+    (b) => /\breturn\s+undefined\b/.test(b),
+  );
   const cliCfgLocked =
     /\bopen\s*\(\s*configPath\s*,\s*constants\.O_RDONLY\s*\|\s*constants\.O_NOFOLLOW\s*\)/.test(
       readCfgFn,
     ) &&
-    hasLiveTsIf(
-      readCfgFn,
-      (c) => /\(\s*stat\.mode\s*&\s*0o777\s*\)\s*!==\s*0o600\b/.test(c),
-      (b) => /\breturn\s+undefined\b/.test(b),
-    ) &&
+    hasUidOrMode0600Check &&
     hasLiveTsIf(
       readCfgFn,
       (c) =>
@@ -512,9 +656,7 @@ function verifyExtensionCdpAndCliFencingLocks(loaded, violations) {
         ),
       (b) => /\breturn\s+undefined\b/.test(b),
     ) &&
-    /parsed\.protocol\s*===\s*"http:"/.test(loopbackFn) &&
-    /!\s*parsed\.username/.test(loopbackFn) &&
-    /!\s*parsed\.password/.test(loopbackFn);
+    loopbackFnLocked;
   if (!cliFencingLocked || !cliCfgLocked) {
     violations.push(
       `[${GUARD_ID}] teamhub-cli/src/web-daemon-client.ts must fence browserPage/search results with wrapUntrustedData+generateFenceNonce and enforce O_NOFOLLOW+0o600+loopback on bridge config (#1711).`,
@@ -527,10 +669,31 @@ function verifyTeamHubWebSearchAndRoutineAuthLocks(loaded, violations) {
   const cmdActionFn = liveGoFn(loaded.agentWebSearch, "webSearchCommandAction");
   const authSearchFn = liveGoFn(loaded.agentWebSearch, "authorizeWebSearch");
   const runSearchFn = liveGoFn(loaded.agentWebSearch, "runAgentWebRequest");
+  const caseArms = cmdActionFn.split(/\b(?=case\s|default\s*:)/);
+  const armMatches = (typeRe, returnRe) =>
+    caseArms.some(
+      (arm) =>
+        typeRe.test(arm) &&
+        returnRe.test(arm) &&
+        !/\breturn\s+webSearchAction\b/.test(arm),
+    );
   const agentSearchLocked =
-    /"check_web_site_authorization"/.test(cmdActionFn) &&
-    /"record_web_site_receipt"/.test(cmdActionFn) &&
-    /"update_web_local_search"/.test(cmdActionFn) &&
+    armMatches(
+      /\*api\.WebSiteAuthCheckRequest\b/,
+      /\breturn\s+"check_web_site_authorization"/,
+    ) &&
+    armMatches(
+      /\*api\.WebSiteReceiptRequest\b/,
+      /\breturn\s+"record_web_site_receipt"/,
+    ) &&
+    armMatches(
+      /\*api\.WebSearchNoticeRequest\b/,
+      /\breturn\s+"record_web_search_notice"/,
+    ) &&
+    armMatches(
+      /\*api\.UpdateWebLocalSearchConfigRequest\b/,
+      /\breturn\s+"read_web_local_search"[\s\S]*\breturn\s+"update_web_local_search"/,
+    ) &&
     hasLiveGoIf(
       authSearchFn,
       (c) =>
@@ -552,6 +715,28 @@ function verifyTeamHubWebSearchAndRoutineAuthLocks(loaded, violations) {
     loaded.featureWebSearch,
     "enforceEnterpriseWebSearchPolicy",
   );
+  const orgAdminEnforced = hasLiveGoIf(
+    policyFn,
+    (c) =>
+      hasTopLevelDisjunct(
+        splitTopLevelOp(c, ";").at(-1) ?? c,
+        (d) =>
+          !/&&/.test(d) && /^!\s*a\.requireEnterpriseOrgAdmin\s*\(/.test(d),
+      ),
+    (b) => /\breturn\s+false\b/.test(b),
+  );
+  const capEnforced = hasLiveGoIf(
+    policyFn,
+    (c) => {
+      const parts = splitTopLevelOp(c, ";");
+      return (
+        parts.length >= 2 &&
+        /\bEnforceExternalCapability\s*\(/.test(parts[0]) &&
+        /\berr\s*!=\s*nil\b/.test(parts.at(-1) ?? "")
+      );
+    },
+    (b) => /\breturn\s+false\b/.test(b),
+  );
   const policyLocked =
     hasLiveGoIf(
       policyFn,
@@ -561,15 +746,20 @@ function verifyTeamHubWebSearchAndRoutineAuthLocks(loaded, violations) {
         hasLiveGoIf(
           b,
           (oc) =>
-            /\bowner\s*!=\s*currentPrincipal\s*\(\s*c\s*\)\.Session\.AccountID\b/.test(
+            hasTopLevelDisjunct(
               oc,
+              (d) =>
+                !/&&/.test(d) &&
+                /\bowner\s*!=\s*currentPrincipal\s*\(\s*c\s*\)\.Session\.AccountID\b/.test(
+                  d,
+                ),
             ),
           (ob) =>
             /\bStatusForbidden\b/.test(ob) && /\breturn\s+false\b/.test(ob),
         ),
     ) &&
-    /\brequireEnterpriseOrgAdmin\s*\(/.test(policyFn) &&
-    /\bEnforceExternalCapability\s*\(/.test(policyFn);
+    orgAdminEnforced &&
+    capEnforced;
   const mutators = [
     "saveWebSearchKey",
     "deleteWebSearchKey",
@@ -591,30 +781,81 @@ function verifyTeamHubWebSearchAndRoutineAuthLocks(loaded, violations) {
     );
   }
 
-  // 4c. decision_web_site_auth.go (IDN / punycode / private host rejection)
+  // 4c. decision_web_site_auth.go (IDN / punycode / control / userinfo / private host rejection)
   const urlDomFn = liveGoFn(loaded.webSiteAuth, "WebSiteURLDomain");
   const siteAuthLocked =
     hasLiveGoIf(
       urlDomFn,
-      (c) => /\br\s*>=\s*utf8\.RuneSelf\b/.test(c),
-      (b) => /\breturn\s+""\s*,\s*ErrInvalid\b/.test(b),
-    ) &&
-    hasLiveGoIf(
-      urlDomFn,
-      (c) => /\bstrings\.HasPrefix\s*\(\s*label\s*,\s*"xn--"\s*\)/.test(c),
-      (b) => /\breturn\s+""\s*,\s*ErrInvalid\b/.test(b),
-    ) &&
-    hasLiveGoIf(
-      urlDomFn,
       (c) =>
-        /\bnetaddr\.ValidatePublicHostSyntax\s*\(\s*host\s*\)\s*!=\s*nil\b/.test(
+        hasTopLevelDisjunct(
           c,
+          (d) =>
+            !/&&/.test(d) &&
+            /^strings\.IndexFunc\s*\(\s*raw\s*,\s*unicode\.IsControl\s*\)\s*>=\s*0$/.test(
+              d,
+            ),
         ),
       (b) => /\breturn\s+""\s*,\s*ErrInvalid\b/.test(b),
     ) &&
     hasLiveGoIf(
       urlDomFn,
-      (c) => /!\s*icann\b/.test(c),
+      (c) =>
+        hasTopLevelDisjunct(
+          c,
+          (d) => !/&&/.test(d) && /^parsed\.User\s*!=\s*nil$/.test(d),
+        ),
+      (b) => /\breturn\s+""\s*,\s*ErrInvalid\b/.test(b),
+    ) &&
+    hasLiveGoIf(
+      urlDomFn,
+      (c) =>
+        hasTopLevelDisjunct(
+          c,
+          (d) =>
+            !/&&/.test(d) &&
+            /^strings\.IndexFunc\s*\(\s*host\s*,\s*func\s*\(\s*r\s+rune\s*\)\s*bool\s*\{\s*return\s+r\s*>=\s*utf8\.RuneSelf\s*\}\s*\)\s*>=\s*0$/.test(
+              d,
+            ),
+        ),
+      (b) => /\breturn\s+""\s*,\s*ErrInvalid\b/.test(b),
+    ) &&
+    hasLiveGoIf(
+      urlDomFn,
+      (c) =>
+        hasTopLevelDisjunct(
+          c,
+          (d) =>
+            !/&&/.test(d) &&
+            /^strings\.HasPrefix\s*\(\s*label\s*,\s*"xn--"\s*\)$/.test(d),
+        ),
+      (b) => /\breturn\s+""\s*,\s*ErrInvalid\b/.test(b),
+    ) &&
+    hasLiveGoIf(
+      urlDomFn,
+      (c) =>
+        hasTopLevelDisjunct(
+          c,
+          (d) =>
+            !/&&/.test(d) &&
+            /^netaddr\.ValidatePublicHostSyntax\s*\(\s*host\s*\)\s*!=\s*nil$/.test(
+              d,
+            ),
+        ) &&
+        hasTopLevelDisjunct(
+          c,
+          (d) =>
+            !/&&/.test(d) &&
+            /^net\.ParseIP\s*\(\s*host\s*\)\s*!=\s*nil$/.test(d),
+        ),
+      (b) => /\breturn\s+""\s*,\s*ErrInvalid\b/.test(b),
+    ) &&
+    hasLiveGoIf(
+      urlDomFn,
+      (c) =>
+        hasTopLevelDisjunct(
+          splitTopLevelOp(c, ";").at(-1) ?? c,
+          (d) => !/&&/.test(d) && /^!\s*icann$/.test(d),
+        ),
       (b) => /\breturn\s+""\s*,\s*ErrInvalid\b/.test(b),
     );
   if (!siteAuthLocked) {
@@ -697,10 +938,25 @@ function verifyRRuleMobileWikiAndBasicRedactionLocks(loaded, violations) {
       (b) => /\breturn\b[^;\n]*\berrors\.New\s*\(/.test(b),
     );
   const ktSrc = loaded.androidRRule;
+  const maxSpanMapMatch = /\bval\s+maxSpanByFreq\s*=\s*mapOf\s*\(/.exec(ktSrc);
+  const maxSpanMapBody = maxSpanMapMatch
+    ? (readBalancedParens(
+        ktSrc,
+        maxSpanMapMatch.index + maxSpanMapMatch[0].length - 1,
+      ) ?? "")
+    : "";
+  const parseSpanBound = (src, re) => {
+    const raw = re.exec(src)?.[1];
+    return raw ? Number(raw.replaceAll("_", "")) : NaN;
+  };
+  const ktSpansOk =
+    parseSpanBound(maxSpanMapBody, /"HOURLY"\s+to\s+([0-9_]+)\b/) <=
+      2_562_047 &&
+    parseSpanBound(maxSpanMapBody, /"DAILY"\s+to\s+([0-9_]+)\b/) <= 106_751 &&
+    parseSpanBound(maxSpanMapBody, /"WEEKLY"\s+to\s+([0-9_]+)\b/) <= 15_250 &&
+    parseSpanBound(maxSpanMapBody, /"MONTHLY"\s+to\s+([0-9_]+)\b/) <= 3_504;
   const androidLocked =
-    /\bval\s+maxSpanByFreq\s*=\s*mapOf\s*\([\s\S]*?"HOURLY"[\s\S]*?"DAILY"[\s\S]*?"WEEKLY"[\s\S]*?"MONTHLY"/.test(
-      ktSrc,
-    ) &&
+    ktSpansOk &&
     /\bif\s*\(\s*count\s*!=\s*null\s*&&\s*count\s*>\s*maxSpanByFreq\.getValue\s*\(\s*freq\s*\)\s*\/\s*interval\s*\)\s*return\s+null\s+to\s+RoutineRRuleError\.INVALID\b/.test(
       ktSrc,
     );
@@ -743,12 +999,21 @@ function verifyRRuleMobileWikiAndBasicRedactionLocks(loaded, violations) {
     loaded.routineEventRules,
     "redactProvisioningSecrets",
   );
+  const basicReplaceMatch = /\.replace\s*\(\s*BASIC_AUTH_INLINE_RE\b/.exec(
+    redactFn,
+  );
+  const basicReplaceCall = basicReplaceMatch
+    ? (readBalancedParens(
+        redactFn,
+        redactFn.indexOf("(", basicReplaceMatch.index),
+      ) ?? "")
+    : "";
   const basicRedactLocked =
     /\breturn\b[^;\n]*\bredactProvisioningSecrets\s*\(/.test(hintFn) &&
-    /\breturn\b[\s\S]*\.replace\s*\(\s*BASIC_AUTH_INLINE_RE\b[\s\S]*"\[redacted\]"/.test(
-      redactFn,
-    ) &&
-    /\bisEncodedBasicCredential\s*\(/.test(redactFn);
+    /\bisEncodedBasicCredential\s*\(\s*token\s*\)/.test(basicReplaceCall) &&
+    /\?\s*match\.replace\s*\(\s*\/basic\[ \\t\]\+\.\+\$\/iu\s*,\s*"\[redacted\]"\s*\)\s*:\s*match\b/.test(
+      basicReplaceCall,
+    );
   if (!wikiLocked || !basicRedactLocked) {
     violations.push(
       `[${GUARD_ID}] wiki-document-links.ts must reject // network paths & origin drift (#1710) and sanitizeProvisioningHint must redact inline Basic credentials via redactProvisioningSecrets (#1713).`,

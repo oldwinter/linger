@@ -38,9 +38,11 @@ function withMutatedLiveRepo(mutations, fn) {
   try {
     for (const rel of LIVE_PATHS_G59) {
       if (mutations[rel] === null) continue;
-      let content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      const original = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      let content = original;
       if (typeof mutations[rel] === "function") {
-        content = mutations[rel](content);
+        content = mutations[rel](original);
+        assert.notEqual(content, original, `expected mutation on ${rel}`);
       } else if (typeof mutations[rel] === "string") {
         content = mutations[rel];
       }
@@ -387,6 +389,193 @@ describe("Guard 59: Round 43 WebAccess, Auth & RRULE zero-debt lock", () => {
         assert.equal(res.ok, false);
         assert.ok(res.violations.some((v) => v.includes("Basic credentials")));
       },
+    );
+  });
+
+  test("catches #1751 G59-1..5 public_proxy and login_window semantic regressions", () => {
+    const proxyPath =
+      "apps/computer/local-daemon/internal/linger/webaccess/public_proxy.go";
+    const loginPath =
+      "apps/computer/local-daemon/internal/linger/webaccess/login_window.go";
+    // G59-1: inverted airgap.OnChange(enabled)
+    withMutatedLiveRepo(
+      {
+        [proxyPath]: (src) =>
+          src.replace(
+            "if enabled {\n\t\t\tp.disconnect(false)",
+            "if !enabled {\n\t\t\tp.disconnect(false)",
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-2: post-init transport.Proxy mutation
+    withMutatedLiveRepo(
+      {
+        [proxyPath]: (src) =>
+          src.replace(
+            "p := &publicProxy{",
+            "transport.Proxy = http.ProxyFromEnvironment\n\tp := &publicProxy{",
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-3: &&-weakened !p.authorize(r)
+    withMutatedLiveRepo(
+      {
+        [proxyPath]: (src) =>
+          src.replace(
+            "if !p.authorize(r) {",
+            'if !p.authorize(r) && r.Header.Get("X-Strict") != "" {',
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-4: discarded Budgets.Consume error
+    withMutatedLiveRepo(
+      {
+        [loginPath]: (src) =>
+          src.replace(
+            "taskUsed, dailyUsed, err := r.opts.Budgets.Consume(req.AgentID, taskKey, siteDomain)\n\tif err != nil {\n\t\treturn LoginOpenResponse{}, err\n\t}",
+            "taskUsed, dailyUsed, _ := r.opts.Budgets.Consume(req.AgentID, taskKey, siteDomain)",
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-5: &&-weakened decoded.TenantID != tenantID
+    withMutatedLiveRepo(
+      {
+        [loginPath]: (src) =>
+          src.replace(
+            "if decoded.TenantID != tenantID {",
+            'if decoded.TenantID != "" && decoded.TenantID != tenantID {',
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+  });
+
+  test("catches #1751 G59-6..8 CDP domains check, loopback hostname check, and 0o600 && weakening", () => {
+    // G59-6: deleting BLOCKED_CDP_DOMAINS_LOWER.some(...) call site
+    withMutatedLiveRepo(
+      {
+        "apps/chrome-extension/src/cdp-policy.ts": (src) =>
+          src.replace(
+            "BLOCKED_CDP_DOMAINS_LOWER.some((prefix) =>\n      normalizedMethod.startsWith(prefix),\n    ) ||",
+            "",
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-7: deleting loopback hostname check from isLoopbackHttpURL
+    withMutatedLiveRepo(
+      {
+        "apps/teamhub-cli/src/web-daemon-client.ts": (src) =>
+          src.replace(
+            '&&\n      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")',
+            "",
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-8: weakening uid || mode !== 0o600 to &&
+    withMutatedLiveRepo(
+      {
+        "apps/teamhub-cli/src/web-daemon-client.ts": (src) =>
+          src.replace(
+            "(stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600)",
+            "(stat.uid !== process.getuid() && (stat.mode & 0o777) !== 0o600)",
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+  });
+
+  test("catches #1751 G59-9..13 action routing, enterprise discard, site auth, Kotlin bounds, and Basic noop", () => {
+    // G59-9: routing sensitive case back to webSearchAction
+    withMutatedLiveRepo(
+      {
+        "apps/teamhub/internal/app/contract_server_agent_web_search.go": (
+          src,
+        ) =>
+          src.replace(
+            'case *api.WebSiteAuthCheckRequest:\n\t\treturn "check_web_site_authorization"',
+            'case *api.WebSiteAuthCheckRequest:\n\t\t_ = "check_web_site_authorization"\n\t\treturn webSearchAction',
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-10: discarding requireEnterpriseOrgAdmin and EnforceExternalCapability
+    withMutatedLiveRepo(
+      {
+        "apps/teamhub/internal/app/feature_web_search.go": (src) =>
+          src.replace(
+            'if !a.requireEnterpriseServiceReady(c) || !a.requireEnterpriseOrgAdmin(c, "web_search_settings_denied", "Only administrators can change web search settings") {\n\t\treturn false\n\t}',
+            '_ = a.requireEnterpriseOrgAdmin(c, "web_search_settings_denied", "Only administrators can change web search settings")',
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    withMutatedLiveRepo(
+      {
+        "apps/teamhub/internal/app/feature_web_search.go": (src) =>
+          src
+            .replace(
+              "if err := a.enterprise.EnforceExternalCapability(",
+              "_ = a.enterprise.EnforceExternalCapability(",
+            )
+            .replace(
+              '); err != nil {\n\t\ta.writeEnterpriseError(c, "enforce enterprise web search policy", err)\n\t\treturn false\n\t}',
+              ")",
+            ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-11: dropping unicode.IsControl, parsed.User != nil, and weakening >= 0 to > len(host)
+    withMutatedLiveRepo(
+      {
+        "apps/teamhub/internal/typedcard/decision_web_site_auth.go": (src) =>
+          src.replace(" || strings.IndexFunc(raw, unicode.IsControl) >= 0", ""),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    withMutatedLiveRepo(
+      {
+        "apps/teamhub/internal/typedcard/decision_web_site_auth.go": (src) =>
+          src.replace("parsed.User != nil || ", ""),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    withMutatedLiveRepo(
+      {
+        "apps/teamhub/internal/typedcard/decision_web_site_auth.go": (src) =>
+          src.replace(
+            "func(r rune) bool { return r >= utf8.RuneSelf }) >= 0",
+            "func(r rune) bool { return r >= utf8.RuneSelf }) > len(host)",
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-12: Android maxSpanByFreq set to Int.MAX_VALUE
+    withMutatedLiveRepo(
+      {
+        "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/core/WorkRoutineP2Models.kt":
+          (src) =>
+            src.replace('"HOURLY" to 2_562_047', '"HOURLY" to Int.MAX_VALUE'),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
+    );
+    // G59-13: BASIC_AUTH_INLINE_RE callback returning match verbatim
+    withMutatedLiveRepo(
+      {
+        "apps/web/src/features/rooms/task-sidebar/routine-event-rules.ts": (
+          src,
+        ) =>
+          src.replace(
+            '? match.replace(/basic[ \\t]+.+$/iu, "[redacted]")',
+            "? match",
+          ),
+      },
+      (dir) => assert.equal(runGuard59(dir).ok, false),
     );
   });
 });
