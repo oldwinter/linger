@@ -46,7 +46,7 @@ func (c *airgapCommand) Run(ctx context.Context, rt *Runtime, args []string) int
 	afterDoubleDash := false
 	for _, arg := range rest {
 		if afterDoubleDash {
-			return failCLI(rt, asJSON, "INVALID_ARGS", fmt.Sprintf("unexpected argument %q", arg))
+			return failUnexpectedArg(rt, asJSON, arg)
 		}
 		if arg == "--" {
 			afterDoubleDash = true

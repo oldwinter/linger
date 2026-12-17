@@ -203,6 +203,10 @@ func failOpenURI(rt *Runtime, asJSON bool, uri string, err error) int {
 	)
 }
 
+func failUnexpectedArg(rt *Runtime, asJSON bool, arg string) int {
+	return failCLI(rt, asJSON, "INVALID_ARGS", fmt.Sprintf("unexpected argument %q", arg))
+}
+
 // splitCommand passes a leading --json through to the argument parser, even
 // when it precedes the command or subcommand, without consuming "--" as a
 // command name. Never mutate the caller's argv.

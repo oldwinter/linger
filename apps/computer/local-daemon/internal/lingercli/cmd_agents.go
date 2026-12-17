@@ -67,7 +67,7 @@ func (c *agentsCommand) Run(ctx context.Context, rt *Runtime, args []string) int
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
 		if afterDoubleDash {
-			return failCLI(rt, asJSON, "INVALID_ARGS", fmt.Sprintf("unexpected argument %q", arg))
+			return failUnexpectedArg(rt, asJSON, arg)
 		}
 		switch arg {
 		case "--":

@@ -730,7 +730,8 @@ func hourlyMinuteGridSafe(hours, minutes []int, minMinutes int, start time.Time,
 				kept = append(kept, seg)
 			}
 		}
-		recent = append(kept, zoneSeg{offset: curOffset, end: endUnix})
+		kept = append(kept, zoneSeg{offset: curOffset, end: endUnix})
+		recent = kept
 		for _, seg := range recent {
 			if deltaSafe(nextOffset - seg.offset) {
 				continue
