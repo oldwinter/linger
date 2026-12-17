@@ -198,7 +198,7 @@ class EpochRecording {
         join(this.directory, `${this.base}.m3u8`),
         join(this.directory, `${this.base}_%05d.ts`),
       ],
-      { stdio: ["pipe", "ignore", "pipe"] },
+      { stdio: ["pipe", "ignore", "pipe"], windowsHide: true },
     ) as unknown as ChildProcessWithoutNullStreams;
     // Drain continuously so encoder diagnostics cannot block audio input.
     // Copy only the suffix we need, releasing even very large input chunks.

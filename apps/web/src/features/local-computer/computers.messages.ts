@@ -30,9 +30,17 @@ export const computersMessages = defineMessages("computers", {
   terminals: "Terminals",
   openTerminalsWorkbench: "Open live local terminals",
   power: "Power",
-  preventSleep: "Prevent sleep",
+  preventSleep: "Keep online",
   preventSleepHint:
-    "Keeps this computer awake for overnight Memory and Wiki tasks.",
+    "Keeps this computer awake while LingerX is running, even when locked or on battery.",
+  closedLidHint:
+    "Requests that this computer stay awake when locked or on battery, even with the lid closed. Keep it well ventilated.",
+  closedLidStarting:
+    "Preparing to keep the computer awake with the lid closed…",
+  closedLidFailed:
+    "Closing the lid may put this computer to sleep. Leave it open or turn Keep online off and on to retry.",
+  powerRestoreFailed:
+    "Couldn't restore power settings. Restart LingerX to retry or check your system settings.",
   preventSleepFailed: "Could not update sleep setting. Try again.",
   allowedDesktopApps: "Allowed Desktop Apps",
   loadAppGrantsError: "Could not load allowed desktop apps.",

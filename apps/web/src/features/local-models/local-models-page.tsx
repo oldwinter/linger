@@ -86,7 +86,6 @@ import {
   LiveHardwareBudgetBar,
   LocalModelsHeaderUtilities,
 } from "./hub-search-drawer";
-import { LocalModelsKitUpdateBanner } from "./local-models-kit-update";
 import { LocalAiTopologyPanel } from "./local-ai-topology-panel";
 import { ModelsLoadingSkeleton } from "./local-models-skeleton";
 import { ModelRow } from "./local-model-row";
@@ -1199,11 +1198,6 @@ function ComputerModels({
           {status &&
           (shownTab === "byok" || shownTab === "subscription") ? null : view ? (
             <>
-              <LocalModelsKitUpdateBanner
-                computerId={computerId}
-                offline={offline}
-                tenantId={tenantId}
-              />
               {status?.mode === "subscription" && !magpieActive ? (
                 <div className="mt-5">
                   <FormFeedback tone="info">
@@ -1915,7 +1909,10 @@ function Library({
     void desktopDriver?.api.clearInstallState?.().catch(() => undefined);
   }
 
+  // A direct-Pi Computer's Agents name their models themselves, so its
+  // recorded runtime_model says nothing about which model they use.
   const isModelSelected = (entry: ModelEntry) =>
+    status?.direct_pi !== true &&
     status?.mode === "local" &&
     (entry.status === "loaded" || entry.status === "idle") &&
     Boolean(
@@ -1924,10 +1921,16 @@ function Library({
         entry.model.id === status.runtime_model),
     );
 
+  // A direct-Pi Computer in local mode assigns models per Agent in Runtime
+  // settings; Use stays where it switches the Computer back from BYOK or a
+  // subscription, beside Start, which loads a model for the Agents that name
+  // it without moving the rest, and on older Computers whose Agents follow
+  // one model.
   const canUseModelForAgents = (entry: ModelEntry) =>
     !offline &&
     !readOnly &&
     Boolean(status) &&
+    (status?.direct_pi !== true || status.mode !== "local") &&
     (entry.status === "loaded" ||
       (entry.status === "idle" && entry.model.fit !== "none")) &&
     !isModelSelected(entry);
@@ -2002,6 +2005,7 @@ function Library({
         requested={requests.get(modelId)}
         selectedForAgents={selectedForAgents}
         switchingForAgents={switchingModelId === modelId}
+        useReplacesStart={status?.direct_pi !== true}
         variantControls={variantControls}
         variants={group.variants}
         view={view}

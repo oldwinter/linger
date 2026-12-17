@@ -97,7 +97,7 @@ async function setup(needsMemory = true, race = false) {
   const source =
     "/v0/tenants/{tenantId}/local-computers/{computerId}/model-source";
   const status = {
-    direct_pi: true,
+    direct_pi: false,
     mode: "local",
     runtime: "pi",
     runtime_model: mac.models[0]!.model.pi_model,

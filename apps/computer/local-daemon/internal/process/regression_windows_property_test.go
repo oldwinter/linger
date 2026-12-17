@@ -313,7 +313,7 @@ func TestPropertyWindowsExecIsolatedArgParsingAndCmdFlags(t *testing.T) {
 
 			switch {
 			case opts.Detached && !opts.Windowed:
-				wantFlags := uint32(windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS)
+				wantFlags := uint32(windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW)
 				if !cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags != wantFlags {
 					t.Fatalf("detached+non-windowed: HideWindow=%v flags=%#x want true/%#x", cmd.SysProcAttr.HideWindow, cmd.SysProcAttr.CreationFlags, wantFlags)
 				}

@@ -20,6 +20,7 @@ const processPackageImport = "github.com/simplexai-labs/linger/apps/computer/loc
 // approvedProcessSpawnFuncs are the internal/process helpers that prepare
 // platform process attributes and Windows script launchers before execution.
 var approvedProcessSpawnFuncs = map[string]bool{
+	"HideWindow":        true,
 	"Prepare":           true,
 	"PrepareForeground": true,
 	"Start":             true,
@@ -42,18 +43,16 @@ type spawnAllowEntry struct {
 // raw spawns fail immediately and retired entries cannot go stale.
 var frozenSpawnAllowlist = map[string]spawnAllowEntry{
 	// internal/process implementation internals.
-	"internal/process/exec_isolated_windows.go#BuildIsolatedExecCommand":  {count: 1, reason: "Windows sandboxed exec helper constructs isolated command directly"},
-	"internal/process/managed_service_unix.go#startManagedProcess":        {count: 1, reason: "Unix managed service sets Setpgid directly"},
-	"internal/process/managed_service_unix.go#inspectManagedProcess":      {count: 1, reason: "macOS /bin/ps process identity probe"},
-	"internal/process/managed_service_windows.go#startManagedProcess":     {count: 1, reason: "Windows detached service supervisor configures HideWindow and DETACHED_PROCESS directly"},
-	"internal/process/managed_service_windows.go#SuperviseManagedService": {count: 1, reason: "Windows service supervisor calls prepareScriptLauncher and owns a persistent named Job Object"},
-	"internal/process/sandbox/sandbox_darwin.go#probeDarwinSeatbelt":      {count: 1, reason: "macOS sandbox-exec capability probe"},
-	"internal/process/sandbox/sandbox_darwin.go#WrapCommand":              {count: 1, reason: "macOS sandbox-exec command wrapper"},
-	"internal/process/sandbox/sandbox_linux.go#probeBwrapBinary":          {count: 1, reason: "Linux bwrap capability probe"},
-	"internal/process/sandbox/sandbox_linux.go#WrapCommand":               {count: 1, reason: "Linux bwrap command wrapper"},
+	"internal/process/exec_isolated_windows.go#BuildIsolatedExecCommand":      {count: 1, reason: "Windows sandboxed exec helper constructs isolated command directly"},
+	"internal/process/managed_service_unix.go#startManagedProcess":            {count: 1, reason: "Unix managed service sets Setpgid directly"},
+	"internal/process/managed_service_unix.go#inspectManagedProcess":          {count: 1, reason: "macOS /bin/ps process identity probe"},
+	"internal/process/managed_service_windows.go#newManagedSupervisorCommand": {count: 1, reason: "Windows managed service supervisor configures HideWindow and CREATE_NO_WINDOW directly"},
+	"internal/process/sandbox/sandbox_darwin.go#probeDarwinSeatbelt":          {count: 1, reason: "macOS sandbox-exec capability probe"},
+	"internal/process/sandbox/sandbox_darwin.go#WrapCommand":                  {count: 1, reason: "macOS sandbox-exec command wrapper"},
+	"internal/process/sandbox/sandbox_linux.go#probeBwrapBinary":              {count: 1, reason: "Linux bwrap capability probe"},
+	"internal/process/sandbox/sandbox_linux.go#WrapCommand":                   {count: 1, reason: "Linux bwrap command wrapper"},
 
 	// Shared command builders whose callers apply process.Prepare* / process.Start* / process.Run*.
-	"internal/localmodels/tool.go#commandArgs":             {count: 1, reason: "Command factory; all callers apply process.Prepare or process.StartDirectChild after env customization"},
 	"internal/linger/localtools/client.go#startClientWith": {count: 1, reason: "Executes command via caller-supplied process.Run or process.RunDirectChild"},
 
 	// Standalone thin launchers, service installers, telemetry, worktree git, and detached starters.
@@ -62,17 +61,9 @@ var frozenSpawnAllowlist = map[string]spawnAllowEntry{
 	"cmd/linger-teamhub-launcher/main.go#run":                     {count: 1, reason: "Windows launcher runs TeamHub CLI via winprocess.RunInKillOnCloseJob"},
 	"internal/computercli/launcher.go#startDetachedDaemon":        {count: 1, reason: "Command builder passed to startDetached (Setsid / DETACHED_PROCESS + HideWindow)"},
 	"internal/computercli/setup.go#openBrowser":                   {count: 3, reason: "Opens visible user web browser via open / xdg-open / rundll32.exe"},
-	"internal/linger/herdr/client.go#Version":                     {count: 1, reason: "Bounded herdr CLI version probe"},
-	"internal/linger/herdrcore/locate.go#Version":                 {count: 1, reason: "Bounded herdr-core CLI version probe (calls hideSubprocessWindow)"},
-	"internal/linger/herdrcore/locate.go#ProbeStatus":             {count: 1, reason: "Bounded herdr-core status probe (calls hideSubprocessWindow)"},
 	"internal/platform/winupdate/apply_windows.go#launchDetached": {count: 1, reason: "Relaunches visible GUI Linger.exe detached after Windows update"},
 	"internal/selfupdate/stager.go#runInstaller":                  {count: 1, reason: "Unix bash installer uses custom SIGINT group handling (interruptInstallerGroup) for rollback trap"},
 	"internal/selfupdate/windows_stager.go#command":               {count: 1, reason: "Command builder passed to startInstaller (HideWindow + CREATE_NO_WINDOW + breakaway)"},
-	"internal/serviceinstall/service.go#Run":                      {count: 1, reason: "OS service registration command runner"},
-	"internal/telemetry/host_common.go#runCommandBounded":         {count: 1, reason: "Bounded host telemetry probe runner"},
-	"internal/worktree/git.go#runGit":                             {count: 1, reason: "Bounded worktree git command runner (calls hideSubprocessWindow)"},
-	"internal/worktree/git.go#runGitDiffBounded":                  {count: 1, reason: "Bounded worktree git diff runner (calls hideSubprocessWindow)"},
-	"internal/worktree/git.go#defaultDetectPRCtx":                 {count: 1, reason: "Bounded gh PR detection probe (calls hideSubprocessWindow)"},
 
 	// Visible GUI browser launchers that must not hide windows or bind to a kill-on-close Job.
 	"internal/linger/localtools/agent_browser_win.go#windowsAgentBrowserLaunch": {count: 1, reason: "Launches visible Windows GUI browser detached"},

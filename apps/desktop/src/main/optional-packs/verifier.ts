@@ -129,7 +129,8 @@ export async function verifyMacOsCuaCodesign(
   }
   const runner: CodesignRunner =
     options.exec ??
-    ((file, args, opts) => execFileAsync(file, [...args], opts));
+    ((file, args, opts) =>
+      execFileAsync(file, [...args], { ...opts, windowsHide: true }));
   for (const binary of targets) {
     try {
       await runner(

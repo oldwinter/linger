@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // Installation is a herdr found the way the user's terminal would find it.
@@ -64,7 +66,9 @@ func SocketPath(environment map[string]string) string {
 func (i Installation) Version(ctx context.Context) string {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, i.Executable, "--version").Output()
+	cmd := exec.CommandContext(ctx, i.Executable, "--version")
+	process.HideWindow(cmd)
+	output, err := cmd.Output()
 	if err != nil {
 		return ""
 	}

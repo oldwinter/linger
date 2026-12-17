@@ -782,7 +782,9 @@ const SPAWN_RETRY_DELAY_MS = 200;
 const run = promisify(execFile);
 
 const defaultCodesignRunner: CodesignRunner = async (args) => {
-  const { stdout, stderr } = await run("/usr/bin/codesign", [...args]);
+  const { stdout, stderr } = await run("/usr/bin/codesign", [...args], {
+    windowsHide: true,
+  });
   return { stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
 };
 
@@ -974,15 +976,19 @@ async function readBundleExecutableName(
   if (bytes.subarray(0, 6).toString("ascii") === "bplist") {
     if (process.platform === "darwin") {
       try {
-        const { stdout } = await run("/usr/bin/plutil", [
-          "-extract",
-          "CFBundleExecutable",
-          "raw",
-          "-o",
-          "-",
-          "--",
-          infoPlistPath,
-        ]);
+        const { stdout } = await run(
+          "/usr/bin/plutil",
+          [
+            "-extract",
+            "CFBundleExecutable",
+            "raw",
+            "-o",
+            "-",
+            "--",
+            infoPlistPath,
+          ],
+          { windowsHide: true },
+        );
         executableName = String(stdout ?? "").replace(/\r?\n$/, "");
       } catch {
         executableName = undefined;

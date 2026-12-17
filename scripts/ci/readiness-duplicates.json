@@ -196,6 +196,10 @@
       ".agents/skills/verify/scripts/playwright-browser-session.mjs",
       "apps/web/scripts/ui-button-audit/runner.ts"
     ],
+    "\"Couldn't restore power settings. Restart LingerX to retry or check your system settings.\",": [
+      "apps/desktop/src/shell/setup.messages.ts",
+      "apps/web/src/features/local-computer/computers.messages.ts"
+    ],
     "\"dialog[open], [role='menu'], [role='listbox'], [role='alertdialog'], [role='dialog']:not(dialog)\";": [
       "apps/web/src/features/rooms/side-chat/btw-side-cabin-shortcut.ts",
       "apps/web/src/features/rooms/side-chat/side-chat-shortcut.ts",
@@ -506,6 +510,7 @@
       "apps/computer/local-daemon/internal/localmodels/external_gateway.go",
       "apps/computer/local-daemon/internal/localmodels/harness_install.go",
       "apps/computer/local-daemon/internal/localmodels/kit_active.go",
+      "apps/computer/local-daemon/internal/localmodels/kit_auto_update.go",
       "apps/computer/local-daemon/internal/localmodels/kit_unpack.go",
       "apps/computer/local-daemon/internal/localmodels/kit_unpack_windows.go",
       "apps/computer/local-daemon/internal/localmodels/kit_updater.go",
@@ -516,6 +521,8 @@
       "apps/computer/local-daemon/internal/localmodels/speech_windows.go",
       "apps/computer/local-daemon/internal/localmodels/tool.go",
       "apps/computer/local-daemon/internal/platform/sqlitedb/sqlitedb.go",
+      "apps/computer/local-daemon/internal/platform/winpower/lease.go",
+      "apps/computer/local-daemon/internal/platform/winpower/policy_windows.go",
       "apps/computer/local-daemon/internal/platform/winprocess/process_windows.go",
       "apps/computer/local-daemon/internal/process/managed_service.go",
       "apps/computer/local-daemon/internal/process/managed_service_windows.go",
@@ -2057,6 +2064,10 @@
       "apps/teamhub/internal/typedcard/decisions.go",
       "mobile/internal/api/types_rooms.go"
     ],
+    "cmd.SysProcAttr.CreationFlags &^= windows.CREATE_NEW_CONSOLE | windows.DETACHED_PROCESS": [
+      "apps/computer/local-daemon/internal/process/job_windows.go",
+      "apps/teamhub/internal/voicemedia/command_windows.go"
+    ],
     "Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {": [
       "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/ui/components/DecisionSurfacesViews.kt",
       "mobile/android/app/src/main/kotlin/dev/oldwinter/lingerx/ui/components/TownAttachments.kt",
@@ -2763,6 +2774,10 @@
       "apps/teamhub/internal/collaboration/message_attachments.go",
       "apps/teamhub/internal/collaboration/messages.go"
     ],
+    "if _, bundledDir, okBundled := KitDirFromTool(bundledTarget); okBundled && samePathOrResolvedParent(bundledDir, active.KitDir) {": [
+      "apps/computer/local-daemon/internal/localmodels/kit_auto_update.go",
+      "apps/computer/local-daemon/internal/localmodels/kit_updater.go"
+    ],
     "if _, err := getPersonalPlacement(ctx, tx, input.AccountID, *input.ParentID, true, tenantID); err != nil {": [
       "apps/teamhub/internal/document/create.go",
       "apps/teamhub/internal/document/tree.go"
@@ -2877,6 +2892,10 @@
     "if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`,": [
       "apps/teamhub/internal/document/agent_assets.go",
       "apps/teamhub/internal/document/native_import_assets.go"
+    ],
+    "if _, persistedDir, okPersisted := KitDirFromTool(persisted); !okPersisted || !samePathOrResolvedParent(persistedDir, active.KitDir) {": [
+      "apps/computer/local-daemon/internal/localmodels/kit_auto_update.go",
+      "apps/computer/local-daemon/internal/localmodels/kit_updater.go"
     ],
     "if !currentPub.Byok.Configured || !currentPub.Byok.KeySaved || currentPub.Byok.BaseUrl == nil || currentPub.Byok.Protocol == nil {": [
       "apps/teamhub/internal/app/cli_action_w1a_executors.go",
@@ -3829,6 +3848,10 @@
     "import { desktopPermissions } from \"@/features/local-computer/desktop-computer\";": [
       "apps/web/src/features/rooms/chat/voice-mode/voice-mode-mini-window.tsx",
       "apps/web/src/features/rooms/voice-control/voice-focus-surface.tsx"
+    ],
+    "import { DesktopPreventSleep } from \"@/features/local-computer/desktop-prevent-sleep\";": [
+      "apps/web/src/features/settings/account-settings-page.tsx",
+      "apps/web/src/features/settings/phones-settings-page.tsx"
     ],
     "import { desktopUpdatesSettingsMessages as m } from \"./desktop-updates-settings.messages\";": [
       "apps/web/src/features/settings/desktop-update-time-machine-panel.tsx",
@@ -4857,6 +4880,10 @@
     "previous = encodeCursor(cursorPayload{Version: cursorVersion, SessionID: request.ThreadID, SnapshotBytes: len(raw), SnapshotDigest: digest, CapturedAt: captured, BeforeOrdinal: start})": [
       "apps/computer/local-daemon/internal/linger/runtimehistory/claude.go",
       "apps/computer/local-daemon/internal/linger/runtimehistory/pi.go"
+    ],
+    "prevManifest, prevKit, err := VerifyAndValidateKitManifest([]byte(prevSnap.ManifestRaw), prevSnap.Signature, prevOpts)": [
+      "apps/computer/local-daemon/internal/localmodels/kit_auto_update.go",
+      "apps/computer/local-daemon/internal/localmodels/kit_updater.go"
     ],
     "Principal: authorization.Principal, TargetKind: target.Kind, TargetID: target.ID,": [
       "apps/teamhub/internal/agentdocument/create_tool.go",

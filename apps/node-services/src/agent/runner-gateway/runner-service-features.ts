@@ -46,6 +46,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "windows_git_bash",
     "local_models_kit_update",
     "local_models_kit_current_engines",
+    "local_models_kit_auto_update",
     "local_models_engine_upgrade",
     "byok_concurrency",
     "local_gateway_v1",

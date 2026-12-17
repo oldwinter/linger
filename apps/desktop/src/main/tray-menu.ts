@@ -3,6 +3,7 @@ import type {
   CoreModuleId,
   DeferredBackgroundUpgradeState,
   DesktopInterfaceMode,
+  DesktopSettings,
   UpdateScope,
   WorldRadioDesktopState,
 } from "../shared/api.js";
@@ -164,6 +165,7 @@ export type TrayMenuItem =
 export interface TrayMenuState {
   readonly status: StatusSummary;
   readonly preventSleep: boolean;
+  readonly closedLid?: DesktopSettings["closedLid"];
   readonly enrolled: boolean;
   readonly platform?: NodeJS.Platform;
   readonly now?: number;
@@ -786,7 +788,17 @@ function devicesAndToolsSubmenu(
     {
       kind: "action",
       action: "toggle-prevent-sleep",
-      label: t(m.preventSleep),
+      label: t(
+        state.closedLid === "failed"
+          ? state.preventSleep
+            ? m.closedLidFailed
+            : m.powerRestoreFailed
+          : state.closedLid === "starting"
+            ? m.closedLidStarting
+            : state.closedLid
+              ? m.closedLid
+              : m.preventSleep,
+      ),
       checked: state.preventSleep,
     },
     ...(!disabled.has("companion-mesh")

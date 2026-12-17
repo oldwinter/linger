@@ -159,7 +159,7 @@ func bundledNodeCheck() doctorCheck {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		command := exec.CommandContext(ctx, node, "--version")
-		process.Prepare(command)
+		process.HideWindow(command)
 		if output, err := command.Output(); err == nil {
 			found = strings.TrimPrefix(strings.TrimSpace(string(output)), "v")
 		}

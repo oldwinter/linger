@@ -961,9 +961,7 @@ describe("TrayModule availability", () => {
     expect(quickAsk?.registerAccelerator).toBeUndefined();
 
     // Checkbox omits icon per macOS HIG.
-    const keepAwake = flat.find(
-      (item) => item.label === "Keep Awake While Idle",
-    );
+    const keepAwake = flat.find((item) => item.label === "Keep Online");
     expect(keepAwake?.type).toBe("checkbox");
     expect(keepAwake?.icon).toBeUndefined();
 

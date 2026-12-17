@@ -70,6 +70,10 @@ public static class LingerWithoutAdministrators {
   }
 
   const uint CREATE_SUSPENDED = 0x00000004u;
+  const uint CREATE_NO_WINDOW = 0x08000000u;
+  const int STARTF_USESHOWWINDOW = 0x00000001;
+  const int STARTF_USESTDHANDLES = 0x00000100;
+  const short SW_HIDE = 0;
   const int JobObjectExtendedLimitInfoClass = 9;
   const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000u;
 
@@ -178,6 +182,8 @@ public static class LingerWithoutAdministrators {
     startup.StartupInfo.cb = inheritHandles
       ? Marshal.SizeOf(typeof(StartupInfoEx))
       : Marshal.SizeOf(typeof(StartupInfo));
+    startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+    startup.StartupInfo.wShowWindow = SW_HIDE;
     // Bind the child and every descendant it spawns to a non-inheritable Job
     // Object (lpJobAttributes = NULL so children never keep the job handle
     // open despite inheritHandles = true). Closing this handle when the wrapper
@@ -205,7 +211,7 @@ public static class LingerWithoutAdministrators {
       int error = 0;
       try {
         if (inheritHandles) {
-          startup.StartupInfo.dwFlags = 0x100;
+          startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
           startup.StartupInfo.hStdInput = stdIn;
           startup.StartupInfo.hStdOutput = stdOut;
           startup.StartupInfo.hStdError = stdErr;
@@ -224,7 +230,7 @@ public static class LingerWithoutAdministrators {
           creationFlags = 0x00080000;
         }
         started = CreateProcessAsUserW(restricted, null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero,
-          inheritHandles, creationFlags | CREATE_SUSPENDED, IntPtr.Zero, null, ref startup, out child);
+          inheritHandles, creationFlags | CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, null, ref startup, out child);
         error = Marshal.GetLastWin32Error();
       } finally {
         if (listPin.IsAllocated) listPin.Free();

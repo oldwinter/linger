@@ -16,6 +16,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/winpower"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/winprocess"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/winupdate"
 	localprocess "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
@@ -226,6 +227,8 @@ func platformExecEntry(args []string) (int, bool, error) {
 
 func platformEntry(args []string) (bool, error) {
 	switch {
+	case len(args) == 1 && (args[0] == "--keep-online" || args[0] == "--restore-power"):
+		return true, winpower.Run(args[0] == "--restore-power", os.Stdin, os.Stdout)
 	case len(args) == 1 && args[0] == "platform":
 		return true, runPlatform(os.Stdin, os.Stdout)
 	case len(args) == 2 && args[0] == "platform" && args[1] == "--worker":

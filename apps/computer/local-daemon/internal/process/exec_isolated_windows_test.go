@@ -68,7 +68,7 @@ func TestBuildIsolatedExecCommandFlags(t *testing.T) {
 	if !detachedHidden.SysProcAttr.HideWindow || detachedHidden.SysProcAttr.NoInheritHandles {
 		t.Fatalf("detachedHidden SysProcAttr = %+v", detachedHidden.SysProcAttr)
 	}
-	if detachedHidden.SysProcAttr.CreationFlags&(windows.CREATE_NEW_PROCESS_GROUP|windows.DETACHED_PROCESS) != windows.CREATE_NEW_PROCESS_GROUP|windows.DETACHED_PROCESS {
+	if detachedHidden.SysProcAttr.CreationFlags&(windows.CREATE_NEW_PROCESS_GROUP|windows.CREATE_NO_WINDOW) != windows.CREATE_NEW_PROCESS_GROUP|windows.CREATE_NO_WINDOW {
 		t.Fatalf("detachedHidden flags = 0x%x", detachedHidden.SysProcAttr.CreationFlags)
 	}
 
