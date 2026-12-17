@@ -10,27 +10,99 @@ import { checkRound45WebNullPayloadCrashRatchet as runGuard62 } from "./wave5-ro
 const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(GUARD_DIR, "../..");
 
-const LIVE_PATHS_G62 = [
-  "apps/web/src/features/rooms/members/room-spoken-face.ts",
-  "apps/web/src/features/library/document-display-name.ts",
-  "apps/web/src/features/rooms/chat/use-room-work-items.ts",
-  "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-model.ts",
-  "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-panel.tsx",
-  "apps/web/src/features/rooms/room-navigation.tsx",
-  "apps/web/src/features/rooms/documents/use-unified-document-page-model.ts",
-  "apps/web/src/features/rooms/documents/use-room-document-session.ts",
-];
-
+const BASELINE_KEY = "round45_web_null_payload_crash_legacy_gaps";
 const ZERO_BASELINE_G62 = {
-  round45_web_null_payload_crash_legacy_gaps: [],
+  [BASELINE_KEY]: [],
+};
+const LEGACY_FOUR_GAP_BASELINE_G62 = {
+  [BASELINE_KEY]: [
+    "web-documents:document-from-null-source-guard",
+    "web-library:document-logical-title-null-guard",
+    "web-rooms:spoken-face-null-member-guard",
+    "web-rooms:work-items-null-entry-guard",
+  ],
 };
 
-function withMutatedLiveRepoG62(mutations, fn) {
+// Explicit pre-fix #1732 source snapshots so regression and false-green probe
+// tests stay deterministic after the live repo ratchets down to zero debt.
+const UNFIXED_G62 = {
+  "apps/web/src/features/rooms/members/room-spoken-face.ts": `export function spokenRoomFace(
+  members: readonly TeamHubActorRef[],
+  author: TeamHubActorRef | undefined,
+): TeamHubActorRef[] {
+  if (!author || members.length === 0 || members[0]?.id === author.id) {
+    return [...members];
+  }
+  return [author, ...members.filter((member) => member.id !== author.id)];
+}
+`,
+  "apps/web/src/features/library/document-display-name.ts": `export function documentLogicalTitle(document: DocumentDisplayNameInput) {
+  const title = document.title.trim();
+  if (document.draft_capability === "none") return title;
+  return title;
+}
+`,
+  "apps/web/src/features/rooms/chat/use-room-work-items.ts": `export function isRoomWorkItemExecuting(item: TeamHubWorkItem): boolean {
+  const status = item.task_execution?.status;
+  return status === "running" || status === "waiting_for_approval";
+}
+
+export function partitionDirectRoomWorkItems(items: readonly TeamHubWorkItem[]) {
+  const active: TeamHubWorkItem[] = [];
+  for (const item of items) {
+    if (item.archived_at) continue;
+    active.push(item);
+  }
+  return { active, all: items, other: [], recentlyCompleted: [] };
+}
+`,
+  "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-model.ts": `export function buildAgentSidebarGroups({ items }: { items: readonly TeamHubWorkItem[] }) {
+  const visibleItems = items.filter((item) => !item.archived_at);
+  return { visibleItems };
+}
+`,
+  "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-panel.tsx": `export function AgentTaskSidebarPanel({ workItemsQuery }: { workItemsQuery: { all: TeamHubWorkItem[] } }) {
+  const hasAnyItems = workItemsQuery.all.filter((item) => !item.archived_at).length > 0;
+  return hasAnyItems;
+}
+`,
+  "apps/web/src/features/rooms/room-navigation.tsx": `export function RoomNavigation(document: { data?: { from?: { binding_kind: string }[] } }) {
+  return (
+    Array.isArray(document.data?.from) &&
+    document.data.from.some((source) => source.binding_kind === "wiki_page")
+  );
+}
+`,
+  "apps/web/src/features/rooms/documents/use-unified-document-page-model.ts": `export function useUnifiedDocumentPageModel(document: { from?: { binding_kind: string; context_id?: string }[] }) {
+  const isWikiPage =
+    Array.isArray(document?.from) &&
+    document.from.some((source) => source.binding_kind === "wiki_page");
+  const roomId = Array.isArray(document?.from)
+    ? document.from.find((source) => source.binding_kind === "room")?.context_id
+    : undefined;
+  return { isWikiPage, roomId };
+}
+`,
+  "apps/web/src/features/rooms/documents/use-room-document-session.ts": `export function useRoomDocumentSession(document: { from?: { binding_kind: string; context_id?: string }[] }, roomId: string) {
+  const sources = Array.isArray(document.from) ? document.from : [];
+  const valid = sources.some(
+    (source) => source.binding_kind === "room" && source.context_id === roomId,
+  );
+  const matches =
+    Array.isArray(document?.from) &&
+    document.from.some(
+      (source) => source.binding_kind === "room" && source.context_id === roomId,
+    );
+  return valid && matches;
+}
+`,
+};
+
+function withFixtureG62(mutations, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "evo-g62-test-"));
   try {
-    for (const rel of LIVE_PATHS_G62) {
+    for (const [rel, original] of Object.entries(UNFIXED_G62)) {
       if (mutations[rel] === null) continue;
-      const original = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
       let content = original;
       if (typeof mutations[rel] === "function") {
         content = mutations[rel](original);
@@ -96,22 +168,25 @@ const FIX_FROM_ACCESS = (src) =>
   src.replaceAll("source.binding_kind", "source?.binding_kind");
 
 describe("Guard 62: Round 45 Web [null] payload Chrome crash monotonic ratchet (#1732 / #1769)", () => {
-  test("passes monotonically on live repo and detects all 4 active #1732 crash paths", () => {
+  test("passes with zero debt on live repo after all 4 #1732 crash paths are fixed", () => {
     const res = runGuard62(REPO_ROOT);
     assert.equal(res.ok, true, res.violations.join("\n"));
-    assert.equal(res.measured.observedGaps.length, 4);
+    assert.deepEqual(res.measured.observedGaps, []);
     assert.deepEqual(res.violations, []);
     assert.deepEqual(res.ratchetDownCandidates, []);
   });
 
-  test("fails with all 4 violations under zero-debt baseline on unfixed live repo", () => {
-    const res = runGuard62(REPO_ROOT, ZERO_BASELINE_G62);
-    assert.equal(res.ok, false);
-    assert.equal(res.violations.length, 4);
+  test("fails with all 4 violations under zero-debt baseline on unfixed fixture", () => {
+    withFixtureG62({}, (dir) => {
+      const res = runGuard62(dir, ZERO_BASELINE_G62);
+      assert.equal(res.ok, false);
+      assert.equal(res.measured.observedGaps.length, 4);
+      assert.equal(res.violations.length, 4);
+    });
   });
 
   test("clears all 4 gaps and emits 4 ratchetDownCandidates when all #1732 fixes land", () => {
-    withMutatedLiveRepoG62(
+    withFixtureG62(
       {
         "apps/web/src/features/rooms/members/room-spoken-face.ts":
           FIX_SPOKEN_FACE,
@@ -133,16 +208,16 @@ describe("Guard 62: Round 45 Web [null] payload Chrome crash monotonic ratchet (
         assert.equal(zeroRes.ok, true, zeroRes.violations.join("\n"));
         assert.deepEqual(zeroRes.measured.observedGaps, []);
 
-        const liveBaseRes = runGuard62(dir);
-        assert.equal(liveBaseRes.ok, true);
-        assert.equal(liveBaseRes.ratchetDownCandidates.length, 4);
+        const legacyBaseRes = runGuard62(dir, LEGACY_FOUR_GAP_BASELINE_G62);
+        assert.equal(legacyBaseRes.ok, true);
+        assert.equal(legacyBaseRes.ratchetDownCandidates.length, 4);
       },
     );
   });
 
   test("closes #1769 G62-1..G62-3 false-green probes on spokenRoomFace and documentLogicalTitle", () => {
     // G62-1: members.slice() + parenthesized (member.id !== author.id)
-    withMutatedLiveRepoG62(
+    withFixtureG62(
       {
         "apps/web/src/features/rooms/members/room-spoken-face.ts": (src) =>
           src
@@ -162,7 +237,7 @@ describe("Guard 62: Round 45 Web [null] payload Chrome crash monotonic ratchet (
       },
     );
     // G62-2: aliased const raw = document.title; const title = raw.trim();
-    withMutatedLiveRepoG62(
+    withFixtureG62(
       {
         "apps/web/src/features/library/document-display-name.ts": (src) =>
           src.replace(
@@ -180,7 +255,7 @@ describe("Guard 62: Round 45 Web [null] payload Chrome crash monotonic ratchet (
       },
     );
     // G62-3: compound if (!document.title && document.draft_capability === "none") return "";
-    withMutatedLiveRepoG62(
+    withFixtureG62(
       {
         "apps/web/src/features/library/document-display-name.ts": (src) =>
           src.replace(
@@ -201,7 +276,7 @@ describe("Guard 62: Round 45 Web [null] payload Chrome crash monotonic ratchet (
 
   test("closes #1769 G62-4..G62-6b false-green probes on work-items and document.from", () => {
     // G62-4: `!item.task_execution` word-boundary trap + `const archived = item.archived_at`
-    withMutatedLiveRepoG62(
+    withFixtureG62(
       {
         "apps/web/src/features/rooms/chat/use-room-work-items.ts": (src) =>
           src
@@ -228,7 +303,7 @@ describe("Guard 62: Round 45 Web [null] payload Chrome crash monotonic ratchet (
       },
     );
     // G62-5: bare unparenthesized arrow `source => source.binding_kind`
-    withMutatedLiveRepoG62(
+    withFixtureG62(
       {
         "apps/web/src/features/rooms/room-navigation.tsx": (src) =>
           src.replace(
@@ -250,7 +325,7 @@ describe("Guard 62: Round 45 Web [null] payload Chrome crash monotonic ratchet (
       },
     );
     // G62-6b: block callback with leading semicolon statement before unguarded source.binding_kind
-    withMutatedLiveRepoG62(
+    withFixtureG62(
       {
         "apps/web/src/features/rooms/room-navigation.tsx": (src) =>
           src.replace(

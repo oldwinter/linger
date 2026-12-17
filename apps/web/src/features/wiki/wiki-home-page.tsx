@@ -191,7 +191,7 @@ export function useWikiCollectionPages(tenantId: string) {
   ).filter(
     (page) =>
       Array.isArray(page?.from) &&
-      page.from.some((source) => source.binding_kind === "wiki_page") &&
+      page.from.some((source) => source?.binding_kind === "wiki_page") &&
       !/\/index\.md$/i.test(wikiPagePath(page)),
   );
   const pages = allWikiPages.filter(
@@ -509,9 +509,11 @@ const validRefreshPageKeyPattern = /^[a-z0-9][a-z0-9._/-]*\.md$/;
 
 function publishedRefreshPageKey(entry: WikiEntry): string | null {
   if (!entry.published) return null;
-  const pageKey = entry.published.from.find(
-    (source) => source.binding_kind === "wiki_page",
-  )?.page_key;
+  const pageKey = Array.isArray(entry.published.from)
+    ? entry.published.from.find(
+        (source) => source?.binding_kind === "wiki_page",
+      )?.page_key
+    : undefined;
   if (!pageKey || pageKey === "index.md" || pageKey.endsWith("/index.md")) {
     return null;
   }

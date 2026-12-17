@@ -503,7 +503,7 @@ export function AgentTaskSidebarPanel({
     : -1;
   const fallbackSelectedItem =
     selectedEntryIndex < 0 && selectedItemId
-      ? workItemsQuery.all.find((wi) => wi.id === selectedItemId)
+      ? workItemsQuery.all.find((wi) => wi?.id === selectedItemId)
       : undefined;
   const selectedEntry: AgentSidebarEntry | undefined =
     selectedEntryIndex >= 0
@@ -627,8 +627,10 @@ export function AgentTaskSidebarPanel({
   ];
 
   const hasAnyItems =
-    workItemsQuery.all.filter((item) => !item.archived_at).length > 0 ||
-    grouped.unattachedDecisions.length > 0;
+    workItemsQuery.all.filter(
+      (item): item is TeamHubWorkItem =>
+        Boolean(item && typeof item === "object") && !item.archived_at,
+    ).length > 0 || grouped.unattachedDecisions.length > 0;
   const hasVisibleMatches =
     grouped.all.length > 0 || grouped.unattachedDecisions.length > 0;
   const hasActiveWork =

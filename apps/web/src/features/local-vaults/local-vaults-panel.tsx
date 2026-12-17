@@ -25,6 +25,7 @@ import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
 import {
+  filterLocalVaultStatuses,
   listMountedLocalVaults,
   reindexMountedLocalVault,
   updateMountedLocalVaultAccess,
@@ -100,9 +101,7 @@ export function LocalVaultsPanel({
       }),
   });
 
-  const vaults = Array.isArray(vaultsQuery.data?.items)
-    ? vaultsQuery.data.items
-    : [];
+  const vaults = filterLocalVaultStatuses(vaultsQuery.data?.items);
   const isVaultsReady =
     !vaultsQuery.isPending &&
     !vaultsQuery.isError &&

@@ -277,7 +277,7 @@ function UnifiedDocumentHeader({
   const [wikiTimelineOpen, setWikiTimelineOpen] = useState(false);
   const wikiPageKey = Array.isArray(document?.from)
     ? document.from.find(
-        (source) => source.binding_kind === "wiki_page" && source.page_key,
+        (source) => source?.binding_kind === "wiki_page" && source.page_key,
       )?.page_key
     : undefined;
   const actionsMenu =
@@ -580,7 +580,11 @@ function UnifiedDocumentBreadcrumb({
     });
     parentId = folder.parent_id;
   }
-  const context = Array.isArray(document.from) ? document.from[0] : undefined;
+  const context = Array.isArray(document.from)
+    ? document.from.find((source) =>
+        Boolean(source && typeof source === "object"),
+      )
+    : undefined;
   const contextLabel =
     (context && documentSourceLabel(context, t)) ??
     documentContextLabel(context?.binding_kind, t);

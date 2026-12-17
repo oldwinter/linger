@@ -1211,4 +1211,22 @@ describe("AgentTaskSidebarPanel", () => {
       screen.queryByText(/You are a private delegate for the Human/i),
     ).toBeNull();
   });
+
+  it("renders room work-items containing null entries without crashing (#1732)", async () => {
+    const activeItem = makeItem({
+      id: "wi-null-safe",
+      number: 91,
+      state: "in_progress",
+      title: "Keep sidebar alive on null work item",
+    });
+    const { runtime } = setupRuntime({
+      decisions: [],
+      items: [null as unknown as TeamHubWorkItem, activeItem],
+    });
+    renderPanel(runtime);
+
+    expect(
+      await screen.findByText("Keep sidebar alive on null work item"),
+    ).toBeVisible();
+  });
 });

@@ -406,7 +406,9 @@ export function RoomNavigation({
     effectivePathname.startsWith(`${tenantPrefix}/wiki-preview`) ||
     (Boolean(documentId) &&
       Array.isArray(document.data?.from) &&
-      document.data.from.some((source) => source.binding_kind === "wiki_page"));
+      document.data.from.some(
+        (source) => source?.binding_kind === "wiki_page",
+      ));
   const wikiVisible = wikiRoute && wikiEnabled;
   const dashboardVisible =
     effectivePathname === `${tenantPrefix}/dashboard` ||

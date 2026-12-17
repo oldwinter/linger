@@ -98,9 +98,10 @@ export function formatWikiCollectionLabel(
 export function wikiPagePath(document: TeamHubDocument) {
   return (
     (Array.isArray(document?.from)
-      ? document.from.find((source) => source.binding_kind === "wiki_page")
+      ? document.from.find((source) => source?.binding_kind === "wiki_page")
           ?.page_key
-      : undefined) ?? document.title
+      : undefined) ??
+    (typeof document?.title === "string" ? document.title : "")
   );
 }
 export function wikiPageKey(path: string) {

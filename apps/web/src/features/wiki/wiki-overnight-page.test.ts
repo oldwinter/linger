@@ -38,4 +38,16 @@ describe("overnightWikiPage", () => {
       ),
     ).toBeUndefined();
   });
+
+  it("ignores null document entries and null document.from sources (#1732)", () => {
+    const finished = page("null-safe", yesterday);
+    finished.from = [
+      null as unknown as (typeof finished.from)[number],
+      ...finished.from,
+    ];
+    expect(
+      overnightWikiPage([null as unknown as TeamHubDocument, finished], [], now)
+        ?.id,
+    ).toBe("null-safe");
+  });
 });

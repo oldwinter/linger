@@ -12,9 +12,56 @@ export const useVaultInterfaceMode = workspaceInterfaceMode.useInterfaceMode;
 import type {
   LocalVaultAccessMode,
   LocalVaultReindexItem,
+  LocalVaultSearchHit,
   LocalVaultSearchResult,
   LocalVaultStatus,
 } from "./types";
+
+function isNonArrayObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Filters malformed/null entries from Local Vault list payloads. */
+export function filterLocalVaultStatuses(
+  items: readonly unknown[] | null | undefined,
+): readonly LocalVaultStatus[] {
+  if (!Array.isArray(items)) return [];
+  return items.filter(
+    (item): item is LocalVaultStatus =>
+      isNonArrayObject(item) && typeof item.vault_id === "string",
+  );
+}
+
+/** Filters malformed/null entries from Local Vault search hit payloads. */
+export function filterLocalVaultSearchHits(
+  hits: readonly unknown[] | null | undefined,
+): readonly LocalVaultSearchHit[] {
+  if (!Array.isArray(hits)) return [];
+  return hits.filter(
+    (hit): hit is LocalVaultSearchHit =>
+      isNonArrayObject(hit) && typeof hit.vault_id === "string",
+  );
+}
+
+function filterLocalVaultReindexItems(
+  items: readonly unknown[] | null | undefined,
+): readonly LocalVaultReindexItem[] {
+  if (!Array.isArray(items)) return [];
+  return items.filter(
+    (item): item is LocalVaultReindexItem =>
+      isNonArrayObject(item) && typeof item.vault_id === "string",
+  );
+}
+
+function filterHelperKnowledgeSources(
+  items: readonly unknown[] | null | undefined,
+): readonly HelperKnowledgeSourceEntry[] {
+  if (!Array.isArray(items)) return [];
+  return items.filter(
+    (item): item is HelperKnowledgeSourceEntry =>
+      isNonArrayObject(item) && typeof item.id === "string",
+  );
+}
 
 export interface HelperKnowledgeSourceEntry {
   readonly id: string;
@@ -51,7 +98,7 @@ export async function listMountedLocalVaults(params: {
   const desktop = desktopLocalVaults();
   if (desktop) {
     try {
-      const items = await desktop.list();
+      const items = filterLocalVaultStatuses(await desktop.list());
       return { source: "desktop", online: true, supported: true, items };
     } catch {
       // Fall back to TeamHub API if local desktop daemon socket is unavailable.
@@ -78,7 +125,7 @@ export async function listMountedLocalVaults(params: {
     source: "remote",
     online: view.online,
     supported: view.supported ?? true,
-    items: Array.isArray(view.items) ? view.items : [],
+    items: filterLocalVaultStatuses(view?.items),
   };
 }
 
@@ -101,7 +148,7 @@ export async function searchMountedLocalVaults(params: {
     });
     return {
       ...res,
-      hits: Array.isArray(res?.hits) ? res.hits : [],
+      hits: filterLocalVaultSearchHits(res?.hits),
     };
   }
   if (!params.computerId) {
@@ -130,7 +177,7 @@ export async function searchMountedLocalVaults(params: {
   );
   return {
     ...res,
-    hits: Array.isArray(res?.hits) ? res.hits : [],
+    hits: filterLocalVaultSearchHits(res?.hits),
   };
 }
 
@@ -143,10 +190,12 @@ export async function reindexMountedLocalVault(params: {
 }): Promise<readonly LocalVaultReindexItem[]> {
   const desktop = desktopLocalVaults();
   if (desktop) {
-    return await desktop.reindex({
-      ...(params.vaultId ? { vaultId: params.vaultId } : {}),
-      full: Boolean(params.full),
-    });
+    return filterLocalVaultReindexItems(
+      await desktop.reindex({
+        ...(params.vaultId ? { vaultId: params.vaultId } : {}),
+        full: Boolean(params.full),
+      }),
+    );
   }
   if (!params.computerId) return [];
   const res = await teamHubData(
@@ -166,7 +215,7 @@ export async function reindexMountedLocalVault(params: {
       },
     ),
   );
-  return Array.isArray(res.results) ? res.results : [];
+  return filterLocalVaultReindexItems(res?.results);
 }
 
 export async function updateMountedLocalVaultAccess(params: {
@@ -236,7 +285,7 @@ export async function listHelperKnowledgeSources(params: {
       },
     ),
   );
-  return res.items ?? [];
+  return filterHelperKnowledgeSources(res?.items);
 }
 
 export async function attachLocalVaultToHelper(params: {
