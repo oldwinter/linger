@@ -166,6 +166,8 @@ func TestRejectTextNULBeforeDatabaseAccess(t *testing.T) {
 		{http.MethodPost, "/api/agent/v1/proactive/subscriptions/drop", `{"subscription_id":"tsub_00000000000000000000000000000001","reason":"drop\u0000reason"}`},
 		{http.MethodPost, "/v0/work-items/w/subscriptions/tsub_00000000000000000000000000000001/drop", `{"reason":"drop\u0000reason"}`},
 		{http.MethodPost, "/api/agent/v1/proactive/shadow-divergences", `{"rule_id":"pr_1","matter":"a\u0000b","shadow_action":"track","taken_action":"notify"}`},
+		{http.MethodPost, "/api/agent/v1/proactive/acts", `{"rule_id":"pr_1","event_source":"custom\u0000src","event_external_id":"ext_1","title":"Check alert","brief":"Investigate"}`},
+		{http.MethodPatch, "/v0/tenants/t/me/proactive-rules/pr_1", `{"text":"Valid edited rule","herdr_core":{"machine":"mac\u0000bad","cwd":"/tmp\u0000x"}}`},
 		{http.MethodPost, "/v0/voice-captures/c/questions", `{"question":"a\u0000b"}`},
 		{http.MethodGet, "/v0/work-items/w%00bad/comments", ""},
 		{http.MethodGet, "/v0/tenants/t/work-items?assignee_actor_id=a%00bad", ""},

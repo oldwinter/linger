@@ -235,3 +235,49 @@ func TestSlackNonMentionDoesNotCoalesceOrSuppressSubsequentMention(t *testing.T)
 		t.Fatalf("mention sharing State with non-mention was dropped: %+v", coalescedSameState[0])
 	}
 }
+
+func TestTriageOutputSchemaStrictRequiredAndNullableFields(t *testing.T) {
+	t.Parallel()
+
+	var schema map[string]any
+	if err := json.Unmarshal(triageOutputSchema, &schema); err != nil {
+		t.Fatalf("unmarshal triageOutputSchema: %v", err)
+	}
+	if addl, _ := schema["additionalProperties"].(bool); addl {
+		t.Fatalf("triageOutputSchema must set additionalProperties=false")
+	}
+	props, _ := schema["properties"].(map[string]any)
+	reqRaw, _ := schema["required"].([]any)
+	reqSet := make(map[string]struct{}, len(reqRaw))
+	for _, r := range reqRaw {
+		if s, ok := r.(string); ok {
+			reqSet[s] = struct{}{}
+		}
+	}
+	for k := range props {
+		if _, ok := reqSet[k]; !ok {
+			t.Fatalf("triageOutputSchema omits property %q from required", k)
+		}
+	}
+	for _, nullableKey := range []string{"tracking_title", "summary"} {
+		field, _ := props[nullableKey].(map[string]any)
+		types, _ := field["type"].([]any)
+		if len(types) != 2 || types[0] != "string" || types[1] != "null" {
+			t.Fatalf("triageOutputSchema.%s expected type [string, null], got %+v", nullableKey, field)
+		}
+	}
+
+	// Null optional fields emitted by OpenAI/Codex strict mode decode cleanly.
+	noReply, err := ParseTriageDecision(json.RawMessage(`{"action":"NO_REPLY","reason":"routine_digest","tracking_title":null,"summary":null}`))
+	if err != nil || noReply.Action != TriageActionNoReply || noReply.TrackingTitle != "" || noReply.Summary != "" {
+		t.Fatalf("NO_REPLY with nulls: decision=%+v err=%v", noReply, err)
+	}
+	track, err := ParseTriageDecision(json.RawMessage(`{"action":"track","reason":"future_due","tracking_title":"  Pay invoice  ","summary":null}`))
+	if err != nil || track.Action != TriageActionTrack || track.TrackingTitle != "Pay invoice" || track.Summary != "" {
+		t.Fatalf("track with null summary: decision=%+v err=%v", track, err)
+	}
+	wake, err := ParseTriageDecision(json.RawMessage(`{"action":"wake","reason":"urgent_alert","tracking_title":null,"summary":"  Flight changed  "}`))
+	if err != nil || wake.Action != TriageActionWake || wake.TrackingTitle != "" || wake.Summary != "Flight changed" {
+		t.Fatalf("wake with null tracking_title: decision=%+v err=%v", wake, err)
+	}
+}

@@ -12,6 +12,7 @@ import {
   type ProactiveExchange,
   type ProactiveRule,
 } from "../../src/memory/proactive-dreaming.js";
+import { schemaProblem } from "../../src/runtime-model-call.js";
 
 const owner = { tenantId: "tenant_acme", ownerActorId: "actor_alice" };
 const now = new Date("2026-10-24T16:00:00Z");
@@ -505,5 +506,83 @@ describe("proactive dreaming", () => {
     expect(() => parseDreamPrompt("## General rules\n- Rule.\n")).toThrow(
       "missing a section",
     );
+  });
+
+  it("emits a strict JSON schema without union-level maxLength keywords (#1747)", async () => {
+    const { store } = memoryStore([reminder]);
+    let capturedSchema: Record<string, unknown> | undefined;
+    const request = vi.fn(
+      async (params: { schema: Record<string, unknown> }) => {
+        capturedSchema = params.schema;
+        return {
+          specific: [],
+          removed_rules: [],
+          relearned_rules: [],
+          clues: [],
+          change_note: "no changes",
+        };
+      },
+    );
+    await dreamProactiveGuideline(owner, store, {
+      before: now,
+      request: request as unknown as Parameters<
+        typeof dreamProactiveGuideline
+      >[2] extends { request?: infer R }
+        ? R
+        : never,
+    });
+    expect(capturedSchema).toBeDefined();
+    function assertCleanStrictSchema(node: unknown): void {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        node.forEach(assertCleanStrictSchema);
+        return;
+      }
+      const rec = node as Record<string, unknown>;
+      if (Array.isArray(rec.type) && rec.type.length > 1) {
+        expect(rec.maxLength).toBeUndefined();
+        expect(rec.minLength).toBeUndefined();
+      }
+      if (
+        rec.type === "object" &&
+        rec.properties &&
+        typeof rec.properties === "object"
+      ) {
+        expect(rec.additionalProperties).toBe(false);
+        expect(rec.required).toEqual(
+          expect.arrayContaining(
+            Object.keys(rec.properties as Record<string, unknown>),
+          ),
+        );
+      }
+      Object.values(rec).forEach(assertCleanStrictSchema);
+    }
+    assertCleanStrictSchema(capturedSchema);
+    expect(
+      schemaProblem(capturedSchema!, {
+        specific: [],
+        removed_rules: [],
+        relearned_rules: [],
+        clues: [
+          {
+            matter: "quote",
+            kind: "hardware",
+            time: null,
+            leaning: "remind_directly",
+            seen: 1,
+            last_seen: "2026-10-19",
+          },
+          {
+            matter: "meeting",
+            kind: "calendar",
+            time: "18:00",
+            leaning: "stay_silent",
+            seen: 2,
+            last_seen: "2026-10-19",
+          },
+        ],
+        change_note: "ok",
+      }),
+    ).toBeUndefined();
   });
 });

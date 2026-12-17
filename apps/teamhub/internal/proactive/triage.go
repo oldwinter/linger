@@ -61,12 +61,12 @@ type EventTriage func(context.Context, EventTriageRequest) (TriageDecision, erro
 var triageOutputSchema = json.RawMessage(`{
   "type": "object",
   "additionalProperties": false,
-  "required": ["action", "reason"],
+  "required": ["action", "reason", "tracking_title", "summary"],
   "properties": {
     "action": {"type": "string", "enum": ["NO_REPLY", "track", "wake"]},
     "reason": {"type": "string", "minLength": 1, "maxLength": 240},
-    "tracking_title": {"type": "string", "minLength": 1, "maxLength": 200},
-    "summary": {"type": "string", "minLength": 1, "maxLength": 1000}
+    "tracking_title": {"type": ["string", "null"]},
+    "summary": {"type": ["string", "null"]}
   }
 }`)
 
@@ -77,7 +77,8 @@ Return strict JSON matching the schema with one action:
 - "NO_REPLY": newsletters, marketing/promotions, routine automated notifications, duplicates of already-tracked items, or low-value noise with no concrete consequence for the user.
 - "track": a concrete future commitment, follow-up, pending request, or deadline that does NOT require telling the user now and does NOT match any <mandate_rules>; include a concise "tracking_title" (<= 200 chars).
 - "wake": urgent or imminent change, schedule conflict, consequential account/access/security alert, an answer unblocking an open item, a blocked coding terminal, any event matching <mandate_rules> (only the main session can act), or something the user must be told now; include a compact "summary".
-Always include a short machine-readable "reason".`
+Always include a short machine-readable "reason".
+Always include "tracking_title" and "summary". Set each to null when it does not apply.`
 
 // ParseTriageDecision strictly parses and validates the Stage-1 JSON object.
 func ParseTriageDecision(raw json.RawMessage) (TriageDecision, error) {

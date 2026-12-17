@@ -36,26 +36,57 @@ Talks directly to the Local Computer Daemon control socket (works offline).
 }
 
 func (c *vaultCommand) Run(ctx context.Context, rt *Runtime, args []string) int {
-	if len(args) == 0 || hasHelpFlag(args) {
+	if len(args) == 0 {
 		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
 		return 0
 	}
 	name, rest := splitCommand(args)
 	sub := strings.ToLower(strings.TrimSpace(name))
 	switch sub {
+	case "-h", "--help", "help":
+		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+		return 0
 	case "list":
+		if hasHelpFlag(rest) {
+			_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+			return 0
+		}
 		return c.runList(ctx, rt, rest)
 	case "status":
+		if hasHelpFlag(rest) {
+			_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+			return 0
+		}
 		return c.runStatus(ctx, rt, rest)
 	case "reindex":
+		if hasHelpFlag(rest) {
+			_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+			return 0
+		}
 		return c.runReindex(ctx, rt, rest)
 	case "search":
+		if hasHelpFlag(rest, "--vault", "--tag", "--limit") {
+			_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+			return 0
+		}
 		return c.runSearch(ctx, rt, rest)
 	case "mount":
+		if hasHelpFlag(rest, "--name", "--label", "--mode", "--inbox") {
+			_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+			return 0
+		}
 		return c.runMount(ctx, rt, rest)
 	case "unmount":
+		if hasHelpFlag(rest) {
+			_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+			return 0
+		}
 		return c.runUnmount(ctx, rt, rest)
 	default:
+		if hasHelpFlag(rest) {
+			_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+			return 0
+		}
 		return failCLI(rt, hasJSONFlag(rest), "INVALID_ARGS", fmt.Sprintf("unknown vault subcommand %q", sub))
 	}
 }
@@ -107,7 +138,15 @@ func (c *vaultCommand) resolveVaultID(ctx context.Context, rt *Runtime, ref stri
 
 func (c *vaultCommand) runList(ctx context.Context, rt *Runtime, args []string) int {
 	asJSON := hasJSONFlag(args)
+	afterDoubleDash := false
 	for _, arg := range args {
+		if afterDoubleDash {
+			return failUnexpectedArg(rt, asJSON, arg)
+		}
+		if arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
 		if arg != "--json" {
 			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
 		}
@@ -138,13 +177,21 @@ func (c *vaultCommand) runList(ctx context.Context, rt *Runtime, args []string) 
 func (c *vaultCommand) runStatus(ctx context.Context, rt *Runtime, args []string) int {
 	asJSON := hasJSONFlag(args)
 	var ref string
+	afterDoubleDash := false
 	for _, arg := range args {
-		if arg == "--json" {
-			continue
+		if !afterDoubleDash {
+			if arg == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if arg == "--json" {
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
+			}
 		}
-		if strings.HasPrefix(arg, "-") {
-			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
-		} else if ref == "" {
+		if ref == "" {
 			ref = arg
 		} else {
 			return failCLI(rt, asJSON, "INVALID_ARGS", "expected exactly one vault identifier")
@@ -193,13 +240,21 @@ func (c *vaultCommand) runStatus(ctx context.Context, rt *Runtime, args []string
 func (c *vaultCommand) runReindex(ctx context.Context, rt *Runtime, args []string) int {
 	asJSON := hasJSONFlag(args)
 	var ref string
+	afterDoubleDash := false
 	for _, arg := range args {
-		if arg == "--json" {
-			continue
+		if !afterDoubleDash {
+			if arg == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if arg == "--json" {
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
+			}
 		}
-		if strings.HasPrefix(arg, "-") {
-			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
-		} else if ref == "" {
+		if ref == "" {
 			ref = arg
 		} else {
 			return failCLI(rt, asJSON, "INVALID_ARGS", "expected exactly one vault identifier")
@@ -238,15 +293,26 @@ func (c *vaultCommand) runReindex(ctx context.Context, rt *Runtime, args []strin
 
 func (c *vaultCommand) runSearch(ctx context.Context, rt *Runtime, args []string) int {
 	var (
-		asJSON   = hasJSONFlag(args, "--vault", "--tag", "--limit")
-		vaultRef string
-		tags     []string
-		limit    = 10
-		query    string
+		asJSON          = hasJSONFlag(args, "--vault", "--tag", "--limit")
+		vaultRef        string
+		tags            []string
+		limit           = 10
+		query           string
+		afterDoubleDash bool
 	)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if afterDoubleDash {
+			if query != "" {
+				query += " " + arg
+			} else {
+				query = arg
+			}
+			continue
+		}
 		switch arg {
+		case "--":
+			afterDoubleDash = true
 		case "--json":
 			continue
 		case "--vault":
@@ -344,10 +410,20 @@ func (c *vaultCommand) runMount(ctx context.Context, rt *Runtime, args []string)
 		label           string
 		mode            = lv.AccessReadOnly
 		writableSubpath string
+		afterDoubleDash bool
 	)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if afterDoubleDash {
+			if rootPath != "" {
+				return failCLI(rt, asJSON, "INVALID_ARGS", "expected exactly one vault directory path")
+			}
+			rootPath = arg
+			continue
+		}
 		switch arg {
+		case "--":
+			afterDoubleDash = true
 		case "--json":
 			continue
 		case "--name", "--label":
@@ -412,13 +488,21 @@ func (c *vaultCommand) runMount(ctx context.Context, rt *Runtime, args []string)
 func (c *vaultCommand) runUnmount(ctx context.Context, rt *Runtime, args []string) int {
 	asJSON := hasJSONFlag(args)
 	var ref string
+	afterDoubleDash := false
 	for _, arg := range args {
-		if arg == "--json" {
-			continue
+		if !afterDoubleDash {
+			if arg == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if arg == "--json" {
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
+			}
 		}
-		if strings.HasPrefix(arg, "-") {
-			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
-		} else if ref == "" {
+		if ref == "" {
 			ref = arg
 		} else {
 			return failCLI(rt, asJSON, "INVALID_ARGS", "expected exactly one vault identifier")

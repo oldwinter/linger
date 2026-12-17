@@ -61,6 +61,43 @@ func TestRRuleFilteredHourlyCountAcrossOffsetChanges(t *testing.T) {
 	if err != nil || !rule.ViolatesMinInterval(10, time.Date(2026, 9, 1, 0, 0, 0, 0, lordHowe), lordHowe) {
 		t.Fatalf("missed fractional-hour offset change: %v", err)
 	}
+	dailyBad, err := ParseRRule("FREQ=DAILY;BYHOUR=1,2;BYMINUTE=30,55;COUNT=100000")
+	if err != nil || !dailyBad.ViolatesMinInterval(10, time.Date(2026, 9, 1, 0, 0, 0, 0, lordHowe), lordHowe) {
+		t.Fatalf("missed fractional-hour offset change on daily rule: %v", err)
+	}
+}
+
+func TestRRuleLordHoweHalfHourDSTValidLargeCounts(t *testing.T) {
+	const allHours = "BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23"
+	lordHowe, err := time.LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := time.Date(2026, 1, 1, 9, 0, 0, 0, lordHowe)
+
+	for _, expr := range []string{
+		"FREQ=HOURLY;BYHOUR=9,17;COUNT=9000",
+		"FREQ=HOURLY;INTERVAL=25;COUNT=100000;" + allHours,
+		"FREQ=HOURLY;INTERVAL=1;COUNT=100000;" + allHours + ";BYMINUTE=0,15,30,45",
+		"FREQ=HOURLY;BYHOUR=9,17;BYMINUTE=30,55;COUNT=9000",
+		"FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=100000",
+	} {
+		t.Run(expr, func(t *testing.T) {
+			start := time.Now()
+			rule, err := ParseRRule(expr)
+			if err != nil {
+				t.Fatalf("ParseRRule(%s): %v", expr, err)
+			}
+			if rule.ViolatesMinIntervalAfter(10, time.Time{}, anchor, lordHowe, 0) {
+				t.Fatalf("Australia/Lord_Howe %s falsely rejected as violating 10m min interval", expr)
+			}
+			elapsed := time.Since(start)
+			t.Logf("Australia/Lord_Howe %s checked in %s", expr, elapsed)
+			if elapsed >= rruleOverflowTimeLimit {
+				t.Errorf("validation took %s (limit %s)", elapsed, rruleOverflowTimeLimit)
+			}
+		})
+	}
 }
 
 func TestRRuleAdvanceThroughNewYorkLMT(t *testing.T) {

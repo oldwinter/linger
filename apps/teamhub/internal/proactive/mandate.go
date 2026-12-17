@@ -70,6 +70,11 @@ type ActResult struct {
 }
 
 func (input ActInput) valid() bool {
+	for _, field := range []string{input.RuleID, input.EventSource, input.EventExternalID, input.EventAccount, input.Title, input.Brief} {
+		if !utf8.ValidString(field) || strings.ContainsRune(field, 0) {
+			return false
+		}
+	}
 	title, brief := strings.TrimSpace(input.Title), strings.TrimSpace(input.Brief)
 	source, external := strings.TrimSpace(input.EventSource), strings.TrimSpace(input.EventExternalID)
 	account := strings.TrimSpace(input.EventAccount)

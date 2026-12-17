@@ -13,6 +13,7 @@ import {
   normalizeWikiLintWarnings,
   runWikiDirectoryLint,
   sanitizeWikiLintSourceRef,
+  WIKI_LINT_OUTPUT_SCHEMA,
   WikiLintInvariantError,
   type WikiLintWarning,
 } from "../../src/llm-wiki/wiki-lint.js";
@@ -27,6 +28,7 @@ import {
 import type { ModelLease } from "../../src/model-tasks.js";
 import {
   createRuntimeModelCall,
+  schemaProblem,
   type ModelPlacement,
   type RuntimeModelGateway,
   type RuntimeModelInfo,
@@ -615,12 +617,14 @@ describe("runWikiDirectoryLint incremental + heterogeneous + local-only end-to-e
               claim: "Medium note",
               concern: "Less urgent conflict",
               source_ref: "projects/alpha.md:L1",
+              source_line: null,
               severity: "medium",
             },
             {
               claim: "Ships May 1 vs July 9",
               concern: "Two conflicting launch dates appear on the same page",
               source_ref: "projects/alpha.md:L3",
+              source_line: 3,
               severity: "high",
             },
           ],
@@ -1248,5 +1252,71 @@ describe("wiki-candidate-validation lint_warnings guards", () => {
     expect(() =>
       validateWikiPageTemplate("topics/architecture.md", withWarnings, refs),
     ).not.toThrow();
+  });
+
+  it("keeps WIKI_LINT_OUTPUT_SCHEMA OpenAI/Codex strict compliant and accepts null source_line (#1747)", () => {
+    function assertStrictSchema(node: unknown): void {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        node.forEach(assertStrictSchema);
+        return;
+      }
+      const record = node as Record<string, unknown>;
+      if (
+        record.type === "object" &&
+        record.properties &&
+        typeof record.properties === "object"
+      ) {
+        expect(record.additionalProperties).toBe(false);
+        expect(record.required).toEqual(
+          expect.arrayContaining(
+            Object.keys(record.properties as Record<string, unknown>),
+          ),
+        );
+      }
+      Object.values(record).forEach(assertStrictSchema);
+    }
+
+    assertStrictSchema(WIKI_LINT_OUTPUT_SCHEMA);
+    expect(
+      schemaProblem(WIKI_LINT_OUTPUT_SCHEMA, {
+        warnings: [
+          {
+            claim: "Conflicting date",
+            concern: "Two dates listed",
+            source_ref: "R1",
+            source_line: null,
+            severity: "high",
+          },
+          {
+            claim: "Line specific conflict",
+            concern: "Contradicts header",
+            source_ref: "#L12",
+            source_line: 12,
+            severity: "medium",
+          },
+        ],
+      }),
+    ).toBeUndefined();
+
+    const normalized = normalizeWikiLintWarnings([
+      {
+        claim: "Conflicting date",
+        concern: "Two dates listed",
+        source_ref: "R1",
+        source_line: null,
+        severity: "high",
+      },
+      {
+        claim: "Ref line fallback",
+        concern: "Uses ref line when source_line is null",
+        source_ref: "topics/arch.md:L9",
+        source_line: null,
+        severity: "medium",
+      },
+    ]);
+    expect(normalized).toHaveLength(2);
+    expect(normalized[0]?.source_line).toBeUndefined();
+    expect(normalized[1]?.source_line).toBe(9);
   });
 });

@@ -37,23 +37,41 @@ type tenantAgentItem struct {
 }
 
 func (c *agentsCommand) Run(ctx context.Context, rt *Runtime, args []string) int {
-	if len(args) == 0 || hasHelpFlag(args) {
+	if len(args) == 0 {
 		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
 		return 0
 	}
 	sub, rest := splitCommand(args)
+	if sub == "-h" || sub == "--help" || sub == "help" {
+		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+		return 0
+	}
 	if sub != "list" {
+		if hasHelpFlag(rest) {
+			_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+			return 0
+		}
 		return failCLI(rt, hasJSONFlag(rest), "INVALID_ARGS", fmt.Sprintf("unknown agents subcommand %q (expected 'list')", sub))
 	}
+	if hasHelpFlag(rest, "--purpose", "--status", "--query", "-q") {
+		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+		return 0
+	}
 	var (
-		purpose string
-		status  string
-		query   string
-		asJSON  = hasJSONFlag(rest, "--purpose", "--status", "--query", "-q")
+		purpose         string
+		status          string
+		query           string
+		asJSON          = hasJSONFlag(rest, "--purpose", "--status", "--query", "-q")
+		afterDoubleDash bool
 	)
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
+		if afterDoubleDash {
+			return failUnexpectedArg(rt, asJSON, arg)
+		}
 		switch arg {
+		case "--":
+			afterDoubleDash = true
 		case "--json":
 			continue
 		case "--purpose":
