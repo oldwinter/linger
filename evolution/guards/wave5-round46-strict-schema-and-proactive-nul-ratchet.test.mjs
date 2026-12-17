@@ -76,13 +76,18 @@ function withMutatedRepoG64(mutations, fn) {
 describe("Guard 64: Repo-wide Strict JSON Schema & Proactive NUL ratchet (#1747, #1748)", () => {
   const baseline = loadBaselineG64();
 
-  test("passes cleanly against live repository with exact #1747 and #1748 baseline", () => {
+  test("passes cleanly against live repository at zero debt (0 gaps, 0 violations, 0 ratchet-down candidates)", () => {
+    assert.deepEqual(
+      baseline.round46_strict_schema_and_proactive_nul_legacy_gaps,
+      [],
+    );
     const res = runGuard64(REPO_ROOT, baseline);
     assert.equal(res.ok, true, res.violations.join("\n"));
     assert.ok(res.measured.goSchemaFiles >= 10);
     assert.ok(res.measured.tsSchemaFiles >= 11);
     assert.equal(res.measured.checkedProactiveRoutes, 5);
-    assert.equal(res.measured.gapCount, 22);
+    assert.equal(res.measured.gapCount, 0);
+    assert.deepEqual(res.measured.gaps, []);
     assert.deepEqual(res.violations, []);
     assert.deepEqual(res.ratchetDownCandidates, []);
   });
@@ -195,36 +200,63 @@ describe("Guard 64: Repo-wide Strict JSON Schema & Proactive NUL ratchet (#1747,
     );
   });
 
-  test("emits ratchetDownCandidates when #1747 schema and #1748 route gaps are fixed", () => {
+  test("catches regressions when fixed #1747 schemas or #1748 routes revert to unfixed state", () => {
     withMutatedRepoG64(
       {
         "apps/teamhub/internal/proactive/triage.go": (src) =>
           src.replace(
-            '"required": ["action", "reason"],',
             '"required": ["action", "reason", "tracking_title", "summary"],',
+            '"required": ["action", "reason"],',
           ),
         "apps/node-services/src/wiki-lint-core.ts": (src) =>
           src.replace(
-            'required: ["claim", "concern", "source_ref", "severity"],',
             'required: ["claim", "concern", "source_ref", "source_line", "severity"],',
+            'required: ["claim", "concern", "source_ref", "severity"],',
           ),
         "apps/teamhub/internal/app/routes_agent_api.go": (src) =>
           src.replace(
+            'route(http.MethodPost, "/api/agent/v1/proactive/acts", nil, a.rejectJSONNUL(64<<10), a.actUnderProactiveMandate),',
             'route(http.MethodPost, "/api/agent/v1/proactive/acts", nil, a.actUnderProactiveMandate),',
-            'route(http.MethodPost, "/api/agent/v1/proactive/acts", nil, a.rejectJSONNUL(16<<10), a.actUnderProactiveMandate),',
           ),
         "apps/teamhub/internal/app/routes_public.go": (src) =>
           src.replace(
+            'route(http.MethodPatch, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, a.rejectJSONNUL(1<<20), session, a.editProactiveRule),',
             'route(http.MethodPatch, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, session, a.editProactiveRule),',
-            'route(http.MethodPatch, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, a.rejectJSONNUL(16<<10), session, a.editProactiveRule),',
           ),
       },
       (dir) => {
         const res = runGuard64(dir, baseline);
-        assert.equal(res.ok, true, res.violations.join("\n"));
-        assert.equal(res.measured.gapCount, 17);
-        assert.ok(res.ratchetDownCandidates.length >= 1);
+        assert.equal(res.ok, false);
+        assert.equal(res.measured.gapCount, 5);
+        assert.equal(res.violations.length, 5);
+        assert.ok(res.violations.some((v) => v.includes("triage.go")));
+        assert.ok(res.violations.some((v) => v.includes("wiki-lint-core.ts")));
+        assert.ok(
+          res.violations.some((v) =>
+            v.includes("/api/agent/v1/proactive/acts"),
+          ),
+        );
+        assert.ok(
+          res.violations.some((v) =>
+            v.includes("/v0/tenants/:tenantId/me/proactive-rules/:ruleId"),
+          ),
+        );
       },
     );
+  });
+
+  test("emits ratchetDownCandidates when a stale legacy baseline still lists fixed #1747 and #1748 gaps", () => {
+    const staleBaseline = {
+      round46_strict_schema_and_proactive_nul_legacy_gaps: [
+        "strict-schema:apps/teamhub/internal/proactive/triage.go:triageOutputSchema:missing-required:tracking_title",
+        "strict-schema:apps/node-services/src/wiki-lint-core.ts:WIKI_LINT_OUTPUT_SCHEMA.warnings.items:missing-required:source_line",
+        "proactive-nul:agent-route:/api/agent/v1/proactive/acts",
+        "proactive-nul:public-route:PATCH:/v0/tenants/:tenantId/me/proactive-rules/:ruleId",
+      ],
+    };
+    const res = runGuard64(REPO_ROOT, staleBaseline);
+    assert.equal(res.ok, true, res.violations.join("\n"));
+    assert.equal(res.measured.gapCount, 0);
+    assert.equal(res.ratchetDownCandidates.length, 4);
   });
 });

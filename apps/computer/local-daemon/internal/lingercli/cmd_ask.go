@@ -33,24 +33,31 @@ the mounted vault registry before use.
 }
 
 func (c *askCommand) Run(ctx context.Context, rt *Runtime, args []string) int {
-	if len(args) == 0 || hasHelpFlag(args) {
+	if len(args) == 0 || hasHelpFlag(args, "--vault", "--file", "--timeout") {
 		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
 		return 0
 	}
 	var (
-		agentRef string
-		prompt   string
-		vaultRef string
-		fileRef  string
-		openGUI  bool
-		noWait   bool
-		timeoutS = 60
-		asJSON   = hasJSONFlag(args, "--vault", "--file", "--timeout")
+		agentRef        string
+		prompt          string
+		vaultRef        string
+		fileRef         string
+		openGUI         bool
+		noWait          bool
+		timeoutS        = 60
+		asJSON          = hasJSONFlag(args, "--vault", "--file", "--timeout")
+		afterDoubleDash bool
 	)
 	var positionals []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if afterDoubleDash {
+			positionals = append(positionals, arg)
+			continue
+		}
 		switch arg {
+		case "--":
+			afterDoubleDash = true
 		case "--json":
 			continue
 		case "--open":

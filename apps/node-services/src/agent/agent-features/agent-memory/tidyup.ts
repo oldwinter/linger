@@ -379,7 +379,7 @@ export function applyMemoryLineOps(
     readonly maxMergeRetireRatio?: number;
   } = {},
 ): ApplyMemoryLineOpsResult {
-  if (ops === undefined) {
+  if (ops === undefined || ops === null) {
     return {
       markdown,
       retiredLines: [],
@@ -462,7 +462,7 @@ export function applyMemoryLineOps(
           `merge op requires at least one drop line ref: ${keepEntry.ref}`,
         );
       }
-      if (record.merged_text !== undefined) {
+      if (record.merged_text !== undefined && record.merged_text !== null) {
         if (typeof record.merged_text !== "string") {
           throw new InvalidMemoryOutputError(
             `merge.merged_text must be a string: ${keepEntry.ref}`,
@@ -529,7 +529,7 @@ export function applyMemoryLineOps(
       );
       claim(targetEntry, "demote.target");
       let monthKey = extractMonthKey(targetEntry.normalizedLine, fallbackMonth);
-      if (record.month_key !== undefined) {
+      if (record.month_key !== undefined && record.month_key !== null) {
         if (
           typeof record.month_key !== "string" ||
           !MONTH_KEY_PATTERN.test(record.month_key.trim())

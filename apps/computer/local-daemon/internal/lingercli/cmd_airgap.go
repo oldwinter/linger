@@ -33,8 +33,25 @@ func (c *airgapCommand) Run(ctx context.Context, rt *Runtime, args []string) int
 	}
 	sub, rest := splitCommand(args)
 	action := strings.ToLower(strings.TrimSpace(sub))
+	if action == "help" {
+		_, _ = fmt.Fprintln(rt.Stdout, c.Usage())
+		return 0
+	}
 	asJSON := hasJSONFlag(rest)
+	switch action {
+	case "status", "on", "off":
+	default:
+		return failCLI(rt, asJSON, "INVALID_ARGS", fmt.Sprintf("unknown airgap action %q (expected status, on, or off)", action))
+	}
+	afterDoubleDash := false
 	for _, arg := range rest {
+		if afterDoubleDash {
+			return failCLI(rt, asJSON, "INVALID_ARGS", fmt.Sprintf("unexpected argument %q", arg))
+		}
+		if arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
 		if arg != "--json" {
 			return failCLI(rt, asJSON, "INVALID_FLAG", fmt.Sprintf("unknown flag %q", arg))
 		}

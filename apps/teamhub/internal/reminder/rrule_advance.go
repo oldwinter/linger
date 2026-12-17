@@ -545,6 +545,13 @@ func (r RRuleSchedule) violatesMinIntervalExactCountAfter(
 		dtstartLocal := dtstartUTC.In(loc)
 		hours := r.effectiveHours(dtstartLocal)
 		minutes := r.effectiveMinutes(dtstartLocal)
+		start := dtstartUTC
+		if afterUTC.After(start) {
+			start = afterUTC
+		}
+		if maxCount > maxFilteredHourlySlots && hourlyMinuteGridSafe(hours, minutes, minMinutes, start, loc) {
+			return false
+		}
 		anchorDay := calendarDateOf(dtstartLocal)
 		k := 0
 		if !afterUTC.IsZero() && afterUTC.After(dtstartUTC) {
@@ -576,6 +583,13 @@ func (r RRuleSchedule) violatesMinIntervalExactCountAfter(
 		dtstartLocal := dtstartUTC.In(loc)
 		hours := r.effectiveHours(dtstartLocal)
 		minutes := r.effectiveMinutes(dtstartLocal)
+		start := dtstartUTC
+		if afterUTC.After(start) {
+			start = afterUTC
+		}
+		if maxCount > maxFilteredHourlySlots && hourlyMinuteGridSafe(hours, minutes, minMinutes, start, loc) {
+			return false
+		}
 		offsets := r.weeklyWeekdayOffsets(dtstartLocal)
 		anchorWeekStart := startOfWeek(calendarDateOf(dtstartLocal), r.Wkst)
 		k := 0
@@ -646,9 +660,16 @@ func (r RRuleSchedule) violatesMinIntervalExactCountAfter(
 }
 
 // Removing hours or days cannot shrink the minimum gap on the full
-// repeating minute grid. This proof holds through DST when every offset
-// change preserves the grid's phase. Otherwise fall back to exact slots.
-func hourlyMinuteGridSafe(minutes []int, minMinutes int, start time.Time, loc *time.Location) bool {
+// repeating minute grid. Within a constant-offset segment the smallest
+// possible gap is the minimum circular spacing in minutes. Across a zone
+// transition from offset o1 to o2 at instant T, any pair of occurrences
+// (t1 < T <= t2) satisfies (t2 - t1) = (m2 - m1)*60 - (o2 - o1) (mod 3600),
+// and a sub-minGap pair also requires an allowed hour on both sides of T
+// within minGap when hours is non-empty. Otherwise fall back to exact slots.
+func hourlyMinuteGridSafe(hours, minutes []int, minMinutes int, start time.Time, loc *time.Location) bool {
+	if len(minutes) == 0 {
+		return false
+	}
 	prev := minutes[len(minutes)-1] - 60
 	for _, m := range minutes {
 		if m-prev < minMinutes {
@@ -656,17 +677,70 @@ func hourlyMinuteGridSafe(minutes []int, minMinutes int, start time.Time, loc *t
 		}
 		prev = m
 	}
+	minGapSec := int64(minMinutes) * 60
+	type zoneSeg struct {
+		offset int
+		end    int64
+	}
 	local := start.In(loc)
-	_, initial := local.Zone()
+	_, curOffset := local.Zone()
+	var recent []zoneSeg
+	checkedDeltas := make(map[int]bool, 4)
+
+	deltaSafe := func(deltaSec int) bool {
+		mod := ((deltaSec % 3600) + 3600) % 3600
+		if mod == 0 {
+			return true
+		}
+		if safe, ok := checkedDeltas[mod]; ok {
+			return safe
+		}
+		for _, m1 := range minutes {
+			for _, m2 := range minutes {
+				rem := (((int64(m2-m1)*60 - int64(mod)) % 3600) + 3600) % 3600
+				if rem > 0 && rem < minGapSec {
+					checkedDeltas[mod] = false
+					return false
+				}
+			}
+		}
+		checkedDeltas[mod] = true
+		return true
+	}
+
+	hourRangeMatches := func(fromUnix, toUnix int64, offsetSec int) bool {
+		if len(hours) == 0 {
+			return true
+		}
+		h1 := int(((fromUnix+int64(offsetSec))%86400 + 86400) % 86400 / 3600)
+		h2 := int(((toUnix+int64(offsetSec))%86400 + 86400) % 86400 / 3600)
+		return slices.Contains(hours, h1) || (h2 != h1 && slices.Contains(hours, h2))
+	}
+
 	for {
 		end := hourlyZoneEnd(local)
 		if end.IsZero() || end.UTC().Year() > 9999 {
 			return true
 		}
-		_, offset := end.Zone()
-		if (offset-initial)%3600 != 0 {
-			return false
+		endUnix := end.UTC().Unix()
+		_, nextOffset := end.Zone()
+		kept := recent[:0]
+		for _, seg := range recent {
+			if endUnix-seg.end < minGapSec {
+				kept = append(kept, seg)
+			}
 		}
+		recent = append(kept, zoneSeg{offset: curOffset, end: endUnix})
+		for _, seg := range recent {
+			if deltaSafe(nextOffset - seg.offset) {
+				continue
+			}
+			if hourRangeMatches(endUnix-minGapSec+1, seg.end-1, seg.offset) &&
+				hourRangeMatches(endUnix, seg.end+minGapSec-1, nextOffset) {
+				return false
+			}
+		}
+		curOffset = nextOffset
 		local = end
 	}
 }
@@ -749,12 +823,12 @@ func (r RRuleSchedule) violatesMinIntervalExactCountHourly(
 	if afterUTC.After(start) {
 		start = afterUTC
 	}
-	if maxCount > maxFilteredHourlySlots && hourlyMinuteGridSafe(minutes, minMinutes, start, loc) {
+	if maxCount > maxFilteredHourlySlots && hourlyMinuteGridSafe(r.ByHour, minutes, minMinutes, start, loc) {
 		return false
 	}
 	// Fail closed if neither a proof nor a bounded exact scan can decide.
 	overBudget := func() bool {
-		return maxCount > maxFilteredHourlySlots || !hourlyMinuteGridSafe(minutes, minMinutes, start, loc)
+		return maxCount > maxFilteredHourlySlots || !hourlyMinuteGridSafe(r.ByHour, minutes, minMinutes, start, loc)
 	}
 	remainingSlots := maxFilteredHourlySlots
 	dtstartDay := calendarDateOf(dtstartLocal)

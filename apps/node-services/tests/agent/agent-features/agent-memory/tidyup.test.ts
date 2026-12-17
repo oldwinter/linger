@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { memoryOutputSchema } from "../../../../src/agent/agent-features/agent-memory/prompts.js";
+import { schemaProblem } from "../../../../src/runtime-model-call.js";
 import {
   annotateMemoryLines,
   ANTI_RESURRECTION_WINDOW_MS,
@@ -366,5 +368,104 @@ describe("14-day retired-line anti-resurrection guard", () => {
     });
     expect(afterAttempt.blockedResurrections).toHaveLength(1);
     expect(afterAttempt.markdown).not.toContain("Forget this old staging rule");
+  });
+
+  it("produces OpenAI/Codex strict output schemas and accepts null optional op fields (#1747)", () => {
+    function assertStrictSchema(node: unknown): void {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        node.forEach(assertStrictSchema);
+        return;
+      }
+      const record = node as Record<string, unknown>;
+      if (
+        record.type === "object" &&
+        record.properties &&
+        typeof record.properties === "object"
+      ) {
+        expect(record.additionalProperties).toBe(false);
+        expect(record.required).toEqual(
+          expect.arrayContaining(
+            Object.keys(record.properties as Record<string, unknown>),
+          ),
+        );
+      }
+      Object.values(record).forEach(assertStrictSchema);
+    }
+
+    const extractSchema = memoryOutputSchema("extract");
+    const consolidateSchema = memoryOutputSchema("consolidate");
+    assertStrictSchema(extractSchema);
+    assertStrictSchema(consolidateSchema);
+
+    const sample = [
+      "## Preferences",
+      "",
+      "- Prefers pnpm over npm",
+      "- Uses pnpm instead of npm",
+      "- Uses Go 1.26 in TeamHub",
+      "- Uses TypeScript 6 in Node Services",
+      "- Keeps secrets in root .env",
+      "- Runs make check before opening PRs",
+      "- Uses dark theme in IDE",
+      "- Finished migrating CI runners in November",
+      "",
+    ].join("\n");
+    const annotated = annotateMemoryLines(sample);
+    const strictOps = [
+      {
+        op: "merge",
+        keep: annotated.lines[0]!.ref,
+        drop: [annotated.lines[1]!.ref],
+        merged_text: null,
+        target: null,
+        reason: null,
+        month_key: null,
+      },
+      {
+        op: "retire",
+        keep: null,
+        drop: null,
+        merged_text: null,
+        target: annotated.lines[2]!.ref,
+        reason: null,
+        month_key: null,
+      },
+      {
+        op: "demote",
+        keep: null,
+        drop: null,
+        merged_text: null,
+        target: annotated.lines[7]!.ref,
+        reason: null,
+        month_key: null,
+      },
+    ];
+
+    expect(
+      schemaProblem(consolidateSchema, {
+        summary: "Compact summary",
+        edits: [],
+        ops: strictOps,
+      }),
+    ).toBeUndefined();
+    expect(
+      schemaProblem(consolidateSchema, {
+        summary: "Compact summary",
+        edits: [],
+        ops: [],
+      }),
+    ).toBeUndefined();
+
+    const applied = applyMemoryLineOps(sample, strictOps, {
+      expectedMemorySha256: annotated.memorySha256,
+      nowMs: NOW,
+    });
+    expect(applied.mergeAndRetireCount).toBe(2);
+    expect(applied.demoteCount).toBe(1);
+
+    const nullOps = applyMemoryLineOps(sample, null, { nowMs: NOW });
+    expect(nullOps.markdown).toBe(sample);
+    expect(nullOps.mergeAndRetireCount).toBe(0);
   });
 });

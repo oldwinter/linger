@@ -8,7 +8,7 @@ export function memoryInstructions(stage: "extract" | "consolidate"): string {
   return `${boundary}\n${
     stage === "extract"
       ? 'Summarize this session incrementally using its previous summary and new records. Return {"session_summary": string, "raw_memory": string} (each <=32000 UTF-8 bytes). Cite source records in prose; keep only reusable candidates in raw_memory.'
-      : 'Consolidate extractions into existing topic-sectioned Markdown memory ("## <heading>" with session_summaries/<key>.md links). Resolve conflicts by evidence and never silently drop durable lines inside replace/delete. To merge, retire, or demote existing lines to the monthly journal, use compact line-hash ops referencing [L<n>#<hash>] IDs in annotated_memory: {"op":"merge","keep","drop":[...],"merged_text"?}, {"op":"retire","target","reason"?}, or {"op":"demote","target","month_key"?:"YYYY-MM"}. Cap merge+retire at <=25% of durable lines per pass (demote uncapped). Explicit forget edits remove listed lines or "*" for a section. Return {"summary":string,"edits":[{"op":"replace"|"add"|"delete"|"forget","heading":string,"content":string}],"ops"?:[...]}. Leave unchanged sections out; summary <=8000 UTF-8 bytes; resulting memory must be at most `max_memory_bytes` UTF-8 bytes.'
+      : 'Consolidate extractions into existing topic-sectioned Markdown memory ("## <heading>" with session_summaries/<key>.md links). Resolve conflicts by evidence and never silently drop durable lines inside replace/delete. To merge, retire, or demote existing lines to the monthly journal, use compact line-hash ops referencing [L<n>#<hash>] IDs in annotated_memory: {"op":"merge","keep","drop":[...],"merged_text":string|null}, {"op":"retire","target","reason":string|null}, or {"op":"demote","target","month_key":"YYYY-MM"|null} (set inapplicable fields on each op item to null). Cap merge+retire at <=25% of durable lines per pass (demote uncapped). Explicit forget edits remove listed lines or "*" for a section. Return {"summary":string,"edits":[{"op":"replace"|"add"|"delete"|"forget","heading":string,"content":string}],"ops":[...]} (use [] when there are no ops). Leave unchanged sections out; summary <=8000 UTF-8 bytes; resulting memory must be at most `max_memory_bytes` UTF-8 bytes.'
   }`;
 }
 
@@ -50,19 +50,32 @@ export function memoryOutputSchema(
               type: "object",
               properties: {
                 op: { type: "string", enum: ["merge", "retire", "demote"] },
-                keep: { type: "string" },
-                drop: { type: "array", items: { type: "string" } },
-                merged_text: { type: "string" },
-                target: { type: "string" },
-                reason: { type: "string" },
-                month_key: { type: "string" },
+                keep: { type: ["string", "null"] },
+                drop: {
+                  anyOf: [
+                    { type: "array", items: { type: "string" } },
+                    { type: "null" },
+                  ],
+                },
+                merged_text: { type: ["string", "null"] },
+                target: { type: ["string", "null"] },
+                reason: { type: ["string", "null"] },
+                month_key: { type: ["string", "null"] },
               },
-              required: ["op"],
+              required: [
+                "op",
+                "keep",
+                "drop",
+                "merged_text",
+                "target",
+                "reason",
+                "month_key",
+              ],
               additionalProperties: false,
             },
           },
         },
-        required: ["summary", "edits"],
+        required: ["summary", "edits", "ops"],
         additionalProperties: false,
       };
 }

@@ -96,7 +96,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/tracking-items/list", nil, a.listAgentTrackingItems),
 		route(http.MethodPost, "/api/agent/v1/tracking-items/update", nil, a.updateAgentTrackingItem),
 		route(http.MethodPost, "/api/agent/v1/proactive/shadow-divergences", nil, a.rejectJSONNUL(16<<10), a.recordProactiveShadowDivergence),
-		route(http.MethodPost, "/api/agent/v1/proactive/acts", nil, a.actUnderProactiveMandate),
+		route(http.MethodPost, "/api/agent/v1/proactive/acts", nil, a.rejectJSONNUL(64<<10), a.actUnderProactiveMandate),
 		route(http.MethodPost, "/api/agent/v1/proactive/subscriptions/list", nil, a.rejectJSONNUL(8<<10), a.listAgentProactiveSubscriptions),
 		route(http.MethodPost, "/api/agent/v1/proactive/subscriptions/drop", nil, a.rejectJSONNUL(8<<10), a.dropAgentProactiveSubscription),
 		route(http.MethodPost, "/api/agent/v1/user-questions", nil, a.askAgentUser),
