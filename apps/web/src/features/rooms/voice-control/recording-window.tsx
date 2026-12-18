@@ -284,7 +284,7 @@ export default function RecordingWindow({
     window.addEventListener("pointerup", end);
     window.addEventListener("pointercancel", end);
   };
-  if (!voice) return null;
+  if (!voice || !wanted) return null;
   return createPortal(
     <div
       aria-label={t(m.window)}
@@ -449,7 +449,11 @@ function RecordingPanel({
       : undefined;
   // Ask belongs to a started LiveKit recording.
   const recording =
-    capture && livekit?.captureState.status !== "failed" ? capture : undefined;
+    capture &&
+    livekit?.captureState.status !== "failed" &&
+    livekit?.captureState.status !== "completed"
+      ? capture
+      : undefined;
   const recordingStartMs = recording?.requested_start_offset_ms ?? 0;
   const questions = useRecordingQuestions(recording?.id);
   return (

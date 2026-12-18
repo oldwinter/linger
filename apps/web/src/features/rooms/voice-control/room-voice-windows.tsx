@@ -33,7 +33,7 @@ export function RecordingWindowHost({ tenantId }: { tenantId: string }) {
   const livekit = useOptionalVoiceControl();
   const { open } = useRecordingWindow();
   const status = livekit?.captureState?.status;
-  const running = Boolean(status && !notRunningStatuses.has(status));
+  const running = status === "recording" || status === "starting";
   if (!open && !running) return null;
   return (
     <Suspense fallback={null}>
@@ -41,15 +41,3 @@ export function RecordingWindowHost({ tenantId }: { tenantId: string }) {
     </Suspense>
   );
 }
-
-const notRunningStatuses = new Set<string>([
-  "idle",
-  "completed",
-  "failed",
-  "finalizing",
-  "recovering",
-  "permission_blocked",
-  "processing",
-  "processing_failed",
-  "stop_pending",
-]);
