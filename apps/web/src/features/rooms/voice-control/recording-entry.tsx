@@ -24,8 +24,6 @@ import { LazyVoiceKeyDialog } from "./lazy-voice-key-dialog";
 import { openRecordingWindow } from "./recording-window-store";
 import { useTranscriptionClick } from "./use-transcription-click";
 import {
-  isTranscriptRecoveryPaused,
-  transcriptRecoveryPercent,
   useOptionalVoiceControl,
   VoiceCapabilitiesContext,
   VoiceConnectionRetryContext,
@@ -66,13 +64,7 @@ export function RecordingEntry({
   });
   const status = voice?.captureState?.status;
   const recording = status === "recording" || status === "starting";
-  const recoveryFailed = Boolean(
-    voice &&
-    status === "recovering" &&
-    isTranscriptRecoveryPaused(voice.captureState),
-  );
-  const recovering = status === "recovering" && !recoveryFailed;
-  const saving = status === "finalizing" || recovering;
+  const saving = status === "finalizing";
   // Stop gave up with the recording still running; the window offers Retry.
   const stopFailed = Boolean(voice?.retryStop);
   // Without transcription the entry asks for a Soniox key, then starts once
@@ -81,27 +73,9 @@ export function RecordingEntry({
   // A Meeting already under way returns to its window instead: the engine
   // keeps recording when its Computer drops mid-meeting.
   const needsKey =
-    capabilities?.voiceMedia === false &&
-    !recording &&
-    !saving &&
-    !recoveryFailed &&
-    !stopFailed;
+    capabilities?.voiceMedia === false && !recording && !saving && !stopFailed;
   // A healthy recording circles the button; trouble keeps the corner dot.
   const orbiting = recording && !connectionFailed && !stopFailed;
-  const capture =
-    voice?.captureState && "capture" in voice.captureState
-      ? voice.captureState.capture
-      : undefined;
-  // Older TeamHub releases report the progress but not the attempt.
-  const attempt =
-    recovering &&
-    capture?.transcript_recovery_attempt &&
-    capture.transcript_recovery_max_attempts
-      ? {
-          attempt: capture.transcript_recovery_attempt,
-          max: capture.transcript_recovery_max_attempts,
-        }
-      : undefined;
   const switchFromLive = Boolean(voiceMode?.session);
   const standby = voice?.listenerStatus === "standby";
   // Until voice connects, including while it reconnects, the icon spins.
@@ -134,17 +108,8 @@ export function RecordingEntry({
                 ? t(roomListMessages.recordingElsewhere)
                 : stopFailed
                   ? t(roomListMessages.stopFailedHint)
-                  : recoveryFailed
-                    ? t(roomListMessages.recoveryFailedHint)
-                    : attempt
-                      ? t(roomListMessages.recoveringAttemptHint, attempt)
-                      : recovering
-                        ? t(roomListMessages.recoveringProgressHint, {
-                            progress: capture
-                              ? transcriptRecoveryPercent(capture)
-                              : 0,
-                          })
-                        : label);
+                  : label);
+
   function start() {
     // A click waiting for local speech starts the recording itself once
     // speech is ready; a second click would start a second recording.
@@ -169,10 +134,7 @@ export function RecordingEntry({
       try {
         await voice.selectTargetRoom?.(anotherMeRoomId);
         await opened;
-        // A failed save or recovery opens on its Retry instead.
-        openRecordingWindow({
-          autoStart: !(saving || recoveryFailed) || switchFromLive,
-        });
+        openRecordingWindow({ autoStart: !saving || switchFromLive });
       } catch (cause) {
         await opened;
         const { closeVoicePip } = await pip;
@@ -276,21 +238,12 @@ export function RecordingEntry({
           <Icon icon={AiTranscribeAudioIcon} size={16} />
         )}
         <span className="xs-nav-btn-label">
-          {attempt
-            ? t(roomListMessages.recoveringLabel, attempt)
-            : saving && switchFromLive
-              ? t(roomListMessages.newMeeting)
-              : label}
+          {saving && switchFromLive ? t(roomListMessages.newMeeting) : label}
         </span>
-        {!orbiting &&
-        (recording ||
-          connectionFailed ||
-          recovering ||
-          recoveryFailed ||
-          stopFailed) ? (
+        {!orbiting && (recording || connectionFailed || stopFailed) ? (
           <span
             aria-hidden="true"
-            className={`absolute top-1 right-1 size-2 rounded-full ring-2 ring-app-sidebar ${recording || recoveryFailed || stopFailed ? "bg-app-danger" : "bg-app-warning"}`}
+            className={`absolute top-1 right-1 size-2 rounded-full ring-2 ring-app-sidebar ${recording || stopFailed ? "bg-app-danger" : "bg-app-warning"}`}
           />
         ) : null}
       </button>

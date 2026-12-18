@@ -3,7 +3,6 @@ import type { VoiceCaptureState } from "@/features/rooms/voice-control/voice-con
 const hearing = new Set<VoiceCaptureState["status"]>([
   "finalizing",
   "recording",
-  "recovering",
   "starting",
 ]);
 

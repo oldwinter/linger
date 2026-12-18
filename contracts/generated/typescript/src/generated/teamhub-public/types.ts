@@ -3714,8 +3714,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Retry persisted archive transcription without repeating voice commands.
-     * @description Only the person who recorded the Capture may retry, from any of their login sessions.
+     * Wake a pending automatic transcription attempt for an older client.
+     * @description Only the recorder may wake pending work. This cannot reset the attempt limit or restart settled work.
      */
     post: operations["retryVoiceCaptureTranscript"];
     delete?: never;
@@ -16732,6 +16732,8 @@ export interface components {
       content: string;
       /** @description Stable unified Document ID. The referenced Document must have an active Context Binding or Room/message share source for this Room; the reference never grants access by itself. */
       document_id: components["schemas"]["Id"];
+      /** @description TeamHub-only recording delivery marker on a Document card. Keep these files in the conversation without opening the side panel, even if notes arrived earlier. */
+      capture_id?: components["schemas"]["Id"];
       /**
        * @description Optional presentation intent. inline preserves an in-text @Document reference; card presents a delivered Document with the shared Human/Agent Document card; canvas presents the card and asks clients viewing the Room live to open the Document in the side panel. Omitted values remain inline for historical compatibility.
        * @enum {string}
@@ -16778,7 +16780,7 @@ export interface components {
       entry_document_version_id?: components["schemas"]["Id"];
       preview_items?: components["schemas"]["ArtifactTreePreviewItem"][];
     } & (unknown | unknown);
-    /** @description A finished recording's quick notes, which TeamHub writes from its transcript after posting the recording and transcript. Clients read them from the Capture's quick_notes. Only TeamHub creates it. */
+    /** @description A recording's quick notes. TeamHub may post this segment before the recording and transcript when recovering speech. Clients read the Capture's quick_notes. Only TeamHub creates it. */
     MeetingNotesSegment: {
       /**
        * @description discriminator enum property added by openapi-typescript
@@ -19345,7 +19347,7 @@ export interface components {
       /** @enum {string} */
       status: "accepted";
     };
-    /** @description Quick notes written from the transcript seconds after the completion Message, which promised them. title and sections are present once state is ready; failed means the Message keeps only the recording and transcript. */
+    /** @description Quick notes use available live speech during archive recovery and may arrive before the recording and transcript. Title and sections appear when ready. Failure does not block delivery of the files or generation of final meeting notes. */
     VoiceCaptureQuickNotes: {
       /** @enum {string} */
       state: "pending" | "ready" | "failed";
@@ -19383,7 +19385,7 @@ export interface components {
       transcript_recovery_attempt?: number;
       /**
        * Format: int64
-       * @description Attempts a recovery makes before it fails and waits for the account's retry.
+       * @description Maximum automatic attempts before delivering the available transcript with a gap notice.
        */
       transcript_recovery_max_attempts?: number;
       audio_document_version_id?: components["schemas"]["Id"];

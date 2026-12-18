@@ -18,6 +18,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { meetingCompanionMessages } from "@/features/voice-companion/meeting-companion.messages";
 import type {
   TeamHubMemoryEntry,
+  TeamHubVoiceCapture,
   TeamHubMessageMeetingNotesSegment,
 } from "@/features/teamhub/teamhub-types";
 
@@ -28,6 +29,12 @@ export { captureQuickNotesQueryKey };
 /** How often a pending card looks again; the Room event usually comes first. */
 const pendingRefreshMs = 3_000;
 
+type Recovery = TeamHubVoiceCapture["transcript_recovery_status"];
+
+function recovering(status: Recovery) {
+  return status === "pending" || status === "running";
+}
+
 /**
  * Past the job's four attempts of up to two minutes each, stepped retry
  * backoff, and time waiting for a place on the Runtime, notes still pending
@@ -36,7 +43,7 @@ const pendingRefreshMs = 3_000;
 const pendingWindowMs = 12 * 60_000;
 
 /**
- * A recording's quick notes under its recording and transcript: a progress
+ * A recording's quick notes can arrive before the files. Show a progress
  * line while they are written, the notes once they are, then a line that
  * says where the full meeting notes appear and links to them once written.
  */
@@ -60,13 +67,20 @@ export function MessageMeetingNotes({
         }),
       ),
     queryKey: captureQuickNotesQueryKey(segment.capture_id),
-    refetchInterval: (query) =>
-      query.state.data?.quick_notes?.state === "pending" &&
-      query.state.dataUpdatedAt - shownAt < pendingWindowMs
-        ? pendingRefreshMs
-        : false,
+    refetchInterval: (query) => {
+      const { data, dataUpdatedAt } = query.state;
+      if (
+        data?.quick_notes?.state === "pending" &&
+        dataUpdatedAt - shownAt < pendingWindowMs
+      ) {
+        return pendingRefreshMs;
+      }
+      // The recorder has closed. Refresh here if the Room event is missed.
+      return recovering(data?.transcript_recovery_status) ? 15_000 : false;
+    },
   });
   const notes = capture.data?.quick_notes;
+  const recovery = capture.data?.transcript_recovery_status;
   const gaveUp =
     notes?.state === "pending" &&
     capture.dataUpdatedAt - shownAt >= pendingWindowMs;
@@ -78,7 +92,11 @@ export function MessageMeetingNotes({
         aria-label={t(chatMessages.meetingNotes)}
         className="w-[var(--chat-card-width)] max-w-full rounded-xl border border-app-border bg-app-surface"
       >
-        <FullNotesStatus captureId={segment.capture_id} tenantId={tenantId} />
+        <FullNotesStatus
+          captureId={segment.capture_id}
+          tenantId={tenantId}
+          recovery={recovery}
+        />
       </section>
     );
   }
@@ -227,7 +245,11 @@ export function MessageMeetingNotes({
         </div>
       )}
       <div>
-        <FullNotesStatus captureId={segment.capture_id} tenantId={tenantId} />
+        <FullNotesStatus
+          captureId={segment.capture_id}
+          tenantId={tenantId}
+          recovery={recovery}
+        />
       </div>
     </section>
   );
@@ -235,9 +257,11 @@ export function MessageMeetingNotes({
 
 function FullNotesStatus({
   captureId,
+  recovery,
   tenantId,
 }: {
   captureId: string;
+  recovery: Recovery;
   tenantId: string;
 }) {
   // Refreshing stops once this meeting's full notes are written.
@@ -246,6 +270,7 @@ function FullNotesStatus({
   );
   const meeting = meetings.data && findMeeting(meetings.data, captureId);
   const ready = Boolean(meeting?.meeting?.summary_ready);
+  const partial = recovery === "failed";
   const t = useT();
   return (
     <div className="flex items-center gap-2.5 px-4 py-2.5 text-[13px] leading-[18px] text-app-muted">
@@ -256,7 +281,11 @@ function FullNotesStatus({
           </span>
           <span className="min-w-0 flex-1">
             <strong className="font-semibold text-app-ink">
-              {t(chatMessages.fullNotesReady)}
+              {t(
+                partial
+                  ? chatMessages.partialNotesReady
+                  : chatMessages.fullNotesReady,
+              )}
             </strong>
           </span>
           <Link
@@ -275,19 +304,27 @@ function FullNotesStatus({
             size={14}
           />
           <span className="min-w-0 flex-1">
-            <RichMessage
-              message={chatMessages.fullNotesSoon}
-              tags={{
-                link: (text) => (
-                  <Link
-                    className="text-app-ink underline decoration-app-border-strong underline-offset-[3px]"
-                    to={`/t/${encodeURIComponent(tenantId)}/library/meetings`}
-                  >
-                    {text}
-                  </Link>
-                ),
-              }}
-            />
+            {recovering(recovery) ? (
+              t(chatMessages.recoveringNotes)
+            ) : (
+              <RichMessage
+                message={
+                  partial
+                    ? chatMessages.partialNotesSoon
+                    : chatMessages.fullNotesSoon
+                }
+                tags={{
+                  link: (text) => (
+                    <Link
+                      className="text-app-ink underline decoration-app-border-strong underline-offset-[3px]"
+                      to={`/t/${encodeURIComponent(tenantId)}/library/meetings`}
+                    >
+                      {text}
+                    </Link>
+                  ),
+                }}
+              />
+            )}
           </span>
         </>
       )}

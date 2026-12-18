@@ -67,7 +67,7 @@ type Segment struct {
 	EntryDocumentID        string                    `json:"entry_document_id,omitempty"`
 	EntryDocumentVersionID string                    `json:"entry_document_version_id,omitempty"`
 	PreviewItems           []ArtifactTreePreviewItem `json:"preview_items,omitempty"`
-	// CaptureID is a meeting_notes segment's recording.
+	// CaptureID ties meeting notes and separately delivered recording files to their capture.
 	CaptureID string `json:"capture_id,omitempty"`
 }
 
@@ -397,7 +397,8 @@ func validateSegment(segment Segment) error {
 	if segment.Type != "file" && hasFileMetadata {
 		return ErrInvalid
 	}
-	if segment.Type != "meeting_notes" && segment.CaptureID != "" {
+	if segment.CaptureID != "" && segment.Type != "meeting_notes" &&
+		(segment.Type != "document" || segment.Presentation != "card" || !identifierPattern.MatchString(segment.CaptureID)) {
 		return ErrInvalid
 	}
 	switch segment.Type {
@@ -468,6 +469,9 @@ func validateSegment(segment Segment) error {
 }
 
 func validateFileRequestSegment(segment Segment) error {
+	if segment.CaptureID != "" {
+		return ErrInvalid
+	}
 	if segment.Type != "file" {
 		return validateSegment(segment)
 	}

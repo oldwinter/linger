@@ -1241,7 +1241,8 @@
     "ID: peer.ID, TenantID: peer.TenantID, Kind: peer.Kind, DisplayName: peer.DisplayName,": [
       "apps/teamhub/internal/collaboration/reads.go",
       "apps/teamhub/internal/collaboration/room_archive.go",
-      "apps/teamhub/internal/voice/capture_completion.go"
+      "apps/teamhub/internal/voice/capture_completion.go",
+      "apps/teamhub/internal/voice/capture_quick_notes.go"
     ],
     "ID: record.ID, DocumentID: record.DocumentID, AnchorStatus: record.AnchorStatus,": [
       "apps/teamhub/internal/document/comment_agent.go",

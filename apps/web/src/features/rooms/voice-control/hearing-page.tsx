@@ -68,9 +68,6 @@ export function HearingPage() {
 
 function isHearing(status: VoiceCaptureState["status"] | undefined) {
   return (
-    status === "starting" ||
-    status === "recording" ||
-    status === "finalizing" ||
-    status === "recovering"
+    status === "starting" || status === "recording" || status === "finalizing"
   );
 }
