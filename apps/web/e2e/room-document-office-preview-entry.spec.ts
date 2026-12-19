@@ -134,6 +134,22 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
         });
         const reader = await context.newPage();
         let clickedAt = 0;
+        // Hydration may revalidate the card while Playwright waits for its
+        // button to become actionable. Start the budget at the browser event.
+        await reader.exposeFunction("markPreviewClick", () => {
+          clickedAt = performance.now();
+        });
+        await reader.addInitScript(() => {
+          window.addEventListener(
+            "click",
+            () => {
+              void (
+                window as Window & { markPreviewClick?: () => Promise<void> }
+              ).markPreviewClick?.();
+            },
+            { capture: true, once: true },
+          );
+        });
         reader.on("pageerror", (error) => errors.push(error.message));
         if (entry === "direct") {
           await reader.goto(`/t/${fixture.tenant_id}/documents/${document.id}`);
@@ -147,7 +163,6 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
             `/t/${fixture.tenant_id}/rooms/${fixture.room_id}/chat`,
           );
           await cardVersion;
-          clickedAt = performance.now();
           await reader
             .getByRole("button", {
               name: `Preview ${entryFilename}`,
@@ -176,7 +191,6 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
             `/t/${fixture.tenant_id}/rooms/${fixture.room_id}/chat`,
           );
           await cardVersion;
-          clickedAt = performance.now();
           await reader
             .getByRole("article")
             .filter({ hasText: "Pinned Version" })
@@ -193,6 +207,7 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
           reader.getByText("Preparing basic preview", { exact: true }),
         ).toBeHidden();
         await expect(frame.locator("img")).toBeVisible();
+        if (entry !== "direct") expect(clickedAt).toBeGreaterThan(0);
         const scripts = urls.filter((url) => url.endsWith(".js"));
         expect(
           scripts.some((url) => url.includes("office-preview-frame-")),

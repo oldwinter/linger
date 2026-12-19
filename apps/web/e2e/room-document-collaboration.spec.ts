@@ -68,7 +68,7 @@ test("keeps a native Document readable across desktop viewports", async ({
     const panel = opened.page.getByRole("complementary", {
       name: "Panel sidebar",
     });
-    await panel.getByRole("button", { name: "Documents", exact: true }).click();
+    await panel.getByRole("button", { name: "Files", exact: true }).click();
     const documents = panel
       .getByRole("navigation", { name: "Room files" })
       .locator("button.workspace-file-name");
@@ -382,7 +382,10 @@ test("downloads the complete local Yjs state after a permanent save failure", as
     await opened.waitForSaveStatus("Saved");
     await harness.failNextAppendPermanently();
     await appendRoomDocumentText(opened.editor, " recovery", opened.surface);
-    await expect(opened.visibleStatus).toHaveText("Save protocol error");
+    await opened.waitForSaveStatus("Save protocol error");
+    await expect(opened.visibleStatus).toHaveText(
+      "Couldn't save. Reload to retry.",
+    );
     await expect(opened.editor).toHaveAttribute("contenteditable", "false");
 
     const downloadPromise = opened.page.waitForEvent("download");
@@ -535,7 +538,7 @@ test("aligns the empty Heading 1 placeholder with its text caret", async ({
     await editor.pressSequentially("/heading 1");
     await page.getByRole("option", { name: /^Heading 1\b/ }).click();
     const heading = editor.locator("h1");
-    await expect(heading).toHaveCSS("font-size", "26px");
+    await expect(heading).toHaveCSS("font-size", "28px");
     await heading.evaluate(async (element) => {
       await Promise.all(
         element

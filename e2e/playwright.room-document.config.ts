@@ -60,6 +60,24 @@ export default defineConfig({
   },
   use: {
     baseURL: webUrl,
+    actionTimeout: 15_000,
+    navigationTimeout: 30_000,
+    // These journeys use the full Room navigation and panel controls.
+    // Seed only the disposable test origin. Simple-mode scenarios override it.
+    storageState: {
+      cookies: [],
+      origins: [
+        {
+          origin: webUrl,
+          localStorage: [
+            {
+              name: "linger.interface.v1:account_alice",
+              value: JSON.stringify({ mode: "expert" }),
+            },
+          ],
+        },
+      ],
+    },
     screenshot: "only-on-failure",
     trace: "retain-on-failure",
     video: "retain-on-failure",

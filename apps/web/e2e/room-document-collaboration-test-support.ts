@@ -16,6 +16,24 @@ export async function blockExternalFonts(page: Pick<Page, "route">) {
   await page.route(externalFontUrl, (route) => route.abort("blockedbyclient"));
 }
 
+export async function renameCreatedRoom(page: Page, name: string) {
+  await page
+    .getByRole("button", { name: "Open New Room details", exact: true })
+    .click();
+  const panel = page.getByTestId("panel-room-settings");
+  await panel
+    .getByRole("button", { name: "Rename New Room", exact: true })
+    .click();
+  const input = panel.getByRole("textbox", { name: "Name", exact: true });
+  await expect(input).toHaveCount(1);
+  await input.fill(name);
+  await input.press("Enter");
+  await expect(
+    page.getByRole("button", { name: `Close ${name} details`, exact: true }),
+  ).toBeVisible();
+  return panel;
+}
+
 // Every browser context signs in as the deployment's only Human, so two
 // contexts are two sessions of the same Account.
 export async function openRoomDocumentEditor(
@@ -23,7 +41,12 @@ export async function openRoomDocumentEditor(
   fixture: RoomDocumentE2EFixture,
 ) {
   const context = await browser.newContext();
-  return openRoomDocumentEditorInContext(context, fixture);
+  try {
+    return await openRoomDocumentEditorInContext(context, fixture);
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
 }
 
 export async function openRoomChat(
