@@ -7,6 +7,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  closeMemoryDatabase,
+  memoryDatabase,
+} from "../../src/memory/database.js";
+import { MemoryScheduler } from "../../src/memory/scheduler.js";
+import { startMemoryServer } from "../../src/memory/server.js";
 import { createDocumentRuntimeApp } from "../../src/document/app.js";
 import {
   createDocumentBodyStore,
@@ -59,6 +65,7 @@ export class RealRealtimeE2EEnvironment implements RealtimeE2EControl {
   );
   readonly #teamHubBaseUrl: string;
   #artifactRoot: string | undefined;
+  #memory: Awaited<ReturnType<typeof startMemoryServer>> | undefined;
   #bodies: DocumentBodyStore | undefined;
   #sessionOpenSuccesses = 0;
   #failNextAppend = false;
@@ -93,8 +100,22 @@ export class RealRealtimeE2EEnvironment implements RealtimeE2EControl {
       baseUrl: this.#teamHubBaseUrl,
       databaseUrl,
     });
+    // Room startup reads meeting notes. Serve the real Memory API over a
+    // disposable root, without starting background extraction or model jobs.
+    memoryDatabase({ TEAMHUB_DATABASE_URL: databaseUrl });
+    this.#memory = await startMemoryServer({
+      dataRoot: join(this.#artifactRoot, "memory"),
+      scheduler: new MemoryScheduler(
+        { concurrency: 1, timeZone: "UTC", weeklyDay: 1 },
+        async () => {
+          throw new Error("Unexpected scheduled Memory job");
+        },
+      ),
+      serviceToken: teamHubToRuntimeToken,
+    });
     const environment = {
       ...process.env,
+      TEAMHUB_NODE_SERVICES_URL: this.#memory.url,
       TEAMHUB_ARTIFACT_STORAGE_ROOT: this.#artifactRoot,
       TEAMHUB_DATABASE_URL: databaseUrl,
       TEAMHUB_DOCUMENT_PREVIEW_PUBLIC_ORIGIN: this.#teamHubBaseUrl,
@@ -158,14 +179,14 @@ export class RealRealtimeE2EEnvironment implements RealtimeE2EControl {
     return this.#fixture;
   }
 
-  async reset(): Promise<Record<string, unknown>> {
+  async reset(withAgentReply = false): Promise<Record<string, unknown>> {
     await this.cleanup();
     await this.startRuntime();
     this.#sessionOpenSuccesses = 0;
     this.#failNextAppend = false;
     this.#persistedSequence = 0;
     this.releaseAppends();
-    this.#fixture = await this.#requireFixtureManager().create();
+    this.#fixture = await this.#requireFixtureManager().create(withAgentReply);
     return this.#fixture;
   }
 
@@ -248,6 +269,9 @@ export class RealRealtimeE2EEnvironment implements RealtimeE2EControl {
     if (teamHub !== undefined) {
       await stopChild(teamHub);
     }
+    await this.#memory?.close();
+    await closeMemoryDatabase();
+    this.#memory = undefined;
     const fixtureManager = this.#fixtureManager;
     this.#fixtureManager = undefined;
     if (fixtureManager !== undefined) {

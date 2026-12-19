@@ -13,7 +13,7 @@ export interface RealtimeE2EControl {
   holdAppends(): void;
   isReady(): boolean;
   releaseAppends(): void;
-  reset(): Promise<Record<string, unknown>>;
+  reset(withAgentReply?: boolean): Promise<Record<string, unknown>>;
   startRuntime(): Promise<void>;
   state(): Record<string, unknown>;
   stop(): Promise<void>;
@@ -107,6 +107,9 @@ async function handleControlRequest(
 ): Promise<Record<string, unknown> | undefined> {
   if (path === "/__e2e/reset") {
     return harness.reset();
+  }
+  if (path === "/__e2e/reset/answered") {
+    return harness.reset(true);
   }
   if (path === "/__e2e/cleanup") {
     await harness.cleanup();
