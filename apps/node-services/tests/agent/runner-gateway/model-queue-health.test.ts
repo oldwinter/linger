@@ -1,9 +1,157 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ModelQueue } from "../../../src/agent/runner-gateway/model-queue.js";
 import { INTERACTIVE_PRIORITY } from "../../../src/model-tasks.js";
 
 describe("ModelQueue.healthSummary", () => {
+  it("runs three desired lanes per Bot and exposes the fourth waiter", async () => {
+    const asked = vi.fn();
+    const queue = new ModelQueue(
+      () => ({ initial: 12, max: 12 }),
+      Date.now,
+      asked,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      3,
+    );
+    const endpoint = { computerId: "local", runtimeType: "codex" as const };
+    const signal = new AbortController().signal;
+    const botA = await Promise.all(
+      Array.from({ length: 3 }, (_, index) =>
+        queue.acquire(
+          endpoint,
+          {
+            kind: "memory",
+            priority: 40,
+            key: `bot-a-${index}`,
+            botId: "bot-a",
+          },
+          signal,
+        ),
+      ),
+    );
+    const waiting = queue.acquire(
+      endpoint,
+      {
+        kind: "memory",
+        priority: 40,
+        key: "bot-a-3",
+        botId: "bot-a",
+      },
+      signal,
+    );
+    const otherBot = await queue.acquire(
+      endpoint,
+      {
+        kind: "memory",
+        priority: 40,
+        key: "bot-b-0",
+        botId: "bot-b",
+      },
+      signal,
+    );
+    expect(queue.healthSummary("local").lanes[0]).toMatchObject({
+      active_leases: 4,
+      queue_depth: 1,
+      desired_concurrency: 3,
+      admission_block: {
+        reason: "concurrency_limit",
+        running: 3,
+        waiting: 1,
+      },
+    });
+    expect(asked).not.toHaveBeenCalled();
+    botA[0]!.release({ outcome: "completed" });
+    const fourth = await waiting;
+    fourth.release({ outcome: "completed" });
+    for (const lease of botA.slice(1)) lease.release({ outcome: "completed" });
+    otherBot.release({ outcome: "completed" });
+  });
+
+  it("accepts a user-configured concurrency above any former global cap", async () => {
+    const queue = new ModelQueue(
+      () => ({ initial: 12, max: 12 }),
+      Date.now,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      12,
+    );
+    const endpoint = { computerId: "local", runtimeType: "codex" as const };
+    const signal = new AbortController().signal;
+    const leases = await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        queue.acquire(
+          endpoint,
+          {
+            kind: "memory",
+            priority: 40,
+            key: `configured-${index}`,
+            botId: "bot-configured",
+          },
+          signal,
+        ),
+      ),
+    );
+    expect(queue.healthSummary("local").lanes[0]).toMatchObject({
+      active_leases: 12,
+      queue_depth: 0,
+      desired_concurrency: 12,
+    });
+    for (const lease of leases) lease.release({ outcome: "completed" });
+  });
+
+  it("shows the admission gate and lets an owner cancel or resume visible waiters", async () => {
+    const queue = new ModelQueue(() => ({ initial: 1, max: 1 }), Date.now);
+    const endpoint = {
+      computerId: "local",
+      runtimeType: "codex" as const,
+    };
+    const signal = new AbortController().signal;
+    const first = await queue.acquire(
+      endpoint,
+      { kind: "chat", priority: INTERACTIVE_PRIORITY, key: "first" },
+      signal,
+    );
+    const canceled = queue.acquire(
+      endpoint,
+      { kind: "memory", priority: INTERACTIVE_PRIORITY + 20, key: "cancel-me" },
+      signal,
+    );
+    await Promise.resolve();
+    const blocked = queue.healthSummary("local").lanes[0]!;
+    expect(blocked.admission_block).toMatchObject({
+      reason: "concurrency_limit",
+      running: 1,
+      waiting: 1,
+    });
+    expect(blocked.waiting_items).toEqual([
+      expect.objectContaining({ key: "cancel-me", kind: "memory" }),
+    ]);
+    expect(queue.cancelWaiting(endpoint, "cancel-me")).toBe(true);
+    await expect(canceled).rejects.toMatchObject({ name: "AbortError" });
+
+    queue.pause(endpoint);
+    const paused = queue.acquire(
+      endpoint,
+      { kind: "chat", priority: INTERACTIVE_PRIORITY, key: "paused" },
+      signal,
+    );
+    await Promise.resolve();
+    expect(queue.healthSummary("local").lanes[0]).toMatchObject({
+      paused: true,
+      admission_block: { reason: "user_paused" },
+    });
+    first.release({ outcome: "completed" });
+    expect(queue.resume(endpoint)).toBe(true);
+    const resumed = await paused;
+    resumed.release({ outcome: "completed" });
+  });
+
   it("puts work ahead of 128 idle models without pruning learned limits", async () => {
     const queue = new ModelQueue(() => ({ initial: 1, max: 1 }), Date.now);
     const endpoint = (name: string) => ({

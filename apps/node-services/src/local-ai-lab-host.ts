@@ -10,6 +10,7 @@ import {
 
 import type { HttpHost } from "./http-host.js";
 import type {
+  ModelQueueControls,
   MemoryCompanionHealth,
   ModelQueueHealth,
 } from "./companion-health.js";
@@ -76,6 +77,7 @@ export interface MountLocalAiLabOptions {
   readonly modelQueueHealth?: (
     computerId?: string,
   ) => ModelQueueHealth | undefined;
+  readonly modelQueueControls?: ModelQueueControls;
   /** Optional override controlling periodic loopback oMLX availability syncing. */
   readonly omlxAvailabilitySync?: boolean;
   /** Optional periodic poll interval in ms for oMLX availability syncing (default 15s). */
@@ -263,6 +265,9 @@ export async function mountLocalAiLabRoutes(
         : {}),
       ...(options.modelQueueHealth
         ? { getModelQueueHealth: options.modelQueueHealth }
+        : {}),
+      ...(options.modelQueueControls
+        ? { modelQueueControls: options.modelQueueControls }
         : {}),
     },
     HYBRID_ROUTER_PREFIX,

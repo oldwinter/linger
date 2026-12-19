@@ -65,6 +65,7 @@ import type { RunnerLocalSpeech } from "./runner-local-speech.js";
 import type { RunnerLocalTts } from "./runner-local-tts.js";
 import type { ModelQueue } from "./model-queue.js";
 import type { HostAdmissionController } from "./host-admission.js";
+import { validateModelQueueConcurrency } from "./model-queue-config.js";
 import type { RunnerModelInvocation } from "./runner-model-invocation.js";
 import type { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import type { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
@@ -248,6 +249,8 @@ export interface RunnerGatewayOptions {
   /** Clock in milliseconds used by ModelQueue occupancy and probe windows. */
   readonly now?: () => number;
   readonly runtimeModels?: LocalRuntimeModelCatalog;
+  /** Initial concurrency for API or otherwise unclassified model lanes. */
+  readonly modelQueueConcurrency?: number;
   /**
    * Turns on Context View content for Computers: the welcome names the URL
    * they fetch manifests and files from while that connection is current.
@@ -458,6 +461,7 @@ export interface RunnerGatewayContext {
   readonly runnerMetadataTtlMs: number;
   readonly maxCachedRunnerMetadata: number;
   readonly runtimeModels: LocalRuntimeModelCatalog;
+  readonly modelQueueConcurrency?: number;
   readonly agentCliCredentialIssuer: AgentCliCredentialIssuer | undefined;
   readonly computerRegistry: LocalComputerRegistry | undefined;
   readonly computerDaemonIdentityVerifier: ComputerDaemonIdentityVerifier;
@@ -528,6 +532,10 @@ export function createRunnerGatewayContext(
   const runtimeModels = validateRuntimeModelCatalog(
     options.runtimeModels ?? DEFAULT_LOCAL_RUNTIME_MODELS,
   );
+  const modelQueueConcurrency =
+    options.modelQueueConcurrency === undefined
+      ? undefined
+      : validateModelQueueConcurrency(options.modelQueueConcurrency);
   const computerRegistry = options.computerRegistry;
   const agentCliCredentialIssuer = options.agentCliCredentialIssuer;
   return {
@@ -546,6 +554,7 @@ export function createRunnerGatewayContext(
     runnerMetadataTtlMs,
     maxCachedRunnerMetadata,
     runtimeModels,
+    modelQueueConcurrency,
     agentCliCredentialIssuer,
     computerRegistry,
     computerDaemonIdentityVerifier: options.computerDaemonIdentityVerifier,
