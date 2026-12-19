@@ -147,7 +147,12 @@ function ReviewPanel({
         >
           {t(m.check)}
         </Button>
-        <Button size="compact" tone="ghost" onClick={onClose}>
+        <Button
+          size="compact"
+          tone="ghost"
+          data-voice-close="true"
+          onClick={onClose}
+        >
           {t(
             busy || review.isFetching
               ? commonMessages.cancel
