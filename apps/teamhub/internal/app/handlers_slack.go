@@ -105,6 +105,20 @@ func (a *App) listNotionResources(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+func (a *App) getGoogleCalendarBusyTimes(c *gin.Context) {
+	params := contractParams[httpapi.GetGoogleCalendarBusyTimesParams](c)
+	busy, err := a.externalSources.GoogleCalendarBusyTimes(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("externalConnectionId"), params.Start, params.End)
+	if a.writeExternalSourceError(c, "read Google Calendar availability", err) {
+		return
+	}
+	response := httpapi.CalendarBusyTimes{Busy: make([]httpapi.CalendarBusyInterval, 0, len(busy))}
+	for _, interval := range busy {
+		response.Busy = append(response.Busy, httpapi.CalendarBusyInterval{Start: interval.Start, End: interval.End})
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, response)
+}
+
 func (a *App) listGoogleCalendars(c *gin.Context) {
 	params := contractParams[httpapi.ListGoogleCalendarsParams](c)
 	pageToken, limit := "", 100

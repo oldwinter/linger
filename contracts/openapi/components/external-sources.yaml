@@ -315,6 +315,21 @@ components:
             ]
         primary: { type: boolean }
         selected: { type: boolean }
+    CalendarBusyInterval:
+      type: object
+      additionalProperties: false
+      required: [start, end]
+      properties:
+        start: { $ref: "./common.yaml#/components/schemas/Timestamp" }
+        end: { $ref: "./common.yaml#/components/schemas/Timestamp" }
+    CalendarBusyTimes:
+      type: object
+      additionalProperties: false
+      required: [busy]
+      properties:
+        busy:
+          type: array
+          items: { $ref: "#/components/schemas/CalendarBusyInterval" }
     GoogleCalendarPage:
       type: object
       additionalProperties: false

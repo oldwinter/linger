@@ -7768,6 +7768,30 @@ paths:
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
         '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
         '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
+  /v0/external-connections/{externalConnectionId}/google-calendar/busy-times:
+    parameters:
+      - name: externalConnectionId
+        in: path
+        required: true
+        schema: { $ref: '../components/common.yaml#/components/schemas/Id' }
+    get:
+      tags: [External Sources]
+      operationId: getGoogleCalendarBusyTimes
+      description: Read only busy intervals for up to 25 hours from the signed-in Account's connected primary calendar.
+      parameters:
+        - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: end, in: query, required: true, schema: { type: string, format: date-time } }
+      responses:
+        '200':
+          description: Busy intervals without event details.
+          content:
+            application/json:
+              schema: { $ref: '../components/external-sources.yaml#/components/schemas/CalendarBusyTimes' }
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '409': { $ref: '../components/common.yaml#/components/responses/Conflict' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
   /v0/external-connections/{externalConnectionId}/google-calendar/calendars:
     parameters:
       - name: externalConnectionId

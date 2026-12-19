@@ -6964,6 +6964,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/external-connections/{externalConnectionId}/google-calendar/busy-times": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        externalConnectionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** @description Read only busy intervals for up to 25 hours from the signed-in Account's connected primary calendar. */
+    get: operations["getGoogleCalendarBusyTimes"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/external-connections/{externalConnectionId}/google-calendar/calendars": {
     parameters: {
       query?: never;
@@ -22644,6 +22663,13 @@ export interface components {
     NotionResourcePage: {
       resources: components["schemas"]["NotionResource"][];
       next_cursor?: string;
+    };
+    CalendarBusyInterval: {
+      start: components["schemas"]["Timestamp"];
+      end: components["schemas"]["Timestamp"];
+    };
+    CalendarBusyTimes: {
+      busy: components["schemas"]["CalendarBusyInterval"][];
     };
     GoogleCalendar: {
       id: string;
@@ -40221,6 +40247,36 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["NotionResourcePage"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getGoogleCalendarBusyTimes: {
+    parameters: {
+      query: {
+        start: string;
+        end: string;
+      };
+      header?: never;
+      path: {
+        externalConnectionId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Busy intervals without event details. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CalendarBusyTimes"];
         };
       };
       400: components["responses"]["BadRequest"];

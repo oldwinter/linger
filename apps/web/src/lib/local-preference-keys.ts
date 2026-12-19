@@ -1,5 +1,6 @@
 /** Canonical localStorage key prefixes for account-scoped browser preferences. */
 export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
+  dayPlanner: "day-planner.v1:",
   desktopNotificationPause: "desktop-notification-pause.v1:",
   documentTableTemplates: "library-table-templates.v1:",
   helperCollapsedPurposes: "linger:helper-collapsed-purposes:",

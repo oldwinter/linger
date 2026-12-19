@@ -757,6 +757,13 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human connector setup status or UI picker resource listing.
   - method: GET
+    path: /v0/external-connections/{externalConnectionId}/google-calendar/busy-times
+    operation_id: getGoogleCalendarBusyTimes
+    domain: apps
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human-only availability preview for the interactive task planner.
+  - method: GET
     path: /v0/external-connections/{externalConnectionId}/google-calendar/calendars
     operation_id: listGoogleCalendars
     domain: apps
