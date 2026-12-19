@@ -43,6 +43,5 @@ func (c *LoopbackCompleter) CompleteBatchRow(ctx context.Context, model, instruc
 		SystemPrompt: "Process a single table row. Return only the requested text. No tools, external actions or conversation history are available.\n" + truncateRunes(instructions, MaxPreviewSoulRunes),
 		Messages:     []PreviewMessage{{Role: "user", Content: prompt}},
 	}
-	target := completionTarget{endpoint: endpoint, apiKey: key, model: model, strictText: true}
-	return c.completeAt(ctx, req, target)
+	return c.completeAt(ctx, req, strictTextTarget(endpoint, key, model))
 }

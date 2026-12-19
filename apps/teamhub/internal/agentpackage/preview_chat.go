@@ -529,6 +529,10 @@ type completionTarget struct {
 	strictText              bool
 }
 
+func strictTextTarget(endpoint, key, model string) completionTarget {
+	return completionTarget{endpoint: endpoint, apiKey: key, model: model, strictText: true}
+}
+
 func (c *LoopbackCompleter) completeAt(ctx context.Context, req PreviewCompletionRequest, target completionTarget) (string, error) {
 	endpoint, apiKey, model := target.endpoint, target.apiKey, target.model
 	temperature := 0.4

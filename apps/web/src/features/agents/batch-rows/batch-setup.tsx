@@ -212,7 +212,7 @@ export function BatchSetup({
           </ol>
         </section>
       ) : null}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+      <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
         <p className="min-w-0 flex-1 basis-64 text-xs text-app-muted">
           {t(m.local)}
         </p>
@@ -238,7 +238,7 @@ export function BatchSetup({
             count: Array.isArray(inputs) ? Math.min(2, inputs.length) : 2,
           })}
         </Button>
-      </div>
+      </footer>
     </div>
   );
 }

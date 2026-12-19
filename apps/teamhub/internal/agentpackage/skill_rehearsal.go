@@ -58,7 +58,7 @@ func (r *PreviewChatRunner) RehearseSkill(ctx context.Context, caller string, ba
 	if err != nil || model == "" {
 		return result, ErrPreviewModelUnavailable
 	}
-	target := completionTarget{endpoint: endpoint, apiKey: key, model: model, strictText: true}
+	target := strictTextTarget(endpoint, key, model)
 	run := func(markdown string) api.SkillRehearsalTrial {
 		payload, _ := json.Marshal(map[string]string{"skill": markdown, "input": req.Input})
 		start := time.Now()

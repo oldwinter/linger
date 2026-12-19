@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
+import * as teamHub from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -44,7 +44,7 @@ export default function BatchDialog({
   const access = useQuery({
     queryKey: ["teamhub", tenantId, agentId, "batch-rows", accountId],
     queryFn: ({ signal }) =>
-      teamHubData(
+      teamHub.teamHubData(
         client.api.GET(path, {
           params: { path: { tenantId, agentId } },
           signal,
@@ -192,11 +192,11 @@ function Workspace({
           if (issue === "offline" || issue === "access") refresh();
         },
         async (attempt, prompt) => {
-          const data = await teamHubData(
+          const data = await teamHub.teamHubData(
             client.api.POST(path, {
               params: {
                 path: { tenantId, agentId },
-                header: idempotencyHeader(attempt),
+                header: teamHub.idempotencyHeader(attempt),
               },
               body: { prompt, model: start.model, revision: start.revision },
               signal: control.signal,
