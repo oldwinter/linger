@@ -2,6 +2,7 @@ import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 import { cn } from "@/lib/cn";
 
+import { taskBudgetMessages as budgetMessages } from "./task-budget.messages";
 import { workItemsMessages as m } from "./work-items.messages";
 
 export type WorkItemExecutionStatus = NonNullable<
@@ -15,15 +16,19 @@ export type WorkItemExecutionStatus = NonNullable<
  */
 export function WorkItemExecutionBadge({
   className,
+  reasonCode,
   status,
   t,
 }: {
   className?: string;
+  reasonCode?: string;
   status: WorkItemExecutionStatus;
   t: Translate;
 }) {
-  const label =
-    status === "running"
+  const paused = reasonCode === "budget_exhausted";
+  const label = paused
+    ? t(budgetMessages.paused)
+    : status === "running"
       ? t(m.executionAgentRunning)
       : status === "waiting_for_approval"
         ? t(m.executionWaitingForApproval)
@@ -35,7 +40,7 @@ export function WorkItemExecutionBadge({
   const toneClass =
     status === "failed"
       ? "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
-      : status === "waiting_for_approval"
+      : paused || status === "waiting_for_approval"
         ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
         : status === "running"
           ? "border-(--app-mention-surface) bg-(--app-mention-surface) text-(--app-mention-text)"
