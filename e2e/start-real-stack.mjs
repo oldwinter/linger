@@ -149,7 +149,7 @@ async function main() {
     }
 
     backend = spawn(
-      "apps/teamhub/scripts/with-test-database.sh",
+      "scripts/verification/with-test-database.sh",
       [
         "pnpm",
         "--filter",
@@ -162,6 +162,9 @@ async function main() {
         cwd: repositoryRoot,
         env: {
           ...process.env,
+          TEAMHUB_MOBILE_RELAY_URL: "off",
+          TEAMHUB_MOBILE_LAN_ADDRESS: "",
+          TEAMHUB_NODE_SERVICES_URL: "http://127.0.0.1:9",
           WEB_PUBLIC_ORIGIN: webUrl,
           TEAMHUB_TEST_POSTGRES_PORT: String(postgresPort),
           ROOM_DOCUMENT_E2E_CONTROL_PORT: String(controlPort),

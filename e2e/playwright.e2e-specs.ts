@@ -8,6 +8,7 @@ export const roomE2ESpecs = [
 ] as const;
 
 export const roomDocumentE2ESpecs = [
+  "room-document-agent.spec.ts",
   "room-document-office-preview-entry.spec.ts",
   "room-document-assets.spec.ts",
   "room-document-collaboration.spec.ts",
@@ -25,6 +26,7 @@ export const realServiceE2ESpecs = [
 // Local per-file test seconds (CI-equivalent prebuilt run); greedy 3-way pack ≈55 / 70 / 62s. CI scales roughly evenly.
 export const roomDocumentE2EShards = [
   [
+    "room-document-agent.spec.ts",
     "room-document-collaboration.spec.ts", // 38
     "room-document-frontmatter.spec.ts", // 17
     "room-models-cross-page.spec.ts", // ~10
