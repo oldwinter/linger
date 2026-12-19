@@ -1,5 +1,6 @@
 import "@/app/library-surface.css";
 import { RoomHistoryShareDialog } from "./sharing/room-history-share-dialog";
+import type { ExcerptScope } from "./sharing/offline-excerpt-source";
 import { useQuery } from "@tanstack/react-query";
 import {
   Archive02Icon,
@@ -96,28 +97,43 @@ export function RoomSettingsPanel({
     ? members.data.items
     : [];
   const actorId = actors.find((actor) => actor.tenant_id === tenantId)?.id;
-  const owner = memberItems.some(
+  const owner = memberItems.find(
     (member) => member.actor?.id === actorId && member.role === "owner",
   );
+  const accountId = identity.data.account?.id;
   return (
     <RoomSettingsContent
+      key={JSON.stringify([
+        accountId,
+        tenantId,
+        roomId,
+        actorId,
+        owner?.joined_at,
+      ])}
+      excerptScope={
+        owner && actorId && accountId && room.data.participation === "joined"
+          ? { accountId, tenantId, roomId, actorId, joinedAt: owner.joined_at }
+          : undefined
+      }
       members={memberItems.flatMap((member) =>
         member.actor ? [member.actor] : [],
       )}
       onOpenProfile={onOpenProfile}
       onOpenRoutines={onOpenRoutines}
-      owner={owner}
+      owner={Boolean(owner)}
       room={room.data}
     />
   );
 }
 function RoomSettingsContent({
+  excerptScope,
   members,
   onOpenProfile,
   onOpenRoutines,
   room,
   owner,
 }: {
+  excerptScope?: ExcerptScope;
   members: TeamHubActorRef[];
   onOpenProfile?: (actorId: string) => void;
   onOpenRoutines?: () => void;
@@ -301,8 +317,9 @@ function RoomSettingsContent({
           )}
         </PanelFooterActions>
       ) : null}
-      {sharing ? (
+      {sharing && owner && groupRoom ? (
         <RoomHistoryShareDialog
+          excerptScope={excerptScope}
           canCreate={room.participation !== "left"}
           roomId={room.id}
           onClose={() => setSharing(false)}
