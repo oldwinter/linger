@@ -489,19 +489,22 @@ type DecisionAnswer struct {
 
 // DecisionRequest is sent to POST /v0/decisions/:decisionId.
 type DecisionRequest struct {
-	Decision            string                         `json:"decision"`
-	ExpectedVersion     int64                          `json:"expected_version"`
-	Comment             *string                        `json:"comment,omitempty"`
-	ConnectionID        *string                        `json:"connection_id,omitempty"`
-	Remember            bool                           `json:"remember,omitempty"`
-	ApprovalScope       string                         `json:"approval_scope,omitempty"`
-	Answers             map[string]DecisionAnswerValue `json:"answers,omitempty"`
-	AttachmentUploadIDs []string                       `json:"attachment_upload_ids,omitempty"`
-	Links               []string                       `json:"links,omitempty"`
+	ExpectedPayloadDigest string                         `json:"expected_payload_digest,omitempty"`
+	EditedBody            *string                        `json:"edited_body,omitempty"`
+	Decision              string                         `json:"decision"`
+	ExpectedVersion       int64                          `json:"expected_version"`
+	Comment               *string                        `json:"comment,omitempty"`
+	ConnectionID          *string                        `json:"connection_id,omitempty"`
+	Remember              bool                           `json:"remember,omitempty"`
+	ApprovalScope         string                         `json:"approval_scope,omitempty"`
+	Answers               map[string]DecisionAnswerValue `json:"answers,omitempty"`
+	AttachmentUploadIDs   []string                       `json:"attachment_upload_ids,omitempty"`
+	Links                 []string                       `json:"links,omitempty"`
 }
 
 // DecisionRequestedMessageCard represents any of the 14 interactive Linger decision card kinds.
 type DecisionRequestedMessageCard struct {
+	PayloadDigest         string               `json:"payload_digest,omitempty"`
 	CardType              string               `json:"card_type"`
 	DecisionID            string               `json:"decision_id"`
 	Kind                  string               `json:"kind"`

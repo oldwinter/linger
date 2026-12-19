@@ -64,6 +64,7 @@ fun LiveRunsList(
     onOpenRoom: (String) -> Unit,
     onStopRun: (RoomRunStatusDto) -> Unit,
     onStopTask: (TenantRunningTaskDto) -> Unit,
+    onTaskSource: (TenantRunningTaskDto) -> Unit,
 ) {
     if (runs.isEmpty() && tasks.isEmpty()) {
         LazyColumn(modifier = Modifier.fillMaxSize()) {
@@ -115,6 +116,7 @@ fun LiveRunsList(
                         null
                     },
                 )
+                if (task.workItemId.isNotBlank()) LiveTextAction(stringResource(R.string.graphite_source), { onTaskSource(task) })
                 if (idx < tasks.lastIndex) TownHairline(startInset = 16.dp, endInset = 16.dp)
             }
         }
@@ -477,6 +479,7 @@ internal fun LiveOverview(
     onWatchRun: (String, String) -> Unit,
     onStopRun: (RoomRunStatusDto) -> Unit,
     onStopTask: (TenantRunningTaskDto) -> Unit,
+    onTaskSource: (TenantRunningTaskDto) -> Unit,
 ) {
     val colors = TownTheme.colors
     val pending = scope.pendingDecisions.filter { it.card.isPending && !it.snoozed }
@@ -503,6 +506,7 @@ internal fun LiveOverview(
             LiveTaskRow(task, names[room].orEmpty(), scope.actorAvatars[task.assigneeAgentId],
                 room.takeIf { it.isNotBlank() }?.let { { onOpenRoom(room) } },
                 if (task.originRoomId.isBlank() || task.taskId.isBlank()) null else { { onStopTask(task) } })
+            if (task.workItemId.isNotBlank()) LiveTextAction(stringResource(R.string.graphite_source), { onTaskSource(task) })
             TownHairline(startInset = 62.dp)
         }
     }

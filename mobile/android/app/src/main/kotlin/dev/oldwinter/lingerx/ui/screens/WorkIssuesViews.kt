@@ -1,5 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.core.MessageSource
+import dev.oldwinter.lingerx.core.source
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -95,6 +97,7 @@ private sealed interface IssueDetailSubMode {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkIssuesSegment(
+    onSource: (MessageSource) -> Unit,
     ui: WorkUiState,
     controller: WorkController,
     availableActors: List<ActorDto>,
@@ -290,6 +293,7 @@ internal fun WorkIssuesSegment(
     val openDetail = ui.detail
     if (ui.selectedIssueId != null && openDetail != null) {
         WorkIssueDetailSheet(
+            onSource = onSource,
             detail = openDetail,
             loading = ui.detailLoading,
             actionBusy = ui.detailActionBusy,
@@ -684,6 +688,7 @@ private fun WorkCreateIssueSheet(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun WorkIssueDetailSheet(
+    onSource: (MessageSource) -> Unit,
     detail: WorkItemDetailDto,
     loading: Boolean,
     actionBusy: Boolean,
@@ -966,6 +971,9 @@ private fun WorkIssueDetailSheet(
                                 )
                             },
                         )
+                        if (!item.originMessageId.isNullOrBlank()) {
+                            TownSecondaryButton(stringResource(R.string.graphite_source), { onSource(item.source()) })
+                        }
                         val targetRoom = item.targetRoomId ?: detail.taskRuns?.workRoomId?.takeIf { it.isNotBlank() }
                         if (!targetRoom.isNullOrBlank()) {
                             TownSecondaryButton(

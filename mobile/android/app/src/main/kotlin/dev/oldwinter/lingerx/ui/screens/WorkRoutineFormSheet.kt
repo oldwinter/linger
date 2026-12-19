@@ -78,6 +78,7 @@ internal fun WorkRoutineFormSheet(
     onDismiss: () -> Unit,
     onSave: (RoutineFormDraft) -> Unit,
     onRequestDelete: (() -> Unit)? = null,
+    fromChat: Boolean = false,
 ) {
     val colors = TownTheme.colors
 
@@ -149,6 +150,9 @@ internal fun WorkRoutineFormSheet(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (fromChat) {
+                Text(stringResource(R.string.graphite_routine_explain), color = colors.inkMuted, style = TownTheme.typography.meta)
+            }
             if (draft.isReadOnly) {
                 val readonlyCopy = when {
                     draft.kind is RoutineCadenceKind.UNKNOWN -> stringResource(
@@ -855,7 +859,7 @@ internal fun WorkRoutineFormSheet(
                                 )
                             }
                             RoutineResultsToMode.entries.forEach { mode ->
-                                val allowed = !orchestrationLocked && draft.isResultsToAllowed(mode)
+                                val allowed = !orchestrationLocked && draft.isResultsToAllowed(mode) && (!fromChat || !mode.isExternal)
                                 TownFilterChip(
                                     label = resultsToModeLabel(mode),
                                     selected = draft.preservedUnknownResultsToMode == null && draft.resultsToMode == mode,
@@ -950,6 +954,8 @@ internal fun WorkRoutineFormSheet(
             TownPrimaryButton(
                 label = if (saving) {
                     stringResource(R.string.work_saving)
+                } else if (fromChat) {
+                    stringResource(R.string.graphite_routine_review)
                 } else {
                     stringResource(R.string.work_routines_save_btn)
                 },

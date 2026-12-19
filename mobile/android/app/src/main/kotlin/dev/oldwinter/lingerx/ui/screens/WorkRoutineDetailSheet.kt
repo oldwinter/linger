@@ -1,5 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.core.MessageSource
+import dev.oldwinter.lingerx.core.source
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +60,7 @@ import dev.oldwinter.lingerx.ui.theme.tabular
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun WorkRoutineDetailSheet(
+    onSource: (MessageSource) -> Unit,
     routine: RoutineRecordDto,
     roomName: String,
     actorNamesById: Map<String, String>,
@@ -592,6 +595,9 @@ internal fun WorkRoutineDetailSheet(
                                 onCancelRun(run.id, canceledToast, acceptedToast)
                             },
                         )
+                        if (run.routineId == routine.id && !run.messageId.isNullOrBlank()) {
+                            TownCompactButton(stringResource(R.string.graphite_source), { onSource(run.source()) })
+                        }
                     }
                     if (runsHasMore) {
                         Box(

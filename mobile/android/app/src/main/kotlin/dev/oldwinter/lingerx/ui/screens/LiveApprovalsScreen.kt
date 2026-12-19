@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.core.PendingDecisionDto
 import dev.oldwinter.lingerx.ui.components.WorkspaceHeader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -9,7 +10,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -130,6 +130,8 @@ internal fun resolveApprovalHeaderLabels(
 fun LiveApprovalsScreen(
     scope: LiveScopeDto,
     onHost: () -> Unit,
+    onReview: (PendingDecisionDto) -> Unit,
+    onTaskSource: (TenantRunningTaskDto) -> Unit,
     isRefreshing: Boolean,
     onOpenRoom: (String) -> Unit,
     onDecideCard: (roomId: String, decisionId: String, decision: String, expectedVersion: Long) -> Unit,
@@ -218,6 +220,7 @@ fun LiveApprovalsScreen(
         snoozedDecisions.isEmpty() && snoozedTerminals.isEmpty()
 
     val justNowLabel = stringResource(R.string.common_just_now)
+    val draftUnavailable = stringResource(R.string.graphite_draft_stale)
     val approvedToast = stringResource(R.string.chat_approval_approved_toast)
     val skippedToast = stringResource(R.string.chat_approval_skipped_toast)
     val sentTerminalToast = stringResource(R.string.live_terminal_sent_toast)
@@ -372,13 +375,14 @@ fun LiveApprovalsScreen(
             if (resolvedFilter == "overview" && !(isEmpty && scope.activeRuns.isEmpty() &&
                     scope.runningTasks.isEmpty() && liveStatusBannerMessage != null)) {
                 LiveOverview(
-                    scope, roomNames, onReview = { onOpenRoom(it.roomId) },
+                    scope, roomNames, onReview = onReview, onTaskSource = onTaskSource,
                     onInbox = { activeFilter = "needs_you" }, onOpenRoom = onOpenRoom,
                     onWatchRun = onWatchRun, onStopRun = { stopRunTarget = it }, onStopTask = { stopTaskTarget = it },
                 )
             } else if (resolvedFilter == "runs") {
                 LiveRunsList(
                     runs = LiveRunsOrdering.sorted(scope.activeRuns),
+                    onTaskSource = onTaskSource,
                     tasks = scope.runningTasks,
                     roomNames = roomNames,
                     actorAvatars = scope.actorAvatars,
@@ -496,7 +500,7 @@ fun LiveApprovalsScreen(
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable(role = Role.Button) {
                                         haptics?.tick()
-                                        onOpenRoom(item.roomId)
+                                        onReview(item)
                                     }
                                     .padding(vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -558,12 +562,14 @@ fun LiveApprovalsScreen(
                                     if (submitHandler != null) {
                                         submitHandler(item.roomId, item.card.decisionId, submission) { ok, err ->
                                             onDone(ok, err)
-                                            if (ok) {
+                                            if (ok && !submission.outbound) {
                                                 val isDeny = submission.decision == DecisionVerb.DENY ||
                                                     submission.decision == DecisionVerb.SKIPPED
                                                 onShowToast(if (isDeny) skippedToast else approvedToast)
                                             }
                                         }
+                                    } else if (submission.outbound) {
+                                        onDone(false, draftUnavailable)
                                     } else {
                                         onDecideCard(item.roomId, item.card.decisionId, submission.decision, submission.expectedVersion)
                                         onDone(true, null)
@@ -666,7 +672,7 @@ fun LiveApprovalsScreen(
                         onUnsnoozeTerminal = {
                             ops.unsnooze(NeedsYouItemKind.HERDR_TERMINAL, it.id, report(unsnoozedToast))
                         },
-                        onOpenDecision = { onOpenRoom(it.roomId) },
+                        onOpenDecision = onReview,
                         onOpenTerminal = { onOpenTerminalDetail(it.address, it.computerId) },
                     )
                 }

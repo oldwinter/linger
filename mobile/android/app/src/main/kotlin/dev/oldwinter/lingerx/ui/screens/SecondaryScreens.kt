@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.core.MessageSource
 import dev.oldwinter.lingerx.ui.components.WorkspaceHeader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -79,6 +80,7 @@ import kotlinx.coroutines.flow.SharedFlow
  */
 @Composable
 fun WorkScreen(
+    onSource: (MessageSource) -> Unit,
     availableRooms: List<RoomListItemDto>,
     availableActors: List<ActorDto>,
     actorAvatars: Map<String, ResolvedAvatarDto>,
@@ -123,8 +125,18 @@ fun WorkScreen(
     val ui by key(controller) { controller.state.collectAsState() }
     var activeSegment by rememberSaveable { mutableStateOf("issues") }
 
+    var issueFilter by rememberSaveable { mutableStateOf(ui.issueFilter) }
+    var routineRoom by rememberSaveable { mutableStateOf(ui.routineRoomFilter) }
     LaunchedEffect(controller) {
+        controller.setIssueFilter(issueFilter)
+        controller.setRoutineRoomFilter(routineRoom)
         controller.refreshAll()
+    }
+    LaunchedEffect(controller) {
+        controller.state.collect {
+            issueFilter = it.issueFilter
+            routineRoom = it.routineRoomFilter
+        }
     }
     LaunchedEffect(controller, dirtyScopes) {
         dirtyScopes.collect { dirty ->
@@ -255,6 +267,7 @@ fun WorkScreen(
                     when (activeSegment) {
                         "routines" -> key(controller) {
                             WorkRoutinesSegment(
+                                onSource = onSource,
                                 ui = ui,
                                 controller = controller,
                                 availableRooms = availableRooms,
@@ -271,6 +284,7 @@ fun WorkScreen(
                         )
 
                         else -> WorkIssuesSegment(
+                            onSource = onSource,
                             ui = ui,
                             controller = controller,
                             availableActors = availableActors,

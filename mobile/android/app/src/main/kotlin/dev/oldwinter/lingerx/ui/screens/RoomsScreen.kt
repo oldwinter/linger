@@ -19,17 +19,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -59,7 +56,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
@@ -70,14 +66,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.DecisionCardPayload
 import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecodedDecisionCard
-import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.PendingDecisionDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomAdminController
@@ -96,12 +90,10 @@ import dev.oldwinter.lingerx.ui.components.ModeInvitation
 import dev.oldwinter.lingerx.ui.components.SimpleActivityRow
 import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
-import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
-import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabItem
@@ -138,6 +130,7 @@ fun RoomsScreen(
     onSetParticipation: (roomId: String, status: String) -> Unit,
     onOpenGlobalSearch: (query: String) -> Unit,
     onOpenLiveApprovals: () -> Unit,
+    onReview: (PendingDecisionDto) -> Unit,
     onOpenHostConnect: () -> Unit,
     onShowToast: (message: String, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     modifier: Modifier = Modifier,
@@ -515,7 +508,7 @@ fun RoomsScreen(
                 ) {
                     if (topPending != null) {
                         item(key = "attention") {
-                            PendingRequestRow(topPending, scope.actorAvatars, onOpenLiveApprovals)
+                            PendingRequestRow(topPending, scope.actorAvatars, { onReview(topPending) })
                             if (modes != null && modes.pending > 1) {
                                 LiveTextAction(stringResource(R.string.graphite_all_pending, modes.pending),
                                     onClick = onOpenLiveApprovals)
@@ -1297,7 +1290,7 @@ internal fun PendingRequestRow(
                 TownIcon(R.drawable.ic_town_chevron_right, null, 14.dp, colors.onPrimary)
             }
         }
-        TownIcon(if (presentation.isDanger) R.drawable.ic_town_alert else R.drawable.ic_town_pin,
+        TownIcon(R.drawable.ic_town_alert,
             stringResource(R.string.graphite_needs), 17.dp,
             if (presentation.isDanger) colors.danger else colors.warnText, Modifier.align(Alignment.Top))
     }

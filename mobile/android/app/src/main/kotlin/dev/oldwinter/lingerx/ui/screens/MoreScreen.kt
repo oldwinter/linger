@@ -1,5 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.activity.compose.BackHandler
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -14,7 +16,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -200,6 +201,7 @@ fun MoreScreen(
     val query = search.trim()
     val home = rememberScrollState()
     val preferences = rememberScrollState()
+    val searchScope = rememberCoroutineScope()
     val connection = rememberScrollState()
     val scroll = when (page) {
         MorePage.HOME -> home
@@ -244,9 +246,11 @@ fun MoreScreen(
                         style = TownTheme.typography.subScreenTitle, color = colors.ink)
                 }
                 if (page == MorePage.SETTINGS) {
-                    TownTextField(search, { search = it }, Modifier.padding(horizontal = adaptive.pageHorizontalPadding),
+                    TownTextField(search, {
+                        search = it
+                        searchScope.launch { preferences.scrollTo(0) }
+                    }, Modifier.padding(horizontal = adaptive.pageHorizontalPadding),
                         placeholder = stringResource(R.string.graphite_find_settings), leadingIconRes = R.drawable.ic_town_search)
-                    LaunchedEffect(query) { preferences.scrollTo(0) }
                 }
             }
             Column(

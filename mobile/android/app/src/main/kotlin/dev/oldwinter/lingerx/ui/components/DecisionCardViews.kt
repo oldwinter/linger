@@ -1,5 +1,8 @@
 package dev.oldwinter.lingerx.ui.components
 
+import dev.oldwinter.lingerx.core.hasRecipient
+import dev.oldwinter.lingerx.core.validDigest
+import dev.oldwinter.lingerx.core.deliveryLabel
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
@@ -193,7 +196,7 @@ fun DecisionCardView(
     val displayTitle = decisionCardDisplayTitle(decoded)
 
     fun dispatchSubmission(actionKey: String, rawSubmission: DecisionSubmission) {
-        if (busy) return
+        if (busyAction != null) return
         val submitNow = Instant.now()
         val sanitized = rawSubmission.sanitizedFor(decoded, currentActorId, submitNow)
         if (sanitized == null) {
@@ -307,6 +310,7 @@ fun DecisionCardView(
 
             is DecisionCardPayload.ConnectorWrite -> {
                 ConnectorWriteBody(
+                    actorId = currentActorId,
                     card = card,
                     payload = payload,
                     pending = pending && decoded.renderable,
@@ -771,6 +775,7 @@ private fun RuntimePermissionScreenshotPreview(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ConnectorWriteBody(
+    actorId: String,
     card: DecisionCardDto,
     payload: DecisionCardPayload.ConnectorWrite,
     pending: Boolean,
@@ -780,8 +785,17 @@ private fun ConnectorWriteBody(
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
-    var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
-    val msg = payload.message
+    val outbound = payload.kind == "message"
+    val original = payload.message
+    val editable = outbound && pending && payload.editableBody && card.validDigest() &&
+        actorId.isNotBlank() && actorId == card.decisionOwner.id && payload.hasRecipient()
+    var expanded by remember(card) { mutableStateOf(defaultExpanded || outbound) }
+    var editing by remember(card, actorId, editable) { mutableStateOf(false) }
+    var revised by remember(card, actorId, editable) { mutableStateOf<String?>(null) }
+    val msg = original?.copy(body = revised ?: original.body)
+    if (outbound && !card.isPending) {
+        Text(stringResource(deliveryLabel(card.status)), color = colors.ink, style = TownTheme.typography.rowTitle)
+    }
 
     if (payload.app.isNotBlank() || payload.account.isNotBlank()) {
         FlowRow(
@@ -807,10 +821,11 @@ private fun ConnectorWriteBody(
         payload.fields.isEmpty() &&
         payload.input.isNotBlank() &&
         (payload.input.contains('\n') || payload.input.length > 48)
-    val hasDetails = hasExpandableMsg || hasExpandableFields || hasExpandableInput
+    val hasDetails = outbound || hasExpandableMsg || hasExpandableFields || hasExpandableInput
 
-    // Crisp 1-line summary above the fold so Approve / Don't send remain immediately visible.
-    if (msg != null) {
+    if (outbound) {
+        if (revised != null && !editing) Text(stringResource(R.string.graphite_draft_changed), color = colors.ink)
+    } else if (msg != null) {
         val summaryLine = when {
             !msg.subject.isNullOrBlank() && msg.to.isNotEmpty() ->
                 "${msg.subject} · ${stringResource(R.string.decisions_email_to, msg.to.joinToString(", "))}"
@@ -870,7 +885,7 @@ private fun ConnectorWriteBody(
     }
 
     if (hasDetails) {
-        DecisionDetailsToggleRow(
+        if (!outbound) DecisionDetailsToggleRow(
             label = stringResource(R.string.decisions_details),
             expanded = expanded,
             onToggle = { expanded = !expanded },
@@ -921,7 +936,14 @@ private fun ConnectorWriteBody(
                                 color = colors.ink,
                             )
                         }
-                        if (m.body.isNotBlank()) {
+                        if (m.attachments.isNotEmpty()) {
+                            Text(stringResource(R.string.graphite_draft_files, m.attachments.joinToString(", ")),
+                                style = TownTheme.typography.meta, color = colors.ink)
+                        }
+                        if (editing) {
+                            TownTextField(m.body, { if (it.length <= 20_000) revised = it },
+                                label = stringResource(R.string.graphite_draft_label), singleLine = false, maxLines = 10)
+                        } else if (m.body.isNotBlank()) {
                             Text(
                                 text = m.body,
                                 style = TownTheme.typography.meta.copy(fontSize = 13.sp),
@@ -968,6 +990,34 @@ private fun ConnectorWriteBody(
         }
     }
 
+    if (outbound && pending) {
+        if (actorId.isBlank() || actorId != card.decisionOwner.id) {
+            Text(stringResource(R.string.graphite_access), color = colors.inkMuted)
+            return
+        }
+        if (!payload.hasRecipient() || (card.payloadDigest != null && !card.validDigest())) {
+            Text(stringResource(if (!payload.hasRecipient()) R.string.graphite_draft_missing else R.string.graphite_draft_stale))
+            TownSecondaryButton(stringResource(R.string.decisions_email_dont_send), {
+                onDispatch("deny", DecisionSubmission(DecisionVerb.DENY, card.version))
+            }, enabled = !busy)
+            return
+        }
+        if (editable) {
+            if (editing) {
+                TownSecondaryButton(stringResource(R.string.graphite_draft_preview), {
+                    if (revised == original?.body) revised = null
+                    editing = false
+                }, enabled = !msg?.body.isNullOrBlank())
+                TownSecondaryButton(stringResource(R.string.graphite_draft_cancel), {
+                    revised = null
+                    editing = false
+                })
+                return
+            }
+            TownSecondaryButton(stringResource(R.string.graphite_draft_edit), { editing = true }, enabled = !busy)
+        }
+    }
+
     val approveLbl = stringResource(
         if (payload.kind.equals("message", ignoreCase = true)) {
             R.string.decisions_email_send_approve
@@ -984,10 +1034,12 @@ private fun ConnectorWriteBody(
         approveLabel = approveLbl,
         denyLabel = denyLbl,
         requireDenyReason = false,
-        onDispatch = onDispatch,
+        onDispatch = { action, submission ->
+            onDispatch(action, submission.copy(editedBody = revised?.takeIf { submission.decision == DecisionVerb.APPROVE }))
+        },
     )
 
-    if (pending && payload.canRemember) {
+    if (pending && payload.canRemember && revised == null) {
         TownSecondaryButton(
             label = stringResource(
                 if (busyAction == "approve_remember") R.string.decisions_approving else R.string.decisions_approve_always,
