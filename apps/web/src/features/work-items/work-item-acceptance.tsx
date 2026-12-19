@@ -16,7 +16,10 @@ export function WorkItemAcceptance({ item }: { item: TeamHubWorkItem }) {
       className="min-w-0 text-xs text-foreground [overflow-wrap:anywhere]"
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
-      <summary className="cursor-pointer py-1 font-medium text-muted-foreground hover:text-foreground">
+      <summary
+        data-voice-risk="confirm"
+        className="cursor-pointer py-1 font-medium text-muted-foreground hover:text-foreground"
+      >
         {t(m.heading)}
       </summary>
       {open ? (

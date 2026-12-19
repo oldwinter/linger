@@ -10,18 +10,24 @@ import (
 
 // Require the dedicated human command even for forced closes. Only unsuccessful
 // terminal outcomes (e.g. not planned) may bypass an enabled checklist.
-func requireAcceptance(ctx context.Context, queries *store.Queries, item store.WorkItem, input TransitionInput) error {
-	if input.State != "resolved" || (input.Resolution != nil && *input.Resolution != "completed") {
-		return nil
+func guardOrdinaryTransitionInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	item store.WorkItem,
+	actorID string,
+	input TransitionInput,
+	allowManagedHumanTransition bool,
+) (*OpenWorkError, error) {
+	if input.State == "resolved" && (input.Resolution == nil || *input.Resolution == "completed") {
+		enabled, err := queries.HasWorkItemAcceptance(ctx, store.HasWorkItemAcceptanceParams{WorkItemID: item.ID, TenantID: item.TenantID})
+		if err != nil {
+			return nil, err
+		}
+		if enabled {
+			return nil, ErrAcceptanceRequired
+		}
 	}
-	enabled, err := queries.HasWorkItemAcceptance(ctx, store.HasWorkItemAcceptanceParams{WorkItemID: item.ID, TenantID: item.TenantID})
-	if err != nil {
-		return err
-	}
-	if enabled {
-		return ErrAcceptanceRequired
-	}
-	return nil
+	return enforceTransitionCloseGuardInTx(ctx, queries, item, actorID, input, allowManagedHumanTransition)
 }
 
 func (cmd humanItemCommand) acceptDelivery(ctx context.Context) error {

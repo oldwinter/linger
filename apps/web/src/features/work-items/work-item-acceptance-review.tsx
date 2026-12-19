@@ -4,22 +4,24 @@ import { useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
-import { needsYouInboxQueryKey } from "@/features/rooms/action-center/needs-you-query-key";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/bootstrap-queries";
-import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
 import {
   idempotencyHeader,
   teamHubData,
   teamHubDone,
 } from "@/features/teamhub/teamhub-api";
-import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  createTeamHubIdempotencyKey,
+  TeamHubError,
+} from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages as common } from "@/i18n/common.messages";
 import { formatLocale, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
+import { needsYouInboxQueryKey } from "../rooms/action-center/needs-you-query-key";
+import { documentDetailPath } from "../rooms/files/document-detail-routes";
 import { useWorkItemClipboardCopy } from "./use-work-item-copy";
 import { acceptanceMessages as m } from "./work-item-acceptance.messages";
 import { workItemStoryPath } from "./work-item-story";
@@ -348,6 +350,7 @@ function Checklist({
                 </Button>
                 {rows.length > 1 && !review.open_rework ? (
                   <Button
+                    data-voice-risk="never"
                     size="compact"
                     tone="ghost"
                     onClick={() => begin("remove", row)}
@@ -385,6 +388,7 @@ function Checklist({
           ) : null}
           {rows.length > 0 ? (
             <Button
+              data-voice-risk="confirm"
               size="compact"
               tone="primary"
               disabled={passed !== rows.length || review.open_rework}
