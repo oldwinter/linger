@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -8,7 +8,6 @@ import {
   TeamHubError,
 } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubAgentSkillBinding } from "@/features/teamhub/teamhub-types";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -21,6 +20,7 @@ import {
   maxCases,
   readCases,
   saveCases,
+  subscribeRehearsalCases,
   verdict,
   type Example,
   type Pair,
@@ -104,7 +104,7 @@ export default function SkillRehearsal({
   original: string;
   initial: string;
   close: () => void;
-  onPublished: (binding: TeamHubAgentSkillBinding) => void;
+  onPublished: (binding: Target["binding"]) => void;
 }) {
   const { t, language } = useTranslation();
   const { client } = useTeamHubRuntime();
@@ -153,6 +153,16 @@ export default function SkillRehearsal({
     setConfirm(null);
     uploadKey.current = "";
   }
+  const refreshCases = useEffectEvent(() => {
+    const next = readCases(key);
+    if (JSON.stringify(next) === JSON.stringify(saved)) return;
+    active.current?.abort();
+    reset();
+    setSaved(next);
+    setEditor(null);
+  });
+  useEffect(() => subscribeRehearsalCases(refreshCases), [key]);
+
   function update(next: Example[]) {
     if (!saveCases(key, next)) {
       setNotice("storage");
@@ -231,7 +241,9 @@ export default function SkillRehearsal({
     return (
       <div className="space-y-2 text-xs">
         <p role="alert">{t(saved === null ? m.storage : m.localOnly)}</p>
-        <Button onClick={close}>{t(m.close)}</Button>
+        <Button data-voice-close="" onClick={close}>
+          {t(m.close)}
+        </Button>
       </div>
     );
   return (
@@ -240,7 +252,13 @@ export default function SkillRehearsal({
         <h4 className="min-w-0 font-medium [overflow-wrap:anywhere]">
           {t(m.title, { agent: target.agentName, version: current })}
         </h4>
-        <Button size="compact" tone="ghost" onClick={close} disabled={writing}>
+        <Button
+          data-voice-close=""
+          size="compact"
+          tone="ghost"
+          onClick={close}
+          disabled={writing}
+        >
           {t(m.close)}
         </Button>
       </div>
@@ -441,6 +459,7 @@ export default function SkillRehearsal({
                 size="compact"
                 disabled={busy}
                 tone="ghost"
+                data-voice-risk="confirm"
                 onClick={close}
               >
                 {t(m.dismiss)}

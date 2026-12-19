@@ -22,7 +22,7 @@ export const rehearsalMessages = defineMessages("skillRehearsal", {
   input: "Redacted input",
   expected: "Expected reply (exact text)",
   review:
-    "Check both fields for private details before saving. Cases stay in this browser for this account, Agent and Skill.",
+    "Masking can miss private details. Review both fields before saving. Cases are stored as plain text in this browser for this account, Agent and Skill. Clear them in Settings → General → This browser.",
   masked: "Sensitive fields were masked. Check the changes and save again.",
   forbid: "Fail if the model proposes",
   send: "Send or post",

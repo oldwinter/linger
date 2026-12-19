@@ -1,7 +1,16 @@
 import { redactTeachTaskInlineSecrets } from "@linger/service-kit/teach-task-privacy";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
-import type { TeamHubAgentSkillBinding } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubActor,
+  TeamHubAgentSkillBinding,
+} from "@/features/teamhub/teamhub-types";
+import {
+  notifyPreferenceChange,
+  removePreferenceKeys,
+  storedPreferenceKeys,
+  subscribePreferenceChange,
+} from "@/lib/local-preference-keys";
 
 export type Trial = components["schemas"]["SkillRehearsalTrial"];
 export type Pair = components["schemas"]["SkillRehearsalResult"];
@@ -28,9 +37,12 @@ export interface Example {
 }
 export const maxCases = 10;
 
+const storagePrefix = "linger:skill-rehearsal:v1:";
+const changeEvent = "linger:skill-rehearsal-changed";
+
 export function caseKey({ actorId, binding }: Target) {
   return (
-    "linger:skill-rehearsal:v1:" +
+    storagePrefix +
     JSON.stringify([
       binding.tenant_id,
       actorId,
@@ -38,6 +50,36 @@ export function caseKey({ actorId, binding }: Target) {
       binding.skill.skill_id,
     ])
   );
+}
+
+// The first two elements of a v1 key identify a human in a space. Include
+// the comma so similarly named actors and escaped IDs cannot overlap.
+function casePrefixes(actors: readonly TeamHubActor[] | undefined) {
+  if (!Array.isArray(actors)) return [];
+  return actors.flatMap((actor) =>
+    actor?.kind === "human" && actor.tenant_id && actor.id
+      ? [
+          storagePrefix +
+            JSON.stringify([actor.tenant_id, actor.id]).slice(0, -1) +
+            ",",
+        ]
+      : [],
+  );
+}
+
+export function hasRehearsalCases(actors: readonly TeamHubActor[] | undefined) {
+  return storedPreferenceKeys(casePrefixes(actors)).length > 0;
+}
+
+export function clearRehearsalCases(
+  actors: readonly TeamHubActor[] | undefined,
+) {
+  removePreferenceKeys(casePrefixes(actors));
+  notifyPreferenceChange(changeEvent);
+}
+
+export function subscribeRehearsalCases(listener: () => void) {
+  return subscribePreferenceChange(changeEvent, listener);
 }
 
 export function redact(value: string) {
@@ -104,6 +146,7 @@ export function saveCases(key: string, cases: Example[]) {
     if (cases.length)
       localStorage.setItem(key, JSON.stringify(cases.map(sanitized)));
     else localStorage.removeItem(key);
+    notifyPreferenceChange(changeEvent);
     return true;
   } catch {
     return false;

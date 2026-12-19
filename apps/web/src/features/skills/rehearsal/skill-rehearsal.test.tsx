@@ -181,6 +181,9 @@ describe("Skill upgrade rehearsals", () => {
       }));
     type("Candidate SKILL.md", draft);
     await click("Add case");
+    expect(screen.getByText(/Masking can miss/)).toHaveTextContent(
+      "stored as plain text in this browser",
+    );
     fireEvent.click(
       await screen.findByRole("combobox", { name: "Choose a past run" }),
     );
@@ -239,9 +242,37 @@ describe("Skill upgrade rehearsals", () => {
     await screen.findByText("Adopt candidate");
     type("Candidate SKILL.md", draft + "!");
     expect(screen.queryByText("Adopt candidate")).toBeNull();
+    expect(screen.getByRole("button", { name: "Close" })).toHaveAttribute(
+      "data-voice-close",
+    );
+    expect(
+      screen.getByRole("button", { name: "Reject candidate" }),
+    ).toHaveAttribute("data-voice-risk", "confirm");
     await click("Reject candidate");
     expect(runtime.server.requestsTo("POST", upload)).toHaveLength(0);
     expect(readCases(caseKey(target))).toEqual([example]);
+  });
+  it("drops open results and adoption approval when another tab clears cases", async () => {
+    const key = caseKey(target);
+    saveCases(key, [example]);
+    const { runtime } = await open();
+    runtime.server.on("POST", route, () => ({
+      baseline: bad,
+      candidate: good,
+    }));
+    type("Candidate SKILL.md", draft);
+    await click("Compare versions");
+    await click("Adopt candidate");
+    expect(screen.getByText("Confirm adoption")).toBeVisible();
+    localStorage.removeItem(key);
+    fireEvent(window, new StorageEvent("storage", { key }));
+    expect(await screen.findByText(/Keep a correction/)).toBeVisible();
+    expect(screen.queryByText("Improved")).toBeNull();
+    expect(screen.queryByText("Confirm adoption")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Compare versions" }),
+    ).toBeDisabled();
+    expect(runtime.server.requestsTo("POST", upload)).toHaveLength(0);
   });
   it("restores a retained version without changing settings", async () => {
     const { runtime, published } = await open();

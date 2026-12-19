@@ -17,7 +17,9 @@ before comparing. There is no fallback to a cloud model.
    covers common secrets, email addresses, URLs and home paths and can miss data.
 3. **Save locally** keeps up to ten cases in this browser profile, scoped by
    space, account, Agent and Skill. Browser storage is plaintext. Use **Remove**
-   to delete a case. Drafts and results disappear when the view closes.
+   to delete a case. **Settings → General → This browser → Clear** asks for
+   confirmation before removing the listed preferences and your account's
+   saved cases across spaces. Drafts and results disappear when the view closes.
 4. Edit the candidate instructions, keep the package name and choose **Compare
    versions**. Each pair uses the same edited input and local model. The model
    receives neither the expectation nor the forbidden-action list. No tool is
