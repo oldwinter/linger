@@ -272,8 +272,11 @@ export function useAnchoredCommentLane({
           selected ||
           (moved && hasFocus) ||
           (height > previous.height &&
-            cardTop >= scrollTop &&
-            cardTop < scrollTop + paneHeight);
+            cardTop < scrollTop + paneHeight &&
+            // The reply can still be visible after its header has scrolled
+            // away. Ignore a thread that was fully offscreen before it grew.
+            (cardTop >= scrollTop ||
+              (hasFocus && cardTop + previous.height > scrollTop)));
         if (reveal) {
           // In a tall thread, keep the focused composer and its controls
           // together. Its bounds are relative to the viewport.

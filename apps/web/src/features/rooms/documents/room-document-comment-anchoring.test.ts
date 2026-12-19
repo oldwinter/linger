@@ -252,6 +252,45 @@ describe("resizing anchored comments", () => {
     },
   );
 
+  it("keeps a multiline reply visible with the thread header scrolled away", () => {
+    const { documentPane, commentsPane, card, geometry, rerender } =
+      mountThread();
+    const reply = document.createElement("textarea");
+    card.append(reply);
+    reply.focus();
+    reply.getBoundingClientRect = () =>
+      new DOMRect(
+        0,
+        geometry.anchor + 760 - commentsPane.scrollTop,
+        200,
+        geometry.height - 780,
+      );
+    geometry.height = 800;
+    rerender("long thread");
+    commentsPane.scrollTop = 1968;
+    commentsPane.dispatchEvent(new Event("scroll"));
+    expect(reply.getBoundingClientRect().bottom).toBe(620);
+
+    geometry.height += 40;
+    rerender("three lines");
+    expect(reply.getBoundingClientRect().bottom).toBe(632);
+    expect(documentPane.scrollTop).toBe(1750);
+  });
+
+  it("does not pull back a fully scrolled-away thread that still has focus", () => {
+    const { documentPane, commentsPane, card, geometry, rerender } =
+      mountThread();
+    const reply = document.createElement("textarea");
+    card.append(reply);
+    reply.focus();
+    commentsPane.scrollTop = 2100;
+    commentsPane.dispatchEvent(new Event("scroll"));
+    geometry.height = 323;
+    rerender("another reply");
+    expect(commentsPane.scrollTop).toBe(2100);
+    expect(documentPane.scrollTop).toBe(1750);
+  });
+
   it("keeps a focused reply and its controls visible when the text reflows", () => {
     const { documentPane, commentsPane, card, geometry, rerender } =
       mountThread();
