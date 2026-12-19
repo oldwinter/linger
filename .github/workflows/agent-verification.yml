@@ -1,0 +1,74 @@
+name: Agent verification
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-verification-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
+      GOMAXPROCS: "2"
+      NODE_OPTIONS: --max-old-space-size=3072
+      PLAYWRIGHT_SKIP_BROWSER_GC: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Install the e2e web engine browser
+        run: pnpm exec e2e-web install chromium --with-deps
+      - name: Quick checks
+        run: pnpm verify:quick
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install the Playwright suite browser
+        run: pnpm exec playwright install --only-shell chromium
+      - name: Full verification
+        run: pnpm verify:full
+      - name: Require complete evidence from both entry points
+        if: always()
+        run: |
+          node --input-type=module <<'JS'
+          import { globSync, readFileSync } from "node:fs";
+          import { strict as assert } from "node:assert";
+          const reports = globSync("test-results/verification/run-*/summary.json")
+            .map(path => JSON.parse(readFileSync(path, "utf8")));
+          for (const [mode, required] of Object.entries({
+            quick: "static harness unit smoke",
+            full: "static harness unit build property document reconnect privacy integration web real playwright counterexample durability lifecycle tear"
+          })) {
+            const run = reports.find(report => report.mode === mode);
+            assert.equal(run?.status, "passed", mode + " incomplete");
+            assert.deepEqual(run.results.filter(r => r.status === "passed").map(r => r.name), required.split(" "));
+          }
+          JS
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: agent-verification-${{ github.run_attempt }}
+          path: |
+            test-results/verification/run-*/summary.json
+            test-results/verification/run-*/summary.xml
+          if-no-files-found: error
+          retention-days: 7

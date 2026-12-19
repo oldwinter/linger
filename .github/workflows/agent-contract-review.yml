@@ -1,0 +1,45 @@
+name: Agent contract review
+
+# Metadata only. Never check out the PR, import its code or install dependencies.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/verification
+      - name: Compare both sides of every changed file against base policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          gh api --paginate --slurp "$api/files?per_page=100" | jq 'map(.[] | {filename,previous_filename})' > "$RUNNER_TEMP/files.json"
+          gh api "$api" --jq '{count:.changed_files,head:.head.sha}' > "$RUNNER_TEMP/pr.json"
+          node --input-type=module <<'JS'
+          import { readFileSync, appendFileSync } from "node:fs";
+          import { reviewedPaths } from "./scripts/verification/contracts.mjs";
+          const read = name => JSON.parse(readFileSync(process.env.RUNNER_TEMP + "/" + name + ".json", "utf8"));
+          const { count, head } = read("pr");
+          const files = read("files");
+          if (head !== process.env.HEAD_SHA || count !== files.length) throw new Error("Stale or incomplete PR file list");
+          const paths = reviewedPaths(files);
+          const message = paths.length
+            ? `::warning::${paths.length} protected paths changed. Request maintainer review of the current head, including skips, discovery and CI execution. See docs/agent-verification.md.`
+            : "No protected paths changed.";
+          console.log(message);
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, message.replace("::warning::", "") + "\n\nHead `" + head + "`\n");
+          JS
