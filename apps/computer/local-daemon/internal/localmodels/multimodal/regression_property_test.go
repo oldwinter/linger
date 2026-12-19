@@ -364,10 +364,18 @@ func TestPropertyMFluxFf9acb78fCLIArgGuardrailsAndPresetResolution(t *testing.T)
 				seedPtr = &s
 			}
 			refPath := rapid.SampledFrom([]string{"", "/tmp/ref.png"}).Draw(t, "refPath")
+			prompt := rapid.SampledFrom([]string{
+				"a clean architectural sketch",
+				"-minimalist",
+				"--help",
+				"---",
+				"-q",
+				"-\u8d5b\u535a\u670b\u514b",
+			}).Draw(t, "prompt")
 			req := ImageGenerateRequest{
 				Model:          preset.ID,
-				Prompt:         "a clean architectural sketch",
-				NegativePrompt: rapid.SampledFrom([]string{"", "blurry, watermark"}).Draw(t, "negPrompt"),
+				Prompt:         prompt,
+				NegativePrompt: rapid.SampledFrom([]string{"", "blurry, watermark", "-blurry"}).Draw(t, "negPrompt"),
 				Width:          1024,
 				Height:         1024,
 				Steps:          preset.DefaultSteps,
@@ -375,6 +383,10 @@ func TestPropertyMFluxFf9acb78fCLIArgGuardrailsAndPresetResolution(t *testing.T)
 				Seed:           seedPtr,
 			}
 			args := buildMFluxCLIArgs(preset, req, "/tmp/out.png", refPath, nil)
+
+			if !slices.Contains(args, "--prompt="+prompt) || slices.Contains(args, "--prompt") {
+				t.Fatalf("buildMFluxCLIArgs must emit single-token --prompt=<value>, got %v", args)
+			}
 
 			if propMMHasFlag(args, "--negative-prompt") {
 				t.Fatalf("buildMFluxCLIArgs emitted forbidden --negative-prompt for preset %s: %v", preset.ID, args)
@@ -516,7 +528,15 @@ func TestPropertyWanFf9acb78fFrameCadenceAndModelDirValidation(t *testing.T) {
 		preset := BuiltinVideoPresets()[0]
 		rapid.Check(t, func(t *rapid.T) {
 			modelDir := rapid.SampledFrom([]string{"", "   ", "/tmp/wan-weights"}).Draw(t, "modelDir")
-			negPrompt := rapid.SampledFrom([]string{"", "blurry"}).Draw(t, "negPrompt")
+			prompt := rapid.SampledFrom([]string{
+				"a drone flying over misty peaks",
+				"-minimalist",
+				"--help",
+				"---",
+				"-q",
+				"-\u8d5b\u535a\u670b\u514b",
+			}).Draw(t, "prompt")
+			negPrompt := rapid.SampledFrom([]string{"", "blurry", "-blurry"}).Draw(t, "negPrompt")
 			var guidePtr *float64
 			if rapid.Bool().Draw(t, "hasGuide") {
 				g := rapid.Float64Range(0, 15).Draw(t, "g")
@@ -529,7 +549,7 @@ func TestPropertyWanFf9acb78fFrameCadenceAndModelDirValidation(t *testing.T) {
 			}
 			req := VideoGenerateRequest{
 				Model:          preset.ID,
-				Prompt:         "a drone flying over misty peaks",
+				Prompt:         prompt,
 				NegativePrompt: negPrompt,
 				Width:          832,
 				Height:         480,
@@ -540,6 +560,15 @@ func TestPropertyWanFf9acb78fFrameCadenceAndModelDirValidation(t *testing.T) {
 				Seed:           seedPtr,
 			}
 			args := buildWanCLIArgs(preset, req, modelDir, "/tmp/out.mp4", nil)
+
+			if !slices.Contains(args, "--prompt="+prompt) || slices.Contains(args, "--prompt") {
+				t.Fatalf("buildWanCLIArgs must emit single-token --prompt=<value>, got %v", args)
+			}
+			if negPrompt != "" {
+				if !slices.Contains(args, "--negative-prompt="+negPrompt) || slices.Contains(args, "--negative-prompt") {
+					t.Fatalf("buildWanCLIArgs must emit single-token --negative-prompt=<value>, got %v", args)
+				}
+			}
 
 			if propMMHasFlag(args, "--fps") {
 				t.Fatalf("buildWanCLIArgs emitted unsupported --fps: %v", args)

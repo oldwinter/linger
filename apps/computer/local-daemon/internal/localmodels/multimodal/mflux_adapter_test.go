@@ -84,13 +84,27 @@ func runMockMFluxHelperProcess(args []string) {
 		}
 	}
 
+	prompt := ""
 	outputPath := ""
 	refPath := ""
 	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--negative-prompt":
+		arg := args[i]
+		if arg == "--negative-prompt" || strings.HasPrefix(arg, "--negative-prompt=") {
 			_, _ = fmt.Fprintln(os.Stderr, "--negative-prompt is not supported for FLUX.2.")
 			os.Exit(2)
+		}
+		if val, ok := strings.CutPrefix(arg, "--prompt="); ok {
+			prompt = val
+			continue
+		}
+		switch arg {
+		case "--prompt":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				_, _ = fmt.Fprintln(os.Stderr, "argument --prompt: expected one argument")
+				os.Exit(2)
+			}
+			prompt = args[i+1]
+			i++
 		case "--guidance":
 			if i+1 < len(args) {
 				if args[i+1] != "1.0" && args[i+1] != "1" {
@@ -110,6 +124,10 @@ func runMockMFluxHelperProcess(args []string) {
 				i++
 			}
 		}
+	}
+	if prompt == "" {
+		_, _ = fmt.Fprintln(os.Stderr, "missing --prompt argument")
+		os.Exit(2)
 	}
 	if outputPath == "" {
 		_, _ = fmt.Fprintln(os.Stderr, "missing --output argument")
@@ -361,11 +379,14 @@ func TestMFluxOneShotCLILifecycleEditAndGuardrails(t *testing.T) {
 	if err := json.Unmarshal(rawArgs, &flux2Args); err != nil {
 		t.Fatalf("decode flux2 args: %v", err)
 	}
-	if slices.Contains(flux2Args, "--negative-prompt") {
+	if propMMHasFlag(flux2Args, "--negative-prompt") {
 		t.Fatalf("flux2 CLI must NEVER pass --negative-prompt, got %v", flux2Args)
 	}
 	if slices.Contains(flux2Args, "--guidance") {
 		t.Fatalf("flux2 CLI must omit non-1.0 --guidance, got %v", flux2Args)
+	}
+	if !slices.Contains(flux2Args, "--prompt=minimalist studio photograph of a ceramic teacup") || slices.Contains(flux2Args, "--prompt") {
+		t.Fatalf("flux2 CLI must pass --prompt=<value> as a single token, got %v", flux2Args)
 	}
 	if !slices.Contains(flux2Args, "--model") || !slices.Contains(flux2Args, "flux2-klein-4b") || !slices.Contains(flux2Args, "-q") || !slices.Contains(flux2Args, "--seed") {
 		t.Fatalf("unexpected flux2 CLI args: %v", flux2Args)
@@ -400,7 +421,10 @@ func TestMFluxOneShotCLILifecycleEditAndGuardrails(t *testing.T) {
 	if !slices.Contains(editArgs, "--image-paths") {
 		t.Fatalf("expected --image-paths in flux2 edit args, got %v", editArgs)
 	}
-	if slices.Contains(editArgs, "--negative-prompt") {
+	if !slices.Contains(editArgs, "--prompt=turn the teacup cobalt blue") || slices.Contains(editArgs, "--prompt") {
+		t.Fatalf("flux2 edit CLI must pass --prompt=<value> as a single token, got %v", editArgs)
+	}
+	if propMMHasFlag(editArgs, "--negative-prompt") {
 		t.Fatalf("flux2 edit must NEVER pass --negative-prompt, got %v", editArgs)
 	}
 	if !slices.Contains(editArgs, "--guidance") || !slices.Contains(editArgs, "1.0") {
@@ -429,7 +453,10 @@ func TestMFluxOneShotCLILifecycleEditAndGuardrails(t *testing.T) {
 	rawZArgs, _ := os.ReadFile(argsFile)
 	var zArgs []string
 	_ = json.Unmarshal(rawZArgs, &zArgs)
-	if slices.Contains(zArgs, "--negative-prompt") || slices.Contains(zArgs, "--guidance") || slices.Contains(zArgs, "--model") {
+	if !slices.Contains(zArgs, "--prompt=clean bookstore typography poster") || slices.Contains(zArgs, "--prompt") {
+		t.Fatalf("z-image-turbo CLI must pass --prompt=<value> as a single token, got %v", zArgs)
+	}
+	if propMMHasFlag(zArgs, "--negative-prompt") || slices.Contains(zArgs, "--guidance") || slices.Contains(zArgs, "--model") {
 		t.Fatalf("z-image-turbo must omit --model, --negative-prompt, and --guidance, got %v", zArgs)
 	}
 }
@@ -700,4 +727,109 @@ func TestMFluxSecurityHardening(t *testing.T) {
 		t.Fatalf("invalid grandchild pid %q: %v", string(pidRaw), err)
 	}
 	assertGrandchildReaped(t, grandchildPID, 2*time.Second)
+}
+
+func TestMFluxLeadingHyphenPromptArgsSingleTokenAndOneShot(t *testing.T) {
+	prompts := []struct {
+		name           string
+		prompt         string
+		negativePrompt string
+	}{
+		{name: "dash_word", prompt: "-minimalist"},
+		{name: "double_dash_help", prompt: "--help"},
+		{name: "triple_dash_divider", prompt: "---"},
+		{name: "single_char_flag", prompt: "-q"},
+		{name: "unicode_dash_prompt", prompt: "-\u8d5b\u535a\u670b\u514b"},
+		{name: "dash_with_equals", prompt: "-style=minimalist"},
+		{name: "negative_dash_ignored_by_mflux", prompt: "a red fox in snow", negativePrompt: "-blurry"},
+		{name: "normal_prompt", prompt: "minimalist studio photograph of a ceramic teacup"},
+	}
+
+	presets := append(BuiltinImagePresets(), ImagePreset{
+		ID:            "custom-mflux-default",
+		UpstreamModel: "custom-model",
+		DefaultWidth:  1024,
+		DefaultHeight: 1024,
+		DefaultSteps:  4,
+	})
+
+	for _, preset := range presets {
+		for _, tc := range prompts {
+			t.Run("builder/"+preset.ID+"/"+tc.name, func(t *testing.T) {
+				refPath := ""
+				if preset.SupportsEdit {
+					refPath = "/tmp/ref.png"
+				}
+				args := buildMFluxCLIArgsWithPath(preset, ImageGenerateRequest{
+					Model:          preset.ID,
+					Prompt:         tc.prompt,
+					NegativePrompt: tc.negativePrompt,
+					Width:          1024,
+					Height:         1024,
+					Steps:          preset.DefaultSteps,
+				}, "/tmp/out.png", refPath, "", nil)
+
+				wantToken := "--prompt=" + tc.prompt
+				if !slices.Contains(args, wantToken) {
+					t.Fatalf("expected single token %q in args %v", wantToken, args)
+				}
+				if slices.Contains(args, "--prompt") {
+					t.Fatalf("must not emit bare separate --prompt token in args %v", args)
+				}
+				if propMMHasFlag(args, "--negative-prompt") {
+					t.Fatalf("mflux CLI must not emit --negative-prompt in args %v", args)
+				}
+			})
+		}
+	}
+
+	// End-to-end one-shot CLI execution through the argparse-like mock helper.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	probeDir := t.TempDir()
+	argsFile := filepath.Join(probeDir, "mflux_hyphen_args.json")
+	adapter, err := NewMFluxAdapter(MFluxConfig{
+		BinaryPath: exe,
+		Env: []string{
+			"LINGER_TEST_MFLUX_HELPER=1",
+			"LINGER_TEST_ARGS_PROBE_FILE=" + argsFile,
+		},
+		RequestTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter: %v", err)
+	}
+	defer func() { _ = adapter.Close(context.Background()) }()
+
+	for _, modelID := range []string{PresetFlux2Klein4BID, PresetZImageTurboID} {
+		for _, tc := range prompts {
+			t.Run("oneshot/"+modelID+"/"+tc.name, func(t *testing.T) {
+				res, genErr := adapter.Generate(t.Context(), ImageGenerateRequest{
+					Model:          modelID,
+					Prompt:         tc.prompt,
+					NegativePrompt: tc.negativePrompt,
+				})
+				if genErr != nil {
+					t.Fatalf("Generate(%s, prompt=%q) failed: %v", modelID, tc.prompt, genErr)
+				}
+				if res.ContentType != "image/png" || res.SizeBytes != len(tinyPNG) {
+					t.Fatalf("unexpected image result: %+v", res)
+				}
+				rawArgs, readErr := os.ReadFile(argsFile)
+				if readErr != nil {
+					t.Fatalf("read args probe: %v", readErr)
+				}
+				var gotArgs []string
+				if err := json.Unmarshal(rawArgs, &gotArgs); err != nil {
+					t.Fatalf("decode args probe: %v", err)
+				}
+				wantToken := "--prompt=" + tc.prompt
+				if !slices.Contains(gotArgs, wantToken) || slices.Contains(gotArgs, "--prompt") {
+					t.Fatalf("expected exact single token %q without bare --prompt, got %v", wantToken, gotArgs)
+				}
+			})
+		}
+	}
 }

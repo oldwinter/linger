@@ -847,9 +847,11 @@ func (a *WanVideoAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited
 
 // buildWanCLIArgs builds upstream Blaizzy/mlx-video (`mlx_video.wan_2.generate`)
 // CLI arguments verified against mlx_video/models/wan_2/generate.py:
-// `--model-dir`, `--prompt`, optional `--negative-prompt`, `--width`, `--height`,
-// `--num-frames` (4n+1), `--steps`, optional `--guide-scale`, optional `--seed`,
-// `--output-path`, and `--tiling auto`. Upstream does not accept `--fps`.
+// `--model-dir`, `--prompt=<value>`, optional `--negative-prompt=<value>`,
+// `--width`, `--height`, `--num-frames` (4n+1), `--steps`, optional
+// `--guide-scale`, optional `--seed`, `--output-path`, and `--tiling auto`.
+// Upstream does not accept `--fps`. Prompt flags use `=`-joined single tokens
+// so Python argparse never misinterprets leading-hyphen prompts as CLI options.
 func buildWanCLIArgs(
 	preset VideoPreset,
 	req VideoGenerateRequest,
@@ -863,10 +865,10 @@ func buildWanCLIArgs(
 	}
 	args = append(args,
 		"--model-dir", modelDir,
-		"--prompt", req.Prompt,
+		"--prompt="+req.Prompt,
 	)
 	if req.NegativePrompt != "" {
-		args = append(args, "--negative-prompt", req.NegativePrompt)
+		args = append(args, "--negative-prompt="+req.NegativePrompt)
 	}
 	args = append(args,
 		"--width", strconv.Itoa(req.Width),
