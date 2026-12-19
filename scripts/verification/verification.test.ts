@@ -1,5 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
@@ -7,37 +14,13 @@ import { editDecision, inventoryChanges, reviewedPaths } from "./contracts.mjs";
 import { checkE2E, checkPlaywright, checkReport } from "./evidence.mjs";
 import inventory from "./playwright-cases.json";
 import { execute, redact } from "./process.mjs";
-import { plan } from "./plan.mjs";
+import accepted from "./accepted-cases.json";
+import { plan, stages } from "./plan.mjs";
 
 it("rejects partial, skipped and retried reports even on exit zero", () => {
-  const test = {
-    status: "passed",
-    selected: true,
-    titlePath: ["Room"],
-    attempts: [{ cleanup: "complete" }],
-  };
-  const run = {
-    status: "passed",
-    summary: { discovered: 1, selected: 1, executed: 1 },
-    results: [test],
-  };
-  expect(checkE2E(run, 1)).toEqual(["Room"]);
-  expect(() => checkE2E(run, 2)).toThrow();
-  expect(() =>
-    checkE2E({ ...run, summary: { ...run.summary, discovered: 2 } }, 1),
-  ).toThrow();
   expect(() =>
     checkReport({ violation: "ResidentHasAppliedChange" }, "", ["Parse error"]),
   ).toThrow();
-  for (const change of [
-    { status: "skipped" },
-    { attempts: [{}, {}] },
-    { attempts: [{ cleanup: "failed" }] },
-  ]) {
-    expect(() =>
-      checkE2E({ ...run, results: [{ ...test, ...change }] }, 1),
-    ).toThrow();
-  }
   expect(() => checkReport({ go: ["TestOne"] }, "", [])).toThrow();
   expect(() => plan(["layer"])).toThrow();
   expect(() => plan(["quick", "unit"])).toThrow();
@@ -94,6 +77,134 @@ it("requires one successful first attempt for each accepted Playwright identity"
       test.results = statuses.map((status) => ({ status, duration: 1 }));
       expect(() => check(suites)).toThrow();
     }
+  }
+});
+
+it("propagates HTTP stop errors and earlier service failures on SIGTERM", () => {
+  for (const [action, expected] of [
+    ["", 0],
+    ["throw Error('stop failed')", 1],
+    ["process.exitCode=1", 1],
+  ] as const) {
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+      import {startRealtimeE2EHttpHarness} from "./apps/node-services/tests/document/realtime-e2e-http-harness.ts";
+      await startRealtimeE2EHttpHarness({async stop(){process.stdout.write("stopped"); ${action}}},0);
+      process.kill(process.pid,"SIGTERM");
+    `,
+      ],
+      { encoding: "utf8", timeout: 3000 },
+    );
+    expect(result.stdout).toBe("stopped");
+    expect(result.status, result.stderr).toBe(expected);
+  }
+});
+
+it("requires a shutdown acknowledgement and a zero exit from the managed backend", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "linger-manager-"));
+  try {
+    for (const [script, ok] of [
+      ["process.exit(0)", false],
+      [
+        "process.on('message',()=>process.send('stopped',()=>process.exit(7))); process.kill(process.ppid,'SIGTERM')",
+        false,
+      ],
+      ...["throw Error('close failed')", ""].map(
+        (action) =>
+          [
+            `
+        import {startRealtimeE2EHttpHarness} from "./apps/node-services/tests/document/realtime-e2e-http-harness.ts";
+        await startRealtimeE2EHttpHarness({async stop(){${action}}},0);
+        process.kill(process.ppid,'SIGTERM');
+      `,
+            !action,
+          ] as const,
+      ),
+    ] as const) {
+      const result = spawnSync(
+        process.execPath,
+        [
+          "e2e/managed-backend.mjs",
+          process.execPath,
+          "--input-type=module",
+          "-e",
+          script,
+        ],
+        {
+          encoding: "utf8",
+          timeout: 4000,
+          env: { ...process.env, E2E_REAL_CLEANUP_FILE: join(cwd, "receipt") },
+        },
+      );
+      expect(result.status, result.stderr).toBe(ok ? 0 : 1);
+      expect(readdirSync(cwd)).toEqual(ok ? ["receipt"] : []);
+      if (!ok) expect(result.stderr).toContain("Backend shutdown failed");
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("isolates Connector CLI proof inputs and fails a real layer without shutdown evidence", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "linger-real-receipt-"));
+  try {
+    const results = accepted.real.map((id) => {
+      const [targetId, file, kind, ...titlePath] = id.split(" › ");
+      return {
+        targetId,
+        file,
+        kind,
+        titlePath,
+        status: "passed",
+        selected: true,
+        attempts: [{ status: "passed", cleanup: "complete" }],
+      };
+    });
+    const run = {
+      status: "passed",
+      results,
+      summary: {
+        selected: results.length,
+        executed: results.length,
+        discovered: results.length,
+      },
+    };
+    writeFileSync(
+      join(cwd, "pnpm"),
+      `#!/usr/bin/env node
+      const fs=require("node:fs");
+      if(process.env.VERIFY_CONNECTOR_CLI || process.env.CONNECTOR_CLI_PROOF_CONFIG) fs.writeFileSync("unexpected","inherited");
+      const dir=process.argv.at(-1);
+      fs.mkdirSync(dir,{recursive:true});
+      fs.writeFileSync(dir+"/report.json",JSON.stringify(${JSON.stringify({ run })}));
+    `,
+      { mode: 0o755 },
+    );
+    const result = spawnSync(
+      process.execPath,
+      [resolve("scripts/verification/run.mjs"), "layer", "real"],
+      {
+        cwd,
+        encoding: "utf8",
+        timeout: 5000,
+        env: {
+          ...process.env,
+          PATH: cwd + ":" + process.env.PATH,
+          VERIFY_CONNECTOR_CLI: "1",
+          CONNECTOR_CLI_PROOF_CONFIG: join(cwd, "proof.json"),
+        },
+      },
+    );
+    expect.soft(readdirSync(cwd)).not.toContain("unexpected");
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stdout).toContain("missing clean shutdown");
+    expect(readdirSync(cwd).sort()).toEqual(["pnpm", "test-results"]);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
   }
 });
 
@@ -190,6 +301,12 @@ it("reviews both ends of moves, edits, deletions and discovery changes", () => {
     removed: 0,
     added: 0,
   });
+  const replaced = structuredClone(accepted);
+  replaced.unit[0] = replaced.unit[1];
+  expect(inventoryChanges(accepted, replaced)).toEqual({
+    removed: 1,
+    added: 1,
+  });
   const patch = (command: string) =>
     editDecision(
       { tool_name: "apply_patch", tool_input: { command } },
@@ -207,8 +324,7 @@ it("reviews both ends of moves, edits, deletions and discovery changes", () => {
   });
 });
 
-it("drives the configured hooks through stdin, deduplicates checks and invalidates stale results", () => {
-  const cwd = mkdtempSync(join(tmpdir(), "linger-hook-test-"));
+function hookFixture(cwd: string) {
   const script = resolve("scripts/verification/hook.mjs");
   const run = (event: object) => {
     const result = spawnSync(process.execPath, [script], {
@@ -224,9 +340,9 @@ it("drives the configured hooks through stdin, deduplicates checks and invalidat
     expect(result.status, result.stderr).toBe(0);
     return JSON.parse(result.stdout);
   };
-  try {
-    const git = (...args: string[]) => execFileSync("git", args, { cwd });
-    git("init", "-q");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd });
+  git("init", "-q");
+  const commit = () =>
     git(
       "-c",
       "user.name=Fixture",
@@ -241,51 +357,265 @@ it("drives the configured hooks through stdin, deduplicates checks and invalidat
       "baseline",
       "--allow-empty",
     );
-    for (const [file, tools] of [
-      [".codex/hooks.json", ["apply_patch"]],
-      [".claude/settings.json", ["Edit", "Write"]],
-    ] as const) {
-      const { hooks } = JSON.parse(readFileSync(file, "utf8"));
-      for (const tool of tools) {
-        expect(new RegExp(hooks.PreToolUse[0].matcher).test(tool)).toBe(true);
-        const event = { hook_event_name: "PreToolUse", tool_name: tool };
-        const call = (path: string) =>
-          run({
-            ...event,
-            tool_input: {
-              command: "*** Update File: " + path,
-              file_path: join(cwd, path),
-            },
-          });
-        expect(
-          call("tests/web-smoke.e2e.ts").hookSpecificOutput.permissionDecision,
-        ).toBe(tool === "apply_patch" ? "deny" : "ask");
-        expect(call("src/a.ts")).toEqual({});
+  commit();
+
+  return { git, commit, run };
+}
+
+it(
+  "drives the configured hooks through stdin, deduplicates checks and invalidates stale results",
+  { timeout: 15000 },
+  () => {
+    const cwd = mkdtempSync(join(tmpdir(), "linger-hook-test-"));
+    try {
+      const { git, commit, run } = hookFixture(cwd);
+      for (const [file, tools] of [
+        [".codex/hooks.json", ["apply_patch"]],
+        [".claude/settings.json", ["Edit", "Write"]],
+      ] as const) {
+        const { hooks } = JSON.parse(readFileSync(file, "utf8"));
+        for (const tool of tools) {
+          expect(new RegExp(hooks.PreToolUse[0].matcher).test(tool)).toBe(true);
+          const event = { hook_event_name: "PreToolUse", tool_name: tool };
+          const call = (path: string) =>
+            run({
+              ...event,
+              tool_input: {
+                command: "*** Update File: " + path,
+                file_path: join(cwd, path),
+              },
+            });
+          expect(
+            call("tests/web-smoke.e2e.ts").hookSpecificOutput
+              .permissionDecision,
+          ).toBe(tool === "apply_patch" ? "deny" : "ask");
+          expect(call("src/a.ts")).toEqual({});
+        }
       }
+      writeFileSync(join(cwd, ".gitignore"), "pnpm\ncalls\n");
+      writeFileSync(
+        join(cwd, "pnpm"),
+        '#!/bin/sh\necho "$1" >>calls\n[ "$(cat input)" = ok ] || { echo "bad input" >&2; exit 1; }\n',
+        { mode: 0o755 },
+      );
+      git("add", ".gitignore");
+      commit();
+      const stop = { hook_event_name: "Stop" };
+      run({ hook_event_name: "SessionStart" });
+      expect(run(stop)).toEqual({});
+      expect(readdirSync(cwd)).not.toContain("calls");
+      writeFileSync(join(cwd, "input"), "ok");
+      expect(run(stop)).toEqual({});
+      expect(run(stop)).toEqual({});
+      writeFileSync(join(cwd, "input"), "bad");
+      expect(run(stop)).toMatchObject({
+        decision: "block",
+        reason: expect.stringContaining("bad input"),
+      });
+      expect(run({ ...stop, stop_hook_active: true })).toEqual({});
+      writeFileSync(join(cwd, "input"), "ok");
+      expect(run({ ...stop, stop_hook_active: true })).toEqual({});
+      expect(readFileSync(join(cwd, "calls"), "utf8")).toBe(
+        "verify:quick\n".repeat(3),
+      );
+      // An uncommitted correction must never mark the underlying commit green.
+      writeFileSync(join(cwd, "input"), "bad");
+      git("add", "input");
+      commit();
+      writeFileSync(join(cwd, "input"), "ok");
+      expect(run(stop)).toEqual({});
+      git("restore", "input");
+      expect(run(stop)).toMatchObject({ decision: "block" });
+      expect(run({ ...stop, stop_hook_active: true })).toEqual({});
+      expect(readFileSync(join(cwd, "calls"), "utf8")).toBe(
+        "verify:quick\n".repeat(5),
+      );
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
     }
-    writeFileSync(join(cwd, ".gitignore"), "pnpm\ncalls\n");
-    writeFileSync(
-      join(cwd, "pnpm"),
-      '#!/bin/sh\necho "$1" >>calls\n[ "$(cat input)" = ok ] || { echo "bad input" >&2; exit 1; }\n',
-      { mode: 0o755 },
-    );
-    const stop = { hook_event_name: "Stop" };
-    run({ hook_event_name: "SessionStart" });
-    writeFileSync(join(cwd, "input"), "ok");
-    expect(run(stop)).toEqual({});
-    expect(run(stop)).toEqual({});
-    writeFileSync(join(cwd, "input"), "bad");
-    expect(run(stop)).toMatchObject({
-      decision: "block",
-      reason: expect.stringContaining("bad input"),
+  },
+);
+
+it("recovers a dead hook owner without stealing a live lock or blocking recursively", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "linger-hook-lock-"));
+  try {
+    const { run } = hookFixture(cwd);
+    const hook = (event: string, active = false) =>
+      run({ hook_event_name: event, stop_hook_active: active });
+    hook("SessionStart");
+    const state = readdirSync(join(cwd, ".git")).find((file) =>
+      /^linger-verify-[a-f0-9]+$/.test(file),
+    )!;
+    const lock = join(cwd, ".git", state + ".lock");
+    const calls = join(cwd, ".git", "calls");
+    writeFileSync(join(cwd, "pnpm"), "#!/bin/sh\necho ran >>.git/calls\n", {
+      mode: 0o755,
     });
-    expect(run({ ...stop, stop_hook_active: true })).toEqual({});
-    writeFileSync(join(cwd, "input"), "ok");
-    expect(run({ ...stop, stop_hook_active: true })).toEqual({});
-    expect(readFileSync(join(cwd, "calls"), "utf8")).toBe(
-      "verify:quick\n".repeat(3),
-    );
+    const guard = new DatabaseSync(join(cwd, ".git", state + ".guard"));
+    try {
+      guard.exec("BEGIN IMMEDIATE");
+      expect(hook("Stop")).toMatchObject({ decision: "block" });
+      expect(hook("Stop", true)).toEqual({});
+    } finally {
+      guard.close();
+    }
+    writeFileSync(lock, String(process.pid));
+    expect(hook("Stop")).toMatchObject({
+      decision: "block",
+      reason: expect.stringContaining("running"),
+    });
+    expect(hook("Stop", true)).toEqual({});
+    expect(hook("Stop", true)).toEqual({});
+    expect(readFileSync(lock, "utf8")).toBe(String(process.pid));
+    expect(readdirSync(join(cwd, ".git"))).not.toContain("calls");
+    const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid;
+    writeFileSync(lock, String(dead));
+    expect(hook("Stop", true)).toEqual({});
+    expect(hook("Stop")).toEqual({});
+    expect(readFileSync(calls, "utf8")).toBe("ran\n");
   } finally {
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("reviews assertion-only edits to planned tests, discovery and governance on either side of a move", () => {
+  for (const path of [
+    ...new Set(
+      [
+        ...accepted.harness,
+        ...accepted.unit,
+        ...accepted.document,
+        ...accepted.property,
+      ].map((name) => name.split(" › ")[0]),
+    ),
+    "apps/computer/local-daemon/internal/privacy/regression_property_test.go",
+    "apps/computer/local-daemon/internal/daemon/operation_start_accepted_test.go",
+    "apps/teamhub/tests/integration/task_delegation_lifecycle_test.go",
+    "vitest.config.ts",
+    "apps/web/vitest.isolation.ts",
+    "apps/node-services/vitest.config.ts",
+    "scripts/ci/check-changed-files.sh",
+    "evolution/guards/run-tear-suite.mjs",
+    "AGENTS.md",
+    "CLAUDE.md",
+  ]) {
+    expect(
+      reviewedPaths([{ filename: path, status: "modified" }]),
+      path,
+    ).toEqual([path]);
+    expect(
+      reviewedPaths([{ filename: "moved", previous_filename: path }]),
+    ).toEqual([path]);
+    for (const tool of ["Edit", "Write", "apply_patch"]) {
+      const event = {
+        tool_name: tool,
+        tool_input: {
+          file_path: path,
+          command:
+            "*** Update File: " +
+            path +
+            "\n@@\n-expect(writes).toBe(1)\n+expect(true).toBe(true)",
+        },
+      };
+      expect(editDecision(event, process.cwd())).toMatchObject({
+        hookSpecificOutput: {
+          permissionDecision: tool === "apply_patch" ? "deny" : "ask",
+        },
+      });
+    }
+  }
+});
+
+it("rejects removing #1768, replacing, duplicating or skipping a Vitest identity", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "linger-report-"));
+  try {
+    const path = join(tmp, "unit.json");
+    const tests = accepted.unit.map((id) => {
+      const [file, ...titles] = id.split(" › ");
+      const title = titles.pop();
+      return {
+        name: resolve(file),
+        assertionResults: [{ ancestorTitles: titles, title, status: "passed" }],
+      };
+    });
+    const check = (testResults: typeof tests) => {
+      writeFileSync(path, JSON.stringify({ testResults }));
+      return checkReport(stages.unit, path, [], 0, { name: "unit" });
+    };
+    expect(check(tests)).toHaveLength(37);
+    const rest = tests.filter(
+      (t) => !t.assertionResults[0].title?.includes("#1768"),
+    );
+    expect(rest).toHaveLength(36);
+    expect(() => check(rest)).toThrow();
+    expect(() => check([...rest, rest[0]])).toThrow();
+    const changed = structuredClone(tests);
+    changed[0].assertionResults[0].title = "replacement";
+    expect(() => check(changed)).toThrow();
+    tests[0].assertionResults[0].status = "skipped";
+    expect(() => check(tests)).toThrow();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+it("requires every Web, smoke and real identity including the separate login setup", () => {
+  for (const name of ["smoke", "web", "real"] as const) {
+    const cases =
+      name === "smoke"
+        ? accepted.web.filter((test) =>
+            test.includes(" › tests/web-smoke.e2e.ts › "),
+          )
+        : accepted[name];
+    const tests = cases.map((id) => {
+      const [targetId, file, kind, ...titlePath] = id.split(" › ");
+      return {
+        targetId,
+        file,
+        kind,
+        titlePath,
+        status: "passed",
+        selected: true,
+        attempts: [{ status: "passed", cleanup: "complete" }],
+      };
+    });
+    const check = (results: typeof tests, discovered = results.length) =>
+      checkE2E(
+        {
+          status: "passed",
+          results,
+          summary: {
+            selected: results.length,
+            executed: results.length,
+            discovered,
+          },
+        },
+        name,
+      );
+    if (name !== "smoke")
+      expect(() => check(tests, tests.length + 1)).toThrow();
+    for (const attempts of [
+      [],
+      [...tests[0].attempts, ...tests[0].attempts],
+      [{ status: "passed", cleanup: "failed" }],
+      [{ status: "failed", cleanup: "complete" }],
+    ]) {
+      expect(() =>
+        check([{ ...tests[0], attempts }, ...tests.slice(1)]),
+      ).toThrow();
+    }
+    expect(check(tests)).toHaveLength(cases.length);
+    const [first, ...rest] = tests;
+    expect(() => check(rest)).toThrow();
+    expect(() => check([...rest, rest[0]])).toThrow();
+    for (const change of [
+      { targetId: "other" },
+      { file: "other" },
+      { kind: "other" },
+      { titlePath: ["other"] },
+      { status: "skipped" },
+    ]) {
+      expect(() => check([{ ...first, ...change }, ...rest])).toThrow();
+    }
   }
 });

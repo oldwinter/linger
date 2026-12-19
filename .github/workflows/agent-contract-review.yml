@@ -29,12 +29,14 @@ jobs:
           api="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
           gh api --paginate --slurp "$api/files?per_page=100" | jq 'map(.[] | {filename,previous_filename,status})' > "$RUNNER_TEMP/files.json"
           gh api "$api" --jq '{count:.changed_files,head:.head.sha}' > "$RUNNER_TEMP/pr.json"
-          inventory="scripts/verification/playwright-cases.json"
-          if jq -e --arg path "$inventory" 'any(.[]; .filename == $path and .status != "removed")' "$RUNNER_TEMP/files.json" >/dev/null; then
-            gh api "repos/$GITHUB_REPOSITORY/contents/$inventory?ref=$HEAD_SHA" -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/cases.json"
-          elif jq -e --arg path "$inventory" 'any(.[]; .previous_filename == $path or .filename == $path)' "$RUNNER_TEMP/files.json" >/dev/null; then
-            echo '[]' > "$RUNNER_TEMP/cases.json"
-          fi
+          for name in playwright-cases accepted-cases; do
+            inventory="scripts/verification/$name.json"
+            if jq -e --arg path "$inventory" 'any(.[]; .filename == $path and .status != "removed")' "$RUNNER_TEMP/files.json" >/dev/null; then
+              gh api "repos/$GITHUB_REPOSITORY/contents/$inventory?ref=$HEAD_SHA" -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/$name.json"
+            elif jq -e --arg path "$inventory" 'any(.[]; .previous_filename == $path or .filename == $path)' "$RUNNER_TEMP/files.json" >/dev/null; then
+              echo '[]' > "$RUNNER_TEMP/$name.json"
+            fi
+          done
           node --input-type=module <<'JS'
           import { readFileSync, appendFileSync } from "node:fs";
           import { inventoryChanges, reviewedPaths } from "./scripts/verification/contracts.mjs";
@@ -43,10 +45,12 @@ jobs:
           const files = read("files");
           if (head !== process.env.HEAD_SHA || count !== files.length) throw new Error("Stale or incomplete PR file list");
           const paths = reviewedPaths(files);
-          if (paths.includes("scripts/verification/playwright-cases.json")) {
-            const base = JSON.parse(readFileSync("scripts/verification/playwright-cases.json", "utf8"));
-            const {removed, added} = inventoryChanges(base, read("cases"));
-            const delta = "Playwright identities removed: " + removed + ", added: " + added + ". Review every removal, replacement and shard move.";
+          for (const name of ["playwright-cases", "accepted-cases"]) {
+            const inventory = "scripts/verification/" + name + ".json";
+            if (!paths.includes(inventory)) continue;
+            const base = JSON.parse(readFileSync(inventory, "utf8"));
+            const {removed, added} = inventoryChanges(base, read(name));
+            const delta = name + " identities removed: " + removed + ", added: " + added + ". Review every removal, replacement and layer move.";
             console.log("::warning::" + delta);
             appendFileSync(process.env.GITHUB_STEP_SUMMARY, delta + "\n\n");
           }

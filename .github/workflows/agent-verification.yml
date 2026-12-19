@@ -54,6 +54,8 @@ jobs:
           import { strict as assert } from "node:assert";
           const reports = globSync("test-results/verification/run-*/summary.json")
             .map(path => JSON.parse(readFileSync(path, "utf8")));
+          const cases = JSON.parse(readFileSync("scripts/verification/accepted-cases.json", "utf8"));
+          cases.smoke = cases.web.filter(id => id.startsWith("web › tests/web-smoke.e2e.ts › "));
           for (const [mode, required] of Object.entries({
             quick: "static harness unit smoke",
             full: "static harness unit build property document reconnect privacy integration web real playwright-1 playwright-2 playwright-3 counterexample durability lifecycle tear"
@@ -61,6 +63,13 @@ jobs:
             const run = reports.find(report => report.mode === mode);
             assert.equal(run?.status, "passed", mode + " incomplete");
             assert.deepEqual(run.results.filter(r => r.status === "passed").map(r => r.name), required.split(" "));
+            for (const layer of run.results) {
+              if (layer.name === "real" || layer.name.startsWith("playwright-")) assert.equal(layer.shutdown, "complete", layer.name);
+              if (!["harness", "unit", "document", "property", "smoke", "web", "real"].includes(layer.name)) continue;
+              const accepted = cases[layer.name];
+              assert.ok(accepted.length > 0 && new Set(accepted).size === accepted.length);
+              assert.deepEqual(layer.cases.sort(), accepted.sort(), layer.name);
+            }
           }
           const inventory = JSON.parse(readFileSync("scripts/verification/playwright-cases.json", "utf8"));
           assert.deepEqual(inventory.map(shard => shard.length), [20, 12, 17]);

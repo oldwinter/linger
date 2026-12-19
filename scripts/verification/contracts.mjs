@@ -1,6 +1,44 @@
 import { relative, resolve } from "node:path";
 
+import accepted from "./accepted-cases.json" with { type: "json" };
+
+const protectedPaths = new Set([
+  ...[
+    ...accepted.unit,
+    ...accepted.document,
+    ...accepted.harness,
+    ...accepted.property,
+  ].map((id) => id.split(" › ")[0]),
+  "apps/computer/local-daemon/internal/privacy/regression_property_test.go",
+  "apps/computer/local-daemon/internal/daemon/operation_start_accepted_test.go",
+  "apps/computer/local-daemon/internal/daemon/core_regression_property_test.go",
+  "apps/teamhub/tests/integration/automation_codex_audit_fixes_test.go",
+  "apps/teamhub/tests/integration/automation_event_listener_audit_test.go",
+  "apps/teamhub/tests/integration/unified_document_semantic_mutation_service_test.go",
+  "apps/teamhub/tests/integration/task_delegation_lifecycle_test.go",
+  "apps/teamhub/tests/integration/room_document_append_storage_test.go",
+  "apps/teamhub/tests/integration/offline_replay_test.go",
+  "apps/teamhub/tests/integration/testdata/agent_skill_directory.sql",
+  "apps/web/src/test/setup.ts",
+  "apps/web/static-host.mjs",
+  "apps/web/build-assets.mjs",
+  "apps/node-services/tests/wait-for-interval.ts",
+  "scripts/ci/check-changed-files.sh",
+  "evolution/guards/run-tear-suite.mjs",
+  "evolution/evaluator-guard.mjs",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "docs/agent-verification.md",
+]);
+
 export function protectedFile(path) {
+  if (protectedPaths.has(path)) return true;
+  if (
+    /^(?:apps\/(?:web|node-services)\/)?(?:vite(?:st)?\..*\.ts|package\.json)$/.test(
+      path,
+    )
+  )
+    return true;
   return /^(?:tests\/|apps\/web\/e2e\/|apps\/node-services\/tests\/document\/realtime-e2e-|apps\/teamhub\/scripts\/with-test-database\.sh$|e2e\/|e2e(?:\.real)?\.config\.ts$|scripts\/verification\/|\.agents\/skills\/(?:document-durability|runner-operation-lifecycle)\/|\.github\/(?:workflows\/|actions\/setup\/|CODEOWNERS$)|\.codex\/hooks\.json$|\.claude\/settings\.json$|package\.json$|pnpm-lock\.yaml$|Makefile$)/i.test(
     path,
   );
@@ -48,13 +86,17 @@ export function reviewedPaths(files) {
 // privileged context or interpolate titles into a workflow command.
 export function inventoryChanges(base, head) {
   const names = (shards) =>
-    shards.flatMap((cases, index) =>
+    Object.entries(shards).flatMap(([index, cases]) =>
       cases.map((name) => JSON.stringify([index, name])),
     );
-  const before = new Set(names(base));
-  const after = new Set(names(head));
-  return {
-    removed: [...before].filter((name) => !after.has(name)).length,
-    added: [...after].filter((name) => !before.has(name)).length,
-  };
+  const counts = new Map();
+  for (const name of names(base)) counts.set(name, (counts.get(name) ?? 0) + 1);
+  for (const name of names(head)) counts.set(name, (counts.get(name) ?? 0) - 1);
+  let removed = 0;
+  let added = 0;
+  for (const count of counts.values()) {
+    if (count > 0) removed += count;
+    else added -= count;
+  }
+  return { removed, added };
 }

@@ -66,10 +66,9 @@ function go(dir, pkg, names, rapid = false) {
   };
 }
 
-function browser(name, minimum) {
+function browser(name) {
   return {
-    e2e: minimum,
-    filtered: name === "smoke",
+    e2e: name,
     command: (report) => [
       "pnpm",
       "test:e2e:" + name,
@@ -125,7 +124,7 @@ export const stages = {
     "src/features/library/use-library-bulk-actions.test.tsx",
     "src/app/route-error-surfaces.test.tsx",
   ),
-  smoke: browser("smoke", 7),
+  smoke: browser("smoke"),
   build: {
     asset: "apps/web/dist/index.html",
     command: () => ["pnpm", "--filter", "@linger/web", "run", "build:assets"],
@@ -160,8 +159,8 @@ export const stages = {
     "TestEventListenerP1QuietWakeBudgetIdempotentRetryAndDeleteCancelsWake",
     "TestCancelRunAuthOrderArchiveIdempotencyAndTenantIDReplay",
   ]),
-  web: browser("web", 31),
-  real: browser("real", 5),
+  web: browser("web"),
+  real: browser("real"),
   "playwright-1": playwright(1),
   "playwright-2": playwright(2),
   "playwright-3": playwright(3),

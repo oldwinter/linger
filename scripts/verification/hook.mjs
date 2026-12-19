@@ -5,10 +5,12 @@ import {
   lstatSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   writeFileSync,
   unlinkSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { editDecision } from "./contracts.mjs";
 
 const git = (...args) =>
@@ -50,64 +52,101 @@ function stop(event) {
     resolve(git("rev-parse", "--absolute-git-dir").trim()),
     "linger-verify-" + key,
   );
-  const before = snapshot();
-  const previous = existsSync(path)
-    ? JSON.parse(readFileSync(path, "utf8"))
-    : {};
-  if (event.hook_event_name === "SessionStart") {
-    if (!previous.head)
-      writeFileSync(path, JSON.stringify({ head: before.head }));
-    return {};
-  }
-  if (!before.dirty && (!previous.head || previous.head === before.head))
-    return {};
-  if (
-    previous.digest === before.digest &&
-    (previous.passed || event.stop_hook_active)
-  )
-    return {};
+  const busy = () =>
+    event.stop_hook_active
+      ? {}
+      : {
+          decision: "block",
+          reason:
+            "Verification is already running. Wait for it to finish and run pnpm verify:quick if interrupted.",
+        };
+  // A kernel-backed SQLite writer lock serializes stale PID recovery and state
+  // updates. Even SIGKILL releases it without a timeout or a stale-lock race.
+  const guard = new DatabaseSync(path + ".guard");
   const lock = path + ".lock";
-  writeFileSync(lock, String(process.pid), { flag: "wx" });
   try {
-    writeFileSync(
-      path,
-      JSON.stringify({
-        head: previous.head,
-        digest: before.digest,
-        passed: false,
-      }),
-    );
-    const result = spawnSync("pnpm", ["verify:quick"], {
-      cwd: root,
-      encoding: "utf8",
-      timeout: 540_000,
-      maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, LINGER_VERIFY_ACTIVE: "1" },
-    });
-    const current = snapshot();
-    if (result.status === 0 && before.digest === current.digest) {
-      writeFileSync(path, JSON.stringify({ ...current, passed: true }));
+    try {
+      guard.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+      if (error.errcode === 5) return busy();
+      throw error;
+    }
+    if (existsSync(lock)) {
+      const pid = Number(readFileSync(lock, "utf8"));
+      if (!Number.isSafeInteger(pid) || pid < 1)
+        throw new Error("Invalid hook owner in " + lock);
+      try {
+        process.kill(pid, 0);
+        return busy();
+      } catch (error) {
+        if (error.code !== "ESRCH") throw error;
+        unlinkSync(lock);
+      }
+    }
+    const before = snapshot();
+    const previous = existsSync(path)
+      ? JSON.parse(readFileSync(path, "utf8"))
+      : {};
+    const save = (state) => {
+      writeFileSync(path + ".tmp", JSON.stringify(state));
+      renameSync(path + ".tmp", path);
+    };
+    if (event.hook_event_name === "SessionStart") {
+      if (!existsSync(path)) save({ initial: before });
       return {};
     }
-    return {
-      decision: "block",
-      reason:
-        "Fix and rerun pnpm verify:quick. " +
-        (before.digest !== current.digest
-          ? "Files changed while checking. "
-          : "") +
-        [result.error?.message, result.signal, result.stdout, result.stderr]
-          .filter(Boolean)
-          .join("\n")
-          .slice(-3000),
-    };
+    if (
+      !before.dirty &&
+      !previous.attempt &&
+      previous.initial?.digest === before.digest
+    )
+      return {};
+    if (
+      previous.passed === before.digest ||
+      (event.stop_hook_active && previous.failed === before.digest)
+    )
+      return {};
+    const state = { initial: previous.initial, attempt: before.digest };
+    save(state);
+    writeFileSync(lock + ".tmp", String(process.pid));
+    renameSync(lock + ".tmp", lock);
+    try {
+      const result = spawnSync("pnpm", ["verify:quick"], {
+        cwd: root,
+        encoding: "utf8",
+        timeout: 540_000,
+        maxBuffer: 16 * 1024 * 1024,
+        env: { ...process.env, LINGER_VERIFY_ACTIVE: "1" },
+      });
+      const current = snapshot();
+      if (result.status === 0 && before.digest === current.digest) {
+        save({ ...state, passed: current.digest });
+        return {};
+      }
+      save({ ...state, failed: before.digest });
+      return {
+        decision: "block",
+        reason:
+          "Fix and rerun pnpm verify:quick. " +
+          (before.digest !== current.digest
+            ? "Files changed while checking. "
+            : "") +
+          [result.error?.message, result.signal, result.stdout, result.stderr]
+            .filter(Boolean)
+            .join("\n")
+            .slice(-3000),
+      };
+    } finally {
+      unlinkSync(lock);
+    }
   } finally {
-    unlinkSync(lock);
+    guard.close();
   }
 }
 
+let event;
 try {
-  const event = JSON.parse(readFileSync(0, "utf8"));
+  event = JSON.parse(readFileSync(0, "utf8"));
   const output =
     event.hook_event_name === "PreToolUse"
       ? editDecision(event, root)
@@ -117,5 +156,6 @@ try {
   process.stderr.write(
     "Verification hook failed. Run pnpm verify:quick. " + error.message + "\n",
   );
-  process.exitCode = 2;
+  if (event?.stop_hook_active) process.stdout.write("{}");
+  else process.exitCode = 2;
 }

@@ -1,26 +1,51 @@
 import { readFileSync, statSync } from "node:fs";
+import { relative } from "node:path";
 import { strict as assert } from "node:assert";
 
 function json(file) {
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
-export function checkE2E(run, expected, filtered = false) {
+const accepted = json(new URL("./accepted-cases.json", import.meta.url));
+accepted.smoke = accepted.web.filter((id) =>
+  id.startsWith("web › tests/web-smoke.e2e.ts › "),
+);
+
+function checkIdentities(name, actual) {
+  const expected = accepted[name];
+  assert.ok(expected?.length, "unknown or empty contract " + name);
+  assert.equal(
+    new Set(expected).size,
+    expected.length,
+    "duplicate accepted identity in " + name,
+  );
+  assert.deepEqual(
+    [...actual].sort(),
+    [...expected].sort(),
+    name + " case identities changed",
+  );
+  return actual;
+}
+
+export function checkE2E(run, name) {
   assert.equal(run.status, "passed");
   const executed = run.results.filter((test) => test.selected);
   assert.equal(executed.length, run.summary.selected);
   assert.equal(run.summary.executed, run.summary.selected);
-  if (!filtered) assert.equal(run.summary.discovered, run.summary.selected);
-  assert.ok(
-    executed.length >= expected,
-    `expected at least ${expected} cases, got ${executed.length}`,
-  );
+  if (name !== "smoke")
+    assert.equal(run.summary.discovered, run.summary.selected);
   for (const test of executed) {
     assert.equal(test.status, "passed", test.titlePath.join(" / "));
     assert.equal(test.attempts.length, 1, "retry detected");
+    assert.equal(test.attempts[0].status, "passed");
     assert.equal(test.attempts[0].cleanup, "complete");
   }
-  return executed.map((test) => test.titlePath.join(" / "));
+  return checkIdentities(
+    name,
+    executed.map((test) =>
+      [test.targetId, test.file, test.kind, ...test.titlePath].join(" › "),
+    ),
+  );
 }
 
 // Keep the accepted identities separate from discovery. Playwright's list
@@ -106,12 +131,7 @@ export function checkReport(stage, report, lines, startedAt, result) {
       return model.id;
     });
   }
-  if (stage.e2e)
-    return checkE2E(
-      json(report + "/report.json").run,
-      stage.e2e,
-      stage.filtered,
-    );
+  if (stage.e2e) return checkE2E(json(report + "/report.json").run, stage.e2e);
   if (stage.vitest) {
     const data = json(report);
     const results = data.testResults;
@@ -123,11 +143,18 @@ export function checkReport(stage, report, lines, startedAt, result) {
         "missing tests in " + file,
       );
     }
-    return results.flatMap((r) =>
-      r.assertionResults.map((test) => {
-        assert.equal(test.status, "passed", test.fullName);
-        return test.fullName;
-      }),
+    return checkIdentities(
+      result.name,
+      results.flatMap((r) =>
+        r.assertionResults.map((test) => {
+          assert.equal(test.status, "passed", test.fullName);
+          return [
+            relative(process.cwd(), r.name).replaceAll("\\", "/"),
+            ...test.ancestorTitles,
+            test.title,
+          ].join(" › ");
+        }),
+      ),
     );
   }
   if (stage.go) {
