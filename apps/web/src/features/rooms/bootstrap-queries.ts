@@ -238,37 +238,44 @@ export function roomQueryOptions(
   });
 }
 
+export async function loadRoomMembers(
+  client: TeamHubClient,
+  tenantId: string,
+  roomId: string,
+  request?: Pick<RequestInit, "cache" | "signal">,
+) {
+  let snapshotRoomSeq: number | undefined;
+  let firstPage = true;
+  const result = await collectTeamHubCursorPages(async (page) => {
+    const current = requireMemberPageScope(
+      await teamHubData(
+        client.api.GET("/v0/rooms/{roomId}/members", {
+          ...request,
+          params: { path: { roomId }, query: page },
+        }),
+      ),
+      tenantId,
+      roomId,
+    );
+    // A later page cannot move the watermark past changes to earlier pages.
+    snapshotRoomSeq = firstPage
+      ? current.snapshot_room_seq
+      : snapshotRoomSeq !== undefined && current.snapshot_room_seq !== undefined
+        ? Math.min(snapshotRoomSeq, current.snapshot_room_seq)
+        : undefined;
+    firstPage = false;
+    return current;
+  });
+  return { ...result, snapshot_room_seq: snapshotRoomSeq };
+}
+
 export function roomMembersQueryOptions(
   client: TeamHubClient,
   tenantId: string,
   roomId: string,
 ) {
   return queryOptions({
-    queryFn: async () => {
-      let snapshotRoomSeq: number | undefined;
-      let firstPage = true;
-      const result = await collectTeamHubCursorPages(async (page) => {
-        const current = requireMemberPageScope(
-          await teamHubData(
-            client.api.GET("/v0/rooms/{roomId}/members", {
-              params: { path: { roomId }, query: page },
-            }),
-          ),
-          tenantId,
-          roomId,
-        );
-        // A later page cannot move the watermark past changes to earlier pages.
-        snapshotRoomSeq = firstPage
-          ? current.snapshot_room_seq
-          : snapshotRoomSeq !== undefined &&
-              current.snapshot_room_seq !== undefined
-            ? Math.min(snapshotRoomSeq, current.snapshot_room_seq)
-            : undefined;
-        firstPage = false;
-        return current;
-      });
-      return { ...result, snapshot_room_seq: snapshotRoomSeq };
-    },
+    queryFn: () => loadRoomMembers(client, tenantId, roomId),
     queryKey: roomMembersQueryKey(tenantId, roomId),
     staleTime: 10_000,
   });
