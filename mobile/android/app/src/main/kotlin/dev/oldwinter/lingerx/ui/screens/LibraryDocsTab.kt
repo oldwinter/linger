@@ -1,5 +1,9 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import dev.oldwinter.lingerx.ui.components.ActivityHeading
+import androidx.compose.foundation.layout.width
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -346,6 +350,29 @@ fun LibraryDocsTab(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(vertical = 4.dp),
                     ) {
+                        val recent = ui.recentlyOpened.mapNotNull { id -> listing.documents.find { it.id == id } }
+                        if (recent.isNotEmpty()) {
+                            item(key = "recent_documents") {
+                                ActivityHeading(stringResource(R.string.graphite_recent))
+                                LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    items(recent, key = { it.id }) { doc ->
+                                        Column(
+                                            Modifier.width(158.dp).heightIn(min = 100.dp).clip(TownTheme.shapes.card)
+                                                .background(colors.attentionSurface)
+                                                .clickable(role = Role.Button) { onOpenDocument(doc.id, doc.title) }
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            TownIcon(R.drawable.ic_town_library, null, 22.dp, colors.inkSecondary)
+                                            Text(doc.title, style = TownTheme.typography.rowTitle, color = colors.ink,
+                                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
+                                ActivityHeading(stringResource(R.string.library_tab_docs))
+                            }
+                        }
                         itemsIndexed(
                             items = listing.folders,
                             key = { _, f -> "folder:${f.id}" },

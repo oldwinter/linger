@@ -1,5 +1,9 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.ui.components.ActivityHeading
+import dev.oldwinter.lingerx.core.LiveScopeDto
+import dev.oldwinter.lingerx.core.RunStatus
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -460,5 +464,81 @@ private fun SnoozedRow(
             )
         }
         LiveTextAction(label = stringResource(R.string.runwatch_unsnooze), onClick = onUnsnooze)
+    }
+}
+
+@Composable
+internal fun LiveOverview(
+    scope: LiveScopeDto,
+    names: Map<String, String>,
+    onReview: (PendingDecisionDto) -> Unit,
+    onInbox: () -> Unit,
+    onOpenRoom: (String) -> Unit,
+    onWatchRun: (String, String) -> Unit,
+    onStopRun: (RoomRunStatusDto) -> Unit,
+    onStopTask: (TenantRunningTaskDto) -> Unit,
+) {
+    val colors = TownTheme.colors
+    val pending = scope.pendingDecisions.filter { it.card.isPending && !it.snoozed }
+        .distinctBy { it.roomId to it.card.decisionId }
+    val runs = scope.activeRuns.distinctBy { it.roomId to it.runId }
+    val tasks = scope.runningTasks.distinctBy { it.originRoomId to it.taskId }
+    val waiting = tasks.filter { it.isWaitingForApproval }
+    val terminals = scope.blockedTerminals.filterNot { it.snoozed }
+    val needs = pending.size + terminals.size + waiting.size
+    val active = runs.filter { it.isActive }
+    val completed = runs.filter { it.status == RunStatus.COMPLETED }
+    val others = runs.filter { !it.isActive && it.status != RunStatus.COMPLETED }
+    val working = tasks.filterNot { it.isWaitingForApproval }
+    fun LazyListScope.runsSection(rows: List<RoomRunStatusDto>) {
+        items(rows, key = { "run:${it.roomId}:${it.runId}" }) { run ->
+            LiveRunRow(run, names[run.roomId].orEmpty(), scope.actorAvatars[run.agent.id],
+                { onWatchRun(run.roomId, run.runId) }, { onStopRun(run) })
+            TownHairline(startInset = 62.dp)
+        }
+    }
+    fun LazyListScope.tasksSection(rows: List<TenantRunningTaskDto>) {
+        items(rows, key = { "task:${it.originRoomId}:${it.taskId}" }) { task ->
+            val room = task.originRoomId.ifBlank { task.assigneeRoomId }
+            LiveTaskRow(task, names[room].orEmpty(), scope.actorAvatars[task.assigneeAgentId],
+                room.takeIf { it.isNotBlank() }?.let { { onOpenRoom(room) } },
+                if (task.originRoomId.isBlank() || task.taskId.isBlank()) null else { { onStopTask(task) } })
+            TownHairline(startInset = 62.dp)
+        }
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 18.dp)) {
+        if (needs > 0) {
+            item { ActivityHeading(stringResource(R.string.graphite_needs), needs, colors.warn) }
+            items(pending, key = { "card:${it.roomId}:${it.card.decisionId}" }) { pending ->
+                PendingRequestRow(pending, scope.actorAvatars, { onReview(pending) })
+            }
+            tasksSection(waiting)
+            items(terminals) { term ->
+                TownSheetActionRow(R.drawable.ic_town_terminal,
+                    term.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.ops_live_section_blocked_terminals),
+                    onInbox, subtitle = term.computerName)
+            }
+        }
+        if (active.isNotEmpty() || working.isNotEmpty()) {
+            item { ActivityHeading(stringResource(R.string.runwatch_status_active), active.size + working.size, colors.successDot) }
+            runsSection(active)
+            tasksSection(working)
+        }
+        if (completed.isNotEmpty()) {
+            item { ActivityHeading(stringResource(R.string.runwatch_status_completed), completed.size, colors.inkMuted) }
+            runsSection(completed)
+        }
+        if (others.isNotEmpty()) {
+            item { ActivityHeading(stringResource(R.string.graphite_other), others.size, colors.dangerDot) }
+            runsSection(others)
+        }
+        if (needs == 0 && runs.isEmpty() && tasks.isEmpty()) {
+            item {
+                Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
+                    TownEmptyState(R.drawable.ic_town_check, stringResource(R.string.live_empty_title),
+                        subtitle = stringResource(R.string.live_empty_body))
+                }
+            }
+        }
     }
 }

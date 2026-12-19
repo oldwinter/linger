@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.ui.components.WorkspaceHeader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -128,6 +129,7 @@ internal fun resolveApprovalHeaderLabels(
 @Composable
 fun LiveApprovalsScreen(
     scope: LiveScopeDto,
+    onHost: () -> Unit,
     isRefreshing: Boolean,
     onOpenRoom: (String) -> Unit,
     onDecideCard: (roomId: String, decisionId: String, decision: String, expectedVersion: Long) -> Unit,
@@ -149,9 +151,9 @@ fun LiveApprovalsScreen(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    var activeFilter by rememberSaveable { mutableStateOf("needs_you") }
+    var activeFilter by rememberSaveable { mutableStateOf("overview") }
     val resolvedFilter = when (activeFilter) {
-        "runs", "agents", "compute" -> activeFilter
+        "overview", "runs", "agents", "compute" -> activeFilter
         else -> "needs_you"
     }
     val coroutineScope = rememberCoroutineScope()
@@ -221,7 +223,7 @@ fun LiveApprovalsScreen(
     val sentTerminalToast = stringResource(R.string.live_terminal_sent_toast)
 
     val hostError = errorMessage?.takeIf { it.isNotBlank() }
-    val inboxUnavailable = resolvedFilter == "needs_you" &&
+    val inboxUnavailable = resolvedFilter in setOf("overview", "needs_you") &&
         nativeCoreActive && !scope.needsYouAvailable && !isRefreshing
     val liveStatusBannerMessage = when {
         hostError != null -> hostError
@@ -246,6 +248,7 @@ fun LiveApprovalsScreen(
 
     val runningCount = LiveRunsOrdering.runningCount(scope)
     val tabs = listOf(
+        TownTabItem("overview", stringResource(R.string.graphite_overview)),
         TownTabItem(
             key = "needs_you",
             label = stringResource(R.string.ops_live_tab_needs_you),
@@ -277,25 +280,7 @@ fun LiveApprovalsScreen(
             .statusBarsPadding()
             .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.live_title),
-                style = TownTheme.typography.rootHeader,
-                color = colors.ink,
-            )
-            if (totalPending > 0) {
-                TownBadge(
-                    label = totalPending.toString(),
-                    dotColor = colors.warn,
-                )
-            }
-            Spacer(Modifier.weight(1f))
+        WorkspaceHeader(stringResource(R.string.live_title), onHost, actions = {
             Box(contentAlignment = Alignment.Center) {
                 TownCompactIconButton(
                     iconRes = R.drawable.ic_town_terminal,
@@ -327,7 +312,7 @@ fun LiveApprovalsScreen(
                     triggerRefresh()
                 },
             )
-        }
+        })
 
         TownUnderlineTabs(
             tabs = tabs,
@@ -384,7 +369,14 @@ fun LiveApprovalsScreen(
                 maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
                 modifier = Modifier.fillMaxSize(),
             ) {
-            if (resolvedFilter == "runs") {
+            if (resolvedFilter == "overview" && !(isEmpty && scope.activeRuns.isEmpty() &&
+                    scope.runningTasks.isEmpty() && liveStatusBannerMessage != null)) {
+                LiveOverview(
+                    scope, roomNames, onReview = { onOpenRoom(it.roomId) },
+                    onInbox = { activeFilter = "needs_you" }, onOpenRoom = onOpenRoom,
+                    onWatchRun = onWatchRun, onStopRun = { stopRunTarget = it }, onStopTask = { stopTaskTarget = it },
+                )
+            } else if (resolvedFilter == "runs") {
                 LiveRunsList(
                     runs = LiveRunsOrdering.sorted(scope.activeRuns),
                     tasks = scope.runningTasks,

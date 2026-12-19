@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.components
 
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -198,7 +199,7 @@ fun ContextRingComposerPill(
 
     Box(
         modifier = modifier
-            .heightIn(min = TownTheme.spacing.touchTarget)
+            .defaultMinSize(minWidth = 48.dp, minHeight = TownTheme.spacing.touchTarget)
             .clip(TownTheme.shapes.pill)
             .clickable(role = Role.Button) {
                 haptics?.tick()

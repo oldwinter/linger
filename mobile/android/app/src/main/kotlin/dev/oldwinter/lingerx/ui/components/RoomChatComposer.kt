@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.components
 
+import androidx.compose.foundation.layout.heightIn
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -155,31 +156,28 @@ fun DesktopMinimalComposer(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    val shape = TownTheme.shapes.composer
-    val shadow = if (colors.isDark) colors.scrim else colors.ink.copy(alpha = 0.08f)
-
-    Column(
-        modifier = modifier
-            .shadow(
-                elevation = if (colors.isDark) 6.dp else 3.dp,
-                shape = shape,
-                ambientColor = shadow,
-                spotColor = shadow,
-            )
-            .clip(shape)
-            .background(colors.surfaceElevated)
-            .border(1.dp, colors.borderHairline, shape)
-            .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
+    Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        ComposerCircleButton(
+            iconRes = R.drawable.ic_town_plus,
+            contentDescription = stringResource(R.string.chat_attach_a11y),
+            containerColor = colors.muted,
+            tint = colors.ink,
+            onClick = onOpenAttach,
+        )
         Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(end = 8.dp),
+            modifier = Modifier.weight(1f)
+                .heightIn(min = TownTheme.spacing.touchTarget)
+                .clip(TownTheme.shapes.composer)
+                .background(colors.muted)
+                .border(0.5.dp, colors.borderHairline, TownTheme.shapes.composer)
+                .padding(horizontal = 13.dp),
+            contentAlignment = Alignment.CenterStart,
         ) {
             if (draft.isEmpty()) {
                 Text(
                     text = stringResource(R.string.chat_composer_placeholder),
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     style = TownTheme.typography.body,
                     color = colors.inkSubtle,
                 )
@@ -205,66 +203,51 @@ fun DesktopMinimalComposer(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(vertical = 10.dp)
                     .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
             )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ComposerCircleButton(
-                iconRes = R.drawable.ic_town_plus,
-                contentDescription = stringResource(R.string.chat_attach_a11y),
-                containerColor = colors.muted,
-                tint = colors.ink,
-                onClick = onOpenAttach,
+        if (contextGauge != null && onOpenContextSheet != null) {
+            ContextRingComposerPill(
+                presentation = contextGauge,
+                onClick = onOpenContextSheet,
             )
+        }
 
-            Spacer(Modifier.weight(1f))
-
-            if (contextGauge != null && onOpenContextSheet != null) {
-                ContextRingComposerPill(
-                    presentation = contextGauge,
-                    onClick = onOpenContextSheet,
-                )
-            }
-
-            // Reserve the accent for a sendable draft.
+        Box(
+            modifier = Modifier
+                .size(TownTheme.spacing.touchTarget)
+                .clip(CircleShape)
+                .clickable(role = Role.Button) {
+                    haptics?.tick()
+                    if (canSend) onSend() else onStartVoice()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
             Box(
                 modifier = Modifier
-                    .size(TownTheme.spacing.touchTarget)
+                    .size(40.dp)
                     .clip(CircleShape)
-                    .clickable(role = Role.Button) {
-                        haptics?.tick()
-                        if (canSend) onSend() else onStartVoice()
-                    },
+                    .background(if (canSend) colors.ink else colors.voiceAction),
                 contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(if (canSend) colors.focus else colors.ink),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    AnimatedContent(
-                        targetState = canSend,
-                        transitionSpec = {
-                            (fadeIn(tween(130)) + scaleIn(initialScale = 0.82f, animationSpec = tween(130)))
-                                .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.82f, animationSpec = tween(100)))
-                        },
-                        label = "composer_primary_action",
-                    ) { sending ->
-                        TownIcon(
-                            resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_waveform,
-                            contentDescription = stringResource(
-                                if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
-                            ),
-                            size = 17.dp,
-                            tint = colors.onPrimary,
-                        )
-                    }
+                AnimatedContent(
+                    targetState = canSend,
+                    transitionSpec = {
+                        (fadeIn(tween(130)) + scaleIn(initialScale = 0.82f, animationSpec = tween(130)))
+                            .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.82f, animationSpec = tween(100)))
+                    },
+                    label = "composer_primary_action",
+                ) { sending ->
+                    TownIcon(
+                        resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_waveform,
+                        contentDescription = stringResource(
+                            if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
+                        ),
+                        size = 17.dp,
+                        tint = if (sending) colors.onPrimary else Color(0xFF221513),
+                    )
                 }
             }
         }
@@ -292,7 +275,7 @@ private fun ComposerCircleButton(
     ) {
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(40.dp)
                 .clip(CircleShape)
                 .background(containerColor),
             contentAlignment = Alignment.Center,

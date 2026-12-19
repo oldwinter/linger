@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="graphite_options">Conversation options</string>
+    <string name="graphite_settings">Settings</string>
+    <string name="graphite_find_settings">Search settings</string>
+    <string name="graphite_recent">Recently opened</string>
+    <string name="graphite_recent_chats">Recent conversations</string>
+    <string name="graphite_overview">Overview</string>
+    <string name="graphite_review">Review request</string>
+    <string name="graphite_needs">Needs attention</string>
+    <string name="graphite_other">Other activity</string>
+    <string name="graphite_no_settings">No matching settings</string>
+    <string name="graphite_all_pending">All pending items · %1$d</string>
+</resources>

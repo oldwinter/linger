@@ -1,5 +1,12 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.activity.compose.BackHandler
+import dev.oldwinter.lingerx.ui.components.WorkspaceHeader
+import dev.oldwinter.lingerx.ui.components.ActivityHeading
+import androidx.compose.ui.graphics.Color
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -112,13 +119,6 @@ private enum class RoomsFilter(@param:StringRes val labelRes: Int) {
     ARCHIVED(R.string.room_admin_filter_archived),
 }
 
-/**
- * Locked Hybrid v2 Rooms screen (Arm A + Arm B):
- * Full-bleed warm-paper LazyColumn with PullToRefreshBox, 0.5dp text-edge inset hairlines,
- * tappable host status chip, auto-focused expandable search, TownUnderlineTabs, quiet catch-up
- * row with undoable Mark All Read, real .webp animal avatars, haptic SwipeToDismissBox pin/unread
- * actions with undo toast, TownModalSheet room creation, and a floating ambient pending-approval bar.
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RoomsScreen(
@@ -157,10 +157,10 @@ fun RoomsScreen(
     val focusManager = LocalFocusManager.current
     val modes = LocalModes.current
     val simple = modes?.session?.simple == true
-    var selectedFilter by remember { mutableStateOf(RoomsFilter.ALL) }
+    var selectedFilter by rememberSaveable { mutableStateOf(RoomsFilter.ALL) }
     val filter = if (simple) RoomsFilter.ALL else selectedFilter
-    var searchOpen by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var showCreateSheet by remember { mutableStateOf(false) }
     var actionsTarget by remember { mutableStateOf<Pair<RoomListItemDto, RoomSectionUi?>?>(null) }
     var leaveTarget by remember { mutableStateOf<RoomListItemDto?>(null) }
@@ -169,7 +169,7 @@ fun RoomsScreen(
     var sectionActionsTarget by remember { mutableStateOf<RoomCustomSectionDto?>(null) }
     var deleteSectionTarget by remember { mutableStateOf<RoomCustomSectionDto?>(null) }
     var sectionEditorState by remember { mutableStateOf<Triple<Boolean, String, String>?>(null) } // (isRename, sectionIdOrInitialRoomId, initialName)
-    var archivedExpanded by remember { mutableStateOf(false) }
+    var archivedExpanded by rememberSaveable { mutableStateOf(false) }
 
     val pendingRoomIds = remember(scope.pendingDecisions) {
         scope.pendingDecisions.map { it.roomId }.toSet()
@@ -248,18 +248,13 @@ fun RoomsScreen(
     }
     val totalVisibleActive = remember(visibleSections) { visibleSections.sumOf { it.rooms.size } }
 
-    val topPending = scope.pendingDecisions.firstOrNull()
-    val hostChipLabel = if (isDemo) {
-        stringResource(R.string.rooms_host_demo)
-    } else {
-        hostName.ifBlank { stringResource(R.string.status_offline) }
-    }
-    val hostDotColor = when {
-        isDemo -> colors.inkSubtle
-        !online -> colors.dangerDot
-        connectionPhase == "connected" -> colors.successDot
-        connectionPhase == "connecting" || connectionPhase == "reconnecting" -> colors.warn
-        else -> colors.dangerDot
+    val topPending = scope.pendingDecisions.firstOrNull { it.card.isPending && !it.snoozed }
+        ?.takeIf { !searchOpen && filter == RoomsFilter.ALL }
+    var optionsOpen by remember { mutableStateOf(false) }
+    BackHandler(enabled = searchOpen) {
+        searchOpen = false
+        searchQuery = ""
+        focusManager.clearFocus()
     }
 
     val justNowLabel = stringResource(R.string.common_just_now)
@@ -327,129 +322,79 @@ fun RoomsScreen(
                 .fillMaxSize()
                 .statusBarsPadding(),
         ) {
-            // Airy root header: title + clearly tappable host status chip + search & compose actions
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(
-                        start = if (adaptive.isNarrowCover) 12.dp else 16.dp,
-                        end = if (adaptive.isNarrowCover) 2.dp else 6.dp,
-                        top = 6.dp,
-                        bottom = 2.dp,
-                    ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (adaptive.isNarrowCover) 6.dp else 10.dp),
-                ) {
-                    Text(
-                        text = stringResource(if (simple) R.string.mode_chats else R.string.rooms_title),
-                        style = TownTheme.typography.rootHeader.copy(
-                            fontSize = if (adaptive.isNarrowCover) 21.sp else TownTheme.typography.rootHeader.fontSize,
+            WorkspaceHeader(
+                title = stringResource(if (simple) R.string.mode_chats else R.string.rooms_title),
+                onHost = onOpenHostConnect,
+                actions = {
+                    TownCompactIconButton(
+                        iconRes = if (searchOpen) R.drawable.ic_town_close else R.drawable.ic_town_search,
+                        contentDescription = stringResource(
+                            when {
+                                searchOpen -> R.string.mode_close_search
+                                simple -> R.string.rooms_search_a11y
+                                else -> R.string.mode_search_filter
+                            },
                         ),
-                        color = colors.ink,
-                        maxLines = 1,
+                        onClick = {
+                            haptics?.tick()
+                            searchOpen = !searchOpen
+                            if (!searchOpen) {
+                                searchQuery = ""
+                                focusManager.clearFocus()
+                            }
+                        },
                     )
-
-                    // Quiet tappable host status chip inside a 44dp touch box
-                    // (hidden when TownNavigationRail already displays the brand tile + host status dot)
-                    if (!adaptive.useNavRail) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .heightIn(min = TownTheme.spacing.touchTarget)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable(role = Role.Button) {
-                                    haptics?.tick()
-                                    onOpenHostConnect()
-                                },
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = 32.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(colors.muted)
-                                    .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp))
-                                    .padding(horizontal = if (adaptive.isNarrowCover) 7.dp else 9.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(hostDotColor),
-                                )
-                                Text(
-                                    text = hostChipLabel,
-                                    style = TownTheme.typography.badge.tabular(),
-                                    color = colors.inkSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                if (!adaptive.isNarrowCover) {
-                                    TownIcon(
-                                        resId = R.drawable.ic_town_chevron_right,
-                                        contentDescription = null,
-                                        size = 11.dp,
-                                        tint = colors.inkSubtle,
-                                    )
+                    TownCompactIconButton(
+                        iconRes = R.drawable.ic_town_compose,
+                        contentDescription = stringResource(R.string.rooms_compose_a11y),
+                        onClick = {
+                            haptics?.tick()
+                            showCreateSheet = true
+                        },
+                    )
+                },
+                titleActions = {
+                    if (onOpenHelpers != null || !simple) {
+                        Box {
+                            TownCompactIconButton(R.drawable.ic_town_more_horiz,
+                                stringResource(R.string.graphite_options), { optionsOpen = true })
+                            DropdownMenu(expanded = optionsOpen, onDismissRequest = { optionsOpen = false }) {
+                                if (onOpenHelpers != null) {
+                                    DropdownMenuItem(text = {
+                                        Text(stringResource(R.string.helpers_title))
+                                    }, trailingIcon = {
+                                        if (activeHelpersCount + archivedHelpersCount > 0) {
+                                            Text((activeHelpersCount + archivedHelpersCount).toString())
+                                        }
+                                    },
+                                        onClick = { optionsOpen = false; onOpenHelpers() })
+                                }
+                                if (!simple) {
+                                    for (tab in filterTabs) {
+                                        DropdownMenuItem(
+                                            text = { Text(tab.label + (tab.count?.let { " · $it" } ?: "")) },
+                                            onClick = { optionsOpen = false; selectedFilter = RoomsFilter.valueOf(tab.key) },
+                                        )
+                                    }
+                                    if (roomAdmin != null) {
+                                        DropdownMenuItem(text = { Text(stringResource(R.string.room_admin_org_open_a11y)) },
+                                            onClick = { optionsOpen = false; showOrganizeSheet = true })
+                                    }
+                                    if (unreadCount > 0) {
+                                        DropdownMenuItem(text = { Text(stringResource(R.string.rooms_mark_all_read)) }, onClick = {
+                                            optionsOpen = false
+                                            val counts = scope.rooms.filter { it.unreadMessageCount > 0 }
+                                                .associate { it.id to it.unreadMessageCount }
+                                            onMarkAllRead()
+                                            onShowToast(markedAllReadMsg, undoLabel) { onRestoreAllUnread(counts) }
+                                        })
+                                    }
                                 }
                             }
                         }
                     }
-                }
-
-                if (!simple && onOpenQuickTalk != null && !adaptive.useNavRail) {
-                    TownCompactIconButton(
-                        iconRes = R.drawable.ic_town_mic,
-                        contentDescription = stringResource(R.string.companion_quicktalk_open_a11y),
-                        onClick = {
-                            haptics?.tick()
-                            onOpenQuickTalk()
-                        },
-                    )
-                }
-                TownCompactIconButton(
-                    iconRes = if (searchOpen) R.drawable.ic_town_close else R.drawable.ic_town_search,
-                    contentDescription = stringResource(
-                        when {
-                            searchOpen -> R.string.mode_close_search
-                            simple -> R.string.rooms_search_a11y
-                            else -> R.string.mode_search_filter
-                        },
-                    ),
-                    onClick = {
-                        haptics?.tick()
-                        searchOpen = !searchOpen
-                        if (!searchOpen) {
-                            searchQuery = ""
-                            focusManager.clearFocus()
-                        }
-                    },
-                )
-                if (!simple && roomAdmin != null) {
-                    OrganizeTriggerIconButton(
-                        sortMode = scope.organization.sortMode,
-                        onClick = {
-                            haptics?.tick()
-                            showOrganizeSheet = true
-                        },
-                    )
-                }
-                TownCompactIconButton(
-                    iconRes = R.drawable.ic_town_compose,
-                    contentDescription = stringResource(R.string.rooms_compose_a11y),
-                    onClick = {
-                        haptics?.tick()
-                        showCreateSheet = true
-                    },
-                )
-            }
+                },
+            )
 
             // Inline expandable search field with auto-focus and trailing clear action
             AnimatedVisibility(visible = searchOpen) {
@@ -527,10 +472,7 @@ fun RoomsScreen(
                     deleteSectionTarget == null && sectionEditorState == null,
             )
             if (!searchOpen) topBanner?.invoke()
-            if (onOpenHelpers != null && !searchOpen) {
-                MyHelpersQuickEntryRow(activeHelpersCount, archivedHelpersCount) { haptics?.tick(); onOpenHelpers() }
-            }
-            if (simple) SimpleActivityRow(modes.pending, scope, onOpenLiveApprovals)
+            if (simple && topPending == null && !searchOpen) SimpleActivityRow(modes.pending, scope, onOpenLiveApprovals)
             if (!simple && (searchOpen || filter != RoomsFilter.ALL)) {
                 TownUnderlineTabs(
                     tabs = filterTabs,
@@ -540,72 +482,6 @@ fun RoomsScreen(
                         selectedFilter = RoomsFilter.entries.firstOrNull { it.name == key } ?: RoomsFilter.ALL
                     },
                 )
-            }
-
-            // Quiet single-line catch-up whisper row with explicit 44dp Mark All Read + Undo toast
-            if (!simple && unreadCount > 0 && filter == RoomsFilter.ALL && searchQuery.isBlank()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = TownTheme.spacing.touchTarget)
-                            .clickable(role = Role.Button) {
-                                haptics?.tick()
-                                selectedFilter = RoomsFilter.UNREAD
-                            }
-                            .padding(start = 16.dp, end = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TownIcon(
-                            resId = R.drawable.ic_town_sparkles,
-                            contentDescription = null,
-                            size = 15.dp,
-                            tint = colors.inkMuted,
-                        )
-                        Text(
-                            text = stringResource(R.string.rooms_catch_up_title, unreadCount),
-                            style = TownTheme.typography.meta.tabular(),
-                            color = colors.inkSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        TownIcon(
-                            resId = R.drawable.ic_town_chevron_right,
-                            contentDescription = null,
-                            size = 13.dp,
-                            tint = colors.inkSubtle,
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .height(TownTheme.spacing.touchTarget)
-                            .clickable(role = Role.Button) {
-                                val prevCounts = scope.rooms
-                                    .filter { it.unreadMessageCount > 0L }
-                                    .associate { it.id to it.unreadMessageCount }
-                                onMarkAllRead()
-                                haptics?.confirm()
-                                onShowToast(markedAllReadMsg, undoLabel) {
-                                    onRestoreAllUnread(prevCounts)
-                                }
-                            }
-                            .padding(horizontal = 16.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.rooms_mark_all_read),
-                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
-                            color = colors.inkSecondary,
-                            maxLines = 1,
-                        )
-                    }
-                }
-                TownHairline(color = colors.dividerInset)
             }
 
             if (roomAdmin != null && filter != RoomsFilter.ARCHIVED) {
@@ -635,8 +511,20 @@ fun RoomsScreen(
                 LazyColumn(
                     state = roomList,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = if (topPending != null) 74.dp else 16.dp),
+                    contentPadding = PaddingValues(bottom = if (!simple && onOpenQuickTalk != null) 80.dp else 16.dp),
                 ) {
+                    if (topPending != null) {
+                        item(key = "attention") {
+                            PendingRequestRow(topPending, scope.actorAvatars, onOpenLiveApprovals)
+                            if (modes != null && modes.pending > 1) {
+                                LiveTextAction(stringResource(R.string.graphite_all_pending, modes.pending),
+                                    onClick = onOpenLiveApprovals)
+                            }
+                        }
+                    }
+                    if (visibleSections.firstOrNull()?.showHeader == false && !searchOpen && filter == RoomsFilter.ALL) {
+                        item(key = "recent") { ActivityHeading(stringResource(R.string.graphite_recent_chats)) }
+                    }
                     val isEmpty = totalVisibleActive == 0 && visibleSections.isEmpty() && visibleArchivedRooms.isEmpty()
                     if (isEmpty) {
                         item(key = "rooms_empty_state") {
@@ -754,7 +642,7 @@ fun RoomsScreen(
                                         ) { index, room ->
                                             val isWorking = scope.workingRoomIds[room.id] == true ||
                                                 scope.runningTasksByRoom[room.id].orEmpty().isNotEmpty()
-                                            val hasPending = pendingRoomIds.contains(room.id)
+                                            val hasPending = pendingRoomIds.contains(room.id) && room.id != topPending?.roomId
                                             val presence = when {
                                                 hasPending -> AvatarPresence.WARNING
                                                 isWorking -> AvatarPresence.WORKING
@@ -764,6 +652,7 @@ fun RoomsScreen(
                                             Column(modifier = Modifier.animateItem()) {
                                                 SwipeableRoomRow(
                                                     room = room,
+                                                    hidePreview = topPending != null && topPending.roomId == room.id && topPending.messageId == room.latestMessage?.id,
                                                     actorAvatars = scope.actorAvatars,
                                                     presence = presence,
                                                     isWorking = isWorking,
@@ -835,21 +724,16 @@ fun RoomsScreen(
             }
         }
 
-        // Subtle floating ambient pending-approval whisper bar (Arm B graft)
-        if (topPending != null) {
-            AmbientApprovalWhisperBar(
-                decision = topPending,
-                pendingCount = scope.pendingDecisions.size,
-                actorAvatars = scope.actorAvatars,
-                onClick = {
-                    haptics?.tick()
-                    onOpenLiveApprovals()
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .then(if (adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-            )
+        if (!simple && onOpenQuickTalk != null && !adaptive.useNavRail && !searchOpen) {
+            Box(
+                Modifier.align(Alignment.BottomEnd).padding(16.dp).size(54.dp)
+                    .clip(CircleShape).background(colors.voiceAction)
+                    .clickable(role = Role.Button, onClick = onOpenQuickTalk),
+                contentAlignment = Alignment.Center,
+            ) {
+                TownIcon(R.drawable.ic_town_waveform, stringResource(R.string.companion_quicktalk_open_a11y),
+                    25.dp, Color(0xFF221513))
+            }
         }
     }
 
@@ -1058,6 +942,7 @@ fun RoomsScreen(
 
 @Composable
 private fun SwipeableRoomRow(
+    hidePreview: Boolean = false,
     room: RoomListItemDto,
     actorAvatars: Map<String, ResolvedAvatarDto>,
     presence: AvatarPresence,
@@ -1166,6 +1051,7 @@ private fun SwipeableRoomRow(
         },
     ) {
         FlushRoomRow(
+                hidePreview = hidePreview,
             room = room,
             actorAvatars = actorAvatars,
             presence = presence,
@@ -1181,6 +1067,7 @@ private fun SwipeableRoomRow(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FlushRoomRow(
+    hidePreview: Boolean = false,
     room: RoomListItemDto,
     actorAvatars: Map<String, ResolvedAvatarDto>,
     presence: AvatarPresence,
@@ -1194,6 +1081,7 @@ private fun FlushRoomRow(
     val rowBg = if (selected) colors.selectedRow else colors.canvasFlush
     val hasUnread = room.unreadMessageCount > 0L
     val previewText = when {
+        hidePreview -> room.description.orEmpty()
         isWorking && room.latestMessage == null -> stringResource(R.string.rooms_status_working)
         room.latestMessage != null -> {
             val author = room.latestMessage.author.displayName
@@ -1235,7 +1123,7 @@ private fun FlushRoomRow(
             TownRoomAvatar(
                 room = room,
                 actorAvatars = actorAvatars,
-                size = 42.dp,
+                size = 46.dp,
                 presence = presence,
                 cutoutColor = rowBg,
             )
@@ -1357,9 +1245,8 @@ internal fun resolveWhisperBarPresentation(
 }
 
 @Composable
-private fun AmbientApprovalWhisperBar(
+internal fun PendingRequestRow(
     decision: PendingDecisionDto,
-    pendingCount: Int,
     actorAvatars: Map<String, ResolvedAvatarDto>,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1374,78 +1261,44 @@ private fun AmbientApprovalWhisperBar(
             resolvedTitle = resolvedTitle,
         )
     }
-    val shape = RoundedCornerShape(14.dp)
-    val borderColor = if (presentation.isDanger) {
-        colors.danger.copy(alpha = 0.35f)
-    } else {
-        colors.borderHairline
-    }
-
+    val shape = TownTheme.shapes.card
+    val bg = colors.attentionSurface
+    val title = if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION) presentation.primarySummary
+        else resolvedTitle.ifBlank { presentation.primarySummary }
     Row(
-        modifier = modifier
-            .widthIn(max = 520.dp)
-            .fillMaxWidth()
-            .heightIn(min = TownTheme.spacing.touchTarget)
-            .shadow(
-                elevation = if (colors.isDark) 10.dp else 5.dp,
-                shape = shape,
-                ambientColor = colors.ink.copy(alpha = 0.08f),
-                spotColor = colors.ink.copy(alpha = 0.08f),
-            )
-            .clip(shape)
-            .background(colors.surface)
-            .border(0.75.dp, borderColor, shape)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(start = 8.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
+        modifier.padding(horizontal = 15.dp, vertical = 5.dp).fillMaxWidth()
+            .clip(shape).background(bg)
+            .border(0.5.dp, if (presentation.isDanger) colors.danger else colors.borderHairline, shape)
+            .clickable(role = Role.Button, onClick = onClick).padding(15.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         TownAgentAvatar(
             resolved = actorAvatars[decision.card.requester.id],
-            fallbackSeed = decision.card.requester.id.ifBlank {
-                presentation.requesterName.ifBlank { decision.roomId }
-            },
-            contentDescription = presentation.requesterName.ifBlank { presentation.primarySummary },
-            size = 26.dp,
-            cornerRadius = 7.dp,
-            presence = if (presentation.isDanger) AvatarPresence.DANGER else AvatarPresence.WARNING,
-            cutoutColor = colors.surface,
-        )
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(1.dp),
-        ) {
-            Text(
-                text = presentation.primarySummary,
-                style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val secondaryText = if (presentation.requesterName.isNotBlank()) {
-                stringResource(R.string.rooms_approval_requester_waiting, presentation.requesterName)
-            } else {
-                stringResource(R.string.rooms_approval_waiting_generic)
-            }
-            Text(
-                text = secondaryText,
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                color = colors.inkMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (pendingCount > 0) {
-            TownBadge(
-                label = pendingCount.toString(),
-                dotColor = if (presentation.isDanger) colors.dangerDot else colors.warn,
-            )
-        }
-        TownIcon(
-            resId = R.drawable.ic_town_chevron_right,
+            fallbackSeed = decision.card.requester.id.ifBlank { decision.roomId },
             contentDescription = null,
-            size = 15.dp,
-            tint = colors.inkMuted,
+            size = 60.dp,
+            cutoutColor = bg,
         )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(title, style = TownTheme.typography.subScreenTitle, color = colors.ink,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(listOf(presentation.requesterName, decision.roomName).filter { it.isNotBlank() }
+                .distinct().joinToString(" · "), style = TownTheme.typography.meta, color = colors.inkSecondary,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Row(
+                Modifier.padding(top = 4.dp).background(colors.ink, TownTheme.shapes.pill)
+                    .padding(horizontal = 16.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(stringResource(R.string.graphite_review), style = TownTheme.typography.button,
+                    color = colors.onPrimary, modifier = Modifier.weight(1f, fill = false))
+                TownIcon(R.drawable.ic_town_chevron_right, null, 14.dp, colors.onPrimary)
+            }
+        }
+        TownIcon(if (presentation.isDanger) R.drawable.ic_town_alert else R.drawable.ic_town_pin,
+            stringResource(R.string.graphite_needs), 17.dp,
+            if (presentation.isDanger) colors.danger else colors.warnText, Modifier.align(Alignment.Top))
     }
 }

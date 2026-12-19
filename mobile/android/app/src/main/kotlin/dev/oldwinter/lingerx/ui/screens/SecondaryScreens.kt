@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.ui.components.WorkspaceHeader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -292,6 +293,7 @@ fun WorkScreen(
  */
 @Composable
 fun LibraryScreen(
+    onHost: () -> Unit,
     scope: LibraryScopeDto,
     docs: List<LibraryDocDto>,
     onOpenAgentChat: (agentId: String, agentName: String) -> Unit,
@@ -304,7 +306,7 @@ fun LibraryScreen(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    var activeTab by rememberSaveable { mutableStateOf("agents") }
+    var activeTab by rememberSaveable { mutableStateOf("docs") }
     val justNowLabel = stringResource(R.string.common_just_now)
     val fallbackScope = rememberCoroutineScope()
     val effectiveWikiMemory = wikiMemoryController ?: remember(fallbackScope) {
@@ -324,14 +326,14 @@ fun LibraryScreen(
 
     val tabs = listOf(
         TownTabItem(
-            key = "agents",
-            label = stringResource(R.string.library_tab_agents),
-            count = scope.agents.size,
-        ),
-        TownTabItem(
             key = "docs",
             label = stringResource(R.string.library_tab_docs),
             count = docsBadgeCount,
+        ),
+        TownTabItem(
+            key = "agents",
+            label = stringResource(R.string.library_tab_agents),
+            count = scope.agents.size,
         ),
         TownTabItem(
             key = "wiki",
@@ -352,28 +354,9 @@ fun LibraryScreen(
             .statusBarsPadding()
             .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.tab_library),
-                style = TownTheme.typography.rootHeader,
-                color = colors.ink,
-            )
-            Spacer(Modifier.weight(1f))
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_search,
-                contentDescription = stringResource(R.string.search_open_a11y),
-                onClick = {
-                    haptics?.tick()
-                    onOpenSearch()
-                },
-            )
-        }
+        WorkspaceHeader(stringResource(R.string.tab_library), onHost, actions = {
+            TownCompactIconButton(R.drawable.ic_town_search, stringResource(R.string.search_open_a11y), onOpenSearch)
+        })
 
         TownUnderlineTabs(
             tabs = tabs,

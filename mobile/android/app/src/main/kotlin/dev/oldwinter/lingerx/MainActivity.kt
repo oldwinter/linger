@@ -1491,6 +1491,7 @@ private fun RenderLiveDestination(
     viewModel: LingerAppViewModel,
 ) {
     LiveApprovalsScreen(
+        onHost = { viewModel.openConnect(returnTo = state.route) },
         scope = state.liveScope,
         isRefreshing = state.isRefreshing,
         onOpenRoom = { viewModel.openRoom(it) },
@@ -1561,6 +1562,7 @@ private fun RenderLibraryDestination(
     viewModel: LingerAppViewModel,
 ) {
     LibraryScreen(
+        onHost = { viewModel.openConnect(returnTo = state.route) },
         scope = state.libraryScope,
         docs = state.libraryDocs,
         onOpenAgentChat = { agentId, agentName ->

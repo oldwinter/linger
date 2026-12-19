@@ -3,10 +3,10 @@
     <string name="app_name">LingerX</string>
 
     <!-- Bottom navigation tabs -->
-    <string name="tab_rooms">房间</string>
+    <string name="tab_rooms">消息</string>
     <string name="tab_live">实时</string>
     <string name="tab_work">工作</string>
-    <string name="tab_library">资料</string>
+    <string name="tab_library">资料库</string>
     <string name="tab_more">更多</string>
 
     <!-- Common actions -->
@@ -30,7 +30,7 @@
     <string name="lang_zh">中文</string>
 
     <!-- Rooms screen -->
-    <string name="rooms_title">房间</string>
+    <string name="rooms_title">消息</string>
     <string name="rooms_search_a11y">搜索房间</string>
     <string name="rooms_compose_a11y">新建房间</string>
     <string name="rooms_filter_all">全部</string>
@@ -181,7 +181,7 @@
     <string name="voice_demo_agent_caption_3">收到，随时可以最小化，我会保持通话在线并继续关注。</string>
 
     <!-- Live & Terminals -->
-    <string name="live_title">实时</string>
+    <string name="live_title">实时中心</string>
     <string name="terminals_title">终端</string>
     <string name="status_online">在线</string>
     <string name="status_offline">离线</string>

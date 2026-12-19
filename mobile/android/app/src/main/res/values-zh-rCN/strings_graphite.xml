@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="graphite_options">对话选项</string>
+    <string name="graphite_settings">设置</string>
+    <string name="graphite_find_settings">搜索设置</string>
+    <string name="graphite_recent">最近打开</string>
+    <string name="graphite_recent_chats">近期对话</string>
+    <string name="graphite_overview">概览</string>
+    <string name="graphite_review">查看请求</string>
+    <string name="graphite_needs">待处理</string>
+    <string name="graphite_other">其他动态</string>
+    <string name="graphite_no_settings">没有匹配的设置</string>
+    <string name="graphite_all_pending">全部待处理 · %1$d</string>
+</resources>

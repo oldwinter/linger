@@ -101,6 +101,8 @@ data class TownColors(
     val viewfinderInk: Color,
     val dockGlass: Color,
     val focus: Color = ink,
+    val attentionSurface: Color = if (isDark) Color(0xFF232933) else Color(0xFFE9EEF6),
+    val voiceAction: Color = Color(0xFFFF7262),
 )
 
 val TownLightColors = TownColors(
@@ -121,10 +123,10 @@ val TownLightColors = TownColors(
     onPrimary = Color(0xFFFFFFFF),
     onFill = Color(0xFFFFFFFF),
     bubblePeer = Color(0xFFF2F2EC),
-    bubbleOwn = Color(0xFF1A1A16),
-    bubbleOwnInk = Color(0xFFFFFFFF),
-    mentionOwnBg = Color(0x24FFFFFF),
-    mentionOwnInk = Color(0xFFEAE3CE),
+    bubbleOwn = Color(0xFFDCE5F1),
+    bubbleOwnInk = Color(0xFF182432),
+    mentionOwnBg = Color(0x140F365F),
+    mentionOwnInk = Color(0xFF163A62),
     borderHairline = Color(0xFFE6E6DF),
     borderStrong = Color(0xFFD5D5CC),
     dividerInset = Color(0xFFECECE6),
@@ -186,8 +188,8 @@ val TownDarkColors = TownColors(
     inkSubtle = Color(0xFF8E929B),
     onPrimary = Color(0xFF07080A),
     onFill = Color(0xFFFFFFFF),
-    bubblePeer = Color(0xFF191B20),
-    bubbleOwn = Color(0xFF30343F),
+    bubblePeer = Color(0xFF202228),
+    bubbleOwn = Color(0xFF3A465B),
     bubbleOwnInk = Color(0xFFF5F5F7),
     mentionOwnBg = Color(0x22FFFFFF),
     mentionOwnInk = Color(0xFFF5F5F7),
@@ -322,8 +324,8 @@ data class TownSpacing(
     val pageHorizontal: Dp = 16.dp,
     val cardPadding: Dp = 14.dp,
     val sectionGap: Dp = 12.dp,
-    val roomDividerInset: Dp = 66.dp,
-    val touchTarget: Dp = 44.dp,
+    val roomDividerInset: Dp = 74.dp,
+    val touchTarget: Dp = 48.dp,
     val hairline: Dp = 0.5.dp,
 )
 
