@@ -251,6 +251,74 @@ describe("createHybridRouterApp HTTP security and validation", () => {
     expect(liveBody.model_queue.lanes).toHaveLength(1);
   });
 
+  it("controls a model lane through the authenticated queue resource endpoint", async () => {
+    const ledger = createSavingsLedger({ logger: silentLogger() });
+    const runtimeBridge = createHybridRouterRuntimeBridge({
+      ledger,
+      logger: silentLogger(),
+    });
+    const calls: string[] = [];
+    const app = createHybridRouterApp({
+      ledger,
+      runtimeBridge,
+      modelQueueControls: {
+        pause: (endpoint) => {
+          calls.push(`pause:${endpoint.computer_id}:${endpoint.runtime_type}`);
+          return true;
+        },
+        resume: (endpoint) => {
+          calls.push(`resume:${endpoint.computer_id}:${endpoint.runtime_type}`);
+          return true;
+        },
+        cancel: (endpoint, key) => {
+          calls.push(`cancel:${endpoint.computer_id}:${key}`);
+          return true;
+        },
+      },
+    });
+    const body = {
+      computer_id: "comp-1",
+      runtime_type: "codex",
+      model: "codex/gpt-6.3-astra",
+    };
+    const pause = await app.request(
+      "/internal/v1/hybrid-router/companion-health/queue/pause",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
+    expect(pause.status).toBe(200);
+    expect(await pause.json()).toEqual({ changed: true });
+
+    const cancel = await app.request(
+      "/internal/v1/hybrid-router/companion-health/queue/cancel",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...body, key: "waiting-1" }),
+      },
+    );
+    expect(cancel.status).toBe(200);
+    expect(await cancel.json()).toEqual({ canceled: true });
+
+    const resume = await app.request(
+      "/internal/v1/hybrid-router/companion-health/queue/resume",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
+    expect(resume.status).toBe(200);
+    expect(calls).toEqual([
+      "pause:comp-1:codex",
+      "cancel:comp-1:waiting-1",
+      "resume:comp-1:codex",
+    ]);
+  });
+
   it("builds opt-in token-saving routing presets and falls back to follow_another_me when unconfigured", () => {
     expect(TOKEN_SAVING_BACKGROUND_WORKLOADS).toEqual([
       "agent_memory",

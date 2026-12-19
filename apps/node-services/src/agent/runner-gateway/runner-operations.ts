@@ -236,6 +236,7 @@ export class RunnerOperations {
           priority,
           kind: target.runKind ?? "chat",
           key: target.request.run_context.execution_run_ref,
+          botId: target.agentId,
           affinity: JSON.stringify([
             "run",
             target.tenantId,

@@ -11,6 +11,7 @@ import {
 import type { CompanionLocalTtsSynthesizer } from "./companion-local-tts.js";
 import type {
   MemoryCompanionHealth,
+  ModelQueueControls,
   ModelQueueHealth,
 } from "./companion-health.js";
 import type { Flashback } from "./flashback.js";
@@ -68,6 +69,7 @@ interface RoleHost extends ProcessControl {
     hybridRouterBridge?: HybridRouterRuntimeBridge;
     memoryCompanionHealth?: () => MemoryCompanionHealth;
     modelQueueHealth?: (computerId?: string) => ModelQueueHealth;
+    modelQueueControls?: ModelQueueControls;
   };
   /** Replaces the Agent Service's Room request timeout in process tests. */
   readonly agentRoomRequestTimeoutMs?: number;
@@ -120,11 +122,13 @@ const roles = {
     host.seams.modelCall = agent.modelCall;
     host.seams.companionLocalTts = agent.companionLocalTts;
     host.seams.modelQueueHealth = agent.modelQueueHealth;
+    host.seams.modelQueueControls = agent.modelQueueControls;
     return {
       stop: async () => {
         host.seams.modelCall = undefined;
         host.seams.companionLocalTts = undefined;
         host.seams.modelQueueHealth = undefined;
+        host.seams.modelQueueControls = undefined;
         await agent.stop();
       },
     };
@@ -330,6 +334,7 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
           memoryCompanionHealth: () => seams.memoryCompanionHealth?.(),
           modelQueueHealth: (computerId) =>
             seams.modelQueueHealth?.(computerId),
+          modelQueueControls: seams.modelQueueControls,
           signal: control.signal,
         });
         seams.hybridRouterBridge = localAiLab.runtimeBridge;
