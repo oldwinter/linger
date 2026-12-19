@@ -1490,28 +1490,6 @@ func TestRelaySpareSilentDropTimesOutAndReleasesHeldAndSlot(t *testing.T) {
 	}
 }
 
-// stallableWire wraps a pipeWire so writes can be stalled after the handshake
-// to simulate a peer that stops reading TCP while flooding pings.
-type stallableWire struct {
-	*pipeWire
-	stallWrites  atomic.Bool
-	writeBlocked chan struct{}
-	blockOnce    sync.Once
-}
-
-func (w *stallableWire) Write(ctx context.Context, m []byte) error {
-	if w.stallWrites.Load() {
-		w.blockOnce.Do(func() { close(w.writeBlocked) })
-		select {
-		case <-w.closed:
-			return io.EOF
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		}
-	}
-	return w.pipeWire.Write(ctx, m)
-}
-
 func TestGatewayApproveDoesNotBlockOnStalledPendingSession(t *testing.T) {
 	phones := &syncPhones{known: map[string]Phone{}, invites: map[string]bool{"inv": true}, pending: true}
 	g := newTestGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1521,7 +1499,7 @@ func TestGatewayApproveDoesNotBlockOnStalledPendingSession(t *testing.T) {
 
 	static := phoneKey(t)
 
-	// 1. Open stalled pending session with large inbound buffer so we can flood 256+ pings.
+	// 1. Buffer the whole ping flood without relying on the reader's schedule.
 	ab, ba := make(chan []byte, sendQueueDepth+64), make(chan []byte, 64)
 	closedCh := make(chan struct{})
 	closeOnce := &sync.Once{}
@@ -1531,15 +1509,21 @@ func TestGatewayApproveDoesNotBlockOnStalledPendingSession(t *testing.T) {
 	stalledWire := &stallableWire{
 		pipeWire:     gwPipe,
 		writeBlocked: make(chan struct{}),
+		pingsHandled: make(chan struct{}),
 	}
 
-	stalledCtx, stalledCancel := context.WithCancel(context.Background())
-	t.Cleanup(stalledCancel)
 	stalledServeDone := make(chan struct{})
 	go func() {
 		defer close(stalledServeDone)
-		g.serve(stalledCtx, stalledWire, "lan")
+		g.serve(t.Context(), stalledWire, "lan")
 	}()
+	t.Cleanup(func() {
+		select {
+		case <-stalledServeDone:
+		case <-time.After(2 * time.Second):
+			t.Error("stalled session did not stop after test cancellation")
+		}
+	})
 
 	stalledPhone := dialPhone(t, phonePipe, g.PublicKey(), static, helloPayload{
 		Type: "pair", Invite: "inv", Name: "Pixel", Platform: "android",
@@ -1548,37 +1532,24 @@ func TestGatewayApproveDoesNotBlockOnStalledPendingSession(t *testing.T) {
 		t.Fatalf("stalledPhone welcome = %+v, want pending", stalledPhone.hello)
 	}
 
-	// Stall gateway writes (simulating stopped TCP reader) and flood > sendQueueDepth pings.
+	// Put one pong in flight before filling the queue. Otherwise the reader
+	// can drop all excess pongs before the writer takes its first one.
 	stalledWire.stallWrites.Store(true)
 	pingPayload, _ := json.Marshal(controlMessage{Type: "ping"})
-	for range sendQueueDepth + 16 {
-		stalledPhone.write(frameControl, controlStream, pingPayload)
-	}
-
+	stalledPhone.write(frameControl, controlStream, pingPayload)
 	select {
 	case <-stalledWire.writeBlocked:
 	case <-time.After(2 * time.Second):
 		t.Fatal("stalled session writeLoop never entered blocked Write")
 	}
 
-	// Wait until readLoop has drained the pings and completely filled s.urgent.
-	fillDeadline := time.Now().Add(2 * time.Second)
-	filled := false
-	for time.Now().Before(fillDeadline) {
-		g.mu.Lock()
-		for s := range g.sessions {
-			if s.wire == stalledWire && len(s.urgent) == sendQueueDepth {
-				filled = true
-			}
-		}
-		g.mu.Unlock()
-		if filled {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	for range stalledPingCount - 1 {
+		stalledPhone.write(frameControl, controlStream, pingPayload)
 	}
-	if !filled {
-		t.Fatal("stalled session urgent queue did not fill to sendQueueDepth")
+	select {
+	case <-stalledWire.pingsHandled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled session did not process the ping flood")
 	}
 
 	// 2. Open a second healthy pending session for the same phone (via resume).
@@ -1587,22 +1558,32 @@ func TestGatewayApproveDoesNotBlockOnStalledPendingSession(t *testing.T) {
 		t.Fatalf("healthyPhone welcome = %+v, want pending", healthyPhone.hello)
 	}
 
-	// Wait until the healthy session is tracked in g.sessions before calling
-	// Approve, since startSession returns as soon as the pending welcome frame
-	// is written (before g.track(s) runs).
-	trackDeadline := time.Now().Add(2 * time.Second)
-	tracked := false
-	for time.Now().Before(trackDeadline) {
-		g.mu.Lock()
-		tracked = len(g.sessions) == 2
-		g.mu.Unlock()
-		if tracked {
+	// The welcome precedes g.track. A pong proves the healthy session is running.
+	healthyPhone.write(frameControl, controlStream, pingPayload)
+	select {
+	case f := <-healthyPhone.frames:
+		if f.kind != frameControl || !strings.Contains(string(f.payload), "pong") {
+			t.Fatalf("healthy session pong = %v %s", f.kind, f.payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("healthy pending session did not answer the ping")
+	}
+
+	g.mu.Lock()
+	var stalled *session
+	for s := range g.sessions {
+		if s.wire == stalledWire {
+			stalled = s
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
-	if !tracked {
-		t.Fatal("healthy pending session was not tracked before Approve")
+	tracked := len(g.sessions)
+	g.mu.Unlock()
+	if tracked != 2 || stalled == nil || !stalled.pending() || stalled.ctx.Err() != nil {
+		t.Fatalf("expected both pending sessions before Approve, got %d", tracked)
+	}
+	if got := len(stalled.urgent); got != sendQueueDepth || got != cap(stalled.urgent) {
+		t.Fatalf("stalled urgent queue = %d/%d, want %d queued pongs and no free slots", got, cap(stalled.urgent), sendQueueDepth)
 	}
 
 	// 3. Approve must return promptly without blocking behind the stalled session,
@@ -1615,6 +1596,9 @@ func TestGatewayApproveDoesNotBlockOnStalledPendingSession(t *testing.T) {
 
 	select {
 	case <-stalledServeDone:
+		if cause := context.Cause(stalled.ctx); !errors.Is(cause, errControlQueueFull) {
+			t.Fatalf("stalled session closed with %v, want %v", cause, errControlQueueFull)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("stalled pending session was not closed after Approve found full urgent queue")
 	}

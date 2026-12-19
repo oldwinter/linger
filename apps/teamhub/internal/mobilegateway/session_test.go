@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +75,45 @@ func (p *pipeWire) Close(code int, _ string) {
 	p.closeOnce.Do(func() {
 		close(p.closed)
 	})
+}
+
+const stalledPingCount = sendQueueDepth + 16
+
+// stallableWire wraps a pipeWire so writes can be stalled after the handshake
+// to simulate a peer that stops reading TCP while flooding pings.
+type stallableWire struct {
+	*pipeWire
+	stallWrites  atomic.Bool
+	writeBlocked chan struct{}
+	blockOnce    sync.Once
+	pingsRead    int
+	pingsHandled chan struct{}
+}
+
+func (w *stallableWire) Read(ctx context.Context) ([]byte, error) {
+	// Only the read loop touches pingsRead. Starting the next read proves
+	// that the previous ping has been handled, including its enqueue.
+	if w.pingsRead == stalledPingCount {
+		close(w.pingsHandled)
+	}
+	m, err := w.pipeWire.Read(ctx)
+	if err == nil && w.stallWrites.Load() {
+		w.pingsRead++
+	}
+	return m, err
+}
+
+func (w *stallableWire) Write(ctx context.Context, m []byte) error {
+	if w.stallWrites.Load() {
+		w.blockOnce.Do(func() { close(w.writeBlocked) })
+		select {
+		case <-w.closed:
+			return io.EOF
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+	}
+	return w.pipeWire.Write(ctx, m)
 }
 
 type fakePhones struct {
