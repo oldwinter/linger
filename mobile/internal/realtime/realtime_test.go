@@ -620,3 +620,224 @@ func TestStreamManagerSessionExpiredExactMatchingAndOversizedRecovery(t *testing
 		})
 	}
 }
+
+func TestStreamManagerPauseRaceBeforeDialNeverConnects(t *testing.T) {
+	cases := []struct {
+		name      string
+		pause     func(m *realtime.StreamManager)
+		resume    func(m *realtime.StreamManager)
+		crossGoro bool
+	}{
+		{
+			name:   "suspend_same_goroutine",
+			pause:  func(m *realtime.StreamManager) { m.SetSuspended(true) },
+			resume: func(m *realtime.StreamManager) { m.SetSuspended(false) },
+		},
+		{
+			name:   "offline_same_goroutine",
+			pause:  func(m *realtime.StreamManager) { m.SetOnline(false) },
+			resume: func(m *realtime.StreamManager) { m.SetOnline(true) },
+		},
+		{
+			name:      "suspend_cross_goroutine",
+			pause:     func(m *realtime.StreamManager) { m.SetSuspended(true) },
+			resume:    func(m *realtime.StreamManager) { m.SetSuspended(false) },
+			crossGoro: true,
+		},
+		{
+			name:      "offline_cross_goroutine",
+			pause:     func(m *realtime.StreamManager) { m.SetOnline(false) },
+			resume:    func(m *realtime.StreamManager) { m.SetOnline(true) },
+			crossGoro: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var dials atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				dials.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				if fl, ok := w.(http.Flusher); ok {
+					_, _ = w.Write([]byte(": keepalive\n\n"))
+					fl.Flush()
+				}
+				<-r.Context().Done()
+			}))
+			defer ts.Close()
+
+			client, err := api.NewClient(api.ClientConfig{
+				BaseURL:        ts.URL,
+				Mode:           api.AuthModeCompanion,
+				Token:          "tok",
+				AllowPlainHTTP: true,
+			})
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+
+			var (
+				mgr           *realtime.StreamManager
+				pausedOnce    atomic.Bool
+				everConnected atomic.Bool
+				pausedCh      = make(chan struct{}, 2)
+				connectedCh   = make(chan struct{}, 2)
+			)
+
+			mgr = realtime.NewStreamManager(client, realtime.StreamCallbacks{
+				OnState: func(st realtime.StreamState, _ error) {
+					switch st {
+					case realtime.StateConnecting:
+						if pausedOnce.CompareAndSwap(false, true) {
+							if tc.crossGoro {
+								done := make(chan struct{})
+								go func() {
+									tc.pause(mgr)
+									close(done)
+								}()
+								<-done
+							} else {
+								tc.pause(mgr)
+							}
+						}
+					case realtime.StatePaused:
+						select {
+						case pausedCh <- struct{}{}:
+						default:
+						}
+					case realtime.StateConnected:
+						everConnected.Store(true)
+						select {
+						case connectedCh <- struct{}{}:
+						default:
+						}
+					}
+				},
+			}, realtime.StreamOptions{
+				BaseBackoff: 50 * time.Millisecond,
+				MaxBackoff:  100 * time.Millisecond,
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			doneCh := make(chan error, 1)
+			go func() { doneCh <- mgr.Run(ctx) }()
+
+			select {
+			case <-pausedCh:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for StatePaused (state=%s dials=%d)", mgr.State(), dials.Load())
+			}
+
+			// Give any erroneously started dial a brief chance to arrive.
+			time.Sleep(80 * time.Millisecond)
+
+			if got := dials.Load(); got != 0 {
+				t.Fatalf("expected 0 dials while paused, got %d", got)
+			}
+			if everConnected.Load() {
+				t.Fatalf("StreamManager transitioned to StateConnected despite pause")
+			}
+			if st := mgr.State(); st != realtime.StatePaused {
+				t.Fatalf("expected StatePaused, got %s", st)
+			}
+
+			// Resuming must recover cleanly and connect.
+			tc.resume(mgr)
+			select {
+			case <-connectedCh:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for StateConnected after resume (state=%s dials=%d)", mgr.State(), dials.Load())
+			}
+			if got := dials.Load(); got != 1 {
+				t.Fatalf("expected exactly 1 dial after resume, got %d", got)
+			}
+
+			cancel()
+			select {
+			case <-doneCh:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for Run to stop")
+			}
+		})
+	}
+}
+
+func TestStreamManagerPauseDuringReconnectAttemptNeverDialsAgain(t *testing.T) {
+	var dials atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := dials.Add(1)
+		if n == 1 {
+			http.Error(w, "temporary outage", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        ts.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	var (
+		mgr           *realtime.StreamManager
+		pausedOnce    atomic.Bool
+		everConnected atomic.Bool
+		pausedCh      = make(chan struct{}, 2)
+	)
+	mgr = realtime.NewStreamManager(client, realtime.StreamCallbacks{
+		OnState: func(st realtime.StreamState, _ error) {
+			switch st {
+			case realtime.StateReconnecting:
+				if pausedOnce.CompareAndSwap(false, true) {
+					mgr.SetSuspended(true)
+				}
+			case realtime.StatePaused:
+				select {
+				case pausedCh <- struct{}{}:
+				default:
+				}
+			case realtime.StateConnected:
+				everConnected.Store(true)
+			}
+		},
+	}, realtime.StreamOptions{
+		BaseBackoff: 50 * time.Millisecond,
+		MaxBackoff:  100 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	doneCh := make(chan error, 1)
+	go func() { doneCh <- mgr.Run(ctx) }()
+
+	select {
+	case <-pausedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for StatePaused during reconnect (state=%s dials=%d)", mgr.State(), dials.Load())
+	}
+
+	time.Sleep(120 * time.Millisecond)
+
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected only initial failed dial (1), got %d", got)
+	}
+	if everConnected.Load() {
+		t.Fatalf("StreamManager transitioned to StateConnected while suspended")
+	}
+	if st := mgr.State(); st != realtime.StatePaused {
+		t.Fatalf("expected StatePaused, got %s", st)
+	}
+
+	cancel()
+	<-doneCh
+}

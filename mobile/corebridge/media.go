@@ -258,6 +258,9 @@ func resolveMediaURL(baseEndpoint, rawURL string) (string, *url.URL, error) {
 	if bErr != nil || !base.IsAbs() || base.Hostname() == "" {
 		return "", nil, errors.New("corebridge: invalid active host endpoint")
 	}
+	if base.User != nil {
+		return "", nil, errors.New("corebridge: active host endpoint must not contain userinfo")
+	}
 	baseScheme := strings.ToLower(base.Scheme)
 	if baseScheme != "http" && baseScheme != "https" {
 		return "", nil, fmt.Errorf("corebridge: unsupported active host scheme %q", base.Scheme)
@@ -267,8 +270,14 @@ func resolveMediaURL(baseEndpoint, rawURL string) (string, *url.URL, error) {
 	if err != nil {
 		return "", nil, fmt.Errorf("corebridge: invalid media url: %w", err)
 	}
+	if parsed.User != nil {
+		return "", nil, errors.New("corebridge: media url must not contain userinfo")
+	}
 	if !parsed.IsAbs() {
 		parsed = base.ResolveReference(parsed)
+	}
+	if parsed.User != nil {
+		return "", nil, errors.New("corebridge: media url must not contain userinfo")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "http" && scheme != "https" {
@@ -281,7 +290,7 @@ func resolveMediaURL(baseEndpoint, rawURL string) (string, *url.URL, error) {
 }
 
 func sameMediaOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
+	if a == nil || b == nil || a.User != nil || b.User != nil {
 		return false
 	}
 	sa := strings.ToLower(a.Scheme)

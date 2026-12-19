@@ -79,6 +79,7 @@ import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.core.VoicePackInstallReceiver
+import dev.oldwinter.lingerx.core.WorkIdentityScopeKey
 import dev.oldwinter.lingerx.core.pendingCount
 import dev.oldwinter.lingerx.ui.components.DeepLinkPairConfirmSheet
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
@@ -1544,6 +1545,13 @@ private fun RenderWorkDestination(
         },
         onOpenBriefing = { viewModel.openBriefing() },
         onOpenPinnedCards = { viewModel.openPinnedCards() },
+        currentScopeKeyProvider = {
+            val live = viewModel.uiState.value
+            WorkIdentityScopeKey.from(
+                nativeCoreActive = live.nativeCoreActive,
+                core = live.core,
+            )
+        },
     )
 }
 

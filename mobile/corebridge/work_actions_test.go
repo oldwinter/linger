@@ -945,3 +945,36 @@ func TestWorkActionsDemoMode(t *testing.T) {
 		t.Fatalf("expected demo sendToAnotherMe room_scout, got %q", sent.RoomID)
 	}
 }
+
+func TestWorkPocketSaveRejectsExpectedTenantMismatch(t *testing.T) {
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	c2 := srv.C2State()
+	if c2 == nil {
+		t.Fatalf("expected C2 state")
+	}
+
+	listed := dispatchWorkTestAction[WorkPocketListResultDTO](t, rt, "work.pocket.list", map[string]any{})
+	beforeText := listed.TodayText
+
+	code, _ := dispatchWorkTestActionExpectError(t, rt, "work.pocket.save", map[string]any{
+		"text":                "Leaked draft from old tenant",
+		"expected_tenant_id":  "ten_other_stale",
+		"expected_updated_at": listed.ExpectedUpdatedAt,
+	})
+	if code != "TENANT_MISMATCH" {
+		t.Fatalf("expected TENANT_MISMATCH for cross-tenant pocket save, got %q", code)
+	}
+	if got := c2.PocketNoteText(0); got != beforeText {
+		t.Fatalf("cross-tenant save polluted server pocket note: got %q, want %q", got, beforeText)
+	}
+
+	// Matching expected_tenant_id succeeds normally.
+	saved := dispatchWorkTestAction[WorkPocketSaveResultDTO](t, rt, "work.pocket.save", map[string]any{
+		"text":                "Matching tenant draft",
+		"expected_tenant_id":  srv.TenantID,
+		"expected_updated_at": listed.ExpectedUpdatedAt,
+	})
+	if saved.SaveState != "saved" || c2.PocketNoteText(0) != "Matching tenant draft" {
+		t.Fatalf("expected matching-tenant pocket save to succeed, got %+v (server=%q)", saved, c2.PocketNoteText(0))
+	}
+}

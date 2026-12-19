@@ -1452,4 +1452,29 @@ describe("the tray in Chinese", () => {
       label: "Play",
     });
   });
+
+  it("handles state.activity with undefined terminals without throwing TypeError", () => {
+    const partialActivity = {
+      ...baseActivity(),
+      terminals: undefined,
+    } as unknown as LiveTrayActivitySnapshot;
+
+    const items = menu({
+      status: { tone: "online", label: "Online · Idle", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+      activity: partialActivity,
+    });
+
+    // No top-level Terminal Workspace when terminals is missing; falls back inside Devices & Tools.
+    expect(findSubmenu(items, "Terminal Workspace")).toBeUndefined();
+    const devices = findSubmenu(items, "Devices & Tools");
+    expect(devices).toBeDefined();
+    expect(
+      devices?.items.some(
+        (item) =>
+          item.kind === "action" && item.action === "open-terminal-workspace",
+      ),
+    ).toBe(true);
+  });
 });

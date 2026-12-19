@@ -18,7 +18,7 @@
     <string name="mode_default">Set as default</string>
     <string name="mode_stay">Stay in Simple</string>
     <string name="mode_explore">Explore the full workspace</string>
-    <string name="mode_why_routine">Keep automations and tasks one tap away with the Work tab.</string>
+    <string name="mode_why_routine">Track automation runs from the Live tab, with tasks and automations in More.</string>
     <string name="mode_why_terminal">Reach terminals and running tasks from the Live tab.</string>
     <string name="mode_why_jury">Use the Live tab to find agents and track their work.</string>
     <string name="mode_chats">Chats</string>

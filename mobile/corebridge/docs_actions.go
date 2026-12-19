@@ -1349,66 +1349,6 @@ func truncateUTF8(s string, maxBytes int) (string, bool) {
 	return s[:cut], true
 }
 
-func canonicalDocOriginTuple(u *url.URL) (string, string, bool) {
-	if u == nil || u.Scheme == "" || u.Host == "" {
-		return "", "", false
-	}
-	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return "", "", false
-	}
-	port := u.Port()
-	if port == "" {
-		switch scheme {
-		case "https":
-			port = "443"
-		case "http":
-			port = "80"
-		}
-	}
-	return scheme, host + ":" + port, true
-}
-
-// validateDocPreviewURL ensures a signed document preview URL uses an allowed
-// scheme and matches the connected Linger host origin (blocking file://,
-// javascript:, data:, linger://, and arbitrary external origins).
-func validateDocPreviewURL(previewURL, hostBaseURL string, allowPlainHTTP bool) error {
-	raw := strings.TrimSpace(previewURL)
-	if raw == "" {
-		return errors.New("corebridge: document preview URL is empty")
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("corebridge: invalid document preview URL: %w", err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	switch scheme {
-	case "https":
-	case "http":
-		if !allowPlainHTTP {
-			return errors.New("corebridge: document preview URL uses plain HTTP while TLS is required")
-		}
-	default:
-		return fmt.Errorf("corebridge: document preview URL scheme %q is blocked", u.Scheme)
-	}
-	s1, h1, ok1 := canonicalDocOriginTuple(u)
-	if !ok1 {
-		return errors.New("corebridge: document preview URL is missing host")
-	}
-	if strings.TrimSpace(hostBaseURL) != "" {
-		base, bErr := url.Parse(strings.TrimSpace(hostBaseURL))
-		if bErr != nil {
-			return errors.New("corebridge: invalid connected host base URL")
-		}
-		s2, h2, ok2 := canonicalDocOriginTuple(base)
-		if !ok2 || s1 != s2 || h1 != h2 {
-			return errors.New("corebridge: document preview URL does not match connected host origin")
-		}
-	}
-	return nil
-}
-
 func (r *Runtime) cacheDocBytes(cacheKey, contentType, filename string, data []byte) (string, error) {
 	if r == nil || r.media == nil || len(data) == 0 {
 		return "", errors.New("corebridge: media cache unavailable")

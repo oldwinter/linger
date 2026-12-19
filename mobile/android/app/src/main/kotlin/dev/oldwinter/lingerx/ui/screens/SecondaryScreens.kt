@@ -51,6 +51,7 @@ import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.WikiMemoryController
 import dev.oldwinter.lingerx.core.WorkController
+import dev.oldwinter.lingerx.core.WorkIdentityScopeKey
 import dev.oldwinter.lingerx.core.WorkPocketLogic
 import dev.oldwinter.lingerx.core.workCoreGateway
 import dev.oldwinter.lingerx.ui.components.LocalModes
@@ -88,21 +89,25 @@ fun WorkScreen(
     modifier: Modifier = Modifier,
     onOpenBriefing: (() -> Unit)? = null,
     onOpenPinnedCards: (() -> Unit)? = null,
+    currentScopeKeyProvider: (() -> WorkIdentityScopeKey)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    val scope = rememberCoroutineScope()
     val modes = LocalModes.current
     val latestContext by rememberUpdatedState(LocalContext.current)
     val core = modes?.core
-    val scopeKey = Triple(
-        currentActorId,
-        core?.tenantId ?: core?.activeHost?.tenantId,
-        core?.identity?.account?.id ?: core?.activeHost?.accountId,
+    val scopeKey = WorkIdentityScopeKey.from(
+        nativeCoreActive = nativeCoreActive,
+        core = core,
+        currentActorId = currentActorId,
     )
-    // Routine work belongs to one identity. Keep the screen scope for Pocket draft flushing.
-    val routineScope = key(nativeCoreActive, scopeKey) { rememberCoroutineScope() }
-    val controller = remember(nativeCoreActive, scopeKey) {
+    val latestScopeKey by rememberUpdatedState(scopeKey)
+    val liveScopeKeyProvider = currentScopeKeyProvider ?: { latestScopeKey }
+    // Bind both work and routine coroutine scopes to the active identity so
+    // switching account, tenant, host, or actor cancels every in-flight operation.
+    val scope = key(scopeKey) { rememberCoroutineScope() }
+    val routineScope = key(scopeKey) { rememberCoroutineScope() }
+    val controller = remember(scopeKey) {
         WorkController(
             beginRoutine = { modes?.begin?.invoke(AdvancedAction.ROUTINE) },
             scope = scope,
@@ -110,6 +115,8 @@ fun WorkScreen(
             gateway = workCoreGateway(nativeCoreActive),
             onToast = onShowToast,
             strings = { resId -> latestContext.getString(resId) },
+            boundScopeKey = scopeKey,
+            currentScopeKeyProvider = liveScopeKeyProvider,
         )
     }
     val ui by key(controller) { controller.state.collectAsState() }
@@ -125,8 +132,7 @@ fun WorkScreen(
     }
     DisposableEffect(controller) {
         onDispose {
-            controller.resetRoutineScope()
-            controller.flushPocketDraft()
+            controller.dispose()
         }
     }
 

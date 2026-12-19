@@ -99,7 +99,9 @@ private class RoutineOperation(private val controller: WorkController) {
     private val token = controller.state.value.routineScopeToken
 
     fun isCurrentScope(state: WorkUiState = controller.state.value): Boolean =
-        controller.routineScope.isActive && state.routineScopeToken == token
+        controller.routineScope.isActive &&
+            state.routineScopeToken == token &&
+            controller.isSameActiveScope()
 
     fun launch(block: suspend () -> Unit) {
         controller.routineScope.launch(controller.ioDispatcher) {

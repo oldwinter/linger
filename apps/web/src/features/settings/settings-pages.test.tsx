@@ -306,6 +306,40 @@ describe("Settings surfaces", () => {
     expect(within(nav).queryByRole("link", { name: "Voice" })).toBeNull();
   });
 
+  it("ignores IME Process Escape (keyCode 229) without clearing the settings filter, then clears on plain Escape", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+    const nav = await screen.findByRole("navigation", {
+      name: "Settings sections",
+    });
+    const box = screen.getByRole("searchbox", { name: "Find settings" });
+    fireEvent.change(box, { target: { value: "network activity" } });
+    const network = within(nav).getByRole("link", { name: "Network activity" });
+
+    // macOS WebKit/Chrome IME Process key events report isComposing: false with keyCode: 229.
+    fireEvent.keyDown(box, {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 229,
+    });
+    expect(box).toHaveValue("network activity");
+
+    fireEvent.keyDown(network, {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 229,
+    });
+    expect(box).toHaveValue("network activity");
+
+    // Plain Escape outside IME composition clears the filter cleanly.
+    fireEvent.keyDown(box, {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 27,
+    });
+    expect(box).toHaveValue("");
+  });
+
   it("presents General with the profile card and preferences under the grouped v4 sidebar", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
