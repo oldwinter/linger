@@ -38,6 +38,9 @@ async function ensureTlcJar() {
     if (!fs.existsSync(envJar)) {
       throw new Error(`TLA2TOOLS does not exist: ${envJar}`);
     }
+    if (sha256File(envJar) !== TLC_SHA256) {
+      throw new Error("TLA2TOOLS checksum mismatch");
+    }
     return envJar;
   }
   if (fs.existsSync(CACHE_JAR)) {
@@ -67,23 +70,24 @@ async function ensureTlcJar() {
   return CACHE_JAR;
 }
 
-function canRunTlc(javaBin, jarPath) {
-  const probe = spawnSync(javaBin, ["-cp", jarPath, "tlc2.TLC", "-h"], {
+// TLC 1.7.4 exits 1 for -h, including on a working JVM. The actual model run verifies the classpath.
+function canRunJava(javaBin) {
+  const probe = spawnSync(javaBin, ["-version"], {
     encoding: "utf8",
   });
   return probe.error === undefined && probe.status === 0;
 }
 
-function resolveJavaBinary(jarPath) {
+function resolveJavaBinary() {
   if (process.env.JAVA) {
-    if (canRunTlc(process.env.JAVA, jarPath)) {
+    if (canRunJava(process.env.JAVA)) {
       return process.env.JAVA;
     }
     throw new Error(
       `JAVA (${process.env.JAVA}) cannot run tla2tools.jar v${TLC_VERSION}`,
     );
   }
-  if (canRunTlc("java", jarPath)) {
+  if (canRunJava("java")) {
     return "java";
   }
   const where = spawnSync(
@@ -93,7 +97,7 @@ function resolveJavaBinary(jarPath) {
   );
   if (where.status === 0 && where.stdout.trim()) {
     const miseJava = where.stdout.trim();
-    if (canRunTlc(miseJava, jarPath)) {
+    if (canRunJava(miseJava)) {
       return miseJava;
     }
   }
@@ -251,7 +255,7 @@ function formatTrace(steps) {
 
 async function main() {
   const jarPath = await ensureTlcJar();
-  const javaBin = resolveJavaBinary(jarPath);
+  const javaBin = resolveJavaBinary();
   const cfgText = fs.readFileSync(cfgSource, "utf8");
   const { baseConfig, invariants } = parseConfig(cfgText);
 
@@ -315,9 +319,7 @@ async function main() {
       );
     }
 
-    if (anyError) process.exit(2);
-    if (anyFailed) process.exit(1);
-    process.exit(0);
+    process.exitCode = anyError ? 2 : anyFailed ? 1 : 0;
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
