@@ -34,6 +34,17 @@ function unavailable(error: unknown) {
   return error instanceof TeamHubError && [403, 404].includes(error.status);
 }
 
+function comparisonLists(value: TeamHubChatBranchComparison) {
+  const list = <T,>(items: T[] | null | undefined) =>
+    (Array.isArray(items) ? items : []).filter(Boolean);
+  return {
+    ...value,
+    context: list(value.context),
+    main: list(value.main),
+    branch: list(value.branch),
+  };
+}
+
 export function CreateBranchDialog({
   tenantId,
   roomId,
@@ -177,14 +188,15 @@ export function CompareBranchDialog({
           },
         ),
       );
+      const comparison = comparisonLists(result);
       if (
-        result.account_id !== accountId ||
-        result.tenant_id !== tenantId ||
-        result.context.at(-1)?.id !== messageId
+        comparison.account_id !== accountId ||
+        comparison.tenant_id !== tenantId ||
+        comparison.context.at(-1)?.id !== messageId
       ) {
         throw new Error("Mismatched branch");
       }
-      return result;
+      return comparison;
     },
     retry: false,
     gcTime: 0,

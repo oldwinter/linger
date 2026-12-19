@@ -37,7 +37,8 @@ export function TaskBudget({ taskId, tenantId }: Props) {
       if (!expanded && !state.data?.revision) return false;
       if (
         state.data?.state === "ended" &&
-        !state.data.sources.some((source) => source.in_flight)
+        (!Array.isArray(state.data.sources) ||
+          !state.data.sources.some((source) => source.in_flight))
       )
         return false;
       return 5000;
@@ -59,8 +60,9 @@ export function TaskBudget({ taskId, tenantId }: Props) {
         </Button>
       </div>
     );
+  const sources = Array.isArray(view.sources) ? view.sources : [];
   const warning = view.state === "near_limit" || view.state === "exhausted";
-  const paused = view.sources.filter((source) => source.paused).length;
+  const paused = sources.filter((source) => source.paused).length;
   const label =
     view.state === "unlimited"
       ? t(m.unlimited)
@@ -121,7 +123,7 @@ export function TaskBudget({ taskId, tenantId }: Props) {
       <div className="flex min-w-0 flex-col gap-2 border-t border-border/60 px-3 py-2">
         <p className="text-muted-foreground">{t(m.rule)}</p>
         <ul className="flex max-h-48 flex-col gap-1 overflow-y-auto">
-          {view.sources.map((s) => (
+          {sources.map((s) => (
             <li
               className="border-b border-border/50 pb-1 last:border-0"
               key={s.task_id}
@@ -199,12 +201,13 @@ function BudgetEditor({ view, tenantId, taskId }: Props & { view: Budget }) {
         }),
       ),
     onSuccess: async (updated) => {
-      const affected = new Set(updated.sources.map((source) => source.task_id));
+      const sources = Array.isArray(updated.sources) ? updated.sources : [];
+      const affected = new Set(sources.map((source) => source.task_id));
       await cache.cancelQueries({
         queryKey: prefix,
         predicate: ({ queryKey }) => affected.has(String(queryKey[3])),
       });
-      for (const source of updated.sources) {
+      for (const source of sources) {
         cache.setQueryData([...prefix, source.task_id], updated);
       }
       void cache.invalidateQueries({

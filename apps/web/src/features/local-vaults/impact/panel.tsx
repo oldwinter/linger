@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { teamHubIdentityQueryOptions } from "@/features/rooms/bootstrap-queries";
+import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -23,9 +23,10 @@ interface PanelProps {
 export default function ImpactPanel(props: PanelProps) {
   const { client } = useTeamHubRuntime();
   const identity = useQuery(teamHubIdentityQueryOptions(client));
-  const actor = identity.data?.actors.find(
-    (a) => a.tenant_id === props.tenantId,
-  );
+  const actors = Array.isArray(identity.data?.actors)
+    ? identity.data.actors
+    : [];
+  const actor = actors.find((a) => a.tenant_id === props.tenantId);
   const t = useT();
   if (identity.isPending)
     return <p role="status">{t(commonMessages.loading)}</p>;
