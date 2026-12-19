@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { subscribeHelperSidebarPreferences } from "@/features/helpers/profile";
+import { subscribeTemplates } from "@/features/library/document-table/templates";
 import { subscribeRecentDocuments } from "@/features/library/recent-documents";
 import { subscribeMeetingPlaybackSpeed } from "@/features/memory/meeting-playback-speed";
 import { subscribeMeetingResume } from "@/features/memory/meeting-resume";
@@ -42,6 +43,7 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     m.prefDesktopNotificationPause,
   "features/search/global-search-recent.ts": m.prefRecentSearches,
   "features/library/recent-documents.ts": m.prefRecentDocuments,
+  "features/library/document-table/templates.ts": m.prefDocumentTableTemplates,
   "features/memory/meeting-resume.ts": m.prefMeetingResume,
   "features/memory/meeting-playback-speed.ts": m.prefMeetingPlaybackSpeed,
   "features/wiki/recent-wiki-pages.ts": m.prefRecentWikiPages,
@@ -83,6 +85,7 @@ export function BrowserPreferencesSettings({
       subscribeDesktopNotificationPause(refresh),
       subscribeGlobalSearchHistory(refresh),
       subscribeRecentDocuments(refresh),
+      subscribeTemplates(refresh),
       subscribeMeetingResume(refresh),
       subscribeMeetingPlaybackSpeed(refresh),
       subscribeRecentWikiPages(refresh),

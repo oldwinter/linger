@@ -180,6 +180,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   prefHelperSidebar: "Helper list grouping",
   prefDesktopNotificationPause: "Desktop notification pause",
   prefRecentSearches: "Recent searches",
+  prefDocumentTableTemplates: "Document table templates",
   prefRecentDocuments: "Recently opened documents",
   prefMeetingResume: "Meeting listening positions",
   prefMeetingPlaybackSpeed: "Meeting playback speed",

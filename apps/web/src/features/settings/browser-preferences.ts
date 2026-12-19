@@ -3,6 +3,10 @@ import {
   hasHelperSidebarPreferences,
 } from "@/features/helpers/profile";
 import {
+  clearTemplates,
+  hasTemplates,
+} from "@/features/library/document-table/templates";
+import {
   clearAllRecentDocuments,
   hasRecentDocuments,
 } from "@/features/library/recent-documents";
@@ -148,6 +152,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRecentDocuments,
     label: "Recently opened documents",
     module: "features/library/recent-documents.ts",
+  },
+  {
+    clear: clearTemplates,
+    hasAnything: hasTemplates,
+    label: "Document table templates",
+    module: "features/library/document-table/templates.ts",
   },
   {
     clear: clearMeetingResume,
