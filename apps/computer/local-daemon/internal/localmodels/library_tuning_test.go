@@ -84,7 +84,7 @@ func TestMatrixC_LibraryTuningOverlaysConcurrencyQuietMsAndStandbyPolicy(t *test
 		Models: []wire.LocalModel{{
 			ID: testModel, PiModel: testPiModel, Name: "Qwen3 4B", State: "loaded", Concurrency: &probed,
 		}},
-	}, true)
+	}, true, nil)
 	row := modelState(snap, testModel)
 	if row == nil || row.Concurrency == nil || *row.Concurrency != 4 {
 		t.Fatalf("expected initial probed concurrency=4, got %+v", row)
