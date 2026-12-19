@@ -81,7 +81,19 @@ export interface DesktopCliStatus {
   readonly shellSnippet: string;
 }
 
+export interface VaultSourceRequest {
+  readonly tenantId: string;
+  readonly actorId: string;
+  readonly vaultId: string;
+  readonly relativePath: string;
+}
+
+export type VaultSourceResult =
+  | { status: "ok"; content: string }
+  | { status: "missing" | "denied" | "tooLarge" | "unavailable" };
+
 export interface DesktopLocalVaultsApi {
+  readSource(request: VaultSourceRequest): Promise<VaultSourceResult>;
   list(): Promise<readonly DesktopLocalVaultStatus[]>;
   pickAndMount(
     options?: DesktopLocalVaultPickMountOptions,

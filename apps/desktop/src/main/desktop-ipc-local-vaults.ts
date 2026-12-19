@@ -78,6 +78,13 @@ const revealFileSchema = z
   })
   .strict();
 
+const readSourceSchema = revealFileSchema
+  .extend({
+    tenantId: z.string().min(1).max(200),
+    actorId: z.string().min(1).max(200),
+  })
+  .strict();
+
 export function registerLocalVaultsIpcHandlers(
   handleMainFrame: (
     channel: string,
@@ -125,6 +132,11 @@ export function registerLocalVaultsIpcHandlers(
       request === undefined
         ? undefined
         : reindexSchema.parse(rejectForbiddenKeys(request)),
+    ),
+  );
+  handleMainFrame(IPC.localVaultsReadSource, (request) =>
+    localVaults.readSource(
+      readSourceSchema.parse(rejectForbiddenKeys(request)),
     ),
   );
   handleMainFrame(IPC.localVaultsSearch, (request) =>

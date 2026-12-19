@@ -28,6 +28,11 @@ virtual_surfaces:
     notes:
       Desktop 5-state HUD island window geometry and behavior live strictly in Electron
       main-process IPC.
+  - id: desktop.vault_source_review
+    domain: local_vaults
+    status: exempt
+    exemption_reason: desktop_ipc_only
+    notes: Human review of local citations uses enrolled Desktop IPC and device-local revisions. No new TeamHub operation.
   - id: desktop.quick_note_and_prefs
     domain: prefs
     status: exempt

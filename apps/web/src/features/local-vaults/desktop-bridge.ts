@@ -7,7 +7,19 @@ import type {
   LocalVaultStatus,
 } from "./types";
 
+export interface VaultSourceRequest {
+  readonly tenantId: string;
+  readonly actorId: string;
+  readonly vaultId: string;
+  readonly relativePath: string;
+}
+
+export type VaultSourceResult =
+  | { status: "ok"; content: string }
+  | { status: "missing" | "denied" | "tooLarge" | "unavailable" };
+
 export interface DesktopLocalVaultsBridge {
+  readSource?(request: VaultSourceRequest): Promise<VaultSourceResult>;
   list(): Promise<readonly LocalVaultStatus[]>;
   pickAndMount(options?: {
     readonly label?: string;

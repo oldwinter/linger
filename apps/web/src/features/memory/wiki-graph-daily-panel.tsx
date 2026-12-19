@@ -22,6 +22,7 @@ import { Button, buttonClassName } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { roomMessageSender } from "@/features/rooms/chat/room-message-sender";
 import { tenantRoomsQueryOptions } from "@/features/rooms/room-queries";
+import { SourceImpact } from "@/features/local-vaults/impact/entry";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -444,6 +445,14 @@ export function WikiGraphDailyPanel({
               {t(isDaily ? m.noDailyReport : m.noWeeklyReport)}
             </p>
           )}
+          {entry && !error && !pending ? (
+            <SourceImpact
+              className="px-5"
+              key={entry.id}
+              tenantId={tenantId}
+              target={{ kind, id: entry.id }}
+            />
+          ) : null}
           {anchors.error ? (
             <p role="alert" className="px-6 py-2 text-sm text-app-danger">
               {anchors.error}

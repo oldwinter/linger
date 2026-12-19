@@ -164,6 +164,7 @@ export function LocalVaultsPanel({
       if (!res.ok) {
         setActionError(formatActionError(res, t, t(m.unmountFailed)));
       } else {
+        await queryClient.invalidateQueries({ queryKey: ["vault-impact"] });
         setConfirmUnmountVault((current) =>
           current?.vault_id === vaultId ? null : current,
         );
