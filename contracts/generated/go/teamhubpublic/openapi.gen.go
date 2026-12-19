@@ -17,6 +17,87 @@ const (
 	SessionCookieScopes sessionCookieContextKey = "sessionCookie.Scopes"
 )
 
+// Defines values for AcceptanceAction.
+const (
+	AcceptanceActionAccept  AcceptanceAction = "accept"
+	AcceptanceActionAdd     AcceptanceAction = "add"
+	AcceptanceActionBind    AcceptanceAction = "bind"
+	AcceptanceActionEdit    AcceptanceAction = "edit"
+	AcceptanceActionMissing AcceptanceAction = "missing"
+	AcceptanceActionPass    AcceptanceAction = "pass"
+	AcceptanceActionRemove  AcceptanceAction = "remove"
+	AcceptanceActionRework  AcceptanceAction = "rework"
+)
+
+// Valid indicates whether the value is a known member of the AcceptanceAction enum.
+func (e AcceptanceAction) Valid() bool {
+	switch e {
+	case AcceptanceActionAccept:
+		return true
+	case AcceptanceActionAdd:
+		return true
+	case AcceptanceActionBind:
+		return true
+	case AcceptanceActionEdit:
+		return true
+	case AcceptanceActionMissing:
+		return true
+	case AcceptanceActionPass:
+		return true
+	case AcceptanceActionRemove:
+		return true
+	case AcceptanceActionRework:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AcceptanceEvidenceKind.
+const (
+	AcceptanceEvidenceKindCheck       AcceptanceEvidenceKind = "check"
+	AcceptanceEvidenceKindComment     AcceptanceEvidenceKind = "comment"
+	AcceptanceEvidenceKindDeliverable AcceptanceEvidenceKind = "deliverable"
+	AcceptanceEvidenceKindDocument    AcceptanceEvidenceKind = "document"
+)
+
+// Valid indicates whether the value is a known member of the AcceptanceEvidenceKind enum.
+func (e AcceptanceEvidenceKind) Valid() bool {
+	switch e {
+	case AcceptanceEvidenceKindCheck:
+		return true
+	case AcceptanceEvidenceKindComment:
+		return true
+	case AcceptanceEvidenceKindDeliverable:
+		return true
+	case AcceptanceEvidenceKindDocument:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AcceptanceRowStatus.
+const (
+	AcceptanceRowStatusMissing AcceptanceRowStatus = "missing"
+	AcceptanceRowStatusPassed  AcceptanceRowStatus = "passed"
+	AcceptanceRowStatusPending AcceptanceRowStatus = "pending"
+)
+
+// Valid indicates whether the value is a known member of the AcceptanceRowStatus enum.
+func (e AcceptanceRowStatus) Valid() bool {
+	switch e {
+	case AcceptanceRowStatusMissing:
+		return true
+	case AcceptanceRowStatusPassed:
+		return true
+	case AcceptanceRowStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ActionHomePriority.
 const (
 	ActionHomePriorityHigh   ActionHomePriority = "high"
@@ -16003,6 +16084,54 @@ func (e GetUrlPreviewFramingParamsPageScheme) Valid() bool {
 		return false
 	}
 }
+
+// AcceptanceAction defines model for AcceptanceAction.
+type AcceptanceAction string
+
+// AcceptanceChange defines model for AcceptanceChange.
+type AcceptanceChange struct {
+	Action      AcceptanceAction `json:"action"`
+	AgentId     *string          `json:"agent_id,omitempty"`
+	Confirmed   *bool            `json:"confirmed,omitempty"`
+	EvidenceKey *string          `json:"evidence_key,omitempty"`
+	ItemVersion int64            `json:"item_version"`
+	Revision    int64            `json:"revision"`
+	RowId       *string          `json:"row_id,omitempty"`
+	Text        *string          `json:"text,omitempty"`
+}
+
+// AcceptanceEvent defines model for AcceptanceEvent.
+type AcceptanceEvent struct {
+	Action AcceptanceAction `json:"action"`
+	At     time.Time        `json:"at"`
+	Row    AcceptanceRow    `json:"row"`
+}
+
+// AcceptanceEvidence defines model for AcceptanceEvidence.
+type AcceptanceEvidence struct {
+	Detail     *string                `json:"detail,omitempty"`
+	ItemNumber int64                  `json:"item_number"`
+	Key        string                 `json:"key"`
+	Kind       AcceptanceEvidenceKind `json:"kind"`
+	Label      string                 `json:"label"`
+	Reference  *string                `json:"reference,omitempty"`
+}
+
+// AcceptanceEvidenceKind defines model for AcceptanceEvidence.Kind.
+type AcceptanceEvidenceKind string
+
+// AcceptanceRow defines model for AcceptanceRow.
+type AcceptanceRow struct {
+	EvidenceKey *string             `json:"evidence_key,omitempty"`
+	Id          string              `json:"id"`
+	Label       string              `json:"label"`
+	Note        *string             `json:"note,omitempty"`
+	ReworkId    *string             `json:"rework_id,omitempty"`
+	Status      AcceptanceRowStatus `json:"status"`
+}
+
+// AcceptanceRowStatus defines model for AcceptanceRow.Status.
+type AcceptanceRowStatus string
 
 // Account defines model for Account.
 type Account struct {
@@ -34844,6 +34973,18 @@ type WorkItem struct {
 	WorkRoomId *Id `json:"work_room_id,omitempty"`
 }
 
+// WorkItemAcceptance defines model for WorkItemAcceptance.
+type WorkItemAcceptance struct {
+	AgentId     *string              `json:"agent_id,omitempty"`
+	AgentName   *string              `json:"agent_name,omitempty"`
+	Evidence    []AcceptanceEvidence `json:"evidence"`
+	History     []AcceptanceEvent    `json:"history"`
+	ItemVersion int64                `json:"item_version"`
+	OpenRework  bool                 `json:"open_rework"`
+	Revision    int64                `json:"revision"`
+	Rows        []AcceptanceRow      `json:"rows"`
+}
+
 // WorkItemAccessGrant defines model for WorkItemAccessGrant.
 type WorkItemAccessGrant struct {
 	Actor ActorRef `json:"actor"`
@@ -36458,6 +36599,12 @@ type UpdateWorkItemParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// ChangeWorkItemAcceptanceParams defines parameters for ChangeWorkItemAcceptance.
+type ChangeWorkItemAcceptanceParams struct {
+	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // DeleteWorkItemAccessGrantParams defines parameters for DeleteWorkItemAccessGrant.
 type DeleteWorkItemAccessGrantParams struct {
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -37416,6 +37563,9 @@ type UpdateWebSearchSettingsJSONRequestBody = UpdateWebSearchSettingsRequest
 
 // UpdateWorkItemJSONRequestBody defines body for UpdateWorkItem for application/json ContentType.
 type UpdateWorkItemJSONRequestBody = WorkItemUpdateRequest
+
+// ChangeWorkItemAcceptanceJSONRequestBody defines body for ChangeWorkItemAcceptance for application/json ContentType.
+type ChangeWorkItemAcceptanceJSONRequestBody = AcceptanceChange
 
 // ArchiveWorkItemJSONRequestBody defines body for ArchiveWorkItem for application/json ContentType.
 type ArchiveWorkItemJSONRequestBody = WorkItemVersionRequest

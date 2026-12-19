@@ -6168,6 +6168,26 @@ export interface paths {
     patch: operations["updateWorkItem"];
     trace?: never;
   };
+  "/v0/work-items/{workItemId}/acceptance": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        workItemId: components["parameters"]["WorkItemId"];
+      };
+      cookie?: never;
+    };
+    /** Read the human reviewer's checklist and currently accessible evidence. */
+    get: operations["getWorkItemAcceptance"];
+    put?: never;
+    /** Edit, review, request scoped rework or confirm acceptance as a Human. */
+    post: operations["changeWorkItemAcceptance"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/work-items/{workItemId}/transitions": {
     parameters: {
       query?: never;
@@ -21660,6 +21680,65 @@ export interface components {
       clear_parent?: boolean;
       /** @description Replaces the Work Item's structured deliverables list. */
       deliverables?: components["schemas"]["WorkItemDeliverable"][];
+    };
+    AcceptanceRow: {
+      id: string;
+      label: string;
+      /** @enum {string} */
+      status: "pending" | "passed" | "missing";
+      evidence_key?: string;
+      note?: string;
+      rework_id?: string;
+    };
+    /** @enum {string} */
+    AcceptanceAction:
+      | "add"
+      | "edit"
+      | "remove"
+      | "bind"
+      | "pass"
+      | "missing"
+      | "rework"
+      | "accept";
+    AcceptanceEvent: {
+      /** Format: date-time */
+      at: string;
+      action: components["schemas"]["AcceptanceAction"];
+      row: components["schemas"]["AcceptanceRow"];
+    };
+    AcceptanceEvidence: {
+      key: string;
+      /** @enum {string} */
+      kind: "document" | "comment" | "deliverable" | "check";
+      label: string;
+      /** Format: int64 */
+      item_number: number;
+      detail?: string;
+      reference?: string;
+    };
+    WorkItemAcceptance: {
+      /** Format: int64 */
+      revision: number;
+      /** Format: int64 */
+      item_version: number;
+      agent_id?: string;
+      agent_name?: string;
+      open_rework: boolean;
+      rows: components["schemas"]["AcceptanceRow"][];
+      history: components["schemas"]["AcceptanceEvent"][];
+      evidence: components["schemas"]["AcceptanceEvidence"][];
+    };
+    AcceptanceChange: {
+      action: components["schemas"]["AcceptanceAction"];
+      /** Format: int64 */
+      revision: number;
+      /** Format: int64 */
+      item_version: number;
+      row_id?: string;
+      text?: string;
+      evidence_key?: string;
+      agent_id?: string;
+      confirmed?: boolean;
     };
     WorkItemTransitionRequest: {
       /** Format: int64 */
@@ -38452,6 +38531,64 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getWorkItemAcceptance: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        workItemId: components["parameters"]["WorkItemId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current checklist with live evidence. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WorkItemAcceptance"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  changeWorkItemAcceptance: {
+    parameters: {
+      query?: never;
+      header: {
+        /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
+        "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+      };
+      path: {
+        workItemId: components["parameters"]["WorkItemId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AcceptanceChange"];
+      };
+    };
+    responses: {
+      /** @description Review saved. Reload to see current evidence. */
+      204: {
+        headers: {
+          "Idempotent-Replay": components["headers"]["IdempotentReplay"];
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   transitionWorkItem: {

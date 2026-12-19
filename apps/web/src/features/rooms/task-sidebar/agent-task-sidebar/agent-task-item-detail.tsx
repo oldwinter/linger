@@ -44,6 +44,8 @@ import {
   useWorkItemTransition,
 } from "@/features/work-items/work-item-queries";
 import { isManagedTaskRunning } from "@/features/work-items/work-item-transitions";
+import { updateFailureMessage } from "@/features/work-items/work-item-failure";
+import { WorkItemAcceptance } from "@/features/work-items/work-item-acceptance";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
@@ -206,9 +208,7 @@ export function AgentTaskItemDetail({
         setCloseGuardBlock({ error: err, resolution });
         return;
       }
-      setActionError(
-        err instanceof Error && err.message ? err.message : t(m.mutationFailed),
-      );
+      setActionError(updateFailureMessage(err, t));
     }
   }
 
@@ -549,6 +549,7 @@ export function AgentTaskItemDetail({
 
         {/* Structured deliverables */}
         <AgentTaskDeliverablesSection deliverables={item.deliverables} />
+        <WorkItemAcceptance item={item} key={item.id} />
 
         {/* Linked Personal Goal badge */}
         {item.goal_id && item.goal_title ? (

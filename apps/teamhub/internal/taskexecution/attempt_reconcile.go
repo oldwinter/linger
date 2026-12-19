@@ -387,6 +387,17 @@ func settleTaskTurn(
 	if len(pending) > 0 {
 		workItemState, resolution, status, reason = "in_progress", "", "waiting_for_approval", "pending_approval"
 	} else {
+		// A successful run can report its result and go idle while the Human
+		// still needs to accept the delivery. The task row is locked above.
+		needsReview, err := queries.HasWorkItemAcceptance(ctx, store.HasWorkItemAcceptanceParams{
+			WorkItemID: input.TaskID, TenantID: lease.TenantID,
+		})
+		if err != nil {
+			return err
+		}
+		if needsReview {
+			workItemState, resolution = "in_progress", ""
+		}
 		if reply = strings.TrimSpace(reply); reply == "" {
 			reply = "(no reply)"
 		}
