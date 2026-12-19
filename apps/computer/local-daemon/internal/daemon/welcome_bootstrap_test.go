@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
@@ -22,7 +23,7 @@ type trackedWelcomeTracker struct {
 	done          chan string
 }
 
-func (tr *trackedWelcomeTracker) run(name string, delay time.Duration) {
+func (tr *trackedWelcomeTracker) run(name string, delay time.Duration, cached *atomic.Bool, publish func()) {
 	cur := atomic.AddInt32(&tr.active, 1)
 	for {
 		prev := atomic.LoadInt32(&tr.maxConcurrent)
@@ -36,6 +37,10 @@ func (tr *trackedWelcomeTracker) run(name string, delay time.Duration) {
 	if delay > 0 {
 		time.Sleep(delay)
 	}
+	// Match the libraries: commit before publishing. A done receipt lets
+	// the test disconnect, so it must also cover the entire publish call.
+	cached.Store(true)
+	publish()
 	atomic.AddInt32(&tr.active, -1)
 	tr.done <- name
 }
@@ -64,10 +69,8 @@ func (f *bootstrapLocalModelsFake) PublishCachedIfFresh(context.Context) bool {
 
 func (f *bootstrapLocalModelsFake) Refresh(context.Context) wire.LocalModelsSnapshot {
 	f.refreshCalls.Add(1)
-	f.tracker.run("models", f.delay)
 	snap := wire.LocalModelsSnapshot{Available: true}
-	f.publish(snap)
-	f.cached.Store(true)
+	f.tracker.run("models", f.delay, &f.cached, func() { f.publish(snap) })
 	return snap
 }
 
@@ -90,10 +93,8 @@ func (f *bootstrapLocalSpeechFake) PublishCachedIfFresh(context.Context) bool {
 
 func (f *bootstrapLocalSpeechFake) Refresh(context.Context) wire.LocalSpeechSnapshot {
 	f.refreshCalls.Add(1)
-	f.tracker.run("speech", f.delay)
 	snap := wire.LocalSpeechSnapshot{Available: true, Models: []wire.LocalSpeechModel{}}
-	f.publish(snap)
-	f.cached.Store(true)
+	f.tracker.run("speech", f.delay, &f.cached, func() { f.publish(snap) })
 	return snap
 }
 
@@ -116,11 +117,42 @@ func (f *bootstrapLocalTtsFake) PublishCachedIfFresh(context.Context) bool {
 
 func (f *bootstrapLocalTtsFake) Refresh(context.Context) wire.LocalTtsSnapshot {
 	f.refreshCalls.Add(1)
-	f.tracker.run("tts", f.delay)
 	snap := wire.LocalTtsSnapshot{Available: true, Models: []wire.LocalTtsModel{}}
-	f.publish(snap)
-	f.cached.Store(true)
+	f.tracker.run("tts", f.delay, &f.cached, func() { f.publish(snap) })
 	return snap
+}
+
+func TestWelcomeBootstrapReconnectDuringTtsPublish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tracker := &trackedWelcomeTracker{done: make(chan string, 2)}
+		release := make(chan struct{})
+		var published atomic.Int32
+		tts := &bootstrapLocalTtsFake{
+			tracker: tracker,
+			publish: func(wire.LocalTtsSnapshot) {
+				<-release
+				published.Add(1)
+			},
+		}
+		d := &Daemon{localTts: tts}
+		d.bootstrapLocalCapabilities(t.Context(), false, false, true)
+		synctest.Wait()
+		if len(tracker.done) != 0 {
+			t.Error("cold refresh signaled completion before TTS publication returned")
+		}
+
+		// A reconnect during publication must see the already committed cache.
+		d.bootstrapLocalCapabilities(t.Context(), false, false, true)
+		synctest.Wait()
+		close(release)
+		synctest.Wait()
+		if got := tts.refreshCalls.Load(); got != 1 {
+			t.Errorf("TTS refreshes = %d, want one cold refresh", got)
+		}
+		if got := published.Load(); got != 2 {
+			t.Errorf("TTS publications = %d, want one per welcome", got)
+		}
+	})
 }
 
 func TestWelcomeBootstrapStaggersColdConnectAndSkipsPythonOnReconnect(t *testing.T) {
