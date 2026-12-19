@@ -294,7 +294,12 @@ export function RecordCard({
           (forget ? (
             <>
               <p>{t(m.confirmForget)}</p>
-              <Button size="compact" tone="danger" onClick={onForget}>
+              <Button
+                data-voice-risk="never"
+                size="compact"
+                tone="danger"
+                onClick={onForget}
+              >
                 {t(c.delete)}
               </Button>
               <Button size="compact" onClick={() => setForget(false)}>

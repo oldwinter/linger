@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
 import { clearAccountPreferenceKeys } from "@/lib/local-preference-keys";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearCommitmentLedgers,
   collect,
   draft,
+  hasCommitmentLedgers,
   isFollowUp,
   ledgerKey,
   mergeMention,
   readLedger,
   saveLedger,
   sourcePath,
+  subscribeCommitmentLedgers,
   type Excerpt,
   type Suggestion,
 } from "./ledger";
@@ -137,6 +140,34 @@ describe("commitment ledger", () => {
         [draft(chat("b", "me", "2026-12-22T10:00:00Z"), "me")],
       ),
     ).toHaveLength(2);
+  });
+  it("notifies settings, prunes empty ledgers and clears only local commitments across accounts", () => {
+    const first = ledgerKey("a", "t", "me");
+    const second = ledgerKey("b", "t", "me");
+    const rows = [draft(chat("a"), "me")];
+    const changed = vi.fn();
+    const stop = subscribeCommitmentLedgers(changed);
+    try {
+      localStorage.setItem("unrelated", "keep");
+      expect(hasCommitmentLedgers()).toBe(false);
+      saveLedger(first, [], rows);
+      expect(hasCommitmentLedgers()).toBe(true);
+      expect(readLedger(second)).toEqual([]);
+      saveLedger(first, rows, []);
+      expect(hasCommitmentLedgers()).toBe(false);
+      saveLedger(first, [], rows);
+      saveLedger(second, [], [draft(chat("b"), "me")]);
+      expect(readLedger(first)).toEqual(rows);
+      clearCommitmentLedgers();
+      expect(changed).toHaveBeenCalledTimes(5);
+      expect(hasCommitmentLedgers()).toBe(false);
+      expect(readLedger(first)).toEqual([]);
+      expect(readLedger(second)).toEqual([]);
+      expect(() => saveLedger(first, rows, rows)).toThrow();
+      expect(localStorage.getItem("unrelated")).toBe("keep");
+    } finally {
+      stop();
+    }
   });
   it("separates account, space and actor, refuses stale writes and fails closed on corrupt data", () => {
     const key = ledgerKey("a", "t", "me");

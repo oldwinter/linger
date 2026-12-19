@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { MemoryRouter, Routes, Route } from "react-router";
 import { beforeEach, expect, it, vi } from "vitest";
+import { collectVoiceElements } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { WorkItemsPage } from "@/features/work-items/work-items-page";
 import { seedRoomUpload } from "@/test/document-scenarios";
@@ -69,6 +70,35 @@ async function choose(text: string) {
 }
 
 beforeEach(() => localStorage.clear());
+
+it("keeps removal and deletion out of voice commands while allowing manual confirmation", async () => {
+  fixture();
+  const view = await choose("share the schedule");
+  function manualOnly(name: string) {
+    const button = view.getByRole("button", { name });
+    expect(button).toHaveAttribute("data-voice-risk", "never");
+    vi.spyOn(button, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(10, 10, 100, 25),
+    );
+    const offered = (riskyTargets: boolean) =>
+      collectVoiceElements(120, { riskyTargets }).map((item) => item.name);
+    expect(offered(true)).toContain(name);
+    expect(offered(false)).not.toContain(name);
+    return button;
+  }
+  fireEvent.click(view.getByText("Selected (1)"));
+  manualOnly("Clear selection");
+  fireEvent.click(manualOnly("Remove"));
+  const source = view.getByRole("checkbox", { name: /share the schedule/ });
+  expect(source).not.toBeChecked();
+  fireEvent.click(source);
+  fireEvent.click(view.getByRole("button", { name: "Add manually" }));
+  fireEvent.click(view.getByRole("button", { name: "Ignore" }));
+  fireEvent.click(view.getByRole("button", { name: "Forget local copy" }));
+  expect(readLedger(key)).toHaveLength(1);
+  fireEvent.click(manualOnly("Delete"));
+  expect(localStorage.getItem(key)).toBeNull();
+});
 
 it("reviews selected text, edits, creates one self-assigned issue on explicit submit and retains a local link", async () => {
   const runtime = fixture();

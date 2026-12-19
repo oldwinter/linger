@@ -384,6 +384,7 @@ export function SourcePicker({
                     <strong>{item.label}</strong> {item.text}
                   </span>
                   <Button
+                    data-voice-risk="never"
                     size="compact"
                     tone="ghost"
                     onClick={() =>
@@ -395,7 +396,11 @@ export function SourcePicker({
                 </div>
               ))}
             </div>
-            <Button size="compact" onClick={() => setSelected([])}>
+            <Button
+              data-voice-risk="never"
+              size="compact"
+              onClick={() => setSelected([])}
+            >
               {t(m.clear)}
             </Button>
           </details>

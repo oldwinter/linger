@@ -3,9 +3,14 @@ import { meetingLineOpenUrl } from "@/features/memory/meeting-copied-line";
 import { meetingPath } from "@/features/memory/meeting-routes";
 import { messageLink } from "@/features/rooms/message-link";
 import { roomChatPath } from "@/features/rooms/room-routes";
-import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { dayKey } from "@/lib/date-format";
-import { ACCOUNT_PREFERENCE_KEY_PREFIXES } from "@/lib/local-preference-keys";
+import {
+  ACCOUNT_PREFERENCE_KEY_PREFIXES,
+  notifyPreferenceChange,
+  removePreferenceKeys,
+  storedPreferenceKeys,
+  subscribePreferenceChange,
+} from "@/lib/local-preference-keys";
 import { workItemTitle } from "@/features/work-items/work-item-create-draft";
 
 export type Suggestion = components["schemas"]["CommitmentSuggestion"];
@@ -77,7 +82,7 @@ export function draft(
     throw new Error("Invalid excerpt");
   const action = workItemTitle(prediction?.action ?? quote);
   return {
-    id: createTeamHubIdempotencyKey(),
+    id: crypto.getRandomValues(new Uint32Array(4)).join("-"),
     status: "review",
     owner: prediction?.owner || source.speaker,
     ownerId,
@@ -183,15 +188,28 @@ export function isFollowUp(row: Commitment, source: Excerpt, actorId: string) {
   );
 }
 
+const ledgerPrefix = ACCOUNT_PREFERENCE_KEY_PREFIXES.commitments;
+const ledgerChanged = "commitment-ledger-changed";
+
+export function hasCommitmentLedgers() {
+  return storedPreferenceKeys([ledgerPrefix]).length > 0;
+}
+
+export function clearCommitmentLedgers() {
+  removePreferenceKeys([ledgerPrefix]);
+  notifyPreferenceChange(ledgerChanged);
+}
+
+export function subscribeCommitmentLedgers(listener: () => void) {
+  return subscribePreferenceChange(ledgerChanged, listener);
+}
+
 export function ledgerKey(
   accountId: string,
   tenantId: string,
   actorId: string,
 ) {
-  return (
-    ACCOUNT_PREFERENCE_KEY_PREFIXES.commitments +
-    JSON.stringify([accountId, tenantId, actorId])
-  );
+  return ledgerPrefix + JSON.stringify([accountId, tenantId, actorId]);
 }
 
 function validExcerpt(value: Excerpt) {
@@ -245,5 +263,7 @@ export function saveLedger(
 ) {
   if (JSON.stringify(readLedger(key)) !== JSON.stringify(previous))
     throw new Error("Commitments changed in another window");
-  localStorage.setItem(key, JSON.stringify(next));
+  if (next.length) localStorage.setItem(key, JSON.stringify(next));
+  else localStorage.removeItem(key);
+  notifyPreferenceChange(ledgerChanged);
 }
