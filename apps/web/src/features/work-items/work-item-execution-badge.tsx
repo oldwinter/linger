@@ -5,9 +5,8 @@ import { cn } from "@/lib/cn";
 import { taskBudgetMessages as budgetMessages } from "./task-budget.messages";
 import { workItemsMessages as m } from "./work-items.messages";
 
-export type WorkItemExecutionStatus = NonNullable<
-  TeamHubWorkItem["task_execution"]
->["status"];
+type Execution = NonNullable<TeamHubWorkItem["task_execution"]>;
+export type WorkItemExecutionStatus = Execution["status"];
 
 /**
  * Shared execution status pill rendered in both List rows and Kanban cards so
@@ -16,16 +15,15 @@ export type WorkItemExecutionStatus = NonNullable<
  */
 export function WorkItemExecutionBadge({
   className,
-  reasonCode,
-  status,
+  execution,
   t,
 }: {
   className?: string;
-  reasonCode?: string;
-  status: WorkItemExecutionStatus;
+  execution: Execution;
   t: Translate;
 }) {
-  const paused = reasonCode === "budget_exhausted";
+  const { status } = execution;
+  const paused = execution.reason_code === "budget_exhausted";
   const label = paused
     ? t(budgetMessages.paused)
     : status === "running"
