@@ -128,22 +128,63 @@ test("leaves and rejoins through Room settings while preserving role on every se
 }, testInfo) => {
   const fixture = await new RoomDocumentE2EHarnessClient(request).reset();
   const alice = await openRoomChat(browser, fixture);
-  const otherAlice = await openRoomChat(browser, fixture);
+  const otherAlice = await openRoomChat(browser, fixture).catch(
+    async (error) => {
+      await alice.context.close();
+      throw error;
+    },
+  );
   const roomUrl = new URL(
     `/t/${fixture.tenant_id}/rooms/${fixture.room_id}/chat`,
     alice.page.url(),
   ).href;
   try {
     const room = alice.page.locator(".app-room-surface");
-    const timeline = room.getByLabel("Room timeline", { exact: true });
-    const name = await room.getByRole("heading").first().textContent();
-    await alice.page
-      .getByLabel("Message Room", { exact: true })
-      .fill("Before leaving proof");
-    await alice.page.getByLabel("Message Room", { exact: true }).press("Enter");
-    await expect(
-      timeline.getByText("Before leaving proof", { exact: true }),
-    ).toBeVisible();
+    const name = await room.getByRole("heading", { level: 1 }).textContent();
+    const body = "Before leaving proof";
+    const path = `/v0/rooms/${fixture.room_id}/messages`;
+    const composer = alice.page.getByLabel("Message Room", { exact: true });
+    await composer.fill(body);
+    const sent = alice.page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === path,
+    );
+    await composer.press("Enter");
+    const response = await sent;
+    expect(response.status()).toBe(201);
+    const message = await response.json();
+    expect(message.id).toEqual(expect.any(String));
+    expect(message.raw_message).toBe(body);
+    const expectHistory = async (session: typeof alice) => {
+      const timeline = session.page.getByLabel("Room timeline", {
+        exact: true,
+      });
+      const committed = timeline
+        .locator("article[data-message-id]")
+        .filter({ hasText: body });
+      await expect(committed).toHaveCount(1);
+      await expect(committed).toHaveAttribute("data-message-id", message.id);
+      await expect(
+        timeline
+          .locator("article:not([data-message-id])")
+          .filter({ hasText: body }),
+      ).toHaveCount(0);
+      await expect(timeline.getByText(body, { exact: true })).toBeVisible();
+      const history = await session.page.request.get(
+        new URL(path, roomUrl).href,
+      );
+      expect(history.status()).toBe(200);
+      const { items } = await history.json();
+      expect(
+        items.filter(
+          (row: { raw_message: string }) => row.raw_message === body,
+        ),
+      ).toEqual([expect.objectContaining({ id: message.id })]);
+    };
+    await expectHistory(alice);
+    await alice.page.reload();
+    await expectHistory(alice);
     await alice.page.getByRole("button", { name: /^Open .+ details$/ }).click();
     const panel = alice.page.getByTestId("panel-room-settings");
     await expect(panel).toBeVisible();
@@ -204,9 +245,8 @@ test("leaves and rejoins through Room settings while preserving role on every se
     await expect(
       panel.getByRole("button", { name: `Join ${name}` }),
     ).toBeVisible();
-    await expect(
-      timeline.getByText("Before leaving proof", { exact: true }),
-    ).toBeVisible();
+    await expectHistory(alice);
+    await expectHistory(otherAlice);
     await alice.page.screenshot({ path: testInfo.outputPath("left-room.png") });
     await panel.getByRole("button", { name: `Join ${name}` }).click();
     await expect(
@@ -221,6 +261,8 @@ test("leaves and rejoins through Room settings while preserving role on every se
     await expect(
       panel.getByRole("button", { name: `Rename ${name}`, exact: true }),
     ).toBeVisible();
+    await expectHistory(alice);
+    await expectHistory(otherAlice);
     await alice.page.screenshot({
       path: testInfo.outputPath("rejoined-owner.png"),
     });
