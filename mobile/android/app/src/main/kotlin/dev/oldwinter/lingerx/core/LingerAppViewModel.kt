@@ -42,101 +42,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
-enum class RootTab(val index: Int) {
-    ROOMS(0),
-    LIVE(1),
-    WORK(2),
-    LIBRARY(3),
-    MORE(4);
-
-    companion object {
-        fun fromIndex(index: Int): RootTab = entries.firstOrNull { it.index == index } ?: ROOMS
-    }
-}
-
-sealed interface AppRoute {
-    data object Connect : AppRoute
-    data class Main(val tab: RootTab = RootTab.ROOMS) : AppRoute
-    data class RoomChat(
-        val roomId: String,
-        val parentRoomId: String? = null,
-        val parentRoomName: String? = null,
-        val focusMessageId: String? = null,
-    ) : AppRoute
-    data class RoomInspector(val roomId: String) : AppRoute
-    data class Voice(val roomId: String, val roomName: String, val agentId: String) : AppRoute
-    data class RunWatch(val roomId: String, val runId: String, val fromChat: Boolean = false) : AppRoute
-    data class Search(val returnTab: RootTab = RootTab.LIBRARY, val initialQuery: String = "") : AppRoute
-    data class DocumentReader(
-        val docId: String,
-        val initialTitle: String = "",
-        val returnRoute: AppRoute? = null,
-    ) : AppRoute
-    data class Workspace(
-        val initialCwd: String? = null,
-        val returnRoute: AppRoute? = null,
-    ) : AppRoute
-    data object Terminals : AppRoute
-    data class TerminalDetail(
-        val address: String,
-        val computerId: String = "",
-        val returnToLive: Boolean = false,
-    ) : AppRoute
-    data class Briefing(val returnRoute: AppRoute? = null) : AppRoute; data class WorldRadio(val returnRoute: AppRoute? = null) : AppRoute
-    data class PinnedCards(val returnRoute: AppRoute? = null) : AppRoute
-    data class SettingsDetail(val section: SettingsDetailSection) : AppRoute
-    data object Helpers : AppRoute
-    data class HelperDetail(val helperId: String, val fromArchived: Boolean = false) : AppRoute
-    data object ArchivedHelpers : AppRoute
-}
-
-data class MinimizedVoiceCall(
-    val roomId: String,
-    val roomName: String,
-    val agentId: String,
-    val agentName: String,
-)
-
-data class TownToast(
-    val id: Long,
-    val message: String,
-    val actionLabel: String? = null,
-    val isError: Boolean = false,
-    val onAction: (() -> Unit)? = null,
-)
-
-data class LingerUiState(
-    val route: AppRoute = AppRoute.Main(RootTab.ROOMS),
-    val nativeCoreActive: Boolean = false,
-    val lastRev: Long = 0L,
-    val core: CoreScopeDto = CoreScopeDto(),
-    val discovered: List<DiscoveredHostDto> = emptyList(),
-    val roomsScope: RoomsScopeDto = RoomsScopeDto(),
-    val activeRoomDetail: RoomDetailScopeDto? = null,
-    val liveScope: LiveScopeDto = LiveScopeDto(),
-    val libraryScope: LibraryScopeDto = LibraryScopeDto(),
-    val settingsScope: SettingsScopeDto = SettingsScopeDto(),
-    val activeVoiceSession: VoicePreparedSessionDto? = null,
-    val minimizedVoice: MinimizedVoiceCall? = null,
-    val toast: TownToast? = null,
-    val workItems: List<WorkItemDto> = emptyList(),
-    val libraryDocs: List<LibraryDocDto> = emptyList(),
-    val isRefreshing: Boolean = false,
-    val bannerError: String? = null,
-    val lastCoreTransientError: String? = null,
-    val connectReturnRoute: AppRoute? = null,
-    val busy: Boolean = false,
-    val pinProbe: PairProbeDto? = null,
-    val pinProbeBusy: Boolean = false,
-    val pendingPairConfirmation: PendingPairConfirmation? = null,
-) {
-    fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {
-        "light" -> false
-        "dark" -> true
-        else -> osIsDark
-    }
-}
-
 /**
  * Single-activity reactive state holder backed by mobile/corebridge over JNI.
  * Falls back cleanly to a deterministic offline preview state mirroring
@@ -721,6 +626,74 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(route = AppRoute.Search(returnTab, initialQuery.trim())) }
     }
 
+    private var sourceRequest = 0L
+
+    fun openSource(source: MessageSource, origin: LingerUiState) = locateSource(origin) { source }
+
+    fun openTaskSource(task: TenantRunningTaskDto, origin: LingerUiState) =
+        locateSource(origin) { task.resolveSource() }
+
+    private fun locateSource(origin: LingerUiState, resolve: () -> MessageSource?) {
+        val token = ++sourceRequest
+        val identity = origin.identityKey()
+        fun current() = token == sourceRequest && _uiState.value.route === origin.route &&
+            _uiState.value.identityKey() == identity
+        if (!current()) return
+        if (!origin.core.demoMode && (!origin.core.online || !origin.core.isConnected)) {
+            showToast(appString(R.string.graphite_offline))
+            return
+        }
+        viewModelScope.launch {
+            val hint = launch {
+                delay(700)
+                if (current()) showToast(appString(R.string.graphite_locating))
+            }
+            val target = withContext(Dispatchers.IO) { resolve() }
+            hint.cancel()
+            if (!current()) return@launch
+            if (target == null) {
+                showToast(appString(R.string.graphite_missing))
+                return@launch
+            }
+            target.unavailableReason(_uiState.value)?.let { showToast(appString(it)); return@launch }
+            val room = _uiState.value.roomsScope.rooms.single { it.id == target.roomId }
+            val roomId = room.id
+            val tab = (origin.route as? AppRoute.Main)?.tab ?: (origin.route as? AppRoute.RoomChat)?.sourceTab
+            val fromCore = origin.nativeCoreActive && !isLocalDemoRoom(roomId)
+            for (page in 0..2) {
+                if (!current()) return@launch
+                val detail = if (fromCore) {
+                    val result = withContext(Dispatchers.IO) { target.loadPage(older = page > 0) }
+                    if (!current()) return@launch
+                    result.error?.let { showToast(appString(it)); return@launch }
+                    result.detail
+                } else buildCachedOrFallbackDetail(roomId, origin)
+                if (!current()) return@launch
+                target.unavailableReason(_uiState.value)?.let { showToast(appString(it)); return@launch }
+                if (detail == null || detail.roomId != roomId) break
+                val message = detail.messages.singleOrNull { target.matches(it, room) }
+                if (message != null) {
+                    if (target.decisionId != null && message.card?.decodeTyped()?.isPending() != true) {
+                        showToast(appString(R.string.graphite_expired))
+                        return@launch
+                    }
+                    val loaded = detail.copy(room = room, actorAvatars = origin.roomsScope.actorAvatars + detail.actorAvatars)
+                    roomDetailsCache[roomId] = loaded
+                    val chat = AppRoute.RoomChat(roomId, focusMessageId = target.messageId,
+                        sourceTab = tab, focusRequest = token)
+                    _uiState.update { it.copy(route = chat, activeRoomDetail = loaded) }
+                    if (fromCore) {
+                        chatActions.loadPins(roomId)
+                        if (room.unreadMessageCount > 0) markRoomRead(roomId)
+                    }
+                    return@launch
+                }
+                if (!detail.hasMore || !fromCore) break
+            }
+            showToast(appString(R.string.graphite_missing))
+        }
+    }
+
     fun openRoom(
         roomId: String,
         parentRoomId: String? = null,
@@ -1083,7 +1056,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is AppRoute.RoomChat -> {
                 val parentId = route.parentRoomId
-                if (!parentId.isNullOrBlank()) {
+                if (route.sourceTab != null) {
+                    selectTab(route.sourceTab)
+                } else if (!parentId.isNullOrBlank()) {
                     openRoom(parentId)
                 } else {
                     _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS)) }
@@ -1478,12 +1453,51 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         )
     }
 
+    // An interrupted request may have reached the connector. Never retry the same approval
+    // automatically, including when another copy of the card is visible in Live.
+    internal val reviewEdits = ReviewEdits()
+    private val outboundAttempts = mutableSetOf<OutboundAttempt>()
+
     fun submitDecision(
         roomId: String,
         decisionId: String,
         submission: DecisionSubmission,
+        origin: LingerUiState = _uiState.value,
         onDone: (ok: Boolean, error: String?) -> Unit = { _, _ -> },
     ) {
+        if (submission.outbound || submission.editedBody != null || submission.expectedDigest != null) {
+            val attempt = OutboundAttempt(origin.identityKey(), roomId, decisionId, submission.expectedVersion)
+            if (!attempt.validIn(_uiState.value, submission) || isLocalDemoRoom(roomId)) {
+                onDone(false, appString(R.string.graphite_draft_stale))
+                return
+            }
+            if (!outboundAttempts.add(attempt)) {
+                onDone(false, appString(R.string.graphite_draft_unknown))
+                return
+            }
+            val payload = submission.toCoreBridgePayload(roomId, decisionId)
+            viewModelScope.launch {
+                val response = withContext(Dispatchers.IO) {
+                    if (!attempt.validIn(_uiState.value, submission)) return@withContext null
+                    val result = CoreBridge.dispatch("rooms.decideCard", payload)
+                    if (attempt.scope == _uiState.value.identityKey()) {
+                        refreshScopes(listOf("core", "rooms", "live", "room:$roomId"))
+                    }
+                    result
+                }
+                if (response == null) outboundAttempts.remove(attempt)
+                if (attempt.scope != _uiState.value.identityKey()) return@launch
+                val status = response?.deliveryStatus(roomId, decisionId)
+                val label = if (response == null || response.code == "PAYLOAD_DIGEST_MISMATCH") {
+                    R.string.graphite_draft_stale
+                } else deliveryLabel(status)
+                val completed = status == "succeeded" || status == "denied"
+                val text = appString(label)
+                showToast(text)
+                onDone(completed, text.takeUnless { completed })
+            }
+            return
+        }
         if (!_uiState.value.nativeCoreActive || isLocalDemoRoom(roomId)) {
             val outcome = when (submission.decision.lowercase()) {
                 DecisionVerb.APPROVE -> "approved"
@@ -1989,6 +2003,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun clearPerHostCaches(clearPersistedDrafts: Boolean = false) {
+        sourceRequest++
         if (clearPersistedDrafts) drafts.clearAll() else drafts.clearMemory()
         toolReturn = null
         chatScope?.cancel()

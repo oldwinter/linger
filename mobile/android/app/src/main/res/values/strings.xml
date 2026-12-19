@@ -3,7 +3,7 @@
     <string name="app_name">LingerX</string>
 
     <!-- Bottom navigation tabs -->
-    <string name="tab_rooms">Rooms</string>
+    <string name="tab_rooms">Messages</string>
     <string name="tab_live">Live</string>
     <string name="tab_work">Work</string>
     <string name="tab_library">Library</string>
@@ -30,7 +30,7 @@
     <string name="lang_zh">&#x4E2D;&#x6587;</string>
 
     <!-- Rooms screen -->
-    <string name="rooms_title">Rooms</string>
+    <string name="rooms_title">Messages</string>
     <string name="rooms_search_a11y">Search rooms</string>
     <string name="rooms_compose_a11y">New room</string>
     <string name="rooms_filter_all">All</string>
@@ -181,7 +181,7 @@
     <string name="voice_demo_agent_caption_3">Copy that. Minimize anytime and I will keep the session warm.</string>
 
     <!-- Live & Terminals -->
-    <string name="live_title">Live</string>
+    <string name="live_title">Live Center</string>
     <string name="terminals_title">Terminals</string>
     <string name="status_online">Online</string>
     <string name="status_offline">Offline</string>

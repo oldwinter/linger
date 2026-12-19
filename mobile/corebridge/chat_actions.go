@@ -762,3 +762,21 @@ func (d *demoState) openDemoThread(roomID, msgID string) api.Room {
 	}
 	return th
 }
+
+// History navigation needs to distinguish a revoked room from an absent message.
+// Keep the generic action classifier unchanged for unrelated commands.
+func roomHistoryErrorCode(err error) string {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.IsUnauthenticated() || apiErr.StatusCode == http.StatusForbidden {
+			return "FORBIDDEN"
+		}
+		if apiErr.StatusCode == http.StatusNotFound {
+			return "NOT_FOUND"
+		}
+	}
+	if api.IsHostUnreachableError(err) {
+		return "HOST_OFFLINE"
+	}
+	return classifyErrorCode(err)
+}

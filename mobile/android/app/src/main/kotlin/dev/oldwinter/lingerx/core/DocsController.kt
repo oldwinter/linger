@@ -41,6 +41,8 @@ object PreviewDocsGateway : DocsGateway {
 }
 
 data class DocsTreeUiState(
+    val recentlyOpened: List<String> = emptyList(),
+    val recentImages: Map<String, RecentImage> = emptyMap(),
     val activeView: DocsTreeView = DocsTreeView.MY,
     val selectedRoomId: String = "",
     val folderTrails: Map<DocsTreeView, List<DocFolderCrumb>> = emptyMap(),
@@ -530,6 +532,18 @@ class DocsController(
 
     // --- Document Reader ---
 
+    private fun recordOpen(id: String, detail: DocDetailDto) {
+        _treeState.update { state ->
+            val recent = (listOf(id) + state.recentlyOpened.filterNot { it == id }).take(6)
+            val images = state.recentImages.filterKeys { it != id && it in recent }.toMutableMap()
+            val content = detail.content
+            if (content != null && content.kind == DocMediaKind.IMAGE.wireValue && content.versionId.isNotBlank()) {
+                images[id] = RecentImage(content.versionId, content.localPath, detail.document?.tenantId.orEmpty())
+            }
+            state.copy(recentlyOpened = recent, recentImages = images)
+        }
+    }
+
     fun loadDocument(docId: String, initialTitle: String = "") {
         val cleanId = docId.trim()
         if (cleanId.isEmpty()) return
@@ -549,6 +563,7 @@ class DocsController(
         val gw = gateway()
         if (!gw.isActive) {
             val preview = buildPreviewDocDetail(cleanId, cleanTitle)
+            recordOpen(cleanId, preview)
             _readerState.update { prev ->
                 if (prev.docId != cleanId) {
                     prev
@@ -576,6 +591,7 @@ class DocsController(
                     CoreBridgeJson.decodeFromJsonElement<DocDetailDto>(resp.data)
                 }.getOrNull()
                 if (decoded != null) {
+                    if (_readerState.value.docId == cleanId && (decoded.document?.id ?: decoded.docId) == cleanId) recordOpen(cleanId, decoded)
                     _readerState.update { prev ->
                         if (prev.docId != cleanId) {
                             prev
