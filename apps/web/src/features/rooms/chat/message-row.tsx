@@ -1314,7 +1314,11 @@ function ConversationMessageActions({
         ),
     });
   }
-  if (onForkToSideChat && !hasCardPayload) {
+  if (
+    onForkToSideChat &&
+    !hasCardPayload &&
+    message.message_kind === "conversation"
+  ) {
     overflowItems.push({
       icon: <Icon icon={GitForkIcon} size={14} />,
       label: t(sideChatMessages.forkToSideChat),

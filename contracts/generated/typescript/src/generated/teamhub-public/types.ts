@@ -5402,6 +5402,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/side-chats/{sideChatId}/comparison": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Compare visible text on both sides of a Direct Room branch. */
+    get: operations["compareRoomSideChat"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/shared-room-history/read": {
     parameters: {
       query?: never;
@@ -21017,6 +21037,8 @@ export interface components {
       title?: string;
       /** @description Optional message ID in the parent Room to seed the Side Chat with quoted origin context. */
       forked_from_message_id?: components["schemas"]["Id"];
+      /** @description Opt into a named, memory-excluded branch with a read-only history window through forked_from_message_id. Reuse this key only to retry the same creation. Requires a standard Side Chat and title, with no prompt, work item or ephemeral mode. */
+      branch_request_id?: string;
       /** @description Optional opening Human message posted immediately into the new Side Chat to wake its Agent. */
       initial_prompt?: string;
       /** @description When true, creates an unpromoted Quick Ask Side Chat hidden from default Side Chat listings and mobile push alerts until promoted. */
@@ -21053,6 +21075,24 @@ export interface components {
       downgraded_to_queue?: boolean;
       /** @description Target running or queued Local Run ID associated with the steer recap delivery, when available. */
       local_run_id?: components["schemas"]["Id"];
+    };
+    ChatBranchMessage: {
+      id: components["schemas"]["Id"];
+      author_kind: components["schemas"]["ActorKind"];
+      /** @description Plain text only. Empty when the message has no reusable text. */
+      text: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    ChatBranchComparison: {
+      tenant_id: components["schemas"]["Id"];
+      account_id: components["schemas"]["Id"];
+      title: string;
+      /** @description Up to 20 shared turns in chronological order, ending at the branch point. */
+      context: components["schemas"]["ChatBranchMessage"][];
+      /** @description The latest 40 turns after the branch point in the original chat. */
+      main: components["schemas"]["ChatBranchMessage"][];
+      /** @description The latest 40 turns in the independent branch. */
+      branch: components["schemas"]["ChatBranchMessage"][];
     };
     ReadRoomHistoryShare: {
       token: string;
@@ -37005,6 +37045,31 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  compareRoomSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Authorized shared context and divergent turns. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ChatBranchComparison"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   readRoomHistoryShare: {

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomevent"
@@ -647,6 +648,21 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 	if isBtw && ephemeral {
 		return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
 	}
+	branch := request.BranchRequestId != nil
+	var key idempotency.Key
+	var hash []byte
+	if branch {
+		token := strings.TrimSpace(*request.BranchRequestId)
+		if token == "" || len(token) > 128 || isBtw || ephemeral || boundWorkItemID != "" ||
+			initialPrompt != "" || explicitTitle == "" || forkedMessageID == "" {
+			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+		}
+		key = idempotency.AccountKey(accountID, "createChatBranch", token)
+		hash = idempotency.HashRequest(struct {
+			RoomID  string
+			Request httpapi.SideChatCreateRequest
+		}{roomID, request})
+	}
 	var reasoningEffortOverride pgtype.Text
 	if request.ReasoningEffortOverride != nil {
 		trimmedEffort := strings.TrimSpace(*request.ReasoningEffortOverride)
@@ -706,6 +722,15 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 		}
 	}
 
+	if branch {
+		if err := idempotency.Lock(ctx, tx, key); err != nil {
+			return httpapi.SideChatSummary{}, err
+		}
+		if !roomParticipationAllowed(ctx, queries, accountID, parent.ID) || parent.ArchivedAt.Valid {
+			return httpapi.SideChatSummary{}, pgx.ErrNoRows
+		}
+	}
+
 	var forkedSource *store.GetMessageForAccountRow
 	if forkedMessageID != "" {
 		source, msgErr := queries.GetMessageForAccount(ctx, store.GetMessageForAccountParams{
@@ -717,10 +742,26 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 		if msgErr != nil {
 			return httpapi.SideChatSummary{}, internal("load forked origin Message", msgErr)
 		}
-		if source.MessageKind != "conversation" {
+		if source.MessageKind != "conversation" || (branch && (!source.RoomSeq.Valid ||
+			source.CardContextMessageID.Valid || (source.AuthorActorID != human.ID && source.AuthorActorID != agent.ID))) {
 			return httpapi.SideChatSummary{}, ErrSideChatForkMessageNotFound
 		}
 		forkedSource = &source
+	}
+	if branch {
+		replay, found, err := idempotency.Lookup(ctx, tx, key, hash)
+		if err != nil {
+			return httpapi.SideChatSummary{}, err
+		}
+		if found {
+			row, err := queries.GetSideChatSummaryForAccount(ctx, store.GetSideChatSummaryForAccountParams{
+				SideChatID: replay.ResourceID, ParentRoomID: parent.ID, AccountID: accountID,
+			})
+			if err != nil {
+				return httpapi.SideChatSummary{}, err
+			}
+			return sideChatSummaryFromGetRow(row), nil
+		}
 	}
 
 	if err := tenantmembership.LockAgent(ctx, queries, agent.ID); err != nil {
@@ -770,7 +811,7 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 		SideChatOfRoomID:        parent.ID,
 		SideChatKind:            sideChatKind,
 		OwnerHumanActorID:       human.ID,
-		MemoryExcluded:          isBtw,
+		MemoryExcluded:          isBtw || branch,
 		MuteNotifications:       isBtw,
 		ForkedFromMessageID:     forkedIDParam,
 		AutoTitle:               autoTitle,
@@ -793,7 +834,8 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 		return httpapi.SideChatSummary{}, internal("materialize Side Chat Meta Context", err)
 	}
 
-	if forkedSource != nil {
+	// Named branches carry only a pointer. Legacy Side Chats keep their single quote.
+	if forkedSource != nil && !branch {
 		cardBody := formatForkedContextCard(forkedSource.AuthorDisplayName, forkedSource.Body)
 		content, normErr := messagecreation.Normalize([]messagecreation.Segment{{Type: "text", Content: cardBody}})
 		if normErr != nil {
@@ -842,6 +884,13 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 	})
 	if err != nil {
 		return httpapi.SideChatSummary{}, internal("load created Side Chat summary", err)
+	}
+	if branch {
+		if err := idempotency.Save(ctx, tx, key, hash, idempotency.Record{
+			ResourceID: created.Room.ID, Status: 201, Body: []byte("{}"),
+		}); err != nil {
+			return httpapi.SideChatSummary{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return httpapi.SideChatSummary{}, internal("commit Side Chat creation", err)

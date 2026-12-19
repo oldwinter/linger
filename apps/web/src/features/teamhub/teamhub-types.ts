@@ -489,6 +489,8 @@ export type TeamHubRuntimePresentationEventPage =
   components["schemas"]["RuntimePresentationEventPage"];
 
 export type TeamHubRoom = components["schemas"]["Room"];
+export type TeamHubChatBranchComparison =
+  components["schemas"]["ChatBranchComparison"];
 export type TeamHubSideChatRunState = components["schemas"]["SideChatRunState"];
 export type TeamHubSideChatSummary = components["schemas"]["SideChatSummary"];
 export type TeamHubSideChatList = components["schemas"]["SideChatList"];

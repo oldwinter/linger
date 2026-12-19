@@ -18577,6 +18577,39 @@ type CardChangedPayload struct {
 	Version   int64 `json:"version"`
 }
 
+// ChatBranchComparison defines model for ChatBranchComparison.
+type ChatBranchComparison struct {
+	// AccountId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AccountId Id `json:"account_id"`
+
+	// Branch The latest 40 turns in the independent branch.
+	Branch []ChatBranchMessage `json:"branch"`
+
+	// Context Up to 20 shared turns in chronological order, ending at the branch point.
+	Context []ChatBranchMessage `json:"context"`
+
+	// Main The latest 40 turns after the branch point in the original chat.
+	Main []ChatBranchMessage `json:"main"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id     `json:"tenant_id"`
+	Title    string `json:"title"`
+}
+
+// ChatBranchMessage defines model for ChatBranchMessage.
+type ChatBranchMessage struct {
+	AuthorKind ActorKind `json:"author_kind"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Text Plain text only. Empty when the message has no reusable text.
+	Text string `json:"text"`
+}
+
 // CheckTeamBotPublicChannelRequest defines model for CheckTeamBotPublicChannelRequest.
 type CheckTeamBotPublicChannelRequest struct {
 	CandidateBody string `json:"candidate_body"`
@@ -31155,6 +31188,9 @@ type SharedWikiGardenSnapshotMeta struct {
 
 // SideChatCreateRequest defines model for SideChatCreateRequest.
 type SideChatCreateRequest struct {
+	// BranchRequestId Opt into a named, memory-excluded branch with a read-only history window through forked_from_message_id. Reuse this key only to retry the same creation. Requires a standard Side Chat and title, with no prompt, work item or ephemeral mode.
+	BranchRequestId *string `json:"branch_request_id,omitempty"`
+
 	// Ephemeral When true, creates an unpromoted Quick Ask Side Chat hidden from default Side Chat listings and mobile push alerts until promoted.
 	Ephemeral *bool `json:"ephemeral,omitempty"`
 

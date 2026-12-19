@@ -5618,6 +5618,8 @@ paths:
     $ref: '../paths/room-side-chats.yaml#/item'
   /v0/rooms/{roomId}/side-chats/{sideChatId}/recap:
     $ref: '../paths/room-side-chats.yaml#/recap'
+  /v0/rooms/{roomId}/side-chats/{sideChatId}/comparison:
+    $ref: '../paths/room-side-chats.yaml#/comparison'
   /v0/shared-room-history/read:
     $ref: '../paths/room-history-shares.yaml#/read'
   /v0/shared-room-history/asset:
