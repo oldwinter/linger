@@ -3,6 +3,7 @@ package corebridge
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -398,5 +400,18 @@ func TestChatActionsValidationAndDemoMode(t *testing.T) {
 	})
 	if err != nil || !env.OK || !strings.Contains(string(raw), `"thread_room_id":"thread_msg_acme_1"`) {
 		t.Fatalf("demo openThread: %v (%s)", err, string(raw))
+	}
+}
+
+func TestRoomHistoryErrorCode(t *testing.T) {
+	for status, want := range map[int]string{
+		http.StatusUnauthorized: "FORBIDDEN",
+		http.StatusForbidden:    "FORBIDDEN",
+		http.StatusNotFound:     "NOT_FOUND",
+		http.StatusConflict:     "CONFLICT",
+	} {
+		if got := roomHistoryErrorCode(&api.APIError{StatusCode: status}); got != want {
+			t.Errorf("room history HTTP %d returned %s, want %s", status, got, want)
+		}
 	}
 }

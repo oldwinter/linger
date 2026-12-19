@@ -731,7 +731,7 @@ fun RoomsScreen(
             }
         }
 
-        if (showVoice && onOpenQuickTalk != null) {
+        if (showVoice) {
             Box(
                 Modifier.align(Alignment.BottomEnd).padding(16.dp).size(54.dp)
                     .clip(CircleShape).background(colors.voiceAction)

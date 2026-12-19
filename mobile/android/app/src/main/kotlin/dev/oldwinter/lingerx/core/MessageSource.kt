@@ -58,7 +58,7 @@ internal fun MessageSource.loadPage(older: Boolean): SourcePage {
     if (!response.ok) {
         return SourcePage(error = when (response.code) {
             "FORBIDDEN", "UNAUTHORIZED", "PERMISSION_DENIED" -> R.string.graphite_access
-            "NOT_CONNECTED", "OFFLINE" -> R.string.graphite_offline
+            "NOT_CONNECTED", "OFFLINE", "HOST_OFFLINE", "TIMEOUT" -> R.string.graphite_offline
             else -> R.string.graphite_missing
         })
     }

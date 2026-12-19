@@ -15,7 +15,9 @@ internal fun ActionResponseDto.deliveryStatus(roomId: String, decisionId: String
     if (!ok) return null
     val element = (data as? JsonObject)?.get("message") ?: return null
     val message = runCatching { CoreBridgeJson.decodeFromJsonElement<MessageDto>(element) }.getOrNull()
-    return message?.takeIf { it.roomId == roomId }?.card?.takeIf { it.decisionId == decisionId }?.status
+    return message?.takeIf { it.roomId == roomId }?.card?.takeIf {
+        it.decisionId == decisionId && it.kind == "connector_write" && it.cardType == "decision_requested"
+    }?.status
 }
 
 internal data class OutboundAttempt(

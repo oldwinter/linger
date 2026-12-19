@@ -129,9 +129,13 @@ class GraphiteFlowsTest {
     @Test
     fun onlyMatchingConnectorReceiptProvesSuccess() {
         val response = ActionResponseDto(ok = true, data = CoreBridgeJson.parseToJsonElement(
-            """{"message":{"room_id":"r","card":{"decision_id":"d","status":"succeeded"}}}""",
+            """{"message":{"room_id":"r","card":{"decision_id":"d","kind":"connector_write","status":"succeeded"}}}""",
         ))
         assertEquals(R.string.graphite_draft_success, deliveryLabel(response.deliveryStatus("r", "d")))
+        val unrelated = response.copy(data = CoreBridgeJson.parseToJsonElement(
+            """{"message":{"room_id":"r","card":{"decision_id":"d","kind":"question","status":"succeeded"}}}""",
+        ))
+        assertNull(unrelated.deliveryStatus("r", "d"))
         assertNull(response.deliveryStatus("r", "other"))
         assertNull(response.deliveryStatus("other", "d"))
         assertNull(response.copy(ok = false).deliveryStatus("r", "d"))

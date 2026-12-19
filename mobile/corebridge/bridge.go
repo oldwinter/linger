@@ -834,7 +834,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			return map[string]any{"loaded": true, "room_id": p.RoomID, "demo": true}, "", nil
 		}
 		if err := r.store.LoadRoomMessages(ctx, p.RoomID, p.Older); err != nil {
-			return nil, "", err
+			return nil, roomHistoryErrorCode(err), err
 		}
 		r.coalescer.MarkDirty("room:" + p.RoomID)
 		return map[string]any{"loaded": true, "room_id": p.RoomID}, "", nil
