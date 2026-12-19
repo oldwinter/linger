@@ -496,6 +496,11 @@ type antigravityTurn struct {
 	transcriptSizeChecked int64
 	turnLinked            bool
 	preTokens             *int64
+	promptToolCalls       int
+	promptUsedTokens      *int64
+	promptUsedObservedAt  time.Time
+	promptFirstItemAt     time.Time
+	latestContextSize     int64
 	textID                string
 	output                strings.Builder
 	lastMessageChunk      string
@@ -1470,6 +1475,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		appDataDir = antigravityAppDataDir(spec.RuntimeHome, t.profile.Env)
 	}
 	transcriptOffset := antigravityTranscriptOffset(appDataDir, sessionID)
+	stepTranscriptOffset := transcriptOffset
 	acpLogPath := antigravityACPLogPath(t.proc.runtimeHome)
 	acpLogOffset := antigravityFileOffset(acpLogPath)
 	t.mu.Lock()
@@ -1486,7 +1492,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		outcome.CompactionCount = &compactions
 		if hasUsage {
 			outcome.Usage = totalUsage
-			outcome.LastUsage = lastUsage
+			if len(lastUsage) > 0 {
+				outcome.LastUsage = lastUsage
+			}
 		}
 		return outcome
 	}
@@ -1525,7 +1533,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 				continue
 			case <-t.wakeCh:
 				nextLogOffset := antigravityFileOffset(acpLogPath)
-				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue)
+				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue, appDataDir, &stepTranscriptOffset)
 				if wakeRelease != nil {
 					releases = append(releases, wakeRelease)
 				}
@@ -1555,15 +1563,22 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			}
 			return promptErrOutcome(res.err)
 		}
-		reason, gotUsage, nonzeroUsage := t.recordPromptUsage(modelName, res.raw, totalUsage, lastUsage)
+		if res.gen < activeGen {
+			gotUsage, nonzeroUsage := recordSupersededPromptBillingUsage(modelName, res.raw, totalUsage)
+			if gotUsage {
+				hasUsage = true
+			}
+			if nonzeroUsage {
+				hasNonzeroUsage = true
+			}
+			continue
+		}
+		reason, gotUsage, nonzeroUsage := t.recordPromptUsage(modelName, res.raw, totalUsage, lastUsage, appDataDir, sessionID, &stepTranscriptOffset)
 		if gotUsage {
 			hasUsage = true
 		}
 		if nonzeroUsage {
 			hasNonzeroUsage = true
-		}
-		if res.gen < activeGen {
-			continue
 		}
 		stopReason = reason
 		if stopReason != "end_turn" {
@@ -1588,7 +1603,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			if hasSteers {
 				t.mu.Unlock()
 				nextLogOffset := antigravityFileOffset(acpLogPath)
-				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue)
+				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue, appDataDir, &stepTranscriptOffset)
 				if wakeRelease != nil {
 					releases = append(releases, wakeRelease)
 				}
@@ -1614,7 +1629,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			bgErr := t.awaitBackgroundOrWake()
 			if errors.Is(bgErr, errAntigravityWake) {
 				nextLogOffset := antigravityFileOffset(acpLogPath)
-				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue)
+				sent, wakeRelease, wakeErr := t.sendWakePrompt(sessionID, &activeGen, queue, appDataDir, &stepTranscriptOffset)
 				if wakeRelease != nil {
 					releases = append(releases, wakeRelease)
 				}
@@ -1663,7 +1678,9 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 	t.mu.Unlock()
 	if hasUsage {
 		outcome.Usage = totalUsage
-		outcome.LastUsage = lastUsage
+		if len(lastUsage) > 0 {
+			outcome.LastUsage = lastUsage
+		}
 	}
 	switch stopReason {
 	case "end_turn":
@@ -1716,6 +1733,12 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 }
 
 func (t *antigravityTurn) launchPrompt(sessionID, text string, gen uint64, queue *acpPromptQueue) (func(), error) {
+	t.mu.Lock()
+	t.promptToolCalls = 0
+	t.promptUsedTokens = nil
+	t.promptUsedObservedAt = time.Time{}
+	t.promptFirstItemAt = time.Time{}
+	t.mu.Unlock()
 	release, err := t.proc.conn.sendRequestCallback("session/prompt", map[string]any{
 		"sessionId": sessionID,
 		"prompt":    []any{map[string]any{"type": "text", "text": text}},
@@ -1733,7 +1756,13 @@ func (t *antigravityTurn) launchPrompt(sessionID, text string, gen uint64, queue
 	return release, nil
 }
 
-func (t *antigravityTurn) sendWakePrompt(sessionID string, activeGen *uint64, queue *acpPromptQueue) (bool, func(), error) {
+func (t *antigravityTurn) sendWakePrompt(
+	sessionID string,
+	activeGen *uint64,
+	queue *acpPromptQueue,
+	appDataDir string,
+	stepTranscriptOffset *int64,
+) (bool, func(), error) {
 	if fn := antigravityBeforeWakePrompt; fn != nil {
 		fn()
 	}
@@ -1760,6 +1789,10 @@ func (t *antigravityTurn) sendWakePrompt(sessionID string, activeGen *uint64, qu
 	for _, s := range steers {
 		parts = append(parts, s.text)
 	}
+	var nextStepOffset int64
+	if stepTranscriptOffset != nil {
+		nextStepOffset = antigravityTranscriptOffset(appDataDir, sessionID)
+	}
 	*activeGen++
 	release, err := t.launchPrompt(sessionID, strings.Join(parts, "\n\n"), *activeGen, queue)
 	if err != nil {
@@ -1774,35 +1807,13 @@ func (t *antigravityTurn) sendWakePrompt(sessionID string, activeGen *uint64, qu
 		}
 		return false, nil, err
 	}
+	if stepTranscriptOffset != nil {
+		*stepTranscriptOffset = nextStepOffset
+	}
 	for _, s := range steers {
 		s.resolve(nil)
 	}
 	return true, release, nil
-}
-
-func (t *antigravityTurn) recordPromptUsage(model string, raw json.RawMessage, total, last map[string]TokenCount) (string, bool, bool) {
-	var result struct {
-		StopReason string             `json:"stopReason"`
-		Usage      *antigravityTokens `json:"usage"`
-	}
-	_ = json.Unmarshal(raw, &result)
-	if result.Usage == nil {
-		return result.StopReason, false, false
-	}
-	count := result.Usage.count()
-	prev := total[model]
-	total[model] = TokenCount{
-		Input:      prev.Input + count.Input,
-		Output:     prev.Output + count.Output,
-		CacheRead:  prev.CacheRead + count.CacheRead,
-		CacheWrite: prev.CacheWrite + count.CacheWrite,
-		Reasoning:  prev.Reasoning + count.Reasoning,
-	}
-	last[model] = count
-	now := time.Now()
-	response := t.requests.respond(ModelResponse{Model: model, Usage: count}, now)
-	t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &response})
-	return result.StopReason, true, result.Usage.nonzero()
 }
 
 // awaitBackgroundOrWake holds a turn that ended while a tool call still runs,
@@ -1919,6 +1930,7 @@ type acpUpdate struct {
 	RawInput      json.RawMessage   `json:"rawInput"`
 	RawOutput     json.RawMessage   `json:"rawOutput"`
 	Used          *int64            `json:"used,omitempty"`
+	Size          json.RawMessage   `json:"size,omitempty"`
 	ConfigOptions []acpConfigOption `json:"configOptions,omitempty"`
 	Entries       []struct {
 		Content string `json:"content"`
@@ -1957,6 +1969,11 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		t.configOptionsSessionID = envelope.SessionID
 		notifyConfigOptions = true
 	}
+	if update.SessionUpdate == "usage_update" {
+		if size, hasSize := parseAntigravityContextWindow(update.Size); hasSize && size > 0 {
+			t.latestContextSize = int64(size)
+		}
+	}
 	if !prompting && update.SessionUpdate == "user_message_chunk" {
 		t.replayedPrompts++
 	}
@@ -1993,6 +2010,9 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		}
 		t.requests.item("", observed)
 		t.mu.Lock()
+		if t.promptFirstItemAt.IsZero() {
+			t.promptFirstItemAt = observed
+		}
 		if t.textID == "" {
 			// The reply is the last message, as Agent Service reads the
 			// stream, so a new message replaces the output.
@@ -2008,6 +2028,9 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 	case "agent_thought_chunk":
 		if text := acpContentText(update.Content, ""); text != "" {
 			t.mu.Lock()
+			if t.promptFirstItemAt.IsZero() {
+				t.promptFirstItemAt = observed
+			}
 			t.sawActivity = true
 			t.lastMessageChunk = ""
 			t.mu.Unlock()
@@ -2027,6 +2050,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 			t.publishedTools = make(map[string]string)
 		}
 		t.publishedTools[update.ToolCallID] = ""
+		t.promptToolCalls++
 		t.sawActivity = true
 		t.textID = ""
 		t.lastMessageChunk = ""
@@ -2045,11 +2069,18 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 			t.toolProgress(update, observed)
 		}
 	case "usage_update":
-		if t.compaction && update.Used != nil && *update.Used > 0 {
-			used := *update.Used
+		if update.Used != nil {
 			t.mu.Lock()
-			if t.preTokens == nil {
-				t.preTokens = &used
+			if *update.Used > 0 {
+				used := *update.Used
+				t.promptUsedTokens = &used
+				t.promptUsedObservedAt = observed
+				if t.compaction && t.preTokens == nil {
+					t.preTokens = &used
+				}
+			} else {
+				t.promptUsedTokens = nil
+				t.promptUsedObservedAt = time.Time{}
 			}
 			t.mu.Unlock()
 		}
@@ -2355,12 +2386,15 @@ func (t *antigravityTurn) recordTurnLink(force bool) {
 	offset := t.transcriptOffset
 	turnID := t.turnID
 	t.mu.Unlock()
-	if appDataDir == "" || sessionID == "" || turnID == "" {
+	if appDataDir == "" || sessionID == "" || turnID == "" || offset < 0 {
 		return
 	}
 	if !force {
 		// ACP can stream many chunks between transcript writes.
 		size := antigravityTranscriptOffset(appDataDir, sessionID)
+		if size < 0 {
+			return
+		}
 		t.mu.Lock()
 		if t.turnLinked || t.sessionID != sessionID || t.turnID != turnID || size == t.transcriptSizeChecked {
 			t.mu.Unlock()
@@ -2779,59 +2813,4 @@ func antigravityAppDataDir(runtimeHome string, env map[string]string) string {
 		return localworkspace.AntigravityAppDataDir(clean)
 	}
 	return localworkspace.AntigravityUserAppDataDir(env)
-}
-
-func antigravityTranscriptOffset(appDataDir, sessionID string) int64 {
-	file, info, err := runtimehistory.OpenAntigravityTranscript(appDataDir, sessionID)
-	if err != nil {
-		return 0
-	}
-	_ = file.Close()
-	if info.Size() < 0 {
-		return 0
-	}
-	return info.Size()
-}
-
-func countAntigravityTurnCheckpoints(appDataDir, sessionID string, startOffset int64) int64 {
-	file, info, err := runtimehistory.OpenAntigravityTranscript(appDataDir, sessionID)
-	if err != nil {
-		return 0
-	}
-	defer file.Close()
-	size := info.Size()
-	if size <= 0 {
-		return 0
-	}
-	if startOffset < 0 || size < startOffset {
-		startOffset = 0
-	}
-	remaining := size - startOffset
-	if remaining <= 0 {
-		return 0
-	}
-	if remaining > antigravityTranscriptMaxScanBytes {
-		remaining = antigravityTranscriptMaxScanBytes
-	}
-	if startOffset > 0 {
-		if _, err := file.Seek(startOffset, io.SeekStart); err != nil {
-			return 0
-		}
-	}
-	var count int64
-	_ = forEachBoundedJSONLLine(io.LimitReader(file, remaining), maxBoundedJSONLLineBytes, func(trimmed []byte) bool {
-		if !mayContainAntigravityCheckpoint(trimmed) {
-			return true
-		}
-		var entry struct {
-			Type   string `json:"type"`
-			Status string `json:"status"`
-		}
-		if json.Unmarshal(trimmed, &entry) == nil && entry.Type == "CHECKPOINT" &&
-			(entry.Status == "" || entry.Status == "DONE" || entry.Status == "CORTEX_STEP_STATUS_DONE") {
-			count++
-		}
-		return true
-	})
-	return count
 }

@@ -22,6 +22,11 @@ export interface RuntimeUsageTokenCounts {
 
 export type RuntimeTurnMetricsGranularity = "delta" | "block" | "item";
 
+export type RuntimeLastUsageSource =
+  | "native_step"
+  | "transcript_step"
+  | "context_used";
+
 export interface RuntimeTurnMetricsStep {
   readonly sequence: number;
   readonly model?: string;
@@ -43,6 +48,7 @@ export interface RuntimeUsageUpdatedEvent {
   readonly firstItemAtUnixMs?: number;
   readonly respondedAtUnixMs?: number;
   readonly lastUsage: RuntimeUsageTokenCounts;
+  readonly lastUsageSource?: RuntimeLastUsageSource;
   readonly cumulativeUsage: RuntimeUsageTokenCounts;
   readonly requestCount: number;
   readonly toolCount: number;
@@ -255,16 +261,27 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         executionId,
         operation: "offerPresentationEvents",
       });
-      // Strip only the newest stage value first so older TeamHub releases that
-      // already accept queue_ahead still keep queue depth after a yield.
+      // Strip only the newest optional fields first so older TeamHub releases
+      // that already accept usage.updated / queue_ahead keep core telemetry.
       const hasYieldedStage = events.some(
         ({ event }) => "stage" in event && event.stage === "yielded",
+      );
+      const hasLastUsageSource = events.some(
+        ({ event }) =>
+          event.type === "usage.updated" && "last_usage_source" in event,
       );
       const legacy = events.flatMap((offered) => {
         const { event } = offered;
         if (hasYieldedStage) {
           if ("stage" in event && event.stage === "yielded") {
             const { stage: _, ...rest } = event;
+            return [{ ...offered, event: rest }];
+          }
+          return [offered];
+        }
+        if (hasLastUsageSource) {
+          if (event.type === "usage.updated" && "last_usage_source" in event) {
+            const { last_usage_source: _, ...rest } = event;
             return [{ ...offered, event: rest }];
           }
           return [offered];
@@ -546,6 +563,14 @@ const toContractUsageUpdatedEvent = (
     throw new TypeError("Runtime usage model is invalid");
   }
   if (
+    update.lastUsageSource !== undefined &&
+    update.lastUsageSource !== "native_step" &&
+    update.lastUsageSource !== "transcript_step" &&
+    update.lastUsageSource !== "context_used"
+  ) {
+    throw new TypeError("Runtime usage last_usage_source is invalid");
+  }
+  if (
     update.kvDegradedReason !== undefined &&
     (update.kvDegradedReason.trim().length === 0 ||
       [...update.kvDegradedReason].length > 64)
@@ -651,6 +676,9 @@ const toContractUsageUpdatedEvent = (
           ),
         }),
     last_usage: toContractUsageTokenCounts(update.lastUsage),
+    ...(update.lastUsageSource === undefined
+      ? {}
+      : { last_usage_source: update.lastUsageSource }),
     cumulative_usage: toContractUsageTokenCounts(update.cumulativeUsage),
     request_count: assertNonNegativeInt(update.requestCount, "request_count"),
     tool_count: assertNonNegativeInt(update.toolCount, "tool_count"),

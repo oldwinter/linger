@@ -105,7 +105,7 @@ func invokePiModel(
 	default:
 		result = ModelInvokeResult{Outcome: ModelInvokeCompleted, Text: answer.Output}
 	}
-	return attachNativeModelInvokeOutcome(result, model, answer.Usage)
+	return attachNativeModelInvokeOutcome(result, model, answer.Usage, answer.LastUsage)
 }
 
 // classifyPiModelInvokeFailure maps Pi background call errors to sanitized

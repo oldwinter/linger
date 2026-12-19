@@ -93,8 +93,12 @@ type Options struct {
 }
 
 type metricsObservation struct {
-	counters   LlamaCounters
-	observedAt time.Time
+	counters                LlamaCounters
+	observedAt              time.Time
+	trackedTokens           uint64
+	pendingLlamaTokens      uint64
+	pendingTrackedTokens    uint64
+	pendingTrackedIdleTicks int
 }
 
 // Collector samples rootless host hardware and live local LLM inference metrics.
@@ -1067,6 +1071,17 @@ func (c *Collector) sampleInference(
 		wg.Wait()
 	}
 
+	trackerAfter := c.tracker.Summary()
+	inf.TtftLiveMs = trackerAfter.TTFTLiveMs
+	inf.TtftP50Ms = trackerAfter.TTFTP50Ms
+	inf.TtftP95Ms = trackerAfter.TTFTP95Ms
+	inf.TotalTokensSession = trackerAfter.TotalTokensSession
+	inf.ActiveRequestsCount = trackerAfter.ActiveCount
+	inf.Requests = trackerAfter.Requests
+	if inf.Requests == nil {
+		inf.Requests = []wire.SystemTelemetryRequest{}
+	}
+
 	for slot, idx := range loadedIndices {
 		model := library.Models[idx]
 		scraped := scrapes[slot]
@@ -1110,7 +1125,11 @@ func (c *Collector) sampleInference(
 			}
 		} else if model.Endpoint != nil && strings.TrimSpace(model.Endpoint.BaseURL) != "" {
 			if hasLlamaCounters {
-				preRate, decRate, deltaTokens := c.diffMetrics(model.ID, llamaCounters, now)
+				aliases := localModelTelemetryAliases(model)
+				trackedForModel := sumTrackedModelTokens(trackerAfter.TrackedModelTokens, aliases)
+				modelActive := trackerHasActiveForLocalModel(tracker, aliases) ||
+					trackerHasActiveForLocalModel(trackerAfter, aliases)
+				preRate, decRate, deltaTokens := c.diffMetrics(model.ID, llamaCounters, trackedForModel, modelActive, now)
 				modelPrefill, modelDecode = preRate, decRate
 				externalTokensDelta += deltaTokens
 				if llamaCounters.Processing > 0 {
@@ -1204,7 +1223,7 @@ func (c *Collector) sampleInference(
 		}
 
 		var keepAlive *uint64
-		if lastAct, ok := tracker.LastModelActivity[model.ID]; ok {
+		if lastAct, ok := trackerAfter.LastModelActivity[model.ID]; ok {
 			keepAlive = computeKeepAliveRemaining(now, lastAct, c.effectiveKeepAliveSeconds())
 		}
 
@@ -1248,8 +1267,9 @@ func (c *Collector) sampleInference(
 		}
 	}
 
-	if externalTokensDelta > 0 && tracker.ActiveCount == 0 {
-		// Record tokens from loopback callers that bypassed Daemon hooks.
+	if externalTokensDelta > 0 {
+		// Record tokens from loopback callers that bypassed Daemon hooks,
+		// already deduplicated per-model and per-interval against Tracker.
 		c.tracker.AddSessionTokens(externalTokensDelta)
 		inf.TotalTokensSession += externalTokensDelta
 	}
@@ -1304,31 +1324,6 @@ func (c *Collector) sampleInference(
 		}
 	}
 	return inf, weightsBytes, kvBytes, computeBytes
-}
-
-func (c *Collector) diffMetrics(modelID string, current LlamaCounters, now time.Time) (prefillTokS, decodeTokS float64, totalTokensDelta uint64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prev, ok := c.prevMetrics[modelID]
-	c.prevMetrics[modelID] = metricsObservation{counters: current, observedAt: now}
-	if !ok {
-		return 0, 0, 0
-	}
-	dPromptTok := current.PromptTokens - prev.counters.PromptTokens
-	dPromptSec := current.PromptSeconds - prev.counters.PromptSeconds
-	dPredTok := current.PredictedTokens - prev.counters.PredictedTokens
-	dPredSec := current.PredictedSeconds - prev.counters.PredictedSeconds
-	if dPromptTok < 0 || dPredTok < 0 {
-		// Server restarted; counters reset.
-		return 0, 0, 0
-	}
-	if dPromptTok > 0 && dPromptSec > 0 {
-		prefillTokS = dPromptTok / dPromptSec
-	}
-	if dPredTok > 0 && dPredSec > 0 {
-		decodeTokS = dPredTok / dPredSec
-	}
-	return prefillTokS, decodeTokS, uint64(dPromptTok + dPredTok)
 }
 
 func (c *Collector) fetchLlamaMetrics(ctx context.Context, baseURL, apiKey string) (LlamaCounters, bool) {

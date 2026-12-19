@@ -1056,6 +1056,92 @@ describe("TeamHub Runtime status publisher", () => {
       legacyFixture.batches.at(-1)?.events.map((e) => e.event.type),
     ).toEqual(["status.changed"]);
   });
+
+  it("serializes lastUsageSource and strips only last_usage_source on older TeamHub HTTP 400 fallback", async () => {
+    const fixture = createClientFixture();
+    const publisher = createRuntimeStatusPublisher({ client: fixture.client });
+    const session = await publisher.open(validOpenInput());
+
+    await session.publish([
+      {
+        type: "usage.updated",
+        model: "gemini-4-neon",
+        lastUsage: {
+          input: 12_000,
+          cacheRead: 106_000,
+          cacheWrite: 0,
+          output: 2_000,
+        },
+        lastUsageSource: "transcript_step",
+        cumulativeUsage: {
+          input: 22_000,
+          cacheRead: 194_000,
+          cacheWrite: 0,
+          output: 4_000,
+        },
+        requestCount: 2,
+        toolCount: 3,
+        toolErrorCount: 0,
+        toolTotalMs: 300,
+        final: true,
+      },
+    ]);
+
+    expect(fixture.offers.at(-1)?.event).toMatchObject({
+      type: "usage.updated",
+      last_usage_source: "transcript_step",
+      request_count: 2,
+      tool_count: 3,
+    });
+
+    // Older TeamHub that accepts usage.updated without last_usage_source gets
+    // a clean retry with only last_usage_source stripped (preserving usage.updated).
+    const olderTeamHub = createClientFixture((offered) => {
+      if (
+        offered.event.type === "usage.updated" &&
+        "last_usage_source" in offered.event
+      ) {
+        throw Object.assign(new Error("unknown field last_usage_source"), {
+          status: 400,
+        });
+      }
+    });
+    const olderSession = await createRuntimeStatusPublisher({
+      client: olderTeamHub.client,
+    }).open(validOpenInput());
+    await expect(
+      olderSession.publish([
+        {
+          type: "usage.updated",
+          model: "gemini-4-neon",
+          lastUsage: {
+            input: 12_000,
+            cacheRead: 106_000,
+            cacheWrite: 0,
+            output: 2_000,
+          },
+          lastUsageSource: "transcript_step",
+          cumulativeUsage: {
+            input: 22_000,
+            cacheRead: 194_000,
+            cacheWrite: 0,
+            output: 4_000,
+          },
+          requestCount: 2,
+          toolCount: 3,
+          toolErrorCount: 0,
+          toolTotalMs: 300,
+        },
+      ]),
+    ).resolves.toBeUndefined();
+    const retried = olderTeamHub.offers.at(-1)?.event;
+    expect(retried).toMatchObject({
+      type: "usage.updated",
+      request_count: 2,
+      tool_count: 3,
+    });
+    expect(retried && "last_usage_source" in retried).toBe(false);
+  });
 });
 
 type OpenStatusRequest = RuntimeStateSchemas["OpenAgentRuntimeStatusRequest"];

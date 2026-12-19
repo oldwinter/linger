@@ -17,19 +17,21 @@ import (
 
 type roomContextTelemetryFakeDB struct {
 	store.DBTX
-	rooms              map[string]store.Room
-	baseRowsByRoom     map[string][][]any
-	usageRows          [][]any
-	kvEventRows        [][]any
-	tenantBucketRows   [][]any
-	tenantRecentRows   [][]any
-	tenantFailureRows  [][]any
-	tenantDurationRows [][]any
-	tenantUsageRows    [][]any
-	lastBucketArgs     []any
-	lastUsageArgs      []any
-	queryCount         int
-	queriedKeys        []string
+	rooms                   map[string]store.Room
+	baseRowsByRoom          map[string][][]any
+	usageRows               [][]any
+	kvEventRows             [][]any
+	kvEventErr              error
+	tenantBucketRows        [][]any
+	tenantRecentRows        [][]any
+	tenantFailureRows       [][]any
+	tenantDurationRows      [][]any
+	tenantUsageRows         [][]any
+	lastBucketArgs          []any
+	lastUsageArgs           []any
+	queryCount              int
+	queriedKeys             []string
+	queriedUsageEventRunIDs []string
 }
 
 type structFieldRow struct {
@@ -75,6 +77,11 @@ func (db *roomContextTelemetryFakeDB) Query(_ context.Context, sql string, args 
 		db.queriedKeys = append([]string(nil), keys...)
 		return &threadBatchRows{values: db.usageRows}, nil
 	case strings.Contains(sql, "-- name: ListLatestAgentRuntimeUsageUpdatedByRunIDs "):
+		runIDs, _ := args[0].([]string)
+		db.queriedUsageEventRunIDs = append([]string(nil), runIDs...)
+		if db.kvEventErr != nil {
+			return nil, db.kvEventErr
+		}
 		return &threadBatchRows{values: db.kvEventRows}, nil
 	case strings.Contains(sql, "-- name: ListTenantUsageBucketsForAccount "):
 		db.lastBucketArgs = append([]any(nil), args...)
@@ -260,6 +267,130 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 			t.Fatalf("unexpected local Pi side chat telemetry: %+v", item)
 		}
 	})
+}
+
+func TestRoomContextTelemetryPairsUsageUpdatedToSelectedRunWhenNewRunHasEmptyOpArray(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+	db := &roomContextTelemetryFakeDB{
+		rooms: map[string]store.Room{
+			"room_agy": {ID: "room_agy", TenantID: "tenant_1"},
+		},
+		baseRowsByRoom: map[string][][]any{
+			"room_agy": {
+				{
+					"actor_agy",
+					"Ratchet",
+					"antigravity",
+					"gemini-4-neon",
+					[]byte(`[{"type":"antigravity","models":[{"id":"gemini-4-neon","context_window":1000000,"link":"subscription"}]}]`),
+					[]byte(`{}`),
+					"ctx_agy",
+					true,
+					pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
+					[]byte(`{}`),
+					pgtype.Timestamptz{Time: now, Valid: true},
+				},
+			},
+		},
+		usageRows: [][]any{
+			{
+				"ctx_agy",
+				"run_a_legacy",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":40000,"cache_read":760000,"cache_write":0,"output":4000,"last":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}]}`),
+				[]byte(nil),
+				pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+			},
+			{
+				"ctx_agy",
+				"run_b_starting",
+				"running",
+				[]byte(`{"op_2":[]}`),
+				[]byte(nil),
+				pgtype.Timestamptz{Time: now, Valid: true},
+				pgtype.Timestamptz{},
+				pgtype.Timestamptz{Time: now, Valid: true},
+			},
+		},
+		kvEventRows: [][]any{
+			{
+				"run_a_legacy",
+				[]byte(`{"type":"usage.updated","model":"gemini-4-neon","request_count":1,"tool_count":6,"last_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000},"cumulative_usage":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}`),
+			},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+
+	got, err := svc.RoomContextTelemetry(t.Context(), "acc_1", "room_agy", "")
+	if err != nil {
+		t.Fatalf("RoomContextTelemetry returned error: %v", err)
+	}
+	if len(got.Items) != 1 {
+		t.Fatalf("len(Items) = %d, want 1", len(got.Items))
+	}
+	item := got.Items[0]
+	if item.Availability != httpapi.RoomContextTelemetryAvailabilityUnavailable || item.LastUsage != nil {
+		t.Fatalf("expected Run A dirty cumulative to stay unavailable when Run B wrote empty op array, got availability=%q last=%+v", item.Availability, item.LastUsage)
+	}
+	wantRunIDs := []string{"run_a_legacy", "run_b_starting"}
+	if !reflect.DeepEqual(db.queriedUsageEventRunIDs, wantRunIDs) {
+		t.Fatalf("queriedUsageEventRunIDs = %#v, want %#v", db.queriedUsageEventRunIDs, wantRunIDs)
+	}
+}
+
+func TestRoomContextTelemetryReturnsErrorWhenUsageUpdatedQueryFails(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 16, 18, 0, 0, 0, time.UTC)
+	db := &roomContextTelemetryFakeDB{
+		rooms: map[string]store.Room{
+			"room_agy": {ID: "room_agy", TenantID: "tenant_1"},
+		},
+		baseRowsByRoom: map[string][][]any{
+			"room_agy": {
+				{
+					"actor_agy",
+					"Ratchet",
+					"antigravity",
+					"gemini-4-neon",
+					[]byte(`[{"type":"antigravity","models":[{"id":"gemini-4-neon","context_window":1000000,"link":"subscription"}]}]`),
+					[]byte(`{}`),
+					"ctx_agy",
+					true,
+					pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
+					[]byte(`{}`),
+					pgtype.Timestamptz{Time: now, Valid: true},
+				},
+			},
+		},
+		usageRows: [][]any{
+			{
+				"ctx_agy",
+				"run_legacy_dirty",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"gemini-4-neon","provider":"antigravity","input":60000,"cache_read":1140000,"cache_write":0,"output":4000,"last":{"input":40000,"cache_read":760000,"cache_write":0,"output":4000}}]}`),
+				[]byte(nil),
+				pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+			},
+		},
+		kvEventErr: errors.New("status events db unavailable"),
+	}
+	svc := &Service{queries: store.New(db)}
+
+	got, err := svc.RoomContextTelemetry(t.Context(), "acc_1", "room_agy", "")
+	if err == nil {
+		t.Fatalf("expected error when usage.updated lookup fails instead of serving unverified 804K as exact, got %+v", got)
+	}
+	wantRunIDs := []string{"run_legacy_dirty"}
+	if !reflect.DeepEqual(db.queriedUsageEventRunIDs, wantRunIDs) {
+		t.Fatalf("queriedUsageEventRunIDs = %#v, want %#v", db.queriedUsageEventRunIDs, wantRunIDs)
+	}
 }
 
 func TestTenantUsageSummaryPassesTenantIsolationAndFilters(t *testing.T) {

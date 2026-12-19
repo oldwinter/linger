@@ -19027,6 +19027,14 @@ export interface components {
       /** Format: int64 */
       reasoning?: number;
     };
+    /**
+     * @description Verified single-step provenance of last_usage: native_step (per-request response on non-ACP runtimes), transcript_step (per-step transcript record on ACP runtimes), or context_used (single-step usage_update.used context reading). Omitted when unverified or scrubbed.
+     * @enum {string}
+     */
+    AgentRuntimeLastUsageSource:
+      | "native_step"
+      | "transcript_step"
+      | "context_used";
     AgentRuntimeTurnMetricsStep: {
       /** Format: int32 */
       sequence: number;
@@ -19074,6 +19082,7 @@ export interface components {
       /** Format: int64 */
       responded_at_unix_ms?: number;
       last_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      last_usage_source?: components["schemas"]["AgentRuntimeLastUsageSource"];
       cumulative_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
       /** Format: int32 */
       request_count: number;

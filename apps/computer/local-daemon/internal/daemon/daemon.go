@@ -582,20 +582,23 @@ type Daemon struct {
 }
 
 type activeOperation struct {
-	identity             OperationIdentity
-	ctx                  context.Context
-	cancel               context.CancelCauseFunc
-	execution            *provider.Execution
-	reason               string
-	mcpProxies           *mcpproxy.Set
-	releaseLocalModel    func()
-	terminalCommitted    bool
-	queueWaitMs          *uint64
-	inputMu              sync.Mutex
-	finishing            bool
-	pendingInputs        map[string]*pendingOperationInput
-	rejectionSnapshot    provider.RejectionSnapshot
-	hasRejectionSnapshot bool
+	identity                OperationIdentity
+	ctx                     context.Context
+	cancel                  context.CancelCauseFunc
+	execution               *provider.Execution
+	reason                  string
+	mcpProxies              *mcpproxy.Set
+	releaseLocalModel       func()
+	terminalCommitted       bool
+	queueWaitMs             *uint64
+	telemetryModelResponses int
+	telemetryRecordedTokens int64
+	telemetryStartedAt      time.Time
+	inputMu                 sync.Mutex
+	finishing               bool
+	pendingInputs           map[string]*pendingOperationInput
+	rejectionSnapshot       provider.RejectionSnapshot
+	hasRejectionSnapshot    bool
 }
 
 func New(options Options) (*Daemon, error) {

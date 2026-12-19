@@ -13,6 +13,7 @@ import {
   contextOccupancyTone,
   formatCompactTokens,
   formatDurationMs,
+  hasValidExactContextOccupancy,
   type SegmentedBarSegment,
 } from "@/components/ui/telemetry-viz";
 import { establishedExternalConnections } from "@/features/apps/connection-state";
@@ -220,11 +221,15 @@ export function AgentRuntimeContextCard({
     ].filter((segment) => segment.value > 0);
   }, [airlockActive, sessionAudit, t]);
 
-  const lastUsage = roomTelemetry?.last_usage;
-  const occupancyPct =
-    roomTelemetry?.availability === "exact"
-      ? (lastUsage?.occupancy_pct ?? null)
-      : null;
+  const hasExactContext = hasValidExactContextOccupancy(roomTelemetry);
+  const lastUsage = hasExactContext ? roomTelemetry?.last_usage : undefined;
+  const effectiveAvailability =
+    roomTelemetry?.availability === "exact" && !hasExactContext
+      ? "unavailable"
+      : (roomTelemetry?.availability ?? "unavailable");
+  const occupancyPct = hasExactContext
+    ? (lastUsage?.occupancy_pct ?? null)
+    : null;
   const thresholdPct =
     roomTelemetry?.compaction_threshold_tokens &&
     roomTelemetry.context_window &&
@@ -278,7 +283,7 @@ export function AgentRuntimeContextCard({
             <ContextRingGauge
               percent={occupancyPct}
               size={30}
-              state={roomTelemetry?.availability ?? "unavailable"}
+              state={effectiveAvailability}
               strokeWidth={3}
               thresholdPct={thresholdPct}
             />

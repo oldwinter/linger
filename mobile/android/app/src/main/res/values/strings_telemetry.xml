@@ -8,8 +8,10 @@
     <string name="telemetry_context_open_inspector">Open Room Inspector</string>
     <string name="telemetry_context_headline_exact">%1$s / %2$s · %3$s</string>
     <string name="telemetry_context_headline_stale">Compacted · pending next turn</string>
-    <string name="telemetry_context_headline_unavailable">Unavailable (BYOR)</string>
-    <string name="telemetry_context_unavailable_hint">This runtime does not report context window token occupancy.</string>
+    <string name="telemetry_context_headline_unavailable">Context occupancy unavailable</string>
+    <string name="telemetry_context_headline_unavailable_byor">Unavailable (BYOR)</string>
+    <string name="telemetry_context_unavailable_hint">Single-step context occupancy is unavailable for the latest turn. Session totals remain accurate.</string>
+    <string name="telemetry_context_unavailable_hint_byor">This external BYOR runtime does not report context window token occupancy.</string>
     <string name="telemetry_context_stale_hint">Context was recently compacted; exact occupancy updates after the next reply.</string>
     <string name="telemetry_context_compaction_marker">Compaction trigger %1$s</string>
     <string name="telemetry_context_seg_cache_read">Cache Read</string>

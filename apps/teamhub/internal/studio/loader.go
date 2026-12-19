@@ -668,7 +668,7 @@ LIMIT 200`
 		if updatedAt.Valid {
 			profile.UpdatedAt = updatedAt.Time.UTC()
 		}
-		profile.ContextWindow = resolveAgentContextWindow(runtimeDiagnostics, localModelSnapshot, profile.LocalRuntimeType, profile.RuntimeModel)
+		populateProfileContextMetadata(&profile, runtimeDiagnostics, localModelSnapshot)
 		res.agents = append(res.agents, profile)
 		res.agentIDs = append(res.agentIDs, profile.ActorID)
 		res.visibleAgentSet[profile.ActorID] = struct{}{}
@@ -1082,7 +1082,7 @@ ORDER BY agent_actor_id ASC, rn ASC`
 	}
 	defer rows.Close()
 
-	return scanRunSignals(rows)
+	return s.scanAndAttachSnapshotRuns(ctx, rows)
 }
 
 func (s *Service) loadTimelapseRuns(
@@ -1254,6 +1254,9 @@ func scanRunSignals(rows rowScanner) ([]RunSignal, error) {
 			sig.UpdatedAt = updatedAt.Time.UTC()
 		}
 		sig.ErrorMessage, sig.QuotaRateLimited = parseRunTerminal(terminalRaw)
+		if len(usageRaw) > 0 {
+			sig.UsageRaw = append([]byte(nil), usageRaw...)
+		}
 		sig.CompactionCount, sig.TotalTokens, sig.LastContextUsedTokens = parseRunUsageMetrics(usageRaw)
 		runs = append(runs, sig)
 	}

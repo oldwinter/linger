@@ -7,6 +7,7 @@ import {
   SegmentedBar,
   contextOccupancyTone,
   formatCompactTokens,
+  isOverWindowContextUsage,
   type SegmentedBarMarker,
   type SegmentedBarSegment,
 } from "@/components/ui/telemetry-viz";
@@ -29,6 +30,14 @@ import { modeMessages } from "../interface-mode/mode.messages";
 import { EstimatedContextSourcesSection } from "./estimated-context-sources";
 
 const BYOR_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+]);
+
+const ACP_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
+  "antigravity",
   "gemini",
   "cursor",
   "opencode",
@@ -170,14 +179,20 @@ export function ComposerContextGauge({
   const baseEntry = selectAgentTelemetry(items, agentActorId);
   if (!baseEntry) return null;
 
-  const entry = applyLiveUsageToEntry(baseEntry, liveUsage, agentWorking);
-  const isLiveMidTurn = Boolean(agentWorking && liveUsage);
+  const safeBaseEntry = sanitizeEntryOccupancy(baseEntry);
+  const { entry, liveOverlayApplied } = applyLiveUsageToEntry(
+    safeBaseEntry,
+    liveUsage,
+    agentWorking,
+  );
+  const isLiveMidTurn = Boolean(agentWorking && liveOverlayApplied);
   const lastUsage = entry.last_usage;
   const contextWindow = entry.context_window;
   const occupancyPct =
     entry.availability === "exact" ? (lastUsage?.occupancy_pct ?? null) : null;
   const roundedPct = occupancyPct != null ? Math.round(occupancyPct) : null;
-  const hasKvWarning = Boolean(lastUsage?.kv_degraded_reason);
+  const hasKvWarning =
+    entry.availability === "exact" && Boolean(lastUsage?.kv_degraded_reason);
   const thresholdPct =
     entry.compaction_threshold_tokens &&
     contextWindow &&
@@ -319,12 +334,220 @@ export function ComposerContextGauge({
   );
 }
 
+function sanitizeEntryOccupancy(
+  entry: TeamHubRoomAgentContextTelemetry,
+): TeamHubRoomAgentContextTelemetry {
+  if (
+    entry.availability === "exact" &&
+    entry.last_usage &&
+    isOverWindowContextUsage(entry.last_usage, entry.context_window)
+  ) {
+    return {
+      ...entry,
+      availability: "unavailable",
+      last_usage: undefined,
+    };
+  }
+  return entry;
+}
+
+function isUsedOnlyLiveUsage(
+  counts: TeamHubUsageUpdatedEvent["last_usage"],
+): boolean {
+  return (
+    Math.max(0, counts.input) > 0 &&
+    Math.max(0, counts.cache_read) <= 0 &&
+    Math.max(0, counts.cache_write) <= 0 &&
+    Math.max(0, counts.output) <= 0
+  );
+}
+
+function isConcreteModelId(
+  model: string | undefined,
+  runtimeType?: TeamHubLocalRuntimeType,
+): boolean {
+  const trimmed = model?.trim() ?? "";
+  if (!trimmed || trimmed.toLowerCase() === "default") return false;
+  if (runtimeType && trimmed.toLowerCase() === `${runtimeType}-default`) {
+    return false;
+  }
+  return true;
+}
+
+function normalizeTelemetryModelId(
+  model: string,
+  runtimeType?: TeamHubLocalRuntimeType,
+): string {
+  let normalized = model.trim().toLowerCase();
+  if (runtimeType === "antigravity") {
+    const slash = normalized.lastIndexOf("/");
+    if (slash >= 0 && slash + 1 < normalized.length) {
+      normalized = normalized.slice(slash + 1);
+    }
+    normalized = normalized.replaceAll("_", "-");
+    if (normalized.startsWith("model-")) {
+      normalized = normalized.slice("model-".length);
+    }
+  }
+  return normalized.trim();
+}
+
+function isLiveUsageModelMismatch(
+  liveModel: string | undefined,
+  entryModel: string | undefined,
+  runtimeType?: TeamHubLocalRuntimeType,
+): boolean {
+  if (
+    !isConcreteModelId(liveModel, runtimeType) ||
+    !isConcreteModelId(entryModel, runtimeType)
+  ) {
+    return false;
+  }
+  return (
+    normalizeTelemetryModelId(liveModel ?? "", runtimeType) !==
+    normalizeTelemetryModelId(entryModel ?? "", runtimeType)
+  );
+}
+
+function isVerifiedSingleStepLiveUsage(
+  liveUsage: TeamHubUsageUpdatedEvent,
+  runtimeType?: TeamHubLocalRuntimeType,
+): boolean {
+  if (
+    liveUsage.last_usage_source === "transcript_step" ||
+    liveUsage.last_usage_source === "context_used"
+  ) {
+    return true;
+  }
+  if (
+    liveUsage.last_usage_source === "native_step" &&
+    (!runtimeType || !ACP_RUNTIMES.has(runtimeType))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function sameCoreTokenCounts(
+  a:
+    | {
+        readonly input: number;
+        readonly cache_read: number;
+        readonly cache_write: number;
+        readonly output: number;
+      }
+    | undefined,
+  b:
+    | {
+        readonly input: number;
+        readonly cache_read: number;
+        readonly cache_write: number;
+        readonly output: number;
+      }
+    | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    Math.max(0, a.input) === Math.max(0, b.input) &&
+    Math.max(0, a.cache_read) === Math.max(0, b.cache_read) &&
+    Math.max(0, a.cache_write) === Math.max(0, b.cache_write) &&
+    Math.max(0, a.output) === Math.max(0, b.output)
+  );
+}
+
+function hasUntrustedACPMultiToolRatio(
+  liveUsage: TeamHubUsageUpdatedEvent,
+  runtimeType?: TeamHubLocalRuntimeType,
+): boolean {
+  if (runtimeType && !ACP_RUNTIMES.has(runtimeType)) {
+    return false;
+  }
+  if (isVerifiedSingleStepLiveUsage(liveUsage, runtimeType)) {
+    return false;
+  }
+  return (
+    liveUsage.tool_count >= 2 &&
+    liveUsage.request_count > 0 &&
+    liveUsage.request_count <= liveUsage.tool_count
+  );
+}
+
+function isUntrustedACPLiveUsage(
+  liveUsage: TeamHubUsageUpdatedEvent,
+  runtimeType?: TeamHubLocalRuntimeType,
+): boolean {
+  if (!hasUntrustedACPMultiToolRatio(liveUsage, runtimeType)) {
+    return false;
+  }
+  return !isUsedOnlyLiveUsage(liveUsage.last_usage);
+}
+
+function entryMatchesUntrustedACPLiveUsage(
+  entry: TeamHubRoomAgentContextTelemetry,
+  liveUsage: TeamHubUsageUpdatedEvent,
+  agentWorking: boolean,
+): boolean {
+  if (entry.availability !== "exact" || !entry.last_usage) {
+    return false;
+  }
+  if (isUsedOnlyLiveUsage(entry.last_usage)) {
+    return false;
+  }
+  if (!hasUntrustedACPMultiToolRatio(liveUsage, entry.runtime_type)) {
+    return false;
+  }
+  if (
+    sameCoreTokenCounts(liveUsage.last_usage, entry.last_usage) ||
+    sameCoreTokenCounts(liveUsage.cumulative_usage, entry.last_usage)
+  ) {
+    return true;
+  }
+  const liveLastTotal =
+    Math.max(0, liveUsage.last_usage.input) +
+    Math.max(0, liveUsage.last_usage.cache_read) +
+    Math.max(0, liveUsage.last_usage.cache_write) +
+    Math.max(0, liveUsage.last_usage.output);
+  const liveCumTotal =
+    Math.max(0, liveUsage.cumulative_usage.input) +
+    Math.max(0, liveUsage.cumulative_usage.cache_read) +
+    Math.max(0, liveUsage.cumulative_usage.cache_write) +
+    Math.max(0, liveUsage.cumulative_usage.output);
+  if (liveLastTotal === 0 && liveCumTotal > 0) {
+    if (sameCoreTokenCounts(liveUsage.cumulative_usage, entry.session_usage)) {
+      return true;
+    }
+    if (!agentWorking && entry.last_usage.context_used_tokens <= liveCumTotal) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function applyLiveUsageToEntry(
   entry: TeamHubRoomAgentContextTelemetry,
   liveUsage: TeamHubUsageUpdatedEvent | undefined,
   agentWorking: boolean,
-): TeamHubRoomAgentContextTelemetry {
-  if (!liveUsage) return entry;
+): {
+  readonly entry: TeamHubRoomAgentContextTelemetry;
+  readonly liveOverlayApplied: boolean;
+} {
+  if (!liveUsage) return { entry, liveOverlayApplied: false };
+  if (
+    isLiveUsageModelMismatch(liveUsage.model, entry.model, entry.runtime_type)
+  ) {
+    return { entry, liveOverlayApplied: false };
+  }
+  const sanitizedEntry = entryMatchesUntrustedACPLiveUsage(
+    entry,
+    liveUsage,
+    agentWorking,
+  )
+    ? {
+        ...entry,
+        availability: "unavailable" as const,
+        last_usage: undefined,
+      }
+    : entry;
   const liveCounts = liveUsage.last_usage;
   const input = Math.max(0, liveCounts.input);
   const cacheRead = Math.max(0, liveCounts.cache_read);
@@ -332,39 +555,86 @@ function applyLiveUsageToEntry(
   const output = Math.max(0, liveCounts.output);
   const reasoning = Math.max(0, liveCounts.reasoning ?? 0);
   const contextUsedTokens = input + cacheRead + cacheWrite + output;
-  const kvHitRatio = liveUsage.kv_hit_ratio ?? entry.last_usage?.kv_hit_ratio;
+  if (
+    isOverWindowContextUsage(
+      {
+        input,
+        cache_read: cacheRead,
+        cache_write: cacheWrite,
+        output,
+        context_used_tokens: contextUsedTokens,
+      },
+      sanitizedEntry.context_window,
+    )
+  ) {
+    return { entry: sanitizedEntry, liveOverlayApplied: false };
+  }
+  const kvHitRatio =
+    liveUsage.kv_hit_ratio ?? sanitizedEntry.last_usage?.kv_hit_ratio;
   const cumulativeKvHitRatio =
     liveUsage.cumulative_kv_hit_ratio ??
-    entry.last_usage?.cumulative_kv_hit_ratio;
+    sanitizedEntry.last_usage?.cumulative_kv_hit_ratio;
   const kvDegradedReason =
-    liveUsage.kv_degraded_reason ?? entry.last_usage?.kv_degraded_reason;
+    liveUsage.kv_degraded_reason ??
+    sanitizedEntry.last_usage?.kv_degraded_reason;
 
   // Overlay live tokens when actively running or when persisted telemetry has
   // no usage yet; otherwise still propagate Pi KV diagnostics cleanly.
-  if (!agentWorking && entry.availability === "exact" && entry.last_usage) {
+  if (
+    !agentWorking &&
+    sanitizedEntry.availability === "exact" &&
+    sanitizedEntry.last_usage
+  ) {
     if (
-      kvHitRatio === entry.last_usage.kv_hit_ratio &&
-      cumulativeKvHitRatio === entry.last_usage.cumulative_kv_hit_ratio &&
-      kvDegradedReason === entry.last_usage.kv_degraded_reason
+      kvHitRatio === sanitizedEntry.last_usage.kv_hit_ratio &&
+      cumulativeKvHitRatio ===
+        sanitizedEntry.last_usage.cumulative_kv_hit_ratio &&
+      kvDegradedReason === sanitizedEntry.last_usage.kv_degraded_reason
     ) {
-      return entry;
+      return { entry: sanitizedEntry, liveOverlayApplied: false };
     }
     return {
-      ...entry,
-      last_usage: {
-        ...entry.last_usage,
-        ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
-        ...(cumulativeKvHitRatio !== undefined
-          ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
-          : {}),
-        ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+      entry: {
+        ...sanitizedEntry,
+        last_usage: {
+          ...sanitizedEntry.last_usage,
+          ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
+          ...(cumulativeKvHitRatio !== undefined
+            ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
+            : {}),
+          ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+        },
       },
+      liveOverlayApplied: false,
     };
   }
 
-  if (contextUsedTokens === 0) return entry;
+  if (
+    !agentWorking &&
+    sanitizedEntry.availability === "stale_post_compaction"
+  ) {
+    return { entry: sanitizedEntry, liveOverlayApplied: false };
+  }
 
-  const contextWindow = entry.context_window;
+  // When idle, never override TeamHub's authoritative unavailable verdict once
+  // persisted run totals exist for this room/context.
+  if (
+    !agentWorking &&
+    sanitizedEntry.availability === "unavailable" &&
+    ((sanitizedEntry.session_usage?.run_count ?? 0) > 0 ||
+      (sanitizedEntry.session_usage?.total_tokens ?? 0) > 0)
+  ) {
+    return { entry: sanitizedEntry, liveOverlayApplied: false };
+  }
+
+  if (
+    contextUsedTokens === 0 ||
+    isUntrustedACPLiveUsage(liveUsage, sanitizedEntry.runtime_type)
+  ) {
+    return { entry: sanitizedEntry, liveOverlayApplied: false };
+  }
+
+  const contextWindow = sanitizedEntry.context_window;
   const occupancyPct =
     contextWindow && contextWindow > 0
       ? Math.min(100, (contextUsedTokens / contextWindow) * 100)
@@ -374,23 +644,26 @@ function applyLiveUsageToEntry(
     promptTotal > 0 ? (cacheRead / promptTotal) * 100 : undefined;
 
   return {
-    ...entry,
-    availability: "exact",
-    last_usage: {
-      input,
-      cache_read: cacheRead,
-      cache_write: cacheWrite,
-      output,
-      ...(reasoning > 0 ? { reasoning } : {}),
-      context_used_tokens: contextUsedTokens,
-      ...(occupancyPct !== undefined ? { occupancy_pct: occupancyPct } : {}),
-      ...(cacheHitPct !== undefined ? { cache_hit_pct: cacheHitPct } : {}),
-      ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
-      ...(cumulativeKvHitRatio !== undefined
-        ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
-        : {}),
-      ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+    entry: {
+      ...sanitizedEntry,
+      availability: "exact",
+      last_usage: {
+        input,
+        cache_read: cacheRead,
+        cache_write: cacheWrite,
+        output,
+        ...(reasoning > 0 ? { reasoning } : {}),
+        context_used_tokens: contextUsedTokens,
+        ...(occupancyPct !== undefined ? { occupancy_pct: occupancyPct } : {}),
+        ...(cacheHitPct !== undefined ? { cache_hit_pct: cacheHitPct } : {}),
+        ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
+        ...(cumulativeKvHitRatio !== undefined
+          ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
+          : {}),
+        ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+      },
     },
+    liveOverlayApplied: true,
   };
 }
 
@@ -430,6 +703,10 @@ function ComposerContextPopover({
     entry.runtime_type && BYOR_RUNTIMES.has(entry.runtime_type),
   );
 
+  const hasSessionTotals = Boolean(
+    session && (session.total_tokens > 0 || session.run_count > 0),
+  );
+
   const headline =
     entry.availability === "exact" &&
     last &&
@@ -446,9 +723,11 @@ function ComposerContextPopover({
           })
         : entry.availability === "stale_post_compaction"
           ? t(m.contextHeadlineCompacted)
-          : isByor
-            ? t(m.contextHeadlineUnavailableByor)
-            : t(m.contextHeadlineUnavailableEmpty);
+          : hasSessionTotals
+            ? t(m.contextHeadlineUnavailableStep)
+            : isByor
+              ? t(m.contextHeadlineUnavailableByor)
+              : t(m.contextHeadlineUnavailableEmpty);
 
   const hasCompactionMarker = Boolean(
     entry.compaction_threshold_tokens &&
@@ -609,13 +888,15 @@ function ComposerContextPopover({
         <p className="mt-2.5 text-[11px] leading-relaxed text-muted-foreground">
           {entry.availability === "stale_post_compaction"
             ? t(m.contextStaleDetail)
-            : isByor
-              ? t(m.contextUnavailableDetailByor)
-              : t(m.contextUnavailableDetailEmpty)}
+            : hasSessionTotals
+              ? t(m.contextUnavailableDetailStep)
+              : isByor
+                ? t(m.contextUnavailableDetailByor)
+                : t(m.contextUnavailableDetailEmpty)}
         </p>
       )}
 
-      {last?.kv_degraded_reason ? (
+      {entry.availability === "exact" && last?.kv_degraded_reason ? (
         <div
           className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-border/80 bg-muted/50 px-2.5 py-1.5 text-[11px] text-foreground tabular-nums"
           data-testid="composer-context-kv-diagnostic"
@@ -657,7 +938,7 @@ function ComposerContextPopover({
             {entry.availability === "exact" && last?.cache_hit_pct != null
               ? `${Math.round(last.cache_hit_pct)}%`
               : "—"}
-            {last?.kv_hit_ratio != null ? (
+            {entry.availability === "exact" && last?.kv_hit_ratio != null ? (
               <span className="ml-1.5 font-normal text-muted-foreground">
                 {t(m.contextKvCacheHit, {
                   percent: String(Math.round(last.kv_hit_ratio * 100)),

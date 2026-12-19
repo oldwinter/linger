@@ -36,6 +36,10 @@ func (u codexUsage) zero() bool {
 	return u.Input == 0 && u.Cached == 0 && u.CacheRead == 0 && u.CacheWrite == 0 && u.Output == 0 && u.Reasoning == 0
 }
 
+func (u codexUsage) totalTokens() int64 {
+	return max(u.Input, 0) + max(u.Output, 0)
+}
+
 func (u codexUsage) cached() int64 {
 	if u.Cached == 0 {
 		return u.CacheRead
@@ -133,8 +137,10 @@ func codexRolloutUsage(raw json.RawMessage) (codexUsage, bool) {
 // codexRollout is what a rollout scan contributes to one Operation.
 type codexRollout struct {
 	usage       codexUsage
+	byGen       map[int]codexUsage
 	hasUsage    bool
 	last        *codexUsage
+	lastGen     int
 	model       string
 	compactions int64
 }
@@ -252,6 +258,8 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 	var out codexRollout
 	var previous *codexUsage
 	belongingSeen := false
+	lastCompactionKind := ""
+	rolloutGen := 0
 	scanner := newFrameScanner(file)
 	for scanner.Scan() {
 		if ctx != nil && ctx.Err() != nil {
@@ -295,7 +303,19 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 			}
 		case record.Type == "compacted" || payload.Type == "context_compacted":
 			if belongs {
-				out.compactions++
+				kind := "compacted"
+				if record.Type != "compacted" {
+					kind = "context_compacted"
+				}
+				// Codex can emit both a top-level "compacted" record and a paired
+				// event_msg/context_compacted record for one compaction event; count
+				// the pair once while still counting distinct compactions.
+				if lastCompactionKind == "" || lastCompactionKind == kind {
+					out.compactions++
+					rolloutGen++
+				}
+				lastCompactionKind = kind
+				out.last = nil
 			}
 		case record.Type == "event_msg" && payload.Type == "token_count" && payload.Info != nil:
 			if payload.Info.Model != "" {
@@ -309,21 +329,44 @@ func codexScanRolloutContext(ctx context.Context, home, threadID string, start t
 				}
 				continue
 			}
+			advanced := false
 			switch {
 			case hasTotal:
+				if previous != nil && total == *previous {
+					continue
+				}
 				delta := total
 				if previous != nil && !total.decreasedFrom(*previous) {
 					delta = total.minus(*previous)
 				}
-				out.usage = out.usage.plus(delta)
-				out.hasUsage = true
+				if !delta.zero() {
+					out.usage = out.usage.plus(delta)
+					if out.byGen == nil {
+						out.byGen = map[int]codexUsage{}
+					}
+					out.byGen[rolloutGen] = out.byGen[rolloutGen].plus(delta)
+					out.hasUsage = true
+					advanced = true
+				}
 				previous = &total
 			case hasLast:
-				out.usage, out.hasUsage = last, true
+				if !last.zero() {
+					out.usage = out.usage.plus(last)
+					if out.byGen == nil {
+						out.byGen = map[int]codexUsage{}
+					}
+					out.byGen[rolloutGen] = out.byGen[rolloutGen].plus(last)
+					out.hasUsage = true
+					advanced = true
+				}
 			}
-			if hasLast {
-				lastCopy := last
-				out.last = &lastCopy
+			if advanced {
+				lastCompactionKind = ""
+				if hasLast && !last.zero() {
+					lastCopy := last
+					out.last = &lastCopy
+					out.lastGen = rolloutGen
+				}
 			}
 		}
 	}
@@ -346,15 +389,23 @@ func codexUsageTotal(raw json.RawMessage) (int64, bool) {
 	return total.Input + total.Output, ok
 }
 
-// advanceTotal records a thread's reported total and reports whether it
-// grew. Totals live with the process, which keeps a thread across turns.
+// advanceTotal records a thread's reported total and reports whether it changed
+// to a new positive value. Equal totals are duplicate repeats and ignored; a
+// positive decrease after compaction resets the baseline and still counts as a
+// new model response.
 func (p *codexProcess) advanceTotal(thread string, sum int64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.responseTotals == nil {
 		p.responseTotals = map[string]int64{}
 	}
-	if sum <= p.responseTotals[thread] {
+	if sum <= 0 {
+		if sum == 0 {
+			p.responseTotals[thread] = 0
+		}
+		return false
+	}
+	if sum == p.responseTotals[thread] {
 		return false
 	}
 	p.responseTotals[thread] = sum
@@ -377,6 +428,18 @@ func (op *codexOperation) observeTokenUsage(thread string, raw json.RawMessage) 
 	if !ok || !hasTotal || !op.proc.advanceTotal(thread, sum) {
 		return
 	}
+	if !last.zero() {
+		lastCopy := last
+		op.mu.Lock()
+		gen := op.compactionGen
+		if op.streamedByGen == nil {
+			op.streamedByGen = map[int]codexUsage{}
+		}
+		op.streamedByGen[gen] = op.streamedByGen[gen].plus(last)
+		op.streamedLastUsage = &lastCopy
+		op.streamedLastGen = gen
+		op.mu.Unlock()
+	}
 	response := ModelResponse{Model: op.spec.Model, Usage: last.receipt()}
 	if response.Model == "" {
 		op.proc.mu.Lock()
@@ -392,24 +455,117 @@ func (op *codexOperation) collectUsage(out *Outcome) {
 	op.collectUsageContext(context.Background(), out)
 }
 
+// reconcileCodexGenerationUsage merges rollout and live-streamed usage per
+// compaction generation so a lagging rollout missing a post-compaction
+// generation still includes live post-compaction tokens, while an up-to-date
+// rollout never double-counts tokens already observed in the same generation.
+func reconcileCodexGenerationUsage(rolloutByGen, streamedByGen map[int]codexUsage, maxGen int) (codexUsage, bool) {
+	for gen := range rolloutByGen {
+		if gen > maxGen {
+			maxGen = gen
+		}
+	}
+	for gen := range streamedByGen {
+		if gen > maxGen {
+			maxGen = gen
+		}
+	}
+	var total codexUsage
+	hasAny := false
+	for gen := 0; gen <= maxGen; gen++ {
+		rGen := rolloutByGen[gen]
+		sGen := streamedByGen[gen]
+		var chosen codexUsage
+		switch {
+		case !rGen.zero() && !sGen.zero():
+			if sGen.totalTokens() > rGen.totalTokens() {
+				chosen = sGen
+			} else {
+				chosen = rGen
+			}
+		case !rGen.zero():
+			chosen = rGen
+		case !sGen.zero():
+			chosen = sGen
+		default:
+			continue
+		}
+		total = total.plus(chosen)
+		hasAny = true
+	}
+	return total, hasAny && !total.zero()
+}
+
 func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome) {
 	op.mu.Lock()
-	live, last, compactions := op.liveUsage, op.lastUsage, op.compactions
+	live, last, streamedLast, compactions, liveGen := op.liveUsage, op.lastUsage, op.streamedLastUsage, op.compactions, op.compactionGen
+	var streamedByGen map[int]codexUsage
+	if len(op.streamedByGen) > 0 {
+		streamedByGen = make(map[int]codexUsage, len(op.streamedByGen))
+		for gen, u := range op.streamedByGen {
+			streamedByGen[gen] = u
+		}
+	}
 	op.mu.Unlock()
+	if streamedLast != nil && !streamedLast.zero() {
+		last = streamedLast
+	} else if last != nil && last.zero() {
+		last = nil
+	}
 	thread := op.proc.boundThread()
 	model := op.spec.Model
 	var usage *codexUsage
 	if live != nil && !live.zero() {
 		usage = live
-	}
-	if usage == nil {
-		if rollout, ok := codexScanRolloutContext(ctx, op.proc.home, thread, op.startedAt, op.resumed); ok {
-			if rollout.hasUsage && !rollout.usage.zero() {
-				usage, last, compactions = &rollout.usage, rollout.last, rollout.compactions
-				if model == "" {
+		if liveGen > 0 && last == nil {
+			if rollout, ok := codexScanRolloutContext(ctx, op.proc.home, thread, op.startedAt, op.resumed); ok {
+				if rollout.compactions > compactions {
+					compactions = rollout.compactions
+				}
+				if rollout.compactions >= int64(liveGen) &&
+					rollout.last != nil && !rollout.last.zero() &&
+					rollout.lastGen == int(rollout.compactions) {
+					last = rollout.last
+				}
+				if model == "" && rollout.model != "" {
 					model = rollout.model
 				}
 			}
+		}
+	}
+	if usage == nil {
+		rollout, hasRollout := codexScanRolloutContext(ctx, op.proc.home, thread, op.startedAt, op.resumed)
+		maxGen := liveGen
+		if hasRollout {
+			if int(rollout.compactions) > maxGen {
+				maxGen = int(rollout.compactions)
+			}
+			if rollout.compactions > compactions {
+				compactions = rollout.compactions
+			}
+			// Reconcile last_token_usage strictly by compaction generation:
+			// a lagging rollout must never resurrect pre-compaction last, and a
+			// rollout ahead in compaction generation invalidates stale live last.
+			switch {
+			case rollout.compactions > int64(liveGen):
+				if rollout.last != nil && !rollout.last.zero() && rollout.lastGen == int(rollout.compactions) {
+					last = rollout.last
+				} else {
+					last = nil
+				}
+			case rollout.compactions == int64(liveGen):
+				if last == nil && rollout.hasUsage && !rollout.usage.zero() &&
+					rollout.last != nil && !rollout.last.zero() &&
+					rollout.lastGen == int(rollout.compactions) {
+					last = rollout.last
+				}
+			}
+			if model == "" && rollout.model != "" {
+				model = rollout.model
+			}
+		}
+		if reconciled, ok := reconcileCodexGenerationUsage(rollout.byGen, streamedByGen, maxGen); ok {
+			usage = &reconciled
 		}
 	}
 	if model == "" {
@@ -419,7 +575,7 @@ func (op *codexOperation) collectUsageContext(ctx context.Context, out *Outcome)
 	if usage != nil && usage.receipt() != (TokenCount{}) {
 		out.Usage = map[string]TokenCount{model: usage.receipt()}
 	}
-	if last != nil {
+	if last != nil && last.receipt() != (TokenCount{}) {
 		out.LastUsage = map[string]TokenCount{model: last.receipt()}
 	}
 	count := compactions

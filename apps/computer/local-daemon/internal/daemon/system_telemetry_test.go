@@ -10,6 +10,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -272,5 +273,230 @@ func TestRunModelInvokeTelemetryUsesResolvedContextWindow(t *testing.T) {
 	// (25,000 + 5,000) / 100,000 = 30.0%
 	if req.PromptTokens != 25_000 || req.ContextUsedPct == nil || *req.ContextUsedPct != 30.0 {
 		t.Fatalf("req = %+v, want prompt=25000 context_used_pct=30.0", req)
+	}
+}
+
+func TestTelemetryTrackerOmitsContextUsedPctForOverWindowAggregate(t *testing.T) {
+	now := time.UnixMilli(30_000)
+	tracker := telemetry.NewTracker(func() time.Time { return now })
+
+	// 13.5M aggregate prompt on a 1M context window must not fabricate 100%.
+	tracker.RecordModelResponse("op-over", "Antigravity", "gemini-4-neon", "gemini-4-neon", now.Add(-time.Second), now, now, 13_489_000, 13_000_000, 47_400, 0, 1_000_000)
+	// Genuine full 1 MiB single step on a 1M decimal window stays 100.0%.
+	tracker.RecordModelResponse("op-full", "Antigravity", "gemini-4-neon", "gemini-4-neon", now.Add(-time.Second), now, now, 1_048_576, 900_000, 4_000, 0, 1_000_000)
+
+	summary := tracker.Summary()
+	if len(summary.Requests) != 2 {
+		t.Fatalf("requests len = %d, want 2", len(summary.Requests))
+	}
+	if summary.Requests[0].ContextUsedPct == nil || *summary.Requests[0].ContextUsedPct != 100.0 {
+		t.Fatalf("full single step ContextUsedPct = %v, want 100.0", summary.Requests[0].ContextUsedPct)
+	}
+	if summary.Requests[1].ContextUsedPct != nil {
+		t.Fatalf("over-window aggregate ContextUsedPct = %v, want nil", summary.Requests[1].ContextUsedPct)
+	}
+}
+
+func TestRunModelInvokeUsesLastUsageForContextOccupancyPct(t *testing.T) {
+	tracker := telemetry.NewTracker(func() time.Time { return time.UnixMilli(40_000) })
+	d := &Daemon{
+		computerID:       "comp-1",
+		telemetryTracker: tracker,
+		modelInvokes:     map[string]*modelInvoke{},
+		runtimeDiagnostics: json.RawMessage(`[
+			{"type":"antigravity","status":"ready","models":[
+				{"id":"gemini-4-neon","label":"Gemini 4 Neon","context_window":100000}
+			]}
+		]`),
+		modelInvoker: &stubModelInvoker{
+			result: provider.ModelInvokeResult{
+				Outcome: provider.ModelInvokeCompleted,
+				Model:   "gemini-4-neon",
+				Text:    "done",
+				// Multi-step cumulative billing total = 23,100 (22,400 prompt + 700 output).
+				Usage: &provider.ModelInvokeUsage{
+					InputTokens:       22_400,
+					CachedInputTokens: 10_400,
+					OutputTokens:      700,
+					ReasoningTokens:   150,
+				},
+				// Final single-step context footprint = 12,700 (12,400 prompt + 300 output).
+				LastUsage: &provider.ModelInvokeUsage{
+					InputTokens:       12_400,
+					CachedInputTokens: 10_400,
+					OutputTokens:      300,
+					ReasoningTokens:   50,
+				},
+			},
+		},
+	}
+
+	stream := &telemetryTestStream{}
+	ctx, cancel := context.WithCancel(context.Background())
+	entry := &modelInvoke{id: "inv-agy-multistep", cancel: cancel}
+	d.modelInvokes[entry.id] = entry
+
+	d.runModelInvoke(ctx, stream, protocol.Command{
+		CommandID:       "cmd-agy-1",
+		RunnerID:        "comp-1",
+		RuntimeType:     "antigravity",
+		ProtocolVersion: protocol.Version,
+	}, modelInvokeRequest{
+		InvokeID:        "inv-agy-multistep",
+		Model:           "gemini-4-neon",
+		Mode:            provider.ModelInvokeText,
+		ReasoningEffort: "low",
+		Input:           "hello",
+		TimeoutMS:       5000,
+	}, entry, time.UnixMilli(39_000))
+
+	summary := tracker.Summary()
+	if len(summary.Requests) != 1 {
+		t.Fatalf("requests len = %d, want 1", len(summary.Requests))
+	}
+	req := summary.Requests[0]
+	// ContextUsedPct must reflect final step 12,700 / 100,000 = 12.7%, NOT cumulative 23.1%.
+	if req.ContextUsedPct == nil || *req.ContextUsedPct != 12.7 {
+		t.Fatalf("ContextUsedPct = %v, want 12.7 (must use LastUsage 12,700, not cumulative 23,100)", req.ContextUsedPct)
+	}
+	// Cumulative totals stay preserved for session totals and billing.
+	if summary.TotalTokensSession != 23_100 {
+		t.Fatalf("TotalTokensSession = %d, want 23100", summary.TotalTokensSession)
+	}
+	if req.PromptTokens != 22_400 || req.DecodedTokens != 700 {
+		t.Fatalf("req prompt/decoded = (%d, %d), want (22400, 700)", req.PromptTokens, req.DecodedTokens)
+	}
+}
+
+func TestOperationTerminalTelemetryCreditsCumulativeTokensWhenModelResponseOmitted(t *testing.T) {
+	now := time.UnixMilli(50_000)
+	tracker := telemetry.NewTracker(func() time.Time { return now })
+	d := &Daemon{
+		computerID:       "comp-1",
+		telemetryTracker: tracker,
+		activeOperations: map[string]*activeOperation{},
+		runtimeDiagnostics: json.RawMessage(`[
+			{"type":"antigravity","status":"ready","models":[
+				{"id":"gemini-4-neon","label":"Gemini 4 Neon","context_window":1000000}
+			]}
+		]`),
+	}
+
+	// 1. Multi-step ACP turn omits EventModelResponse and LastUsage: terminal telemetry
+	// must credit full 13,536,400 cumulative tokens to TotalTokensSession while omitting ContextUsedPct.
+	cmdOmitted := protocol.Command{OperationID: "op-omitted", RuntimeType: "antigravity"}
+	d.activeOperations["op-omitted"] = &activeOperation{}
+	d.observeOperationTelemetry(cmdOmitted, json.RawMessage(`{"type":"run.started"}`))
+	d.recordOperationTerminalTelemetry(
+		cmdOmitted,
+		provider.OperationSpec{Provider: "antigravity", Model: "gemini-4-neon"},
+		provider.Result{
+			Status: "completed",
+			Usage: map[string]native.TokenCount{
+				"gemini-4-neon": {Input: 489_000, CacheRead: 13_000_000, Output: 47_400},
+			},
+		},
+		0, 0, now.Add(-time.Second),
+	)
+
+	summary := tracker.Summary()
+	if summary.TotalTokensSession != 13_536_400 {
+		t.Fatalf("TotalTokensSession = %d, want 13536400", summary.TotalTokensSession)
+	}
+	if len(summary.Requests) != 1 || summary.Requests[0].ContextUsedPct != nil {
+		t.Fatalf("expected 1 request with nil ContextUsedPct, got %+v", summary.Requests)
+	}
+
+	// 2. Multi-step ACP turn emitted only single-step usage_update.used (220K) while cumulative
+	// Usage is 13,536,400: terminal telemetry tops up the missing 13,316,400 tokens.
+	cmdUsed := protocol.Command{OperationID: "op-used-only", RuntimeType: "antigravity"}
+	d.activeOperations["op-used-only"] = &activeOperation{}
+	d.observeOperationTelemetry(cmdUsed, json.RawMessage(`{"type":"run.started"}`))
+	d.observeOperationTelemetry(cmdUsed, json.RawMessage(`{
+		"type":"model.responded",
+		"model":"gemini-4-neon",
+		"started_at_unix_ms":49000,
+		"responded_at_unix_ms":50000,
+		"usage":{"input":220000,"cache_read":0,"cache_write":0,"output":0}
+	}`))
+	activeUsed := d.activeOperations["op-used-only"]
+	d.recordOperationTerminalTelemetry(
+		cmdUsed,
+		provider.OperationSpec{Provider: "antigravity", Model: "gemini-4-neon"},
+		provider.Result{
+			Status: "completed",
+			Usage: map[string]native.TokenCount{
+				"gemini-4-neon": {Input: 489_000, CacheRead: 13_000_000, Output: 47_400},
+			},
+			LastUsage: map[string]native.TokenCount{
+				"gemini-4-neon": {Input: 220_000},
+			},
+		},
+		activeUsed.telemetryModelResponses,
+		activeUsed.telemetryRecordedTokens,
+		activeUsed.telemetryStartedAt,
+	)
+
+	summary2 := tracker.Summary()
+	wantTotal := uint64(13_536_400 + 13_536_400)
+	if summary2.TotalTokensSession != wantTotal {
+		t.Fatalf("TotalTokensSession after used-only topup = %d, want %d", summary2.TotalTokensSession, wantTotal)
+	}
+	if summary2.Requests[0].ContextUsedPct == nil || *summary2.Requests[0].ContextUsedPct != 22.0 {
+		t.Fatalf("used-only ContextUsedPct = %v, want 22.0", summary2.Requests[0].ContextUsedPct)
+	}
+}
+
+func TestRunModelInvokeCreditsTotalsWhenLastUsageUnavailable(t *testing.T) {
+	tracker := telemetry.NewTracker(func() time.Time { return time.UnixMilli(60_000) })
+	d := &Daemon{
+		computerID:       "comp-1",
+		telemetryTracker: tracker,
+		modelInvokes:     map[string]*modelInvoke{},
+		runtimeDiagnostics: json.RawMessage(`[
+			{"type":"antigravity","status":"ready","models":[
+				{"id":"gemini-4-neon","label":"Gemini 4 Neon","context_window":100000}
+			]}
+		]`),
+		modelInvoker: &stubModelInvoker{
+			result: provider.ModelInvokeResult{
+				Outcome: provider.ModelInvokeCompleted,
+				Model:   "gemini-4-neon",
+				Text:    "done",
+				Usage: &provider.ModelInvokeUsage{
+					InputTokens:       22_400,
+					CachedInputTokens: 10_400,
+					OutputTokens:      700,
+				},
+				LastUsageUnavailable: true,
+			},
+		},
+	}
+
+	stream := &telemetryTestStream{}
+	ctx, cancel := context.WithCancel(context.Background())
+	entry := &modelInvoke{id: "inv-sparse-multistep", cancel: cancel}
+	d.modelInvokes[entry.id] = entry
+
+	d.runModelInvoke(ctx, stream, protocol.Command{
+		CommandID:       "cmd-agy-sparse",
+		RunnerID:        "comp-1",
+		RuntimeType:     "antigravity",
+		ProtocolVersion: protocol.Version,
+	}, modelInvokeRequest{
+		InvokeID:        "inv-sparse-multistep",
+		Model:           "gemini-4-neon",
+		Mode:            provider.ModelInvokeText,
+		ReasoningEffort: "low",
+		Input:           "hello",
+		TimeoutMS:       5000,
+	}, entry, time.UnixMilli(59_000))
+
+	summary := tracker.Summary()
+	if summary.TotalTokensSession != 23_100 {
+		t.Fatalf("TotalTokensSession = %d, want 23100", summary.TotalTokensSession)
+	}
+	if len(summary.Requests) != 1 || summary.Requests[0].ContextUsedPct != nil {
+		t.Fatalf("expected 1 request with nil ContextUsedPct when LastUsageUnavailable=true, got %+v", summary.Requests)
 	}
 }

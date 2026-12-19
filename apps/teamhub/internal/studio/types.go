@@ -55,18 +55,20 @@ const (
 
 // AgentProfile holds the directory metadata for one visible Agent.
 type AgentProfile struct {
-	ActorID           string
-	AgentManagementID string
-	DisplayName       string
-	AvatarKey         string
-	Role              string
-	Description       string
-	AgentType         string
-	ComputerID        string
-	LocalRuntimeType  string
-	RuntimeModel      string
-	ContextWindow     int64
-	UpdatedAt         time.Time
+	ActorID            string
+	AgentManagementID  string
+	DisplayName        string
+	AvatarKey          string
+	Role               string
+	Description        string
+	AgentType          string
+	ComputerID         string
+	LocalRuntimeType   string
+	RuntimeModel       string
+	RuntimeDiagnostics []byte
+	LocalModelSnapshot []byte
+	ContextWindow      int64
+	UpdatedAt          time.Time
 }
 
 // NeedsYouSignal represents an unsnoozed pending approval, waiting-on-human
@@ -82,22 +84,25 @@ type NeedsYouSignal struct {
 
 // RunSignal captures a recent or active local execution run for one Agent.
 type RunSignal struct {
-	RunID                 string
-	AgentActorID          string
-	RoomID                string
-	WorkItemID            string
-	Status                string // queued, running, succeeded, failed, canceled
-	Replied               bool
-	VisibilityTitle       string
-	ErrorMessage          string
-	QuotaRateLimited      bool
-	CompactionCount       int64
-	TotalTokens           int64
-	LastContextUsedTokens int64
-	StartedAt             *time.Time
-	FinishedAt            *time.Time
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
+	RunID                    string
+	AgentActorID             string
+	RoomID                   string
+	WorkItemID               string
+	Status                   string // queued, running, succeeded, failed, canceled
+	Replied                  bool
+	VisibilityTitle          string
+	ErrorMessage             string
+	QuotaRateLimited         bool
+	CompactionCount          int64
+	TotalTokens              int64
+	LastContextUsedTokens    int64
+	UsageRaw                 []byte
+	UsageUpdatedRaw          []byte
+	UsageUpdatedLookupFailed bool
+	StartedAt                *time.Time
+	FinishedAt               *time.Time
+	CreatedAt                time.Time
+	UpdatedAt                time.Time
 }
 
 // CompactionSignal records an execution context compaction signal for an Agent.

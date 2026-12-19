@@ -88,6 +88,17 @@ func (u antigravityPrintUsage) add(other antigravityPrintUsage) antigravityPrint
 	}
 }
 
+func (u antigravityPrintUsage) merge(other antigravityPrintUsage) antigravityPrintUsage {
+	return antigravityPrintUsage{
+		InputTokens:      max(u.InputTokens, max(other.InputTokens, 0)),
+		OutputTokens:     max(u.OutputTokens, max(other.OutputTokens, 0)),
+		ThinkingTokens:   max(u.ThinkingTokens, max(other.ThinkingTokens, 0)),
+		CacheReadTokens:  max(u.CacheReadTokens, max(other.CacheReadTokens, 0)),
+		CacheWriteTokens: max(u.CacheWriteTokens, max(other.CacheWriteTokens, 0)),
+		TotalTokens:      max(u.TotalTokens, max(other.TotalTokens, 0)),
+	}
+}
+
 // count maps `agy --output-format stream-json` usage onto TokenCount.
 // Unlike ACP, stream-json output_tokens already includes thinking_tokens,
 // while input_tokens excludes cache_read_tokens and cache_write_tokens.
@@ -518,12 +529,49 @@ func extractAntigravityResultOutput(result *antigravityPrintResult, structured b
 	return "", errors.New("Antigravity ended the turn without a model response")
 }
 
+type antigravityTurnStreamStep struct {
+	hasIndex bool
+	index    int
+	usage    antigravityPrintUsage
+	hasUsage bool
+}
+
 type antigravityTurnStream struct {
-	model       string
-	streamed    string
-	overflowed  bool
-	stepUsage   antigravityPrintUsage
-	finalResult *antigravityPrintResult
+	model                   string
+	streamed                string
+	overflowed              bool
+	stepUsage               antigravityPrintUsage
+	lastStepUsage           antigravityPrintUsage
+	stepUsageCount          int
+	distinctStepCount       int
+	lastStepHasUsage        bool
+	earlierStepMissingUsage bool
+	finalResult             *antigravityPrintResult
+}
+
+func (s antigravityTurnStream) resolveSingleStepLastUsage(total antigravityPrintUsage) (TokenCount, bool) {
+	if !total.nonzero() {
+		return TokenCount{}, false
+	}
+	stepInput := s.stepUsage.totalInputTokens()
+	totalInput := total.totalInputTokens()
+	extraUnrecordedSteps := s.stepUsageCount > 0 && stepInput > 0 &&
+		totalInput > stepInput+max(stepInput/5, 2048)
+	multiStep := s.distinctStepCount > 1 || s.stepUsageCount > 1 || extraUnrecordedSteps
+	if !multiStep {
+		return total.count(), true
+	}
+	if !s.lastStepHasUsage || !s.lastStepUsage.nonzero() || s.lastStepUsage.totalInputTokens() <= 0 {
+		return TokenCount{}, false
+	}
+	// Distinguish earlier-step omissions from final-step omissions: if an
+	// earlier observed step omitted prompt usage while the final step reported
+	// complete prompt usage, result.usage naturally exceeds stepUsage without
+	// invalidating the final step's single-step occupancy.
+	if extraUnrecordedSteps && !s.earlierStepMissingUsage {
+		return TokenCount{}, false
+	}
+	return s.lastStepUsage.count(), true
 }
 
 func readAntigravityTurnStream(
@@ -535,8 +583,10 @@ func readAntigravityTurnStream(
 	onOverflow func(),
 ) antigravityTurnStream {
 	var (
-		out     antigravityTurnStream
-		tracker = newOutputLimitTracker(antigravityModelInvokeMaxBuffer, maxOutputChars, antigravityModelBlankRun)
+		out            antigravityTurnStream
+		steps          []antigravityTurnStreamStep
+		stepPosByIndex = map[int]int{}
+		tracker        = newOutputLimitTracker(antigravityModelInvokeMaxBuffer, maxOutputChars, antigravityModelBlankRun)
 	)
 	for {
 		line, oversized, readErr := readModelStreamLine(reader, modelStreamMaxLineBytes)
@@ -556,8 +606,29 @@ func readAntigravityTurnStream(
 					}
 				case "step_update":
 					if ev.StepUpdate != nil {
-						if ev.StepUpdate.Usage != nil {
-							out.stepUsage = out.stepUsage.add(*ev.StepUpdate.Usage)
+						hasNonzeroUsage := ev.StepUpdate.Usage != nil && ev.StepUpdate.Usage.nonzero()
+						if ev.StepUpdate.StepIndex > 0 {
+							pos, exists := stepPosByIndex[ev.StepUpdate.StepIndex]
+							if !exists {
+								pos = len(steps)
+								steps = append(steps, antigravityTurnStreamStep{
+									hasIndex: true,
+									index:    ev.StepUpdate.StepIndex,
+								})
+								stepPosByIndex[ev.StepUpdate.StepIndex] = pos
+							}
+							if hasNonzeroUsage {
+								steps[pos].usage = steps[pos].usage.merge(*ev.StepUpdate.Usage)
+								steps[pos].hasUsage = true
+							}
+						} else if hasNonzeroUsage {
+							u := *ev.StepUpdate.Usage
+							if len(steps) > 0 && !steps[len(steps)-1].hasIndex && steps[len(steps)-1].hasUsage &&
+								u.totalInputTokens() == 0 && steps[len(steps)-1].usage.totalInputTokens() > 0 {
+								steps[len(steps)-1].usage = steps[len(steps)-1].usage.merge(u)
+							} else {
+								steps = append(steps, antigravityTurnStreamStep{usage: u, hasUsage: true})
+							}
 						}
 						if delta := ev.StepUpdate.TextDelta; delta != "" {
 							size := tracker.buf.Len() + len(delta)
@@ -581,6 +652,23 @@ func readAntigravityTurnStream(
 		if out.overflowed || (stopOnResult && out.finalResult != nil) || readErr != nil {
 			break
 		}
+	}
+	out.distinctStepCount = len(steps)
+	for i, step := range steps {
+		if step.hasUsage && step.usage.nonzero() {
+			out.stepUsage = out.stepUsage.add(step.usage)
+			out.lastStepUsage = step.usage
+			out.stepUsageCount++
+			if i < len(steps)-1 && step.usage.totalInputTokens() <= 0 {
+				out.earlierStepMissingUsage = true
+			}
+		} else if i < len(steps)-1 {
+			out.earlierStepMissingUsage = true
+		}
+	}
+	if len(steps) > 0 {
+		last := steps[len(steps)-1]
+		out.lastStepHasUsage = last.hasUsage && last.usage.nonzero()
 	}
 	out.streamed = tracker.text()
 	return out
@@ -766,7 +854,11 @@ func invokeAntigravityModelAttempt(
 		if chosen.nonzero() {
 			count := chosen.count()
 			out.Usage = map[string]TokenCount{usageModelKey: count}
-			out.LastUsage = map[string]TokenCount{usageModelKey: count}
+			if lastCount, ok := turnStream.resolveSingleStepLastUsage(chosen); ok {
+				out.LastUsage = map[string]TokenCount{usageModelKey: lastCount}
+			} else {
+				out.LastUsageUnavailable = true
+			}
 		}
 	}
 

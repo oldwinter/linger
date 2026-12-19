@@ -120,7 +120,7 @@ func TestAntigravityRunsOneTurnOverACP(t *testing.T) {
 			result = event
 		}
 	}
-	want := []EventKind{EventReasoning, EventText, EventPlan, EventToolCall, EventToolOutput, EventText, EventText, EventModelResponse}
+	want := []EventKind{EventReasoning, EventText, EventPlan, EventToolCall, EventToolOutput, EventText, EventText}
 	if !reflect.DeepEqual(kinds, want) {
 		t.Fatalf("kinds=%v", kinds)
 	}

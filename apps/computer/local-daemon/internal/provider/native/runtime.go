@@ -246,14 +246,15 @@ type Outcome struct {
 	ModelRejected bool
 	// OfferedModelsCount records the number of offered models observed by the
 	// Runtime when FailureCode is model_not_offered, if known.
-	OfferedModelsCount *int
-	Usage              map[string]TokenCount
-	LastUsage          map[string]TokenCount
-	CompactionCount    *int64
-	NativeResume       *NativeResumeMeasurement
-	ExitConfirmed      bool
-	ExitUnconfirmed    bool
-	ResumeRefused      bool
+	OfferedModelsCount   *int
+	Usage                map[string]TokenCount
+	LastUsage            map[string]TokenCount
+	LastUsageUnavailable bool
+	CompactionCount      *int64
+	NativeResume         *NativeResumeMeasurement
+	ExitConfirmed        bool
+	ExitUnconfirmed      bool
+	ResumeRefused        bool
 
 	// retrySafe is Codex-internal: the attempt may be retried once.
 	retrySafe bool

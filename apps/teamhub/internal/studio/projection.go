@@ -625,7 +625,7 @@ func BuildSnapshot(input SnapshotInput) httpapi.LiveStudioSnapshotResponse {
 			ErrorStreak: errorStreak,
 			Compacting:  compactingByAgent[actorID] || runCompacting,
 		}
-		applyAgentContextTelemetry(&entry, profile.ContextWindow, agentRuns)
+		applyAgentContextTelemetry(&entry, profile, agentRuns)
 
 		// Apply strict 7-state priority:
 		// 1. needs_you > 2. error > 3. waiting_quota > 4. look_around > 5. working > 6. done (15s TTL) > 7. idle

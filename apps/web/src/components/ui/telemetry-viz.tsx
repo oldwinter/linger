@@ -99,6 +99,68 @@ export function clampPercentage(value: number): number {
   return value;
 }
 
+export interface ContextUsageWindowCheckInput {
+  readonly input: number;
+  readonly cache_read: number;
+  readonly cache_write: number;
+  readonly output: number;
+  readonly context_used_tokens?: number;
+}
+
+/**
+ * Reports whether a single-step context occupancy reading exceeds
+ * `contextWindow` beyond normal binary/decimal window and completion-output
+ * tolerances — indicating a multi-step cumulative total was mistakenly reported
+ * as latest-step context occupancy.
+ */
+export function isOverWindowContextUsage(
+  usage: ContextUsageWindowCheckInput | null | undefined,
+  contextWindow: number | null | undefined,
+): boolean {
+  if (
+    !usage ||
+    contextWindow == null ||
+    !Number.isFinite(contextWindow) ||
+    contextWindow <= 0
+  ) {
+    return false;
+  }
+  const input = Math.max(0, usage.input);
+  const cacheRead = Math.max(0, usage.cache_read);
+  const cacheWrite = Math.max(0, usage.cache_write);
+  const output = Math.max(0, usage.output);
+  const promptTokens = input + cacheRead + cacheWrite;
+  const totalTokens = Math.max(
+    promptTokens + output,
+    Math.max(0, usage.context_used_tokens ?? 0),
+  );
+  const promptLimit =
+    contextWindow + Math.max(Math.floor(contextWindow / 20), 4096);
+  const totalLimit =
+    contextWindow + Math.max(Math.floor(contextWindow / 5), 16384);
+  return promptTokens > promptLimit || totalTokens > totalLimit;
+}
+
+/**
+ * Returns true only when a Room Agent telemetry entry reports exact single-step
+ * occupancy that is physically plausible within its resolved context window.
+ */
+export function hasValidExactContextOccupancy(
+  entry:
+    | {
+        readonly availability: ContextRingState;
+        readonly context_window?: number | null;
+        readonly last_usage?: ContextUsageWindowCheckInput | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!entry || entry.availability !== "exact" || !entry.last_usage) {
+    return false;
+  }
+  return !isOverWindowContextUsage(entry.last_usage, entry.context_window);
+}
+
 /** Formats token counts compactly for telemetry surfaces (e.g. 48.2K, 1.0M). */
 export function formatCompactTokens(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return "0";

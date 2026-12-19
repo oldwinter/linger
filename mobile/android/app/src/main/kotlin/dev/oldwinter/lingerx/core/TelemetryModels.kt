@@ -462,6 +462,7 @@ data class ContextGaugePresentation(
     val isLocal: Boolean,
     val instructionTier: String,
     val compactionCount: Long,
+    val isByorUnavailable: Boolean = false,
 )
 
 object TelemetryFormat {
@@ -540,9 +541,41 @@ object ContextGaugeMapper {
     const val BAD_THRESHOLD_PCT: Double = 85.0
     const val COMPACTION_NEAR_RATIO: Double = 0.90
 
+    private val BYOR_RUNTIMES = setOf("gemini", "cursor", "opencode", "hermes")
+
+    fun isByorUnavailable(item: RoomAgentContextTelemetryDto?): Boolean {
+        if (item == null) return false
+        val runtime = item.runtimeType?.trim()?.lowercase(Locale.US) ?: return false
+        if (runtime !in BYOR_RUNTIMES) return false
+        val session = item.sessionUsage
+        return session == null || (session.totalTokens <= 0L && session.runCount <= 0)
+    }
+
+    fun isOverWindowContextUsage(
+        usage: RoomContextLastUsageDto?,
+        contextWindow: Long?,
+    ): Boolean {
+        if (usage == null || contextWindow == null || contextWindow <= 0L) return false
+        val input = max(0L, usage.input)
+        val cacheRead = max(0L, usage.cacheRead)
+        val cacheWrite = max(0L, usage.cacheWrite)
+        val output = max(0L, usage.output)
+        val promptTokens = input + cacheRead + cacheWrite
+        val totalTokens = max(promptTokens + output, max(0L, usage.contextUsedTokens))
+        val promptLimit = contextWindow + max(contextWindow / 20L, 4_096L)
+        val totalLimit = contextWindow + max(contextWindow / 5L, 16_384L)
+        return promptTokens > promptLimit || totalTokens > totalLimit
+    }
+
+    fun hasValidExactUsage(item: RoomAgentContextTelemetryDto?): Boolean {
+        if (item == null || item.availability != ContextAvailability.EXACT) return false
+        val usage = item.lastUsage ?: return false
+        return !isOverWindowContextUsage(usage, item.contextWindow)
+    }
+
     fun selectPrimaryAgent(items: List<RoomAgentContextTelemetryDto>): RoomAgentContextTelemetryDto? {
         if (items.isEmpty()) return null
-        val exactItems = items.filter { it.availability == ContextAvailability.EXACT }
+        val exactItems = items.filter { hasValidExactUsage(it) }
         if (exactItems.isNotEmpty()) {
             return exactItems.maxByOrNull { effectiveOccupancyPct(it) ?: -1.0 }
         }
@@ -552,6 +585,7 @@ object ContextGaugeMapper {
 
     fun effectiveOccupancyPct(item: RoomAgentContextTelemetryDto): Double? {
         val usage = item.lastUsage
+        if (isOverWindowContextUsage(usage, item.contextWindow)) return null
         if (usage?.occupancyPct != null) return usage.occupancyPct.coerceIn(0.0, 100.0)
         val win = item.contextWindow ?: return null
         if (win <= 0L || usage == null) return null
@@ -579,10 +613,13 @@ object ContextGaugeMapper {
             )
         }
         val usage = item.lastUsage
-        val isExact = item.availability == ContextAvailability.EXACT
+        val overWindow = item.availability == ContextAvailability.EXACT &&
+            isOverWindowContextUsage(usage, item.contextWindow)
+        val effectiveAvailability = if (overWindow) ContextAvailability.UNAVAILABLE else item.availability
+        val isExact = effectiveAvailability == ContextAvailability.EXACT
         val pct = if (isExact) effectiveOccupancyPct(item) else null
         val isDashed = !isExact || pct == null
-        val used = usage?.contextUsedTokens ?: 0L
+        val used = if (isExact) (usage?.contextUsedTokens ?: 0L) else 0L
         val threshold = item.compactionThresholdTokens
         val nearCompaction = isExact && threshold != null && threshold > 0L &&
             used.toDouble() >= threshold.toDouble() * COMPACTION_NEAR_RATIO
@@ -594,13 +631,17 @@ object ContextGaugeMapper {
             else -> ContextOccupancyTone.MUTED
         }
 
-        val derivedCacheHitPct = usage?.cacheHitPct ?: usage?.let { u ->
-            val denom = u.input + u.cacheRead
-            if (denom > 0L) (u.cacheRead.toDouble() / denom.toDouble()) * 100.0 else null
+        val derivedCacheHitPct = if (!isExact) {
+            null
+        } else {
+            usage?.cacheHitPct ?: usage?.let { u ->
+                val denom = u.input + u.cacheRead + u.cacheWrite
+                if (denom > 0L) (u.cacheRead.toDouble() / denom.toDouble()) * 100.0 else null
+            }
         }
 
         return ContextGaugePresentation(
-            availability = item.availability,
+            availability = effectiveAvailability,
             isDashed = isDashed,
             progressFraction = if (isDashed) 0f else (pct!! / 100.0).toFloat().coerceIn(0f, 1f),
             occupancyPct = pct,
@@ -610,11 +651,12 @@ object ContextGaugeMapper {
             contextWindow = item.contextWindow,
             compactionThresholdTokens = threshold,
             cacheHitPct = derivedCacheHitPct,
-            kvHitRatio = usage?.kvHitRatio,
-            kvDegradedReason = usage?.kvDegradedReason?.takeIf { it.isNotBlank() },
+            kvHitRatio = if (isExact) usage?.kvHitRatio else null,
+            kvDegradedReason = if (isExact) usage?.kvDegradedReason?.takeIf { it.isNotBlank() } else null,
             isLocal = item.isLocal,
             instructionTier = item.instructionTier.ifBlank { "full" },
             compactionCount = max(0L, item.compactionCount),
+            isByorUnavailable = effectiveAvailability == ContextAvailability.UNAVAILABLE && isByorUnavailable(item),
         )
     }
 }
@@ -721,11 +763,21 @@ object TelemetryBarBuilders {
 
 object ContextBarMapper {
     fun build(item: RoomAgentContextTelemetryDto): ContextBarModel {
+        if (!ContextGaugeMapper.hasValidExactUsage(item)) {
+            return ContextBarModel(
+                bar = NormalizedSegmentedBar(total = 0.0, segments = emptyList(), markers = emptyList()),
+                cacheReadTokens = 0L,
+                uncachedInputTokens = 0L,
+                cacheWriteTokens = 0L,
+                outputAndReasoningTokens = 0L,
+                compactionMarkerTokens = null,
+            )
+        }
         val usage = item.lastUsage
         val cacheRead = max(0L, usage?.cacheRead ?: 0L)
         val uncached = max(0L, usage?.input ?: 0L)
         val cacheWrite = max(0L, usage?.cacheWrite ?: 0L)
-        val outputPlusReasoning = max(0L, (usage?.output ?: 0L) + (usage?.reasoning ?: 0L))
+        val outputPlusReasoning = max(0L, max(usage?.output ?: 0L, usage?.reasoning ?: 0L))
         val sum = cacheRead + uncached + cacheWrite + outputPlusReasoning
         val window = item.contextWindow?.takeIf { it > 0L } ?: sum
         val marker = item.compactionThresholdTokens?.takeIf { it > 0L && window > 0L && it <= window }

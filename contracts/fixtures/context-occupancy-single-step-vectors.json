@@ -1,0 +1,530 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "id": "acp_verified_2req_3tool_120k",
+      "description": "Transcript-verified ACP turn with 2 requests and 3 parallel tools ending at 120,000 tokens must stay exact across RunTimeline, TeamHub, and Web.",
+      "runtimeType": "antigravity",
+      "configuredModel": "gemini-4-neon",
+      "contextWindow": 1000000,
+      "events": [
+        {
+          "type": "tool.called",
+          "callId": "a1-1",
+          "toolName": "grep",
+          "input": {},
+          "observedAtUnixMs": 2000
+        },
+        {
+          "type": "tool.called",
+          "callId": "a1-2",
+          "toolName": "grep",
+          "input": {},
+          "observedAtUnixMs": 2000
+        },
+        {
+          "type": "tool.called",
+          "callId": "a1-3",
+          "toolName": "grep",
+          "input": {},
+          "observedAtUnixMs": 2000
+        },
+        {
+          "type": "tool.returned",
+          "callId": "a1-1",
+          "toolName": "grep",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 2100
+        },
+        {
+          "type": "tool.returned",
+          "callId": "a1-2",
+          "toolName": "grep",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 2100
+        },
+        {
+          "type": "tool.returned",
+          "callId": "a1-3",
+          "toolName": "grep",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 2100
+        },
+        {
+          "type": "model.responded",
+          "startedAtUnixMs": 1900,
+          "respondedAtUnixMs": 2000,
+          "granularity": "delta",
+          "model": "gemini-4-neon",
+          "messageId": "transcript-step-1",
+          "usage": {
+            "input": 10000,
+            "cacheRead": 88000,
+            "cacheWrite": 0,
+            "output": 2000
+          }
+        },
+        {
+          "type": "model.responded",
+          "startedAtUnixMs": 2100,
+          "respondedAtUnixMs": 2300,
+          "granularity": "delta",
+          "model": "gemini-4-neon",
+          "messageId": "transcript-step-2",
+          "usage": {
+            "input": 12000,
+            "cacheRead": 106000,
+            "cacheWrite": 0,
+            "output": 2000
+          }
+        }
+      ],
+      "wireUsageUpdated": {
+        "type": "usage.updated",
+        "model": "gemini-4-neon",
+        "granularity": "delta",
+        "started_at_unix_ms": 1900,
+        "responded_at_unix_ms": 2300,
+        "last_usage": {
+          "input": 12000,
+          "cache_read": 106000,
+          "cache_write": 0,
+          "output": 2000
+        },
+        "last_usage_source": "transcript_step",
+        "cumulative_usage": {
+          "input": 22000,
+          "cache_read": 194000,
+          "cache_write": 0,
+          "output": 4000
+        },
+        "request_count": 2,
+        "tool_count": 3,
+        "tool_error_count": 0,
+        "tool_total_ms": 300,
+        "kv_hit_ratio": 0.898305,
+        "cumulative_kv_hit_ratio": 0.898148,
+        "final": true,
+        "steps": [
+          {
+            "sequence": 1,
+            "model": "gemini-4-neon",
+            "granularity": "delta",
+            "started_at_unix_ms": 1900,
+            "responded_at_unix_ms": 2000,
+            "usage": {
+              "input": 10000,
+              "cache_read": 88000,
+              "cache_write": 0,
+              "output": 2000
+            },
+            "kv_hit_ratio": 0.897959,
+            "cumulative_kv_hit_ratio": 0.897959
+          },
+          {
+            "sequence": 2,
+            "model": "gemini-4-neon",
+            "granularity": "delta",
+            "started_at_unix_ms": 2100,
+            "responded_at_unix_ms": 2300,
+            "usage": {
+              "input": 12000,
+              "cache_read": 106000,
+              "cache_write": 0,
+              "output": 2000
+            },
+            "kv_hit_ratio": 0.898305,
+            "cumulative_kv_hit_ratio": 0.898148
+          }
+        ]
+      },
+      "persistedRunUsage": {
+        "op-1": [
+          {
+            "provider": "antigravity",
+            "model": "gemini-4-neon",
+            "input": 22000,
+            "cache_read": 194000,
+            "cache_write": 0,
+            "output": 4000,
+            "last": {
+              "input": 12000,
+              "cache_read": 106000,
+              "cache_write": 0,
+              "output": 2000
+            }
+          }
+        ]
+      },
+      "expectedAvailability": "exact",
+      "expectedContextUsedTokens": 120000,
+      "expectedOccupancyPct": 12,
+      "expectedRoundedPct": 12
+    },
+    {
+      "id": "acp_verified_primary_1req_3tool_151200",
+      "description": "Transcript-verified primary-model ACP step (1 request, 3 tools, 151,200 tokens after filtering auxiliary sub-model steps) must stay exact in active and idle states.",
+      "runtimeType": "antigravity",
+      "configuredModel": "gemini-4-neon",
+      "contextWindow": 1000000,
+      "events": [
+        {
+          "type": "tool.called",
+          "callId": "p1-1",
+          "toolName": "read_file",
+          "input": {},
+          "observedAtUnixMs": 3000
+        },
+        {
+          "type": "tool.called",
+          "callId": "p1-2",
+          "toolName": "read_file",
+          "input": {},
+          "observedAtUnixMs": 3000
+        },
+        {
+          "type": "tool.called",
+          "callId": "p1-3",
+          "toolName": "read_file",
+          "input": {},
+          "observedAtUnixMs": 3000
+        },
+        {
+          "type": "tool.returned",
+          "callId": "p1-1",
+          "toolName": "read_file",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 3150
+        },
+        {
+          "type": "tool.returned",
+          "callId": "p1-2",
+          "toolName": "read_file",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 3150
+        },
+        {
+          "type": "tool.returned",
+          "callId": "p1-3",
+          "toolName": "read_file",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 3150
+        },
+        {
+          "type": "model.responded",
+          "startedAtUnixMs": 2900,
+          "respondedAtUnixMs": 3400,
+          "granularity": "delta",
+          "model": "gemini-4-neon",
+          "messageId": "transcript-step-1",
+          "usage": {
+            "input": 20000,
+            "cacheRead": 130000,
+            "cacheWrite": 0,
+            "output": 1200
+          }
+        }
+      ],
+      "wireUsageUpdated": {
+        "type": "usage.updated",
+        "model": "gemini-4-neon",
+        "granularity": "delta",
+        "started_at_unix_ms": 2900,
+        "responded_at_unix_ms": 3400,
+        "last_usage": {
+          "input": 20000,
+          "cache_read": 130000,
+          "cache_write": 0,
+          "output": 1200
+        },
+        "last_usage_source": "transcript_step",
+        "cumulative_usage": {
+          "input": 20000,
+          "cache_read": 130000,
+          "cache_write": 0,
+          "output": 1200
+        },
+        "request_count": 1,
+        "tool_count": 3,
+        "tool_error_count": 0,
+        "tool_total_ms": 450,
+        "kv_hit_ratio": 0.866667,
+        "cumulative_kv_hit_ratio": 0.866667,
+        "final": true,
+        "steps": [
+          {
+            "sequence": 1,
+            "model": "gemini-4-neon",
+            "granularity": "delta",
+            "started_at_unix_ms": 2900,
+            "responded_at_unix_ms": 3400,
+            "usage": {
+              "input": 20000,
+              "cache_read": 130000,
+              "cache_write": 0,
+              "output": 1200
+            },
+            "kv_hit_ratio": 0.866667,
+            "cumulative_kv_hit_ratio": 0.866667
+          }
+        ]
+      },
+      "persistedRunUsage": {
+        "op-1": [
+          {
+            "provider": "antigravity",
+            "model": "gemini-4-neon",
+            "input": 20900,
+            "cache_read": 143500,
+            "cache_write": 0,
+            "output": 1550,
+            "last": {
+              "input": 20000,
+              "cache_read": 130000,
+              "cache_write": 0,
+              "output": 1200
+            }
+          }
+        ]
+      },
+      "expectedAvailability": "exact",
+      "expectedContextUsedTokens": 151200,
+      "expectedOccupancyPct": 15.1,
+      "expectedRoundedPct": 15
+    },
+    {
+      "id": "acp_legacy_unverified_2req_6tool_804k_1204k",
+      "description": "Legacy unverified 2-request 6-tool ACP cumulative turn (804K last / 1,204K cumulative) must be scrubbed by RunTimeline and rejected by TeamHub and Web even if an older server reports exact 804K.",
+      "runtimeType": "antigravity",
+      "configuredModel": "gemini-4-neon",
+      "contextWindow": 1000000,
+      "events": [
+        {
+          "type": "tool.called",
+          "callId": "l1-1",
+          "toolName": "read_file",
+          "input": {},
+          "observedAtUnixMs": 1010
+        },
+        {
+          "type": "tool.returned",
+          "callId": "l1-1",
+          "toolName": "read_file",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 1015
+        },
+        {
+          "type": "tool.called",
+          "callId": "l1-2",
+          "toolName": "read_file",
+          "input": {},
+          "observedAtUnixMs": 1020
+        },
+        {
+          "type": "tool.returned",
+          "callId": "l1-2",
+          "toolName": "read_file",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 1025
+        },
+        {
+          "type": "tool.called",
+          "callId": "l1-3",
+          "toolName": "read_file",
+          "input": {},
+          "observedAtUnixMs": 1030
+        },
+        {
+          "type": "tool.returned",
+          "callId": "l1-3",
+          "toolName": "read_file",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 1035
+        },
+        {
+          "type": "model.responded",
+          "startedAtUnixMs": 1000,
+          "respondedAtUnixMs": 2000,
+          "granularity": "delta",
+          "model": "gemini-4-neon",
+          "usage": {
+            "input": 20000,
+            "cacheRead": 380000,
+            "cacheWrite": 0,
+            "output": 0
+          }
+        },
+        {
+          "type": "tool.called",
+          "callId": "l2-1",
+          "toolName": "read_file",
+          "input": {},
+          "observedAtUnixMs": 3010
+        },
+        {
+          "type": "tool.called",
+          "callId": "l2-2",
+          "toolName": "read_file",
+          "input": {},
+          "observedAtUnixMs": 3020
+        },
+        {
+          "type": "tool.called",
+          "callId": "l2-3",
+          "toolName": "read_file",
+          "input": {},
+          "observedAtUnixMs": 3030
+        },
+        {
+          "type": "tool.returned",
+          "callId": "l2-1",
+          "toolName": "read_file",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 3110
+        },
+        {
+          "type": "tool.returned",
+          "callId": "l2-2",
+          "toolName": "read_file",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 3120
+        },
+        {
+          "type": "tool.returned",
+          "callId": "l2-3",
+          "toolName": "read_file",
+          "output": "ok",
+          "isError": false,
+          "observedAtUnixMs": 3130
+        },
+        {
+          "type": "model.responded",
+          "startedAtUnixMs": 3000,
+          "respondedAtUnixMs": 5000,
+          "granularity": "delta",
+          "model": "gemini-4-neon",
+          "usage": {
+            "input": 40000,
+            "cacheRead": 760000,
+            "cacheWrite": 0,
+            "output": 4000
+          }
+        }
+      ],
+      "wireUsageUpdated": {
+        "type": "usage.updated",
+        "model": "gemini-4-neon",
+        "granularity": "delta",
+        "started_at_unix_ms": 1000,
+        "responded_at_unix_ms": 5000,
+        "last_usage": {
+          "input": 0,
+          "cache_read": 0,
+          "cache_write": 0,
+          "output": 0
+        },
+        "cumulative_usage": {
+          "input": 60000,
+          "cache_read": 1140000,
+          "cache_write": 0,
+          "output": 4000
+        },
+        "request_count": 2,
+        "tool_count": 6,
+        "tool_error_count": 0,
+        "tool_total_ms": 315,
+        "cumulative_kv_hit_ratio": 0.95,
+        "final": true,
+        "steps": [
+          {
+            "sequence": 1,
+            "model": "gemini-4-neon",
+            "granularity": "delta",
+            "started_at_unix_ms": 1000,
+            "responded_at_unix_ms": 2000,
+            "usage": {
+              "input": 20000,
+              "cache_read": 380000,
+              "cache_write": 0,
+              "output": 0
+            },
+            "kv_hit_ratio": 0.95,
+            "cumulative_kv_hit_ratio": 0.95
+          },
+          {
+            "sequence": 2,
+            "model": "gemini-4-neon",
+            "granularity": "delta",
+            "started_at_unix_ms": 3000,
+            "responded_at_unix_ms": 5000,
+            "usage": {
+              "input": 40000,
+              "cache_read": 760000,
+              "cache_write": 0,
+              "output": 4000
+            },
+            "kv_hit_ratio": 0.95,
+            "cumulative_kv_hit_ratio": 0.95
+          }
+        ]
+      },
+      "legacyUnverifiedWireUsageUpdated": {
+        "type": "usage.updated",
+        "model": "gemini-4-neon",
+        "granularity": "delta",
+        "started_at_unix_ms": 1000,
+        "responded_at_unix_ms": 5000,
+        "last_usage": {
+          "input": 40000,
+          "cache_read": 760000,
+          "cache_write": 0,
+          "output": 4000
+        },
+        "cumulative_usage": {
+          "input": 60000,
+          "cache_read": 1140000,
+          "cache_write": 0,
+          "output": 4000
+        },
+        "request_count": 2,
+        "tool_count": 6,
+        "tool_error_count": 0,
+        "tool_total_ms": 315,
+        "final": true
+      },
+      "persistedRunUsage": {
+        "op-1": [
+          {
+            "provider": "antigravity",
+            "model": "gemini-4-neon",
+            "input": 60000,
+            "cache_read": 1140000,
+            "cache_write": 0,
+            "output": 4000,
+            "last": {
+              "input": 40000,
+              "cache_read": 760000,
+              "cache_write": 0,
+              "output": 4000
+            }
+          }
+        ]
+      },
+      "expectedAvailability": "unavailable",
+      "expectedContextUsedTokens": 0,
+      "expectedOccupancyPct": 0,
+      "expectedRoundedPct": 0
+    }
+  ]
+}

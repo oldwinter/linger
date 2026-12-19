@@ -245,15 +245,10 @@ func (u byorPromptUsage) count() TokenCount {
 	}
 }
 
-type byorACPUpdate struct {
-	acpUpdate
-	Size json.RawMessage `json:"size,omitempty"`
-}
-
 func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64, size int, isUsageUpdate bool, isCommandsUpdate bool) {
 	var envelope struct {
-		SessionID string        `json:"sessionId"`
-		Update    byorACPUpdate `json:"update"`
+		SessionID string    `json:"sessionId"`
+		Update    acpUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
 		return "", nil, 0, false, false
@@ -778,16 +773,22 @@ type byorACPTurn struct {
 	emitMu       sync.RWMutex
 	eventsClosed bool
 
-	mu                      sync.Mutex
-	textID                  string
-	output                  strings.Builder
-	sawActivity             bool
-	tools                   map[string]BackgroundTool
-	transcript              acpTranscriptBuffer
-	requests                *modelRequestClock
-	activeModel             string
-	discoveredContextWindow int
-	latestUsedTokens        *int64
+	mu                        sync.Mutex
+	textID                    string
+	output                    strings.Builder
+	sawActivity               bool
+	tools                     map[string]BackgroundTool
+	transcript                acpTranscriptBuffer
+	requests                  *modelRequestClock
+	sessionID                 string
+	activeModel               string
+	switchingModel            bool
+	prompting                 bool
+	discoveredContextWindow   int
+	pendingContextWindowBySID map[string]int
+	pendingContextWindowAnon  int
+	latestUsedTokens          *int64
+	toolCallCount             int
 }
 
 func (t *byorACPTurn) transcriptSnapshot() []permission.TranscriptEntry {
@@ -870,14 +871,59 @@ func (t *byorACPTurn) handlePermissionRequest(conn *acpConn, id json.RawMessage,
 
 func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	var envelope struct {
-		Update byorACPUpdate `json:"update"`
+		SessionID string    `json:"sessionId"`
+		Update    acpUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
 		return
 	}
-	update := envelope.Update.acpUpdate
+	update := envelope.Update
 	rawSize := envelope.Update.Size
 	observed := time.Now()
+	if update.SessionUpdate == "usage_update" {
+		size, hasSize := parseAntigravityContextWindow(rawSize)
+		sid := strings.TrimSpace(envelope.SessionID)
+		t.mu.Lock()
+		if t.sessionID != "" {
+			if sid != "" && sid != t.sessionID {
+				t.mu.Unlock()
+				return
+			}
+			if hasSize && size > 0 && !t.switchingModel {
+				t.discoveredContextWindow = size
+				if t.activeModel != "" {
+					RecordBYORContextWindow(t.spec.Kind, t.activeModel, size)
+				}
+			}
+		} else if hasSize && size > 0 && !t.switchingModel {
+			// Isolate pre-bind context window sizes by sessionId so a foreign
+			// session or failed session/load cannot pollute a new session.
+			if sid != "" {
+				if t.pendingContextWindowBySID == nil {
+					t.pendingContextWindowBySID = map[string]int{}
+				}
+				t.pendingContextWindowBySID[sid] = size
+			} else {
+				t.pendingContextWindowAnon = size
+			}
+		}
+		if t.prompting && update.Used != nil {
+			if *update.Used > 0 {
+				used := *update.Used
+				t.latestUsedTokens = &used
+			} else {
+				t.latestUsedTokens = nil
+			}
+		}
+		t.mu.Unlock()
+		return
+	}
+	t.mu.Lock()
+	prompting := t.prompting
+	t.mu.Unlock()
+	if !prompting {
+		return
+	}
 	switch update.SessionUpdate {
 	case "agent_message_chunk":
 		text := acpContentText(update.Content, "user")
@@ -916,6 +962,7 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		callID := antigravityInvocationID(update.ToolCallID)
 		t.mu.Lock()
 		t.sawActivity = true
+		t.toolCallCount++
 		t.textID = ""
 		t.tools[update.ToolCallID] = BackgroundTool{CallID: callID, ToolName: toolName, StartedAt: observed}
 		t.transcript.appendToolCall(toolName, update.RawInput)
@@ -932,20 +979,6 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.emitToolResult(update, observed)
 	case "tool_call_update":
 		t.emitToolResult(update, observed)
-	case "usage_update":
-		size, hasSize := parseAntigravityContextWindow(rawSize)
-		t.mu.Lock()
-		if hasSize && size > 0 {
-			t.discoveredContextWindow = size
-			if t.activeModel != "" {
-				RecordBYORContextWindow(t.spec.Kind, t.activeModel, size)
-			}
-		}
-		if update.Used != nil && *update.Used > 0 {
-			used := *update.Used
-			t.latestUsedTokens = &used
-		}
-		t.mu.Unlock()
 	}
 }
 
@@ -1033,8 +1066,15 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 				session.SessionID = t.runSpec.ResumeID
 			}
 			resumed = true
-		} else if t.runSpec.ResumeRequired {
-			return Outcome{Status: statusFailed, ResumeRefused: true, Error: t.spec.DisplayName + " session resume failed: " + err.Error()}
+		} else {
+			t.mu.Lock()
+			t.discoveredContextWindow = 0
+			clear(t.pendingContextWindowBySID)
+			t.pendingContextWindowAnon = 0
+			t.mu.Unlock()
+			if t.runSpec.ResumeRequired {
+				return Outcome{Status: statusFailed, ResumeRefused: true, Error: t.spec.DisplayName + " session resume failed: " + err.Error()}
+			}
 		}
 	}
 
@@ -1054,14 +1094,39 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		}
 	}
 
+	initialModel := byorSessionCurrentModel(session)
 	model := strings.TrimSpace(t.runSpec.Model)
+	needsSwitch := model != "" && model != t.spec.DefaultModelID &&
+		(initialModel == "" || !strings.EqualFold(model, initialModel))
+	t.mu.Lock()
+	t.sessionID = session.SessionID
+	if preSize := t.pendingContextWindowBySID[session.SessionID]; preSize > 0 {
+		t.discoveredContextWindow = preSize
+	} else if t.pendingContextWindowAnon > 0 {
+		t.discoveredContextWindow = t.pendingContextWindowAnon
+	} else {
+		t.discoveredContextWindow = 0
+	}
+	clear(t.pendingContextWindowBySID)
+	t.pendingContextWindowAnon = 0
+	if t.discoveredContextWindow > 0 && initialModel != "" {
+		RecordBYORContextWindow(t.spec.Kind, initialModel, t.discoveredContextWindow)
+	}
+	if needsSwitch {
+		t.switchingModel = true
+		t.discoveredContextWindow = 0
+		t.activeModel = ""
+	}
+	t.mu.Unlock()
+
+	var switchErr error
 	if model != "" && model != t.spec.DefaultModelID {
 		if _, err := t.proc.conn.call(t.runCtx, "session/set_config_option", map[string]any{
 			"sessionId": session.SessionID,
 			"configId":  "model",
 			"value":     model,
 		}); err != nil {
-			_, _ = t.proc.conn.call(t.runCtx, "session/set_model", map[string]any{
+			_, switchErr = t.proc.conn.call(t.runCtx, "session/set_model", map[string]any{
 				"sessionId": session.SessionID,
 				"modelId":   model,
 			})
@@ -1070,17 +1135,31 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 
 	usageModel := model
 	if usageModel == "" || usageModel == t.spec.DefaultModelID {
-		if session.Models != nil && strings.TrimSpace(session.Models.CurrentModelID) != "" {
-			usageModel = strings.TrimSpace(session.Models.CurrentModelID)
+		if initialModel != "" {
+			usageModel = initialModel
 		}
+	}
+	if needsSwitch && switchErr != nil && initialModel != "" {
+		usageModel = initialModel
 	}
 	if usageModel == "" {
 		usageModel = t.spec.DefaultModelID
 	}
+	windowModelKnown := !needsSwitch || switchErr == nil || initialModel != ""
 	t.mu.Lock()
-	t.activeModel = usageModel
-	if t.discoveredContextWindow > 0 {
-		RecordBYORContextWindow(t.spec.Kind, usageModel, t.discoveredContextWindow)
+	t.switchingModel = false
+	if needsSwitch {
+		// Discard any pre-switch usage_update.size sent for initialModel
+		// before the model switch completed; only post-switch updates apply.
+		t.discoveredContextWindow = 0
+	}
+	if windowModelKnown {
+		t.activeModel = usageModel
+		if !needsSwitch && t.discoveredContextWindow > 0 {
+			RecordBYORContextWindow(t.spec.Kind, usageModel, t.discoveredContextWindow)
+		}
+	} else {
+		t.activeModel = ""
 	}
 	t.mu.Unlock()
 
@@ -1088,6 +1167,15 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	t.emit(Event{Kind: EventStatus, SentAt: time.Now(), SessionID: session.SessionID, TurnID: turnID})
 
 	effectivePrompt := byorComposePrompt(prompt, t.runSpec, resumed)
+	t.mu.Lock()
+	t.prompting = true
+	t.toolCallCount = 0
+	t.latestUsedTokens = nil
+	t.output.Reset()
+	t.textID = ""
+	t.sawActivity = false
+	clear(t.tools)
+	t.mu.Unlock()
 	if t.requests != nil {
 		t.requests.begin("", time.Now())
 	}
@@ -1096,6 +1184,9 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		"prompt":    []any{map[string]any{"type": "text", "text": effectivePrompt}},
 	})
 	if err != nil {
+		t.mu.Lock()
+		t.prompting = false
+		t.mu.Unlock()
 		if errors.Is(err, context.Canceled) {
 			return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn was cancelled"}
 		}
@@ -1113,32 +1204,61 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	_ = json.Unmarshal(rawPrompt, &promptRes)
 
 	t.mu.Lock()
+	t.prompting = false
 	output := t.output.String()
 	latestUsed := t.latestUsedTokens
 	discoveredSize := t.discoveredContextWindow
+	activeModel := t.activeModel
+	toolCalls := t.toolCallCount
 	t.mu.Unlock()
-	if discoveredSize > 0 {
-		RecordBYORContextWindow(t.spec.Kind, usageModel, discoveredSize)
+	if discoveredSize > 0 && activeModel != "" {
+		RecordBYORContextWindow(t.spec.Kind, activeModel, discoveredSize)
+	}
+
+	var observedUsed int64
+	if latestUsed != nil && *latestUsed > 0 {
+		observedUsed = *latestUsed
+	}
+	contextWindow := int64(discoveredSize)
+	if contextWindow == 0 && activeModel != "" {
+		contextWindow = int64(LookupBYORContextWindow(t.spec.Kind, activeModel))
 	}
 
 	var usageMap, lastUsageMap map[string]TokenCount
 	if promptRes.Usage != nil && promptRes.Usage.nonzero() {
 		count := promptRes.Usage.count()
 		usageMap = map[string]TokenCount{usageModel: count}
-		lastUsageMap = map[string]TokenCount{usageModel: count}
-		if t.requests != nil {
-			now := time.Now()
-			resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
-			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+		switch {
+		case acpPromptUsageMatchesSingleStep(count, observedUsed, toolCalls, contextWindow):
+			lastUsageMap = map[string]TokenCount{usageModel: count}
+			if t.requests != nil {
+				now := time.Now()
+				msgID := ""
+				if observedUsed > 0 {
+					msgID = "usage-verified-step-1"
+				}
+				resp := t.requests.respond(ModelResponse{Model: usageModel, MessageID: msgID, Usage: count}, now)
+				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+			}
+		case observedUsed > 0 && !tokenCountExceedsContextWindow(TokenCount{Input: observedUsed}, contextWindow):
+			usedCount := TokenCount{Input: observedUsed}
+			lastUsageMap = map[string]TokenCount{usageModel: usedCount}
+			if t.requests != nil {
+				now := time.Now()
+				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: usedCount}, now)
+				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+			}
 		}
-	} else if latestUsed != nil && *latestUsed > 0 {
-		count := TokenCount{Input: *latestUsed}
+	} else if observedUsed > 0 {
+		count := TokenCount{Input: observedUsed}
 		usageMap = map[string]TokenCount{usageModel: count}
-		lastUsageMap = map[string]TokenCount{usageModel: count}
-		if t.requests != nil {
-			now := time.Now()
-			resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
-			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+		if !tokenCountExceedsContextWindow(count, contextWindow) {
+			lastUsageMap = map[string]TokenCount{usageModel: count}
+			if t.requests != nil {
+				now := time.Now()
+				resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
+				t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+			}
 		}
 	}
 

@@ -168,6 +168,7 @@ func (s *Service) RoomContextTelemetry(ctx context.Context, accountID, roomID, s
 
 	runsByContext := make(map[string][]agentruntimestate.RoomContextRunUsageRow, len(contextKeys))
 	latestRunIDByContext := make(map[string]string, len(contextKeys))
+	latestUsageRunIDByContext := make(map[string]string, len(contextKeys))
 	if len(contextKeys) > 0 {
 		usageRows, usageErr := s.queries.ListAgentLocalRunUsagesByContextKeys(ctx, contextKeys)
 		if usageErr != nil {
@@ -183,30 +184,49 @@ func (s *Service) RoomContextTelemetry(ctx context.Context, accountID, roomID, s
 				FinishedAt:                usageRow.FinishedAt,
 				UpdatedAt:                 usageRow.UpdatedAt,
 			})
-			latestRunIDByContext[usageRow.ContextKey] = usageRow.RunID
+			if usageRow.RunID != "" {
+				latestRunIDByContext[usageRow.ContextKey] = usageRow.RunID
+				if agentruntimestate.HasRunUsageEntries(usageRow.Usage) {
+					latestUsageRunIDByContext[usageRow.ContextKey] = usageRow.RunID
+				}
+			}
 		}
 	}
 
-	latestUsageUpdatedByRunID := make(map[string][]byte, len(latestRunIDByContext))
-	if len(latestRunIDByContext) > 0 {
-		latestRunIDs := make([]string, 0, len(latestRunIDByContext))
-		for _, runID := range latestRunIDByContext {
-			if runID != "" {
-				latestRunIDs = append(latestRunIDs, runID)
+	latestUsageUpdatedByRunID := make(map[string][]byte, len(latestRunIDByContext)+len(latestUsageRunIDByContext))
+	if len(latestRunIDByContext) > 0 || len(latestUsageRunIDByContext) > 0 {
+		seenRunIDs := make(map[string]struct{}, len(latestRunIDByContext)+len(latestUsageRunIDByContext))
+		runIDsToFetch := make([]string, 0, len(latestRunIDByContext)+len(latestUsageRunIDByContext))
+		addRunID := func(runID string) {
+			if runID == "" {
+				return
 			}
+			if _, ok := seenRunIDs[runID]; ok {
+				return
+			}
+			seenRunIDs[runID] = struct{}{}
+			runIDsToFetch = append(runIDsToFetch, runID)
 		}
-		if len(latestRunIDs) > 0 {
-			if eventRows, eventErr := s.queries.ListLatestAgentRuntimeUsageUpdatedByRunIDs(ctx, latestRunIDs); eventErr == nil {
-				for _, ev := range eventRows {
-					latestUsageUpdatedByRunID[ev.LocalRunID] = ev.Payload
-				}
+		for _, row := range baseRows {
+			addRunID(latestUsageRunIDByContext[row.ContextKey])
+		}
+		for _, row := range baseRows {
+			addRunID(latestRunIDByContext[row.ContextKey])
+		}
+		if len(runIDsToFetch) > 0 {
+			eventRows, eventErr := s.queries.ListLatestAgentRuntimeUsageUpdatedByRunIDs(ctx, runIDsToFetch)
+			if eventErr != nil {
+				return httpapi.RoomContextTelemetryList{}, internal("list Room context telemetry usage events", eventErr)
+			}
+			for _, ev := range eventRows {
+				latestUsageUpdatedByRunID[ev.LocalRunID] = ev.Payload
 			}
 		}
 	}
 
 	items := make([]httpapi.RoomAgentContextTelemetry, 0, len(baseRows))
 	for _, row := range baseRows {
-		latestRunID := latestRunIDByContext[row.ContextKey]
+		latestUsageRunID := latestUsageRunIDByContext[row.ContextKey]
 		items = append(items, agentruntimestate.BuildRoomAgentContextTelemetry(agentruntimestate.RoomAgentContextTelemetryInput{
 			AgentActorID:              row.AgentActorID,
 			AgentDisplayName:          row.AgentDisplayName,
@@ -220,7 +240,8 @@ func (s *Service) RoomContextTelemetry(ctx context.Context, accountID, roomID, s
 			CompactionState:           row.CompactionState,
 			ContextUpdatedAt:          row.ContextUpdatedAt,
 			Runs:                      runsByContext[row.ContextKey],
-			LatestUsageUpdatedPayload: latestUsageUpdatedByRunID[latestRunID],
+			LatestUsageUpdatedPayload: latestUsageUpdatedByRunID[latestUsageRunID],
+			UsageUpdatedByRunID:       latestUsageUpdatedByRunID,
 		}))
 	}
 

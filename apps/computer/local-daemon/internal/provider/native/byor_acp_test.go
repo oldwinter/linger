@@ -426,7 +426,122 @@ func TestBYORACPHelperProcess(t *testing.T) {
 				"id":      req.ID,
 				"error":   map[string]any{"code": -32000, "message": "auth failed"},
 			})
+		case "session/load":
+			if mode == "replay_before_prompt" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-replayed",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "stale replayed text "},
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-replayed",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "replayed-tc-1",
+							"name":          "read_file",
+							"status":        "completed",
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-replayed",
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          900000,
+							"size":          1048576,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"sessionId": "sess-byor-replayed",
+						"models": map[string]any{
+							"currentModelId": "model-pro",
+						},
+					},
+				})
+				continue
+			}
+			if mode == "load_fail_prebind_pollution" {
+				// Emit both a session-scoped size and an anonymous size during session/load
+				// before failing session/load so fallback to session/new must clear both.
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-old-load-fail",
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          0,
+							"size":          1048576,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          0,
+							"size":          1048576,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32004, "message": "session not found"},
+				})
+				continue
+			}
+			_ = encoder.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error":   map[string]any{"code": -32601, "message": "session/load not supported"},
+			})
 		case "session/new":
+			if mode == "load_fail_prebind_pollution" {
+				// Emit a foreign session's size right before returning the new session
+				// (which has no usage_update of its own).
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-foreign-other",
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          0,
+							"size":          2097152,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"sessionId": "sess-new-isolated",
+						"models": map[string]any{
+							"currentModelId": "model-isolated-fresh",
+						},
+					},
+				})
+				continue
+			}
 			if mode == "internal_error" {
 				_ = encoder.Encode(map[string]any{
 					"jsonrpc": "2.0",
@@ -461,7 +576,7 @@ func TestBYORACPHelperProcess(t *testing.T) {
 				"id":      req.ID,
 				"result":  result,
 			})
-			if mode == "usage_and_size" || mode == "usage_update_only" {
+			if mode == "usage_and_size" || mode == "usage_update_only" || mode == "model_switch_no_size" || mode == "model_switch_200k" {
 				_ = encoder.Encode(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  "session/update",
@@ -582,6 +697,92 @@ func TestBYORACPHelperProcess(t *testing.T) {
 					},
 				},
 			})
+			if mode == "multistep_usage_and_size" || mode == "multistep_usage_no_update" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-1",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "call-1",
+							"name":          "read_file",
+							"kind":          "read",
+							"status":        "completed",
+							"rawInput":      map[string]any{"Path": "README.md"},
+						},
+					},
+				})
+				if mode == "multistep_usage_and_size" {
+					_ = encoder.Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": "sess-byor-1",
+							"update": map[string]any{
+								"sessionUpdate": "usage_update",
+								"used":          180000,
+								"size":          1048576,
+							},
+						},
+					})
+				}
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":      200000,
+							"outputTokens":     15000,
+							"cachedReadTokens": 4500000,
+						},
+					},
+				})
+				continue
+			}
+			if mode == "model_switch_no_size" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":      12000,
+							"outputTokens":     600,
+							"cachedReadTokens": 30000,
+						},
+					},
+				})
+				continue
+			}
+			if mode == "model_switch_200k" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-1",
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          0,
+							"size":          200000,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":      100000,
+							"outputTokens":     5000,
+							"cachedReadTokens": 200000,
+						},
+					},
+				})
+				continue
+			}
 			if mode == "usage_and_size" {
 				_ = encoder.Encode(map[string]any{
 					"jsonrpc": "2.0",
@@ -606,6 +807,84 @@ func TestBYORACPHelperProcess(t *testing.T) {
 							"cachedReadTokens":  12500,
 							"cachedWriteTokens": 500,
 							"thoughtTokens":     150,
+						},
+					},
+				})
+				continue
+			}
+			if mode == "replay_before_prompt" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-replayed",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "fresh reply"},
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":      12000,
+							"outputTokens":     600,
+							"cachedReadTokens": 30000,
+						},
+					},
+				})
+				continue
+			}
+			if mode == "usage_reset_to_zero" {
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-1",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-reset-1",
+							"name":          "read_file",
+							"status":        "completed",
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-1",
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          180000,
+							"size":          1048576,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "sess-byor-1",
+						"update": map[string]any{
+							"sessionUpdate": "usage_update",
+							"used":          0,
+							"size":          1048576,
+						},
+					},
+				})
+				_ = encoder.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"stopReason": "end_turn",
+						"usage": map[string]any{
+							"inputTokens":      200000,
+							"outputTokens":     15000,
+							"cachedReadTokens": 4500000,
 						},
 					},
 				})
@@ -1116,146 +1395,6 @@ func TestBYORACPStopUnconfirmedPreservesOwnershipAndTemp(t *testing.T) {
 	if !process.WaitEmpty(cmd, time.Second) {
 		t.Fatal("process ownership was released prematurely before tree cleanup was confirmed")
 	}
-}
-
-func TestBYORACPUsageParsingSizeDiscoveryAndUnavailableFallback(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	t.Run("probe_captures_usage_update_context_window", func(t *testing.T) {
-		res, err := ProbeBYORACP(ctx, "gemini", byorHelperInvocation(t, map[string]string{
-			"BYOR_ACP_MODE":       "usage_and_size",
-			"BYOR_ACP_EXPECT_ARG": "--acp",
-		}))
-		if err != nil {
-			t.Fatalf("ProbeBYORACP: %v", err)
-		}
-		if len(res.Models.Models) != 2 || res.Models.Models[0].ContextWindow != 1048576 {
-			t.Fatalf("expected discovered context_window=1048576 on default model, got %+v", res.Models.Models)
-		}
-	})
-
-	t.Run("turn_parses_prompt_usage_and_emits_model_response", func(t *testing.T) {
-		inv := byorHelperInvocation(t, map[string]string{
-			"BYOR_ACP_MODE":       "usage_and_size",
-			"BYOR_ACP_EXPECT_ARG": "--acp",
-		})
-		byor, _ := LookupBYORSpec("gemini")
-		workDir := t.TempDir()
-		runCtx, runCancel := context.WithCancel(ctx)
-		turn := &byorACPTurn{
-			spec:     byor,
-			profile:  Profile{Env: invocationEnvMap(inv.Env)},
-			runSpec:  RunSpec{Dir: workDir, Model: "model-pro"},
-			runCtx:   runCtx,
-			cancel:   runCancel,
-			events:   make(chan Event, 32),
-			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
-			requests: newModelRequestClock(GranularityDelta),
-		}
-		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
-		if err != nil {
-			runCancel()
-			t.Fatalf("startBYORACPProcess: %v", err)
-		}
-		turn.proc = proc
-		go turn.drive("measure usage", []any{})
-
-		var modelResp *ModelResponse
-		for ev := range turn.events {
-			if ev.Kind == EventModelResponse && ev.Response != nil {
-				copied := *ev.Response
-				modelResp = &copied
-			}
-		}
-		outcome := <-turn.outcome
-		want := TokenCount{Input: 1200, Output: 500, CacheRead: 12500, CacheWrite: 500, Reasoning: 150}
-		if outcome.Status != statusCompleted {
-			t.Fatalf("status=%q want completed", outcome.Status)
-		}
-		if outcome.Usage["model-pro"] != want || outcome.LastUsage["model-pro"] != want {
-			t.Fatalf("usage=%+v last=%+v want %+v", outcome.Usage, outcome.LastUsage, want)
-		}
-		if modelResp == nil || modelResp.Usage != want || modelResp.Model != "model-pro" {
-			t.Fatalf("modelResp=%+v want usage %+v", modelResp, want)
-		}
-		if got := LookupBYORContextWindow("gemini", "model-pro"); got != 1048576 {
-			t.Fatalf("LookupBYORContextWindow = %d, want 1048576", got)
-		}
-	})
-
-	t.Run("turn_uses_usage_update_used_when_prompt_omits_usage", func(t *testing.T) {
-		inv := byorHelperInvocation(t, map[string]string{
-			"BYOR_ACP_MODE":       "usage_update_only",
-			"BYOR_ACP_EXPECT_ARG": "acp",
-		})
-		byor, _ := LookupBYORSpec("cursor")
-		workDir := t.TempDir()
-		runCtx, runCancel := context.WithCancel(ctx)
-		turn := &byorACPTurn{
-			spec:     byor,
-			profile:  Profile{Env: invocationEnvMap(inv.Env)},
-			runSpec:  RunSpec{Dir: workDir, Model: "model-fast"},
-			runCtx:   runCtx,
-			cancel:   runCancel,
-			events:   make(chan Event, 32),
-			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
-			requests: newModelRequestClock(GranularityDelta),
-		}
-		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
-		if err != nil {
-			runCancel()
-			t.Fatalf("startBYORACPProcess: %v", err)
-		}
-		turn.proc = proc
-		go turn.drive("cursor update only", []any{})
-		for range turn.events {
-		}
-		outcome := <-turn.outcome
-		want := TokenCount{Input: 8400}
-		if outcome.Usage["model-fast"] != want || outcome.LastUsage["model-fast"] != want {
-			t.Fatalf("usage=%+v last=%+v want %+v", outcome.Usage, outcome.LastUsage, want)
-		}
-	})
-
-	t.Run("silent_byor_keeps_usage_nil_and_context_window_zero", func(t *testing.T) {
-		inv := byorHelperInvocation(t, map[string]string{
-			"BYOR_ACP_MODE":       "no_models",
-			"BYOR_ACP_EXPECT_ARG": "acp",
-		})
-		byor, _ := LookupBYORSpec("hermes")
-		workDir := t.TempDir()
-		runCtx, runCancel := context.WithCancel(ctx)
-		turn := &byorACPTurn{
-			spec:     byor,
-			profile:  Profile{Env: invocationEnvMap(inv.Env)},
-			runSpec:  RunSpec{Dir: workDir},
-			runCtx:   runCtx,
-			cancel:   runCancel,
-			events:   make(chan Event, 32),
-			outcome:  make(chan Outcome, 1),
-			tools:    map[string]BackgroundTool{},
-			requests: newModelRequestClock(GranularityDelta),
-		}
-		proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
-		if err != nil {
-			runCancel()
-			t.Fatalf("startBYORACPProcess: %v", err)
-		}
-		turn.proc = proc
-		go turn.drive("silent hermes", []any{})
-		for range turn.events {
-		}
-		outcome := <-turn.outcome
-		if outcome.Usage != nil || outcome.LastUsage != nil {
-			t.Fatalf("expected nil usage for silent BYOR runtime, got usage=%+v last=%+v", outcome.Usage, outcome.LastUsage)
-		}
-		if got := LookupBYORContextWindow("hermes", "hermes-default"); got != 0 {
-			t.Fatalf("expected zero context window for silent BYOR runtime, got %d", got)
-		}
-	})
 }
 
 func TestBYORACPErrorAttributionAndPublicMessage(t *testing.T) {

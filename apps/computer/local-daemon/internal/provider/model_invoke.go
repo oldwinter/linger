@@ -189,43 +189,6 @@ type ModelInvokeUsage struct {
 	ReasoningTokens       int64 `json:"reasoning_tokens,omitempty"`
 }
 
-func modelInvokeUsageFromMap(counts map[string]native.TokenCount) *ModelInvokeUsage {
-	var total *ModelInvokeUsage
-	for _, count := range counts {
-		if total == nil {
-			total = &ModelInvokeUsage{}
-		}
-		output := max(count.Output, 0)
-		total.InputTokens += max(count.Input, 0) + max(count.CacheRead, 0) + max(count.CacheWrite, 0)
-		total.CachedInputTokens += max(count.CacheRead, 0)
-		total.CacheWriteInputTokens += max(count.CacheWrite, 0)
-		total.OutputTokens += output
-		total.ReasoningTokens += min(max(count.Reasoning, 0), output)
-	}
-	return total
-}
-
-func nonZeroModelInvokeUsage(usage *ModelInvokeUsage) *ModelInvokeUsage {
-	if usage == nil || *usage == (ModelInvokeUsage{}) {
-		return nil
-	}
-	return usage
-}
-
-func attachNativeModelInvokeOutcome(result ModelInvokeResult, model string, counts map[string]native.TokenCount) ModelInvokeResult {
-	if result.Model == "" {
-		result.Model = model
-	}
-	if result.Usage == nil {
-		mapped := modelInvokeUsageFromMap(counts)
-		if result.Outcome != ModelInvokeCompleted {
-			mapped = nonZeroModelInvokeUsage(mapped)
-		}
-		result.Usage = mapped
-	}
-	return result
-}
-
 // ModelInvokeResult is what executed model_invoke carries back.
 type ModelInvokeResult struct {
 	Outcome        string
@@ -234,7 +197,14 @@ type ModelInvokeResult struct {
 	Model          string
 	RuntimeVersion string
 	Usage          *ModelInvokeUsage
-	Reason         string
+	// LastUsage carries the final single-step token usage when a multi-step
+	// invocation's Usage is cumulative across steps.
+	LastUsage *ModelInvokeUsage
+	// LastUsageUnavailable reports that Usage is a multi-step cumulative total
+	// whose final single-step occupancy could not be determined, so callers
+	// must record total tokens without falling back to Usage for occupancy%.
+	LastUsageUnavailable bool
+	Reason               string
 	// StatefulSession reports that the Runtime executed this call inside a
 	// resident stateful session for the requested SessionKey and retained it
 	// for follow-up turns.
@@ -474,7 +444,7 @@ func (m ModelInvoker) invoke(ctx context.Context, request ModelInvokeRequest, in
 	if request.Mode == ModelInvokeWorkspace {
 		files, err := readModelInvokeFiles(work)
 		if err != nil {
-			return attachFailureDetails(ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: err.Error(), Model: result.Model, Usage: result.Usage})
+			return attachFailureDetails(ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: err.Error(), Model: result.Model, Usage: result.Usage, LastUsage: result.LastUsage})
 		}
 		result.WorkspaceFiles = files
 	}

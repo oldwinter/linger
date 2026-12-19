@@ -224,6 +224,7 @@ export const composerMessages = defineMessages("composer", {
   contextHeadlineCompacted: "Compacted · awaiting next turn",
   contextHeadlineUnavailableByor: "Context unavailable (BYOR)",
   contextHeadlineUnavailableEmpty: "No turn usage yet",
+  contextHeadlineUnavailableStep: "Context occupancy unavailable",
   contextCompactsNear: "Auto-compacts near {threshold}",
   contextHardwareTelemetryLink: "Hardware telemetry →",
   contextChannelLocal: "Local",
@@ -247,6 +248,8 @@ export const composerMessages = defineMessages("composer", {
     "External BYOR runtimes do not report live token occupancy to LingerX.",
   contextUnavailableDetailEmpty:
     "Send a message to measure context window occupancy for this session.",
+  contextUnavailableDetailStep:
+    "Single-step context occupancy was unavailable for the latest turn. Session totals below remain accurate; occupancy refreshes on the next turn.",
   contextStaleDetail:
     "This session was compacted or reset. Occupancy updates after the next turn.",
   contextLiveUpdating: "Live · mid-turn",

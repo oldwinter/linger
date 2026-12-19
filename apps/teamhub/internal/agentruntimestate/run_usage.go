@@ -34,6 +34,17 @@ type RunUsage struct {
 	Provider        string          `json:"provider"`
 	Last            *RunTokenCounts `json:"last,omitempty"`
 	CompactionCount *int64          `json:"compaction_count,omitempty"`
+	RecordedAtMs    int64           `json:"recorded_at_ms,omitempty"`
+}
+
+// wireRunUsage decodes external wire RunUsage payloads strictly so internal
+// server-stamped fields (such as recorded_at_ms) are never accepted from callers.
+type wireRunUsage struct {
+	RunTokenCounts
+	Model           string          `json:"model"`
+	Provider        string          `json:"provider"`
+	Last            *RunTokenCounts `json:"last,omitempty"`
+	CompactionCount *int64          `json:"compaction_count,omitempty"`
 }
 
 // EstimatedContextBreakdown captures a pre-send byte/token estimate across
@@ -416,10 +427,10 @@ func filterLocalRunUsage(raw json.RawMessage, runtimeType string) ([]RunUsage, [
 	var decoded []RunUsage
 	var rejected []runUsageRejection
 	for _, rawItem := range rawItems {
-		var usage RunUsage
+		var wire wireRunUsage
 		elemDecoder := json.NewDecoder(bytes.NewReader(rawItem))
 		elemDecoder.DisallowUnknownFields()
-		if elemDecoder.Decode(&usage) != nil {
+		if elemDecoder.Decode(&wire) != nil {
 			rejected = append(rejected, runUsageRejection{reason: runUsageRejectedMalformed})
 			continue
 		}
@@ -428,7 +439,13 @@ func filterLocalRunUsage(raw json.RawMessage, runtimeType string) ([]RunUsage, [
 			rejected = append(rejected, runUsageRejection{reason: runUsageRejectedMalformed})
 			continue
 		}
-		decoded = append(decoded, usage)
+		decoded = append(decoded, RunUsage{
+			RunTokenCounts:  wire.RunTokenCounts,
+			Model:           wire.Model,
+			Provider:        wire.Provider,
+			Last:            wire.Last,
+			CompactionCount: wire.CompactionCount,
+		})
 	}
 	sort.Slice(decoded, func(i, j int) bool { return decoded[i].Model < decoded[j].Model })
 	for index := 1; index < len(decoded); index++ {
@@ -491,6 +508,59 @@ func runHasRecordedOperation(rawUsage []byte, operationID string) bool {
 	return ok
 }
 
+type lockedAgentLocalRunUsageRow struct {
+	Status string
+	Epoch  pgtype.Text
+	Usage  []byte
+}
+
+type runUsageRowLocker interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// lockAgentLocalRunForUsage acquires a row-level FOR UPDATE lock on the Run
+// before reading its existing usage JSON and stamping recorded_at_ms so
+// concurrent operation writes on the same Run receive strictly monotonic
+// timestamps.
+func lockAgentLocalRunForUsage(
+	ctx context.Context,
+	db runUsageRowLocker,
+	contextKey, runID string,
+) (lockedAgentLocalRunUsageRow, error) {
+	var run lockedAgentLocalRunUsageRow
+	err := db.QueryRow(
+		ctx,
+		`SELECT status, epoch, usage
+FROM agent_local_runs
+WHERE context_key = $1
+  AND run_id = $2
+FOR UPDATE`,
+		contextKey,
+		runID,
+	).Scan(&run.Status, &run.Epoch, &run.Usage)
+	return run, err
+}
+
+// stampLockedRunUsage acquires the row lock, reads the committed usage JSON,
+// and only then samples the clock so concurrent writers cannot collide on
+// recorded_at_ms.
+func stampLockedRunUsage(
+	ctx context.Context,
+	db runUsageRowLocker,
+	contextKey, runID string,
+	usages []RunUsage,
+	nowUnixMilli func() int64,
+) (lockedAgentLocalRunUsageRow, []RunUsage, error) {
+	run, err := lockAgentLocalRunForUsage(ctx, db, contextKey, runID)
+	if err != nil {
+		return lockedAgentLocalRunUsageRow{}, nil, err
+	}
+	if len(usages) == 0 {
+		return run, nil, nil
+	}
+	return run, stampRunUsageRecordedAtMs(run.Usage, usages, nowUnixMilli()), nil
+}
+
 // RecordRunOperation keeps one entry per Runner Operation on its Run, and
 // lands a terminal's usage once. Invalid usage entries are logged and
 // skipped; they never fail the write.
@@ -499,8 +569,8 @@ func (s *Service) RecordRunOperation(ctx context.Context, input RecordRunOperati
 		(input.TurnID != "" && !validText(input.TurnID, 1, 256)) {
 		return ErrInvalid
 	}
-	_, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (bool, error) {
-		run, err := queries.GetAgentLocalRun(ctx, store.GetAgentLocalRunParams{ContextKey: input.ContextKey, RunID: input.RunID})
+	_, err := executeEpochTx(ctx, s, input.Epoch, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (bool, error) {
+		run, err := lockAgentLocalRunForUsage(ctx, tx, input.ContextKey, input.RunID)
 		if isNoRows(err) {
 			return false, ErrNotFound
 		}
@@ -551,6 +621,8 @@ func (s *Service) RecordRunOperation(ctx context.Context, input RecordRunOperati
 		if len(usages) == 0 {
 			return true, nil
 		}
+		// Sample wall-clock time strictly after acquiring the FOR UPDATE row lock.
+		usages = stampRunUsageRecordedAtMs(run.Usage, usages, time.Now().UTC().UnixMilli())
 		return true, recordRunUsage(ctx, queries, input.RunID, input.OperationID, usages)
 	})
 	return err
