@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   focusedCardScrollDelta,
@@ -172,6 +172,113 @@ describe("draft to posted comment positioning", () => {
   });
 });
 
+describe("resizing anchored comments", () => {
+  function mountThread() {
+    const media = vi.spyOn(window, "matchMedia").mockReturnValue({
+      ...window.matchMedia("(min-width: 1024px)"),
+      matches: true,
+    });
+    const documentPane = scrollingPane(2400);
+    documentPane.dataset.documentScrollLayout = "true";
+    documentPane.scrollTop = 1750;
+    const commentsPane = scrollingPane(2600, 632);
+    commentsPane.dataset.documentCommentsScroll = "true";
+    const lane = document.createElement("div");
+    lane.getBoundingClientRect = () => new DOMRect(0, -commentsPane.scrollTop);
+    const geometry = { anchor: 1808, height: 275 };
+    const card = document.createElement("div");
+    card.dataset.commentCard = "thread";
+    card.dataset.anchorPos = "10";
+    Object.defineProperty(card, "offsetHeight", { get: () => geometry.height });
+    lane.append(card);
+    commentsPane.append(lane);
+    documentPane.append(commentsPane);
+    document.body.append(documentPane);
+    const unlink = linkDocumentScrollPanes(documentPane, commentsPane);
+    const laneRef = { current: lane };
+    const resolveAnchorTop = () => geometry.anchor - documentPane.scrollTop;
+    const onAnchoredChange = vi.fn();
+    const view = renderHook(
+      (revision: string) =>
+        useAnchoredCommentLane({
+          focusId: "thread",
+          laneRef,
+          onAnchoredChange,
+          resolveAnchorTop,
+          revision,
+        }),
+      { initialProps: "open" },
+    );
+    onTestFinished(() => {
+      view.unmount();
+      unlink();
+      documentPane.remove();
+      media.mockRestore();
+    });
+    expect(card.style.transform).toBe("translateY(1808px)");
+    return {
+      documentPane,
+      commentsPane,
+      card,
+      geometry,
+      rerender: view.rerender,
+    };
+  }
+
+  it.each([
+    // The first four cases place the anchor 7px above the reader. The last
+    // case exercises overflow when the anchor is below the reader.
+    { reader: 1815, comments: 1750, afterGrowth: 1750 },
+    { reader: 1815, comments: 1329, afterGrowth: 1499 },
+    { reader: 1815, comments: 1100, afterGrowth: 1100 },
+    { reader: 1815, comments: 1840, afterGrowth: 1840 },
+    { reader: 1450, comments: 1480, afterGrowth: 1499 },
+  ])(
+    "keeps the reader at $reader when a comment resizes at scroll position $comments",
+    ({ reader, comments, afterGrowth }) => {
+      const { documentPane, commentsPane, geometry, rerender } = mountThread();
+      documentPane.scrollTop = reader;
+      documentPane.dispatchEvent(new Event("scroll"));
+      commentsPane.scrollTop = comments;
+      commentsPane.dispatchEvent(new Event("scroll"));
+      geometry.height = 323;
+      rerender("editing");
+      expect(documentPane.scrollTop).toBe(reader);
+      expect(commentsPane.scrollTop).toBe(afterGrowth);
+      geometry.height = 275;
+      rerender("cancelled");
+      expect(documentPane.scrollTop).toBe(reader);
+      expect(commentsPane.scrollTop).toBe(afterGrowth);
+    },
+  );
+
+  it("keeps a focused reply and its controls visible when the text reflows", () => {
+    const { documentPane, commentsPane, card, geometry, rerender } =
+      mountThread();
+    const composer = document.createElement("div");
+    composer.className = "room-document-comment-composer";
+    const reply = document.createElement("textarea");
+    composer.append(reply);
+    card.append(composer);
+    reply.focus();
+    geometry.anchor = 2370;
+    rerender("reflow");
+    expect(documentPane.scrollTop).toBe(1750);
+    expect(commentsPane.scrollTop).toBe(2370 + 275 - 632);
+
+    // When the thread cannot fit, the focused composer takes priority.
+    geometry.height = 800;
+    const replyTop = () => geometry.anchor + 750.6 - commentsPane.scrollTop;
+    reply.getBoundingClientRect = () => new DOMRect(0, replyTop(), 200, 20);
+    composer.getBoundingClientRect = () =>
+      new DOMRect(0, replyTop() - 8, 200, 36);
+    rerender("long thread");
+    expect(composer.getBoundingClientRect().bottom).toBeLessThanOrEqual(632);
+    expect(composer.getBoundingClientRect().top).toBeGreaterThanOrEqual(0);
+    expect(documentPane.scrollTop).toBe(1750);
+  });
+});
+
 describe("native comments scrolling", () => {
   it.each([
     { action: "scroll only", marker: undefined, expected: 180 },
@@ -317,7 +424,7 @@ describe("native comments scrolling", () => {
   );
 });
 
-function scrollingPane(max: number) {
+function scrollingPane(max: number, height = 400) {
   const element = document.createElement("div");
   let top = 0;
   Object.defineProperty(element, "scrollTop", {
@@ -327,7 +434,7 @@ function scrollingPane(max: number) {
       top = Math.max(0, Math.min(max, next));
     },
   });
-  Object.defineProperty(element, "clientHeight", { value: 400 });
-  Object.defineProperty(element, "scrollHeight", { value: max + 400 });
+  Object.defineProperty(element, "clientHeight", { value: height });
+  Object.defineProperty(element, "scrollHeight", { value: max + height });
   return element;
 }

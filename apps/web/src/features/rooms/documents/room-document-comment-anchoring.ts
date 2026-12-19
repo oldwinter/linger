@@ -118,11 +118,9 @@ export function useAnchoredCommentLane({
   const draft = useRef<
     { position?: string; existingIds: Set<string | undefined> } | undefined
   >(undefined);
-  const lastAlignment = useRef("");
-  // The card the reader last asked to see, at the height it was shown. Only a
-  // new request, or the card itself growing, may move the Document; layout
-  // passes caused by scrolling realign the comments lane alone.
-  const revealedCard = useRef<string | undefined>(undefined);
+  const lastAlignment = useRef<
+    { id?: string; position: string; height: number } | undefined
+  >(undefined);
   const layout = useCallback(() => {
     const lane = laneRef.current;
     if (!lane) return;
@@ -135,8 +133,7 @@ export function useAnchoredCommentLane({
         card.style.removeProperty("transform");
         delete card.dataset.commentActive;
       }
-      lastAlignment.current = "";
-      revealedCard.current = undefined;
+      lastAlignment.current = undefined;
       onAnchoredChange(false);
     };
     const cards = Array.from(
@@ -226,9 +223,6 @@ export function useAnchoredCommentLane({
     });
     const active = cards[focusIndex];
     const anchorTop = measured[focusIndex]?.anchorTop;
-    const alignmentKey = active
-      ? `${active.dataset.commentCard}:${active.dataset.anchorPos}:${Math.round(tops[focusIndex]!)}:${active.offsetHeight}:${lane.clientWidth}`
-      : "";
     if (commentsPane && documentPane) {
       const oldScroll = commentsPane.scrollTop;
       const viewportTop = commentsPane.getBoundingClientRect().top;
@@ -251,45 +245,67 @@ export function useAnchoredCommentLane({
       const alignmentHeld =
         tracked !== undefined &&
         Math.abs(commentsPane.scrollTop - tracked) <= 1;
-      if (
-        (alignmentKey !== lastAlignment.current || !alignmentHeld) &&
-        alignTo !== undefined
-      ) {
-        scrollDocumentPaneIndependently(commentsPane, alignTo);
-        // A card anchored near the Document edge can still sit outside the
-        // panel. Moving both panes by the same amount keeps the card level
-        // with its text, so the pair travels on the outer scrollbar instead of
-        // the comments lane sliding away on its own. That happens once, when
-        // the card is selected or reselected: while the reader scrolls, the
-        // sticky lane shifts near the Document's end and realigns, and pulling
-        // the Document back to a card far above threw the reader back up.
-        const revealing = `${active?.dataset.commentCard}:${measured[focusIndex]?.height}`;
-        const revealRequested =
-          lastAlignment.current === "" || revealedCard.current !== revealing;
-        revealedCard.current = revealing;
-        const together = revealRequested
-          ? focusedCardScrollDelta({
-              cardHeight: measured[focusIndex]?.height ?? 0,
-              cardTop: tops[focusIndex]!,
-              paneHeight: commentsPane.clientHeight,
-              scrollTop: commentsPane.scrollTop,
-            })
-          : 0;
-        if (together !== 0) {
-          scrollDocumentPaneIndependently(
-            commentsPane,
-            commentsPane.scrollTop + together,
-          );
-          scrollDocumentPaneIndependently(
-            documentPane,
-            documentPane.scrollTop + together,
-          );
+      if (active && alignTo !== undefined) {
+        const id = active.dataset.commentCard;
+        const cardTop = tops[focusIndex]!;
+        const height = measured[focusIndex]!.height;
+        const position = `${active.dataset.anchorPos}:${Math.round(cardTop)}:${lane.clientWidth}`;
+        const previous = lastAlignment.current;
+        const selected = !previous || previous.id !== id;
+        const moved = previous?.position !== position;
+        if (selected || moved || !alignmentHeld) {
+          scrollDocumentPaneIndependently(commentsPane, alignTo);
         }
+        lastAlignment.current = { id, position, height };
+
+        // Only a new selection moves both panes. Reflow can displace
+        // a focused editor, and growth can clip a visible card. In either
+        // case reveal it inside Comments without moving the reader.
+        const scrollTop = commentsPane.scrollTop;
+        const paneHeight = Math.min(
+          commentsPane.clientHeight,
+          Math.max(0, window.innerHeight - viewportTop),
+        );
+        const focus = active.ownerDocument.activeElement;
+        const hasFocus = focus && active.contains(focus);
+        const reveal =
+          selected ||
+          (moved && hasFocus) ||
+          (height > previous.height &&
+            cardTop >= scrollTop &&
+            cardTop < scrollTop + paneHeight);
+        if (reveal) {
+          // In a tall thread, keep the focused composer and its controls
+          // together. Its bounds are relative to the viewport.
+          const field =
+            !selected && hasFocus && height > paneHeight
+              ? (
+                  focus.closest(".room-document-comment-composer") ?? focus
+                ).getBoundingClientRect()
+              : undefined;
+          const delta = focusedCardScrollDelta({
+            cardHeight: field?.height ?? height,
+            cardTop: field?.top ?? cardTop,
+            paneHeight,
+            scrollTop: field ? viewportTop : scrollTop,
+          });
+          if (delta !== 0) {
+            scrollDocumentPaneIndependently(commentsPane, scrollTop + delta);
+          }
+          if (selected && delta !== 0) {
+            scrollDocumentPaneIndependently(
+              documentPane,
+              documentPane.scrollTop + delta,
+            );
+          }
+        }
+      } else {
+        lastAlignment.current = undefined;
       }
     } else {
+      lastAlignment.current = undefined;
       lane.style.height = `${bottom}px`;
     }
-    lastAlignment.current = alignmentKey;
     onAnchoredChange(true);
   }, [focusId, pendingId, laneRef, onAnchoredChange, resolveAnchorTop]);
 
@@ -327,7 +343,7 @@ export function useAnchoredCommentLane({
         return;
       // BlockNote deliberately emits no selection change for the active mark.
       // Treat this explicit click as a new alignment request, not scroll drift.
-      lastAlignment.current = "";
+      lastAlignment.current = undefined;
       schedule();
     };
     documentLayout?.addEventListener("click", reselect, true);
