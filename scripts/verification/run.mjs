@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  readFileSync,
   writeFileSync,
 } from "node:fs";
 import { resolve, join } from "node:path";
@@ -40,7 +41,7 @@ function environment() {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (
-      /^(?:APP_URL|E2E_|ROOM_DOCUMENT_|ROOM_STARTUP_|VERIFY_LINGER_|PLAYWRIGHT_(?:CHECKUP_|ROOM_|SKIP_|JSON_|JUNIT_)|TEAMHUB_|LINGER_|TEST_DATABASE_URL|DATABASE_URL|PG(?:HOST|USER|DATABASE|PORT|PASSWORD|SERVICE)|GOFLAGS|VITEST_)/.test(
+      /^(?:APP_URL|E2E_|ROOM_DOCUMENT_|ROOM_STARTUP_|VERIFY_LINGER_|VERIFY_CONNECTOR_CLI|CONNECTOR_CLI_PROOF_CONFIG|PLAYWRIGHT_(?:CHECKUP_|ROOM_|SKIP_|JSON_|JUNIT_)|TEAMHUB_|LINGER_|TEST_DATABASE_URL|DATABASE_URL|PG(?:HOST|USER|DATABASE|PORT|PASSWORD|SERVICE)|GOFLAGS|VITEST_)/.test(
         key,
       )
     )
@@ -74,6 +75,8 @@ async function runStage(name) {
   try {
     const env = environment();
     if (stage.database) Object.assign(env, await ports());
+    if (stage.playwright || name === "real")
+      env.E2E_REAL_CLEANUP_FILE = join(scratch, name + ".shutdown");
     if (stage.playwright) {
       env.ROOM_DOCUMENT_E2E_SHARD = stage.playwright + "/3";
       env.VERIFY_ROOM_STARTUP_PRODUCTION = "1";
@@ -116,6 +119,16 @@ async function runStage(name) {
       },
     });
     result.cases = checkReport(stage, report, lines, startedAt, result);
+    if (env.E2E_REAL_CLEANUP_FILE) {
+      const receipt = env.E2E_REAL_CLEANUP_FILE;
+      if (!existsSync(receipt) || readFileSync(receipt, "utf8") !== "complete")
+        throw new Error(
+          "missing clean shutdown for " +
+            name +
+            ". Check backend and database teardown logs.",
+        );
+      result.shutdown = "complete";
+    }
     result.status = "passed";
   } catch (error) {
     result.error = redact(error.message);

@@ -92,7 +92,7 @@ export default defineConfig({
           url: `${webUrl}/healthz`,
         },
         {
-          command: `WEB_PUBLIC_ORIGIN=${webUrl} TEAMHUB_TEST_POSTGRES_PORT=${postgresPort} ROOM_DOCUMENT_E2E_CONTROL_PORT=${controlPort} ROOM_DOCUMENT_E2E_TEAMHUB_PORT=${teamHubPort} ROOM_DOCUMENT_E2E_RUNTIME_PORT=${runtimePort} ROOM_DOCUMENT_E2E_TEAMHUB_STARTUP_TIMEOUT_MS=120000 scripts/verification/with-test-database.sh pnpm --filter @linger/node-services exec tsx tests/document/realtime-e2e-harness.ts`,
+          command: `WEB_PUBLIC_ORIGIN=${webUrl} TEAMHUB_TEST_POSTGRES_PORT=${postgresPort} ROOM_DOCUMENT_E2E_CONTROL_PORT=${controlPort} ROOM_DOCUMENT_E2E_TEAMHUB_PORT=${teamHubPort} ROOM_DOCUMENT_E2E_RUNTIME_PORT=${runtimePort} ROOM_DOCUMENT_E2E_TEAMHUB_STARTUP_TIMEOUT_MS=120000 exec node e2e/managed-backend.mjs scripts/verification/with-test-database.sh node --import tsx apps/node-services/tests/document/realtime-e2e-harness.ts`,
           cwd: "..",
           stdout: "pipe",
           gracefulShutdown: { signal: "SIGTERM", timeout: 30_000 },

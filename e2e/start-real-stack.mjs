@@ -93,17 +93,23 @@ async function postControl(controlUrl, endpoint) {
   return response.json();
 }
 
-async function stopChild(child, timeoutMs = 25_000) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  child.kill("SIGTERM");
-  const exited = await Promise.race([
-    once(child, "exit").then(() => true),
-    new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs)),
-  ]);
-  if (!exited) {
-    child.kill("SIGKILL");
-    await once(child, "exit").catch(() => undefined);
+async function stopChild(child, timeoutMs, web = false) {
+  if (!child) return;
+  let timer;
+  if (child.exitCode === null && child.signalCode === null) {
+    const exit = once(child, "exit");
+    child.kill("SIGTERM");
+    timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+    try {
+      await exit;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  if (child.exitCode !== 0 && !(web && child.signalCode === "SIGTERM"))
+    throw new Error(
+      "Real E2E child shutdown failed: " + (child.signalCode ?? child.exitCode),
+    );
 }
 
 async function main() {
@@ -127,9 +133,21 @@ async function main() {
   const shutdown = async (exitCode) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    await stopChild(webServer, 10_000);
-    await stopChild(backend, 25_000);
-    await rm(stateFilePath, { force: true }).catch(() => undefined);
+    const results = await Promise.allSettled([
+      stopChild(webServer, 10_000, true),
+      stopChild(backend, 25_000),
+      rm(stateFilePath, { force: true }),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") {
+        process.stderr.write(String(result.reason) + "\n");
+        exitCode = 1;
+      }
+    }
+    if (!exitCode && webServer && backend && process.env.E2E_REAL_CLEANUP_FILE)
+      await writeFile(process.env.E2E_REAL_CLEANUP_FILE, "complete", {
+        flag: "wx",
+      });
     process.exit(exitCode);
   };
 
@@ -149,19 +167,20 @@ async function main() {
     }
 
     backend = spawn(
-      "scripts/verification/with-test-database.sh",
+      process.execPath,
       [
-        "pnpm",
-        "--filter",
-        "@linger/node-services",
-        "exec",
+        "e2e/managed-backend.mjs",
+        "scripts/verification/with-test-database.sh",
+        process.execPath,
+        "--import",
         "tsx",
-        "tests/document/realtime-e2e-harness.ts",
+        "apps/node-services/tests/document/realtime-e2e-harness.ts",
       ],
       {
         cwd: repositoryRoot,
         env: {
           ...process.env,
+          E2E_REAL_CLEANUP_FILE: "",
           TEAMHUB_MOBILE_RELAY_URL: "off",
           TEAMHUB_MOBILE_LAN_ADDRESS: "",
           TEAMHUB_NODE_SERVICES_URL: "http://127.0.0.1:9",

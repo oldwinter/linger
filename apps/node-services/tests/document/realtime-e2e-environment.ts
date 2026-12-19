@@ -134,7 +134,21 @@ export class RealRealtimeE2EEnvironment implements RealtimeE2EControl {
       TEAMHUB_DEMO_IDENTITIES_ONLY: "true",
       TEAMHUB_SEED_DEVELOPMENT_DATA: "true",
     });
+    // A managed shutdown must signal the actual server. Killing a "go run"
+    // parent alone can leave the compiled server listening after teardown.
     const teamHubCommand = resolveTeamHubCommand("./cmd/teamhub", environment);
+    if (process.connected && teamHubCommand.command === "go") {
+      const binary = join(this.#artifactRoot, "teamhub");
+      const builder = spawn("go", ["build", "-o", binary, "./cmd/teamhub"], {
+        cwd: this.#teamHubDirectory,
+        env: environment,
+        stdio: "inherit",
+      });
+      const [code] = await once(builder, "exit");
+      if (code !== 0) throw new Error("Cannot build managed TeamHub");
+      teamHubCommand.command = binary;
+      teamHubCommand.args = [];
+    }
     this.#teamHub = spawn(
       teamHubCommand.command,
       [...teamHubCommand.args, ...(this.#config.teamHubArgs ?? [])],
@@ -259,32 +273,35 @@ export class RealRealtimeE2EEnvironment implements RealtimeE2EControl {
   async stop(): Promise<void> {
     this.#ready = false;
     this.releaseAppends();
-    await this.stopRuntime();
-    await this.cleanup();
-    const computation = this.#computation;
+    const failures: unknown[] = [];
+    const close = async (action: () => Promise<unknown> | undefined) => {
+      try {
+        await action();
+      } catch (error) {
+        failures.push(error);
+      }
+    };
+    await close(() => this.stopRuntime());
+    await close(() => this.cleanup());
+    await close(() => this.#computation?.close());
     this.#computation = undefined;
-    await computation?.close();
     const teamHub = this.#teamHub;
     this.#teamHub = undefined;
-    if (teamHub !== undefined) {
-      await stopChild(teamHub);
-    }
-    await this.#memory?.close();
-    await closeMemoryDatabase();
+    if (teamHub) await close(() => stopChild(teamHub));
+    await close(() => this.#memory?.close());
     this.#memory = undefined;
-    const fixtureManager = this.#fixtureManager;
+    await close(() => closeMemoryDatabase());
+    await close(() => this.#fixtureManager?.close());
     this.#fixtureManager = undefined;
-    if (fixtureManager !== undefined) {
-      await fixtureManager.close();
-    }
-    const artifactRoot = this.#artifactRoot;
-    this.#artifactRoot = undefined;
-    if (artifactRoot !== undefined) {
-      await rm(artifactRoot, { force: true, recursive: true });
-    }
-    const bodies = this.#bodies;
+    await close(() => this.#bodies?.close());
     this.#bodies = undefined;
-    await bodies?.close();
+    const root = this.#artifactRoot;
+    this.#artifactRoot = undefined;
+    if (root) await close(() => rm(root, { force: true, recursive: true }));
+    if (failures.length)
+      throw new AggregateError(failures, "E2E environment cleanup failed", {
+        cause: failures[0],
+      });
   }
 
   #requireFixtureManager(): RealTeamHubFixtureManager {
@@ -416,7 +433,9 @@ async function runTeamHubCommand(
 
 async function stopChild(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) {
-    return;
+    throw new Error(
+      `TeamHub exited before shutdown (${child.exitCode ?? child.signalCode})`,
+    );
   }
   child.kill("SIGTERM");
   const stopped = await Promise.race([
@@ -426,7 +445,12 @@ async function stopChild(child: ChildProcess): Promise<void> {
   if (!stopped) {
     child.kill("SIGKILL");
     await once(child, "exit");
+    throw new Error("TeamHub required SIGKILL");
   }
+  if (child.exitCode !== 0 && child.signalCode !== "SIGTERM")
+    throw new Error(
+      `TeamHub shutdown failed (${child.exitCode ?? child.signalCode})`,
+    );
 }
 
 async function waitForHttp(url: string, timeoutMs: number): Promise<void> {
