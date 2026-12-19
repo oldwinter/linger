@@ -171,6 +171,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   preferencesClearFailed: "Preferences could not be cleared",
   prefLastOpenedRoom: "Last opened room",
   prefComposerDrafts: "Composer drafts",
+  prefCommitmentLedgers: "Local commitments and quoted excerpts",
   prefRoomDeckPreferences: "Room discovery stage style and audio",
   prefRoomMentionPreferences: "Room mention snoozes and mutes",
   prefSnoozedRooms: "Snoozed Rooms",

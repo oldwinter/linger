@@ -13,11 +13,14 @@ import {
   SidebarLeftIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
+import { commitmentMessages } from "@/features/commitments/commitments.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -108,6 +111,7 @@ import {
   type WorkItemStatusCount,
 } from "./work-item-list-view";
 import { WorkItemMandateNote } from "./work-item-mandate-note";
+import { WorkItemMoreMenu } from "./work-item-more-menu";
 import { WorkItemPeek } from "./work-item-peek";
 import {
   tenantWorkItemTargetQueryOptions,
@@ -151,6 +155,10 @@ import { useWorkItemSelection } from "./use-work-item-selection";
 import { WorkItemsSidebar } from "./work-items-sidebar";
 import { workItemsMessages as m } from "./work-items.messages";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
+
+const CommitmentDialog = lazy(
+  () => import("@/features/commitments/commitment-dialog"),
+);
 
 interface DashboardColumn {
   id: DashboardColumnId;
@@ -466,6 +474,7 @@ export function WorkItemsPage() {
 
   return (
     <WorkItemsLoadedView
+      accountId={identityQuery.data?.account.id}
       currentActorId={currentActorId}
       dashboardSearch={dashboardSearch}
       day={day}
@@ -496,6 +505,7 @@ export function WorkItemsPage() {
 }
 
 function WorkItemsLoadedView({
+  accountId,
   currentActorId,
   dashboardSearch,
   day,
@@ -522,6 +532,7 @@ function WorkItemsLoadedView({
   tenantId,
   viewMode,
 }: {
+  accountId?: string;
   currentActorId?: string;
   dashboardSearch: string;
   day: Date;
@@ -559,8 +570,7 @@ function WorkItemsLoadedView({
     useState(wantsCreateFromQuery);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
-  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const [commitmentsOpen, setCommitmentsOpen] = useState(false);
   const boardDrag = useWorkItemBoardDragState({ t, tenantId });
   const holdBoardOpenForDrag = viewMode === "board" && boardDrag.isBusy;
 
@@ -616,29 +626,6 @@ function WorkItemsLoadedView({
   const [batchConfirm, setBatchConfirm] = useState<BatchConfirmState | null>(
     null,
   );
-
-  useEffect(() => {
-    if (!moreFiltersOpen) return;
-    function handlePointerDown(event: PointerEvent) {
-      const target = event.target as HTMLElement | null;
-      if (!target) return;
-      if (moreMenuRef.current?.contains(target)) return;
-      if (target.closest("[role='listbox']")) return;
-      setMoreFiltersOpen(false);
-    }
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key !== "Escape") return;
-      if (document.querySelector("[role='listbox']")) return;
-      event.preventDefault();
-      setMoreFiltersOpen(false);
-    }
-    document.addEventListener("pointerdown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [moreFiltersOpen]);
 
   const secondaryMoreCount =
     Number(filters.archived) +
@@ -718,6 +705,13 @@ function WorkItemsLoadedView({
       : [];
   const hasActiveFilters = hasWorkItemDashboardFilters(filters);
   const showFilterBar = items.length > 0 || hasActiveFilters;
+  const commitmentsAction =
+    accountId && currentActorId
+      ? {
+          label: t(commitmentMessages.title),
+          open: () => setCommitmentsOpen(true),
+        }
+      : undefined;
   const showClearFilters = hasWorkItemDashboardNarrowingFilters(filters);
   // Empty columns would look like missing data, so any active filter that
   // hides every card says why and offers one way back.
@@ -1315,77 +1309,54 @@ function WorkItemsLoadedView({
                     <Icon icon={Cancel01Icon} size={12} />
                   </button>
                 ) : null}
-                <div className="relative inline-flex" ref={moreMenuRef}>
-                  <button
-                    aria-expanded={moreFiltersOpen}
-                    aria-haspopup="dialog"
-                    className={cn(
-                      "select-pill",
-                      secondaryMoreCount > 0 &&
-                        "border-app-focus/50 bg-app-selected/60 text-app-ink",
-                    )}
-                    onClick={() => setMoreFiltersOpen((open) => !open)}
-                    type="button"
-                  >
-                    <span>
-                      {secondaryMoreCount > 0
-                        ? t(vm.moreFiltersCount, { count: secondaryMoreCount })
-                        : t(vm.moreFilters)}
+                <WorkItemMoreMenu
+                  count={secondaryMoreCount}
+                  dialogAction={commitmentsAction}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-app-muted">
+                      {t(m.archived)}
                     </span>
-                    <Icon icon={ArrowDown01Icon} size={14} />
-                  </button>
-                  {moreFiltersOpen ? (
-                    <div
-                      aria-label={t(vm.moreFiltersPanel)}
-                      className="app-popover-card absolute left-0 top-full z-40 mt-1.5 w-60 space-y-3 p-3 sm:left-auto sm:right-0"
-                      role="dialog"
+                    <button
+                      aria-pressed={filters.archived}
+                      className={cn(
+                        "select-pill",
+                        filters.archived &&
+                          "border-app-focus/50 bg-app-selected/60 text-app-ink",
+                      )}
+                      data-voice-risk="never"
+                      onClick={() =>
+                        onUpdateFilters({
+                          ...filters,
+                          archived: !filters.archived,
+                        })
+                      }
+                      type="button"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-app-muted">
-                          {t(m.archived)}
-                        </span>
-                        <button
-                          aria-pressed={filters.archived}
-                          className={cn(
-                            "select-pill",
-                            filters.archived &&
-                              "border-app-focus/50 bg-app-selected/60 text-app-ink",
-                          )}
-                          data-voice-risk="never"
-                          onClick={() =>
-                            onUpdateFilters({
-                              ...filters,
-                              archived: !filters.archived,
-                            })
-                          }
-                          type="button"
-                        >
-                          {t(m.archived)}
-                        </button>
-                      </div>
-                      <div className="space-y-1">
-                        <span className="block text-xs font-medium text-app-muted">
-                          {t(m.sort)}
-                        </span>
-                        <Select
-                          aria-label={t(m.sort)}
-                          className="w-full"
-                          onValueChange={(value) =>
-                            onUpdateSort(createWorkItemDashboardSort(value))
-                          }
-                          value={sort}
-                          variant="pill"
-                        >
-                          {WORK_ITEM_DASHBOARD_SORTS.map((option) => (
-                            <SelectItem key={option} value={option}>
-                              {t(sortMessages[option])}
-                            </SelectItem>
-                          ))}
-                        </Select>
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
+                      {t(m.archived)}
+                    </button>
+                  </div>
+                  <div className="space-y-1">
+                    <span className="block text-xs font-medium text-app-muted">
+                      {t(m.sort)}
+                    </span>
+                    <Select
+                      aria-label={t(m.sort)}
+                      className="w-full"
+                      onValueChange={(value) =>
+                        onUpdateSort(createWorkItemDashboardSort(value))
+                      }
+                      value={sort}
+                      variant="pill"
+                    >
+                      {WORK_ITEM_DASHBOARD_SORTS.map((option) => (
+                        <SelectItem key={option} value={option}>
+                          {t(sortMessages[option])}
+                        </SelectItem>
+                      ))}
+                    </Select>
+                  </div>
+                </WorkItemMoreMenu>
                 {showClearFilters ? (
                   <button
                     className="select-pill"
@@ -1659,7 +1630,15 @@ function WorkItemsLoadedView({
                   <p className="mx-auto mt-1.5 max-w-xs text-xs leading-relaxed text-muted-foreground">
                     {t(m.emptyBoardHint)}
                   </p>
-                  <div className="mt-5 flex justify-center">
+                  <div className="mt-5 flex flex-wrap justify-center gap-2">
+                    {commitmentsAction && (
+                      <Button
+                        aria-haspopup="dialog"
+                        onClick={commitmentsAction.open}
+                      >
+                        {commitmentsAction.label}
+                      </Button>
+                    )}
                     <Button
                       className="rounded-lg"
                       onClick={() => setCreateDialogOpen(true)}
@@ -1704,6 +1683,20 @@ function WorkItemsLoadedView({
             workItem={peekWorkItem}
           />
         ) : null}
+        {commitmentsOpen && accountId && currentActorId && (
+          <Suspense
+            fallback={<span role="status">{t(commonMessages.loading)}</span>}
+          >
+            <CommitmentDialog
+              key={JSON.stringify([accountId, tenantId, currentActorId])}
+              accountId={accountId}
+              actorId={currentActorId}
+              rooms={rooms}
+              tenantId={tenantId}
+              onClose={() => setCommitmentsOpen(false)}
+            />
+          </Suspense>
+        )}
         {createDialogOpen ? (
           <WorkItemCreateDialog
             onClose={() => setCreateDialogOpen(false)}

@@ -18,6 +18,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/commitments"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/retention"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
 
@@ -272,6 +273,7 @@ type App struct {
 	livePanelCompleterOnce     sync.Once
 	livePanelCompleterClient   agentpackage.PreviewCompleter
 	agentPackagePreview        agentPackagePreviewService
+	commitmentPreview          *commitments.Preview
 	lifeAlchemy                lifeAlchemyService
 	wrappedLingerX             wrappedLingerXService
 	personalPulse              personalPulseService
@@ -702,6 +704,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	}
 	if err := a.registerMCPServers(cfg); err != nil {
 		return err
+	}
+	if model, err := agentpackage.NewLoopbackCompleter(cfg.LocalInferenceURL, agentpackage.DefaultPreviewTimeout); err == nil {
+		a.commitmentPreview = &commitments.Preview{Model: model}
 	}
 	a.urlPreview = urlpreview.NewWithLedger(&a.activity.ledger)
 	a.reminders = reminder.New(a.pool)
