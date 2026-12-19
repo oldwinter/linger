@@ -1,0 +1,45 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const memoryReviewMessages = defineMessages("agentMemoryReview", {
+  title: "Check conflicting memories",
+  counts: "{open} to check \u00b7 {saved} saved",
+  hint: "The same field has different values in one section. Check the sources before deciding.",
+  empty:
+    "No conflicting fields found. Use \u201cTopic: value\u201d on separate lines, or compare two facts yourself.",
+  manual: "Compare two facts",
+  first: "First fact",
+  second: "Second fact",
+  choose: "Choose a line",
+  dirty: "Save or discard your edits before reviewing.",
+  original: "Line {line} \u00b7 {section}",
+  origin: "{source} \u00b7 v{revision} \u00b7 {date}",
+  unknown: "Source and date unavailable in recent history",
+  agent: "Across this Agent",
+  room: "Only this Room",
+  roomId: "Only Room {room}",
+  elsewhere: "All other contexts",
+  ignored: "Excluded from recall",
+  keep: "Keep one",
+  scope: "Use both by Room",
+  correct: "Correct both",
+  defer: "Decide later",
+  pick: "Select the fact to keep.",
+  scopeHint:
+    "Select the fact for this Room. The other applies everywhere else for this Agent.",
+  needRoom: "To use two facts by Room, open this Agent from a Room you share.",
+  correction: "Replacement fact for this Agent",
+  deferHint: "Both facts stay available. Undo to review again.",
+  decision: "How should this Agent use these facts?",
+  lockedError:
+    "A saved decision locks these lines. Discard your edits and undo the decision before changing them.",
+  locked:
+    "Saved choices lock the original lines. Undo before editing them. Forgetting a source clears its choice.",
+  tooMany: "Compare two at a time for this topic.",
+  apply: "Save decision",
+  cancel: "Cancel",
+  undo: "Undo decision",
+  undone: "Decision undone.",
+  saved: "Decision saved. It applies on the next memory load.",
+  deferred: "Deferred",
+  resolved: "Locked",
+});
