@@ -1,217 +1,428 @@
 import "@/app/network-activity.css";
-import { useState } from "react";
+import {
+  BubbleChatIcon,
+  ComputerIcon,
+  Globe02Icon,
+  Layers01Icon,
+  UnavailableIcon,
+  CircleQuestionMarkIcon,
+} from "@hugeicons/core-free-icons";
+import { memo, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import { useT } from "@/i18n/use-translation";
-import { histogram, offDevice, type FlowGroup } from "./network-activity";
+import {
+  backgroundJob,
+  byteLabel,
+  histogram,
+  inTurn,
+  offDevice,
+  sentLabel,
+  stoppedBeforeSend,
+  totals,
+  type Selection,
+  type FlowGroup,
+} from "./network-activity";
+import { boundaryCurve, curves, ticks } from "./network-activity-curves";
+import { flowColor, identity, sourceIcon } from "./network-activity-format";
 import { label, Transfer } from "./network-activity-shared";
 import { networkMessages as m } from "./network-activity.messages";
 
-const colors = {
-  local: "var(--telemetry-ok)",
-  lan: "var(--telemetry-kv)",
-  internet: "var(--telemetry-apps)",
-  blocked: "var(--telemetry-bad)",
-  unknown: "hsl(var(--town-muted-foreground))",
-  proxy: "hsl(var(--town-muted-foreground))",
-};
-export function flowColor(boundary: string) {
-  return Object.hasOwn(colors, boundary)
-    ? colors[boundary as keyof typeof colors]
-    : colors.unknown;
+function summaryTitle(
+  turn: ActivityEvent[],
+  all: ActivityEvent[],
+  outside: ReturnType<typeof totals>,
+) {
+  const observed = turn.length ? turn : all;
+  if (!all.length) return m.noRecords;
+  if (observed.some((e) => e.boundary === "proxy")) return m.proxyTitle;
+  if (observed.some((e) => e.boundary === "unknown")) return m.uncertainTitle;
+  const model = turn.filter(
+    (e) => e.source === "model" && (e.sent || e.received),
+  );
+  if (model.some(offDevice)) return m.remoteModelTitle;
+  if (outside.up || outside.down) return m.turnOutsideTitle;
+  if (turn.some(stoppedBeforeSend)) return m.blockedTitle;
+  if (model.some((e) => e.boundary === "local")) return m.localModelTitle;
+  return m.observationsTitle;
 }
 
-function Branch({ group, paused }: { group: FlowGroup; paused: boolean }) {
+export const ActivitySummary = memo(function ActivitySummary({
+  all,
+  selection,
+}: {
+  all: ActivityEvent[];
+  selection: Selection;
+}) {
   const t = useT();
-  const { event, active } = group;
-  const uncertain = event.boundary === "unknown";
-  const blocked = event.boundary === "blocked";
-  const moving = !blocked && !uncertain && Boolean(active.up || active.down);
+  const turn = all.filter((e) => inTurn(e, selection));
+  const outside = totals(turn.filter(offDevice));
+  const updates = totals(
+    all.filter(
+      (e) => backgroundJob(e) && e.source === "update" && offDevice(e),
+    ),
+  );
+  const heading = summaryTitle(turn, all, outside);
   return (
-    <span className="network-branch" data-crossing={offDevice(event)}>
-      <svg
-        className="size-full"
-        aria-hidden="true"
-        viewBox="0 0 100 40"
-        preserveAspectRatio="none"
-        fill="none"
-      >
-        <path
-          d="M0 30 C45 30 55 10 100 10"
-          stroke="currentColor"
-          strokeWidth={moving ? 2.5 : 1.4}
-          vectorEffect="non-scaling-stroke"
-          opacity={moving ? 1 : 0.52}
-          strokeDasharray={uncertain ? "3 4" : undefined}
-        />
-      </svg>
-      {moving &&
+    <div className="network-summary">
+      <h2 className="text-base font-semibold sm:text-lg">{t(heading)}</h2>
+      <p className="mt-1 text-muted-foreground">
+        {outside.up
+          ? t(m.turnUpload, { amount: sentLabel(outside) })
+          : t(m.unconfirmedTurn)}{" "}
+        {updates.up > 0 && t(m.updateUpload, { amount: sentLabel(updates) })}
+      </p>
+    </div>
+  );
+});
+
+const Branch = memo(function Branch({
+  group,
+  paused,
+  raised,
+}: {
+  group: FlowGroup;
+  paused: boolean;
+  raised: boolean;
+}) {
+  const { event: e, usage, active } = group;
+  const crossing = offDevice(e);
+  const proxy = e.boundary === "proxy";
+  const path = raised
+    ? curves.raised
+    : crossing
+      ? curves.crossing
+      : proxy
+        ? curves.hop
+        : curves.local;
+  const directed =
+    (crossing || proxy || e.boundary === "local") && (usage.up || usage.down);
+  return (
+    <svg
+      className="network-branch"
+      data-crossing={crossing}
+      viewBox="0 -80 1000 164"
+      preserveAspectRatio="none"
+      fill="none"
+      stroke="currentColor"
+      aria-hidden="true"
+    >
+      {directed ? (
         (["up", "down"] as const).map((direction) => {
-          const bytes = active[direction];
-          if (!bytes) return null;
-          const size = Math.min(12, 5 + Math.log2(1 + bytes) / 2);
+          if (!usage[direction]) return null;
+          const curve = path[direction];
+          const moving = active[direction] > 0;
           return (
-            <span key={direction} data-direction={direction}>
-              <span
-                className="network-direction"
-                title={t(direction === "up" ? m.activeSend : m.receiving)}
-              >
-                <span className="sr-only">
-                  {t(m.lastSecond)} ·{" "}
-                  {t(direction === "up" ? m.sent : m.received)}
-                </span>
-                <span aria-hidden="true">{direction === "up" ? "→" : "←"}</span>
-              </span>
-              {!paused && (
-                <span
-                  key={event.at}
-                  aria-hidden="true"
-                  className="network-pulse"
-                  style={{ width: size, height: size }}
+            <g key={direction} data-direction={moving ? direction : undefined}>
+              {curve.lines && (
+                <path
+                  d={curve.lines}
+                  className="network-strands"
+                  vectorEffect="non-scaling-stroke"
                 />
               )}
-            </span>
+              <path
+                d={curve.path}
+                className="network-guide"
+                vectorEffect="non-scaling-stroke"
+              />
+              <path
+                d="M-6 -4L0 0L-6 4"
+                transform={curve.arrow}
+                className="network-arrow"
+                data-arrow={direction}
+                vectorEffect="non-scaling-stroke"
+              />
+              <path
+                d={curve.path}
+                className="network-hit"
+                vectorEffect="non-scaling-stroke"
+              />
+              {moving && !paused && (
+                <circle
+                  key={e.at}
+                  className="network-pulse"
+                  r="3.4"
+                  fill="currentColor"
+                  style={{ offsetPath: `path("${curve.path}")` }}
+                />
+              )}
+            </g>
           );
-        })}
-    </span>
+        })
+      ) : (
+        <path
+          className="network-neutral"
+          vectorEffect="non-scaling-stroke"
+          d={crossing ? path.up.path : "M120 0H500"}
+          strokeDasharray={e.boundary === "unknown" ? "3 6" : undefined}
+        />
+      )}
+      {proxy && (
+        <path
+          className="network-tail"
+          d="M535 0H616"
+          strokeDasharray="4 6"
+          vectorEffect="non-scaling-stroke"
+        />
+      )}
+    </svg>
   );
+});
+
+interface Highlight {
+  highlighted?: string;
+  highlight: (key?: string) => void;
+}
+interface FlowProps extends Highlight {
+  groups: FlowGroup[];
+  paused: boolean;
+  selected?: string;
+  select: (key: string) => void;
+  children: ReactNode;
 }
 
 function Lane({
   group,
+  raised,
   paused,
+  highlighted,
+  highlight,
   selected,
   select,
-}: {
+}: Omit<FlowProps, "groups" | "children"> & {
   group: FlowGroup;
-  paused: boolean;
-  selected: boolean;
-  select: () => void;
+  raised: boolean;
 }) {
   const t = useT();
-  const { event: e, usage, count } = group;
+  const { event: e, count, key, current, usage } = group;
+  const localModel = e.boundary === "local" && e.source === "model";
   const proxy = e.boundary === "proxy";
-  const blocked = e.boundary === "blocked";
-  const identity = group.current
-    ? t(m.turn)
-    : e.turn
-      ? t(m.run, { id: e.turn.slice(-8) })
-      : e.room
-        ? t(m.room, { id: e.room.slice(-7) })
-        : e.source === "download" || e.source === "update"
-          ? t(m.background)
-          : t(m.other);
-  const unknown = e.boundary === "unknown";
+  const blocked = stoppedBeforeSend(e);
+  const owner = identity(e, current, t);
+  const source = t(label(e.source));
+  const destination = localModel ? t(m.localModel) : t(label(e.boundary));
+  const countText =
+    count === 1 ? t(m.oneRequest) : t(m.requestCount, { count });
+  const peer =
+    e.target === "…" || proxy || e.boundary === "unknown" ? "" : e.target;
+  const endIcon = localModel
+    ? Layers01Icon
+    : blocked
+      ? UnavailableIcon
+      : e.boundary === "internet"
+        ? Globe02Icon
+        : proxy || e.boundary === "unknown"
+          ? CircleQuestionMarkIcon
+          : ComputerIcon;
   return (
     <button
       type="button"
-      className="network-row focus-visible:ring-2 focus-visible:ring-ring"
+      className="network-row"
       style={{ color: flowColor(e.boundary) }}
-      aria-pressed={selected}
-      onClick={select}
+      aria-pressed={selected === key}
+      aria-controls="network-requests"
+      aria-label={[
+        source,
+        owner,
+        countText,
+        t(label(e.kind)),
+        destination,
+        peer,
+        proxy && t(m.nextHop),
+        blocked
+          ? t(m.noSend)
+          : (usage.estimate ? "≈ " : "") +
+            t(m.pathBytes, {
+              sent: byteLabel(usage.up),
+              received: byteLabel(usage.down),
+            }),
+      ]
+        .filter(Boolean)
+        .join(" · ")}
       data-boundary={e.boundary}
+      data-raised={raised}
+      data-highlighted={highlighted === key}
       data-voice-risk={blocked ? "never" : undefined}
+      onPointerEnter={() => highlight(key)}
+      onPointerLeave={() => highlight()}
+      onFocus={() => highlight(key)}
+      onBlur={() => highlight()}
+      onClick={() => select(key)}
     >
-      <span className="network-source rounded-lg border border-border bg-background px-2.5 py-1.5 text-foreground">
-        <span className="block font-medium">{t(label(e.source))}</span>
-        <span className="block text-muted-foreground">
-          {identity} ·{" "}
-          {count === 1 ? t(m.oneRequest) : t(m.requestCount, { count })}
+      <Branch group={group} paused={paused} raised={raised} />
+      <span
+        className="network-node network-source"
+        title={source + " · " + owner}
+      >
+        <span className="network-core">
+          <Icon
+            icon={
+              current && e.source === "model" ? BubbleChatIcon : sourceIcon(e)
+            }
+            size={20}
+          />
         </span>
-      </span>
-      <Branch group={group} paused={paused} />
-      <span className="network-end">
-        <span className="flex flex-wrap items-center gap-x-1.5 font-medium">
-          {proxy || unknown ? (
-            <span className="network-question">?</span>
-          ) : (
-            <span
-              aria-hidden="true"
-              className={
-                blocked ? "network-halt" : "size-2 rounded-full bg-current"
-              }
-            />
-          )}
-          {t(label(e.boundary))}
-          {e.target !== "…" && !proxy && !unknown && (
-            <span className="text-muted-foreground font-normal break-all">
-              {e.target}
-            </span>
-          )}
+        <span className="network-label">
+          {current && e.source === "model" ? owner : source}
         </span>
-        {proxy && <span className="network-next">{t(m.nextHop)}</span>}
-        {unknown && <span className="block">{t(m.noPeer)}</span>}
-        {offDevice(e) && e.kind === "unknown" && (
-          <span className="block">{t(m.unknownContent)}</span>
-        )}
-        <span className="block text-muted-foreground">
-          {blocked ? (
-            t(m.noSend)
-          ) : usage.up || usage.down ? (
-            <Transfer {...usage} />
-          ) : (
-            t(m.idle)
+        <span className="network-caption">
+          {current && e.source === "model" ? source : owner}
+          {count > 1 && (
+            <>
+              {" "}
+              · <span>{countText}</span>
+            </>
           )}
         </span>
       </span>
+      <span
+        className="network-node network-end"
+        title={proxy ? t(m.proxyHint) : peer || destination}
+      >
+        <span className="network-core">
+          <Icon icon={endIcon} size={20} />
+        </span>
+        <span className="network-label">{destination}</span>
+        <span className="network-caption">
+          {blocked
+            ? t(m.noSend)
+            : proxy
+              ? t(m.nextHop)
+              : e.boundary === "unknown"
+                ? t(m.noPeer)
+                : offDevice(e) && e.kind === "unknown"
+                  ? t(m.unknownContent)
+                  : peer || t(label(e.kind))}
+        </span>
+      </span>
+      {!blocked && (
+        <span className="sr-only">
+          {usage.up || usage.down ? <Transfer {...usage} /> : t(m.idle)}
+        </span>
+      )}
     </button>
   );
 }
 
-export function Flow({
-  groups,
-  paused,
-  select,
-  selected,
-}: {
-  groups: FlowGroup[];
-  paused: boolean;
-  select: (id: string) => void;
-  selected?: string;
-}) {
+const previewLimit = 7;
+const pageSize = 12;
+export function Flow({ groups, children, ...interaction }: FlowProps) {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
-  if (!groups.length)
-    return (
-      <p className="rounded-xl border border-border bg-card p-4 text-muted-foreground">
-        {t(m.empty)}
-      </p>
-    );
-  const shown = groups.filter(
-    (g, i) =>
-      i < 7 ||
-      g.key === selected ||
-      (g.priority < 5 && (g.active.up || g.active.down)),
+  const [page, setPage] = useState(0);
+  const lastPage = Math.max(0, Math.ceil(groups.length / pageSize) - 1);
+  const index = expanded ? Math.min(page, lastPage) : 0;
+  const shown = groups.slice(
+    index * pageSize,
+    index * pageSize + (expanded ? pageSize : previewLimit),
   );
-  const hidden = groups.length - shown.length;
+  const active = groups.find((g) => g.key === interaction.highlighted);
+  // Preview a folded path from its detail row without stealing a slot while paging.
+  if (active && active.key !== interaction.selected && !shown.includes(active))
+    shown[shown.length - 1] = active;
   return (
-    <section
-      aria-label={t(m.flow)}
-      className="rounded-xl border border-border bg-card p-2"
-    >
-      <div className="network-graph">
-        <div className="network-boundary text-muted-foreground">
-          <span className="bg-card px-2">{t(m.boundary)}</span>
-        </div>
-        {(expanded ? groups : shown).map((group) => (
-          <Lane
-            key={group.key}
-            group={group}
-            paused={paused}
-            selected={group.key === selected}
-            select={() => select(group.key)}
-          />
-        ))}
-      </div>
-      {hidden > 0 && (
-        <Button
-          tone="ghost"
-          size="compact"
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
+    <section className="network-graph" aria-label={t(m.flow)}>
+      <div
+        className="network-stage"
+        data-dense={shown.length > 2}
+        data-preview={active && shown.includes(active)}
+      >
+        <svg
+          className="network-boundary"
+          viewBox="0 0 1000 400"
+          preserveAspectRatio="none"
+          aria-hidden="true"
+          stroke="currentColor"
+          fill="none"
         >
-          {expanded ? t(m.less) : t(m.more, { count: hidden })}
-        </Button>
+          <path
+            d={boundaryCurve + " L1000 400V0Z"}
+            stroke="none"
+            fill="currentColor"
+            opacity=".04"
+          />
+          {[4, 9, 16, 26, 40, 60].map((gap, i) => (
+            <path
+              key={gap}
+              d={boundaryCurve}
+              transform={`translate(-${gap})`}
+              vectorEffect="non-scaling-stroke"
+              opacity={0.12 - i * 0.019}
+            />
+          ))}
+          <path
+            d={boundaryCurve}
+            vectorEffect="non-scaling-stroke"
+            opacity=".64"
+          />
+          <path d={ticks} vectorEffect="non-scaling-stroke" opacity=".42" />
+        </svg>
+        {children}
+        <div
+          className="network-zones text-muted-foreground"
+          title={t(m.boundary)}
+        >
+          <span>{t(m.device)}</span>
+          <span>{t(m.outside)}</span>
+        </div>
+        {shown.length ? (
+          shown.map((group, i) => (
+            <Lane
+              key={group.key}
+              group={group}
+              {...interaction}
+              raised={
+                shown.length === 2 &&
+                i === 1 &&
+                !offDevice(shown[0]!.event) &&
+                offDevice(group.event) &&
+                Boolean(group.usage.up || group.usage.down)
+              }
+            />
+          ))
+        ) : (
+          <p className="network-empty text-muted-foreground">{t(m.empty)}</p>
+        )}
+      </div>
+      {groups.length > previewLimit && (
+        <div className="flex flex-wrap items-center justify-center gap-2 py-1">
+          <Button
+            tone="ghost"
+            size="compact"
+            aria-expanded={expanded}
+            onClick={() => {
+              setExpanded(!expanded);
+              setPage(0);
+            }}
+          >
+            {expanded
+              ? t(m.less)
+              : t(m.more, { count: groups.length - previewLimit })}
+          </Button>
+          {expanded && lastPage > 0 && (
+            <>
+              <Button
+                size="compact"
+                disabled={!index}
+                onClick={() => setPage(index - 1)}
+              >
+                {t(m.previous)}
+              </Button>
+              <span>
+                {index + 1} / {lastPage + 1}
+              </span>
+              <Button
+                size="compact"
+                disabled={index === lastPage}
+                onClick={() => setPage(index + 1)}
+              >
+                {t(m.next)}
+              </Button>
+            </>
+          )}
+        </div>
       )}
     </section>
   );
@@ -244,20 +455,20 @@ export function Timeline({
           <span
             key={i}
             aria-hidden="true"
-            className="relative h-full flex-1 border-b border-border"
+            className="network-bin relative h-full flex-1"
           >
             <span
               className="absolute inset-x-0 bottom-1/2 rounded-t-sm"
               style={{
                 height: height(up),
-                background: "var(--telemetry-apps)",
+                background: "var(--network-internet)",
               }}
             />
             <span
               className="absolute inset-x-0 top-1/2 rounded-b-sm"
               style={{
                 height: height(down),
-                background: "var(--telemetry-kv)",
+                background: "var(--network-local)",
               }}
             />
           </span>
@@ -281,8 +492,8 @@ export function Timeline({
       <div className="flex flex-wrap justify-between gap-x-2 text-muted-foreground">
         <span>{t(m.timeline)}</span>
         <span>
-          <span style={{ color: "var(--telemetry-apps)" }}>↑</span> {t(m.sent)}{" "}
-          <span style={{ color: "var(--telemetry-kv)" }}>↓</span>{" "}
+          <span style={{ color: "var(--network-internet)" }}>↑</span>{" "}
+          {t(m.sent)} <span style={{ color: "var(--network-local)" }}>↓</span>{" "}
           {t(m.received)}
         </span>
       </div>

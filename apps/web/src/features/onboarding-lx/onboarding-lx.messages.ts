@@ -88,9 +88,7 @@ export const onboardingLxMessages = defineMessages("onboardingLx", {
   kbdHintCard1: "Press your shortcut to try · Enter to continue · Esc to skip",
   kbdHintCard2: "Press 1, 2, or 3 to start · Esc to close",
 
-  // Emerald local trust pill & install audit popover
-  trustLocalPill: "Local · 0 B outbound",
-  trustLocalShort: "0 B outbound",
+  // Install audit popover
   installAuditTitle: "Install verification",
   installAuditVerified: "Ed25519 & SHA-256 verified",
   installAuditSummary:

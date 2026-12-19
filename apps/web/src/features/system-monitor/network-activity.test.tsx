@@ -382,3 +382,170 @@ it("labels Companion E2EE Relay and Public Garden outbound flows transparently",
   expect(flows.getByRole("button", { name: /E2EE Relay/ })).toBeTruthy();
   expect(flows.getByRole("button", { name: /Public Garden/ })).toBeTruthy();
 });
+
+it("keeps idle arrows for evidenced directions and links a focused path to individual observations", async () => {
+  const at = Date.now() - 7000;
+  const graph = await showPanel([
+    { ...base, at, received: 0 },
+    { ...background, at, sent: 0 },
+  ]);
+  const model = within(graph).getByRole("button", { name: /Model inference/ });
+  const update = within(graph).getByRole("button", {
+    name: /Check for updates/,
+  });
+  expect(graph.querySelector(".network-pulse")).toBeNull();
+  expect(model.querySelector("[data-arrow=up]")).toBeTruthy();
+  expect(model.querySelector("[data-arrow=down]")).toBeNull();
+  expect(update.querySelector("[data-arrow=up]")).toBeNull();
+  expect(update.querySelector("[data-arrow=down]")).toBeTruthy();
+  expect(update.dataset.raised).toBe("true");
+  fireEvent.focus(model);
+  const detail = document.querySelector("details[data-highlighted=true]")!;
+  expect(detail.textContent).toContain("Model inference");
+  fireEvent.blur(model);
+  fireEvent.pointerEnter(detail);
+  expect(model.dataset.highlighted).toBe("true");
+  fireEvent.pointerLeave(detail);
+  expect(model.dataset.highlighted).toBe("false");
+  fireEvent.click(model);
+  const open = document.querySelector("details[open]")!;
+  expect(open.textContent).toContain("Prompt");
+  expect(open.textContent).toContain("Application read or write");
+  expect(open.textContent).toContain("120 B");
+});
+
+it("keeps sent bytes on failure, counts LAN and Internet, and stops a pre-dial refusal on device", async () => {
+  const at = Date.now() - 2000;
+  const lan = {
+    ...base,
+    at,
+    boundary: "lan",
+    target: "192.168.0.2",
+    state: "sent",
+    received: 0,
+  };
+  const graph = await showPanel([
+    lan,
+    { ...lan, at: at + 100, state: "failed", sent: 0 },
+    { ...background, at, sent: 32 },
+    {
+      ...base,
+      id: "refused",
+      source: "search",
+      at,
+      boundary: "internet",
+      sent: 0,
+      received: 0,
+      state: "blocked",
+    },
+  ]);
+  expect(screen.getByText("↑ 152 B")).toBeTruthy();
+  expect(graph.querySelectorAll("[data-crossing=true]")).toHaveLength(2);
+  expect(
+    graph.querySelector("[data-boundary=blocked] [data-arrow]"),
+  ).toBeNull();
+  fireEvent.click(within(graph).getByRole("button", { name: /Local network/ }));
+  const detail = document.querySelector("details[open]")!;
+  expect(detail.textContent).toContain("Failed");
+  expect(detail.textContent).toContain("120 B");
+  expect(detail.textContent).not.toContain("Stopped before");
+});
+
+it("distinguishes an incomplete transfer from partial monitoring coverage", async () => {
+  const graph = await showPanel([
+    { ...background, at: Date.now(), state: "partial" },
+  ]);
+  fireEvent.click(
+    within(graph).getByRole("button", { name: /Check for updates/ }),
+  );
+  const detail = document.querySelector("details[open]")!;
+  expect(detail.textContent).toContain("Transfer incomplete");
+  expect(detail.textContent).toContain("428 B");
+  expect(within(graph).getByText("Partially visible")).toBeTruthy();
+});
+
+it("does not infer zero uploads from an empty window", async () => {
+  const graph = await showPanel([]);
+  expect(
+    within(graph).getByText("No observations in this window"),
+  ).toBeTruthy();
+  expect(screen.getByTestId("network-activity").textContent).not.toContain(
+    "0 B",
+  );
+});
+
+it("keeps a turn's local model and web search distinct from concurrent background updates during review", async () => {
+  const at = Date.now() - 12_000;
+  const graph = await showPanel([
+    { ...base, at },
+    {
+      ...background,
+      at,
+      id: "search",
+      source: "search",
+      kind: "query",
+      room: "room",
+      turn: "turn",
+      sent: 27,
+    },
+    { ...background, at },
+  ]);
+  const flows = within(graph);
+  expect(flows.getByText(/Known uploads this turn totaled 27 B/)).toBeTruthy();
+  expect(flows.getByText(/Background update checks sent 428 B/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "This turn" }));
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: "Off device & unknown" }),
+  );
+  expect(flows.getAllByRole("button")).toHaveLength(1);
+  expect(
+    flows.getByRole("button", { name: /Built-in web search/ }),
+  ).toBeTruthy();
+  expect(screen.getByText("↑ 455 B")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Pause view" }));
+  fireEvent.change(screen.getByRole("slider"), { target: { value: "-30" } });
+  expect(flows.queryByRole("button")).toBeNull();
+  expect(screen.queryByText("↑ 455 B")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Back to live" }));
+  expect(screen.getByText("↑ 455 B")).toBeTruthy();
+  expect(flows.getAllByRole("button")).toHaveLength(1);
+});
+
+it("marks estimated cloud model traffic without turning reception into a send", async () => {
+  const graph = await showPanel([
+    {
+      ...base,
+      at: Date.now(),
+      boundary: "internet",
+      sent: 0,
+      estimated: true,
+      target: "…",
+    },
+  ]);
+  expect(within(graph).getByText(/Off-device model traffic/)).toBeTruthy();
+  expect(graph.querySelector("[data-arrow=up]")).toBeNull();
+  expect(graph.querySelector("[data-arrow=down]")).toBeTruthy();
+  expect(within(graph).getByRole("button", { name: /≈/ })).toBeTruthy();
+});
+
+it("bounds concurrent paths and paginates without losing distinct turns or same-peer requests", async () => {
+  const at = Date.now();
+  const graph = await showPanel(
+    Array.from({ length: 50 }, (_, i) => ({
+      ...base,
+      at,
+      id: String(i),
+      turn: "other-" + i,
+      boundary: "internet",
+    })),
+  );
+  const flows = within(graph);
+  expect(graph.querySelectorAll("[data-boundary]")).toHaveLength(7);
+  fireEvent.click(flows.getByRole("button", { name: /More paths/ }));
+  expect(graph.querySelectorAll("[data-boundary]")).toHaveLength(12);
+  fireEvent.click(flows.getByRole("button", { name: "Next paths" }));
+  expect(flows.getByRole("button", { name: /Turn other-12/ })).toBeTruthy();
+  expect(document.querySelectorAll(".network-detail")).toHaveLength(40);
+  fireEvent.click(screen.getByRole("button", { name: /More requests/ }));
+  expect(document.querySelectorAll(".network-detail")).toHaveLength(50);
+});
