@@ -24,6 +24,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/daemon"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/fileorganizer"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
@@ -95,6 +96,9 @@ func main() {
 			_, _ = fmt.Fprintln(os.Stderr, err)
 		}
 		os.Exit(code)
+	}
+	if len(os.Args) == 2 && os.Args[1] == "file-organizer" {
+		os.Exit(fileorganizer.Run(os.Stdin, os.Stdout))
 	}
 	// Stateless one-shot model-source CLI used by the Desktop shell and installer.
 	if len(os.Args) >= 2 && os.Args[1] == "model-source" {

@@ -43,6 +43,11 @@
     "selectAll": "全选"
   },
   "dialogs": {
+    "organizeFiles": "移动此文件夹中的 {count} 个文件？",
+    "restoreFiles": "将最多 {count} 个文件还原到此文件夹？",
+    "organizeDetail": "{folder}\n\n{changes}\n\n不会覆盖已有文件。",
+    "moveFiles": "移动文件",
+    "undoFiles": "撤销移动",
     "cancel": "取消",
     "choose": "选择",
     "chooseInstallFolder": "选择 LingerX 的安装位置",

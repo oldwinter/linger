@@ -47,6 +47,11 @@
       "linger-production": "./dist/executable-artifact.js",
       "default": "./src/executable-artifact.ts"
     },
+    "./file-organizer": {
+      "types": "./src/file-organizer.ts",
+      "linger-production": "./dist/file-organizer.js",
+      "default": "./src/file-organizer.ts"
+    },
     "./featured-models": {
       "types": "./src/featured-models.ts",
       "linger-production": "./dist/featured-models.js",

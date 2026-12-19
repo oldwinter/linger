@@ -519,6 +519,14 @@ export class EnrollmentModule implements Module {
     return (await this.#identity()) !== undefined;
   }
 
+  async signedInAs(tenantId: string, ownerActorId: string): Promise<boolean> {
+    const identity = await this.#identity();
+    const actor = identity ? humanActor(identity) : undefined;
+    return Boolean(
+      actor && actor.tenantId === tenantId && actor.actorId === ownerActorId,
+    );
+  }
+
   // The signed-in identity (/v0/me) on the configured server, or undefined
   // when signed out or unreachable.
   async #identity(): Promise<unknown> {

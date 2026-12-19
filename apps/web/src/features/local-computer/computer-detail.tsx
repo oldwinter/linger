@@ -3,6 +3,7 @@ import {
   ArrowRight01Icon,
   ComputerTerminal01Icon,
   Delete02Icon,
+  Folder01Icon,
   InformationCircleIcon,
   LaptopIcon,
   Link01Icon,
@@ -34,6 +35,8 @@ import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+import { organizerMessages } from "@/features/file-organizer/file-organizer.messages";
+import type { FileOrganizer } from "@linger/service-kit/file-organizer";
 import { ComputeMeshSection } from "./compute-mesh-section";
 
 import { AppBrandIcon } from "./computer-app-brand-icon";
@@ -57,7 +60,7 @@ import {
   preferredComputerRuntime,
   type ComputerReadiness,
 } from "./computer-readiness";
-import { RowMark, StatusDot } from "./computer-row";
+import { ComputerRow, RowMark, StatusDot } from "./computer-row";
 import { isManagedSetupRuntime } from "./computer-runtime-setup-api";
 import { isUpgradeRecommended } from "./computer-version";
 import { computersMessages } from "./computers.messages";
@@ -70,6 +73,10 @@ interface AppSetup {
   app: TeamHubLocalRuntimeType;
   choosable: boolean;
 }
+
+const OrganizerDialog = lazy(
+  () => import("@/features/file-organizer/organizer-dialog"),
+);
 
 const LazyHerdrCoreComputerDialog = lazy(() =>
   import("@/features/herdr-core/herdr-core-computer-drawer").then((module) => ({
@@ -155,10 +162,15 @@ export function ComputerDetail({
   );
   const [setup, setSetup] = useState<AppSetup | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
+  const [organizerOpen, setOrganizerOpen] = useState(false);
   const [terminalsOpen, setTerminalsOpen] = useState(false);
   const desktopComputer = useDesktopComputer();
   const isThisComputer =
     desktopComputer?.status?.computerId === computer.computer_id;
+  const organizer = isThisComputer
+    ? (window as { lingerDesktop?: { fileOrganizer?: FileOrganizer } })
+        .lingerDesktop?.fileOrganizer
+    : undefined;
   const thisDesktopComputer =
     isThisComputer && desktopComputer ? desktopComputer : undefined;
   const online = displayStatus === "online";
@@ -343,6 +355,18 @@ export function ComputerDetail({
               size={15}
             />
           </button>
+          {organizer ? (
+            <ComputerRow
+              mark={
+                <RowMark>
+                  <Icon icon={Folder01Icon} size={16} />
+                </RowMark>
+              }
+              onClick={() => setOrganizerOpen(true)}
+              title={t(organizerMessages.title)}
+              subtitle={t(organizerMessages.subtitle)}
+            />
+          ) : null}
           {offline ? null : browserConnection}
           {offline ? null : appGrants}
         </SettingsCard>
@@ -380,6 +404,17 @@ export function ComputerDetail({
           onClose={() => setSetup(null)}
           tenantId={tenantId}
         />
+      ) : null}
+      {organizer && organizerOpen ? (
+        <Suspense fallback={null}>
+          <OrganizerDialog
+            key={computer.computer_id}
+            invoke={organizer}
+            tenantId={tenantId}
+            computerId={computer.computer_id}
+            onClose={() => setOrganizerOpen(false)}
+          />
+        </Suspense>
       ) : null}
       {terminalsOpen ? (
         <Suspense fallback={null}>
