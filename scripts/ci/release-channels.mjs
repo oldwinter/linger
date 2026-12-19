@@ -456,6 +456,8 @@ export function verifySignedReleaseManifest(
   return parsed;
 }
 
+const GH_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+
 /**
  * Run `gh` with fixed arguments and return stdout.
  * @param {readonly string[]} args
@@ -464,6 +466,7 @@ export function verifySignedReleaseManifest(
 function runGh(args) {
   return execFileSync("gh", args, {
     encoding: "utf8",
+    maxBuffer: GH_MAX_BUFFER_BYTES,
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
