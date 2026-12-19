@@ -1,7 +1,10 @@
 import { mkdirSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
+import type { Dialog } from "electron";
 
+import { translator } from "../i18n/language.js";
+import type { ConfigStore } from "./config.js";
 import {
   CredentialVaultBridge,
   CredentialVaultKeyring,
@@ -15,6 +18,9 @@ import type { OptionalPackState } from "../shared/optional-packs-api.js";
 import type { DesktopCoreServiceRestartId } from "../shared/resource-manager-api.js";
 import type { DesktopAboutHost } from "./desktop-ipc.js";
 import type { DesktopLocalVaultsIpcHost } from "./desktop-ipc-local-vaults.js";
+import { dialogMessages } from "./dialogs.messages.js";
+import type { EnrollmentModule } from "./enrollment.js";
+import { FileOrganizerBridge } from "./file-organizer.js";
 import {
   executeRestartCoreService,
   type RestartCoreServiceHost,
@@ -50,7 +56,7 @@ export interface DeepLinkAppLike {
   getAppMetrics?(): readonly ElectronProcessMetricLike[];
 }
 
-export interface DialogLike {
+export interface DialogLike extends Pick<Dialog, "showMessageBox"> {
   showOpenDialog(options: {
     properties: Array<"openDirectory">;
   }): Promise<{ canceled: boolean; filePaths: string[] }>;
@@ -153,6 +159,7 @@ export function registerPackagedDeepLinkSchemes(
 }
 
 export interface DesktopLocalVaultsDeps {
+  readonly enrollment: Pick<EnrollmentModule, "signedInAs">;
   readonly daemon?: {
     rotateToExpectedBinaryNow: () => Promise<{
       readonly launchedPid?: number;
@@ -184,17 +191,15 @@ export function createDesktopLocalVaultsHost(options: {
   readonly daemonDirectory: string;
   readonly daemonExecutable: () => string | Promise<string>;
   readonly resolveEnv?: () => NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
-  readonly config: {
-    get: () => { tenantId?: string; ownerActorId?: string };
-  };
+  readonly config: Pick<ConfigStore, "get">;
   readonly userData: string;
   readonly home: string;
   readonly lifecycle: { handleActivate: () => void };
-  readonly deps?: DesktopLocalVaultsDeps;
+  readonly deps: DesktopLocalVaultsDeps;
   readonly log: Logger;
 }): DesktopLocalVaultsIpcHost {
-  const resourceDeps = options.deps;
-  const optionalPacks = resourceDeps?.optionalPacks?.manager;
+  const { config, deps: resourceDeps } = options;
+  const optionalPacks = resourceDeps.optionalPacks?.manager;
   const { app: electronApp, dialog, shell } = options.electron;
   registerPackagedDeepLinkSchemes(electronApp);
   const resolveDaemonStateDir = () =>
@@ -203,14 +208,50 @@ export function createDesktopLocalVaultsHost(options: {
     resolveDaemonStateDir,
     process.platform,
   );
+  const pickDirectory = async () => {
+    const result = await dialog.showOpenDialog({
+      properties: ["openDirectory"],
+    });
+    return result.canceled ? undefined : result.filePaths[0];
+  };
+  const fileOrganizer = new FileOrganizerBridge({
+    config: () => config.get(),
+    signedInAs: (tenantId, actor) =>
+      resourceDeps.enrollment.signedInAs(tenantId, actor),
+    executable: options.daemonExecutable,
+    home: options.home,
+    userData: options.userData,
+    pick: pickDirectory,
+    confirm: async (folder, items, undo) => {
+      const t = translator(config.get().language ?? "en");
+      const m = dialogMessages;
+      const changes = items.slice(0, 5).map(({ source, name, folder }) => {
+        const target = path.join(folder, name);
+        return undo ? `${target} → ${source}` : `${source} → ${target}`;
+      });
+      if (items.length > changes.length)
+        changes.push(
+          t(m.sendConsentMore, { count: items.length - changes.length }),
+        );
+      const answer = await dialog.showMessageBox({
+        type: "question",
+        defaultId: 0,
+        cancelId: 0,
+        message: t(undo ? m.restoreFiles : m.organizeFiles, {
+          count: items.length,
+        }),
+        detail: t(m.organizeDetail, {
+          folder,
+          changes: changes.join("\n"),
+        }),
+        buttons: [t(m.cancel), t(undo ? m.undoFiles : m.moveFiles)],
+      });
+      return answer.response === 1;
+    },
+  });
   const localVaults = new LocalVaultsBridge({
     requestDaemon,
-    pickDirectory: async () => {
-      const result = await dialog.showOpenDialog({
-        properties: ["openDirectory"],
-      });
-      return result.canceled ? undefined : result.filePaths[0];
-    },
+    pickDirectory,
     openObsidianUri: (uri) =>
       process.platform === "linux"
         ? openObsidianUriOnLinux(uri)
@@ -218,8 +259,8 @@ export function createDesktopLocalVaultsHost(options: {
     showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
     resolveDaemonExecutable: options.daemonExecutable,
     ...(options.resolveEnv ? { resolveEnv: options.resolveEnv } : {}),
-    resolveTenantId: () => options.config.get().tenantId,
-    resolveOwnerActorId: () => options.config.get().ownerActorId,
+    resolveTenantId: () => config.get().tenantId,
+    resolveOwnerActorId: () => config.get().ownerActorId,
     homeDir: electronApp.getPath("home"),
     protectedPaths: [options.userData, options.home],
   });
@@ -259,14 +300,14 @@ export function createDesktopLocalVaultsHost(options: {
   const resourceManager = new ResourceManagerBridge({
     requestDaemon,
     getAppMetrics: () => electronApp.getAppMetrics?.() ?? [],
-    resolveLocalServerHome: () => resourceDeps?.localServer?.home,
+    resolveLocalServerHome: () => resourceDeps.localServer?.home,
     resolveDiagnosticHomes: () =>
-      [options.home, resourceDeps?.localServer?.home].filter(
+      [options.home, resourceDeps.localServer?.home].filter(
         (entry): entry is string => Boolean(entry),
       ),
     restartCoreService: async (serviceId: DesktopCoreServiceRestartId) => {
       if (serviceId === "computer-daemon") {
-        const daemon = resourceDeps?.daemon;
+        const daemon = resourceDeps.daemon;
         if (!daemon) {
           throw new Error("Local Computer Daemon controller is unavailable");
         }
@@ -281,12 +322,12 @@ export function createDesktopLocalVaultsHost(options: {
         }
         return undefined;
       }
-      const localServer = resourceDeps?.localServer;
+      const localServer = resourceDeps.localServer;
       if (!localServer) {
         throw new Error("Local server manager is unavailable");
       }
       const activeRelease = (
-        await resourceDeps?.bundleStore?.readCurrent().catch(() => undefined)
+        await resourceDeps.bundleStore?.readCurrent().catch(() => undefined)
       )?.appVersion;
       await executeRestartCoreService(serviceId, localServer, {
         ...(activeRelease ? { targetRelease: activeRelease } : {}),
@@ -325,12 +366,13 @@ export function createDesktopLocalVaultsHost(options: {
     },
     homeDir: electronApp.getPath("home"),
     onHealthUpdated: () => {
-      resourceDeps?.tray?.refreshResourceHealth?.();
+      resourceDeps.tray?.refreshResourceHealth?.();
     },
   });
-  resourceDeps?.tray?.setResourceManager?.(resourceManager);
+  resourceDeps.tray?.setResourceManager?.(resourceManager);
 
   return {
+    fileOrganizer,
     localVaults,
     deepLinkRouter,
     openKitchen,

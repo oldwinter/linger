@@ -10,13 +10,23 @@ import (
 
 const readFlags = os.O_RDONLY
 
-func identity(file *os.File) (string, error) {
+// Apply the same link checks to the preview handle and the handle opened
+// for rename. The directory entry may have changed between these opens.
+func checkedHandleInfo(h windows.Handle) (windows.ByHandleFileInformation, error) {
 	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &info); err != nil {
-		return "", err
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return info, err
 	}
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || (info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 && info.NumberOfLinks != 1) {
-		return "", errInvalid
+		return info, errInvalid
+	}
+	return info, nil
+}
+
+func identity(file *os.File) (string, error) {
+	info, err := checkedHandleInfo(windows.Handle(file.Fd()))
+	if err != nil {
+		return "", err
 	}
 	return fmt.Sprintf("%d:%d:%d", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow), nil
 }
@@ -39,12 +49,10 @@ func rename(from *os.File, source string, to *os.File, target string) error {
 		return err
 	}
 	defer windows.CloseHandle(h)
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return err
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	if _, err := checkedHandleInfo(h); err == errInvalid {
 		return errChanged
+	} else if err != nil {
+		return err
 	}
 	var data struct {
 		ReplaceIfExists uint32

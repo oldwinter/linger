@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
+	statefs "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 type request struct {
@@ -38,7 +38,7 @@ type result struct {
 var batchName = regexp.MustCompile(`^[0-9]{13}-[0-9a-f-]{36}$`)
 
 func load(path string, v any) error {
-	data, err := privatefs.ReadFile(path, 2<<20)
+	data, err := statefs.ReadFile(path, 2<<20)
 	if err != nil {
 		return err
 	}
@@ -49,7 +49,7 @@ func write(path string, v any) error {
 	if err != nil {
 		return err
 	}
-	return privatefs.WriteFile(path, data, false)
+	return statefs.WriteFile(path, data, false)
 }
 
 func (r request) execute(root *os.Root, id, dir string, res *result) error {
@@ -168,18 +168,18 @@ func dispatch(r request) (result, error) {
 	if err != nil || (r.Action != "pick" && r.RootID != id) {
 		return res, errChanged
 	}
-	if err := privatefs.EnsureDir(r.Storage); err != nil {
+	if err := statefs.EnsureDir(r.Storage); err != nil {
 		return res, err
 	}
 	dir := filepath.Join(r.Storage, fmt.Sprintf("%x", sha256.Sum256([]byte(canonical+"\x00"+id))))
-	if err := privatefs.EnsureDir(dir); err != nil {
+	if err := statefs.EnsureDir(dir); err != nil {
 		return res, err
 	}
-	lock, held, err := privatefs.AcquireLock(filepath.Join(dir, "lock"))
+	lock, held, err := statefs.AcquireLock(filepath.Join(dir, "lock"))
 	if err != nil || !held {
 		return res, errors.New("busy")
 	}
-	defer privatefs.ReleaseLock(lock)
+	defer statefs.ReleaseLock(lock)
 	actionErr := r.execute(root, id, dir, &res)
 	entries, err := os.ReadDir(dir)
 	if err != nil {

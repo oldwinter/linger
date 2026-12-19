@@ -7,6 +7,7 @@ import (
 	"time"
 
 	credvault "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/credentialvault"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/fileorganizer"
 	ctrlserver "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control"
 	ltools "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
 	cli "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/lingercli"
@@ -21,6 +22,12 @@ func maybeDispatchLocalCLI() {
 	}
 	if len(os.Args) >= 2 && os.Args[1] == "cli" {
 		os.Exit(cli.RunMain(os.Args[2:]))
+	}
+}
+
+func maybeDispatchFileOrganizer() {
+	if len(os.Args) == 2 && os.Args[1] == "file-organizer" {
+		os.Exit(fileorganizer.Run(os.Stdin, os.Stdout))
 	}
 }
 

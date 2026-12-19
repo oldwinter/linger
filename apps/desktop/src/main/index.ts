@@ -35,7 +35,6 @@ import {
   createDesktopAirgapControllers,
   createWebSessionCookieReader,
 } from "./airgap-bootstrap.js";
-import { FileOrganizerBridge } from "./file-organizer.js";
 import { AppMenuModule } from "./app-menu.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
@@ -1196,7 +1195,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     userData,
     home,
     lifecycle,
-    deps: { daemon, localServer, tray, bundleStore, optionalPacks },
+    deps: { daemon, localServer, tray, bundleStore, optionalPacks, enrollment },
     log,
   });
   const modules: Module[] = [
@@ -1338,51 +1337,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         restartApp: async () =>
           lifecycle.requestRestart({ detachDaemon: false }),
       }),
-      localVaultsHost: {
-        ...localVaultsHost,
-        fileOrganizer: new FileOrganizerBridge({
-          config: () => config.get(),
-          signedInAs: (tenantId, actor) =>
-            enrollment.signedInAs(tenantId, actor),
-          executable: activeDaemonExecutable,
-          home,
-          userData,
-          pick: async () => {
-            const choice = await dialog.showOpenDialog({
-              properties: ["openDirectory"],
-            });
-            return choice.canceled ? undefined : choice.filePaths[0];
-          },
-          confirm: async (folder, items, undo) => {
-            const t = translator(config.get().language ?? "en");
-            const m = dialogMessages;
-            const changes = items
-              .slice(0, 5)
-              .map(({ source, name, folder }) => {
-                const target = path.join(folder, name);
-                return undo ? `${target} → ${source}` : `${source} → ${target}`;
-              });
-            if (items.length > changes.length)
-              changes.push(
-                t(m.sendConsentMore, { count: items.length - changes.length }),
-              );
-            const answer = await dialog.showMessageBox({
-              type: "question",
-              defaultId: 0,
-              cancelId: 0,
-              message: t(undo ? m.restoreFiles : m.organizeFiles, {
-                count: items.length,
-              }),
-              detail: t(m.organizeDetail, {
-                folder,
-                changes: changes.join("\n"),
-              }),
-              buttons: [t(m.cancel), t(undo ? m.undoFiles : m.moveFiles)],
-            });
-            return answer.response === 1;
-          },
-        }),
-      },
+      localVaultsHost,
       imessage: imessage !== undefined,
     }),
   ];
