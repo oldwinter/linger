@@ -11744,6 +11744,75 @@ func (e RoomSnapshotPayloadKind) Valid() bool {
 	}
 }
 
+// Defines values for RoutineBacktestDecisionReason.
+const (
+	BacktestActor       RoutineBacktestDecisionReason = "actor"
+	BacktestConsumed    RoutineBacktestDecisionReason = "consumed"
+	BacktestContains    RoutineBacktestDecisionReason = "contains"
+	BacktestDeadline    RoutineBacktestDecisionReason = "deadline"
+	BacktestDue         RoutineBacktestDecisionReason = "due"
+	BacktestEndpoint    RoutineBacktestDecisionReason = "endpoint"
+	BacktestExcluded    RoutineBacktestDecisionReason = "excluded"
+	BacktestIncomplete  RoutineBacktestDecisionReason = "incomplete"
+	BacktestKind        RoutineBacktestDecisionReason = "kind"
+	BacktestLabel       RoutineBacktestDecisionReason = "label"
+	BacktestMatch       RoutineBacktestDecisionReason = "match"
+	BacktestMine        RoutineBacktestDecisionReason = "mine"
+	BacktestOffSchedule RoutineBacktestDecisionReason = "off_schedule"
+	BacktestProject     RoutineBacktestDecisionReason = "project"
+	BacktestScope       RoutineBacktestDecisionReason = "scope"
+	BacktestSelf        RoutineBacktestDecisionReason = "self"
+	BacktestSender      RoutineBacktestDecisionReason = "sender"
+	BacktestSource      RoutineBacktestDecisionReason = "source"
+	BacktestSubject     RoutineBacktestDecisionReason = "subject"
+)
+
+// Valid indicates whether the value is a known member of the RoutineBacktestDecisionReason enum.
+func (e RoutineBacktestDecisionReason) Valid() bool {
+	switch e {
+	case BacktestActor:
+		return true
+	case BacktestConsumed:
+		return true
+	case BacktestContains:
+		return true
+	case BacktestDeadline:
+		return true
+	case BacktestDue:
+		return true
+	case BacktestEndpoint:
+		return true
+	case BacktestExcluded:
+		return true
+	case BacktestIncomplete:
+		return true
+	case BacktestKind:
+		return true
+	case BacktestLabel:
+		return true
+	case BacktestMatch:
+		return true
+	case BacktestMine:
+		return true
+	case BacktestOffSchedule:
+		return true
+	case BacktestProject:
+		return true
+	case BacktestScope:
+		return true
+	case BacktestSelf:
+		return true
+	case BacktestSender:
+		return true
+	case BacktestSource:
+		return true
+	case BacktestSubject:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineCadenceKind.
 const (
 	RoutineCadenceKindCron          RoutineCadenceKind = "cron"
@@ -30345,6 +30414,52 @@ type Routine struct {
 	WorkItemId *Id `json:"work_item_id,omitempty"`
 }
 
+// RoutineBacktest defines model for RoutineBacktest.
+type RoutineBacktest struct {
+	Items          []RoutineBacktestItem `json:"items"`
+	MissingSources []string              `json:"missing_sources"`
+
+	// ScheduledRuns Retained scheduled run records in the window, separate from projected slots.
+	ScheduledRuns int  `json:"scheduled_runs"`
+	Truncated     bool `json:"truncated"`
+}
+
+// RoutineBacktestDecision defines model for RoutineBacktestDecision.
+type RoutineBacktestDecision struct {
+	Reason RoutineBacktestDecisionReason `json:"reason"`
+
+	// Rule One-based index of the matching or closest rule, zero for a schedule or single event wait.
+	Rule int `json:"rule"`
+}
+
+// RoutineBacktestDecisionReason defines model for RoutineBacktestDecision.Reason.
+type RoutineBacktestDecisionReason string
+
+// RoutineBacktestItem defines model for RoutineBacktestItem.
+type RoutineBacktestItem struct {
+	At    time.Time               `json:"at"`
+	Draft RoutineBacktestDecision `json:"draft"`
+
+	// DuplicateOf One-based index of the original sample, zero for a unique sample.
+	DuplicateOf int `json:"duplicate_of"`
+
+	// Event Allowlisted event kind when available.
+	Event  string                  `json:"event"`
+	Saved  RoutineBacktestDecision `json:"saved"`
+	Source string                  `json:"source"`
+}
+
+// RoutineBacktestRequest defines model for RoutineBacktestRequest.
+type RoutineBacktestRequest struct {
+	Draft            RoutineCadence `json:"draft"`
+	End              time.Time      `json:"end"`
+	ExpectedRevision int64          `json:"expected_revision"`
+	Start            time.Time      `json:"start"`
+
+	// WaitInstruction Used only for the structured conclusion filter of single event waits.
+	WaitInstruction *string `json:"wait_instruction,omitempty"`
+}
+
 // RoutineCadence defines model for RoutineCadence.
 type RoutineCadence struct {
 	// CronExpression Standard 5-field cron expression ("minute hour dom month dow") evaluated in timezone.
@@ -36816,6 +36931,9 @@ type CreateVoiceSessionJSONRequestBody = VoiceSessionCreateRequest
 
 // UpdateRoutineJSONRequestBody defines body for UpdateRoutine for application/json ContentType.
 type UpdateRoutineJSONRequestBody = RoutineUpdateRequest
+
+// BacktestRoutineJSONRequestBody defines body for BacktestRoutine for application/json ContentType.
+type BacktestRoutineJSONRequestBody = RoutineBacktestRequest
 
 // ApplyRoutineEventUpgradeJSONRequestBody defines body for ApplyRoutineEventUpgrade for application/json ContentType.
 type ApplyRoutineEventUpgradeJSONRequestBody = RoutineEventUpgradeActionRequest

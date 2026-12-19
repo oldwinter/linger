@@ -925,3 +925,114 @@ components:
           $ref: "./common.yaml#/components/schemas/Id"
         routine:
           $ref: "#/components/schemas/Routine"
+
+    RoutineBacktestRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, start, end, draft]
+      properties:
+        expected_revision:
+          type: integer
+          format: int64
+          minimum: 1
+        start:
+          type: string
+          format: date-time
+        end:
+          type: string
+          format: date-time
+        draft:
+          $ref: "#/components/schemas/RoutineCadence"
+        wait_instruction:
+          type: string
+          description: Used only for the structured conclusion filter of single event waits.
+    RoutineBacktestDecision:
+      type: object
+      additionalProperties: false
+      required: [reason, rule]
+      properties:
+        reason:
+          type: string
+          enum:
+            [
+              match,
+              source,
+              kind,
+              actor,
+              self,
+              endpoint,
+              scope,
+              subject,
+              contains,
+              mine,
+              sender,
+              excluded,
+              label,
+              project,
+              incomplete,
+              deadline,
+              consumed,
+              due,
+              off_schedule,
+            ]
+          x-enum-varnames:
+            - BacktestMatch
+            - BacktestSource
+            - BacktestKind
+            - BacktestActor
+            - BacktestSelf
+            - BacktestEndpoint
+            - BacktestScope
+            - BacktestSubject
+            - BacktestContains
+            - BacktestMine
+            - BacktestSender
+            - BacktestExcluded
+            - BacktestLabel
+            - BacktestProject
+            - BacktestIncomplete
+            - BacktestDeadline
+            - BacktestConsumed
+            - BacktestDue
+            - BacktestOffSchedule
+        rule:
+          type: integer
+          description: One-based index of the matching or closest rule, zero for a schedule or single event wait.
+    RoutineBacktestItem:
+      type: object
+      additionalProperties: false
+      required: [at, source, event, saved, draft, duplicate_of]
+      properties:
+        at:
+          type: string
+          format: date-time
+        source:
+          type: string
+        event:
+          type: string
+          description: Allowlisted event kind when available.
+        saved:
+          $ref: "#/components/schemas/RoutineBacktestDecision"
+        draft:
+          $ref: "#/components/schemas/RoutineBacktestDecision"
+        duplicate_of:
+          type: integer
+          description: One-based index of the original sample, zero for a unique sample.
+    RoutineBacktest:
+      type: object
+      additionalProperties: false
+      required: [items, truncated, missing_sources, scheduled_runs]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/RoutineBacktestItem"
+        truncated:
+          type: boolean
+        missing_sources:
+          type: array
+          items:
+            type: string
+        scheduled_runs:
+          type: integer
+          description: Retained scheduled run records in the window, separate from projected slots.

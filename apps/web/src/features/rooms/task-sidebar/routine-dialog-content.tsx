@@ -29,6 +29,7 @@ import { translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
+import { RoutineBacktest } from "./routine-backtest";
 import { RoutinePrecheckField, validRoutinePrecheck } from "./routine-precheck";
 import { precheckMessages } from "./routine-precheck.messages";
 import { modeMessages } from "../interface-mode/mode.messages";
@@ -1151,6 +1152,26 @@ function RoutineDialogForm({
                 : schedule}
             </p>
           </div>
+
+          {baselineRoutine &&
+          !isEditingWatchPr &&
+          !initialEventRulesRedacted &&
+          (baselineRoutine.cadence.kind === "once_wait") ===
+            (draft.mode === "once_wait") ? (
+            <RoutineBacktest
+              key={JSON.stringify([
+                accountId,
+                tenantId,
+                baselineRoutine.id,
+                baselineRoutine.revision,
+              ])}
+              client={client}
+              routine={baselineRoutine}
+              draft={rruleDraftError ? null : cadence}
+              instruction={draft.instruction}
+              disabled={busy}
+            />
+          ) : null}
 
           {/* Instruction */}
           <label className="block text-xs font-medium text-foreground">
