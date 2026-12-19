@@ -1,6 +1,8 @@
 import type {
   EvolutionEpochDefinition,
+  EvolutionEpochId,
   EvolutionLineageDefinition,
+  EvolutionLineageId,
   EvolutionNodeDefinition,
   FormalSpineRelease,
   GenesisTelemetry,
