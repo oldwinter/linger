@@ -117,7 +117,8 @@ func (q *Queries) AdvanceTaskExecutionStatus(ctx context.Context, arg AdvanceTas
 const advanceTaskForHumanMessageInput = `-- name: AdvanceTaskForHumanMessageInput :execrows
 UPDATE work_items
 SET task_execution_revision=task_execution_revision+1,
-    task_execution_reason_code=NULL,
+    task_execution_reason_code=CASE WHEN task_execution_reason_code='budget_exhausted'
+                                    THEN task_execution_reason_code END,
     task_execution_updated_at=clock_timestamp(),
     task_next_reconcile_at=clock_timestamp(),
     task_worker_id=NULL,

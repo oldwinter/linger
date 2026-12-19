@@ -3,6 +3,7 @@ package typedcard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -83,6 +84,15 @@ func CreateDelegatedTaskInTx(
 	if input.Hidden {
 		originRoomID = ""
 	}
+	parentID, err := queries.TaskBudgetParentRoom(ctx, store.TaskBudgetParentRoomParams{TenantID: input.TenantID, RoomID: input.OriginRoomID})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return DelegatedTaskResult{}, err
+	}
+	if parentID != "" {
+		if err := queries.LockWorkItemHierarchy(ctx, input.TenantID); err != nil {
+			return DelegatedTaskResult{}, err
+		}
+	}
 	item, err := workitem.CreateTaskForApprovedCreation(ctx, tx, queries, coordinator, workitem.CreateInput{
 		Kind: "task", Title: input.Name, Description: input.Requirement, Priority: "medium",
 		AssigneeActorIDs: []string{input.Agent.ID}, OriginRoomID: originRoomID,
@@ -147,6 +157,11 @@ func CreateDelegatedTaskInTx(
 		CoordinatorActorID: coordinator.ID, CoordinatorContextKey: coordinatorContextKey,
 	}); err != nil {
 		return DelegatedTaskResult{}, mapCreationDecisionError(err)
+	}
+	if parentID != "" {
+		if err := taskexecution.InheritTaskBudget(ctx, queries, parentID, item.ID); err != nil {
+			return DelegatedTaskResult{}, mapCreationDecisionError(err)
+		}
 	}
 	if err := workitem.InitializeTaskWorkRoomInboxCursors(ctx, tx, input.TenantID, item.ID); err != nil {
 		return DelegatedTaskResult{}, mapCreationDecisionError(err)

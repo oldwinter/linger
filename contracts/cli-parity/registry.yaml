@@ -1666,6 +1666,20 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Unauthenticated visitor read-only Public Garden snapshot consumption endpoint.
   - method: GET
+    path: /v0/tasks/{taskId}/budget
+    operation_id: getTaskBudget
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Sponsor-only budget editor in the managed Task detail view.
+  - method: PUT
+    path: /v0/tasks/{taskId}/budget
+    operation_id: setTaskBudget
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Sponsor-only budget editor in the managed Task detail view.
+  - method: GET
     path: /v0/tasks/{taskId}/conversation
     operation_id: getTaskConversation
     domain: work-items

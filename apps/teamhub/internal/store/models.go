@@ -3136,6 +3136,24 @@ type TaskAttempt struct {
 	FinishedAt           pgtype.Timestamptz `json:"finished_at"`
 }
 
+type TaskBudget struct {
+	RootTaskID   string `json:"root_task_id"`
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	Unit         string `json:"unit"`
+	Ceiling      int64  `json:"ceiling"`
+	Revision     int64  `json:"revision"`
+	Ended        bool   `json:"ended"`
+}
+
+type TaskBudgetMember struct {
+	TaskID          string             `json:"task_id"`
+	TenantID        string             `json:"tenant_id"`
+	RootTaskID      string             `json:"root_task_id"`
+	PausedAt        pgtype.Timestamptz `json:"paused_at"`
+	PausedAttemptID pgtype.Text        `json:"paused_attempt_id"`
+}
+
 type TaskEffect struct {
 	ID                string             `json:"id"`
 	TaskID            string             `json:"task_id"`

@@ -6225,6 +6225,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tasks/{taskId}/budget": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        taskId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Inspect the signed-in Sponsor's shared Task usage and dispatch limit. */
+    get: operations["getTaskBudget"];
+    /** Set or raise a shared Task limit or stop its pending work. */
+    put: operations["setTaskBudget"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tasks/{taskId}/conversation": {
     parameters: {
       query?: never;
@@ -21734,6 +21754,64 @@ export interface components {
       run_spec: components["schemas"]["TaskRunSpecV1"];
       current_attempt?: components["schemas"]["TaskAttemptSummary"];
       execution_updated_at: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    TaskBudgetUnit: "tokens" | "seconds";
+    TaskBudgetCandidate: {
+      task_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      title: string;
+    };
+    TaskBudgetSource: {
+      task_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      /** Format: int64 */
+      tokens: number;
+      /** Format: int64 */
+      elapsed_ms: number;
+      /**
+       * Format: int64
+       * @description In-flight context estimate, excluded from measured usage.
+       */
+      estimated_tokens: number;
+      in_flight: number;
+      /** @description Finished runs without a token report. */
+      unmetered: number;
+      paused: boolean;
+    };
+    TaskBudget: {
+      root_task_id: components["schemas"]["Id"];
+      /**
+       * Format: int64
+       * @description Zero for an unbudgeted Task.
+       */
+      revision: number;
+      unit: components["schemas"]["TaskBudgetUnit"];
+      /** Format: int64 */
+      limit: number;
+      /** Format: int64 */
+      used: number;
+      /** Format: int64 */
+      remaining: number;
+      /** @enum {string} */
+      state: "unlimited" | "active" | "near_limit" | "exhausted" | "ended";
+      candidates?: components["schemas"]["TaskBudgetCandidate"][];
+      sources: components["schemas"]["TaskBudgetSource"][];
+    };
+    TaskBudgetChange: {
+      /** @description Additional active delegations from the same Room to share the initial budget. */
+      include_task_ids?: components["schemas"]["Id"][];
+      /** Format: int64 */
+      expected_revision: number;
+      unit: components["schemas"]["TaskBudgetUnit"];
+      /**
+       * Format: int64
+       * @description Absolute total, including past usage. Only increases are accepted after creation.
+       */
+      limit: number;
+      ended: boolean;
     };
     TaskConversationInput: {
       id: components["schemas"]["Id"];
@@ -38539,6 +38617,61 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getTaskBudget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        taskId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current budget or usage before a limit is set. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TaskBudget"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  setTaskBudget: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        taskId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TaskBudgetChange"];
+      };
+    };
+    responses: {
+      /** @description Updated budget and usage. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TaskBudget"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   getTaskConversation: {
