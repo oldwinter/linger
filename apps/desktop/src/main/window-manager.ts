@@ -148,9 +148,9 @@ const COMMANDS = new Set<ShellCommand>([
 ]);
 
 const titleBarOverlayOptions = (colors: ShellColors) => ({
-  color: colors.canvas,
+  color: "#00000000",
   symbolColor: colors.titleBarSymbol,
-  height: TITLEBAR_HEIGHT - 1,
+  height: 44, // Match the desktop toolbar in CSS pixels at default zoom.
 });
 
 function toInt(value: number): number {
@@ -295,11 +295,9 @@ const html = (body: string): Response =>
     headers: { "content-type": "text/html; charset=utf-8" },
   });
 
-// macOS keeps the native traffic lights over a full-height SPA, which leaves
-// room for them (see the preload); elsewhere a desktop-owned title bar sits on
-// top of the SPA.
+// Windows and macOS overlay native controls on the full-height content view.
 const drawsTitlebar = (platform: NodeJS.Platform): boolean =>
-  platform !== "darwin";
+  platform !== "darwin" && platform !== "win32";
 
 interface FrameLike {
   readonly url?: string;

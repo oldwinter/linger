@@ -63,9 +63,6 @@
       body.blurred .dim-when-blurred {
         opacity: 0.55;
       }
-      body[data-platform="win32"] {
-        padding-right: 146px;
-      }
       button {
         -webkit-app-region: no-drag;
         display: inline-grid;
@@ -100,8 +97,7 @@
         stroke-linecap: round;
         stroke-linejoin: round;
       }
-      /* Only the app name, centred on the whole window whatever sits at
-         the right edge (the Windows caption buttons or the Linux controls). */
+      /* Centre the name independently of controls at either edge. */
       .title {
         position: absolute;
         inset: 0;

@@ -1238,26 +1238,32 @@ describe("WindowManagerModule", () => {
       await host.start();
 
       const win = state.windows[0]!;
-      const titlebar = titlebarView()!;
       const content = contentView();
 
+      expect(titlebarView()).toBeUndefined();
+      expect(content.setBounds).toHaveBeenLastCalledWith({
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 820,
+      });
+      expect(win.options.titleBarStyle).toBe("hidden");
       expect(win.options.backgroundColor).toBe("#07080a");
       expect(win.options.titleBarOverlay).toMatchObject({
-        color: "#07080a",
+        color: "#00000000",
+        height: 44,
         symbolColor: "#f5f5f7",
       });
-      expect(titlebar.setBackgroundColor).toHaveBeenCalledWith("#07080a");
       expect(content.setBackgroundColor).toHaveBeenCalledWith("#07080a");
 
       state.theme.shouldUseDarkColors = false;
       state.theme.emit("updated");
 
       expect(win.setBackgroundColor).toHaveBeenLastCalledWith("#f6f6f6");
-      expect(titlebar.setBackgroundColor).toHaveBeenLastCalledWith("#f6f6f6");
       expect(content.setBackgroundColor).toHaveBeenLastCalledWith("#ffffff");
       expect(win.setTitleBarOverlay).toHaveBeenLastCalledWith(
         expect.objectContaining({
-          color: "#f6f6f6",
+          color: "#00000000",
           symbolColor: "#404040",
         }),
       );
@@ -1657,11 +1663,9 @@ describe("WindowManagerModule", () => {
         state.views.length = 0;
         const { host } = setup({ serverUrl: "http://localhost:3000" });
         await host.start();
-        const titlebar = titlebarView()!.webContents;
         const content = contentView().webContents;
         const preview = new state.MockWebContentsView();
         preview.webContents.focused = true;
-        titlebar.focused = false;
         content.focused = false;
 
         const before = vi.mocked(content.focus).mock.calls.length;
@@ -3313,8 +3317,8 @@ describe("WindowManagerModule macOS microphone permissions", () => {
 
   it("allows fullscreen permission for the trusted server origin and hides titlebar/traffic lights during HTML fullscreen", async () => {
     const platformDesc = Object.getOwnPropertyDescriptor(process, "platform")!;
-    // 1. Linux/Windows: custom titlebar collapses on enter-html-full-screen and restores on leave.
-    Object.defineProperty(process, "platform", { value: "win32" });
+    // 1. Linux: custom titlebar collapses on enter-html-full-screen and restores on leave.
+    Object.defineProperty(process, "platform", { value: "linux" });
     try {
       const { host } = setup({ serverUrl: "http://127.0.0.1:3000" });
       await host.start();

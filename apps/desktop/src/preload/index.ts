@@ -610,12 +610,12 @@ const api: LingerDesktopApi = {
 
 contextBridge.exposeInMainWorld("lingerDesktop", api);
 
-// On macOS the page runs under the traffic lights with no title bar; pages
-// style html[data-desktop-chrome="inset"] to leave room and a drag region.
-if (process.platform === "darwin") {
+// Only full-height desktop views need to clear native window controls.
+if (process.platform === "darwin" || process.platform === "win32") {
+  const chrome = process.platform === "darwin" ? "inset" : "overlay";
   // The root element may not exist yet when the preload runs.
   const mark = (): void =>
-    document.documentElement?.setAttribute("data-desktop-chrome", "inset");
+    document.documentElement?.setAttribute("data-desktop-chrome", chrome);
   mark();
   document.addEventListener("DOMContentLoaded", mark, { once: true });
 }

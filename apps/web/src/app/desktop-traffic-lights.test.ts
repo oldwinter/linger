@@ -18,6 +18,7 @@ beforeEach(() => {
 });
 
 const insetShell = ':root[data-desktop-shell][data-desktop-chrome="inset"]';
+const overlay = ':root[data-desktop-chrome="overlay"]';
 const collapsedShell = ".app-shell:not(:has(.app-secondary-navigation))";
 const desktopMedia = "(min-width: 48rem)";
 const mediumDesktopMedia = "(min-width: 48rem) and (max-width: 63.999rem)";
@@ -67,7 +68,7 @@ describe("desktop macOS traffic-light clearance", () => {
     ).toBe(true);
   });
 
-  it("leaves non-inset desktop and normal three-column panel toolbars untouched", () => {
+  it("only offsets panel toolbars for native controls or narrow history controls", () => {
     const toolbarPaddingSelectors = collectRules(stylesheet.sheet!.cssRules)
       .filter(
         ({ rule }) =>
@@ -86,6 +87,10 @@ describe("desktop macOS traffic-light clearance", () => {
 
     expect(toolbarPaddingSelectors.length).toBeGreaterThan(0);
     for (const { media, selector } of toolbarPaddingSelectors) {
+      if (selector.startsWith(overlay)) {
+        expect(media).toContain(mediumDesktopMedia);
+        continue;
+      }
       expect(selector).toContain(insetShell);
       const isMaximized =
         selector.includes('.panel-sidebar[data-maximized="true"]') &&
@@ -139,11 +144,57 @@ describe("desktop macOS traffic-light clearance", () => {
     // jsdom's CSSOM drops non-standard -webkit-app-region declarations, so
     // guard those directly from the parsed stylesheet source.
     expect(appStyles).toMatch(
-      /:root\[data-desktop-chrome="inset"\]\s+:is\([^{]*\.app-primary-navigation-drag-cap[^{]*\.panel-sidebar-body > :first-child[^{]*\)\s*\{[^}]*-webkit-app-region:\s*drag;/s,
+      /:root\[data-desktop-chrome\]\s+:is\([^{]*\.app-primary-navigation-drag-cap[^{]*\.panel-sidebar-body > :first-child[^{]*\)\s*\{[^}]*-webkit-app-region:\s*drag;/s,
     );
     expect(appStyles).toMatch(
-      /:root\[data-desktop-chrome="inset"\]\s+:is\([^{]*button[^{]*\[role="tab"\][^{]*\)\s*\{[^}]*-webkit-app-region:\s*no-drag;/s,
+      /:root\[data-desktop-chrome\]\s+:is\([^{]*button[^{]*\[role="tab"\][^{]*\)\s*\{[^}]*-webkit-app-region:\s*no-drag;/s,
     );
+  });
+});
+
+describe("Windows caption overlay", () => {
+  it("moves the caption clearance from chat to the open panel or leading banner", () => {
+    const root = document.documentElement;
+    const card = document.createElement("div");
+    card.className = "app-page-card";
+    card.innerHTML = `
+      <div class="app-room-layout" data-detail-open="false">
+        <div class="app-room-surface"><header class="room-header"></header></div>
+        <div class="panel-sidebar-body"><div></div></div>
+      </div>`;
+    document.body.append(card);
+    const layout = card.querySelector<HTMLElement>(".app-room-layout")!;
+    const chat = card.querySelector("header")!;
+    const panel = card.querySelector(".panel-sidebar-body > div")!;
+    const clearance = () =>
+      getComputedStyle(layout).getPropertyValue("--caption-space");
+    try {
+      expect(getComputedStyle(chat).marginRight).not.toBe(
+        "var(--caption-space)",
+      );
+      root.dataset.desktopChrome = "overlay";
+      expect(
+        getComputedStyle(root).getPropertyValue("--caption-space"),
+      ).toContain("titlebar-area-width");
+      expect(getComputedStyle(chat).marginRight).toBe("var(--caption-space)");
+      layout.dataset.detailOpen = "true";
+      expect(getComputedStyle(chat).marginRight).not.toBe(
+        "var(--caption-space)",
+      );
+      expect(getComputedStyle(panel).paddingRight).toBe("var(--caption-space)");
+      const banner = document.createElement("div");
+      banner.setAttribute("role", "status");
+      card.prepend(banner);
+      expect(getComputedStyle(banner).paddingRight).toBe(
+        "var(--caption-space)",
+      );
+      expect(clearance()).toBe("0px");
+      banner.remove();
+      expect(clearance()).not.toBe("0px");
+    } finally {
+      delete root.dataset.desktopChrome;
+      card.remove();
+    }
   });
 });
 
