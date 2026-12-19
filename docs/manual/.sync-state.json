@@ -2,8 +2,8 @@
   "schema_version": 1,
   "repo": "oldwinter/linger",
   "base_branch": "main",
-  "last_synced_commit": "b97d1b176aa74f50ca9de6410219fc3e3fd41e20",
-  "last_synced_at": "2026-12-14T02:26:37+08:00",
+  "last_synced_commit": "687193da86c918c08b4af7f100b50eb60de4d105",
+  "last_synced_at": "2026-12-20T06:05:41+08:00",
   "chapters": [
     {
       "file": "docs/manual/README.md",
@@ -82,7 +82,8 @@
         "apps/desktop/src/shared/api.ts",
         "apps/desktop/src/main/app-menu.ts",
         "apps/desktop/src/main/app-menu.messages.ts",
-        "apps/web/src/features/search/use-global-search-actions.ts"
+        "apps/web/src/features/search/use-global-search-actions.ts",
+        "apps/desktop/src/main/window-manager.ts"
       ]
     },
     {
@@ -95,7 +96,12 @@
         "my-helpers-cross-platform",
         "local-knowledge-vaults-and-obsidian-mount",
         "routines-and-pr-watch",
-        "group-rooms-team-md-delegation-wiki-and-memory"
+        "group-rooms-team-md-delegation-wiki-and-memory",
+        "automation-backtesting-and-event-sources",
+        "teach-a-task-and-skill-rehearsal",
+        "vault-source-tracking-and-offline-sharing",
+        "library-table-extraction",
+        "work-item-planning-budgets-and-acceptance"
       ],
       "watch_paths": [
         "apps/web/src/features/settings/my-rules.messages.ts",
@@ -111,7 +117,12 @@
         "apps/web/src/features/memory/",
         "apps/web/src/features/work-items/",
         "apps/teamhub/internal/agentregistry/",
-        "mobile/android/app/src/main/res/values-zh-rCN/strings_helpers.xml"
+        "mobile/android/app/src/main/res/values-zh-rCN/strings_helpers.xml",
+        "apps/web/src/features/teach-task/",
+        "apps/web/src/features/skills/rehearsal/",
+        "apps/web/src/features/rooms/sharing/",
+        "apps/web/src/features/library/document-table/",
+        "apps/web/src/features/work-items/day-planner/"
       ]
     },
     {
@@ -125,7 +136,8 @@
         "privacy-airlock-and-session-shield",
         "air-gapped-mode",
         "network-activity-transparency-and-approvals",
-        "local-storage-and-privacy-boundaries"
+        "local-storage-and-privacy-boundaries",
+        "model-queue-concurrency"
       ],
       "watch_paths": [
         "apps/web/src/features/local-models/",
@@ -143,7 +155,9 @@
         "apps/computer/local-daemon/internal/privacy/",
         "apps/computer/local-daemon/internal/telemetry/",
         "apps/teamhub/internal/localhealth/",
-        "packages/secguard-go/airgap/"
+        "packages/secguard-go/airgap/",
+        "apps/node-services/src/agent/config.ts",
+        "apps/node-services/src/agent/runner-gateway/"
       ]
     },
     {
@@ -162,7 +176,11 @@
         "core-modules-lifecycle-switches",
         "labs-experimental-features",
         "soundscape-and-world-radio",
-        "enterprise-onprem-overview"
+        "enterprise-onprem-overview",
+        "terminal-live-status-and-following",
+        "open-kitchen-browser-takeover",
+        "android-graphite-workspace",
+        "local-file-organization-review"
       ],
       "watch_paths": [
         "apps/web/src/features/herdr-core/",
@@ -196,7 +214,14 @@
         "services/companion-cloud/",
         "apps/chrome-extension/",
         "mobile/corebridge/",
-        "mobile/android/"
+        "mobile/android/",
+        "apps/web/src/features/open-kitchen/",
+        "apps/desktop/src/main/open-kitchen.ts",
+        "apps/desktop/src/main/desktop-ipc-open-kitchen.ts",
+        "apps/desktop/src/main/teach-task/",
+        "apps/computer/local-daemon/internal/linger/localtools/open_kitchen.go",
+        "apps/desktop/src/main/file-organizer.ts",
+        "apps/computer/local-daemon/internal/fileorganizer/"
       ]
     },
     {

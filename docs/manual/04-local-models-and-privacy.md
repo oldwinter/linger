@@ -50,6 +50,16 @@ LingerX 支持在同一台电脑上同时使用多种模型来源，并可按每
 - **离线故障保护（Offline policy）**：当 Magpie 不可达时默认立即暂停请求（`Pause requests immediately`），绝不静默降级到未走代理的云端直连；也可显式选择允许回退到本地 oMLX 或直连。
 - **按助手归因（Agent attribution IDs）**：仅传递脱敏后的调用者标识供 Magpie 分账统计，不暴露真实端口或密钥。
 
+### Bot 模型并发与队列
+
+每个 Bot 的模型队列默认允许 **3 个期望并发工作者**。在自托管或高级部署中，可通过环境变量设置正整数目标值：
+
+```bash
+LINGER_AGENT_MODEL_QUEUE_CONCURRENCY=4
+```
+
+健康状态会展示期望并发、活跃租约、等待项、阻塞原因和恢复条件。主机内存压力仍由 Resource Manager 的显式安全闸门决定，压力升高时可能暂缓更多工作。已登录的订阅运行时和已测得的本地模型会继续使用各自协商出的并发上限。
+
 ## 后台任务模型路由与省流预设
 
 前往 **Settings › Background models**（`/t/:tenantId/settings/system-models`），可以单独控制 **10 类内置后台系统任务** 使用哪台电脑、哪个运行时和哪个模型，避免后台任务挤占主对话配额或队列：

@@ -1,6 +1,6 @@
 # 03 · AnotherMe、多助手管理与日常协作
 
-LingerX 以你的个人总协调者 **Another Me** 为核心，配合可按场景定制的专职助手（General Agents）、全局自动化例程（Routines）、多智能体群聊以及共享的个人 Wiki 与记忆体系，帮助你把零散沟通转化为持续推进的工作流。
+LingerX 以你的个人总协调者 **Another Me** 为核心，配合可按场景定制的专职助手（General Agents）、全局自动化（Automations，旧称 Routines）、多智能体群聊以及共享的个人 Wiki 与记忆体系，帮助你把零散沟通转化为持续推进的工作流。
 
 ## AnotherMe的定位与核心能力
 
@@ -52,7 +52,7 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 
 内置模板默认遵守两项安全护栏：
 
-- **预设例程默认关闭**：模板附带的定时巡检（如工作日早报、每周依赖审计等）导入后全部处于 **Disabled** 状态，需由你检查并手动启用。
+- **预设自动化默认关闭**：模板附带的定时巡检（如工作日早报、每周依赖审计等）导入后全部处于 **Disabled** 状态，需由你检查并手动启用。
 - **先汇报、再外发（Report-first guardrails）**：所有涉及对外发邮件、发 Slack/飞书消息、提交 GitHub Review、合并 PR 或关闭 Issue 的模板，都内置了“先在房间内起草并等待确认”的约束规则。
 
 创建向导中可为每个助手指定：所属的 **Local Computer**、**Runtime（如 Pi / Codex / Claude Code 等）**、具体 **Model** 以及 **Thinking effort（思考深度）**，也可在创建后随时从右侧栏 **Agent Info** 调整或更换头像（支持 24 款内置吉祥物形象与自定义图片上传）。
@@ -61,7 +61,7 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 
 - **按电脑分组与宿主机标签**：当工作区连接了多台电脑时，助手列表会显示宿主机标识（本机 / 远程 / 队友设备、在线/离线状态及当前运行时），方便确认每个助手将在哪台设备上读取文件与消耗算力。
 - **自定义分区与置顶**：可将高频使用的助手置顶，或拖拽归入自定义项目分区，在消息列表顶部通过 `Running` 筛选快速定位正在干活的助手。
-- **房间归档与只读回看**：阶段性项目完成后可将对应房间归档，移出日常活跃列表；归档后的历史消息与文件依然保留且可搜索，关联的例程会自动进入只读停用状态，随时可一键恢复房间继续对话。
+- **房间归档与只读回看**：阶段性项目完成后可将对应房间归档，移出日常活跃列表；归档后的历史消息与文件依然保留且可搜索，关联的自动化会自动进入只读停用状态，随时可一键恢复房间继续对话。
 
 ### My Helpers（「我的助手」按用途整理，全端支持）
 
@@ -94,22 +94,37 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
   - 在助手详情页点击 **Attach to Helper** 即可为指定助手绑定已挂载的 Vault；对话中命中的本地笔记会以 **Cited from Local Vault** 卡片展示出处，支持一键 **Open in Obsidian**、**Reveal in Finder / Folder** 或复制路径。
   - 设置页下方同时提供一键 **Install `linger` CLI to PATH**（在终端离线检索 Vault 或向助手提问，命令参考见 [06 · 个人日常工作流CLI：linger](./06-cli-and-troubleshooting.md#6-个人日常工作流clilinger)）以及复制 `linger://` 深度链接（协议与安全边界见 [05 · linger深度链接协议](./05-terminal-and-power-features.md#linger深度链接协议)）。
 
-## 例程Routines与自动化
+## 自动化Automations（旧称Routines）
 
-点击左侧主导航 **Routines**（`/t/:tenantId/routines`），可以在一个全局管理中心统一查看并操控跨所有助手和房间的自动化任务（也可在任意房间的右侧栏 **Routines** 标签页中就地管理）：
+点击左侧主导航 **Automations**（`/t/:tenantId/automations`），可以在一个全局管理中心统一查看并操控跨所有助手和房间的自动化任务（旧 `/t/:tenantId/routines` 链接会自动跳转，也可在任意房间的右侧栏 **Automations** 标签页中就地管理）。
 
-### 支持的例程类型
+### 支持的自动化类型
 
-- **定时例程（Recurring / Cron）**：按固定周期运行（如工作日 09:00 汇总未读邮件、每周五生成周报）。
+- **定时自动化（Recurring / Cron）**：按固定周期运行（如工作日 09:00 汇总未读邮件、每周五生成周报）。
 - **一次性提醒（Once）**：在指定时间执行一次后自动标记为 `Done`。
 - **PR 监控（PR watch）**：持续追踪 Pull Request 状态（显示尝试次数、等待推送、已合并、已关闭、可合并或需要负责人介入等状态）。
-- **应用事件监听器（Listeners）**：依托已连接的外部应用（如邮件、代码仓库、日程、Webhooks）持续监听事件并按规则触发，支持可选的前置检查（`Precheck`）以减少无效唤醒。
+- **应用事件监听器（Listeners）**：依托已连接的外部应用持续监听事件并按规则触发。可用来源包括 GitHub、Linear、Slack、Webhook、Gmail、Outlook、飞书邮件和日历，事件规则最多添加 8 条并按“任一规则命中”触发。支持可选的前置检查（`Precheck`）以减少无效唤醒。
+- **等待事件（Once wait）**：等待一次 GitHub、Linear、Webhook 或频道事件，可指定事件键、运行结论或等待时限。
 
 ### 管理操作
 
 - 支持按状态筛选（`All` / `Active` / `Paused` / `Event wait` / `Listeners` / `Done`）、按助手/房间筛选以及关键词搜索。
 - 支持 **By Agent / Room（按归属分组）** 与 **Next run（按最近触发时间排序）** 两种视图。
-- 对任意激活中的例程可一键 **Run now（立即执行一次）**、暂停/恢复、编辑指令或删除；处于归档房间中的例程会标注 `Archived · Read-only`，需先恢复房间再编辑或运行。
+- 对任意激活中的自动化可一键 **Run now（立即执行一次）**、暂停/恢复、编辑指令或删除；处于归档房间中的自动化会标注 `Archived · Read-only`，需先恢复房间再编辑或运行。
+
+### 保存前回放触发器变化
+
+编辑自动化时展开 **Backtest changes**，选择最近 31 天内的时间范围并点击 **Compare triggers**，可在保存前比较已保存版本与当前草稿会新增、漏掉、重复或无法判定的事件。结果使用当前账号可见的已保留历史，显示时间、来源、事件类型与判断，不会运行助手、发起联网请求、创建消息或投递结果。修改触发器或时间范围会清空旧结果，点击 **Back to draft** 可回到编辑器。
+
+### 运行记录、安静策略与结果投递
+
+自动化的 **Run history** 会区分 `succeeded`、`failed`、`canceled`、`skipped precheck`、`skipped overlap`、`skipped missed grace`、`skipped closed` 和 `quiet no change` 等结果，并显示折叠的后续事件数。默认采用安静更新策略，只有状态有变化时才发布；需要每次更新时可关闭 `Quiet`。结果可以回到原房间、线程，或通过受支持的外部目标（例如 `channel:<id>`、`linear:<issue>`）投递，Air-Gapped 或未授权的目标会明确标为阻断。
+
+### 从示范到 Skill 与自动化
+
+在聊天输入框的加号菜单、自动化页面或隔离浏览器预览中选择 **Show Assistant How**，可录制一次操作并生成可编辑的 Skill 卡片。录制最长 10 分钟，麦克风默认关闭，密码、验证码、令牌和凭证会替换为占位符。确认步骤、成功标准、失败回退和必须人工审批的动作后，可先用无副作用的样例试跑，再跳转到 Automations 编辑器。录制不会自动提交表单、付款或发送外部消息。
+
+对于已有 Skill，前往 **Settings › Skills** 选择 **Test upgrade**，可用历史输入或样例建立最多 10 条本地回归用例，比较旧版与候选版的回复、建议动作和失败原因。试跑不能调用工具，只有全部用例通过且结果完整时才可采用候选版本。
 
 > [!TIP]
 > 此外，每个助手在右侧栏 **Agent Info › Look Around** 中还可独立配置 **Look Around** 只读巡检（周期性扫描工作区或频道并提出可执行建议，不会直接做破坏性写入）。
@@ -134,3 +149,19 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 - **Living Wiki（`/t/:tenantId/library/wiki`）**：夜间自动将绑定的文档、对话与会议编译为实体化知识图谱，并支持 **Wiki nightly lint** 矛盾检测、**Evolution timeline** 版本差异对比（Inline / Side by side），以及在任意 Wiki 页面上直接点击 **Ask about this page**（向 Another Me 追问）或 **Dispatch to Agent**（附带页面上下文直接派发给专职助手）；在 **Public Garden** 导出弹窗中，除免费导出本地离线静态包或共享链接（`/s/garden/:token`）外，还可在通过本地密钥扫描后一键发布至 **LingerX Companion Hosted Public Garden**（详见 [05 · LingerXCompanion零知识同步与远程接入](./05-terminal-and-power-features.md#lingerxcompanion零知识同步与远程接入)）。
 - **语音会议与 Pocket Note**：支持实时录制会议并生成转录与摘要，可针对会议内容提问并转成后续待办；零散想法可随时记入当日 **Pocket Note**，再一键发给 Another Me 整理。
 - **记忆可控（Memory）**：你可以在 **Library** 查看每日/每周记忆总结，并通过工作区管理或 CLI（`teamhub memory forget`）移除不再希望保留的记忆条目。
+
+### 知识来源、冲突记忆与离线分享
+
+- 在挂载的只读 Vault 中，Wiki 页面或周期报告可通过 **Track sources** 绑定到具体段落。笔记在外部编辑后选择 **Check source updates**，可以查看行号、版本摘要、段落差异并逐条保存、延后、撤销或锁定建议。位置变化不明确时需要人工确认，原始文件与已发布内容不会被自动改写。
+- 在 Agent 的 **Memory › Check conflicting memories** 中，可比较同一字段的冲突事实，并选择保留一个、按 Room 使用不同值、输入替代值或延后。决定会记录在 Agent 文档和审计历史中，显式忘记操作优先级更高。
+- 在加入的群组 Room 中打开 **Room settings › Share › Redact & share offline**，选择要分享的消息后先检查姓名、联系方式、路径、链接和疑似凭证，统一脱敏或别名处理，再下载 `conversation.txt`。文件只包含确认后的预览文本，不包含未选消息、消息 ID、附件、HTML 或原始别名表。
+
+### Library 的表格抽取
+
+在 **Library › New › Extract a table from files** 中可一次选择最多 24 个 TXT、Markdown、DOCX 或文本 PDF 文件，设置最多 12 组文字、数字或日期标签，逐项查看原文行或 PDF 页码并修正冲突。结果可导出为 UTF-8 CSV，未解决的值保持为空，表格公式前缀会被转义。文件只在对话框打开期间读取，不会调用模型或导入 Library。
+
+### Work Items 的规划、预算与交付验收
+
+- 在 **Tasks › List / Board › Plan my day** 中为任务填写估时和可选截止时间，选择工作时段、午休以及本地 ICS 或已连接的 Google Calendar。规划在本机生成，确认后只保存当前计划，可拖动时间块、锁定固定工作并重新规划，也可 **Export ICS**。原任务和日历不会被修改。
+- 在 Task 侧栏或 Work Items 详情中打开 **Usage budget**，可按 Token 或执行秒数设置总预算。系统在达到 80% 时提醒，耗尽后暂停待执行工作并保留输入，使用 **Add and resume** 增加预算后继续。已开始的单轮调用可能超过上限，单轮内部工具不会被中途打断。
+- 对需要人工验收的工作项，展开 **Acceptance checklist**，把文档、评论、结构化交付物或检查报告关联到每条标准。确认缺口后使用 **Request rework** 将缺口发回原助手，所有证据通过后再点 **Accept delivery**。
