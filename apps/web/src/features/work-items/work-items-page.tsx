@@ -13,11 +13,14 @@ import {
   SidebarLeftIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
+import { commitmentMessages } from "@/features/commitments/commitments.messages";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -151,6 +154,10 @@ import { useWorkItemSelection } from "./use-work-item-selection";
 import { WorkItemsSidebar } from "./work-items-sidebar";
 import { workItemsMessages as m } from "./work-items.messages";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
+
+const CommitmentDialog = lazy(
+  () => import("@/features/commitments/commitment-dialog"),
+);
 
 interface DashboardColumn {
   id: DashboardColumnId;
@@ -466,6 +473,7 @@ export function WorkItemsPage() {
 
   return (
     <WorkItemsLoadedView
+      accountId={identityQuery.data?.account.id}
       currentActorId={currentActorId}
       dashboardSearch={dashboardSearch}
       day={day}
@@ -496,6 +504,7 @@ export function WorkItemsPage() {
 }
 
 function WorkItemsLoadedView({
+  accountId,
   currentActorId,
   dashboardSearch,
   day,
@@ -522,6 +531,7 @@ function WorkItemsLoadedView({
   tenantId,
   viewMode,
 }: {
+  accountId?: string;
   currentActorId?: string;
   dashboardSearch: string;
   day: Date;
@@ -559,6 +569,7 @@ function WorkItemsLoadedView({
     useState(wantsCreateFromQuery);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [commitmentsOpen, setCommitmentsOpen] = useState(false);
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const boardDrag = useWorkItemBoardDragState({ t, tenantId });
@@ -718,6 +729,19 @@ function WorkItemsLoadedView({
       : [];
   const hasActiveFilters = hasWorkItemDashboardFilters(filters);
   const showFilterBar = items.length > 0 || hasActiveFilters;
+  const commitmentsTrigger = accountId && currentActorId && (
+    <Button
+      className={showFilterBar ? "w-full" : undefined}
+      size={showFilterBar ? "compact" : "default"}
+      aria-haspopup="dialog"
+      onClick={() => {
+        setMoreFiltersOpen(false);
+        setCommitmentsOpen(true);
+      }}
+    >
+      {t(commitmentMessages.title)}
+    </Button>
+  );
   const showClearFilters = hasWorkItemDashboardNarrowingFilters(filters);
   // Empty columns would look like missing data, so any active filter that
   // hides every card says why and offers one way back.
@@ -1340,6 +1364,7 @@ function WorkItemsLoadedView({
                       className="app-popover-card absolute left-0 top-full z-40 mt-1.5 w-60 space-y-3 p-3 sm:left-auto sm:right-0"
                       role="dialog"
                     >
+                      {commitmentsTrigger}
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-app-muted">
                           {t(m.archived)}
@@ -1659,7 +1684,8 @@ function WorkItemsLoadedView({
                   <p className="mx-auto mt-1.5 max-w-xs text-xs leading-relaxed text-muted-foreground">
                     {t(m.emptyBoardHint)}
                   </p>
-                  <div className="mt-5 flex justify-center">
+                  <div className="mt-5 flex flex-wrap justify-center gap-2">
+                    {commitmentsTrigger}
                     <Button
                       className="rounded-lg"
                       onClick={() => setCreateDialogOpen(true)}
@@ -1704,6 +1730,20 @@ function WorkItemsLoadedView({
             workItem={peekWorkItem}
           />
         ) : null}
+        {commitmentsOpen && accountId && currentActorId && (
+          <Suspense
+            fallback={<span role="status">{t(commonMessages.loading)}</span>}
+          >
+            <CommitmentDialog
+              key={JSON.stringify([accountId, tenantId, currentActorId])}
+              accountId={accountId}
+              actorId={currentActorId}
+              rooms={rooms}
+              tenantId={tenantId}
+              onClose={() => setCommitmentsOpen(false)}
+            />
+          </Suspense>
+        )}
         {createDialogOpen ? (
           <WorkItemCreateDialog
             onClose={() => setCreateDialogOpen(false)}
