@@ -60,6 +60,8 @@ func (a *App) registerAgentPackages() {
 		return
 	}
 	a.agentPackagePreview = agentpackage.NewPreviewChatRunner(completer, agentpackage.DefaultMaxConcurrentPreviews)
+	a.batchModel = completer
+	a.batchSlot = make(chan struct{}, 1)
 }
 
 func (a *App) exportTenantAgentPackage(c *gin.Context) {

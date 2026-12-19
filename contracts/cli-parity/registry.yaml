@@ -4561,6 +4561,20 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Structured post-task outcome reporting from the human UI for before/after revision review.
   - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/batch-rows
+    operation_id: listBatchRowModels
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Explicit model picker for the Sponsor's local table preview.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/batch-rows
+    operation_id: runBatchRow
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Single row dispatched from a reviewed browser-local table.
+  - method: GET
     path: /v0/tenants/{tenantId}/agents/{agentId}/helper-overview
     operation_id: getHelperOverview
     domain: agent

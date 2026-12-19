@@ -912,6 +912,11 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
     $ref: '../paths/teamhub-public-helpers.yaml#/helperFromConversation'
+  /v0/tenants/{tenantId}/agents/{agentId}/batch-rows:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+    $ref: '../paths/teamhub-public-batch-rows.yaml#/batchRows'
   /v0/tenants/{tenantId}/agents/{agentId}/helper-overview:
     parameters:
       - $ref: '#/components/parameters/TenantId'
