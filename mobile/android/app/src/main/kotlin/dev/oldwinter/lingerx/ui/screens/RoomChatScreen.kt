@@ -1900,6 +1900,7 @@ fun InlineApprovalMessageRow(
             }
 
             DecisionCardView(
+                roomId = message.roomId,
                 card = card,
                 currentActorId = currentActorId,
                 onSubmit = onSubmitDecision,

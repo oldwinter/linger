@@ -1,5 +1,7 @@
 package dev.oldwinter.lingerx.ui.components
 
+import androidx.compose.runtime.staticCompositionLocalOf
+import dev.oldwinter.lingerx.core.ReviewEdits
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -34,9 +36,12 @@ import dev.oldwinter.lingerx.core.hasRecipient
 import dev.oldwinter.lingerx.core.validDigest
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
+internal val LocalReviewEdits = staticCompositionLocalOf<ReviewEdits.Session?> { null }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ConnectorWriteBody(
+    roomId: String,
     actorId: String,
     card: DecisionCardDto,
     payload: DecisionCardPayload.ConnectorWrite,
@@ -52,8 +57,12 @@ internal fun ConnectorWriteBody(
     val editable = outbound && pending && payload.editableBody && card.validDigest() &&
         actorId.isNotBlank() && actorId == card.decisionOwner.id && payload.hasRecipient()
     var expanded by remember(card) { mutableStateOf(defaultExpanded || outbound) }
-    var editing by remember(card, actorId, editable) { mutableStateOf(false) }
-    var revised by remember(card, actorId, editable) { mutableStateOf<String?>(null) }
+    val session = LocalReviewEdits.current
+    val editor = remember(session, roomId, card, actorId, editable) {
+        session?.editor(roomId, card, editable) ?: ReviewEdits.Editor(card.version, card.payloadDigest)
+    }
+    var editing by editor.editing
+    var revised by editor.revised
     val msg = original?.copy(body = revised ?: original.body)
     if (outbound && !card.isPending) {
         Text(stringResource(deliveryLabel(card.status)), color = colors.ink, style = TownTheme.typography.rowTitle)

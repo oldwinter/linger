@@ -1262,4 +1262,7 @@ private val payloadDigestFormat = Regex("sha256:[0-9a-f]{64}")
 internal fun DecisionCardDto.validDigest() = payloadDigest?.matches(payloadDigestFormat) == true
 
 internal fun DecisionCardPayload.ConnectorWrite.hasRecipient(): Boolean =
-    message?.let { !it.destination.isNullOrBlank() || it.to.any(String::isNotBlank) } == true
+    message?.let {
+        !it.destination.isNullOrBlank() || it.to.any(String::isNotBlank) ||
+            it.cc.any(String::isNotBlank) || it.bcc.any(String::isNotBlank)
+    } == true

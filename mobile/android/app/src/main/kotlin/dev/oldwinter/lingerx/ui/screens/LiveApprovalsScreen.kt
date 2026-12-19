@@ -553,6 +553,7 @@ fun LiveApprovalsScreen(
                             }
 
                             DecisionCardView(
+                                roomId = item.roomId,
                                 card = item.card,
                                 currentActorId = currentActorId,
                                 defaultExpanded = false,

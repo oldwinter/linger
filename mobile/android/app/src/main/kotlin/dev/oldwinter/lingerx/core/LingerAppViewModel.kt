@@ -1455,6 +1455,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     // An interrupted request may have reached the connector. Never retry the same approval
     // automatically, including when another copy of the card is visible in Live.
+    internal val reviewEdits = ReviewEdits()
     private val outboundAttempts = mutableSetOf<OutboundAttempt>()
 
     fun submitDecision(

@@ -128,6 +128,7 @@ internal class ResumeRefreshTracker(initiallyResumed: Boolean) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DecisionCardView(
+    roomId: String,
     card: DecisionCardDto,
     onSubmit: (submission: DecisionSubmission, onDone: (ok: Boolean, error: String?) -> Unit) -> Unit,
     modifier: Modifier = Modifier,
@@ -300,6 +301,7 @@ fun DecisionCardView(
 
             is DecisionCardPayload.ConnectorWrite -> {
                 ConnectorWriteBody(
+                    roomId = roomId,
                     actorId = currentActorId,
                     card = card,
                     payload = payload,

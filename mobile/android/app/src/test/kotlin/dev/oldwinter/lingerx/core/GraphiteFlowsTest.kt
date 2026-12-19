@@ -98,6 +98,21 @@ class GraphiteFlowsTest {
     }
 
     @Test
+    fun messageRequiresAtLeastOneNonBlankDestinationAcrossAllRecipientFields() {
+        fun decoded(key: String, value: String) = card.copy(
+            connectorWrite = CoreBridgeJson.parseToJsonElement(
+                """{"kind":"message","editable_body":true,"message":{"$key":["$value"],"body":"old"}}""",
+            ),
+        ).decodeTyped()
+        for (field in listOf("to", "cc", "bcc")) {
+            val draft = decoded(field, "test@example.invalid")
+            assertTrue(field, edited.sanitizedFor(draft, "me")?.outbound == true)
+            assertNull(edited.sanitizedFor(draft, "other"))
+            assertNull(edited.sanitizedFor(decoded(field, "  "), "me"))
+        }
+    }
+
+    @Test
     fun neverEditMissingExpiredChangedOrUnownedDrafts() {
         for (invalid in listOf(
             card.copy(payloadDigest = null), card.copy(payloadDigest = "invalid"), card.copy(version = 3),

@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx
 
+import dev.oldwinter.lingerx.ui.components.LocalReviewEdits
 import androidx.compose.runtime.key
 import dev.oldwinter.lingerx.ui.screens.ChatRoutineEditor
 import dev.oldwinter.lingerx.core.identityKey
@@ -640,7 +641,10 @@ private fun LingerRootRouter(
     onRequestCameraPermission: () -> Unit,
 ) {
     val holder = rememberSaveableStateHolder()
-    androidx.compose.runtime.CompositionLocalProvider(LocalTabStates provides holder) {
+    CompositionLocalProvider(
+        LocalTabStates provides holder,
+        LocalReviewEdits provides viewModel.reviewEdits.session(state),
+    ) {
         WorkspaceRouter(state, viewModel, isDark, cameraGranted, biometricAvailable, onRequestCameraPermission)
     }
 }
