@@ -12,6 +12,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/vaultmirror"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func (a *App) uploadAgentSkillPackage(c *gin.Context) {
@@ -23,13 +24,23 @@ func (a *App) uploadAgentSkillPackage(c *gin.Context) {
 	if !ok {
 		return
 	}
+	params := contractParams[httpapi.UploadAgentSkillPackageParams](c)
+	var opts agentregistry.SkillPackageUploadOptions
+	if params.ExpectedSkillId != nil || params.ExpectedBindingVersion != nil {
+		if params.ExpectedSkillId == nil || *params.ExpectedSkillId == "" || params.ExpectedBindingVersion == nil || *params.ExpectedBindingVersion < 1 {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Both the bound Skill and revision are required")
+			return
+		}
+		opts.ExpectedSkillID = *params.ExpectedSkillId
+		opts.ExpectedBindingVersion = *params.ExpectedBindingVersion
+	}
 	pkg, err := a.parseAgentSkillPackageUpload(c)
 	if err != nil {
 		a.writeSkillPackageUploadError(c, err)
 		return
 	}
 	a.captureVaultPreMutation(c, vaultmirror.TriggerPreSkillChange, agentID, "Before uploading Skill package")
-	result, err := a.agents.UploadSkillPackage(c.Request.Context(), agentregistry.SponsorSkillUploadCaller(accountID), tenantID, agentID, key, pkg)
+	result, err := a.agents.UploadSkillPackageWithOptions(c.Request.Context(), agentregistry.SponsorSkillUploadCaller(accountID), tenantID, agentID, key, pkg, opts)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "Agent or editable bound Skill was not found")

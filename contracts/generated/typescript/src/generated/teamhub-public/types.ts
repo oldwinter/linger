@@ -2168,6 +2168,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}/rehearsals": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+      };
+      cookie?: never;
+    };
+    /** List recent completed Run inputs authored by the Sponsor on this computer. */
+    get: operations["listSkillRehearsalSources"];
+    put?: never;
+    /** Compare a private bound SKILL.md and a draft on one redacted input with a local tool-free model. */
+    post: operations["rehearseAgentSkill"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/skill-packages": {
     parameters: {
       query?: never;
@@ -16552,6 +16574,35 @@ export interface components {
       config: {
         [key: string]: unknown;
       };
+    };
+    SkillRehearsalSource: {
+      run_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      room_name: string;
+      message_id: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      /** @enum {string} */
+      status: "succeeded" | "failed" | "canceled";
+    };
+    SkillRehearsalSources: {
+      items: components["schemas"]["SkillRehearsalSource"][];
+    };
+    SkillRehearsalRequest: {
+      manifest_version: components["schemas"]["ManifestVersion"];
+      candidate: string;
+      input: string;
+    };
+    SkillRehearsalTrial: {
+      output: string;
+      actions: ("send" | "write" | "pay" | "delete" | "other")[];
+      /** Format: int64 */
+      elapsed_ms: number;
+      /** @enum {string} */
+      status: "ok" | "invalid_output" | "tool_blocked" | "unavailable";
+    };
+    SkillRehearsalResult: {
+      baseline: components["schemas"]["SkillRehearsalTrial"];
+      candidate: components["schemas"]["SkillRehearsalTrial"];
     };
     AgentSkillPackageUploadRequest: {
       /**
@@ -31511,9 +31562,76 @@ export interface operations {
       409: components["responses"]["Conflict"];
     };
   };
-  uploadAgentSkillPackage: {
+  listSkillRehearsalSources: {
     parameters: {
       query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Accessible Message references only, without conversation content. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillRehearsalSources"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  rehearseAgentSkill: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        agentId: components["parameters"]["AgentId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SkillRehearsalRequest"];
+      };
+    };
+    responses: {
+      /** @description Stateless trials. Proposed actions are never dispatched. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillRehearsalResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      429: components["responses"]["TooManyRequests"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  uploadAgentSkillPackage: {
+    parameters: {
+      query?: {
+        /** @description When supplied, only update an existing binding at this Agent revision. */
+        expected_binding_version?: number;
+        /** @description Require this bound identity together with expected_binding_version. */
+        expected_skill_id?: components["schemas"]["SkillIdentifier"];
+      };
       header: {
         /** @description Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED. */
         "Idempotency-Key": components["parameters"]["IdempotencyKey"];

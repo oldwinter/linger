@@ -673,6 +673,27 @@ export function AgentSkillsManager({
                   {isInspecting ? (
                     <div className="border-t border-border/60 pt-3">
                       <SkillContentViewer
+                        rehearsal={
+                          currentActorId &&
+                          agent &&
+                          canEdit &&
+                          bindingsQuery.data
+                            ? {
+                                actorId: currentActorId,
+                                agentName: agent.actor.display_name,
+                                binding,
+                                revision: bindingsQuery.data.binding_version,
+                                versions: manifests
+                                  .filter(
+                                    (v) =>
+                                      v.skill_id === skillId &&
+                                      v.file_count === 1 &&
+                                      v.availability === "active",
+                                  )
+                                  .map((v) => v.manifest_version),
+                              }
+                            : undefined
+                        }
                         editableAgentId={canEdit ? agentId : undefined}
                         manifestVersion={version}
                         onPublished={(nextBinding) => {

@@ -307,3 +307,91 @@ components:
       description: >-
         Initial enabled Agent binding to one existing sealed Skill Manifest version. Configuration
         defaults to an empty object. Agent registration does not upload or create a Skill Package.
+    SkillRehearsalSource:
+      type: object
+      additionalProperties: false
+      required: [run_id, room_id, room_name, message_id, created_at, status]
+      properties:
+        run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        status:
+          type: string
+          enum: [succeeded, failed, canceled]
+          x-enum-varnames:
+            [SkillSourceSucceeded, SkillSourceFailed, SkillSourceCanceled]
+    SkillRehearsalSources:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/SkillRehearsalSource"
+    SkillRehearsalRequest:
+      type: object
+      additionalProperties: false
+      required: [manifest_version, candidate, input]
+      properties:
+        manifest_version:
+          $ref: "./common.yaml#/components/schemas/ManifestVersion"
+        candidate:
+          type: string
+          minLength: 1
+          maxLength: 8000
+        input:
+          type: string
+          minLength: 1
+          maxLength: 2000
+    SkillRehearsalTrial:
+      type: object
+      additionalProperties: false
+      required: [output, actions, elapsed_ms, status]
+      properties:
+        output:
+          type: string
+        actions:
+          type: array
+          items:
+            type: string
+            enum: [send, write, pay, delete, other]
+            x-enum-varnames:
+              [
+                SkillActionSend,
+                SkillActionWrite,
+                SkillActionPay,
+                SkillActionDelete,
+                SkillActionOther,
+              ]
+        elapsed_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        status:
+          type: string
+          enum: [ok, invalid_output, tool_blocked, unavailable]
+          x-enum-varnames:
+            [
+              SkillTrialOK,
+              SkillTrialInvalid,
+              SkillTrialBlocked,
+              SkillTrialUnavailable,
+            ]
+    SkillRehearsalResult:
+      type: object
+      additionalProperties: false
+      required: [baseline, candidate]
+      properties:
+        baseline:
+          $ref: "#/components/schemas/SkillRehearsalTrial"
+        candidate:
+          $ref: "#/components/schemas/SkillRehearsalTrial"

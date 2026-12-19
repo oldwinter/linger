@@ -12695,6 +12695,78 @@ func (e SkillManifestContentAccessScope) Valid() bool {
 	}
 }
 
+// Defines values for SkillRehearsalSourceStatus.
+const (
+	SkillSourceCanceled  SkillRehearsalSourceStatus = "canceled"
+	SkillSourceFailed    SkillRehearsalSourceStatus = "failed"
+	SkillSourceSucceeded SkillRehearsalSourceStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the SkillRehearsalSourceStatus enum.
+func (e SkillRehearsalSourceStatus) Valid() bool {
+	switch e {
+	case SkillSourceCanceled:
+		return true
+	case SkillSourceFailed:
+		return true
+	case SkillSourceSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SkillRehearsalTrialActions.
+const (
+	SkillActionDelete SkillRehearsalTrialActions = "delete"
+	SkillActionOther  SkillRehearsalTrialActions = "other"
+	SkillActionPay    SkillRehearsalTrialActions = "pay"
+	SkillActionSend   SkillRehearsalTrialActions = "send"
+	SkillActionWrite  SkillRehearsalTrialActions = "write"
+)
+
+// Valid indicates whether the value is a known member of the SkillRehearsalTrialActions enum.
+func (e SkillRehearsalTrialActions) Valid() bool {
+	switch e {
+	case SkillActionDelete:
+		return true
+	case SkillActionOther:
+		return true
+	case SkillActionPay:
+		return true
+	case SkillActionSend:
+		return true
+	case SkillActionWrite:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SkillRehearsalTrialStatus.
+const (
+	SkillTrialBlocked     SkillRehearsalTrialStatus = "tool_blocked"
+	SkillTrialInvalid     SkillRehearsalTrialStatus = "invalid_output"
+	SkillTrialOK          SkillRehearsalTrialStatus = "ok"
+	SkillTrialUnavailable SkillRehearsalTrialStatus = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the SkillRehearsalTrialStatus enum.
+func (e SkillRehearsalTrialStatus) Valid() bool {
+	switch e {
+	case SkillTrialBlocked:
+		return true
+	case SkillTrialInvalid:
+		return true
+	case SkillTrialOK:
+		return true
+	case SkillTrialUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SlackConversationKind.
 const (
 	PrivateChannel SlackConversationKind = "private_channel"
@@ -31391,6 +31463,60 @@ type SkillRef struct {
 	SkillId SkillIdentifier `json:"skill_id"`
 }
 
+// SkillRehearsalRequest defines model for SkillRehearsalRequest.
+type SkillRehearsalRequest struct {
+	Candidate string `json:"candidate"`
+	Input     string `json:"input"`
+
+	// ManifestVersion Immutable strict Semantic Version for a Skill Manifest.
+	ManifestVersion ManifestVersion `json:"manifest_version"`
+}
+
+// SkillRehearsalResult defines model for SkillRehearsalResult.
+type SkillRehearsalResult struct {
+	Baseline  SkillRehearsalTrial `json:"baseline"`
+	Candidate SkillRehearsalTrial `json:"candidate"`
+}
+
+// SkillRehearsalSource defines model for SkillRehearsalSource.
+type SkillRehearsalSource struct {
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId   Id     `json:"room_id"`
+	RoomName string `json:"room_name"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId  Id                         `json:"run_id"`
+	Status SkillRehearsalSourceStatus `json:"status"`
+}
+
+// SkillRehearsalSourceStatus defines model for SkillRehearsalSource.Status.
+type SkillRehearsalSourceStatus string
+
+// SkillRehearsalSources defines model for SkillRehearsalSources.
+type SkillRehearsalSources struct {
+	Items []SkillRehearsalSource `json:"items"`
+}
+
+// SkillRehearsalTrial defines model for SkillRehearsalTrial.
+type SkillRehearsalTrial struct {
+	Actions   []SkillRehearsalTrialActions `json:"actions"`
+	ElapsedMs int64                        `json:"elapsed_ms"`
+	Output    string                       `json:"output"`
+	Status    SkillRehearsalTrialStatus    `json:"status"`
+}
+
+// SkillRehearsalTrialActions defines model for SkillRehearsalTrial.Actions.
+type SkillRehearsalTrialActions string
+
+// SkillRehearsalTrialStatus defines model for SkillRehearsalTrial.Status.
+type SkillRehearsalTrialStatus string
+
 // SkillSegment defines model for SkillSegment.
 type SkillSegment struct {
 	// Content Exact slash token shown in raw_message, for example /summarize.
@@ -36018,6 +36144,12 @@ type DeleteAgentSkillBindingParams struct {
 
 // UploadAgentSkillPackageParams defines parameters for UploadAgentSkillPackage.
 type UploadAgentSkillPackageParams struct {
+	// ExpectedBindingVersion When supplied, only update an existing binding at this Agent revision.
+	ExpectedBindingVersion *int64 `form:"expected_binding_version,omitempty" json:"expected_binding_version,omitempty"`
+
+	// ExpectedSkillId Require this bound identity together with expected_binding_version.
+	ExpectedSkillId *SkillIdentifier `form:"expected_skill_id,omitempty" json:"expected_skill_id,omitempty"`
+
 	// IdempotencyKey Reusing the same key with the same canonical request returns the original result. Reusing it with different input returns 409 IDEMPOTENCY_KEY_REUSED.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
@@ -36924,6 +37056,9 @@ type RestoreTenantAgentJSONRequestBody = AgentRestoreRequest
 
 // PutAgentSkillBindingJSONRequestBody defines body for PutAgentSkillBinding for application/json ContentType.
 type PutAgentSkillBindingJSONRequestBody = AgentSkillBindingPutRequest
+
+// RehearseAgentSkillJSONRequestBody defines body for RehearseAgentSkill for application/json ContentType.
+type RehearseAgentSkillJSONRequestBody = SkillRehearsalRequest
 
 // UploadAgentSkillPackageMultipartRequestBody defines body for UploadAgentSkillPackage for multipart/form-data ContentType.
 type UploadAgentSkillPackageMultipartRequestBody = AgentSkillPackageUploadRequest
