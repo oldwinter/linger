@@ -755,3 +755,59 @@ it("offers a recommended Linger Computer update without calling it required", ()
   fireEvent.click(screen.getByRole("button", { name: "Update to 0.2.0" }));
   expect(screen.getByRole("dialog", { name: "Update to 0.2.0" })).toBeVisible();
 });
+
+it("opens the organizer only on the enrolled Desktop and waits for a folder choice", async () => {
+  const fileOrganizer = vi.fn(async () => ({ code: "cancelled" }));
+  Object.assign(window, {
+    lingerDesktop: {
+      fileOrganizer,
+      computer: {
+        getStatus: async () => ({
+          computerId: "local",
+          bridge: "online",
+          runtime: "ready",
+          activeOperations: 0,
+        }),
+        onStatus: () => () => {},
+      },
+    },
+  });
+  const computer: TeamHubLocalComputerPage["items"][number] = {
+    active_operations: 0,
+    computer_id: "local",
+    display_name: "Local",
+    platform: "darwin",
+    runtimes: [],
+    status: "online",
+    upgrade_required: false,
+    workspace_grants: [],
+  };
+  const detail = (computerId: string) => (
+    <ComputerDetail
+      agents={[]}
+      computer={{ ...computer, computer_id: computerId }}
+      tenantId="t"
+    />
+  );
+  const { rerender } = render(detail("local"));
+  fireEvent.click(
+    await screen.findByRole("button", { name: /Organize local files/ }),
+  );
+  const choose = await screen.findByRole("button", { name: "Choose folder" });
+  expect(fileOrganizer).not.toHaveBeenCalled();
+  fireEvent.click(choose);
+  await waitFor(() =>
+    expect(fileOrganizer).toHaveBeenCalledWith({
+      action: "pick",
+      tenantId: "t",
+      computerId: "local",
+    }),
+  );
+  rerender(detail("remote"));
+  expect(
+    screen.queryByRole("button", { name: /Organize local files/ }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("dialog", { name: "Organize local files" }),
+  ).toBeNull();
+});

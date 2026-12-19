@@ -392,6 +392,7 @@ const api: LingerDesktopApi = {
     updateSettings: (patch) =>
       ipcRenderer.invoke(IPC.companionUpdateSettings, patch),
   },
+  fileOrganizer: (request) => ipcRenderer.invoke(IPC.fileOrganizer, request),
   localVaults: {
     list: () => ipcRenderer.invoke(IPC.localVaultsList),
     pickAndMount: (options) =>

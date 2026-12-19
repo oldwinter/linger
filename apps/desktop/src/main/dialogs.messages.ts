@@ -2,6 +2,12 @@ import { defineMessages } from "@linger/service-kit/messages";
 
 // The main process's native dialogs, windows and notifications.
 export const dialogMessages = defineMessages("dialogs", {
+  organizeFiles: "Move {count} files in this folder?",
+  restoreFiles: "Restore up to {count} files to this folder?",
+  organizeDetail:
+    "{folder}\n\n{changes}\n\nExisting files will never be replaced.",
+  moveFiles: "Move files",
+  undoFiles: "Undo moves",
   quitConfirm: "Quit LingerX and stop running tasks?",
   quitConfirmDetail:
     "Quitting closes LingerX, stops in-flight tasks on this computer, unloads local models, and stops local web and mobile companion services. Stopped tasks will not automatically resume when you reopen LingerX. Close or minimize the window instead to keep LingerX running in the background.",
