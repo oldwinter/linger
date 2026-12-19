@@ -520,15 +520,8 @@ func forgetAgentMemoriesTx(
 		if len(removedLines) == 0 && nextSummary == before.Summary {
 			continue
 		}
-		currentDoc, err = writeReviews(currentDoc, reviews)
-		if err != nil {
-			return summary, err
-		}
-		nextDoc, err := updateMemoryDocumentContent(currentDoc, nextMemory, nextSummary)
-		if err != nil {
-			return summary, err
-		}
-		newRevision, err := writeAgentMemoryDocumentTx(ctx, tx, target.managementID, currentRevision, nextDoc)
+		newRevision, err := writeAgentMemoryDocumentTx(ctx, tx, target.managementID, currentRevision, currentDoc,
+			storedMemoryTextFields{Memory: nextMemory, Summary: nextSummary}, reviews)
 		if err != nil {
 			return summary, err
 		}

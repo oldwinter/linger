@@ -23,7 +23,7 @@ func (a *App) agentServiceRoutes() []contractRoute {
 		route(http.MethodGet, "/internal/v1/channels/bindings/:bindingId/messages", teamhubinternal.ListInternalIMChannelMessagesParams{}, agentService, a.listInternalIMChannelMessages),
 		route(http.MethodGet, "/internal/v1/channels/bindings/:bindingId/outbound", teamhubinternal.ListInternalIMChannelOutboundParams{}, agentService, a.listInternalIMChannelOutbound),
 		route(http.MethodPut, "/internal/v1/channels/bindings/:bindingId/status", nil, agentService, a.reportInternalIMChannelStatus),
-		route(http.MethodGet, "/v0/agent-runtime/agents/:agentId/memory", nil, agentService, a.getAgentMemory),
+		route(http.MethodGet, "/v0/agent-runtime/agents/:agentId/memory", teamhubinternal.GetAgentMemoryParams{}, agentService, a.getAgentMemory),
 		route(http.MethodPost, "/v0/agent-runtime/agents/:agentId/memory", nil, agentService, a.commitAgentMemory),
 		route(http.MethodGet, "/v0/agent-runtime/another-me-placements", teamhubinternal.ListAnotherMePlacementsParams{}, agentService, a.listAnotherMePlacements),
 		route(http.MethodPost, "/v0/agent-runtime/another-me/background-calls", nil, agentService, a.recordAnotherMeBackgroundCall),

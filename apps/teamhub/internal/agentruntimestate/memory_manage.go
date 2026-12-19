@@ -110,15 +110,8 @@ func (s *Service) UpdateTenantAgentMemory(
 			reviews = append(reviews, review)
 			note = "Memory review: " + string(review.Action)
 		}
-		currentDoc, err = writeReviews(currentDoc, reviews)
-		if err != nil {
-			return httpapi.AgentMemoryUpdateResponse{}, err
-		}
-		nextDoc, err := updateMemoryDocumentContent(currentDoc, req.Memory, nextSummary)
-		if err != nil {
-			return httpapi.AgentMemoryUpdateResponse{}, err
-		}
-		newRevision, err := writeAgentMemoryDocumentTx(ctx, tx, target.agentManagementID, currentRevision, nextDoc)
+		newRevision, err := writeAgentMemoryDocumentTx(ctx, tx, target.agentManagementID, currentRevision, currentDoc,
+			storedMemoryTextFields{Memory: req.Memory, Summary: nextSummary}, reviews)
 		if err != nil {
 			return httpapi.AgentMemoryUpdateResponse{}, err
 		}
@@ -264,18 +257,11 @@ func (s *Service) UndoTenantAgentMemory(
 				return httpapi.AgentMemoryUndoResponse{}, err
 			}
 		}
-		currentDoc, err = writeReviews(currentDoc, reviews)
-		if err != nil {
-			return httpapi.AgentMemoryUndoResponse{}, err
-		}
 		if len(nextMemory) > maxAgentMemoryBytes || len(nextSummary) > maxAgentMemorySummaryBytes {
 			return httpapi.AgentMemoryUndoResponse{}, ErrInvalid
 		}
-		nextDoc, err := updateMemoryDocumentContent(currentDoc, nextMemory, nextSummary)
-		if err != nil {
-			return httpapi.AgentMemoryUndoResponse{}, err
-		}
-		newRevision, err := writeAgentMemoryDocumentTx(ctx, tx, target.agentManagementID, currentRevision, nextDoc)
+		newRevision, err := writeAgentMemoryDocumentTx(ctx, tx, target.agentManagementID, currentRevision, currentDoc,
+			storedMemoryTextFields{Memory: nextMemory, Summary: nextSummary}, reviews)
 		if err != nil {
 			return httpapi.AgentMemoryUndoResponse{}, err
 		}
@@ -368,7 +354,18 @@ func lockAgentMemoryRowTx(ctx context.Context, tx pgx.Tx, agentManagementID stri
 	return revision, doc, nil
 }
 
-func writeAgentMemoryDocumentTx(ctx context.Context, tx pgx.Tx, agentManagementID string, currentRevision int64, document []byte) (int64, error) {
+func writeAgentMemoryDocumentTx(
+	ctx context.Context, tx pgx.Tx, agentManagementID string, currentRevision int64,
+	currentDoc []byte, next storedMemoryTextFields, reviews []memoryReview,
+) (int64, error) {
+	withReviews, err := writeReviews(currentDoc, reviews)
+	if err != nil {
+		return 0, err
+	}
+	document, err := updateMemoryDocumentContent(withReviews, next.Memory, next.Summary)
+	if err != nil {
+		return 0, err
+	}
 	if err := validateMemoryDocument(document); err != nil {
 		return 0, err
 	}
@@ -376,7 +373,6 @@ func writeAgentMemoryDocumentTx(ctx context.Context, tx pgx.Tx, agentManagementI
 		return 0, err
 	}
 	var newRevision int64
-	var err error
 	if currentRevision == 0 {
 		err = tx.QueryRow(ctx, `INSERT INTO agent_memories(agent_id, revision, document)
             SELECT agent_management_id, 1, jsonb_set($2::jsonb - 'journals', '{revision}', '1'::jsonb)

@@ -1268,9 +1268,10 @@ describe("Context Runtime Activator", () => {
       });
       const active = await harness.activate();
       try {
-        expect(prepare).toHaveBeenCalledWith(
+        expect(prepare).toHaveBeenCalledExactlyOnceWith(
           "agent-1",
           expect.any(AbortSignal),
+          harness.ref.roomId,
         );
         const instructions = harness.requests[0]!.agent.developerInstructions;
         expect(instructions).toContain("base policy");
