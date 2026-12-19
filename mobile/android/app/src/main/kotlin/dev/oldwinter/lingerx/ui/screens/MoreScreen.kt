@@ -1,5 +1,8 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.core.visiblePreferences
+import dev.oldwinter.lingerx.core.PreferenceItem
+import dev.oldwinter.lingerx.core.LibraryScopeDto
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
 import androidx.activity.compose.BackHandler
@@ -12,7 +15,6 @@ import android.content.Intent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -39,7 +41,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -78,7 +79,6 @@ import dev.oldwinter.lingerx.core.routeOptions
 import dev.oldwinter.lingerx.ui.components.ExploreEntry
 import dev.oldwinter.lingerx.ui.components.LocalExperimentalFeatures
 import dev.oldwinter.lingerx.ui.components.LocalModes
-import dev.oldwinter.lingerx.ui.components.ModeMenuRow
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
@@ -119,6 +119,7 @@ private sealed interface MoreSheet {
 fun MoreScreen(
     core: CoreScopeDto,
     settings: SettingsScopeDto,
+    library: LibraryScopeDto,
     settingsUi: SettingsUiState,
     controller: SettingsController,
     nativeCoreActive: Boolean,
@@ -197,16 +198,22 @@ fun MoreScreen(
     val query = search.trim()
     val home = rememberScrollState()
     val preferences = rememberScrollState()
+    val results = rememberScrollState()
+    var workspaceOpen by rememberSaveable { mutableStateOf(false) }
+    var connectionFromSettings by rememberSaveable { mutableStateOf(false) }
     val searchScope = rememberCoroutineScope()
     val connection = rememberScrollState()
     val scroll = when (page) {
         MorePage.HOME -> home
-        MorePage.SETTINGS -> preferences
+        MorePage.SETTINGS -> if (query.isEmpty()) preferences else results
         MorePage.CONNECTION -> connection
     }
     fun back() {
         if (page == MorePage.SETTINGS && search.isNotEmpty()) search = ""
-        else page = MorePage.HOME
+        else if (page == MorePage.CONNECTION && connectionFromSettings) {
+            connectionFromSettings = false
+            page = MorePage.SETTINGS
+        } else page = MorePage.HOME
     }
     BackHandler(enabled = page != MorePage.HOME && selectedDetailSection == null && sheet == null) { back() }
     val moreRouteBadge = remember(core, settings.routeDiagnostics, host) {
@@ -231,10 +238,7 @@ fun MoreScreen(
                 .then(if (adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier),
         ) {
             if (page == MorePage.HOME) {
-                WorkspaceHeader(stringResource(R.string.tab_more), { page = MorePage.CONNECTION }, actions = {
-                    TownCompactIconButton(R.drawable.ic_town_settings, stringResource(R.string.graphite_settings),
-                        { page = MorePage.SETTINGS })
-                })
+                WorkspaceHeader(stringResource(R.string.tab_more), { page = MorePage.CONNECTION })
             } else {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     TownCompactIconButton(R.drawable.ic_town_back, stringResource(R.string.chat_back_a11y), { back() })
@@ -244,8 +248,8 @@ fun MoreScreen(
                 if (page == MorePage.SETTINGS) {
                     TownTextField(search, {
                         search = it
-                        searchScope.launch { preferences.scrollTo(0) }
-                    }, Modifier.padding(horizontal = adaptive.pageHorizontalPadding),
+                        searchScope.launch { results.scrollTo(0) }
+                    }, Modifier.padding(horizontal = adaptive.pageHorizontalPadding).padding(bottom = 10.dp),
                         placeholder = stringResource(R.string.graphite_find_settings), leadingIconRes = R.drawable.ic_town_search)
                 }
             }
@@ -256,151 +260,56 @@ fun MoreScreen(
             ) {
                 when (page) {
                     MorePage.HOME -> {
-                        SettingsCard(verticalPadding = 8.dp) {
-                            TownSheetActionRow(R.drawable.ic_town_cpu,
-                                host?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.more_section_connection),
-                                { page = MorePage.CONNECTION }, subtitle = hostSubtitle)
+                        ConnectionSummary(
+                            host?.name?.takeIf { it.isNotBlank() } ?: stringResource(R.string.more_section_connection),
+                            hostSubtitle, statusBadgeLabel, statusBadgeDot, { page = MorePage.CONNECTION },
+                        ) {
                             if (!core.demoMode && isActuallyConnected && moreRouteBadge.tier != RouteTierKind.UNKNOWN) {
                                 TransparentRouteBadge(route = moreRouteBadge, onDarkChrome = false, compact = true)
                             }
                         }
-                        if (modes != null) {
-                            SettingsCard(verticalPadding = 2.dp, horizontalPadding = 0.dp) {
-                                if (onOpenHelpers != null) {
-                                    TownSheetActionRow(
-                                        iconRes = R.drawable.ic_town_sparkles,
-                                        label = stringResource(R.string.helpers_title),
-                                        onClick = onOpenHelpers,
-                                    )
+                        SectionEyebrow(stringResource(R.string.graphite_common))
+                        Column {
+                            if (onOpenHelpers != null) {
+                                WorkspaceRow(R.drawable.ic_town_sparkles, stringResource(R.string.helpers_title), onOpenHelpers) {
+                                    HelperFaces(core, library)
                                 }
-                                TownHairline()
-                                if (modes.session.simple) {
-                                    TownSheetActionRow(
-                                        R.drawable.ic_town_live, stringResource(R.string.mode_live), { modes.tool(RootTab.LIVE) },
-                                        trailingText = modes.pending.takeIf { it > 0 }?.let { stringResource(R.string.mode_pending, it) },
-                                    )
-                                }
-                                TownSheetActionRow(
-                                    R.drawable.ic_town_work, stringResource(R.string.mode_work), { modes.tool(RootTab.WORK) },
-                                )
-                                if (modes.session.simple) {
-                                    TownSheetActionRow(
-                                        R.drawable.ic_town_library, stringResource(R.string.tab_library), { modes.tool(RootTab.LIBRARY) },
-                                    )
-                                }
-                                TownHairline()
-                                TownSheetActionRow(R.drawable.ic_town_waveform, stringResource(R.string.companion_entry_quicktalk_title), onOpenQuickTalk)
-                                TownHairline()
-                                TownSheetActionRow(R.drawable.ic_town_settings, stringResource(R.string.graphite_settings), { page = MorePage.SETTINGS })
-                                ExploreEntry()
+                                TownHairline(startInset = 37.dp)
                             }
+                            if (modes != null) {
+                                if (modes.session.simple) {
+                                    WorkspaceRow(R.drawable.ic_town_live, stringResource(R.string.mode_live),
+                                        { modes.tool(RootTab.LIVE) },
+                                        modes.pending.takeIf { it > 0 }?.let { stringResource(R.string.mode_pending, it) })
+                                    TownHairline(startInset = 37.dp)
+                                }
+                                WorkspaceRow(R.drawable.ic_town_work, stringResource(R.string.mode_work), { modes.tool(RootTab.WORK) })
+                                TownHairline(startInset = 37.dp)
+                                if (modes.session.simple) {
+                                    WorkspaceRow(R.drawable.ic_town_library, stringResource(R.string.tab_library), { modes.tool(RootTab.LIBRARY) })
+                                    TownHairline(startInset = 37.dp)
+                                }
+                            }
+                            WorkspaceRow(R.drawable.ic_town_waveform, stringResource(R.string.companion_entry_quicktalk_title),
+                                onOpenQuickTalk, tint = colors.voiceAction)
+                            TownHairline(startInset = 37.dp)
+                            WorkspaceRow(R.drawable.ic_town_settings, stringResource(R.string.graphite_settings), { page = MorePage.SETTINGS })
+                            ExploreEntry()
                         }
-                        // Desktop & Developer Tools (Workspaces + Terminals)
                         var desktopToolsOpen by rememberSaveable { mutableStateOf(false) }
-                        if (core.blockedTerminalCount == 0) {
+                        val toolsVisible = modes?.session?.simple == false || core.blockedTerminalCount > 0
+                        if (toolsVisible) {
+                            SectionEyebrow(stringResource(R.string.workspace_more_section))
+                        } else {
                             SettingsDisclosure(stringResource(R.string.workspace_more_section), desktopToolsOpen) {
                                 desktopToolsOpen = !desktopToolsOpen
                             }
-                        } else {
-                            SectionEyebrow(stringResource(R.string.workspace_more_section))
                         }
-                        if (desktopToolsOpen || core.blockedTerminalCount > 0) {
-                            SettingsCard(verticalPadding = 4.dp, horizontalPadding = 4.dp) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 54.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable(role = Role.Button) {
-                                            haptics?.tick()
-                                            onOpenWorkspace()
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier.size(24.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        TownIcon(
-                                            resId = R.drawable.ic_town_folder,
-                                            contentDescription = null,
-                                            size = 18.dp,
-                                            tint = colors.ink,
-                                        )
-                                    }
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            text = stringResource(R.string.workspace_more_entry_title),
-                                            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
-                                            color = colors.ink,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = stringResource(R.string.workspace_more_entry_subtitle),
-                                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                                            color = colors.inkMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    TownIcon(
-                                        resId = R.drawable.ic_town_chevron_right,
-                                        contentDescription = null,
-                                        size = 15.dp,
-                                        tint = colors.inkSubtle,
-                                    )
-                                }
-                                TownHairline(startInset = 44.dp)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 54.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable(role = Role.Button) {
-                                            haptics?.tick()
-                                            onOpenTerminals()
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier.size(24.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        TownIcon(
-                                            resId = R.drawable.ic_town_terminal,
-                                            contentDescription = null,
-                                            size = 18.dp,
-                                            tint = colors.ink,
-                                        )
-                                    }
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            text = stringResource(R.string.terminals_title),
-                                            style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
-                                            color = colors.ink,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = stringResource(R.string.terminals_more_entry_subtitle),
-                                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                                            color = colors.inkMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    TownIcon(
-                                        resId = R.drawable.ic_town_chevron_right,
-                                        contentDescription = null,
-                                        size = 15.dp,
-                                        tint = colors.inkSubtle,
-                                    )
-                                }
+                        if (desktopToolsOpen || toolsVisible) {
+                            Column {
+                                WorkspaceRow(R.drawable.ic_town_folder, stringResource(R.string.graphite_device_files), onOpenWorkspace)
+                                TownHairline(startInset = 37.dp)
+                                WorkspaceRow(R.drawable.ic_town_terminal, stringResource(R.string.terminals_title), onOpenTerminals)
                             }
                         }
 
@@ -479,7 +388,7 @@ fun MoreScreen(
                                     dotColor = statusBadgeDot,
                                 )
                             }
-                            if (isActuallyConnected && moreRouteBadge.tier != RouteTierKind.UNKNOWN) {
+                            if (!core.demoMode && isActuallyConnected && moreRouteBadge.tier != RouteTierKind.UNKNOWN) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -636,11 +545,11 @@ fun MoreScreen(
                     MorePage.SETTINGS -> {
                         fun matches(vararg labels: Int) = query.isBlank() ||
                             labels.any { context.getString(it).contains(query, ignoreCase = true) }
-                        val showPreferences = matches(R.string.more_section_preferences, R.string.mode_title,
-                            R.string.connect_theme_label, R.string.connect_language_label, R.string.more_haptics_label,
-                            R.string.settings_return_sends_label, R.string.settings_biometric_label)
+                        val lockEnabled = biometricAvailable || core.prefs.biometricLock
+                        val visible = visiblePreferences(query, modes != null, lockEnabled) { context.getString(it) }
                         val showConnection = matches(R.string.more_section_connection, R.string.settings_section_hosts,
-                            R.string.settings_section_devices, R.string.settings_diag_share_title)
+                            R.string.settings_section_devices, R.string.settings_diag_share_title,
+                            R.string.more_pair_action, R.string.settings_diag_export)
                         val entries = listOf(
                             Triple(
                                 SettingsDetailSection.COMPANION,
@@ -683,75 +592,72 @@ fun MoreScreen(
                                 R.string.sdepth_more_labs_title to R.string.sdepth_more_labs_sub,
                             ),
                         )
-                        val filtered = entries.filter { matches(it.third.first, it.third.second, R.string.sdepth_more_section) }
-                        val cacheVisible = matches(R.string.settings_section_cache)
+                        val filtered = entries.filter { matches(it.third.first, it.third.second) }
+                        val cacheVisible = matches(R.string.settings_section_cache, R.string.settings_cache_clear, R.string.settings_cache_items)
                         val voiceVisible = matches(R.string.voice_pack_section_title)
-                        val updatesVisible = matches(R.string.settings_section_updates)
-                        val aboutVisible = matches(R.string.more_section_about)
-                        if (showPreferences) {
-                            // Preferences
+                        val updatesVisible = matches(R.string.settings_section_updates, R.string.settings_update_check)
+                        val aboutVisible = matches(R.string.more_section_about, R.string.more_version_label, R.string.more_engine_label)
+                        if (query.isBlank()) SettingsProfile(core, library)
+                        if (visible.isNotEmpty()) {
                             SectionEyebrow(stringResource(R.string.more_section_preferences))
-                            SettingsCard(verticalPadding = 6.dp) {
-                                ModeMenuRow()
-                                TownHairline()
-                                SettingsPillRow(
-                                    label = stringResource(R.string.connect_theme_label),
-                                    options = listOf(
-                                        "system" to stringResource(R.string.common_auto),
-                                        "light" to stringResource(R.string.connect_theme_light),
-                                        "dark" to stringResource(R.string.connect_theme_dark),
-                                    ),
-                                    selectedKey = core.prefs.theme.ifBlank { "system" },
-                                    onSelect = onSelectTheme,
-                                )
-                                TownHairline()
-                                SettingsPillRow(
-                                    label = stringResource(R.string.connect_language_label),
-                                    options = listOf(
-                                        "system" to stringResource(R.string.common_auto),
-                                        "en" to stringResource(R.string.lang_en),
-                                        "zh-Hans" to stringResource(R.string.lang_zh),
-                                    ),
-                                    selectedKey = core.prefs.language.ifBlank { "system" },
-                                    onSelect = onSelectLanguage,
-                                )
-                                TownHairline()
-                                SettingsToggleRow(
-                                    label = stringResource(R.string.more_haptics_label),
-                                    checked = !core.prefs.hapticsDisabled,
-                                    onCheckedChange = { enabled ->
-                                        onToggleHaptics(enabled)
-                                        if (enabled) haptics?.tick()
-                                    },
-                                )
-                                TownHairline()
-                                SettingsToggleRow(
-                                    label = stringResource(R.string.settings_return_sends_label),
-                                    subtitle = stringResource(R.string.settings_return_sends_hint),
-                                    checked = core.composerReturnSends || core.prefs.composerReturnSends,
-                                    onCheckedChange = { controller.setComposerReturnSends(it) },
-                                )
-                                TownHairline()
-                                SettingsToggleRow(
-                                    label = stringResource(R.string.settings_biometric_label),
-                                    subtitle = stringResource(
-                                        if (biometricAvailable) R.string.settings_biometric_hint else R.string.settings_biometric_unavailable,
-                                    ),
-                                    checked = core.prefs.biometricLock,
-                                    enabled = biometricAvailable || core.prefs.biometricLock,
-                                    onCheckedChange = { controller.setBiometricLock(it) },
-                                )
+                            Column {
+                                visible.forEachIndexed { index, item ->
+                                    if (index > 0) TownHairline(startInset = 37.dp)
+                                    val label = stringResource(item.label)
+                                    when (item) {
+                                        PreferenceItem.MODE -> if (modes != null) {
+                                            WorkspaceRow(item.icon, label, modes.open, stringResource(when {
+                                                modes.session.preview -> R.string.mode_previewing
+                                                modes.session.simple -> R.string.mode_simple
+                                                else -> R.string.mode_expert
+                                            }))
+                                        }
+                                        PreferenceItem.APPEARANCE -> PreferenceChoice(
+                                            item.icon, label,
+                                            listOf(
+                                                "system" to stringResource(R.string.graphite_preference_system),
+                                                "light" to stringResource(R.string.connect_theme_light),
+                                                "dark" to stringResource(R.string.connect_theme_dark),
+                                            ),
+                                            core.prefs.theme.ifBlank { "system" }, onSelectTheme,
+                                        )
+                                        PreferenceItem.LANGUAGE -> PreferenceChoice(
+                                            item.icon, label,
+                                            listOf(
+                                                "system" to stringResource(R.string.common_auto),
+                                                "en" to stringResource(R.string.lang_en),
+                                                "zh-Hans" to stringResource(R.string.lang_zh),
+                                            ),
+                                            core.prefs.language.ifBlank { "system" }, onSelectLanguage,
+                                        )
+                                        PreferenceItem.HAPTICS -> SettingsToggleRow(
+                                            item.icon, label, !core.prefs.hapticsDisabled,
+                                            { enabled -> onToggleHaptics(enabled); if (enabled) haptics?.tick() },
+                                        )
+                                        PreferenceItem.RETURN_SENDS -> SettingsToggleRow(
+                                            item.icon, label, core.composerReturnSends || core.prefs.composerReturnSends,
+                                            { controller.setComposerReturnSends(it) }, stringResource(R.string.settings_return_sends_hint),
+                                        )
+                                        PreferenceItem.LOCK -> SettingsToggleRow(
+                                            item.icon, label, core.prefs.biometricLock, { controller.setBiometricLock(it) },
+                                            stringResource(if (biometricAvailable) R.string.settings_biometric_hint
+                                                else R.string.settings_biometric_unavailable),
+                                            enabled = lockEnabled,
+                                        )
+                                    }
+                                }
                             }
                         }
                         if (showConnection) {
-                            TownSheetActionRow(R.drawable.ic_town_link, stringResource(R.string.more_section_connection),
-                                { page = MorePage.CONNECTION })
+                            WorkspaceRow(R.drawable.ic_town_link, stringResource(R.string.more_section_connection), {
+                                connectionFromSettings = true
+                                page = MorePage.CONNECTION
+                            })
                         }
                         if (filtered.isNotEmpty()) {
                             // Workspace & AI Settings (Rules, Profile, Connectors & Keys, Edge AI, Privacy Router, Push)
                             SectionEyebrow(stringResource(R.string.sdepth_more_section))
-                            SettingsCard(verticalPadding = 4.dp, horizontalPadding = 4.dp) {
-                                var workspaceOpen by rememberSaveable { mutableStateOf(false) }
+                            Column {
                                 val direct = setOf(SettingsDetailSection.PRIVACY_ROUTER, SettingsDetailSection.PROFILE)
                                 val activeDetail = selectedDetailSection != null && selectedDetailSection !in direct
                                 if (!activeDetail && query.isBlank()) {
@@ -762,57 +668,17 @@ fun MoreScreen(
                                 }
                                 filtered.filter { query.isNotBlank() || workspaceOpen || activeDetail || it.first in direct }
                                     .forEachIndexed { idx, (section, iconRes, textPair) ->
-                                    if (idx > 0) TownHairline(startInset = 44.dp)
-                                    val isSelected = selectedDetailSection == section
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 54.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(if (isSelected) colors.selectedRow else Color.Transparent)
-                                            .clickable(role = Role.Button) {
+                                        if (idx > 0) TownHairline(startInset = 37.dp)
+                                        WorkspaceRow(
+                                            iconRes, stringResource(textPair.first),
+                                            onClick = {
                                                 haptics?.tick()
                                                 onOpenSettingsDetail(section)
-                                            }
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier.size(24.dp),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            TownIcon(
-                                                resId = iconRes,
-                                                contentDescription = null,
-                                                size = 18.dp,
-                                                tint = colors.ink,
-                                            )
-                                        }
-                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                            Text(
-                                                text = stringResource(textPair.first),
-                                                style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
-                                                color = colors.ink,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                text = stringResource(textPair.second),
-                                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                                                color = colors.inkMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        TownIcon(
-                                            resId = R.drawable.ic_town_chevron_right,
-                                            contentDescription = null,
-                                            size = 15.dp,
-                                            tint = colors.inkSubtle,
+                                            },
+                                            caption = stringResource(textPair.second),
+                                            selected = selectedDetailSection == section,
                                         )
                                     }
-                                }
                             }
                         }
                         if (cacheVisible) {
@@ -922,7 +788,7 @@ fun MoreScreen(
                                 }
                             }
                         }
-                        if (!showPreferences && !showConnection && filtered.isEmpty() && !cacheVisible &&
+                        if (visible.isEmpty() && !showConnection && filtered.isEmpty() && !cacheVisible &&
                             !voiceVisible && !updatesVisible && !aboutVisible) {
                             Text(stringResource(R.string.graphite_no_settings), color = colors.inkMuted)
                         }

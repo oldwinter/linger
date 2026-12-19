@@ -440,6 +440,8 @@ fun RoomChatScreen(
             else -> 1
         }
     }
+    val memberLabel = if (memberCount == 1) stringResource(R.string.graphite_member_one)
+        else stringResource(R.string.chat_members_count, memberCount)
 
     fun copyMessageText(message: MessageDto) {
         val text = message.rawMessage.ifBlank { message.segments.orEmpty().joinToString("") { it.content } }
@@ -562,8 +564,8 @@ fun RoomChatScreen(
                             text = if (simple) {
                                 room?.directPeer?.displayName?.takeIf { it != room.name }
                                     ?: room?.memberPreview?.singleOrNull { it.kind == "agent" }?.displayName
-                                    ?: stringResource(R.string.chat_members_count, memberCount)
-                            } else stringResource(R.string.chat_members_count, memberCount),
+                                    ?: memberLabel
+                            } else memberLabel,
                             style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                             color = colors.inkMuted,
                             maxLines = 1,
@@ -647,23 +649,15 @@ fun RoomChatScreen(
                                     prev.card == null &&
                                     msg.card == null
 
-                                if (showTimeDivider && msg.createdAt.isNotBlank()) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = if (index == 0) 0.dp else 6.dp, bottom = 6.dp),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = formatCompactTimestamp(msg.createdAt, justNowLabel = justNowLabel),
-                                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                            color = colors.inkSubtle,
-                                        )
-                                    }
-                                }
-
                                 val isOwn = currentActorId.isNotBlank() && msg.author.id == currentActorId
                                 val receipt = remember(msg.card, currentActorId) { msg.card?.receipt(currentActorId) }
+                                // Conversation and card rows already render their timestamps inline.
+                                if (showTimeDivider && receipt != null) {
+                                    Box(Modifier.fillMaxWidth().padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                                        Text(formatCompactTimestamp(msg.createdAt, justNowLabel = justNowLabel),
+                                            style = TownTheme.typography.badge.tabular(), color = colors.inkSubtle)
+                                    }
+                                }
                                 when {
                                     receipt != null -> AnswerBubble(msg.id, receipt)
                                     msg.card != null -> {

@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.DropdownMenu
@@ -1272,40 +1273,48 @@ internal fun PendingRequestRow(
     val bg = colors.attentionSurface
     val title = if (decoded.kind == DecisionKind.CLI_ACTION_CONFIRMATION) presentation.primarySummary
         else resolvedTitle.ifBlank { presentation.primarySummary }
-    Row(
+    BoxWithConstraints(
         modifier.padding(horizontal = 15.dp, vertical = 5.dp).fillMaxWidth()
             .clip(shape).background(bg)
             .border(0.5.dp, if (presentation.isDanger) colors.danger else colors.borderHairline, shape)
             .clickable(role = Role.Button, onClick = onClick).padding(15.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        TownAgentAvatar(
-            resolved = actorAvatars[decision.card.requester.id],
-            fallbackSeed = decision.card.requester.id.ifBlank { decision.roomId },
-            contentDescription = null,
-            size = 60.dp,
-            cutoutColor = bg,
-        )
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(title, style = TownTheme.typography.subScreenTitle, color = colors.ink,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(listOf(presentation.requesterName, decision.roomName).filter { it.isNotBlank() }
-                .distinct().joinToString(" · "), style = TownTheme.typography.meta, color = colors.inkSecondary,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Row(
-                Modifier.padding(top = 4.dp).background(colors.ink, TownTheme.shapes.pill)
-                    .padding(horizontal = 16.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(stringResource(R.string.graphite_review), style = TownTheme.typography.button,
-                    color = colors.onPrimary, modifier = Modifier.weight(1f, fill = false))
-                TownIcon(R.drawable.ic_town_chevron_right, null, 14.dp, colors.onPrimary)
+        val stacked = maxWidth < 284.dp || LocalDensity.current.fontScale > 1.18f
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                TownAgentAvatar(
+                    resolved = actorAvatars[decision.card.requester.id],
+                    fallbackSeed = decision.card.requester.id.ifBlank { decision.roomId },
+                    contentDescription = null,
+                    size = if (stacked) 46.dp else 60.dp,
+                    cutoutColor = bg,
+                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(title, style = TownTheme.typography.subScreenTitle, color = colors.ink,
+                        maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text(listOf(presentation.requesterName, decision.roomName).filter { it.isNotBlank() }
+                        .distinct().joinToString(" · "), style = TownTheme.typography.meta, color = colors.inkSecondary,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (!stacked) ReviewLabel(Modifier.padding(top = 4.dp))
+                }
+                TownIcon(R.drawable.ic_town_alert, stringResource(R.string.graphite_needs), 17.dp,
+                    if (presentation.isDanger) colors.danger else colors.warn, Modifier.align(Alignment.Top))
             }
+            if (stacked) ReviewLabel(Modifier.fillMaxWidth())
         }
-        TownIcon(R.drawable.ic_town_alert,
-            stringResource(R.string.graphite_needs), 17.dp,
-            if (presentation.isDanger) colors.danger else colors.warnText, Modifier.align(Alignment.Top))
+    }
+}
+
+@Composable
+private fun ReviewLabel(modifier: Modifier) {
+    val colors = TownTheme.colors
+    Row(
+        modifier.background(colors.ink, TownTheme.shapes.pill).padding(horizontal = 16.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+    ) {
+        Text(stringResource(R.string.graphite_review), style = TownTheme.typography.button,
+            color = colors.onPrimary, modifier = Modifier.weight(1f, fill = false))
+        TownIcon(R.drawable.ic_town_chevron_right, null, 14.dp, colors.onPrimary)
     }
 }

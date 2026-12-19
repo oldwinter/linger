@@ -1,9 +1,13 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import dev.oldwinter.lingerx.core.mediaKind
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import dev.oldwinter.lingerx.ui.components.ActivityHeading
-import androidx.compose.foundation.layout.width
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,10 +55,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
-import dev.oldwinter.lingerx.core.DocContentClassifier
 import dev.oldwinter.lingerx.core.DocFolderCrumb
 import dev.oldwinter.lingerx.core.DocItemDto
-import dev.oldwinter.lingerx.core.DocMediaKind
 import dev.oldwinter.lingerx.core.DocTreeNodeDto
 import dev.oldwinter.lingerx.core.DocsController
 import dev.oldwinter.lingerx.core.DocsTreeNavigator
@@ -62,7 +64,6 @@ import dev.oldwinter.lingerx.core.DocsTreeView
 import dev.oldwinter.lingerx.core.LibraryDocDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.ui.components.TownBadge
-import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
@@ -77,7 +78,6 @@ import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownSkeletonBlock
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
-import dev.oldwinter.lingerx.ui.theme.TownNaturePalette
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -170,55 +170,63 @@ fun LibraryDocsTab(
             DocsTreeView.SHARED.wireValue to stringResource(R.string.docs_view_shared),
             DocsTreeView.ROOM.wireValue to stringResource(R.string.docs_view_room),
         )
-        TownSegmentedPill(
-            options = viewOptions,
-            selectedKey = ui.activeView.wireValue,
-            onSelect = { key ->
-                val view = DocsTreeView.entries.firstOrNull { it.wireValue == key } ?: DocsTreeView.MY
-                controller.selectView(view, eligibleRooms)
-            },
-            width = null,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-
-        // Action strip: New note & Upload (SAF) only in My Docs; Refresh always available
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 8.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (ui.activeView == DocsTreeView.MY) {
-                TownCompactButton(
-                    label = stringResource(R.string.docs_new_doc_btn),
-                    leadingIconRes = R.drawable.ic_town_plus,
-                    primary = true,
-                    enabled = !ui.mutating,
-                    onClick = {
-                        haptics?.tick()
-                        createTitleDraft = ""
-                        createBodyDraft = ""
-                        createSheetOpen = true
-                    },
-                )
-                TownCompactButton(
-                    label = stringResource(
-                        if (ui.uploading) R.string.docs_uploading_label else R.string.docs_upload_btn,
-                    ),
-                    leadingIconRes = R.drawable.ic_town_send_up,
-                    primary = false,
-                    enabled = !ui.uploading,
-                    loading = ui.uploading,
-                    onClick = {
-                        haptics?.tick()
-                        uploadLauncher.launch(arrayOf("*/*"))
-                    },
-                )
+        val selectView: (String) -> Unit = { key ->
+            val view = DocsTreeView.entries.firstOrNull { it.wireValue == key } ?: DocsTreeView.MY
+            controller.selectView(view, eligibleRooms)
+        }
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 6.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            BoxWithConstraints(Modifier.weight(1f)) {
+                if (maxWidth >= 288.dp && LocalDensity.current.fontScale <= 1.1f) {
+                    TownSegmentedPill(viewOptions, ui.activeView.wireValue, selectView, null, Modifier.fillMaxWidth())
+                } else {
+                    var viewsOpen by remember { mutableStateOf(false) }
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { viewsOpen = true },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(viewOptions.first { it.first == ui.activeView.wireValue }.second,
+                            Modifier.weight(1f, fill = false), style = TownTheme.typography.rowTitle, color = colors.ink)
+                        TownIcon(R.drawable.ic_town_chevron_down, null, 16.dp, colors.inkMuted)
+                    }
+                    DropdownMenu(viewsOpen, { viewsOpen = false }) {
+                        for ((key, title) in viewOptions) {
+                            DropdownMenuItem(text = { Text(title) }, onClick = {
+                                viewsOpen = false
+                                selectView(key)
+                            })
+                        }
+                    }
+                }
             }
-            Spacer(Modifier.weight(1f))
+            if (ui.activeView == DocsTreeView.MY) {
+                var actionsOpen by remember { mutableStateOf(false) }
+                Box {
+                    TownCompactIconButton(R.drawable.ic_town_plus, stringResource(R.string.graphite_file_actions),
+                        { actionsOpen = true })
+                    DropdownMenu(actionsOpen, { actionsOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.docs_new_doc_btn)) },
+                            enabled = !ui.mutating,
+                            onClick = {
+                                actionsOpen = false
+                                createTitleDraft = ""
+                                createBodyDraft = ""
+                                createSheetOpen = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(if (ui.uploading) R.string.docs_uploading_label else R.string.docs_upload_btn)) },
+                            enabled = !ui.uploading,
+                            onClick = {
+                                actionsOpen = false
+                                uploadLauncher.launch(arrayOf("*/*"))
+                            },
+                        )
+                    }
+                }
+            }
             if (ui.loading) {
                 Box(
                     modifier = Modifier.size(TownTheme.spacing.touchTarget),
@@ -357,17 +365,7 @@ fun LibraryDocsTab(
                                 LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                     items(recent, key = { it.id }) { doc ->
-                                        Column(
-                                            Modifier.width(158.dp).heightIn(min = 100.dp).clip(TownTheme.shapes.card)
-                                                .background(colors.attentionSurface)
-                                                .clickable(role = Role.Button) { onOpenDocument(doc.id, doc.title) }
-                                                .padding(14.dp),
-                                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                                        ) {
-                                            TownIcon(R.drawable.ic_town_library, null, 22.dp, colors.inkSecondary)
-                                            Text(doc.title, style = TownTheme.typography.rowTitle, color = colors.ink,
-                                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                        }
+                                        RecentDocument(doc, ui.recentImages[doc.id]) { onOpenDocument(doc.id, doc.title) }
                                     }
                                 }
                                 ActivityHeading(stringResource(R.string.library_tab_docs))
@@ -711,26 +709,7 @@ private fun DocsDocumentRow(
     onMoreActions: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val kind = remember(doc) {
-        DocContentClassifier.classify(
-            format = doc.format,
-            representationFormat = doc.representationFormat,
-            filename = doc.title,
-        )
-    }
-    val iconRes = when (kind) {
-        DocMediaKind.IMAGE -> R.drawable.ic_town_image
-        DocMediaKind.HTML -> R.drawable.ic_town_globe
-        DocMediaKind.CODE -> R.drawable.ic_town_terminal
-        DocMediaKind.MARKDOWN, DocMediaKind.BINARY -> R.drawable.ic_town_library
-    }
-    val iconTint = when (kind) {
-        DocMediaKind.IMAGE -> TownNaturePalette.Bubblegum
-        DocMediaKind.HTML -> TownNaturePalette.Lake
-        DocMediaKind.CODE -> TownNaturePalette.Lavender
-        DocMediaKind.MARKDOWN -> TownNaturePalette.Acorn
-        DocMediaKind.BINARY -> colors.inkSecondary
-    }
+    val kind = doc.mediaKind()
     val formattedTime = formatCompactTimestamp(doc.updatedAt, justNowLabel = justNowLabel)
 
     Row(
@@ -742,20 +721,7 @@ private fun DocsDocumentRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(9.dp))
-                .background(colors.muted),
-            contentAlignment = Alignment.Center,
-        ) {
-            TownIcon(
-                resId = iconRes,
-                contentDescription = null,
-                size = 17.dp,
-                tint = iconTint,
-            )
-        }
+        DocumentMark(kind)
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(4.dp),

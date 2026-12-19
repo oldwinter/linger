@@ -1572,7 +1572,7 @@ private fun RenderMoreDestination(
         val settingsUi by viewModel.settings.ui.collectAsState()
         val voicePackState by viewModel.voicePack.state.collectAsState()
         MoreScreen(
-            core = state.core, settings = state.settingsScope, settingsUi = settingsUi,
+            core = state.core, library = state.libraryScope, settings = state.settingsScope, settingsUi = settingsUi,
             controller = viewModel.settings, nativeCoreActive = state.nativeCoreActive,
             biometricAvailable = biometricAvailable,
             onSelectTheme = viewModel::setThemePreference, onSelectLanguage = viewModel::setLanguagePreference,

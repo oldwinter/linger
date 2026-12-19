@@ -45,4 +45,11 @@
     <string name="graphite_routine_when">Trigger · %1$s</string>
     <string name="graphite_routine_demo">Preview only. Connect a computer to create an automation.</string>
     <string name="graphite_routine_target">Only conversation destinations are available here.</string>
+    <string name="graphite_member_one">1 member</string>
+    <string name="graphite_device_files">Computer files</string>
+    <string name="graphite_demo_profile">Demo profile</string>
+    <string name="graphite_guest">Local profile</string>
+    <string name="graphite_common">Frequently used</string>
+    <string name="graphite_file_actions">File actions</string>
+    <string name="graphite_preference_system">System</string>
 </resources>

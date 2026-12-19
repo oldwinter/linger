@@ -45,4 +45,11 @@
     <string name="graphite_routine_when">触发 · %1$s</string>
     <string name="graphite_routine_demo">当前仅供预览。请连接电脑后创建自动化。</string>
     <string name="graphite_routine_target">此入口仅允许将结果发送到对话。</string>
+    <string name="graphite_member_one">1 位成员</string>
+    <string name="graphite_device_files">电脑文件</string>
+    <string name="graphite_demo_profile">演示用户</string>
+    <string name="graphite_guest">本机用户</string>
+    <string name="graphite_common">常用</string>
+    <string name="graphite_file_actions">文件操作</string>
+    <string name="graphite_preference_system">系统</string>
 </resources>

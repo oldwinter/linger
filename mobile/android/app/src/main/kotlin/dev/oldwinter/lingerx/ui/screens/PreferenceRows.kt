@@ -1,14 +1,19 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Switch
@@ -20,57 +25,35 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.ui.components.TownIcon
-import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
 @Composable
-internal fun SettingsPillRow(
+internal fun PreferenceChoice(
+    icon: Int,
     label: String,
     options: List<Pair<String, String>>,
     selectedKey: String,
     onSelect: (String) -> Unit,
 ) {
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val availableWidth = maxWidth
-        if (availableWidth < 290.dp || androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.2f) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = label,
-                    style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
-                    color = TownTheme.colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+    var open by remember { mutableStateOf(false) }
+    Box {
+        WorkspaceRow(icon, label, { open = true }, detail = options.find { it.first == selectedKey }?.second)
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            for ((key, title) in options) {
+                DropdownMenuItem(
+                    text = { Text(title) },
+                    trailingIcon = {
+                        if (key == selectedKey) TownIcon(R.drawable.ic_town_check, null, 18.dp)
+                    },
+                    onClick = {
+                        open = false
+                        onSelect(key)
+                    },
                 )
-                TownSegmentedPill(
-                    options = options,
-                    selectedKey = selectedKey,
-                    onSelect = onSelect,
-                    width = availableWidth,
-                )
-            }
-        } else {
-            Row(
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = label,
-                    style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
-                    color = TownTheme.colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                )
-                TownSegmentedPill(options = options, selectedKey = selectedKey, onSelect = onSelect, width = 176.dp)
             }
         }
     }
@@ -78,6 +61,7 @@ internal fun SettingsPillRow(
 
 @Composable
 internal fun SettingsToggleRow(
+    icon: Int,
     label: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
@@ -89,7 +73,7 @@ internal fun SettingsToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp)
+            .heightIn(min = 54.dp)
             .clip(RoundedCornerShape(8.dp))
             .toggleable(
                 value = checked,
@@ -100,17 +84,16 @@ internal fun SettingsToggleRow(
                     onCheckedChange(next)
                 },
             )
-            .padding(vertical = 4.dp),
+            .padding(horizontal = 4.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        TownIcon(icon, null, 21.dp, if (enabled) colors.inkSecondary else colors.inkSubtle)
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = label,
-                style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
+                style = TownTheme.typography.rowTitle,
                 color = if (enabled) colors.ink else colors.inkSubtle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
             if (!subtitle.isNullOrBlank()) {
                 Text(text = subtitle, style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal), color = colors.inkMuted)
