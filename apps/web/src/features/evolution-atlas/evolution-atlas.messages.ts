@@ -553,7 +553,7 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   node_horizon_agent_migration_after:
     "Export and restore your entire Agent roster, rules, and local state cleanly in one guided migration flow.",
 
-  // Merged on main (post-v0.8.0) & Horizon (Open PRs)
+  // v0.9.0 & v0.10.0 Shipped Milestones
   node_horizon_pluggable_im_channels_title:
     "Pluggable Personal IM Channels & Telegram",
   node_horizon_pluggable_im_channels_summary:
@@ -563,6 +563,15 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   node_horizon_pluggable_im_channels_after:
     "Connect Telegram and future personal IM apps through one unified, permission-scoped channel adapter layer.",
 
+  node_personal_suite_plan_a_v09_title:
+    "Personal Collaboration Suite, WebGL Terminal & Plan A Releases",
+  node_personal_suite_plan_a_v09_summary:
+    "Shipped Live Panels, Teach-a-Task, Open Kitchen browser takeover, Local Fill-Not-Reveal Vault, WebGL Terminal, and streamlined Plan A releases.",
+  node_personal_suite_plan_a_v09_before:
+    "Interactive browser takeover, demonstration-to-skill workflows, and streamlined release packages were fragmented across separate surfaces.",
+  node_personal_suite_plan_a_v09_after:
+    "Work across persistent Live Panels, live browser viewports, WebGL terminals, and concise Plan A releases with full updater compatibility.",
+
   node_horizon_crew_async_diagnosis_title:
     "Async Crew Diagnosis & Redesigned Result Cards",
   node_horizon_crew_async_diagnosis_summary:
@@ -571,6 +580,24 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Running a full Crew roster diagnosis held the dialog open until analysis finished.",
   node_horizon_crew_async_diagnosis_after:
     "Continue working while diagnosis runs asynchronously, tracked by a live floating pill that opens redesigned action cards.",
+
+  node_native_wrapped_progressive_ui_title:
+    "Native 5-Act Wrapped, Progressive UI & Terminal Conversations",
+  node_native_wrapped_progressive_ui_summary:
+    "Launches Native LingerX Wrapped on real local activity, contextual workspace tool disclosure across modes, and Terminal Conversation view.",
+  node_native_wrapped_progressive_ui_before:
+    "Reviewing long-term local agent habits lacked a native showcase, and all workspace chrome competed for attention upfront.",
+  node_native_wrapped_progressive_ui_after:
+    "Explore real local stats with live WebGL wallpapers, reveal tools only when relevant, and follow coding assistants in Conversation view.",
+
+  node_discord_channel_automation_p2_title:
+    "Discord Personal IM, Automation P2 & Single-Step Telemetry",
+  node_discord_channel_automation_p2_summary:
+    "Adds pure-outbound Discord personal IM, Automation P2 triggers with visual RRULE editing and Android parity, and accurate single-step context telemetry.",
+  node_discord_channel_automation_p2_before:
+    "External event triggers, Discord personal routing, and multi-step tool context meters had workflow gaps and overcounting edge cases.",
+  node_discord_channel_automation_p2_after:
+    "Coordinate via Discord, author Slack/Linear/OAuth RRULE automations across platforms, and read accurate single-step context window usage.",
 
   node_horizon_phase2_resource_manager_title:
     "Phase 2 Resource Manager & 4-Tier Attribution",

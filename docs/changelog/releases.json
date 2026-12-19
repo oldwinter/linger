@@ -2,6 +2,70 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.10.0",
+      "publishedAt": "2026-12-19",
+      "zh": {
+        "headline": "四级进程归因资源管理器、渐进式清爽界面、原生年度回顾与 Discord 个人渠道上线",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "title": "四级进程归因资源管理器与渐进式工作区",
+            "summary": "上线「设置 › 系统 › 资源管理」双视图与顶栏内存压力胶囊，按助手与子系统透明归因 CPU 和内存占用并支持一键安全回收；极简与专家模式按当前任务渐进展开工具入口，界面更专注清爽。"
+          },
+          {
+            "icon": "sparkles",
+            "title": "原生五幕剧场年度回顾、Discord 渠道与自动化 P2",
+            "summary": "推出基于本机真实数据的原生年度回顾（支持近 30 天切换、实时数据指纹壁纸与全景导出）；上线纯出站 Discord 个人 IM 渠道与后台异步班底诊断；自动化中心补齐 Slack/Linear 原生触发、OAuth Webhook、RRULE 可视化编辑与 Android 原生体验，集成终端新增编程助手对话视图。"
+          },
+          {
+            "icon": "shield",
+            "title": "内置搜索与语音体验升级，遥测精度与纵深安全全面加固",
+            "summary": "集成内置元搜索与多引擎本机网页检索、桌面合盖保活、会议录音断连保护及本地模型静默自动更新；彻底修正上下文占用圆环超窗误算，支持 Antigravity 实时跟随 Orca 账号切换，并全面加固桌面、Web 与移动端安全与边界容错。"
+          }
+        ],
+        "fixes": [
+          "修复多步工具调用下上下文占用圆环误算超窗的问题，统一端到端单步窗口占用口径",
+          "修复 Antigravity 切换 Orca 账号需重启才生效的问题，并优化配额提示与失败状态展示",
+          "修复 Room 时间线异常横向滚动条、设置搜索中文输入法按 Escape 误清空及多处空数据页面崩溃与重复提交",
+          "修复 Discord 外发消息并发所有权竞态与重启恢复边界问题，保障消息状态与送达一致",
+          "修复本地多模态模型（mflux / Wan2.1）在连字符开头提示词下触发参数解析报错的问题",
+          "修复移动端后台挂起与断网时的连接泄漏、账号切换随手记草稿串写及跨端引导文案偏差",
+          "更新进化星图至 v0.10.0，补齐 v0.9.0 与 v0.10.0 里程碑并修复顶部版本标尺回退跳转定位",
+          "加固企业权限隔离、零外联网络边界、本地凭据金库、离线 Wiki 图谱渲染与任务委派隔离"
+        ]
+      },
+      "en": {
+        "headline": "4-tier Resource Manager, progressive workspace disclosure, Native Wrapped, and Discord personal IM channel",
+        "highlights": [
+          {
+            "icon": "cpu",
+            "title": "4-tier Resource Manager and progressive workspace disclosure",
+            "summary": "Introduces the dual-view Resource Manager under Settings › System with a top-bar memory pressure pill, attributing CPU and memory across agents and subsystems with safe one-click reaping, alongside contextual tool disclosure across Simple and Expert modes."
+          },
+          {
+            "icon": "sparkles",
+            "title": "Native 5-act Wrapped, Discord IM channel, and Automation P2",
+            "summary": "Ships Native LingerX Wrapped built on real local activity (annual and 30-day views, live WebGL wallpaper, and panoramic export), pure-outbound Discord personal IM, async background Crew diagnosis with redesigned cards, Automation P2 with Slack/Linear triggers, OAuth webhooks, visual RRULE editing, Android parity, and Terminal Conversation view."
+          },
+          {
+            "icon": "shield",
+            "title": "Built-in local web search, voice resilience, and telemetry & security hardening",
+            "summary": "Brings built-in RustXNG metasearch and multi-engine local search, closed-lid keep-online, microphone-reconnect recording protection, and silent localmodels updates; fixes single-step context occupancy overcounting, real-time Antigravity account switching, and cross-platform security boundaries."
+          }
+        ],
+        "fixes": [
+          "Fixed single-step context occupancy overcounting during multi-step tool turns across daemon, backend, Web, and Android",
+          "Made Antigravity follow Orca account switches in real time without restarting and surfaced active account details in quota errors",
+          "Eliminated Room timeline horizontal overflow, IME Escape search clearing, null-payload crashes, and duplicate write submissions",
+          "Hardened Discord outbound delivery ownership invariants, sync barriers, and restart recovery",
+          "Fixed local multimodal image and video generation failures when prompts begin with a leading hyphen",
+          "Closed Mobile background SSE suspend leaks, cross-account pocket draft contamination, and cross-platform UI edge cases",
+          "Upgraded Evolution Atlas to v0.10.0 with v0.9.0 and v0.10.0 milestones and fixed future spine-tick fallback targeting",
+          "Strengthened enterprise RBAC, air-gapped zero-egress boundaries, local vault handling, offline Wiki graph rendering, and delegation isolation"
+        ]
+      }
+    },
+    {
       "version": "0.9.0",
       "publishedAt": "2026-12-15",
       "zh": {
