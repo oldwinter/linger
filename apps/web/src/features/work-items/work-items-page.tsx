@@ -57,6 +57,7 @@ import type {
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
 
+import { DayPlannerAction } from "./day-planner/day-planner-action";
 import {
   clearWorkItemDashboardFilters,
   createWorkItemDashboardFilters,
@@ -2176,6 +2177,12 @@ function WorkItemSelectionBar({
           tenantId={tenantId}
         />
       ) : null}
+      <DayPlannerAction
+        disabled={selection.pending || selection.undoing}
+        items={shownItems}
+        selected={selectedItems}
+        tenantId={tenantId}
+      />
       {selectedItems.length === 2 ? (
         <Link
           className={buttonClassName({ size: "compact" })}

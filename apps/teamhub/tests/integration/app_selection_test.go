@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 )
 
 type selectionDiscordProvider struct {
@@ -74,6 +76,20 @@ func (p *selectionCalendarProvider) ListGoogleCalendars(ctx context.Context, ups
 	return composio.GoogleCalendarPage{Calendars: []composio.GoogleCalendar{{ID: "calendar-1", Summary: "Team", TimeZone: "Asia/Shanghai", AccessRole: "reader"}}}, nil
 }
 
+func (p *selectionCalendarProvider) GoogleCalendarBusyTimes(ctx context.Context, upstreamID, calendarID string, start, end time.Time) ([]composio.BusyInterval, error) {
+	p.calls.Add(1)
+	if upstreamID == "selection-calendar-stale" {
+		if _, err := p.pool.Exec(ctx, `UPDATE external_connections SET revision=revision+1 WHERE upstream_connection_id=$1`, upstreamID); err != nil {
+			return nil, err
+		}
+	}
+	return []composio.BusyInterval{{Start: start, End: end}}, nil
+}
+
+func (p calendarAlongside) GoogleCalendarBusyTimes(ctx context.Context, upstreamID, calendarID string, start, end time.Time) ([]composio.BusyInterval, error) {
+	return p.calendar.GoogleCalendarBusyTimes(ctx, upstreamID, calendarID, start, end)
+}
+
 func TestAppSelectionAPIFailsClosedOnLocalAndRevisionChanges(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	artifactRoot := integrationArtifactRoot(t)
@@ -119,9 +135,31 @@ func TestAppSelectionAPIFailsClosedOnLocalAndRevisionChanges(t *testing.T) {
 	}
 	assertSelectionError("/v0/external-connections/selection_discord_revoked/discord/channels", "EXTERNAL_CONNECTION_NOT_ACTIVE", "channel-1")
 	assertSelectionError("/v0/external-connections/selection_calendar_disconnecting/google-calendar/calendars?limit=10", "EXTERNAL_CONNECTION_NOT_ACTIVE", "calendar-1")
+	const busyQuery = "/google-calendar/busy-times?start=2030-04-09T09:00:00Z&end=2030-04-09T17:00:00Z"
+	assertSelectionError("/v0/external-connections/selection_calendar_disconnecting"+busyQuery, "EXTERNAL_CONNECTION_NOT_ACTIVE", "2030-04-09")
+	busyURL := "/v0/external-connections/selection_calendar_stale" + busyQuery
+	if status, _, _ := env.request(server.Client(), http.MethodGet, busyURL, nil, ""); status != http.StatusUnauthorized {
+		t.Fatalf("anonymous request received status %d", status)
+	}
+	start := time.Date(2030, 4, 9, 9, 0, 0, 0, time.UTC)
+	source := externalsource.New(pool, calendarProvider)
+	if _, err := source.GoogleCalendarBusyTimes(t.Context(), "another_account", "selection_calendar_stale", start, start.Add(time.Hour)); !errors.Is(err, externalsource.ErrNotFound) {
+		t.Fatalf("cross-account read returned %v", err)
+	}
+	if status, _, _ := env.request(alice, http.MethodGet, strings.Replace(busyURL, "end=2030-04-09", "end=2030-04-11", 1), nil, ""); status != http.StatusBadRequest {
+		t.Fatalf("oversized window received status %d", status)
+	}
 	if discordProvider.calls.Load() != 0 || calendarProvider.calls.Load() != 0 {
 		t.Fatalf("inactive selection provider calls discord=%d calendar=%d", discordProvider.calls.Load(), calendarProvider.calls.Load())
 	}
 	assertSelectionError("/v0/external-connections/selection_discord_stale/discord/channels", "STALE_REVISION", "channel-1")
 	assertSelectionError("/v0/external-connections/selection_calendar_stale/google-calendar/calendars?limit=10", "STALE_REVISION", "calendar-1")
+	assertSelectionError(busyURL, "STALE_REVISION", "2030-04-09")
+	if _, err = pool.Exec(context.Background(), `UPDATE external_connections SET upstream_connection_id='selection-calendar-active' WHERE id='selection_calendar_stale'`); err != nil {
+		t.Fatal(err)
+	}
+	status, headers, body := env.request(alice, http.MethodGet, busyURL, nil, "")
+	if status != http.StatusOK || headers.Get("Cache-Control") != "no-store" || !strings.Contains(string(body), "2030-04-09T09:00:00Z") || strings.Contains(string(body), "primary@example.test") {
+		t.Fatalf("busy times status=%d body=%s", status, body)
+	}
 }

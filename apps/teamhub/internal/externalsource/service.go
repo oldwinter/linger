@@ -67,6 +67,7 @@ type Provider interface {
 	GetNotionPage(context.Context, string, composio.NotionResource) (composio.NotionSnapshot, error)
 	GetNotionDatabase(context.Context, string, composio.NotionResource) (composio.NotionSnapshot, error)
 	IdentifyGoogleCalendar(context.Context, string) (composio.GoogleCalendarIdentity, error)
+	GoogleCalendarBusyTimes(context.Context, string, string, time.Time, time.Time) ([]composio.BusyInterval, error)
 	ListGoogleCalendars(context.Context, string, string, int) (composio.GoogleCalendarPage, error)
 	ListGoogleCalendarEvents(context.Context, string, string, string, time.Time, time.Time, int) (composio.GoogleCalendarEventPage, error)
 }

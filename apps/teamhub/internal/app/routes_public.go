@@ -108,6 +108,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/external-connections/:externalConnectionId/disconnects", nil, session, a.disconnectExternalConnection),
 		route(http.MethodGet, "/v0/external-connections/:externalConnectionId/discord/channels", nil, session, a.listDiscordChannels),
 		route(http.MethodGet, "/v0/external-connections/:externalConnectionId/github/repositories", httpapi.ListGitHubRepositoriesParams{}, session, a.listGitHubRepositories),
+		route(http.MethodGet, "/v0/external-connections/:externalConnectionId/google-calendar/busy-times", httpapi.GetGoogleCalendarBusyTimesParams{}, session, a.getGoogleCalendarBusyTimes),
 		route(http.MethodGet, "/v0/external-connections/:externalConnectionId/google-calendar/calendars", httpapi.ListGoogleCalendarsParams{}, session, a.listGoogleCalendars),
 		route(http.MethodGet, "/v0/external-connections/:externalConnectionId/notion/resources", httpapi.ListNotionResourcesParams{}, session, a.listNotionResources),
 		route(http.MethodPost, "/v0/external-connections/:externalConnectionId/reauthorizations", nil, session, a.createExternalConnectionReauthorization),

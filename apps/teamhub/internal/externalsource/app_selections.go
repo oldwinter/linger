@@ -3,6 +3,7 @@ package externalsource
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 )
@@ -61,26 +62,9 @@ func (s *Service) ListGoogleCalendars(ctx context.Context, accountID, connection
 	if s.provider == nil || limit < 1 || limit > 250 {
 		return composio.GoogleCalendarPage{}, ErrInvalid
 	}
-	connection, err := s.loadProviderConnection(ctx, accountID, connectionID, "google_calendar")
+	connection, _, err := s.googleCalendarConnection(ctx, accountID, connectionID)
 	if err != nil {
 		return composio.GoogleCalendarPage{}, err
-	}
-	if connection.Status != "active" {
-		return composio.GoogleCalendarPage{}, ErrNotActive
-	}
-	remoteStatus, err := statusForImportProvider(ctx, s.provider, connection.UpstreamConnectionID, "google_calendar")
-	if err != nil {
-		return composio.GoogleCalendarPage{}, errors.Join(ErrUnavailable, err)
-	}
-	if remoteStatus != composio.ConnectionActive {
-		return composio.GoogleCalendarPage{}, ErrNotActive
-	}
-	identity, err := s.provider.IdentifyGoogleCalendar(ctx, connection.UpstreamConnectionID)
-	if err != nil {
-		return composio.GoogleCalendarPage{}, errors.Join(ErrUnavailable, err)
-	}
-	if connection.RemotePrincipalKey != "google_calendar:"+identity.CalendarID {
-		return composio.GoogleCalendarPage{}, ErrConflict
 	}
 	page, err := s.provider.ListGoogleCalendars(ctx, connection.UpstreamConnectionID, pageToken, limit)
 	if err != nil {
@@ -102,4 +86,52 @@ func (s *Service) requireCurrentSelectionConnection(ctx context.Context, account
 		return ErrStaleRevision
 	}
 	return nil
+}
+
+func (s *Service) googleCalendarConnection(ctx context.Context, accountID, connectionID string) (Connection, string, error) {
+	connection, err := s.loadProviderConnection(ctx, accountID, connectionID, "google_calendar")
+	if err != nil {
+		return Connection{}, "", err
+	}
+	if connection.Status != "active" {
+		return Connection{}, "", ErrNotActive
+	}
+	remoteStatus, err := statusForImportProvider(ctx, s.provider, connection.UpstreamConnectionID, "google_calendar")
+	if err != nil {
+		return Connection{}, "", errors.Join(ErrUnavailable, err)
+	}
+	if remoteStatus != composio.ConnectionActive {
+		return Connection{}, "", ErrNotActive
+	}
+	identity, err := s.provider.IdentifyGoogleCalendar(ctx, connection.UpstreamConnectionID)
+	if err != nil {
+		return Connection{}, "", errors.Join(ErrUnavailable, err)
+	}
+	if connection.RemotePrincipalKey != "google_calendar:"+identity.CalendarID {
+		return Connection{}, "", ErrConflict
+	}
+
+	return connection, identity.CalendarID, nil
+}
+
+// GoogleCalendarBusyTimes only reads the primary calendar verified for this connection.
+func (s *Service) GoogleCalendarBusyTimes(ctx context.Context, accountID, connectionID string, start, end time.Time) ([]composio.BusyInterval, error) {
+	if !start.Before(end) || end.Sub(start) > 25*time.Hour {
+		return nil, ErrInvalid
+	}
+	if s.provider == nil {
+		return nil, ErrUnavailable
+	}
+	connection, calendarID, err := s.googleCalendarConnection(ctx, accountID, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	busy, err := s.provider.GoogleCalendarBusyTimes(ctx, connection.UpstreamConnectionID, calendarID, start, end)
+	if err != nil {
+		return nil, errors.Join(ErrUnavailable, err)
+	}
+	if err := s.requireCurrentSelectionConnection(ctx, accountID, connection, "google_calendar"); err != nil {
+		return nil, err
+	}
+	return busy, nil
 }

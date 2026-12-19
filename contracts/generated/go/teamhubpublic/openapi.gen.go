@@ -18556,6 +18556,20 @@ type ByokTestResult struct {
 // ByokUrlPath A path appended to a BYOK base URL: empty, or whole segments each led by one slash, so it can only extend the base URL's path.
 type ByokUrlPath = string
 
+// CalendarBusyInterval defines model for CalendarBusyInterval.
+type CalendarBusyInterval struct {
+	// End UTC timestamp in RFC 3339 format with an explicit offset.
+	End Timestamp `json:"end"`
+
+	// Start UTC timestamp in RFC 3339 format with an explicit offset.
+	Start Timestamp `json:"start"`
+}
+
+// CalendarBusyTimes defines model for CalendarBusyTimes.
+type CalendarBusyTimes struct {
+	Busy []CalendarBusyInterval `json:"busy"`
+}
+
 // CaptureSessionChangedPayload defines model for CaptureSessionChangedPayload.
 type CaptureSessionChangedPayload struct {
 	Kind interface{} `json:"kind"`
@@ -35697,6 +35711,12 @@ type StreamEventsParams struct {
 type ListGitHubRepositoriesParams struct {
 	Cursor *string `form:"cursor,omitempty" json:"cursor,omitempty"`
 	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// GetGoogleCalendarBusyTimesParams defines parameters for GetGoogleCalendarBusyTimes.
+type GetGoogleCalendarBusyTimesParams struct {
+	Start time.Time `form:"start" json:"start"`
+	End   time.Time `form:"end" json:"end"`
 }
 
 // ListGoogleCalendarsParams defines parameters for ListGoogleCalendars.
