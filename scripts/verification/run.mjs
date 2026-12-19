@@ -1,5 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { resolve, join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -34,7 +40,7 @@ function environment() {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (
-      /^(?:APP_URL|E2E_|ROOM_DOCUMENT_|PLAYWRIGHT_(?:ROOM_|SKIP_|JSON_|JUNIT_)|TEAMHUB_|LINGER_|TEST_DATABASE_URL|DATABASE_URL|PG(?:HOST|USER|DATABASE|PORT|PASSWORD|SERVICE)|GOFLAGS|VITEST_)/.test(
+      /^(?:APP_URL|E2E_|ROOM_DOCUMENT_|ROOM_STARTUP_|VERIFY_LINGER_|PLAYWRIGHT_(?:CHECKUP_|ROOM_|SKIP_|JSON_|JUNIT_)|TEAMHUB_|LINGER_|TEST_DATABASE_URL|DATABASE_URL|PG(?:HOST|USER|DATABASE|PORT|PASSWORD|SERVICE)|GOFLAGS|VITEST_)/.test(
         key,
       )
     )
@@ -69,8 +75,10 @@ async function runStage(name) {
     const env = environment();
     if (stage.database) Object.assign(env, await ports());
     if (stage.playwright) {
+      env.ROOM_DOCUMENT_E2E_SHARD = stage.playwright + "/3";
+      env.VERIFY_ROOM_STARTUP_PRODUCTION = "1";
       env.PLAYWRIGHT_JSON_OUTPUT_FILE = report;
-      env.PLAYWRIGHT_JUNIT_OUTPUT_FILE = join(run, "playwright.xml");
+      env.PLAYWRIGHT_JUNIT_OUTPUT_FILE = join(run, name + ".xml");
     }
     if (
       (stage.playwright || name === "real") &&
@@ -107,10 +115,17 @@ async function runStage(name) {
           write(line);
       },
     });
-    result.cases = checkReport(stage, report, lines, startedAt);
+    result.cases = checkReport(stage, report, lines, startedAt, result);
     result.status = "passed";
   } catch (error) {
     result.error = redact(error.message);
+    if (stage.playwright && !result.scenarios && existsSync(report)) {
+      try {
+        checkReport(stage, report, lines, startedAt, result);
+      } catch (reportError) {
+        result.error += "\n" + redact(reportError.message);
+      }
+    }
     write("FAIL " + name + " - " + result.error + "\nReproduce with " + rerun);
     process.exitCode = 1;
   } finally {

@@ -27,16 +27,29 @@ jobs:
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
-          gh api --paginate --slurp "$api/files?per_page=100" | jq 'map(.[] | {filename,previous_filename})' > "$RUNNER_TEMP/files.json"
+          gh api --paginate --slurp "$api/files?per_page=100" | jq 'map(.[] | {filename,previous_filename,status})' > "$RUNNER_TEMP/files.json"
           gh api "$api" --jq '{count:.changed_files,head:.head.sha}' > "$RUNNER_TEMP/pr.json"
+          inventory="scripts/verification/playwright-cases.json"
+          if jq -e --arg path "$inventory" 'any(.[]; .filename == $path and .status != "removed")' "$RUNNER_TEMP/files.json" >/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/contents/$inventory?ref=$HEAD_SHA" -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/cases.json"
+          elif jq -e --arg path "$inventory" 'any(.[]; .previous_filename == $path or .filename == $path)' "$RUNNER_TEMP/files.json" >/dev/null; then
+            echo '[]' > "$RUNNER_TEMP/cases.json"
+          fi
           node --input-type=module <<'JS'
           import { readFileSync, appendFileSync } from "node:fs";
-          import { reviewedPaths } from "./scripts/verification/contracts.mjs";
+          import { inventoryChanges, reviewedPaths } from "./scripts/verification/contracts.mjs";
           const read = name => JSON.parse(readFileSync(process.env.RUNNER_TEMP + "/" + name + ".json", "utf8"));
           const { count, head } = read("pr");
           const files = read("files");
           if (head !== process.env.HEAD_SHA || count !== files.length) throw new Error("Stale or incomplete PR file list");
           const paths = reviewedPaths(files);
+          if (paths.includes("scripts/verification/playwright-cases.json")) {
+            const base = JSON.parse(readFileSync("scripts/verification/playwright-cases.json", "utf8"));
+            const {removed, added} = inventoryChanges(base, read("cases"));
+            const delta = "Playwright identities removed: " + removed + ", added: " + added + ". Review every removal, replacement and shard move.";
+            console.log("::warning::" + delta);
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, delta + "\n\n");
+          }
           const message = paths.length
             ? `::warning::${paths.length} protected paths changed. Request maintainer review of the current head, including skips, discovery and CI execution. See docs/agent-verification.md.`
             : "No protected paths changed.";

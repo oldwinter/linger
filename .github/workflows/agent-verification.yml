@@ -56,11 +56,23 @@ jobs:
             .map(path => JSON.parse(readFileSync(path, "utf8")));
           for (const [mode, required] of Object.entries({
             quick: "static harness unit smoke",
-            full: "static harness unit build property document reconnect privacy integration web real playwright counterexample durability lifecycle tear"
+            full: "static harness unit build property document reconnect privacy integration web real playwright-1 playwright-2 playwright-3 counterexample durability lifecycle tear"
           })) {
             const run = reports.find(report => report.mode === mode);
             assert.equal(run?.status, "passed", mode + " incomplete");
             assert.deepEqual(run.results.filter(r => r.status === "passed").map(r => r.name), required.split(" "));
+          }
+          const inventory = JSON.parse(readFileSync("scripts/verification/playwright-cases.json", "utf8"));
+          assert.deepEqual(inventory.map(shard => shard.length), [20, 12, 17]);
+          const full = reports.find(report => report.mode === "full");
+          for (const [i, accepted] of inventory.entries()) {
+            const { scenarios } = full.results.find(r => r.name === "playwright-" + (i + 1));
+            assert.deepEqual(scenarios.map(test => test.name).sort(), accepted.sort());
+            for (const test of scenarios) {
+              assert.equal(test.expected, "passed", test.name);
+              assert.equal(test.outcome, "expected", test.name);
+              assert.deepEqual(test.attempts, ["passed"], test.name);
+            }
           }
           JS
       - uses: actions/upload-artifact@v7

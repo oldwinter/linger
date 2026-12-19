@@ -43,3 +43,18 @@ export function reviewedPaths(files) {
     .flatMap((file) => [file.filename, file.previous_filename])
     .filter((path) => path && protectedFile(path));
 }
+
+// Compare the base inventory to *data* from the PR. Never load its JS in a
+// privileged context or interpolate titles into a workflow command.
+export function inventoryChanges(base, head) {
+  const names = (shards) =>
+    shards.flatMap((cases, index) =>
+      cases.map((name) => JSON.stringify([index, name])),
+    );
+  const before = new Set(names(base));
+  const after = new Set(names(head));
+  return {
+    removed: [...before].filter((name) => !after.has(name)).length,
+    added: [...after].filter((name) => !before.has(name)).length,
+  };
+}

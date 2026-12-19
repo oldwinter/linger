@@ -19,7 +19,9 @@ Full verification also needs Java (CI uses Temurin 21), Bun, Docker Compose with
 ```sh
 pnpm exec playwright install --only-shell chromium
 pnpm verify:full
-pnpm verify:layer integration real playwright
+pnpm verify:layer playwright
+pnpm verify:layer playwright-2
+pnpm verify:layer integration real
 pnpm verify:layer property privacy reconnect
 pnpm verify:layer document counterexample durability lifecycle tear
 ```
@@ -41,9 +43,23 @@ The [Agent verification job](../.github/workflows/agent-verification.yml) runs Q
 | Supply unknown filter values, whitespace, punctuation and private search text. Forge a client privacy decision header.             | Stable canonical filters. Local query text, goal and Room stay out of the list request. The local Airlock ignores the forged decision.                                                       | [Dashboard properties](../scripts/verification/dashboard.property.test.ts), `TestPropertyAirlockIgnoresSpoofedClientDecisionHeader`                              | Full `property privacy`                                          |
 | Restart a Daemon or replace a connection across an unacknowledged start (#67).                                                     | A stale epoch cannot start duplicate work. Retiring the old connection cannot release live work or leak a lease.                                                                             | `TestRestartedDaemonRejectsUnacceptedOperationFromEarlierEpochWithoutDuplicateExecution`, `TestPropertyConnectionWelcomeEpochStateMachine_6b73e87b5`             | Full `reconnect lifecycle tear`                                  |
 
-`web` uses real Chromium with fixture responses or unavailable services. It checks UI behavior only. `real` and `playwright` boot the production Web bundle, TeamHub, Document Runtime and isolated migrated PostgreSQL. The Computer and external providers are fixtures. The real suite reuses a disposable development login within one stack and uses unique writes and separate browser sessions. The two Playwright cases reset fixtures independently. Integration covers actual HTTP handlers, storage and service calls. The semantic stale-revision service case uses a Runtime stub. The browser tests exercise the real Runtime. These checks do not claim provider delivery, default navigation preferences, or all operating systems.
+`web` uses real Chromium with fixture responses or unavailable services. It checks UI behavior only. `real` and `playwright` boot the production Web bundle, TeamHub, Document Runtime and isolated migrated PostgreSQL. The Computer and external providers are fixtures. The real suite reuses a disposable development login within one stack and uses unique writes and separate browser sessions. Playwright uses a new stack for each shard, resets Room fixtures between cases and serves Memory from an empty temporary directory. Integration covers actual HTTP handlers, storage and service calls. The semantic stale-revision service case uses a Runtime stub. The browser tests exercise the real Runtime. These checks do not claim provider delivery, default navigation preferences, or all operating systems.
 
-For wider Playwright coverage use `ROOM_DOCUMENT_E2E_SHARD=1/3 pnpm test:e2e:room-document` and repeat for 2 and 3. [The file lists](../e2e/playwright.e2e-specs.ts) are covered by `harness`. Full executes the two new cross-service cases, not every legacy shard. The existing production startup opt-out does not count as executed coverage.
+### Real-service Playwright
+
+`pnpm verify:layer playwright` builds once and runs all 49 cases in three serial Chromium processes. Full runs the same stages once after the other browser suites. Quick still runs the small smoke suite. Use `pnpm verify:layer playwright-1`, `playwright-2` or `playwright-3` to rebuild and repeat one shard. Each uses one worker, new loopback ports, independent storage and zero retries. The production startup flag is always on in verification.
+
+| Layer          | Cases | Observable contracts                                                                                                                                                      |
+| -------------- | ----: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `playwright-1` |    20 | Concurrent saves and reopen, double send, collaboration, export after a failed save, frontmatter, model selection across pages, cold and warm startup and sidebar loading |
+| `playwright-2` |    12 | Comment anchors, geometry and persistence, Office preview request order, Cookie login, redirect, logout and bad-password recovery                                         |
+| `playwright-3` |    17 | Model checkup and rollback, Room membership, sharing and revocation, deletion, Asset and Office uploads, weekly automation, startup and history                           |
+
+The [file partitions](../e2e/playwright.e2e-specs.ts) drive discovery. The independent [case inventory](../scripts/verification/playwright-cases.json) records the project, file, enclosing suites and title from the accepted baseline. A list is insufficient. Each identity must have exactly one successful attempt with a passing expectation. Missing, replaced, duplicate, skipped, expected-failure and retried cases fail even on exit zero. For an intentional change, have a maintainer review the old and new outcomes and the inventory diff, update the CI totals with it, then execute all shards. The PR review check also flags implementation edits that reuse the same title.
+
+The model journeys sign in against TeamHub. They supply synthetic Computer responses for host probes, model inventory and health events, including the manual drift conflict. Checkup uses a seeded answered conversation and temporarily snoozes pending fixture decisions through TeamHub to reach the idle state. There is no external model invocation or standalone mock server in verification. The production performance case measures a fixed sampling schedule. Its results describe this environment, not end-user latency.
+
+Inspect `results[].scenarios` in the uploaded summary for original names, outcomes, attempts and milliseconds, including failures. Locally, each layer also writes `playwright-N.json`, `playwright-N.xml` and failure artifacts under `playwright-N.json-results/`. Open a private trace with `pnpm exec playwright show-trace PATH/trace.zip`. Traces can contain disposable Cookies and signed URLs. Keep them off the PR.
 
 ## Diagnose and extend
 

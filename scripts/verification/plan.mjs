@@ -1,6 +1,5 @@
 import { createServer } from "node:net";
 import { once } from "node:events";
-import { join } from "node:path";
 
 export async function ports() {
   const servers = [];
@@ -86,6 +85,22 @@ function browser(name, minimum) {
   };
 }
 
+function playwright(shard) {
+  return {
+    playwright: shard,
+    database: true,
+    command: (report) => [
+      "pnpm",
+      "test:e2e:room-document",
+      "--forbid-only",
+      "--retries=0",
+      "--reporter=list,json,junit",
+      "--output",
+      report + "-results",
+    ],
+  };
+}
+
 const documentCheck = [
   "node",
   ".agents/skills/document-durability/scripts/check.mjs",
@@ -147,20 +162,9 @@ export const stages = {
   ]),
   web: browser("web", 31),
   real: browser("real", 5),
-  playwright: {
-    playwright: true,
-    database: true,
-    command: (report) => [
-      "pnpm",
-      "test:e2e:room-document",
-      "room-document-agent.spec.ts",
-      "--forbid-only",
-      "--retries=0",
-      "--reporter=list,json,junit",
-      "--output",
-      join(report + "-results"),
-    ],
-  },
+  "playwright-1": playwright(1),
+  "playwright-2": playwright(2),
+  "playwright-3": playwright(3),
   counterexample: {
     violation: "ResidentHasAppliedChange",
     command: () => [...documentCheck, "--counterexample"],
@@ -197,6 +201,13 @@ export const stages = {
 };
 
 export function plan([mode, ...names]) {
+  if (mode === "layer") {
+    names = names.flatMap((name) =>
+      name === "playwright"
+        ? ["build", "playwright-1", "playwright-2", "playwright-3"]
+        : [name],
+    );
+  }
   if (mode === "quick" && !names.length)
     return ["static", "harness", "unit", "smoke"];
   // The Web suite includes every smoke case.

@@ -23,7 +23,58 @@ export function checkE2E(run, expected, filtered = false) {
   return executed.map((test) => test.titlePath.join(" / "));
 }
 
-export function checkReport(stage, report, lines, startedAt) {
+// Keep the accepted identities separate from discovery. Playwright's list
+// reporter also emits "tests" for skipped and never-started cases.
+const inventory = json(new URL("./playwright-cases.json", import.meta.url));
+
+function scenarioResults(suites, parents = []) {
+  return suites.flatMap((suite) => {
+    const path = [...parents, suite.title];
+    return [
+      ...suite.specs.flatMap((spec) =>
+        spec.tests.map((test) => ({
+          name: [test.projectName, ...path, spec.title].join(" › "),
+          expected: test.expectedStatus,
+          outcome: test.status,
+          attempts: test.results.map((result) => result.status),
+          ms: test.results.reduce((sum, result) => sum + result.duration, 0),
+        })),
+      ),
+      ...scenarioResults(suite.suites ?? [], path),
+    ];
+  });
+}
+
+export function checkPlaywright(shard, report, result) {
+  const expected = inventory[shard - 1];
+  const cases = scenarioResults(report.suites);
+  result.scenarios = cases;
+  assert.equal(
+    new Set(inventory.flat()).size,
+    inventory.flat().length,
+    "duplicate accepted Playwright case",
+  );
+  assert.ok(expected?.length, "empty Playwright shard");
+  const names = cases.map((test) => test.name);
+  assert.deepEqual(
+    [...names].sort(),
+    [...expected].sort(),
+    "Playwright case identities changed in shard " + shard,
+  );
+  for (const test of cases) {
+    assert.equal(test.expected, "passed", test.name);
+    assert.equal(test.outcome, "expected", test.name);
+    assert.deepEqual(test.attempts, ["passed"], test.name);
+  }
+  assert.equal(report.errors.length, 0, "Playwright run errors");
+  assert.equal(report.stats.expected, expected.length);
+  assert.equal(report.stats.skipped, 0);
+  assert.equal(report.stats.unexpected, 0);
+  assert.equal(report.stats.flaky, 0);
+  return names;
+}
+
+export function checkReport(stage, report, lines, startedAt, result) {
   if (stage.asset) {
     const asset = statSync(stage.asset);
     assert.ok(
@@ -96,27 +147,7 @@ export function checkReport(stage, report, lines, startedAt) {
     return stage.go;
   }
   if (stage.playwright) {
-    const { stats, suites } = json(report);
-    assert.ok(
-      stats.expected >= 2 &&
-        !stats.skipped &&
-        !stats.flaky &&
-        !stats.unexpected,
-      JSON.stringify(stats),
-    );
-    const cases = suites.flatMap((suite) => suite.specs);
-    for (const spec of cases) {
-      assert.ok(spec.tests.length);
-      for (const test of spec.tests) {
-        assert.equal(test.expectedStatus, "passed");
-        assert.deepEqual(
-          test.results.map((r) => r.status),
-          ["passed"],
-        );
-      }
-    }
-    assert.ok(cases.length >= 2, "missing Playwright contracts");
-    return cases.map((spec) => spec.title);
+    return checkPlaywright(stage.playwright, json(report), result);
   }
   if (stage.invariants) {
     for (const name of stage.invariants)

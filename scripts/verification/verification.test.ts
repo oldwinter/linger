@@ -3,8 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
-import { editDecision, reviewedPaths } from "./contracts.mjs";
-import { checkE2E, checkReport } from "./evidence.mjs";
+import { editDecision, inventoryChanges, reviewedPaths } from "./contracts.mjs";
+import { checkE2E, checkPlaywright, checkReport } from "./evidence.mjs";
+import inventory from "./playwright-cases.json";
 import { execute, redact } from "./process.mjs";
 import { plan } from "./plan.mjs";
 
@@ -41,10 +42,59 @@ it("rejects partial, skipped and retried reports even on exit zero", () => {
   expect(() => plan(["layer"])).toThrow();
   expect(() => plan(["quick", "unit"])).toThrow();
   expect(() => plan(["layer", "missing"])).toThrow();
-  expect(plan(["full"])).toContain("playwright");
+  const all = ["build", "playwright-1", "playwright-2", "playwright-3"];
+  expect(plan(["layer", "playwright"])).toEqual(all);
+  expect(plan(["full"]).filter((name) => all.includes(name))).toEqual(all);
+  expect(plan(["quick"]).some((name) => all.includes(name))).toBe(false);
   expect(redact("postgres://name:fixture@localhost/db")).not.toContain(
     "fixture",
   );
+});
+
+it("requires one successful first attempt for each accepted Playwright identity", () => {
+  expect(inventory.map((shard) => shard.length)).toEqual([20, 12, 17]);
+  for (const [index, accepted] of inventory.entries()) {
+    const suites = accepted.map((name) => {
+      const [projectName, file, ...titles] = name.split(" › ");
+      const test = {
+        projectName,
+        expectedStatus: "passed",
+        status: "expected",
+        results: [{ status: "passed", duration: 1 }],
+      };
+      return {
+        title: file,
+        specs: [{ title: titles.join(" › "), tests: [test] }],
+      };
+    });
+    const check = (items: typeof suites) =>
+      checkPlaywright(
+        index + 1,
+        {
+          suites: items,
+          errors: [],
+          stats: {
+            expected: accepted.length,
+            skipped: 0,
+            unexpected: 0,
+            flaky: 0,
+          },
+        },
+        {},
+      );
+    expect(check(suites)).toEqual(accepted);
+    const [first, ...rest] = suites;
+    expect(() => check(rest)).toThrow(/identities/);
+    expect(() => check([...rest, rest[0]])).toThrow(/identities/);
+    expect(() =>
+      check([...rest, { ...first, title: "replacement.spec.ts" }]),
+    ).toThrow(/identities/);
+    const test = first.specs[0].tests[0];
+    for (const statuses of [[], ["skipped"], ["failed", "passed"]]) {
+      test.results = statuses.map((status) => ({ status, duration: 1 }));
+      expect(() => check(suites)).toThrow();
+    }
+  }
 });
 
 it("fails on missing commands, child failures, signals and timeouts", async () => {
@@ -117,13 +167,29 @@ it("reviews both ends of moves, edits, deletions and discovery changes", () => {
         filename: "apps/web/e2e/room-document-agent.spec.ts",
         status: "modified",
       },
+      {
+        filename: "scripts/verification/playwright-cases.json",
+        status: "modified",
+      },
       { filename: "README.md" },
     ]),
   ).toEqual([
     "tests/real/core-flows.e2e.ts",
     "e2e.config.ts",
     "apps/web/e2e/room-document-agent.spec.ts",
+    "scripts/verification/playwright-cases.json",
   ]);
+  expect(inventoryChanges(inventory, [])).toEqual({ removed: 49, added: 0 });
+  const swapped = structuredClone(inventory);
+  swapped[0][0] = "same count, different test";
+  expect(inventoryChanges(inventory, swapped)).toEqual({
+    removed: 1,
+    added: 1,
+  });
+  expect(inventoryChanges(inventory, inventory)).toEqual({
+    removed: 0,
+    added: 0,
+  });
   const patch = (command: string) =>
     editDecision(
       { tool_name: "apply_patch", tool_input: { command } },
