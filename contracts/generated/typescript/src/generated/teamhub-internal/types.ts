@@ -5840,7 +5840,12 @@ export interface operations {
   };
   getAgentMemory: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Runtime Room for a scoped memory projection. Other contexts receive the default. */
+        room_id?: components["schemas"]["Id"];
+        /** @description Only the maintenance coordinator reads the unprojected source lines. */
+        view?: "maintenance" | "runtime";
+      };
       header?: never;
       path: {
         agentId: components["schemas"]["Id"];

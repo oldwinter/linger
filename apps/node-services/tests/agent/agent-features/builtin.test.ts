@@ -376,7 +376,11 @@ describe("createBuiltinAgentFeatures", () => {
     expect(prepared.checks).toHaveLength(1);
     expect(
       services.agentMemory.agentMemoryProjection.prepare,
-    ).toHaveBeenCalledWith("agent-1", expect.any(AbortSignal));
+    ).toHaveBeenCalledExactlyOnceWith(
+      "agent-1",
+      expect.any(AbortSignal),
+      "room-1",
+    );
     await composed.release();
   });
 

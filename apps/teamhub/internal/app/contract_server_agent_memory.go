@@ -13,7 +13,7 @@ import (
 
 func (a *App) getAgentMemory(c *gin.Context) {
 	agentID := c.Param("agentId")
-	value, err := a.agentRuntimeState.ReadMemory(c.Request.Context(), agentID)
+	value, err := a.agentRuntimeState.ReadMemoryView(c.Request.Context(), agentID, c.Query("room_id"), c.Query("view") == "maintenance")
 	if a.writeAgentRuntimeStateError(c, "Agent memory", err) {
 		return
 	}

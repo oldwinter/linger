@@ -12223,6 +12223,23 @@ export interface components {
       /** @description JPEG, PNG, or WebP data URL. An empty string removes the uploaded image; omitting it keeps the current image. */
       avatar_image?: string;
     };
+    /** @description A distinct source in the current sponsor-visible Markdown. Line numbers start at zero. */
+    AgentMemoryFact: {
+      id: string;
+      line: number;
+      section: string;
+      topic: string;
+      value_key: string;
+    };
+    /** @description The server assigns the revision ID. The first fact wins for keep_one, or applies in the chosen Room for scope. Undo via the revision ID. */
+    AgentMemoryReview: {
+      id?: string;
+      /** @enum {string} */
+      action: "keep_one" | "scope" | "correct" | "defer";
+      fact_ids: string[];
+      room_id?: components["schemas"]["Id"];
+      correction?: string;
+    };
     AgentMemoryJournalMonth: {
       month: string;
       markdown: string;
@@ -12235,9 +12252,12 @@ export interface components {
       memory: string;
       /** Format: date-time */
       updated_at?: string;
+      review_facts?: components["schemas"]["AgentMemoryFact"][];
+      reviews?: components["schemas"]["AgentMemoryReview"][];
       journal_months: components["schemas"]["AgentMemoryJournalMonth"][];
     };
     AgentMemoryUpdateRequest: {
+      review?: components["schemas"]["AgentMemoryReview"];
       expected_revision: number;
       memory: string;
       summary?: string;

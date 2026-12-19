@@ -181,6 +181,8 @@ func (a *App) writeTenantAgentMemoryError(c *gin.Context, action string, err err
 		a.writeError(c, http.StatusForbidden, "AGENT_SPONSOR_REQUIRED", "only the Agent Sponsor can view or edit this Agent's memory")
 	case errors.Is(err, agentruntimestate.ErrNotFound):
 		a.writeError(c, http.StatusNotFound, "AGENT_MEMORY_NOT_FOUND", "Agent memory or revision was not found")
+	case errors.Is(err, agentruntimestate.ErrMemoryLocked):
+		a.writeError(c, http.StatusConflict, "MEMORY_SOURCE_LOCKED", "Undo the saved decision before changing its source lines.")
 	case errors.Is(err, agentruntimestate.ErrConflict):
 		a.writeError(c, http.StatusConflict, "MEMORY_REVISION_CONFLICT", "Agent memory changed concurrently; reload and retry")
 	default:

@@ -470,7 +470,11 @@ export function AgentInfoContent({
           aria-labelledby={`${tabId}-tab-memory`}
         >
           <Suspense fallback={null}>
-            <AgentMemoryPanel agentActorId={actor.id} tenantId={tenantId} />
+            <AgentMemoryPanel
+              agentActorId={actor.id}
+              tenantId={tenantId}
+              roomId={roomId}
+            />
           </Suspense>
         </div>
       ) : null}

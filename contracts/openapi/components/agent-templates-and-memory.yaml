@@ -121,6 +121,47 @@ components:
         entry_count:
           type: integer
           minimum: 0
+    AgentMemoryFact:
+      type: object
+      additionalProperties: false
+      description: A distinct source in the current sponsor-visible Markdown. Line numbers start at zero.
+      required: [id, line, section, topic, value_key]
+      properties:
+        id:
+          type: string
+        line:
+          type: integer
+          minimum: 0
+        section:
+          type: string
+        topic:
+          type: string
+        value_key:
+          type: string
+    AgentMemoryReview:
+      type: object
+      additionalProperties: false
+      description: The server assigns the revision ID. The first fact wins for keep_one, or applies in the chosen Room for scope. Undo via the revision ID.
+      required: [action, fact_ids]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        action:
+          type: string
+          enum: [keep_one, scope, correct, defer]
+        fact_ids:
+          type: array
+          minItems: 2
+          maxItems: 20
+          items:
+            type: string
+            maxLength: 64
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        correction:
+          type: string
+          maxLength: 500
     AgentMemoryState:
       type: object
       additionalProperties: false
@@ -146,6 +187,14 @@ components:
         updated_at:
           type: string
           format: date-time
+        review_facts:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMemoryFact"
+        reviews:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMemoryReview"
         journal_months:
           type: array
           maxItems: 120
@@ -224,6 +273,8 @@ components:
       additionalProperties: false
       required: [expected_revision, memory]
       properties:
+        review:
+          $ref: "#/components/schemas/AgentMemoryReview"
         expected_revision:
           type: integer
           minimum: 0
