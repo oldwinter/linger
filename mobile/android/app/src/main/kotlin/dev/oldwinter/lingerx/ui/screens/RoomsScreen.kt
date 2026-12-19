@@ -1,5 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -304,6 +306,17 @@ fun RoomsScreen(
 
     val pullRefreshState = rememberPullToRefreshState()
     val roomList = rememberLazyListState()
+    val showVoice = !simple && onOpenQuickTalk != null && !adaptive.useNavRail && !searchOpen
+    val safeHeight = with(LocalDensity.current) { 78.dp.roundToPx() }
+    // Keep unread counts and timestamps out from under the floating voice control.
+    val besideVoice = remember(roomList, showVoice, safeHeight) {
+        derivedStateOf<Set<Any>> {
+            if (!showVoice) emptySet() else with(roomList.layoutInfo) {
+                visibleItemsInfo.filter { it.offset + it.size > viewportEndOffset - safeHeight }
+                    .mapTo(mutableSetOf()) { it.key }
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -504,7 +517,7 @@ fun RoomsScreen(
                 LazyColumn(
                     state = roomList,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = if (!simple && onOpenQuickTalk != null) 80.dp else 16.dp),
+                    contentPadding = PaddingValues(bottom = if (showVoice) 80.dp else 16.dp),
                 ) {
                     if (topPending != null) {
                         item(key = "attention") {
@@ -642,7 +655,8 @@ fun RoomsScreen(
                                                 else -> AvatarPresence.NONE
                                             }
 
-                                            Column(modifier = Modifier.animateItem()) {
+                                            val inset = if ("${section.id}:${room.id}" in besideVoice.value) 68.dp else 0.dp
+                                            Column(modifier = Modifier.animateItem().padding(end = inset)) {
                                                 SwipeableRoomRow(
                                                     room = room,
                                                     hidePreview = topPending != null && topPending.roomId == room.id && topPending.messageId == room.latestMessage?.id,
@@ -717,7 +731,7 @@ fun RoomsScreen(
             }
         }
 
-        if (!simple && onOpenQuickTalk != null && !adaptive.useNavRail && !searchOpen) {
+        if (showVoice && onOpenQuickTalk != null) {
             Box(
                 Modifier.align(Alignment.BottomEnd).padding(16.dp).size(54.dp)
                     .clip(CircleShape).background(colors.voiceAction)

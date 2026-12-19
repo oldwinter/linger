@@ -43,7 +43,6 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -57,7 +56,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -94,16 +92,12 @@ import dev.oldwinter.lingerx.core.openHelpers
 import dev.oldwinter.lingerx.core.openWorldRadio
 import dev.oldwinter.lingerx.ui.RenderCompanionConnectDestination
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
-import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
-import dev.oldwinter.lingerx.ui.components.TownHairline
-import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownNavigationRail
 import dev.oldwinter.lingerx.ui.components.TownToastBar
 import dev.oldwinter.lingerx.ui.components.TownTwoPaneLayout
 import dev.oldwinter.lingerx.ui.components.toActions
 import dev.oldwinter.lingerx.ui.screens.BiometricLockScreen
-import dev.oldwinter.lingerx.ui.screens.BriefingScreen
 import dev.oldwinter.lingerx.ui.screens.DocumentReaderScreen
 import dev.oldwinter.lingerx.ui.screens.HelpersRouteHost
 import dev.oldwinter.lingerx.ui.screens.HelpersTwoPaneHost
@@ -114,17 +108,14 @@ import dev.oldwinter.lingerx.ui.screens.helpersRouteContentKey
 import dev.oldwinter.lingerx.ui.screens.LibraryScreen
 import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
-import dev.oldwinter.lingerx.ui.screens.PinnedCardsScreen
 import dev.oldwinter.lingerx.ui.screens.QuickTalkSheet
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
 import dev.oldwinter.lingerx.ui.screens.RoomInspectorScreen
-import dev.oldwinter.lingerx.ui.screens.RoomsScreen
 import dev.oldwinter.lingerx.ui.screens.RunWatchScreen
 import dev.oldwinter.lingerx.ui.screens.SearchScreen
 import dev.oldwinter.lingerx.ui.screens.SettingsDetailHost
 import dev.oldwinter.lingerx.ui.screens.TerminalDetailScreen
 import dev.oldwinter.lingerx.ui.screens.TerminalsScreen
-import dev.oldwinter.lingerx.ui.screens.VoiceScreen
 import dev.oldwinter.lingerx.ui.screens.WorkScreen
 import dev.oldwinter.lingerx.ui.screens.WorkspaceScreen
 import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
@@ -637,59 +628,6 @@ private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.TerminalDetail -> 1.7f
     is TopLevelDestination.Voice -> 2f
     is TopLevelDestination.Connect -> 2f
-}
-
-internal fun resolveNavigationRailTab(route: AppRoute, fallbackTab: RootTab): RootTab = when (route) {
-    is AppRoute.Main -> route.tab
-    is AppRoute.RoomChat, is AppRoute.RoomInspector, is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> RootTab.ROOMS
-    is AppRoute.RunWatch -> if (route.fromChat) RootTab.ROOMS else RootTab.LIVE
-    is AppRoute.Terminals -> if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
-    is AppRoute.TerminalDetail -> if (route.returnToLive) RootTab.LIVE else if (fallbackTab == RootTab.MORE) RootTab.MORE else RootTab.LIVE
-    is AppRoute.DocumentReader -> when (val ret = route.returnRoute) {
-        is AppRoute.Main -> ret.tab
-        is AppRoute.RoomInspector, is AppRoute.RoomChat -> RootTab.ROOMS
-        else -> RootTab.LIBRARY
-    }
-    is AppRoute.SettingsDetail, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.Workspace -> RootTab.MORE
-    is AppRoute.Search -> route.returnTab
-    is AppRoute.Connect, is AppRoute.Voice -> fallbackTab
-}
-
-internal enum class FoldableShellKind {
-    IMMERSIVE,
-    ROOMS_TWO_PANE,
-    MORE_TWO_PANE,
-    TERMINALS_TWO_PANE,
-    LIVE_RUN_TWO_PANE,
-    LIBRARY_DOC_TWO_PANE,
-    HELPERS_TWO_PANE,
-    SINGLE_PANE,
-}
-
-internal fun resolveFoldableShellKind(route: AppRoute, supportsTwoPane: Boolean): FoldableShellKind {
-    if (route is AppRoute.Connect || route is AppRoute.Voice) return FoldableShellKind.IMMERSIVE
-    if (!supportsTwoPane) return FoldableShellKind.SINGLE_PANE
-    return when (route) {
-        is AppRoute.Main -> when (route.tab) {
-            RootTab.ROOMS -> FoldableShellKind.ROOMS_TWO_PANE
-            RootTab.MORE -> FoldableShellKind.MORE_TWO_PANE
-            else -> FoldableShellKind.SINGLE_PANE
-        }
-        is AppRoute.RoomChat, is AppRoute.RoomInspector -> FoldableShellKind.ROOMS_TWO_PANE
-        is AppRoute.RunWatch -> if (route.fromChat) FoldableShellKind.ROOMS_TWO_PANE else FoldableShellKind.LIVE_RUN_TWO_PANE
-        is AppRoute.SettingsDetail -> FoldableShellKind.MORE_TWO_PANE
-        is AppRoute.Terminals, is AppRoute.TerminalDetail -> FoldableShellKind.TERMINALS_TWO_PANE
-        is AppRoute.Helpers, is AppRoute.HelperDetail -> FoldableShellKind.HELPERS_TWO_PANE
-        is AppRoute.DocumentReader -> {
-            val ret = route.returnRoute
-            if (ret == null || (ret is AppRoute.Main && ret.tab == RootTab.LIBRARY)) {
-                FoldableShellKind.LIBRARY_DOC_TWO_PANE
-            } else {
-                FoldableShellKind.SINGLE_PANE
-            }
-        }
-        else -> FoldableShellKind.SINGLE_PANE
-    }
 }
 
 @Composable
