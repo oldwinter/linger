@@ -1,9 +1,4 @@
 import {
-  managedPiModelSource,
-  normalizeLocalPiModel,
-  sameLocalPiModel,
-} from "@linger/service-kit/local-pi-model";
-import {
   INTERACTIVE_PRIORITY,
   isBackgroundModelCall,
   isModelCallKind,
@@ -29,14 +24,13 @@ import {
 } from "./model-queue-log.js";
 import type { ModelQueueHealth } from "../../companion-health.js";
 import {
-  buildModelQueueHealthSummary,
+  buildModelQueueHealth,
   endpointKey,
   isByokModelId,
 } from "./model-queue-health.js";
 export { isByokModelId };
 import {
   findRuntimeModel,
-  type LocalComputerModel,
   type LocalRuntimeModelCatalog,
   type LocalRuntimeType,
 } from "./local-computer-management.js";
@@ -49,22 +43,22 @@ import {
 import {
   CONSTRAINED_LOCAL_VRAM_MAX_BYTES,
   endpointLocality,
+  endpointConcurrency,
   isWaiterAborted,
   priorityOf,
   safeNotifyQueuePosition,
   sameModelEndpoint,
   waiterCap,
   type EndpointLocality,
-  type LocalModelsSnapshot,
   type ModelWork,
 } from "./model-queue-helpers.js";
 export {
   CONSTRAINED_LOCAL_VRAM_MAX_BYTES,
   endpointLocality,
+  endpointConcurrency,
   sameModelEndpoint,
   type ModelWork,
 };
-
 export interface ModelEndpoint {
   readonly computerId: string;
   readonly runtimeType: LocalRuntimeType;
@@ -103,17 +97,6 @@ export const CHAIN_NEXT_STEP_MS = 1_000;
 /** Cache protection between interactive turns on constrained local models. */
 export const CONSTRAINED_LOCAL_FOREGROUND_QUIET_MS = 20_000;
 
-/** A Runtime whose every model is on the signed-in account. */
-const SUBSCRIPTION_CONCURRENCY: ConcurrencyRange = { initial: 10, max: 10 };
-/** A Runtime that reaches its models through an API link, or whose models
- * are unknown. */
-const API_CONCURRENCY: ConcurrencyRange = { initial: 1, max: 8 };
-/** An unfixed BYOK endpoint starts at 1 and probes up to 8 via batch TPS. */
-const BYOK_AUTO_CONCURRENCY: ConcurrencyRange = {
-  initial: 1,
-  max: 8,
-  strategy: "batch_tps",
-};
 const GATE_BACKOFF_INITIAL_MS = 5_000;
 const GATE_BACKOFF_MAX_MS = 60_000;
 /** Outcomes that prove a half-open recovery probe reached and completed on the endpoint. */
@@ -131,135 +114,16 @@ const COHORT_JOIN_WINDOW_MS = 250;
  * concurrent wave whose peers just finished still registers peak >= 2. */
 const OVERLOAD_CONCURRENCY_WINDOW_MS = 5_000;
 
-function isValidConcurrency(value: number | undefined): value is number {
-  return value !== undefined && Number.isSafeInteger(value) && value >= 1;
-}
-
 function isByokManagedRange(range: ConcurrencyRange): boolean {
   return Boolean(range.fixed) || range.strategy === "batch_tps";
 }
-
-function pinnedLocalConcurrency(limit: number): ConcurrencyRange {
-  return { initial: limit, max: limit, pinned: true };
-}
-
-/**
- * Units an endpoint runs at once, from where it starts to how far probing may
- * take it. The signed-in account serves many requests and starts high.
- * BYOK endpoints follow three buckets: pinned manual or trusted private
- * `/props` concurrency (`fixed: true`), or unfixed auto probing (`1..8` via
- * comparable batch TPS). Verified local library concurrency stays pinned at
- * the reported slot count.
- */
-export function endpointConcurrency(
-  models:
-    | readonly (Pick<
-        LocalComputerModel,
-        "link" | "concurrency" | "concurrencyFixed"
-      > & {
-        readonly id?: string;
-        readonly isDefault?: boolean;
-      })[]
-    | undefined,
-  localModels?: LocalModelsSnapshot,
-  targetModel?: string,
-): ConcurrencyRange {
-  if (models?.length && models.every(({ link }) => link === "subscription")) {
-    return SUBSCRIPTION_CONCURRENCY;
-  }
-  const defaultModel = models?.length
-    ? (models.find((model) => model.isDefault) ??
-      (models.every((model) => isByokModelId(model.id))
-        ? models[0]
-        : undefined))
-    : undefined;
-  const targetIsLocal =
-    targetModel !== undefined && managedPiModelSource(targetModel) === "local";
-  const targetIsByok = isByokModelId(targetModel);
-  if (
-    targetIsByok ||
-    (!targetIsLocal && defaultModel && isByokModelId(defaultModel.id))
-  ) {
-    const byokModel = targetIsByok
-      ? (models?.find((model) => model.id === targetModel) ??
-        (defaultModel && isByokModelId(defaultModel.id)
-          ? defaultModel
-          : undefined) ??
-        models?.find((model) => isByokModelId(model.id)))
-      : defaultModel;
-    if (isValidConcurrency(byokModel?.concurrency)) {
-      return {
-        initial: byokModel.concurrency,
-        max: byokModel.concurrency,
-        fixed: true,
-      };
-    }
-    return BYOK_AUTO_CONCURRENCY;
-  }
-  const localCatalog = models?.filter(
-    (model) =>
-      model.link !== "subscription" &&
-      !isByokModelId(model.id) &&
-      (!model.concurrencyFixed || managedPiModelSource(model.id) === "local"),
-  );
-  if (targetIsLocal) {
-    const matchedLocal = localCatalog?.find((model) =>
-      sameLocalPiModel(model.id, targetModel),
-    );
-    if (isValidConcurrency(matchedLocal?.concurrency)) {
-      return pinnedLocalConcurrency(matchedLocal.concurrency);
-    }
-    const libraryRows = localModels?.available ? localModels.models : undefined;
-    const matchedRow = libraryRows?.find(
-      (row) =>
-        row.state === "loaded" && sameLocalPiModel(row.pi_model, targetModel),
-    );
-    if (isValidConcurrency(matchedRow?.concurrency)) {
-      return pinnedLocalConcurrency(matchedRow.concurrency);
-    }
-    // A specific local model without measured concurrency must not inherit
-    // another loaded local model's slot pin; only the legacy generic local
-    // sentinel falls through to the catalog/snapshot summary below.
-    if (
-      normalizeLocalPiModel(targetModel) !== "localmodels/localmodels-agent"
-    ) {
-      return API_CONCURRENCY;
-    }
-  }
-  const explicitConcurrencies =
-    localCatalog
-      ?.map((model) => model.concurrency)
-      .filter(isValidConcurrency) ?? [];
-  if (explicitConcurrencies.length > 0) {
-    return pinnedLocalConcurrency(Math.min(...explicitConcurrencies));
-  }
-  const libraryRows = localModels?.available ? localModels.models : undefined;
-  if (libraryRows?.length) {
-    const modelIds = new Set(
-      localCatalog?.map((model) => normalizeLocalPiModel(model.id)),
-    );
-    const loadedConcurrencies = libraryRows
-      .filter(
-        (row) =>
-          row.state === "loaded" &&
-          (!models?.length ||
-            (row.pi_model &&
-              modelIds.has(normalizeLocalPiModel(row.pi_model)))),
-      )
-      .map((row) => row.concurrency)
-      .filter(isValidConcurrency);
-    if (loadedConcurrencies.length > 0) {
-      return pinnedLocalConcurrency(Math.min(...loadedConcurrencies));
-    }
-  }
-  return API_CONCURRENCY;
-}
-
 interface Waiter {
   readonly affinity?: string;
   readonly enqueuedAt: number;
   readonly model?: string;
   readonly kind: string;
+  readonly key: string;
+  readonly botId?: string;
   readonly batchKey?: string;
   readonly priority: () => number;
   readonly seq: number;
@@ -336,12 +200,14 @@ interface EndpointState {
  * leases contribute to occupancy measurements and preemption decisions. */
 export class ModelQueue {
   readonly #endpoints = new Map<string, EndpointState>();
+  readonly #paused = new Set<string>();
   /** Outlives idle endpoints, so what was learned is kept. */
   readonly #limits = new Map<string, AdaptiveLimit>();
   /** Endpoint descriptor for each cached limit key so runtime-wide refreshes re-evaluate every lane. */
   readonly #limitEndpoints = new Map<string, ModelEndpoint>();
   /** Shared BYOK overload cooldown gate per endpoint. */
   readonly #gates = new Map<string, EndpointCooldownGate>();
+  readonly #botActive = new Map<string, number>();
   #seq = 0;
 
   constructor(
@@ -364,6 +230,7 @@ export class ModelQueue {
       endpoint: ModelEndpoint,
     ) => EndpointLocality | number = () => 0,
     private readonly hostAdmission?: HostAdmissionGate,
+    private readonly botDesiredConcurrency?: number,
   ) {}
 
   /** A model request on endpoint finished, whoever holds its place. Pass
@@ -527,6 +394,8 @@ export class ModelQueue {
         };
         const waiter: Waiter = {
           kind: work.kind,
+          key: work.key,
+          ...(work.botId ? { botId: work.botId } : {}),
           affinity: work.affinity,
           ...this.#waiterLocality(endpoint, queuedAt),
           ...(work.batchKey ? { batchKey: work.batchKey } : {}),
@@ -613,15 +482,47 @@ export class ModelQueue {
     }
   }
 
-  /** Pure read-only summary of all active/learned lanes, adaptive caps, overload cooldowns, and quiet windows. */
+  pause(endpoint: ModelEndpoint): boolean {
+    const key = endpointKey(endpoint);
+    const changed = !this.#paused.has(key);
+    this.#paused.add(key);
+    const state = this.#endpoints.get(key);
+    if (state) this.#wakeAt(state, Infinity);
+    if (state) this.#notifyQueuePositions(state);
+    return changed;
+  }
+  resume(endpoint: ModelEndpoint): boolean {
+    const key = endpointKey(endpoint);
+    const changed = this.#paused.delete(key);
+    const state = this.#endpoints.get(key);
+    if (state && changed) this.#drain(state);
+    return changed;
+  }
+  cancelWaiting(endpoint: ModelEndpoint, key: string): boolean {
+    const state = this.#endpoints.get(endpointKey(endpoint));
+    const waiter = state?.waiting.find((candidate) => candidate.key === key);
+    if (!state || !waiter) return false;
+    this.#removeWaiter(state, waiter);
+    waiter.reject(new DOMException("Model queue wait canceled", "AbortError"));
+    this.#drainAfterAbort(state);
+    return true;
+  }
   healthSummary(computerId?: string): ModelQueueHealth {
-    return buildModelQueueHealthSummary({
+    return buildModelQueueHealth({
       now: this.now(),
       computerId,
-      endpoints: this.#endpoints,
+      states: this.#endpoints,
+      paused: this.#paused,
       limits: this.#limits,
       limitEndpoints: this.#limitEndpoints,
       gates: this.#gates,
+      ...(this.hostAdmission ? { hostAdmission: this.hostAdmission } : {}),
+      ...(this.botDesiredConcurrency !== undefined
+        ? { desiredConcurrency: this.botDesiredConcurrency }
+        : {}),
+      ...(this.botDesiredConcurrency !== undefined
+        ? { botActive: this.#botActive }
+        : {}),
     });
   }
 
@@ -754,6 +655,7 @@ export class ModelQueue {
       state.occupancy.record(this.now(), state.active);
       this.#drain(state);
       if (
+        this.botDesiredConcurrency !== undefined ||
         isHostUnderPressure(
           this.hostAdmission,
           state.endpoint.computerId,
@@ -783,6 +685,7 @@ export class ModelQueue {
         this.#releaseProbeWaveLease(state, leaseId);
         state.occupancy.record(now, state.active);
       }
+      this.#releaseBotLease(work.botId);
       logModelQueueFinished(
         state.endpoint,
         work,
@@ -793,6 +696,7 @@ export class ModelQueue {
       );
       this.#drain(state);
       if (
+        this.botDesiredConcurrency !== undefined ||
         isHostUnderPressure(
           this.hostAdmission,
           state.endpoint.computerId,
@@ -861,6 +765,8 @@ export class ModelQueue {
           };
           waiter = {
             kind: work.kind,
+            key: work.key,
+            ...(work.botId ? { botId: work.botId } : {}),
             affinity: work.affinity,
             batchKey: work.batchKey,
             ...this.#waiterLocality(endpoint, this.now()),
@@ -977,7 +883,12 @@ export class ModelQueue {
     let earliestTakeoverDeadline = Infinity;
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
-      const cap = probeCap ?? waiterCap(limit, waiter);
+      if (this.#botAtCapacity(waiter)) continue;
+      const cap =
+        probeCap ??
+        (this.botDesiredConcurrency !== undefined
+          ? limit.value
+          : waiterCap(limit, waiter));
       if (state.active >= cap) continue;
       earliestTakeoverDeadline = Math.min(
         earliestTakeoverDeadline,
@@ -986,7 +897,12 @@ export class ModelQueue {
     }
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
-      const cap = probeCap ?? waiterCap(limit, waiter);
+      if (this.#botAtCapacity(waiter)) continue;
+      const cap =
+        probeCap ??
+        (this.botDesiredConcurrency !== undefined
+          ? limit.value
+          : waiterCap(limit, waiter));
       if (state.active >= cap) continue;
       if (
         shouldDeferForHostPressure(
@@ -1208,6 +1124,12 @@ export class ModelQueue {
       state.locality = this.#locality({ ...state.endpoint, model: next.model });
     }
     state.places.occupy(place, leaseId, next);
+    if (next.botId && next.resumeLeaseId === undefined) {
+      this.#botActive.set(
+        next.botId,
+        (this.#botActive.get(next.botId) ?? 0) + 1,
+      );
+    }
     if (isBackgroundModelCall(next.kind) && next.batchKey) {
       state.activeBatchLeases.set(leaseId, {
         batchKey: next.batchKey,
@@ -1228,6 +1150,20 @@ export class ModelQueue {
     this.#removeWaiter(state, next);
     next.admit(leaseId);
     return leaseId;
+  }
+
+  #botAtCapacity(waiter: Waiter): boolean {
+    if (!waiter.botId || this.botDesiredConcurrency === undefined) return false;
+    const active = this.#botActive.get(waiter.botId) ?? 0;
+    const resumedLease = waiter.resumeLeaseId === undefined ? 0 : 1;
+    return active - resumedLease >= this.botDesiredConcurrency;
+  }
+
+  #releaseBotLease(botId: string | undefined): void {
+    if (!botId) return;
+    const active = (this.#botActive.get(botId) ?? 1) - 1;
+    if (active > 0) this.#botActive.set(botId, active);
+    else this.#botActive.delete(botId);
   }
 
   #prepareProbe(state: EndpointState, limit: AdaptiveLimit, now: number): void {
@@ -1378,6 +1314,12 @@ export class ModelQueue {
     state.waiting.sort((a, b) => a.priority() - b.priority() || a.seq - b.seq);
     const limit = this.#limit(state.key, state.endpoint);
     const now = this.now();
+    if (this.#paused.has(state.key)) {
+      this.#wakeAt(state, Infinity);
+      this.#notifyQueuePositions(state);
+      this.#prune(state);
+      return;
+    }
     const recovered = limit.recover(now);
     if (recovered) {
       logModelQueueLimitChanged(state.endpoint, recovered, limit.ceiling);
@@ -1480,7 +1422,11 @@ export class ModelQueue {
     for (const waiter of state.waiting) {
       if (isWaiterAborted(waiter)) continue;
       const priority = waiter.priority();
-      const excess = state.active - waiterCap(limit, waiter);
+      const botCap =
+        waiter.botId !== undefined && this.botDesiredConcurrency !== undefined
+          ? this.botDesiredConcurrency
+          : Infinity;
+      const excess = state.active - Math.min(waiterCap(limit, waiter), botCap);
       if (priority <= INTERACTIVE_PRIORITY && excess >= 0) {
         this.onInteractiveWait(state.endpoint, priority, excess + 1);
         return;
@@ -1523,3 +1469,4 @@ export class ModelQueue {
     }
   }
 }
+import { normalizeLocalPiModel } from "@linger/service-kit/local-pi-model";

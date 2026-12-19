@@ -202,6 +202,7 @@ export class RunnerModelInvocation {
       : undefined;
     const queueWork: ModelWork = {
       ...queue,
+      botId: request.agentId,
       batchKey,
       ...(request.sessionKey
         ? {

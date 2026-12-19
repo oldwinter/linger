@@ -57,6 +57,30 @@ describe("readAgentServiceConfig", () => {
     ).toThrow("LINGER_LOCAL_SPEECH must be on or off");
   });
 
+  it("defaults each Bot to three slots and accepts an arbitrary positive override", () => {
+    expect(readAgentServiceConfig(seed).modelQueueConcurrency).toBe(3);
+    expect(
+      readAgentServiceConfig({
+        ...seed,
+        LINGER_AGENT_MODEL_QUEUE_CONCURRENCY: " 6 ",
+      }).modelQueueConcurrency,
+    ).toBe(6);
+    expect(
+      readAgentServiceConfig({
+        ...seed,
+        LINGER_AGENT_MODEL_QUEUE_CONCURRENCY: "9",
+      }).modelQueueConcurrency,
+    ).toBe(9);
+    expect(() =>
+      readAgentServiceConfig({
+        ...seed,
+        LINGER_AGENT_MODEL_QUEUE_CONCURRENCY: "0",
+      }),
+    ).toThrow(
+      "LINGER_AGENT_MODEL_QUEUE_CONCURRENCY must be a positive safe integer",
+    );
+  });
+
   it.each([
     [undefined, false],
     ["", false],
