@@ -100,6 +100,10 @@ import {
 } from "./use-my-documents-tree-model";
 import { useWorkspaceTree } from "./workspace-tree";
 
+const DocumentTableDialog = lazy(
+  () => import("./document-table/document-table-dialog"),
+);
+
 const UnifiedDocumentTimelineDialog = lazy(() =>
   import("@/features/rooms/documents/unified-document-timeline-dialog").then(
     (module) => ({ default: module.UnifiedDocumentTimelineDialog }),
@@ -132,6 +136,7 @@ export function LibraryDocumentsPage() {
   const treeFolders = treeItems.filter(
     (item): item is DocumentTreeFolder => item.node_kind === "folder",
   );
+  const [extracting, setExtracting] = useState(false);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const { browsedTree, folderId, levelDocuments, openedFolder, trail } =
     useLibraryFolderLevel({
@@ -256,6 +261,16 @@ export function LibraryDocumentsPage() {
         />
       ) : null}
       {rename.dialog}
+      {extracting && recentAccountId ? (
+        <Suspense fallback={<Spinner />}>
+          <DocumentTableDialog
+            key={JSON.stringify([recentAccountId, tenantId])}
+            accountId={recentAccountId}
+            tenantId={tenantId}
+            onClose={() => setExtracting(false)}
+          />
+        </Suspense>
+      ) : null}
       {creatingFolder ? (
         <NewFolderDialog
           defaultName={nextFolderName(treeItems, ownedFolderId, t)}
@@ -345,7 +360,7 @@ export function LibraryDocumentsPage() {
       ) : null}
       <FileDropTarget
         // Dropped files and folders land in the open folder, or My pages root.
-        canAccept={() => tab === "owned" && !createBusy}
+        canAccept={() => !extracting && tab === "owned" && !createBusy}
         className="relative flex min-h-0 min-w-0 flex-1"
         onFiles={(_files, transfer) =>
           treeModel.onExternalDropFiles(
@@ -368,6 +383,9 @@ export function LibraryDocumentsPage() {
               createBusy={createBusy}
               importRef={treeModel.importRef}
               onCreateDocument={() => treeModel.onCreateDocument(ownedFolderId)}
+              onExtractTable={
+                recentAccountId ? () => setExtracting(true) : undefined
+              }
               onImport={(file) => {
                 if (tab !== "owned") chooseTab("owned");
                 treeModel.onImport(file, ownedFolderId);

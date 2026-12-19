@@ -3,6 +3,7 @@ import {
   FileImportIcon,
   FolderAddIcon,
   FolderUploadIcon,
+  GridTableIcon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
 import { type RefObject, useRef } from "react";
@@ -19,6 +20,7 @@ export function LibraryDocumentsHeader({
   createBusy,
   importRef,
   onCreateDocument,
+  onExtractTable,
   onImport,
   onImportPick,
   onNewFolder,
@@ -27,6 +29,7 @@ export function LibraryDocumentsHeader({
   createBusy: boolean;
   importRef: RefObject<HTMLInputElement | null>;
   onCreateDocument: () => void;
+  onExtractTable?: () => void;
   onImport: (file: File) => void;
   onImportPick: () => void;
   onNewFolder: () => void;
@@ -90,6 +93,13 @@ export function LibraryDocumentsHeader({
               icon: <Icon icon={FolderUploadIcon} size={14} />,
               label: t(m.uploadFolder),
               onSelect: () => folderInputRef.current?.click(),
+            },
+            {
+              disabled: !onExtractTable,
+              icon: <Icon icon={GridTableIcon} size={14} />,
+              label: t(m.extractTable),
+              onSelect: () => onExtractTable?.(),
+              voiceRisk: "never",
             },
           ]}
           label={t(m.createInMyPages)}

@@ -15,6 +15,7 @@ export const libraryMessages = defineMessages("library", {
   newFolder: "New folder",
   importFile: "Import",
   uploadFolder: "Upload folder",
+  extractTable: "Extract a table from files",
   createInMyPages: "Create in My pages",
   releaseToUploadTo: "Release to upload to {folder}",
   loadingHistory: "Loading history…",
