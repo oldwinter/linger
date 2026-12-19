@@ -17,9 +17,9 @@ describe(
       screen,
     }) => {
       await app.open(`/t/${MOCK_TENANT_ID}/library`);
-      await expect(screen.getByRole("tab", "My pages")).toBeVisible();
-      await expect(screen.getByRole("tab", "Shared with me")).toBeVisible();
-      await expect(screen.getByRole("tab", "Meetings")).toBeVisible();
+      await expect(screen.getByRole("link", "My pages")).toBeVisible();
+      await expect(screen.getByRole("link", "Shared with me")).toBeVisible();
+      await expect(screen.getByRole("link", "Meetings")).toBeVisible();
 
       // Create a personal folder.
       await screen.getByRole("button", "Create in My pages").tap();
@@ -59,7 +59,38 @@ describe(
       app,
       browser,
       screen,
+      authenticatedTeamhub,
     }) => {
+      authenticatedTeamhub.override(
+        "GET",
+        /^\/v0\/web-search\/backends$/,
+        () => {
+          return {
+            json: {
+              active_backend: "brave",
+              backends: [
+                {
+                  id: "brave",
+                  name: "Brave Search",
+                  key_state: "verified",
+                  status: "ready",
+                  requires_api_key: true,
+                  configured: true,
+                },
+                {
+                  configured: true,
+                  description:
+                    "Built-in privacy search with no API key required.",
+                  id: "duckduckgo",
+                  name: "DuckDuckGo",
+                  requires_api_key: false,
+                },
+              ],
+            },
+            status: 200,
+          };
+        },
+      );
       await app.open(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat`);
       await expect(
         screen.getByRole("navigation", "Primary navigation"),
@@ -90,7 +121,7 @@ describe(
       await expect(screen.getByRole("tab", "Wiki")).toBeVisible();
       await expect(screen.getByRole("tab", "Profile")).toBeVisible();
 
-      // Connectors renders Direct Google OAuth, Web search (DuckDuckGo), and Webhooks redirect.
+      // Connectors renders Direct Google OAuth, Web search (active key providers), and Webhooks redirect.
       await app.open(`/t/${MOCK_TENANT_ID}/apps`);
       await expect(
         browser.locator('input[aria-label="Search connectors"]'),
@@ -100,7 +131,8 @@ describe(
       ).toBeVisible();
 
       await screen.getByRole("button", "Web search").tap();
-      await expect(screen.getByText("DuckDuckGo")).toBeVisible();
+      await expect(screen.getByRole("button", "Brave Search")).toBeVisible();
+      await expect(screen.getByText("DuckDuckGo")).toBeHidden();
 
       await app.open(`/t/${MOCK_TENANT_ID}/apps/webhooks`);
       await expect(browser).toHaveURL(

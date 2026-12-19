@@ -60,6 +60,24 @@ export default defineConfig({
   },
   use: {
     baseURL: webUrl,
+    actionTimeout: 15_000,
+    navigationTimeout: 30_000,
+    // These journeys use the full Room navigation and panel controls.
+    // Seed only the disposable test origin. Simple-mode scenarios override it.
+    storageState: {
+      cookies: [],
+      origins: [
+        {
+          origin: webUrl,
+          localStorage: [
+            {
+              name: "linger.interface.v1:account_alice",
+              value: JSON.stringify({ mode: "expert" }),
+            },
+          ],
+        },
+      ],
+    },
     screenshot: "only-on-failure",
     trace: "retain-on-failure",
     video: "retain-on-failure",
@@ -67,14 +85,14 @@ export default defineConfig({
   webServer: shouldManageWebServers
     ? [
         {
-          command: `pnpm --filter @linger/web run build:assets && PLAYWRIGHT_ROOM_DOCUMENT_WEB_PORT=${webPort} PLAYWRIGHT_ROOM_DOCUMENT_TEAMHUB_PORT=${teamHubPort} PLAYWRIGHT_ROOM_DOCUMENT_RUNTIME_PORT=${runtimePort} pnpm --filter @linger/web exec node e2e/room-startup-production-server.mjs`,
+          command: `${process.env.E2E_REAL_SKIP_WEB_BUILD === "1" ? "" : "pnpm --filter @linger/web run build:assets && "}PLAYWRIGHT_ROOM_DOCUMENT_WEB_PORT=${webPort} PLAYWRIGHT_ROOM_DOCUMENT_TEAMHUB_PORT=${teamHubPort} PLAYWRIGHT_ROOM_DOCUMENT_RUNTIME_PORT=${runtimePort} pnpm --filter @linger/web exec node e2e/room-startup-production-server.mjs`,
           cwd: "..",
           reuseExistingServer: false,
           timeout: 180_000,
           url: `${webUrl}/healthz`,
         },
         {
-          command: `WEB_PUBLIC_ORIGIN=${webUrl} TEAMHUB_TEST_POSTGRES_PORT=${postgresPort} ROOM_DOCUMENT_E2E_CONTROL_PORT=${controlPort} ROOM_DOCUMENT_E2E_TEAMHUB_PORT=${teamHubPort} ROOM_DOCUMENT_E2E_RUNTIME_PORT=${runtimePort} ROOM_DOCUMENT_E2E_TEAMHUB_STARTUP_TIMEOUT_MS=120000 apps/teamhub/scripts/with-test-database.sh pnpm --filter @linger/node-services exec tsx tests/document/realtime-e2e-harness.ts`,
+          command: `WEB_PUBLIC_ORIGIN=${webUrl} TEAMHUB_TEST_POSTGRES_PORT=${postgresPort} ROOM_DOCUMENT_E2E_CONTROL_PORT=${controlPort} ROOM_DOCUMENT_E2E_TEAMHUB_PORT=${teamHubPort} ROOM_DOCUMENT_E2E_RUNTIME_PORT=${runtimePort} ROOM_DOCUMENT_E2E_TEAMHUB_STARTUP_TIMEOUT_MS=120000 exec node e2e/managed-backend.mjs scripts/verification/with-test-database.sh node --import tsx apps/node-services/tests/document/realtime-e2e-harness.ts`,
           cwd: "..",
           stdout: "pipe",
           gracefulShutdown: { signal: "SIGTERM", timeout: 30_000 },

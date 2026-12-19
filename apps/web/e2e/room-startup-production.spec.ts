@@ -131,7 +131,7 @@ test("production Room startup records cold and warm document loads", async ({
           sum + agent.skill_bindings.length,
         0,
       ),
-    ).toBe(8 * 13 + 8); // Thirteen defaults each; four explicit bindings on two Agents.
+    ).toBe(8 * 15 + 8); // Fifteen defaults each; four explicit bindings on two Agents.
     const target = agents.find(
       (agent: { actor: { display_name: string } }) =>
         agent.actor.display_name === "Directory Agent 1",

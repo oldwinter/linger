@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -67,6 +67,11 @@ describe("e2e-inc/e2e suite configuration", () => {
 
     expect(webConfig.reporters).toContain("junit");
     expect(realConfig.reporters).toContain("junit");
+    for (const config of [webConfig, realConfig]) {
+      expect(config.targets[0]?.app?.command?.inheritEnv).toContain(
+        "pnpm_config_enable_global_virtual_store",
+      );
+    }
   });
 
   it("configures the real full-stack suite for managed disposable startup and APP_URL override", async () => {
@@ -103,6 +108,45 @@ describe("e2e-inc/e2e suite configuration", () => {
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("--port must be an integer");
   });
+
+  it.each([
+    ["e2e.config.ts", "web"],
+    ["e2e.real.config.ts", "web-real"],
+  ])(
+    "collects every runnable fixture and test in %s",
+    (config, target) => {
+      // Use the actual collector so fixture binding errors fail before a browser starts.
+      const result = spawnSync(
+        process.execPath,
+        [
+          join(repoRoot, "node_modules/e2e/dist/cli/bin.js"),
+          "list",
+          "--config",
+          config,
+          "--reporter",
+          "json",
+        ],
+        { encoding: "utf8", timeout: 25_000 },
+      );
+      expect(result.status, result.stderr || result.stdout).toBe(0);
+      const { pairs } = JSON.parse(result.stdout) as {
+        pairs: { file: string; disposition: string; target: string }[];
+      };
+      const files = collectE2EFiles(testsRoot).filter(
+        (file) =>
+          file.startsWith(join(testsRoot, "real") + sep) ===
+          (target === "web-real"),
+      );
+      expect(files.length).toBeGreaterThan(0);
+      expect(new Set(pairs.map((pair) => join(repoRoot, pair.file)))).toEqual(
+        new Set(files),
+      );
+      for (const pair of pairs) {
+        expect(pair).toMatchObject({ target, disposition: "run" });
+      }
+    },
+    30_000,
+  );
 
   it("keeps all e2e test files free of hardcoded developer ports and networkidle waits", () => {
     const files = collectE2EFiles(testsRoot);

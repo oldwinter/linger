@@ -1,6 +1,7 @@
 import { test as base } from "@e2e-dev/web";
 import { expect } from "e2e";
 
+import { configureExpertBrowser } from "./support/expert-mode.ts";
 import { MockTeamHub } from "./support/mock-teamhub.ts";
 
 export interface AuthenticatedWebFixtures {
@@ -21,6 +22,7 @@ export interface UnauthenticatedWebFixtures {
 export const test = base.extend<AuthenticatedWebFixtures>({
   authenticatedTeamhub: [
     async ({ browser }, use) => {
+      await browser.addInitScript(configureExpertBrowser);
       await installPageErrorCollector(browser);
       const mock = new MockTeamHub({ authenticated: true });
       await browser.route("**", (route) => mock.handle(route));
@@ -37,6 +39,7 @@ export const test = base.extend<AuthenticatedWebFixtures>({
 export const unauthenticatedTest = base.extend<UnauthenticatedWebFixtures>({
   teamhub: [
     async ({ browser }, use) => {
+      await browser.addInitScript(configureExpertBrowser);
       await installPageErrorCollector(browser);
       const mock = new MockTeamHub({ authenticated: false });
       await browser.route("**", (route) => mock.handle(route));

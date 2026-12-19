@@ -1,7 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
-import { blockExternalFonts } from "./room-document-collaboration-test-support";
+import {
+  blockExternalFonts,
+  renameCreatedRoom,
+} from "./room-document-collaboration-test-support";
 import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client";
 
 async function signIn(page: Page) {
@@ -202,15 +205,7 @@ test("Room startup keeps chat usable while auxiliary services load", async ({
     await page
       .getByRole("menuitem", { name: "Create Room", exact: true })
       .click();
-    const dialog = page.getByRole("dialog", {
-      name: "Create Room",
-      exact: true,
-    });
     const name = "Startup second Room";
-    await dialog.getByLabel("Room name").fill(name);
-    await dialog
-      .getByRole("button", { name: "Create Room", exact: true })
-      .click();
     const addMembers = page.getByRole("dialog", {
       name: "Add Room members",
       exact: true,
@@ -224,6 +219,7 @@ test("Room startup keeps chat usable while auxiliary services load", async ({
     await expect(
       page.getByRole("textbox", { name: "Message Room", exact: true }),
     ).toBeVisible();
+    await renameCreatedRoom(page, name);
     const secondUrl = new URL(page.url()).pathname;
     await page.goto(roomUrl);
     await expect(

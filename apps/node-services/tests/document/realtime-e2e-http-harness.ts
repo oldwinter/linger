@@ -13,7 +13,7 @@ export interface RealtimeE2EControl {
   holdAppends(): void;
   isReady(): boolean;
   releaseAppends(): void;
-  reset(): Promise<Record<string, unknown>>;
+  reset(withAgentReply?: boolean): Promise<Record<string, unknown>>;
   startRuntime(): Promise<void>;
   state(): Record<string, unknown>;
   stop(): Promise<void>;
@@ -28,13 +28,39 @@ export async function startRealtimeE2EHttpHarness(
     void handleRequest(harness, request, response);
   });
   await listen(server, port);
+  let stopping = false;
+  async function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    // Stop accepting requests even if the runtime or a database close rejects.
+    const results = await Promise.allSettled([
+      closeServer(server),
+      Promise.resolve().then(() => harness.stop()),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") {
+        process.stderr.write(
+          "E2E shutdown failed: " + describeError(result.reason) + "\n",
+        );
+        process.exitCode = 1;
+      }
+    }
+    if (!process.exitCode && process.connected && process.send) {
+      process.send("stopped", (error: Error | null) =>
+        process.exit(error ? 1 : 0),
+      );
+      return;
+    }
+    process.exit(process.exitCode ?? 0);
+  }
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.once(signal, () => {
-      void harness
-        .stop()
-        .then(() => closeServer(server))
-        .finally(() => process.exit(0));
+    process.on(signal, () => void shutdown());
+  }
+  if (process.connected) {
+    process.on("message", (message) => {
+      if (message === "stop") void shutdown();
     });
+    process.on("disconnect", () => void shutdown());
   }
 }
 
@@ -107,6 +133,9 @@ async function handleControlRequest(
 ): Promise<Record<string, unknown> | undefined> {
   if (path === "/__e2e/reset") {
     return harness.reset();
+  }
+  if (path === "/__e2e/reset/answered") {
+    return harness.reset(true);
   }
   if (path === "/__e2e/cleanup") {
     await harness.cleanup();

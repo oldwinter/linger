@@ -1,4 +1,4 @@
-import { expect, test, type Request } from "@playwright/test";
+import { expect, test, type Request, type Route } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client";
 
@@ -102,7 +102,11 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
     expect(sent.status(), await sent.text()).toBe(201);
     const [attachment] = (await sent.json()).attachments;
     const auth = await page.context().storageState();
-    for (const entry of ["card", "direct", "version", "attachment"] as const) {
+    const entries = ["card", "direct", "version", "attachment"] as const;
+    for (const entry of entries) {
+      await test.step(`Open via ${entry}`, () => openEntry(entry));
+    }
+    async function openEntry(entry: (typeof entries)[number]) {
       const entryFilename =
         entry === "attachment" ? attachmentFilename : filename;
       const entryDocumentId =
@@ -111,7 +115,10 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
         entry === "attachment"
           ? attachment.document_version_id
           : document.current_version.id;
-      const context = await browser.newContext({ baseURL, storageState: auth });
+      const context = await browser.newContext({
+        baseURL,
+        storageState: auth,
+      });
       try {
         const urls: string[] = [];
         const errors: string[] = [];
@@ -133,7 +140,38 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
           if (record) record.end = performance.now();
         });
         const reader = await context.newPage();
+        const openPath = `/v0/documents/${entryDocumentId}/open`;
+        const versionPath = `/v0/document-versions/${entryVersionId}`;
+        const contentPath = versionPath + "/content";
+        const downloads = () =>
+          timed.filter((request) => request.path === contentPath);
+        // Fetch the real authorization response but keep it away from the client.
+        // A serial loader cannot start its download while this barrier is held.
+        let held: Route | undefined;
+        await reader.route(
+          "**" + openPath,
+          (route) => {
+            held = route;
+          },
+          { times: 1 },
+        );
         let clickedAt = 0;
+        // Hydration may revalidate the card while Playwright waits for its
+        // button to become actionable. Start the budget at the browser event.
+        await reader.exposeFunction("markPreviewClick", () => {
+          clickedAt = performance.now();
+        });
+        await reader.addInitScript(() => {
+          window.addEventListener(
+            "click",
+            () => {
+              void (
+                window as Window & { markPreviewClick?: () => Promise<void> }
+              ).markPreviewClick?.();
+            },
+            { capture: true, once: true },
+          );
+        });
         reader.on("pageerror", (error) => errors.push(error.message));
         if (entry === "direct") {
           await reader.goto(`/t/${fixture.tenant_id}/documents/${document.id}`);
@@ -147,7 +185,6 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
             `/t/${fixture.tenant_id}/rooms/${fixture.room_id}/chat`,
           );
           await cardVersion;
-          clickedAt = performance.now();
           await reader
             .getByRole("button", {
               name: `Preview ${entryFilename}`,
@@ -176,12 +213,42 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
             `/t/${fixture.tenant_id}/rooms/${fixture.room_id}/chat`,
           );
           await cardVersion;
-          clickedAt = performance.now();
           await reader
             .getByRole("article")
             .filter({ hasText: "Pinned Version" })
             .getByRole("button", { name: `Preview ${filename}`, exact: true })
             .click();
+        }
+        await expect
+          .poll(() => held?.request().method(), {
+            message: entry + " POST open",
+          })
+          .toBe("POST");
+        const route = held!;
+        const authorized = await route.fetch({ maxRetries: 0 });
+        try {
+          expect(authorized.status()).toBe(200);
+          expect(await authorized.json()).toMatchObject({
+            document: { id: entryDocumentId },
+            current_version: { id: entryVersionId },
+          });
+          if (entry === "direct") {
+            expect(downloads()).toHaveLength(0);
+          } else {
+            await expect
+              .poll(() => downloads().map((request) => request.method), {
+                message:
+                  entry + " must prefetch this Version while open is held",
+              })
+              .toEqual(["GET"]);
+          }
+          expect(
+            await reader
+              .locator(`iframe[title="Basic preview ${entryFilename}"]`)
+              .count(),
+          ).toBe(0);
+        } finally {
+          await route.fulfill({ response: authorized });
         }
         const frame = reader.frameLocator(
           `iframe[title="Basic preview ${entryFilename}"]`,
@@ -193,6 +260,7 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
           reader.getByText("Preparing basic preview", { exact: true }),
         ).toBeHidden();
         await expect(frame.locator("img")).toBeVisible();
+        if (entry !== "direct") expect(clickedAt).toBeGreaterThan(0);
         const scripts = urls.filter((url) => url.endsWith(".js"));
         expect(
           scripts.some((url) => url.includes("office-preview-frame-")),
@@ -203,17 +271,14 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
           ),
         ).toBe(true);
         expect(scripts.filter((url) => unrelated.test(url))).toEqual([]);
-        expect(
-          urls.filter(
-            (url) => url === `/v0/document-versions/${entryVersionId}/content`,
-          ),
-        ).toHaveLength(1);
-        const openPath = `/v0/documents/${entryDocumentId}/open`;
-        const versionPath = `/v0/document-versions/${entryVersionId}`;
-        const content = timed.find(
-          (request) => request.path === `${versionPath}/content`,
-        );
+        expect(downloads()).toHaveLength(1);
+        const [content] = downloads();
         expect(content, "content request must be recorded").toBeDefined();
+        expect(content!.method).toBe("GET");
+        expect(content!.start).toBeGreaterThanOrEqual(clickedAt);
+        expect(
+          timed.filter((request) => request.path === openPath),
+        ).toHaveLength(1);
         const open = timed.find(
           (request) =>
             request.method === "POST" &&
@@ -266,7 +331,10 @@ test("ordinary Office entry and direct link load only preview dependencies", asy
         });
         if (entry === "direct") {
           await reader
-            .getByRole("button", { name: "More Document actions", exact: true })
+            .getByRole("button", {
+              name: "More Document actions",
+              exact: true,
+            })
             .click();
           await reader
             .getByRole("menuitem", { name: "Page history", exact: true })

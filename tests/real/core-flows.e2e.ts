@@ -1,3 +1,4 @@
+import { configureExpertBrowser } from "../support/expert-mode.ts";
 import { describe, test } from "@e2e-dev/web";
 import { expect } from "e2e";
 
@@ -18,10 +19,10 @@ describe(
       browser,
       screen,
     }) => {
+      await browser.addInitScript(configureExpertBrowser);
       await app.open("/");
       await expect(browser).toHaveURL(/\/t\/[^/]+\/rooms\/[^/]+\/chat$/);
 
-      const main = screen.getByRole("main");
       const composer = browser.locator('[aria-label="Message Room"]');
       await expect(composer).toBeVisible();
 
@@ -30,10 +31,16 @@ describe(
       await composer.pressSequentially(body);
       await screen.getByRole("button", "Send message").tap();
 
-      await expect(main.getByText(body)).toBeVisible();
+      const message = browser
+        .locator('article[data-message-id]:not([data-message-id^="local:"])')
+        .filter({ hasText: body });
+      await expect(message).toBeVisible();
+      const id = await message.getAttribute("data-message-id");
+      if (!id) throw new Error("Missing persisted Room message ID");
 
       await browser.reload();
-      await expect(main.getByText(body)).toBeVisible();
+      await expect(message).toBeVisible();
+      await expect(message).toHaveAttribute("data-message-id", id);
     });
 
     test("creates a Work Item on Dashboard, adds a comment, and persists across reload", async ({
@@ -41,6 +48,7 @@ describe(
       browser,
       screen,
     }) => {
+      await browser.addInitScript(configureExpertBrowser);
       await app.open("/");
       await expect(browser).toHaveURL(/\/t\/[^/]+\/rooms\/[^/]+\/chat$/);
 
@@ -75,6 +83,7 @@ describe(
       browser,
       screen,
     }) => {
+      await browser.addInitScript(configureExpertBrowser);
       await app.open("/");
       await expect(browser).toHaveURL(/\/t\/[^/]+\/rooms\/[^/]+\/chat$/);
 
@@ -102,14 +111,15 @@ describe(
       browser,
       screen,
     }) => {
+      await browser.addInitScript(configureExpertBrowser);
       await app.open("/");
       await expect(browser).toHaveURL(/\/t\/[^/]+\/rooms\/[^/]+\/chat$/);
       const tenantId = extractTenantId(await browser.url());
 
       await screen.getByRole("link", "Library").tap();
       await expect(browser).toHaveURL(new RegExp(`/t/${tenantId}/library$`));
-      await expect(screen.getByRole("tab", "My pages")).toBeVisible();
-      await expect(screen.getByRole("tab", "Shared with me")).toBeVisible();
+      await expect(screen.getByRole("link", "My pages")).toBeVisible();
+      await expect(screen.getByRole("link", "Shared with me")).toBeVisible();
 
       await app.open(`/t/${tenantId}/studio`);
       await expect(screen.getByTestId("live-studio-page")).toBeVisible();

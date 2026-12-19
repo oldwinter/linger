@@ -1406,10 +1406,11 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		return current
 	}
 	startStopGen := l.stopGen
+	startedJobs := l.jobsAtReadStartLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	snapshot, parsedSpecs := l.read(ctx)
-	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle)
+	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle, startedJobs)
 }
 
 // refreshForKitSwap runs a single live `library status` against candidate
@@ -1437,6 +1438,9 @@ func (l *Library) refreshForKitSwap(
 	if newTool == nil || !newTool.installed() {
 		return fmt.Errorf("%s: localmodels tool is not installed", CodeToolNotInstalled)
 	}
+	l.mu.Lock()
+	startedJobs := l.jobsAtReadStartLocked()
+	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	stdout, exitCode, runErr := l.runOnceWithTool(verifyCtx, newTool, Action{Name: ActionRefresh})
 	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
@@ -1469,7 +1473,7 @@ func (l *Library) refreshForKitSwap(
 		onVerified()
 	}
 	newTool.CacheVersion(snapshot.ToolVersion)
-	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle)
+	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle, startedJobs)
 	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
 		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
 	}
@@ -1489,6 +1493,7 @@ func (l *Library) finishRefreshLocked(
 	parsedSpecs []DirectPiModelSpec,
 	startStopGen uint64,
 	readAfterSettle bool,
+	startedJobs map[string]*job,
 ) wire.LocalModelsSnapshot {
 	if ctx.Err() != nil {
 		// A read cut short by its caller says nothing about the library.
@@ -1614,7 +1619,7 @@ func (l *Library) finishRefreshLocked(
 	}
 	l.unreadable = !snapshot.Available
 	l.mu.Unlock()
-	committed := l.commit(snapshot, readAfterSettle)
+	committed := l.commit(snapshot, readAfterSettle, startedJobs)
 	if committed.Available {
 		l.syncPiCompactionSettings(committed)
 	}
@@ -2199,11 +2204,12 @@ func (l *Library) preserveSupervisedDownloadsLocked(snapshot *wire.LocalModelsSn
 	}
 }
 
-func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool) wire.LocalModelsSnapshot {
+func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool, startedJobs map[string]*job) wire.LocalModelsSnapshot {
 	l.publishMu.Lock()
 	defer l.publishMu.Unlock()
 	l.mu.Lock()
 	l.preserveSupervisedDownloadsLocked(&snapshot)
+	l.keepRowsForJobsChangedDuringReadLocked(&snapshot, startedJobs)
 	l.applyEngineUpgradeOverlaysLocked(&snapshot)
 	activeDownloads := make(map[string]struct{})
 	for i := range snapshot.Models {
@@ -3166,6 +3172,9 @@ func (l *Library) superviseJob(action Action, events <-chan libraryEvent, ended 
 func (l *Library) phaseStarted(event libraryEvent) {
 	l.refreshMu.Lock()
 	readAfterSettle := l.settled()
+	l.mu.Lock()
+	startedJobs := l.jobsAtReadStartLocked()
+	l.mu.Unlock()
 	snapshot, _ := l.read(l.ctx)
 	if l.ctx.Err() != nil {
 		l.refreshMu.Unlock()
@@ -3194,6 +3203,7 @@ func (l *Library) phaseStarted(event libraryEvent) {
 		return
 	}
 	l.preserveSupervisedDownloadsLocked(&snapshot)
+	l.keepRowsForJobsChangedDuringReadLocked(&snapshot, startedJobs)
 	if event.Phase != "load" && event.Phase != "warm" {
 		applyProgressWithTracker(&snapshot, event, l.downloadTracker, l.now())
 	}

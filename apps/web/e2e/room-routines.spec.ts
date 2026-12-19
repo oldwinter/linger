@@ -24,11 +24,7 @@ async function openRoutines(page: Page, roomUrl: string) {
   await expect(
     page.getByRole("textbox", { name: "Message Room", exact: true }),
   ).toBeVisible();
-  const showSidebar = page.getByRole("button", {
-    name: "Show sidebar",
-    exact: true,
-  });
-  if (await showSidebar.isVisible()) await showSidebar.click();
+  // The profile URL opens its own panel once the directory resolves.
   const profile = page.getByTestId("panel-tab-agent-info");
   await profile.getByRole("tab", { name: "Automations", exact: true }).click();
   const panel = profile.getByRole("region", {

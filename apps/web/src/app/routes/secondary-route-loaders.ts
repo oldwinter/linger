@@ -45,6 +45,16 @@ export type SecondaryRouteKey =
   | "evolution-atlas"
   | "wrapped";
 
+// Dashboard and its deep link must share a component identity. Recreating
+// the gate when closing a detail route also discards a newly opened Peek.
+const WorkDashboardRoute = createCoreModuleRouteComponent(
+  "work-dashboard",
+  async () => ({
+    Component: (await import("@/features/work-items/work-items-page"))
+      .WorkItemsPage,
+  }),
+);
+
 export async function loadSecondaryRoute(
   key: SecondaryRouteKey,
 ): Promise<{ Component: ComponentType }> {
@@ -125,13 +135,7 @@ export async function loadSecondaryRoute(
       };
     case "work-items":
       return {
-        Component: createCoreModuleRouteComponent(
-          "work-dashboard",
-          async () => ({
-            Component: (await import("@/features/work-items/work-items-page"))
-              .WorkItemsPage,
-          }),
-        ),
+        Component: WorkDashboardRoute,
       };
     case "work-item-pair":
       return {
