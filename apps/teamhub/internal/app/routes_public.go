@@ -138,6 +138,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/rooms/:roomId/side-chats", nil, session, a.createRoomSideChat),
 		route(http.MethodPatch, "/v0/rooms/:roomId/side-chats/:sideChatId", nil, session, a.updateRoomSideChat),
 		route(http.MethodDelete, "/v0/rooms/:roomId/side-chats/:sideChatId", nil, session, a.deleteRoomSideChat),
+		route(http.MethodGet, "/v0/rooms/:roomId/side-chats/:sideChatId/comparison", nil, session, a.compareRoomSideChat),
 		route(http.MethodPost, "/v0/rooms/:roomId/side-chats/:sideChatId/recap", nil, session, a.recapRoomSideChat),
 		route(http.MethodGet, "/v0/rooms/:roomId/members", httpapi.ListRoomMembersParams{}, session, a.listRoomMembers),
 		route(http.MethodDelete, "/v0/rooms/:roomId/members/:actorId", nil, session, a.deleteRoomMember),

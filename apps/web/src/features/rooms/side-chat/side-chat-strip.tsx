@@ -5,6 +5,7 @@ import {
   ArrowTurnBackwardIcon,
   Cancel01Icon,
   Edit02Icon,
+  GitBranchIcon,
   PinIcon,
   SentIcon,
   Tick02Icon,
@@ -62,6 +63,7 @@ interface SideChatStripProps {
   directRoomId: string;
   mainChatLabel: string;
   onCreateSideChat: () => void;
+  onCompareBranch?: () => void;
   runningRoomIds: readonly string[];
   tenantId: string;
 }
@@ -231,6 +233,7 @@ export function SideChatStrip({
   directRoomId,
   mainChatLabel,
   onCreateSideChat,
+  onCompareBranch,
   runningRoomIds,
   tenantId,
 }: SideChatStripProps) {
@@ -995,30 +998,46 @@ export function SideChatStrip({
                     {t(sideChatMessages.renameAction)}
                   </span>
                 </Button>
-                <Button
-                  aria-label={t(sideChatMessages.recapAction)}
-                  className="!h-7 !rounded-lg !px-1.5 text-xs @2xl:!px-2"
-                  data-testid="side-chat-recap-button"
-                  disabled={currentRoom.direct_peer_active === false}
-                  onClick={() =>
-                    dispatch({
-                      directRoomId,
-                      kind: "open-recap",
-                      target: {
-                        id: currentRoom.id,
-                        title: currentSideChat?.title ?? currentRoom.name,
-                      },
-                    })
-                  }
-                  size="compact"
-                  title={t(sideChatMessages.recapAction)}
-                  tone="ghost"
-                >
-                  <Icon icon={SentIcon} size={13} />
-                  <span className="hidden @2xl:inline">
-                    {t(sideChatMessages.recapAction)}
-                  </span>
-                </Button>
+                {onCompareBranch ? (
+                  <Button
+                    aria-label={t(sideChatMessages.compareBranch)}
+                    className="!h-7 !rounded-lg !px-1.5 text-xs @2xl:!px-2"
+                    onClick={onCompareBranch}
+                    size="compact"
+                    title={t(sideChatMessages.compareBranch)}
+                    tone="subtle"
+                  >
+                    <Icon icon={GitBranchIcon} size={13} />
+                    <span className="hidden @sm:inline">
+                      {t(sideChatMessages.compareBranch)}
+                    </span>
+                  </Button>
+                ) : (
+                  <Button
+                    aria-label={t(sideChatMessages.recapAction)}
+                    className="!h-7 !rounded-lg !px-1.5 text-xs @2xl:!px-2"
+                    data-testid="side-chat-recap-button"
+                    disabled={currentRoom.direct_peer_active === false}
+                    onClick={() =>
+                      dispatch({
+                        directRoomId,
+                        kind: "open-recap",
+                        target: {
+                          id: currentRoom.id,
+                          title: currentSideChat?.title ?? currentRoom.name,
+                        },
+                      })
+                    }
+                    size="compact"
+                    title={t(sideChatMessages.recapAction)}
+                    tone="ghost"
+                  >
+                    <Icon icon={SentIcon} size={13} />
+                    <span className="hidden @2xl:inline">
+                      {t(sideChatMessages.recapAction)}
+                    </span>
+                  </Button>
+                )}
                 {currentIsArchived ? (
                   <Button
                     aria-label={t(sideChatMessages.restoreAction)}

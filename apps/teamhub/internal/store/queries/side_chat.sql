@@ -81,8 +81,9 @@ WHERE id = ANY(sqlc.arg(room_ids)::text[])
   AND side_chat_of_room_id IS NOT NULL
   AND side_chat_kind = 'standard';
 
--- name: GetRoomReasoningEffortOverride :one
-SELECT coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override
+-- name: GetRoomRunSettings :one
+SELECT coalesce(reasoning_effort_override, '')::text AS reasoning_effort_override,
+       (side_chat_kind='standard' AND memory_excluded AND forked_from_message_id IS NOT NULL)::boolean AS has_branch_context
 FROM rooms
 WHERE id = sqlc.arg(room_id)::text
   AND deleted_at IS NULL;

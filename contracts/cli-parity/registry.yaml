@@ -1507,6 +1507,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Room management, side-chat, history-share, or queued-message UI control.
+  - method: GET
+    path: /v0/rooms/{roomId}/side-chats/{sideChatId}/comparison
+    operation_id: compareRoomSideChat
+    domain: room
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Side Chat comparison and excerpt selection for the local composer draft.
   - method: POST
     path: /v0/rooms/{roomId}/side-chats/{sideChatId}/recap
     operation_id: recapRoomSideChat

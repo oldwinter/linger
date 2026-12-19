@@ -189,3 +189,30 @@ recap:
         $ref: "../components/common.yaml#/components/responses/NotFound"
       "409":
         $ref: "../components/common.yaml#/components/responses/Conflict"
+comparison:
+  parameters:
+    - name: roomId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: sideChatId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Rooms]
+    operationId: compareRoomSideChat
+    summary: Compare visible text on both sides of a Direct Room branch.
+    responses:
+      "200":
+        description: Authorized shared context and divergent turns.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-side-chats.yaml#/components/schemas/ChatBranchComparison"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
