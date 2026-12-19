@@ -1,6 +1,7 @@
 import { useId, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Select, SelectItem } from "@/components/ui/select";
 import type {
   TeamHubAgentMemoryRevision,
   TeamHubAgentMemoryState,
@@ -248,30 +249,32 @@ function ManualComparison({
     <details className="min-w-0 space-y-2">
       <summary className="cursor-pointer font-medium">{t(m.manual)}</summary>
       {[true, false].map((isFirst) => (
-        <label className="block" key={isFirst ? "a" : "b"}>
+        <div key={isFirst ? "a" : "b"}>
           {t(isFirst ? m.first : m.second)}
-          <select
-            className="mt-1 block h-8 w-full min-w-0 truncate rounded-lg border border-border bg-background px-2 text-xs"
+          <Select
+            aria-label={t(isFirst ? m.first : m.second)}
+            className="mt-1 w-full"
+            disabled={props.busy || (!isFirst && !a)}
             value={isFirst ? first : second}
-            onChange={(event) => {
+            onValueChange={(value) => {
               if (isFirst) {
-                setFirst(event.target.value);
+                setFirst(value);
                 setSecond("");
-              } else setSecond(event.target.value);
+              } else setSecond(value);
             }}
           >
-            <option value="">{t(m.choose)}</option>
+            <SelectItem value="">{t(m.choose)}</SelectItem>
             {facts.map((fact) => (
-              <option
+              <SelectItem
                 disabled={!isFirst && fact.value_key === a?.value_key}
                 key={fact.id}
                 value={fact.id}
               >
                 {fact.text}
-              </option>
+              </SelectItem>
             ))}
-          </select>
-        </label>
+          </Select>
+        </div>
       ))}
       {a && b && a.value_key !== b.value_key ? (
         <Comparison {...props} key={a.id + b.id} facts={[a, b]} />

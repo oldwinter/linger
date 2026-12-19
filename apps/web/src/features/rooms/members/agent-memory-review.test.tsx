@@ -171,6 +171,30 @@ describe("Agent memory review", () => {
     expect(screen.getByText("Keep one")).toBeVisible();
   });
 
+  it("allows only distinct manual selections and resets the pair when the first changes", async () => {
+    const { put } = setup();
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Check conflicting memories/ }),
+    );
+    fireEvent.click(await screen.findByText("Compare two facts"));
+    const left = screen.getByRole("combobox", { name: "First fact" });
+    const right = screen.getByRole("combobox", { name: "Second fact" });
+    expect(right).toBeDisabled();
+    fireEvent.keyDown(left, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: first }));
+    fireEvent.click(right);
+    expect(await screen.findByRole("option", { name: first })).toBeDisabled();
+    fireEvent.click(screen.getByRole("option", { name: second }));
+    expect(right).toHaveTextContent(second);
+    expect(screen.getAllByText("Keep one")).toHaveLength(2);
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+    fireEvent.click(left);
+    fireEvent.click(await screen.findByRole("option", { name: second }));
+    expect(right).toHaveTextContent("Choose a line");
+    expect(screen.getAllByText("Keep one")).toHaveLength(1);
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it("keeps a correction on failure and reloads stale state", async () => {
     const { put } = setup(true);
     fireEvent.click(
