@@ -1458,6 +1458,7 @@ export const IPC = {
   localVaultsUnmount: "local-vaults.unmount",
   localVaultsUpdateAccess: "local-vaults.update-access",
   localVaultsReindex: "local-vaults.reindex",
+  localVaultsReadSource: "local-vaults.read-source",
   localVaultsSearch: "local-vaults.search",
   localVaultsOpenInObsidian: "local-vaults.open-in-obsidian",
   localVaultsRevealFile: "local-vaults.reveal-file",

@@ -21,6 +21,7 @@ import { documentLogicalTitle } from "@/features/library/document-display-name";
 import { myDocumentTreeQueryKey } from "@/features/library/library-queries";
 import { WikiCarriedSentence } from "@/features/wiki/wiki-carried-voice";
 import { WikiConnectionsPanel } from "@/features/wiki/wiki-connections-panel";
+import { SourceImpact } from "@/features/local-vaults/impact/entry";
 import { WikiCurationPanel } from "@/features/wiki/wiki-curation-panel";
 import { WikiNamedSentence } from "@/features/wiki/wiki-named-voice";
 import { useWikiLintFixRequest } from "@/features/wiki/use-wiki-lint-fix";
@@ -176,6 +177,12 @@ export function UnifiedDocumentBody({
             documentId={document.id}
             pageKey={wikiPageKey(wikiPagePath(document))}
             tenantId={model.tenantId}
+          />
+          <SourceImpact
+            className="room-document-layout room-document-layout--knowledge mx-auto"
+            key={document.id}
+            tenantId={tenantId}
+            target={{ kind: "wiki", id: document.id }}
           />
           <WikiCurationPanel
             className="room-document-layout room-document-layout--knowledge mx-auto"

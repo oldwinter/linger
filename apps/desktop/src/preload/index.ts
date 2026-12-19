@@ -400,6 +400,8 @@ const api: LingerDesktopApi = {
     updateAccess: (request) =>
       ipcRenderer.invoke(IPC.localVaultsUpdateAccess, request),
     reindex: (request) => ipcRenderer.invoke(IPC.localVaultsReindex, request),
+    readSource: (request) =>
+      ipcRenderer.invoke(IPC.localVaultsReadSource, request),
     search: (request) => ipcRenderer.invoke(IPC.localVaultsSearch, request),
     openInObsidian: (request) =>
       ipcRenderer.invoke(IPC.localVaultsOpenInObsidian, request),

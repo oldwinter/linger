@@ -10,6 +10,7 @@ import { useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { SourceImpact } from "@/features/local-vaults/impact/entry";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
@@ -93,6 +94,8 @@ export function LocalVaultsSettingsPage() {
         highlightedVaultId={highlightedVaultId}
         tenantId={tenantId}
       />
+
+      <SourceImpact key={tenantId} tenantId={tenantId} />
 
       <section
         className="min-w-0 space-y-3 rounded-xl border border-border bg-card p-4"
