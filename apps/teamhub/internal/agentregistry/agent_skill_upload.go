@@ -56,16 +56,23 @@ func RuntimeSkillUploadCaller() skillUploadCaller {
 	}
 }
 
-// SkillPackageUploadOptions customizes config_schema and initial binding state
-// when publishing a newly created Skill package (for example during Agent package import).
+// SkillPackageUploadOptions can guard an existing binding by identity and revision
+// or customize the initial configuration of a newly imported Skill.
 type SkillPackageUploadOptions struct {
-	ConfigSchema   json.RawMessage
-	InitialEnabled *bool
-	InitialConfig  map[string]any
+	ExpectedBindingVersion int64
+	ExpectedSkillID        string
+	ConfigSchema           json.RawMessage
+	InitialEnabled         *bool
+	InitialConfig          map[string]any
 }
 
 func (s *Service) uploadAgentSkillPackageTx(ctx context.Context, caller skillUploadCaller, tenantID, agentID, key string, pkg skill.Package, files []storedSkillPackageFile, opts SkillPackageUploadOptions) (idempotency.Result, bool, error) {
-	requestHash := idempotency.HashRequest(map[string]any{"package_sha256": hex.EncodeToString(pkg.SHA256[:])})
+	request := map[string]any{"package_sha256": hex.EncodeToString(pkg.SHA256[:])}
+	if opts.ExpectedSkillID != "" {
+		request["expected_skill_id"] = opts.ExpectedSkillID
+		request["expected_binding_version"] = opts.ExpectedBindingVersion
+	}
+	requestHash := idempotency.HashRequest(request)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return idempotency.Result{}, false, err
@@ -120,9 +127,18 @@ func (s *Service) uploadAgentSkillPackageTx(ctx context.Context, caller skillUpl
 			return idempotency.Result{}, false, identityErr
 		}
 		if identity.Name == pkg.Name {
+			// A change in ownership or visibility would publish to a private fork.
+			if opts.ExpectedSkillID != "" && (identity.AccessScope != "owner" || identity.OwnerActorID != authority.CallerActorID) {
+				return idempotency.Result{}, false, ErrAgentSkillBindingConflict
+			}
 			matched = &bindings[index]
 			break
 		}
+	}
+	// Rehearsal publication must update exactly the reviewed binding, even if
+	// another tab has renamed, unbound or replaced it since the trials.
+	if opts.ExpectedSkillID != "" && (matched == nil || matched.SkillID != opts.ExpectedSkillID || revision != opts.ExpectedBindingVersion) {
+		return idempotency.Result{}, false, ErrAgentSkillBindingConflict
 	}
 	if matched == nil {
 		defaults, defaultErr := q.ListAllowedRequiredPlatformSkillSnapshotPackagesForAgent(ctx, actorID)

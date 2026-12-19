@@ -2207,6 +2207,20 @@ operations:
     notes:
       Human administration of Agent deletion, MCP server credentials/stdio configs, or skill
       bindings.
+  - method: GET
+    path: /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}/rehearsals
+    operation_id: listSkillRehearsalSources
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local Sponsor-only Skill comparison with manually redacted examples.
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}/rehearsals
+    operation_id: rehearseAgentSkill
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local Sponsor-only Skill comparison with manually redacted examples.
   - method: POST
     path: /v0/tenants/{tenantId}/agents/{agentId}/skill-packages
     operation_id: uploadAgentSkillPackage

@@ -15,6 +15,7 @@ import { subscribeRoomUnreadFilter } from "@/features/rooms/room-unread-filter";
 import { subscribePrimaryNavPreferences } from "@/features/rooms/primary-navigation/primary-nav-storage";
 import { subscribeRoomSidebarOrganization } from "@/features/rooms/sidebar-organization/sidebar-organization-storage";
 import { subscribeGlobalSearchHistory } from "@/features/search/global-search-recent";
+import { subscribeRehearsalCases } from "@/features/skills/rehearsal/cases";
 import { subscribeRecentSkills } from "@/features/skills/skill-recent-storage";
 import { subscribeRecentWikiPages } from "@/features/wiki/recent-wiki-pages";
 import { commonMessages } from "@/i18n/common.messages";
@@ -22,7 +23,7 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
 import { accountSettingsMessages as m } from "./account-settings.messages";
-import { browserPreferences } from "./browser-preferences";
+import { browserPreferences, type BrowserActors } from "./browser-preferences";
 
 const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/rooms/last-room.ts": m.prefLastOpenedRoom,
@@ -45,6 +46,7 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/memory/meeting-playback-speed.ts": m.prefMeetingPlaybackSpeed,
   "features/wiki/recent-wiki-pages.ts": m.prefRecentWikiPages,
   "features/skills/skill-recent-storage.ts": m.prefRecentSkills,
+  "features/skills/rehearsal/cases.ts": m.prefSkillCases,
 };
 
 /**
@@ -52,17 +54,22 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
  * asks first, reports the outcome, and leaves the Session, the Account, and
  * everything on TeamHub alone.
  */
-export function BrowserPreferencesSettings() {
+export function BrowserPreferencesSettings({
+  actors,
+}: {
+  actors: BrowserActors;
+}) {
   const t = useT();
   const headingId = useId();
-  const [stored, setStored] = useState(holdsAnything);
-  const [confirming, setConfirming] = useState(false);
+  const [stored, setStored] = useState(() => holdsAnything(actors));
+  const [requestedFor, setRequestedFor] = useState<BrowserActors | null>(null);
+  const confirming = requestedFor !== null && requestedFor === actors;
   const [result, setResult] = useState<"cleared" | "failed">();
 
   // Preferences written elsewhere in this tab or another keep the Clear
   // action's availability honest without the person leaving the page.
   useEffect(() => {
-    const refresh = () => setStored(holdsAnything());
+    const refresh = () => setStored(holdsAnything(actors));
     const stops = [
       subscribeLastRoom(refresh),
       subscribeRoomComposerDrafts(refresh),
@@ -80,25 +87,26 @@ export function BrowserPreferencesSettings() {
       subscribeMeetingPlaybackSpeed(refresh),
       subscribeRecentWikiPages(refresh),
       subscribeRecentSkills(refresh),
+      subscribeRehearsalCases(refresh),
     ];
     refresh();
     return () => {
       for (const stop of stops) stop();
     };
-  }, []);
+  }, [actors]);
 
   function clearPreferences() {
-    setConfirming(false);
+    setRequestedFor(null);
     try {
-      for (const preference of browserPreferences) preference.clear();
+      for (const preference of browserPreferences) preference.clear(actors);
     } catch {
-      setStored(holdsAnything());
+      setStored(holdsAnything(actors));
       setResult("failed");
       return;
     }
-    setStored(holdsAnything());
+    setStored(holdsAnything(actors));
     // Storage that silently refused the removals still holds something.
-    setResult(holdsAnything() ? "failed" : "cleared");
+    setResult(holdsAnything(actors) ? "failed" : "cleared");
   }
 
   return (
@@ -115,7 +123,7 @@ export function BrowserPreferencesSettings() {
             disabled={!stored}
             onClick={() => {
               setResult(undefined);
-              setConfirming(true);
+              setRequestedFor(actors);
             }}
             size="compact"
             tone="secondary"
@@ -143,7 +151,7 @@ export function BrowserPreferencesSettings() {
             {t(m.clearPreferencesConfirm)}
           </p>
           <Button
-            onClick={() => setConfirming(false)}
+            onClick={() => setRequestedFor(null)}
             size="compact"
             tone="ghost"
           >
@@ -176,6 +184,8 @@ export function BrowserPreferencesSettings() {
   );
 }
 
-function holdsAnything() {
-  return browserPreferences.some((preference) => preference.hasAnything());
+function holdsAnything(actors: BrowserActors) {
+  return browserPreferences.some((preference) =>
+    preference.hasAnything(actors),
+  );
 }

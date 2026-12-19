@@ -46,21 +46,28 @@ import {
   hasGlobalSearchHistory,
 } from "@/features/search/global-search-recent";
 import {
+  clearRehearsalCases,
+  hasRehearsalCases,
+} from "@/features/skills/rehearsal/cases";
+import {
   clearAllRecentSkills,
   hasRecentSkills,
 } from "@/features/skills/skill-recent-storage";
+import type { TeamHubActor } from "@/features/teamhub/teamhub-types";
 import {
   clearAllRecentWikiPages,
   hasRecentWikiPages,
 } from "@/features/wiki/recent-wiki-pages";
+
+export type BrowserActors = readonly TeamHubActor[] | undefined;
 
 export interface BrowserPreference {
   /** What Clear removes, in the section's own words. */
   label: string;
   /** The feature module that owns the store, relative to `src/`. */
   module: string;
-  hasAnything: () => boolean;
-  clear: () => void;
+  hasAnything: (actors: BrowserActors) => boolean;
+  clear: (actors: BrowserActors) => void;
 }
 
 /**
@@ -165,5 +172,11 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRecentSkills,
     label: "Recently used Skills",
     module: "features/skills/skill-recent-storage.ts",
+  },
+  {
+    clear: clearRehearsalCases,
+    hasAnything: hasRehearsalCases,
+    label: "Skill test cases for this account",
+    module: "features/skills/rehearsal/cases.ts",
   },
 ];

@@ -2547,6 +2547,63 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '409':
           $ref: '../components/common.yaml#/components/responses/Conflict'
+  /v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}/rehearsals:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/AgentId'
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/SkillIdentifier'
+    get:
+      tags: [Agents, Skills]
+      operationId: listSkillRehearsalSources
+      summary: List recent completed Run inputs authored by the Sponsor on this computer.
+      responses:
+        '200':
+          description: Accessible Message references only, without conversation content.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/skills.yaml#/components/schemas/SkillRehearsalSources'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    post:
+      tags: [Agents, Skills]
+      operationId: rehearseAgentSkill
+      summary: Compare a private bound SKILL.md and a draft on one redacted input with a local tool-free model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/skills.yaml#/components/schemas/SkillRehearsalRequest'
+      responses:
+        '200':
+          description: Stateless trials. Proposed actions are never dispatched.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/skills.yaml#/components/schemas/SkillRehearsalResult'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '429':
+          $ref: '../components/common.yaml#/components/responses/TooManyRequests'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/agents/{agentId}/skill-packages:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -2566,6 +2623,18 @@ paths:
         same execution retain their loaded versions.
       parameters:
         - $ref: '../components/common.yaml#/components/parameters/IdempotencyKey'
+        - name: expected_binding_version
+          in: query
+          description: When supplied, only update an existing binding at this Agent revision.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: expected_skill_id
+          in: query
+          description: Require this bound identity together with expected_binding_version.
+          schema:
+            $ref: '../components/common.yaml#/components/schemas/SkillIdentifier'
       requestBody:
         required: true
         content:

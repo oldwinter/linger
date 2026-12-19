@@ -802,6 +802,7 @@ describe("Browser preferences", () => {
       "Meeting playback speed",
       "Recently opened Wiki pages",
       "Recently used Skills",
+      "Skill test cases for this account",
     ]);
     expect(
       within(section).getByRole("button", { name: "Clear" }),
@@ -822,10 +823,34 @@ describe("Browser preferences", () => {
         .map((item) => item.textContent);
 
       expect(labels).toContain(zhCN.accountSettings.prefRoomDeckPreferences);
+      expect(labels).toContain(zhCN.accountSettings.prefSkillCases);
       expect(labels).not.toContain("Room discovery stage style and audio");
     } finally {
       resetLanguageForTest();
     }
+  });
+
+  it("clears only the signed-in human's Skill cases after confirmation", async () => {
+    const key =
+      'linger:skill-rehearsal:v1:["tenant-northstar","actor-jenny","agent","s"]';
+    const other = key.replace("actor-jenny", "actor-jenny-2");
+    const foreign = key.replace("tenant-northstar", "tenant-elsewhere");
+    for (const item of [key, other, foreign])
+      localStorage.setItem(item, "corrupt");
+    renderSettings(await testRuntime());
+    const section = within(
+      await screen.findByRole("region", { name: "This browser" }),
+    );
+    const clear = section.getByRole("button", { name: "Clear" });
+    await waitFor(() => expect(clear).toBeEnabled());
+    fireEvent.click(clear);
+    expect(localStorage.getItem(key)).toBe("corrupt");
+    fireEvent.click(section.getByRole("button", { name: "Clear preferences" }));
+    expect(await section.findByText("Preferences cleared")).toBeVisible();
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(localStorage.getItem(other)).toBe("corrupt");
+    expect(localStorage.getItem(foreign)).toBe("corrupt");
+    expect(section.getByRole("button", { name: "Clear" })).toBeDisabled();
   });
 
   it("asks before clearing and then removes every stored preference", async () => {

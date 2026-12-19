@@ -5,7 +5,7 @@ import {
   PencilEdit02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -14,6 +14,8 @@ import type { TeamHubAgentSkillBinding } from "@/features/teamhub/teamhub-types"
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import type { Target } from "./rehearsal/cases";
+import { rehearsalMessages as r } from "./rehearsal/rehearsal.messages";
 import {
   formatSkillBytes,
   parseSkillFrontmatterPreview,
@@ -25,6 +27,8 @@ import {
 } from "./skills-queries";
 import { skillsMessages as m } from "./skills.messages";
 
+const SkillRehearsal = lazy(() => import("./rehearsal/skill-rehearsal"));
+
 /**
  * Displays verified `SKILL.md` content and immutable package file index for a Skill Manifest.
  * When `editableAgentId` is provided (and the Skill is not a built-in platform default),
@@ -32,12 +36,14 @@ import { skillsMessages as m } from "./skills.messages";
  */
 export function SkillContentViewer({
   editableAgentId,
+  rehearsal,
   manifestVersion,
   onPublished,
   skillId,
   tenantId,
 }: {
   readonly editableAgentId?: string;
+  readonly rehearsal?: Target;
   readonly manifestVersion: string;
   readonly onPublished?: (binding: TeamHubAgentSkillBinding) => void;
   readonly skillId: string;
@@ -46,6 +52,8 @@ export function SkillContentViewer({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const [rehearsing, setRehearsing] = useState(false);
+  const [appliedVersion, setAppliedVersion] = useState("");
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [copied, setCopied] = useState(false);
@@ -144,6 +152,47 @@ export function SkillContentViewer({
     : [];
   const canEdit = Boolean(editableAgentId) && !content.is_default;
 
+  const target =
+    canEdit &&
+    content.access_scope === "owner" &&
+    content.file_count === 1 &&
+    content.availability === "active" &&
+    rehearsal?.binding.tenant_id === tenantId &&
+    rehearsal.binding.agent_actor_id === editableAgentId &&
+    rehearsal.binding.skill.skill_id === skillId &&
+    rehearsal.binding.skill.manifest_version === manifestVersion
+      ? rehearsal
+      : undefined;
+  if (rehearsing && target) {
+    return (
+      <Suspense fallback={<p role="status">{t(r.loading)}</p>}>
+        <SkillRehearsal
+          key={JSON.stringify([
+            target.actorId,
+            target.binding.id,
+            target.revision,
+            manifestVersion,
+          ])}
+          target={target}
+          original={skillMd}
+          initial={editing ? draft : skillMd}
+          close={() => {
+            setRehearsing(false);
+            setEditing(false);
+            setDraft("");
+          }}
+          onPublished={(binding) => {
+            setRehearsing(false);
+            setEditing(false);
+            setDraft("");
+            setPublishedVersion(null);
+            setAppliedVersion(binding.skill.manifest_version);
+            onPublished?.(binding);
+          }}
+        />
+      </Suspense>
+    );
+  }
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -154,7 +203,17 @@ export function SkillContentViewer({
             v{content.manifest_version}
           </span>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {target ? (
+            <Button
+              size="compact"
+              tone="secondary"
+              disabled={publishMutation.isPending}
+              onClick={() => setRehearsing(true)}
+            >
+              {t(r.open)}
+            </Button>
+          ) : null}
           {!editing ? (
             <>
               <Button
@@ -219,6 +278,11 @@ export function SkillContentViewer({
         </div>
       </div>
 
+      {appliedVersion && appliedVersion === manifestVersion && target ? (
+        <p role="status" className="text-xs text-foreground">
+          {t(r.applied, { version: appliedVersion, agent: target.agentName })}
+        </p>
+      ) : null}
       {publishedVersion ? (
         <p className="text-xs text-foreground" role="status">
           {t(m.saveSucceeded, { version: publishedVersion })}

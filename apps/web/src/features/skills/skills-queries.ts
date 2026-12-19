@@ -150,20 +150,30 @@ export function localSkillsScanQueryOptions(
   });
 }
 
+interface LocalSkillRequest {
+  baseUrl: string;
+  redirect: "error";
+  cache: "no-store";
+}
+
 export async function uploadAgentSkillPackage(
   client: TeamHubClient,
   tenantId: string,
   agentId: string,
   file: File,
   idempotencyKey = createTeamHubIdempotencyKey(),
+  expected?: { expected_binding_version: number; expected_skill_id: string },
+  localRequest?: LocalSkillRequest,
 ): Promise<TeamHubAgentSkillBinding> {
   const form = new FormData();
   form.append("package", file, file.name);
   return teamHubData(
     client.api.POST("/v0/tenants/{tenantId}/agents/{agentId}/skill-packages", {
+      ...localRequest,
       params: {
         path: { tenantId, agentId },
         header: idempotencyHeader(idempotencyKey),
+        query: expected,
       },
       // FormData is sent natively by fetch without forcing a JSON content-type.
       body: form as unknown as { package: string },
@@ -178,11 +188,13 @@ export function putAgentSkillBinding(
   agentId: string,
   skillId: string,
   body: TeamHubAgentSkillBindingPutRequest,
+  localRequest?: LocalSkillRequest,
 ): Promise<TeamHubAgentSkillBinding> {
   return teamHubData(
     client.api.PUT(
       "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings/{skillId}",
       {
+        ...localRequest,
         params: { path: { tenantId, agentId, skillId } },
         body,
       },

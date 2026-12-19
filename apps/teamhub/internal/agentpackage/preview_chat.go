@@ -507,10 +507,6 @@ func newLoopbackCompleterWithOptionsAndResolver(opts LoopbackCompleterOptions, r
 // resolved served model ID so strict OpenAI-compatible runtimes never reject
 // with 401 or missing-model 400/422.
 func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionRequest) (string, error) {
-	maxTokens := req.MaxTokens
-	if maxTokens <= 0 || maxTokens > MaxPreviewTokens {
-		maxTokens = MaxPreviewTokens
-	}
 	endpoint, apiKey, descriptor := c.resolveRuntimeTarget()
 	model, discoveredFromModels, err := c.resolveModelID(ctx, endpoint, apiKey, descriptor, req.Model)
 	if err != nil {
@@ -520,6 +516,26 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 		return "", fmt.Errorf("%w: no local loopback chat model is available", ErrPreviewModelUnavailable)
 	}
 
+	return c.completeAt(ctx, req, completionTarget{endpoint: endpoint, apiKey: apiKey, model: model, discover: discoveredFromModels, descriptor: descriptor})
+}
+
+type completionTarget struct {
+	endpoint, apiKey, model string
+	discover                bool
+	descriptor              *OMLXRuntimeDescriptor
+	rehearsal               bool
+}
+
+func (c *LoopbackCompleter) completeAt(ctx context.Context, req PreviewCompletionRequest, target completionTarget) (string, error) {
+	endpoint, apiKey, model := target.endpoint, target.apiKey, target.model
+	temperature := 0.4
+	if target.rehearsal {
+		temperature = 0
+	}
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 || maxTokens > MaxPreviewTokens {
+		maxTokens = MaxPreviewTokens
+	}
 	wireMessages := make([]PreviewMessage, 0, len(req.Messages)+1)
 	wireMessages = append(wireMessages, PreviewMessage{
 		Role:    "system",
@@ -538,7 +554,7 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 			Model:       targetModel,
 			Messages:    wireMessages,
 			MaxTokens:   maxTokens,
-			Temperature: 0.4,
+			Temperature: temperature,
 			Stream:      false,
 		}
 		body, marshalErr := json.Marshal(payload)
@@ -568,11 +584,11 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	if err != nil {
 		return "", err
 	}
-	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound) && discoveredFromModels {
+	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound) && target.discover {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		c.invalidateDiscoveredModels(endpoint)
-		if refreshed, _, refreshErr := c.resolveModelID(ctx, endpoint, apiKey, descriptor, req.Model); refreshErr == nil && refreshed != "" && refreshed != model {
+		if refreshed, _, refreshErr := c.resolveModelID(ctx, endpoint, apiKey, target.descriptor, req.Model); refreshErr == nil && refreshed != "" && refreshed != model {
 			model = refreshed
 			resp, err = sendCompletion(model)
 			if err != nil {
@@ -602,8 +618,11 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	var decoded struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content      string            `json:"content"`
+				ToolCalls    []json.RawMessage `json:"tool_calls"`
+				FunctionCall *json.RawMessage  `json:"function_call"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -612,7 +631,11 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 	if len(decoded.Choices) == 0 {
 		return "", fmt.Errorf("%w: completion response had no choices", ErrPreviewModelUnavailable)
 	}
-	return decoded.Choices[0].Message.Content, nil
+	choice := decoded.Choices[0]
+	if target.rehearsal && (len(choice.Message.ToolCalls) != 0 || choice.Message.FunctionCall != nil || choice.FinishReason == "tool_calls" || choice.FinishReason == "function_call") {
+		return "", errPreviewToolCall
+	}
+	return choice.Message.Content, nil
 }
 
 func (c *LoopbackCompleter) resolveRuntimeTarget() (endpoint, apiKey string, descriptor *OMLXRuntimeDescriptor) {
