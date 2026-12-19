@@ -110,7 +110,7 @@ func (a *App) createRoomSideChat(c *gin.Context) {
 	case errors.Is(err, collaboration.ErrRoomArchived):
 		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before opening a /btw Side Cabin")
 	case errors.Is(err, idempotency.ErrConflict):
-		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "idempotency key was used with different input")
+		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "This branch request ID was already used with different input")
 	case errors.Is(err, collaboration.ErrSideChatForkMessageNotFound):
 		a.writeError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Forked source Message was not found")
 	case errors.Is(err, collaboration.ErrSideChatWorkItemNotFound):

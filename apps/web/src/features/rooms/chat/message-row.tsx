@@ -1314,11 +1314,8 @@ function ConversationMessageActions({
         ),
     });
   }
-  if (
-    onForkToSideChat &&
-    !hasCardPayload &&
-    message.message_kind === "conversation"
-  ) {
+  const canFork = !hasCardPayload && message.message_kind === "conversation";
+  if (onForkToSideChat && canFork) {
     overflowItems.push({
       icon: <Icon icon={GitForkIcon} size={14} />,
       label: t(sideChatMessages.forkToSideChat),

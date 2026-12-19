@@ -5,8 +5,10 @@ import { useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
-import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import {
+  createTeamHubIdempotencyKey,
+  TeamHubError,
+} from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubChatBranchComparison } from "@/features/teamhub/teamhub-types";
 import {
@@ -19,6 +21,7 @@ import { useT } from "@/i18n/use-translation";
 import { messageLink } from "../message-link";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { teamHubQueryRoot } from "../room-queries";
+import { roomChatPath } from "../room-routes";
 import { sideChatMessages as messages } from "./side-chat.messages";
 import {
   createRoomSideChat,
@@ -26,10 +29,6 @@ import {
 } from "./side-chat-queries";
 
 type Turn = TeamHubChatBranchComparison["context"][number];
-
-function roomPath(tenantId: string, roomId: string) {
-  return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`;
-}
 
 function unavailable(error: unknown) {
   return error instanceof TeamHubError && [403, 404].includes(error.status);
@@ -85,7 +84,7 @@ export function CreateBranchDialog({
           create.mutate(attempt.current, {
             onSuccess: (branch) => {
               onClose();
-              void navigate(roomPath(tenantId, branch.id), {
+              void navigate(roomChatPath(tenantId, branch.id), {
                 state: { focusComposer: true },
               });
             },
@@ -151,7 +150,7 @@ export function CompareBranchDialog({
   const t = useT();
   const navigate = useNavigate();
   const { client } = useTeamHubRuntime();
-  const path = roomPath(tenantId, parentId);
+  const path = roomChatPath(tenantId, parentId);
   const [choice, setChoice] = useState<Turn>();
   const [problem, setProblem] = useState<
     "branchChanged" | "branchDraftError"
@@ -227,7 +226,7 @@ export function CompareBranchDialog({
     }
     const scope = { accountId, tenantId, roomId: parentId };
     const draft = readRoomComposerDraft(scope);
-    const source = messageLink(roomPath(tenantId, branchId), selected.id);
+    const source = messageLink(roomChatPath(tenantId, branchId), selected.id);
     const name =
       fresh.data.title.replace(/[\r\n[\]\\]/gu, " ") ||
       t(messages.branchDefault);

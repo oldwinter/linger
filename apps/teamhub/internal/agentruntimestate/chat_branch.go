@@ -1,3 +1,5 @@
+// Package agentruntimestate manages durable Agent Runtime contexts, inputs,
+// Local Runs, and sessions in TeamHub.
 package agentruntimestate
 
 import (
