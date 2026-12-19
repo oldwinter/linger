@@ -2928,6 +2928,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/RoutineId'
     $ref: '../paths/teamhub-public-routines.yaml#/routineRun'
+  /v0/routines/{routineId}/backtest:
+    parameters:
+      - $ref: '#/components/parameters/RoutineId'
+    $ref: '../paths/teamhub-public-routines.yaml#/routineBacktest'
   /v0/routines/{routineId}/runs:
     parameters:
       - $ref: '#/components/parameters/RoutineId'

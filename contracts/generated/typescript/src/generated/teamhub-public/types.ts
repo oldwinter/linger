@@ -2728,6 +2728,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/routines/{routineId}/backtest": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Compare saved and draft triggers without saving or dispatching.
+     * @description Only a participating Human owner may compare retained events or projected schedule slots. The time range is inclusive of start and exclusive of end, up to 31 days in the past per request. No event content is returned.
+     */
+    post: operations["backtestRoutine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/routines/{routineId}/runs": {
     parameters: {
       query?: never;
@@ -18216,6 +18238,60 @@ export interface components {
       fail_loud_on_missing_source?: boolean;
       enabled?: boolean;
     };
+    RoutineBacktestRequest: {
+      /** Format: int64 */
+      expected_revision: number;
+      /** Format: date-time */
+      start: string;
+      /** Format: date-time */
+      end: string;
+      draft: components["schemas"]["RoutineCadence"];
+      /** @description Used only for the structured conclusion filter of single event waits. */
+      wait_instruction?: string;
+    };
+    RoutineBacktestDecision: {
+      /** @enum {string} */
+      reason:
+        | "match"
+        | "source"
+        | "kind"
+        | "actor"
+        | "self"
+        | "endpoint"
+        | "scope"
+        | "subject"
+        | "contains"
+        | "mine"
+        | "sender"
+        | "excluded"
+        | "label"
+        | "project"
+        | "incomplete"
+        | "deadline"
+        | "consumed"
+        | "due"
+        | "off_schedule";
+      /** @description One-based index of the matching or closest rule, zero for a schedule or single event wait. */
+      rule: number;
+    };
+    RoutineBacktestItem: {
+      /** Format: date-time */
+      at: string;
+      source: string;
+      /** @description Allowlisted event kind when available. */
+      event: string;
+      saved: components["schemas"]["RoutineBacktestDecision"];
+      draft: components["schemas"]["RoutineBacktestDecision"];
+      /** @description One-based index of the original sample, zero for a unique sample. */
+      duplicate_of: number;
+    };
+    RoutineBacktest: {
+      items: components["schemas"]["RoutineBacktestItem"][];
+      truncated: boolean;
+      missing_sources: string[];
+      /** @description Retained scheduled run records in the window, separate from projected slots. */
+      scheduled_runs: number;
+    };
     /** @enum {string} */
     RoutineRunTriggerKind:
       | "scheduled"
@@ -32646,6 +32722,37 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["Routine"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  backtestRoutine: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        routineId: components["parameters"]["RoutineId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoutineBacktestRequest"];
+      };
+    };
+    responses: {
+      /** @description Chronological trigger comparisons on one shared sample. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoutineBacktest"];
         };
       };
       400: components["responses"]["BadRequest"];

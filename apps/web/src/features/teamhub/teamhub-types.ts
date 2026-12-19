@@ -384,6 +384,7 @@ export type TeamHubTaskActivityPage = Omit<
   history_items: TeamHubRunStatus[];
 };
 export type TeamHubRoutine = components["schemas"]["Routine"];
+export type TeamHubRoutineBacktest = components["schemas"]["RoutineBacktest"];
 export type TeamHubRoutineCadence = components["schemas"]["RoutineCadence"];
 export type TeamHubRoutineEventRule = components["schemas"]["RoutineEventRule"];
 export type TeamHubRoutineRun = components["schemas"]["RoutineRun"];

@@ -729,17 +729,22 @@ func MatchEventRules(rules []EventRule, ev EventListenerEvent, ownerIdentities [
 // MatchEventRule evaluates one normalized EventRule against ev, enforcing
 // anti-self-trigger/bot-loop isolation and all AND filter predicates.
 func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []OwnerExternalIdentity) bool {
+	return eventRuleDecision(rule, ev, ownerIdentities) == "match"
+}
+
+// Return only the failed predicate, never any value from the event or rule.
+func eventRuleDecision(rule EventRule, ev EventListenerEvent, ownerIdentities []OwnerExternalIdentity) string {
 	ruleSource := strings.ToLower(strings.TrimSpace(rule.Source))
 	evSource := strings.ToLower(strings.TrimSpace(ev.Source))
 	if ruleSource == "" || ruleSource != evSource {
-		return false
+		return "source"
 	}
 	ruleEvent := strings.ToLower(strings.TrimSpace(rule.Event))
 	if ruleSource == "linear" {
 		ruleEvent = NormalizeLinearEventKind(ruleEvent)
 	}
 	if !eventMatchesRuleEvent(ruleSource, ruleEvent, ev) {
-		return false
+		return "kind"
 	}
 
 	isBot := matchesKnownBotIdentity(ruleSource, ev, ownerIdentities)
@@ -753,38 +758,38 @@ func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []Own
 	// github.pr_opened with explicit from=me.
 	if !platformEvent {
 		if !strings.EqualFold(strings.TrimSpace(ev.ActorKind), "human") || isBot {
-			return false
+			return "actor"
 		}
 		if isSelf && !allowsSelfPROpened {
-			return false
+			return "self"
 		}
 	}
 
 	if rule.WebhookID != "" {
 		if !strings.EqualFold(strings.TrimSpace(rule.WebhookID), strings.TrimSpace(ev.WebhookEndpointID)) {
-			return false
+			return "endpoint"
 		}
 	}
 
 	if len(rule.In) > 0 && !eventMatchesAnyScope(ruleSource, rule.In, ev) {
-		return false
+		return "scope"
 	}
 
 	if rule.Subject != "" && !eventMatchesSubject(rule.Subject, ev) {
-		return false
+		return "subject"
 	}
 
 	if rule.Contains != "" {
 		needle := strings.ToLower(rule.Contains)
 		haystack := strings.ToLower(ev.Title + "\n" + ev.Text + "\n" + ev.Summary + "\n" + ev.Reaction)
 		if !strings.Contains(haystack, needle) {
-			return false
+			return "contains"
 		}
 	}
 
 	if rule.On == "mine" {
 		if !ev.IsOnMine && !matchesTargetAuthorOwnerOrBot(ruleSource, ev, ownerIdentities) {
-			return false
+			return "mine"
 		}
 	}
 
@@ -804,31 +809,31 @@ func MatchEventRule(rule EventRule, ev EventListenerEvent, ownerIdentities []Own
 			}
 		}
 		if !matchedFrom {
-			return false
+			return "sender"
 		}
 	}
 
 	if len(rule.Except) > 0 {
 		for _, excluded := range rule.Except {
 			if eventMatchesActorToken(ruleSource, excluded, ev) {
-				return false
+				return "excluded"
 			}
 		}
 	}
 
 	if rule.Label != "" {
 		if !eventMatchesLabel(rule.Label, ev) {
-			return false
+			return "label"
 		}
 	}
 
 	if rule.Project != "" {
 		if !eventMatchesProject(rule.Project, ev) {
-			return false
+			return "project"
 		}
 	}
 
-	return true
+	return "match"
 }
 
 func eventMatchesLabel(want string, ev EventListenerEvent) bool {
