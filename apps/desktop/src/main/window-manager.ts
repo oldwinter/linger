@@ -148,9 +148,9 @@ const COMMANDS = new Set<ShellCommand>([
 ]);
 
 const titleBarOverlayOptions = (colors: ShellColors) => ({
-  color: colors.canvas,
+  color: "#00000000",
   symbolColor: colors.titleBarSymbol,
-  height: TITLEBAR_HEIGHT - 1,
+  height: 44, // Match the desktop toolbar in CSS pixels at default zoom.
 });
 
 function toInt(value: number): number {
@@ -294,12 +294,6 @@ const html = (body: string): Response =>
   new Response(body, {
     headers: { "content-type": "text/html; charset=utf-8" },
   });
-
-// macOS keeps the native traffic lights over a full-height SPA, which leaves
-// room for them (see the preload); elsewhere a desktop-owned title bar sits on
-// top of the SPA.
-const drawsTitlebar = (platform: NodeJS.Platform): boolean =>
-  platform !== "darwin";
 
 interface FrameLike {
   readonly url?: string;
@@ -921,6 +915,7 @@ export class WindowManagerModule implements Module {
     const saved = this.#ctx!.config.get().window;
     const bounds = saved ? this.#clampBounds(saved) : undefined;
     const colors = currentShellColors();
+    const windowChrome = chrome(process.platform, colors);
     const window = new BaseWindow({
       ...(bounds ?? {
         width: DEFAULT_WINDOW_WIDTH,
@@ -932,19 +927,20 @@ export class WindowManagerModule implements Module {
       title: "LingerX",
       backgroundColor: colors.canvas,
       icon: nativeImage.createFromBuffer(Buffer.from(iconPng)),
-      ...chrome(process.platform, colors),
+      ...windowChrome,
     });
-    const titlebar = drawsTitlebar(process.platform)
-      ? new WebContentsView({
-          webPreferences: {
-            preload: this.#options.shellPreload,
-            contextIsolation: true,
-            sandbox: true,
-            nodeIntegration: false,
-            spellcheck: false,
-          },
-        })
-      : undefined;
+    const titlebar =
+      windowChrome.frame === false
+        ? new WebContentsView({
+            webPreferences: {
+              preload: this.#options.shellPreload,
+              contextIsolation: true,
+              sandbox: true,
+              nodeIntegration: false,
+              spellcheck: false,
+            },
+          })
+        : undefined;
     titlebar?.setBackgroundColor(colors.canvas);
     const content = new WebContentsView({
       webPreferences: {

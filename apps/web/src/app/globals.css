@@ -1288,7 +1288,7 @@ a[href][aria-disabled="true"],
   height: var(--desktop-inset-top);
   pointer-events: auto;
 }
-:root[data-desktop-chrome="inset"]
+:root[data-desktop-chrome]
   :is(
     .app-primary-navigation-drag-cap,
     .room-secondary-navigation-header,
@@ -1304,7 +1304,7 @@ a[href][aria-disabled="true"],
   -webkit-user-select: none;
   user-select: none;
 }
-:root[data-desktop-chrome="inset"]
+:root[data-desktop-chrome]
   :is(
     a,
     button,
@@ -1321,6 +1321,72 @@ a[href][aria-disabled="true"],
   ) {
   -webkit-app-region: no-drag;
   app-region: no-drag;
+}
+
+/* Windows caption buttons overlay the rightmost toolbar. Electron reports
+   the usable width in CSS pixels, including after DPI and maximize changes. */
+:root[data-desktop-chrome="overlay"] {
+  --caption-space: calc(
+    100vw - env(titlebar-area-width, calc(100vw - 138px)) + 16px
+  );
+}
+:root[data-desktop-shell][data-desktop-chrome="overlay"] .desktop-frame-bar {
+  padding-right: var(--caption-space);
+}
+:root[data-desktop-chrome="overlay"] .room-header {
+  container: room-toolbar / inline-size;
+}
+:root[data-desktop-chrome="overlay"] .room-header :has(> h1) {
+  app-region: no-drag;
+}
+@container room-toolbar (width < 480px) {
+  .room-header [data-agent-host-tag] {
+    display: none;
+  }
+}
+:root[data-desktop-chrome="overlay"]
+  .app-room-layout[data-detail-open="false"]
+  .app-room-surface
+  > .room-header,
+:root[data-desktop-chrome="overlay"] .room-chat-loading > .room-header {
+  margin-right: var(--caption-space);
+}
+:root[data-desktop-chrome="overlay"] .panel-sidebar-body > :first-child,
+:root[data-desktop-chrome="overlay"] .room-profile-panel > header {
+  padding-right: var(--caption-space);
+}
+/* With the list collapsed, its toggle, history and search float over the
+   next column. Below 64rem an open panel replaces that column entirely. */
+@media (min-width: 48rem) {
+  :root[data-desktop-chrome="overlay"]
+    .app-shell:not([data-interface="simple"]):has(
+      .app-navigation:not([data-secondary-navigation])
+    ) {
+    --history-space: 138px;
+  }
+}
+@media (min-width: 48rem) and (max-width: 63.999rem) {
+  :root[data-desktop-chrome="overlay"] .panel-sidebar-body > :first-child,
+  :root[data-desktop-chrome="overlay"] .room-profile-panel > header {
+    padding-left: var(--history-space, 4px);
+  }
+}
+/* When a banner precedes the Room it owns the top edge instead. */
+:root[data-desktop-chrome="overlay"]
+  .app-page-card:has(.app-room-layout, .room-chat-loading)
+  > :is([role="status"], [role="alert"], [role="region"]):first-child {
+  min-height: var(--app-header-height);
+  padding-left: var(--history-space, 16px);
+  padding-right: var(--caption-space);
+  app-region: drag;
+}
+:root[data-desktop-chrome="overlay"]
+  .app-page-card:has(
+    > :is([role="status"], [role="alert"], [role="region"]):first-child
+  )
+  :is(.app-room-layout, .room-chat-loading) {
+  --caption-space: 0px;
+  --history-space: 0px;
 }
 
 /* Desktop app window layout (html[data-desktop-shell], set by the web app when
@@ -1696,10 +1762,9 @@ a[href][aria-disabled="true"],
   /* The desktop chat title stays centred over the conversation; even
      side padding keeps the header's centre column on the pane's centre. */
   :root[data-desktop-shell] .app-room-surface > .room-header {
-    grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(
-        max-content,
-        1fr
-      );
+    grid-template-columns:
+      minmax(var(--history-space, 0px), 1fr) minmax(0, auto)
+      minmax(max-content, 1fr);
     gap: 4px;
     padding-inline: 8px;
   }
