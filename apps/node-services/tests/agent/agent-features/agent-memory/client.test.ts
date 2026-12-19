@@ -23,6 +23,30 @@ describe("createMemoryClient rolling-deploy pending.target retry", () => {
     vi.restoreAllMocks();
   });
 
+  it("requests a scoped runtime view without adding a round trip", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json(baseDocument));
+    const client = createMemoryClient({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "test",
+    });
+    await client.read("agent-1", undefined, { roomId: "room & one" });
+    await client.read("agent-1", undefined, {});
+    await client.read("agent-1");
+    expect(
+      fetchSpy.mock.calls.map(([url]) =>
+        Object.fromEntries(
+          new URL(url instanceof Request ? url.url : url).searchParams,
+        ),
+      ),
+    ).toEqual([
+      { view: "runtime", room_id: "room & one" },
+      { view: "runtime" },
+      { view: "maintenance" },
+    ]);
+  });
+
   it("cancels the 400 response body and retries once without pending.target", async () => {
     const sentBodies: MemoryDocument[] = [];
     const cancelSpy = vi.fn(async () => {});

@@ -347,6 +347,30 @@ func (e AgentMcpTransport) Valid() bool {
 	}
 }
 
+// Defines values for AgentMemoryReviewAction.
+const (
+	Correct AgentMemoryReviewAction = "correct"
+	Defer   AgentMemoryReviewAction = "defer"
+	KeepOne AgentMemoryReviewAction = "keep_one"
+	Scope   AgentMemoryReviewAction = "scope"
+)
+
+// Valid indicates whether the value is a known member of the AgentMemoryReviewAction enum.
+func (e AgentMemoryReviewAction) Valid() bool {
+	switch e {
+	case Correct:
+		return true
+	case Defer:
+		return true
+	case KeepOne:
+		return true
+	case Scope:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentMemoryRevisionSource.
 const (
 	Forget               AgentMemoryRevisionSource = "forget"
@@ -16665,6 +16689,15 @@ type AgentMcpSettingsUpdateRequest struct {
 // AgentMcpTransport Transport protocol for an external Agent MCP server.
 type AgentMcpTransport string
 
+// AgentMemoryFact A distinct source in the current sponsor-visible Markdown. Line numbers start at zero.
+type AgentMemoryFact struct {
+	Id       string `json:"id"`
+	Line     int    `json:"line"`
+	Section  string `json:"section"`
+	Topic    string `json:"topic"`
+	ValueKey string `json:"value_key"`
+}
+
 // AgentMemoryHistoryResponse defines model for AgentMemoryHistoryResponse.
 type AgentMemoryHistoryResponse struct {
 	HasMore    bool                  `json:"has_more"`
@@ -16678,6 +16711,20 @@ type AgentMemoryJournalMonth struct {
 	Markdown   string `json:"markdown"`
 	Month      string `json:"month"`
 }
+
+// AgentMemoryReview The server assigns the revision ID. The first fact wins for keep_one, or applies in the chosen Room for scope. Undo via the revision ID.
+type AgentMemoryReview struct {
+	Action     AgentMemoryReviewAction `json:"action"`
+	Correction *string                 `json:"correction,omitempty"`
+	FactIds    []string                `json:"fact_ids"`
+	Id         *string                 `json:"id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+}
+
+// AgentMemoryReviewAction defines model for AgentMemoryReview.Action.
+type AgentMemoryReviewAction string
 
 // AgentMemoryRevision defines model for AgentMemoryRevision.
 type AgentMemoryRevision struct {
@@ -16706,6 +16753,8 @@ type AgentMemoryState struct {
 	AgentActorId  Id                        `json:"agent_actor_id"`
 	JournalMonths []AgentMemoryJournalMonth `json:"journal_months"`
 	Memory        string                    `json:"memory"`
+	ReviewFacts   *[]AgentMemoryFact        `json:"review_facts,omitempty"`
+	Reviews       *[]AgentMemoryReview      `json:"reviews,omitempty"`
 	Revision      int                       `json:"revision"`
 	Summary       string                    `json:"summary"`
 	UpdatedAt     *time.Time                `json:"updated_at,omitempty"`
@@ -16729,7 +16778,10 @@ type AgentMemoryUpdateRequest struct {
 	ExpectedRevision int     `json:"expected_revision"`
 	Memory           string  `json:"memory"`
 	Note             *string `json:"note,omitempty"`
-	Summary          *string `json:"summary,omitempty"`
+
+	// Review The server assigns the revision ID. The first fact wins for keep_one, or applies in the chosen Room for scope. Undo via the revision ID.
+	Review  *AgentMemoryReview `json:"review,omitempty"`
+	Summary *string            `json:"summary,omitempty"`
 }
 
 // AgentMemoryUpdateResponse defines model for AgentMemoryUpdateResponse.

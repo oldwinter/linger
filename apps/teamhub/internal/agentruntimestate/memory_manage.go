@@ -93,6 +93,27 @@ func (s *Service) UpdateTenantAgentMemory(
 		if req.Summary != nil {
 			nextSummary = *req.Summary
 		}
+		reviews, err := reconcileReviews(target.agentManagementID, storedReviews(currentDoc), req.Memory, "")
+		if err != nil {
+			return httpapi.AgentMemoryUpdateResponse{}, err
+		}
+		revisionID := idgen.New("amrev")
+		if req.Review != nil {
+			if req.Memory != before.Memory || nextSummary != before.Summary {
+				return httpapi.AgentMemoryUpdateResponse{}, ErrInvalid
+			}
+			review := *req.Review
+			if err := validateReview(ctx, queries, tenantID, target, before.Memory, reviews, review); err != nil {
+				return httpapi.AgentMemoryUpdateResponse{}, err
+			}
+			review.Id = &revisionID
+			reviews = append(reviews, review)
+			note = "Memory review: " + string(review.Action)
+		}
+		currentDoc, err = writeReviews(currentDoc, reviews)
+		if err != nil {
+			return httpapi.AgentMemoryUpdateResponse{}, err
+		}
 		nextDoc, err := updateMemoryDocumentContent(currentDoc, req.Memory, nextSummary)
 		if err != nil {
 			return httpapi.AgentMemoryUpdateResponse{}, err
@@ -102,7 +123,7 @@ func (s *Service) UpdateTenantAgentMemory(
 			return httpapi.AgentMemoryUpdateResponse{}, err
 		}
 		revRow, err := queries.InsertAgentMemoryRevision(ctx, store.InsertAgentMemoryRevisionParams{
-			ID:            idgen.New("amrev"),
+			ID:            revisionID,
 			AgentID:       target.agentManagementID,
 			Revision:      newRevision,
 			Source:        "human_edit",
@@ -207,30 +228,46 @@ func (s *Service) UndoTenantAgentMemory(
 		if currentRevision != int64(req.ExpectedRevision) {
 			return httpapi.AgentMemoryUndoResponse{}, ErrConflict
 		}
-		revTarget, err := queries.GetAgentMemoryRevision(ctx, store.GetAgentMemoryRevisionParams{
-			ID:      revisionID,
-			AgentID: target.agentManagementID,
-		})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return httpapi.AgentMemoryUndoResponse{}, ErrNotFound
-		}
-		if err != nil {
-			return httpapi.AgentMemoryUndoResponse{}, err
-		}
-		laterRevisions, err := queries.ListAgentMemoryRevisionsAfter(ctx, store.ListAgentMemoryRevisionsAfterParams{
-			AgentID:       target.agentManagementID,
-			AfterRevision: revTarget.Revision,
-		})
-		if err != nil {
-			return httpapi.AgentMemoryUndoResponse{}, err
-		}
 		before := extractStoredMemoryFields(currentDoc)
-		nextMemory, nextSummary, skippedConflicts := computeConflictAwareUndo(
-			before.Memory,
-			before.Summary,
-			revTarget,
-			laterRevisions,
-		)
+		nextMemory, nextSummary, skippedConflicts := before.Memory, before.Summary, []string{}
+		reviews := storedReviews(currentDoc)
+		review := reviewIndex(reviews, revisionID)
+		revTarget, err := queries.GetAgentMemoryRevision(ctx, store.GetAgentMemoryRevisionParams{ID: revisionID, AgentID: target.agentManagementID})
+		if errors.Is(err, pgx.ErrNoRows) {
+			if review < 0 {
+				return httpapi.AgentMemoryUndoResponse{}, ErrNotFound
+			}
+		} else if err != nil {
+			return httpapi.AgentMemoryUndoResponse{}, err
+		}
+		undoNote := fmt.Sprintf("Reverted revision r%d", revTarget.Revision)
+		if review >= 0 {
+			// The review can outlive its 90-day audit snapshot. Never restore
+			// snapshot text when releasing a decision.
+			reviews = slices.Delete(reviews, review, review+1)
+			undoNote = "Undid memory review"
+		} else {
+			// A cleared decision is a metadata-only revision. Its original
+			// snapshot must never become a path around a later forget.
+			if revTarget.Source == "forget" || (revTarget.BeforeMemory == revTarget.AfterMemory && revTarget.BeforeSummary == revTarget.AfterSummary) {
+				return httpapi.AgentMemoryUndoResponse{}, ErrConflict
+			}
+			laterRevisions, err := queries.ListAgentMemoryRevisionsAfter(ctx, store.ListAgentMemoryRevisionsAfterParams{
+				AgentID: target.agentManagementID, AfterRevision: revTarget.Revision,
+			})
+			if err != nil {
+				return httpapi.AgentMemoryUndoResponse{}, err
+			}
+			nextMemory, nextSummary, skippedConflicts = computeConflictAwareUndo(before.Memory, before.Summary, revTarget, laterRevisions)
+			reviews, err = reconcileReviews(target.agentManagementID, reviews, nextMemory, "")
+			if err != nil {
+				return httpapi.AgentMemoryUndoResponse{}, err
+			}
+		}
+		currentDoc, err = writeReviews(currentDoc, reviews)
+		if err != nil {
+			return httpapi.AgentMemoryUndoResponse{}, err
+		}
 		if len(nextMemory) > maxAgentMemoryBytes || len(nextSummary) > maxAgentMemorySummaryBytes {
 			return httpapi.AgentMemoryUndoResponse{}, ErrInvalid
 		}
@@ -248,7 +285,7 @@ func (s *Service) UndoTenantAgentMemory(
 			Revision:               newRevision,
 			Source:                 "undo",
 			ActorID:                optionalText(target.callerActorID),
-			Note:                   fmt.Sprintf("Reverted revision r%d", revTarget.Revision),
+			Note:                   undoNote,
 			BeforeSummary:          before.Summary,
 			AfterSummary:           nextSummary,
 			BeforeMemory:           before.Memory,
@@ -335,6 +372,9 @@ func writeAgentMemoryDocumentTx(ctx context.Context, tx pgx.Tx, agentManagementI
 	if err := validateMemoryDocument(document); err != nil {
 		return 0, err
 	}
+	if _, err := projectMemoryReviews(agentManagementID, "", document, false); err != nil {
+		return 0, err
+	}
 	var newRevision int64
 	var err error
 	if currentRevision == 0 {
@@ -388,7 +428,11 @@ func loadAgentMemoryStateTx(
 		ts := recentRevs[0].CreatedAt.Time.UTC()
 		updatedAt = &ts
 	}
+	facts := reviewFacts(target.agentManagementID, fields.Memory)
+	reviews := storedReviews(doc)
 	return httpapi.AgentMemoryState{
+		ReviewFacts:   &facts,
+		Reviews:       &reviews,
 		AgentActorId:  target.agentActorID,
 		Revision:      int(revision),
 		Summary:       fields.Summary,

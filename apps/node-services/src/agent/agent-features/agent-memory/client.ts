@@ -4,7 +4,11 @@ import type { TeamHubCliConfigurationSource } from "../../executor/local-backend
 
 export type MemoryDocument = components["schemas"]["AgentMemoryDocument"];
 export interface MemoryClient {
-  read(agentId: string, signal?: AbortSignal): Promise<MemoryDocument>;
+  read(
+    agentId: string,
+    signal?: AbortSignal,
+    runtime?: { roomId?: string },
+  ): Promise<MemoryDocument>;
   commit(
     agentId: string,
     document: MemoryDocument,
@@ -49,7 +53,20 @@ export function createMemoryClient(
     return document;
   }
   return {
-    read: async (id, signal) => read(id, await client.getMemory(id, signal)),
+    read: async (id, signal, runtime) =>
+      read(
+        id,
+        await client.getMemory(
+          id,
+          signal,
+          runtime
+            ? {
+                view: "runtime",
+                ...(runtime.roomId ? { room_id: runtime.roomId } : {}),
+              }
+            : { view: "maintenance" },
+        ),
+      ),
     commit: async (id, document, signal) => {
       const response = await client.commitMemory(id, document, signal);
       // An older TeamHub rejects optional rolling-upgrade fields with 400;

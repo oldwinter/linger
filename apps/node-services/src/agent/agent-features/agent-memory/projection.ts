@@ -7,6 +7,7 @@ export interface AgentMemoryProjection {
   prepare(
     agentId: string,
     signal: AbortSignal,
+    roomId?: string,
   ): Promise<{
     mapping?: RuntimeViewMapping;
     summary?: string;
@@ -19,8 +20,12 @@ export function createMemoryProjection(
   onActivation?: (agentId: string) => void,
 ): AgentMemoryProjection {
   return {
-    async prepare(agentId, signal) {
-      const document = await client.read(agentId, signal);
+    async prepare(agentId, signal, roomId) {
+      const document = await client.read(
+        agentId,
+        signal,
+        roomId ? { roomId } : {},
+      );
       onActivation?.(agentId);
       const journals = document.journals ?? {};
       const journalEntries = Object.entries(journals);
