@@ -13376,6 +13376,51 @@ func (e TaskAttemptSummaryStatus) Valid() bool {
 	}
 }
 
+// Defines values for TaskBudgetState.
+const (
+	TaskBudgetActive    TaskBudgetState = "active"
+	TaskBudgetEnded     TaskBudgetState = "ended"
+	TaskBudgetExhausted TaskBudgetState = "exhausted"
+	TaskBudgetNearLimit TaskBudgetState = "near_limit"
+	TaskBudgetUnlimited TaskBudgetState = "unlimited"
+)
+
+// Valid indicates whether the value is a known member of the TaskBudgetState enum.
+func (e TaskBudgetState) Valid() bool {
+	switch e {
+	case TaskBudgetActive:
+		return true
+	case TaskBudgetEnded:
+		return true
+	case TaskBudgetExhausted:
+		return true
+	case TaskBudgetNearLimit:
+		return true
+	case TaskBudgetUnlimited:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TaskBudgetUnit.
+const (
+	TaskBudgetSeconds TaskBudgetUnit = "seconds"
+	TaskBudgetTokens  TaskBudgetUnit = "tokens"
+)
+
+// Valid indicates whether the value is a known member of the TaskBudgetUnit enum.
+func (e TaskBudgetUnit) Valid() bool {
+	switch e {
+	case TaskBudgetSeconds:
+		return true
+	case TaskBudgetTokens:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for TaskConversationInputSource.
 const (
 	TaskConversationInputSourceMessage TaskConversationInputSource = "message"
@@ -32115,6 +32160,69 @@ type TaskAttemptSummary struct {
 // TaskAttemptSummaryStatus defines model for TaskAttemptSummary.Status.
 type TaskAttemptSummaryStatus string
 
+// TaskBudget defines model for TaskBudget.
+type TaskBudget struct {
+	Candidates *[]TaskBudgetCandidate `json:"candidates,omitempty"`
+	Limit      int64                  `json:"limit"`
+	Remaining  int64                  `json:"remaining"`
+
+	// Revision Zero for an unbudgeted Task.
+	Revision int64 `json:"revision"`
+
+	// RootTaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RootTaskId Id                 `json:"root_task_id"`
+	Sources    []TaskBudgetSource `json:"sources"`
+	State      TaskBudgetState    `json:"state"`
+	Unit       TaskBudgetUnit     `json:"unit"`
+	Used       int64              `json:"used"`
+}
+
+// TaskBudgetState defines model for TaskBudget.State.
+type TaskBudgetState string
+
+// TaskBudgetCandidate defines model for TaskBudgetCandidate.
+type TaskBudgetCandidate struct {
+	Number int64 `json:"number"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId Id     `json:"task_id"`
+	Title  string `json:"title"`
+}
+
+// TaskBudgetChange defines model for TaskBudgetChange.
+type TaskBudgetChange struct {
+	Ended            bool  `json:"ended"`
+	ExpectedRevision int64 `json:"expected_revision"`
+
+	// IncludeTaskIds Additional active delegations from the same Room to share the initial budget.
+	IncludeTaskIds *[]Id `json:"include_task_ids,omitempty"`
+
+	// Limit Absolute total, including past usage. Only increases are accepted after creation.
+	Limit int64          `json:"limit"`
+	Unit  TaskBudgetUnit `json:"unit"`
+}
+
+// TaskBudgetSource defines model for TaskBudgetSource.
+type TaskBudgetSource struct {
+	ElapsedMs int64 `json:"elapsed_ms"`
+
+	// EstimatedTokens In-flight context estimate, excluded from measured usage.
+	EstimatedTokens int64 `json:"estimated_tokens"`
+	InFlight        int   `json:"in_flight"`
+	Number          int64 `json:"number"`
+	Paused          bool  `json:"paused"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId Id    `json:"task_id"`
+	Tokens int64 `json:"tokens"`
+
+	// Unmetered Finished runs without a token report.
+	Unmetered int `json:"unmetered"`
+}
+
+// TaskBudgetUnit defines model for TaskBudgetUnit.
+type TaskBudgetUnit string
+
 // TaskConversation defines model for TaskConversation.
 type TaskConversation struct {
 	Cards  []TaskConversationCard  `json:"cards"`
@@ -36987,6 +37095,9 @@ type AskSharedWikiGardenJSONRequestBody = AskSharedWikiGardenRequest
 
 // ReadSharedWikiGardenJSONRequestBody defines body for ReadSharedWikiGarden for application/json ContentType.
 type ReadSharedWikiGardenJSONRequestBody = ReadSharedWikiGardenRequest
+
+// SetTaskBudgetJSONRequestBody defines body for SetTaskBudget for application/json ContentType.
+type SetTaskBudgetJSONRequestBody = TaskBudgetChange
 
 // PatchAccountProfileJSONRequestBody defines body for PatchAccountProfile for application/json ContentType.
 type PatchAccountProfileJSONRequestBody = AccountProfileUpdateRequest

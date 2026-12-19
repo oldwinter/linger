@@ -14,6 +14,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 )
 
 type humanItemCommand struct {
@@ -508,7 +509,7 @@ func applyWorkItemMetadataUpdateInTx(
 	if err != nil {
 		return store.WorkItem{}, err
 	}
-	return queries.UpdateWorkItemMetadata(ctx, store.UpdateWorkItemMetadataParams{
+	updated, err := queries.UpdateWorkItemMetadata(ctx, store.UpdateWorkItemMetadataParams{
 		Title: title, Description: description, Priority: priority,
 		WaitReason: waitReason, WakeSource: wakeSource, SnoozedUntil: snoozedUntil,
 		ExternalLinks:    externalLinksJSON,
@@ -517,6 +518,13 @@ func applyWorkItemMetadataUpdateInTx(
 		DeliverablesJson: deliverablesJSON,
 		UpdatedByActorID: actor.ID, ID: item.ID, TenantID: item.TenantID,
 	})
+	if err == nil && normalized.ParentWorkItemID != nil && updated.TaskExecutionGeneration.Valid {
+		err = taskexecution.InheritTaskBudget(ctx, queries, parentWorkItemID.String, item.ID)
+		if errors.Is(err, taskexecution.ErrConflict) {
+			err = ErrConflict
+		}
+	}
+	return updated, err
 }
 
 func applyWorkItemTransitionInTx(

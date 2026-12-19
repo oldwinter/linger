@@ -2722,7 +2722,7 @@ function WorkItemColumn({
                 item.task_execution.status !== "idle" ? (
                   <span className="mt-2 block">
                     <WorkItemExecutionBadge
-                      status={item.task_execution.status}
+                      execution={item.task_execution}
                       t={t}
                     />
                   </span>

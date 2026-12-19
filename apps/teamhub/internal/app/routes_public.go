@@ -197,6 +197,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/shared-wiki-garden/ask", nil, a.askSharedWikiGarden),
 		route(http.MethodPost, "/v0/shared-live-panels/read", nil, a.readSharedLivePanel),
 		route(http.MethodGet, "/v0/tasks/:taskId/execution", nil, session, a.getTaskExecutionProjection),
+		route(http.MethodGet, "/v0/tasks/:taskId/budget", nil, session, a.taskBudget),
+		route(http.MethodPut, "/v0/tasks/:taskId/budget", nil, a.rejectJSONNUL(4<<10), session, a.taskBudget),
 		route(http.MethodGet, "/v0/tasks/:taskId/conversation", nil, session, a.getTaskConversation),
 		route(http.MethodGet, "/v0/tasks/:taskId/runtime-presentation-runs", httpapi.ListTaskRuntimePresentationRunsParams{}, session, a.listTaskRuntimePresentationRuns),
 		route(http.MethodGet, "/v0/tenants", nil, session, a.listTenants),

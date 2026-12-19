@@ -329,7 +329,12 @@ func appendDelegatedTaskInput(
 	for k, v := range extraFactPayload {
 		factPayload[k] = v
 	}
-	result.ExecutionRevision, err = setDelegatedTaskStatus(ctx, queries, snapshot, status, "running", "", cause, author.ID, factPayload)
+	// More input appends to the saved Attempt but cannot lift a budget pause.
+	reason := ""
+	if snapshot.TaskExecutionReasonCode.String == "budget_exhausted" {
+		reason = "budget_exhausted"
+	}
+	result.ExecutionRevision, err = setDelegatedTaskStatus(ctx, queries, snapshot, status, "running", reason, cause, author.ID, factPayload)
 	return result, err
 }
 
@@ -381,6 +386,11 @@ func StopTask(ctx context.Context, queries *store.Queries, taskID, actorID strin
 			return 0, err
 		}
 		payload["attempt_id"] = current.ID
+	}
+	if snapshot.TaskExecutionReasonCode.String == "budget_exhausted" {
+		if _, err := queries.ClearTaskBudgetPause(ctx, taskID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return 0, err
+		}
 	}
 	return setDelegatedTaskStatus(ctx, queries, snapshot, status, "canceled", "stopped", "stopped", actorID, payload)
 }

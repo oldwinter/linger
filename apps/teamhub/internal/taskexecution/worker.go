@@ -200,7 +200,7 @@ func (s *Service) applyExecutionTransition(ctx context.Context, input WorkerTran
 	releaseLease := false
 	switch input.Transition {
 	case "begin_effect_dispatch":
-		err = beginEffectDispatch(ctx, queries, leaseRow, input)
+		releaseLease, err = beginEffectDispatch(ctx, queries, leaseRow, input)
 	case "record_agent_turn":
 		err = recordAgentTurn(ctx, queries, leaseRow, input)
 	case "record_agent_turn_failure":
@@ -262,26 +262,31 @@ func scheduleTaskReconcile(
 	return err
 }
 
-func beginEffectDispatch(ctx context.Context, queries *store.Queries, lease store.WorkItem, input WorkerTransitionInput) error {
+func beginEffectDispatch(ctx context.Context, queries *store.Queries, lease store.WorkItem, input WorkerTransitionInput) (bool, error) {
 	var payload effectIDPayload
 	if decodeWorkerPayload(input.Payload, &payload) != nil || strings.TrimSpace(payload.EffectID) == "" {
-		return ErrInvalid
+		return false, ErrInvalid
 	}
 	effect, err := queries.GetTaskEffect(ctx, store.GetTaskEffectParams{
 		ID: payload.EffectID, TaskID: input.TaskID, Generation: input.ExecutionGeneration,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
+		return false, ErrNotFound
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if effect.Operation != "submit_agent_turn" && effect.Operation != "cleanup_runtime" {
-		return ErrInvalid
+		return false, ErrInvalid
 	}
 	// Only a running Task starts turns; Runtime cleanup drains in any state.
 	if effect.Operation != "cleanup_runtime" && (!lease.TaskExecutionStatus.Valid || lease.TaskExecutionStatus.String != "running") {
-		return ErrConflict
+		return false, ErrConflict
+	}
+	if effect.Operation == "submit_agent_turn" && effect.Status == "pending" {
+		if parked, err := gateTaskDispatch(ctx, queries, lease, effect.ID); err != nil || parked {
+			return parked, err
+		}
 	}
 	_, err = queries.BeginTaskEffectDispatch(ctx, store.BeginTaskEffectDispatchParams{
 		WorkerID: input.WorkerID, LeaseTokenHash: tokenHash(input.LeaseToken),
@@ -289,9 +294,9 @@ func beginEffectDispatch(ctx context.Context, queries *store.Queries, lease stor
 		TaskID: input.TaskID, Generation: input.ExecutionGeneration,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrConflict
+		return false, ErrConflict
 	}
-	return err
+	return false, err
 }
 
 func completeRuntimeCleanup(
@@ -431,6 +436,15 @@ func recordAgentTurn(ctx context.Context, queries *store.Queries, lease store.Wo
 	}
 	if effect.Operation != "submit_agent_turn" || effect.Status != "pending" && effect.Status != "dispatching" {
 		return ErrConflict
+	}
+	// Legacy unbudgeted workers can record a pending effect directly.
+	// Budgeted turns must have passed begin_effect_dispatch first.
+	if effect.Status == "pending" {
+		if _, err := queries.GetTaskBudget(ctx, input.TaskID); err == nil {
+			return ErrConflict
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 	}
 	var effectPayload struct {
 		RecipientActorIDs []string `json:"recipient_actor_ids"`

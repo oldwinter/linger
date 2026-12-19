@@ -82,6 +82,8 @@ import {
   drawerStatusOptions,
   isManagedTaskRunning,
 } from "./work-item-transitions";
+import { TaskBudget } from "./task-budget";
+import { taskBudgetMessages as budgetMessages } from "./task-budget.messages";
 import { WorkItemSubscriptionsSection } from "./work-item-subscriptions";
 import { workItemsMessages as m } from "./work-items.messages";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
@@ -751,6 +753,9 @@ export function WorkItemDetailDrawer({
             tenantId={tenantId}
           />
 
+          {item.task_execution ? (
+            <TaskBudget key={item.id} taskId={item.id} tenantId={tenantId} />
+          ) : null}
           <WorkItemSubscriptionsSection
             kind={item.kind}
             tenantId={tenantId}
@@ -1473,7 +1478,11 @@ function formatExecutionStatus(
 ) {
   switch (status) {
     case "running":
-      return t(m.executionRunning);
+      return t(
+        reasonCode === "budget_exhausted"
+          ? budgetMessages.paused
+          : m.executionRunning,
+      );
     case "waiting_for_approval":
       return t(m.executionWaitingForApproval);
     case "idle":

@@ -629,7 +629,7 @@ export function WorkItemListView({
                             >
                               {item.task_execution ? (
                                 <WorkItemExecutionBadge
-                                  status={item.task_execution.status}
+                                  execution={item.task_execution}
                                   t={t}
                                 />
                               ) : (

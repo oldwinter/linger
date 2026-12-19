@@ -6725,6 +6725,55 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tasks/{taskId}/budget:
+    parameters:
+      - name: taskId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/Id'
+    get:
+      tags: [Work Items]
+      operationId: getTaskBudget
+      summary: Inspect the signed-in Sponsor's shared Task usage and dispatch limit.
+      responses:
+        '200':
+          description: Current budget or usage before a limit is set.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/task-budgets.yaml#/components/schemas/TaskBudget'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    put:
+      tags: [Work Items]
+      operationId: setTaskBudget
+      summary: Set or raise a shared Task limit or stop its pending work.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/task-budgets.yaml#/components/schemas/TaskBudgetChange'
+      responses:
+        '200':
+          description: Updated budget and usage.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/task-budgets.yaml#/components/schemas/TaskBudget'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/tasks/{taskId}/conversation:
     parameters:
       - name: taskId

@@ -656,6 +656,7 @@ UPDATE work_items
 SET task_execution_status=$1::text,
     task_execution_reason_code=$2::text,
     state=CASE
+        WHEN $2::text='budget_exhausted' THEN 'waiting'
         WHEN $1::text='running' AND state IN ('waiting', 'resolved') THEN 'in_progress'
         WHEN $1::text='canceled' AND state='waiting' THEN 'in_progress'
         ELSE state
@@ -667,6 +668,7 @@ SET task_execution_status=$1::text,
         ELSE wait_reason
     END,
     wake_source=CASE
+        WHEN $2::text='budget_exhausted' THEN 'task_budget'
         WHEN ($1::text='running' AND state IN ('waiting', 'resolved'))
           OR ($1::text='canceled' AND state='waiting') THEN NULL
         ELSE wake_source

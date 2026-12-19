@@ -323,15 +323,15 @@ const driveClaim = async (
     const liveEffect = nextLiveEffect(execution.pending_effects);
     if (liveEffect) {
       if (liveEffect.status === "pending") {
-        execution = (
-          await options.client.transition({
-            lease,
-            execution,
-            transition: "begin_effect_dispatch",
-            payload: { effect_id: liveEffect.id },
-            signal,
-          })
-        ).execution;
+        const admission = await options.client.transition({
+          lease,
+          execution,
+          transition: "begin_effect_dispatch",
+          payload: { effect_id: liveEffect.id },
+          signal,
+        });
+        if (!admission.lease) return;
+        execution = admission.execution;
         continue;
       }
       if (liveEffect.operation === "submit_agent_turn") {

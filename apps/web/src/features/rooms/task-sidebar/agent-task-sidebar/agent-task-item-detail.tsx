@@ -43,6 +43,8 @@ import {
   useUpdateWorkItem,
   useWorkItemTransition,
 } from "@/features/work-items/work-item-queries";
+import { TaskBudget } from "@/features/work-items/task-budget";
+import { taskBudgetMessages as budgetMessages } from "@/features/work-items/task-budget.messages";
 import { isManagedTaskRunning } from "@/features/work-items/work-item-transitions";
 import { updateFailureMessage } from "@/features/work-items/work-item-failure";
 import { WorkItemSupplementalSections } from "@/features/work-items/work-item-close-guard";
@@ -347,6 +349,8 @@ export function AgentTaskItemDetail({
   })();
 
   const taskExecutionLabel = (() => {
+    if (item.task_execution?.reason_code === "budget_exhausted")
+      return t(budgetMessages.paused);
     switch (item.task_execution?.status) {
       case "running":
         return t(m.managedTaskRunning);
@@ -780,6 +784,9 @@ export function AgentTaskItemDetail({
                   ) : null}
                 </div>
               </div>
+            ) : null}
+            {item.task_execution ? (
+              <TaskBudget key={item.id} taskId={item.id} tenantId={tenantId} />
             ) : null}
             {(item.external_links?.length ?? 0) > 0 ? (
               <ExternalLinkChips className="mt-0" links={item.external_links} />
