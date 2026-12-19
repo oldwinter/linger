@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { expect, test as base } from "@playwright/test";
 
 import {
   appendRoomDocumentText,
@@ -7,18 +7,32 @@ import {
   blockExternalFonts,
   openRoomDocumentEditorInContext,
 } from "./room-document-collaboration-test-support";
-import { RoomDocumentE2EHarnessClient } from "./room-document-e2e-harness-client";
+import {
+  RoomDocumentE2EHarnessClient,
+  type RoomDocumentE2EFixture,
+} from "./room-document-e2e-harness-client";
 
-test.afterEach(async ({ request }) => {
-  await new RoomDocumentE2EHarnessClient(request).cleanup();
+const test = base.extend<{
+  stack: {
+    harness: RoomDocumentE2EHarnessClient;
+    fixture: RoomDocumentE2EFixture;
+  };
+}>({
+  stack: async ({ request }, use) => {
+    const harness = new RoomDocumentE2EHarnessClient(request);
+    try {
+      await use({ harness, fixture: await harness.reset() });
+    } finally {
+      await harness.cleanup();
+    }
+  },
 });
 
 test("two edits during a held append survive a cold Document reopen", async ({
   browser,
-  request,
+  stack,
 }) => {
-  const harness = new RoomDocumentE2EHarnessClient(request);
-  const fixture = await harness.reset();
+  const { harness, fixture } = stack;
   const first = await browser.newContext();
   try {
     const second = await browser.newContext();
@@ -64,10 +78,9 @@ test("two edits during a held append survive a cold Document reopen", async ({
 
 test("a same-frame double send creates a single durable Room message", async ({
   page,
-  request,
+  stack,
 }) => {
-  const harness = new RoomDocumentE2EHarnessClient(request);
-  const fixture = await harness.reset();
+  const { harness, fixture } = stack;
   await harness.connectOwnerComputer();
   await authenticateRoomDocumentContext(page.context());
   await blockExternalFonts(page);

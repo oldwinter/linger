@@ -54,6 +54,7 @@ export default {
                 "E2E_REAL_*",
                 "GO*",
                 "PLAYWRIGHT_*",
+                "pnpm_config_enable_global_virtual_store",
                 "ROOM_DOCUMENT_*",
                 "TEAMHUB_*",
               ],

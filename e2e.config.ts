@@ -28,6 +28,8 @@ export default {
         },
         command: {
           executable: "pnpm",
+          // Match the install layout selected by .github/actions/setup.
+          inheritEnv: ["pnpm_config_enable_global_virtual_store"],
           args: [
             "--dir",
             "apps/web",

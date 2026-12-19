@@ -67,6 +67,11 @@ describe("e2e-inc/e2e suite configuration", () => {
 
     expect(webConfig.reporters).toContain("junit");
     expect(realConfig.reporters).toContain("junit");
+    for (const config of [webConfig, realConfig]) {
+      expect(config.targets[0]?.app?.command?.inheritEnv).toContain(
+        "pnpm_config_enable_global_virtual_store",
+      );
+    }
   });
 
   it("configures the real full-stack suite for managed disposable startup and APP_URL override", async () => {
