@@ -1566,6 +1566,13 @@ operations:
       - update
     server_action: update_routine
   - method: POST
+    path: /v0/routines/{routineId}/backtest
+    operation_id: backtestRoutine
+    domain: routine
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Only the Human owner's session can compare an unsaved editor draft against private event history.
+  - method: POST
     path: /v0/routines/{routineId}/run
     operation_id: runRoutine
     domain: routine

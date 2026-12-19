@@ -1153,20 +1153,12 @@ function RoutineDialogForm({
             </p>
           </div>
 
-          {baselineRoutine &&
-          !isEditingWatchPr &&
-          !initialEventRulesRedacted &&
-          (baselineRoutine.cadence.kind === "once_wait") ===
-            (draft.mode === "once_wait") ? (
+          {!isEditingWatchPr && !initialEventRulesRedacted ? (
             <RoutineBacktest
-              key={JSON.stringify([
-                accountId,
-                tenantId,
-                baselineRoutine.id,
-                baselineRoutine.revision,
-              ])}
+              key={JSON.stringify([accountId, tenantId])}
               client={client}
               routine={baselineRoutine}
+              mode={draft.mode}
               draft={rruleDraftError ? null : cadence}
               instruction={draft.instruction}
               disabled={busy}

@@ -16,7 +16,11 @@ import { formatLocale, type Translate } from "@/i18n/language";
 import { useTranslation, useT } from "@/i18n/use-translation";
 
 import { backtestMessages as m } from "./routine-backtest.messages";
-import { browserTimeZone, localDateTime } from "./routine-cadence";
+import {
+  type AutomationEditorMode,
+  browserTimeZone,
+  localDateTime,
+} from "./routine-cadence";
 import { getEventSourceSpec } from "./routine-event-rules";
 
 interface Props {
@@ -309,7 +313,30 @@ function Comparison({
   );
 }
 
-export function RoutineBacktest(props: Props) {
+export function RoutineBacktest({
+  routine,
+  mode,
+  ...props
+}: Omit<Props, "routine"> & {
+  routine?: TeamHubScheduledRoutine;
+  mode: AutomationEditorMode;
+}) {
+  if (
+    !routine ||
+    (routine.cadence.kind === "once_wait") !== (mode === "once_wait")
+  ) {
+    return null;
+  }
+  return (
+    <BacktestPanel
+      key={JSON.stringify([routine.id, routine.revision])}
+      routine={routine}
+      {...props}
+    />
+  );
+}
+
+function BacktestPanel(props: Props) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);

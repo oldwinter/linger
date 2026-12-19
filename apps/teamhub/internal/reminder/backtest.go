@@ -12,6 +12,7 @@ import (
 
 const backtestLimit = 200
 
+// BacktestInput pairs a draft with the saved revision and a half-open time range.
 type BacktestInput struct {
 	Revision        int64
 	Start, End      time.Time
@@ -19,11 +20,13 @@ type BacktestInput struct {
 	WaitInstruction *string
 }
 
+// BacktestDecision explains one trigger's result without disclosing event values.
 type BacktestDecision struct {
 	Reason string
 	Rule   int
 }
 
+// BacktestItem compares both triggers on the same event or scheduled instant.
 type BacktestItem struct {
 	At            time.Time
 	Source, Event string
@@ -31,6 +34,7 @@ type BacktestItem struct {
 	DuplicateOf   int
 }
 
+// BacktestResult separates sample coverage and recorded runs from trigger decisions.
 type BacktestResult struct {
 	Items          []BacktestItem
 	MissingSources []string
@@ -48,6 +52,7 @@ type BacktestEvent struct {
 	Incomplete   bool
 }
 
+// BacktestHistory reads authorized events in the caller's snapshot and reports truncation.
 type BacktestHistory func(context.Context, pgx.Tx, Authority, time.Time, time.Time, []string, int) ([]BacktestEvent, bool, error)
 
 // BacktestForHuman compares conditions with the editor's saved revision in a
