@@ -295,10 +295,6 @@ const html = (body: string): Response =>
     headers: { "content-type": "text/html; charset=utf-8" },
   });
 
-// Windows and macOS overlay native controls on the full-height content view.
-const drawsTitlebar = (platform: NodeJS.Platform): boolean =>
-  platform !== "darwin" && platform !== "win32";
-
 interface FrameLike {
   readonly url?: string;
   readonly name?: string;
@@ -919,6 +915,7 @@ export class WindowManagerModule implements Module {
     const saved = this.#ctx!.config.get().window;
     const bounds = saved ? this.#clampBounds(saved) : undefined;
     const colors = currentShellColors();
+    const windowChrome = chrome(process.platform, colors);
     const window = new BaseWindow({
       ...(bounds ?? {
         width: DEFAULT_WINDOW_WIDTH,
@@ -930,19 +927,20 @@ export class WindowManagerModule implements Module {
       title: "LingerX",
       backgroundColor: colors.canvas,
       icon: nativeImage.createFromBuffer(Buffer.from(iconPng)),
-      ...chrome(process.platform, colors),
+      ...windowChrome,
     });
-    const titlebar = drawsTitlebar(process.platform)
-      ? new WebContentsView({
-          webPreferences: {
-            preload: this.#options.shellPreload,
-            contextIsolation: true,
-            sandbox: true,
-            nodeIntegration: false,
-            spellcheck: false,
-          },
-        })
-      : undefined;
+    const titlebar =
+      windowChrome.frame === false
+        ? new WebContentsView({
+            webPreferences: {
+              preload: this.#options.shellPreload,
+              contextIsolation: true,
+              sandbox: true,
+              nodeIntegration: false,
+              spellcheck: false,
+            },
+          })
+        : undefined;
     titlebar?.setBackgroundColor(colors.canvas);
     const content = new WebContentsView({
       webPreferences: {

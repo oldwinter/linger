@@ -385,6 +385,8 @@ function setup(
   return { manager, host, config, bus, logs, language };
 }
 
+const fullContentBounds = { x: 0, y: 0, width: 1280, height: 820 };
+
 function contentView() {
   return state.views.at(-1)!;
 }
@@ -1241,12 +1243,7 @@ describe("WindowManagerModule", () => {
       const content = contentView();
 
       expect(titlebarView()).toBeUndefined();
-      expect(content.setBounds).toHaveBeenLastCalledWith({
-        x: 0,
-        y: 0,
-        width: 1280,
-        height: 820,
-      });
+      expect(content.setBounds).toHaveBeenLastCalledWith(fullContentBounds);
       expect(win.options.titleBarStyle).toBe("hidden");
       expect(win.options.backgroundColor).toBe("#07080a");
       expect(win.options.titleBarOverlay).toMatchObject({
@@ -3354,12 +3351,7 @@ describe("WindowManagerModule macOS microphone permissions", () => {
         width: 0,
         height: 0,
       });
-      expect(content.setBounds).toHaveBeenLastCalledWith({
-        x: 0,
-        y: 0,
-        width: 1280,
-        height: 820,
-      });
+      expect(content.setBounds).toHaveBeenLastCalledWith(fullContentBounds);
 
       content.webContents.emit("leave-html-full-screen");
       expect(titlebar.setVisible).toHaveBeenLastCalledWith(true);
