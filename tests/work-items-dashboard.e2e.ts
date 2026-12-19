@@ -22,8 +22,8 @@ describe("work items and dashboard journeys", { tags: ["work-items"] }, () => {
     ).toBeVisible();
     await expect(screen.getByTestId("dashboard-status-overview")).toBeVisible();
     await expect(
-      screen.getByRole("tab", "Active", { exact: false }),
-    ).toHaveAttribute("aria-selected", "true");
+      screen.getByRole("button", "Active", { exact: false }),
+    ).toHaveAttribute("aria-pressed", "true");
 
     // Create a new issue via the header button.
     await screen.getByRole("button", "New issue").first().tap();
@@ -116,24 +116,28 @@ describe("work items and dashboard journeys", { tags: ["work-items"] }, () => {
     await expect(morePopover.getByRole("combobox", "Sort")).toBeVisible();
     await browser.keyboard.press("Escape");
 
-    // Open Action Center via keyboard shortcut, switch to Waiting tab, and navigate to Story page.
+    // Open Action Center via keyboard shortcut, inspect the Waiting group, and navigate to Story page.
     await browser.keyboard.press("Control+.");
-    const actionCenter = screen.getByTestId("action-center-drawer");
+    const actionCenter = screen.getByRole("region", "Action Center");
     await expect(actionCenter).toBeVisible();
-    await actionCenter.getByRole("tab", "Waiting", { exact: false }).tap();
-    await expect(
-      actionCenter.getByText("Harden web E2E coverage"),
-    ).toBeVisible();
-    await actionCenter.getByRole("link", "Open item").tap();
+    const waiting = actionCenter.getByRole("region", "Waiting");
+    await expect(waiting).toBeVisible();
+    await expect(waiting.getByText("Harden web E2E coverage")).toBeVisible();
+    await waiting
+      .getByRole("button", "#101 Harden web E2E coverage", { exact: false })
+      .tap();
+    await expect(screen.getByTestId("live-center-detail-pane")).toContainText(
+      "Harden web E2E coverage",
+    );
+    // Live Center now opens inline. Exercise the standalone Story deep link separately.
+    await app.open(`/t/${MOCK_TENANT_ID}/work-items/wi-e2e-1`);
 
     // Story view is read-only (no Archive button) and links back to the Dashboard.
     await expect(browser).toHaveURL(
       new RegExp(`/t/${MOCK_TENANT_ID}/work-items/wi-e2e-1$`),
     );
     await expect(screen.getByText("What happened")).toBeVisible();
-    await expect(
-      screen.getByRole("link", "Back to the Dashboard"),
-    ).toBeVisible();
+    await expect(screen.getByRole("link", "Back to Tasks")).toBeVisible();
     await expect(screen.getByRole("button", "Archive")).toBeHidden();
   });
 
@@ -152,7 +156,10 @@ describe("work items and dashboard journeys", { tags: ["work-items"] }, () => {
     ).toBeVisible();
 
     // Switch scope tabs Completed and All.
-    await screen.getByRole("tab", "Completed", { exact: false }).tap();
+    await screen
+      .getByRole("complementary", "Tasks sidebar")
+      .getByRole("button", "Completed 1")
+      .tap();
     await expect(screen.getByText("Audit design tokens")).toBeVisible();
   });
 });

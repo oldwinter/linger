@@ -2182,8 +2182,16 @@ export class MockTeamHub {
     if (method === "GET" && path === "/v0/web-search/backends") {
       return {
         json: {
-          active_backend: "duckduckgo",
+          active_backend: "brave",
           backends: [
+            {
+              id: "brave",
+              name: "Brave Search",
+              key_state: "verified",
+              status: "ready",
+              requires_api_key: true,
+              configured: true,
+            },
             {
               configured: true,
               description: "Built-in privacy search with no API key required.",

@@ -17,9 +17,9 @@ describe(
       screen,
     }) => {
       await app.open(`/t/${MOCK_TENANT_ID}/library`);
-      await expect(screen.getByRole("tab", "My pages")).toBeVisible();
-      await expect(screen.getByRole("tab", "Shared with me")).toBeVisible();
-      await expect(screen.getByRole("tab", "Meetings")).toBeVisible();
+      await expect(screen.getByRole("link", "My pages")).toBeVisible();
+      await expect(screen.getByRole("link", "Shared with me")).toBeVisible();
+      await expect(screen.getByRole("link", "Meetings")).toBeVisible();
 
       // Create a personal folder.
       await screen.getByRole("button", "Create in My pages").tap();
@@ -90,7 +90,7 @@ describe(
       await expect(screen.getByRole("tab", "Wiki")).toBeVisible();
       await expect(screen.getByRole("tab", "Profile")).toBeVisible();
 
-      // Connectors renders Direct Google OAuth, Web search (DuckDuckGo), and Webhooks redirect.
+      // Connectors renders Direct Google OAuth, Web search (active key providers), and Webhooks redirect.
       await app.open(`/t/${MOCK_TENANT_ID}/apps`);
       await expect(
         browser.locator('input[aria-label="Search connectors"]'),
@@ -100,7 +100,8 @@ describe(
       ).toBeVisible();
 
       await screen.getByRole("button", "Web search").tap();
-      await expect(screen.getByText("DuckDuckGo")).toBeVisible();
+      await expect(screen.getByRole("button", "Brave Search")).toBeVisible();
+      await expect(screen.getByText("DuckDuckGo")).toBeHidden();
 
       await app.open(`/t/${MOCK_TENANT_ID}/apps/webhooks`);
       await expect(browser).toHaveURL(

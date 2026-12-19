@@ -1,3 +1,4 @@
+import { configureExpertBrowser } from "../support/expert-mode.ts";
 import { test } from "@e2e-dev/web";
 import { credentials, expect } from "e2e";
 
@@ -7,6 +8,7 @@ test.setup(
   async ({ app, browser, screen, session }) => {
     const alice = credentials.user("alice");
 
+    await browser.addInitScript(configureExpertBrowser);
     await app.open("/login");
     await expect(screen.getByRole("heading", "Log in")).toBeVisible();
 

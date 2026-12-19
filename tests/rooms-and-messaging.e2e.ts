@@ -42,7 +42,9 @@ describe("rooms and messaging journeys", { tags: ["rooms"] }, () => {
     await composer.pressSequentially("Ship verified build to staging");
     await screen.getByRole("button", "Send message").tap();
 
-    const main = screen.getByRole("main", "Room Release HQ");
+    const main = screen
+      .getByRole("main", "Room Release HQ")
+      .getByRole("article");
     await expect(
       main.getByText("Ship verified build to staging"),
     ).toBeVisible();
