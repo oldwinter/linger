@@ -75,7 +75,7 @@ describe("EvolutionAtlasPage", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders v0.8.0 Genesis telemetry with interactive v0.6.0/v0.7.0/v0.8.0 ticks and starts with desktop inspector collapsed", () => {
+  it("renders v0.10.0 Genesis telemetry with interactive v0.6.0–v0.10.0 ticks and starts with desktop inspector collapsed", () => {
     expect(hasUnseenEvolutionPulse()).toBe(true);
 
     renderAtlas();
@@ -94,11 +94,18 @@ describe("EvolutionAtlasPage", () => {
     );
     expect(strip).toHaveTextContent(String(GENESIS_TELEMETRY.upstreamSyncs));
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      "v0.8.0 · NOW",
+      "v0.10.0 · NOW",
     );
 
     // Intermediate minor releases are never skipped and are keyboard-reachable buttons
-    for (const label of ["PR #4", "v0.6.0", "v0.7.0", "v0.8.0"]) {
+    for (const label of [
+      "PR #4",
+      "v0.6.0",
+      "v0.7.0",
+      "v0.8.0",
+      "v0.9.0",
+      "v0.10.0",
+    ]) {
       const tick = screen.getByTestId(`evolution-spine-tick-${label}`);
       expect(tick).toHaveAttribute("role", "button");
       expect(tick).toHaveAttribute("tabindex", "0");
@@ -197,48 +204,62 @@ describe("EvolutionAtlasPage", () => {
     ).toBe("collapsed");
   });
 
-  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–V and spine ticks", () => {
+  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–IV and spine ticks including v0.9.0/v0.10.0", () => {
     renderAtlas();
 
-    const desktopHorizon = screen.getByTestId("epoch-section-desktop-horizon");
-    const mobileHorizon = screen.getByTestId("epoch-section-mobile-horizon");
+    const desktopCraft = screen.getByTestId("epoch-section-desktop-craft");
+    const mobileCraft = screen.getByTestId("epoch-section-mobile-craft");
     const desktopScrollSpy = vi.fn();
     const mobileScrollSpy = vi.fn();
-    desktopHorizon.scrollIntoView = desktopScrollSpy;
-    mobileHorizon.scrollIntoView = mobileScrollSpy;
+    desktopCraft.scrollIntoView = desktopScrollSpy;
+    mobileCraft.scrollIntoView = mobileScrollSpy;
 
     // Simulate desktop visibility (desktop has offsetParent, mobile is display:none -> null)
-    Object.defineProperty(desktopHorizon, "offsetParent", {
+    Object.defineProperty(desktopCraft, "offsetParent", {
       configurable: true,
       get: () => document.body,
     });
-    Object.defineProperty(mobileHorizon, "offsetParent", {
+    Object.defineProperty(mobileCraft, "offsetParent", {
       configurable: true,
       get: () => null,
     });
 
-    fireEvent.click(screen.getByTestId("evolution-epoch-jump-horizon"));
+    fireEvent.click(screen.getByTestId("evolution-epoch-jump-craft"));
     expect(desktopScrollSpy).toHaveBeenCalledWith({
       behavior: "smooth",
       block: "start",
     });
     expect(mobileScrollSpy).not.toHaveBeenCalled();
 
-    // Clicking a spine version tick scrolls to and focuses the matching milestone
-    const v07Node = screen.getByTestId("atlas-node-point-chat-screen-pointer");
-    const nodeScrollSpy = vi.fn();
-    v07Node.scrollIntoView = nodeScrollSpy;
-    Object.defineProperty(v07Node, "offsetParent", {
+    // Clicking v0.9.0 and v0.10.0 spine ticks scrolls to and focuses the matching milestones
+    const v09Node = screen.getByTestId("atlas-node-personal-suite-plan-a-v09");
+    const v09ScrollSpy = vi.fn();
+    v09Node.scrollIntoView = v09ScrollSpy;
+    Object.defineProperty(v09Node, "offsetParent", {
       configurable: true,
       get: () => document.body,
     });
 
-    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.7.0"));
-    expect(nodeScrollSpy).toHaveBeenCalled();
-    expect(v07Node).toHaveAttribute("data-selected", "true");
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.9.0"));
+    expect(v09ScrollSpy).toHaveBeenCalled();
+    expect(v09Node).toHaveAttribute("data-selected", "true");
+
+    const v10Node = screen.getByTestId(
+      "atlas-node-horizon-phase2-resource-manager",
+    );
+    const v10ScrollSpy = vi.fn();
+    v10Node.scrollIntoView = v10ScrollSpy;
+    Object.defineProperty(v10Node, "offsetParent", {
+      configurable: true,
+      get: () => document.body,
+    });
+
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.10.0"));
+    expect(v10ScrollSpy).toHaveBeenCalled();
+    expect(v10Node).toHaveAttribute("data-selected", "true");
   });
 
-  it("tracks dynamic running desktop and app-bundle versions on the genesis ruler without dropping prior minors", async () => {
+  it("tracks dynamic running desktop and app-bundle versions on the genesis ruler and focuses the latest Era IV node for unmapped future versions (#1676)", async () => {
     const win = window as unknown as {
       lingerDesktop?: {
         version?: string;
@@ -247,30 +268,39 @@ describe("EvolutionAtlasPage", () => {
     };
     const previous = win.lingerDesktop;
     win.lingerDesktop = {
-      version: "0.8.0",
+      version: "0.10.0",
       update: {
-        getInfo: vi.fn(async () => ({ appVersion: "0.8.2" })),
+        getInfo: vi.fn(async () => ({ appVersion: "0.11.0" })),
       },
     };
     try {
       renderAtlas();
       expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-        "v0.8.0 · NOW",
+        "v0.10.0 · NOW",
       );
       await vi.waitFor(() => {
         expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-          "v0.8.2 · NOW",
+          "v0.11.0 · NOW",
         );
       });
       expect(
-        screen.getByTestId("evolution-spine-tick-v0.6.0"),
-      ).toBeInTheDocument();
-      expect(
-        screen.getByTestId("evolution-spine-tick-v0.7.0"),
-      ).toBeInTheDocument();
-      expect(
         screen.getByTestId("evolution-spine-tick-v0.8.0"),
       ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("evolution-spine-tick-v0.9.0"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("evolution-spine-tick-v0.10.0"),
+      ).toBeInTheDocument();
+
+      // Clicking unmapped future v0.11.0 tick falls back to latest Era IV milestone, never oldest v0.5.0
+      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.11.0"));
+      expect(
+        screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
+      ).toHaveAttribute("data-selected", "true");
+      expect(
+        screen.getByTestId("atlas-node-network-activity-telemetry"),
+      ).not.toHaveAttribute("data-selected", "true");
     } finally {
       win.lingerDesktop = previous;
     }
@@ -287,7 +317,7 @@ describe("EvolutionAtlasPage", () => {
     expect(desktopMatrix).toHaveClass("overflow-x-auto");
     desktopMatrix.scrollLeft = 180;
 
-    // Filter to Knowledge (which has no open Horizon PRs) via integrated desktop column header
+    // Filter to Knowledge (which has no Era II Silicon nodes) via integrated desktop column header
     fireEvent.click(screen.getByTestId("lineage-column-knowledge"));
     const focused = screen.getByTestId("evolution-strata-desktop");
     expect(focused).toHaveAttribute("data-focused-lineage", "knowledge");
@@ -297,7 +327,7 @@ describe("EvolutionAtlasPage", () => {
     expect(
       screen.queryByTestId("atlas-node-airgap-core-modules"),
     ).not.toBeInTheDocument();
-    // Empty Era V row is omitted when filtered lineage has 0 Horizon nodes
+    // Empty Era V row stays omitted when no open Horizon PRs exist
     expect(
       screen.queryByTestId("epoch-section-desktop-horizon"),
     ).not.toBeInTheDocument();
@@ -308,23 +338,21 @@ describe("EvolutionAtlasPage", () => {
     expect(restoredMatrix).not.toHaveAttribute("data-focused-lineage");
     expect(restoredMatrix.scrollLeft).toBe(0);
     expect(
-      screen.getByTestId("epoch-section-desktop-horizon"),
+      screen.getByTestId("epoch-section-desktop-craft"),
     ).toBeInTheDocument();
   });
 
   it("syncs causal trail clicks with canvas scrolling and top epoch highlight, and formats PR numbers without commas", () => {
     renderAtlas();
 
-    // Horizon PR #1507 renders without a thousands comma ("#1507", never "#1,507")
+    // Shipped PR #1507 renders in Era IV without a thousands comma ("#1507", never "#1,507")
     fireEvent.click(
       screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
     );
     const inspector = screen.getByTestId("evolution-specimen-inspector");
-    expect(
-      within(inspector).getByTestId("evolution-primary-cta"),
-    ).toHaveTextContent("Inspect PR #1507 on GitHub");
+    expect(inspector.textContent).toContain("#1507");
     expect(inspector.textContent).not.toContain("#1,507");
-    expect(screen.getByTestId("evolution-epoch-jump-horizon")).toHaveAttribute(
+    expect(screen.getByTestId("evolution-epoch-jump-craft")).toHaveAttribute(
       "aria-current",
       "true",
     );
@@ -360,11 +388,13 @@ describe("EvolutionAtlasPage", () => {
   it("converges empty-search reset buttons and keeps card accessible names free of duplicated version text", () => {
     renderAtlas();
 
-    // Recent delta card accessible name does not duplicate version (e.g. "v0.8.0 v0.8.0")
-    const v08Card = screen.getByTestId("atlas-node-automation-wave2-events");
-    expect(v08Card.textContent).not.toMatch(/v0\.8\.0\s+v0\.8\.0/u);
+    // Recent delta card accessible name does not duplicate version (e.g. "v0.10.0 v0.10.0")
+    const v10Card = screen.getByTestId(
+      "atlas-node-horizon-phase2-resource-manager",
+    );
+    expect(v10Card.textContent).not.toMatch(/v0\.10\.0\s+v0\.10\.0/u);
     expect(
-      screen.getByTestId("atlas-delta-dot-automation-wave2-events"),
+      screen.getByTestId("atlas-delta-dot-horizon-phase2-resource-manager"),
     ).toHaveAttribute("aria-hidden", "true");
 
     // Search with no matches shows a single reset CTA in the empty state + dedicated Clear search icon
@@ -381,26 +411,17 @@ describe("EvolutionAtlasPage", () => {
     expect(screen.getAllByRole("button", { name: "Reset" })).toHaveLength(1);
   });
 
-  it("filters by keyboard 1-6, toggles Horizon & Recent pulse, and supports arrow navigation & explored persistence", () => {
+  it("filters by keyboard 1-6, hides Horizon controls when zero open PRs remain, toggles Recent pulse, and supports arrow navigation & explored persistence", () => {
     renderAtlas();
 
     expect(
       screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
     ).toBeInTheDocument();
-
-    // Toggle Horizon off -> hides open Horizon PRs while keeping merged PR #1385 visible
-    fireEvent.click(screen.getByTestId("evolution-filter-horizon"));
     expect(
-      screen.queryByTestId("atlas-node-horizon-phase2-resource-manager"),
+      screen.queryByTestId("evolution-filter-horizon"),
     ).not.toBeInTheDocument();
     expect(
       screen.getByTestId("atlas-node-horizon-pluggable-im-channels"),
-    ).toBeInTheDocument();
-
-    // Re-enable Horizon via Escape reset (when inspector is collapsed)
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(
-      screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
     ).toBeInTheDocument();
 
     // Press "4" to isolate Code Workbench lineage
@@ -412,17 +433,17 @@ describe("EvolutionAtlasPage", () => {
       screen.queryByTestId("atlas-node-living-wiki-diff"),
     ).not.toBeInTheDocument();
 
-    // Toggle Recent pulse filter -> shows v0.7.0 / v0.8.0 milestones, hides v0.6.0 & v0.1.0
+    // Toggle Recent pulse filter -> shows v0.9.0 / v0.10.0 milestones, hides v0.8.0 & v0.1.0
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByTestId("evolution-filter-delta"));
     expect(
-      screen.getByTestId("atlas-node-automation-wave2-events"),
+      screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
     ).toBeInTheDocument();
     expect(
-      screen.getByTestId("atlas-node-horizon-another-me-crew"),
+      screen.getByTestId("atlas-node-personal-suite-plan-a-v09"),
     ).toBeInTheDocument();
     expect(
-      screen.queryByTestId("atlas-node-simple-expert-modes"),
+      screen.queryByTestId("atlas-node-automation-wave2-events"),
     ).not.toBeInTheDocument();
 
     // Reset, select Genesis anchor, arrow down, and persist manual explored state
@@ -571,13 +592,17 @@ describe("EvolutionAtlasPage", () => {
     await setLanguage("zh-CN");
     renderAtlas();
 
-    // 1) zh-CN renders localized Horizon labels without hardcoded English
+    // 1) zh-CN renders localized page chrome and shipped v0.10.0 milestones without hardcoded English Horizon labels
     const pageText =
       screen.getByTestId("evolution-atlas-page").textContent ?? "";
     expect(pageText).not.toContain("Open PRs");
     expect(pageText).not.toContain("Upcoming");
-    expect(pageText).toContain(zhCN.evolutionAtlas.horizonVersionSpan);
-    expect(pageText).toContain(zhCN.evolutionAtlas.horizonDateSpan);
+    expect(pageText).toContain(
+      zhCN.evolutionAtlas.node_horizon_phase2_resource_manager_title,
+    );
+    expect(pageText).toContain(
+      zhCN.evolutionAtlas.node_native_wrapped_progressive_ui_title,
+    );
 
     // 2) Genesis SVG sits in an overflow-x-auto wrapper with readable min-width
     const scrollWrap = screen.getByTestId("evolution-genesis-svg-scroll");

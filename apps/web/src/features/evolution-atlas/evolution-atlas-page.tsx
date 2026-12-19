@@ -58,7 +58,7 @@ import {
   type CanvasVariant,
 } from "./evolution-strata-canvas";
 
-const DEFAULT_SELECTED_NODE_ID = "automation-wave2-events";
+const DEFAULT_SELECTED_NODE_ID = "horizon-phase2-resource-manager";
 
 interface DesktopVersionHost {
   readonly version?: string;
@@ -121,8 +121,13 @@ export function EvolutionAtlasPage() {
   const [activeLineage, setActiveLineage] = useState<EvolutionLineageId | null>(
     null,
   );
+  const hasHorizonNodes = useMemo(
+    () => EVOLUTION_NODES.some((node) => node.status === "horizon"),
+    [],
+  );
   const [recentOnly, setRecentOnly] = useState(false);
   const [showHorizon, setShowHorizon] = useState(true);
+  const effectiveShowHorizon = showHorizon && hasHorizonNodes;
   const [inspectorPinned, setInspectorPinned] = useState(() =>
     readInspectorPinned(),
   );
@@ -484,7 +489,12 @@ export function EvolutionAtlasPage() {
           );
           if (byVersion) return byVersion;
         }
-        return pool.find((node) => node.epochId === tick.epochId);
+        for (let index = pool.length - 1; index >= 0; index -= 1) {
+          if (pool[index]?.epochId === tick.epochId) {
+            return pool[index];
+          }
+        }
+        return undefined;
       };
 
       const visibleMatch = findMatch(visibleNodes);
@@ -887,20 +897,22 @@ export function EvolutionAtlasPage() {
               <span>{t(m.filterRecentDelta)}</span>
             </button>
 
-            <button
-              aria-pressed={showHorizon}
-              className={cn(
-                "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-dashed px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
-                showHorizon
-                  ? "border-app-border-strong bg-muted text-foreground"
-                  : "border-border bg-card text-muted-foreground hover:border-app-border-strong hover:text-foreground",
-              )}
-              data-testid="evolution-filter-horizon"
-              onClick={() => setShowHorizon((prev) => !prev)}
-              type="button"
-            >
-              <span>{t(m.filterHorizon)}</span>
-            </button>
+            {hasHorizonNodes ? (
+              <button
+                aria-pressed={showHorizon}
+                className={cn(
+                  "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-dashed px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none",
+                  showHorizon
+                    ? "border-app-border-strong bg-muted text-foreground"
+                    : "border-border bg-card text-muted-foreground hover:border-app-border-strong hover:text-foreground",
+                )}
+                data-testid="evolution-filter-horizon"
+                onClick={() => setShowHorizon((prev) => !prev)}
+                type="button"
+              >
+                <span>{t(m.filterHorizon)}</span>
+              </button>
+            ) : null}
 
             {hasActiveFilters && visibleNodes.length > 0 ? (
               <Button
@@ -954,7 +966,7 @@ export function EvolutionAtlasPage() {
                 currentVersionTag={currentVersionTag}
                 onJumpEpoch={handleJumpEpoch}
                 onSelectSpineTick={handleSelectSpineTick}
-                showHorizon={showHorizon}
+                showHorizon={effectiveShowHorizon}
                 totalLandedCount={totalLandedCount}
                 visibleEpochIds={visibleEpochIds}
               />
@@ -1021,7 +1033,7 @@ export function EvolutionAtlasPage() {
                 registerNodeRef={registerNodeRef}
                 scrollContainerRef={strataScrollRef}
                 selectedNodeId={effectiveSelectedId}
-                showHorizon={showHorizon}
+                showHorizon={effectiveShowHorizon}
                 visibleNodes={visibleNodes}
               />
             ) : (

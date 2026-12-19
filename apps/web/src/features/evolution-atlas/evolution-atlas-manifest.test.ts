@@ -61,6 +61,7 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
     "/ideas",
     "/goals",
     "/evolution",
+    "/wrapped",
     "/radio",
     "/library/wiki",
     "/library/pinned-cards",
@@ -100,19 +101,19 @@ function extractDeclaredTenantRoutes(): ReadonlySet<string> {
 }
 
 describe("evolution-atlas manifest invariants", () => {
-  it("keeps schema version, v0.8.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
+  it("keeps schema version, v0.10.0 telemetry, epochs, lineages, and node IDs well-formed and unique", () => {
     expect(EVOLUTION_ATLAS_SCHEMA_VERSION).toBe(1);
-    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.8.0");
-    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-15");
-    expect(GENESIS_TELEMETRY.formalReleases).toBe(24);
-    expect(GENESIS_TELEMETRY.evolutionDays).toBe(33);
-    expect(resolveCurrentVersionTag(undefined)).toBe("v0.8.0");
-    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.8.0");
-    expect(resolveCurrentVersionTag("0.8.0")).toBe("v0.8.0");
-    expect(resolveCurrentVersionTag("0.7.1")).toBe("v0.7.1");
-    expect(resolveCurrentVersionTag("v0.9.0-beta.1")).toBe("v0.9.0-beta.1");
+    expect(GENESIS_TELEMETRY.latestReleaseTag).toBe("v0.10.0");
+    expect(GENESIS_TELEMETRY.latestReleaseDate).toBe("2026-12-19");
+    expect(GENESIS_TELEMETRY.formalReleases).toBe(26);
+    expect(GENESIS_TELEMETRY.evolutionDays).toBe(37);
+    expect(resolveCurrentVersionTag(undefined)).toBe("v0.10.0");
+    expect(resolveCurrentVersionTag("0.0.0")).toBe("v0.10.0");
+    expect(resolveCurrentVersionTag("0.10.0")).toBe("v0.10.0");
+    expect(resolveCurrentVersionTag("0.9.0")).toBe("v0.9.0");
+    expect(resolveCurrentVersionTag("v0.11.0-beta.1")).toBe("v0.11.0-beta.1");
 
-    // Promoted v0.7.0 and new v0.7.x / v0.8.0 milestones
+    // Promoted v0.7.x / v0.8.0 / v0.9.0 / v0.10.0 milestones
     expect(NODE_BY_ID["horizon-restart-resume-l2"]?.status).toBe("released");
     expect(NODE_BY_ID["horizon-restart-resume-l2"]?.version).toBe("v0.7.0");
     expect(NODE_BY_ID["horizon-another-me-crew"]?.status).toBe("released");
@@ -127,21 +128,43 @@ describe("evolution-atlas manifest invariants", () => {
       "v0.8.0",
     );
     expect(NODE_BY_ID["cross-platform-resilience-v08"]?.version).toBe("v0.8.0");
-    // Merged PR #1385 is promoted out of Horizon onto main in Era IV
-    expect(NODE_BY_ID["horizon-pluggable-im-channels"]?.status).toBe("on_main");
+    // Shipped PR #1385 (v0.9.0) and PR #1392 / #1507 (v0.10.0) are promoted into Era IV
+    expect(NODE_BY_ID["horizon-pluggable-im-channels"]?.status).toBe(
+      "released",
+    );
+    expect(NODE_BY_ID["horizon-pluggable-im-channels"]?.version).toBe("v0.9.0");
     expect(NODE_BY_ID["horizon-pluggable-im-channels"]?.epochId).toBe("craft");
     expect(NODE_BY_ID["horizon-pluggable-im-channels"]?.action).toEqual({
       kind: "route",
       pathSuffix: "/settings/channels",
     });
+    expect(NODE_BY_ID["personal-suite-plan-a-v09"]?.version).toBe("v0.9.0");
+    expect(NODE_BY_ID["horizon-crew-async-diagnosis"]?.status).toBe("released");
+    expect(NODE_BY_ID["horizon-crew-async-diagnosis"]?.version).toBe("v0.10.0");
+    expect(NODE_BY_ID["horizon-crew-async-diagnosis"]?.epochId).toBe("craft");
+    expect(NODE_BY_ID["horizon-phase2-resource-manager"]?.status).toBe(
+      "released",
+    );
+    expect(NODE_BY_ID["horizon-phase2-resource-manager"]?.version).toBe(
+      "v0.10.0",
+    );
+    expect(NODE_BY_ID["horizon-phase2-resource-manager"]?.epochId).toBe(
+      "craft",
+    );
+    expect(NODE_BY_ID["native-wrapped-progressive-ui"]?.version).toBe(
+      "v0.10.0",
+    );
+    expect(NODE_BY_ID["discord-channel-automation-p2"]?.version).toBe(
+      "v0.10.0",
+    );
 
-    // Recent pulse highlights only v0.7.x and v0.8.0 milestones (not stale v0.5/v0.6)
+    // Recent pulse highlights only v0.9.0 and v0.10.0 milestones
     const recentVersions = EVOLUTION_NODES.filter((n) => n.recentDelta).map(
       (n) => n.version,
     );
-    expect(recentVersions.length).toBeGreaterThanOrEqual(7);
+    expect(recentVersions.length).toBeGreaterThanOrEqual(6);
     for (const ver of recentVersions) {
-      expect(ver).toMatch(/^v0\.[78]\./u);
+      expect(ver).toMatch(/^v0\.(?:9|10)\./u);
     }
 
     expect(EVOLUTION_EPOCHS.map((epoch) => epoch.id)).toEqual([
@@ -171,8 +194,8 @@ describe("evolution-atlas manifest invariants", () => {
     }
   });
 
-  it("never skips v0.6.0, v0.7.0, or v0.8.0 on the Genesis spine ruler and auto-derives future minors", () => {
-    const labels = buildSpineTicks("v0.8.0").map((tick) => tick.label);
+  it("never skips v0.6.0 through v0.10.0 on the Genesis spine ruler and auto-derives future minors", () => {
+    const labels = buildSpineTicks("v0.10.0").map((tick) => tick.label);
     expect(labels).toEqual([
       "PR #4",
       "v0.1.0",
@@ -183,30 +206,32 @@ describe("evolution-atlas manifest invariants", () => {
       "v0.6.0",
       "v0.7.0",
       "v0.8.0",
+      "v0.9.0",
+      "v0.10.0",
     ]);
-    expect(buildSpineTicks("v0.8.0").find((t) => t.isNow)?.label).toBe(
-      "v0.8.0",
+    expect(buildSpineTicks("v0.10.0").find((t) => t.isNow)?.label).toBe(
+      "v0.10.0",
     );
 
     // Running on a newer future version preserves every prior minor tick
-    const futureLabels = buildSpineTicks("0.9.0").map((tick) => tick.label);
-    expect(futureLabels).toContain("v0.6.0");
-    expect(futureLabels).toContain("v0.7.0");
+    const futureLabels = buildSpineTicks("0.11.0").map((tick) => tick.label);
     expect(futureLabels).toContain("v0.8.0");
-    expect(futureLabels[futureLabels.length - 1]).toBe("v0.9.0");
+    expect(futureLabels).toContain("v0.9.0");
+    expect(futureLabels).toContain("v0.10.0");
+    expect(futureLabels[futureLabels.length - 1]).toBe("v0.11.0");
 
     // Auto-derivation picks up new minor versions added to nodes without duplicating existing ones
     const synthetic = deriveFormalSpineReleases([
       ...EVOLUTION_NODES,
       {
         ...EVOLUTION_NODES[0]!,
-        id: "synthetic-v090",
-        version: "v0.9.0",
+        id: "synthetic-v0110",
+        version: "v0.11.0",
         epochId: "craft",
         status: "released",
       },
     ]);
-    expect(synthetic.map((r) => r.label)).toContain("v0.9.0");
+    expect(synthetic.map((r) => r.label)).toContain("v0.11.0");
     expect(FORMAL_SPINE_RELEASES.every((r) => Boolean(r.focusNodeId))).toBe(
       true,
     );
@@ -218,8 +243,6 @@ describe("evolution-atlas manifest invariants", () => {
   });
 
   it("strictly isolates open Horizon PRs inside the Horizon epoch", () => {
-    const horizonNodes = EVOLUTION_NODES.filter((n) => n.status === "horizon");
-    expect(horizonNodes.length).toBeGreaterThanOrEqual(2);
     for (const node of EVOLUTION_NODES) {
       if (node.status === "horizon") {
         expect(node.epochId, `${node.id} must stay in horizon epoch`).toBe(

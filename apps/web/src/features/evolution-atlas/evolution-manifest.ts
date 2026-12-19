@@ -1,175 +1,14 @@
-import type { DesktopChangelogModule } from "@/features/auth/desktop-update";
-import type { ExperimentalFeatureId } from "@/features/labs/experimental-features";
+import type {
+  EvolutionEpochDefinition,
+  EvolutionEpochId,
+  EvolutionLineageDefinition,
+  EvolutionLineageId,
+  EvolutionNodeDefinition,
+  FormalSpineRelease,
+  GenesisTelemetry,
+} from "./evolution-manifest-types";
 
-export type { ExperimentalFeatureId };
-
-export const EVOLUTION_ATLAS_SCHEMA_VERSION = 1 as const;
-
-export const EVOLUTION_EPOCH_IDS = [
-  "genesis",
-  "silicon",
-  "airlock",
-  "craft",
-  "horizon",
-] as const;
-
-export type EvolutionEpochId = (typeof EVOLUTION_EPOCH_IDS)[number];
-
-export const EVOLUTION_LINEAGE_IDS = [
-  "sovereignty",
-  "craft",
-  "orchestration",
-  "workbench",
-  "knowledge",
-  "horizon",
-] as const;
-
-export type EvolutionLineageId = (typeof EVOLUTION_LINEAGE_IDS)[number];
-
-export type EvolutionNodeStatus = "released" | "on_main" | "horizon";
-export type EvolutionNodeProminence = "anchor" | "milestone";
-export type EvolutionNodeTier = "core" | "expert" | "labs" | "desktop";
-export type EvolutionPlatform = "web" | "desktop" | "android";
-
-export type EvolutionActionLabelKey =
-  | "actionOpenKnowledgeVaults"
-  | "actionOpenModelCheckup"
-  | "actionOpenComputers"
-  | "actionOpenMyRules"
-  | "actionOpenGeneralSettings"
-  | "actionOpenPrivacyRouter"
-  | "actionOpenRooms"
-  | "actionOpenTerminal";
-
-export type EvolutionNodeSecondaryAction =
-  | {
-      readonly kind: "route";
-      readonly pathSuffix: string;
-      readonly labelKey: EvolutionActionLabelKey;
-    }
-  | {
-      readonly kind: "terminal";
-      readonly labelKey: EvolutionActionLabelKey;
-    };
-
-export type EvolutionShortcutHintKey =
-  | "shortcutHintDynamicIsland"
-  | "shortcutHintQuickPanel"
-  | "shortcutHintPointChat";
-
-export type EvolutionHorizonLabelKey = "horizonVersionSpan" | "horizonDateSpan";
-
-export type EvolutionNodeAction =
-  | {
-      readonly kind: "route";
-      /** Tenant-relative path suffix starting with `/` (e.g. `/settings/models`). */
-      readonly pathSuffix: string;
-      readonly labelKey?: EvolutionActionLabelKey;
-    }
-  | {
-      readonly kind: "terminal";
-    }
-  | {
-      readonly kind: "action-center";
-      readonly tab?: "needs-you" | "running";
-    }
-  | {
-      readonly kind: "command-palette";
-    }
-  | {
-      readonly kind: "lab-route";
-      readonly featureId: ExperimentalFeatureId;
-      readonly pathSuffix: string;
-    }
-  | {
-      readonly kind: "desktop-shortcut";
-      readonly shortcutHintKey: EvolutionShortcutHintKey;
-      readonly fallbackPathSuffix?: string;
-    }
-  | {
-      readonly kind: "helpers";
-    }
-  | {
-      readonly kind: "external-pr";
-      readonly prNumber: number;
-    }
-  | {
-      readonly kind: "info";
-      readonly repoPath: string;
-      readonly prNumber: number;
-    };
-
-export interface GenesisTelemetry {
-  readonly upstreamRepo: string;
-  readonly forkRepo: string;
-  readonly upstreamOriginTag: string;
-  readonly upstreamOriginDate: string;
-  readonly forkBaseCommit: string;
-  readonly forkBaseDate: string;
-  readonly firstForkPr: number;
-  readonly firstForkCommit: string;
-  readonly firstForkDate: string;
-  readonly latestReleaseTag: string;
-  readonly latestReleaseDate: string;
-  readonly forkExclusiveCommits: number;
-  readonly formalReleases: number;
-  readonly upstreamSyncs: number;
-  readonly evolutionDays: number;
-  readonly mergedPrs: number;
-}
-
-export interface EvolutionEpochDefinition {
-  readonly id: EvolutionEpochId;
-  readonly numeral: string;
-  readonly versionSpan: string;
-  readonly versionSpanKey?: EvolutionHorizonLabelKey;
-  readonly dateSpan: string;
-  readonly dateSpanKey?: EvolutionHorizonLabelKey;
-  readonly isHorizon?: boolean;
-}
-
-export interface EvolutionLineageDefinition {
-  readonly id: EvolutionLineageId;
-  readonly shortcutKey: string;
-  readonly swatchFamily:
-    | "lake"
-    | "sun"
-    | "bluebell"
-    | "rain"
-    | "acorn"
-    | "lavender";
-  readonly svgStrokeVar: string;
-}
-
-export interface EvolutionNodeDefinition {
-  readonly id: string;
-  readonly epochId: EvolutionEpochId;
-  readonly lineageId: EvolutionLineageId;
-  readonly prominence: EvolutionNodeProminence;
-  readonly status: EvolutionNodeStatus;
-  readonly version: string;
-  readonly date: string;
-  readonly dateKey?: EvolutionHorizonLabelKey;
-  readonly prs: readonly number[];
-  readonly commits: readonly string[];
-  readonly parentIds?: readonly string[];
-  readonly platforms: readonly EvolutionPlatform[];
-  readonly tier: EvolutionNodeTier;
-  readonly recentDelta?: boolean;
-  readonly labFeatureId?: ExperimentalFeatureId;
-  readonly activityModule?: DesktopChangelogModule;
-  readonly action: EvolutionNodeAction;
-  readonly secondaryAction?: EvolutionNodeSecondaryAction;
-}
-
-export interface FormalSpineRelease {
-  readonly label: string;
-  readonly epochId: EvolutionEpochId;
-  /** Version prefix matched against node.version (e.g. `"v0.7"` matches `v0.7.0` / `v0.7.1`). */
-  readonly versionMatch?: string;
-  /** Preferred milestone node focused when clicking this spine tick. */
-  readonly focusNodeId?: string;
-}
+export * from "./evolution-manifest-types";
 
 export const GENESIS_TELEMETRY: GenesisTelemetry = {
   upstreamRepo: "simplexai-labs/linger",
@@ -181,13 +20,13 @@ export const GENESIS_TELEMETRY: GenesisTelemetry = {
   firstForkPr: 4,
   firstForkCommit: "28df5e91",
   firstForkDate: "2026-11-13",
-  latestReleaseTag: "v0.8.0",
-  latestReleaseDate: "2026-12-15",
-  forkExclusiveCommits: 2324,
-  formalReleases: 24,
-  upstreamSyncs: 133,
-  evolutionDays: 33,
-  mergedPrs: 862,
+  latestReleaseTag: "v0.10.0",
+  latestReleaseDate: "2026-12-19",
+  forkExclusiveCommits: 2482,
+  formalReleases: 26,
+  upstreamSyncs: 146,
+  evolutionDays: 37,
+  mergedPrs: 1008,
 };
 
 export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
@@ -239,6 +78,18 @@ export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
     epochId: "craft",
     versionMatch: "v0.8",
     focusNodeId: "automation-wave2-events",
+  },
+  {
+    label: "v0.9.0",
+    epochId: "craft",
+    versionMatch: "v0.9",
+    focusNodeId: "personal-suite-plan-a-v09",
+  },
+  {
+    label: "v0.10.0",
+    epochId: "craft",
+    versionMatch: "v0.10",
+    focusNodeId: "horizon-phase2-resource-manager",
   },
 ];
 
@@ -334,8 +185,8 @@ export const EVOLUTION_EPOCHS: readonly EvolutionEpochDefinition[] = [
   {
     id: "craft",
     numeral: "IV",
-    versionSpan: "v0.4.2 – v0.8.0",
-    dateSpan: "2026-12-12 – 12-15",
+    versionSpan: "v0.4.2 – v0.10.0",
+    dateSpan: "2026-12-12 – 12-19",
   },
   {
     id: "horizon",
@@ -1150,7 +1001,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["resumable-project-terminals"],
     platforms: ["web", "desktop", "android"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/general" },
   },
@@ -1167,7 +1017,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["horizon-my-helpers"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/my-rules" },
   },
@@ -1184,7 +1033,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["raycast-quick-panel-graphite", "side-chat-btw"],
     platforms: ["desktop", "web"],
     tier: "desktop",
-    recentDelta: true,
     activityModule: "shortcuts",
     action: {
       kind: "desktop-shortcut",
@@ -1205,7 +1053,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["skills-hub-routines", "cli-parity-tierc"],
     platforms: ["web", "desktop", "android"],
     tier: "expert",
-    recentDelta: true,
     activityModule: "rooms",
     action: { kind: "route", pathSuffix: "/automations" },
   },
@@ -1222,7 +1069,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["airgap-core-modules", "omlx-silicon-24gb"],
     platforms: ["desktop", "web"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/voice" },
     secondaryAction: {
@@ -1246,7 +1092,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["agent-inheritance-automation-cli"],
     platforms: ["web", "desktop", "android"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: { kind: "route", pathSuffix: "/automations" },
   },
@@ -1263,7 +1108,6 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["point-chat-screen-pointer", "resumable-project-terminals"],
     platforms: ["web", "desktop"],
     tier: "core",
-    recentDelta: true,
     activityModule: "rooms",
     action: {
       kind: "route",
@@ -1288,63 +1132,125 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
     parentIds: ["companion-cloud-e2ee", "labs-opt-in-portal"],
     platforms: ["web", "desktop", "android"],
     tier: "core",
-    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/companion" },
   },
 
-  // --- Post-v0.8.0 Merged on Main ---
+  // --- v0.9.0 Shipped Milestones ---
   {
     id: "horizon-pluggable-im-channels",
     epochId: "craft",
     lineageId: "horizon",
     prominence: "anchor",
-    status: "on_main",
-    version: "main",
+    status: "released",
+    version: "v0.9.0",
     date: "2026-12-15",
     prs: [1385],
     commits: ["79eb9354"],
     parentIds: ["cross-platform-resilience-v08"],
     platforms: ["web", "desktop", "android"],
     tier: "core",
+    recentDelta: true,
     activityModule: "settings",
     action: { kind: "route", pathSuffix: "/settings/channels" },
   },
+  {
+    id: "personal-suite-plan-a-v09",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.9.0",
+    date: "2026-12-15",
+    prs: [1397, 1415, 1416, 1538, 1581],
+    commits: ["3ebc578d", "4e8dda06"],
+    parentIds: [
+      "decision-receipts-workspace-polish",
+      "cross-platform-resilience-v08",
+    ],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "rooms",
+    action: {
+      kind: "route",
+      pathSuffix: "/rooms",
+      labelKey: "actionOpenRooms",
+    },
+    secondaryAction: {
+      kind: "terminal",
+      labelKey: "actionOpenTerminal",
+    },
+  },
 
-  // =========================================================================
-  // EPOCH V · HORIZON (OPEN PRS — STRICTLY SEPARATED FROM MERGED MAIN)
-  // =========================================================================
+  // --- v0.10.0 Shipped Milestones ---
   {
     id: "horizon-crew-async-diagnosis",
-    epochId: "horizon",
+    epochId: "craft",
     lineageId: "orchestration",
     prominence: "milestone",
-    status: "horizon",
-    version: "PR #1392",
-    date: "Upcoming",
-    dateKey: "horizonDateSpan",
+    status: "released",
+    version: "v0.10.0",
+    date: "2026-12-19",
     prs: [1392],
-    commits: ["edb34498"],
+    commits: ["aa2a6275"],
     parentIds: ["horizon-another-me-crew"],
     platforms: ["web", "desktop"],
     tier: "core",
-    action: { kind: "external-pr", prNumber: 1392 },
+    recentDelta: true,
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/my-rules" },
+  },
+  {
+    id: "native-wrapped-progressive-ui",
+    epochId: "craft",
+    lineageId: "craft",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.10.0",
+    date: "2026-12-19",
+    prs: [1641, 1705, 1597],
+    commits: ["905a128a", "359d8a1c", "78078e0c"],
+    parentIds: ["simple-expert-modes", "personal-suite-plan-a-v09"],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "rooms",
+    action: { kind: "route", pathSuffix: "/wrapped" },
+  },
+  {
+    id: "discord-channel-automation-p2",
+    epochId: "craft",
+    lineageId: "orchestration",
+    prominence: "milestone",
+    status: "released",
+    version: "v0.10.0",
+    date: "2026-12-19",
+    prs: [1603, 1684, 1474, 1668, 1703],
+    commits: ["1f966dfa", "a9bd5f2f", "96772d96", "ddddd880"],
+    parentIds: ["automation-wave2-events", "horizon-pluggable-im-channels"],
+    platforms: ["web", "desktop", "android"],
+    tier: "core",
+    recentDelta: true,
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/channels" },
   },
   {
     id: "horizon-phase2-resource-manager",
-    epochId: "horizon",
+    epochId: "craft",
     lineageId: "sovereignty",
     prominence: "anchor",
-    status: "horizon",
-    version: "PR #1507",
-    date: "Upcoming",
-    dateKey: "horizonDateSpan",
+    status: "released",
+    version: "v0.10.0",
+    date: "2026-12-19",
     prs: [1507],
-    commits: ["25762b2c"],
+    commits: ["65183619"],
     parentIds: ["voice-cloning-memory-hardening"],
     platforms: ["desktop", "web"],
     tier: "expert",
-    action: { kind: "external-pr", prNumber: 1507 },
+    recentDelta: true,
+    activityModule: "settings",
+    action: { kind: "route", pathSuffix: "/settings/system?tab=resources" },
   },
 ];
 
