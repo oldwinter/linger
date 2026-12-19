@@ -59,34 +59,38 @@ describe(
       app,
       browser,
       screen,
-      teamhub,
+      authenticatedTeamhub,
     }) => {
-      teamhub.override("GET", /^\/v0\/web-search\/backends$/, () => {
-        return {
-          json: {
-            active_backend: "brave",
-            backends: [
-              {
-                id: "brave",
-                name: "Brave Search",
-                key_state: "verified",
-                status: "ready",
-                requires_api_key: true,
-                configured: true,
-              },
-              {
-                configured: true,
-                description:
-                  "Built-in privacy search with no API key required.",
-                id: "duckduckgo",
-                name: "DuckDuckGo",
-                requires_api_key: false,
-              },
-            ],
-          },
-          status: 200,
-        };
-      });
+      authenticatedTeamhub.override(
+        "GET",
+        /^\/v0\/web-search\/backends$/,
+        () => {
+          return {
+            json: {
+              active_backend: "brave",
+              backends: [
+                {
+                  id: "brave",
+                  name: "Brave Search",
+                  key_state: "verified",
+                  status: "ready",
+                  requires_api_key: true,
+                  configured: true,
+                },
+                {
+                  configured: true,
+                  description:
+                    "Built-in privacy search with no API key required.",
+                  id: "duckduckgo",
+                  name: "DuckDuckGo",
+                  requires_api_key: false,
+                },
+              ],
+            },
+            status: 200,
+          };
+        },
+      );
       await app.open(`/t/${MOCK_TENANT_ID}/rooms/${MOCK_PRIMARY_ROOM_ID}/chat`);
       await expect(
         screen.getByRole("navigation", "Primary navigation"),
