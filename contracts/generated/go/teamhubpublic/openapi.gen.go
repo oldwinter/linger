@@ -36552,6 +36552,19 @@ type GetTenantAgentAvatarImageParams struct {
 	IfNoneMatch *string `json:"If-None-Match,omitempty"`
 }
 
+// RunBatchRowJSONBody defines parameters for RunBatchRow.
+type RunBatchRowJSONBody struct {
+	Model    string `json:"model"`
+	Prompt   string `json:"prompt"`
+	Revision int64  `json:"revision"`
+}
+
+// RunBatchRowParams defines parameters for RunBatchRow.
+type RunBatchRowParams struct {
+	// IdempotencyKey Single-use attempt key. Previously claimed attempts return 409 without generating again.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // ListAgentExternalAskersParams defines parameters for ListAgentExternalAskers.
 type ListAgentExternalAskersParams struct {
 	IncludeRevoked *bool `form:"include_revoked,omitempty" json:"include_revoked,omitempty"`
@@ -37486,6 +37499,9 @@ type ArchiveTenantAgentJSONRequestBody = AgentArchiveRequest
 
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
+
+// RunBatchRowJSONRequestBody defines body for RunBatchRow for application/json ContentType.
+type RunBatchRowJSONRequestBody RunBatchRowJSONBody
 
 // ExportTenantAgentPackageJSONRequestBody defines body for ExportTenantAgentPackage for application/json ContentType.
 type ExportTenantAgentPackageJSONRequestBody = AgentPackageExportRequest
