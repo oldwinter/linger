@@ -349,9 +349,9 @@ function RoomSurfaceContent({
     useRoomMessagePresentations();
   const roomLayoutRef = useRef<HTMLDivElement>(null);
   const roomSurfaceRef = useRef<HTMLElement>(null);
-  const currentActorId = identity.actors.find(
-    (actor) => actor.tenant_id === tenantId,
-  )?.id;
+  const currentActorId = (
+    Array.isArray(identity.actors) ? identity.actors : []
+  ).find((actor) => actor.tenant_id === tenantId)?.id;
   const profileActor = actorItems.find(
     (actor) => actor.id === searchParams.get("profile"),
   );
