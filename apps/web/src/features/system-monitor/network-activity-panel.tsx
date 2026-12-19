@@ -1,7 +1,7 @@
 import { Alert02Icon } from "@hugeicons/core-free-icons";
 import LockIcon from "@hugeicons/core-free-icons/LockIcon";
 import Shield01Icon from "@hugeicons/core-free-icons/Shield01Icon";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -15,13 +15,17 @@ import { useT } from "@/i18n/use-translation";
 import {
   activityWindow,
   flowGroups,
+  flowKey,
+  inTurn,
+  stoppedBeforeSend,
   byteLabel,
   requests,
   totals,
   useActivity,
   type Selection,
 } from "./network-activity";
-import { Flow, flowColor, Timeline } from "./network-activity-flow";
+import { ActivitySummary, Flow, Timeline } from "./network-activity-flow";
+import { flowColor, identity, sourceIcon } from "./network-activity-format";
 import { Approval, label, Transfer } from "./network-activity-shared";
 import { networkMessages as m } from "./network-activity.messages";
 import { OptionalPacksAuditSection } from "./optional-packs-audit-section";
@@ -29,43 +33,71 @@ import { OptionalPacksAuditSection } from "./optional-packs-audit-section";
 function clock(at: number) {
   return new Date(at).toLocaleTimeString(formatLocale(), { hour12: false });
 }
-function Detail({ event: e }: { event: ActivityEvent }) {
+function Detail({
+  event: e,
+  current,
+  open,
+  highlighted,
+  highlight,
+}: {
+  event: ActivityEvent;
+  current: boolean;
+  open: boolean;
+  highlighted: boolean;
+  highlight: (key?: string) => void;
+}) {
   const t = useT();
+  const blocked = stoppedBeforeSend(e);
+  const owner = identity(e, current, t);
+  const airgap = e.reason === "blocked_by_airgap";
+  const color = flowColor(e.boundary);
   return (
-    <details className="py-1">
+    <details
+      className="network-detail"
+      open={open}
+      data-highlighted={highlighted}
+      onPointerEnter={() => highlight(flowKey(e))}
+      onPointerLeave={() => highlight()}
+      onFocus={() => highlight(flowKey(e))}
+      onBlur={() => highlight()}
+    >
       <summary
-        data-voice-risk={e.state === "blocked" ? "never" : undefined}
-        className="cursor-pointer rounded-lg px-1 py-2 hover:bg-muted/40"
+        data-voice-risk={blocked ? "never" : undefined}
+        className="cursor-pointer rounded-lg hover:bg-muted/40"
       >
-        <span className="ml-1 inline-flex w-[calc(100%-2rem)] flex-wrap items-center justify-between gap-2 align-middle">
-          <span className="flex flex-wrap items-center gap-2">
-            <time className="text-muted-foreground tabular-nums">
-              {clock(e.at)}
-            </time>
-            <span className="font-medium">{t(label(e.source))}</span>
-            <span className="text-muted-foreground">
-              {e.room
-                ? t(m.room, { id: e.room.slice(-7) })
-                : e.source === "update" || e.source === "download"
-                  ? t(m.background)
-                  : t(m.other)}
+        <span className="network-detail-line">
+          <span className="flex min-w-0 items-center gap-2 font-medium">
+            <span style={{ color }}>
+              <Icon icon={sourceIcon(e)} />
             </span>
-            <span style={{ color: flowColor(e.boundary) }}>
-              {t(label(e.boundary))}
-            </span>
+            <span className="break-words">{t(label(e.source))}</span>
           </span>
-          {e.reason === "blocked_by_airgap" ? (
-            <span className="font-medium text-[var(--app-status-warning-text)]">
-              {t(airgapMessages.reasonBlockedByAirgap)}
-            </span>
-          ) : e.state === "blocked" ? (
-            t(m.noSend)
-          ) : (
-            <Transfer {...totals([e])} />
-          )}
+          <span className="text-muted-foreground">{owner}</span>
+          <span style={{ color }}>{t(label(e.boundary))}</span>
+          <span className="text-right">
+            {airgap && blocked ? (
+              <span className="font-medium text-[var(--app-status-warning-text)]">
+                {t(airgapMessages.reasonBlockedByAirgap)}
+              </span>
+            ) : blocked ? (
+              t(m.noSend)
+            ) : (
+              <Transfer {...totals([e])} />
+            )}
+          </span>
+          <time className="text-muted-foreground tabular-nums">
+            {clock(e.at)}
+          </time>
         </span>
       </summary>
-      {e.reason === "blocked_by_airgap" && (
+      <p className="px-2 py-2 font-medium">
+        {t(m.purpose, {
+          source: t(label(e.source)),
+          kind: t(label(e.kind)),
+          owner,
+        })}
+      </p>
+      {airgap && blocked && (
         <p className="px-2 pb-2 text-[var(--app-status-warning-text)]">
           {t(airgapMessages.reasonBlockedByAirgap)}
         </p>
@@ -78,23 +110,25 @@ function Detail({ event: e }: { event: ActivityEvent }) {
           [t(m.target), e.target],
           [t(m.type), t(label(e.kind))],
           [t(m.result), t(label(e.state))],
-          [t(m.sent), e.state === "blocked" ? "0 B" : byteLabel(e.sent)],
+          [t(m.sent), blocked ? "0 B" : byteLabel(e.sent)],
           [t(m.received), byteLabel(e.received)],
           [
             t(m.evidence),
-            e.reason === "blocked_by_airgap"
+            airgap && blocked
               ? t(airgapMessages.reasonBlockedByAirgap)
-              : e.state === "blocked"
+              : blocked
                 ? t(m.noSend)
                 : e.estimated
                   ? t(m.estimate)
-                  : t(m.measured),
+                  : !e.sent && !e.received
+                    ? t(m.idle)
+                    : t(m.measured),
           ],
           [t(m.turn), e.turn ? t(m.run, { id: e.turn.slice(-8) }) : "—"],
         ].map(([key, value]) => (
           <div key={key}>
             <dt className="text-muted-foreground">{key}</dt>
-            <dd className="break-words">{value}</dd>
+            <dd className="wrap-anywhere">{value}</dd>
           </div>
         ))}
       </dl>
@@ -121,6 +155,15 @@ export default function NetworkActivityPanel({
   }>();
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string>();
+  const [highlighted, highlight] = useState<string>();
+  const [rowLimit, setRowLimit] = useState(40);
+  const details = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (selected)
+      details.current
+        ?.querySelector("details")
+        ?.scrollIntoView?.({ block: "nearest" });
+  }, [selected]);
   const clearInFlightRef = useRef(false);
   const confirmInFlightRef = useRef(false);
   const airgapInFlightRef = useRef(false);
@@ -132,28 +175,32 @@ export default function NetworkActivityPanel({
   const data = paused?.data ?? live;
   const observedAt = paused?.at ?? (activity.observedAt || Date.now());
   const at = observedAt - offset * 1000;
-  const rawEvents = Array.isArray(data?.events) ? data.events : [];
-  const current = rawEvents
-    .slice()
-    .reverse()
-    .find((e) => e?.turn && e?.room);
-  const selection = state?.room
-    ? state
-    : { room: current?.room, turn: current?.turn };
-  const { filtered, global, rate } = activityWindow(
-    rawEvents,
-    at,
-    selection,
-    turnOnly,
-    outside,
-  );
-  const groups = flowGroups(filtered, selection, at);
+  // Hover and focus should only change presentation, even with a full ledger.
+  const { selection, all, filtered, global, rate, groups, recent } =
+    useMemo(() => {
+      const events = Array.isArray(data?.events) ? data.events : [];
+      const current = events
+        .slice()
+        .reverse()
+        .find((e) => e?.turn && e.room);
+      const selection = state?.room
+        ? state
+        : { room: current?.room, turn: current?.turn };
+      const window = activityWindow(events, at, selection, turnOnly, outside);
+      return {
+        ...window,
+        selection,
+        groups: flowGroups(window.filtered, selection, at),
+        recent:
+          at === observedAt
+            ? window.filtered
+            : activityWindow(events, observedAt, selection, turnOnly, outside)
+                .filtered,
+      };
+    }, [data?.events, state, at, observedAt, turnOnly, outside]);
   const chosen = groups.find((group) => group.key === selected);
-  const rows = requests(chosen?.samples ?? filtered);
-  const recent = offset
-    ? activityWindow(rawEvents, observedAt, selection, turnOnly, outside)
-        .filtered
-    : filtered;
+  const samples = chosen?.samples ?? filtered;
+  const rows = useMemo(() => requests(samples), [samples]);
   const server = live?.server;
   const pendingRequests = Array.isArray(server?.pending)
     ? server.pending.filter((req): req is NonNullable<typeof req> =>
@@ -170,21 +217,40 @@ export default function NetworkActivityPanel({
   };
   return (
     <div
-      className="min-w-0 space-y-4 text-xs text-foreground"
+      className="network-panel min-w-0 space-y-4 text-xs text-foreground"
       data-testid="network-activity"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h1 className="text-xl font-medium">{t(m.title)}</h1>
-        <span className="text-muted-foreground">
-          {t(m.device)} ·{" "}
-          {t(
-            !local
-              ? m.remote
-              : live?.interrupted || query.isError
-                ? m.interrupted
-                : m.partial,
-          )}
-        </span>
+        <div className="network-filters flex flex-wrap items-center gap-1">
+          <Button
+            size="compact"
+            tone={!turnOnly ? "secondary" : "ghost"}
+            aria-pressed={!turnOnly}
+            onClick={() => choose(false)}
+          >
+            {t(m.all)}
+          </Button>
+          <Button
+            size="compact"
+            tone={turnOnly ? "secondary" : "ghost"}
+            aria-pressed={turnOnly}
+            onClick={() => choose(true)}
+          >
+            {t(m.turn)}
+          </Button>
+          <label className="mx-2 inline-flex items-center gap-1.5">
+            <input
+              type="checkbox"
+              checked={outside}
+              onChange={(e) => {
+                setOutside(e.target.checked);
+                setSelected(undefined);
+              }}
+            />
+            {t(m.scope)}
+          </label>
+        </div>
       </div>
       {query.isError ? (
         <p
@@ -288,96 +354,100 @@ export default function NetworkActivityPanel({
       {pendingRequests.map((e) => (
         <Approval key={e.id} activity={activity} request={e} />
       ))}
-      <div className="grid grid-cols-2 gap-2 sm:gap-3">
-        <div className="rounded-xl border border-border bg-card p-3">
-          <div className="text-muted-foreground">
-            {t(m.known)} · {t(m.window)}
+      <div className="overflow-hidden rounded-2xl border border-border bg-card">
+        {query.isPending && !data ? (
+          <div aria-busy="true" className="h-64 bg-muted/30" />
+        ) : (
+          <Flow
+            groups={groups}
+            paused={Boolean(paused)}
+            selected={chosen?.key}
+            highlighted={highlighted ?? chosen?.key}
+            highlight={highlight}
+            select={(key) => {
+              setSelected(selected === key ? undefined : key);
+              setRowLimit(40);
+            }}
+          >
+            <ActivitySummary all={all} selection={selection} />
+            <span className="network-coverage text-muted-foreground">
+              {t(
+                !local
+                  ? m.remote
+                  : data?.interrupted || query.isError
+                    ? m.interrupted
+                    : m.partial,
+              )}
+            </span>
+          </Flow>
+        )}
+        <div className="network-footer flex flex-wrap items-center gap-3 border-t border-border px-4 py-2.5">
+          <div className="network-totals space-y-1 tabular-nums">
+            <div>
+              <span className="text-muted-foreground">
+                {t(m.known)} · {t(m.window)}
+              </span>
+              {global.up || global.down ? (
+                <Transfer {...global} />
+              ) : (
+                t(m.unknown)
+              )}
+            </div>
+            <div>
+              <span className="text-muted-foreground">
+                {t(turnOnly ? m.turnSpeed : m.speed)}
+              </span>
+              {rate.up || rate.down ? (
+                <Transfer {...rate} rate />
+              ) : (
+                t(m.unknown)
+              )}
+            </div>
           </div>
-          <div className="mt-2 text-sm font-medium sm:text-lg">
-            {global.up || global.down ? <Transfer {...global} /> : t(m.unknown)}
+          <div className="flex flex-col items-center gap-1">
+            <Button
+              size="compact"
+              disabled={!live}
+              onClick={() =>
+                paused
+                  ? reset()
+                  : live && setPaused({ data: live, at: observedAt })
+              }
+            >
+              {t(paused ? m.resume : m.pause)}
+            </Button>
+            <span className="text-muted-foreground">
+              {t(paused ? m.paused : m.live)}
+            </span>
           </div>
-        </div>
-        <div className="rounded-xl border border-border bg-card p-3">
-          <div className="text-muted-foreground">
-            {t(turnOnly ? m.turnSpeed : m.speed)}
-          </div>
-          <div className="mt-2 text-sm font-medium sm:text-lg">
-            {rate.up || rate.down ? <Transfer {...rate} rate /> : t(m.unknown)}
-          </div>
-        </div>
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <Button
-          size="compact"
-          tone={!turnOnly ? "primary" : "secondary"}
-          aria-pressed={!turnOnly}
-          onClick={() => choose(false)}
-        >
-          {t(m.all)}
-        </Button>
-        <Button
-          size="compact"
-          tone={turnOnly ? "primary" : "secondary"}
-          aria-pressed={turnOnly}
-          onClick={() => choose(true)}
-        >
-          {t(m.turn)}
-        </Button>
-        <label className="ml-auto inline-flex items-center gap-1.5">
-          <input
-            type="checkbox"
-            checked={outside}
-            onChange={(e) => {
-              setOutside(e.target.checked);
+          <Timeline
+            events={recent}
+            end={observedAt}
+            offset={offset}
+            clock={clock(at)}
+            disabled={!live}
+            seek={(value) => {
+              if (data) setPaused({ data, at: observedAt });
+              setOffset(value);
               setSelected(undefined);
             }}
           />
-          {t(m.scope)}
-        </label>
+          <time className="tabular-nums">{clock(at)}</time>
+        </div>
       </div>
-      <Flow
-        groups={groups}
-        paused={Boolean(paused)}
-        selected={chosen?.key}
-        select={(b) => setSelected(selected === b ? undefined : b)}
-      />
-      <div className="flex flex-wrap items-center gap-3">
-        <Button
-          size="compact"
-          disabled={!live}
-          onClick={() =>
-            paused ? reset() : live && setPaused({ data: live, at: observedAt })
-          }
-        >
-          {t(paused ? m.resume : m.pause)}
-        </Button>
-        <span className="text-muted-foreground">
-          {t(paused ? m.paused : m.live)}
-        </span>
-        <Timeline
-          events={recent}
-          end={observedAt}
-          offset={offset}
-          clock={clock(at)}
-          disabled={!live}
-          seek={(value) => {
-            if (data) setPaused({ data, at: observedAt });
-            setOffset(value);
-            setSelected(undefined);
-          }}
-        />
-        <time className="tabular-nums">{clock(at)}</time>
-      </div>
-      <section className="rounded-xl border border-border bg-card px-3 py-3">
+      <section id="network-requests">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-medium">
             {t(m.details)} · {rows.length}
           </h2>
           {chosen && (
-            <Button size="compact" onClick={() => setSelected(undefined)}>
-              {t(label(chosen.event.source))} ·{" "}
-              {t(label(chosen.event.boundary))} ×
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="compact" onClick={() => setSelected(undefined)}>
+                {t(label(chosen.event.source))} ·{" "}
+                {t(label(chosen.event.boundary))} ×
+              </Button>
+              {chosen.count > 1 && <Transfer {...chosen.usage} />}
+            </div>
           )}
           <Button
             data-voice-risk="never"
@@ -402,9 +472,33 @@ export default function NetworkActivityPanel({
             {t(m.clear)}
           </Button>
         </div>
-        <div className="mt-1 max-h-72 divide-y divide-border overflow-auto">
+        <div
+          ref={details}
+          key={chosen?.key}
+          className="mt-2 max-h-80 divide-y divide-border overflow-auto border-y border-border"
+        >
           {rows.length ? (
-            rows.map((e) => <Detail key={e.id} event={e} />)
+            <>
+              {rows.slice(0, rowLimit).map((e, i) => (
+                <Detail
+                  key={e.id}
+                  event={e}
+                  current={inTurn(e, selection)}
+                  open={Boolean(chosen) && i === 0}
+                  highlighted={highlighted === flowKey(e)}
+                  highlight={highlight}
+                />
+              ))}
+              {rows.length > rowLimit && (
+                <Button
+                  size="compact"
+                  tone="ghost"
+                  onClick={() => setRowLimit(rowLimit + 40)}
+                >
+                  {t(m.moreRequests, { count: rows.length - rowLimit })}
+                </Button>
+              )}
+            </>
           ) : (
             <p className="py-4 text-muted-foreground">{t(m.empty)}</p>
           )}

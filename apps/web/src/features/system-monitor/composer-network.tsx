@@ -20,10 +20,12 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  backgroundJob,
   byteLabel,
   inTurn,
   offDevice,
   requests,
+  sentLabel,
   totals,
   useActivity,
   type Selection,
@@ -77,10 +79,9 @@ export default function ComposerNetwork({
   const { data } = activity.query;
   const events = Array.isArray(data?.events) ? data.events : [];
   const current = events.filter((e) => inTurn(e, selection));
-  const background = events.filter(
-    (e) => !e.room && (e.source === "update" || e.source === "download"),
-  );
+  const background = events.filter(backgroundJob);
   const outside = totals(current.filter(offDevice));
+  const sent = sentLabel(outside);
   const pendingList = Array.isArray(data?.server?.pending)
     ? data.server.pending
     : [];
@@ -95,12 +96,14 @@ export default function ComposerNetwork({
       ? latestOffDevice
       : undefined;
   const recent = Boolean(recentOffDevice);
-  const isLocalZeroOutbound =
-    Boolean(localInference) &&
-    !pending &&
-    !recent &&
-    outside.up === 0 &&
-    !data?.interrupted;
+  // Model placement cannot attest to searches, tools or unobserved hops.
+  const localModel = localInference && !outside.up && !pending && !recent;
+  const viaProxy = current.some((e) => e.boundary === "proxy");
+  const coverage = !activity.local
+    ? m.remote
+    : data?.interrupted || activity.query.isError
+      ? m.interrupted
+      : m.partial;
 
   // Fallback when ComposerNetwork mounts outside OnboardingLxProvider (e.g. unit tests).
   useEffect(() => {
@@ -129,13 +132,15 @@ export default function ComposerNetwork({
           source: t(label(recentOffDevice.kind)),
           destination: t(label(recentOffDevice.boundary)),
         })
-      : isLocalZeroOutbound
-        ? t(trustMessages.trustLocalPill)
-        : !data?.server || data.interrupted
-          ? t(activity.local ? m.interrupted : m.remote)
-          : outside.up
-            ? t(m.turnSent, { amount: byteLabel(outside.up) })
-            : t(m.partial);
+      : coverage !== m.partial
+        ? t(coverage)
+        : outside.up
+          ? t(m.turnSent, { amount: sent })
+          : viaProxy
+            ? t(m.nextHop)
+            : localModel
+              ? t(m.localModel)
+              : t(coverage);
 
   return (
     <div className="relative flex min-w-0 items-center">
@@ -150,7 +155,6 @@ export default function ComposerNetwork({
       )}
       <button
         data-approval-pending={pending ? "" : undefined}
-        data-local-trust={isLocalZeroOutbound ? "true" : "false"}
         data-testid="composer-network-trigger"
         type="button"
         ref={toggle}
@@ -160,31 +164,14 @@ export default function ComposerNetwork({
         aria-controls={id}
         popoverTarget={id}
         title={status}
-        className={cn(
-          "inline-flex h-7 min-w-7 items-center justify-center gap-1.5 text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring",
-          isLocalZeroOutbound
-            ? "rounded-full border border-border bg-app-status-success-surface px-2.5 font-medium text-app-success"
-            : "rounded-lg px-1 text-muted-foreground hover:bg-accent",
-        )}
-        style={
-          isLocalZeroOutbound
-            ? { borderColor: "var(--app-status-success-border)" }
-            : undefined
-        }
+        className="inline-flex h-7 min-w-7 items-center justify-center gap-1.5 rounded-lg px-1 text-xs text-muted-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
       >
-        {isLocalZeroOutbound ? (
-          <span
-            aria-hidden="true"
-            className="size-1.5 shrink-0 rounded-full bg-app-success"
-          />
-        ) : (
-          <Icon icon={Activity01Icon} size={15} />
-        )}
+        <Icon icon={Activity01Icon} size={15} />
         <span
           id={id + "-status"}
           className={cn(
             "truncate",
-            isLocalZeroOutbound ? "max-w-40" : "hidden max-w-28 md:block",
+            localModel ? "max-w-40" : "hidden max-w-28 md:block",
           )}
         >
           {status}
@@ -216,23 +203,7 @@ export default function ComposerNetwork({
       >
         <div className="flex justify-between gap-2">
           <strong>{t(m.title)}</strong>
-          <span
-            className={cn(
-              isLocalZeroOutbound
-                ? "font-medium text-app-success"
-                : "text-muted-foreground",
-            )}
-          >
-            {isLocalZeroOutbound
-              ? t(trustMessages.trustLocalShort)
-              : t(
-                  !activity.local
-                    ? m.remote
-                    : data?.interrupted
-                      ? m.interrupted
-                      : m.partial,
-                )}
-          </span>
+          <span className="text-muted-foreground">{t(coverage)}</span>
         </div>
         <p className="text-muted-foreground">{t(modeMessages.network)}</p>
         {pending && <Approval activity={activity} request={pending} />}
@@ -248,10 +219,10 @@ export default function ComposerNetwork({
           </div>
           <div className="mt-1">
             {outside.up
-              ? t(m.turnSent, { amount: byteLabel(outside.up) })
-              : isLocalZeroOutbound
-                ? t(trustMessages.trustLocalPill)
-                : t(m.nextHop)}
+              ? t(m.turnSent, { amount: sent })
+              : viaProxy
+                ? t(m.nextHop)
+                : t(coverage)}
           </div>
           {requests(current)
             .slice(0, 3)

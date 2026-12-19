@@ -654,7 +654,7 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
 });
 
 describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and LocalComputerGate", () => {
-  it("renders emerald Local · 0 B outbound pill and Ed25519 install verification summary in ComposerNetwork", async () => {
+  it("identifies a local model without certifying outbound bytes and keeps install verification in ComposerNetwork", async () => {
     const runtime = createTestTeamHubRuntime();
     installDesktopBridge(makeDesktopState());
     const queryClient = new QueryClient({
@@ -678,11 +678,18 @@ describe("Web UX fixes: emerald trust pill, Simple Settings guardrail, and Local
     );
 
     const trigger = screen.getByTestId("composer-network-trigger");
-    expect(trigger).toHaveAttribute("data-local-trust", "true");
-    expect(trigger).toHaveTextContent("Local · 0 B outbound");
+    expect(trigger).not.toHaveAttribute("data-local-trust", "true");
+    expect(trigger).not.toHaveTextContent("0 B");
+    expect(
+      screen.getByRole("link", { name: /View this turn/, hidden: true }),
+    ).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/system?tab=network",
+    );
     expect(
       await screen.findByTestId("composer-network-install-audit"),
     ).toHaveTextContent("Ed25519 & SHA-256 verified");
+    expect(trigger).not.toHaveTextContent("0 B");
   });
 
   it("shows sticky Back to Simple Chat bar and 5 essentials in Settings under Simple Mode with collapsible Expert toggle", async () => {

@@ -53,8 +53,22 @@ export function totals(events: ActivityEvent[]) {
   }
   return { up, down, estimate };
 }
+export function sentLabel(usage: ReturnType<typeof totals>) {
+  return (usage.estimate ? "≈ " : "") + byteLabel(usage.up);
+}
 export function offDevice(e: ActivityEvent) {
-  return e.boundary === "internet" || e.boundary === "lan";
+  return (
+    !stoppedBeforeSend(e) && (e.boundary === "internet" || e.boundary === "lan")
+  );
+}
+export function stoppedBeforeSend(e: ActivityEvent) {
+  return e.state === "blocked" && e.sent === 0 && e.received === 0;
+}
+
+export function backgroundJob(e: ActivityEvent) {
+  return (
+    !e.room && !e.turn && (e.source === "update" || e.source === "download")
+  );
 }
 export function inTurn(e: ActivityEvent, selection: Selection) {
   return Boolean(
@@ -71,9 +85,14 @@ export function activityWindow(
   turnOnly: boolean,
   outside: boolean,
 ) {
-  const all = validActivityEvents(events).filter(
-    (e) => e.at <= at && e.at > at - 60_000,
-  );
+  // Some collectors retain the intended destination on a pre-dial refusal.
+  // It is not evidence of a connection to that peer.
+  const all: ActivityEvent[] = [];
+  for (const e of validActivityEvents(events)) {
+    if (e.at <= at && e.at > at - 60_000) {
+      all.push(stoppedBeforeSend(e) ? { ...e, boundary: "blocked" } : e);
+    }
+  }
   const filtered = all.filter(
     (e) =>
       (!turnOnly || inTurn(e, selection)) &&
@@ -102,6 +121,18 @@ export function requests(events: ActivityEvent[]) {
   }
   return [...groups.values()].sort((a, b) => b.at - a.at);
 }
+export function flowKey(e: ActivityEvent) {
+  // A peer alone cannot identify a turn, purpose or background task.
+  return JSON.stringify([
+    e.room,
+    e.turn,
+    e.source,
+    e.kind,
+    e.boundary,
+    e.target,
+  ]);
+}
+
 export function flowGroups(
   events: ActivityEvent[],
   selection: Selection,
@@ -109,14 +140,7 @@ export function flowGroups(
 ) {
   const grouped = new Map<string, ActivityEvent[]>();
   for (const e of events) {
-    // Never merge two turns or a background job solely because the peer matches.
-    const key = JSON.stringify([
-      e.room,
-      e.turn,
-      e.source,
-      e.boundary,
-      e.target,
-    ]);
+    const key = flowKey(e);
     const group = grouped.get(key);
     if (group) group.push(e);
     else grouped.set(key, [e]);
@@ -161,8 +185,7 @@ export function flowGroups(
     .sort(
       (a, b) =>
         a.priority - b.priority ||
-        Number(Boolean(b.active.up || b.active.down)) -
-          Number(Boolean(a.active.up || a.active.down)),
+        Number(offDevice(a.event)) - Number(offDevice(b.event)),
     );
 }
 export type FlowGroup = ReturnType<typeof flowGroups>[number];
@@ -214,7 +237,14 @@ function sameEventSlice(
       a.sent !== b.sent ||
       a.received !== b.received ||
       a.state !== b.state ||
-      a.boundary !== b.boundary
+      a.boundary !== b.boundary ||
+      a.estimated !== b.estimated ||
+      a.reason !== b.reason ||
+      a.kind !== b.kind ||
+      a.source !== b.source ||
+      a.target !== b.target ||
+      a.room !== b.room ||
+      a.turn !== b.turn
     ) {
       return false;
     }
