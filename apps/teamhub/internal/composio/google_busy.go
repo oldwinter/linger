@@ -8,12 +8,14 @@ import (
 	"time"
 )
 
+// BusyInterval is a half-open period of unavailability without event details.
 type BusyInterval struct {
 	Start time.Time `json:"start"`
 	End   time.Time `json:"end"`
 }
 
-// Google's freeBusy query uses POST for a read. No event content crosses the proxy.
+// GoogleCalendarBusyTimes reads availability within the requested window.
+// Google's freeBusy API uses POST for this read-only query.
 func (c *Client) GoogleCalendarBusyTimes(ctx context.Context, connectedAccountID, calendarID string, start, end time.Time) ([]BusyInterval, error) {
 	if calendarID == "" || !start.Before(end) || end.Sub(start) > 25*time.Hour {
 		return nil, errors.New("invalid Google Calendar availability window")

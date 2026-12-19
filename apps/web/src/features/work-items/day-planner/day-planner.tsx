@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
+import * as artifacts from "@/features/rooms/files/artifact-preview-loader";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
@@ -11,6 +11,8 @@ import { dayPlannerMessages as m } from "./day-planner.messages";
 import {
   exportCalendar,
   readPlan,
+  removePlan,
+  savePlan,
   storageKey,
   type SavedPlan,
 } from "./saved-plan";
@@ -161,7 +163,7 @@ export default function DayPlanner({
         if (!preview?.confirmed) return;
         const text = await exportCalendar(preview.confirmed, titles);
         if (!signal.aborted)
-          triggerArtifactDownload(
+          artifacts.triggerArtifactDownload(
             new Blob([text], { type: "text/calendar;charset=utf-8" }),
             `plan-${day.date}.ics`,
           );
@@ -190,7 +192,7 @@ export default function DayPlanner({
       ) {
         try {
           const plan = { day, tasks, zone, uid: crypto.randomUUID() };
-          window.localStorage.setItem(key, JSON.stringify(plan));
+          savePlan(key, plan);
           setSaved(plan);
           setPreview({ ...preview, confirmed: plan });
         } catch {
@@ -240,7 +242,7 @@ export default function DayPlanner({
       return;
     }
     try {
-      window.localStorage.removeItem(key);
+      removePlan(key);
       setSaved(undefined);
       setDeleting(false);
       invalidate();

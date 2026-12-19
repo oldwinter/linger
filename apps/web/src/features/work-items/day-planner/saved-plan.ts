@@ -22,6 +22,14 @@ export function storageKey(account: string, tenant: string, actor: string) {
   );
 }
 
+export function savePlan(key: string, plan: SavedPlan) {
+  window.localStorage.setItem(key, JSON.stringify(plan));
+}
+
+export function removePlan(key: string) {
+  window.localStorage.removeItem(key);
+}
+
 // Only task references and scheduling choices survive confirmation. Titles
 // always come from the current authorized list. Calendar files stay in memory.
 export function readPlan(key: string): SavedPlan | undefined {

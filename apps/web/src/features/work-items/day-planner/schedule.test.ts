@@ -11,7 +11,7 @@ import {
   workingHours,
   type Task,
 } from "./schedule";
-import { readPlan, storageKey } from "./saved-plan";
+import { readPlan, removePlan, savePlan, storageKey } from "./saved-plan";
 import { clearAccountPreferenceKeys } from "@/lib/local-preference-keys";
 
 const day = {
@@ -106,7 +106,7 @@ describe("day planner", () => {
       zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       uid: crypto.randomUUID(),
     };
-    window.localStorage.setItem(key, JSON.stringify(plan));
+    savePlan(key, plan);
     expect(readPlan(key)).toEqual(plan);
     for (const other of [
       storageKey("b", "s", "p"),
@@ -114,6 +114,9 @@ describe("day planner", () => {
       storageKey("a", "s", "p2"),
     ])
       expect(readPlan(other)).toBeUndefined();
+    removePlan(key);
+    expect(window.localStorage.getItem(key)).toBeNull();
+    savePlan(key, plan);
     clearAccountPreferenceKeys();
     expect(readPlan(key)).toBeUndefined();
     window.localStorage.setItem(key, "{");

@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useRef } from "react";
 import { Button } from "@/components/ui/button";
-import { externalConnectionsQueryOptions } from "@/features/apps/connected-apps-queries";
+import * as connectedApps from "@/features/apps/connected-apps-queries";
 import { activeExternalConnections } from "@/features/apps/connection-state";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -23,7 +23,7 @@ export function CalendarPicker({
   const input = useRef<HTMLInputElement>(null);
   const { client } = useTeamHubRuntime();
   const connections = useQuery({
-    ...externalConnectionsQueryOptions(client),
+    ...connectedApps.externalConnectionsQueryOptions(client),
     enabled: source.kind === "google",
   });
   const calendars = activeExternalConnections(
@@ -57,6 +57,7 @@ export function CalendarPicker({
         ) : null}
         {source.kind !== "hours" ? (
           <Button
+            data-voice-risk="never"
             size="compact"
             tone="ghost"
             onClick={() => change({ kind: "hours" })}
