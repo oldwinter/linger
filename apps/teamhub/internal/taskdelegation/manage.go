@@ -409,6 +409,17 @@ func (s *Service) Update(
 	}
 	var nextResolution pgtype.Text
 	if nextState == "resolved" {
+		if task.State != "resolved" {
+			requiresReview, err := queries.HasWorkItemAcceptance(ctx, store.HasWorkItemAcceptanceParams{
+				WorkItemID: input.TaskID, TenantID: authorization.TenantID,
+			})
+			if err != nil {
+				return UpdateResult{}, err
+			}
+			if requiresReview {
+				return UpdateResult{}, ErrConflict
+			}
+		}
 		if task.Status == "running" || task.Status == "waiting_for_approval" {
 			return UpdateResult{}, ErrConflict
 		}

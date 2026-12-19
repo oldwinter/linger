@@ -469,6 +469,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/work-items/:workItemId/access-grants/:actorId", httpapi.PutWorkItemAccessGrantParams{}, session, a.putWorkItemAccessGrant),
 		route(http.MethodGet, "/v0/work-items/:workItemId/subscriptions", nil, session, a.listWorkItemSubscriptions),
 		route(http.MethodPost, "/v0/work-items/:workItemId/subscriptions/:subscriptionId/drop", nil, a.rejectJSONNUL(8<<10), session, a.dropWorkItemSubscription),
+		route(http.MethodGet, "/v0/work-items/:workItemId/acceptance", nil, session, a.getWorkItemAcceptance),
+		route(http.MethodPost, "/v0/work-items/:workItemId/acceptance", httpapi.ChangeWorkItemAcceptanceParams{}, session, a.changeWorkItemAcceptance),
 		route(http.MethodPost, "/v0/work-items/:workItemId/archive", httpapi.ArchiveWorkItemParams{}, session, a.archiveWorkItem),
 		route(http.MethodDelete, "/v0/work-items/:workItemId/assignments/:actorId", httpapi.DeleteWorkItemAssignmentParams{}, session, a.deleteWorkItemAssignment),
 		route(http.MethodPut, "/v0/work-items/:workItemId/assignments/:actorId", httpapi.PutWorkItemAssignmentParams{}, session, a.putWorkItemAssignment),

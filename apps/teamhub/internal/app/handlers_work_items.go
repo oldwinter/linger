@@ -306,6 +306,8 @@ func (a *App) writeWorkItemError(c *gin.Context, action string, err error) bool 
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Work Item command is invalid")
 	case errors.Is(err, workitem.ErrIdempotencyConflict):
 		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "idempotency key was used with different input")
+	case errors.Is(err, workitem.ErrAcceptanceRequired):
+		a.writeError(c, http.StatusConflict, "WORK_ITEM_ACCEPTANCE_REQUIRED", "Review and confirm the acceptance checklist in Work Item details")
 	case errors.Is(err, workitem.ErrConflict):
 		a.writeError(c, http.StatusConflict, "WORK_ITEM_CONFLICT", "Work Item state conflicts with the request")
 	case errors.Is(err, workitem.ErrForbidden):

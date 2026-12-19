@@ -1,0 +1,73 @@
+components:
+  schemas:
+    AcceptanceAction:
+      type: string
+      enum: [add, edit, remove, bind, pass, missing, rework, accept]
+    AcceptanceChange:
+      type: object
+      additionalProperties: false
+      required: [action, revision, item_version]
+      properties:
+        action:
+          $ref: "#/components/schemas/AcceptanceAction"
+        revision: { type: integer, format: int64, minimum: 0 }
+        item_version: { type: integer, format: int64, minimum: 1 }
+        row_id: { type: string }
+        text: { type: string, maxLength: 500 }
+        evidence_key: { type: string }
+        agent_id: { type: string }
+        confirmed: { type: boolean }
+    AcceptanceRow:
+      type: object
+      additionalProperties: false
+      required: [id, label, status]
+      properties:
+        id: { type: string }
+        label: { type: string }
+        status: { type: string, enum: [pending, passed, missing] }
+        evidence_key: { type: string }
+        note: { type: string }
+        rework_id: { type: string }
+    AcceptanceEvent:
+      type: object
+      additionalProperties: false
+      required: [at, action, row]
+      properties:
+        at: { type: string, format: date-time }
+        action:
+          $ref: "#/components/schemas/AcceptanceAction"
+        row:
+          $ref: "#/components/schemas/AcceptanceRow"
+    AcceptanceEvidence:
+      type: object
+      additionalProperties: false
+      required: [key, kind, label, item_number]
+      properties:
+        key: { type: string }
+        kind: { type: string, enum: [document, comment, deliverable, check] }
+        label: { type: string }
+        item_number: { type: integer, format: int64 }
+        detail: { type: string }
+        reference: { type: string }
+    WorkItemAcceptance:
+      type: object
+      additionalProperties: false
+      required: [revision, item_version, rows, history, evidence, open_rework]
+      properties:
+        revision: { type: integer, format: int64 }
+        item_version: { type: integer, format: int64 }
+        agent_id: { type: string }
+        agent_name: { type: string }
+        open_rework: { type: boolean }
+        rows:
+          type: array
+          items:
+            $ref: "#/components/schemas/AcceptanceRow"
+        history:
+          type: array
+          items:
+            $ref: "#/components/schemas/AcceptanceEvent"
+        evidence:
+          type: array
+          items:
+            $ref: "#/components/schemas/AcceptanceEvidence"

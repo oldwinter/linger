@@ -44,6 +44,8 @@ import {
   useWorkItemTransition,
 } from "@/features/work-items/work-item-queries";
 import { isManagedTaskRunning } from "@/features/work-items/work-item-transitions";
+import { updateFailureMessage } from "@/features/work-items/work-item-failure";
+import { WorkItemSupplementalSections } from "@/features/work-items/work-item-close-guard";
 import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
@@ -52,8 +54,6 @@ import { isImeComposition } from "@/lib/ime";
 import { useCancelRoomBackgroundTask } from "../../chat/use-room-background-tasks";
 import { AgentTaskCloseGuardBanner } from "./agent-task-close-guard-banner";
 import { AgentTaskDecisionCard } from "./agent-task-decision-card";
-import { AgentTaskDeliverablesSection } from "./agent-task-deliverables-section";
-import { AgentTaskHierarchySection } from "./agent-task-hierarchy-section";
 import {
   type AgentSidebarEntry,
   type AgentSidebarSnoozePreset,
@@ -206,9 +206,7 @@ export function AgentTaskItemDetail({
         setCloseGuardBlock({ error: err, resolution });
         return;
       }
-      setActionError(
-        err instanceof Error && err.message ? err.message : t(m.mutationFailed),
-      );
+      setActionError(updateFailureMessage(err, t));
     }
   }
 
@@ -544,11 +542,7 @@ export function AgentTaskItemDetail({
           ) : null}
         </div>
 
-        {/* Parent link & Child sub-items hierarchy */}
-        <AgentTaskHierarchySection item={item} onOpenItem={onOpenItem} />
-
-        {/* Structured deliverables */}
-        <AgentTaskDeliverablesSection deliverables={item.deliverables} />
+        <WorkItemSupplementalSections item={item} onOpenItem={onOpenItem} />
 
         {/* Linked Personal Goal badge */}
         {item.goal_id && item.goal_title ? (

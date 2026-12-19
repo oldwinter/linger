@@ -3981,6 +3981,14 @@ type WorkItem struct {
 	WaitingWatchdogNotifiedAt     pgtype.Timestamptz `json:"waiting_watchdog_notified_at"`
 }
 
+type WorkItemAcceptance struct {
+	WorkItemID      string `json:"work_item_id"`
+	TenantID        string `json:"tenant_id"`
+	ReviewerActorID string `json:"reviewer_actor_id"`
+	Revision        int64  `json:"revision"`
+	Review          []byte `json:"review"`
+}
+
 type WorkItemAccessGrant struct {
 	WorkItemID       string             `json:"work_item_id"`
 	TenantID         string             `json:"tenant_id"`
