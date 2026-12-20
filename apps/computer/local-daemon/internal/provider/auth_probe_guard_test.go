@@ -189,6 +189,45 @@ func TestRuntimeProbeBackoffFlappingEscalatesInsteadOfOscillatingAtAttempt1(t *t
 	}
 }
 
+func TestRuntimeProbeFailureKindsAndReadyRetention(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want runtimeProbeFailureKind
+	}{
+		{name: "timeout", err: context.DeadlineExceeded, want: runtimeProbeFailureTimeout},
+		{name: "canceled", err: context.Canceled, want: runtimeProbeFailureCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := canceledProbeOutcome(tc.err)
+			if out.failureKind != tc.want || strings.Contains(out.Message, "authentication could not be verified") {
+				t.Fatalf("canceledProbeOutcome(%v) = %+v, want kind=%v without auth classification", tc.err, out, tc.want)
+			}
+		})
+	}
+
+	previous := RuntimeDiagnostic{Type: "cursor", Status: "ready", ExecutablePath: "/bin/cursor-agent"}
+	observed := RuntimeDiagnostic{
+		Type:                 "cursor",
+		Status:               "error",
+		ExecutablePath:       previous.ExecutablePath,
+		authProbeFailed:      true,
+		authProbeFailureKind: runtimeProbeFailureACP,
+		Error:                &DiagnosticError{Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Cursor CLI ACP error -32603: Internal error"},
+	}
+	retained := retainReadyRuntimesDuringTransientFailures(
+		DiscoveryResult{Diagnostics: []RuntimeDiagnostic{previous}},
+		DiscoveryResult{Diagnostics: []RuntimeDiagnostic{previous}},
+		DiscoveryResult{Diagnostics: []RuntimeDiagnostic{observed}},
+		map[string]int{},
+		false,
+	)
+	got := findRuntimeDiagnostic(retained.Diagnostics, "cursor")
+	if got == nil || got.Status != "ready" || !got.authProbeDegraded {
+		t.Fatalf("ACP internal failure was not retained as degraded ready: %+v", got)
+	}
+}
+
 func TestAuthProbeSingleFlightDeduplication(t *testing.T) {
 	sf := newAuthProbeSingleFlight()
 	started := make(chan struct{})
@@ -278,7 +317,7 @@ func TestAuthProbeSingleFlightDeduplication(t *testing.T) {
 	}()
 	time.Sleep(20 * time.Millisecond)
 	cancelFirst()
-	if out := <-firstDone; out.Status != "error" {
+	if out := <-firstDone; out.Status != "error" || out.failureKind != runtimeProbeFailureCanceled {
 		t.Fatalf("canceled waiter outcome=%+v, want error", out)
 	}
 	close(release2)
@@ -301,7 +340,7 @@ func TestAuthProbeSingleFlightDeduplication(t *testing.T) {
 		cleaned.Store(true)
 		return canceledProbeOutcome(flightCtx.Err())
 	})
-	if out3.Status != "error" || !cleaned.Load() {
+	if out3.Status != "error" || out3.failureKind != runtimeProbeFailureCanceled || !cleaned.Load() {
 		t.Fatalf("sole waiter returned before cleanup: out=%+v cleaned=%v", out3, cleaned.Load())
 	}
 }
@@ -459,6 +498,7 @@ done
 		"runner.runtime_auth.probe_failed",
 		"runtime_type=cursor",
 		"reason=timeout",
+		"failure_kind=timeout",
 		"attempt=1",
 		"duration_ms=",
 		"timeout_ms=200",
@@ -619,6 +659,101 @@ done
 	} {
 		if !strings.Contains(logOutput, want) {
 			t.Fatalf("flapping log missing %q:\n%s", want, logOutput)
+		}
+	}
+}
+
+func TestRuntimeMonitorCursorACPInternalErrorRetainsReadyAndEscalatesFullProbeAttempt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture uses POSIX shebang")
+	}
+	root := t.TempDir()
+	cursorPath := filepath.Join(root, "cursor-agent")
+	modeFile := filepath.Join(root, "mode")
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "2026.12.10-bbb5732"
+  exit 0
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      mode="ready"
+      if [ -f "$MODE_FILE" ]; then read mode < "$MODE_FILE"; fi
+      if [ "$mode" = "internal" ]; then
+        printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Internal error"}}\n'
+      else
+        printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"M1"}]}}}\n'
+      fi
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(cursorPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), cursorPath, "--version").CombinedOutput(); err != nil {
+		t.Fatalf("warm fixture: %v (%s)", err, out)
+	}
+	env := map[string]string{
+		"HOME":      root,
+		"PATH":      "/usr/bin:/bin",
+		"MODE_FILE": modeFile,
+	}
+	opts := DiscoveryOptions{
+		Runtimes:        []string{"cursor"},
+		ConfiguredPaths: map[string]string{"cursor": cursorPath},
+		Environment:     env,
+		Timeout:         500 * time.Millisecond,
+	}
+	initial, err := Discover(t.Context(), opts)
+	if err != nil || len(initial.Diagnostics) != 1 || initial.Diagnostics[0].Status != "ready" {
+		t.Fatalf("initial Discover = %+v err=%v", initial, err)
+	}
+	if err := os.WriteFile(modeFile, []byte("internal\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	logged := captureProbeLog(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	err = MonitorRuntimeDiagnostics(ctx, RuntimeMonitorOptions{
+		Initial:               initial,
+		Discovery:             opts,
+		RefreshInterval:       20 * time.Millisecond,
+		FullRefreshEveryTicks: 2,
+		ReadyRefreshInterval:  0,
+		RefreshAllowed: func() bool {
+			if strings.Contains(logged.String(), "runner.runtime_auth.probe_failed") && strings.Contains(logged.String(), "attempt=2") {
+				cancel()
+				return false
+			}
+			return true
+		},
+		OnChanged: func(next DiscoveryResult) error {
+			if diagnostic := findRuntimeDiagnostic(next.Diagnostics, "cursor"); diagnostic != nil {
+				if diagnostic.Status != "ready" {
+					t.Fatalf("Cursor ACP internal error changed ready status: %+v", diagnostic)
+				}
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("MonitorRuntimeDiagnostics exited with %v; logs:\n%s", err, logged.String())
+	}
+	logOutput := logged.String()
+	for _, want := range []string{
+		"error=\"Cursor CLI ACP error -32603: Internal error\"",
+		"failure_kind=acp_internal",
+		"attempt=1",
+		"attempt=2",
+	} {
+		if !strings.Contains(logOutput, want) {
+			t.Fatalf("log missing %q:\n%s", want, logOutput)
 		}
 	}
 }

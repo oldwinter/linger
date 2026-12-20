@@ -52,8 +52,11 @@ type RuntimeDiagnostic struct {
 	// authProbeTimedOut marks a diagnostic failure caused by an inconclusive
 	// deadline exceeded timeout rather than a definite logout or exit error.
 	authProbeTimedOut bool
+	// authProbeFailureKind preserves why a protocol-verified auth probe failed
+	// so provider/ACP errors are not presented as authentication failures.
+	authProbeFailureKind runtimeProbeFailureKind
 	// authProbeDegraded records that a ready Runtime retained its cached ready
-	// state across one or more inconclusive probe timeouts while retrying with
+	// state across one or more inconclusive probe failures while retrying with
 	// exponential backoff.
 	authProbeDegraded bool
 	// AccountIdentityInconclusive records that a ready probe could not verify
@@ -133,6 +136,10 @@ type DiscoveryOptions struct {
 	// the installed localmodels kit so discovery can report AvailableVersion
 	// when strictly newer than the active executable's Version.
 	PinnedVersions map[string]string
+	// AuthProbeAttempts carries the monitor's per-runtime backoff attempt into
+	// full discovery. Without this, full discovery logs every ACP failure as
+	// attempt=1 even when the backoff state has escalated.
+	AuthProbeAttempts map[string]int
 }
 
 type runtimeDefinition struct {
@@ -643,10 +650,12 @@ func diagnoseCandidate(ctx context.Context, kind, protocol string, candidate exe
 		skipModelCatalog:              options.SkipModelCatalog,
 		skipAntigravityContextWindows: options.SkipModelCatalog,
 		antigravityCustomWrapper:      kind == "antigravity" && localworkspace.IsCustomAntigravityWrapperPath(candidate.canonical, observation.ExecutableOverride),
+		attempt:                       options.AuthProbeAttempts[kind],
 	})
 	observation.Status = outcome.Status
 	observation.authProbeFailed = outcome.protocolVerified && outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED"
 	observation.authProbeTimedOut = outcome.Status == "error" && outcome.Code == "RUNTIME_DIAGNOSTIC_FAILED" && outcome.timedOut
+	observation.authProbeFailureKind = outcome.failureKind
 	if outcome.Status == "ready" {
 		if outcome.accountIdentityInconclusive {
 			observation.AccountIdentityInconclusive = true

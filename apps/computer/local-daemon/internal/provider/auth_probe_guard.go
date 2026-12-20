@@ -132,11 +132,19 @@ func canceledProbeOutcome(err error) runtimeProbeOutcome {
 		message = "Runtime authentication check timed out"
 	}
 	return runtimeProbeOutcome{
-		Status:   "error",
-		Code:     "RUNTIME_DIAGNOSTIC_FAILED",
-		Message:  message,
-		timedOut: timedOut,
+		Status:      "error",
+		Code:        "RUNTIME_DIAGNOSTIC_FAILED",
+		Message:     message,
+		timedOut:    timedOut,
+		failureKind: canceledProbeFailureKind(timedOut),
 	}
+}
+
+func canceledProbeFailureKind(timedOut bool) runtimeProbeFailureKind {
+	if timedOut {
+		return runtimeProbeFailureTimeout
+	}
+	return runtimeProbeFailureCanceled
 }
 
 func authProbeFlightKey(runtimeType, executable string, environment map[string]string, timeout time.Duration, options probeOptions) string {
@@ -398,7 +406,7 @@ func probeFailureReason(timedOut, canceled bool) string {
 	}
 }
 
-func logAuthProbeFailure(runtimeType string, attempt int, duration, timeout time.Duration, timedOut, canceled bool, err error) {
+func logAuthProbeFailure(runtimeType string, attempt int, duration, timeout time.Duration, timedOut, canceled bool, failureKind runtimeProbeFailureKind, err error) {
 	if attempt < 1 {
 		attempt = 1
 	}
@@ -409,9 +417,30 @@ func logAuthProbeFailure(runtimeType string, attempt int, duration, timeout time
 	slog.Warn("runner.runtime_auth.probe_failed",
 		"runtime_type", runtimeType,
 		"reason", probeFailureReason(timedOut, canceled),
+		"failure_kind", runtimeProbeFailureKindName(failureKind),
 		"attempt", attempt,
 		"duration_ms", duration.Milliseconds(),
 		"timeout_ms", timeout.Milliseconds(),
 		"error", errText,
 	)
+}
+
+func runtimeProbeFailureKindName(kind runtimeProbeFailureKind) string {
+	switch kind {
+	case runtimeProbeFailureTimeout:
+		return "timeout"
+	case runtimeProbeFailureCanceled:
+		return "canceled"
+	case runtimeProbeFailureACP:
+		return "acp_internal"
+	default:
+		return "error"
+	}
+}
+
+func redactedRuntimeProbeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redact.Text(err.Error())
 }

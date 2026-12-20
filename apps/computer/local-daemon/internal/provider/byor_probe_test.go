@@ -161,11 +161,12 @@ done
 	}
 
 	for _, tc := range []struct {
-		mode    string
-		wantErr string
+		mode        string
+		wantErr     string
+		wantMessage string
 	}{
-		{mode: "rpc", wantErr: `error="Cursor CLI ACP error -32603: Internal error"`},
-		{mode: "closed", wantErr: `error="Cursor CLI ACP stream closed"`},
+		{mode: "rpc", wantErr: `error="Cursor CLI ACP error -32603: Internal error"`, wantMessage: "Cursor CLI ACP error -32603: Internal error"},
+		{mode: "closed", wantErr: `error="Cursor CLI ACP stream closed"`, wantMessage: "Cursor CLI ACP stream closed"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			logged := captureProbeLog(t)
@@ -179,9 +180,18 @@ done
 			if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" {
 				t.Fatalf("outcome = %+v, want RUNTIME_DIAGNOSTIC_FAILED error", outcome)
 			}
+			if outcome.failureKind != runtimeProbeFailureACP || outcome.Message != tc.wantMessage {
+				t.Fatalf("outcome failure = kind=%v message=%q, want ACP internal %q", outcome.failureKind, outcome.Message, tc.wantMessage)
+			}
+			if strings.Contains(outcome.Message, "authentication could not be verified") {
+				t.Fatalf("ACP failure was misclassified as authentication failure: %+v", outcome)
+			}
 			logOutput := logged.String()
 			if !strings.Contains(logOutput, "runtime_type=cursor") || !strings.Contains(logOutput, tc.wantErr) {
 				t.Fatalf("log missing expected cursor error %q:\n%s", tc.wantErr, logOutput)
+			}
+			if !strings.Contains(logOutput, "failure_kind=acp_internal") {
+				t.Fatalf("log missing ACP failure classification:\n%s", logOutput)
 			}
 			if strings.Contains(logOutput, "Antigravity") {
 				t.Fatalf("cursor probe log mislabeled error as Antigravity:\n%s", logOutput)

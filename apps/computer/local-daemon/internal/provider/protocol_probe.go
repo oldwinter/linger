@@ -26,12 +26,26 @@ var errProbeOutputLimit = errors.New("Runtime probe output exceeded one MiB")
 // probe runs.
 var authProbeCap = 15 * time.Second
 
+type runtimeProbeFailureKind uint8
+
+const (
+	runtimeProbeFailureNone runtimeProbeFailureKind = iota
+	runtimeProbeFailureTimeout
+	runtimeProbeFailureCanceled
+	// runtimeProbeFailureACP is a Runtime-owned ACP/process failure. It is
+	// intentionally distinct from authentication_required: an ACP JSON-RPC
+	// error such as Cursor's -32603 says that the Runtime could not complete
+	// the check, not that the credentials are invalid.
+	runtimeProbeFailureACP
+)
+
 type runtimeProbeOutcome struct {
 	Status           string
 	Code             string
 	Message          string
 	protocolVerified bool
 	timedOut         bool
+	failureKind      runtimeProbeFailureKind
 	// accountEmail holds strictly non-secret active login email observed during
 	// the probe (for example Antigravity's effective id_token_email).
 	accountEmail string
@@ -260,7 +274,7 @@ func probeCodexAuthentication(ctx context.Context, executable string, environmen
 	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 		if timedOut {
-			logAuthProbeFailure("codex", options.attempt, time.Since(started), effectiveTimeout, true, false, err)
+			logAuthProbeFailure("codex", options.attempt, time.Since(started), effectiveTimeout, true, false, runtimeProbeFailureTimeout, err)
 		}
 		failure.timedOut = timedOut
 		failure.Message = "Codex authentication probe timed out or was canceled"
