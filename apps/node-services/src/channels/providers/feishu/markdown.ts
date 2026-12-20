@@ -47,6 +47,105 @@ function chooseBoundary(window: string): number {
   return space >= half ? space : -1;
 }
 
+interface FenceBlock {
+  readonly start: number;
+  readonly openingLine: string;
+  readonly openingEnd: number;
+  readonly marker: string;
+  readonly closeStart?: number;
+  readonly end: number;
+}
+
+function findFenceBlock(text: string): FenceBlock | undefined {
+  let offset = 0;
+  let opening:
+    | {
+        readonly start: number;
+        readonly line: string;
+        readonly end: number;
+        readonly marker: string;
+      }
+    | undefined;
+  while (offset < text.length) {
+    const newline = text.indexOf("\n", offset);
+    const lineEnd = newline < 0 ? text.length : newline;
+    const line = text.slice(offset, lineEnd).replace(/\r$/u, "");
+    const nextOffset = newline < 0 ? text.length : newline + 1;
+    const match = FENCE_LINE_RE.exec(line);
+    if (match?.[2]) {
+      const marker = match[2];
+      const info = match[3] ?? "";
+      const markerChar = marker[0];
+      if (!opening) {
+        if (!(markerChar === "`" && info.includes("`"))) {
+          opening = {
+            start: offset,
+            line,
+            end: nextOffset,
+            marker,
+          };
+        }
+      } else if (
+        markerChar === opening.marker[0] &&
+        marker.length >= opening.marker.length &&
+        /^\s*$/u.test(info)
+      ) {
+        return {
+          start: opening.start,
+          openingLine: opening.line,
+          openingEnd: opening.end,
+          marker: opening.marker,
+          closeStart: offset,
+          end: nextOffset,
+        };
+      }
+    }
+    offset = nextOffset;
+  }
+  if (!opening) return undefined;
+  return {
+    start: opening.start,
+    openingLine: opening.line,
+    openingEnd: opening.end,
+    marker: opening.marker,
+    end: text.length,
+  };
+}
+
+function splitFenceBlock(
+  text: string,
+  block: FenceBlock,
+  limit: number,
+): { readonly chunks: readonly string[]; readonly rest: string } {
+  const closeLine = block.marker;
+  const bodyEnd = block.closeStart ?? text.length;
+  const body = text.slice(block.openingEnd, bodyEnd);
+  const wrapperLength = block.openingLine.length + 1 + closeLine.length + 1;
+  const bodyLimit = Math.max(1, limit - wrapperLength);
+  if (!body && block.closeStart !== undefined) {
+    return {
+      chunks: [text.slice(block.start, block.end)],
+      rest: text.slice(block.end),
+    };
+  }
+  const chunks: string[] = [];
+  let remaining = body;
+  while (remaining.length > bodyLimit) {
+    const cut = Math.max(1, graphemeCut(remaining, bodyLimit));
+    chunks.push(
+      `${block.openingLine}\n${remaining.slice(0, cut)}\n${closeLine}`,
+    );
+    remaining = remaining.slice(cut);
+  }
+  if (remaining.length > 0 || chunks.length === 0) {
+    chunks.push(`${block.openingLine}\n${remaining}\n${closeLine}`);
+  }
+  return {
+    chunks,
+    rest: text.slice(block.end),
+  };
+}
+
 /** Splits text with a strict progress guarantee while preserving URLs and fenced blocks. */
 export function splitFeishuPlainText(
   text: string,
@@ -56,6 +155,26 @@ export function splitFeishuPlainText(
   const chunks: string[] = [];
   let rest = text.trim();
   while (rest.length > limit) {
+    const fence = findFenceBlock(rest);
+    if (fence) {
+      if (fence.start > 0) {
+        const prefixCut = Math.min(fence.start, limit);
+        const prefix = rest.slice(0, prefixCut).trim();
+        if (prefix) chunks.push(prefix);
+        rest = rest.slice(prefixCut).trimStart();
+        continue;
+      }
+      const fenceLength = fence.end - fence.start;
+      if (fenceLength <= limit) {
+        chunks.push(rest.slice(0, fence.end).trim());
+        rest = rest.slice(fence.end).trimStart();
+        continue;
+      }
+      const split = splitFenceBlock(rest, fence, limit);
+      chunks.push(...split.chunks);
+      rest = split.rest.trimStart();
+      continue;
+    }
     const window = rest.slice(0, limit);
     const boundary = chooseBoundary(window);
     let cut = boundary > 0 ? boundary : graphemeCut(rest, limit);
@@ -68,12 +187,6 @@ export function splitFeishuPlainText(
       crossingUrl.end - crossingUrl.start <= limit
     ) {
       cut = crossingUrl.start;
-    }
-    const lineBreak = rest.lastIndexOf("\n", cut - 1);
-    const line = rest.slice(0, Math.max(0, lineBreak));
-    if (hasUnclosedFeishuFence(line)) {
-      const fenceCut = line.lastIndexOf("\n");
-      if (fenceCut > 0) cut = fenceCut;
     }
     const candidate = rest.slice(0, cut).trim();
     if (!candidate || cut <= 0) {

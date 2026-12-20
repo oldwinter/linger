@@ -23,6 +23,8 @@ import { parsePendingCardState } from "../../pending-card-codec.js";
 import {
   parseChannelPersistedCardRef,
   resolveChannelCallbackSubmissionPayload,
+  type ChannelPersistedCardRef,
+  type ParsedInteractiveCardAction,
 } from "../../card-ref.js";
 import {
   buildFeishuInteractiveCard,
@@ -96,6 +98,69 @@ function nested(value: unknown, ...keys: string[]): unknown {
   let current: unknown = value;
   for (const key of keys) current = record(current)?.[key];
   return current;
+}
+
+function cardCallbackMessageId(
+  payload: Record<string, unknown>,
+): string | undefined {
+  return (
+    stringValue(nested(payload, "event", "message", "message_id")) ??
+    stringValue(nested(payload, "event", "context", "open_message_id")) ??
+    stringValue(nested(payload, "event", "open_message_id")) ??
+    stringValue(nested(payload, "message_id"))
+  );
+}
+
+export function isFeishuCardActionForActiveRef(options: {
+  readonly activeRef: ChannelPersistedCardRef<string> | undefined;
+  readonly pendingCard: PendingCardState | undefined;
+  readonly parsed: ParsedInteractiveCardAction;
+  readonly callbackMessageId: string | undefined;
+  readonly selectionRevision: number;
+}): boolean {
+  const { activeRef, pendingCard, parsed, callbackMessageId } = options;
+  if (
+    !activeRef ||
+    !activeRef.messageId ||
+    !callbackMessageId ||
+    callbackMessageId !== activeRef.messageId ||
+    !pendingCard ||
+    activeRef.decisionId !== pendingCard.decisionId ||
+    activeRef.tag !== parsed.tag ||
+    parsed.tag !== feishuCardDecisionTag(pendingCard.decisionId) ||
+    activeRef.version !== parsed.version ||
+    activeRef.kind !== (parsed.kind === "approval" ? "approval" : "question")
+  )
+    return false;
+  if (
+    parsed.kind !== "approval" &&
+    (pendingCard.kind !== "question" ||
+      activeRef.stepIndex !== pendingCard.currentIndex ||
+      parsed.stepIndex !== pendingCard.currentIndex)
+  )
+    return false;
+  if (parsed.kind === "checkbox_toggle" || parsed.kind === "checkbox_submit") {
+    if (
+      parsed.selectionRevision === undefined ||
+      activeRef.selectionRevision === undefined ||
+      parsed.selectionRevision !== activeRef.selectionRevision ||
+      parsed.selectionRevision !== options.selectionRevision
+    )
+      return false;
+  }
+  if (parsed.kind === "radio" || parsed.kind === "checkbox_toggle") {
+    const question =
+      pendingCard.kind === "question"
+        ? pendingCard.questions[pendingCard.currentIndex]
+        : undefined;
+    if (
+      !question ||
+      parsed.optionIndex < 0 ||
+      parsed.optionIndex >= question.options.length
+    )
+      return false;
+  }
+  return true;
 }
 
 function messageText(message: Record<string, unknown>): string {
@@ -227,6 +292,7 @@ export class FeishuAdapter implements ChannelAdapter {
   #cooldownUntilMs: number;
   #pendingCard: PendingCardState | undefined;
   #cardMessageId: string | undefined;
+  #activeCardRef: ChannelPersistedCardRef<string> | undefined;
   #client: FeishuWsClient | undefined;
   #selection = new Set<number>();
   #selectionRevision = 0;
@@ -280,13 +346,23 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   syncPendingCard(card: PendingCardState | undefined): void {
-    if (card?.decisionId !== this.#pendingCard?.decisionId) {
+    const targetChanged =
+      card?.decisionId !== this.#pendingCard?.decisionId ||
+      card?.kind !== this.#pendingCard?.kind ||
+      card?.version !== this.#pendingCard?.version ||
+      (card?.kind === "question" &&
+        this.#pendingCard?.kind === "question" &&
+        card.currentIndex !== this.#pendingCard.currentIndex);
+    if (targetChanged) {
       this.#selection.clear();
       this.#selectionRevision = 0;
+      this.#cardMessageId = undefined;
+      this.#activeCardRef = undefined;
     }
     this.#pendingCard = card;
     if (!card) {
       this.#cardMessageId = undefined;
+      this.#activeCardRef = undefined;
       this.#selection.clear();
       this.#selectionRevision = 0;
     }
@@ -295,7 +371,12 @@ export class FeishuAdapter implements ChannelAdapter {
     const ref = parseChannelPersistedCardRef(state?.active_card_ref, (value) =>
       typeof value === "string" ? value : undefined,
     );
-    if (!ref) return;
+    if (!ref) {
+      this.#activeCardRef = undefined;
+      this.#cardMessageId = undefined;
+      return;
+    }
+    this.#activeCardRef = ref;
     this.#cardMessageId = ref.messageId;
     this.#selection = new Set(ref.selectedCheckboxes ?? []);
     this.#selectionRevision = ref.selectionRevision ?? 0;
@@ -304,16 +385,20 @@ export class FeishuAdapter implements ChannelAdapter {
     card: PendingCardState,
   ): Record<string, unknown> | undefined {
     if (!this.#cardMessageId) return undefined;
+    const activeCardRef: ChannelPersistedCardRef<string> = {
+      tag: feishuCardDecisionTag(card.decisionId),
+      decisionId: card.decisionId,
+      kind: card.kind,
+      version: card.version,
+      messageId: this.#cardMessageId,
+      ...(card.kind === "question" ? { stepIndex: card.currentIndex } : {}),
+      selectedCheckboxes: [...this.#selection].sort((a, b) => a - b),
+      selectionRevision: this.#selectionRevision,
+    };
+    this.#activeCardRef = activeCardRef;
     return {
       active_card_ref: {
-        tag: feishuCardDecisionTag(card.decisionId),
-        decisionId: card.decisionId,
-        kind: card.kind,
-        version: card.version,
-        messageId: this.#cardMessageId,
-        ...(card.kind === "question" ? { stepIndex: card.currentIndex } : {}),
-        selectedCheckboxes: [...this.#selection].sort((a, b) => a - b),
-        selectionRevision: this.#selectionRevision,
+        ...activeCardRef,
       },
     };
   }
@@ -662,17 +747,28 @@ export class FeishuAdapter implements ChannelAdapter {
     const pendingCard = this.#pendingCard;
     const decisionId = pendingCard?.decisionId;
     if (!decisionId) return;
-    if (parsed.tag !== feishuCardDecisionTag(decisionId)) return;
-    const actionRevision =
-      "selectionRevision" in parsed
-        ? parsed.selectionRevision
-        : this.#selectionRevision;
-    if (actionRevision !== this.#selectionRevision) return;
+    const activeRef = this.#activeCardRef;
+    const callbackMessageId = cardCallbackMessageId(payload);
+    if (
+      !isFeishuCardActionForActiveRef({
+        activeRef,
+        pendingCard,
+        parsed,
+        callbackMessageId,
+        selectionRevision: this.#selectionRevision,
+      })
+    )
+      return;
     if (parsed.kind === "checkbox_toggle") {
       if (this.#selection.has(parsed.optionIndex))
         this.#selection.delete(parsed.optionIndex);
       else this.#selection.add(parsed.optionIndex);
       this.#selectionRevision += 1;
+      this.#activeCardRef = {
+        ...activeRef!,
+        selectedCheckboxes: [...this.#selection].sort((a, b) => a - b),
+        selectionRevision: this.#selectionRevision,
+      };
       const card = buildFeishuInteractiveCard(
         pendingCard,
         this.#selection,
@@ -717,13 +813,28 @@ export class FeishuAdapter implements ChannelAdapter {
       answerText,
       signal: ctx.signal,
     });
+    const submittedRef = this.#activeCardRef;
     const submittedMessageId = this.#cardMessageId;
     const submittedDecisionId = this.#pendingCard?.decisionId;
+    const currentRefMatches = (): boolean => {
+      const current = this.#activeCardRef;
+      return Boolean(
+        current &&
+        submittedRef &&
+        current.decisionId === submittedRef.decisionId &&
+        current.messageId === submittedRef.messageId &&
+        current.tag === submittedRef.tag &&
+        current.kind === submittedRef.kind &&
+        current.version === submittedRef.version &&
+        current.stepIndex === submittedRef.stepIndex,
+      );
+    };
     if (
       outcome === "submitted" &&
       submittedMessageId &&
       submittedDecisionId === decisionId &&
-      this.#pendingCard
+      this.#pendingCard &&
+      currentRefMatches()
     ) {
       const card = buildFeishuInteractiveCard(
         this.#pendingCard,

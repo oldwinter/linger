@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
 
+import type { PendingCardState } from "@linger/service-kit/channel-bridge";
+import type { JsonLogger } from "@linger/service-kit/node";
+
+import { isFeishuCardActionForActiveRef } from "../../src/channels/providers/feishu/adapter.js";
+import {
+  clearNodeAirgapLedger,
+  getNodeAirgapSnapshot,
+  resetNodeAirgapForTest,
+  setNodeAirgapEnabled,
+} from "../../src/airgap-runtime.js";
 import {
   assertSafeFeishuApiUrl,
   assertSafeFeishuWsUrl,
@@ -7,7 +17,11 @@ import {
   encodeFeishuFrame,
   type FeishuFrame,
 } from "../../src/channels/providers/feishu/protocol.js";
-import { FeishuFragmentAssembler } from "../../src/channels/providers/feishu/ws-client.js";
+import {
+  FeishuFragmentAssembler,
+  FeishuWsClient,
+  fetchFeishuWsEndpoint,
+} from "../../src/channels/providers/feishu/ws-client.js";
 import {
   extractFeishuPairingCode,
   hasUnclosedFeishuFence,
@@ -16,11 +30,16 @@ import {
 import {
   FeishuApiError,
   mapFeishuSendError,
+  feishuApiCall,
   readFeishuResponseBytes,
   TenantAccessTokenManager,
   testFeishuConnection,
   uploadFeishuMedia,
 } from "../../src/channels/providers/feishu/rest.js";
+import {
+  feishuCardDecisionTag,
+  parseFeishuCardAction,
+} from "../../src/channels/providers/feishu/cards.js";
 
 describe("Feishu protocol hardening", () => {
   it("round-trips pbbp2 frame fields and payload", () => {
@@ -52,6 +71,12 @@ describe("Feishu protocol hardening", () => {
       assertSafeFeishuWsUrl("wss://msg-frontier.feishu.cn/ws", "feishu"),
     ).toContain("msg-frontier.feishu.cn");
     expect(() =>
+      assertSafeFeishuWsUrl("wss://open.feishu.cn/ws", "feishu"),
+    ).toThrow("untrusted long-connection URL");
+    expect(() =>
+      assertSafeFeishuWsUrl("wss://open.larksuite.com/ws", "lark"),
+    ).toThrow("untrusted long-connection URL");
+    expect(() =>
       assertSafeFeishuWsUrl("wss://tenant.msg-frontier.feishu.cn/ws", "feishu"),
     ).toThrow();
   });
@@ -75,6 +100,134 @@ describe("Feishu protocol hardening", () => {
     expect(assembler.size).toBe(0);
   });
 
+  it("turns an unsafe endpoint into a permanent configuration error", async () => {
+    await expect(
+      fetchFeishuWsEndpoint({
+        region: "feishu",
+        appId: "cli_mock",
+        appSecret: "secret",
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ URL: "wss://open.feishu.cn/ws" }), {
+            status: 200,
+          }),
+      }),
+    ).rejects.toMatchObject({
+      name: "FeishuPermanentError",
+      errorCode: "FEISHU_WS_URL_UNTRUSTED",
+    });
+  });
+
+  it("aborts an in-flight endpoint request as soon as Air-Gapped Mode turns on", async () => {
+    resetNodeAirgapForTest();
+    let started = false;
+    const fetchImpl = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      started = true;
+      await new Promise<void>((resolve) => {
+        init?.signal?.addEventListener("abort", () => resolve(), {
+          once: true,
+        });
+      });
+      throw init?.signal?.reason ?? new DOMException("Aborted", "AbortError");
+    }) as typeof fetch;
+    const request = fetchFeishuWsEndpoint({
+      region: "feishu",
+      appId: "cli_mock",
+      appSecret: "secret",
+      fetchImpl,
+    });
+    while (!started) await Promise.resolve();
+    setNodeAirgapEnabled(true, "test");
+    await expect(request).rejects.toThrow("Air-Gapped Mode is active");
+    expect(getNodeAirgapSnapshot().blocked_count).toBeGreaterThan(0);
+    resetNodeAirgapForTest();
+  });
+
+  it("records WebSocket open, binary send and receive, error, close, and abort activity", async () => {
+    resetNodeAirgapForTest();
+    class MockSocket {
+      readyState = 0;
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { readonly data: unknown }) => void) | null = null;
+      onclose:
+        | ((event: {
+            readonly code?: number;
+            readonly reason?: string;
+          }) => void)
+        | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      sent: Uint8Array[] = [];
+
+      open(): void {
+        this.readyState = 1;
+        this.onopen?.({});
+      }
+
+      send(data: string | ArrayBuffer | Uint8Array): void {
+        this.sent.push(
+          typeof data === "string"
+            ? new TextEncoder().encode(data)
+            : data instanceof Uint8Array
+              ? data
+              : new Uint8Array(data),
+        );
+      }
+
+      close(code = 1000): void {
+        this.readyState = 3;
+        this.onclose?.({ code });
+      }
+    }
+
+    let socket: MockSocket | undefined;
+    const controller = new AbortController();
+    const client = new FeishuWsClient({
+      bindingId: "binding-mock",
+      region: "feishu",
+      appId: "cli_mock",
+      appSecret: "secret",
+      logger: { log: () => undefined } as unknown as JsonLogger,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ URL: "wss://msg-frontier.feishu.cn/ws" }),
+          { status: 200 },
+        ),
+      webSocketFactory: () => {
+        socket = new MockSocket();
+        return socket;
+      },
+      onData: () => undefined,
+      onFatalError: () => undefined,
+    });
+    const running = client.start(controller.signal);
+    while (!socket) await Promise.resolve();
+    socket.open();
+    socket.onmessage?.({
+      data: encodeFeishuFrame({
+        seqId: 1,
+        logId: 2,
+        service: 1,
+        method: 1,
+        headers: [{ key: "type", value: "event" }],
+        payloadEncoding: "json",
+        payloadType: "event",
+        payload: new TextEncoder().encode(
+          JSON.stringify({ type: "event", event: "mock" }),
+        ),
+      }),
+    });
+    controller.abort();
+    await running;
+    const events = getNodeAirgapSnapshot().activity_events;
+    expect(events.some((event) => event.state === "active")).toBe(true);
+    expect(events.some((event) => event.sent > 0)).toBe(true);
+    expect(events.some((event) => event.received > 0)).toBe(true);
+    expect(events.some((event) => event.state === "cancelled")).toBe(true);
+    clearNodeAirgapLedger();
+  });
+
   it("accepts only six-character pairing codes and preserves URL boundaries", () => {
     expect(extractFeishuPairingCode("pair ABC-234")).toBe("ABC234");
     expect(extractFeishuPairingCode("ABC23")).toBeUndefined();
@@ -89,6 +242,12 @@ describe("Feishu protocol hardening", () => {
     expect(hasUnclosedFeishuFence("```ts\nconst x = 1\n~~~\n")).toBe(true);
     expect(hasUnclosedFeishuFence("```bad`info\ntext\n")).toBe(false);
     expect(hasUnclosedFeishuFence("  ~~~~\ntext\n  ~~~~   \n")).toBe(false);
+    const chunks = splitFeishuPlainText("```\n" + "x".repeat(5000), 32);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.every((chunk) => chunk.includes("```"))).toBe(true);
+    expect(
+      chunks.every((chunk) => hasUnclosedFeishuFence(chunk) === false),
+    ).toBe(true);
   });
 });
 
@@ -131,6 +290,79 @@ describe("Feishu delivery boundaries", () => {
     });
   });
 
+  it("keeps caller abort ambiguous after a physical POST begins", async () => {
+    const controller = new AbortController();
+    let started = false;
+    const fetchImpl = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      started = true;
+      await new Promise<void>((resolve) => {
+        init?.signal?.addEventListener("abort", () => resolve(), {
+          once: true,
+        });
+      });
+      throw init?.signal?.reason ?? new DOMException("Aborted", "AbortError");
+    }) as typeof fetch;
+    const request = feishuApiCall({
+      region: "feishu",
+      path: "/open-apis/im/v1/messages",
+      method: "POST",
+      accessToken: "token",
+      body: { receive_id: "ou_mock", msg_type: "text", content: "hello" },
+      activityKind: "text",
+      abortSignal: controller.signal,
+      fetchImpl,
+    });
+    while (!started) await Promise.resolve();
+    controller.abort();
+    await expect(request).rejects.toMatchObject({ ambiguousDelivery: true });
+  });
+
+  it("keeps media upload abort ambiguous after the physical fetch begins", async () => {
+    const tokenFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          code: 0,
+          data: { tenant_access_token: "token", expire: 7200 },
+        }),
+      )) as typeof fetch;
+    const manager = new TenantAccessTokenManager({
+      region: "feishu",
+      appId: "cli_mock",
+      appSecret: "secret",
+      fetchImpl: tokenFetch,
+    });
+    await manager.get();
+    const controller = new AbortController();
+    let started = false;
+    const uploadFetch = (async (
+      _input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      started = true;
+      await new Promise<void>((resolve) => {
+        init?.signal?.addEventListener("abort", () => resolve(), {
+          once: true,
+        });
+      });
+      throw init?.signal?.reason ?? new DOMException("Aborted", "AbortError");
+    }) as typeof fetch;
+    const request = uploadFeishuMedia({
+      region: "feishu",
+      tokenManager: manager,
+      bytes: new Uint8Array([1, 2, 3]),
+      filename: "mock.bin",
+      kind: "file",
+      fetchImpl: uploadFetch,
+      signal: controller.signal,
+    });
+    while (!started) await Promise.resolve();
+    controller.abort();
+    await expect(request).rejects.toMatchObject({ ambiguousDelivery: true });
+  });
+
   it("rejects outbound media before opening a physical upload", async () => {
     let calls = 0;
     const manager = new TenantAccessTokenManager({
@@ -161,6 +393,78 @@ describe("Feishu delivery boundaries", () => {
       }),
     ).rejects.toMatchObject({ confirmedNotSent: true, httpStatus: 413 });
     expect(calls).toBe(1);
+  });
+});
+
+describe("Feishu card reference identity", () => {
+  const question: PendingCardState = {
+    kind: "question",
+    decisionId: "decision-feishu",
+    version: 3,
+    title: "Choose one",
+    currentIndex: 0,
+    answers: {},
+    questions: [
+      {
+        id: "q1",
+        prompt: "Choose",
+        input: "checkbox",
+        options: [
+          { id: "a", label: "A" },
+          { id: "b", label: "B" },
+        ],
+      },
+    ],
+  };
+  const activeRef = {
+    tag: feishuCardDecisionTag(question.decisionId),
+    decisionId: question.decisionId,
+    kind: "question" as const,
+    version: question.version,
+    stepIndex: 0,
+    messageId: "msg-card",
+    selectionRevision: 0,
+    selectedCheckboxes: [],
+  };
+
+  it("requires every active card identity field and rejects stale toggles", () => {
+    const toggle = parseFeishuCardAction(`qt:${activeRef.tag}:3:0:1:0`)!;
+    expect(
+      isFeishuCardActionForActiveRef({
+        activeRef,
+        pendingCard: question,
+        parsed: toggle,
+        callbackMessageId: "msg-card",
+        selectionRevision: 0,
+      }),
+    ).toBe(true);
+    expect(
+      isFeishuCardActionForActiveRef({
+        activeRef,
+        pendingCard: question,
+        parsed: parseFeishuCardAction(`qt:${activeRef.tag}:3:1:1:0`)!,
+        callbackMessageId: "msg-card",
+        selectionRevision: 0,
+      }),
+    ).toBe(false);
+    expect(
+      isFeishuCardActionForActiveRef({
+        activeRef,
+        pendingCard: question,
+        parsed: parseFeishuCardAction(`qt:${activeRef.tag}:3:0:1`)!,
+        callbackMessageId: "msg-card",
+        selectionRevision: 0,
+      }),
+    ).toBe(false);
+    expect(
+      isFeishuCardActionForActiveRef({
+        activeRef,
+        pendingCard: question,
+        parsed: toggle,
+        callbackMessageId: "other-card",
+        selectionRevision: 0,
+      }),
+    ).toBe(false);
   });
 });
 

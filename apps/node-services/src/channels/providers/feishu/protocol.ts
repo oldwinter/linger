@@ -21,8 +21,8 @@ export const FEISHU_WS_EDGE_HOSTS: Readonly<Record<FeishuRegion, string>> =
 export const FEISHU_WS_ALLOWED_HOSTS: Readonly<
   Record<FeishuRegion, readonly string[]>
 > = Object.freeze({
-  feishu: Object.freeze(["msg-frontier.feishu.cn", "open.feishu.cn"]),
-  lark: Object.freeze(["msg-frontier.larksuite.com", "open.larksuite.com"]),
+  feishu: Object.freeze(["msg-frontier.feishu.cn"]),
+  lark: Object.freeze(["msg-frontier.larksuite.com"]),
 });
 export const FEISHU_MAX_TEXT_CHARS = 4000;
 export const FEISHU_MAX_INBOUND_MEDIA_BYTES = 20 * 1024 * 1024;
@@ -47,6 +47,16 @@ export const FEISHU_CAPABILITIES: ChannelCapabilities = Object.freeze({
   persistInFlightIntentBeforeSend: true,
   invokesBeforePhysicalSend: true,
 });
+
+export class FeishuPermanentError extends Error {
+  readonly errorCode: string;
+
+  constructor(errorCode: string, message: string) {
+    super(message);
+    this.name = "FeishuPermanentError";
+    this.errorCode = errorCode;
+  }
+}
 
 export function normalizeFeishuRegion(value: unknown): FeishuRegion {
   const normalized =
@@ -111,7 +121,10 @@ export function assertSafeFeishuWsUrl(
     isPrivateAddress(host) ||
     !allowedHosts.includes(host)
   ) {
-    throw new Error("Untrusted Feishu long-connection URL");
+    throw new FeishuPermanentError(
+      "FEISHU_WS_URL_UNTRUSTED",
+      "Feishu returned an untrusted long-connection URL. Verify the selected region and app configuration.",
+    );
   }
   return url.toString();
 }

@@ -20,12 +20,15 @@ import {
   FEISHU_WS_DEFAULT_PING_MS,
   FEISHU_WS_PING_MAX_MS,
   FEISHU_WS_PING_MIN_MS,
+  FeishuPermanentError,
   framePayloadJson,
   feishuApiOrigin,
   type FeishuFrame,
   type FeishuRegion,
 } from "./protocol.js";
 import { readFeishuResponseJson } from "./rest.js";
+
+export { FeishuPermanentError } from "./protocol.js";
 
 const WS_OPEN = 1;
 const textEncoder = new TextEncoder();
@@ -44,15 +47,6 @@ export interface FeishuWebSocketLike {
 }
 
 export type FeishuWebSocketFactory = (url: string) => FeishuWebSocketLike;
-
-export class FeishuPermanentError extends Error {
-  readonly errorCode: string;
-  constructor(errorCode: string, message: string) {
-    super(message);
-    this.name = "FeishuPermanentError";
-    this.errorCode = errorCode;
-  }
-}
 
 export interface FeishuWsEndpointResult {
   readonly url: string;
@@ -466,10 +460,28 @@ export class FeishuWsClient {
   ): Promise<void> {
     this.#pingMs = pingInterval(clientConfig);
     this.#lastPongAt = Date.now();
+    const socketHost = new URL(url).hostname;
     return new Promise<void>((resolve, reject) => {
-      const socket = this.#wsFactory(url);
+      let socket: FeishuWebSocketLike;
+      try {
+        socket = this.#wsFactory(url);
+      } catch (error) {
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "sync",
+          targetUrlOrHost: socketHost,
+          boundary: "internet",
+          sent: 0,
+          received: 0,
+          state: "failed",
+        });
+        reject(error);
+        return;
+      }
       this.#socket = socket;
       let settled = false;
+      let sentBytes = 0;
+      let receivedBytes = 0;
       const finish = (error?: Error): void => {
         if (settled) return;
         settled = true;
@@ -477,23 +489,62 @@ export class FeishuWsClient {
         offAirgap();
         signal.removeEventListener("abort", abort);
         this.#options.onDisconnected?.();
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "sync",
+          targetUrlOrHost: socketHost,
+          boundary: "internet",
+          sent: sentBytes,
+          received: receivedBytes,
+          state: error ? "failed" : "complete",
+        });
         if (error) reject(error);
         else resolve();
       };
       const abort = (): void => {
         socket.close(1000, "aborted");
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "sync",
+          targetUrlOrHost: socketHost,
+          boundary: "internet",
+          sent: sentBytes,
+          received: receivedBytes,
+          state: "cancelled",
+        });
         finish();
       };
       const offAirgap = onNodeAirgapChange((blocking) => {
         if (blocking) abort();
       });
       const sendFrame = (frame: FeishuFrame): void => {
-        if (socket.readyState === WS_OPEN)
-          socket.send(encodeFeishuFrame(frame));
+        if (socket.readyState !== WS_OPEN) return;
+        const bytes = encodeFeishuFrame(frame);
+        socket.send(bytes);
+        sentBytes += bytes.byteLength;
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "sync",
+          targetUrlOrHost: socketHost,
+          boundary: "internet",
+          sent: bytes.byteLength,
+          received: 0,
+          state: "complete",
+        });
       };
       const onMessage = (event: { readonly data: unknown }): void => {
         const bytes = decodeSocketData(event.data);
         if (!bytes) return;
+        receivedBytes += bytes.byteLength;
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "sync",
+          targetUrlOrHost: socketHost,
+          boundary: "internet",
+          sent: 0,
+          received: bytes.byteLength,
+          state: "complete",
+        });
         let frame: FeishuFrame;
         try {
           frame = decodeFeishuFrame(bytes);
@@ -534,12 +585,41 @@ export class FeishuWsClient {
         void this.#options.onData(frame, payload);
       };
       socket.onopen = () => {
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "sync",
+          targetUrlOrHost: socketHost,
+          boundary: "internet",
+          sent: 0,
+          received: 0,
+          state: "active",
+        });
         void this.#options.onConnected?.();
         this.#startHeartbeat(sendFrame);
       };
       socket.onmessage = onMessage;
-      socket.onerror = () => finish(new Error("Feishu WebSocket error"));
+      socket.onerror = () => {
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "sync",
+          targetUrlOrHost: socketHost,
+          boundary: "internet",
+          sent: sentBytes,
+          received: receivedBytes,
+          state: "failed",
+        });
+        finish(new Error("Feishu WebSocket error"));
+      };
       socket.onclose = (event) => {
+        recordNodeNetworkActivity({
+          source: "channel",
+          kind: "sync",
+          targetUrlOrHost: socketHost,
+          boundary: "internet",
+          sent: sentBytes,
+          received: receivedBytes,
+          state: event.code === 1000 ? "complete" : "failed",
+        });
         if (event.code === 4000) {
           finish(new Error("Feishu WebSocket heartbeat timed out"));
         } else if (event.code && event.code >= 4000) {

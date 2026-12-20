@@ -26,6 +26,10 @@ export function feishuRegionFromBinding(
   return binding?.region === "lark" ? "lark" : "feishu";
 }
 
+export function feishuPortalForRegion(region: Region): string {
+  return OPEN_PLATFORM[region];
+}
+
 export function FeishuChannelCard({
   available,
   binding,
@@ -44,7 +48,7 @@ export function FeishuChannelCard({
     setRegion(savedRegion);
   }, [binding?.id, savedRegion]);
   const [appId, setAppId] = useState("");
-  const portal = OPEN_PLATFORM[region];
+  const portal = feishuPortalForRegion(region);
   const setupSteps: readonly ChannelSetupStep[] = [
     {
       title: t(fm.guideStep1Title),

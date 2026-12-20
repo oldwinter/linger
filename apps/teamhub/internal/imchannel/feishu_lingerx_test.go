@@ -1,13 +1,17 @@
 package imchannel
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 func TestFeishuProviderNormalizesCredentialsAndRegions(t *testing.T) {
@@ -57,6 +61,65 @@ func TestFeishuPublicBindingEchoesRegionWithoutCredentials(t *testing.T) {
 	if strings.Contains(string(mustJSON(t, binding)), "secret-value") {
 		t.Fatal("public binding unexpectedly contains a credential")
 	}
+}
+
+func TestFeishuProviderTestAirgapAndSafeDiagnostics(t *testing.T) {
+	airgap.SetStateFilePath("")
+	_, _ = airgap.SetEnabled(false, "test", false)
+	airgap.ResetBlockedCount()
+	networkactivity.Device.Clear("")
+	t.Cleanup(func() {
+		airgap.SetStateFilePath("")
+		_, _ = airgap.SetEnabled(false, "test", false)
+		airgap.ResetBlockedCount()
+		networkactivity.Device.Clear("")
+	})
+
+	fn := &fakeNode{testResult: NodeTestResult{OK: true, BotID: "ou_mock"}}
+	svc := New(newFakeStore(), &fakeCollab{}, &fakeDecisions{}, testSecretBox(t), fn, nil)
+	if result, err := svc.TestProvider(
+		context.Background(),
+		"feishu",
+		map[string]any{"app_id": "", "app_secret": "secret"},
+		nil,
+	); err != nil || result.ErrorCode != "INVALID_FEISHU_CREDENTIALS" {
+		t.Fatalf("invalid Feishu credentials = %+v, %v", result, err)
+	}
+	if result, err := svc.TestProvider(
+		context.Background(),
+		"feishu",
+		map[string]any{"app_id": "cli_mock", "app_secret": "secret"},
+		map[string]any{"region": "lark"},
+	); err != nil || !result.OK {
+		t.Fatalf("Lark test = %+v, %v", result, err)
+	}
+	fn.mu.Lock()
+	callsBeforeAirgap := fn.testCalls
+	fn.mu.Unlock()
+	if _, err := airgap.SetEnabled(true, "test", false); err != nil {
+		t.Fatalf("enable airgap: %v", err)
+	}
+	if _, err := svc.TestProvider(
+		context.Background(),
+		"feishu",
+		map[string]any{"app_id": "cli_mock", "app_secret": "secret"},
+		map[string]any{"region": "lark"},
+	); !errors.Is(err, ErrAirgapBlocked) {
+		t.Fatalf("expected Feishu airgap rejection, got %v", err)
+	}
+	fn.mu.Lock()
+	callsAfterAirgap := fn.testCalls
+	fn.mu.Unlock()
+	if callsAfterAirgap != callsBeforeAirgap {
+		t.Fatalf("airgap test unexpectedly called Node Services")
+	}
+	events := networkactivity.Device.Snapshot("")
+	for _, event := range events {
+		if event.Source == "channel" && event.Kind == "auth" && event.State == "blocked" {
+			return
+		}
+	}
+	t.Fatal("expected blocked Lark network activity")
 }
 
 func mustJSON(t *testing.T, value any) []byte {

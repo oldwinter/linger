@@ -237,6 +237,7 @@ async function feishuRequestOnce<T>(options: FeishuRequestOptions): Promise<T> {
   let sent = 0;
   let receivedBytes = 0;
   let succeeded = false;
+  let physicalFetchStarted = false;
   try {
     if (options.beforePhysicalSend && !(await options.beforePhysicalSend())) {
       throw new FeishuApiError({
@@ -247,7 +248,12 @@ async function feishuRequestOnce<T>(options: FeishuRequestOptions): Promise<T> {
     }
     const body =
       options.body === undefined ? undefined : JSON.stringify(options.body);
-    sent = body ? encoder.encode(body).byteLength : 0;
+    const bodyBytes = body ? encoder.encode(body).byteLength : 0;
+    if (mergedSignal.aborted) {
+      throw mergedSignal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+    physicalFetchStarted = true;
+    sent = bodyBytes;
     const response = await (options.fetchImpl ?? fetch)(url, {
       method,
       redirect: "error",
@@ -319,11 +325,10 @@ async function feishuRequestOnce<T>(options: FeishuRequestOptions): Promise<T> {
       receivedBytes = error.receivedBytes;
     if (
       method === "POST" &&
+      physicalFetchStarted &&
       !(error instanceof FeishuApiError && error.confirmedNotSent) &&
-      !(error instanceof AirgapBlockedError)
+      !(error instanceof FeishuApiError && error.ambiguousDelivery)
     ) {
-      if (error instanceof FeishuApiError && error.ambiguousDelivery)
-        throw error;
       throw new FeishuApiError({
         endpoint: options.path,
         httpStatus: 502,
@@ -681,10 +686,16 @@ export async function uploadFeishuMedia(options: {
         controller.signal,
         AbortSignal.timeout(FEISHU_MEDIA_TIMEOUT_MS),
       ]);
-  let sent = options.bytes.byteLength;
+  let sent = 0;
   let receivedBytes = 0;
   let succeeded = false;
+  let physicalFetchStarted = false;
   try {
+    if (signal.aborted) {
+      throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    }
+    physicalFetchStarted = true;
+    sent = options.bytes.byteLength;
     const response = await (options.fetchImpl ?? fetch)(url, {
       method: "POST",
       redirect: "error",
@@ -724,12 +735,7 @@ export async function uploadFeishuMedia(options: {
   } catch (error) {
     if (error instanceof FeishuTransientError)
       receivedBytes = error.receivedBytes;
-    if (
-      error instanceof FeishuApiError ||
-      error instanceof AirgapBlockedError ||
-      signal.aborted
-    )
-      throw error;
+    if (!physicalFetchStarted || error instanceof FeishuApiError) throw error;
     throw new FeishuApiError({
       endpoint: path,
       httpStatus: 502,
@@ -903,6 +909,13 @@ export function mapFeishuSendError(
   error: unknown,
   signal?: AbortSignal,
 ): SendOutcome {
+  if (error instanceof FeishuApiError && error.ambiguousDelivery)
+    return {
+      ok: false,
+      retryable: false,
+      ambiguousDelivery: true,
+      errorCode: "CHANNEL_AMBIGUOUS_DELIVERY",
+    };
   if (error instanceof AirgapBlockedError || isNodeAirgapBlockingOutbound())
     return {
       ok: false,
@@ -920,13 +933,6 @@ export function mapFeishuSendError(
   if (error instanceof FeishuTransientError)
     return { ok: false, retryable: true, errorCode: "FEISHU_NETWORK_ERROR" };
   if (error instanceof FeishuApiError) {
-    if (error.ambiguousDelivery)
-      return {
-        ok: false,
-        retryable: false,
-        ambiguousDelivery: true,
-        errorCode: "CHANNEL_AMBIGUOUS_DELIVERY",
-      };
     if (isFeishuRateLimitedError(error))
       return {
         ok: false,
