@@ -246,7 +246,9 @@ public struct RoomsShellView: View {
                 FloatingCoralVoiceButton(
                     accessibilityLabel: TownL10n.string("companion_entry_quicktalk_title", language: language)
                 ) {
-                    store.showToast(TownL10n.string("ios_chat_voice_placeholder_toast", language: language))
+                    store.openQuickTalk(
+                        defaultRoomId: store.roomsScope.rooms.first(where: { !$0.isArchived })?.id ?? ""
+                    )
                 }
                 .padding(.trailing, 18)
                 .padding(.bottom, 16)

@@ -16,6 +16,7 @@ let package = Package(
     dependencies: [
         .package(path: "../native/ios/LingerPocketHandoff"),
         .package(path: "../native/ios/LingerEdgeBridge"),
+        .package(url: "https://github.com/livekit/client-sdk-swift.git", from: "2.5.0"),
     ],
     targets: [
         .binaryTarget(
@@ -49,7 +50,10 @@ let package = Package(
                 "LingerCoreBridge",
                 "LingerDesignSystem",
             ],
-            path: "Packages/LingerDomain/Sources/LingerDomain"
+            path: "Packages/LingerDomain/Sources/LingerDomain",
+            linkerSettings: [
+                .linkedLibrary("z"),
+            ]
         ),
         .target(
             name: "LingerFeatures",
@@ -59,6 +63,7 @@ let package = Package(
                 "LingerDomain",
                 .product(name: "LingerPocketHandoff", package: "LingerPocketHandoff"),
                 .product(name: "LingerEdgeBridge", package: "LingerEdgeBridge"),
+                .product(name: "LiveKit", package: "client-sdk-swift"),
             ],
             path: "Packages/LingerFeatures/Sources/LingerFeatures"
         ),

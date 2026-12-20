@@ -61,6 +61,9 @@ public enum HelpersNavDestination: Hashable, Sendable {
     case terminalsList
     case terminalDetail(address: String, computerId: String, preferConversation: Bool = false)
     case workspaceBrowser(initialCwd: String? = nil)
+    case briefing
+    case worldRadio
+    case pinnedCards
 }
 
 // MARK: - Grouping & Update Patch

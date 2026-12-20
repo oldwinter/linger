@@ -60,8 +60,14 @@
 	<string>LingerX finds and connects to your Linger computer on your local Wi-Fi network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>LingerX uses the microphone for live voice conversations and quick voice notes.</string>
+	<key>LingerWorldRadioPublicDirectoryEnabled</key>
+	<true/>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

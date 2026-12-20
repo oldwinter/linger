@@ -132,6 +132,12 @@ public struct MoreShellView: View {
                     )
                 case .workspaceBrowser(let initialCwd):
                     WorkspaceBrowserView(store: store, initialCwd: initialCwd)
+                case .briefing:
+                    BriefingView(store: store)
+                case .worldRadio:
+                    WorldRadioView(store: store)
+                case .pinnedCards:
+                    PinnedCardsView(store: store)
                 }
             }
         }
@@ -332,7 +338,7 @@ public struct MoreShellView: View {
                 title: TownL10n.string("companion_entry_quicktalk_title", language: language),
                 tint: colors.voiceAction
             ) {
-                store.showToast(TownL10n.string("companion_entry_quicktalk_title", language: language))
+                store.openQuickTalk()
             }
             TownHairline(startInset: 38)
 
@@ -352,6 +358,49 @@ public struct MoreShellView: View {
                     store.modeSession.markExplored()
                     store.previewExpertMode()
                 }
+            }
+        }
+
+        // Wave 8 Companion Surfaces (Voice, Morning Briefing, World Radio, Pinned Cards)
+        sectionEyebrow(TownL10n.string("companion_more_section", language: language))
+
+        VStack(spacing: 0) {
+            workspaceRow(
+                icon: .townPhone,
+                title: TownL10n.string("ios_w8_voice_more_entry_title", language: language),
+                tint: colors.voiceAction
+            ) {
+                Task { await store.startVoiceCall() }
+            }
+            TownHairline(startInset: 38)
+
+            workspaceRow(
+                icon: .townWaveform,
+                title: TownL10n.string("companion_entry_briefing_title", language: language)
+            ) {
+                store.openBriefing()
+            }
+            TownHairline(startInset: 38)
+
+            workspaceRow(
+                icon: .townGlobe,
+                title: TownL10n.string("world_radio_more_entry_title", language: language),
+                detail: store.worldRadioController.isPlayingOrBuffering
+                    ? TownL10n.string("world_radio_status_on_air", language: language)
+                    : nil
+            ) {
+                store.openWorldRadio()
+            }
+            TownHairline(startInset: 38)
+
+            workspaceRow(
+                icon: .townPin,
+                title: TownL10n.string("companion_entry_pinned_title", language: language),
+                detail: store.companionSurfacesController.pinnedLoaded && !store.companionSurfacesController.pinnedItems.isEmpty
+                    ? "\(store.companionSurfacesController.pinnedItems.count)"
+                    : nil
+            ) {
+                store.openPinnedCards()
             }
         }
 

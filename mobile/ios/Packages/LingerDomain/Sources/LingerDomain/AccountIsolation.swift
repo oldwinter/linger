@@ -573,6 +573,10 @@ public final class AccountIsolationCoordinator {
     public private(set) var workCachedRoutineIDs: Set<String> = []
     public private(set) var workPocketDraftDirty: Bool = false
     public private(set) var helpersCachedIDs: Set<String> = []
+    public private(set) var quickTalkUnsentDraft: String = ""
+    public private(set) var pinnedWidgetCachedIDs: Set<String> = []
+    public private(set) var briefingCachedSessionID: String?
+    public private(set) var activeVoiceSessionID: String?
     public let scopedDrafts: ScopedDraftsStore
     public let reviewEdits: ReviewEditsStore
 
@@ -685,6 +689,28 @@ public final class AccountIsolationCoordinator {
         helpersCachedIDs.formUnion(cachedHelperIDs.filter { !$0.isEmpty })
     }
 
+    /// Records Wave 8 QuickTalk unsent draft, Pinned Cards IDs, Briefing session ID, and Voice session ID
+    /// so cross-host or cross-account switches atomically clear all companion surfaces.
+    public func recordVoiceAndCompanionState(
+        quickTalkDraft: String? = nil,
+        pinnedWidgetIDs: [String]? = nil,
+        briefingSessionID: String?? = nil,
+        activeVoiceSessionID: String?? = nil
+    ) {
+        if let quickTalkDraft {
+            self.quickTalkUnsentDraft = quickTalkDraft
+        }
+        if let pinnedWidgetIDs {
+            self.pinnedWidgetCachedIDs = Set(pinnedWidgetIDs.filter { !$0.isEmpty })
+        }
+        if let briefingSessionID {
+            self.briefingCachedSessionID = briefingSessionID
+        }
+        if let activeVoiceSessionID {
+            self.activeVoiceSessionID = activeVoiceSessionID
+        }
+    }
+
     /// Synchronizes isolation state with a new `CoreScopeDTO`.
     /// - Returns `true` if a boundary transition occurred and caches were atomically purged.
     /// - Offline / reconnecting transitions on the **same** `(host, account, tenant)` preserve
@@ -747,6 +773,10 @@ public final class AccountIsolationCoordinator {
         workCachedRoutineIDs.removeAll()
         workPocketDraftDirty = false
         helpersCachedIDs.removeAll()
+        quickTalkUnsentDraft = ""
+        pinnedWidgetCachedIDs.removeAll()
+        briefingCachedSessionID = nil
+        activeVoiceSessionID = nil
         reviewEdits.clearAll()
         if clearPersistedDrafts {
             scopedDrafts.clearAll()
