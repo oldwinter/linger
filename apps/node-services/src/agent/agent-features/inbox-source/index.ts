@@ -19,8 +19,11 @@ export type {
 export {
   createTeamHubAgentWakeStream,
   parseContextChanged,
+  parseContextPrepareHint,
   parseContextHint,
   type AgentWakeStreamHandle,
+  type ContextPrepareHint,
+  type ContextPrepareHintOptions,
 } from "./teamhub-agent-wake-stream.js";
 export {
   createTeamHubWakeStream,

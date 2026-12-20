@@ -398,8 +398,10 @@ func (d *Daemon) prepareRoomPrefixWarmupTarget(command protocol.Command, spec pr
 	}
 	if spec.LocalEngine == "" {
 		spec.LocalEngine = d.resolveLocalPiEngine("pi", model)
-		spec.ThinkingLevel = d.resolveLocalPiThinkingLevel("pi", model, spec.ThinkingLevel)
 		spec.ContextWindow = d.resolveLocalModelContextWindow("pi", model, spec.ContextWindow)
+	}
+	if spec.ThinkingLevel == "" {
+		spec.ThinkingLevel = d.resolveLocalPiThinkingLevel("pi", model, spec.ThinkingLevel)
 	}
 	if !native.IsPolyStrataLocalEngine(spec.LocalEngine) {
 		return roomPrefixWarmupTarget{}, false

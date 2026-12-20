@@ -1278,6 +1278,7 @@ func (d *Daemon) DrainWithReason(reason string) {
 	d.shutdownReason = reason
 	d.cancelPreparedOperations("")
 	d.cancelProviderPrepares(providerPrepareAll, "drain")
+	d.closeRoomPrefixWarmup()
 	d.cancelSessionCompacts(sessionCompactAll, "drain")
 	d.cancelModelInvokes("drain")
 	d.cancelAllTtsStreams()
@@ -1314,6 +1315,7 @@ func (d *Daemon) InterruptForUpdate(ctx context.Context, reason string) {
 	d.shutdownReason = reason
 	d.cancelPreparedOperations("")
 	d.cancelProviderPrepares(providerPrepareAll, "drain")
+	d.closeRoomPrefixWarmup()
 	d.cancelSessionCompacts(sessionCompactAll, "drain")
 	d.cancelModelInvokes("drain")
 	d.cancelAllTtsStreams()
@@ -1376,6 +1378,7 @@ func (d *Daemon) WaitForOperations() {
 	// Workers may start Operations and preparations, so they finish first.
 	d.dispatcher.Load().waitWorkers()
 	d.preparationWG.Wait()
+	d.roomWarmupWG.Wait()
 	d.operationWG.Wait()
 	d.inputWG.Wait()
 	d.cleanupWG.Wait()
