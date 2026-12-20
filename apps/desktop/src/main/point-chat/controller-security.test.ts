@@ -382,6 +382,7 @@ function createHarness(
   });
 
   const windowAt = vi.fn(async () => null);
+  const captureWindow = vi.fn(async () => null);
   const controller = new PointChatController({
     overlayPreload: "/fake/overlay.cjs",
     cardPreload: "/fake/card.cjs",
@@ -399,6 +400,7 @@ function createHarness(
       adjustScope,
       inspect,
       windowAt,
+      captureWindow,
       dispose: vi.fn(),
     },
     screenCropDeps: {
@@ -467,6 +469,7 @@ function createHarness(
     adjustScope,
     inspect,
     windowAt,
+    captureWindow,
     getSources,
     promptPerm,
     openSettingsPerm,
@@ -1243,6 +1246,79 @@ describe("Point & Chat Wave 5 adversarial security, concurrency, and UX regressi
 
     expect(getSourcesSpy).not.toHaveBeenCalled();
     expect(cropSpy).not.toHaveBeenCalled();
+  });
+
+  it("handles commit-time window_changed fail-closed without capturing the wrong window and blocks captureWindow on secure targets", async () => {
+    const h = createHarness();
+    await h.host.start();
+    await h.controller.startSession();
+    const overlay1 = mockState.createdWindows[0]!;
+    const overlayEv = {
+      sender: overlay1.webContents,
+      senderFrame: overlay1.webContents.mainFrame,
+    };
+
+    h.inspect.mockResolvedValueOnce({
+      found: false,
+      reason: "window_changed",
+      token: "tok_1",
+      bounds: { x: 0, y: 0, width: 0, height: 0 },
+      appName: "",
+      label: "",
+      isSecure: false,
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+    } as never);
+
+    const changedRes = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.overlayCommitElement,
+    )!(overlayEv, {
+      token: "tok_1",
+      x: 320,
+      y: 220,
+      bounds: { x: 300, y: 200, width: 240, height: 60 },
+      mode: "element",
+    });
+    expect(changedRes).toMatchObject({ ok: false });
+    expect(h.controller.getCardState().stage).toBe("picking");
+    expect(h.controller.getCardState().capture).toBeNull();
+    expect(h.captureWindow).not.toHaveBeenCalled();
+    expect(h.getSources).not.toHaveBeenCalled();
+
+    // Secure target with windowId + pid MUST NEVER invoke native captureWindow
+    h.inspect.mockResolvedValueOnce({
+      found: true,
+      mode: "element",
+      token: "tok_sec",
+      windowId: 9090,
+      pid: 31337,
+      bounds: { x: 100, y: 100, width: 200, height: 32 },
+      appName: "1Password",
+      bundleId: "com.1password.1password",
+      role: "AXSecureTextField",
+      label: "Password",
+      isSecure: true,
+      scopeDepth: 0,
+      maxScopeDepth: 1,
+    } as never);
+    const secRes = await mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.overlayCommitElement,
+    )!(overlayEv, {
+      token: "tok_sec",
+      x: 150,
+      y: 115,
+      bounds: { x: 100, y: 100, width: 200, height: 32 },
+      mode: "element",
+    });
+    expect(secRes).toEqual({ ok: true });
+    expect(h.controller.getCardState().capture?.isSecure).toBe(true);
+    expect(
+      h.controller.getCardState().capture?.screenshotUnavailableReason,
+    ).toBe("secure_field");
+    expect(h.captureWindow).not.toHaveBeenCalled();
+    expect(h.getSources).not.toHaveBeenCalled();
+
+    await h.host.stop("quit");
   });
 });
 

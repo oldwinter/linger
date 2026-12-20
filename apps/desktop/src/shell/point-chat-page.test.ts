@@ -366,6 +366,125 @@ describe("point-chat-overlay.html pointer snapping, marquee drag, locked stage, 
     expect(cancel).toHaveBeenCalledOnce();
   });
 
+  it("shows subtle Window mode badge for window_fallback/ambiguous hovers and recovers on commitElement window_changed", async () => {
+    let stateCb: ((next: unknown) => void) | undefined;
+    const hoverAt = vi.fn(async () => ({
+      token: "tok-fallback",
+      bounds: { x: 80, y: 90, width: 800, height: 600 },
+      mode: "window",
+      matchQuality: "window_fallback",
+      appName: "Orca",
+      label: "Workspace",
+      scopeDepth: 0,
+      maxScopeDepth: 0,
+      isSecure: false,
+    }));
+    const commitElement = vi.fn(async () => ({
+      ok: false,
+      error: "Target window moved or closed. Please point again.",
+    }));
+
+    Object.defineProperty(window, "lingerPointChatOverlay", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        getState: vi.fn(async () => ({
+          stage: "picking",
+          theme: "light",
+          accessibilityGranted: true,
+          screenRecordingGranted: true,
+          displayBounds: { x: 0, y: 0, width: 1440, height: 900 },
+          lockedBounds: null,
+        })),
+        onState: (cb: (next: unknown) => void) => {
+          stateCb = cb;
+          return () => undefined;
+        },
+        onLanguageChanged: () => () => undefined,
+        hoverAt,
+        adjustScope: vi.fn(),
+        commitElement,
+        commitRegion: vi.fn(),
+        openPermission: vi.fn(),
+        cancel: vi.fn(),
+      },
+    });
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    mountShellHtml(rawOverlay, "en");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Window fallback shows subtle Window mode badge.
+    stateCb?.({
+      stage: "picking",
+      hover: {
+        token: "tok-ambig",
+        bounds: { x: 80, y: 90, width: 800, height: 600 },
+        mode: "element",
+        matchQuality: "ambiguous",
+        appName: "Orca",
+        label: "Workspace",
+        scopeDepth: 0,
+        maxScopeDepth: 0,
+        isSecure: false,
+      },
+    });
+    expect(document.getElementById("context-pill-mode")?.hidden).toBe(false);
+    expect(document.getElementById("context-pill-mode")?.textContent).toBe(
+      "Window",
+    );
+    expect(document.getElementById("highlight-box")?.dataset.mode).toBe(
+      "window",
+    );
+
+    // Exact element hover hides the Window badge.
+    stateCb?.({
+      stage: "picking",
+      hover: {
+        token: "tok-exact",
+        bounds: { x: 120, y: 140, width: 120, height: 32 },
+        mode: "element",
+        matchQuality: "exact",
+        appName: "Orca",
+        label: "Send",
+        scopeDepth: 1,
+        maxScopeDepth: 3,
+        isSecure: false,
+      },
+    });
+    expect(document.getElementById("context-pill-mode")?.hidden).toBe(true);
+    expect(document.getElementById("highlight-box")?.dataset.mode).toBe(
+      "element",
+    );
+
+    // Clicking when commitElement returns ok: false clears stale highlight cleanly.
+    const stage = document.getElementById("overlay-stage")!;
+    stage.dispatchEvent(
+      new MouseEvent("pointerdown", {
+        button: 0,
+        clientX: 150,
+        clientY: 155,
+        bubbles: true,
+      }),
+    );
+    stage.dispatchEvent(
+      new MouseEvent("pointerup", {
+        button: 0,
+        clientX: 150,
+        clientY: 155,
+        bubbles: true,
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(commitElement).toHaveBeenCalledTimes(1);
+    expect(hoverAt).toHaveBeenCalled();
+  });
+
   it("#1132: resets marquee drag and restores hover on pointercancel, window blur, and Escape, and truncates long appName in .context-pill", async () => {
     // Verify CSS truncation guards on .context-pill and .context-pill-app.
     const pillBlock = /\.context-pill\s*\{[^}]*\}/u.exec(rawOverlay)?.[0] ?? "";

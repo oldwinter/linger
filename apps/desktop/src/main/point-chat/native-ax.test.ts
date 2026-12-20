@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -525,10 +526,7 @@ describe("createPointNativeBridge", () => {
 
   it("embeds full-chain secure checks, DWMWA_CLOAKED, and descendant UIA hit-testing in Windows/Linux scripts", () => {
     const src = readFileSync(
-      path.join(
-        path.dirname(new URL(import.meta.url).pathname),
-        "native-ax.ts",
-      ),
+      path.join(path.dirname(fileURLToPath(import.meta.url)), "native-ax.ts"),
       "utf8",
     );
     expect(src).toContain("DWMWA_CLOAKED");
@@ -722,5 +720,219 @@ describe("createPointNativeBridge", () => {
         process.env.XDG_SESSION_TYPE = prevSessionType;
       }
     }
+  });
+
+  it("parses matchQuality, windowBounds, window_changed, point_window_at, and point_capture_window", async () => {
+    const pngBase64 = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ]).toString("base64");
+    const helperPath = writeFakeHelper(`
+      import readline from "node:readline";
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        if (req.op === "point_begin_session" || req.op === "point_end_session") {
+          process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + "\\n");
+          return;
+        }
+        if (req.op === "point_window_at") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "window_fallback",
+            pid: 777,
+            window_id: 5001,
+            app_name: "Orca",
+            bundle_id: "com.stablyai.orca",
+            window_title: "Workspace",
+            is_secure: false,
+            bounds: { x: 40, y: 50, width: 1200, height: 800 },
+            window_bounds: { x: 40, y: 50, width: 1200, height: 800 },
+            match_quality: "exact",
+            depth_index: 0,
+            max_depth_index: 0,
+          }) + "\\n");
+          return;
+        }
+        if (req.op === "point_element_at") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            token: "pt_orca_1",
+            pid: 777,
+            window_id: 5001,
+            app_name: "Orca",
+            bundle_id: "com.stablyai.orca",
+            role: "AXButton",
+            title: "Run",
+            is_secure: false,
+            bounds: { x: 200, y: 240, width: 96, height: 32 },
+            window_bounds: { x: 40, y: 50, width: 1200, height: 800 },
+            match_quality: "geometry",
+            depth_index: 1,
+            max_depth_index: 3,
+          }) + "\\n");
+          return;
+        }
+        if (req.op === "point_extract_context") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: false,
+            reason: "window_changed",
+          }) + "\\n");
+          return;
+        }
+        if (req.op === "point_capture_window") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            media_type: "image/png",
+            image_base64: ${JSON.stringify(pngBase64)},
+            width: 192,
+            height: 64,
+          }) + "\\n");
+        }
+      });
+    `);
+
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        log: createSilentLog(),
+      }),
+    );
+
+    await bridge.beginSession?.();
+    const winHit = await bridge.windowAt?.({
+      x: 120,
+      y: 120,
+      excludePids: [process.pid],
+    });
+    expect(winHit?.windowId).toBe(5001);
+    expect(winHit?.matchQuality).toBe("exact");
+    expect(winHit?.windowBounds).toEqual({
+      x: 40,
+      y: 50,
+      width: 1200,
+      height: 800,
+    });
+
+    const hover = await bridge.hoverAt({
+      x: 220,
+      y: 250,
+      excludePids: [process.pid],
+    });
+    expect(hover?.matchQuality).toBe("geometry");
+    expect(hover?.depthIndex).toBe(1);
+    expect(hover?.windowBounds).toEqual({
+      x: 40,
+      y: 50,
+      width: 1200,
+      height: 800,
+    });
+
+    const changed = await bridge.extractContext({
+      token: "pt_orca_1",
+      x: 220,
+      y: 250,
+      excludePids: [process.pid],
+    });
+    expect(changed?.found).toBe(false);
+    expect(changed?.reason).toBe("window_changed");
+
+    const shot = await bridge.captureWindow?.({
+      windowId: 5001,
+      pid: 777,
+      cropBounds: { x: 200, y: 240, width: 96, height: 32 },
+    });
+    expect(shot?.mediaType).toBe("image/png");
+    expect(shot?.width).toBe(192);
+    expect(shot?.height).toBe(64);
+    expect(shot?.dataUrl.startsWith("data:image/png;base64,")).toBe(true);
+    await bridge.endSession?.();
+  });
+
+  it("keeps older helpers alive when optional new ops return unsupported_op and falls back windowAt to hoverAt", async () => {
+    const dir = tempDirectory();
+    const opsLog = path.join(dir, "ops.txt");
+    const helperPath = writeFakeHelper(`
+      import { appendFileSync } from "node:fs";
+      import readline from "node:readline";
+      process.stdout.write(JSON.stringify({ ready: "linger-cg-query-v1" }) + "\\n");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        const req = JSON.parse(line);
+        appendFileSync(${JSON.stringify(opsLog)}, req.op + "\\n");
+        if (
+          req.op === "point_begin_session" ||
+          req.op === "point_end_session" ||
+          req.op === "point_window_at" ||
+          req.op === "point_capture_window"
+        ) {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: false,
+            error: "unsupported_op",
+          }) + "\\n");
+          return;
+        }
+        if (req.op === "point_element_at") {
+          process.stdout.write(JSON.stringify({
+            id: req.id,
+            ok: true,
+            found: true,
+            kind: "ax_element",
+            token: "pt_legacy",
+            app_name: "LegacyApp",
+            role: "AXButton",
+            title: "OK",
+            is_secure: false,
+            bounds: { x: req.x, y: req.y, width: 80, height: 28 },
+            depth_index: 0,
+            max_depth_index: 0,
+          }) + "\\n");
+        }
+      });
+    `);
+
+    const log = createSilentLog();
+    const bridge = track(
+      createPointNativeBridge({
+        platform: "darwin",
+        helperBinaryPath: helperPath,
+        log,
+      }),
+    );
+
+    await bridge.beginSession?.();
+    const winFallback = await bridge.windowAt?.({
+      x: 50,
+      y: 60,
+      excludePids: [],
+    });
+    expect(winFallback?.token).toBe("pt_legacy");
+    expect(await bridge.captureWindow?.({ windowId: 1, pid: 100 })).toBeNull();
+    // Subsequent calls short-circuit unsupported optional ops and core hoverAt stays active.
+    await bridge.beginSession?.();
+    const secondHover = await bridge.hoverAt({
+      x: 90,
+      y: 100,
+      excludePids: [],
+    });
+    expect(secondHover?.token).toBe("pt_legacy");
+    await bridge.endSession?.();
+    expect(log.warn).not.toHaveBeenCalled();
+
+    const ops = readFileSync(opsLog, "utf8").trim().split("\n");
+    expect(ops.filter((op) => op === "point_begin_session")).toHaveLength(1);
+    expect(ops.filter((op) => op === "point_window_at")).toHaveLength(1);
+    expect(ops.filter((op) => op === "point_capture_window")).toHaveLength(1);
   });
 });

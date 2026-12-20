@@ -581,11 +581,17 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
 
     const nativeBridge = {
       isAvailable: () => true,
+      beginSession: vi.fn(async () => undefined),
+      endSession: vi.fn(async () => undefined),
+      captureWindow: vi.fn(async () => null),
       hitTest: vi.fn(async () => ({
         found: true,
         mode: "element" as const,
         token: "tok_1",
+        windowId: 8801,
         bounds: { x: 300, y: 200, width: 240, height: 60 },
+        windowBounds: { x: 200, y: 120, width: 900, height: 600 },
+        matchQuality: "exact" as const,
         appName: "VS Code",
         appPath: "/Applications/Visual Studio Code.app",
         label: "Error Banner",
@@ -1106,6 +1112,101 @@ describe("PointChatController lifecycle, privacy, permissions, and desktop wirin
     expect(cardWin.destroyed).toBe(true);
     expect(overlay1.destroyed).toBe(true);
     expect(h.controller.isWindowAlive()).toBe(false);
+
+    await h.host.stop("quit");
+  });
+
+  it("probes initial cursor position on start/repoint, surfaces matchQuality, manages session ops, and prefers native macOS window capture", async () => {
+    const h = createHarness({
+      inspectResult: {
+        windowId: 8801,
+        pid: 4242,
+        matchQuality: "exact",
+      },
+    });
+    const nativePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]);
+    h.nativeBridge.captureWindow.mockResolvedValueOnce({
+      bytes: nativePng,
+      byteLength: nativePng.byteLength,
+      mediaType: "image/png",
+      filename: "point-chat-capture.png",
+      dataUrl: `data:image/png;base64,${nativePng.toString("base64")}`,
+      width: 480,
+      height: 120,
+    } as never);
+
+    await h.host.start();
+    await h.controller.startSession();
+    expect(h.nativeBridge.beginSession).toHaveBeenCalledTimes(1);
+
+    // Initial cursor probe fires automatically at screen.getCursorScreenPoint() (100, 100)
+    await vi.waitFor(() => {
+      expect(h.nativeBridge.hitTest).toHaveBeenCalledWith(
+        100,
+        100,
+        expect.objectContaining({
+          excludePid: process.pid,
+          excludePids: expect.arrayContaining([process.pid]),
+        }),
+      );
+    });
+    const overlay1 = mockState.createdWindows[0]!;
+    await vi.waitFor(() => {
+      const hoverPushes = overlay1.webContents.sent
+        .filter((m) => m.channel === POINT_CHAT_IPC.overlayState)
+        .map((m) => m.payload as PointChatOverlayState)
+        .filter((s) => s.hover !== null);
+      expect(hoverPushes.at(-1)?.hover).toMatchObject({
+        windowId: 8801,
+        matchQuality: "exact",
+        windowBounds: { x: 200, y: 120, width: 900, height: 600 },
+      });
+    });
+
+    // Commit element uses macOS ScreenCaptureKit single-window capture without falling back to desktopCapturer
+    const commitHandler = mockState.ipcHandlers.get(
+      POINT_CHAT_IPC.overlayCommitElement,
+    )!;
+    const commitRes = await commitHandler(
+      {
+        sender: overlay1.webContents,
+        senderFrame: overlay1.webContents.mainFrame,
+      },
+      {
+        token: "tok_1",
+        x: 320,
+        y: 220,
+        bounds: { x: 300, y: 200, width: 240, height: 60 },
+        mode: "element",
+      },
+    );
+    expect(commitRes).toEqual({ ok: true });
+    expect(h.nativeBridge.captureWindow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        windowId: 8801,
+        pid: 4242,
+        cropBounds: { x: 300, y: 200, width: 240, height: 60 },
+      }),
+    );
+    expect(h.getSources).not.toHaveBeenCalled();
+    expect(h.nativeBridge.endSession).toHaveBeenCalledTimes(1);
+    expect(h.controller.getCardState().capture?.screenshotDataUrl).toBe(
+      `data:image/png;base64,${nativePng.toString("base64")}`,
+    );
+
+    // Repoint starts a fresh native session and probes initial cursor again
+    const cardWin = mockState.createdWindows[2]!;
+    const prevHits = h.nativeBridge.hitTest.mock.calls.length;
+    await mockState.ipcHandlers.get(POINT_CHAT_IPC.cardRepoint)!({
+      sender: cardWin.webContents,
+      senderFrame: cardWin.webContents.mainFrame,
+    });
+    expect(h.nativeBridge.beginSession).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => {
+      expect(h.nativeBridge.hitTest.mock.calls.length).toBeGreaterThan(
+        prevHits,
+      );
+    });
 
     await h.host.stop("quit");
   });

@@ -7,6 +7,11 @@ export type PointChatPlatform = "darwin" | "win32" | "linux";
 export type PointChatSurface = "vibrant" | "translucent" | "solid";
 export type PointChatCaptureMode = "element" | "window" | "region";
 export type PointChatStage = "idle" | "picking" | "composer" | "chat";
+export type PointChatMatchQuality =
+  | "exact"
+  | "geometry"
+  | "window_fallback"
+  | "ambiguous";
 
 export interface PointChatBounds {
   readonly x: number;
@@ -19,7 +24,10 @@ export interface PointChatHoverPayload {
   readonly found: boolean;
   readonly mode: "element" | "window";
   readonly token?: string;
+  readonly windowId?: number;
   readonly bounds: PointChatBounds;
+  readonly windowBounds?: PointChatBounds;
+  readonly matchQuality?: PointChatMatchQuality;
   readonly appName: string;
   readonly bundleId?: string;
   readonly appIconDataUrl?: string;

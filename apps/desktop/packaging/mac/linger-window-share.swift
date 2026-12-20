@@ -7,8 +7,10 @@ import Darwin
 import Foundation
 import IOKit.ps
 import IOKit.pwr_mgt
+import ImageIO
 import QuartzCore
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 
 // Multi-window macOS 14+ ScreenCaptureKit capture watcher.
 //
@@ -557,6 +559,216 @@ private final class WindowShareManager: @unchecked Sendable {
             self.pipController?.removeWindow(windowID: windowID, token: token)
         }
     }
+}
+
+private final class WindowCaptureResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var payload: [String: Any]?
+
+    func set(_ value: [String: Any]) {
+        lock.lock()
+        payload = value
+        lock.unlock()
+    }
+
+    func get() -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return payload
+    }
+}
+
+private func resizeCGImage(_ image: CGImage, maxEdge: Int) -> CGImage {
+    let w = image.width
+    let h = image.height
+    let longest = max(w, h)
+    guard maxEdge > 0, longest > maxEdge else {
+        return image
+    }
+    let scale = Double(maxEdge) / Double(longest)
+    let targetW = max(1, Int((Double(w) * scale).rounded()))
+    let targetH = max(1, Int((Double(h) * scale).rounded()))
+    let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+    guard let ctx = CGContext(
+        data: nil,
+        width: targetW,
+        height: targetH,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo.rawValue
+    ) else {
+        return image
+    }
+    ctx.interpolationQuality = .high
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+    return ctx.makeImage() ?? image
+}
+
+private func encodeCGImage(
+    _ image: CGImage,
+    maxPngBytes: Int,
+    jpegQuality: Int
+) -> (data: Data, mediaType: String)? {
+    let pngData = NSMutableData()
+    if let dest = CGImageDestinationCreateWithData(pngData, UTType.png.identifier as CFString, 1, nil) {
+        CGImageDestinationAddImage(dest, image, nil)
+        if CGImageDestinationFinalize(dest), pngData.length > 0, pngData.length <= maxPngBytes {
+            return (pngData as Data, "image/png")
+        }
+    }
+    let jpegData = NSMutableData()
+    if let dest = CGImageDestinationCreateWithData(jpegData, UTType.jpeg.identifier as CFString, 1, nil) {
+        let clampedQuality = max(10, min(100, jpegQuality))
+        let props: CFDictionary = [
+            kCGImageDestinationLossyCompressionQuality: Double(clampedQuality) / 100.0,
+        ] as CFDictionary
+        CGImageDestinationAddImage(dest, image, props)
+        if CGImageDestinationFinalize(dest), jpegData.length > 0 {
+            return (jpegData as Data, "image/jpeg")
+        }
+    }
+    if pngData.length > 0 {
+        return (pngData as Data, "image/png")
+    }
+    return nil
+}
+
+@available(macOS 14.0, *)
+private func captureSingleWindowWithSCK(
+    windowID: UInt32,
+    pid: Int,
+    cropBounds: CGRect?,
+    maxEdge: Int,
+    maxPngBytes: Int,
+    jpegQuality: Int
+) -> [String: Any]? {
+    let semaphore = DispatchSemaphore(value: 0)
+    let box = WindowCaptureResultBox()
+    Task.detached(priority: .userInitiated) {
+        defer { semaphore.signal() }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false,
+                onScreenWindowsOnly: true
+            )
+            guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
+                return
+            }
+            guard let owningApp = window.owningApplication,
+                  owningApp.processID == pid_t(pid) else {
+                return
+            }
+            let filter = SCContentFilter(desktopIndependentWindow: window)
+            let contentRect = filter.contentRect
+            let pointPixelScale = max(CGFloat(1.0), CGFloat(filter.pointPixelScale))
+            let refWidth = contentRect.width > 0 ? contentRect.width : window.frame.width
+            let refHeight = contentRect.height > 0 ? contentRect.height : window.frame.height
+            guard refWidth > 0, refHeight > 0 else {
+                return
+            }
+            let config = SCStreamConfiguration()
+            config.ignoreShadowsSingleWindow = true
+            config.captureResolution = .best
+            config.showsCursor = false
+            config.width = max(1, Int((refWidth * pointPixelScale).rounded()))
+            config.height = max(1, Int((refHeight * pointPixelScale).rounded()))
+
+            let rawImage = try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: config
+            )
+
+            var workingImage = rawImage
+            if let crop = cropBounds, crop.width > 0, crop.height > 0 {
+                let scaleX = CGFloat(rawImage.width) / max(1.0, refWidth)
+                let scaleY = CGFloat(rawImage.height) / max(1.0, refHeight)
+                let relX = crop.origin.x - window.frame.origin.x
+                let relY = crop.origin.y - window.frame.origin.y
+                let left = max(0, min(rawImage.width - 1, Int(floor(relX * scaleX))))
+                let top = max(0, min(rawImage.height - 1, Int(floor(relY * scaleY))))
+                let right = min(rawImage.width, max(left + 1, Int(ceil((relX + crop.width) * scaleX))))
+                let bottom = min(rawImage.height, max(top + 1, Int(ceil((relY + crop.height) * scaleY))))
+                let cropPx = CGRect(
+                    x: left,
+                    y: top,
+                    width: max(1, right - left),
+                    height: max(1, bottom - top)
+                )
+                if let sub = rawImage.cropping(to: cropPx) {
+                    workingImage = sub
+                }
+            }
+
+            let resized = resizeCGImage(workingImage, maxEdge: maxEdge)
+            guard let encoded = encodeCGImage(
+                resized,
+                maxPngBytes: maxPngBytes,
+                jpegQuality: jpegQuality
+            ) else {
+                return
+            }
+            box.set([
+                "found": true,
+                "media_type": encoded.mediaType,
+                "image_base64": encoded.data.base64EncodedString(),
+                "width": resized.width,
+                "height": resized.height,
+            ])
+        } catch {
+            return
+        }
+    }
+    if semaphore.wait(timeout: .now() + .milliseconds(2200)) == .timedOut {
+        return nil
+    }
+    return box.get()
+}
+
+private func handleWindowShareQueryCustomOp(
+    op: String,
+    reqID: Any,
+    object: [String: Any]
+) -> [String: Any]? {
+    guard op == "point_capture_window" else {
+        return nil
+    }
+    guard #available(macOS 14.0, *) else {
+        return ["id": reqID, "ok": true, "found": false]
+    }
+    let windowIDRaw = (object["window_id"] as? NSNumber)?.int64Value ?? 0
+    let pid = (object["pid"] as? NSNumber)?.intValue ?? 0
+    guard windowIDRaw > 0, windowIDRaw <= Int64(UInt32.max), pid > 0 else {
+        return ["id": reqID, "ok": true, "found": false]
+    }
+    var cropBounds: CGRect?
+    if let cropDict = object["crop_bounds"] as? [String: Any] {
+        let cx = (cropDict["x"] as? NSNumber)?.doubleValue ?? Double.nan
+        let cy = (cropDict["y"] as? NSNumber)?.doubleValue ?? Double.nan
+        let cw = (cropDict["width"] as? NSNumber)?.doubleValue ?? Double.nan
+        let ch = (cropDict["height"] as? NSNumber)?.doubleValue ?? Double.nan
+        if cx.isFinite, cy.isFinite, cw.isFinite, ch.isFinite, cw > 0, ch > 0 {
+            cropBounds = CGRect(x: cx, y: cy, width: cw, height: ch)
+        }
+    }
+    let maxEdge = max(64, min(4096, (object["max_edge"] as? NSNumber)?.intValue ?? 1440))
+    let maxPngBytes = max(65_536, min(4_194_304, (object["max_png_bytes"] as? NSNumber)?.intValue ?? 1_572_864))
+    let jpegQuality = max(10, min(100, (object["jpeg_quality"] as? NSNumber)?.intValue ?? 88))
+
+    guard var captured = captureSingleWindowWithSCK(
+        windowID: UInt32(windowIDRaw),
+        pid: pid,
+        cropBounds: cropBounds,
+        maxEdge: maxEdge,
+        maxPngBytes: maxPngBytes,
+        jpegQuality: jpegQuality
+    ) else {
+        return ["id": reqID, "ok": true, "found": false]
+    }
+    captured["id"] = reqID
+    captured["ok"] = true
+    return captured
 }
 
 // BEGIN LINGER_MAC_CG_QUERY
@@ -1279,6 +1491,7 @@ private func backgroundAXPress(
 }
 
 private let pointAXProtectedAttribute = "AXProtected" as CFString
+private let pointAXFrameAttribute = "AXFrame" as CFString
 private let pointSecureRoleNames: Set<String> = [
     "AXSecureTextField",
     "AXSecureTextArea",
@@ -1288,9 +1501,33 @@ private let pointExcludedWindowOwners: Set<String> = [
     "window server",
     "windowserver",
     "dock",
+    "notificationcenter",
+    "notification center",
+    "controlcenter",
+    "control center",
+    "systemuiserver",
+    "wallpaper",
+    "windowmanager",
+    "window manager",
+    "menubaragent",
+    "menu bar agent",
     "lingerwindowshare",
     "linger-window-share",
     "linger window share",
+]
+private let pointExcludedBundleExact: Set<String> = [
+    "com.apple.dock",
+    "com.apple.windowserver",
+    "com.apple.notificationcenterui",
+    "com.apple.controlcenter",
+    "com.apple.systemuiserver",
+    "com.apple.wallpaper.agent",
+    "com.apple.windowmanager",
+    "com.heylinger",
+]
+private let pointExcludedBundlePrefixes: [String] = [
+    "com.heylinger.",
+    "dev.oldwinter.lingerx",
 ]
 private let pointElectronBundlePrefixes: [String] = [
     "com.tinyspeck.slackmacgap",
@@ -1316,6 +1553,106 @@ private let pointElectronBundlePrefixes: [String] = [
     "com.github.electron",
     "org.chromium.",
 ]
+private let pointElectronFrameworkRelPaths: [String] = [
+    "Contents/Frameworks/Electron Framework.framework",
+    "Contents/Frameworks/Chromium Embedded Framework.framework",
+    "Contents/Frameworks/Google Chrome Framework.framework",
+    "Contents/Frameworks/Microsoft Edge Framework.framework",
+    "Contents/Frameworks/Brave Browser Framework.framework",
+    "Contents/Resources/app.asar",
+    "Contents/Resources/app.asar.unpacked",
+]
+private let pointAnonymousContainerRoles: Set<String> = [
+    "AXGroup",
+    "AXScrollArea",
+    "AXSplitGroup",
+    "AXLayoutArea",
+    "AXWebArea",
+    "AXUnknown",
+    "AXWindow",
+]
+private let pointContainerRoles: Set<String> = [
+    "AXGroup",
+    "AXScrollArea",
+    "AXSplitGroup",
+    "AXLayoutArea",
+    "AXWebArea",
+    "AXUnknown",
+    "AXWindow",
+    "AXList",
+    "AXOutline",
+    "AXTable",
+    "AXTabGroup",
+    "AXToolbar",
+    "AXSheet",
+    "AXDrawer",
+]
+private let pointDecorativeRoles: Set<String> = [
+    "AXStaticText",
+    "AXImage",
+    "AXUnknown",
+    "AXGroup",
+    "AXLayoutItem",
+    "AXGenericElement",
+]
+private let pointActionableRoles: Set<String> = [
+    "AXButton",
+    "AXLink",
+    "AXMenuItem",
+    "AXTab",
+    "AXCheckBox",
+    "AXRadioButton",
+    "AXPopUpButton",
+    "AXMenuButton",
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXSlider",
+    "AXSwitch",
+    "AXToolbarButton",
+    "AXRow",
+    "AXCell",
+    "AXDisclosureTriangle",
+    "AXColorWell",
+    "AXStepper",
+]
+private let pointSnapshotAttrs: CFArray = [
+    kAXRoleAttribute as CFString,
+    kAXSubroleAttribute as CFString,
+    kAXRoleDescriptionAttribute as CFString,
+    kAXTitleAttribute as CFString,
+    kAXDescriptionAttribute as CFString,
+    kAXIdentifierAttribute as CFString,
+    pointAXProtectedAttribute,
+    pointAXFrameAttribute,
+    kAXPositionAttribute as CFString,
+    kAXSizeAttribute as CFString,
+    kAXChildrenAttribute as CFString,
+    kAXURLAttribute as CFString,
+    kAXDocumentAttribute as CFString,
+] as CFArray
+
+private let pointMaxTreeDepth = 48
+private let pointSnapshotMaxElements = 900
+private let pointSnapshotMaxVisited = 8000
+private let pointSnapshotBudgetNs: UInt64 = 220_000_000
+private let pointSnapshotTTLMs: Int64 = 4_000
+private let pointSnapshotMaxCount = 6
+private let pointElectronRetryCooldownMs: Int64 = 300
+private let pointElectronMaxRetries = 2
+private let pointWindowGeomTolerance: CGFloat = 3.0
+private let pointWrapperCollapseTolerance: CGFloat = 2.0
+
+private func pointMonotonicMs() -> Int64 {
+    Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+}
+
+private struct PointAppMeta {
+    let appName: String
+    let bundleID: String
+    let appPath: String
+}
 
 private struct PointWindowHit {
     let pid: Int
@@ -1325,21 +1662,59 @@ private struct PointWindowHit {
     let appPath: String
     var windowTitle: String
     let bounds: CGRect
+    let snapshotTimestampMs: Int64
 }
 
 private struct PointChainNode {
     let element: AXUIElement
     let role: String
     let subrole: String
+    let roleDescription: String
+    let title: String
+    let description: String
     let isSelfSecure: Bool
     let canReadSelfValue: Bool
+    let clippedBounds: CGRect?
+    let rawIndex: Int
+}
+
+private struct PointSnapshotNode {
+    let index: Int
+    let parentIndex: Int?
+    let depth: Int
+    let element: AXUIElement
+    let role: String
+    let subrole: String
+    let roleDescription: String
+    let title: String
+    let description: String
+    let identifier: String
+    let isSelfSecure: Bool
+    let canReadSelfValue: Bool
+    let clippedBounds: CGRect?
+}
+
+private struct PointWindowSnapshot {
+    let windowID: Int64
+    let pid: Int
+    let windowBounds: CGRect
+    let matchQuality: String
+    let capturedAtMs: Int64
+    let nodes: [PointSnapshotNode]
+    let hittableIndices: [Int]
+    let browserURL: String
+    let resolvedWindowTitle: String
+    let truncated: Bool
+    let needsBoostRetry: Bool
 }
 
 private final class PointCachedEntry {
     let token: String
     let windowHit: PointWindowHit
     let nodes: [PointChainNode]
+    let rawNodes: [PointChainNode]
     let hitWasSecure: Bool
+    let matchQuality: String
     var depthIndex: Int
     var browserURL: String
 
@@ -1347,14 +1722,18 @@ private final class PointCachedEntry {
         token: String,
         windowHit: PointWindowHit,
         nodes: [PointChainNode],
+        rawNodes: [PointChainNode],
         hitWasSecure: Bool,
+        matchQuality: String,
         depthIndex: Int,
         browserURL: String
     ) {
         self.token = token
         self.windowHit = windowHit
         self.nodes = nodes
+        self.rawNodes = rawNodes
         self.hitWasSecure = hitWasSecure
+        self.matchQuality = matchQuality
         self.depthIndex = depthIndex
         self.browserURL = browserURL
     }
@@ -1363,36 +1742,156 @@ private final class PointCachedEntry {
 private final class PointQueryState {
     private var nextTokenSeq: UInt64 = 0
     private var boostedPIDs: Set<pid_t> = []
+    private var boostRetryCountByPID: [pid_t: Int] = [:]
+    private var electronPathCache: [String: Bool] = [:]
+    private var appMetaByPID: [Int: PointAppMeta] = [:]
     private var entriesByToken: [String: PointCachedEntry] = [:]
     private var tokenOrder: [String] = []
+    private var snapshotsByWindowID: [Int64: PointWindowSnapshot] = [:]
+    private var snapshotOrder: [Int64] = []
+    private var sessionActive = false
     private let maxEntries = 8
+    private let maxAppMeta = 128
 
-    func maybeBoostElectronAX(pid: Int, bundleID: String) {
+    func beginSession() {
+        sessionActive = true
+        snapshotsByWindowID.removeAll()
+        snapshotOrder.removeAll()
+        boostRetryCountByPID.removeAll()
+        appMetaByPID.removeAll()
+    }
+
+    func endSession() {
+        sessionActive = false
+        snapshotsByWindowID.removeAll()
+        snapshotOrder.removeAll()
+        boostRetryCountByPID.removeAll()
+        appMetaByPID.removeAll()
+    }
+
+    func appMeta(forPID pid: Int, fallbackOwnerName: String) -> PointAppMeta {
+        if let cached = appMetaByPID[pid] {
+            return cached
+        }
+        let running = NSRunningApplication(processIdentifier: pid_t(pid))
+        let bundleID = running?.bundleIdentifier ?? ""
+        let localizedName = running?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let appName = localizedName.isEmpty ? fallbackOwnerName : localizedName
+        let appPath = running?.bundleURL?.path ?? ""
+        let meta = PointAppMeta(appName: appName, bundleID: bundleID, appPath: appPath)
+        if appMetaByPID.count >= maxAppMeta {
+            appMetaByPID.removeAll()
+        }
+        appMetaByPID[pid] = meta
+        return meta
+    }
+
+    func isElectronOrChromiumApp(bundleID: String, appPath: String) -> Bool {
+        if pointNeedsElectronAXBoost(bundleID: bundleID) {
+            return true
+        }
+        let trimmedPath = appPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else {
+            return false
+        }
+        if let cached = electronPathCache[trimmedPath] {
+            return cached
+        }
+        let fm = FileManager.default
+        var detected = false
+        for rel in pointElectronFrameworkRelPaths {
+            if fm.fileExists(atPath: (trimmedPath as NSString).appendingPathComponent(rel)) {
+                detected = true
+                break
+            }
+        }
+        electronPathCache[trimmedPath] = detected
+        return detected
+    }
+
+    @discardableResult
+    func maybeBoostElectronAX(pid: Int, bundleID: String, appPath: String = "") -> Bool {
         guard pid > 0, pid <= Int(Int32.max), AXIsProcessTrusted() else {
-            return
+            return false
+        }
+        let isElectron = isElectronOrChromiumApp(bundleID: bundleID, appPath: appPath)
+        guard isElectron else {
+            return false
         }
         let pidKey = pid_t(pid)
-        guard !boostedPIDs.contains(pidKey), pointNeedsElectronAXBoost(bundleID: bundleID) else {
-            return
+        if !boostedPIDs.contains(pidKey) {
+            boostedPIDs.insert(pidKey)
+            _ = enableElectronAccessibility(pid: pid, timeout: 0.04)
         }
-        boostedPIDs.insert(pidKey)
-        _ = enableElectronAccessibility(pid: pid, timeout: 0.04)
+        return true
+    }
+
+    func lookupSnapshot(windowHit: PointWindowHit, nowMs: Int64) -> PointWindowSnapshot? {
+        guard let snap = snapshotsByWindowID[windowHit.windowID] else {
+            return nil
+        }
+        if snap.pid != windowHit.pid ||
+            !pointRectsNearEqual(snap.windowBounds, windowHit.bounds, tolerance: pointWindowGeomTolerance) ||
+            (nowMs - snap.capturedAtMs) > pointSnapshotTTLMs {
+            invalidateSnapshot(windowID: windowHit.windowID)
+            return nil
+        }
+        if snap.needsBoostRetry {
+            let pidKey = pid_t(windowHit.pid)
+            let retries = boostRetryCountByPID[pidKey] ?? 0
+            if retries < pointElectronMaxRetries && (nowMs - snap.capturedAtMs) >= pointElectronRetryCooldownMs {
+                boostRetryCountByPID[pidKey] = retries + 1
+                _ = enableElectronAccessibility(pid: windowHit.pid, timeout: 0.04)
+                invalidateSnapshot(windowID: windowHit.windowID)
+                return nil
+            }
+        }
+        if let idx = snapshotOrder.firstIndex(of: windowHit.windowID) {
+            snapshotOrder.remove(at: idx)
+            snapshotOrder.append(windowHit.windowID)
+        }
+        return snap
+    }
+
+    func storeSnapshot(_ snapshot: PointWindowSnapshot) {
+        snapshotsByWindowID[snapshot.windowID] = snapshot
+        if let idx = snapshotOrder.firstIndex(of: snapshot.windowID) {
+            snapshotOrder.remove(at: idx)
+        }
+        snapshotOrder.append(snapshot.windowID)
+        while snapshotOrder.count > pointSnapshotMaxCount {
+            let evicted = snapshotOrder.removeFirst()
+            snapshotsByWindowID.removeValue(forKey: evicted)
+        }
+    }
+
+    func invalidateSnapshot(windowID: Int64) {
+        snapshotsByWindowID.removeValue(forKey: windowID)
+        if let idx = snapshotOrder.firstIndex(of: windowID) {
+            snapshotOrder.remove(at: idx)
+        }
     }
 
     func store(
         windowHit: PointWindowHit,
         nodes: [PointChainNode],
+        rawNodes: [PointChainNode],
         hitWasSecure: Bool,
+        matchQuality: String,
+        initialDepthIndex: Int = 0,
         browserURL: String
     ) -> PointCachedEntry {
         nextTokenSeq &+= 1
         let token = "pt_\(nextTokenSeq)"
+        let clampedDepth = max(0, min(max(0, nodes.count - 1), initialDepthIndex))
         let entry = PointCachedEntry(
             token: token,
             windowHit: windowHit,
             nodes: nodes,
+            rawNodes: rawNodes,
             hitWasSecure: hitWasSecure,
-            depthIndex: 0,
+            matchQuality: matchQuality,
+            depthIndex: clampedDepth,
             browserURL: browserURL
         )
         entriesByToken[token] = entry
@@ -1416,6 +1915,19 @@ private final class PointQueryState {
     }
 }
 
+private func pointIsExcludedBundleID(_ lowerBundle: String) -> Bool {
+    guard !lowerBundle.isEmpty else {
+        return false
+    }
+    if pointExcludedBundleExact.contains(lowerBundle) {
+        return true
+    }
+    for prefix in pointExcludedBundlePrefixes where lowerBundle.hasPrefix(prefix) {
+        return true
+    }
+    return false
+}
+
 private func pointNeedsElectronAXBoost(bundleID: String) -> Bool {
     let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard !lower.isEmpty else {
@@ -1430,6 +1942,21 @@ private func pointNeedsElectronAXBoost(bundleID: String) -> Bool {
     return false
 }
 
+private func pointDisplayArea(containing pt: CGPoint) -> Double {
+    var displayID: CGDirectDisplayID = 0
+    var count: UInt32 = 0
+    if CGGetDisplaysWithPoint(pt, 1, &displayID, &count) == .success, count > 0 {
+        let b = CGDisplayBounds(displayID)
+        let area = Double(b.width * b.height)
+        if area.isFinite && area > 0 {
+            return area
+        }
+    }
+    let mainBounds = CGDisplayBounds(CGMainDisplayID())
+    let mainArea = Double(mainBounds.width * mainBounds.height)
+    return (mainArea.isFinite && mainArea > 0) ? mainArea : (1440.0 * 900.0)
+}
+
 private func pointRectDict(_ rect: CGRect) -> [String: Any] {
     [
         "x": sanitizeFiniteDouble(Double(rect.origin.x)),
@@ -1437,6 +1964,27 @@ private func pointRectDict(_ rect: CGRect) -> [String: Any] {
         "width": sanitizeFiniteDouble(Double(rect.size.width)),
         "height": sanitizeFiniteDouble(Double(rect.size.height)),
     ]
+}
+
+private func pointClipToWindow(_ rect: CGRect, windowBounds: CGRect) -> CGRect? {
+    guard rect.origin.x.isFinite, rect.origin.y.isFinite,
+          rect.size.width.isFinite, rect.size.height.isFinite,
+          rect.size.width > 0, rect.size.height > 0 else {
+        return nil
+    }
+    let clipped = rect.intersection(windowBounds)
+    guard !clipped.isNull, !clipped.isEmpty,
+          clipped.size.width >= 4.0, clipped.size.height >= 4.0 else {
+        return nil
+    }
+    return clipped
+}
+
+private func pointRectsNearEqual(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
+    abs(a.minX - b.minX) <= tolerance &&
+        abs(a.minY - b.minY) <= tolerance &&
+        abs(a.maxX - b.maxX) <= tolerance &&
+        abs(a.maxY - b.maxY) <= tolerance
 }
 
 private func pointTruncateText(_ text: String, maxChars: Int) -> (text: String, truncated: Bool) {
@@ -1464,6 +2012,25 @@ private func pointAXCopyParent(_ element: AXUIElement, timeout: Float) -> AXUIEl
     return parent
 }
 
+private func pointAXFastFrame(_ element: AXUIElement) -> CGRect? {
+    var rawFrame: CFTypeRef?
+    if AXUIElementCopyAttributeValue(element, pointAXFrameAttribute, &rawFrame) == .success,
+       let frameRef = rawFrame,
+       CFGetTypeID(frameRef) == AXValueGetTypeID() {
+        let axVal = unsafeBitCast(frameRef, to: AXValue.self)
+        if AXValueGetType(axVal) == .cgRect {
+            var rect = CGRect.zero
+            if AXValueGetValue(axVal, .cgRect, &rect),
+               rect.origin.x.isFinite, rect.origin.y.isFinite,
+               rect.size.width.isFinite, rect.size.height.isFinite,
+               rect.size.width > 0, rect.size.height > 0 {
+                return rect
+            }
+        }
+    }
+    return axElementFrame(element)
+}
+
 private func pointAXDisplayValue(_ element: AXUIElement, _ attr: CFString) -> String {
     var raw: CFTypeRef?
     guard AXUIElementCopyAttributeValue(element, attr, &raw) == .success,
@@ -1485,10 +2052,11 @@ private func pointAXDisplayValue(_ element: AXUIElement, _ attr: CFString) -> St
     return ""
 }
 
-private func pointAXURLString(_ element: AXUIElement, _ attr: CFString) -> String {
-    var raw: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(element, attr, &raw) == .success,
-          let value = raw else {
+private func pointExtractURLValue(_ value: AnyObject?) -> String {
+    guard let value else {
+        return ""
+    }
+    if pointAXErrorValue(value) != nil {
         return ""
     }
     if let url = value as? URL {
@@ -1501,6 +2069,43 @@ private func pointAXURLString(_ element: AXUIElement, _ attr: CFString) -> Strin
         return str.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     return ""
+}
+
+private func pointAXURLString(_ element: AXUIElement, _ attr: CFString) -> String {
+    var raw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attr, &raw) == .success,
+          let value = raw else {
+        return ""
+    }
+    return pointExtractURLValue(value)
+}
+
+private func pointAXErrorValue(_ obj: AnyObject?) -> AXError? {
+    guard let obj, CFGetTypeID(obj) == AXValueGetTypeID() else {
+        return nil
+    }
+    let axVal = unsafeBitCast(obj, to: AXValue.self)
+    guard AXValueGetType(axVal) == .axError else {
+        return nil
+    }
+    var errCode: AXError = .failure
+    if AXValueGetValue(axVal, .axError, &errCode) {
+        return errCode
+    }
+    return .failure
+}
+
+private func pointRoleIsSecure(role: String, subrole: String, isProtected: Bool) -> Bool {
+    if isProtected {
+        return true
+    }
+    if pointSecureRoleNames.contains(role) || pointSecureRoleNames.contains(subrole) {
+        return true
+    }
+    return subrole.range(of: "secure", options: .caseInsensitive) != nil ||
+        subrole.range(of: "password", options: .caseInsensitive) != nil ||
+        role.range(of: "secure", options: .caseInsensitive) != nil ||
+        role.range(of: "password", options: .caseInsensitive) != nil
 }
 
 private func pointInspectElementSecurity(
@@ -1522,12 +2127,7 @@ private func pointInspectElementSecurity(
             isProtected = true
         }
     }
-    let secureByRole = pointSecureRoleNames.contains(role) || pointSecureRoleNames.contains(subrole)
-    let secureByName = subrole.range(of: "secure", options: .caseInsensitive) != nil ||
-        subrole.range(of: "password", options: .caseInsensitive) != nil ||
-        role.range(of: "secure", options: .caseInsensitive) != nil ||
-        role.range(of: "password", options: .caseInsensitive) != nil
-    let isSecure = isProtected || secureByRole || secureByName
+    let isSecure = pointRoleIsSecure(role: role, subrole: subrole, isProtected: isProtected)
     let canReadValue = !isSecure && roleReadable && subroleOk
     return (role: role, subrole: subrole, isSecure: isSecure, canReadValue: canReadValue)
 }
@@ -1557,13 +2157,172 @@ private func pointChainCanReadValue(_ nodes: [PointChainNode], fromIndex: Int, h
     return true
 }
 
-private func findPointTargetWindow(x: Double, y: Double, excludePIDs: Set<Int>) -> PointWindowHit? {
+private struct PointBatchedNodeAttrs {
+    let role: String
+    let subrole: String
+    let roleDescription: String
+    let title: String
+    let description: String
+    let identifier: String
+    let isSecure: Bool
+    let canReadValue: Bool
+    let rawFrame: CGRect?
+    let children: [AXUIElement]
+    let urlString: String
+    let docString: String
+}
+
+private func pointCopyBatchedNodeAttrs(_ element: AXUIElement, timeout: Float) -> PointBatchedNodeAttrs {
+    AXUIElementSetMessagingTimeout(element, timeout)
+    var rawValues: CFArray?
+    let err = AXUIElementCopyMultipleAttributeValues(
+        element,
+        pointSnapshotAttrs,
+        AXCopyMultipleAttributeOptions(rawValue: 0),
+        &rawValues
+    )
+    if err == .success, let array = rawValues, CFArrayGetCount(array) >= 13 {
+        func itemAt(_ idx: Int) -> AnyObject? {
+            guard let ptr = CFArrayGetValueAtIndex(array, idx) else {
+                return nil
+            }
+            return Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
+        }
+        func stringAt(_ idx: Int) -> String {
+            guard let obj = itemAt(idx), pointAXErrorValue(obj) == nil else {
+                return ""
+            }
+            return (obj as? String) ?? ""
+        }
+
+        let roleObj = itemAt(0)
+        let role = (pointAXErrorValue(roleObj) == nil) ? ((roleObj as? String) ?? "") : ""
+        let roleReadable = !role.isEmpty
+
+        let subroleObj = itemAt(1)
+        let subroleErr = pointAXErrorValue(subroleObj)
+        let subrole = (subroleErr == nil) ? ((subroleObj as? String) ?? "") : ""
+        let subroleOk = (subroleErr == nil && subroleObj is String) ||
+            subroleErr == .attributeUnsupported ||
+            subroleErr == .noValue
+
+        let roleDescription = stringAt(2)
+        let title = stringAt(3)
+        let desc = stringAt(4)
+        let identifier = stringAt(5)
+
+        var isProtected = false
+        if let protObj = itemAt(6), pointAXErrorValue(protObj) == nil {
+            if let flag = protObj as? Bool, flag {
+                isProtected = true
+            } else if let num = protObj as? NSNumber, num.boolValue {
+                isProtected = true
+            }
+        }
+
+        var rawFrame: CGRect?
+        if let frameObj = itemAt(7),
+           pointAXErrorValue(frameObj) == nil,
+           CFGetTypeID(frameObj) == AXValueGetTypeID() {
+            let axVal = unsafeBitCast(frameObj, to: AXValue.self)
+            if AXValueGetType(axVal) == .cgRect {
+                var rect = CGRect.zero
+                if AXValueGetValue(axVal, .cgRect, &rect),
+                   rect.origin.x.isFinite, rect.origin.y.isFinite,
+                   rect.size.width.isFinite, rect.size.height.isFinite,
+                   rect.size.width > 0, rect.size.height > 0 {
+                    rawFrame = rect
+                }
+            }
+        }
+        if rawFrame == nil,
+           let posObj = itemAt(8), let sizeObj = itemAt(9),
+           pointAXErrorValue(posObj) == nil, pointAXErrorValue(sizeObj) == nil,
+           CFGetTypeID(posObj) == AXValueGetTypeID(), CFGetTypeID(sizeObj) == AXValueGetTypeID() {
+            let posVal = unsafeBitCast(posObj, to: AXValue.self)
+            let sizeVal = unsafeBitCast(sizeObj, to: AXValue.self)
+            var pt = CGPoint.zero
+            var sz = CGSize.zero
+            if AXValueGetValue(posVal, .cgPoint, &pt),
+               AXValueGetValue(sizeVal, .cgSize, &sz),
+               pt.x.isFinite, pt.y.isFinite,
+               sz.width.isFinite, sz.height.isFinite,
+               sz.width > 0, sz.height > 0 {
+                rawFrame = CGRect(origin: pt, size: sz)
+            }
+        }
+
+        var children: [AXUIElement] = []
+        if let kidsObj = itemAt(10), pointAXErrorValue(kidsObj) == nil,
+           let kids = kidsObj as? [AXUIElement] {
+            children = kids
+        }
+        let urlString = pointExtractURLValue(itemAt(11))
+        let docString = pointExtractURLValue(itemAt(12))
+
+        let isSecure = pointRoleIsSecure(role: role, subrole: subrole, isProtected: isProtected)
+        let canReadValue = !isSecure && roleReadable && subroleOk
+        return PointBatchedNodeAttrs(
+            role: role,
+            subrole: subrole,
+            roleDescription: roleDescription,
+            title: title,
+            description: desc,
+            identifier: identifier,
+            isSecure: isSecure,
+            canReadValue: canReadValue,
+            rawFrame: rawFrame,
+            children: children,
+            urlString: urlString,
+            docString: docString
+        )
+    }
+
+    // Fallback for apps that do not support AXUIElementCopyMultipleAttributeValues.
+    let sec = pointInspectElementSecurity(element, timeout: timeout)
+    let roleDescription = axStringAttr(element, kAXRoleDescriptionAttribute as CFString)
+    let title = axStringAttr(element, kAXTitleAttribute as CFString)
+    let desc = axStringAttr(element, kAXDescriptionAttribute as CFString)
+    let identifier = axStringAttr(element, kAXIdentifierAttribute as CFString)
+    let rawFrame = pointAXFastFrame(element)
+    var children: [AXUIElement] = []
+    var rawKids: CFTypeRef?
+    if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &rawKids) == .success,
+       let kids = rawKids as? [AXUIElement] {
+        children = kids
+    }
+    let urlString = sec.role == "AXWebArea" ? pointAXURLString(element, kAXURLAttribute as CFString) : ""
+    let docString = sec.role == "AXWindow" ? pointAXURLString(element, kAXDocumentAttribute as CFString) : ""
+    return PointBatchedNodeAttrs(
+        role: sec.role,
+        subrole: sec.subrole,
+        roleDescription: roleDescription,
+        title: title,
+        description: desc,
+        identifier: identifier,
+        isSecure: sec.isSecure,
+        canReadValue: sec.canReadValue,
+        rawFrame: rawFrame,
+        children: children,
+        urlString: urlString,
+        docString: docString
+    )
+}
+
+private func findPointTargetWindow(
+    x: Double,
+    y: Double,
+    excludePIDs: Set<Int>,
+    state: PointQueryState? = nil
+) -> PointWindowHit? {
     guard x.isFinite, y.isFinite else {
         return nil
     }
     let selfPID = Int(ProcessInfo.processInfo.processIdentifier)
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     let pt = CGPoint(x: x, y: y)
+    var cachedDisplayArea: Double?
+    let nowMs = pointMonotonicMs()
     for w in list {
         if (w[kCGWindowIsOnscreen as String] as? Bool) == false {
             continue
@@ -1577,7 +2336,7 @@ private func findPointTargetWindow(x: Double, y: Double, excludePIDs: Set<Int>) 
             continue
         }
         let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
-        if layer < 0 || layer > 25 {
+        if layer != 0 && layer != 3 && layer != 8 {
             continue
         }
         let boundsDict = w[kCGWindowBounds as String] as? [String: Any]
@@ -1585,7 +2344,11 @@ private func findPointTargetWindow(x: Double, y: Double, excludePIDs: Set<Int>) 
         let wy = sanitizeFiniteDouble((boundsDict?["Y"] as? NSNumber)?.doubleValue ?? 0.0)
         let ww = sanitizeFiniteDouble((boundsDict?["Width"] as? NSNumber)?.doubleValue ?? 0.0)
         let wh = sanitizeFiniteDouble((boundsDict?["Height"] as? NSNumber)?.doubleValue ?? 0.0)
-        if ww <= 4.0 || wh <= 4.0 {
+        if ww < 8.0 || wh < 8.0 {
+            continue
+        }
+        let rect = CGRect(x: wx, y: wy, width: ww, height: wh)
+        if !rect.contains(pt) {
             continue
         }
         let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
@@ -1593,51 +2356,527 @@ private func findPointTargetWindow(x: Double, y: Double, excludePIDs: Set<Int>) 
         if pointExcludedWindowOwners.contains(lowerOwner) {
             continue
         }
-        let rect = CGRect(x: wx, y: wy, width: ww, height: wh)
-        if !rect.contains(pt) {
+        if layer == 3 || layer == 8 {
+            let displayArea = cachedDisplayArea ?? {
+                let area = pointDisplayArea(containing: pt)
+                cachedDisplayArea = area
+                return area
+            }()
+            if Double(ww * wh) >= 0.9 * displayArea {
+                continue
+            }
+        }
+        let meta: PointAppMeta
+        if let state {
+            meta = state.appMeta(forPID: ownerPID, fallbackOwnerName: ownerName)
+        } else {
+            let running = NSRunningApplication(processIdentifier: pid_t(ownerPID))
+            let bundleID = running?.bundleIdentifier ?? ""
+            let localizedName = running?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            meta = PointAppMeta(
+                appName: localizedName.isEmpty ? ownerName : localizedName,
+                bundleID: bundleID,
+                appPath: running?.bundleURL?.path ?? ""
+            )
+        }
+        let lowerBundle = meta.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if pointIsExcludedBundleID(lowerBundle) {
             continue
         }
-        let running = NSRunningApplication(processIdentifier: pid_t(ownerPID))
-        let bundleID = running?.bundleIdentifier ?? ""
-        let lowerBundle = bundleID.lowercased()
-        if lowerBundle == "com.heylinger.window-share" ||
-            lowerBundle == "dev.oldwinter.lingerx.window-share" ||
-            lowerBundle == "com.apple.dock" ||
-            lowerBundle == "com.apple.windowserver" {
-            continue
-        }
-        let localizedName = running?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let appName = localizedName.isEmpty ? ownerName : localizedName
-        let appPath = running?.bundleURL?.path ?? ""
         let windowID = (w[kCGWindowNumber as String] as? NSNumber)?.int64Value ?? 0
         let windowTitle = (w[kCGWindowName as String] as? String) ?? ""
         return PointWindowHit(
             pid: ownerPID,
             windowID: windowID,
-            appName: appName,
-            bundleID: bundleID,
-            appPath: appPath,
+            appName: meta.appName,
+            bundleID: meta.bundleID,
+            appPath: meta.appPath,
             windowTitle: windowTitle,
-            bounds: rect
+            bounds: rect,
+            snapshotTimestampMs: nowMs
         )
     }
     return nil
 }
 
-private func pointCollectChain(
+private enum PointWindowValidation {
+    case valid(liveBounds: CGRect, drifted: Bool)
+    case changed
+}
+
+private func pointRevalidateWindowHit(_ hit: PointWindowHit) -> PointWindowValidation {
+    guard hit.windowID > 0, hit.windowID <= Int64(UInt32.max) else {
+        return .valid(liveBounds: hit.bounds, drifted: false)
+    }
+    let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(hit.windowID)) as? [[String: Any]] ?? []
+    guard let w = list.first else {
+        return .changed
+    }
+    guard let ownerPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.intValue,
+          ownerPID == hit.pid else {
+        return .changed
+    }
+    guard (w[kCGWindowIsOnscreen as String] as? Bool) == true else {
+        return .changed
+    }
+    let alpha = sanitizeFiniteDouble((w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0, fallback: 1.0)
+    guard alpha > 0.01 else {
+        return .changed
+    }
+    let boundsDict = w[kCGWindowBounds as String] as? [String: Any]
+    let wx = sanitizeFiniteDouble((boundsDict?["X"] as? NSNumber)?.doubleValue ?? 0.0)
+    let wy = sanitizeFiniteDouble((boundsDict?["Y"] as? NSNumber)?.doubleValue ?? 0.0)
+    let ww = sanitizeFiniteDouble((boundsDict?["Width"] as? NSNumber)?.doubleValue ?? 0.0)
+    let wh = sanitizeFiniteDouble((boundsDict?["Height"] as? NSNumber)?.doubleValue ?? 0.0)
+    guard ww >= 8.0, wh >= 8.0 else {
+        return .changed
+    }
+    let liveBounds = CGRect(x: wx, y: wy, width: ww, height: wh)
+    let drifted = !pointRectsNearEqual(liveBounds, hit.bounds, tolerance: pointWindowGeomTolerance)
+    return .valid(liveBounds: liveBounds, drifted: drifted)
+}
+
+private func pointBindAXWindow(
+    appEl: AXUIElement,
+    windowHit: PointWindowHit,
+    remainingTimeout: () -> Float?
+) -> (axWindow: AXUIElement?, matchQuality: String) {
+    guard let t = remainingTimeout() else {
+        return (nil, "window_fallback")
+    }
+    AXUIElementSetMessagingTimeout(appEl, t)
+    var candidateWindows: [AXUIElement] = []
+    var rawWindows: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &rawWindows) == .success,
+       let axWindows = rawWindows as? [AXUIElement] {
+        candidateWindows = axWindows
+    }
+    if candidateWindows.isEmpty {
+        for attr in [kAXFocusedWindowAttribute as CFString, kAXMainWindowAttribute as CFString] {
+            var rawWin: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, attr, &rawWin) == .success,
+               let winRef = rawWin,
+               CFGetTypeID(winRef) == AXUIElementGetTypeID() {
+                let winEl = unsafeBitCast(winRef, to: AXUIElement.self)
+                if !candidateWindows.contains(where: { CFEqual($0, winEl) }) {
+                    candidateWindows.append(winEl)
+                }
+            }
+        }
+    }
+    guard !candidateWindows.isEmpty else {
+        return (nil, "window_fallback")
+    }
+
+    // Pass 1: exact _AXUIElementGetWindow ID match.
+    if windowHit.windowID > 0 && windowHit.windowID <= Int64(UInt32.max) {
+        let wantWID = CGWindowID(windowHit.windowID)
+        for axWin in candidateWindows {
+            guard let winT = remainingTimeout() else {
+                break
+            }
+            AXUIElementSetMessagingTimeout(axWin, winT)
+            var wid: CGWindowID = 0
+            if lingerCGQueryAXGetWindow(axWin, &wid) == .success, wid == wantWID {
+                return (axWin, "exact")
+            }
+        }
+    }
+
+    // Pass 2: unique 4-component geometry match within 3pt (never title matching).
+    var geomMatches: [AXUIElement] = []
+    for axWin in candidateWindows {
+        guard let winT = remainingTimeout() else {
+            break
+        }
+        AXUIElementSetMessagingTimeout(axWin, winT)
+        if let frame = pointAXFastFrame(axWin),
+           pointRectsNearEqual(frame, windowHit.bounds, tolerance: pointWindowGeomTolerance) {
+            geomMatches.append(axWin)
+        }
+    }
+    if geomMatches.count == 1 {
+        return (geomMatches[0], "geometry")
+    }
+    if geomMatches.count > 1 {
+        return (nil, "ambiguous")
+    }
+    return (nil, "window_fallback")
+}
+
+private func pointBuildWindowSnapshot(
+    windowHit: PointWindowHit,
+    isElectron: Bool,
+    budgetNs: UInt64 = pointSnapshotBudgetNs
+) -> PointWindowSnapshot {
+    let nowMs = pointMonotonicMs()
+    let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ budgetNs
+    func remainingTimeout(cap: Float = 0.15) -> Float? {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now >= deadlineNs {
+            return nil
+        }
+        let rem = Float(Double(deadlineNs - now) / 1_000_000_000.0)
+        return rem > 0.002 ? min(cap, rem) : nil
+    }
+
+    let appEl = AXUIElementCreateApplication(pid_t(windowHit.pid))
+    let bound = pointBindAXWindow(appEl: appEl, windowHit: windowHit, remainingTimeout: { remainingTimeout(cap: 0.15) })
+    guard let rootWin = bound.axWindow else {
+        return PointWindowSnapshot(
+            windowID: windowHit.windowID,
+            pid: windowHit.pid,
+            windowBounds: windowHit.bounds,
+            matchQuality: bound.matchQuality,
+            capturedAtMs: nowMs,
+            nodes: [],
+            hittableIndices: [],
+            browserURL: "",
+            resolvedWindowTitle: windowHit.windowTitle,
+            truncated: false,
+            needsBoostRetry: isElectron
+        )
+    }
+
+    var nodes: [PointSnapshotNode] = []
+    var hittableIndices: [Int] = []
+    var browserURL = ""
+    var resolvedWindowTitle = windowHit.windowTitle
+    var truncated = false
+
+    var queue: [(element: AXUIElement, parentIndex: Int?, depth: Int)] = [(rootWin, nil, 0)]
+    var head = 0
+    var visited = 0
+
+    while head < queue.count && visited < pointSnapshotMaxVisited {
+        guard let timeout = remainingTimeout(cap: 0.15) else {
+            truncated = true
+            break
+        }
+        let item = queue[head]
+        head += 1
+        visited += 1
+
+        let attrs = pointCopyBatchedNodeAttrs(item.element, timeout: timeout)
+        if item.depth > 0 && attrs.role == "AXApplication" {
+            continue
+        }
+        if item.depth > 0, let rawFrame = attrs.rawFrame {
+            // Prune entire off-screen subtrees scrolled completely outside the window.
+            if rawFrame.intersection(windowHit.bounds).isNull {
+                continue
+            }
+        }
+        let clippedBounds: CGRect?
+        if item.depth == 0 {
+            clippedBounds = attrs.rawFrame.flatMap { pointClipToWindow($0, windowBounds: windowHit.bounds) } ?? windowHit.bounds
+        } else {
+            clippedBounds = attrs.rawFrame.flatMap { pointClipToWindow($0, windowBounds: windowHit.bounds) }
+        }
+
+        let nodeIndex = nodes.count
+        let role = attrs.role.isEmpty && item.depth == 0 ? "AXWindow" : attrs.role
+        if browserURL.isEmpty {
+            if role == "AXWebArea" && !attrs.urlString.isEmpty {
+                browserURL = attrs.urlString
+            } else if role == "AXWindow" && !attrs.docString.isEmpty {
+                browserURL = attrs.docString
+            }
+        }
+        if resolvedWindowTitle.isEmpty && role == "AXWindow" {
+            resolvedWindowTitle = attrs.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        nodes.append(
+            PointSnapshotNode(
+                index: nodeIndex,
+                parentIndex: item.parentIndex,
+                depth: item.depth,
+                element: item.element,
+                role: role,
+                subrole: attrs.subrole,
+                roleDescription: attrs.roleDescription,
+                title: attrs.title,
+                description: attrs.description,
+                identifier: attrs.identifier,
+                isSelfSecure: attrs.isSecure,
+                canReadSelfValue: attrs.canReadValue,
+                clippedBounds: clippedBounds
+            )
+        )
+        if clippedBounds != nil {
+            hittableIndices.append(nodeIndex)
+            if hittableIndices.count >= pointSnapshotMaxElements {
+                truncated = true
+                break
+            }
+        }
+        if item.depth < pointMaxTreeDepth {
+            for child in attrs.children {
+                if queue.count < pointSnapshotMaxVisited {
+                    queue.append((child, nodeIndex, item.depth + 1))
+                } else {
+                    truncated = true
+                    break
+                }
+            }
+        } else if !attrs.children.isEmpty {
+            truncated = true
+        }
+    }
+    if head < queue.count {
+        truncated = true
+    }
+
+    let needsBoostRetry = isElectron && hittableIndices.count <= 2
+    return PointWindowSnapshot(
+        windowID: windowHit.windowID,
+        pid: windowHit.pid,
+        windowBounds: windowHit.bounds,
+        matchQuality: bound.matchQuality,
+        capturedAtMs: nowMs,
+        nodes: nodes,
+        hittableIndices: hittableIndices,
+        browserURL: browserURL,
+        resolvedWindowTitle: resolvedWindowTitle,
+        truncated: truncated,
+        needsBoostRetry: needsBoostRetry
+    )
+}
+
+private func pointIsUnlabeledAnonymousWrapper(_ node: PointChainNode) -> Bool {
+    pointAnonymousContainerRoles.contains(node.role) &&
+        node.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        node.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+}
+
+private func pointBuildScopeLadder(
+    rawChain: [PointChainNode],
+    windowBounds: CGRect
+) -> (ladder: [PointChainNode], initialDepthIndex: Int) {
+    guard !rawChain.isEmpty else {
+        return ([], 0)
+    }
+
+    // Pinpoint decorative -> actionable promotion: inspect up to 3 ancestors for
+    // the first actionable control within 4x clipped area of the leaf.
+    var promotedRawIndex = 0
+    let leaf = rawChain[0]
+    if pointDecorativeRoles.contains(leaf.role) {
+        let leafBounds = leaf.clippedBounds ?? windowBounds
+        let leafArea = max(1.0, Double(leafBounds.width * leafBounds.height))
+        let maxCheck = min(4, rawChain.count)
+        if maxCheck > 1 {
+            for i in 1..<maxCheck {
+                let anc = rawChain[i]
+                guard pointActionableRoles.contains(anc.role),
+                      let ab = anc.clippedBounds else {
+                    continue
+                }
+                let ancArea = Double(ab.width * ab.height)
+                if ancArea <= leafArea * 4.0 {
+                    promotedRawIndex = i
+                    break
+                }
+            }
+        }
+    }
+
+    // Collapse consecutive wrapper nodes with near-identical clipped bounds (<= 2pt)
+    // while keeping leaf (0) and promoted actionable ancestor reachable via delta -1/+1.
+    var ladder: [PointChainNode] = []
+    for i in 0..<rawChain.count {
+        let node = rawChain[i]
+        let isLeaf = (i == 0)
+        let isPromoted = (i == promotedRawIndex && promotedRawIndex > 0)
+        let isWindow = (i == rawChain.count - 1 && node.role == "AXWindow")
+        guard let nodeBounds = node.clippedBounds ?? (isLeaf || isWindow ? windowBounds : nil) else {
+            continue
+        }
+        guard let prev = ladder.last else {
+            ladder.append(node)
+            continue
+        }
+        let prevBounds = prev.clippedBounds ?? windowBounds
+        let nearSame = pointRectsNearEqual(nodeBounds, prevBounds, tolerance: pointWrapperCollapseTolerance)
+        if !nearSame {
+            ladder.append(node)
+            continue
+        }
+        if isPromoted {
+            // Keep both leaf and promoted actionable ancestor so delta -1 steps down to leaf.
+            ladder.append(node)
+            continue
+        }
+        if isWindow {
+            let prevIsProtectedSlot = (prev.rawIndex == 0 || prev.rawIndex == promotedRawIndex)
+            if !prevIsProtectedSlot && pointIsUnlabeledAnonymousWrapper(prev) {
+                ladder[ladder.count - 1] = node
+            } else if prev.role != "AXWindow" && ladder.count == 1 && pointIsUnlabeledAnonymousWrapper(prev) {
+                ladder[0] = node
+            }
+            continue
+        }
+        // Both nodes share near-identical bounds; prefer labeled/actionable over anonymous wrapper.
+        let prevIsProtectedSlot = (prev.rawIndex == 0 || prev.rawIndex == promotedRawIndex)
+        if !prevIsProtectedSlot && pointIsUnlabeledAnonymousWrapper(prev) && !pointIsUnlabeledAnonymousWrapper(node) {
+            ladder[ladder.count - 1] = node
+        }
+    }
+
+    if ladder.isEmpty {
+        ladder = [rawChain[0]]
+    }
+    let initialDepthIndex = ladder.firstIndex(where: { $0.rawIndex == promotedRawIndex }) ?? 0
+    return (ladder: ladder, initialDepthIndex: initialDepthIndex)
+}
+
+private struct PointResolvedHit {
+    let ladder: [PointChainNode]
+    let rawChain: [PointChainNode]
+    let initialDepthIndex: Int
+    let hitWasSecure: Bool
+    let matchQuality: String
+    let browserURL: String
+    let resolvedWindowTitle: String
+}
+
+private func pointHitTestSnapshot(
+    snapshot: PointWindowSnapshot,
+    x: Double,
+    y: Double
+) -> PointResolvedHit? {
+    guard !snapshot.hittableIndices.isEmpty else {
+        return nil
+    }
+    let pt = CGPoint(x: x, y: y)
+    let windowArea = max(1.0, Double(snapshot.windowBounds.width * snapshot.windowBounds.height))
+
+    var matching: [PointSnapshotNode] = []
+    for idx in snapshot.hittableIndices {
+        let node = snapshot.nodes[idx]
+        guard let rect = node.clippedBounds, rect.contains(pt) else {
+            continue
+        }
+        matching.append(node)
+    }
+    guard !matching.isEmpty else {
+        return nil
+    }
+
+    func isFullWindowAnonymous(_ node: PointSnapshotNode) -> Bool {
+        guard let rect = node.clippedBounds else { return false }
+        let area = Double(rect.width * rect.height)
+        return pointAnonymousContainerRoles.contains(node.role) &&
+            node.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            node.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            (area / windowArea) >= 0.85
+    }
+
+    let focused = matching.filter { !isFullWindowAnonymous($0) }
+    let candidates = focused.isEmpty ? matching : focused
+
+    // If snapshot only hit a window-sized wrapper and the tree was truncated or tiny,
+    // allow hybrid fallback to try AXUIElementCopyElementAtPosition for deeper nodes.
+    if focused.isEmpty && (snapshot.truncated || snapshot.hittableIndices.count <= 2) {
+        return nil
+    }
+
+    let sorted = candidates.sorted { a, b in
+        let rectA = a.clippedBounds ?? snapshot.windowBounds
+        let rectB = b.clippedBounds ?? snapshot.windowBounds
+        let areaA = Double(rectA.width * rectA.height)
+        let areaB = Double(rectB.width * rectB.height)
+        let maxArea = max(areaA, areaB)
+        let withinBand = maxArea > 0 && abs(areaA - areaB) / maxArea <= 0.04
+        if !withinBand {
+            return areaA < areaB
+        }
+        if a.depth != b.depth {
+            return a.depth > b.depth
+        }
+        let aContainer = pointContainerRoles.contains(a.role)
+        let bContainer = pointContainerRoles.contains(b.role)
+        if aContainer != bContainer {
+            return !aContainer
+        }
+        return areaA < areaB
+    }
+
+    guard let winner = sorted.first else {
+        return nil
+    }
+
+    var rawChain: [PointChainNode] = []
+    var hitWasSecure = false
+    var cursorIdx: Int? = winner.index
+    while let idx = cursorIdx, rawChain.count < pointMaxTreeDepth {
+        let sn = snapshot.nodes[idx]
+        if sn.isSelfSecure {
+            hitWasSecure = true
+        }
+        rawChain.append(
+            PointChainNode(
+                element: sn.element,
+                role: sn.role,
+                subrole: sn.subrole,
+                roleDescription: sn.roleDescription,
+                title: sn.title,
+                description: sn.description,
+                isSelfSecure: sn.isSelfSecure,
+                canReadSelfValue: sn.canReadSelfValue,
+                clippedBounds: sn.clippedBounds,
+                rawIndex: rawChain.count
+            )
+        )
+        if sn.role == "AXWindow" {
+            break
+        }
+        cursorIdx = sn.parentIndex
+    }
+    guard !rawChain.isEmpty else {
+        return nil
+    }
+    let built = pointBuildScopeLadder(rawChain: rawChain, windowBounds: snapshot.windowBounds)
+    return PointResolvedHit(
+        ladder: built.ladder,
+        rawChain: rawChain,
+        initialDepthIndex: built.initialDepthIndex,
+        hitWasSecure: hitWasSecure,
+        matchQuality: snapshot.matchQuality,
+        browserURL: snapshot.browserURL,
+        resolvedWindowTitle: snapshot.resolvedWindowTitle
+    )
+}
+
+private func pointCollectChainFallback(
     hitElement: AXUIElement,
     windowHit: PointWindowHit,
     timeout: Float
-) -> (nodes: [PointChainNode], hitWasSecure: Bool, browserURL: String, resolvedWindowTitle: String) {
+) -> PointResolvedHit? {
     var current = hitElement
     AXUIElementSetMessagingTimeout(current, timeout)
+
+    // Verify _AXUIElementGetWindow directly if available so cross-window hits are rejected.
+    var directWindowMatch = false
+    if windowHit.windowID > 0 && windowHit.windowID <= Int64(UInt32.max) {
+        var hitWID: CGWindowID = 0
+        if lingerCGQueryAXGetWindow(current, &hitWID) == .success {
+            if hitWID != CGWindowID(windowHit.windowID) {
+                return nil
+            }
+            directWindowMatch = true
+        }
+    }
+
     var hitWasSecure = false
     var liftSteps = 0
-    while liftSteps < 16 {
+    while liftSteps < pointMaxTreeDepth {
         if pointInspectElementSecurity(current, timeout: timeout).isSecure {
             hitWasSecure = true
         }
-        if let frame = axElementFrame(current), frame.width >= 4.0, frame.height >= 4.0 {
+        if let frame = pointAXFastFrame(current),
+           pointClipToWindow(frame, windowBounds: windowHit.bounds) != nil {
             break
         }
         guard let parent = pointAXCopyParent(current, timeout: timeout) else {
@@ -1651,11 +2890,12 @@ private func pointCollectChain(
         liftSteps += 1
     }
 
-    var nodes: [PointChainNode] = []
+    var rawChain: [PointChainNode] = []
     var browserURL = ""
     var resolvedWindowTitle = windowHit.windowTitle
+    var windowMatchQuality = directWindowMatch ? "exact" : ""
     var cursor: AXUIElement? = current
-    while let el = cursor, nodes.count < 16 {
+    while let el = cursor, rawChain.count < pointMaxTreeDepth {
         let info = pointInspectElementSecurity(el, timeout: timeout)
         if info.isSecure {
             hitWasSecure = true
@@ -1663,6 +2903,12 @@ private func pointCollectChain(
         if info.role == "AXApplication" {
             break
         }
+        let roleDescription = axStringAttr(el, kAXRoleDescriptionAttribute as CFString)
+        let title = axStringAttr(el, kAXTitleAttribute as CFString)
+        let desc = axStringAttr(el, kAXDescriptionAttribute as CFString)
+        let rawFrame = pointAXFastFrame(el)
+        let clipped = rawFrame.flatMap { pointClipToWindow($0, windowBounds: windowHit.bounds) }
+
         if browserURL.isEmpty {
             if info.role == "AXWebArea" {
                 browserURL = pointAXURLString(el, kAXURLAttribute as CFString)
@@ -1670,17 +2916,39 @@ private func pointCollectChain(
                 browserURL = pointAXURLString(el, kAXDocumentAttribute as CFString)
             }
         }
-        if resolvedWindowTitle.isEmpty && info.role == "AXWindow" {
-            resolvedWindowTitle = axStringAttr(el, kAXTitleAttribute as CFString)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+        if info.role == "AXWindow" {
+            if windowHit.windowID > 0 && windowHit.windowID <= Int64(UInt32.max) {
+                var winWID: CGWindowID = 0
+                if lingerCGQueryAXGetWindow(el, &winWID) == .success {
+                    if winWID != CGWindowID(windowHit.windowID) {
+                        return nil
+                    }
+                    windowMatchQuality = "exact"
+                } else if let rf = rawFrame,
+                          pointRectsNearEqual(rf, windowHit.bounds, tolerance: pointWindowGeomTolerance) {
+                    if windowMatchQuality.isEmpty {
+                        windowMatchQuality = "geometry"
+                    }
+                } else if !directWindowMatch {
+                    return nil
+                }
+            }
+            if resolvedWindowTitle.isEmpty {
+                resolvedWindowTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
-        nodes.append(
+        rawChain.append(
             PointChainNode(
                 element: el,
                 role: info.role,
                 subrole: info.subrole,
+                roleDescription: roleDescription,
+                title: title,
+                description: desc,
                 isSelfSecure: info.isSecure,
-                canReadSelfValue: info.canReadValue
+                canReadSelfValue: info.canReadValue,
+                clippedBounds: clipped ?? (info.role == "AXWindow" ? windowHit.bounds : nil),
+                rawIndex: rawChain.count
             )
         )
         if info.role == "AXWindow" {
@@ -1688,29 +2956,115 @@ private func pointCollectChain(
         }
         cursor = pointAXCopyParent(el, timeout: timeout)
     }
-    return (
-        nodes: nodes,
+
+    guard !rawChain.isEmpty else {
+        return nil
+    }
+    // Reject hits whose window identity could not be verified and whose frame lies outside the window.
+    if windowMatchQuality.isEmpty {
+        guard rawChain[0].clippedBounds != nil else {
+            return nil
+        }
+        windowMatchQuality = "geometry"
+    }
+    let built = pointBuildScopeLadder(rawChain: rawChain, windowBounds: windowHit.bounds)
+    return PointResolvedHit(
+        ladder: built.ladder,
+        rawChain: rawChain,
+        initialDepthIndex: built.initialDepthIndex,
         hitWasSecure: hitWasSecure,
+        matchQuality: windowMatchQuality,
         browserURL: browserURL,
         resolvedWindowTitle: resolvedWindowTitle
     )
 }
 
+private func pointResolveElementAt(
+    windowHit: inout PointWindowHit,
+    x: Double,
+    y: Double,
+    state: PointQueryState
+) -> (entry: PointCachedEntry?, matchQuality: String, isSecure: Bool) {
+    let isElectron = state.maybeBoostElectronAX(
+        pid: windowHit.pid,
+        bundleID: windowHit.bundleID,
+        appPath: windowHit.appPath
+    )
+    guard AXIsProcessTrusted(), windowHit.pid > 0, windowHit.pid <= Int(Int32.max) else {
+        return (nil, "window_fallback", false)
+    }
+
+    let nowMs = pointMonotonicMs()
+    let snapshot: PointWindowSnapshot
+    if let cached = state.lookupSnapshot(windowHit: windowHit, nowMs: nowMs) {
+        snapshot = cached
+    } else {
+        let built = pointBuildWindowSnapshot(windowHit: windowHit, isElectron: isElectron)
+        state.storeSnapshot(built)
+        snapshot = built
+    }
+
+    if let snapHit = pointHitTestSnapshot(snapshot: snapshot, x: x, y: y) {
+        windowHit.windowTitle = snapHit.resolvedWindowTitle
+        let entry = state.store(
+            windowHit: windowHit,
+            nodes: snapHit.ladder,
+            rawNodes: snapHit.rawChain,
+            hitWasSecure: snapHit.hitWasSecure,
+            matchQuality: snapHit.matchQuality,
+            initialDepthIndex: snapHit.initialDepthIndex,
+            browserURL: snapHit.browserURL
+        )
+        return (entry, snapHit.matchQuality, snapHit.hitWasSecure)
+    }
+
+    // Hybrid fallback: AXUIElementCopyElementAtPosition (80ms timeout) + _AXUIElementGetWindow verification.
+    let appEl = AXUIElementCreateApplication(pid_t(windowHit.pid))
+    AXUIElementSetMessagingTimeout(appEl, 0.080)
+    var hitEl: AXUIElement?
+    if AXUIElementCopyElementAtPosition(appEl, Float(x), Float(y), &hitEl) == .success,
+       let resolvedHit = hitEl,
+       let fallbackHit = pointCollectChainFallback(hitElement: resolvedHit, windowHit: windowHit, timeout: 0.050) {
+        windowHit.windowTitle = fallbackHit.resolvedWindowTitle
+        let entry = state.store(
+            windowHit: windowHit,
+            nodes: fallbackHit.ladder,
+            rawNodes: fallbackHit.rawChain,
+            hitWasSecure: fallbackHit.hitWasSecure,
+            matchQuality: fallbackHit.matchQuality,
+            initialDepthIndex: fallbackHit.initialDepthIndex,
+            browserURL: fallbackHit.browserURL
+        )
+        return (entry, fallbackHit.matchQuality, fallbackHit.hitWasSecure)
+    }
+
+    let fallbackQuality = snapshot.matchQuality == "ambiguous" ? "ambiguous" : "window_fallback"
+    return (nil, fallbackQuality, false)
+}
+
 private func pointBuildHoverPayload(reqID: Any, entry: PointCachedEntry) -> [String: Any] {
     let idx = max(0, min(entry.nodes.count - 1, entry.depthIndex))
     let node = entry.nodes[idx]
-    let isSecure = pointChainIsSecure(entry.nodes, hitWasSecure: entry.hitWasSecure)
+    let isSecure = pointChainIsSecure(entry.rawNodes, hitWasSecure: entry.hitWasSecure)
     let canReadValue = pointChainCanReadValue(
-        entry.nodes,
-        fromIndex: idx,
+        entry.rawNodes,
+        fromIndex: node.rawIndex,
         hitWasSecure: entry.hitWasSecure
     )
-    AXUIElementSetMessagingTimeout(node.element, 0.020)
-    let roleDescription = axStringAttr(node.element, kAXRoleDescriptionAttribute as CFString)
-    let title = axStringAttr(node.element, kAXTitleAttribute as CFString)
-    let desc = axStringAttr(node.element, kAXDescriptionAttribute as CFString)
+
+    var roleDescription = node.roleDescription
+    var title = node.title
+    var desc = node.description
+    if roleDescription.isEmpty && title.isEmpty && desc.isEmpty {
+        AXUIElementSetMessagingTimeout(node.element, 0.025)
+        roleDescription = axStringAttr(node.element, kAXRoleDescriptionAttribute as CFString)
+        title = axStringAttr(node.element, kAXTitleAttribute as CFString)
+        desc = axStringAttr(node.element, kAXDescriptionAttribute as CFString)
+    }
+
     let valuePreview: String
     if canReadValue {
+        AXUIElementSetMessagingTimeout(node.element, 0.025)
         valuePreview = pointTruncateText(
             pointAXDisplayValue(node.element, kAXValueAttribute as CFString),
             maxChars: 240
@@ -1718,12 +3072,17 @@ private func pointBuildHoverPayload(reqID: Any, entry: PointCachedEntry) -> [Str
     } else {
         valuePreview = ""
     }
+
     let resolvedBounds: CGRect
-    if let frame = axElementFrame(node.element), frame.width >= 4.0, frame.height >= 4.0 {
-        resolvedBounds = frame
+    if let cachedClipped = node.clippedBounds {
+        resolvedBounds = cachedClipped
+    } else if let frame = pointAXFastFrame(node.element),
+              let clipped = pointClipToWindow(frame, windowBounds: entry.windowHit.bounds) {
+        resolvedBounds = clipped
     } else {
         resolvedBounds = entry.windowHit.bounds
     }
+
     return [
         "id": reqID,
         "ok": true,
@@ -1744,6 +3103,8 @@ private func pointBuildHoverPayload(reqID: Any, entry: PointCachedEntry) -> [Str
         "value_preview": valuePreview,
         "is_secure": isSecure,
         "bounds": pointRectDict(resolvedBounds),
+        "window_bounds": pointRectDict(entry.windowHit.bounds),
+        "match_quality": entry.matchQuality,
         "depth_index": idx,
         "max_depth_index": max(0, entry.nodes.count - 1),
         "browser_url": entry.browserURL,
@@ -1753,7 +3114,8 @@ private func pointBuildHoverPayload(reqID: Any, entry: PointCachedEntry) -> [Str
 private func pointWindowFallbackHoverPayload(
     reqID: Any,
     windowHit: PointWindowHit,
-    isSecure: Bool = false
+    isSecure: Bool = false,
+    matchQuality: String = "window_fallback"
 ) -> [String: Any] {
     [
         "id": reqID,
@@ -1768,9 +3130,29 @@ private func pointWindowFallbackHoverPayload(
         "window_title": windowHit.windowTitle,
         "is_secure": isSecure,
         "bounds": pointRectDict(windowHit.bounds),
+        "window_bounds": pointRectDict(windowHit.bounds),
+        "match_quality": matchQuality,
         "depth_index": 0,
         "max_depth_index": 0,
     ]
+}
+
+private func pointWindowAt(
+    reqID: Any,
+    x: Double,
+    y: Double,
+    excludePIDs: [Int],
+    state: PointQueryState
+) -> [String: Any] {
+    guard let windowHit = findPointTargetWindow(x: x, y: y, excludePIDs: Set(excludePIDs), state: state) else {
+        return ["id": reqID, "ok": true, "found": false]
+    }
+    return pointWindowFallbackHoverPayload(
+        reqID: reqID,
+        windowHit: windowHit,
+        isSecure: false,
+        matchQuality: "exact"
+    )
 }
 
 private func pointElementAt(
@@ -1780,35 +3162,18 @@ private func pointElementAt(
     excludePIDs: [Int],
     state: PointQueryState
 ) -> [String: Any] {
-    guard var windowHit = findPointTargetWindow(x: x, y: y, excludePIDs: Set(excludePIDs)) else {
+    guard var windowHit = findPointTargetWindow(x: x, y: y, excludePIDs: Set(excludePIDs), state: state) else {
         return ["id": reqID, "ok": true, "found": false]
     }
-    state.maybeBoostElectronAX(pid: windowHit.pid, bundleID: windowHit.bundleID)
-    guard AXIsProcessTrusted(), windowHit.pid > 0, windowHit.pid <= Int(Int32.max) else {
-        return pointWindowFallbackHoverPayload(reqID: reqID, windowHit: windowHit)
-    }
-    let appEl = AXUIElementCreateApplication(pid_t(windowHit.pid))
-    AXUIElementSetMessagingTimeout(appEl, 0.020)
-    var hitEl: AXUIElement?
-    guard AXUIElementCopyElementAtPosition(appEl, Float(x), Float(y), &hitEl) == .success,
-          let resolvedHit = hitEl else {
-        return pointWindowFallbackHoverPayload(reqID: reqID, windowHit: windowHit)
-    }
-    let collected = pointCollectChain(hitElement: resolvedHit, windowHit: windowHit, timeout: 0.020)
-    guard !collected.nodes.isEmpty else {
+    let resolved = pointResolveElementAt(windowHit: &windowHit, x: x, y: y, state: state)
+    guard let entry = resolved.entry else {
         return pointWindowFallbackHoverPayload(
             reqID: reqID,
             windowHit: windowHit,
-            isSecure: collected.hitWasSecure
+            isSecure: resolved.isSecure,
+            matchQuality: resolved.matchQuality
         )
     }
-    windowHit.windowTitle = collected.resolvedWindowTitle
-    let entry = state.store(
-        windowHit: windowHit,
-        nodes: collected.nodes,
-        hitWasSecure: collected.hitWasSecure,
-        browserURL: collected.browserURL
-    )
     return pointBuildHoverPayload(reqID: reqID, entry: entry)
 }
 
@@ -1836,7 +3201,7 @@ private func pointResolveBrowserURL(
         return entry.browserURL
     }
     var windowEl: AXUIElement?
-    for node in entry.nodes {
+    for node in entry.rawNodes {
         guard let timeout = remainingTimeout() else {
             return ""
         }
@@ -1857,8 +3222,8 @@ private func pointResolveBrowserURL(
             }
         }
     }
-    if windowEl == nil, var cursor = entry.nodes.last?.element {
-        for _ in 0..<16 {
+    if windowEl == nil, var cursor = entry.rawNodes.last?.element {
+        for _ in 0..<pointMaxTreeDepth {
             guard let timeout = remainingTimeout(),
                   let parent = pointAXCopyParent(cursor, timeout: timeout) else {
                 break
@@ -1942,8 +3307,8 @@ private func pointExtractContext(
     requestedMaxSiblings: Int?,
     state: PointQueryState
 ) -> [String: Any] {
-    let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ 180_000_000
-    func remainingTimeout(cap: Float = 0.020) -> Float? {
+    let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ 240_000_000
+    func remainingTimeout(cap: Float = 0.040) -> Float? {
         let now = DispatchTime.now().uptimeNanoseconds
         if now >= deadlineNs {
             return nil
@@ -1956,37 +3321,26 @@ private func pointExtractContext(
     let maxSiblings = max(0, min(64, requestedMaxSiblings ?? 12))
 
     var resolvedEntry: PointCachedEntry?
+    var effectiveWindowBounds: CGRect?
+    var windowDrifted = false
+
     if let tok = token, !tok.isEmpty, let cached = state.lookup(tok), !cached.nodes.isEmpty {
-        resolvedEntry = cached
+        switch pointRevalidateWindowHit(cached.windowHit) {
+        case .changed:
+            state.invalidateSnapshot(windowID: cached.windowHit.windowID)
+            return ["id": reqID, "ok": true, "found": false, "reason": "window_changed"]
+        case let .valid(liveBounds, drifted):
+            effectiveWindowBounds = liveBounds
+            windowDrifted = drifted
+            resolvedEntry = cached
+        }
     } else {
-        guard var windowHit = findPointTargetWindow(x: x, y: y, excludePIDs: Set(excludePIDs)) else {
+        guard var windowHit = findPointTargetWindow(x: x, y: y, excludePIDs: Set(excludePIDs), state: state) else {
             return ["id": reqID, "ok": true, "found": false]
         }
-        state.maybeBoostElectronAX(pid: windowHit.pid, bundleID: windowHit.bundleID)
-        var fallbackSecure = false
-        if AXIsProcessTrusted(),
-           windowHit.pid > 0,
-           windowHit.pid <= Int(Int32.max),
-           let timeout = remainingTimeout(cap: 0.020) {
-            let appEl = AXUIElementCreateApplication(pid_t(windowHit.pid))
-            AXUIElementSetMessagingTimeout(appEl, timeout)
-            var hitEl: AXUIElement?
-            if AXUIElementCopyElementAtPosition(appEl, Float(x), Float(y), &hitEl) == .success,
-               let resolvedHit = hitEl,
-               let chainTimeout = remainingTimeout(cap: 0.020) {
-                let collected = pointCollectChain(hitElement: resolvedHit, windowHit: windowHit, timeout: chainTimeout)
-                fallbackSecure = collected.hitWasSecure
-                if !collected.nodes.isEmpty {
-                    windowHit.windowTitle = collected.resolvedWindowTitle
-                    resolvedEntry = state.store(
-                        windowHit: windowHit,
-                        nodes: collected.nodes,
-                        hitWasSecure: collected.hitWasSecure,
-                        browserURL: collected.browserURL
-                    )
-                }
-            }
-        }
+        let resolved = pointResolveElementAt(windowHit: &windowHit, x: x, y: y, state: state)
+        resolvedEntry = resolved.entry
+        effectiveWindowBounds = windowHit.bounds
         if resolvedEntry == nil {
             return [
                 "id": reqID,
@@ -2007,8 +3361,10 @@ private func pointExtractContext(
                 "description": "",
                 "value": "",
                 "selected_text": "",
-                "is_secure": fallbackSecure,
+                "is_secure": resolved.isSecure,
                 "bounds": pointRectDict(windowHit.bounds),
+                "window_bounds": pointRectDict(windowHit.bounds),
+                "match_quality": resolved.matchQuality,
                 "surrounding": [],
                 "truncated": false,
             ]
@@ -2018,30 +3374,39 @@ private func pointExtractContext(
     guard let entry = resolvedEntry else {
         return ["id": reqID, "ok": true, "found": false]
     }
+    let windowBounds = effectiveWindowBounds ?? entry.windowHit.bounds
     let idx = max(0, min(entry.nodes.count - 1, entry.depthIndex))
     let targetNode = entry.nodes[idx]
-    let isSecure = pointChainIsSecure(entry.nodes, hitWasSecure: entry.hitWasSecure)
+    let isSecure = pointChainIsSecure(entry.rawNodes, hitWasSecure: entry.hitWasSecure)
     let canReadValue = pointChainCanReadValue(
-        entry.nodes,
-        fromIndex: idx,
+        entry.rawNodes,
+        fromIndex: targetNode.rawIndex,
         hitWasSecure: entry.hitWasSecure
     )
 
     var truncated = false
-    var roleDescription = ""
-    var title = ""
-    var desc = ""
+    var roleDescription = targetNode.roleDescription
+    var title = targetNode.title
+    var desc = targetNode.description
     var value = ""
     var selectedText = ""
-    var resolvedBounds = entry.windowHit.bounds
+    var resolvedBounds = targetNode.clippedBounds.flatMap { pointClipToWindow($0, windowBounds: windowBounds) } ?? windowBounds
 
-    if let timeout = remainingTimeout(cap: 0.020) {
+    if let timeout = remainingTimeout(cap: 0.040) {
         AXUIElementSetMessagingTimeout(targetNode.element, timeout)
-        roleDescription = axStringAttr(targetNode.element, kAXRoleDescriptionAttribute as CFString)
-        title = axStringAttr(targetNode.element, kAXTitleAttribute as CFString)
-        desc = axStringAttr(targetNode.element, kAXDescriptionAttribute as CFString)
-        if let frame = axElementFrame(targetNode.element), frame.width >= 4.0, frame.height >= 4.0 {
-            resolvedBounds = frame
+        let liveRoleDesc = axStringAttr(targetNode.element, kAXRoleDescriptionAttribute as CFString)
+        if !liveRoleDesc.isEmpty { roleDescription = liveRoleDesc }
+        let liveTitle = axStringAttr(targetNode.element, kAXTitleAttribute as CFString)
+        if !liveTitle.isEmpty { title = liveTitle }
+        let liveDesc = axStringAttr(targetNode.element, kAXDescriptionAttribute as CFString)
+        if !liveDesc.isEmpty { desc = liveDesc }
+        if let frame = pointAXFastFrame(targetNode.element),
+           let clipped = pointClipToWindow(frame, windowBounds: windowBounds) {
+            resolvedBounds = clipped
+        } else if windowDrifted {
+            // The window moved/resized beyond tolerance and this element no longer maps inside it.
+            state.invalidateSnapshot(windowID: entry.windowHit.windowID)
+            return ["id": reqID, "ok": true, "found": false, "reason": "window_changed"]
         }
         if canReadValue {
             let rawVal = pointAXDisplayValue(targetNode.element, kAXValueAttribute as CFString)
@@ -2050,7 +3415,7 @@ private func pointExtractContext(
             if clippedVal.truncated {
                 truncated = true
             }
-            if let selTimeout = remainingTimeout(cap: 0.020) {
+            if let selTimeout = remainingTimeout(cap: 0.030) {
                 AXUIElementSetMessagingTimeout(targetNode.element, selTimeout)
                 let rawSel = pointAXDisplayValue(targetNode.element, kAXSelectedTextAttribute as CFString)
                 let clippedSel = pointTruncateText(rawSel, maxChars: maxChars)
@@ -2062,20 +3427,24 @@ private func pointExtractContext(
                 truncated = true
             }
         }
+    } else if windowDrifted {
+        state.invalidateSnapshot(windowID: entry.windowHit.windowID)
+        return ["id": reqID, "ok": true, "found": false, "reason": "window_changed"]
     } else {
         truncated = true
     }
 
-    let browserURL = pointResolveBrowserURL(entry: entry, remainingTimeout: { remainingTimeout(cap: 0.020) })
+    let browserURL = pointResolveBrowserURL(entry: entry, remainingTimeout: { remainingTimeout(cap: 0.030) })
 
     var surrounding: [[String: String]] = []
     var remainingChars = max(0, maxChars - value.count)
     if !isSecure && maxSiblings > 0 {
         var containers: [(container: AXUIElement, skipSelf: AXUIElement?)] = []
+        let rawIdx = targetNode.rawIndex
         let parentEl: AXUIElement?
-        if idx + 1 < entry.nodes.count {
-            parentEl = entry.nodes[idx + 1].element
-        } else if let timeout = remainingTimeout(cap: 0.020) {
+        if rawIdx + 1 < entry.rawNodes.count {
+            parentEl = entry.rawNodes[rawIdx + 1].element
+        } else if let timeout = remainingTimeout(cap: 0.025) {
             parentEl = pointAXCopyParent(targetNode.element, timeout: timeout)
         } else {
             parentEl = nil
@@ -2084,9 +3453,9 @@ private func pointExtractContext(
         if let parent = parentEl {
             containers.append((container: parent, skipSelf: nil))
             let grandparentEl: AXUIElement?
-            if idx + 2 < entry.nodes.count {
-                grandparentEl = entry.nodes[idx + 2].element
-            } else if let timeout = remainingTimeout(cap: 0.020) {
+            if rawIdx + 2 < entry.rawNodes.count {
+                grandparentEl = entry.rawNodes[rawIdx + 2].element
+            } else if let timeout = remainingTimeout(cap: 0.025) {
                 grandparentEl = pointAXCopyParent(parent, timeout: timeout)
             } else {
                 grandparentEl = nil
@@ -2098,7 +3467,7 @@ private func pointExtractContext(
         }
 
         outer: for spec in containers {
-            guard let timeout = remainingTimeout(cap: 0.020) else {
+            guard let timeout = remainingTimeout(cap: 0.025) else {
                 truncated = true
                 break
             }
@@ -2165,6 +3534,8 @@ private func pointExtractContext(
         "selected_text": selectedText,
         "is_secure": isSecure,
         "bounds": pointRectDict(resolvedBounds),
+        "window_bounds": pointRectDict(windowBounds),
+        "match_quality": entry.matchQuality,
         "surrounding": surrounding,
         "truncated": truncated,
     ]
@@ -2180,7 +3551,9 @@ private func extractMacCGQueryRequestID(_ object: [String: Any]) -> Any? {
     return nil
 }
 
-private func runMacCGQueryDaemon() {
+private func runMacCGQueryDaemon(
+    customOpHandler: ((String, Any, [String: Any]) -> [String: Any]?)? = nil
+) {
     let pointState = PointQueryState()
     emitMacCGQueryJSON(["ready": macCGQueryReadyProtocol])
     while let line = readLine(strippingNewline: true) {
@@ -2278,6 +3651,19 @@ private func runMacCGQueryDaemon() {
                         screenY: screenY
                     ),
                 ])
+            case "point_begin_session":
+                pointState.beginSession()
+                emitMacCGQueryJSON(["id": reqID, "ok": true])
+            case "point_end_session":
+                pointState.endSession()
+                emitMacCGQueryJSON(["id": reqID, "ok": true])
+            case "point_window_at":
+                let x = (object["x"] as? NSNumber)?.doubleValue ?? Double.nan
+                let y = (object["y"] as? NSNumber)?.doubleValue ?? Double.nan
+                let excludePIDs = (object["exclude_pids"] as? [NSNumber])?.map(\.intValue) ?? []
+                emitMacCGQueryJSON(
+                    pointWindowAt(reqID: reqID, x: x, y: y, excludePIDs: excludePIDs, state: pointState)
+                )
             case "point_element_at":
                 let x = (object["x"] as? NSNumber)?.doubleValue ?? Double.nan
                 let y = (object["y"] as? NSNumber)?.doubleValue ?? Double.nan
@@ -2311,11 +3697,15 @@ private func runMacCGQueryDaemon() {
                     )
                 )
             default:
-                emitMacCGQueryJSON([
-                    "id": reqID,
-                    "ok": false,
-                    "error": "unsupported_op",
-                ])
+                if let customReply = customOpHandler?(op, reqID, object) {
+                    emitMacCGQueryJSON(customReply)
+                } else {
+                    emitMacCGQueryJSON([
+                        "id": reqID,
+                        "ok": false,
+                        "error": "unsupported_op",
+                    ])
+                }
             }
         }
     }
@@ -2472,7 +3862,7 @@ enum LingerWindowShareMain {
         if CommandLine.arguments.dropFirst().contains("--query-daemon") {
             signal(SIGPIPE, SIG_IGN)
             _ = CGMainDisplayID()
-            runMacCGQueryDaemon()
+            runMacCGQueryDaemon(customOpHandler: handleWindowShareQueryCustomOp)
             exit(0)
         }
 

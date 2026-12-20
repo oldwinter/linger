@@ -23,6 +23,9 @@ func TestMacCGQueryPointOpsProtocolAndMirror(t *testing.T) {
 		t.Fatal("point-chat shared query block drifted between mirrored Swift sources")
 	}
 	for _, want := range []string{
+		`"point_begin_session"`,
+		`"point_end_session"`,
+		`"point_window_at"`,
 		`"point_element_at"`,
 		`"point_adjust_depth"`,
 		`"point_extract_context"`,
@@ -32,14 +35,38 @@ func TestMacCGQueryPointOpsProtocolAndMirror(t *testing.T) {
 		`0..<nodes.count`,
 		`!isSecure && maxSiblings > 0`,
 		`enableElectronAccessibility(pid: pid, timeout: 0.04)`,
+		`"window_changed"`,
+		`"window_bounds"`,
+		`"match_quality"`,
+		`"ambiguous"`,
+		`pointRevalidateWindowHit`,
+		`AXUIElementCopyMultipleAttributeValues`,
+		`pointBuildWindowSnapshot`,
+		`pointBuildScopeLadder`,
+		`pointClipToWindow`,
+		`Contents/Frameworks/Electron Framework.framework`,
+		`Contents/Frameworks/Chromium Embedded Framework.framework`,
+		`pointChainIsSecure(entry.rawNodes`,
 	} {
 		if !strings.Contains(embBlock, want) {
 			t.Fatalf("shared Swift block missing required point-chat token %s", want)
 		}
 	}
-	for _, forbidden := range []string{"CGWindowListCreateImage", "osascript", "NSAppleScript"} {
+	for _, forbidden := range []string{"ScreenCaptureKit", "SCStream", "NSApplication.shared", "CGWindowListCreateImage", "osascript", "NSAppleScript"} {
 		if strings.Contains(embBlock, forbidden) {
 			t.Fatalf("shared Swift block must not reference %q", forbidden)
+		}
+	}
+	wsText := string(wsRaw)
+	for _, wantSCK := range []string{
+		`"point_capture_window"`,
+		`SCScreenshotManager.captureImage`,
+		`ignoreShadowsSingleWindow = true`,
+		`captureResolution = .best`,
+		`owningApp.processID == pid_t(pid)`,
+	} {
+		if !strings.Contains(wsText, wantSCK) {
+			t.Fatalf("linger-window-share.swift missing ScreenCaptureKit single-window capture token %s", wantSCK)
 		}
 	}
 
@@ -74,6 +101,14 @@ func TestMacCGQueryPointOpsProtocolAndMirror(t *testing.T) {
 		mustNoErr(t, json.Unmarshal(sc.Bytes(), &out))
 		return out
 	}
+	beginRes := sendReq(map[string]any{"id": "pt-begin", "op": "point_begin_session"})
+	if beginRes["id"] != "pt-begin" || beginRes["ok"] != true {
+		t.Fatalf("unexpected point_begin_session reply: %#v", beginRes)
+	}
+	winMiss := sendReq(map[string]any{"id": "pt-win-miss", "op": "point_window_at", "x": -999999, "y": -999999, "exclude_pids": []int{os.Getpid()}})
+	if winMiss["id"] != "pt-win-miss" || winMiss["ok"] != true || winMiss["found"] != false {
+		t.Fatalf("unexpected point_window_at miss reply: %#v", winMiss)
+	}
 	miss := sendReq(map[string]any{"id": "pt-miss", "op": "point_element_at", "x": -999999, "y": -999999, "exclude_pids": []int{os.Getpid()}})
 	if miss["id"] != "pt-miss" || miss["ok"] != true || miss["found"] != false {
 		t.Fatalf("unexpected point_element_at miss reply: %#v", miss)
@@ -85,5 +120,13 @@ func TestMacCGQueryPointOpsProtocolAndMirror(t *testing.T) {
 	ctxMiss := sendReq(map[string]any{"id": "pt-ctx", "op": "point_extract_context", "x": -999999, "y": -999999, "exclude_pids": []int{os.Getpid()}})
 	if ctxMiss["id"] != "pt-ctx" || ctxMiss["ok"] != true || ctxMiss["found"] != false {
 		t.Fatalf("unexpected point_extract_context miss reply: %#v", ctxMiss)
+	}
+	capUnsupported := sendReq(map[string]any{"id": "pt-cap", "op": "point_capture_window", "window_id": 1, "pid": os.Getpid()})
+	if capUnsupported["id"] != "pt-cap" || capUnsupported["ok"] != false || capUnsupported["error"] != "unsupported_op" {
+		t.Fatalf("standalone mac_cg_query_darwin.swift must report unsupported_op for point_capture_window: %#v", capUnsupported)
+	}
+	endRes := sendReq(map[string]any{"id": "pt-end", "op": "point_end_session"})
+	if endRes["id"] != "pt-end" || endRes["ok"] != true {
+		t.Fatalf("unexpected point_end_session reply: %#v", endRes)
 	}
 }

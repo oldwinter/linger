@@ -3,69 +3,40 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-import { isSensitivePrivacyTarget } from "./context-envelope.js";
+import {
+  parseExtractedContext,
+  parseHoverResult,
+  parseWindowCaptureResult,
+  readFiniteNumber,
+  type NativeExtractedContext,
+  type NativeHoverResult,
+  type NativeMatchQuality,
+  type NativePointRect,
+  type NativeSurroundingItem,
+  type NativeWindowCaptureInput,
+  type NativeWindowCaptureResult,
+} from "./native-ax-protocol.js";
 
-export interface NativePointRect {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface NativeHoverResult {
-  readonly found: boolean;
-  readonly kind: "ax_element" | "window_fallback";
-  readonly token?: string;
-  readonly pid?: number;
-  readonly windowId?: number;
-  readonly appName: string;
-  readonly bundleId?: string;
-  readonly appPath?: string;
-  readonly windowTitle?: string;
-  readonly role?: string;
-  readonly subrole?: string;
-  readonly roleDescription?: string;
-  readonly title?: string;
-  readonly description?: string;
-  readonly valuePreview?: string;
-  readonly isSecure: boolean;
-  readonly bounds: NativePointRect;
-  readonly depthIndex: number;
-  readonly maxDepthIndex: number;
-  readonly browserUrl?: string;
-}
-
-export interface NativeSurroundingItem {
-  readonly role?: string;
-  readonly text: string;
-}
-
-export interface NativeExtractedContext {
-  readonly found: boolean;
-  readonly kind: "ax_element" | "window_fallback";
-  readonly pid?: number;
-  readonly windowId?: number;
-  readonly appName: string;
-  readonly bundleId?: string;
-  readonly appPath?: string;
-  readonly windowTitle?: string;
-  readonly browserUrl?: string;
-  readonly role?: string;
-  readonly subrole?: string;
-  readonly roleDescription?: string;
-  readonly title?: string;
-  readonly description?: string;
-  readonly value?: string;
-  readonly selectedText?: string;
-  readonly isSecure: boolean;
-  readonly bounds: NativePointRect;
-  readonly surrounding: readonly NativeSurroundingItem[];
-  readonly truncated: boolean;
-}
+export type {
+  NativeExtractedContext,
+  NativeHoverResult,
+  NativeMatchQuality,
+  NativePointRect,
+  NativeSurroundingItem,
+  NativeWindowCaptureInput,
+  NativeWindowCaptureResult,
+};
 
 export interface PointNativeBridge {
   warmup(): Promise<void>;
+  beginSession?(): Promise<void>;
+  endSession?(): Promise<void>;
   hoverAt(input: {
+    x: number;
+    y: number;
+    excludePids: readonly number[];
+  }): Promise<NativeHoverResult | null>;
+  windowAt?(input: {
     x: number;
     y: number;
     excludePids: readonly number[];
@@ -82,6 +53,9 @@ export interface PointNativeBridge {
     maxChars?: number;
     maxSiblings?: number;
   }): Promise<NativeExtractedContext | null>;
+  captureWindow?(
+    input: NativeWindowCaptureInput,
+  ): Promise<NativeWindowCaptureResult | null>;
   dispose(): void;
 }
 
@@ -116,6 +90,7 @@ interface HelperSpawnSpec {
 }
 
 interface PendingRpc {
+  readonly op: string;
   readonly resolve: (value: Record<string, unknown> | null) => void;
   readonly timer: ReturnType<typeof setTimeout>;
 }
@@ -132,21 +107,22 @@ interface QueuedHoverRequest {
 const READY_PROTOCOL = "linger-cg-query-v1";
 const DARWIN_READY_TIMEOUT_MS = 2_000;
 const WIN32_POWERSHELL_READY_TIMEOUT_MS = 4_000;
-const DARWIN_HOVER_TIMEOUT_MS = 300;
+const DARWIN_HOVER_TIMEOUT_MS = 450;
 const WIN32_HOVER_TIMEOUT_MS = 550;
 const LINUX_HOVER_TIMEOUT_MS = 300;
 const DEFAULT_MAX_CONSECUTIVE_TIMEOUTS = 3;
-const EXTRACT_CONTEXT_TIMEOUT_MS = 350;
+const EXTRACT_CONTEXT_TIMEOUT_MS = 450;
+const SESSION_OP_TIMEOUT_MS = 300;
+const WINDOW_CAPTURE_TIMEOUT_MS = 2_500;
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const MAX_STDOUT_BUFFER_BYTES = 4 * 1024 * 1024;
 const NODE_SCRIPT_EXTENSIONS = new Set([".mjs", ".cjs", ".js"]);
-
-const SECURE_ROLES = new Set([
-  "axsecuretextfield",
-  "axsecuretextarea",
-  "axpasswordfield",
-  "password text",
-  "password",
+const UNSUPPORTED_OPTIONAL_OP_KEY = "__unsupportedOptionalOp";
+const OPTIONAL_POINT_OPS = new Set([
+  "point_begin_session",
+  "point_end_session",
+  "point_window_at",
+  "point_capture_window",
 ]);
 
 const WINDOWS_UIA_PS_SCRIPT = String.raw`& {
@@ -697,159 +673,6 @@ function isWaylandSession(env: NodeJS.ProcessEnv): boolean {
   return Boolean(env.WAYLAND_DISPLAY) && !env.DISPLAY;
 }
 
-function readOptionalString(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function readOptionalNonEmptyString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? value : undefined;
-}
-
-function readFiniteNumber(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
-}
-
-function readOptionalFiniteNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value)
-    ? value
-    : undefined;
-}
-
-function isSecureMetadata(raw: Record<string, unknown>): boolean {
-  if (raw.is_secure === true || raw.isSecure === true) {
-    return true;
-  }
-  const role = (readOptionalString(raw.role) ?? "").trim().toLowerCase();
-  const subrole = (readOptionalString(raw.subrole) ?? "").trim().toLowerCase();
-  if (SECURE_ROLES.has(role) || SECURE_ROLES.has(subrole)) {
-    return true;
-  }
-  if (
-    subrole.includes("secure") ||
-    subrole.includes("password") ||
-    role.includes("secure") ||
-    role.includes("password")
-  ) {
-    return true;
-  }
-  const appName = readOptionalString(raw.app_name);
-  const bundleId = readOptionalNonEmptyString(raw.bundle_id);
-  const windowTitle = readOptionalNonEmptyString(raw.window_title);
-  return isSensitivePrivacyTarget({
-    ...(appName !== undefined ? { appName } : {}),
-    ...(bundleId !== undefined ? { bundleId } : {}),
-    ...(windowTitle !== undefined ? { windowTitle } : {}),
-  });
-}
-
-function parseRect(
-  raw: unknown,
-  convert?: (rect: NativePointRect) => NativePointRect,
-): NativePointRect {
-  const rec =
-    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-  const base: NativePointRect = {
-    x: readFiniteNumber(rec.x, 0),
-    y: readFiniteNumber(rec.y, 0),
-    width: Math.max(0, readFiniteNumber(rec.width, 0)),
-    height: Math.max(0, readFiniteNumber(rec.height, 0)),
-  };
-  if (!convert) return base;
-  const mapped = convert(base);
-  return {
-    x: readFiniteNumber(mapped.x, base.x),
-    y: readFiniteNumber(mapped.y, base.y),
-    width: Math.max(0, readFiniteNumber(mapped.width, base.width)),
-    height: Math.max(0, readFiniteNumber(mapped.height, base.height)),
-  };
-}
-
-function parseHoverResult(
-  raw: Record<string, unknown>,
-  physicalToDipRect?: (rect: NativePointRect) => NativePointRect,
-): NativeHoverResult | null {
-  if (raw.found !== true) return null;
-  const isSecure = isSecureMetadata(raw);
-  const kind: "ax_element" | "window_fallback" =
-    raw.kind === "ax_element" ? "ax_element" : "window_fallback";
-  const depthIndex = Math.max(
-    0,
-    Math.trunc(readFiniteNumber(raw.depth_index, 0)),
-  );
-  const maxDepthIndex = Math.max(
-    depthIndex,
-    Math.trunc(readFiniteNumber(raw.max_depth_index, 0)),
-  );
-  return {
-    found: true,
-    kind,
-    token: readOptionalNonEmptyString(raw.token),
-    pid: readOptionalFiniteNumber(raw.pid),
-    windowId: readOptionalFiniteNumber(raw.window_id),
-    appName: readOptionalString(raw.app_name) ?? "",
-    bundleId: readOptionalNonEmptyString(raw.bundle_id),
-    appPath: readOptionalNonEmptyString(raw.app_path),
-    windowTitle: readOptionalNonEmptyString(raw.window_title),
-    role: readOptionalNonEmptyString(raw.role),
-    subrole: readOptionalNonEmptyString(raw.subrole),
-    roleDescription: readOptionalNonEmptyString(raw.role_description),
-    title: readOptionalNonEmptyString(raw.title),
-    description: readOptionalNonEmptyString(raw.description),
-    valuePreview: isSecure ? "" : readOptionalString(raw.value_preview),
-    isSecure,
-    bounds: parseRect(raw.bounds, physicalToDipRect),
-    depthIndex,
-    maxDepthIndex,
-    browserUrl: readOptionalNonEmptyString(raw.browser_url),
-  };
-}
-
-function parseExtractedContext(
-  raw: Record<string, unknown>,
-  physicalToDipRect?: (rect: NativePointRect) => NativePointRect,
-): NativeExtractedContext | null {
-  if (raw.found !== true) return null;
-  const isSecure = isSecureMetadata(raw);
-  const kind: "ax_element" | "window_fallback" =
-    raw.kind === "ax_element" ? "ax_element" : "window_fallback";
-  const rawSurrounding =
-    !isSecure && Array.isArray(raw.surrounding) ? raw.surrounding : [];
-  const surrounding: NativeSurroundingItem[] = [];
-  for (const item of rawSurrounding) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    if (isSecureMetadata(rec)) continue;
-    const text = readOptionalString(rec.text);
-    if (!text) continue;
-    const role = readOptionalNonEmptyString(rec.role);
-    surrounding.push(role !== undefined ? { role, text } : { text });
-  }
-  return {
-    found: true,
-    kind,
-    pid: readOptionalFiniteNumber(raw.pid),
-    windowId: readOptionalFiniteNumber(raw.window_id),
-    appName: readOptionalString(raw.app_name) ?? "",
-    bundleId: readOptionalNonEmptyString(raw.bundle_id),
-    appPath: readOptionalNonEmptyString(raw.app_path),
-    windowTitle: readOptionalNonEmptyString(raw.window_title),
-    browserUrl: readOptionalNonEmptyString(raw.browser_url),
-    role: readOptionalNonEmptyString(raw.role),
-    subrole: readOptionalNonEmptyString(raw.subrole),
-    roleDescription: readOptionalNonEmptyString(raw.role_description),
-    title: readOptionalNonEmptyString(raw.title),
-    description: readOptionalNonEmptyString(raw.description),
-    value: isSecure ? "" : readOptionalString(raw.value),
-    selectedText: isSecure ? "" : readOptionalString(raw.selected_text),
-    isSecure,
-    bounds: parseRect(raw.bounds, physicalToDipRect),
-    surrounding,
-    truncated: raw.truncated === true,
-  };
-}
-
 function spawnSpecForBinary(
   binaryPath: string,
   readyTimeoutMs: number,
@@ -931,6 +754,7 @@ class JsonLinePointBridge implements PointNativeBridge {
   private nextRequestSeq = 0;
   private consecutiveTimeouts = 0;
   private readonly pending = new Map<string, PendingRpc>();
+  private readonly unsupportedOptionalOps = new Set<string>();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private disabled = false;
@@ -964,6 +788,114 @@ class JsonLinePointBridge implements PointNativeBridge {
   async warmup(): Promise<void> {
     if (this.disposed || this.disabled) return;
     await this.ensureReady();
+  }
+
+  async beginSession(): Promise<void> {
+    if (
+      this.disposed ||
+      this.disabled ||
+      this.unsupportedOptionalOps.has("point_begin_session")
+    ) {
+      return;
+    }
+    await this.sendRequest(
+      { op: "point_begin_session" },
+      SESSION_OP_TIMEOUT_MS,
+    );
+  }
+
+  async endSession(): Promise<void> {
+    if (
+      this.disposed ||
+      this.disabled ||
+      !this.child ||
+      !this.ready ||
+      this.unsupportedOptionalOps.has("point_end_session")
+    ) {
+      return;
+    }
+    await this.sendRequest({ op: "point_end_session" }, SESSION_OP_TIMEOUT_MS);
+  }
+
+  async windowAt(input: {
+    x: number;
+    y: number;
+    excludePids: readonly number[];
+  }): Promise<NativeHoverResult | null> {
+    if (
+      this.disposed ||
+      this.disabled ||
+      !Number.isFinite(input.x) ||
+      !Number.isFinite(input.y)
+    ) {
+      return null;
+    }
+    if (this.unsupportedOptionalOps.has("point_window_at")) {
+      return this.hoverAt(input);
+    }
+    const pt = this.toPhysicalPoint(input.x, input.y);
+    const raw = await this.sendRequest(
+      {
+        op: "point_window_at",
+        x: pt.x,
+        y: pt.y,
+        exclude_pids: input.excludePids,
+      },
+      this.hoverTimeoutMs,
+    );
+    if (raw && raw[UNSUPPORTED_OPTIONAL_OP_KEY] === true) {
+      return this.hoverAt(input);
+    }
+    return raw ? parseHoverResult(raw, this.physicalToDipRect) : null;
+  }
+
+  async captureWindow(
+    input: NativeWindowCaptureInput,
+  ): Promise<NativeWindowCaptureResult | null> {
+    if (
+      this.disposed ||
+      this.disabled ||
+      this.unsupportedOptionalOps.has("point_capture_window") ||
+      !Number.isFinite(input.windowId) ||
+      input.windowId <= 0 ||
+      !Number.isFinite(input.pid) ||
+      input.pid <= 0
+    ) {
+      return null;
+    }
+    const payload: Record<string, unknown> = {
+      op: "point_capture_window",
+      window_id: Math.trunc(input.windowId),
+      pid: Math.trunc(input.pid),
+    };
+    if (input.cropBounds) {
+      payload.crop_bounds = {
+        x: input.cropBounds.x,
+        y: input.cropBounds.y,
+        width: input.cropBounds.width,
+        height: input.cropBounds.height,
+      };
+    }
+    if (typeof input.maxEdge === "number" && Number.isFinite(input.maxEdge)) {
+      payload.max_edge = Math.trunc(input.maxEdge);
+    }
+    if (
+      typeof input.maxPngBytes === "number" &&
+      Number.isFinite(input.maxPngBytes)
+    ) {
+      payload.max_png_bytes = Math.trunc(input.maxPngBytes);
+    }
+    if (
+      typeof input.jpegQuality === "number" &&
+      Number.isFinite(input.jpegQuality)
+    ) {
+      payload.jpeg_quality = Math.trunc(input.jpegQuality);
+    }
+    const raw = await this.sendRequest(payload, WINDOW_CAPTURE_TIMEOUT_MS);
+    if (!raw || raw[UNSUPPORTED_OPTIONAL_OP_KEY] === true) {
+      return null;
+    }
+    return parseWindowCaptureResult(raw);
   }
 
   hoverAt(input: {
@@ -1172,6 +1104,7 @@ class JsonLinePointBridge implements PointNativeBridge {
       this.ready = false;
       this.consecutiveTimeouts = 0;
       this.stdoutBuffer = "";
+      this.unsupportedOptionalOps.clear();
 
       const readyTimer = setTimeout(() => {
         this.log?.warn("point-chat native helper ready banner timed out", {
@@ -1300,6 +1233,12 @@ class JsonLinePointBridge implements PointNativeBridge {
 
     if (msg.ok === false) {
       if (msg.error === "unsupported_op") {
+        if (OPTIONAL_POINT_OPS.has(entry.op)) {
+          this.unsupportedOptionalOps.add(entry.op);
+          entry.resolve({ [UNSUPPORTED_OPTIONAL_OP_KEY]: true });
+          this.scheduleIdleShutdown();
+          return;
+        }
         this.log?.warn(
           "point-chat native helper reported unsupported_op; disabling AX snapping for this session",
         );
@@ -1354,7 +1293,11 @@ class JsonLinePointBridge implements PointNativeBridge {
       }, timeoutMs);
       timer.unref();
 
-      this.pending.set(id, { resolve, timer });
+      this.pending.set(id, {
+        op: typeof body.op === "string" ? body.op : "",
+        resolve,
+        timer,
+      });
       try {
         activeChild.stdin.write(line, "utf8");
       } catch {
@@ -1440,9 +1383,13 @@ class JsonLinePointBridge implements PointNativeBridge {
 
 const NOOP_BRIDGE: PointNativeBridge = {
   warmup: () => Promise.resolve(),
+  beginSession: () => Promise.resolve(),
+  endSession: () => Promise.resolve(),
   hoverAt: () => Promise.resolve(null),
+  windowAt: () => Promise.resolve(null),
   adjustDepth: () => Promise.resolve(null),
   extractContext: () => Promise.resolve(null),
+  captureWindow: () => Promise.resolve(null),
   dispose: () => {},
 };
 

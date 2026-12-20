@@ -324,6 +324,20 @@
         flex: none;
       }
 
+      .context-pill-mode {
+        display: inline-flex;
+        align-items: center;
+        height: 17px;
+        padding: 0 6px;
+        border-radius: 4px;
+        background: var(--pc-badge-bg);
+        color: var(--pc-muted);
+        font-size: 10.5px;
+        font-weight: 550;
+        white-space: nowrap;
+        flex: none;
+      }
+
       .context-pill-secure {
         display: inline-flex;
         align-items: center;
@@ -559,6 +573,7 @@
           id="context-pill-target"
           hidden
         ></span>
+        <span class="context-pill-mode" id="context-pill-mode" hidden></span>
         <span class="context-pill-depth" id="context-pill-depth" hidden></span>
         <span class="context-pill-secure" id="context-pill-secure" hidden>
           <svg
@@ -630,6 +645,7 @@
       const contextPillApp = document.getElementById("context-pill-app");
       const contextPillSep = document.getElementById("context-pill-sep");
       const contextPillTarget = document.getElementById("context-pill-target");
+      const contextPillMode = document.getElementById("context-pill-mode");
       const contextPillDepth = document.getElementById("context-pill-depth");
       const contextPillSecure = document.getElementById("context-pill-secure");
       const marqueeBox = document.getElementById("marquee-box");
@@ -654,6 +670,8 @@
 
       let hoveredPayload = null;
       let hasShownHighlight = false;
+      let lastHighlightKey = "";
+      let lastPillKey = "";
       let pointerActive = false;
       let pointerOverBanner = false;
       let pointerClientX = 0;
@@ -798,21 +816,40 @@
         cursorPill.style.transform = `translate3d(${Math.round(pillX)}px, ${Math.round(pillY)}px, 0)`;
       };
 
-      const renderHighlight = (bounds, locked) => {
+      const isWindowModePayload = (payload) =>
+        Boolean(
+          payload &&
+          (payload.mode === "window" ||
+            payload.matchQuality === "window_fallback" ||
+            payload.matchQuality === "ambiguous"),
+        );
+
+      const renderHighlight = (bounds, locked, mode = "element") => {
         const local = toLocalBounds(bounds);
         if (!local) {
           highlightBox.hidden = true;
           hasShownHighlight = false;
+          lastHighlightKey = "";
           return;
         }
+        const rx = Math.round(local.x);
+        const ry = Math.round(local.y);
+        const rw = Math.round(local.width);
+        const rh = Math.round(local.height);
+        const nextKey = `${rx},${ry},${rw},${rh},${locked ? 1 : 0},${mode}`;
+        if (!highlightBox.hidden && nextKey === lastHighlightKey) {
+          return;
+        }
+        lastHighlightKey = nextKey;
         highlightBox.dataset.locked = locked ? "true" : "false";
+        highlightBox.dataset.mode = mode;
         if (!hasShownHighlight) {
           highlightBox.dataset.instant = "true";
         }
         highlightBox.hidden = false;
-        highlightBox.style.transform = `translate3d(${Math.round(local.x)}px, ${Math.round(local.y)}px, 0)`;
-        highlightBox.style.width = `${Math.round(local.width)}px`;
-        highlightBox.style.height = `${Math.round(local.height)}px`;
+        highlightBox.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+        highlightBox.style.width = `${rw}px`;
+        highlightBox.style.height = `${rh}px`;
         if (!hasShownHighlight) {
           hasShownHighlight = true;
           requestAnimationFrame(() => {
@@ -829,13 +866,39 @@
           !payload.bounds
         ) {
           contextPill.hidden = true;
+          lastPillKey = "";
           return;
         }
         const local = toLocalBounds(payload.bounds);
         if (!local) {
           contextPill.hidden = true;
+          lastPillKey = "";
           return;
         }
+
+        const windowMode = isWindowModePayload(payload);
+        const pillKey = [
+          Math.round(local.x),
+          Math.round(local.y),
+          Math.round(local.width),
+          Math.round(local.height),
+          payload.token || "",
+          payload.mode || "",
+          payload.matchQuality || "",
+          payload.appName || "",
+          payload.label || "",
+          payload.windowTitle || "",
+          payload.role || "",
+          payload.scopeDepth ?? "",
+          payload.maxScopeDepth ?? "",
+          payload.isSecure ? "1" : "0",
+          payload.appIconDataUrl || "",
+          windowMode ? "w" : "e",
+        ].join("|");
+        if (!contextPill.hidden && pillKey === lastPillKey) {
+          return;
+        }
+        lastPillKey = pillKey;
 
         const iconUrl = safeDataImageUrl(payload.appIconDataUrl);
         if (iconUrl) {
@@ -865,6 +928,14 @@
           contextPillSep.hidden = true;
           contextPillTarget.hidden = true;
           contextPillTarget.textContent = "";
+        }
+
+        if (windowMode) {
+          contextPillMode.textContent = t("overlayModeWindow");
+          contextPillMode.hidden = false;
+        } else {
+          contextPillMode.hidden = true;
+          contextPillMode.textContent = "";
         }
 
         const depthText = extractDepthLabel(payload);
@@ -918,13 +989,14 @@
           a11yBanner.hidden = true;
           bottomHint.hidden = true;
           contextPill.hidden = true;
+          lastPillKey = "";
           marqueeBox.hidden = true;
           cursorReticle.hidden = true;
           cursorPill.hidden = true;
           stageEl.dataset.customCursor = "false";
           const locked =
             overlayState.lockedBounds || overlayState.capture?.bounds;
-          renderHighlight(locked, true);
+          renderHighlight(locked, true, overlayState.lockedMode || "element");
           return;
         }
 
@@ -933,6 +1005,8 @@
           bottomHint.hidden = true;
           highlightBox.hidden = true;
           contextPill.hidden = true;
+          lastHighlightKey = "";
+          lastPillKey = "";
           marqueeBox.hidden = true;
           cursorReticle.hidden = true;
           cursorPill.hidden = true;
@@ -947,11 +1021,17 @@
         if (!isDragging) {
           marqueeBox.hidden = true;
           if (hoveredPayload?.bounds) {
-            renderHighlight(hoveredPayload.bounds, false);
+            renderHighlight(
+              hoveredPayload.bounds,
+              false,
+              isWindowModePayload(hoveredPayload) ? "window" : "element",
+            );
             renderContextPill(hoveredPayload);
           } else {
             highlightBox.hidden = true;
             contextPill.hidden = true;
+            lastHighlightKey = "";
+            lastPillKey = "";
           }
         }
         positionCursorVisuals(pointerClientX, pointerClientY);
@@ -1112,6 +1192,8 @@
             isDragging = true;
             highlightBox.hidden = true;
             contextPill.hidden = true;
+            lastHighlightKey = "";
+            lastPillKey = "";
           }
           if (isDragging) {
             renderMarquee(dragStartX, dragStartY, event.clientX, event.clientY);
@@ -1183,7 +1265,20 @@
           bounds: targetBounds,
           mode: hoveredPayload?.mode || "element",
         };
-        api()?.commitElement?.(commitPayload);
+        void Promise.resolve(api()?.commitElement?.(commitPayload))
+          .then((res) => {
+            if (res && res.ok === false && overlayState.stage === "picking") {
+              hoveredPayload = null;
+              activeHoverToken = null;
+              lastHighlightKey = "";
+              lastPillKey = "";
+              renderStage();
+              if (pointerActive && !pointerOverBanner) {
+                scheduleHover(pointerClientX, pointerClientY);
+              }
+            }
+          })
+          .catch(() => undefined);
       });
 
       stageEl.addEventListener("pointercancel", () => {
@@ -1288,6 +1383,7 @@
           return;
         MESSAGES.language = payload.language || MESSAGES.language;
         MESSAGES.messages = payload.messages;
+        lastPillKey = "";
         document.documentElement.lang = MESSAGES.language;
         for (const el of document.querySelectorAll("[data-t]")) {
           el.textContent = t(el.dataset.t);
