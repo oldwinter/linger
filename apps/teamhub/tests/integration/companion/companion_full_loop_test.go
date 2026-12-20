@@ -1226,6 +1226,11 @@ func TestE2E_6_AirGappedZeroByteHardBlockAndNetworkActivityAudit(t *testing.T) {
 	if err != nil || relayView.RelayURL == "" || relayView.StaticPublicKey == "" {
 		t.Fatalf("RelayStatus initial refresh = %+v, err = %v", relayView, err)
 	}
+	// The harness advertises a public wss:// Relay URL to exercise production validation,
+	// while the in-process server remains a plain ws:// loopback endpoint for actual dialing.
+	if relayView.RelayURL != "wss://relay.companion.example" {
+		t.Fatalf("RelayStatus advertised relay URL = %q, want test public wss:// URL", relayView.RelayURL)
+	}
 
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
@@ -1257,12 +1262,12 @@ func TestE2E_6_AirGappedZeroByteHardBlockAndNetworkActivityAudit(t *testing.T) {
 
 	gw.SetRelays([]mobilegateway.Relay{{
 		ID:              "relay_companion",
-		URL:             relayView.RelayURL,
+		URL:             cloudProc.wsURL,
 		Label:           "Companion Cloud Relay",
 		StaticPublicKey: relayView.StaticPublicKey,
 	}})
 	waitUntil(t, 5*time.Second, "initial RelayConnected before Air-Gapped", func() bool {
-		return gw.RelayConnected(relayView.RelayURL)
+		return gw.RelayConnected(cloudProc.wsURL)
 	})
 
 	// Clear ledger & snapshot server request count immediately before enabling Air-Gapped mode.
@@ -1287,7 +1292,7 @@ func TestE2E_6_AirGappedZeroByteHardBlockAndNetworkActivityAudit(t *testing.T) {
 		t.Fatalf("gateway did not clear relays in Air-Gapped mode: relays=%+v airGapped=%v", gw.Relays(), gw.IsAirGapped())
 	}
 	waitUntil(t, 3*time.Second, "gateway RelayConnected false under Air-Gapped", func() bool {
-		return !gw.RelayConnected(relayView.RelayURL)
+		return !gw.RelayConnected(cloudProc.wsURL)
 	})
 	if activeRelays, err := svc.ActiveRelayNodes(scopedCtx); err != nil || len(activeRelays) != 0 {
 		t.Fatalf("ActiveRelayNodes under Air-Gapped = %+v, %v; want empty", activeRelays, err)
