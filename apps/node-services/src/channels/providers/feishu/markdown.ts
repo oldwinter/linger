@@ -3,7 +3,7 @@ import { channelPlainText } from "@linger/service-kit/channel-bridge";
 import { FEISHU_MAX_TEXT_CHARS } from "./protocol.js";
 
 const URL_RE = /https?:\/\/[^\s<>]+/gu;
-const FENCE_RE = /^\s*(```|~~~)/u;
+const FENCE_LINE_RE = /^( {0,3})(`{3,}|~{3,})(.*)$/u;
 const TRAILING_URL_PUNCTUATION_RE = /[.,;:!?"']+$/u;
 
 function urlSpans(
@@ -71,8 +71,7 @@ export function splitFeishuPlainText(
     }
     const lineBreak = rest.lastIndexOf("\n", cut - 1);
     const line = rest.slice(0, Math.max(0, lineBreak));
-    const fenceMatches = line.match(new RegExp(FENCE_RE.source, "g"));
-    if (fenceMatches && fenceMatches.length % 2 === 1) {
+    if (hasUnclosedFeishuFence(line)) {
       const fenceCut = line.lastIndexOf("\n");
       if (fenceCut > 0) cut = fenceCut;
     }
@@ -124,9 +123,26 @@ export function extractFeishuPairingCode(
 }
 
 export function hasUnclosedFeishuFence(text: string): boolean {
-  let count = 0;
+  let opening: { readonly char: string; readonly length: number } | undefined;
   for (const line of text.split("\n")) {
-    if (FENCE_RE.test(line)) count += 1;
+    const match = FENCE_LINE_RE.exec(line);
+    if (!match) continue;
+    const marker = match[2];
+    const info = match[3] ?? "";
+    if (!marker) continue;
+    const markerChar = marker.slice(0, 1);
+    if (!opening) {
+      if (markerChar === "`" && info.includes("`")) continue;
+      opening = { char: markerChar, length: marker.length };
+      continue;
+    }
+    if (
+      markerChar === opening.char &&
+      marker.length >= opening.length &&
+      /^\s*$/u.test(info)
+    ) {
+      opening = undefined;
+    }
   }
-  return count % 2 === 1;
+  return opening !== undefined;
 }

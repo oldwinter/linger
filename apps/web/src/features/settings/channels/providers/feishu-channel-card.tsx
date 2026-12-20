@@ -1,5 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { useT } from "@/i18n/use-translation";
 import { Select, SelectItem } from "@/components/ui/select";
@@ -20,6 +20,12 @@ const OPEN_PLATFORM: Record<Region, string> = {
   lark: "https://open.larksuite.com",
 };
 
+export function feishuRegionFromBinding(
+  binding: IMChannelBinding | undefined,
+): Region {
+  return binding?.region === "lark" ? "lark" : "feishu";
+}
+
 export function FeishuChannelCard({
   available,
   binding,
@@ -32,7 +38,11 @@ export function FeishuChannelCard({
   readonly loading: boolean;
 }) {
   const t = useT();
-  const [region, setRegion] = useState<Region>("feishu");
+  const savedRegion = feishuRegionFromBinding(binding);
+  const [region, setRegion] = useState<Region>(savedRegion);
+  useEffect(() => {
+    setRegion(savedRegion);
+  }, [binding?.id, savedRegion]);
   const [appId, setAppId] = useState("");
   const portal = OPEN_PLATFORM[region];
   const setupSteps: readonly ChannelSetupStep[] = [

@@ -12,6 +12,7 @@ import {
   FEISHU_API_TIMEOUT_MS,
   FEISHU_MAX_API_RESPONSE_BYTES,
   FEISHU_MAX_INBOUND_MEDIA_BYTES,
+  FEISHU_MAX_OUTBOUND_MEDIA_BYTES,
   FEISHU_MEDIA_TIMEOUT_MS,
   feishuApiOrigin,
   type FeishuRegion,
@@ -32,6 +33,7 @@ export class FeishuApiError extends Error {
   readonly apiCode: number | undefined;
   readonly retryAfterSec: number | undefined;
   readonly confirmedNotSent: boolean;
+  readonly ambiguousDelivery: boolean;
 
   constructor(params: {
     readonly endpoint: string;
@@ -40,25 +42,32 @@ export class FeishuApiError extends Error {
     readonly message?: string;
     readonly retryAfterSec?: number;
     readonly confirmedNotSent?: boolean;
+    readonly ambiguousDelivery?: boolean;
   }) {
     super(
-      `Feishu ${params.endpoint} failed (HTTP ${String(params.httpStatus)})`,
+      params.message?.trim() ||
+        `Feishu ${params.endpoint} failed (HTTP ${String(params.httpStatus)})`,
     );
     this.name = "FeishuApiError";
     this.httpStatus = params.httpStatus;
     this.apiCode = params.apiCode;
     this.retryAfterSec = params.retryAfterSec;
-    this.confirmedNotSent = params.confirmedNotSent ?? params.httpStatus >= 400;
+    this.ambiguousDelivery = params.ambiguousDelivery ?? false;
+    this.confirmedNotSent = this.ambiguousDelivery
+      ? false
+      : (params.confirmedNotSent ?? params.httpStatus >= 400);
   }
 }
 
 export class FeishuTransientError extends Error {
   readonly retryAfterSec: number | undefined;
+  readonly receivedBytes: number;
 
-  constructor(message: string, retryAfterSec?: number) {
+  constructor(message: string, retryAfterSec?: number, receivedBytes = 0) {
     super(message);
     this.name = "FeishuTransientError";
     this.retryAfterSec = retryAfterSec;
+    this.receivedBytes = receivedBytes;
   }
 }
 
@@ -87,16 +96,76 @@ function retryAfterSeconds(response: Response): number | undefined {
     : undefined;
 }
 
-async function readJson<T>(response: Response): Promise<FeishuApiEnvelope<T>> {
-  const body = await response.text();
-  if (encoder.encode(body).byteLength > FEISHU_MAX_API_RESPONSE_BYTES) {
-    throw new FeishuTransientError("Feishu response exceeded the size limit");
+export async function readFeishuResponseBytes(
+  response: Response,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const declaredLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    throw new FeishuTransientError(
+      "Feishu response exceeded the size limit",
+      undefined,
+      declaredLength,
+    );
   }
+  if (!response.body) return new Uint8Array();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
   try {
-    return JSON.parse(body) as FeishuApiEnvelope<T>;
-  } catch {
-    throw new FeishuTransientError("Feishu returned an invalid response");
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      const chunk =
+        next.value instanceof Uint8Array
+          ? next.value
+          : new Uint8Array(next.value);
+      received += chunk.byteLength;
+      if (received > maxBytes) {
+        await reader.cancel("Feishu response exceeded the size limit");
+        throw new FeishuTransientError(
+          "Feishu response exceeded the size limit",
+          undefined,
+          received,
+        );
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
   }
+  const body = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
+
+export async function readFeishuResponseJson<T>(
+  response: Response,
+  maxBytes = FEISHU_MAX_API_RESPONSE_BYTES,
+): Promise<{ readonly value: T; readonly receivedBytes: number }> {
+  const bytes = await readFeishuResponseBytes(response, maxBytes);
+  const body = new TextDecoder().decode(bytes);
+  try {
+    return { value: JSON.parse(body) as T, receivedBytes: bytes.byteLength };
+  } catch {
+    throw new FeishuTransientError(
+      "Feishu returned an invalid response",
+      undefined,
+      bytes.byteLength,
+    );
+  }
+}
+
+async function readJson<T>(response: Response): Promise<{
+  readonly envelope: FeishuApiEnvelope<T>;
+  readonly receivedBytes: number;
+}> {
+  const result = await readFeishuResponseJson<FeishuApiEnvelope<T>>(response);
+  return { envelope: result.value, receivedBytes: result.receivedBytes };
 }
 
 function combineSignal(
@@ -166,6 +235,8 @@ async function feishuRequestOnce<T>(options: FeishuRequestOptions): Promise<T> {
   );
   const mergedSignal = AbortSignal.any([signal, controller.signal]);
   let sent = 0;
+  let receivedBytes = 0;
+  let succeeded = false;
   try {
     if (options.beforePhysicalSend && !(await options.beforePhysicalSend())) {
       throw new FeishuApiError({
@@ -190,7 +261,9 @@ async function feishuRequestOnce<T>(options: FeishuRequestOptions): Promise<T> {
       },
       ...(body ? { body } : {}),
     });
-    const envelope = await readJson<T>(response);
+    const result = await readJson<T>(response);
+    receivedBytes = result.receivedBytes;
+    const envelope = result.envelope;
     if (
       !response.ok ||
       (typeof envelope.code === "number" && envelope.code !== 0)
@@ -205,6 +278,26 @@ async function feishuRequestOnce<T>(options: FeishuRequestOptions): Promise<T> {
         await options.disarmPhysicalSend?.().catch(() => undefined);
       }
       if (status >= 500 || status === 429) {
+        if (method === "POST" && status >= 500) {
+          throw new FeishuApiError({
+            endpoint: options.path,
+            httpStatus: status,
+            apiCode,
+            message: safeMessage(envelope.msg),
+            retryAfterSec: retryAfterSeconds(response),
+            ambiguousDelivery: true,
+          });
+        }
+        if (status === 429) {
+          throw new FeishuApiError({
+            endpoint: options.path,
+            httpStatus: status,
+            apiCode,
+            message: safeMessage(envelope.msg),
+            retryAfterSec: retryAfterSeconds(response),
+            confirmedNotSent: true,
+          });
+        }
         throw new FeishuTransientError(
           safeMessage(envelope.msg),
           retryAfterSeconds(response),
@@ -219,7 +312,26 @@ async function feishuRequestOnce<T>(options: FeishuRequestOptions): Promise<T> {
         confirmedNotSent: status < 500,
       });
     }
+    succeeded = true;
     return envelope.data ?? (envelope as unknown as T);
+  } catch (error) {
+    if (error instanceof FeishuTransientError)
+      receivedBytes = error.receivedBytes;
+    if (
+      method === "POST" &&
+      !(error instanceof FeishuApiError && error.confirmedNotSent) &&
+      !(error instanceof AirgapBlockedError)
+    ) {
+      if (error instanceof FeishuApiError && error.ambiguousDelivery)
+        throw error;
+      throw new FeishuApiError({
+        endpoint: options.path,
+        httpStatus: 502,
+        message: "Feishu POST delivery status is ambiguous",
+        ambiguousDelivery: true,
+      });
+    }
+    throw error;
   } finally {
     offAirgap();
     recordNodeNetworkActivity({
@@ -228,11 +340,13 @@ async function feishuRequestOnce<T>(options: FeishuRequestOptions): Promise<T> {
       targetUrlOrHost: host,
       boundary: "internet",
       sent,
-      received: 0,
+      received: receivedBytes,
       state:
         controller.signal.aborted || options.abortSignal?.aborted
           ? "cancelled"
-          : "complete",
+          : succeeded
+            ? "complete"
+            : "failed",
     });
   }
 }
@@ -518,6 +632,15 @@ export async function uploadFeishuMedia(options: {
     options.region,
   );
   const form = new FormData();
+  const maxBytes = FEISHU_MAX_OUTBOUND_MEDIA_BYTES;
+  if (options.bytes.byteLength > maxBytes) {
+    throw new FeishuApiError({
+      endpoint: path,
+      httpStatus: 413,
+      confirmedNotSent: true,
+      message: "Feishu outbound media exceeded the size limit",
+    });
+  }
   if (options.kind === "image") {
     form.append("image_type", "message");
     form.append(
@@ -538,6 +661,16 @@ export async function uploadFeishuMedia(options: {
     );
   }
   const controller = new AbortController();
+  const offAirgap = onNodeAirgapChange((enabled) => {
+    if (enabled && !controller.signal.aborted) {
+      recordNodeAirgapBlocked("channel", "media", new URL(url).hostname);
+      controller.abort(
+        new AirgapBlockedError(
+          "Air-Gapped Mode is active: Feishu media request aborted.",
+        ),
+      );
+    }
+  });
   const signal = options.signal
     ? AbortSignal.any([
         options.signal,
@@ -549,6 +682,8 @@ export async function uploadFeishuMedia(options: {
         AbortSignal.timeout(FEISHU_MEDIA_TIMEOUT_MS),
       ]);
   let sent = options.bytes.byteLength;
+  let receivedBytes = 0;
+  let succeeded = false;
   try {
     const response = await (options.fetchImpl ?? fetch)(url, {
       method: "POST",
@@ -557,9 +692,11 @@ export async function uploadFeishuMedia(options: {
       headers: { authorization: `Bearer ${token}` },
       body: form,
     });
-    const envelope = await readJson<{ image_key?: string; file_key?: string }>(
+    const result = await readJson<{ image_key?: string; file_key?: string }>(
       response,
     );
+    const envelope = result.envelope;
+    receivedBytes = result.receivedBytes;
     if (
       !response.ok ||
       (typeof envelope.code === "number" && envelope.code !== 0)
@@ -571,7 +708,9 @@ export async function uploadFeishuMedia(options: {
         httpStatus: response.status || 502,
         apiCode: envelope.code,
         retryAfterSec: retryAfterSeconds(response),
-        confirmedNotSent: response.status < 500,
+        ...(response.status >= 500
+          ? { ambiguousDelivery: true }
+          : { confirmedNotSent: true }),
       });
     }
     const key =
@@ -580,8 +719,25 @@ export async function uploadFeishuMedia(options: {
         : envelope.data?.file_key;
     if (!key)
       throw new FeishuTransientError("Feishu did not return a media key");
+    succeeded = true;
     return { kind: options.kind, key };
+  } catch (error) {
+    if (error instanceof FeishuTransientError)
+      receivedBytes = error.receivedBytes;
+    if (
+      error instanceof FeishuApiError ||
+      error instanceof AirgapBlockedError ||
+      signal.aborted
+    )
+      throw error;
+    throw new FeishuApiError({
+      endpoint: path,
+      httpStatus: 502,
+      message: "Feishu media upload delivery status is ambiguous",
+      ambiguousDelivery: true,
+    });
   } finally {
+    offAirgap();
     sent = Math.max(0, sent);
     recordNodeNetworkActivity({
       source: "channel",
@@ -589,8 +745,8 @@ export async function uploadFeishuMedia(options: {
       targetUrlOrHost: new URL(url).hostname,
       boundary: "internet",
       sent,
-      received: 0,
-      state: signal.aborted ? "cancelled" : "complete",
+      received: receivedBytes,
+      state: signal.aborted ? "cancelled" : succeeded ? "complete" : "failed",
     });
   }
 }
@@ -697,6 +853,7 @@ export async function downloadFeishuResource(options: {
     controller.signal,
   ]);
   let received = 0;
+  let succeeded = false;
   try {
     const response = await (options.fetchImpl ?? fetch)(url, {
       method: "GET",
@@ -710,12 +867,12 @@ export async function downloadFeishuResource(options: {
     const maxBytes = options.maxBytes ?? FEISHU_MAX_INBOUND_MEDIA_BYTES;
     if (Number.isFinite(length) && length > maxBytes)
       throw new FeishuApiError({ endpoint: path, httpStatus: 413 });
-    const buffer = new Uint8Array(await response.arrayBuffer());
+    const buffer = await readFeishuResponseBytes(response, maxBytes);
     received = buffer.byteLength;
-    if (received > maxBytes)
-      throw new FeishuApiError({ endpoint: path, httpStatus: 413 });
+    succeeded = true;
     return buffer;
   } catch (error) {
+    if (error instanceof FeishuTransientError) received = error.receivedBytes;
     if (
       error instanceof FeishuApiError ||
       error instanceof AirgapBlockedError ||
@@ -735,7 +892,9 @@ export async function downloadFeishuResource(options: {
       state:
         controller.signal.aborted || options.signal?.aborted
           ? "cancelled"
-          : "complete",
+          : succeeded
+            ? "complete"
+            : "failed",
     });
   }
 }
@@ -761,6 +920,13 @@ export function mapFeishuSendError(
   if (error instanceof FeishuTransientError)
     return { ok: false, retryable: true, errorCode: "FEISHU_NETWORK_ERROR" };
   if (error instanceof FeishuApiError) {
+    if (error.ambiguousDelivery)
+      return {
+        ok: false,
+        retryable: false,
+        ambiguousDelivery: true,
+        errorCode: "CHANNEL_AMBIGUOUS_DELIVERY",
+      };
     if (isFeishuRateLimitedError(error))
       return {
         ok: false,

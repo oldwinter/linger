@@ -1,8 +1,13 @@
 package imchannel
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 func TestFeishuProviderNormalizesCredentialsAndRegions(t *testing.T) {
@@ -33,4 +38,32 @@ func TestFeishuProviderNormalizesCredentialsAndRegions(t *testing.T) {
 	if _, err := provider.NormalizeConfig(map[string]any{"region": "https://evil.example"}); err == nil {
 		t.Fatal("expected arbitrary region URL to be rejected")
 	}
+}
+
+func TestFeishuPublicBindingEchoesRegionWithoutCredentials(t *testing.T) {
+	row := store.ImChannelBinding{
+		ID:            "imc_mock",
+		Provider:      "feishu",
+		Enabled:       true,
+		ConfigJson:    []byte(`{"region":"lark","display_label":"Mock Lark"}`),
+		RuntimeStatus: "connected",
+		CreatedAt:     pgtype.Timestamptz{Time: time.Unix(1, 0), Valid: true},
+		UpdatedAt:     pgtype.Timestamptz{Time: time.Unix(2, 0), Valid: true},
+	}
+	binding := bindingFromRowAt(row, time.Unix(3, 0))
+	if binding.Region != "lark" {
+		t.Fatalf("region = %q, want lark", binding.Region)
+	}
+	if strings.Contains(string(mustJSON(t, binding)), "secret-value") {
+		t.Fatal("public binding unexpectedly contains a credential")
+	}
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
 }

@@ -45,6 +45,10 @@ components:
           $ref: "./common.yaml#/components/schemas/Id"
         provider:
           $ref: "#/components/schemas/IMChannelProvider"
+        region:
+          type: string
+          enum: [feishu, lark]
+          description: Feishu China or Lark Global region for Feishu bindings.
         enabled:
           type: boolean
         display_label:

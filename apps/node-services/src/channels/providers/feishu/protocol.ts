@@ -17,6 +17,13 @@ export const FEISHU_WS_EDGE_HOSTS: Readonly<Record<FeishuRegion, string>> =
     feishu: "msg-frontier.feishu.cn",
     lark: "msg-frontier.larksuite.com",
   });
+/** Only documented Feishu/Lark origins are accepted for the long-connection URL. */
+export const FEISHU_WS_ALLOWED_HOSTS: Readonly<
+  Record<FeishuRegion, readonly string[]>
+> = Object.freeze({
+  feishu: Object.freeze(["msg-frontier.feishu.cn", "open.feishu.cn"]),
+  lark: Object.freeze(["msg-frontier.larksuite.com", "open.larksuite.com"]),
+});
 export const FEISHU_MAX_TEXT_CHARS = 4000;
 export const FEISHU_MAX_INBOUND_MEDIA_BYTES = 20 * 1024 * 1024;
 export const FEISHU_MAX_OUTBOUND_MEDIA_BYTES = 30 * 1024 * 1024;
@@ -95,16 +102,14 @@ export function assertSafeFeishuWsUrl(
 ): string {
   const url = new URL(value);
   const host = normalizeHost(url.hostname);
-  const suffix = region === "feishu" ? ".feishu.cn" : ".larksuite.com";
-  const edge = FEISHU_WS_EDGE_HOSTS[region];
+  const allowedHosts = FEISHU_WS_ALLOWED_HOSTS[region];
   if (
     url.protocol !== "wss:" ||
     url.username ||
     url.password ||
     url.port ||
     isPrivateAddress(host) ||
-    (host !== edge && !host.endsWith(suffix)) ||
-    host === suffix.slice(1)
+    !allowedHosts.includes(host)
   ) {
     throw new Error("Untrusted Feishu long-connection URL");
   }

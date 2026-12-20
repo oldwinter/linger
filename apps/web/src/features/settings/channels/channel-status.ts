@@ -226,6 +226,10 @@ export function feishuErrorMessage(
       return t(fm.errorPermissionDenied);
     case "FEISHU_LONG_CONNECTION_DISABLED":
       return t(fm.errorLongConnectionDisabled);
+    case "FEISHU_CONFIGURATION_ERROR":
+      return t(fm.errorConfiguration);
+    case "FEISHU_WS_ENDPOINT_INVALID":
+      return t(fm.errorEndpointInvalid);
     case "FEISHU_RATE_LIMITED":
       return t(fm.errorRateLimited);
     case "AIRGAP_BLOCKED":

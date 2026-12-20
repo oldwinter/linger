@@ -5,7 +5,10 @@ import {
 } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
-import { isNodeAirgapBlockingOutbound } from "../../../airgap-runtime.js";
+import {
+  isNodeAirgapBlockingOutbound,
+  onNodeAirgapChange,
+} from "../../../airgap-runtime.js";
 import type {
   AdapterRunContext,
   ChannelAdapter,
@@ -17,6 +20,10 @@ import type {
   SendPreflight,
 } from "../../adapter.js";
 import { parsePendingCardState } from "../../pending-card-codec.js";
+import {
+  parseChannelPersistedCardRef,
+  resolveChannelCallbackSubmissionPayload,
+} from "../../card-ref.js";
 import {
   buildFeishuInteractiveCard,
   cardActionValueFromEvent,
@@ -210,7 +217,8 @@ export class FeishuAdapter implements ChannelAdapter {
   readonly #baseOriginOverride: string | undefined;
   readonly #tokens: TenantAccessTokenManager;
   readonly #wsFactory: FeishuWebSocketFactory | undefined;
-  readonly #seen = new Set<string>();
+  readonly #seenEventIds = new Map<string, number>();
+  readonly #seenMessageIds = new Map<string, number>();
   readonly #quoteCache = new Map<string, string>();
   readonly #queue: QueuedEvent[] = [];
   #draining = false;
@@ -220,6 +228,8 @@ export class FeishuAdapter implements ChannelAdapter {
   #pendingCard: PendingCardState | undefined;
   #cardMessageId: string | undefined;
   #client: FeishuWsClient | undefined;
+  #selection = new Set<number>();
+  #selectionRevision = 0;
 
   constructor(options: FeishuAdapterOptions) {
     this.#bindingId = options.bindingId;
@@ -270,13 +280,25 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   syncPendingCard(card: PendingCardState | undefined): void {
+    if (card?.decisionId !== this.#pendingCard?.decisionId) {
+      this.#selection.clear();
+      this.#selectionRevision = 0;
+    }
     this.#pendingCard = card;
-    if (!card) this.#cardMessageId = undefined;
+    if (!card) {
+      this.#cardMessageId = undefined;
+      this.#selection.clear();
+      this.#selectionRevision = 0;
+    }
   }
   syncAdapterCardState(state: Record<string, unknown> | undefined): void {
-    const ref = record(state?.active_card_ref);
-    const messageId = ref?.messageId ?? ref?.message_id;
-    if (typeof messageId === "string") this.#cardMessageId = messageId;
+    const ref = parseChannelPersistedCardRef(state?.active_card_ref, (value) =>
+      typeof value === "string" ? value : undefined,
+    );
+    if (!ref) return;
+    this.#cardMessageId = ref.messageId;
+    this.#selection = new Set(ref.selectedCheckboxes ?? []);
+    this.#selectionRevision = ref.selectionRevision ?? 0;
   }
   getPendingCardStatePatch(
     card: PendingCardState,
@@ -290,6 +312,8 @@ export class FeishuAdapter implements ChannelAdapter {
         version: card.version,
         messageId: this.#cardMessageId,
         ...(card.kind === "question" ? { stepIndex: card.currentIndex } : {}),
+        selectedCheckboxes: [...this.#selection].sort((a, b) => a - b),
+        selectionRevision: this.#selectionRevision,
       },
     };
   }
@@ -312,7 +336,17 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   async start(ctx: AdapterRunContext): Promise<void> {
-    this.#runSignal = ctx.signal;
+    const airgapController = new AbortController();
+    const runSignal = AbortSignal.any([ctx.signal, airgapController.signal]);
+    const runCtx = { ...ctx, signal: runSignal };
+    const offAirgap = onNodeAirgapChange((enabled) => {
+      if (enabled && !airgapController.signal.aborted) {
+        this.#tokens.clear();
+        this.#client?.close();
+        airgapController.abort();
+      }
+    });
+    this.#runSignal = runSignal;
     this.#client = new FeishuWsClient({
       bindingId: this.#bindingId,
       region: this.#region,
@@ -325,24 +359,25 @@ export class FeishuAdapter implements ChannelAdapter {
         ? { baseOriginOverride: this.#baseOriginOverride }
         : {}),
       onConnected: () => {
-        void ctx.onStatus({
+        void runCtx.onStatus({
           runtimeStatus: "connected",
           errorCode: null,
           cooldownUntil: null,
         });
       },
       onDisconnected: () => undefined,
-      onFatalError: (error) => this.#reportFatal(ctx, error),
+      onFatalError: (error) => this.#reportFatal(runCtx, error),
       onData: (frame, payload) => {
         void frame;
-        this.#enqueue({ payload, ctx, attempt: 0 });
+        this.#enqueue({ payload, ctx: runCtx, attempt: 0 });
       },
     });
     // The client owns the credentials only through this adapter instance. The
     // token manager remains cleared when the run exits or Air-Gapped Mode cuts it.
     try {
-      await this.#client.start(ctx.signal);
+      await this.#client.start(runSignal);
     } finally {
+      offAirgap();
       this.#client.close();
       this.#tokens.clear();
       this.#runSignal = undefined;
@@ -384,6 +419,8 @@ export class FeishuAdapter implements ChannelAdapter {
     const blocked = this.#preflight(card.signal);
     if (blocked) return blocked;
     const signal = this.#signal(card.signal);
+    this.#selection.clear();
+    this.#selectionRevision = 0;
     try {
       const result = await sendFeishuMessage({
         region: this.#region,
@@ -513,9 +550,10 @@ export class FeishuAdapter implements ChannelAdapter {
     if (!message || !sender) return;
     const eventId = stringValue(nested(payload, "header", "event_id"));
     const messageId = stringValue(message.message_id);
-    const dedupId = eventId ?? messageId;
-    if (!dedupId || (attempt === 0 && this.#seen.has(dedupId))) return;
-    if (attempt === 0) this.#rememberSeen(dedupId);
+    const dedupId = messageId ?? eventId;
+    if (!dedupId || (attempt === 0 && this.#isDuplicate(eventId, messageId)))
+      return;
+    if (attempt === 0) this.#rememberSeen(eventId, messageId);
     const quoteId =
       stringValue(message.parent_id) ?? stringValue(message.root_id);
     const type =
@@ -608,6 +646,9 @@ export class FeishuAdapter implements ChannelAdapter {
     payload: Record<string, unknown>,
     ctx: AdapterRunContext,
   ): Promise<void> {
+    const cardMessage = record(nested(payload, "event", "message"));
+    if (cardMessage && cardMessage.chat_type !== "p2p") return;
+    if (!cardMessage && nested(payload, "event", "chat_type") !== "p2p") return;
     const operator =
       stringValue(nested(payload, "event", "operator", "open_id")) ??
       stringValue(nested(payload, "operator", "open_id"));
@@ -617,18 +658,51 @@ export class FeishuAdapter implements ChannelAdapter {
       record(nested(payload, "event")) ?? payload,
     );
     const parsed = parseFeishuCardAction(value);
-    if (!parsed || !ctx.onCardAction) return;
-    const decisionId = this.#pendingCard?.decisionId;
+    if (!parsed) return;
+    const pendingCard = this.#pendingCard;
+    const decisionId = pendingCard?.decisionId;
     if (!decisionId) return;
-    let answerText =
-      parsed.kind === "approval"
-        ? parsed.approve
-          ? "approve"
-          : "deny"
-        : parsed.kind === "checkbox_submit"
-          ? "submit"
-          : String(parsed.optionIndex + 1);
-    if (parsed.kind === "checkbox_submit") answerText = "submit";
+    if (parsed.tag !== feishuCardDecisionTag(decisionId)) return;
+    const actionRevision =
+      "selectionRevision" in parsed
+        ? parsed.selectionRevision
+        : this.#selectionRevision;
+    if (actionRevision !== this.#selectionRevision) return;
+    if (parsed.kind === "checkbox_toggle") {
+      if (this.#selection.has(parsed.optionIndex))
+        this.#selection.delete(parsed.optionIndex);
+      else this.#selection.add(parsed.optionIndex);
+      this.#selectionRevision += 1;
+      const card = buildFeishuInteractiveCard(
+        pendingCard,
+        this.#selection,
+        this.#selectionRevision,
+      );
+      await ctx.onStatus({
+        runtimeStatus: "connected",
+        adapterStatePatch: this.getPendingCardStatePatch(pendingCard),
+      });
+      if (this.#cardMessageId) {
+        await updateFeishuInteractiveCard({
+          region: this.#region,
+          tokenManager: this.#tokens,
+          messageId: this.#cardMessageId,
+          card: card as unknown as Record<string, unknown>,
+          signal: ctx.signal,
+          fetchImpl: this.#fetchImpl,
+        }).catch(() => undefined);
+      }
+      return;
+    }
+    if (!ctx.onCardAction) return;
+    const resolved = resolveChannelCallbackSubmissionPayload(
+      parsed,
+      decisionId,
+      this.#selection,
+      undefined,
+    );
+    if (!resolved.ok) return;
+    const answerText = resolved.answerText;
     const sender = operator;
     const outcome = await ctx.onCardAction({
       externalId:
@@ -637,16 +711,25 @@ export class FeishuAdapter implements ChannelAdapter {
       senderExternalId: sender,
       decisionId,
       expectedVersion: parsed.version,
-      ...(parsed.kind === "radio" ||
-      parsed.kind === "checkbox_toggle" ||
-      parsed.kind === "checkbox_submit"
+      ...(parsed.kind === "radio" || parsed.kind === "checkbox_submit"
         ? { stepIndex: parsed.stepIndex }
         : {}),
       answerText,
       signal: ctx.signal,
     });
-    if (outcome === "submitted" && this.#cardMessageId && this.#pendingCard) {
-      const card = buildFeishuInteractiveCard(this.#pendingCard);
+    const submittedMessageId = this.#cardMessageId;
+    const submittedDecisionId = this.#pendingCard?.decisionId;
+    if (
+      outcome === "submitted" &&
+      submittedMessageId &&
+      submittedDecisionId === decisionId &&
+      this.#pendingCard
+    ) {
+      const card = buildFeishuInteractiveCard(
+        this.#pendingCard,
+        this.#selection,
+        this.#selectionRevision,
+      );
       const disabledElements = card.elements.map((element) => {
         if (element.tag !== "action" || !Array.isArray(element.actions))
           return element;
@@ -661,7 +744,7 @@ export class FeishuAdapter implements ChannelAdapter {
       await updateFeishuInteractiveCard({
         region: this.#region,
         tokenManager: this.#tokens,
-        messageId: this.#cardMessageId,
+        messageId: submittedMessageId,
         card: { ...card, elements: disabledElements },
         signal: ctx.signal,
         fetchImpl: this.#fetchImpl,
@@ -669,10 +752,38 @@ export class FeishuAdapter implements ChannelAdapter {
     }
   }
 
-  #rememberSeen(id: string): void {
-    this.#seen.add(id);
-    if (this.#seen.size > MAX_DEDUP_IDS)
-      this.#seen.delete(this.#seen.values().next().value as string);
+  #isDuplicate(
+    eventId: string | undefined,
+    messageId: string | undefined,
+  ): boolean {
+    const now = Date.now();
+    this.#pruneSeen(this.#seenEventIds, now);
+    this.#pruneSeen(this.#seenMessageIds, now);
+    return Boolean(
+      (eventId && this.#seenEventIds.has(eventId)) ||
+      (messageId && this.#seenMessageIds.has(messageId)),
+    );
+  }
+  #rememberSeen(
+    eventId: string | undefined,
+    messageId: string | undefined,
+  ): void {
+    const now = Date.now();
+    if (eventId) this.#seenEventIds.set(eventId, now);
+    if (messageId) this.#seenMessageIds.set(messageId, now);
+    while (this.#seenEventIds.size > MAX_DEDUP_IDS)
+      this.#seenEventIds.delete(
+        this.#seenEventIds.keys().next().value as string,
+      );
+    while (this.#seenMessageIds.size > MAX_DEDUP_IDS)
+      this.#seenMessageIds.delete(
+        this.#seenMessageIds.keys().next().value as string,
+      );
+  }
+  #pruneSeen(map: Map<string, number>, now: number): void {
+    for (const [id, createdAt] of map) {
+      if (now - createdAt > 10 * 60_000) map.delete(id);
+    }
   }
   #signal(signal?: AbortSignal): AbortSignal | undefined {
     return signal && this.#runSignal
@@ -703,7 +814,8 @@ export class FeishuAdapter implements ChannelAdapter {
       !(await message.beforeAttempt(this.#runSignal))
     )
       return false;
-    if (isNodeAirgapBlockingOutbound()) return false;
+    if (isNodeAirgapBlockingOutbound() || this.#cooldownUntilMs > Date.now())
+      return false;
     return message.beforePhysicalSend
       ? message.beforePhysicalSend(this.#runSignal)
       : true;

@@ -10,11 +10,16 @@ import {
 import { FeishuFragmentAssembler } from "../../src/channels/providers/feishu/ws-client.js";
 import {
   extractFeishuPairingCode,
+  hasUnclosedFeishuFence,
   splitFeishuPlainText,
 } from "../../src/channels/providers/feishu/markdown.js";
 import {
+  FeishuApiError,
+  mapFeishuSendError,
+  readFeishuResponseBytes,
   TenantAccessTokenManager,
   testFeishuConnection,
+  uploadFeishuMedia,
 } from "../../src/channels/providers/feishu/rest.js";
 
 describe("Feishu protocol hardening", () => {
@@ -46,6 +51,9 @@ describe("Feishu protocol hardening", () => {
     expect(
       assertSafeFeishuWsUrl("wss://msg-frontier.feishu.cn/ws", "feishu"),
     ).toContain("msg-frontier.feishu.cn");
+    expect(() =>
+      assertSafeFeishuWsUrl("wss://tenant.msg-frontier.feishu.cn/ws", "feishu"),
+    ).toThrow();
   });
 
   it("reassembles fragments with a bounded map", () => {
@@ -74,6 +82,85 @@ describe("Feishu protocol hardening", () => {
     const chunks = splitFeishuPlainText(text, 32);
     expect(chunks.join(" ")).toContain("https://example.com/a/");
     expect(chunks.every((chunk) => chunk.length <= 64)).toBe(true);
+  });
+
+  it("recognizes CommonMark fences only with matching complete-line closers", () => {
+    expect(hasUnclosedFeishuFence("```ts\nconst x = 1\n```\n")).toBe(false);
+    expect(hasUnclosedFeishuFence("```ts\nconst x = 1\n~~~\n")).toBe(true);
+    expect(hasUnclosedFeishuFence("```bad`info\ntext\n")).toBe(false);
+    expect(hasUnclosedFeishuFence("  ~~~~\ntext\n  ~~~~   \n")).toBe(false);
+  });
+});
+
+describe("Feishu delivery boundaries", () => {
+  it("streams response bytes and cancels after the hard limit", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.enqueue(new Uint8Array([4, 5, 6]));
+        controller.close();
+      },
+    });
+    await expect(
+      readFeishuResponseBytes(new Response(stream), 4),
+    ).rejects.toThrow("size limit");
+  });
+
+  it("keeps ambiguous POSTs distinct from confirmed zero-send failures", () => {
+    const ambiguous = mapFeishuSendError(
+      new FeishuApiError({
+        endpoint: "/messages",
+        httpStatus: 502,
+        ambiguousDelivery: true,
+      }),
+    );
+    expect(ambiguous).toMatchObject({
+      errorCode: "CHANNEL_AMBIGUOUS_DELIVERY",
+      ambiguousDelivery: true,
+    });
+    const rejected = mapFeishuSendError(
+      new FeishuApiError({
+        endpoint: "/messages",
+        httpStatus: 429,
+        confirmedNotSent: true,
+      }),
+    );
+    expect(rejected).toMatchObject({
+      errorCode: "FEISHU_RATE_LIMITED",
+      confirmedNotSent: true,
+    });
+  });
+
+  it("rejects outbound media before opening a physical upload", async () => {
+    let calls = 0;
+    const manager = new TenantAccessTokenManager({
+      region: "feishu",
+      appId: "cli_mock",
+      appSecret: "secret",
+      fetchImpl: async (_input, _init) => {
+        calls += 1;
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: { tenant_access_token: "token", expire: 7200 },
+          }),
+        );
+      },
+    });
+    await expect(
+      uploadFeishuMedia({
+        region: "feishu",
+        tokenManager: manager,
+        bytes: new Uint8Array(30 * 1024 * 1024 + 1),
+        filename: "too-large.bin",
+        kind: "file",
+        fetchImpl: async (_input, _init) => {
+          calls += 1;
+          return new Response();
+        },
+      }),
+    ).rejects.toMatchObject({ confirmedNotSent: true, httpStatus: 413 });
+    expect(calls).toBe(1);
   });
 });
 

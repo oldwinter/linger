@@ -87,6 +87,10 @@ export const feishuChannelMessages = defineMessages("feishuChannel", {
     "Enable the Bot capability, required IM permissions, long connection event mode, and publish the app.",
   errorLongConnectionDisabled:
     "Long connection event mode is not enabled. Choose Use long connection in Events & Callbacks and publish the app.",
+  errorConfiguration:
+    "Feishu rejected the long connection. Check the selected region, app status, bot capability, permissions, and long connection mode.",
+  errorEndpointInvalid:
+    "Feishu returned an invalid long-connection endpoint. Test the selected region and app credentials again.",
   errorRateLimited:
     "Feishu temporarily limited this app. It will resume automatically.",
   errorAirgapBlocked:

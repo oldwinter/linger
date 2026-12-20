@@ -5288,6 +5288,8 @@
     "errorGeneric": "飞书 / Lark 连接出现异常，请测试应用凭据或稍后重试。",
     "errorInvalidCredentials": "请输入非空的 App ID 和 App Secret。",
     "errorLongConnectionDisabled": "尚未开启长连接事件模式，请在事件与回调中选择使用长连接并发布应用。",
+    "errorConfiguration": "飞书拒绝了长连接，请检查所选站点、应用状态、机器人能力、权限和长连接模式。",
+    "errorEndpointInvalid": "飞书返回的长连接地址无效，请重新测试所选站点和应用凭据。",
     "errorNetwork": "暂时无法连接飞书 / Lark，请检查网络和所选站点后重试。",
     "errorNoAnotherMe": "请先设置 Another Me，再通过飞书 / Lark 与 LingerX 对话。",
     "errorPermissionDenied": "请开启机器人能力、所需 IM 权限和长连接事件模式，并发布应用。",

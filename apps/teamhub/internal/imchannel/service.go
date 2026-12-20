@@ -142,6 +142,7 @@ type NodeClient interface {
 type Binding struct {
 	ID                       string
 	Provider                 string
+	Region                   string
 	Enabled                  bool
 	DisplayLabel             string
 	BotUsername              string
@@ -1178,6 +1179,13 @@ func bindingFromRowAt(row store.ImChannelBinding, now time.Time) Binding {
 	botUsername := stringField(cfg, "bot_username")
 	remoteDisplayName := stringField(cfg, "remote_display_name")
 	remoteUser := stringField(cfg, "remote_user_id")
+	region := ""
+	if row.Provider == "feishu" {
+		region = stringField(cfg, "region")
+		if region != "lark" {
+			region = "feishu"
+		}
+	}
 	if remoteUser == "" {
 		state := decodeObjectJSON(row.AdapterStateJson)
 		remoteUser = stringField(state, "remote_user_id")
@@ -1186,6 +1194,7 @@ func bindingFromRowAt(row store.ImChannelBinding, now time.Time) Binding {
 	return Binding{
 		ID:                       row.ID,
 		Provider:                 row.Provider,
+		Region:                   region,
 		Enabled:                  row.Enabled,
 		DisplayLabel:             label,
 		BotUsername:              botUsername,

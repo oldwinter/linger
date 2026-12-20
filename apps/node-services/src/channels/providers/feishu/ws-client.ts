@@ -25,6 +25,7 @@ import {
   type FeishuFrame,
   type FeishuRegion,
 } from "./protocol.js";
+import { readFeishuResponseJson } from "./rest.js";
 
 const WS_OPEN = 1;
 const textEncoder = new TextEncoder();
@@ -84,6 +85,18 @@ export async function fetchFeishuWsEndpoint(options: {
         AbortSignal.timeout(FEISHU_WS_CONNECT_TIMEOUT_MS),
       ])
     : AbortSignal.timeout(FEISHU_WS_CONNECT_TIMEOUT_MS);
+  const controller = new AbortController();
+  const offAirgap = onNodeAirgapChange((enabled) => {
+    if (enabled && !controller.signal.aborted) {
+      recordNodeAirgapBlocked("channel", "sync", new URL(endpoint).hostname);
+      controller.abort(
+        new AirgapBlockedError(
+          "Air-Gapped Mode is active: Feishu endpoint request aborted.",
+        ),
+      );
+    }
+  });
+  const mergedSignal = AbortSignal.any([signal, controller.signal]);
   const body = JSON.stringify({
     AppID: options.appId,
     AppSecret: options.appSecret,
@@ -98,38 +111,54 @@ export async function fetchFeishuWsEndpoint(options: {
         "content-type": "application/json",
       },
       body,
-      signal,
+      signal: mergedSignal,
     });
   } catch (error) {
+    offAirgap();
     recordNodeNetworkActivity({
       source: "channel",
       kind: "sync",
       targetUrlOrHost: new URL(endpoint).hostname,
       sent: textEncoder.encode(body).byteLength,
-      state: signal.aborted ? "cancelled" : "failed",
+      state: mergedSignal.aborted ? "cancelled" : "failed",
     });
     if (error instanceof AirgapBlockedError) throw error;
     throw new Error("Could not reach the Feishu long-connection endpoint", {
       cause: error,
     });
   }
-  recordNodeNetworkActivity({
-    source: "channel",
-    kind: "sync",
-    targetUrlOrHost: new URL(endpoint).hostname,
-    sent: textEncoder.encode(body).byteLength,
-    state: "complete",
-  });
   let json: Record<string, unknown>;
+  let received = 0;
   try {
-    json = (await response.json()) as Record<string, unknown>;
+    const result =
+      await readFeishuResponseJson<Record<string, unknown>>(response);
+    json = result.value;
+    received = result.receivedBytes;
   } catch {
+    offAirgap();
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "sync",
+      targetUrlOrHost: new URL(endpoint).hostname,
+      sent: textEncoder.encode(body).byteLength,
+      received,
+      state: mergedSignal.aborted ? "cancelled" : "failed",
+    });
     throw new FeishuPermanentError(
       "FEISHU_WS_ENDPOINT_INVALID",
       "Feishu returned an invalid long-connection response.",
     );
   }
   if (!response.ok) {
+    offAirgap();
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "sync",
+      targetUrlOrHost: new URL(endpoint).hostname,
+      sent: textEncoder.encode(body).byteLength,
+      received,
+      state: mergedSignal.aborted ? "cancelled" : "failed",
+    });
     const code = typeof json.code === "number" ? json.code : undefined;
     if (code === 99991663 || response.status === 401) {
       throw new FeishuPermanentError(
@@ -143,6 +172,12 @@ export async function fetchFeishuWsEndpoint(options: {
         "Enable Feishu's long connection event mode and publish the app.",
       );
     }
+    if (response.status >= 400 && response.status < 500) {
+      throw new FeishuPermanentError(
+        "FEISHU_CONFIGURATION_ERROR",
+        "Feishu rejected long-connection startup. Verify region, app status, bot capability, permissions, and event mode.",
+      );
+    }
     throw new Error("Feishu could not start the long connection");
   }
   const url =
@@ -151,19 +186,52 @@ export async function fetchFeishuWsEndpoint(options: {
       : typeof json.url === "string"
         ? json.url
         : "";
-  if (!url)
+  if (!url) {
+    offAirgap();
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "sync",
+      targetUrlOrHost: new URL(endpoint).hostname,
+      sent: textEncoder.encode(body).byteLength,
+      received,
+      state: mergedSignal.aborted ? "cancelled" : "failed",
+    });
     throw new FeishuPermanentError(
       "FEISHU_WS_ENDPOINT_INVALID",
       "Feishu did not return a WebSocket URL.",
     );
-  return {
-    url: assertSafeFeishuWsUrl(url, options.region),
-    ...(json.ClientConfig &&
-    typeof json.ClientConfig === "object" &&
-    !Array.isArray(json.ClientConfig)
-      ? { clientConfig: json.ClientConfig as Record<string, unknown> }
-      : {}),
-  };
+  }
+  try {
+    const result = {
+      url: assertSafeFeishuWsUrl(url, options.region),
+      ...(json.ClientConfig &&
+      typeof json.ClientConfig === "object" &&
+      !Array.isArray(json.ClientConfig)
+        ? { clientConfig: json.ClientConfig as Record<string, unknown> }
+        : {}),
+    };
+    offAirgap();
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "sync",
+      targetUrlOrHost: new URL(endpoint).hostname,
+      sent: textEncoder.encode(body).byteLength,
+      received,
+      state: mergedSignal.aborted ? "cancelled" : "complete",
+    });
+    return result;
+  } catch (error) {
+    offAirgap();
+    recordNodeNetworkActivity({
+      source: "channel",
+      kind: "sync",
+      targetUrlOrHost: new URL(endpoint).hostname,
+      sent: textEncoder.encode(body).byteLength,
+      received,
+      state: mergedSignal.aborted ? "cancelled" : "failed",
+    });
+    throw error;
+  }
 }
 
 function decodeSocketData(data: unknown): Uint8Array | undefined {
@@ -264,6 +332,10 @@ export class FeishuFragmentAssembler {
     for (const [id, state] of this.#entries) {
       if (now - state.createdAt > this.#ttlMs) this.#entries.delete(id);
     }
+  }
+
+  clear(): void {
+    this.#entries.clear();
   }
 
   get size(): number {
@@ -515,6 +587,7 @@ export class FeishuWsClient {
 
   #closeSocket(): void {
     this.#stopHeartbeat();
+    this.#assembler.clear();
     if (this.#socket) {
       this.#socket.close(1000, "stopped");
       this.#socket = undefined;
