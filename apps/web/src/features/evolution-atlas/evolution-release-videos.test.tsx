@@ -81,6 +81,10 @@ describe("evolution release videos manifest & cross-language parity", () => {
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
     expect(resolveAtlasReleaseVideo("PR #4")).toBeNull();
 
+    expect(ATLAS_RELEASE_VIDEOS_MANIFEST.defaultBaseUrl).toBe(
+      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+    );
+
     for (const entry of ATLAS_RELEASE_VIDEOS) {
       expect(entry.accentHex).toMatch(/^#[0-9A-Fa-f]{6}$/u);
       expect(entry.surfaceHex).toMatch(/^#[0-9A-Fa-f]{6}$/u);
@@ -88,6 +92,12 @@ describe("evolution release videos manifest & cross-language parity", () => {
         `${entry.version}/lingerx-${entry.version}-atlas.mp4`,
       );
       expect(entry.posterKey).toBe(`${entry.version}/poster.webp`);
+      if (entry.status === "ready") {
+        expect(entry.sha256).toMatch(/^[0-9a-f]{64}$/u);
+        expect(entry.sizeBytes).toBeGreaterThan(0);
+        expect(entry.posterSha256).toMatch(/^[0-9a-f]{64}$/u);
+        expect(entry.posterSizeBytes).toBeGreaterThan(0);
+      }
       const msgs = getReleaseVideoMessages(entry.version);
       expect(msgs.title.source).toBeTruthy();
       expect(msgs.motif.source).toBeTruthy();
@@ -132,11 +142,11 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     vi.restoreAllMocks();
   });
 
-  it("makes 0 network requests when opening Evolution Atlas in pure Web mode and renders preview fallback on click", async () => {
+  it("makes 0 network requests when opening Evolution Atlas in pure Web mode, streams on-demand from R2 on click, and falls back gracefully when base URL is unset", async () => {
     const fetchSpy = vi.fn<typeof fetch>();
     setAtlasVideosFetchForTest(fetchSpy);
 
-    renderAtlas();
+    const { unmount } = renderAtlas();
 
     // All 9 ready releases show spine play micro-badges; v0.10.0 shows quiet upcoming indicator.
     for (const entry of READY_ATLAS_RELEASE_VIDEOS) {
@@ -149,7 +159,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     ).toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Hovering v0.9.0 spine badge reveals compact motif preview popover
+    // Hovering v0.9.0 spine badge reveals compact motif preview popover without any network fetch
     fireEvent.mouseEnter(
       screen.getByTestId("evolution-spine-video-badge-v0.9.0"),
     );
@@ -157,11 +167,37 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     expect(preview).toHaveAttribute("data-version", "v0.9.0");
     expect(preview).toHaveTextContent("The Glass Pass & One-Way Louver");
     expect(preview).toHaveTextContent("38s");
+    expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Clicking Watch opens the darkroom theater with graceful unconfigured preview card (0 outbound fetches)
+    // Clicking Watch opens the darkroom theater and streams directly from the configured R2 public base URL
     fireEvent.click(screen.getByTestId("evolution-spine-preview-watch"));
     const theater = await screen.findByTestId("atlas-release-theater");
     expect(theater).toHaveAttribute("data-version", "v0.9.0");
+    const videoEl = await screen.findByTestId("theater-video-element");
+    expect(videoEl).toHaveAttribute(
+      "src",
+      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.9.0/lingerx-v0.9.0-atlas.mp4",
+    );
+    expect(videoEl).toHaveAttribute(
+      "poster",
+      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.9.0/poster.webp",
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+    unmount();
+
+    // When no R2 base URL is configured, Theater renders the graceful unconfigured motif preview card
+    render(
+      <AtlasReleaseTheaterModal
+        bridge={null}
+        directBaseUrlOverride=""
+        onClose={vi.fn()}
+        onLocateVersion={vi.fn()}
+        onRefreshStatus={vi.fn()}
+        onSelectVersion={vi.fn()}
+        status={null}
+        version="v0.9.0"
+      />,
+    );
     expect(screen.getByTestId("theater-fallback-card")).toHaveAttribute(
       "data-fallback-mode",
       "unconfigured",

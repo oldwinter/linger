@@ -167,6 +167,17 @@ describe("publish-atlas-videos-r2 script helpers", () => {
     expect(wranglerUpload.command).toBe("wrangler");
     expect(wranglerUpload.args).toContain("--cache-control");
     expect(wranglerUpload.args).toContain("--remote");
+
+    const manifestUpload = buildUploadCommand({
+      uploader: "cf",
+      bucket: "lingerx-atlas-media",
+      key: "manifest.json",
+      filePath: "/tmp/stage/manifest.json",
+      contentType: "application/json",
+      sizeBytes: 2_048,
+    });
+    expect(manifestUpload.args[3]).toBe("manifest.json");
+    expect(() => validateObjectKey("secret.txt")).toThrow();
   });
 
   it("discovers version sources, selects representative non-black keyframes, builds faststart ffmpeg args, and merges manifests", () => {

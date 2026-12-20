@@ -64,6 +64,9 @@ export function validateObjectKey(key) {
   if (typeof key !== "string" || !key || key.length > 256) {
     throw new Error(`Invalid R2 object key length: ${String(key)}`);
   }
+  if (key === "manifest.json") {
+    return key;
+  }
   if (
     key.startsWith("/") ||
     key.endsWith("/") ||
@@ -646,6 +649,9 @@ export async function run(argv = process.argv.slice(2)) {
     const outPosterPath = path.join(outDir, src.posterKey);
 
     const durationSec = await probeDurationSec(src.videoSourcePath);
+    process.stderr.write(
+      `[atlas-r2] transcoding ${src.version} (${durationSec}s)...\n`,
+    );
     await execFileAsync(
       "ffmpeg",
       buildFfmpegVideoArgs(src.videoSourcePath, outVideoPath, opts.crf),
@@ -664,6 +670,9 @@ export async function run(argv = process.argv.slice(2)) {
     ]);
     const videoSize = statSync(outVideoPath).size;
     const posterSize = statSync(outPosterPath).size;
+    process.stderr.write(
+      `[atlas-r2] staged ${src.version}: video=${(videoSize / 1_048_576).toFixed(2)} MiB poster=${(posterSize / 1024).toFixed(1)} KiB\n`,
+    );
 
     artifacts.push({
       version: src.version,
@@ -713,6 +722,9 @@ export async function run(argv = process.argv.slice(2)) {
       await execFileAsync(cmd.command, cmd.args);
     }
     for (const item of artifacts) {
+      process.stderr.write(
+        `[atlas-r2] uploading ${item.videoKey} & ${item.posterKey} to ${opts.bucket}...\n`,
+      );
       const videoUpload = buildUploadCommand({
         uploader: opts.uploader,
         bucket: opts.bucket,
@@ -733,6 +745,20 @@ export async function run(argv = process.argv.slice(2)) {
       });
       await execFileAsync(posterUpload.command, posterUpload.args);
     }
+
+    const manifestSize = statSync(stagingManifestPath).size;
+    process.stderr.write(
+      `[atlas-r2] uploading manifest.json (${manifestSize} B) to ${opts.bucket}...\n`,
+    );
+    const manifestUpload = buildUploadCommand({
+      uploader: opts.uploader,
+      bucket: opts.bucket,
+      key: "manifest.json",
+      filePath: stagingManifestPath,
+      contentType: "application/json",
+      sizeBytes: manifestSize,
+    });
+    await execFileAsync(manifestUpload.command, manifestUpload.args);
   }
 
   if (opts.writeManifest) {
