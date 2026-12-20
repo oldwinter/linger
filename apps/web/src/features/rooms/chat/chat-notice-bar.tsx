@@ -44,6 +44,14 @@ export function ChatComposerNotice({
 }: ChatComposerNoticeProps) {
   const t = useT();
   const closeLabel = dismissLabel ?? t(commonMessages.close);
+  const calmTone =
+    tone === "danger"
+      ? "error"
+      : tone === "warning"
+        ? "attention"
+        : pulse
+          ? "queued"
+          : "idle";
   return (
     <div
       className={cn(
@@ -57,10 +65,16 @@ export function ChatComposerNotice({
       <span
         aria-hidden="true"
         className={cn(
-          "size-1.5 shrink-0 rounded-full",
-          dotClassByTone[tone],
-          pulse && "motion-safe:animate-pulse",
+          "inline-block size-1.5 shrink-0 rounded-full",
+          pulse && tone === "neutral" ? "bg-app-info" : dotClassByTone[tone],
+          pulse &&
+            (tone === "danger"
+              ? "ring-2 ring-(--app-status-danger-border)"
+              : tone === "warning"
+                ? "ring-2 ring-(--app-status-warning-border)"
+                : "ring-2 ring-(--app-info)/25"),
         )}
+        data-calm-status={calmTone}
       />
       <div className="min-w-0 flex-1 leading-5">{children}</div>
       {action ? (

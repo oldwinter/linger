@@ -23,6 +23,7 @@ import { cn } from "@/lib/cn";
 
 import { dispatchOpenActionCenter } from "./action-center/action-center-events";
 import type { ActionCenterTab } from "./action-center/action-center-summary";
+import { CalmStatusDot } from "./calm-status-lingerx/calm-status-dot";
 import { roomListMessages as m } from "./room-list.messages";
 import {
   openFailedRunActivityTab,
@@ -254,13 +255,7 @@ export function RoomRunningTasksBadge({
         ref={triggerRef}
         type="button"
       >
-        <span
-          aria-hidden="true"
-          className={cn(
-            "size-1.5 shrink-0 rounded-full motion-safe:animate-pulse",
-            allWaitingApproval ? "bg-app-warning" : "bg-app-success",
-          )}
-        />
+        <CalmStatusDot tone={allWaitingApproval ? "attention" : "running"} />
         <span>{tasks.length > 99 ? "99+" : tasks.length}</span>
       </button>
       {open && typeof document !== "undefined"
@@ -279,12 +274,8 @@ export function RoomRunningTasksBadge({
               }
             >
               <div className="mb-1.5 flex items-center gap-1.5 text-2xs font-semibold text-app-muted">
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "size-1.5 shrink-0 rounded-full motion-safe:animate-pulse",
-                    allWaitingApproval ? "bg-app-warning" : "bg-app-success",
-                  )}
+                <CalmStatusDot
+                  tone={allWaitingApproval ? "attention" : "running"}
                 />
                 <span>
                   {t(m.runningTasksPreviewTitle, { count: tasks.length })}
@@ -672,10 +663,7 @@ export function WorkingNowStrip({
                 size={14}
               />
             ) : (
-              <span
-                aria-hidden="true"
-                className="size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse"
-              />
+              <CalmStatusDot tone="running" />
             )}
             <span className="min-w-0 truncate font-medium text-foreground">
               {hasUrgent ? (

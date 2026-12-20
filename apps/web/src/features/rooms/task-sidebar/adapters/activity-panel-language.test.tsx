@@ -560,9 +560,13 @@ describe("activity panels in the language on screen", () => {
         zhCN.runtimeStatus.waitingForDecision,
       );
       expect(waiting).toBeVisible();
-      expect(waiting.firstElementChild).toHaveClass(
-        "bg-app-warning",
+      expect(waiting.firstElementChild).toHaveClass("bg-app-warning", "ring-2");
+      expect(waiting.firstElementChild).not.toHaveClass(
         "motion-safe:animate-pulse",
+      );
+      expect(waiting.firstElementChild).toHaveAttribute(
+        "data-calm-status",
+        "attention",
       );
       expect(
         screen.queryByText(zhCN.runtimeStatus.failureExecutionFailed),

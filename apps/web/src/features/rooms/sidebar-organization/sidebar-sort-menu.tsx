@@ -25,6 +25,7 @@ import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { CalmStatusDot } from "../calm-status-lingerx/calm-status-dot";
 import { roomListMessages as m } from "../room-list.messages";
 import type { RoomFilterMode } from "../room-unread-filter";
 import type { RoomSidebarSortMode } from "./sidebar-organization-storage";
@@ -118,9 +119,6 @@ const ACTIVE_CHIP_TONE_CLASS: Readonly<Record<"info" | "running", string>> = {
     "text-(--app-status-success-text)",
   ),
 };
-
-const RUNNING_PULSE_DOT_CLASS =
-  "size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse";
 
 const MENU_GAP = 6;
 const MENU_MARGIN = 8;
@@ -715,7 +713,7 @@ function SidebarFilterSortPopoverContent({
                       className="inline-flex items-center gap-1 text-[11px] leading-none font-medium text-(--app-status-success-text) tabular-nums"
                       data-testid="filter-option-running-count"
                     >
-                      <span className={RUNNING_PULSE_DOT_CLASS} />
+                      <CalmStatusDot tone="running" />
                       <span>{formatCompactCount(count)}</span>
                     </span>
                   ) : (
@@ -886,10 +884,9 @@ export function SidebarActiveFilterChip({
         type="button"
       >
         {isRunning ? (
-          <span
-            aria-hidden="true"
-            className={RUNNING_PULSE_DOT_CLASS}
+          <CalmStatusDot
             data-testid="sidebar-active-filter-running-dot"
+            tone="running"
           />
         ) : null}
         <span className="min-w-0 truncate">{label}</span>

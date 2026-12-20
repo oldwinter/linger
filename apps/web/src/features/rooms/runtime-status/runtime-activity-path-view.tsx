@@ -394,7 +394,8 @@ export function RuntimeActivityPath({
         <li className="flex items-center gap-2 text-app-muted">
           <span
             aria-hidden="true"
-            className="size-1.5 shrink-0 rounded-full bg-app-warning motion-safe:animate-pulse"
+            className="inline-block size-1.5 shrink-0 rounded-full bg-app-warning ring-2 ring-(--app-status-warning-border)"
+            data-calm-status="attention"
           />
           {t(m.waitingForDecision)}
         </li>

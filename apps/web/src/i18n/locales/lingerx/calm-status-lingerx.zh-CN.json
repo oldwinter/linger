@@ -1,0 +1,11 @@
+{
+  "calmStatusLingerx": {
+    "statusAttention": "等待处理",
+    "statusError": "需要留意",
+    "statusIdle": "空闲",
+    "statusOnline": "在线",
+    "statusQueued": "后台进行中",
+    "statusRunning": "运行中",
+    "statusSuccess": "已就绪"
+  }
+}
