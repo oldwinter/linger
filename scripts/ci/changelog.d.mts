@@ -11,13 +11,29 @@ export declare const CHANGELOG_ICONS: readonly [
   "plug",
 ];
 
+export declare const CHANGELOG_MODULES: readonly [
+  "rooms",
+  "wiki",
+  "studio",
+  "briefing",
+  "models",
+  "voice",
+  "shortcuts",
+  "settings",
+  "apps",
+  "computers",
+];
+
 export type ChangelogIcon = (typeof CHANGELOG_ICONS)[number];
+export type ChangelogModule = (typeof CHANGELOG_MODULES)[number];
 
 export interface ChangelogHighlight {
   readonly icon: ChangelogIcon;
   readonly title: string;
   readonly summary: string;
   readonly image?: string;
+  readonly module?: ChangelogModule;
+  readonly actionPath?: string;
 }
 
 export interface ChangelogLocaleBlock {

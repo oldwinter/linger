@@ -706,6 +706,9 @@ describe("Release workflow & packaging static gates", () => {
     expect(prepareRun).toContain("DRY_RUN=true");
     expect(prepareRun).toContain("PUBLISH=false");
     expect(prepareRun).toContain('INPUT="0.0.0-dryrun.${GITHUB_SHA:0:6}"');
+    expect(prepareRun).toContain(
+      'node scripts/ci/changelog.mjs validate --require-version "$RELEASE_VERSION"',
+    );
 
     // Synthetic dry-run version satisfies desktop-release.sh, SemVer, HFS+ alias <= 27 chars, Windows PE, and Android versionCode.
     const syntheticVersion = "0.0.0-dryrun.b97d1b";
@@ -726,6 +729,15 @@ describe("Release workflow & packaging static gates", () => {
     expect(releaseJob?.if).toContain("needs.prepare.outputs.dry_run == 'true'");
 
     const releaseSteps = releaseJob?.steps ?? [];
+    const buildChangelogStep = releaseSteps.find((step) =>
+      (step.run ?? "").includes("scripts/ci/changelog.mjs build"),
+    );
+    expect(buildChangelogStep?.run ?? "").toContain(
+      'node scripts/ci/changelog.mjs validate --require-version "$RELEASE_VERSION"',
+    );
+    expect(buildChangelogStep?.env?.RELEASE_PRERELEASE).toBe(
+      "${{ needs.prepare.outputs.prerelease }}",
+    );
     const mutatingRe =
       /\b(?:github-(?:packs-)?release|gh\s+release\s+(?:create|edit|upload|delete)|git\s+push)\b/;
     const mutatingSteps = releaseSteps.filter((step) =>
@@ -1016,6 +1028,104 @@ describe("Release workflow & packaging static gates", () => {
         publicKeyPem: pubPem,
       }),
     ).toThrow(/forbidden auxiliary assets/);
+
+    // Stable production assembly (`dryRun: false`, `X.Y.Z`) requires target version in changelog.json.
+    const stableVersion = "0.10.2";
+    const stableStaging = path.join(root, "stable-staging");
+    const stableMain = path.join(root, "stable-main");
+    const stablePacks = path.join(root, "stable-packs");
+    createReleaseFixtures(stableStaging, stableVersion);
+    writeFileSync(
+      path.join(stableStaging, "changelog.json"),
+      JSON.stringify({
+        schema: 1,
+        generatedAt: "2026-12-20T00:00:00.000Z",
+        releases: [
+          {
+            version: "0.10.0",
+            publishedAt: "2026-12-19",
+            zh: { headline: "0.10.0", highlights: [], fixes: ["fix"] },
+            en: { headline: "0.10.0", highlights: [], fixes: ["fix"] },
+          },
+        ],
+      }),
+    );
+    execFileSync(
+      "bash",
+      [scriptCopy, "manifest", stableStaging, stableVersion],
+      {
+        env: {
+          ...process.env,
+          DESKTOP_UPDATE_KEY: keyFile,
+          DESKTOP_REQUIRE_UPDATE_KEY: "true",
+          DESKTOP_PACKS_TAG: `packs-v${stableVersion}`,
+        },
+        encoding: "utf8",
+      },
+    );
+    execFileSync(
+      "bash",
+      [
+        scriptCopy,
+        "partition",
+        stableStaging,
+        stableMain,
+        stablePacks,
+        stableVersion,
+      ],
+      { encoding: "utf8" },
+    );
+    execFileSync("bash", [scriptCopy, "checksums", stableMain, stableVersion], {
+      encoding: "utf8",
+    });
+    execFileSync(
+      "bash",
+      [scriptCopy, "checksums-packs", stablePacks, stableVersion],
+      { encoding: "utf8" },
+    );
+    expect(() =>
+      verifyReleaseAssembly({
+        mainDir: stableMain,
+        packsDir: stablePacks,
+        version: stableVersion,
+        tag: `v${stableVersion}`,
+        packsTag: `packs-v${stableVersion}`,
+        dryRun: false,
+        allowUnsignedDryRun: false,
+        publicKeyPem: pubPem,
+      }),
+    ).toThrow(/missing an entry for stable release 0\.10\.2/);
+
+    // Adding the 0.10.2 entry and updating checksums satisfies the production gate.
+    writeFileSync(
+      path.join(stableMain, "changelog.json"),
+      JSON.stringify({
+        schema: 1,
+        generatedAt: "2026-12-20T00:00:00.000Z",
+        releases: [
+          {
+            version: "0.10.2",
+            publishedAt: "2026-12-20",
+            zh: { headline: "0.10.2", highlights: [], fixes: ["fix"] },
+            en: { headline: "0.10.2", highlights: [], fixes: ["fix"] },
+          },
+        ],
+      }),
+    );
+    execFileSync("bash", [scriptCopy, "checksums", stableMain, stableVersion], {
+      encoding: "utf8",
+    });
+    const stableOk = verifyReleaseAssembly({
+      mainDir: stableMain,
+      packsDir: stablePacks,
+      version: stableVersion,
+      tag: `v${stableVersion}`,
+      packsTag: `packs-v${stableVersion}`,
+      dryRun: false,
+      allowUnsignedDryRun: false,
+      publicKeyPem: pubPem,
+    });
+    expect(stableOk.ok).toBe(true);
   });
 
   it("passes bash -n on every extracted bash run block in release workflows and py_compile on all packaging Python scripts", () => {

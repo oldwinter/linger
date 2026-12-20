@@ -32,6 +32,8 @@ import {
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { findReleaseEntry } from "./changelog.mjs";
+
 const scriptsCiDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultRepoRoot = path.resolve(scriptsCiDir, "../..");
 
@@ -467,6 +469,16 @@ function verifySplitReleaseAssembly({
     !Array.isArray(changelogJson.releases)
   ) {
     throw new Error(`Invalid changelog.json in ${mainDir}`);
+  }
+  const isStableSemver = /^\d+\.\d+\.\d+$/.test(version);
+  if (
+    !dryRun &&
+    isStableSemver &&
+    !findReleaseEntry(changelogJson, version, { allowBaseVersion: false })
+  ) {
+    throw new Error(
+      `changelog.json in ${mainDir} is missing an entry for stable release ${version}`,
+    );
   }
 
   // Verify manifest.json Schema 2 + Plan A cross-tag & legacy backward compatibility.

@@ -101,9 +101,17 @@ describe("ChangelogClient", () => {
     const bundled = loadBundledChangelog(desktopDir, latestVersion);
     expect(parseChangelogFeed(bundled)).not.toBeNull();
 
-    // Ensure recent shipped releases (0.6.0 - 0.8.0) remain present in releases.json
+    // Ensure recent shipped releases remain present in releases.json
     // so About > Changelog and What's New are never blank (#1572).
-    for (const requiredVersion of ["0.8.0", "0.7.1", "0.7.0", "0.6.0"]) {
+    for (const requiredVersion of [
+      "0.10.1",
+      "0.10.0",
+      "0.9.0",
+      "0.8.0",
+      "0.7.1",
+      "0.7.0",
+      "0.6.0",
+    ]) {
       const entry = parsed?.releases.find((r) => r.version === requiredVersion);
       expect(
         entry,
@@ -112,6 +120,23 @@ describe("ChangelogClient", () => {
       expect(entry!.zh.highlights.length).toBeGreaterThan(0);
       expect(entry!.en.highlights.length).toBeGreaterThan(0);
     }
+
+    // 0.10.2 is a pure bug-fix patch entry (highlights: [] with fixes) and
+    // explicit module / actionPath metadata survives build -> bundle -> parse.
+    const entry0102 = parsed?.releases.find((r) => r.version === "0.10.2");
+    expect(entry0102).toBeDefined();
+    expect(entry0102!.zh.highlights).toEqual([]);
+    expect(entry0102!.zh.fixes.length).toBeGreaterThan(0);
+    expect(entry0102!.en.highlights).toEqual([]);
+    expect(entry0102!.en.fixes.length).toBeGreaterThan(0);
+
+    const entry0100 = parsed?.releases.find((r) => r.version === "0.10.0");
+    expect(entry0100?.zh.highlights[0]?.module).toBe("settings");
+    expect(entry0100?.zh.highlights[0]?.actionPath).toBe("settings/system");
+    const entry090 = parsed?.releases.find((r) => r.version === "0.9.0");
+    expect(entry090?.zh.highlights[2]?.module).toBe("settings");
+    expect(entry090?.en.highlights[2]?.module).toBe("settings");
+
     const bundled080 = parseChangelogFeed(
       loadBundledChangelog(desktopDir, "0.8.0"),
     );
@@ -140,6 +165,12 @@ describe("ChangelogClient", () => {
       unsafeActionPath.releases[0]!.en.highlights[0] as { actionPath?: string }
     ).actionPath = "../etc/passwd";
     expect(parseChangelogFeed(unsafeActionPath)).toBeNull();
+
+    const invalidModule = structuredClone(SAMPLE_FEED);
+    (
+      invalidModule.releases[0]!.en.highlights[0] as { module?: string }
+    ).module = "unknown-module";
+    expect(parseChangelogFeed(invalidModule)).toBeNull();
 
     const bugfixOnlyFeed: DesktopChangelogFeed = {
       ...SAMPLE_FEED,

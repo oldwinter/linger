@@ -311,6 +311,60 @@ export function recordModuleVisit(
   }
 }
 
+function matchHighlightModuleText(text: string): DesktopChangelogModule | null {
+  const haystack = text.toLowerCase();
+  if (!haystack.trim()) return null;
+  if (
+    /\b(?:voice|tts|kokoro|speech|audio|read aloud)\b/i.test(haystack) ||
+    /(?:\u8bed\u97f3|\u6717\u8bfb|\u97f3\u8272)/u.test(haystack)
+  ) {
+    return "voice";
+  }
+  if (
+    /\b(?:model|models|qwen|llama|polystrata|byok|gpu|pi|huggingface|modelscope)\b/i.test(
+      haystack,
+    ) ||
+    /(?:\u6a21\u578b|\u663e\u5361|\u4e0b\u8f7d\u6e90)/u.test(haystack)
+  ) {
+    return "models";
+  }
+  if (
+    /\b(?:wiki|heatmap|weekly|daily|knowledge)\b/i.test(haystack) ||
+    /(?:\u77e5\u8bc6\u5e93|\u70ed\u529b\u56fe|\u65e5\u5468\u62a5)/u.test(
+      haystack,
+    )
+  ) {
+    return "wiki";
+  }
+  if (
+    /\b(?:studio|timelapse|live brows|browser)\b/i.test(haystack) ||
+    /\u6d4f\u89c8/u.test(haystack)
+  ) {
+    return "studio";
+  }
+  if (/\b(?:briefing|digest)\b/i.test(haystack)) {
+    return "briefing";
+  }
+  if (/\b(?:connector|oauth|webhook|integration|apps)\b/i.test(haystack)) {
+    return "apps";
+  }
+  if (
+    /\b(?:computer|daemon|tailscale|mesh|terminal|device|resource manager)\b/i.test(
+      haystack,
+    ) ||
+    /(?:\u8d44\u6e90\u7ba1\u7406|\u7ec8\u7aef|\u7535\u8111)/u.test(haystack)
+  ) {
+    return "computers";
+  }
+  if (/\b(?:shortcut|hotkey|quick note)\b/i.test(haystack)) {
+    return "shortcuts";
+  }
+  if (/\b(?:room|chat|message|avatar|agent)\b/i.test(haystack)) {
+    return "rooms";
+  }
+  return null;
+}
+
 export function classifyHighlightModule(
   highlight: Pick<
     DesktopChangelogHighlight,
@@ -320,59 +374,23 @@ export function classifyHighlightModule(
   if (highlight.module && VALID_MODULES.has(highlight.module)) {
     return highlight.module;
   }
-  const haystack = `${highlight.title} ${highlight.summary}`.toLowerCase();
-  if (
-    /\b(?:voice|tts|kokoro|speech|audio|read aloud)\b/i.test(haystack) ||
-    /[\u8bed\u97f3\u6717\u8bfb\u97f3\u8272]{2}/u.test(haystack)
-  ) {
-    return "voice";
+  // Prefer explicit title semantics before inspecting longer summaries so
+  // incidental summary mentions (e.g. a security highlight mentioning a local
+  // review model) cannot hijack ranking across releases.
+  const fromTitle = matchHighlightModuleText(highlight.title);
+  if (fromTitle) {
+    return fromTitle;
   }
-  if (
-    highlight.icon === "cpu" ||
-    /\b(?:model|models|qwen|llama|polystrata|byok|gpu|pi|huggingface|modelscope)\b/i.test(
-      haystack,
-    ) ||
-    /[\u6a21\u578b\u663e\u5361\u4e0b\u8f7d\u6e90]{2}/u.test(haystack)
-  ) {
-    return "models";
+  if (highlight.icon === "shield" || highlight.icon === "wrench") {
+    return "settings";
   }
-  if (
-    /\b(?:wiki|heatmap|weekly|daily|knowledge)\b/i.test(haystack) ||
-    /[\u77e5\u8bc6\u5e93\u70ed\u529b\u56fe\u65e5\u5468\u62a5]{2}/u.test(
-      haystack,
-    )
-  ) {
-    return "wiki";
+  const fromSummary = matchHighlightModuleText(highlight.summary);
+  if (fromSummary) {
+    return fromSummary;
   }
-  if (
-    /\b(?:studio|timelapse|live brows|browser)\b/i.test(haystack) ||
-    /[\u6d4f\u89c8]{2}/u.test(haystack)
-  ) {
-    return "studio";
-  }
-  if (/\b(?:briefing|digest)\b/i.test(haystack)) {
-    return "briefing";
-  }
-  if (
-    highlight.icon === "plug" ||
-    /\b(?:connector|oauth|webhook|integration|apps)\b/i.test(haystack)
-  ) {
-    return "apps";
-  }
-  if (
-    /\b(?:computer|daemon|tailscale|mesh|terminal|device)\b/i.test(haystack)
-  ) {
-    return "computers";
-  }
-  if (/\b(?:shortcut|hotkey|quick note)\b/i.test(haystack)) {
-    return "shortcuts";
-  }
-  if (
-    highlight.icon === "message" ||
-    /\b(?:room|chat|message|avatar|agent)\b/i.test(haystack)
-  ) {
-    return "rooms";
-  }
+  if (highlight.icon === "cpu") return "models";
+  if (highlight.icon === "plug") return "apps";
+  if (highlight.icon === "message") return "rooms";
   return "settings";
 }
 

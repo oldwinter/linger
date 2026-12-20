@@ -2,6 +2,96 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.10.2",
+      "publishedAt": "2026-12-20",
+      "zh": {
+        "headline": "自动更新回退、Windows 资源管理器枚举与运行稳定性修复",
+        "highlights": [],
+        "fixes": [
+          "修复 latest 与 daily 更新频道在缺少增量清单时未回退至桌面壳更新、导致客户端检测不到新版本的问题",
+          "修复 Windows 端资源管理器进程枚举缺失的问题，恢复跨助手进程归因展示",
+          "修复本地模型队列恢复与规则持久化并发竞态，并支持按选定本地模型批量预览和处理表格行",
+          "修复嵌套沙箱环境下编程助手回复送达失败的问题，并补齐 Cursor 认证与内部错误分类",
+          "加固离线零外联状态监听异常处理，避免监听报错引发进程异常退出",
+          "修复 Web 端近期界面的空集合防御，并支持按 Escape 取消待确认的连接应用弹窗"
+        ]
+      },
+      "en": {
+        "headline": "Desktop updater fallback, Windows resource listing, and runtime reliability fixes",
+        "highlights": [],
+        "fixes": [
+          "Fixed latest and daily update channels skipping Shell update fallback when no incremental bundle manifest exists",
+          "Fixed Windows Resource Manager process enumeration so per-agent process attribution displays reliably",
+          "Repaired model queue recovery and rule persistence races and added local-model table row batch preview and processing",
+          "Fixed nested-sandbox coding assistant reply delivery failures and classified Cursor ACP internal errors",
+          "Handled air-gapped state watcher errors safely without crashing the background service",
+          "Hardened recent Web payloads against null collections and allowed Escape to cancel pending Connected Apps dialogs"
+        ]
+      }
+    },
+    {
+      "version": "0.10.1",
+      "publishedAt": "2026-12-20",
+      "zh": {
+        "headline": "对话分支对比、可撤销本地文件整理、模型并发可调与 Windows 沉浸式标题栏",
+        "highlights": [
+          {
+            "icon": "message",
+            "module": "rooms",
+            "title": "直接对话分支对比、冲突事实审阅与离线脱敏分享",
+            "summary": "支持在直接对话中创建分支并对比多种方案后再落稿；上线助手冲突事实审阅与按房间生效决策、选定消息离线脱敏分享，以及任务日历排期、交付证据验收与共享预算委派续跑。"
+          },
+          {
+            "icon": "layout",
+            "module": "wiki",
+            "title": "本地文件整理预览与撤销、溯源表格提取与引用变更追踪",
+            "summary": "桌面端本地文件整理支持先预览、断点续跑与一键撤销；资料库支持从本地文件提取可核验溯源表格，Wiki 页面与报告自动追踪引用段落变动，技能升级前支持本地修正演练。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "title": "本地模型并发可见可调、Windows 沉浸式标题栏与 Android 石墨工作区",
+            "summary": "本地模型并发上限支持可视化查看与按需配置，新增跨设备边界网络活动追踪；Windows 桌面端集成沉浸式一体化标题栏，Android 端同步带来石墨风格工作区、消息引用链接与草稿审阅。"
+          }
+        ],
+        "fixes": [
+          "修复在文档中编辑评论时页面滚动位置意外跳动的问题",
+          "修复延迟加载的文档表格弹窗按 Escape 未正确取消的问题",
+          "支持在自动化草稿中对照历史已授权记录比对触发条件",
+          "修复发布频道晋升时输出缓冲溢出与就绪检查重复导入问题"
+        ]
+      },
+      "en": {
+        "headline": "Direct chat branching, reversible file organization, configurable model concurrency, and Windows immersive title bar",
+        "highlights": [
+          {
+            "icon": "message",
+            "module": "rooms",
+            "title": "Direct chat branching, fact conflict review, and redacted offline sharing",
+            "summary": "Branch direct chats to compare alternatives before drafting, review conflicting Agent facts with Room-specific decisions, redact selected Room messages for offline sharing, and coordinate calendar-aware tasks, delivery evidence review, and shared-budget delegations."
+          },
+          {
+            "icon": "layout",
+            "module": "wiki",
+            "title": "Reversible local file organization, source-linked tables, and Wiki citation tracking",
+            "summary": "Preview, resume, and undo local file organization on desktop, extract and review source-linked tables from local files, track edits to passages cited by Wiki pages and reports, and rehearse local corrections before adopting Skill upgrades."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "title": "Configurable local model concurrency, Windows immersive title bar, and Android Graphite workspace",
+            "summary": "Makes local model concurrency visible and configurable alongside device-boundary network activity tracing, integrates the native Windows immersive title bar, and brings the Graphite workspace, message links, and draft review to Android."
+          }
+        ],
+        "fixes": [
+          "Preserved document scroll position while editing comments",
+          "Allowed Escape to cancel the lazy-loaded document table dialog cleanly",
+          "Added authorized-history comparison for draft automation triggers",
+          "Prevented release-channel promotion buffer overflows and duplicate readiness imports"
+        ]
+      }
+    },
+    {
       "version": "0.10.0",
       "publishedAt": "2026-12-19",
       "zh": {
@@ -9,16 +99,20 @@
         "highlights": [
           {
             "icon": "cpu",
+            "module": "settings",
+            "actionPath": "settings/system",
             "title": "四级进程归因资源管理器与渐进式工作区",
             "summary": "上线「设置 › 系统 › 资源管理」双视图与顶栏内存压力胶囊，按助手与子系统透明归因 CPU 和内存占用并支持一键安全回收；极简与专家模式按当前任务渐进展开工具入口，界面更专注清爽。"
           },
           {
             "icon": "sparkles",
+            "module": "apps",
             "title": "原生五幕剧场年度回顾、Discord 渠道与自动化 P2",
             "summary": "推出基于本机真实数据的原生年度回顾（支持近 30 天切换、实时数据指纹壁纸与全景导出）；上线纯出站 Discord 个人 IM 渠道与后台异步班底诊断；自动化中心补齐 Slack/Linear 原生触发、OAuth Webhook、RRULE 可视化编辑与 Android 原生体验，集成终端新增编程助手对话视图。"
           },
           {
             "icon": "shield",
+            "module": "voice",
             "title": "内置搜索与语音体验升级，遥测精度与纵深安全全面加固",
             "summary": "集成内置元搜索与多引擎本机网页检索、桌面合盖保活、会议录音断连保护及本地模型静默自动更新；彻底修正上下文占用圆环超窗误算，支持 Antigravity 实时跟随 Orca 账号切换，并全面加固桌面、Web 与移动端安全与边界容错。"
           }
@@ -39,16 +133,20 @@
         "highlights": [
           {
             "icon": "cpu",
+            "module": "settings",
+            "actionPath": "settings/system",
             "title": "4-tier Resource Manager and progressive workspace disclosure",
             "summary": "Introduces the dual-view Resource Manager under Settings › System with a top-bar memory pressure pill, attributing CPU and memory across agents and subsystems with safe one-click reaping, alongside contextual tool disclosure across Simple and Expert modes."
           },
           {
             "icon": "sparkles",
+            "module": "apps",
             "title": "Native 5-act Wrapped, Discord IM channel, and Automation P2",
             "summary": "Ships Native LingerX Wrapped built on real local activity (annual and 30-day views, live WebGL wallpaper, and panoramic export), pure-outbound Discord personal IM, async background Crew diagnosis with redesigned cards, Automation P2 with Slack/Linear triggers, OAuth webhooks, visual RRULE editing, Android parity, and Terminal Conversation view."
           },
           {
             "icon": "shield",
+            "module": "voice",
             "title": "Built-in local web search, voice resilience, and telemetry & security hardening",
             "summary": "Brings built-in RustXNG metasearch and multi-engine local search, closed-lid keep-online, microphone-reconnect recording protection, and silent localmodels updates; fixes single-step context occupancy overcounting, real-time Antigravity account switching, and cross-platform security boundaries."
           }
@@ -73,16 +171,19 @@
         "highlights": [
           {
             "icon": "sparkles",
+            "module": "rooms",
             "title": "全套个人协作体验与企业可信协作网络",
             "summary": "推出持久化 Live Panels 实时面板、Teach-a-Task 示范录制转技能、Browser Open Kitchen 实时视口与一键人工接管、今日行动台、助手四行 Never 简报、免手语音对话与本地会议伴侣，以及端到端加密可信人 A2A 网络与企业团队 Bot。"
           },
           {
             "icon": "plug",
+            "module": "apps",
             "title": "多平台 IM 渠道、新一代集成终端与本地语音平权",
             "summary": "上线可插拔多平台 IM 渠道底座与 Telegram 接入；集成终端全面升级实时状态、内置字体、鼠标与紧凑分屏、可见窗格 WebGL 渲染及流控背压；同步补齐离线语音播报、本地 ASR/TTS 的 CLI 能力。"
           },
           {
             "icon": "shield",
+            "module": "settings",
             "title": "纵深安全防线与 Plan A 精简发布体系",
             "summary": "引入本地 Fill-Not-Reveal 凭据金库与内联安全表单、审批载荷哈希锁与草稿先行外发卡、本地小模型自动评审与三轮渐进自治；主版本发布包按 Plan A 拆分为核心安装包与伴生扩展包，发布说明更清晰精简，并完全兼容旧版客户端自动更新。"
           }
@@ -102,16 +203,19 @@
         "highlights": [
           {
             "icon": "sparkles",
+            "module": "rooms",
             "title": "Personal collaboration suite and E2EE trusted network",
             "summary": "Launches persistent Live Panels, Teach-a-Task demonstration recording to Skill drafting, Browser Open Kitchen live viewport with one-click human take-over, Today's Action Desk, 4-line Helper Never briefs, hands-free voice chat with a local meeting companion, plus E2EE Trusted Person A2A and Enterprise Team Bots."
           },
           {
             "icon": "plug",
+            "module": "apps",
             "title": "Pluggable IM channels, upgraded Terminal, and local voice CLI parity",
             "summary": "Introduces the pluggable multi-provider IM channel base with Telegram Wave 1A; upgrades the integrated Terminal with live SSE status, bundled fonts, compact splits, visible-pane WebGL rendering, and parser backpressure; and reaches full CLI parity for Voice Briefing and local ASR/TTS."
           },
           {
             "icon": "shield",
+            "module": "settings",
             "title": "Defense-in-depth security and Plan A streamlined packaging",
             "summary": "Adds the Local Fill-Not-Reveal Vault and Inline Secure Forms, approval payload hash locks with draft-first outbound cards, and local small-model Auto-Review with 3-run graduated autonomy; splits releases into concise core installers plus companion packs with zero-breakage upgrades from v0.6.0-v0.8.0."
           }
@@ -135,16 +239,19 @@
         "highlights": [
           {
             "icon": "zap",
+            "module": "apps",
             "title": "全类型自动化中心与持久化事件监听（--on）",
             "summary": "上线覆盖定时任务、主动巡检、Webhook 与事件等待的统一自动化管理中心与运行历史抽屉，全面支持通用持续事件监听（--on）与在途事件折叠，并在实时中心同步展示自动化计数与跳转入口。"
           },
           {
             "icon": "message",
+            "module": "rooms",
             "title": "全新决策确认回执气泡与清爽终端工作区",
             "summary": "回答助手的决策提问后改为右对齐确认回执气泡，原题引用与回答层次更清晰；移除多余的飞行中纠偏快捷条，对齐集成终端侧栏图标并同步支持 Android 端浏览自动化任务与历史。"
           },
           {
             "icon": "shield",
+            "module": "settings",
             "title": "跨端稳定性与安全体验加固",
             "summary": "消除后台检查 Companion 状态时误触 macOS 钥匙串弹窗的问题，全面加固空数据容错、防重复提交并发锁与窄屏布局，并提升运行引擎异常恢复与重启续跑可靠性。"
           }
@@ -162,16 +269,19 @@
         "highlights": [
           {
             "icon": "zap",
+            "module": "apps",
             "title": "Unified Automation Hub and persistent --on event listeners",
             "summary": "Launches the unified Automation creation and management hub covering schedules, proactive Look Around checks, webhooks, and event waits with a live run-history drawer, plus generic persistent --on listeners with in-flight burst folding."
           },
           {
             "icon": "message",
+            "module": "rooms",
             "title": "Right-aligned decision receipt bubbles and cleaner workspace UX",
             "summary": "Answered decision prompts now render as clean right-aligned confirmation receipts with expandable question quotes, removes the unused Mid-flight Steer bar, aligns the Terminal rail icon, and brings Automation visibility to Android."
           },
           {
             "icon": "shield",
+            "module": "settings",
             "title": "Cross-platform reliability and macOS Keychain quietness",
             "summary": "Stops passive Companion status checks from triggering macOS Keychain prompts, adds null-safety and double-submit locks across core pages, and strengthens runtime recovery and restart-resume resilience."
           }
