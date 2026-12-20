@@ -1,0 +1,63 @@
+package daemon
+
+import (
+	"log/slog"
+	"net/url"
+	"strings"
+
+	av "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/atlasvideos"
+)
+
+func resolveDefaultAtlasVideos(d *Daemon, explicit *av.Gateway, extraAllowedOrigins []string) *av.Gateway {
+	if explicit != nil {
+		return explicit
+	}
+	if d == nil || strings.TrimSpace(d.stateDirectory) == "" {
+		return nil
+	}
+	allowed := make([]string, 0, len(extraAllowedOrigins)+1)
+	if origin := strings.TrimSpace(d.gatewayOrigin); origin != "" {
+		if parsed, err := url.Parse(origin); err == nil && parsed.Host != "" {
+			allowed = append(allowed, origin)
+		}
+	}
+	allowed = append(allowed, extraAllowedOrigins...)
+
+	gw, err := av.NewGateway(av.GatewayOptions{
+		StateDirectory: d.stateDirectory,
+		AllowedOrigins: allowed,
+	})
+	if err != nil {
+		slog.Warn("atlas_videos.init_failed", "error", err)
+		return nil
+	}
+	return gw
+}
+
+// AtlasVideos exposes the Daemon's loopback Evolution Atlas release videos
+// gateway, or nil when disabled.
+func (d *Daemon) AtlasVideos() *av.Gateway {
+	if d == nil {
+		return nil
+	}
+	return d.atlasVideos
+}
+
+// AtlasVideosGatewayURL returns the active loopback base URL of the Atlas
+// Videos gateway, or empty if not started.
+func (d *Daemon) AtlasVideosGatewayURL() string {
+	if d == nil || d.atlasVideos == nil {
+		return ""
+	}
+	return d.atlasVideos.BaseURL()
+}
+
+// SetAtlasVideosAirGapped toggles runtime Air-Gapped enforcement on the Atlas
+// Videos gateway. Uncached downloads are refused with zero egress while
+// already-cached videos remain playable offline.
+func (d *Daemon) SetAtlasVideosAirGapped(enabled bool) {
+	if d == nil || d.atlasVideos == nil {
+		return
+	}
+	d.atlasVideos.SetAirGapped(enabled)
+}

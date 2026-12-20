@@ -13,10 +13,17 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { readModuleActivity } from "@/features/desktop-update/release-unbox-model";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
+import {
+  fetchAtlasVideosStatus,
+  getAtlasVideosDaemonBridge,
+  type AtlasVideosBridgeConfig,
+  type AtlasVideosStatusResponse,
+} from "@/features/teamhub/atlas-videos-client";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { hasOpenModalDialog } from "@/lib/modal-presence";
 
+import { AtlasReleaseTheaterModal } from "./atlas-release-theater-modal";
 import {
   executeAtlasAction,
   executeAtlasSecondaryAction,
@@ -38,6 +45,7 @@ import {
 } from "./evolution-atlas.messages";
 import {
   EvolutionGenesisStrip,
+  buildSpineTicks,
   type MilestoneTick,
 } from "./evolution-genesis-strip";
 import {
@@ -148,6 +156,13 @@ export function EvolutionAtlasPage() {
   const [runningVersion, setRunningVersion] = useState<string | undefined>(() =>
     readDesktopVersion(),
   );
+  const [videoBridge, setVideoBridge] =
+    useState<AtlasVideosBridgeConfig | null>(null);
+  const [videoStatus, setVideoStatus] =
+    useState<AtlasVideosStatusResponse | null>(null);
+  const [activeTheaterVersion, setActiveTheaterVersion] = useState<
+    string | null
+  >(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const strataScrollRef = useRef<HTMLDivElement>(null);
@@ -199,6 +214,41 @@ export function EvolutionAtlasPage() {
   useEffect(() => {
     markEvolutionAtlasSeen(runningVersion);
   }, [runningVersion]);
+
+  const refreshAtlasVideoStatus = useCallback(
+    async (explicitBridge?: AtlasVideosBridgeConfig | null) => {
+      const targetBridge =
+        explicitBridge !== undefined ? explicitBridge : videoBridge;
+      if (!targetBridge) return;
+      const nextStatus = await fetchAtlasVideosStatus(targetBridge);
+      if (nextStatus) {
+        setVideoStatus(nextStatus);
+      }
+    },
+    [videoBridge],
+  );
+
+  // Zero-egress local cache discovery on mount: queries ONLY loopback daemon
+  // status (0 B outbound internet); pure Web mode makes zero requests on open.
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+    void getAtlasVideosDaemonBridge().then(async (bridge) => {
+      if (!active || !bridge) return;
+      setVideoBridge(bridge);
+      const nextStatus = await fetchAtlasVideosStatus(
+        bridge,
+        controller.signal,
+      );
+      if (active && nextStatus) {
+        setVideoStatus(nextStatus);
+      }
+    });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, []);
 
   const registerEpochRef = useCallback(
     (
@@ -528,6 +578,30 @@ export function EvolutionAtlasPage() {
       triggerFocusPulse,
       visibleNodes,
     ],
+  );
+
+  const handleOpenReleaseVideo = useCallback((version: string) => {
+    setMobileInspectorOpen(false);
+    setActiveTheaterVersion(version);
+  }, []);
+
+  const handleLocateVersionFromTheater = useCallback(
+    (version: string) => {
+      setActiveTheaterVersion(null);
+      const ticks = buildSpineTicks(currentVersionTag);
+      const minorMatch = /^(v\d+\.\d+)/iu.exec(version)?.[1]?.toLowerCase();
+      const matchedTick =
+        ticks.find(
+          (tick) =>
+            tick.label.toLowerCase() === version.toLowerCase() ||
+            (minorMatch && tick.versionMatch?.toLowerCase() === minorMatch),
+        ) ?? null;
+      if (matchedTick) {
+        handleSelectSpineTick(matchedTick);
+        setDesktopInspectorOpen(true);
+      }
+    },
+    [currentVersionTag, handleSelectSpineTick],
   );
 
   const handleToggleDesktopInspector = useCallback(() => {
@@ -965,7 +1039,9 @@ export function EvolutionAtlasPage() {
                 awakenedCount={awakenedCount}
                 currentVersionTag={currentVersionTag}
                 onJumpEpoch={handleJumpEpoch}
+                onOpenReleaseVideo={handleOpenReleaseVideo}
                 onSelectSpineTick={handleSelectSpineTick}
+                releaseCacheByVersion={videoStatus?.versions}
                 showHorizon={effectiveShowHorizon}
                 totalLandedCount={totalLandedCount}
                 visibleEpochIds={visibleEpochIds}
@@ -1084,14 +1160,28 @@ export function EvolutionAtlasPage() {
             node={selectedNode}
             onCloseDesktop={handleCloseDesktopInspector}
             onCloseMobile={() => setMobileInspectorOpen(false)}
+            onOpenReleaseVideo={handleOpenReleaseVideo}
             onSelectNode={handleSelectFromInspector}
             onToggleExplored={handleToggleExplored}
             onTogglePinned={handleToggleInspectorPinned}
             onTriggerAction={handleTriggerAction}
             onTriggerSecondaryAction={handleTriggerSecondaryAction}
             pinned={inspectorPinned}
+            releaseCacheByVersion={videoStatus?.versions}
           />
         </div>
+
+        {activeTheaterVersion ? (
+          <AtlasReleaseTheaterModal
+            bridge={videoBridge}
+            onClose={() => setActiveTheaterVersion(null)}
+            onLocateVersion={handleLocateVersionFromTheater}
+            onRefreshStatus={refreshAtlasVideoStatus}
+            onSelectVersion={setActiveTheaterVersion}
+            status={videoStatus}
+            version={activeTheaterVersion}
+          />
+        ) : null}
       </main>
     </LazyMotion>
   );

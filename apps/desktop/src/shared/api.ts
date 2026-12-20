@@ -97,6 +97,11 @@ export type {
   DesktopPinnedCardsApi,
   PinnedCardSizePreset,
 };
+import {
+  ATLAS_VIDEOS_IPC,
+  type DesktopAtlasVideosApi,
+} from "./atlas-videos.js";
+export type * from "./atlas-videos.js";
 import { WORLD_RADIO_IPC, type WorldRadioDesktopApi } from "./world-radio.js";
 export type * from "./world-radio.js";
 
@@ -1041,6 +1046,7 @@ export interface LingerDesktopApi {
   // LingerX onboarding-lx
   readonly onboardingLx?: DesktopOnboardingLxApi;
   readonly worldRadio?: WorldRadioDesktopApi;
+  readonly atlasVideos?: DesktopAtlasVideosApi;
   readonly pointChat?: import("./point-chat.js").DesktopPointChatApi;
   readonly openKitchen?: DesktopOpenKitchenApi;
   readonly resources?: DesktopResourcesApi;
@@ -1448,6 +1454,7 @@ export const IPC = {
   companionGetSettings: "companion.get-settings",
   companionUpdateSettings: "companion.update-settings",
   ...WORLD_RADIO_IPC,
+  ...ATLAS_VIDEOS_IPC,
   airgapState: "desktop.airgap.state",
   airgapSet: "desktop.airgap.set",
   airgapStateEvent: "desktop.airgap.state.event",

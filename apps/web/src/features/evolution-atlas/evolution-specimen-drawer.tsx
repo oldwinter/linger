@@ -11,6 +11,7 @@ import {
   LaptopIcon,
   PinIcon,
   PinOffIcon,
+  PlayIcon,
   SmartPhone01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
@@ -20,6 +21,7 @@ import { isDesktopShell } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import type { AtlasVideoVersionCacheStatus } from "@/features/teamhub/atlas-videos-client";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -43,6 +45,14 @@ import {
   type EvolutionPlatform,
   type ExperimentalFeatureId,
 } from "./evolution-manifest";
+import {
+  formatReleaseDuration,
+  resolveAtlasReleaseVideo,
+} from "./evolution-release-videos";
+import {
+  evolutionReleaseVideoMessages as vm,
+  getReleaseVideoMessages,
+} from "./evolution-release-videos.messages";
 
 function actionLabelMessage(key: EvolutionActionLabelKey) {
   return m[key];
@@ -55,6 +65,10 @@ export interface EvolutionSpecimenInspectorProps {
   readonly isLabEnabled: (id: ExperimentalFeatureId) => boolean;
   readonly desktopOpen: boolean;
   readonly pinned: boolean;
+  readonly releaseCacheByVersion?: Readonly<
+    Record<string, AtlasVideoVersionCacheStatus>
+  >;
+  readonly onOpenReleaseVideo?: (version: string) => void;
   readonly onTogglePinned: () => void;
   readonly onCloseDesktop: () => void;
   readonly onSelectNode: (nodeId: string) => void;
@@ -84,6 +98,8 @@ export function EvolutionSpecimenInspector({
   isLabEnabled,
   desktopOpen,
   pinned,
+  releaseCacheByVersion,
+  onOpenReleaseVideo,
   onTogglePinned,
   onCloseDesktop,
   onSelectNode,
@@ -103,12 +119,14 @@ export function EvolutionSpecimenInspector({
       node={node}
       onCloseDesktop={onCloseDesktop}
       onCloseMobile={onCloseMobile}
+      onOpenReleaseVideo={onOpenReleaseVideo}
       onSelectNode={onSelectNode}
       onToggleExplored={onToggleExplored}
       onTogglePinned={onTogglePinned}
       onTriggerAction={onTriggerAction}
       onTriggerSecondaryAction={onTriggerSecondaryAction}
       pinned={pinned}
+      releaseCacheByVersion={releaseCacheByVersion}
     />
   ) : (
     <div className="flex h-full items-center justify-center p-6 text-center text-sm text-muted-foreground">
@@ -153,6 +171,8 @@ function SpecimenInspectorBody({
   isSimpleMode,
   isLabEnabled,
   pinned,
+  releaseCacheByVersion,
+  onOpenReleaseVideo,
   onTogglePinned,
   onCloseDesktop,
   onSelectNode,
@@ -166,6 +186,10 @@ function SpecimenInspectorBody({
   readonly isSimpleMode: boolean;
   readonly isLabEnabled: (id: ExperimentalFeatureId) => boolean;
   readonly pinned: boolean;
+  readonly releaseCacheByVersion?: Readonly<
+    Record<string, AtlasVideoVersionCacheStatus>
+  >;
+  readonly onOpenReleaseVideo?: (version: string) => void;
   readonly onTogglePinned: () => void;
   readonly onCloseDesktop: () => void;
   readonly onSelectNode: (nodeId: string) => void;
@@ -186,6 +210,14 @@ function SpecimenInspectorBody({
   const nodeMessages = getNodeMessages(node.id);
   const desktopHost = isDesktopShell();
   const trail = useMemo(() => buildLineageTrail(node.id), [node.id]);
+  const releaseVideo = useMemo(
+    () =>
+      node.status === "horizon" ? null : resolveAtlasReleaseVideo(node.version),
+    [node.status, node.version],
+  );
+  const releaseVideoCached = Boolean(
+    releaseVideo && releaseCacheByVersion?.[releaseVideo.version]?.videoCached,
+  );
 
   const statusLabel =
     node.status === "horizon"
@@ -420,6 +452,79 @@ function SpecimenInspectorBody({
             {t(nodeMessages.summary)}
           </p>
         </div>
+
+        {/* Compact Release Showcase Film Card */}
+        {releaseVideo && onOpenReleaseVideo ? (
+          <div
+            className="relative overflow-hidden rounded-xl border border-border bg-background"
+            data-testid="evolution-inspector-release-film"
+            data-version={releaseVideo.version}
+          >
+            <span
+              aria-hidden="true"
+              className="absolute inset-y-0 left-0 w-[3px]"
+              style={{ backgroundColor: releaseVideo.accentHex }}
+            />
+            <div className="space-y-2 py-2.5 pr-3 pl-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                  <span>{t(vm.inspectorCardEyebrow)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-semibold text-foreground">
+                    {releaseVideo.version}
+                  </span>
+                </span>
+                {releaseVideo.status === "ready" && releaseVideoCached ? (
+                  <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-secondary-foreground">
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 rounded-full bg-app-success"
+                    />
+                    <span>{t(vm.inspectorCachedHint)}</span>
+                  </span>
+                ) : null}
+              </div>
+
+              <p className="text-xs font-medium text-foreground">
+                {releaseVideo.status === "ready"
+                  ? t(getReleaseVideoMessages(releaseVideo.version).motif)
+                  : t(vm.inspectorUpcomingTitle, {
+                      version: releaseVideo.version,
+                    })}
+              </p>
+
+              {releaseVideo.status === "ready" ? (
+                <button
+                  className="inline-flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-app-border-strong hover:bg-muted focus-visible:ring-2 focus-visible:ring-app-focus focus-visible:outline-none"
+                  data-testid="evolution-inspector-watch-film"
+                  onClick={() => onOpenReleaseVideo(releaseVideo.version)}
+                  type="button"
+                >
+                  <span className="inline-flex items-center gap-1.5 truncate">
+                    <Icon icon={PlayIcon} size={12} />
+                    <span className="truncate">
+                      {t(vm.inspectorWatchButton, {
+                        version: releaseVideo.version,
+                        duration: formatReleaseDuration(
+                          releaseVideo.durationSec,
+                        ),
+                      })}
+                    </span>
+                  </span>
+                  <Icon
+                    className="shrink-0 text-muted-foreground"
+                    icon={ArrowRight01Icon}
+                    size={12}
+                  />
+                </button>
+              ) : (
+                <p className="text-[11px] text-muted-foreground">
+                  {t(vm.inspectorUpcomingHint)}
+                </p>
+              )}
+            </div>
+          </div>
+        ) : null}
 
         {/* Before -> After Evolution Card */}
         <div

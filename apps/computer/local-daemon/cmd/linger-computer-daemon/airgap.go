@@ -38,6 +38,7 @@ func (c *controlController) SetAirgap(_ context.Context, req daemonctl.AirgapReq
 	snap, err := airgap.SetEnabled(req.Enabled, source, true)
 	if err == nil && c.daemon != nil {
 		c.daemon.SetWorldRadioAirGapped(req.Enabled)
+		c.daemon.SetAtlasVideosAirGapped(req.Enabled)
 	}
 	return snap, err
 }
@@ -46,6 +47,7 @@ func (c *controlController) applyAirgapFromDesktop(enabled bool, source string) 
 	_, err := airgap.SetEnabled(enabled, source, false)
 	if err == nil && c.daemon != nil {
 		c.daemon.SetWorldRadioAirGapped(enabled)
+		c.daemon.SetAtlasVideosAirGapped(enabled)
 	}
 	return err
 }

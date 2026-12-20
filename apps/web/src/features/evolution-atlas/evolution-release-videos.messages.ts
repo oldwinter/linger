@@ -1,0 +1,137 @@
+import { defineMessages, type Message } from "@/i18n/messages";
+
+export const evolutionReleaseVideoMessages = defineMessages(
+  "evolutionAtlasVideos",
+  {
+    // Spine tick micro-badge & hover preview
+    tickWatchAria: "Watch {version} release film ({duration})",
+    tickUpcomingAria: "{version} release film in production",
+    hoverWatchCta: "Watch release film",
+    hoverCachedBadge: "Cached locally · Offline ready",
+    hoverOnDemandBadge: "Streams on demand · Cached after play",
+    hoverUpcomingBadge: "Release film in production",
+    hoverUpcomingNote:
+      "Will appear here once the final cut passes review and publishes.",
+    hoverBaselineSpan: "{baseline} → {version}",
+    baselineUpstreamFork: "Upstream fork",
+
+    // Specimen Inspector compact card
+    inspectorCardEyebrow: "Release film",
+    inspectorWatchButton: "Watch {version} film ({duration})",
+    inspectorCachedHint: "Cached locally",
+    inspectorUpcomingTitle: "{version} release film in production",
+    inspectorUpcomingHint: "Ready slot · Switches live once published",
+
+    // Release Theater Modal chrome
+    theaterDialogAria: "{version} release film theater",
+    theaterClose: "Close theater",
+    theaterSpanLabel: "{baseline} → {version}",
+    theaterStatusCached: "Cached locally · Offline playable",
+    theaterStatusAirGappedBlocked: "Air-Gapped Mode · Not cached",
+    theaterStatusOnDemandDaemon:
+      "Fetches on demand from R2 · Logged in Network Activity",
+    theaterStatusOnDemandWeb: "Streams on demand from public R2",
+    theaterStatusUnconfigured: "Preview card · Media CDN pending setup",
+    theaterLoading: "Fetching and caching {version} release film…",
+    theaterRetry: "Try again",
+    theaterPlayPauseHint: "Space play/pause",
+    theaterSwitchHint: "← / → switch release",
+    theaterEscHint: "Esc close",
+    theaterAutoplayNext: "Auto-play next",
+    theaterLocateInAtlas: "Locate {version} in Atlas",
+    theaterClearCacheButton: "Clear local cache",
+    theaterClearCacheDone: "Cleared {size} of cached release films",
+    theaterClearCacheConfirm: "Clear {size}?",
+
+    // Graceful fallback surfaces (Air-Gapped uncached / unconfigured / error)
+    fallbackAirGappedTitle: "Offline in Air-Gapped Mode",
+    fallbackAirGappedDescription:
+      "Air-Gapped Mode blocks outbound fetches with 0 B sent. This release film is not cached locally yet—versions already played remain playable offline.",
+    fallbackUnconfiguredTitle: "Release film metadata preview",
+    fallbackUnconfiguredDescription:
+      "The public Cloudflare R2 media host is not configured for this environment yet. Set LINGERX_ATLAS_VIDEO_BASE_URL or publish the R2 bucket to stream on demand.",
+    fallbackErrorTitle: "Couldn't load {version} release film",
+    fallbackErrorDescription:
+      "The media transfer was interrupted or could not be verified. Check your connection or try again.",
+    fallbackIntegrityError:
+      "SHA-256 verification failed for the downloaded file. Nothing was cached.",
+    fallbackKeyHighlightsLabel: "Release highlights",
+
+    // 10 Version Metadata Sets (Title / Visual Motif / Summary)
+    release_v0_1_0_title: "Birth of the Fork · Local Roots",
+    release_v0_1_0_motif: "Embossed Dossier & Cross-Screen Seal",
+    release_v0_1_0_summary:
+      "363 fork-only commits establishing isolated ~/.lingerx storage, unified 4-platform signed builds, 5-tab native Mobile Companion over TLS 1.3 + SPKI pinning, and the first TLA+ formal model.",
+
+    release_v0_2_0_title: "Precision Rack · Terminals & Concurrency",
+    release_v0_2_0_motif: "Braun Oscilloscope Bench",
+    release_v0_2_0_summary:
+      "42 PRs wiring full-stack herdr-core binary PTY terminals, Magpie Cockpit telemetry, bidirectional LiveKit voice, 4 TLA+-proven concurrency fixes, and slimmer initial bundles.",
+
+    release_v0_3_0_title: "Local Silicon · Ten On-Device Labs",
+    release_v0_3_0_motif: "Amber Optical Darkroom",
+    release_v0_3_0_summary:
+      "65 PRs refracting local compute into 10 on-device AI lab capabilities: Reversible Privacy Airlock, Silicon Benchmark, Debate Arena, LoRA Forge, Screen Recall, and offline voice workflows.",
+
+    release_v0_4_0_title: "374 PRs Folded into One Single-Sheet Zine",
+    release_v0_4_0_motif: "Daylight Origami Folio",
+    release_v0_4_0_summary:
+      "618 fork commits delivering Tailscale Hub-and-Spoke multi-device mesh, Android Hybrid v2 Compose rewrite, customizable rail, 24 GB oMLX memory arbitration, and self-evolution ratchets.",
+
+    release_v0_5_0_title: "Precision Telemetry & Tear-Off Briefings",
+    release_v0_5_0_motif: "Glacier Precision & Tear-Off Pass",
+    release_v0_5_0_summary:
+      "86 PRs introducing Network Activity transparency, worktree diff governance, token-savings waterfall ledger, Graphite craft theme, and tear-off commute briefings.",
+
+    release_v0_6_0_title: "155× Lighter · Zero-Downtime Evolution",
+    release_v0_6_0_motif: "The Porcelain Scale Dive",
+    release_v0_6_0_summary:
+      "103 PRs delivering Pure Local Air-Gapped Mode, 2+1 hot-update harnesses, Simple & Expert modes, Companion E2EE sync, Zero-Copy Knowledge Vaults, and Evolution Atlas.",
+
+    release_v0_7_0_title: "Point & Lock · Unbroken Continuity",
+    release_v0_7_0_motif: "The Optical Reticle & Unbroken Thread",
+    release_v0_7_0_summary:
+      "88 PRs adding global Point & Chat screen pointer, L2 restart-resume across updates, Another Me Crew life wheel, deterministic watch-pr automations, and local voice cloning.",
+
+    release_v0_8_0_title: "Converged Events & 40 Zero-Debt Guards",
+    release_v0_8_0_motif: "The Converging Sluice & 40-Tooth Ratchet",
+    release_v0_8_0_summary:
+      "73 PRs unifying full-type Automations & --on listeners, cross-PGID process lineage safety, calm confirmation receipts, full Agent CLI parity, and 40 security & architecture guards.",
+
+    release_v0_9_0_title: "Open Kitchen & Zero-Plaintext Local Trust",
+    release_v0_9_0_motif: "The Glass Pass & One-Way Louver",
+    release_v0_9_0_summary:
+      "56 PRs launching Open Kitchen live browser takeover, Teach-a-Task (/teach), Fill-Not-Reveal Credential Vault with SHA-256 hash locks, Telegram Wave 1A, WebGL split terminals, and Plan A slim releases.",
+
+    release_v0_10_0_title: "Resource Manager, Native Wrapped & Discord",
+    release_v0_10_0_motif: "Production Cut Pending",
+    release_v0_10_0_summary:
+      "Ships Phase 2 Resource Manager, native 5-act Wrapped, async Crew diagnosis, and Discord personal IM channel. Release showcase film is currently in production.",
+  },
+);
+
+export interface ReleaseVideoMessageBundle {
+  readonly title: Message;
+  readonly motif: Message;
+  readonly summary: Message;
+}
+
+export function getReleaseVideoMessages(
+  version: string,
+): ReleaseVideoMessageBundle {
+  const keyPrefix = `release_${version.replaceAll(".", "_")}`;
+  const table = evolutionReleaseVideoMessages as Readonly<
+    Record<string, Message>
+  >;
+  return {
+    title:
+      table[`${keyPrefix}_title`] ??
+      evolutionReleaseVideoMessages.inspectorCardEyebrow,
+    motif:
+      table[`${keyPrefix}_motif`] ??
+      evolutionReleaseVideoMessages.inspectorCardEyebrow,
+    summary:
+      table[`${keyPrefix}_summary`] ??
+      evolutionReleaseVideoMessages.inspectorCardEyebrow,
+  };
+}
