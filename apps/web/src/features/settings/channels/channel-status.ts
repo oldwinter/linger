@@ -278,6 +278,7 @@ export function slackErrorMessage(
   switch (errorCode) {
     case "INVALID_SLACK_CREDENTIALS":
     case "SLACK_INVALID_TOKEN":
+    case "SLACK_INVALID_APP_TOKEN":
       return t(sm.errorInvalidCredentials);
     case "SLACK_MISSING_SCOPE":
       return t(sm.errorMissingScope);

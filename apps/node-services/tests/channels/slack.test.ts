@@ -1,5 +1,6 @@
 import { createJsonLogger } from "@linger/service-kit/node";
 import { describe, expect, it } from "vitest";
+import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 
 import {
   assertSafeSlackApiUrl,
@@ -9,10 +10,13 @@ import {
   isValidSlackBotToken,
   redactSlackToken,
 } from "../../src/channels/providers/slack/protocol.js";
+import type { AdapterRunContext } from "../../src/channels/adapter.js";
+import { SlackAdapter } from "../../src/channels/providers/slack/adapter.js";
 import { SlackSocketClient } from "../../src/channels/providers/slack/socket-client.js";
 import {
   buildSlackCardBlocks,
   parseSlackCardAction,
+  slackCardDecisionTag,
 } from "../../src/channels/providers/slack/cards.js";
 import {
   extractSlackPairingCode,
@@ -24,6 +28,7 @@ import {
   fetchSlackSocketUrl,
   postSlackMessage,
   sendSlackOutboundMedia,
+  testSlackConnection,
 } from "../../src/channels/providers/slack/rest.js";
 import { createDefaultChannelProviderRegistry } from "../../src/channels/providers/registry.js";
 
@@ -49,6 +54,65 @@ function approvalCard() {
     title: "Allow this action?",
     decisionKind: "connector_write",
   };
+}
+
+function checkboxCard(): PendingCardState {
+  return {
+    kind: "question",
+    decisionId: "decision_checkbox_slack",
+    version: 2,
+    title: "Choose items",
+    currentIndex: 0,
+    answers: {},
+    questions: [
+      {
+        id: "items",
+        prompt: "Choose items",
+        input: "checkbox",
+        options: [
+          { id: "a", label: "A" },
+          { id: "b", label: "B" },
+        ],
+      },
+    ],
+  };
+}
+
+class SlackTestSocket {
+  readyState = 0;
+  onopen: ((event: unknown) => void) | null = null;
+  onmessage: ((event: { readonly data: unknown }) => void) | null = null;
+  onclose:
+    | ((event: { readonly code?: number; readonly reason?: string }) => void)
+    | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  readonly sent: string[] = [];
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+  send(data: string): void {
+    this.sent.push(data);
+  }
+  close(code = 1000, reason = ""): void {
+    this.readyState = 3;
+    this.onclose?.({ code, reason });
+  }
+  emit(envelope: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(envelope) });
+  }
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  message = "condition not reached",
+): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  throw new Error(message);
 }
 
 describe("Slack Socket Mode provider", () => {
@@ -164,6 +228,110 @@ describe("Slack Socket Mode provider", () => {
     });
   });
 
+  it("pauses non-idempotent sends on proxy HTML or JSON without ok", async () => {
+    for (const response of [
+      new Response("<html>bad gateway</html>", { status: 502 }),
+      jsonResponse({ proxy: "did not return Slack envelope" }, 502),
+    ]) {
+      await expect(
+        postSlackMessage({
+          botToken: BOT_TOKEN,
+          channel: "D123",
+          text: "hello",
+          fetchImpl: async () => response,
+        }),
+      ).rejects.toMatchObject({
+        name: "SlackApiError",
+        ambiguousDelivery: true,
+        confirmedNotSent: false,
+      });
+    }
+  });
+
+  it("stops a 429 retry when disarming the physical-send intent conflicts", async () => {
+    await expect(
+      postSlackMessage({
+        botToken: BOT_TOKEN,
+        channel: "D123",
+        text: "hello",
+        fetchImpl: async () =>
+          jsonResponse({ ok: true, error: "rate_limited" }, 429, {
+            "retry-after": "1",
+          }),
+        disarmPhysicalSend: async () => "conflict",
+      }),
+    ).rejects.toMatchObject({
+      name: "SlackApiError",
+      intentCasConflict: true,
+      confirmedNotSent: true,
+    });
+  });
+
+  it("preserves structured App Token diagnostics in connection tests", async () => {
+    let calls = 0;
+    const result = await testSlackConnection(
+      { app_token: APP_TOKEN, bot_token: BOT_TOKEN },
+      undefined,
+      {
+        fetchImpl: async () => {
+          calls += 1;
+          return calls === 1
+            ? jsonResponse({
+                ok: true,
+                user_id: "UBOT",
+                user: "mock-bot",
+                team: "Mock",
+              })
+            : jsonResponse({ ok: false, error: "missing_scope" });
+        },
+      },
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: "SLACK_MISSING_SCOPE",
+      message: expect.stringContaining("connections:write"),
+    });
+  });
+
+  it("checks binding authorization before DM lookup and media upload", async () => {
+    let calls = 0;
+    const beforeAttempt = async () => false;
+    await expect(
+      postSlackMessage({
+        botToken: BOT_TOKEN,
+        channel: "D123",
+        text: "hello",
+        beforeAttempt,
+        fetchImpl: async () => {
+          calls += 1;
+          return jsonResponse({ ok: true });
+        },
+      }),
+    ).rejects.toMatchObject({ confirmedNotSent: true });
+    expect(calls).toBe(0);
+    const media = await sendSlackOutboundMedia({
+      botToken: BOT_TOKEN,
+      channel: "D123",
+      bytes: new Uint8Array([1, 2, 3]),
+      filename: "mock.txt",
+      beforeAttempt,
+      fetchImpl: async () => {
+        calls += 1;
+        return jsonResponse({
+          ok: true,
+          upload_url: "https://files.slack.com/upload/mock",
+          file_id: "F123",
+        });
+      },
+    });
+    expect(media).toMatchObject({
+      ok: false,
+      confirmedNotSent: true,
+      errorCode: "SLACK_MEDIA_UPLOAD_FAILED",
+    });
+    expect(calls).toBe(0);
+  });
+
   it("maps permanent Socket Mode authentication errors before reconnect", async () => {
     await expect(
       fetchSlackSocketUrl({
@@ -204,6 +372,35 @@ describe("Slack Socket Mode provider", () => {
     });
     await client.start(controller.signal);
     expect(fatalCalls).toBe(0);
+  });
+
+  it("treats a top-level link_disabled disconnect as permanent and closes once", async () => {
+    let socket: SlackTestSocket | undefined;
+    let fatalCalls = 0;
+    const controller = new AbortController();
+    const client = new SlackSocketClient({
+      bindingId: "binding_mock",
+      appToken: APP_TOKEN,
+      logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+      fetchImpl: async () =>
+        jsonResponse({ ok: true, url: "wss://wss-primary.slack.com/socket" }),
+      webSocketFactory: () => {
+        socket = new SlackTestSocket();
+        return socket;
+      },
+      onEnvelope: () => undefined,
+      onFatalError: async () => {
+        fatalCalls += 1;
+        controller.abort();
+      },
+    });
+    const running = client.start(controller.signal);
+    await waitForCondition(() => socket !== undefined);
+    socket?.open();
+    socket?.emit({ type: "disconnect", reason: "link_disabled" });
+    await running;
+    expect(fatalCalls).toBe(1);
+    expect(socket?.sent).toHaveLength(0);
   });
 
   it("rejects oversized inbound attachments before opening a reader", async () => {
@@ -259,5 +456,124 @@ describe("Slack Socket Mode provider", () => {
       errorCode: "SLACK_MEDIA_TOO_LARGE",
     });
     expect(fetches).toBe(0);
+  });
+});
+
+describe("Slack Round 2 card and retry hardening", () => {
+  function createCardAdapter(options: {
+    readonly pendingCard: PendingCardState;
+    readonly activeRef?: Record<string, unknown>;
+    readonly fetchImpl?: typeof fetch;
+  }): SlackAdapter {
+    return new SlackAdapter({
+      bindingId: "binding_mock",
+      appToken: APP_TOKEN,
+      botToken: BOT_TOKEN,
+      remoteUserId: "UOWNER",
+      initialPendingCard: options.pendingCard,
+      ...(options.activeRef
+        ? { initialState: { active_card_ref: options.activeRef } }
+        : {}),
+      logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+      fetchImpl: options.fetchImpl,
+      sleepImpl: async () => undefined,
+    });
+  }
+
+  it("stores a deferred card receipt and activates it only after sync", async () => {
+    const first = approvalCard();
+    const second: PendingCardState = {
+      ...first,
+      decisionId: "decision_second_slack",
+      version: 3,
+      title: "Second card",
+    };
+    const adapter = createCardAdapter({
+      pendingCard: first,
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/api/conversations.open"))
+          return jsonResponse({ ok: true, channel: { id: "DOWNER" } });
+        return jsonResponse({ ok: true, ts: "1710000000.200" });
+      },
+    });
+    const outcome = await adapter.sendCard({
+      state: second,
+      signal: new AbortController().signal,
+      deferActivation: true,
+    } as never);
+    expect(outcome.ok).toBe(true);
+    expect(adapter.getPendingCardStatePatch(second)).toBeUndefined();
+    adapter.syncPendingCard(second);
+    expect(adapter.getPendingCardStatePatch(second)).toMatchObject({
+      active_card_ref: {
+        decisionId: second.decisionId,
+        messageId: "1710000000.200",
+        version: second.version,
+      },
+    });
+  });
+
+  it("hydrates a persisted checkbox redraw marker and clears it after update", async () => {
+    const pending = checkboxCard();
+    const ref = {
+      tag: slackCardDecisionTag(pending.decisionId),
+      decisionId: pending.decisionId,
+      kind: "question",
+      version: pending.version,
+      stepIndex: 0,
+      messageId: "1710000000.300",
+      channel: "DOWNER",
+      selectedCheckboxes: [1],
+      selectionRevision: 1,
+    };
+    let updates = 0;
+    let markerCleared = false;
+    const adapter = new SlackAdapter({
+      bindingId: "binding_mock",
+      appToken: APP_TOKEN,
+      botToken: BOT_TOKEN,
+      remoteUserId: "UOWNER",
+      initialPendingCard: pending,
+      initialState: {
+        active_card_ref: ref,
+        pending_card_redraw: {
+          messageId: ref.messageId,
+          channel: ref.channel,
+          selectionRevision: ref.selectionRevision,
+        },
+      },
+      logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("chat.update")) updates += 1;
+        return jsonResponse({ ok: true, ts: ref.messageId });
+      },
+    });
+    const controller = new AbortController();
+    const context: AdapterRunContext = {
+      signal: controller.signal,
+      onInbound: async () => true,
+      onStatus: async (update) => {
+        if (update.adapterStatePatch?.pending_card_redraw === null)
+          markerCleared = true;
+        return true;
+      },
+    };
+    const running = adapter.start(context);
+    await waitForCondition(() => updates === 1);
+    await waitForCondition(() => markerCleared);
+    controller.abort();
+    await running;
   });
 });

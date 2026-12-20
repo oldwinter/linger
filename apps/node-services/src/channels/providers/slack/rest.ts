@@ -7,6 +7,7 @@ import {
   recordNodeNetworkActivity,
 } from "../../../airgap-runtime.js";
 import type {
+  OutboundBeforeAttemptCheck,
   OutboundBeforePhysicalSendHook,
   OutboundDisarmPhysicalSendHook,
   SendOutcome,
@@ -26,6 +27,7 @@ import {
   SlackApiError,
   SlackPermanentError,
   slackResponseError,
+  slackResponseRejected,
   slackResponseOk,
   type SlackFile,
 } from "./protocol.js";
@@ -52,6 +54,7 @@ export interface SlackRequestOptions {
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
   readonly nonIdempotent?: boolean;
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
 }
 
 function combineSignal(
@@ -78,7 +81,7 @@ async function readResponseBytes(
       endpoint: "response",
       httpStatus: 413,
       message: "Slack response exceeded the size limit.",
-      confirmedNotSent: response.status >= 400,
+      confirmedNotSent: response.status >= 400 && response.status < 500,
     });
   }
   if (!response.body) return new Uint8Array();
@@ -131,7 +134,7 @@ async function readJson<T>(
       endpoint: "response",
       httpStatus: response.status,
       message: "Slack returned an invalid response.",
-      confirmedNotSent: response.status >= 400,
+      confirmedNotSent: response.status >= 400 && response.status < 500,
     });
   }
 }
@@ -183,6 +186,14 @@ export async function slackApiRequest<T = Record<string, unknown>>(
   let receivedBytes = 0;
   let state: "complete" | "failed" | "cancelled" = "failed";
   try {
+    if (options.beforeAttempt && !(await options.beforeAttempt(mergedSignal))) {
+      throw new SlackApiError({
+        endpoint: options.path,
+        httpStatus: 409,
+        message: "Slack authorization was revoked before the request started.",
+        confirmedNotSent: true,
+      });
+    }
     if (
       options.beforePhysicalSend &&
       !(await options.beforePhysicalSend(mergedSignal))
@@ -196,8 +207,7 @@ export async function slackApiRequest<T = Record<string, unknown>>(
     }
     if (mergedSignal.aborted)
       throw mergedSignal.reason ?? new DOMException("Aborted", "AbortError");
-    physicalFetchStarted = true;
-    const response = await (options.fetchImpl ?? fetch)(endpoint, {
+    const fetchResult = (options.fetchImpl ?? fetch)(endpoint, {
       method: options.method ?? "POST",
       redirect: "error",
       headers: {
@@ -208,20 +218,46 @@ export async function slackApiRequest<T = Record<string, unknown>>(
       ...(body ? { body } : {}),
       signal: mergedSignal,
     });
+    physicalFetchStarted = true;
+    const response = await fetchResult;
     const parsed = await readJson<T & SlackApiEnvelope>(response);
     receivedBytes = parsed.received;
     const envelope = parsed.value;
     if (!response.ok || !slackResponseOk(envelope)) {
       const code = slackResponseError(envelope);
       const retryAfterSec = retryAfterSeconds(response);
-      if (response.status === 429)
-        await options.disarmPhysicalSend?.().catch(() => undefined);
-      const slackRejected = !slackResponseOk(envelope);
+      if (response.status === 429 && options.disarmPhysicalSend) {
+        let disarmResult: Awaited<ReturnType<OutboundDisarmPhysicalSendHook>>;
+        try {
+          disarmResult = await options.disarmPhysicalSend();
+        } catch {
+          throw new SlackApiError({
+            endpoint: options.path,
+            httpStatus: 409,
+            slackCode: "intent_cas_conflict",
+            message: "Slack retry authorization could not be released.",
+            intentCasConflict: true,
+          });
+        }
+        if (
+          disarmResult === "conflict" ||
+          disarmResult === "transient_failed" ||
+          disarmResult === false
+        )
+          throw new SlackApiError({
+            endpoint: options.path,
+            httpStatus: 409,
+            slackCode: "intent_cas_conflict",
+            message: "Slack retry authorization could not be released.",
+            intentCasConflict: true,
+          });
+      }
+      const slackRejected = slackResponseRejected(envelope);
       const ambiguous = Boolean(
-        options.nonIdempotent &&
-        physicalFetchStarted &&
-        response.status >= 500 &&
-        !slackRejected,
+        (options.nonIdempotent &&
+          physicalFetchStarted &&
+          response.status >= 500) ||
+        (!slackResponseOk(envelope) && !slackRejected && response.status < 400),
       );
       throw new SlackApiError({
         endpoint: options.path,
@@ -239,6 +275,7 @@ export async function slackApiRequest<T = Record<string, unknown>>(
     return envelope;
   } catch (error) {
     if (error instanceof SlackApiError && !error.ambiguousDelivery) {
+      if (error.intentCasConflict) throw error;
       if (
         options.nonIdempotent &&
         physicalFetchStarted &&
@@ -308,6 +345,11 @@ function slackDiagnostic(
     return {
       errorCode: "AIRGAP_BLOCKED",
       message: "Air-Gapped Mode is active. Turn it off to connect to Slack.",
+    };
+  if (error instanceof SlackPermanentError)
+    return {
+      errorCode: error.errorCode,
+      message: error.message,
     };
   if (error instanceof SlackApiError) {
     if (
@@ -497,6 +539,7 @@ export async function openSlackDm(options: {
   readonly fetchImpl?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly baseOriginOverride?: string;
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
 }): Promise<string> {
   const response = await slackApiRequest<Record<string, unknown>>({
     path: "/api/conversations.open",
@@ -506,6 +549,7 @@ export async function openSlackDm(options: {
     signal: options.signal,
     baseOriginOverride: options.baseOriginOverride,
     activityKind: "conversations_open",
+    beforeAttempt: options.beforeAttempt,
   });
   const channel = response.channel;
   const id =
@@ -531,6 +575,7 @@ export async function postSlackMessage(options: {
   readonly fetchImpl?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly baseOriginOverride?: string;
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
 }): Promise<{ readonly ts?: string }> {
@@ -550,6 +595,7 @@ export async function postSlackMessage(options: {
     beforePhysicalSend: options.beforePhysicalSend,
     disarmPhysicalSend: options.disarmPhysicalSend,
     nonIdempotent: true,
+    beforeAttempt: options.beforeAttempt,
   });
   return { ts: typeof response.ts === "string" ? response.ts : undefined };
 }
@@ -691,6 +737,7 @@ export async function sendSlackOutboundMedia(options: {
   readonly fetchImpl?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly baseOriginOverride?: string;
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
 }): Promise<SendOutcome> {
@@ -711,6 +758,7 @@ export async function sendSlackOutboundMedia(options: {
       signal: options.signal,
       baseOriginOverride: options.baseOriginOverride,
       activityKind: "media_upload_url",
+      beforeAttempt: options.beforeAttempt,
     });
     const uploadUrl =
       typeof upload.upload_url === "string" ? upload.upload_url : "";
@@ -751,6 +799,16 @@ export async function sendSlackOutboundMedia(options: {
     });
     let uploadSucceeded = false;
     try {
+      if (
+        options.beforeAttempt &&
+        !(await options.beforeAttempt(options.signal))
+      )
+        return {
+          ok: false,
+          retryable: false,
+          confirmedNotSent: true,
+          errorCode: "CHANNEL_SEND_SUPERSEDED",
+        };
       if (
         options.beforePhysicalSend &&
         !(await options.beforePhysicalSend(options.signal))
@@ -817,6 +875,7 @@ export async function sendSlackOutboundMedia(options: {
       baseOriginOverride: options.baseOriginOverride,
       activityKind: "media_complete",
       beforePhysicalSend: options.beforePhysicalSend,
+      beforeAttempt: options.beforeAttempt,
       disarmPhysicalSend: options.disarmPhysicalSend,
       nonIdempotent: true,
     });
