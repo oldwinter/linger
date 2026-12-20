@@ -1,0 +1,21 @@
+{
+  "citationsLingerx": {
+    "closePanelAria": "关闭参考来源",
+    "copiedLink": "已复制",
+    "copyLink": "复制链接",
+    "excerptLabel": "引用语境",
+    "flightModeBadge": "离线中",
+    "flightModeExternalBlocked": "飞行模式已开启，外部网页链接暂不直接打开，你仍可复制链接。",
+    "kindDocument": "Room 文档",
+    "kindWeb": "网页",
+    "moreSources": "+{count}",
+    "openDocument": "打开文档",
+    "openWebLink": "打开链接",
+    "panelRegionAria": "参考来源列表",
+    "sourcesCount": {
+      "other": "{count} 处来源"
+    },
+    "toggleCollapseAria": "收起参考来源",
+    "toggleExpandAria": "展开参考来源"
+  }
+}

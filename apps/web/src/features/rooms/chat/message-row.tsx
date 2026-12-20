@@ -1031,6 +1031,7 @@ function ConversationMessageRow({
           <MessageReferenceCitationsSlot
             message={message}
             onOpenMessageFile={onOpenMessageFile}
+            onOpenUrl={onOpenUrl}
           />
         ) : null}
         {isOwn && message.author.kind === "human" ? (
