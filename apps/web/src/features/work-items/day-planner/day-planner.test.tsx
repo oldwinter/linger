@@ -1,18 +1,22 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
+import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import { afterEach, describe, expect, it } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { WorkItemsPage } from "../work-items-page";
-import { storageKey, readPlan } from "./saved-plan";
+import { dayPlannerMessages } from "./day-planner.messages";
+import { formatPlanDate } from "./day-planner-date";
+import { readPlan, savePlan, storageKey } from "./saved-plan";
 import { instant } from "./schedule";
+import { workItemsViewMessages } from "../work-items-view.messages";
 
 const date = "2099-10-15";
 const route =
   "/v0/external-connections/{externalConnectionId}/google-calendar/busy-times";
-async function start() {
+async function start(saved = false) {
   const runtime = createTestTeamHubRuntime();
   const actor = runtime.seed.identity.actors[0]!;
   runtime.seed.workItems = ["Agenda", "Notes", "Proposal"].map(
@@ -46,6 +50,32 @@ async function start() {
     ],
   }));
   const original = structuredClone(runtime.seed.workItems);
+  const key = storageKey(
+    runtime.seed.identity.account.id,
+    actor.tenant_id,
+    actor.id,
+  );
+  if (saved) {
+    savePlan(key, {
+      day: {
+        date,
+        from: "09:00",
+        until: "17:00",
+        lunch: true,
+        pause: "12:00",
+        resume: "13:00",
+      },
+      tasks: runtime.seed.workItems.map((item, index) => ({
+        id: item.id,
+        minutes: 30,
+        deadline: "",
+        locked: false,
+        start: instant(date, "09:00") + index * 30 * 60_000,
+      })),
+      zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      uid: crypto.randomUUID(),
+    });
+  }
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -62,24 +92,71 @@ async function start() {
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
-  fireEvent.click(await screen.findByLabelText("Select all visible items"));
-  fireEvent.click(await screen.findByRole("button", { name: "Plan my day" }));
+  fireEvent.click(
+    await screen.findByLabelText(
+      translate(workItemsViewMessages.selectAllItems),
+    ),
+  );
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: translate(dayPlannerMessages.open),
+    }),
+  );
   const dialog = within(
-    await screen.findByRole("dialog", { name: "Day planner" }),
+    await screen.findByRole("dialog", {
+      name: translate(dayPlannerMessages.title),
+    }),
   );
-  fireEvent.change(dialog.getByLabelText("Date"), { target: { value: date } });
-  fireEvent.click(dialog.getByText("Google Calendar"));
+  fireEvent.change(dialog.getByLabelText(translate(dayPlannerMessages.date)), {
+    target: { value: date },
+  });
+  fireEvent.click(dialog.getByText(translate(dayPlannerMessages.google)));
   fireEvent.click(await dialog.findByRole("radio", { name: /Example/ }));
-  const key = storageKey(
-    runtime.seed.identity.account.id,
-    actor.tenant_id,
-    actor.id,
-  );
   return { runtime, dialog, key, original };
 }
 
 describe("Tasks selection to day plan", () => {
-  afterEach(() => window.localStorage.clear());
+  afterEach(() => {
+    window.localStorage.clear();
+    resetLanguageForTest();
+  });
+
+  it("localizes saved status and load dates in English without changing the stored day", async () => {
+    const { dialog, key } = await start(true);
+    const formatted = formatPlanDate(date, "en-US");
+    expect(
+      dialog.getByRole("button", {
+        name: translate(dayPlannerMessages.load, { date: formatted }),
+      }),
+    ).toBeVisible();
+
+    fireEvent.click(
+      dialog.getByRole("button", {
+        name: translate(dayPlannerMessages.load, { date: formatted }),
+      }),
+    );
+    expect(dialog.getByRole("status")).toHaveTextContent(
+      translate(dayPlannerMessages.saved, { date: formatted }),
+    );
+    expect(JSON.parse(window.localStorage.getItem(key)!)).toMatchObject({
+      day: { date },
+    });
+  });
+
+  it("localizes saved status and load dates in Chinese without crossing a timezone boundary", async () => {
+    await setLanguage("zh-CN");
+    const { dialog, key } = await start(true);
+    const formatted = formatPlanDate(date, "zh-CN");
+    const loadLabel = translate(dayPlannerMessages.load, { date: formatted });
+    fireEvent.click(dialog.getByRole("button", { name: loadLabel }));
+
+    expect(dialog.getByRole("status")).toHaveTextContent(
+      translate(dayPlannerMessages.saved, { date: formatted }),
+    );
+    expect(JSON.parse(window.localStorage.getItem(key)!)).toMatchObject({
+      day: { date },
+    });
+  });
   it("reads only on demand and checks for meetings again before saving", async () => {
     const { runtime, dialog, key, original } = await start();
     let reads = 0;
