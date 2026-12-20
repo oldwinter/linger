@@ -2,15 +2,23 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { seedNativeDocument } from "@/test/document-scenarios";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import {
+  fileUploadBatch,
+  resetTenantUploadsForTest,
+  tenantUploads,
+  type UploadBatch,
+} from "./library-upload-queue";
 import { useDocumentRename } from "./use-document-rename";
 import { useMyDocumentsDocumentActions } from "./use-my-documents-document-actions";
 import { useMyDocumentsFolderEdits } from "./use-my-documents-folder-edits";
 import { useMyDocumentsTreeCreate } from "./use-my-documents-tree-create";
+import { useMyDocumentsUploads } from "./use-my-documents-uploads";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -39,6 +47,154 @@ function createWrapper(runtime = createTestTeamHubRuntime()) {
   }
   return { queryClient, runtime, Wrapper };
 }
+
+describe("Library upload concurrency", () => {
+  afterEach(resetTenantUploadsForTest);
+
+  function setup() {
+    const { Wrapper, runtime } = createWrapper();
+    const send = vi
+      .spyOn(runtime.client, "uploadPersonalWikiDocument")
+      .mockRejectedValue(new Error("offline"));
+    const view = (tenantId: string) =>
+      renderHook(
+        () =>
+          useMyDocumentsUploads({
+            creating: null,
+            expandFolder: vi.fn(),
+            items: [],
+            onChanged: vi.fn(async () => undefined),
+            setCreating: vi.fn(),
+            setError: vi.fn(),
+            tenantId,
+          }),
+        { wrapper: Wrapper },
+      ).result;
+    return { runtime, send, view };
+  }
+
+  it("reserves the tenant during drop reads, across views but not tenants", async () => {
+    const { send, view } = setup();
+    const first = view("one");
+    const otherView = view("one");
+    const otherTenant = view("two");
+    const read = deferred<UploadBatch>();
+    const batch = (name: string) => fileUploadBatch([new File([""], name)]);
+
+    let pending!: Promise<void>;
+    await act(async () => {
+      pending = first.current.importDroppedDocuments(read.promise);
+      await otherView.current.importDroppedDocuments(
+        Promise.resolve(batch("second.md")),
+      );
+      await otherTenant.current.importDroppedDocuments(
+        Promise.resolve(batch("other.md")),
+      );
+    });
+    expect(otherView.current.uploadsActive).toBe(true);
+    expect(otherTenant.current.uploadsActive).toBe(false);
+    expect(send.mock.calls.map(([, input]) => input.file.name)).toEqual([
+      "other.md",
+    ]);
+
+    await act(async () => {
+      read.resolve(batch("first.md"));
+      await pending;
+    });
+    expect(send.mock.calls.map(([, input]) => input.file.name)).toEqual([
+      "other.md",
+      "first.md",
+    ]);
+    expect(first.current.uploadsActive).toBe(false);
+    expect(otherView.current.pendingUploads).toEqual([]);
+  });
+
+  it("releases the tenant when a drop fails to read", async () => {
+    const { view, send } = setup();
+    const uploads = view("read-error");
+    await act(async () => {
+      await uploads.current.importDroppedDocuments(
+        Promise.reject(new Error("read failed")),
+      );
+    });
+    expect(uploads.current.uploadError).toBe("read failed");
+    expect(uploads.current.uploadsActive).toBe(false);
+    await act(async () => {
+      await uploads.current.importDocument(new File([""], "next.md"));
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])(
+    "keeps a dismissed failure hidden when another retry finishes (success: %s)",
+    async (succeeds) => {
+      const { runtime, view, send } = setup();
+      const uploads = view("one");
+      const files = ["a.md", "b.md", "c.md"].map(
+        (name) => new File([""], name),
+      );
+      await act(async () => {
+        await uploads.current.importDocuments(
+          fileUploadBatch(files),
+          undefined,
+          false,
+        );
+      });
+      const [a, b, c] = uploads.current.failedUploads;
+      const gate = deferred<void>();
+      send.mockImplementationOnce(async () => {
+        await gate.promise;
+        if (!succeeds) throw new Error("still offline");
+        return seedNativeDocument(runtime, "doc-a");
+      });
+      let retry!: Promise<void>;
+      act(() => {
+        retry = uploads.current.retryFailedUpload(a!.id!);
+      });
+      expect(uploads.current.failedUploads).toEqual([b, c]);
+      act(() => uploads.current.dismissFailedUpload(b!.id!));
+      expect(uploads.current.failedUploads).toEqual([c]);
+      await act(async () => {
+        gate.resolve();
+        await retry;
+      });
+      expect(uploads.current.failedUploads).toEqual(
+        succeeds
+          ? [c]
+          : [
+              c,
+              expect.objectContaining({
+                filename: "a.md",
+                message: "still offline",
+              }),
+            ],
+      );
+    },
+  );
+
+  it("does not retry dismissed folders or restore a cleared error during retry all", async () => {
+    const { runtime, view, send } = setup();
+    tenantUploads.setError("one", {
+      failures: ["a", "b"].map((id) => ({
+        filename: id,
+        id,
+        message: "offline",
+        parentId: id,
+        source: { file: new File([""], id), folderPath: [] },
+      })),
+    });
+    const uploads = view("one");
+    send.mockImplementationOnce(async () => {
+      tenantUploads.setError("one", null);
+      return seedNativeDocument(runtime, "doc-a");
+    });
+    await act(async () => {
+      await uploads.current.retryAllFailedUploads();
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(uploads.current.uploadError).toBeNull();
+  });
+});
 
 describe("Library synchronous useRef concurrency locks (#1194)", () => {
   it("fires only one POST when createFolder is invoked twice synchronously and unlocks in finally", async () => {

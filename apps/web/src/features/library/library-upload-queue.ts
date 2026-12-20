@@ -71,7 +71,35 @@ export function useTenantUploads(tenantId: string): TenantUploads {
   );
 }
 
+export function uploadFailures(
+  error: TenantUploadError | null,
+): readonly UploadFailure[] {
+  return error && typeof error === "object" && "failures" in error
+    ? error.failures
+    : [];
+}
+
 export const tenantUploads = {
+  failures(tenantId: string) {
+    return uploadFailures(uploadsByTenant.get(tenantId)?.error ?? null);
+  },
+  /** Claim the tenant before reading a drop, including across different views. */
+  tryStart(tenantId: string, preservedFailures: readonly UploadFailure[]) {
+    const current = uploadsByTenant.get(tenantId);
+    if (current?.active) {
+      if (!current.error) tenantUploads.setError(tenantId, m.uploadBusy);
+      return false;
+    }
+    update(tenantId, () => ({
+      active: true,
+      error: preservedFailures.length ? { failures: preservedFailures } : null,
+      uploads: [],
+    }));
+    return true;
+  },
+  finish(tenantId: string) {
+    update(tenantId, (current) => ({ ...current, active: false, uploads: [] }));
+  },
   add(tenantId: string, uploads: readonly PendingDocumentUpload[]) {
     update(tenantId, (current) => ({
       ...current,
@@ -98,24 +126,14 @@ export const tenantUploads = {
   },
   removeFailure(tenantId: string, failureId: string) {
     update(tenantId, (current) => {
-      if (
-        !current.error ||
-        typeof current.error === "string" ||
-        !("failures" in current.error)
-      ) {
-        return current;
-      }
-      const remaining = current.error.failures.filter(
-        (failure) => failure.id !== failureId,
-      );
+      const failures = uploadFailures(current.error);
+      if (!failures.length) return current;
+      const remaining = failures.filter((failure) => failure.id !== failureId);
       return {
         ...current,
         error: remaining.length > 0 ? { failures: remaining } : null,
       };
     });
-  },
-  setActive(tenantId: string, active: boolean) {
-    update(tenantId, (current) => ({ ...current, active }));
   },
   setError(tenantId: string, error: TenantUploadError | null) {
     update(tenantId, (current) => ({ ...current, error }));
