@@ -39,11 +39,49 @@ export interface ModelQueueLaneHealth {
   readonly queue_depth: number;
   readonly concurrency_limit: number;
   readonly concurrency_max: number;
+  readonly desired_concurrency?: number;
   readonly probing_concurrency: number | null;
   readonly overload_cooldown_active: boolean;
   readonly cooldown_remaining_ms: number;
   readonly quiet_window_active: boolean;
   readonly quiet_window_remaining_ms: number;
+  readonly paused?: boolean;
+  readonly admission_block?: ModelQueueAdmissionBlock;
+  readonly waiting_items?: readonly ModelQueueWaitingItem[];
+}
+
+export type ModelQueueAdmissionBlockReason =
+  | "user_paused"
+  | "concurrency_limit"
+  | "host_memory_pressure"
+  | "overload_cooldown"
+  | "local_model_quiet_window";
+
+export interface ModelQueueAdmissionBlock {
+  readonly reason: ModelQueueAdmissionBlockReason;
+  readonly running: number;
+  readonly waiting: number;
+  readonly recovery_at?: string;
+  readonly recovery_condition: string;
+}
+
+export interface ModelQueueWaitingItem {
+  readonly key: string;
+  readonly kind: string;
+  readonly priority: number;
+  readonly waiting_ms: number;
+}
+
+export interface ModelQueueControlEndpoint {
+  readonly computer_id: string;
+  readonly runtime_type: string;
+  readonly model?: string;
+}
+
+export interface ModelQueueControls {
+  pause(endpoint: ModelQueueControlEndpoint): boolean;
+  resume(endpoint: ModelQueueControlEndpoint): boolean;
+  cancel(endpoint: ModelQueueControlEndpoint, key: string): boolean;
 }
 
 export interface ModelQueueHealth {

@@ -4,7 +4,10 @@ import type {
   CompanionLocalTtsRequest,
   CompanionLocalTtsResult,
 } from "../../companion-local-tts.js";
-import type { ModelQueueHealth } from "../../companion-health.js";
+import type {
+  ModelQueueControlEndpoint,
+  ModelQueueHealth,
+} from "../../companion-health.js";
 import {
   RunnerComputerTools,
   type ComputerToolRequest,
@@ -28,6 +31,7 @@ import {
   FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
   findRuntimeModel,
   isComputerVersionAtLeast,
+  isSupportedLocalRuntimeType,
   LocalComputerCapabilityError,
   LocalComputerModelError,
   LocalComputerNotFoundError,
@@ -333,6 +337,7 @@ export class RunnerGateway
         );
       },
       this.#hostAdmission,
+      context.modelQueueConcurrency,
     );
     this.#computerTools = new RunnerComputerTools(context, owners);
     this.#herdrCore = new RunnerHerdrCore(context, owners);
@@ -1112,6 +1117,46 @@ export class RunnerGateway
   /** Pure read-only ModelQueue & AdaptiveLimit lane health summary. */
   queueHealthSummary(computerId?: string): ModelQueueHealth {
     return this.#queue.healthSummary(computerId);
+  }
+
+  pauseModelQueue(endpoint: ModelQueueControlEndpoint): boolean {
+    if (!isSupportedLocalRuntimeType(endpoint.runtime_type)) return false;
+    return this.#queue.pause(
+      resolveQueueEndpoint(
+        endpoint.computer_id,
+        endpoint.runtime_type,
+        endpoint.model,
+        this.#preparation.runtimeModelsForComputer(endpoint.computer_id),
+      ),
+    );
+  }
+
+  resumeModelQueue(endpoint: ModelQueueControlEndpoint): boolean {
+    if (!isSupportedLocalRuntimeType(endpoint.runtime_type)) return false;
+    return this.#queue.resume(
+      resolveQueueEndpoint(
+        endpoint.computer_id,
+        endpoint.runtime_type,
+        endpoint.model,
+        this.#preparation.runtimeModelsForComputer(endpoint.computer_id),
+      ),
+    );
+  }
+
+  cancelQueuedModelCall(
+    endpoint: ModelQueueControlEndpoint,
+    key: string,
+  ): boolean {
+    if (!isSupportedLocalRuntimeType(endpoint.runtime_type)) return false;
+    return this.#queue.cancelWaiting(
+      resolveQueueEndpoint(
+        endpoint.computer_id,
+        endpoint.runtime_type,
+        endpoint.model,
+        this.#preparation.runtimeModelsForComputer(endpoint.computer_id),
+      ),
+      key,
+    );
   }
 
   callComputerTool(request: ComputerToolRequest) {

@@ -90,6 +90,7 @@ export class RunnerSessionCompaction {
           priority: COMPACTION_PRIORITY,
           kind: "compaction",
           key: target.executionContextKey,
+          botId: target.agentId,
         },
         options.signal,
       );

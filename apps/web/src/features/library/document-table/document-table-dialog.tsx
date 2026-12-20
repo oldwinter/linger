@@ -1,5 +1,5 @@
 import { Cancel01Icon, FileImportIcon } from "@hugeicons/core-free-icons";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
@@ -101,12 +101,15 @@ export default function DocumentTableDialog({
   accountId,
   tenantId,
   onClose,
+  onReady,
 }: {
   accountId: string;
   tenantId: string;
   onClose: () => void;
+  onReady?: () => void;
 }) {
   const t = useT();
+  useLayoutEffect(() => onReady?.(), [onReady]);
   const [files, setFiles] = useState<File[]>([]);
   const [fields, setFields] = useState<Field[]>(() => [
     { name: t(m.exampleName), type: "text" },

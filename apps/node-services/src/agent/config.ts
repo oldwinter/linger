@@ -10,6 +10,7 @@ import {
   type LocalContextRuntimeConfiguration,
   type RunnerGatewayConfiguration,
 } from "./runner-gateway/runner-gateway-config.js";
+import { parseModelQueueConcurrency } from "./runner-gateway/model-queue-config.js";
 
 /** Everything the Agent Service reads from the environment, read once at start. */
 export interface AgentServiceConfig {
@@ -33,6 +34,8 @@ export interface AgentServiceConfig {
    */
   readonly localSpeech: boolean;
   readonly disableMemoryMaintenance: boolean;
+  /** Initial concurrency for API or otherwise unclassified model lanes. */
+  readonly modelQueueConcurrency: number;
   /** Present when AGENT_RUNNER_PUBLIC_GATEWAY_URL turns the Runner Gateway on. */
   readonly runnerGateway?: {
     readonly configuration: RunnerGatewayConfiguration;
@@ -66,6 +69,9 @@ export function readAgentServiceConfig(
     teamHubCliBaseUrl: environment.TEAMHUB_CLI_BASE_URL?.trim() || baseUrl,
     ...(webPublicOrigin ? { webPublicOrigin } : {}),
     localSpeech: parseLocalSpeech(environment.LINGER_LOCAL_SPEECH),
+    modelQueueConcurrency: parseModelQueueConcurrency(
+      environment.LINGER_AGENT_MODEL_QUEUE_CONCURRENCY,
+    ),
     disableMemoryMaintenance:
       disableMemoryMaintenance === "1" || disableMemoryMaintenance === "true",
     serviceToken: requiredSecret(
