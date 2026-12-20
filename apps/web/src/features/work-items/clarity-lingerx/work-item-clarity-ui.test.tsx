@@ -504,8 +504,8 @@ describe("WorkItemClarityTimeline & Direct Room calm status dots", () => {
     expect(screen.getByText("Status change")).toBeVisible();
     expect(screen.getByText("Comment")).toBeVisible();
     expect(
-      screen.getByText("Waiting for nightly soak completion."),
-    ).toBeVisible();
+      screen.queryByText("Waiting for nightly soak completion."),
+    ).toBeNull();
     expect(
       container.querySelectorAll(
         '[class*="animate-pulse"], [class*="animate-ping"]',

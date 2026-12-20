@@ -183,12 +183,6 @@ export function WorkItemClarityTimeline({
                 {formatWorkItemDate(item.occurredAt, locale)}
               </time>
             </div>
-
-            {!isSimple && item.commentExcerpt ? (
-              <p className="mt-1 line-clamp-2 pl-6 text-[11px] leading-4 text-app-muted [overflow-wrap:anywhere]">
-                {item.commentExcerpt}
-              </p>
-            ) : null}
           </li>
         );
       })}
