@@ -677,9 +677,11 @@ const frostedMenuSepClass = "room-nav-action-sep";
 export function RoomRowMenu({
   accountId,
   anchorPoint,
+  creatingSideChat = false,
   markReadThrough,
   muted = false,
   onArchive,
+  onCreateSideChat,
   onOpenChange,
   onRequestDelete,
   onStartRename,
@@ -693,9 +695,11 @@ export function RoomRowMenu({
 }: {
   accountId?: string;
   anchorPoint?: ContextMenuPoint | null;
+  creatingSideChat?: boolean;
   markReadThrough?: number;
   muted?: boolean;
   onArchive?: () => void;
+  onCreateSideChat?: () => void;
   onOpenChange?: (open: boolean) => void;
   onRequestDelete: () => void;
   onStartRename: () => void;
@@ -735,6 +739,16 @@ export function RoomRowMenu({
         buttonClassName={roomNavActionClass}
         itemClassName={frostedMenuItemClass}
         items={[
+          ...(onCreateSideChat
+            ? [
+                {
+                  disabled: creatingSideChat,
+                  icon: <Icon icon={Add01Icon} size={14} />,
+                  label: t(roomListMessages.newSideChat),
+                  onSelect: onCreateSideChat,
+                },
+              ]
+            : []),
           {
             icon: pinned ? (
               <Icon icon={PinOffIcon} size={14} />
@@ -743,6 +757,7 @@ export function RoomRowMenu({
             ),
             label: t(pinned ? roomListMessages.unpin : roomListMessages.pin),
             onSelect: onTogglePin,
+            separatorBefore: Boolean(onCreateSideChat),
           },
           {
             disabled: !isOwner,

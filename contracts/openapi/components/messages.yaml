@@ -100,6 +100,13 @@ components:
             Agent is still working (such as --continuing updates or throttled
             Computer Use progress screenshots); Web keeps these attachments
             inline instead of auto-opening the side panel.
+        mention_everyone:
+          type: boolean
+          description: >-
+            Present and true when a Human conversation Message in a Group Room
+            or Group Side Chat broadcast-mentions all active Agents via
+            @everyone (case-insensitive) or its localized alias. Omitted when
+            false.
         thread:
           $ref: "#/components/schemas/MessageThreadSummary"
           description: Shared Thread rooted at this parent-timeline Message. Omitted until the Thread room exists.

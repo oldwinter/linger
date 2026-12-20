@@ -67,6 +67,10 @@ export const chatMessages = defineMessages("chat", {
   // Timeline chrome.
   emptyTimelineTitle: "Start the conversation",
   emptyTimelineBody: "Messages are shared with every current Room member.",
+  emptyGroupTimelineBody:
+    "Start a conversation with this group. Mention Agents with @Name or @everyone.",
+  emptyGroupMentionPillsLabel: "Quick mention Agents",
+  emptyGroupEveryonePill: "@everyone",
   emptyTimelineStartersLabel: "Starter prompts",
   emptyTimelineStarterPriorities: "Summarize what we should tackle first",
   emptyTimelineStarterPlan: "Draft a quick plan and assign next steps",

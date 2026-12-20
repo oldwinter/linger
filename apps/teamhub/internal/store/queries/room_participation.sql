@@ -19,3 +19,13 @@ FROM rooms child
 JOIN room_members membership ON membership.room_id=child.parent_room_id AND membership.actor_id=sqlc.arg(actor_id)
 WHERE child.parent_room_id=sqlc.arg(room_id)::text
 ON CONFLICT (room_id,actor_id) DO UPDATE SET left_room_seq=excluded.left_room_seq,left_at=excluded.left_at,participation_epoch_id=excluded.participation_epoch_id,read_through_room_seq=greatest(room_member_states.read_through_room_seq,excluded.read_through_room_seq);
+
+-- name: SetSideChatParticipationReadStates :exec
+INSERT INTO room_member_states(room_id,actor_id,read_through_room_seq,left_at,left_room_seq,participation_epoch_id)
+SELECT child.id,sqlc.arg(actor_id),child.next_room_seq,CASE WHEN sqlc.arg(has_left)::boolean THEN clock_timestamp() ELSE NULL END,child.next_room_seq,membership.membership_epoch_id
+FROM rooms child
+JOIN room_members membership ON membership.room_id=child.id AND membership.actor_id=sqlc.arg(actor_id)
+WHERE child.side_chat_of_room_id=sqlc.arg(room_id)::text
+  AND child.side_chat_kind='standard'
+  AND child.deleted_at IS NULL
+ON CONFLICT (room_id,actor_id) DO UPDATE SET left_room_seq=excluded.left_room_seq,left_at=excluded.left_at,participation_epoch_id=excluded.participation_epoch_id,read_through_room_seq=greatest(room_member_states.read_through_room_seq,excluded.read_through_room_seq);

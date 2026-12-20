@@ -362,13 +362,30 @@ function RoomSurfaceContent({
   const isDirectRoom = room.kind === "direct";
   const isSideChat = Boolean(room.side_chat_of_room_id);
   const isMainDirectRoom = isDirectRoom && !isSideChat;
+  const isGroupRoom =
+    room.kind === "room" && !room.channel && !room.parent_room_id;
+  const isMainGroupRoom = isGroupRoom && !isSideChat;
+  const isGroupSideChat = isGroupRoom && isSideChat;
   const sideChatParentRoomId =
-    room.side_chat_of_room_id ?? (isMainDirectRoom ? room.id : undefined);
+    room.side_chat_of_room_id ??
+    (isMainDirectRoom || isMainGroupRoom ? room.id : undefined);
+  const cachedParentGroupRoom = isGroupSideChat
+    ? queryClient
+        .getQueryData<TeamHubRoomPage>(tenantRoomsQueryKey(tenantId))
+        ?.items?.find((item) => item.id === room.side_chat_of_room_id)
+    : undefined;
+  const { data: parentGroupRoom } = useQuery({
+    ...roomQueryOptions(client, tenantId, room.side_chat_of_room_id ?? room.id),
+    enabled: isGroupSideChat && Boolean(room.side_chat_of_room_id),
+    initialData: cachedParentGroupRoom,
+  });
   const canCreateSideChat = Boolean(
     sideChatParentRoomId &&
-    room.direct_peer?.kind === "agent" &&
-    room.direct_peer_active !== false &&
-    room.participation !== "left",
+    room.participation !== "left" &&
+    (isGroupRoom
+      ? !room.archived_at && !parentGroupRoom?.archived_at
+      : room.direct_peer?.kind === "agent" &&
+        room.direct_peer_active !== false),
   );
   const directAgent = isDirectRoom
     ? tenantAgentItems.find((agent) => agent.actor.id === room.direct_peer?.id)
@@ -417,6 +434,14 @@ function RoomSurfaceContent({
       : typeof room.name === "string"
         ? room.name
         : "";
+  const parentGroupRoomName = isMainGroupRoom
+    ? roomTitle
+    : isGroupSideChat
+      ? (typeof parentGroupRoom?.name === "string" && parentGroupRoom.name) ||
+        (typeof cachedParentGroupRoom?.name === "string" &&
+          cachedParentGroupRoom.name) ||
+        roomTitle
+      : undefined;
   const presentationRoom =
     roomTitle === room.name ? room : { ...room, name: roomTitle };
   const [branchPoint, setBranchPoint] = useState<string>();
@@ -765,6 +790,7 @@ function RoomSurfaceContent({
       registerComposerDraftInserter,
       registerComposerFocuser: btwCabin.registerComposerFocuser,
       insertComposerDraft,
+      ...(parentGroupRoomName ? { parentGroupRoomName } : {}),
       status: realtimeStatus,
     }),
     [
@@ -783,6 +809,7 @@ function RoomSurfaceContent({
       openPanelTabFromRoom,
       openProfile,
       openRoomSearch,
+      parentGroupRoomName,
       realtimeStatus,
       recordMessagePresentation,
       registerComposerDraftInserter,
@@ -893,14 +920,21 @@ function RoomSurfaceContent({
                   creating={createSideChatMutation.isPending}
                   currentRoom={presentationRoom}
                   directRoomId={sideChatParentRoomId}
-                  mainChatLabel={peerName ?? roomTitle}
+                  mainChatLabel={
+                    isGroupRoom
+                      ? (parentGroupRoomName ?? roomTitle)
+                      : (peerName ?? roomTitle)
+                  }
                   onCompareBranch={
+                    isDirectRoom &&
                     room.forked_from_message_id &&
                     room.side_chat_kind === "standard"
                       ? () => setComparing(true)
                       : undefined
                   }
                   onCreateSideChat={handleCreateSideChat}
+                  parentMembers={memberItems}
+                  parentRoomKind={isGroupRoom ? "group" : "direct"}
                   runningRoomIds={runningRoomIds}
                   tenantId={tenantId}
                 />
@@ -1003,7 +1037,10 @@ function RoomSurfaceContent({
                   onExitAnimationEnd={onPanelExitAnimationEnd}
                   onOpenProfile={openProfile}
                   onOpenRoomSettings={
-                    room.kind === "room" && !room.channel && currentActorIsOwner
+                    room.kind === "room" &&
+                    !room.channel &&
+                    !isSideChat &&
+                    currentActorIsOwner
                       ? () =>
                           openPanelTab({
                             kind: "roomSettings",
@@ -1200,7 +1237,7 @@ function RoomHeader({
   const isSideChat = Boolean(room.side_chat_of_room_id);
   const sideChatsQuery = useQuery({
     ...roomSideChatsQueryOptions(client, tenantId, room.id, true),
-    enabled: canCreateSideChat && !isSideChat,
+    enabled: isDirectRoom && canCreateSideChat && !isSideChat,
   });
   const standardSideChats = (
     Array.isArray(sideChatsQuery.data?.items) ? sideChatsQuery.data.items : []
@@ -1210,12 +1247,16 @@ function RoomHeader({
     Boolean(item.archived_at),
   );
   const offerSideChat =
+    isDirectRoom &&
     canCreateSideChat &&
     !isSideChat &&
     !sideChatsQuery.isPending &&
     activeSideChats.length === 0;
   const archivedSideChatsMenuAction =
-    !isSideChat && activeSideChats.length === 0 && archivedSideChats.length > 0
+    isDirectRoom &&
+    !isSideChat &&
+    activeSideChats.length === 0 &&
+    archivedSideChats.length > 0
       ? [
           {
             children: archivedSideChats.map((item) => ({
@@ -1278,7 +1319,7 @@ function RoomHeader({
       label: t(roomSurfaceMessages.addDocumentAction),
       onSelect: onOpenFiles,
     },
-    ...(room.kind === "room"
+    ...(room.kind === "room" && !isSideChat
       ? [
           {
             icon: WorkflowSquare01Icon,
@@ -1310,7 +1351,7 @@ function RoomHeader({
           },
         ]
       : []),
-    ...(room.kind === "room"
+    ...(room.kind === "room" && !isSideChat
       ? [
           {
             icon: Clock01Icon,

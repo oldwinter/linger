@@ -23,6 +23,7 @@ import {
   roomQueryKey,
   tenantRoomsQueryKey,
 } from "./room-queries";
+import { invalidateRoomSideChats } from "./side-chat/side-chat-queries";
 import { roomSurfaceMessages } from "./room-surface.messages";
 
 const ARCHIVE_UNDO_TOAST_DURATION_MS = 6_000;
@@ -33,8 +34,12 @@ const ARCHIVE_UNDO_TOAST_DURATION_MS = 6_000;
  * archivable; active Direct Rooms and Threads are not.
  */
 export function isArchivableRoom(
-  room: Pick<TeamHubRoom, "direct_peer_active" | "kind">,
+  room: Pick<
+    TeamHubRoom,
+    "direct_peer_active" | "kind" | "side_chat_of_room_id"
+  >,
 ): boolean {
+  if (room.side_chat_of_room_id) return false;
   return (
     room.kind === "room" ||
     (room.kind === "direct" && room.direct_peer_active === false)
@@ -97,6 +102,7 @@ export async function applyRoomArchiveResult(
       queryKey: needsYouInboxQueryKey(tenantId),
     }),
   ]);
+  invalidateRoomSideChats(queryClient, tenantId, updated.id);
 }
 
 async function requestRoomArchive(

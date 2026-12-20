@@ -1,5 +1,6 @@
 import { useId, useMemo, useState } from "react";
 
+import { matchesEveryonePickerQuery } from "@/features/teamhub/everyone-mention";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { agentComputerMessages } from "../agent-computer.messages";
@@ -41,6 +42,7 @@ export type MentionTab = (typeof mentionTabs)[number];
 export type { SkillSourceFilter, SlashPickerItem };
 
 export type AtPickerItem =
+  | { agentCount: number; kind: "everyone" }
   | { actor: TeamHubActorRef; kind: "actor" }
   | { document: MessageDocumentOption; kind: "document" };
 
@@ -48,6 +50,8 @@ export interface ComposerPickerInput {
   directAgent?: TeamHubActorRef;
   documentMentionsEnabled: boolean;
   draft: ComposerDraft;
+  everyoneMentionAgentCount?: number;
+  everyoneMentionEnabled?: boolean;
   mentionComputerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
   mentionComputerLabels?: ReadonlyMap<string, string>;
   mentionOptions: TeamHubActorRef[];
@@ -67,6 +71,8 @@ export function useComposerPicker({
   directAgent,
   documentMentionsEnabled,
   draft: { documentOptions, selectedMentionsRef, selectedMentionTokensRef },
+  everyoneMentionAgentCount = 0,
+  everyoneMentionEnabled = false,
   mentionComputerIdentities,
   mentionComputerLabels,
   mentionOptions,
@@ -177,6 +183,15 @@ export function useComposerPicker({
     if (!mentionQuery) return EMPTY_AT_PICKER_ITEMS;
     const items: AtPickerItem[] = [];
     if (mentionTab !== "docs") {
+      if (
+        everyoneMentionEnabled &&
+        matchesEveryonePickerQuery(mentionQuery.query)
+      ) {
+        items.push({
+          agentCount: everyoneMentionAgentCount,
+          kind: "everyone",
+        });
+      }
       for (const actor of matchingRoomMentions) {
         items.push({ actor, kind: "actor" });
       }
@@ -187,7 +202,14 @@ export function useComposerPicker({
       }
     }
     return items;
-  }, [matchingDocuments, matchingRoomMentions, mentionQuery, mentionTab]);
+  }, [
+    everyoneMentionAgentCount,
+    everyoneMentionEnabled,
+    matchingDocuments,
+    matchingRoomMentions,
+    mentionQuery,
+    mentionTab,
+  ]);
   const hasSkillQuery = skillQuery !== null;
   const hasNonEmptySkillQuery = Boolean(skillQuery?.query);
   const skillTokenMap = useMemo(
@@ -469,5 +491,9 @@ export function adjacentMentionTab(
 }
 
 function isAtPickerItemSelectable(item: AtPickerItem) {
-  return item.kind === "actor" || item.kind === "document";
+  return (
+    item.kind === "everyone" ||
+    item.kind === "actor" ||
+    item.kind === "document"
+  );
 }

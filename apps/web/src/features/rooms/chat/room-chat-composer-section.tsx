@@ -447,6 +447,13 @@ export function RoomChatComposerSection({
       .map((member) => agentRegistrations.get(member.actor.id)?.agent_type),
     mentionOptionKinds: memberMentionOptions.map((actor) => actor.kind),
   });
+  const isGroupRoom =
+    room.kind === "room" && !room.channel && !room.parent_room_id;
+  const everyoneMentionEnabled =
+    room.kind !== "direct" && !room.channel && room.side_chat_kind !== "btw";
+  const groupMentionableAgentCount = memberMentionOptions.filter(
+    (actor) => actor.kind === "agent",
+  ).length;
   const memberAgentTypes = members.items
     .filter((member) => member.actor.kind === "agent")
     .map((member) => agentRegistrations.get(member.actor.id)?.agent_type);
@@ -1297,10 +1304,14 @@ export function RoomChatComposerSection({
         onManageSkills={openManageSkills}
         onSkillSelected={handleSkillSelected}
         onStageAttachment={delivery.stageAttachment}
+        everyoneMentionEnabled={everyoneMentionEnabled}
+        everyoneMentionAgentCount={groupMentionableAgentCount}
         placeholder={
           room.kind === "direct" && directPeerName
             ? t(composerMessages.messagePeer, { name: directPeerName })
-            : t(composerMessages.messageThisRoom)
+            : isGroupRoom
+              ? t(composerMessages.messageGroup)
+              : t(composerMessages.messageThisRoom)
         }
         recentSkillKeys={recentSkillKeys}
         ref={interactions.composerRef}

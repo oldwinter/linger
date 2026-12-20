@@ -160,6 +160,15 @@ func lockRoomAdmissions(ctx context.Context, tx pgx.Tx, queries *store.Queries, 
 	if err := rejectImmutableRoomSubtype(ctx, queries, roomID); err != nil {
 		return err
 	}
+	sideChatIDs, err := queries.ListActiveStandardSideChatIDsByParentRoom(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	if len(sideChatIDs) > 0 {
+		if err := roomcreation.LockMemberships(ctx, queries, sideChatIDs...); err != nil {
+			return err
+		}
+	}
 	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{
 		ID: roomID, AccountID: textValue(accountID),
 	})
@@ -188,13 +197,23 @@ func lockRoomAdmissions(ctx context.Context, tx pgx.Tx, queries *store.Queries, 
 	if err := tenantmembership.LockAgents(ctx, queries, lockActorIDs...); err != nil {
 		return err
 	}
-	for _, actorID := range lockActorIDs {
-		if err := lockRoomMembershipForUpdate(ctx, queries, roomID, actorID); err != nil {
-			return err
+	allRoomIDs := append([]string{roomID}, sideChatIDs...)
+	for _, lockedRoomID := range allRoomIDs {
+		for _, actorID := range lockActorIDs {
+			if err := lockRoomMembershipForUpdate(ctx, queries, lockedRoomID, actorID); err != nil {
+				return err
+			}
 		}
 	}
-	if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, lockActorIDs, []string{roomID}); err != nil {
+	if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, lockActorIDs, allRoomIDs); err != nil {
 		return err
+	}
+	if len(sideChatIDs) > 0 {
+		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+			TenantID: tenantID, RoomIds: allRoomIDs,
+		}); err != nil {
+			return err
+		}
 	}
 	roomDocumentIDs, err := queries.ListRoomBoundDocumentIDsForLock(ctx, roomID)
 	if err != nil {
@@ -239,6 +258,15 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 	if err := rejectImmutableRoomSubtype(ctx, queries, roomID); err != nil {
 		return roomMemberWrite{}, err
 	}
+	sideChatIDs, err := queries.ListActiveStandardSideChatIDsByParentRoom(ctx, roomID)
+	if err != nil {
+		return roomMemberWrite{}, err
+	}
+	if len(sideChatIDs) > 0 {
+		if err := roomcreation.LockMemberships(ctx, queries, sideChatIDs...); err != nil {
+			return roomMemberWrite{}, err
+		}
+	}
 	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{
 		ID: roomID, AccountID: textValue(accountID),
 	})
@@ -271,12 +299,15 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 		return roomMemberWrite{}, err
 	}
 	slices.Sort(lockActorIDs)
-	for _, actorID := range lockActorIDs {
-		if err := lockRoomMembershipForUpdate(ctx, queries, roomID, actorID); err != nil {
-			return roomMemberWrite{}, err
+	allRoomIDs := append([]string{roomID}, sideChatIDs...)
+	for _, lockedRoomID := range allRoomIDs {
+		for _, actorID := range lockActorIDs {
+			if err := lockRoomMembershipForUpdate(ctx, queries, lockedRoomID, actorID); err != nil {
+				return roomMemberWrite{}, err
+			}
 		}
 	}
-	if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, lockActorIDs, []string{roomID}); err != nil {
+	if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, lockActorIDs, allRoomIDs); err != nil {
 		return roomMemberWrite{}, err
 	}
 	existing, err := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{RoomID: roomID, ActorID: targetActorID})
@@ -317,6 +348,14 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 		}
 		if owners <= 1 {
 			return roomMemberWrite{}, ErrLastRoomOwner
+		}
+	}
+
+	if len(sideChatIDs) > 0 {
+		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+			TenantID: authority.TenantID, RoomIds: allRoomIDs,
+		}); err != nil {
+			return roomMemberWrite{}, err
 		}
 	}
 
@@ -420,6 +459,11 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 				if err := agentruntimestate.EnsurePerRoomMetaContexts(ctx, queries, agent.ID); err != nil {
 					return roomMemberWrite{}, err
 				}
+				if len(sideChatIDs) > 0 {
+					if err := mirrorRoomMemberAdditionToSideChats(ctx, queries, authority.TenantID, sideChatIDs, caller, agent); err != nil {
+						return roomMemberWrite{}, err
+					}
+				}
 				addedAgentIDs = append(addedAgentIDs, agent.ID)
 			} else if agentErr != nil {
 				return roomMemberWrite{}, agentErr
@@ -427,6 +471,11 @@ func (s *Service) putRoomMemberTx(ctx context.Context, tx pgx.Tx, accountID, roo
 		}
 	}
 	if isNewMembership {
+		if len(sideChatIDs) > 0 {
+			if err := mirrorRoomMemberAdditionToSideChats(ctx, queries, authority.TenantID, sideChatIDs, caller, target); err != nil {
+				return roomMemberWrite{}, err
+			}
+		}
 		// One line per new member; the AnotherMe that follows a Human needs none.
 		author, notice := caller, messagecreation.MemberAdded(target)
 		if by.ActorID != "" {
@@ -459,6 +508,15 @@ func (s *Service) DeleteRoomMember(ctx context.Context, accountID, roomID, targe
 	if err := rejectImmutableRoomSubtype(ctx, queries, roomID); err != nil {
 		return 0, err
 	}
+	sideChatIDs, err := queries.ListActiveStandardSideChatIDsByParentRoom(ctx, roomID)
+	if err != nil {
+		return 0, err
+	}
+	if len(sideChatIDs) > 0 {
+		if err := roomcreation.LockMemberships(ctx, queries, sideChatIDs...); err != nil {
+			return 0, err
+		}
+	}
 	authority, err := queries.GetRoomOwnerAuthority(ctx, store.GetRoomOwnerAuthorityParams{
 		ID: roomID, AccountID: textValue(accountID),
 	})
@@ -472,7 +530,11 @@ func (s *Service) DeleteRoomMember(ctx context.Context, accountID, roomID, targe
 	if err := tenantmembership.LockAgent(ctx, queries, targetActorID); err != nil {
 		return 0, err
 	}
-	var member store.GetRoomMemberForUpdateRow
+	var (
+		member          store.GetRoomMemberForUpdateRow
+		sideChatMembers []store.GetRoomMemberForUpdateRow
+	)
+	allRoomIDs := append([]string{roomID}, sideChatIDs...)
 	err = func() error {
 		member, err = queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{RoomID: roomID, ActorID: targetActorID})
 		if err != nil {
@@ -498,13 +560,46 @@ func (s *Service) DeleteRoomMember(ctx context.Context, accountID, roomID, targe
 		if hasPendingDecision {
 			return ErrPendingCardDecision
 		}
-		return agentruntimestate.LockRoomMembershipContexts(ctx, queries, []string{targetActorID}, []string{roomID})
+		for _, sideChatID := range sideChatIDs {
+			scMember, scErr := queries.GetRoomMemberForUpdate(ctx, store.GetRoomMemberForUpdateParams{
+				RoomID: sideChatID, ActorID: targetActorID,
+			})
+			if errors.Is(scErr, pgx.ErrNoRows) {
+				continue
+			}
+			if scErr != nil {
+				return scErr
+			}
+			scPending, pendingErr := queries.HasPendingTypedCardDecisionForMember(ctx, store.HasPendingTypedCardDecisionForMemberParams{
+				RoomID: sideChatID, ActorID: targetActorID,
+			})
+			if pendingErr != nil {
+				return pendingErr
+			}
+			if scPending {
+				return ErrPendingCardDecision
+			}
+			sideChatMembers = append(sideChatMembers, scMember)
+		}
+		return agentruntimestate.LockRoomMembershipContexts(ctx, queries, []string{targetActorID}, allRoomIDs)
 	}()
 	if err != nil {
 		return 0, err
 	}
+	if len(sideChatMembers) > 0 {
+		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+			TenantID: member.TenantID, RoomIds: allRoomIDs,
+		}); err != nil {
+			return 0, err
+		}
+	}
 	if err := RemoveRoomMember(ctx, tx, queries, member, authority.CallerActorID); err != nil {
 		return 0, err
+	}
+	for _, scMember := range sideChatMembers {
+		if err := RemoveRoomMember(ctx, tx, queries, scMember, authority.CallerActorID); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
@@ -622,6 +717,11 @@ func rejectImmutableRoomSubtype(ctx context.Context, queries *store.Queries, roo
 	if direct, err := queries.IsDirectRoom(ctx, roomID); err != nil {
 		return err
 	} else if direct {
+		return ErrDirectRoomImmutable
+	}
+	if sideChat, err := queries.IsSideChatRoom(ctx, roomID); err != nil {
+		return err
+	} else if sideChat {
 		return ErrDirectRoomImmutable
 	}
 	if channel, err := queries.IsChannelRoom(ctx, roomID); err != nil {

@@ -60,6 +60,9 @@ func (s *Service) SetRoomParticipation(ctx context.Context, accountID, roomID st
 		if err := queries.SetThreadParticipationReadStates(ctx, store.SetThreadParticipationReadStatesParams{RoomID: roomID, ActorID: caller.ID, HasLeft: nextLeft}); err != nil {
 			return httpapi.Room{}, err
 		}
+		if err := queries.SetSideChatParticipationReadStates(ctx, store.SetSideChatParticipationReadStatesParams{RoomID: roomID, ActorID: caller.ID, HasLeft: nextLeft}); err != nil {
+			return httpapi.Room{}, err
+		}
 	}
 	creator, err := queries.GetActor(ctx, store.GetActorParams{ID: room.CreatedByActorID, TenantID: room.TenantID})
 	if err != nil {

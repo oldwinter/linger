@@ -8,7 +8,7 @@ tenantCollection:
   get:
     tags: [Rooms]
     operationId: listTenantSideChats
-    summary: List parallel Side Chats across all Direct Rooms of the calling Human in a Tenant.
+    summary: List parallel Side Chats across all Direct and Group Rooms of the calling Human in a Tenant.
     parameters:
       - name: include_archived
         in: query

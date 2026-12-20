@@ -401,7 +401,10 @@ WHERE sc.id = $2::text
   AND sc.deletion_started_at IS NULL
   AND (
     (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = caller.id)
-    OR (sc.side_chat_kind <> 'btw' AND parent.direct_human_actor_id = caller.id)
+    OR (
+      sc.side_chat_kind <> 'btw'
+      AND (parent.direct_human_actor_id IS NULL OR parent.direct_human_actor_id = caller.id)
+    )
   )
 `
 
@@ -496,6 +499,21 @@ func (q *Queries) IsActiveSideChatOfDirectRoom(ctx context.Context, arg IsActive
 	return column_1, err
 }
 
+const isSideChatRoom = `-- name: IsSideChatRoom :one
+SELECT EXISTS(
+  SELECT 1 FROM rooms
+  WHERE id = $1::text
+    AND side_chat_of_room_id IS NOT NULL
+)::boolean
+`
+
+func (q *Queries) IsSideChatRoom(ctx context.Context, roomID string) (bool, error) {
+	row := q.db.QueryRow(ctx, isSideChatRoom, roomID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const listActiveRoomAgentsForSideChat = `-- name: ListActiveRoomAgentsForSideChat :many
 SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
        actor.account_id, actor.handle, actor.created_at,
@@ -555,6 +573,126 @@ func (q *Queries) ListActiveRoomAgentsForSideChat(ctx context.Context, arg ListA
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveRoomMembersForGroupSideChat = `-- name: ListActiveRoomMembersForGroupSideChat :many
+SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
+       actor.account_id, actor.handle, actor.created_at,
+       membership.role
+FROM active_room_members membership
+JOIN actors actor
+  ON actor.id = membership.actor_id
+ AND actor.tenant_id = membership.tenant_id
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = actor.id
+ AND registration.tenant_id = actor.tenant_id
+WHERE membership.room_id = $1::text
+  AND membership.tenant_id = $2::text
+  AND (actor.kind = 'human' OR (actor.kind = 'agent' AND registration.status = 'active'))
+ORDER BY membership.joined_at ASC, actor.id ASC
+`
+
+type ListActiveRoomMembersForGroupSideChatParams struct {
+	RoomID   string `json:"room_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+type ListActiveRoomMembersForGroupSideChatRow struct {
+	ID          string             `json:"id"`
+	TenantID    string             `json:"tenant_id"`
+	Kind        string             `json:"kind"`
+	DisplayName string             `json:"display_name"`
+	AccountID   pgtype.Text        `json:"account_id"`
+	Handle      pgtype.Text        `json:"handle"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	Role        string             `json:"role"`
+}
+
+func (q *Queries) ListActiveRoomMembersForGroupSideChat(ctx context.Context, arg ListActiveRoomMembersForGroupSideChatParams) ([]ListActiveRoomMembersForGroupSideChatRow, error) {
+	rows, err := q.db.Query(ctx, listActiveRoomMembersForGroupSideChat, arg.RoomID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveRoomMembersForGroupSideChatRow{}
+	for rows.Next() {
+		var i ListActiveRoomMembersForGroupSideChatRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.Kind,
+			&i.DisplayName,
+			&i.AccountID,
+			&i.Handle,
+			&i.CreatedAt,
+			&i.Role,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveStandardSideChatIDsByParentRoom = `-- name: ListActiveStandardSideChatIDsByParentRoom :many
+SELECT id
+FROM rooms
+WHERE side_chat_of_room_id = $1::text
+  AND side_chat_kind = 'standard'
+  AND deleted_at IS NULL
+  AND deletion_started_at IS NULL
+ORDER BY id ASC
+`
+
+func (q *Queries) ListActiveStandardSideChatIDsByParentRoom(ctx context.Context, parentRoomID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listActiveStandardSideChatIDsByParentRoom, parentRoomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLiveChildSideChatIDsByParentRoom = `-- name: ListLiveChildSideChatIDsByParentRoom :many
+SELECT id
+FROM rooms
+WHERE side_chat_of_room_id = $1::text
+  AND deleted_at IS NULL
+ORDER BY id ASC
+`
+
+func (q *Queries) ListLiveChildSideChatIDsByParentRoom(ctx context.Context, parentRoomID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listLiveChildSideChatIDsByParentRoom, parentRoomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -770,7 +908,10 @@ WHERE sc.side_chat_of_room_id = $2::text
   AND sc.deletion_started_at IS NULL
   AND (
     (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = caller.id)
-    OR (sc.side_chat_kind <> 'btw' AND parent.direct_human_actor_id = caller.id)
+    OR (
+      sc.side_chat_kind <> 'btw'
+      AND (parent.direct_human_actor_id IS NULL OR parent.direct_human_actor_id = caller.id)
+    )
   )
   AND ($3::text = '' OR sc.side_chat_kind = $3::text)
   AND ($4::boolean OR sc.archived_at IS NULL)
@@ -945,10 +1086,12 @@ JOIN rooms parent
  AND parent.deleted_at IS NULL
  AND parent.deletion_started_at IS NULL
 JOIN actors caller
-  ON caller.id = parent.direct_human_actor_id
- AND caller.tenant_id = parent.tenant_id
+  ON caller.tenant_id = parent.tenant_id
  AND caller.account_id = $1::text
  AND caller.kind = 'human'
+JOIN active_room_members parent_membership
+  ON parent_membership.room_id = parent.id
+ AND parent_membership.actor_id = caller.id
 JOIN active_room_members membership
   ON membership.room_id = sc.id
  AND membership.actor_id = caller.id
@@ -972,6 +1115,7 @@ LEFT JOIN LATERAL (
 WHERE sc.tenant_id = $2::text
   AND sc.side_chat_of_room_id IS NOT NULL
   AND sc.side_chat_kind = 'standard'
+  AND (parent.direct_human_actor_id IS NULL OR parent.direct_human_actor_id = caller.id)
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
   AND ($3::boolean OR (sc.archived_at IS NULL AND parent.archived_at IS NULL))

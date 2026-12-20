@@ -196,7 +196,10 @@ WHERE sc.side_chat_of_room_id = sqlc.arg(parent_room_id)::text
   AND sc.deletion_started_at IS NULL
   AND (
     (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = caller.id)
-    OR (sc.side_chat_kind <> 'btw' AND parent.direct_human_actor_id = caller.id)
+    OR (
+      sc.side_chat_kind <> 'btw'
+      AND (parent.direct_human_actor_id IS NULL OR parent.direct_human_actor_id = caller.id)
+    )
   )
   AND (sqlc.arg(side_chat_kind)::text = '' OR sc.side_chat_kind = sqlc.arg(side_chat_kind)::text)
   AND (sqlc.arg(include_archived)::boolean OR sc.archived_at IS NULL)
@@ -284,10 +287,12 @@ JOIN rooms parent
  AND parent.deleted_at IS NULL
  AND parent.deletion_started_at IS NULL
 JOIN actors caller
-  ON caller.id = parent.direct_human_actor_id
- AND caller.tenant_id = parent.tenant_id
+  ON caller.tenant_id = parent.tenant_id
  AND caller.account_id = sqlc.arg(account_id)::text
  AND caller.kind = 'human'
+JOIN active_room_members parent_membership
+  ON parent_membership.room_id = parent.id
+ AND parent_membership.actor_id = caller.id
 JOIN active_room_members membership
   ON membership.room_id = sc.id
  AND membership.actor_id = caller.id
@@ -311,6 +316,7 @@ LEFT JOIN LATERAL (
 WHERE sc.tenant_id = sqlc.arg(tenant_id)::text
   AND sc.side_chat_of_room_id IS NOT NULL
   AND sc.side_chat_kind = 'standard'
+  AND (parent.direct_human_actor_id IS NULL OR parent.direct_human_actor_id = caller.id)
   AND sc.deleted_at IS NULL
   AND sc.deletion_started_at IS NULL
   AND (sqlc.arg(include_archived)::boolean OR (sc.archived_at IS NULL AND parent.archived_at IS NULL))
@@ -429,7 +435,10 @@ WHERE sc.id = sqlc.arg(side_chat_id)::text
   AND sc.deletion_started_at IS NULL
   AND (
     (sc.side_chat_kind = 'btw' AND sc.owner_human_actor_id = caller.id)
-    OR (sc.side_chat_kind <> 'btw' AND parent.direct_human_actor_id = caller.id)
+    OR (
+      sc.side_chat_kind <> 'btw'
+      AND (parent.direct_human_actor_id IS NULL OR parent.direct_human_actor_id = caller.id)
+    )
   );
 
 -- name: UpdateSideChatRoom :one
@@ -557,6 +566,45 @@ WHERE ctx.tenant_id = sqlc.arg(tenant_id)::text
   AND ctx.agent_actor_id = sqlc.arg(agent_actor_id)::text
   AND ctx.terminal_reason IS NULL
 LIMIT 1;
+
+-- name: ListActiveRoomMembersForGroupSideChat :many
+SELECT actor.id, actor.tenant_id, actor.kind, actor.display_name,
+       actor.account_id, actor.handle, actor.created_at,
+       membership.role
+FROM active_room_members membership
+JOIN actors actor
+  ON actor.id = membership.actor_id
+ AND actor.tenant_id = membership.tenant_id
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = actor.id
+ AND registration.tenant_id = actor.tenant_id
+WHERE membership.room_id = sqlc.arg(room_id)::text
+  AND membership.tenant_id = sqlc.arg(tenant_id)::text
+  AND (actor.kind = 'human' OR (actor.kind = 'agent' AND registration.status = 'active'))
+ORDER BY membership.joined_at ASC, actor.id ASC;
+
+-- name: ListActiveStandardSideChatIDsByParentRoom :many
+SELECT id
+FROM rooms
+WHERE side_chat_of_room_id = sqlc.arg(parent_room_id)::text
+  AND side_chat_kind = 'standard'
+  AND deleted_at IS NULL
+  AND deletion_started_at IS NULL
+ORDER BY id ASC;
+
+-- name: ListLiveChildSideChatIDsByParentRoom :many
+SELECT id
+FROM rooms
+WHERE side_chat_of_room_id = sqlc.arg(parent_room_id)::text
+  AND deleted_at IS NULL
+ORDER BY id ASC;
+
+-- name: IsSideChatRoom :one
+SELECT EXISTS(
+  SELECT 1 FROM rooms
+  WHERE id = sqlc.arg(room_id)::text
+    AND side_chat_of_room_id IS NOT NULL
+)::boolean;
 
 -- name: GetMessageSteerDeliveryOutcome :one
 SELECT

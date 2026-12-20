@@ -2269,7 +2269,7 @@ export interface paths {
       };
       cookie?: never;
     };
-    /** List parallel Side Chats across all Direct Rooms of the calling Human in a Tenant. */
+    /** List parallel Side Chats across all Direct and Group Rooms of the calling Human in a Tenant. */
     get: operations["listTenantSideChats"];
     put?: never;
     post?: never;
@@ -12309,7 +12309,7 @@ export interface components {
     /** @enum {string} */
     RoomKind: "room" | "direct" | "thread";
     /**
-     * @description Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+     * @description Side Chat variant. standard attaches a parallel Side Chat (or Group Thread) to a Direct Room or Group Room; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
      * @enum {string}
      */
     SideChatKind: "standard" | "btw";
@@ -12348,7 +12348,7 @@ export interface components {
       memory_excluded?: boolean;
       /** @description True when this Room suppresses push notifications, inbox badges, and unread counts. */
       mute_notifications?: boolean;
-      /** @description Message ID in the parent Direct Room that this Side Chat forked from. Omitted otherwise. */
+      /** @description Message ID in the parent Room that this Side Chat forked from. Omitted otherwise. */
       forked_from_message_id?: components["schemas"]["Id"];
     };
     TenantAgentAvatarUpdateRequest: {
@@ -17664,6 +17664,8 @@ export interface components {
       reply_to_message_id?: components["schemas"]["Id"];
       /** @description Present and true on an interim Agent progress Message while the Agent is still working (such as --continuing updates or throttled Computer Use progress screenshots); Web keeps these attachments inline instead of auto-opening the side panel. */
       continues?: boolean;
+      /** @description Present and true when a Human conversation Message in a Group Room or Group Side Chat broadcast-mentions all active Agents via @everyone (case-insensitive) or its localized alias. Omitted when false. */
+      mention_everyone?: boolean;
       /** @description Shared Thread rooted at this parent-timeline Message. Omitted until the Thread room exists. */
       thread?: components["schemas"]["MessageThreadSummary"];
       /** @description Public emoji Reactions grouped by Reaction ID in first-reacted order. Omitted when the Message has none or does not support Reactions. */

@@ -101,6 +101,10 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 			directPeerActive = peer.Active
 			directPeerArchived = peer.Archived
 		}
+	} else if room.SideChatOfRoomID.Valid {
+		// Group Side Chats and /btw cabins are archived via the Side Chat
+		// endpoint rather than the top-level Room archive endpoint.
+		return httpapi.Room{}, ErrDirectRoomImmutable
 	} else if isChannel, err := queries.IsChannelRoom(ctx, roomID); err != nil {
 		return httpapi.Room{}, err
 	} else if isChannel {
@@ -159,6 +163,15 @@ func (s *Service) SetRoomArchive(ctx context.Context, accountID, roomID string, 
 		if archived {
 			if err := queries.DeleteRoomUndeliveredWakes(ctx, roomID); err != nil {
 				return httpapi.Room{}, err
+			}
+			childSideChatIDs, childErr := queries.ListLiveChildSideChatIDsByParentRoom(ctx, roomID)
+			if childErr != nil {
+				return httpapi.Room{}, childErr
+			}
+			for _, childID := range childSideChatIDs {
+				if err := queries.DeleteRoomUndeliveredWakes(ctx, childID); err != nil {
+					return httpapi.Room{}, err
+				}
 			}
 			archivedAt = pgtype.Timestamptz{Time: now, Valid: true}
 			archivedBy = pgtype.Text{String: authority.CallerActorID, Valid: true}

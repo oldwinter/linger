@@ -2083,6 +2083,7 @@ SELECT
                     OR direct.channel_agent_actor_id IS NOT NULL
                     OR (
                       direct.side_chat_of_room_id IS NOT NULL
+                      AND parent.direct_agent_actor_id IS NOT NULL
                       AND (
                         direct.side_chat_kind='standard'
                         OR (
