@@ -184,11 +184,11 @@ func collectFiles(root, directory string, currentUID int, files *[]SkillFile, to
 	if err != nil {
 		return err
 	}
-	if err := assertSafePath(directory, directoryInfo, currentUID); err != nil {
-		return err
-	}
 	if directoryInfo.Mode()&os.ModeSymlink != 0 {
 		return &catalogError{Code: "LOCAL_SKILL_SYMLINK_UNSUPPORTED", Message: "Local Skill contains a symbolic link"}
+	}
+	if err := assertSafePath(directory, directoryInfo, currentUID); err != nil {
+		return err
 	}
 	if !directoryInfo.IsDir() {
 		return &catalogError{Code: "LOCAL_SKILL_SPECIAL_FILE_UNSUPPORTED", Message: "Local Skill contains an unsupported file type"}
@@ -214,11 +214,11 @@ func collectFiles(root, directory string, currentUID int, files *[]SkillFile, to
 		if err != nil {
 			return err
 		}
-		if err := assertSafePath(absolute, info, currentUID); err != nil {
-			return err
-		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return &catalogError{Code: "LOCAL_SKILL_SYMLINK_UNSUPPORTED", Message: "Local Skill contains a symbolic link"}
+		}
+		if err := assertSafePath(absolute, info, currentUID); err != nil {
+			return err
 		}
 		if info.IsDir() {
 			if err := collectFiles(root, absolute, currentUID, files, total); err != nil {
