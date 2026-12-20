@@ -1,0 +1,47 @@
+{
+  "guardrailsLingerx": {
+    "addRedlineAction": "加一条红线",
+    "addRedlineInputAria": "新增红线内容",
+    "addRedlinePlaceholder": "例如：未经确认绝不对外发送邮件…",
+    "cancelAction": "取消",
+    "closePopoverAria": "关闭当前生效护栏",
+    "confirmRemoveAction": "确认移除",
+    "conflictRefreshedError": "护栏已在别处更新，已为你刷新最新列表，请再试一次。",
+    "duplicateHint": "这条护栏已经生效，无需重复添加。",
+    "limitReachedHint": "已达 {limit} 条上限，移除一条后再添加。",
+    "loadingDetails": "正在加载护栏…",
+    "manageAllRulesLink": "管理全部规则",
+    "mutationFailedError": "未能更新护栏，请稍后再试。",
+    "openRecoveryLink": "恢复时光机",
+    "pillAddEntry": "设置护栏",
+    "pillAria": "{name} 当前生效的护栏与规则",
+    "pillExpertNever": {
+      "other": "{count} 条红线"
+    },
+    "pillExpertRules": {
+      "other": "{count} 条规则"
+    },
+    "pillExpertStyleMounted": "已挂文风",
+    "pillSimpleSummary": {
+      "other": "生效护栏 · {count}"
+    },
+    "popoverAria": "当前生效护栏详情",
+    "popoverSubtitle": "每次回复都会自动遵守以下边界与偏好",
+    "popoverTitle": "当前生效护栏",
+    "readOnlyNotice": "仅该 Agent 的创建者可修改这些护栏。",
+    "removeActionAria": "移除 {text}",
+    "saveRedlineAction": "保存",
+    "sectionNeverEmpty": "这个 Agent 还没有设置红线。",
+    "sectionNeverTitle": "绝不触碰的红线",
+    "sectionRulesEmpty": "暂无生效中的永久规则。",
+    "sectionRulesTitle": "永久规则",
+    "sectionStyleTitle": "个人文风",
+    "sourceAgentBadge": "当前 Agent",
+    "sourceGlobalBadge": "全局规则",
+    "styleMountedStatus": "已挂载到当前 Agent",
+    "styleNotMountedStatus": "未挂载",
+    "toastRedlineRemoved": "已移除红线。",
+    "toastRedlineSaved": "已保存红线。",
+    "toastRuleRemoved": "已移除永久规则，可在恢复时光机中撤回。"
+  }
+}

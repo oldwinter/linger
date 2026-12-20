@@ -18,6 +18,7 @@ import type {
 import type { Translate } from "@/i18n/language";
 
 import { helperChatMsg } from "./chat.messages";
+import { ActiveGuardrailsPill } from "./guardrails-lingerx/active-guardrails-pill";
 import type { HelperSnippetDraft } from "./helper-selection-control";
 import { buildHelperDirectory, resolveHelperProfile } from "./profile";
 import { helperUiMsg } from "./ui.messages";
@@ -161,7 +162,32 @@ export function RoomHelperWorkspaceSlot({
   readonly tenantAgentItems: readonly TeamHubTenantAgent[];
   readonly tenantId: string;
 }) {
-  if (!state.mountHelperWorkspace || !state.directHelperActorId) return null;
+  if (!state.mountHelperWorkspace || !state.directHelperActorId) {
+    if (
+      !directAgent ||
+      directAgent.agent_type === "anotherme" ||
+      state.isHelperArchived ||
+      room.archived_at ||
+      room.kind !== "direct" ||
+      room.side_chat_of_room_id
+    ) {
+      return null;
+    }
+    const canEdit =
+      currentActorId !== undefined &&
+      directAgent.created_by.id === currentActorId &&
+      directAgent.status !== "archived" &&
+      !directAgent.archived_at;
+    return (
+      <ActiveGuardrailsPill
+        agent={directAgent}
+        canEdit={canEdit}
+        embeddedInWorkspaceBar={false}
+        roomId={room.id}
+        tenantId={tenantId}
+      />
+    );
+  }
   return (
     <Suspense fallback={null}>
       <LazyHelperRoomWorkspace
