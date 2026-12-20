@@ -47,6 +47,23 @@ export function ResourceManagerTab({
   const [paused, setPaused] = useState(false);
   const [policyOpen, setPolicyOpen] = useState(false);
   const [feedback, setFeedback] = useState<ResourceFeedback | null>(null);
+  const [trackedTenantId, setTrackedTenantId] = useState(tenantId);
+  const [trackedDefaultSimple, setTrackedDefaultSimple] =
+    useState(defaultIsSimple);
+
+  if (trackedTenantId !== tenantId) {
+    setTrackedTenantId(tenantId);
+    setFeedback(null);
+    setPolicyOpen(false);
+    setPaused(false);
+    if (!initialView) {
+      setExpandedTechnical(!defaultIsSimple);
+      setTrackedDefaultSimple(defaultIsSimple);
+    }
+  } else if (!initialView && trackedDefaultSimple !== defaultIsSimple) {
+    setTrackedDefaultSimple(defaultIsSimple);
+    setExpandedTechnical(!defaultIsSimple);
+  }
 
   const {
     available,
@@ -181,6 +198,7 @@ export function ResourceManagerTab({
         <ExpertProcessTree
           busyKey={busyKey}
           feedback={feedback}
+          key={tenantId}
           onExportSnapshot={handleExport}
           onOpenPolicy={() => setPolicyOpen(true)}
           onRefresh={async () => {
@@ -198,6 +216,7 @@ export function ResourceManagerTab({
         <MinimalResourceView
           busyKey={busyKey}
           feedback={feedback}
+          key={tenantId}
           onExpandTechnical={() => setExpandedTechnical(true)}
           onRunAction={handleRunAction}
           snapshot={snapshot}

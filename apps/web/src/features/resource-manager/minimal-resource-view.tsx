@@ -2,7 +2,6 @@ import {
   Alert02Icon,
   ArrowDown01Icon,
   ArrowRight01Icon,
-  CheckmarkCircle02Icon,
   CleanIcon,
   CpuIcon,
   Layers01Icon,
@@ -14,6 +13,7 @@ import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -30,19 +30,15 @@ import {
 } from "./resource-manager-client";
 import { formatCoreServiceLabel } from "./resource-manager-format";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
-
-function friendlyAssistantLabel(agentId: string, fallback: string): string {
-  const cleaned = agentId
-    .replace(/^agent[_-]?/i, "")
-    .replace(/[_-]+/g, " ")
-    .trim();
-  if (!cleaned) return fallback;
-  return cleaned.replace(/\b\w/g, (ch) => ch.toUpperCase());
-}
-
-function assistantInitial(name: string): string {
-  return (name.trim()[0] ?? "A").toUpperCase();
-}
+import {
+  extractSafeAvatarInitial,
+  RESOURCE_ASSISTANT_AVATAR_CLASS,
+  RESOURCE_ORPHAN_ICON_CONTAINER_CLASS,
+  RESOURCE_SEGMENT_CLASSES,
+  resolvePressureCalmTone,
+  sanitizeAssistantDisplayLabel,
+} from "./town-tokens-lingerx/resource-town-tokens";
+import { systemTownPolishMessages as polish } from "./town-tokens-lingerx/system-town-polish.messages";
 
 export interface MinimalResourceViewProps {
   readonly busyKey: string | null;
@@ -77,23 +73,17 @@ export function MinimalResourceView({
   const healthBadge =
     pressure === "critical"
       ? {
-          icon: Alert02Icon,
           label: t(m.statusCritical),
           toneClass: resourceStatusToneClass("danger"),
-          dotClass: "bg-[var(--app-status-danger-text)]",
         }
       : pressure === "warning" || hasOrphans
         ? {
-            icon: Alert02Icon,
             label: t(m.statusBusy),
             toneClass: resourceStatusToneClass("warning"),
-            dotClass: "bg-[var(--app-status-warning-text)]",
           }
         : {
-            icon: CheckmarkCircle02Icon,
             label: t(m.statusHealthy),
             toneClass: resourceStatusToneClass("success"),
-            dotClass: "bg-[var(--app-status-success-text)]",
           };
 
   const segmentDenominator = Math.max(summary.totalLingerXMemoryBytes, 1);
@@ -102,25 +92,25 @@ export function MinimalResourceView({
       id: "active",
       label: t(m.segActiveTasks),
       bytes: summary.activeTasksBytes,
-      colorClass: "bg-sky-500/85 dark:bg-sky-400/80",
+      colorClass: RESOURCE_SEGMENT_CLASSES.active,
     },
     {
       id: "models",
       label: t(m.segLocalModels),
       bytes: summary.localModelsBytes,
-      colorClass: "bg-indigo-500/80 dark:bg-indigo-400/80",
+      colorClass: RESOURCE_SEGMENT_CLASSES.models,
     },
     {
       id: "cache",
       label: t(m.segStandbyCache),
       bytes: summary.parkedResidentsBytes,
-      colorClass: "bg-emerald-500/75 dark:bg-emerald-400/75",
+      colorClass: RESOURCE_SEGMENT_CLASSES.cache,
     },
     {
       id: "core",
       label: t(m.segCoreEngine),
       bytes: summary.coreEngineBytes,
-      colorClass: "bg-zinc-400/80 dark:bg-zinc-500/80",
+      colorClass: RESOURCE_SEGMENT_CLASSES.core,
     },
     ...(summary.orphanBytes > 0
       ? [
@@ -128,7 +118,7 @@ export function MinimalResourceView({
             id: "leftovers",
             label: t(m.segLeftovers),
             bytes: summary.orphanBytes,
-            colorClass: "bg-amber-500 dark:bg-amber-400",
+            colorClass: RESOURCE_SEGMENT_CLASSES.leftovers,
           },
         ]
       : []),
@@ -166,12 +156,10 @@ export function MinimalResourceView({
                 )}
                 data-testid="minimal-health-badge"
               >
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "h-1.5 w-1.5 rounded-full",
-                    healthBadge.dotClass,
-                  )}
+                <CalmStatusDot
+                  halo={pressure !== "normal" || hasOrphans}
+                  size="xs"
+                  tone={resolvePressureCalmTone(pressure, hasOrphans)}
                 />
                 {healthBadge.label}
               </span>
@@ -203,6 +191,7 @@ export function MinimalResourceView({
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Button
               data-testid="minimal-one-click-relief"
+              data-voice-risk="never"
               disabled={busyKey !== null || !hasReclaimable}
               loading={busyKey === "one_click_relief"}
               onClick={() =>
@@ -239,7 +228,7 @@ export function MinimalResourceView({
         {/* Segmented Memory Bar */}
         <div className="mt-4 flex flex-col gap-2">
           <div
-            aria-label={t(m.pageTitle)}
+            aria-label={t(polish.telemetryBreakdownLabel)}
             className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted/70"
             role="img"
           >
@@ -301,7 +290,12 @@ export function MinimalResourceView({
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex min-w-0 items-start gap-3">
-              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-[var(--app-status-warning-text)]">
+              <div
+                className={cn(
+                  "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
+                  RESOURCE_ORPHAN_ICON_CONTAINER_CLASS,
+                )}
+              >
                 <Icon icon={Alert02Icon} size={16} />
               </div>
               <div className="min-w-0">
@@ -318,6 +312,7 @@ export function MinimalResourceView({
             </div>
             <Button
               data-testid="minimal-clean-orphans"
+              data-voice-risk="never"
               disabled={busyKey !== null}
               loading={busyKey === "reap_orphans"}
               onClick={() =>
@@ -362,7 +357,7 @@ export function MinimalResourceView({
         ) : (
           <div className="flex flex-col divide-y divide-border/60">
             {tasks.map((task) => {
-              const displayName = friendlyAssistantLabel(
+              const displayName = sanitizeAssistantDisplayLabel(
                 task.agentId,
                 t(m.activeTaskHelperFallback),
               );
@@ -375,9 +370,12 @@ export function MinimalResourceView({
                   <div className="flex min-w-0 items-center gap-3">
                     <div
                       aria-hidden="true"
-                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-sky-500/15 text-xs font-semibold text-sky-700 dark:text-sky-300"
+                      className={cn(
+                        "flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold",
+                        RESOURCE_ASSISTANT_AVATAR_CLASS,
+                      )}
                     >
-                      {assistantInitial(displayName)}
+                      {extractSafeAvatarInitial(displayName)}
                     </div>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -409,6 +407,7 @@ export function MinimalResourceView({
                       {t(m.goToTasks)}
                     </Link>
                     <Button
+                      data-voice-risk="never"
                       disabled={busyKey !== null}
                       loading={busyKey === stopKey}
                       onClick={() =>
@@ -478,6 +477,7 @@ export function MinimalResourceView({
                     </span>
                     {model.canUnload ? (
                       <Button
+                        data-voice-risk="never"
                         disabled={busyKey !== null}
                         loading={busyKey === unloadKey}
                         onClick={() =>
@@ -550,8 +550,20 @@ export function MinimalResourceView({
                 className="flex items-center justify-between gap-2 py-2 text-xs"
                 key={svc.id}
               >
-                <span className="truncate text-foreground">
-                  {formatCoreServiceLabel(svc, t)}
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <CalmStatusDot
+                    halo={false}
+                    size="xs"
+                    srLabel={
+                      svc.running
+                        ? t(polish.serviceOnlineLabel)
+                        : t(polish.serviceOfflineLabel)
+                    }
+                    tone={svc.running ? "online" : "error"}
+                  />
+                  <span className="truncate text-foreground">
+                    {formatCoreServiceLabel(svc, t)}
+                  </span>
                 </span>
                 <span className="shrink-0 font-medium text-muted-foreground tabular-nums">
                   {svc.memoryBytes === null

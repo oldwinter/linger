@@ -12,6 +12,9 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { Hint } from "@/features/local-computer/computer-hint";
+import { systemTownPolishMessages } from "@/features/resource-manager/town-tokens-lingerx/system-town-polish.messages";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
+import type { CalmStatusTone } from "@/features/rooms/calm-status-lingerx/calm-status-model";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
@@ -89,20 +92,23 @@ const issueTone: Record<ModelIssue["tone"], string> = {
   warning: "text-app-warning",
 };
 
-const statusTags: Record<
-  ModelStatus,
-  { dot?: string; label: Message<string>; working?: boolean }
-> = {
+interface RowStatusTag {
+  readonly dotTone?: CalmStatusTone;
+  readonly label: Message<string>;
+  readonly working?: boolean;
+}
+
+const statusTags: Record<ModelStatus, RowStatusTag> = {
   available: { label: m.statusAvailable },
   downloading: {
-    dot: "bg-app-info",
+    dotTone: "queued",
     label: m.statusDownloading,
     working: true,
   },
-  failed: { dot: "bg-app-danger", label: m.statusFailed },
-  idle: { dot: "bg-muted-foreground/60", label: m.statusIdle },
-  loaded: { dot: "bg-app-success", label: m.statusLoaded },
-  loading: { dot: "bg-app-info", label: m.statusLoading, working: true },
+  failed: { dotTone: "error", label: m.statusFailed },
+  idle: { dotTone: "idle", label: m.statusIdle },
+  loaded: { dotTone: "online", label: m.statusLoaded },
+  loading: { dotTone: "queued", label: m.statusLoading, working: true },
   unavailable: { label: m.statusUnavailable },
 };
 
@@ -144,7 +150,7 @@ function RowStatusLine({
 }: {
   progress?: number;
   status: ModelStatus;
-  tag?: { dot?: string; label: Message<string>; working?: boolean };
+  tag?: RowStatusTag;
 }) {
   const t = useT();
   if (!tag) return null;
@@ -153,10 +159,12 @@ function RowStatusLine({
       className="mt-0.5 flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground"
       data-status-line=""
     >
-      {tag.dot ? (
-        <span
-          aria-hidden
-          className={cn("mt-[5px] size-1.5 shrink-0 rounded-full", tag.dot)}
+      {tag.dotTone ? (
+        <CalmStatusDot
+          className="mt-[5px]"
+          halo={false}
+          size="xs"
+          tone={tag.dotTone}
         />
       ) : null}
       <span
@@ -167,7 +175,7 @@ function RowStatusLine({
             ? "font-medium text-app-success"
             : status === "failed"
               ? "text-app-danger"
-              : tag.dot && "text-foreground",
+              : tag.dotTone && "text-foreground",
         )}
       >
         {t(tag.label)}
@@ -340,14 +348,22 @@ function DownloadProgress({
       >
         <span
           className={cn(
-            "block h-full origin-left rounded-full bg-app-info transition-transform duration-200 motion-reduce:transition-none",
-            isVerifying && "animate-pulse motion-reduce:animate-none",
+            "block h-full origin-left rounded-full transition-transform duration-200 motion-reduce:transition-none",
+            isVerifying ? "bg-telemetry-kv" : "bg-app-info",
           )}
+          data-download-step={isVerifying ? "verify" : "download"}
           style={{ transform: `scaleX(${shownProgress / 100})` }}
         />
       </span>
       {metaItems.length > 0 ? (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+          {isVerifying ? (
+            <CalmStatusDot
+              size="xs"
+              srLabel={t(systemTownPolishMessages.verifyingIntegrityCalm)}
+              tone="queued"
+            />
+          ) : null}
           {metaItems.map((item, idx) => (
             <span className="inline-flex items-center gap-2" key={item}>
               {idx > 0 ? <span aria-hidden="true">·</span> : null}
@@ -458,21 +474,21 @@ export function ModelRow({
   const resumable = status === "idle" && agentsUse && !standbyNoRoom;
   const reclaimable =
     status === "unavailable" && memoryReclaimable(view, model);
-  const tag = ending
+  const tag: RowStatusTag | undefined = ending
     ? {
-        dot: statusTags[status].dot,
+        dotTone: statusTags[status].dotTone,
         label: stopped && requested === "cancel" ? m.endingDiscard : ending,
         working: true,
       }
     : stopped
       ? { ...statusTags.failed, label: m.statusDownloadFailed }
       : standbyNoRoom
-        ? { dot: "bg-app-warning", label: m.statusNotEnoughMemory }
+        ? { dotTone: "attention", label: m.statusNotEnoughMemory }
         : status === "unavailable"
           ? { label: blockedStatusMessage(model, reclaimable) }
           : status === "idle"
             ? {
-                dot: "bg-muted-foreground/60",
+                dotTone: "idle",
                 // Only a model the Agents use starts again on its own.
                 label: agentsUse ? m.statusStoppedAutoStart : m.statusStopped,
               }
@@ -733,6 +749,7 @@ export function ModelRow({
             <Button
               aria-label={t(m.useModelNamed, { name: model.name })}
               className="px-2.5"
+              data-voice-risk="never"
               disabled={disabled}
               loading={switchingForAgents}
               onClick={(event) => {
@@ -751,6 +768,7 @@ export function ModelRow({
             <Button
               aria-label={t(action[3], { name: model.name })}
               className="px-2.5"
+              data-voice-risk="never"
               disabled={disabled}
               onClick={(event) => {
                 stopRowClick(event);

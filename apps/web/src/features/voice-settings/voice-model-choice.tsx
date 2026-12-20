@@ -1,6 +1,7 @@
 import { type ReactNode, useId } from "react";
 
 import { localModelsMessages } from "@/features/local-models/local-models.messages";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -304,10 +305,7 @@ export function ModelChoiceRow({
         <div className="flex shrink-0 items-center gap-1.5">
           {checked ? (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-app-success">
-              <span
-                aria-hidden="true"
-                className="size-1.5 rounded-full bg-app-success"
-              />
+              <CalmStatusDot halo={false} size="xs" tone="online" />
               {t(m.statusInUse)}
             </span>
           ) : null}
@@ -371,8 +369,8 @@ export function ModelDownloadProgress({
       >
         <div
           className={cn(
-            "h-full origin-left rounded-full bg-app-info transition-transform duration-200 motion-reduce:transition-none",
-            verifying && "animate-pulse motion-reduce:animate-none",
+            "h-full origin-left rounded-full transition-transform duration-200 motion-reduce:transition-none",
+            verifying ? "bg-telemetry-kv" : "bg-app-info",
           )}
           data-download-step={verifying ? "verify" : "download"}
           style={{ transform: `scaleX(${percent / 100})` }}
