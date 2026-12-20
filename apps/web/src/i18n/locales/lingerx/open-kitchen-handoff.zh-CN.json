@@ -1,0 +1,24 @@
+{
+  "openKitchenHandoff": {
+    "addNoteToggle": "顺手留句话",
+    "errorBadge": "已中断",
+    "errorDefaultBody": "本地私有浏览器意外中断，你可以重新检查状态或先收起此提示。",
+    "errorDismissAction": "收起",
+    "errorRetryAction": "重新检查",
+    "errorTitle": "网页浏览暂时中断",
+    "handoffNoteAria": "交回助手时附带的简短说明",
+    "handoffNotePlaceholder": "可选：告诉助手你刚做了什么（如已切到工作账号）…",
+    "handoffShortcutHint": "按 {shortcut} 交回",
+    "handoffSubmitWithNote": "带话交回",
+    "handoffToastDone": "已交回助手继续处理。",
+    "handoffToastDoneWithNote": "已带话交回助手，正在继续处理。",
+    "handoffToastNoteFailed": "已交回助手，但附带说明未能发出，你可以直接在对话里补充。",
+    "resumingBody": "正接着你刚才的步骤继续处理…",
+    "resumingTitle": "正在交回助手",
+    "takeoverCountBadge": {
+      "other": "已接管 {count} 次"
+    },
+    "takingOverElapsed": "接管中 · {elapsed}",
+    "waitingElapsed": "等待中 · {elapsed}"
+  }
+}

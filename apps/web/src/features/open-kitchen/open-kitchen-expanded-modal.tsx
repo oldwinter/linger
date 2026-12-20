@@ -17,9 +17,18 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { openKitchenHandoffMessages as hm } from "./handoff-lingerx/open-kitchen-handoff.messages";
+import { resolveWaitingAnchorIso } from "./handoff-lingerx/takeover-elapsed";
+import {
+  OpenKitchenErrorRecoveryCard,
+  TakeoverElapsedPill,
+  TakeoverHandoffBar,
+  TakeoverResumingBanner,
+} from "./handoff-lingerx/takeover-handoff-controls";
 import { openKitchenMessages as m } from "./open-kitchen.messages";
 import { OpenKitchenSessionsSection } from "./open-kitchen-sessions-section";
 import {
@@ -28,7 +37,8 @@ import {
   OpenKitchenCursorOverlay,
 } from "./open-kitchen-shared";
 import {
-  resumeOpenKitchenTakeover,
+  dismissOpenKitchenError,
+  refreshOpenKitchenSnapshot,
   sanitizeOpenKitchenFrameDataUrl,
   sendOpenKitchenTakeoverInput,
   setOpenKitchenWatching,
@@ -41,6 +51,7 @@ export interface OpenKitchenExpandedModalProps {
   readonly airgapEnabled: boolean;
   readonly onClose: () => void;
   readonly onEmergencyStop?: () => Promise<void> | void;
+  readonly onSendHandoffNote?: (note: string) => Promise<void> | void;
   readonly session: OpenKitchenSessionView;
 }
 
@@ -48,20 +59,20 @@ export function OpenKitchenExpandedModal({
   airgapEnabled,
   onClose,
   onEmergencyStop,
+  onSendHandoffNote,
   session,
 }: OpenKitchenExpandedModalProps) {
   const t = useT();
+  const simple = Boolean(useInterfaceMode()?.simple);
   const stageRef = useRef<HTMLDivElement>(null);
   const [stopping, setStopping] = useState(false);
   const [takeoverPending, setTakeoverPending] = useState(false);
-  const [resumePending, setResumePending] = useState(false);
   const [typeDraft, setTypeDraft] = useState("");
   const [sendingInput, setSendingInput] = useState(false);
   const [showLogins, setShowLogins] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const stoppingRef = useRef(false);
   const takeoverPendingRef = useRef(false);
-  const resumePendingRef = useRef(false);
   const sendingInputRef = useRef(false);
 
   const isActive =
@@ -71,6 +82,8 @@ export function OpenKitchenExpandedModal({
     session.state === "resuming";
   const isTakingOver = session.state === "user_taking_over";
   const isNeedsTakeover = session.state === "needs_takeover";
+  const isResuming = session.state === "resuming";
+  const isError = session.state === "error";
 
   // Keep throttled frame refreshes active only while this expanded modal is open.
   useEffect(() => {
@@ -119,22 +132,6 @@ export function OpenKitchenExpandedModal({
     } finally {
       takeoverPendingRef.current = false;
       setTakeoverPending(false);
-    }
-  }
-
-  async function handleResumeTakeover() {
-    if (resumePendingRef.current || resumePending) return;
-    resumePendingRef.current = true;
-    setResumePending(true);
-    setActionError(null);
-    try {
-      const res = await resumeOpenKitchenTakeover(session.sessionId);
-      if (!res.ok) {
-        setActionError(t(m.actionErrorGeneric));
-      }
-    } finally {
-      resumePendingRef.current = false;
-      setResumePending(false);
     }
   }
 
@@ -252,6 +249,13 @@ export function OpenKitchenExpandedModal({
 
   const displayTitle = session.pageTitle || t(m.defaultPageTitle);
   const displayDomain = session.domain || session.displayUrl || "";
+  const waitingAnchorIso = resolveWaitingAnchorIso(session);
+  const takeoverCount =
+    !simple &&
+    typeof session.takeoverCount === "number" &&
+    session.takeoverCount > 0
+      ? session.takeoverCount
+      : null;
 
   return (
     <ModalDialog
@@ -260,7 +264,7 @@ export function OpenKitchenExpandedModal({
         isActive ? (
           <button
             aria-label={t(m.emergencyStopAria)}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-destructive px-3 text-xs font-semibold text-destructive-foreground shadow-xs transition-colors hover:bg-destructive/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:opacity-60"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-destructive px-3 text-xs font-semibold text-destructive-foreground shadow-xs transition-colors hover:bg-destructive/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus disabled:opacity-60 motion-reduce:transition-none"
             data-testid="open-kitchen-modal-emergency-stop"
             disabled={stopping}
             onClick={() => void handleStop()}
@@ -280,14 +284,18 @@ export function OpenKitchenExpandedModal({
           <span
             aria-hidden="true"
             className={cn(
-              "size-2 shrink-0 rounded-full",
+              "size-2 shrink-0 rounded-full transition-colors motion-reduce:transition-none",
               isTakingOver
                 ? "bg-emerald-500"
                 : isNeedsTakeover
-                  ? "bg-amber-500 motion-safe:animate-pulse"
-                  : isActive
-                    ? "bg-emerald-500 motion-safe:animate-pulse"
-                    : "bg-app-muted",
+                  ? "bg-amber-500"
+                  : isResuming
+                    ? "bg-app-muted"
+                    : isError
+                      ? "bg-destructive"
+                      : isActive
+                        ? "bg-emerald-500"
+                        : "bg-app-muted",
             )}
           />
           <span className="truncate">{displayTitle}</span>
@@ -310,97 +318,37 @@ export function OpenKitchenExpandedModal({
               className="truncate text-xs font-medium text-foreground"
               data-testid="open-kitchen-modal-url"
             >
-              {session.displayUrl || displayDomain || t(m.defaultPageTitle)}
+              {simple
+                ? displayDomain || displayTitle
+                : session.displayUrl || displayDomain || t(m.defaultPageTitle)}
             </span>
           </div>
-          <span className="shrink-0 rounded-full bg-card px-2 py-0.5 text-2xs font-medium text-app-muted shadow-xs ring-1 ring-border">
-            {isTakingOver
-              ? t(m.takingOverBadge)
-              : isNeedsTakeover
-                ? t(m.pausedBadge)
-                : session.state === "resuming"
-                  ? t(m.resumingBadge)
-                  : session.state === "airgap_blocked" || airgapEnabled
-                    ? t(m.flightModeBadge)
-                    : isActive
-                      ? t(m.liveBadge)
-                      : t(m.stoppedBadge)}
-          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {takeoverCount !== null ? (
+              <span
+                className="shrink-0 rounded-full bg-card px-2 py-0.5 font-mono text-[10px] font-medium text-app-subtle tabular-nums ring-1 ring-border"
+                data-testid="open-kitchen-modal-takeover-count"
+              >
+                {t(hm.takeoverCountBadge, { count: takeoverCount })}
+              </span>
+            ) : null}
+            <span className="shrink-0 rounded-full bg-card px-2 py-0.5 text-2xs font-medium text-app-muted shadow-xs ring-1 ring-border">
+              {session.state === "airgap_blocked" || airgapEnabled
+                ? t(m.flightModeBadge)
+                : isError
+                  ? t(hm.errorBadge)
+                  : isTakingOver
+                    ? t(m.takingOverBadge)
+                    : isNeedsTakeover
+                      ? t(m.pausedBadge)
+                      : isResuming
+                        ? t(m.resumingBadge)
+                        : isActive
+                          ? t(m.liveBadge)
+                          : t(m.stoppedBadge)}
+            </span>
+          </div>
         </div>
-
-        {/* Take Over prompt or active control banner */}
-        {isNeedsTakeover ? (
-          <div
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) px-3.5 py-3"
-            data-testid="open-kitchen-modal-takeover-prompt"
-            role="status"
-          >
-            <div className="flex min-w-0 items-start gap-2.5">
-              <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-(--app-status-warning-text)">
-                <Icon icon={blockerIcon(session.blocker)} size={15} />
-              </span>
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-foreground">
-                  {t(m.takeoverCardTitle)}
-                </p>
-                <p className="mt-0.5 text-xs leading-5 text-app-muted">
-                  {blockerDescription(t, session.blocker)}
-                </p>
-              </div>
-            </div>
-            <Button
-              disabled={takeoverPending}
-              onClick={() => void handleStartTakeover()}
-              size="compact"
-              tone="primary"
-            >
-              {takeoverPending ? t(m.takeoverStarting) : t(m.takeoverAction)}
-            </Button>
-          </div>
-        ) : null}
-
-        {isTakingOver ? (
-          <div
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-app-status-success-surface px-3.5 py-3"
-            data-testid="open-kitchen-modal-takeover-active"
-            role="status"
-          >
-            <div className="flex min-w-0 items-start gap-2.5">
-              <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-card text-app-status-success-text">
-                <Icon icon={CheckmarkCircle02Icon} size={15} />
-              </span>
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-foreground">
-                  {t(m.takeoverActiveTitle)}
-                </p>
-                <p className="mt-0.5 text-xs leading-5 text-app-muted">
-                  {t(m.takeoverActiveBody)}
-                </p>
-              </div>
-            </div>
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
-              <Button
-                disabled={takeoverPending}
-                onClick={() => void handleStartTakeover()}
-                size="compact"
-                tone="subtle"
-              >
-                {t(m.takeoverFocusWindow)}
-              </Button>
-              <Button
-                data-testid="open-kitchen-modal-handback"
-                disabled={resumePending}
-                onClick={() => void handleResumeTakeover()}
-                size="compact"
-                tone="primary"
-              >
-                {resumePending
-                  ? t(m.takeoverResuming)
-                  : t(m.takeoverResumeAction)}
-              </Button>
-            </div>
-          </div>
-        ) : null}
 
         {session.state === "airgap_blocked" ? (
           <div
@@ -421,6 +369,106 @@ export function OpenKitchenExpandedModal({
               </p>
             </div>
           </div>
+        ) : isError ? (
+          <OpenKitchenErrorRecoveryCard
+            errorMessage={session.errorMessage}
+            onDismiss={() => {
+              dismissOpenKitchenError(session.sessionId, session.updatedAt);
+              onClose();
+            }}
+            onRetry={async () => {
+              await refreshOpenKitchenSnapshot();
+            }}
+            simple={simple}
+            variant="modal"
+          />
+        ) : isNeedsTakeover ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) px-3.5 py-3"
+            data-testid="open-kitchen-modal-takeover-prompt"
+            role="status"
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-(--app-status-warning-text)">
+                <Icon icon={blockerIcon(session.blocker)} size={15} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs font-semibold text-foreground">
+                    {t(m.takeoverCardTitle)}
+                  </p>
+                  <TakeoverElapsedPill
+                    anchorIso={waitingAnchorIso}
+                    mode="waiting"
+                  />
+                </div>
+                <p className="mt-0.5 text-xs leading-5 text-app-muted">
+                  {blockerDescription(t, session.blocker)}
+                </p>
+              </div>
+            </div>
+            <Button
+              data-voice-risk="never"
+              disabled={takeoverPending}
+              onClick={() => void handleStartTakeover()}
+              size="compact"
+              tone="primary"
+            >
+              {takeoverPending ? t(m.takeoverStarting) : t(m.takeoverAction)}
+            </Button>
+          </div>
+        ) : isTakingOver ? (
+          <div
+            className="rounded-xl border border-(--app-status-success-border)/50 bg-app-status-success-surface px-3.5 py-3"
+            data-testid="open-kitchen-modal-takeover-active"
+            role="status"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-card text-app-status-success-text">
+                  <Icon icon={CheckmarkCircle02Icon} size={15} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-xs font-semibold text-foreground">
+                      {t(m.takeoverActiveTitle)}
+                    </p>
+                    <TakeoverElapsedPill
+                      anchorIso={waitingAnchorIso}
+                      mode="taking_over"
+                    />
+                  </div>
+                  <p className="mt-0.5 text-xs leading-5 text-app-muted">
+                    {t(m.takeoverActiveBody)}
+                  </p>
+                </div>
+              </div>
+            </div>
+            <TakeoverHandoffBar
+              extraAction={
+                <Button
+                  data-voice-risk="never"
+                  disabled={takeoverPending}
+                  onClick={() => void handleStartTakeover()}
+                  size="compact"
+                  tone="subtle"
+                >
+                  {t(m.takeoverFocusWindow)}
+                </Button>
+              }
+              layout="modal"
+              onSendHandoffNote={onSendHandoffNote}
+              primaryButtonTestId="open-kitchen-modal-handback"
+              sessionId={session.sessionId}
+              sessionState={session.state}
+              simple={simple}
+            />
+          </div>
+        ) : isResuming ? (
+          <TakeoverResumingBanner
+            domain={displayDomain || undefined}
+            simple={simple}
+          />
         ) : null}
 
         {/* Crisp live viewport stage */}

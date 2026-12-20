@@ -13,12 +13,18 @@ import type {
 } from "./open-kitchen-types";
 
 interface StoreState {
+  readonly dismissedVersion: number;
   readonly supported: boolean;
   readonly snapshot: OpenKitchenSnapshot | null;
 }
 
 const listeners = new Set<() => void>();
-let currentState: StoreState = { supported: false, snapshot: null };
+const dismissedErrorSessions = new Map<string, string>();
+let currentState: StoreState = {
+  dismissedVersion: 0,
+  supported: false,
+  snapshot: null,
+};
 let desktopUnsubscribe: (() => void) | null = null;
 let subscribedBridge: OpenKitchenBridgeApi | null = null;
 let inflightRefresh: Promise<OpenKitchenSnapshot | null> | null = null;
@@ -129,15 +135,57 @@ function mergeIncomingSnapshot(
   return { ...normalizedIncoming, sessions: mergedSessions };
 }
 
+function reconcileDismissedErrors(
+  sessions: readonly OpenKitchenSessionView[],
+): void {
+  if (dismissedErrorSessions.size === 0) return;
+  for (const session of sessions) {
+    const dismissedAt = dismissedErrorSessions.get(session.sessionId);
+    if (dismissedAt === undefined) continue;
+    if (session.state !== "error" || session.updatedAt !== dismissedAt) {
+      dismissedErrorSessions.delete(session.sessionId);
+    }
+  }
+}
+
+function isErrorSessionDismissed(session: OpenKitchenSessionView): boolean {
+  if (session.state !== "error") return false;
+  const dismissedAt = dismissedErrorSessions.get(session.sessionId);
+  return dismissedAt !== undefined && dismissedAt === session.updatedAt;
+}
+
+export function dismissOpenKitchenError(
+  sessionId: string,
+  updatedAt?: string,
+): void {
+  if (!sessionId) return;
+  const currentSession = currentState.snapshot?.sessions.find(
+    (s) => s.sessionId === sessionId,
+  );
+  const targetUpdatedAt = updatedAt ?? currentSession?.updatedAt ?? "";
+  dismissedErrorSessions.set(sessionId, targetUpdatedAt);
+  emitState({
+    ...currentState,
+    dismissedVersion: currentState.dismissedVersion + 1,
+  });
+}
+
 function applySnapshot(snapshot: OpenKitchenSnapshot | null): void {
   const bridge = getOpenKitchenBridge();
   if (!snapshot) {
-    emitState({ supported: Boolean(bridge), snapshot: currentState.snapshot });
+    emitState({
+      ...currentState,
+      supported: Boolean(bridge),
+      snapshot: currentState.snapshot,
+    });
     return;
   }
+  const merged = mergeIncomingSnapshot(currentState.snapshot, snapshot);
+  reconcileDismissedErrors(merged.sessions);
   emitState({
+    ...currentState,
     supported: true,
-    snapshot: mergeIncomingSnapshot(currentState.snapshot, snapshot),
+    snapshot: merged,
   });
 }
 
@@ -145,7 +193,11 @@ function ensureDesktopSubscription(): void {
   const bridge = getOpenKitchenBridge();
   if (!bridge) {
     if (currentState.supported || currentState.snapshot !== null) {
-      emitState({ supported: false, snapshot: null });
+      emitState({
+        ...currentState,
+        supported: false,
+        snapshot: null,
+      });
     }
     return;
   }
@@ -155,7 +207,11 @@ function ensureDesktopSubscription(): void {
   desktopUnsubscribe?.();
   subscribedBridge = bridge;
   if (!currentState.supported) {
-    emitState({ supported: true, snapshot: currentState.snapshot });
+    emitState({
+      ...currentState,
+      supported: true,
+      snapshot: currentState.snapshot,
+    });
   }
   desktopUnsubscribe = bridge.subscribe((snapshot) => {
     applySnapshot(snapshot);
@@ -182,7 +238,11 @@ function subscribe(listener: () => void): () => void {
 function getSnapshotState(): StoreState {
   const bridge = getOpenKitchenBridge();
   if (!bridge && currentState.supported) {
-    currentState = { supported: false, snapshot: null };
+    currentState = {
+      ...currentState,
+      supported: false,
+      snapshot: null,
+    };
   }
   return currentState;
 }
@@ -233,7 +293,8 @@ export function isOpenKitchenSessionVisibleState(
     state === "user_taking_over" ||
     state === "resuming" ||
     state === "airgap_blocked" ||
-    state === "pack_required"
+    state === "pack_required" ||
+    state === "error"
   );
 }
 
@@ -247,8 +308,9 @@ export function selectOpenKitchenSession(
 ): OpenKitchenSessionView | null {
   const sessions = normalizeSessions(snapshot?.sessions);
   if (!snapshot || sessions.length === 0) return null;
-  const visible = sessions.filter((s) =>
-    isOpenKitchenSessionVisibleState(s.state),
+  const visible = sessions.filter(
+    (s) =>
+      isOpenKitchenSessionVisibleState(s.state) && !isErrorSessionDismissed(s),
   );
   if (visible.length === 0) return null;
 
@@ -383,6 +445,7 @@ export function resetOpenKitchenStoreForTests(): void {
   desktopUnsubscribe = null;
   subscribedBridge = null;
   inflightRefresh = null;
+  dismissedErrorSessions.clear();
   listeners.clear();
-  currentState = { supported: false, snapshot: null };
+  currentState = { dismissedVersion: 0, supported: false, snapshot: null };
 }

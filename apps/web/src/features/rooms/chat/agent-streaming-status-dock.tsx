@@ -1121,7 +1121,50 @@ export function RoomExecutionDock({
 
   const roomId = liveRunControls?.roomId ?? backgroundTaskControls?.roomId;
   const empty = entries.length === 0 && backgroundTasks.length === 0;
-  const kitchen = { cancelRoomRun, entries, roomId, standalone: empty };
+  const activeKitchenAgent = workingEntries[0]?.agent ?? entries[0]?.agent;
+  const onSendHandoffNote = liveRunControls?.onSendSteer
+    ? (
+        note: string,
+        sessionAgent?: { readonly display_name: string; readonly id: string },
+      ) => {
+        const trimmed = note.trim();
+        if (!trimmed) return;
+        const targetAgent = sessionAgent ?? activeKitchenAgent;
+        const requiresMention =
+          Boolean(targetAgent) &&
+          (liveRunControls.roomKind === "room" ||
+            liveRunControls.roomKind === "thread");
+        const mentionPrefix = targetAgent ? `@${targetAgent.display_name}` : "";
+        const needsMention =
+          requiresMention &&
+          !trimmed.toLowerCase().includes(mentionPrefix.toLowerCase());
+        const body = needsMention ? `${mentionPrefix} ${trimmed}` : trimmed;
+        const mentions =
+          requiresMention && targetAgent
+            ? [
+                {
+                  display_name: targetAgent.display_name,
+                  id: targetAgent.id,
+                  kind: "agent" as const,
+                  tenant_id: liveRunControls.tenantId,
+                },
+              ]
+            : [];
+        return liveRunControls.onSendSteer({
+          body,
+          deliveryMode: "steer",
+          files: [],
+          mentions,
+        });
+      }
+    : undefined;
+  const kitchen = {
+    cancelRoomRun,
+    entries,
+    onSendHandoffNote,
+    roomId,
+    standalone: empty,
+  };
   return (
     <>
       <LazyRoomOpenKitchenDockSlot dock={kitchen} />
