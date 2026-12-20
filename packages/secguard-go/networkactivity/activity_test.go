@@ -95,6 +95,9 @@ func TestPeerClassification(t *testing.T) {
 		"media.discordapp.net",
 		"wss-primary.slack.com",
 		"wss-backup.slack.com",
+		"api.dingtalk.com",
+		"oapi.dingtalk.com",
+		"wss-open-connection.dingtalk.com",
 	} {
 		if got := target(allowed); got != allowed {
 			t.Errorf("target(%q) = %q, want %q", allowed, got, allowed)
@@ -109,6 +112,8 @@ func TestPeerClassification(t *testing.T) {
 		"cdn.discordapp.com.evil.com",
 		"wss-tenant.slack.com",
 		"wss-evil.slack.com",
+		"tenant.api.dingtalk.com",
+		"wss-tenant.dingtalk.com",
 	} {
 		if got := target(rejected); got != "…" {
 			t.Errorf("target(%q) = %q, want ellipsis", rejected, got)

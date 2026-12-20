@@ -934,6 +934,7 @@ func (e IMChannelPairingStatus) Valid() bool {
 
 // Defines values for IMChannelProvider.
 const (
+	Dingtalk IMChannelProvider = "dingtalk"
 	Discord  IMChannelProvider = "discord"
 	Feishu   IMChannelProvider = "feishu"
 	Slack    IMChannelProvider = "slack"
@@ -944,6 +945,8 @@ const (
 // Valid indicates whether the value is a known member of the IMChannelProvider enum.
 func (e IMChannelProvider) Valid() bool {
 	switch e {
+	case Dingtalk:
+		return true
 	case Discord:
 		return true
 	case Feishu:

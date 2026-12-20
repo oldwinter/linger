@@ -365,6 +365,7 @@ export const EXTERNAL_CHANNEL_LABELS: Record<MetaRoomChannel, string> = {
   telegram: "Telegram",
   discord: "Discord",
   slack: "Slack",
+  dingtalk: "DingTalk",
 };
 
 const externalChannelNote = (channel: MetaRoomChannel | undefined): string => {

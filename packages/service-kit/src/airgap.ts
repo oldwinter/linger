@@ -81,6 +81,9 @@ const KNOWN_DISPLAY_HOSTS = new Set([
   "api.soniox.com",
   "stt-rt.soniox.com",
   "backend.composio.dev",
+  "api.dingtalk.com",
+  "oapi.dingtalk.com",
+  "wss-open-connection.dingtalk.com",
 ]);
 
 const DISCORD_GATEWAY_RESUME_HOST_RE =

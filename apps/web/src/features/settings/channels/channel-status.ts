@@ -8,6 +8,7 @@ import { discordChannelMessages as dm } from "./providers/discord.messages";
 import { telegramChannelMessages as tm } from "./providers/telegram.messages";
 import { feishuChannelMessages as fm } from "./providers/feishu.messages";
 import { slackChannelMessages as sm } from "./providers/slack.messages";
+import { dingtalkChannelMessages as dtm } from "./providers/dingtalk.messages";
 
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
 
@@ -34,7 +35,9 @@ export function channelBindingStatusMeta(
           ? fm.statusAirgapPaused
           : binding.provider === "slack"
             ? sm.statusAirgapPaused
-            : dm.statusAirgapPaused,
+            : binding.provider === "dingtalk"
+              ? dtm.statusAirgapPaused
+              : dm.statusAirgapPaused,
       ),
       tone: "warning",
     };
@@ -53,7 +56,9 @@ export function channelBindingStatusMeta(
             ? fm.statusPairingLocked
             : binding.provider === "slack"
               ? sm.codeLocked
-              : tm.statusPairingLocked,
+              : binding.provider === "dingtalk"
+                ? dtm.codeLocked
+                : tm.statusPairingLocked,
         ),
         tone: "danger",
       };
@@ -65,7 +70,9 @@ export function channelBindingStatusMeta(
             ? fm.statusWaitingPair
             : binding.provider === "slack"
               ? sm.codeNeeded
-              : tm.statusWaitingPair,
+              : binding.provider === "dingtalk"
+                ? dtm.codeNeeded
+                : tm.statusWaitingPair,
         ),
         pending: true,
         tone: "warning",
@@ -78,7 +85,9 @@ export function channelBindingStatusMeta(
             ? fm.statusCodeExpired
             : binding.provider === "slack"
               ? sm.codeExpired
-              : tm.statusCodeExpired,
+              : binding.provider === "dingtalk"
+                ? dtm.codeExpired
+                : tm.statusCodeExpired,
         ),
         tone: "warning",
       };
@@ -89,7 +98,9 @@ export function channelBindingStatusMeta(
           ? fm.statusPairingRequired
           : binding.provider === "slack"
             ? sm.codeNeeded
-            : tm.statusPairingRequired,
+            : binding.provider === "dingtalk"
+              ? dtm.codeNeeded
+              : tm.statusPairingRequired,
       ),
       tone: "warning",
     };
@@ -312,5 +323,51 @@ export function slackBindingErrorHint(
     binding.runtime_status === "conflict"
   )
     return t(sm.actionFailed);
+  return undefined;
+}
+
+export function dingtalkErrorMessage(
+  errorCode: string | undefined,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (errorCode) {
+    case "INVALID_DINGTALK_CREDENTIALS":
+    case "DINGTALK_INVALID_CREDENTIALS":
+    case "DINGTALK_UNAUTHORIZED":
+      return t(dtm.errorInvalidCredentials);
+    case "DINGTALK_PERMISSION_DENIED":
+      return t(dtm.errorPermissionDenied);
+    case "DINGTALK_STREAM_MODE_DISABLED":
+      return t(dtm.errorStreamDisabled);
+    case "DINGTALK_STREAM_ENDPOINT_INVALID":
+      return t(dtm.errorEndpointInvalid);
+    case "DINGTALK_RATE_LIMITED":
+      return t(dtm.errorRateLimited);
+    case "DINGTALK_NETWORK_ERROR":
+      return t(dtm.errorNetwork);
+    case "AIRGAP_BLOCKED":
+      return t(dtm.errorAirgapBlocked);
+    case "NO_ANOTHER_ME":
+      return t(dtm.errorNoAnotherMe);
+    default:
+      return t(dtm.errorGeneric);
+  }
+}
+
+export function dingtalkBindingErrorHint(
+  binding: IMChannelBinding | undefined,
+  t: ReturnType<typeof useT>,
+  airgapEnabled = false,
+): string | undefined {
+  if (!binding || !binding.enabled) return undefined;
+  if (airgapEnabled) return t(dtm.errorAirgapBlocked);
+  if (binding.runtime_error_code)
+    return dingtalkErrorMessage(binding.runtime_error_code, t);
+  if (
+    binding.runtime_status === "error" ||
+    binding.runtime_status === "auth_expired" ||
+    binding.runtime_status === "conflict"
+  )
+    return t(dtm.errorGeneric);
   return undefined;
 }
