@@ -81,11 +81,11 @@ func newLoopbackTestProxy(t *testing.T, upstream *httptest.Server, opts Options)
 
 func TestNormalizePublicHost(t *testing.T) {
 	valid := map[string]string{
-		"Example.COM":       "example.com",
-		"vite.dev.":         "vite.dev",
-		"docs.sub-1.io":     "docs.sub-1.io",
-		"xn--bcher-kva.ch":  "xn--bcher-kva.ch",
-		"  tailwind.com  ":  "tailwind.com",
+		"Example.COM":      "example.com",
+		"vite.dev.":        "vite.dev",
+		"docs.sub-1.io":    "docs.sub-1.io",
+		"xn--bcher-kva.ch": "xn--bcher-kva.ch",
+		"  tailwind.com  ": "tailwind.com",
 	}
 	for raw, want := range valid {
 		got, err := NormalizePublicHost(raw)
