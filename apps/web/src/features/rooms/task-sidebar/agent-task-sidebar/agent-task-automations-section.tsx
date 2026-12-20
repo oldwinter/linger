@@ -288,7 +288,7 @@ export function AgentTaskAutomationsSection({
 
           return (
             <div
-              className="group/routine relative flex min-w-0 items-center gap-2 rounded-sm px-2 py-1 transition-colors hover:bg-accent"
+              className="group/routine relative flex min-w-0 items-center gap-2 rounded-sm px-2 py-1 transition-colors hover:bg-accent focus-within:bg-accent"
               data-testid={`agent-routine-row-${routine.id}`}
               key={routine.id}
             >
@@ -324,31 +324,39 @@ export function AgentTaskAutomationsSection({
                   {title}
                 </span>
                 {nextLabel ? (
-                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground group-hover/routine:invisible">
+                  <span
+                    className={cn(
+                      "shrink-0 text-xs tabular-nums text-muted-foreground",
+                      !roomArchived &&
+                        "group-hover/routine:invisible group-focus-within/routine:invisible",
+                    )}
+                  >
                     {nextLabel}
                   </span>
                 ) : null}
               </button>
 
               {!roomArchived ? (
-                <span className="pointer-events-none absolute right-1 flex items-center gap-0.5 bg-[linear-gradient(to_right,transparent,var(--app-hover)_14px)] pl-4 opacity-0 transition-opacity group-hover/routine:pointer-events-auto group-hover/routine:opacity-100 group-focus-within/routine:pointer-events-auto group-focus-within/routine:opacity-100">
-                  <button
-                    aria-label={t(
-                      routine.enabled ? m.routinePause : m.routineResume,
-                    )}
-                    className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/70 hover:text-foreground disabled:opacity-40"
-                    disabled={togglingIds.has(routine.id)}
-                    onClick={() => handleToggleRoutine(routine)}
-                    title={t(
-                      routine.enabled ? m.routinePause : m.routineResume,
-                    )}
-                    type="button"
-                  >
-                    <Icon
-                      icon={routine.enabled ? PauseIcon : PlayIcon}
-                      size={12}
-                    />
-                  </button>
+                <span className="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center rounded-r-sm bg-[linear-gradient(to_right,transparent,hsl(var(--town-accent))_18px)] pr-1 pl-6 opacity-0 transition-opacity duration-150 motion-reduce:transition-none group-hover/routine:pointer-events-auto group-hover/routine:opacity-100 group-focus-within/routine:pointer-events-auto group-focus-within/routine:opacity-100">
+                  <span className="inline-flex items-center gap-0.5 rounded-md bg-popover p-px shadow-sm ring-1 ring-border">
+                    <button
+                      aria-label={t(
+                        routine.enabled ? m.routinePause : m.routineResume,
+                      )}
+                      className="flex size-6 items-center justify-center rounded-[5px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground focus-visible:bg-secondary focus-visible:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+                      disabled={togglingIds.has(routine.id)}
+                      onClick={() => handleToggleRoutine(routine)}
+                      title={t(
+                        routine.enabled ? m.routinePause : m.routineResume,
+                      )}
+                      type="button"
+                    >
+                      <Icon
+                        icon={routine.enabled ? PauseIcon : PlayIcon}
+                        size={12}
+                      />
+                    </button>
+                  </span>
                 </span>
               ) : null}
             </div>

@@ -66,6 +66,8 @@ import {
   LIVE_CENTER_ACTION_HEIGHT as ROW_ACTION_HEIGHT,
   LIVE_CENTER_CHIP,
   LIVE_CENTER_CHIP_CLOSE,
+  LIVE_CENTER_HOVER_ACTION_FADE,
+  LIVE_CENTER_HOVER_ACTION_TRAY,
   LIVE_CENTER_HOVER_ICON_BTN,
   LIVE_CENTER_MONO_META,
   liveCenterRoomChatPath,
@@ -297,12 +299,20 @@ export function LiveCenterWorkItemRow({
     Boolean(delegatedSpecialistAgent(item)) ||
     externalLinks.length > 0;
 
+  const hasQuickActions =
+    canResume ||
+    (!isClosed && Boolean(onDoneItem)) ||
+    (!isClosed && snoozeItems.length > 0) ||
+    (!isClosed && Boolean(onCloseItem)) ||
+    Boolean(roomId && onJumpToRoom);
+
   return (
     <div
       className={cn(
-        "group/item relative flex flex-col gap-1.5 rounded-lg px-2 py-1.5 transition-colors hover:bg-accent/70 has-[:focus-visible]:bg-accent/70",
+        "group/item relative flex flex-col gap-1.5 rounded-lg px-2 py-1.5 transition-colors",
         primaryDecision &&
           "border border-border/80 bg-card/85 px-2.5 py-2 hover:border-border-hover",
+        "hover:bg-accent focus-within:bg-accent has-[[aria-expanded=true]]:bg-accent",
       )}
       data-item-number={item.number}
       data-testid={`live-center-work-item-${item.id}`}
@@ -337,7 +347,13 @@ export function LiveCenterWorkItemRow({
             >
               {item.title}
             </span>
-            <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground group-hover/item:invisible group-focus-within/item:invisible">
+            <span
+              className={cn(
+                "shrink-0 text-[11px] tabular-nums text-muted-foreground",
+                hasQuickActions &&
+                  "group-hover/item:invisible group-focus-within/item:invisible group-has-[[aria-expanded=true]]/item:invisible",
+              )}
+            >
               {entry.snoozedUntil
                 ? formatCompactFutureTime(entry.snoozedUntil, nowMs, locale)
                 : relativeTime}
@@ -385,74 +401,89 @@ export function LiveCenterWorkItemRow({
           ) : null}
         </button>
 
-        {/* Quiet hover/focus quick-action cluster */}
-        <span className="pointer-events-none absolute top-0 right-0 flex items-center gap-0.5 bg-[linear-gradient(to_right,transparent,var(--app-hover)_14px)] pl-4 opacity-0 transition-opacity group-hover/item:pointer-events-auto group-hover/item:opacity-100 group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100">
-          {canResume ? (
-            <button
-              aria-label={t(m.resumeWorkItem)}
-              className={LIVE_CENTER_HOVER_ICON_BTN}
-              disabled={pending}
-              onClick={onResume}
-              title={t(m.resumeWorkItem)}
-              type="button"
-            >
-              <Icon icon={PlayIcon} size={11} />
-            </button>
-          ) : null}
-          {!isClosed && onDoneItem ? (
-            <button
-              aria-label={t(tm.rowActionDone)}
-              className={LIVE_CENTER_HOVER_ICON_BTN}
-              disabled={pending}
-              onClick={onDoneItem}
-              title={t(tm.rowActionDone)}
-              type="button"
-            >
-              <Icon icon={CheckmarkCircle02Icon} size={12} />
-            </button>
-          ) : null}
-          {!isClosed && snoozeItems.length > 0 ? (
-            <ActionMenu
-              buttonClassName={LIVE_CENTER_HOVER_ICON_BTN}
-              items={snoozeItems}
-              label={t(tm.rowActionSnooze)}
-              placement="bottom-end"
-              trigger={<Icon icon={AlarmClockIcon} size={12} />}
-            />
-          ) : null}
-          {!isClosed && onCloseItem ? (
-            <button
-              aria-label={t(tm.rowActionClose)}
-              className={LIVE_CENTER_HOVER_ICON_BTN}
-              data-voice-close="true"
-              disabled={pending}
-              onClick={onCloseItem}
-              title={t(tm.rowActionClose)}
-              type="button"
-            >
-              <Icon icon={Cancel01Icon} size={11} />
-            </button>
-          ) : null}
-          {roomId && onJumpToRoom ? (
-            <button
-              aria-label={t(m.openChatAria, { name: roomName ?? item.title })}
-              className={LIVE_CENTER_HOVER_ICON_BTN}
-              onClick={() => {
-                const targetMessageId =
-                  primaryDecision?.room_id === roomId
-                    ? primaryDecision.message_id
-                    : roomId === item.origin_room_id
-                      ? item.origin_message_id
-                      : undefined;
-                onJumpToRoom(roomId, targetMessageId);
-              }}
-              title={t(m.openChatAction)}
-              type="button"
-            >
-              <Icon icon={ArrowUpRight01Icon} size={12} />
-            </button>
-          ) : null}
-        </span>
+        {hasQuickActions ? (
+          /* Opaque hover/focus quick-action cluster */
+          <span
+            className={cn(
+              "pointer-events-none absolute -top-[3px] right-0 z-10 flex items-center opacity-0 transition-opacity duration-150 motion-reduce:transition-none",
+              LIVE_CENTER_HOVER_ACTION_FADE,
+              "group-hover/item:pointer-events-auto group-hover/item:opacity-100",
+              "group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100",
+              "group-has-[[aria-expanded=true]]/item:pointer-events-auto group-has-[[aria-expanded=true]]/item:opacity-100",
+            )}
+            data-testid={`live-center-work-item-actions-${item.id}`}
+          >
+            <span className={LIVE_CENTER_HOVER_ACTION_TRAY}>
+              {canResume ? (
+                <button
+                  aria-label={t(m.resumeWorkItem)}
+                  className={LIVE_CENTER_HOVER_ICON_BTN}
+                  disabled={pending}
+                  onClick={onResume}
+                  title={t(m.resumeWorkItem)}
+                  type="button"
+                >
+                  <Icon icon={PlayIcon} size={11} />
+                </button>
+              ) : null}
+              {!isClosed && onDoneItem ? (
+                <button
+                  aria-label={t(tm.rowActionDone)}
+                  className={LIVE_CENTER_HOVER_ICON_BTN}
+                  disabled={pending}
+                  onClick={onDoneItem}
+                  title={t(tm.rowActionDone)}
+                  type="button"
+                >
+                  <Icon icon={CheckmarkCircle02Icon} size={12} />
+                </button>
+              ) : null}
+              {!isClosed && snoozeItems.length > 0 ? (
+                <ActionMenu
+                  buttonClassName={LIVE_CENTER_HOVER_ICON_BTN}
+                  items={snoozeItems}
+                  label={t(tm.rowActionSnooze)}
+                  placement="bottom-end"
+                  trigger={<Icon icon={AlarmClockIcon} size={12} />}
+                />
+              ) : null}
+              {!isClosed && onCloseItem ? (
+                <button
+                  aria-label={t(tm.rowActionClose)}
+                  className={LIVE_CENTER_HOVER_ICON_BTN}
+                  data-voice-close="true"
+                  disabled={pending}
+                  onClick={onCloseItem}
+                  title={t(tm.rowActionClose)}
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={11} />
+                </button>
+              ) : null}
+              {roomId && onJumpToRoom ? (
+                <button
+                  aria-label={t(m.openChatAria, {
+                    name: roomName ?? item.title,
+                  })}
+                  className={LIVE_CENTER_HOVER_ICON_BTN}
+                  onClick={() => {
+                    const targetMessageId =
+                      primaryDecision?.room_id === roomId
+                        ? primaryDecision.message_id
+                        : roomId === item.origin_room_id
+                          ? item.origin_message_id
+                          : undefined;
+                    onJumpToRoom(roomId, targetMessageId);
+                  }}
+                  title={t(m.openChatAction)}
+                  type="button"
+                >
+                  <Icon icon={ArrowUpRight01Icon} size={12} />
+                </button>
+              ) : null}
+            </span>
+          </span>
+        ) : null}
       </div>
 
       {externalLinks.length > 0 ? (
