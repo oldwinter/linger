@@ -643,13 +643,27 @@ describe("Wave 2B/3 desktop release integration", () => {
 
     expect(actionYml.inputs["package-profile"]?.default).toBe("offline-full");
     expect(actionYml.inputs["emit-offline-full"]?.default).toBe("false");
+    expect(actionYml.inputs["companion-offline-full"]?.default).toBe("false");
 
     for (const jobName of ["build", "build-linux", "build-win32"]) {
       const buildStep = releaseYml.jobs[jobName]?.steps?.find(
         (step) => step.uses === "./.github/actions/desktop-build",
       );
       expect(buildStep?.with?.["package-profile"]).toBe("slim");
-      expect(buildStep?.with?.["emit-offline-full"]).toBe("true");
+    }
+    const linuxStep = releaseYml.jobs["build-linux"]?.steps?.find(
+      (step) => step.uses === "./.github/actions/desktop-build",
+    );
+    expect(linuxStep?.with?.["emit-offline-full"]).toBe("true");
+    for (const jobName of [
+      "build-darwin-offline-full",
+      "build-win32-offline-full",
+    ]) {
+      const companionStep = releaseYml.jobs[jobName]?.steps?.find(
+        (step) => step.uses === "./.github/actions/desktop-build",
+      );
+      expect(companionStep?.with?.["package-profile"]).toBe("offline-full");
+      expect(companionStep?.with?.["companion-offline-full"]).toBe("true");
     }
 
     const webInstallerJob = releaseYml.jobs["build-web-installer"];
@@ -669,7 +683,10 @@ describe("Wave 2B/3 desktop release integration", () => {
       "apps/web-installer/scripts/size-gate.sh",
     );
 
-    const androidRuns = (releaseYml.jobs["build-android"]?.steps ?? [])
+    const androidRuns = [
+      ...(releaseYml.jobs["build-android"]?.steps ?? []),
+      ...(releaseYml.jobs["build-android-offline-full"]?.steps ?? []),
+    ]
       .map((step) => step.run ?? "")
       .join("\n");
     expect(androidRuns).toContain("-Plinger.bundleVoiceNativeLibs=false");
@@ -684,8 +701,11 @@ describe("Wave 2B/3 desktop release integration", () => {
     );
 
     const releaseJob = releaseYml.jobs.release;
+    expect(releaseJob?.needs).toContain("build-darwin-offline-full");
+    expect(releaseJob?.needs).toContain("build-win32-offline-full");
     expect(releaseJob?.needs).toContain("build-web-installer");
     expect(releaseJob?.needs).toContain("build-android");
+    expect(releaseJob?.needs).toContain("build-android-offline-full");
     const downloadSteps = (releaseJob?.steps ?? []).filter((step) =>
       step.uses?.startsWith("actions/download-artifact@"),
     );
@@ -764,7 +784,12 @@ describe("Wave 2B/3 desktop release integration", () => {
     };
 
     for (const [jobId, job] of Object.entries(releaseYml.jobs)) {
-      if (!String(job["runs-on"] ?? "").startsWith("macos")) continue;
+      const runsOn = String(job["runs-on"] ?? "").toLowerCase();
+      if (!runsOn.includes("macos")) continue;
+      expect(
+        runsOn,
+        `release.yml jobs.${jobId} should use Apple Silicon macOS runner, not flaky macos-26-intel`,
+      ).not.toContain("macos-26-intel");
       for (const [index, step] of (job.steps ?? []).entries()) {
         const script = step.run;
         if (!script) continue;
@@ -784,14 +809,13 @@ describe("Wave 2B/3 desktop release integration", () => {
       }
     }
 
-    const dmgStep = (releaseYml.jobs["package-macos-dmg"]?.steps ?? []).find(
-      (step) => step.name === "Convert DMGs to ULMO and sign/notarize",
-    );
-    expect(dmgStep?.run).toBeDefined();
-    const guardedSignArgsMatches =
-      dmgStep?.run?.match(/\$\{sign_args\[@\]\+"\$\{sign_args\[@\]\}"\}/g) ??
-      [];
-    expect(guardedSignArgsMatches).toHaveLength(2);
+    // Native Apple Silicon darwin-arm64 build replaces the flaky 3-hop
+    // build-helper -> Linux UDBZ -> macos-26-intel ULMO pipeline.
+    expect(releaseYml.jobs["build-macos-window-share"]).toBeUndefined();
+    expect(releaseYml.jobs["package-macos-dmg"]).toBeUndefined();
+    expect(
+      String(releaseYml.jobs.build?.["runs-on"] ?? "").toLowerCase(),
+    ).toContain("macos-26");
 
     if (process.platform === "darwin" && existsSync("/bin/bash")) {
       const output = execFileSync(
@@ -807,7 +831,7 @@ describe("Wave 2B/3 desktop release integration", () => {
     }
   });
 
-  it("wires package-macos-dmg shasum paths and all 24 release deliverables across upload/download steps", () => {
+  it("wires native darwin-arm64 ULMO uploads and all 24 release deliverables across upload/download steps", () => {
     const releaseYml = parseYaml(
       readFileSync(
         path.join(repoRoot, ".github/workflows/release.yml"),
@@ -841,20 +865,13 @@ describe("Wave 2B/3 desktop release integration", () => {
       };
     };
 
-    // package-macos-dmg must download .app.tar.gz and .app.tar.zst into
-    // $RUNNER_TEMP/dmg-out because shasum runs from that directory.
-    const dmgSteps = releaseYml.jobs["package-macos-dmg"]?.steps ?? [];
-    for (const suffix of ["app.tar.gz", "app.tar.zst"]) {
-      const dl = dmgSteps.find(
-        (step) =>
-          step.uses?.startsWith("actions/download-artifact@") &&
-          step.with?.name?.endsWith(`-macos-arm64.${suffix}`),
-      );
-      expect(
-        dl?.with?.path,
-        `package-macos-dmg must download ${suffix} into dmg-out`,
-      ).toBe("${{ runner.temp }}/dmg-out");
-    }
+    // Native darwin-arm64 build uploads its final ULMO DMGs and archives directly
+    // via desktop-build (no intermediate UDBZ artifact transfers).
+    const darwinBuildStep = releaseYml.jobs.build?.steps?.find(
+      (step) => step.uses === "./.github/actions/desktop-build",
+    );
+    expect(darwinBuildStep?.with?.["upload-artifacts"]).toBe("true");
+    expect(darwinBuildStep?.with?.["docker-image"]).toBe("");
 
     // Extract the 24 expected deliverables from the `release` verification step.
     const releaseSteps = releaseYml.jobs.release?.steps ?? [];
@@ -870,8 +887,7 @@ describe("Wave 2B/3 desktop release integration", () => {
     expect(expectedFiles).toHaveLength(24);
 
     // Collect every raw artifact basename uploaded across release.yml jobs and
-    // desktop-build/action.yml (excluding darwin-arm64 uploads in desktop-build
-    // since build sets upload-artifacts: "false" and uploads them explicitly).
+    // desktop-build/action.yml.
     const uploadedBasenames = new Set<string>();
     const normalizeArtifactPath = (rawPath: string) =>
       path.posix
@@ -897,7 +913,6 @@ describe("Wave 2B/3 desktop release integration", () => {
       ) {
         continue;
       }
-      if (step.if?.includes("inputs.target == 'darwin-arm64'")) continue;
       uploadedBasenames.add(normalizeArtifactPath(step.with.path));
     }
 

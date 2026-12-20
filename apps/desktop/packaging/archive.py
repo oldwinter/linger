@@ -6,10 +6,21 @@ import shutil
 import subprocess
 import tarfile
 
-ZSTD_DEFAULT_LEVEL = 19
+ZSTD_DEFAULT_LEVEL = 12
 ZSTD_DEFAULT_LONG_LOG = 27
-ZSTD_DEFAULT_MAX_THREADS = 4
+ZSTD_DEFAULT_MAX_THREADS = 16
 MAX_EXTRACTED_BYTES = 2 * 1024 ** 3
+
+
+def _default_zstd_level(level):
+    if level is not None:
+        return int(level)
+    raw = os.environ.get("LINGER_ZSTD_LEVEL", "").strip()
+    if raw:
+        parsed = int(raw)
+        if 1 <= parsed <= 22:
+            return parsed
+    return ZSTD_DEFAULT_LEVEL
 
 
 def sha256(path):
@@ -92,10 +103,17 @@ def tar_gz(src_dir, name, output, root_owner=False):
         )
 
 
-def _stream_tar_into_compressor(src_dir, name, root_owner, compressor_cmd, output):
+def _stream_tar_into_compressor(
+    src_dir, name, root_owner, compressor_cmd, output, exclude=()
+):
     """Streams a tar archive of src_dir/name into compressor_cmd's stdin -> output."""
     tar_bin = shutil.which("tar")
     use_tar_cli = bool(tar_bin and (not root_owner or _tar_supports_owner_flags(tar_bin)))
+    normalized_excludes = {
+        item.lstrip("./").rstrip("/")
+        for item in exclude
+        if item
+    }
     part = f"{output}.part"
     try:
         with open(part, "wb") as out:
@@ -103,6 +121,8 @@ def _stream_tar_into_compressor(src_dir, name, root_owner, compressor_cmd, outpu
                 tar_cmd = [tar_bin]
                 if root_owner:
                     tar_cmd += ["--owner=0", "--group=0", "--numeric-owner"]
+                for rel in sorted(normalized_excludes):
+                    tar_cmd += [f"--exclude=./{rel}", f"--exclude={rel}"]
                 tar_cmd += ["-C", src_dir, "-cf", "-", name]
                 tar_proc = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE)
                 comp_proc = subprocess.Popen(
@@ -131,12 +151,17 @@ def _stream_tar_into_compressor(src_dir, name, root_owner, compressor_cmd, outpu
                     stderr=subprocess.PIPE,
                 )
                 write_error = None
+                def _tar_filter(info):
+                    clean = info.name.lstrip("./").rstrip("/")
+                    if clean in normalized_excludes:
+                        return None
+                    return _owned_by_root(info) if root_owner else info
                 try:
                     with tarfile.open(fileobj=comp_proc.stdin, mode="w|") as archive:
                         archive.add(
                             os.path.join(src_dir, name),
                             arcname=name,
-                            filter=_owned_by_root if root_owner else None,
+                            filter=_tar_filter,
                         )
                 except BrokenPipeError as error:
                     write_error = error
@@ -190,46 +215,53 @@ def tar_zst(
     name,
     output,
     root_owner=False,
-    level=ZSTD_DEFAULT_LEVEL,
+    level=None,
     long_log=ZSTD_DEFAULT_LONG_LOG,
     threads=None,
+    exclude=(),
 ):
-    """Packs src_dir/name into output as a solid .tar.zst (default: -19 --long=27).
+    """Packs src_dir/name into output as a solid .tar.zst (default: -12 --long=27).
 
     Gracefully degrades when the host zstd lacks --long or hits memory limits,
     and falls back to Node's built-in zlib zstd compressor if zstd CLI is absent.
     """
+    resolved_level = _default_zstd_level(level)
     workers = _default_threads(threads)
     zstd_bin = shutil.which("zstd")
     candidates = []
     if zstd_bin:
         if long_log and _zstd_supports_long(zstd_bin):
             candidates.append(
-                [zstd_bin, f"-{level}", f"--long={long_log}", f"-T{workers}", "-q", "-c"]
+                [zstd_bin, f"-{resolved_level}", f"--long={long_log}", f"-T{workers}", "-q", "-c"]
             )
-        candidates.append([zstd_bin, f"-{level}", f"-T{workers}", "-q", "-c"])
-        if level > 12:
-            candidates.append([zstd_bin, "-12", f"-T{workers}", "-q", "-c"])
+        candidates.append([zstd_bin, f"-{resolved_level}", f"-T{workers}", "-q", "-c"])
+        if resolved_level > 9:
+            candidates.append([zstd_bin, "-9", f"-T{workers}", "-q", "-c"])
     else:
         node_bin = shutil.which("node")
         if not node_bin:
             raise RuntimeError("zstd or node is required to create .tar.zst archives")
         if long_log:
             candidates.append(
-                [node_bin, "-e", _NODE_ZSTD_COMPRESS_SCRIPT, str(level), str(long_log), str(workers)]
+                [node_bin, "-e", _NODE_ZSTD_COMPRESS_SCRIPT, str(resolved_level), str(long_log), str(workers)]
             )
         candidates.append(
-            [node_bin, "-e", _NODE_ZSTD_COMPRESS_SCRIPT, str(level), "0", str(workers)]
+            [node_bin, "-e", _NODE_ZSTD_COMPRESS_SCRIPT, str(resolved_level), "0", str(workers)]
         )
-        if level > 12:
+        if resolved_level > 9:
             candidates.append(
-                [node_bin, "-e", _NODE_ZSTD_COMPRESS_SCRIPT, "12", "0", str(workers)]
+                [node_bin, "-e", _NODE_ZSTD_COMPRESS_SCRIPT, "9", "0", str(workers)]
             )
 
     last_error = None
     for cmd in candidates:
         try:
-            _stream_tar_into_compressor(src_dir, name, root_owner, cmd, output)
+            if exclude:
+                _stream_tar_into_compressor(
+                    src_dir, name, root_owner, cmd, output, exclude=exclude
+                )
+            else:
+                _stream_tar_into_compressor(src_dir, name, root_owner, cmd, output)
             return
         except subprocess.CalledProcessError as error:
             last_error = error

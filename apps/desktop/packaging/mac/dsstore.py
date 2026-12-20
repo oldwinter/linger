@@ -1,12 +1,15 @@
 # Finder layout for the Linger DMG: background, window size, icon positions.
-# Usage: dsstore.py OUTPUT VOLUME. The background alias names the volume, so
-# each version gets its own name and an older mounted DMG cannot capture it.
+# Usage: dsstore.py OUTPUT VOLUME [BG_DIR_CNID BG_CNID]. The background alias
+# names the volume, so each version gets its own name and an older mounted DMG
+# cannot capture it.
 import datetime, sys
 from ds_store import DSStore
 from mac_alias import Alias, VolumeInfo, TargetInfo, ALIAS_KIND_FILE, ALIAS_FIXED_DISK
 VOLUME = sys.argv[2]
-# mkdir /.background then add background.tiff first: HFS+ hands out CNIDs from 16.
-BG_DIR_CNID, BG_CNID = 16, 17
+# mkdir /.background then add background.tiff first: Linux hfsplus hands out
+# CNIDs from 16; native macOS HFS+ passes the real os.stat().st_ino values.
+BG_DIR_CNID = int(sys.argv[3]) if len(sys.argv) > 3 else 16
+BG_CNID = int(sys.argv[4]) if len(sys.argv) > 4 else 17
 now = datetime.datetime.now(datetime.timezone.utc)
 alias = Alias(volume=VolumeInfo(VOLUME, now, b"H+", ALIAS_FIXED_DISK, 0, b"\0\0"),
               target=TargetInfo(ALIAS_KIND_FILE, "background.tiff", BG_DIR_CNID, BG_CNID, now,

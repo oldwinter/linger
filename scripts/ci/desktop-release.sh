@@ -432,7 +432,7 @@ stage_bundled_localmodels_kit() {
 }
 
 cmd_compile() {
-  local target="${1:-}" version profile out commit shipped_source full_source
+  local target="${1:-}" version profile out commit shipped_source full_source="" build_workspace=""
   check_target "$target"
   version="$(release_version)"
   profile="$(package_profile)"
@@ -440,13 +440,21 @@ cmd_compile() {
   out="$(out_dir)"
   commit="$(git -C "$repo_root" rev-parse --verify "HEAD^{commit}")"
   rm -rf "$out/source"
-  mkdir -p "$out/source/shipped" "$out/source/full"
+  mkdir -p "$out/source/shipped"
   node "$repo_root/scripts/prepare-source-archive.mjs" --ref "$commit" --mode minimal --output "$out/source/shipped"
-  node "$repo_root/scripts/prepare-source-archive.mjs" --ref "$commit" --mode full --output "$out/source/full"
   shipped_source="$(find "$out/source/shipped" -maxdepth 1 -name '*.tar.gz' | head -1)"
   [[ -n "$shipped_source" ]] || die "prepare-source-archive.mjs wrote no shipped archive"
-  full_source="$(find "$out/source/full" -maxdepth 1 -name '*.tar.gz' | head -1)"
-  [[ -n "$full_source" ]] || die "prepare-source-archive.mjs wrote no full archive"
+  if [[ "${LINGER_BUILD_FROM_WORKSPACE:-1}" != "0" ]] \
+    && [[ -d "$repo_root/node_modules" && -d "$repo_root/apps/web/node_modules" && -d "$repo_root/apps/node-services/node_modules" ]] \
+    && [[ -z "$(git -C "$repo_root" status --porcelain)" ]]; then
+    build_workspace="$repo_root"
+    echo "desktop-release: reusing clean workspace for TeamHub and native runtime compile"
+  else
+    mkdir -p "$out/source/full"
+    node "$repo_root/scripts/prepare-source-archive.mjs" --ref "$commit" --mode full --output "$out/source/full"
+    full_source="$(find "$out/source/full" -maxdepth 1 -name '*.tar.gz' | head -1)"
+    [[ -n "$full_source" ]] || die "prepare-source-archive.mjs wrote no full archive"
+  fi
   set_package_version "$version"
   (
     cd "$desktop"
@@ -456,6 +464,7 @@ cmd_compile() {
       LINGER_BUNDLED_LOCALMODELS_KIT_DIR="${LINGER_BUNDLED_LOCALMODELS_KIT_DIR:-}" \
       LINGER_SOURCE_ARCHIVE_FILE="$shipped_source" \
       LINGER_BUILD_SOURCE_ARCHIVE_FILE="$full_source" \
+      LINGER_BUILD_WORKSPACE_DIR="$build_workspace" \
       LINGER_DESKTOP_DAEMON_TARGETS="$target" \
       node build.mjs
   )
@@ -528,13 +537,15 @@ sign_windows_setup() {
 }
 
 package_darwin() {
-  local version="$1" pkg="$2" assets="$3" profile="${4:-offline-full}" include_update="${5:-true}" output_suffix="${6:-}" args=()
+  local version="$1" pkg="$2" assets="$3" profile="${4:-offline-full}" include_update="${5:-true}" output_suffix="${6:-}" dmg_format="${LINGER_MACOS_DMG_FORMAT:-auto}" args=()
   if [[ "${DESKTOP_REQUIRE_MACOS_SIGNING:-}" == true ]]; then
     [[ -n "${MACOS_DEVELOPER_ID_P12:-}" && -n "${MACOS_DEVELOPER_ID_PASSWORD_FILE:-}" && -n "${MACOS_NOTARY_KEY:-}" ]] ||
       die "MACOS_DEVELOPER_ID_P12, MACOS_DEVELOPER_ID_PASSWORD_FILE, and MACOS_NOTARY_KEY are required when DESKTOP_REQUIRE_MACOS_SIGNING=true (docs/desktop-release.md)"
   fi
-  ensure_docker_image dmgtool "$desktop/packaging/mac"
-  args+=(--arch arm64 --profile "$profile" --rcodesign "${RCODESIGN:-rcodesign}" --out "$pkg")
+  if [[ "$dmg_format" == "udbz" ]] || [[ "$dmg_format" == "auto" && "$(uname -s)" != "Darwin" ]]; then
+    ensure_docker_image dmgtool "$desktop/packaging/mac"
+  fi
+  args+=(--arch arm64 --profile "$profile" --dmg-format "$dmg_format" --rcodesign "${RCODESIGN:-rcodesign}" --out "$pkg")
   if [[ -n "${MACOS_DEVELOPER_ID_P12:-}" ]]; then
     args+=(--developer-id "$MACOS_DEVELOPER_ID_P12" --developer-id-password "${MACOS_DEVELOPER_ID_PASSWORD_FILE:?MACOS_DEVELOPER_ID_PASSWORD_FILE is required with MACOS_DEVELOPER_ID_P12}")
     [[ -n "${MACOS_NOTARY_KEY:-}" ]] && args+=(--notary-key "$MACOS_NOTARY_KEY")
@@ -601,24 +612,32 @@ cmd_package() {
   rm -rf "$pkg"
   mkdir -p "$assets"
   set_package_version "$version"
-  case "$target" in
-    darwin-arm64) package_darwin "$version" "$pkg" "$assets" "$profile" true "" ;;
-    linux-x64) package_linux "$version" "$pkg" "$assets" "$profile" both "" ;;
-    win32-x64) package_windows "$version" "$pkg" "$assets" "$profile" false "" ;;
-  esac
-  if [[ "$profile" == "slim" ]]; then
-    build_optional_packs "$target" "$version" "$assets"
-    if [[ "${LINGER_EMIT_OFFLINE_FULL:-false}" == "true" ]]; then
-      echo "desktop-release: overlaying offline-full companion payload for $target (no recompilation)"
-      node "$desktop/scripts/overlay-offline-full.mjs" \
-        --target "$target" \
-        --native-dir "$(native_dir)"
-      rm -rf "$pkg"
-      case "$target" in
-        darwin-arm64) package_darwin "$version" "$pkg" "$assets" offline-full false "-offline-full" ;;
-        linux-x64) package_linux "$version" "$pkg" "$assets" offline-full zst "-offline-full" ;;
-        win32-x64) package_windows "$version" "$pkg" "$assets" offline-full true "-offline-full" ;;
-      esac
+  if [[ "${LINGER_COMPANION_OFFLINE_FULL:-false}" == "true" ]]; then
+    case "$target" in
+      darwin-arm64) package_darwin "$version" "$pkg" "$assets" offline-full false "-offline-full" ;;
+      linux-x64) package_linux "$version" "$pkg" "$assets" offline-full zst "-offline-full" ;;
+      win32-x64) package_windows "$version" "$pkg" "$assets" offline-full true "-offline-full" ;;
+    esac
+  else
+    case "$target" in
+      darwin-arm64) package_darwin "$version" "$pkg" "$assets" "$profile" true "" ;;
+      linux-x64) package_linux "$version" "$pkg" "$assets" "$profile" both "" ;;
+      win32-x64) package_windows "$version" "$pkg" "$assets" "$profile" false "" ;;
+    esac
+    if [[ "$profile" == "slim" ]]; then
+      build_optional_packs "$target" "$version" "$assets"
+      if [[ "${LINGER_EMIT_OFFLINE_FULL:-false}" == "true" ]]; then
+        echo "desktop-release: overlaying offline-full companion payload for $target (no recompilation)"
+        node "$desktop/scripts/overlay-offline-full.mjs" \
+          --target "$target" \
+          --native-dir "$(native_dir)"
+        rm -rf "$pkg"
+        case "$target" in
+          darwin-arm64) package_darwin "$version" "$pkg" "$assets" offline-full false "-offline-full" ;;
+          linux-x64) package_linux "$version" "$pkg" "$assets" offline-full zst "-offline-full" ;;
+          win32-x64) package_windows "$version" "$pkg" "$assets" offline-full true "-offline-full" ;;
+        esac
+      fi
     fi
   fi
   rm -rf "$pkg"
@@ -766,77 +785,108 @@ async function loadCatalog() {
   return FALLBACK_CATALOG;
 }
 (async () => {
-  const packages = {};
+  const digestCache = new Map();
+  const cachedSha256 = (filePath) => {
+    let pending = digestCache.get(filePath);
+    if (!pending) {
+      pending = sha256Stream(filePath);
+      digestCache.set(filePath, pending);
+    }
+    return pending;
+  };
+  const packageJobs = [];
   for (let i = 0; i < pairs.length; i += 2) {
-    const filePath = path.join(dir, pairs[i + 1]);
-    packages[pairs[i]] = {
-      file: pairs[i + 1],
-      sha256: await sha256Stream(filePath),
-      size: fs.statSync(filePath).size,
-    };
+    const key = pairs[i];
+    const file = pairs[i + 1];
+    const filePath = path.join(dir, file);
+    packageJobs.push(
+      cachedSha256(filePath).then((sha256) => [
+        key,
+        { file, sha256, size: fs.statSync(filePath).size },
+      ]),
+    );
   }
   const catalog = await loadCatalog();
-  const optionalComponents = [];
-  for (const packId of ["voice", "computer-use", "windows-shell"]) {
-    const meta = catalog[packId];
-    if (!meta) continue;
-    const targetMap = {};
-    for (const target of meta.platforms) {
-      const fileName = `${appName}-${version}-optional-${packId}-${target}.tar.zst`;
-      const fullPath = path.join(dir, fileName);
-      if (!fs.existsSync(fullPath)) continue;
-      targetMap[target] = {
-        url: `download/${packsReleaseTag}/${fileName}`,
-        sizeBytes: fs.statSync(fullPath).size,
-        sha256: await sha256Stream(fullPath),
-        format: "tar.zst",
+  const optionalPackJobs = ["voice", "computer-use", "windows-shell"].map(
+    async (packId) => {
+      const meta = catalog[packId];
+      if (!meta) return null;
+      const entries = await Promise.all(
+        meta.platforms.map(async (target) => {
+          const fileName = `${appName}-${version}-optional-${packId}-${target}.tar.zst`;
+          const fullPath = path.join(dir, fileName);
+          if (!fs.existsSync(fullPath)) return null;
+          return [
+            target,
+            {
+              url: `download/${packsReleaseTag}/${fileName}`,
+              sizeBytes: fs.statSync(fullPath).size,
+              sha256: await cachedSha256(fullPath),
+              format: "tar.zst",
+              extractTo: meta.extractTo,
+            },
+          ];
+        }),
+      );
+      const targetMap = Object.fromEntries(entries.filter(Boolean));
+      const availablePlatforms = Object.keys(targetMap);
+      if (availablePlatforms.length === 0) return null;
+      return {
+        id: meta.id,
+        label: meta.label,
+        description: meta.description,
+        mode: meta.mode,
+        required: Boolean(meta.required),
+        defaultSelected: Boolean(meta.defaultSelected),
+        platforms: availablePlatforms,
         extractTo: meta.extractTo,
+        targets: targetMap,
       };
-    }
-    const availablePlatforms = Object.keys(targetMap);
-    if (availablePlatforms.length === 0) continue;
-    optionalComponents.push({
-      id: meta.id,
-      label: meta.label,
-      description: meta.description,
-      mode: meta.mode,
-      required: Boolean(meta.required),
-      defaultSelected: Boolean(meta.defaultSelected),
-      platforms: availablePlatforms,
-      extractTo: meta.extractTo,
-      targets: targetMap,
-    });
-  }
+    },
+  );
+  const [resolvedPackages, resolvedOptional] = await Promise.all([
+    Promise.all(packageJobs),
+    Promise.all(optionalPackJobs),
+  ]);
+  const packages = Object.fromEntries(resolvedPackages);
+  const optionalComponents = resolvedOptional.filter(Boolean);
   const payload = { schema: 2, version, packages };
   if (optionalComponents.length > 0) {
-    const coreTargets = {};
-    for (const target of CORE_TARGETS) {
-      const zstFile = CORE_ZST_FILES[target];
-      const zstPath = zstFile ? path.join(dir, zstFile) : null;
-      if (zstFile && zstPath && fs.existsSync(zstPath)) {
-        coreTargets[target] = {
-          url: `download/${packsReleaseTag}/${zstFile}`,
-          sizeBytes: fs.statSync(zstPath).size,
-          sha256: await sha256Stream(zstPath),
-          format: "tar.zst",
-          extractTo: ".",
-        };
-        continue;
-      }
-      const candidates = target.startsWith("win32-")
-        ? [`${target}-zst`, `${target}-archive`, target]
-        : [`${target}-zst`, target];
-      const chosenKey = candidates.find((candidate) => packages[candidate]);
-      if (!chosenKey) continue;
-      const pkg = packages[chosenKey];
-      coreTargets[target] = {
-        url: `download/${mainTag}/${pkg.file}`,
-        sizeBytes: pkg.size,
-        sha256: pkg.sha256,
-        format: inferFormat(pkg.file),
-        extractTo: ".",
-      };
-    }
+    const coreEntries = await Promise.all(
+      CORE_TARGETS.map(async (target) => {
+        const zstFile = CORE_ZST_FILES[target];
+        const zstPath = zstFile ? path.join(dir, zstFile) : null;
+        if (zstFile && zstPath && fs.existsSync(zstPath)) {
+          return [
+            target,
+            {
+              url: `download/${packsReleaseTag}/${zstFile}`,
+              sizeBytes: fs.statSync(zstPath).size,
+              sha256: await cachedSha256(zstPath),
+              format: "tar.zst",
+              extractTo: ".",
+            },
+          ];
+        }
+        const candidates = target.startsWith("win32-")
+          ? [`${target}-zst`, `${target}-archive`, target]
+          : [`${target}-zst`, target];
+        const chosenKey = candidates.find((candidate) => packages[candidate]);
+        if (!chosenKey) return null;
+        const pkg = packages[chosenKey];
+        return [
+          target,
+          {
+            url: `download/${mainTag}/${pkg.file}`,
+            sizeBytes: pkg.size,
+            sha256: pkg.sha256,
+            format: inferFormat(pkg.file),
+            extractTo: ".",
+          },
+        ];
+      }),
+    );
+    const coreTargets = Object.fromEntries(coreEntries.filter(Boolean));
     payload.components = [
       {
         id: "core",
@@ -967,17 +1017,49 @@ cmd_partition() {
   rm -rf "$main_dir" "$packs_dir"
   mkdir -p "$main_dir" "$packs_dir"
   for file in "${main_required[@]}"; do
-    cp -p "$staging/$file" "$main_dir/$file"
+    ln "$staging/$file" "$main_dir/$file" 2>/dev/null || cp -p "$staging/$file" "$main_dir/$file"
   done
   for file in "${main_optional[@]}"; do
     if [[ -f "$staging/$file" ]]; then
-      cp -p "$staging/$file" "$main_dir/$file"
+      ln "$staging/$file" "$main_dir/$file" 2>/dev/null || cp -p "$staging/$file" "$main_dir/$file"
     fi
   done
   for file in "${packs_required[@]}"; do
-    cp -p "$staging/$file" "$packs_dir/$file"
+    ln "$staging/$file" "$packs_dir/$file" 2>/dev/null || cp -p "$staging/$file" "$packs_dir/$file"
   done
   echo "desktop-release: partitioned ${version} into main ($(find "$main_dir" -maxdepth 1 -type f | wc -l | tr -d ' ') files) and packs ($(find "$packs_dir" -maxdepth 1 -type f | wc -l | tr -d ' ') files)"
+}
+
+write_sha256sums_parallel() {
+  local dir="$1" out="$2"
+  shift 2
+  if command -v node >/dev/null 2>&1; then
+    node - "$dir" "$out" "$@" <<'NODE'
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+const [dir, out, ...files] = process.argv.slice(2);
+async function hashOne(file) {
+  const hash = crypto.createHash("sha256");
+  for await (const chunk of fs.createReadStream(path.join(dir, file))) {
+    hash.update(chunk);
+  }
+  return `${hash.digest("hex")}  ${file}\n`;
+}
+Promise.all(files.map(hashOne))
+  .then((lines) => fs.writeFileSync(out, lines.join("")))
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+NODE
+    return
+  fi
+  : >"$out"
+  local file
+  for file in "$@"; do
+    printf '%s  %s\n' "$(sha256_of "$dir/$file")" "$file" >>"$out"
+  done
 }
 
 # Every release ships the three installers; SHA256SUMS.txt covers each file
@@ -995,10 +1077,7 @@ cmd_checksums() {
   while IFS= read -r file; do
     files+=("$(basename "$file")")
   done < <(find "$dir" -maxdepth 1 -type f \( -name "$app_name-$version-*" -o -name "$app_name-Installer-$version-*" -o -name "voice-pack-manifest-*.json" -o -name manifest.json -o -name manifest.json.sig -o -name app-manifest.json -o -name app-manifest.json.sig -o -name manifest-summary.json -o -name changelog.json -o -name '*.tar.zst' \) | LC_ALL=C sort)
-  : >"$dir/SHA256SUMS.txt.part"
-  for file in "${files[@]}"; do
-    printf '%s  %s\n' "$(sha256_of "$dir/$file")" "$file" >>"$dir/SHA256SUMS.txt.part"
-  done
+  write_sha256sums_parallel "$dir" "$dir/SHA256SUMS.txt.part" ${files[@]+"${files[@]}"}
   mv "$dir/SHA256SUMS.txt.part" "$dir/SHA256SUMS.txt"
   cat "$dir/SHA256SUMS.txt"
 }
@@ -1013,10 +1092,7 @@ cmd_checksums_packs() {
     files+=("$(basename "$file")")
   done < <(find "$dir" -maxdepth 1 -type f \( -name "$app_name-$version-*" -o -name "$app_name-Installer-$version-*" -o -name "voice-pack-manifest-*.json" \) | LC_ALL=C sort)
   [[ ${#files[@]} -gt 0 ]] || die "checksums-packs found no companion files for $version in $dir"
-  : >"$dir/SHA256SUMS.txt.part"
-  for file in "${files[@]}"; do
-    printf '%s  %s\n' "$(sha256_of "$dir/$file")" "$file" >>"$dir/SHA256SUMS.txt.part"
-  done
+  write_sha256sums_parallel "$dir" "$dir/SHA256SUMS.txt.part" "${files[@]}"
   mv "$dir/SHA256SUMS.txt.part" "$dir/SHA256SUMS.txt"
   cat "$dir/SHA256SUMS.txt"
 }

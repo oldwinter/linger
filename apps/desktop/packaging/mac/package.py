@@ -746,27 +746,188 @@ def build_dmg_dmgtool(stage, workdir, output, volume_name):
     os.remove(os.path.join(workdir, "out.dmg"))
 
 
+def _dsstore_python():
+    """Returns a Python executable with ds_store and mac_alias importable, or None."""
+    candidates = []
+    override = os.environ.get("LINGER_DSSTORE_PYTHON", "").strip()
+    if override:
+        candidates.append(override)
+    candidates.append(sys.executable)
+    for candidate in candidates:
+        if not candidate or not os.path.isfile(candidate):
+            continue
+        result = subprocess.run(
+            [candidate, "-c", "import ds_store, mac_alias"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if result.returncode == 0:
+            return candidate
+    return None
+
+
+def _detach_dmg_mount(mountpoint, attempts=5):
+    """Detaches a temporary mounted DMG, retrying briefly if macOS daemons hold a handle."""
+    for attempt in range(1, attempts + 1):
+        result = subprocess.run(
+            ["hdiutil", "detach", mountpoint],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if result.returncode == 0:
+            return
+        if attempt == attempts:
+            run("hdiutil", "detach", "-force", mountpoint, stdout=subprocess.DEVNULL)
+            return
+        time.sleep(attempt)
+
+
+def _diskutil_supports_image_create():
+    """Returns True on macOS 26+ where DiskImages2 `diskutil image create` exists."""
+    if sys.platform != "darwin" or not shutil.which("diskutil"):
+        return False
+    probe = subprocess.run(
+        ["diskutil", "image", "create", "--help"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return probe.returncode == 0
+
+
+def _convert_to_ulmo(source, output):
+    """Converts a DMG image to ULMO using fast DiskImages2 diskutil when available."""
+    if os.path.exists(output):
+        os.remove(output)
+    if _diskutil_supports_image_create():
+        run(
+            "diskutil",
+            "image",
+            "create",
+            "from",
+            "--format",
+            "ULMO",
+            source,
+            output,
+            stdout=subprocess.DEVNULL,
+        )
+        return
+    run(
+        "hdiutil",
+        "convert",
+        source,
+        "-format",
+        "ULMO",
+        "-ov",
+        "-o",
+        output,
+        stdout=subprocess.DEVNULL,
+    )
+
+
 def build_dmg_ulmo(stage, workdir, output, volume_name):
     """Builds an LZMA-compressed ULMO DMG natively with macOS hdiutil.
 
+    When staging a desktop app volume (with an Applications symlink and
+    background.tiff) and ds_store/mac_alias are available, populates the HFS+
+    Finder layout (/.background/background.tiff + /.DS_Store with real HFS+
+    CNIDs) before converting to ULMO — avoiding the slow Linux UDBZ intermediate.
     ULMO requires macOS 10.15+, well below MINIMUM_MACOS (14.0).
     """
     if not hdiutil_available():
         sys.exit("hdiutil is required to build a ULMO DMG (run on macOS)")
-    run(
-        "hdiutil",
-        "create",
-        "-volname",
-        volume_name,
-        "-srcfolder",
-        stage,
-        "-fs",
-        "HFS+",
-        "-format",
-        "ULMO",
-        "-ov",
-        output,
+    os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+    bg_src = os.path.join(HERE, "background.tiff")
+    dsstore_script = os.path.join(HERE, "dsstore.py")
+    dsstore_py = (
+        _dsstore_python()
+        if os.path.islink(os.path.join(stage, "Applications"))
+        and os.path.isfile(bg_src)
+        and os.path.isfile(dsstore_script)
+        else None
     )
+    if dsstore_py:
+        size = sum(
+            os.path.getsize(os.path.join(root, f))
+            for root, _, files in os.walk(stage)
+            for f in files
+            if not os.path.islink(os.path.join(root, f))
+        )
+        size_mb = max(64, (size * 12 // 10) // (1024 * 1024) + 64)
+        rw_dmg = os.path.join(workdir, "rw-layout.dmg")
+        mountpoint = tempfile.mkdtemp(prefix="linger-dmg-mnt-", dir=workdir)
+        try:
+            run(
+                "hdiutil",
+                "create",
+                "-size",
+                f"{size_mb}m",
+                "-fs",
+                "HFS+",
+                "-volname",
+                volume_name,
+                "-ov",
+                rw_dmg,
+                stdout=subprocess.DEVNULL,
+            )
+            run(
+                "hdiutil",
+                "attach",
+                "-nobrowse",
+                "-noverify",
+                "-readwrite",
+                "-mountpoint",
+                mountpoint,
+                rw_dmg,
+                stdout=subprocess.DEVNULL,
+            )
+            try:
+                bg_dir = os.path.join(mountpoint, ".background")
+                os.makedirs(bg_dir, exist_ok=True)
+                bg_dst = os.path.join(bg_dir, "background.tiff")
+                shutil.copy2(bg_src, bg_dst)
+                bg_dir_cnid = os.stat(bg_dir).st_ino
+                bg_cnid = os.stat(bg_dst).st_ino
+                for entry in sorted(os.listdir(stage)):
+                    run(
+                        "cp",
+                        "-a",
+                        os.path.join(stage, entry),
+                        os.path.join(mountpoint, entry),
+                    )
+                run(
+                    dsstore_py,
+                    dsstore_script,
+                    os.path.join(mountpoint, ".DS_Store"),
+                    volume_name,
+                    str(bg_dir_cnid),
+                    str(bg_cnid),
+                    stdout=subprocess.DEVNULL,
+                )
+            finally:
+                _detach_dmg_mount(mountpoint)
+            _convert_to_ulmo(rw_dmg, output)
+        finally:
+            if os.path.exists(rw_dmg):
+                os.remove(rw_dmg)
+            shutil.rmtree(mountpoint, ignore_errors=True)
+    else:
+        run(
+            "hdiutil",
+            "create",
+            "-volname",
+            volume_name,
+            "-srcfolder",
+            stage,
+            "-fs",
+            "HFS+",
+            "-format",
+            "ULMO",
+            "-ov",
+            output,
+        )
     actual = dmg_format_of(output)
     if actual != "ULMO":
         raise RuntimeError(f"Expected ULMO DMG at {output}, got {actual!r}")

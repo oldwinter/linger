@@ -46,9 +46,18 @@ const bundledSource = process.env.LINGER_SOURCE_ARCHIVE_FILE;
 // Full committed source archive used to compile prebuilt TeamHub binaries and
 // the Native runtime when LINGER_SOURCE_ARCHIVE_FILE ships a minimal skeleton.
 const buildSource = process.env.LINGER_BUILD_SOURCE_ARCHIVE_FILE;
+// Verified clean git workspace checkout matching the shipped source commit;
+// reuses pre-installed workspace node_modules instead of unpacking a full
+// source tarball and running a second network pnpm install.
+const buildWorkspace = process.env.LINGER_BUILD_WORKSPACE_DIR?.trim() || "";
 if (buildSource && !bundledSource) {
   throw new Error(
     "LINGER_BUILD_SOURCE_ARCHIVE_FILE requires LINGER_SOURCE_ARCHIVE_FILE",
+  );
+}
+if (buildWorkspace && !bundledSource) {
+  throw new Error(
+    "LINGER_BUILD_WORKSPACE_DIR requires LINGER_SOURCE_ARCHIVE_FILE",
   );
 }
 // Other hosts serving the same file, separated by spaces; the desktop tries
@@ -140,9 +149,10 @@ const buildNativeOutputs = async () => {
   if (!sourceArchive || (!teamhubTargets.length && !runtimeTargets.length))
     return;
   let archive = buildSource || bundledSource;
-  const shippedOptions = buildSource
-    ? { shippedArchive: bundledSource }
-    : undefined;
+  const shippedOptions = {
+    ...(buildSource ? { shippedArchive: bundledSource } : {}),
+    ...(buildWorkspace ? { workspaceDir: buildWorkspace } : {}),
+  };
   const work = archive
     ? undefined
     : await mkdtemp(path.join(tmpdir(), "linger-source-"));

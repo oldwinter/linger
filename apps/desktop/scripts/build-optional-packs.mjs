@@ -14,7 +14,7 @@
 //     [--output DIR] \
 //     [--voice-dir DIR] [--computer-use-dir DIR] [--windows-shell-dir DIR] \
 //     [--from-workspace] [--compare]
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import {
@@ -152,9 +152,23 @@ async function listSortedFiles(rootDir, rel = "") {
   return out;
 }
 
+let cachedZstdCliAvailable;
+
+async function hasZstdCli() {
+  if (cachedZstdCliAvailable !== undefined) return cachedZstdCliAvailable;
+  try {
+    await execFileAsync("zstd", ["--version"], { windowsHide: true });
+    cachedZstdCliAvailable = true;
+  } catch {
+    cachedZstdCliAvailable = false;
+  }
+  return cachedZstdCliAvailable;
+}
+
 /**
  * Streams `sourceDir` deterministically into a `.tar.zst` or `.tar.gz` archive
- * without requiring external `tar` or `zstd` CLI tools.
+ * using multi-threaded `zstd` CLI when available, falling back to Node's
+ * built-in `node:zlib` streams with zero external dependencies.
  */
 export async function createDeterministicPackArchive(
   sourceDir,
@@ -194,16 +208,6 @@ export async function createDeterministicPackArchive(
     yield Buffer.alloc(1024, 0);
   }
 
-  const encoder =
-    format === "tar.zst"
-      ? createZstdCompress({
-          params: {
-            [zlib.constants.ZSTD_c_compressionLevel]: 12,
-            [zlib.constants.ZSTD_c_windowLog]: 24,
-          },
-        })
-      : createGzip({ level: 6 });
-
   const digest = createHash("sha256");
   let packedBytes = 0;
   const hashMeter = new Transform({
@@ -215,7 +219,55 @@ export async function createDeterministicPackArchive(
     },
   });
   const sink = createWriteStream(destinationPath, { mode: 0o644 });
-  await pipeline(Readable.from(generateTarStream()), encoder, hashMeter, sink);
+
+  if (format === "tar.zst" && (await hasZstdCli())) {
+    const zstdProc = spawn("zstd", ["-12", "--long=24", "-T0", "-q", "-c"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stderrText = "";
+    zstdProc.stderr.on("data", (chunk) => {
+      stderrText += chunk.toString("utf8");
+    });
+    const exitPromise = new Promise((resolve, reject) => {
+      zstdProc.once("error", reject);
+      zstdProc.once("close", (code, signal) => {
+        if (code === 0) {
+          resolve();
+        } else {
+          reject(
+            new Error(
+              `zstd CLI exited with ${signal ? `signal ${signal}` : `code ${code}`}: ${stderrText.trim()}`,
+            ),
+          );
+        }
+      });
+    });
+    await Promise.all([
+      pipeline(Readable.from(generateTarStream()), zstdProc.stdin),
+      pipeline(zstdProc.stdout, hashMeter, sink),
+      exitPromise,
+    ]);
+  } else {
+    // Omit ZSTD_c_nbWorkers here: Node 26.5.0's ZstdCompress can throw
+    // ERR_STREAM_PUSH_AFTER_EOF when flushing multi-worker streams concurrently.
+    // Parallelism across packs is handled by Promise.all() in the caller.
+    const encoder =
+      format === "tar.zst"
+        ? createZstdCompress({
+            params: {
+              [zlib.constants.ZSTD_c_compressionLevel]: 12,
+              [zlib.constants.ZSTD_c_windowLog]: 24,
+            },
+          })
+        : createGzip({ level: 6 });
+    await pipeline(
+      Readable.from(generateTarStream()),
+      encoder,
+      hashMeter,
+      sink,
+    );
+  }
   return {
     filePath: destinationPath,
     sha256: digest.digest("hex"),
@@ -305,60 +357,70 @@ export async function buildOptionalPacks({
       ? outputDir
       : path.join(outputDir, "bundles", "optional-packs");
     await mkdir(bundlesDir, { recursive: true });
-    for (const meta of applicable) {
-      const sourceDir = packDirs[meta.id];
-      if (!sourceDir || !existsSync(sourceDir)) continue;
-      const tmpArchive = path.join(
-        outputDir,
-        `.${meta.id}-${target}.${format}`,
-      );
-      const packed = await createDeterministicPackArchive(
-        sourceDir,
-        tmpArchive,
-        format,
-      );
-      const shortHash = packed.sha256.slice(0, 12);
-      const fileName = releaseAssets
-        ? `${appName}-${pkgVersion}-optional-${meta.id}-${target}.${format}`
-        : `${meta.id}-${target}-${shortHash}.${format}`;
-      const finalArchive = path.join(bundlesDir, fileName);
-      await cp(tmpArchive, finalArchive);
-      await rm(tmpArchive, { force: true });
-      const relativeUrl = releaseAssets
-        ? `download/${tagPrefix}${pkgVersion}/${fileName}`
-        : `bundles/optional-packs/${fileName}`;
-      const mirrors = formatMirrors(mirrorBases, relativeUrl);
-      const componentEntry = {
-        id: meta.id,
-        label: meta.label,
-        description: meta.description,
-        mode: meta.mode,
-        required: meta.required,
-        defaultSelected: meta.defaultSelected,
-        target,
-        format,
-        url: relativeUrl,
-        ...(mirrors.length > 0 ? { mirrors } : {}),
-        sizeBytes: packed.sizeBytes,
-        sha256: packed.sha256,
-        extractTo: meta.extractTo,
-      };
-      components.push(componentEntry);
-      packs[meta.id] = {
-        ...componentEntry,
-        platforms: meta.platforms,
-        file: finalArchive,
-        unpackedBytes: packed.unpackedBytes,
-        fileCount: packed.fileCount,
-        ...(meta.codesignTeamId && target.startsWith("darwin-")
-          ? {
-              codesign: {
-                teamId: meta.codesignTeamId,
-                binaries: meta.macosCodesignBinaries,
-              },
-            }
-          : {}),
-      };
+    const builtPacks = await Promise.all(
+      applicable.map(async (meta) => {
+        const sourceDir = packDirs[meta.id];
+        if (!sourceDir || !existsSync(sourceDir)) return null;
+        const tmpArchive = path.join(
+          outputDir,
+          `.${meta.id}-${target}.${format}`,
+        );
+        const packed = await createDeterministicPackArchive(
+          sourceDir,
+          tmpArchive,
+          format,
+        );
+        const shortHash = packed.sha256.slice(0, 12);
+        const fileName = releaseAssets
+          ? `${appName}-${pkgVersion}-optional-${meta.id}-${target}.${format}`
+          : `${meta.id}-${target}-${shortHash}.${format}`;
+        const finalArchive = path.join(bundlesDir, fileName);
+        await cp(tmpArchive, finalArchive);
+        await rm(tmpArchive, { force: true });
+        const relativeUrl = releaseAssets
+          ? `download/${tagPrefix}${pkgVersion}/${fileName}`
+          : `bundles/optional-packs/${fileName}`;
+        const mirrors = formatMirrors(mirrorBases, relativeUrl);
+        const componentEntry = {
+          id: meta.id,
+          label: meta.label,
+          description: meta.description,
+          mode: meta.mode,
+          required: meta.required,
+          defaultSelected: meta.defaultSelected,
+          target,
+          format,
+          url: relativeUrl,
+          ...(mirrors.length > 0 ? { mirrors } : {}),
+          sizeBytes: packed.sizeBytes,
+          sha256: packed.sha256,
+          extractTo: meta.extractTo,
+        };
+        return {
+          meta,
+          componentEntry,
+          packEntry: {
+            ...componentEntry,
+            platforms: meta.platforms,
+            file: finalArchive,
+            unpackedBytes: packed.unpackedBytes,
+            fileCount: packed.fileCount,
+            ...(meta.codesignTeamId && target.startsWith("darwin-")
+              ? {
+                  codesign: {
+                    teamId: meta.codesignTeamId,
+                    binaries: meta.macosCodesignBinaries,
+                  },
+                }
+              : {}),
+          },
+        };
+      }),
+    );
+    for (const item of builtPacks) {
+      if (!item) continue;
+      components.push(item.componentEntry);
+      packs[item.meta.id] = item.packEntry;
     }
   }
 

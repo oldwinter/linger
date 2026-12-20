@@ -70,15 +70,22 @@ echo "web-installer: building v${version} with $(go version)"
   cd "$app_dir"
   CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 \
     go build -trimpath -ldflags="$ldflags" \
-    -o "$out_dir/${prefix}-darwin-arm64" ./cmd/lingerx-installer
+    -o "$out_dir/${prefix}-darwin-arm64" ./cmd/lingerx-installer &
+  pid_darwin=$!
 
   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="$ldflags" \
-    -o "$out_dir/${prefix}-linux-x64" ./cmd/lingerx-installer
+    -o "$out_dir/${prefix}-linux-x64" ./cmd/lingerx-installer &
+  pid_linux=$!
 
   CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
     go build -trimpath -ldflags="$ldflags" \
-    -o "$out_dir/${prefix}-windows-x64.exe" ./cmd/lingerx-installer
+    -o "$out_dir/${prefix}-windows-x64.exe" ./cmd/lingerx-installer &
+  pid_win=$!
+
+  wait "$pid_darwin"
+  wait "$pid_linux"
+  wait "$pid_win"
 )
 
 chmod 0755 "$out_dir/${prefix}-darwin-arm64" "$out_dir/${prefix}-linux-x64"

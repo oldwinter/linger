@@ -1,8 +1,23 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { expect, it } from "vitest";
+
+import {
+  extractPayloadArchive,
+  normalizeSafeRelativePath,
+} from "../../packaging/win/extract-payload.mjs";
 
 // makensis runs only in the Windows packaging; these check how its script
 // stops Linger before files are replaced or removed.
@@ -56,49 +71,134 @@ const expandUn = (text: string, un: "" | "un.") => {
 it("stops an earlier release before an install replaces its files", () => {
   order(
     block('Section "LingerX"', "SectionEnd"),
+    "AddSize ${PAYLOAD_UNPACKED_KB}",
     "Call StopEarlierLinger",
     "Call CloseLinger",
     'RMDir /r "$INSTDIR\\resources"',
-    'File /r /x *.tar.gz /x *.tar.zst /x *.tgz /x *.zip "${STAGE}\\*"',
+    'File "${STAGE}\\resources\\runtime\\bin\\node.exe"',
+    'File "/oname=$PLUGINSDIR\\extract-payload.mjs" "extract-payload.mjs"',
     "SetCompress off",
-    'File /nonfatal /r "${STAGE}\\*.tar.gz"',
-    'File /nonfatal /r "${STAGE}\\*.tar.zst"',
-    'File /nonfatal /r "${STAGE}\\*.tgz"',
-    'File /nonfatal /r "${STAGE}\\*.zip"',
+    'File "/oname=$PLUGINSDIR\\payload.tar.zst" "payload.tar.zst"',
     "SetCompress auto",
+    'nsExec::ExecToLog \'"$INSTDIR\\resources\\runtime\\bin\\node.exe" "$PLUGINSDIR\\extract-payload.mjs"\'',
+    'Delete "$PLUGINSDIR\\payload.tar.zst"',
     'FileOpen $0 "${STOP_MARKER}" w',
   );
   expect(script).not.toContain("Programs\\Simplex");
 });
 
-it("enables solid LZMA compression and datablock deduplication", () => {
-  expect(script).toMatch(/^SetCompressor \/SOLID lzma$/m);
+it("uses non-solid compression with datablock deduplication so pre-compressed solid zstd payload is stored verbatim", () => {
+  expect(script).toMatch(/^SetCompressor (?:zlib|lzma)$/m);
+  expect(script).not.toMatch(/^SetCompressor \/SOLID\b/m);
   expect(script).toMatch(/^SetDatablockOptimize on$/m);
-  expect(script).not.toMatch(/^SetCompressor zlib$/m);
   expect(script).not.toMatch(/^SetDatablockOptimize off$/m);
 });
 
-it("stores pre-compressed archives uncompressed while keeping regular files compressed", () => {
+it("stores payload.tar.zst uncompressed and verifies SHA-256 via bundled Node 26 extractor", () => {
   const section = block('Section "LingerX"', "SectionEnd");
   expect(section).not.toContain('\n  File /r "${STAGE}\\*"');
-  expect(section).toContain(
-    'File /r /x *.tar.gz /x *.tar.zst /x *.tgz /x *.zip "${STAGE}\\*"',
-  );
   const offStart = section.indexOf("SetCompress off");
   const autoStart = section.indexOf("SetCompress auto");
   expect(offStart).toBeGreaterThan(-1);
   expect(autoStart).toBeGreaterThan(offStart);
-  expect(section.slice(0, offStart).trimEnd()).toMatch(
-    /SetOutPath "\$INSTDIR"$/,
-  );
-  expect(
-    section.slice(autoStart + "SetCompress auto".length).trimStart(),
-  ).toMatch(/^SetOutPath "\$INSTDIR"/);
   const uncompressedBlock = section.slice(offStart, autoStart);
-  for (const ext of ["*.tar.gz", "*.tar.zst", "*.tgz", "*.zip"]) {
-    expect(uncompressedBlock).toContain(
-      `File /nonfatal /r "\${STAGE}\\${ext}"`,
+  expect(uncompressedBlock).toContain(
+    'File "/oname=$PLUGINSDIR\\payload.tar.zst" "payload.tar.zst"',
+  );
+  expect(section).toContain("LINGERX_PAYLOAD_FILE");
+  expect(section).toContain("LINGERX_EXTRACT_DEST");
+  expect(section).toContain("LINGERX_PAYLOAD_SHA256");
+  expect(section).toContain("${PAYLOAD_SHA256}");
+  expect(section).toContain('StrCmp $0 "0" payload_extracted');
+  expect(section).toContain("Abort");
+});
+
+it("extract-payload.mjs unpacks real solid --long=27 .tar.zst with PAX long paths, verifies SHA-256, and rejects traversal", async () => {
+  const work = mkdtempSync(path.join(tmpdir(), "linger-win-payload-test-"));
+  try {
+    const stage = path.join(work, "stage");
+    const longNested = path.join(
+      "resources",
+      "app",
+      "dist",
+      "installer",
+      "native",
+      "runtime-win32-x64",
+      "runtime",
+      "node-services",
+      "node_modules",
+      "@scope-very-long-package-name",
+      "sub-directory-exceeding-one-hundred-characters-in-posix-pax-header",
+      "deep-entry.mjs",
     );
+    expect(longNested.length).toBeGreaterThan(130);
+    mkdirSync(path.join(stage, path.dirname(longNested)), { recursive: true });
+    mkdirSync(path.join(stage, "resources/runtime/bin"), { recursive: true });
+    writeFileSync(path.join(stage, "LingerX.exe"), "MZ-fake-electron-binary");
+    writeFileSync(
+      path.join(stage, "resources/runtime/bin/node.exe"),
+      "MZ-fake-node-excluded",
+    );
+    writeFileSync(path.join(stage, longNested), "export const ok = 42;\n");
+
+    const payloadPath = path.join(work, "payload.tar.zst");
+    const archivePyDir = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../packaging",
+    );
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); import archive; archive.tar_zst(sys.argv[2], '.', sys.argv[3], exclude=('resources/runtime/bin/node.exe',))",
+        archivePyDir,
+        stage,
+        payloadPath,
+      ],
+      { stdio: "pipe" },
+    );
+
+    const payloadBytes = readFileSync(payloadPath);
+    const digest = createHash("sha256").update(payloadBytes).digest("hex");
+    const dest = path.join(work, "installed with spaces \u4e2d\u6587");
+    const result = await extractPayloadArchive({
+      payloadPath,
+      destDir: dest,
+      expectedSha256: digest,
+      requiredFiles: ["LingerX.exe"],
+    });
+    expect(result.sha256).toBe(digest);
+    expect(result.extractedFiles).toBe(2);
+    expect(readFileSync(path.join(dest, "LingerX.exe"), "utf8")).toBe(
+      "MZ-fake-electron-binary",
+    );
+    expect(readFileSync(path.join(dest, longNested), "utf8")).toBe(
+      "export const ok = 42;\n",
+    );
+    expect(existsSync(path.join(dest, "resources/runtime/bin/node.exe"))).toBe(
+      false,
+    );
+
+    // Rejects SHA-256 mismatch cleanly.
+    await expect(
+      extractPayloadArchive({
+        payloadPath,
+        destDir: path.join(work, "bad-sha"),
+        expectedSha256: "0".repeat(64),
+      }),
+    ).rejects.toThrow(/SHA-256 mismatch/);
+
+    // Rejects path traversal and absolute/drive paths.
+    expect(() => normalizeSafeRelativePath("../escape.exe")).toThrow(/Unsafe/);
+    expect(() => normalizeSafeRelativePath("a/../../escape.exe")).toThrow(
+      /Unsafe/,
+    );
+    expect(() => normalizeSafeRelativePath("C:/Windows/evil.dll")).toThrow(
+      /Unsafe/,
+    );
+    expect(() => normalizeSafeRelativePath("/etc/passwd")).toThrow(/Unsafe/);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
   }
 });
 
