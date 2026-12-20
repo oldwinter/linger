@@ -2246,7 +2246,8 @@ function StatusLineText({
           className={cn(
             "size-1.5 shrink-0 rounded-full",
             content.tone === "danger" ? "bg-app-danger" : "bg-app-warning",
-            content.tone === "waiting" && "motion-safe:animate-pulse",
+            content.tone === "waiting" &&
+              "ring-2 ring-(--app-status-warning-border)",
           )}
         />
         {text}
