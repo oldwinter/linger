@@ -75,6 +75,7 @@ export const TRAY_MENU_SF_SYMBOLS = {
   "interface-expert": "slider.horizontal.3",
   reconnect: "arrow.clockwise",
   "mobile-companion": "iphone",
+  "pair-phone": "qrcode",
   "world-radio": "dot.radiowaves.left.and.right",
   "radio-play": "play.circle",
   "radio-pause": "pause.circle",
@@ -135,6 +136,7 @@ export type TrayAction =
   | "quick-dispatch"
   | "quick-note"
   | "mobile-companion"
+  | "pair-phone"
   | "world-radio-toggle"
   | "world-radio-next"
   | "world-radio-open-stage"
@@ -1058,6 +1060,28 @@ function liveStatusSubmenu(
   };
 }
 
+function mobileCompanionSubmenu(t: Translate): TrayMenuItem {
+  return {
+    kind: "submenu",
+    icon: "mobile-companion",
+    label: t(m.mobileCompanionMenu),
+    items: [
+      {
+        kind: "action",
+        action: "pair-phone",
+        icon: "pair-phone",
+        label: t(m.mobileCompanionQuickPair),
+      },
+      {
+        kind: "action",
+        action: "mobile-companion",
+        icon: "mobile-companion",
+        label: t(m.mobileCompanionOpenWindow),
+      },
+    ],
+  };
+}
+
 function safetyAndModesSubmenu(
   state: TrayMenuState,
   isMac: boolean,
@@ -1163,16 +1187,7 @@ function safetyAndModesSubmenu(
           },
         ]
       : []),
-    ...(!disabled.has("companion-mesh")
-      ? [
-          {
-            kind: "action" as const,
-            action: "mobile-companion" as const,
-            icon: "mobile-companion" as const,
-            label: t(m.mobileCompanion),
-          },
-        ]
-      : []),
+    ...(!disabled.has("companion-mesh") ? [mobileCompanionSubmenu(t)] : []),
     ...(radioSubmenu ? [radioSubmenu] : []),
   ];
 

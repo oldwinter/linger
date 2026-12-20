@@ -196,7 +196,7 @@ Android 手机的模式偏好单独保存。专家模式的底栏保留会话、
 
 - **实时状态与待办摘要**：顶层首位动态呈现当前在线/待办/运行状态（支持 macOS 角标与 Computer Use 紫点高亮），展开即可进入 `Needs You (N)`、`Running Tasks (N)`、`Live Center…`、`Terminal Workspace`、`Quick Dispatch`、`Pinned Cards Wall…` 与后台引擎切换控制。
 - **高频快捷入口**：顶层直达 `Open LingerX`、`Quick Ask`、`Point & Chat`、`New Note`。
-- **安全与模式（`Safety & Modes`）**：统一收纳 `Air-Gapped Mode`（含 `Hard-locked · N outbound attempts blocked` 实时拦截计数与外部关闭二次确认）、`Privacy & Network`、`Memory & Tasks`、`Local Model Checkup`，以及 `Keep Online`（保持在线）、`Dynamic Island HUD`、重置 HUD、唯一移动端入口 `Mobile Companion…`（启用 World Radio Labs 时同步展示 `World Radio` 子菜单）和 `Simple Mode / Expert Mode` 切换。
+- **安全与模式（`Safety & Modes`）**：统一收纳 `Air-Gapped Mode`（含 `Hard-locked · N outbound attempts blocked` 实时拦截计数与外部关闭二次确认）、`Privacy & Network`、`Memory & Tasks`、`Local Model Checkup`，以及 `Keep Online`（保持在线）、`Dynamic Island HUD`、重置 HUD、唯一移动端入口 `Mobile Companion` 子菜单（展开直达 `Quick QR Pairing…` 快速扫码配对与 `Open Mobile Companion…` 完整伴侣窗口；启用 World Radio Labs 时同步展示 `World Radio` 子菜单）和 `Simple Mode / Expert Mode` 切换。
 - **设置与诊断（`Settings & Diagnostics`）与退出**：汇总 `Settings…`、`Check for Updates…`、重连电脑、`About LingerX`、`Evolution Atlas`、`Onboarding Guide…` 与 `Show Logs` / `Copy Recent Logs` / `Save Diagnostics…` / `Send Diagnostics…`，底部固定 `Quit LingerX`。
 - **macOS 原生应用菜单（Apple HIG）**：按 `LingerX`（关于/检查更新/设置/服务/隐藏/退出）、`文件`（新建助手/快问/新建随手记）、`编辑`、`显示`、`窗口与设备`（主窗口/保持在线/灵动岛/移动端伴侣/重连）与 `帮助`（唯一 `进化星图` + `新手上手引导…` + 日志与诊断）清晰分区。
 - **应用未读角标**：macOS 等平台支持未读 `@` 提及角标同步显示。

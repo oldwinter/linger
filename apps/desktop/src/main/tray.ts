@@ -948,6 +948,12 @@ export class TrayModule implements Module, DesktopTrayHost {
       case "mobile-companion":
         this.#optional<MobileCompanionModule>("MobileCompanion")?.show();
         break;
+      case "pair-phone":
+        ctx.bus.emit("onboarding-lx.open", {
+          mode: "revisit",
+          surface: "pair_phone",
+        });
+        break;
       case "world-radio-toggle":
         this.#optional<WorldRadioModule>("WorldRadio")?.dispatchCommand({
           action: "toggle",

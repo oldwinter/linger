@@ -285,11 +285,25 @@ describe("trayMenu (Wave 3B slimmed <= 8 top-level layout)", () => {
     });
 
     // Safety & Modes consolidates airgap, privacy, resources, power, surfaces,
-    // single Mobile Companion entry (no Pair Phone duplicate), and mode radios.
+    // a single Mobile Companion submenu (no duplicate sibling Pair Phone row),
+    // and mode radios.
     const safetySub = findSubmenu(items, "Safety & Modes");
     expect(safetySub).toBeDefined();
     expect(safetySub?.icon).toBe("privacy");
     expect(findSubmenu(items, "Devices & Tools")).toBeUndefined();
+    expect(
+      safetySub!.items.filter(
+        (i) =>
+          (i.kind === "submenu" && i.label === "Mobile Companion") ||
+          (i.kind === "action" &&
+            (i.action === "pair-phone" || i.action === "mobile-companion")),
+      ),
+    ).toHaveLength(1);
+    expect(
+      flattenItems(items).filter(
+        (i) => i.kind === "action" && i.action === "pair-phone",
+      ),
+    ).toHaveLength(1);
     expect(
       flattenItems(items).filter(
         (i) => i.kind === "action" && i.action === "mobile-companion",
@@ -310,10 +324,23 @@ describe("trayMenu (Wave 3B slimmed <= 8 top-level layout)", () => {
       checked: true,
     });
     expect(safetySub!.items).toContainEqual({
-      kind: "action",
-      action: "mobile-companion",
+      kind: "submenu",
       icon: "mobile-companion",
-      label: "Mobile Companion…",
+      label: "Mobile Companion",
+      items: [
+        {
+          kind: "action",
+          action: "pair-phone",
+          icon: "pair-phone",
+          label: "Quick QR Pairing…",
+        },
+        {
+          kind: "action",
+          action: "mobile-companion",
+          icon: "mobile-companion",
+          label: "Open Mobile Companion…",
+        },
+      ],
     });
     expect(safetySub!.items).toContainEqual({
       kind: "action",
@@ -1089,8 +1116,30 @@ describe("the tray in Chinese", () => {
       ),
     ).toBe(false);
     expect(
+      all.filter((i) => i.kind === "action" && i.action === "pair-phone"),
+    ).toHaveLength(1);
+    expect(
       all.filter((i) => i.kind === "action" && i.action === "mobile-companion"),
     ).toHaveLength(1);
+    expect(all).toContainEqual({
+      kind: "submenu",
+      icon: "mobile-companion",
+      label: zhCN.tray.mobileCompanionMenu,
+      items: [
+        {
+          kind: "action",
+          action: "pair-phone",
+          icon: "pair-phone",
+          label: zhCN.tray.mobileCompanionQuickPair,
+        },
+        {
+          kind: "action",
+          action: "mobile-companion",
+          icon: "mobile-companion",
+          label: zhCN.tray.mobileCompanionOpenWindow,
+        },
+      ],
+    });
     expect(all).toContainEqual(
       expect.objectContaining({
         kind: "action",
@@ -1961,18 +2010,40 @@ describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
           const mobileCompanionMatches = all.filter(
             (i) => i.kind === "action" && i.action === "mobile-companion",
           );
+          const quickPairMatches = all.filter(
+            (i) => i.kind === "action" && i.action === "pair-phone",
+          );
           const companionDisabled =
             scenario.state.disabledCoreModules?.includes("companion-mesh") ??
             false;
           expect(mobileCompanionMatches).toHaveLength(
             companionDisabled ? 0 : 1,
           );
+          expect(quickPairMatches).toHaveLength(companionDisabled ? 0 : 1);
+          // Safety & Modes exposes at most one Mobile Companion submenu row
+          // (no duplicate adjacent Pair Phone / Mobile Companion siblings).
+          const safetyMenu = tree.find(
+            (i): i is Extract<TrayMenuItem, { readonly kind: "submenu" }> =>
+              i.kind === "submenu" &&
+              (i.label === "Safety & Modes" ||
+                i.label === zhCN.tray.safetyAndModes),
+          );
+          expect(safetyMenu).toBeDefined();
+          const directMobileEntries = safetyMenu!.items.filter(
+            (i) =>
+              (i.kind === "submenu" && i.icon === "mobile-companion") ||
+              (i.kind === "action" &&
+                (i.action === "pair-phone" || i.action === "mobile-companion")),
+          );
+          expect(directMobileEntries).toHaveLength(companionDisabled ? 0 : 1);
           expect(
             all.some(
               (i) =>
                 "label" in i &&
                 (i.label.includes("Pair Phone") ||
-                  i.label.includes("Devices & Tools")),
+                  i.label.includes("\u8fde\u63a5\u624b\u673a") ||
+                  i.label.includes("Devices & Tools") ||
+                  i.label.includes("\u8bbe\u5907\u4e0e\u5de5\u5177")),
             ),
           ).toBe(false);
 
