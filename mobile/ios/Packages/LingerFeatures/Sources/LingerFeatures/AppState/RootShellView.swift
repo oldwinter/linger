@@ -72,6 +72,32 @@ public struct RootShellView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
+            if store.route != .connect && !showLockCover && !store.voiceController.isScreenPresented {
+                let showMinVoice = store.voiceController.hasLiveMinimizedCall
+                let showRadioMini = store.worldRadioController.shouldShowMiniBar
+                    && !store.isCurrentlyOnWorldRadioScreen()
+                if showMinVoice || showRadioMini {
+                    let bottomInset: CGFloat = (horizontalSizeClass == .regular
+                        || !store.chatNavigationPath.isEmpty
+                        || !store.liveNavigationPath.isEmpty
+                        || !store.workNavigationPath.isEmpty
+                        || !store.libraryNavigationPath.isEmpty
+                        || !store.moreNavigationPath.isEmpty) ? 14 : 64
+                    VStack(spacing: 8) {
+                        if showMinVoice {
+                            MinimizedVoiceBar(store: store)
+                        }
+                        if showRadioMini {
+                            WorldRadioMiniPlayerBar(store: store)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, bottomInset)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(20)
+                }
+            }
+
             if let toast = store.toastMessage, !showLockCover {
                 TownToastBar(
                     message: toast,
@@ -82,7 +108,7 @@ public struct RootShellView: View {
                     store.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty || !store.liveNavigationPath.isEmpty || !store.workNavigationPath.isEmpty || !store.moreNavigationPath.isEmpty ? 20 : 72)
+                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty || !store.liveNavigationPath.isEmpty || !store.workNavigationPath.isEmpty || !store.libraryNavigationPath.isEmpty || !store.moreNavigationPath.isEmpty ? 20 : 72)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -148,10 +174,52 @@ public struct RootShellView: View {
                 .environment(\.townLanguage, store.languagePreference)
             }
         }
+        .fullScreenCover(isPresented: $store.showGlobalSearchModal) {
+            GlobalSearchView(
+                store: store,
+                initialQuery: store.globalSearchInitialQuery,
+                isModal: true,
+                onClose: { store.showGlobalSearchModal = false }
+            )
+            .environment(\.townColors, colors)
+            .environment(\.townLanguage, store.languagePreference)
+        }
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { !showLockCover && store.voiceController.isScreenPresented },
+                set: { presented in
+                    if !presented && store.voiceController.isScreenPresented {
+                        store.voiceController.minimize()
+                    }
+                }
+            )
+        ) {
+            VoiceCallView(store: store)
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, store.languagePreference)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { !showLockCover && store.companionSurfacesController.quickTalkOpen },
+                set: { presented in
+                    if !presented && store.companionSurfacesController.quickTalkOpen {
+                        store.companionSurfacesController.dismissQuickTalk()
+                    }
+                }
+            )
+        ) {
+            QuickTalkSheetView(store: store)
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, store.languagePreference)
+        }
         .task {
             await store.ensureStarted(systemDark: systemColorScheme == .dark)
             #if DEBUG
-            if store.autoplayWave6 {
+            if store.autoplayWave8 {
+                await runWave8AutoplayWalkthrough()
+            } else if store.autoplayWave7 {
+                await runWave7AutoplayWalkthrough()
+            } else if store.autoplayWave6 {
                 await runWave6AutoplayWalkthrough()
             } else if store.autoplayWave5 {
                 await runWave5AutoplayWalkthrough()
@@ -169,6 +237,154 @@ public struct RootShellView: View {
     }
 
     #if DEBUG
+    private func runWave8AutoplayWalkthrough() async {
+        // 1. Open Weekly Product Report room -> tap coral Voice button -> Live Voice + captions
+        store.syncWave8ControllersWithCurrentScope()
+        store.activeTab = .rooms
+        store.route = .main(.rooms)
+        await store.openRoom(Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(1300))
+
+        await store.startVoiceCall(roomId: Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(2400))
+        store.voiceController.endCall(notifyBackend: true)
+        store.popCurrentRoom()
+        try? await Task.sleep(for: .milliseconds(900))
+
+        // 2. Open QuickTalk from Rooms -> review transcription -> send & show reply
+        let qtDraft = TownL10n.string("ios_demo_w8_quicktalk_transcript", language: store.languagePreference)
+        store.openQuickTalk(prefill: qtDraft, defaultRoomId: Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(1500))
+        await store.companionSurfacesController.submitQuickTalkText(qtDraft)
+        try? await Task.sleep(for: .milliseconds(1800))
+        store.companionSurfacesController.dismissQuickTalk()
+        try? await Task.sleep(for: .milliseconds(700))
+
+        // 3. Switch to Morning Briefing -> load & play chapter audio
+        store.openBriefing()
+        await store.companionSurfacesController.loadBriefingLatest(force: true)
+        try? await Task.sleep(for: .milliseconds(1400))
+        await store.companionSurfacesController.selectBriefingChapter(0, autoPlay: true)
+        try? await Task.sleep(for: .milliseconds(1900))
+        _ = store.companionSurfacesController.pauseBriefingForAudioFocus()
+        store.popMoreNavigation()
+        try? await Task.sleep(for: .milliseconds(600))
+
+        // 4. Switch to World Radio -> tune station, favorite, set Sleep Timer -> navigate back to show cross-tab Mini Bar
+        store.openWorldRadio()
+        await store.worldRadioController.ensureInitialized(isSystemDark: resolvedDark)
+        store.worldRadioController.activateDemoPlayback(
+            icyNowPlaying: Wave8DemoFixtures.demoRadioIcyTitle(language: store.languagePreference)
+        )
+        if let st = store.worldRadioController.currentStation,
+           !store.worldRadioController.prefs.isFavorited(st)
+        {
+            await store.worldRadioController.toggleFavorite(st)
+        }
+        store.worldRadioController.setSleepTimerMinutes(15)
+        try? await Task.sleep(for: .milliseconds(2200))
+
+        store.popMoreNavigation()
+        store.selectTab(.rooms)
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 5. Start Live Voice while World Radio is playing -> proves automatic audio-focus pause!
+        await store.startVoiceCall(roomId: Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(2000))
+        store.voiceController.minimize()
+        try? await Task.sleep(for: .milliseconds(1600))
+        store.voiceController.endCall(notifyBackend: true)
+        store.dismissToast()
+        try? await Task.sleep(for: .milliseconds(600))
+
+        // 6. Open Pinned Cards wall -> toggle Dark / Light theme symmetry
+        store.openPinnedCards()
+        await store.companionSurfacesController.loadPinnedCards(refresh: true)
+        try? await Task.sleep(for: .milliseconds(1800))
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1600))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1100))
+    }
+
+    private func runWave7AutoplayWalkthrough() async {
+        // 1. Library Files-first root (empty Recent Docs before any file is opened in this session)
+        store.syncWave7ControllersWithCurrentScope()
+        await store.docsController.loadTree(view: .my, force: true)
+        await store.workController.refreshAll()
+        await store.helpersController.loadHelpers(refresh: false)
+        store.openLibraryTab(.docs)
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 2. Open full Chinese Markdown document -> inspect reader -> return to Library
+        store.openDocumentReader(docId: Wave7DemoFixtures.docReviewId, title: "", fromLibraryStack: true)
+        try? await Task.sleep(for: .milliseconds(1800))
+        store.popLibraryNavigation()
+        try? await Task.sleep(for: .milliseconds(1200))
+
+        // 3. Demonstrate Recent Docs privacy & version-consistency:
+        //    matched PNG renders thumbnail while version-mismatched PNG falls back to file-type icon
+        store.docsController.seedDemoRecentShowcase()
+        try? await Task.sleep(for: .milliseconds(1800))
+
+        // 4. Unified '+' menu flow: create new Markdown note, save & open in Document Reader
+        let newNoteTitle = TownL10n.string("ios_demo_w7_autoplay_note_title", language: store.languagePreference)
+        if let created = await store.docsController.createDocument(
+            title: newNoteTitle,
+            initialContent: TownL10n.string("ios_demo_w7_doc_review_body", language: store.languagePreference)
+        ) {
+            store.openDocumentReader(docId: created.id, title: created.title, fromLibraryStack: true)
+            try? await Task.sleep(for: .milliseconds(1600))
+            store.dismissToast()
+            store.popLibraryNavigation()
+            try? await Task.sleep(for: .milliseconds(900))
+        }
+
+        // 5. Global Search across Messages, Documents, Work, and Helpers -> jump directly to hit
+        let q = TownL10n.string("ios_demo_w7_autoplay_search_query", language: store.languagePreference)
+        store.openGlobalSearch(initialQuery: q, fromLibrary: true)
+        await store.globalSearchController.runImmediateSearch(q)
+        try? await Task.sleep(for: .milliseconds(1800))
+        if let firstDocHit = store.globalSearchController.allSections.first(where: { $0.group == .documents })?.hits.first
+            ?? store.globalSearchController.allSections.first?.hits.first
+        {
+            await store.handleSearchHitSelection(firstDocHit, dismissModal: false)
+            try? await Task.sleep(for: .milliseconds(1500))
+        }
+
+        // 6. Terminals Pocket Command Center -> inspect active terminal -> Raw vs Conversation View
+        store.openTerminals()
+        await store.terminalsController.loadList(pullToRefresh: true)
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        store.openTerminalDetail(
+            address: Wave7DemoFixtures.terminalCodexAddress,
+            computerId: store.terminalsController.selectedComputerId,
+            preferConversation: false
+        )
+        await store.terminalsController.openDetail(
+            address: Wave7DemoFixtures.terminalCodexAddress,
+            computerId: store.terminalsController.selectedComputerId,
+            preferConversation: false
+        )
+        try? await Task.sleep(for: .milliseconds(1700))
+
+        // Switch to PR #1597 Conversation View (collapsible tool calls) + take control & send prompt
+        store.terminalsController.detailViewMode = .conversation
+        try? await Task.sleep(for: .milliseconds(1800))
+        if store.terminalsController.detailObserve {
+            await store.terminalsController.toggleControl()
+        }
+        await store.terminalsController.sendPrompt(overrideText: "y")
+        try? await Task.sleep(for: .milliseconds(1500))
+
+        // 7. Toggle Dark -> Light -> Dark demonstrating Graphite Workbench theme parity
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1700))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1100))
+    }
+
     private func runWave6AutoplayWalkthrough() async {
         // 1. More Hub showing My Helpers (overlapping 81-music faces) + Tasks & Automations
         store.syncWave6ControllersWithCurrentScope()
@@ -491,6 +707,7 @@ public struct RootShellView: View {
         let hideBottomBar = (store.activeTab == .rooms && !store.chatNavigationPath.isEmpty)
             || (store.activeTab == .live && !store.liveNavigationPath.isEmpty)
             || (store.activeTab == .work && !store.workNavigationPath.isEmpty)
+            || (store.activeTab == .library && !store.libraryNavigationPath.isEmpty)
             || (store.activeTab == .more && !store.moreNavigationPath.isEmpty)
         return VStack(spacing: 0) {
             tabContent(for: store.activeTab)
@@ -587,10 +804,14 @@ public struct RootShellView: View {
         case .work:
             WorkShellView(store: store)
         case .library:
-            LibraryShowcaseView(
-                store: store,
-                initialSection: store.activeShowcaseSheet == .designSystem ? .designSystem : .avatars
-            )
+            if store.activeShowcaseSheet == .avatars || store.activeShowcaseSheet == .designSystem {
+                LibraryShowcaseView(
+                    store: store,
+                    initialSection: store.activeShowcaseSheet == .designSystem ? .designSystem : .avatars
+                )
+            } else {
+                LibraryShellView(store: store)
+            }
         case .more:
             MoreShellView(store: store)
         }

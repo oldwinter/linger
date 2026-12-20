@@ -225,7 +225,7 @@ public struct RoomChatView: View {
                         Task { await store.stopGenerating(roomId: roomId) }
                     },
                     onStartVoice: {
-                        store.showToast(TownL10n.string("ios_chat_voice_placeholder_toast", language: language))
+                        Task { await store.startVoiceCall(roomId: roomId) }
                     }
                 )
             }
@@ -341,6 +341,12 @@ public struct RoomChatView: View {
                 },
                 onSaveToHelper: {
                     saveSnippetTarget = msg
+                },
+                onPinAsLiveCard: {
+                    Task { await store.pinMessageAsCard(roomId: roomId, message: msg) }
+                },
+                onCreateCommuteCard: {
+                    store.openCommuteCreatorFromMessage(roomId: roomId, message: msg)
                 },
                 onCopyFull: {
                     UIPasteboard.general.string = msg.displayText
@@ -535,7 +541,7 @@ public struct RoomChatView: View {
                 }
 
                 Button {
-                    store.showToast(TownL10n.string("ios_chat_voice_placeholder_toast", language: language))
+                    Task { await store.startVoiceCall(roomId: roomId) }
                 } label: {
                     Label(TownL10n.string("chat_options_voice", language: language), systemImage: "waveform")
                 }

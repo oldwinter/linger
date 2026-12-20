@@ -140,11 +140,44 @@ for key in sorted(en):
 print(f"OK: {len(en)} iOS EN/zh-Hans strings verified in 1:1 parity with Android ({len(android_en)} catalogs)")
 PY
 
-echo "==> [3/4] Checking shell script syntax..."
+echo "==> [3/5] Checking Wave 8 LiveKit Package.resolved & Info.plist audio/radio config..."
+python3 - "${REPO_ROOT}" <<'PY'
+import json, os, plistlib, sys
+
+repo = sys.argv[1]
+resolved_path = os.path.join(repo, "mobile/ios/Package.resolved")
+if not os.path.isfile(resolved_path):
+    sys.exit(f"ERROR: Missing SwiftPM lockfile: {resolved_path}")
+
+resolved = json.load(open(resolved_path, "r", encoding="utf-8"))
+pins = resolved.get("pins", [])
+livekit_pin = next(
+    (p for p in pins if "client-sdk-swift" in (p.get("location") or "") or p.get("identity") == "client-sdk-swift"),
+    None,
+)
+if not livekit_pin:
+    sys.exit("ERROR: mobile/ios/Package.resolved does not pin livekit/client-sdk-swift")
+ver = (livekit_pin.get("state") or {}).get("version", "")
+parts = [int(x) for x in ver.split(".") if x.isdigit()]
+if len(parts) < 2 or (parts[0], parts[1]) < (2, 5):
+    sys.exit(f"ERROR: client-sdk-swift version must be >= 2.5.0, got {ver!r}")
+
+plist_path = os.path.join(repo, "mobile/ios/LingerXApp/Info.plist")
+plist = plistlib.load(open(plist_path, "rb"))
+bg_modes = plist.get("UIBackgroundModes") or []
+if "audio" not in bg_modes:
+    sys.exit(f"ERROR: {plist_path} UIBackgroundModes must include 'audio'")
+if not isinstance(plist.get("LingerWorldRadioPublicDirectoryEnabled"), bool):
+    sys.exit(f"ERROR: {plist_path} must declare boolean LingerWorldRadioPublicDirectoryEnabled")
+
+print(f"OK: LiveKit client-sdk-swift pinned at {ver}; Info.plist background audio & World Radio flag verified")
+PY
+
+echo "==> [4/5] Checking shell script syntax..."
 bash -n "${MOBILE_DIR}/scripts/build-ios-corebridge.sh"
 bash -n "${MOBILE_DIR}/scripts/check-ios.sh"
 
-echo "==> [4/4] Checking LingerCore.xcframework (optional unless --require-xcframework)..."
+echo "==> [5/5] Checking LingerCore.xcframework (optional unless --require-xcframework)..."
 XCFW="${MOBILE_DIR}/ios/Frameworks/LingerCore.xcframework"
 if [[ -d "${XCFW}" ]]; then
   if [[ ! -f "${XCFW}/Info.plist" ]]; then

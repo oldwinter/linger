@@ -246,7 +246,9 @@ public struct RoomsShellView: View {
                 FloatingCoralVoiceButton(
                     accessibilityLabel: TownL10n.string("companion_entry_quicktalk_title", language: language)
                 ) {
-                    store.showToast(TownL10n.string("ios_chat_voice_placeholder_toast", language: language))
+                    store.openQuickTalk(
+                        defaultRoomId: store.roomsScope.rooms.first(where: { !$0.isArchived })?.id ?? ""
+                    )
                 }
                 .padding(.trailing, 18)
                 .padding(.bottom, 16)
@@ -317,36 +319,62 @@ public struct RoomsShellView: View {
     }
 
     private var searchBar: some View {
-        HStack(spacing: 8) {
-            TownIcon(.townSearch, size: 16, tint: colors.inkMuted)
-            TextField(
-                TownL10n.string("rooms_search_placeholder", language: language),
-                text: $searchQuery
-            )
-            .font(TownTypography.body)
-            .foregroundStyle(colors.ink)
-            .tint(colors.focus)
-            if !searchQuery.isEmpty {
-                Button {
-                    searchQuery = ""
-                } label: {
-                    TownIcon(.townClose, size: 14, tint: colors.inkMuted)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(TownL10n.string("common_clear", language: language))
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(colors.muted)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(colors.borderHairline, lineWidth: 0.75)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                TownIcon(.townSearch, size: 16, tint: colors.inkMuted)
+                TextField(
+                    TownL10n.string("rooms_search_placeholder", language: language),
+                    text: $searchQuery
                 )
-        )
+                .font(TownTypography.body)
+                .foregroundStyle(colors.ink)
+                .tint(colors.focus)
+                if !searchQuery.isEmpty {
+                    Button {
+                        searchQuery = ""
+                    } label: {
+                        TownIcon(.townClose, size: 14, tint: colors.inkMuted)
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(TownL10n.string("common_clear", language: language))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(colors.muted)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(colors.borderHairline, lineWidth: 0.75)
+                    )
+            )
+
+            Button {
+                store.openGlobalSearch(initialQuery: searchQuery, fromLibrary: false)
+            } label: {
+                HStack(spacing: 6) {
+                    TownIcon(.townGlobe, size: 14, tint: colors.info)
+                    Text(TownL10n.string("ios_w7_search_everywhere_action", language: language))
+                        .font(TownTypography.badge.weight(.semibold))
+                        .foregroundStyle(colors.info)
+                    Spacer()
+                    TownIcon(.townChevronRight, size: 13, tint: colors.info)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(colors.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(colors.borderHairline, lineWidth: 0.75)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+        }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
     }

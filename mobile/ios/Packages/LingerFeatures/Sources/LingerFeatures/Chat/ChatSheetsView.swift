@@ -25,6 +25,8 @@ public struct MessageActionsSheet: View {
     public let onForward: () -> Void
     public let onDraftRoutine: () -> Void
     public let onSaveToHelper: (() -> Void)?
+    public let onPinAsLiveCard: (() -> Void)?
+    public let onCreateCommuteCard: (() -> Void)?
     public let onCopyFull: () -> Void
     public let onCopyExcerpt: () -> Void
     public let onEditResend: (() -> Void)?
@@ -44,6 +46,8 @@ public struct MessageActionsSheet: View {
         onForward: @escaping () -> Void,
         onDraftRoutine: @escaping () -> Void,
         onSaveToHelper: (() -> Void)? = nil,
+        onPinAsLiveCard: (() -> Void)? = nil,
+        onCreateCommuteCard: (() -> Void)? = nil,
         onCopyFull: @escaping () -> Void,
         onCopyExcerpt: @escaping () -> Void,
         onEditResend: (() -> Void)? = nil,
@@ -62,6 +66,8 @@ public struct MessageActionsSheet: View {
         self.onForward = onForward
         self.onDraftRoutine = onDraftRoutine
         self.onSaveToHelper = onSaveToHelper
+        self.onPinAsLiveCard = onPinAsLiveCard
+        self.onCreateCommuteCard = onCreateCommuteCard
         self.onCopyFull = onCopyFull
         self.onCopyExcerpt = onCopyExcerpt
         self.onEditResend = onEditResend
@@ -148,6 +154,24 @@ public struct MessageActionsSheet: View {
                             actionRow(icon: .townSparkles, label: TownL10n.string("helpers_save_snippet_action", language: language)) {
                                 dismiss()
                                 onSaveToHelper()
+                            }
+                        }
+
+                        if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                           let onPinAsLiveCard
+                        {
+                            TownHairline(startInset: 50, color: colors.dividerInset)
+                            actionRow(icon: .townPin, label: TownL10n.string("ios_w8_pinned_pin_from_chat", language: language)) {
+                                dismiss()
+                                onPinAsLiveCard()
+                            }
+                        }
+
+                        if let onCreateCommuteCard {
+                            TownHairline(startInset: 50, color: colors.dividerInset)
+                            actionRow(icon: .townWaveform, label: TownL10n.string("ios_w8_pinned_commute_from_chat", language: language)) {
+                                dismiss()
+                                onCreateCommuteCard()
                             }
                         }
 

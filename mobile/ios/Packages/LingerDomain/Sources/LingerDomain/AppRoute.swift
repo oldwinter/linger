@@ -65,6 +65,15 @@ public enum DeepLinkDestination: Equatable, Sendable {
     case room(String)
     case helpers
     case helper(String)
+    case search(String)
+    case document(String)
+    case terminals
+    case workspace(String?)
+    case voice(String?)
+    case quickTalk
+    case briefing
+    case worldRadio
+    case pinnedCards
 }
 
 /// Fast client-side destination extraction matching Android `DeepLinkRoutes`.
@@ -103,6 +112,26 @@ public enum DeepLinkRoutes {
         case "helper":
             guard segments.count >= 2, !segments[1].isEmpty else { return .none }
             return .helper(segments[1])
+        case "search":
+            let query = segments.count >= 2 ? segments[1] : ""
+            return .search(query)
+        case "doc", "document":
+            guard segments.count >= 2, !segments[1].isEmpty else { return .none }
+            return .document(segments[1])
+        case "terminals":
+            return .terminals
+        case "workspace":
+            return .workspace(segments.count >= 2 ? segments[1] : nil)
+        case "voice":
+            return .voice(segments.count >= 2 ? segments[1] : nil)
+        case "talk", "quicktalk":
+            return .quickTalk
+        case "briefing":
+            return .briefing
+        case "radio", "world-radio", "world_radio":
+            return .worldRadio
+        case "pinned", "pinned-cards", "pinned_cards", "widgets":
+            return .pinnedCards
         default:
             return .none
         }

@@ -76,6 +76,38 @@ public enum Wave6DebugDestination: Equatable, Sendable {
     case chatRoutineFull(roomId: String, messageId: String)
 }
 
+public enum Wave7DebugDestination: Equatable, Sendable {
+    case none
+    case libraryDocs
+    case libraryDocsRecent
+    case libraryDocsCreateNote
+    case libraryReader(docId: String?)
+    case libraryReaderEdit(docId: String?)
+    case libraryWiki
+    case libraryMemory
+    case search(query: String)
+    case terminals
+    case terminalDetail(address: String?, conversation: Bool)
+    case terminalOffline
+    case workspace
+    case workspaceGitDiff
+}
+
+public enum Wave8DebugDestination: Equatable, Sendable {
+    case none
+    case voice(roomId: String?)
+    case voiceMinimized(roomId: String?)
+    case quickTalk
+    case quickTalkAnswered
+    case briefing
+    case briefingPlaying
+    case worldRadio
+    case worldRadioAmbient
+    case worldRadioMiniBar
+    case pinnedCards
+    case pinnedCardEdit
+}
+
 public struct LaunchConfiguration: Equatable, Sendable {
     public let demoMode: Bool
     public let initialTheme: AppThemePreference?
@@ -88,16 +120,21 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let wave4Destination: Wave4DebugDestination
     public let wave5Destination: Wave5DebugDestination
     public let wave6Destination: Wave6DebugDestination
+    public let wave7Destination: Wave7DebugDestination
+    public let wave8Destination: Wave8DebugDestination
     public let initialDraft: String?
     public let simulateOffline: Bool
     public let simulateMultiHost: Bool
     public let startBiometricLocked: Bool
+    public let disablePublicRadioDirectory: Bool
     public let autoplayDemo: Bool
     public let autoplayWave2: Bool
     public let autoplayWave3: Bool
     public let autoplayWave4: Bool
     public let autoplayWave5: Bool
     public let autoplayWave6: Bool
+    public let autoplayWave7: Bool
+    public let autoplayWave8: Bool
 
     public init(
         demoMode: Bool = false,
@@ -111,16 +148,21 @@ public struct LaunchConfiguration: Equatable, Sendable {
         wave4Destination: Wave4DebugDestination = .none,
         wave5Destination: Wave5DebugDestination = .none,
         wave6Destination: Wave6DebugDestination = .none,
+        wave7Destination: Wave7DebugDestination = .none,
+        wave8Destination: Wave8DebugDestination = .none,
         initialDraft: String? = nil,
         simulateOffline: Bool = false,
         simulateMultiHost: Bool = false,
         startBiometricLocked: Bool = false,
+        disablePublicRadioDirectory: Bool = false,
         autoplayDemo: Bool = false,
         autoplayWave2: Bool = false,
         autoplayWave3: Bool = false,
         autoplayWave4: Bool = false,
         autoplayWave5: Bool = false,
-        autoplayWave6: Bool = false
+        autoplayWave6: Bool = false,
+        autoplayWave7: Bool = false,
+        autoplayWave8: Bool = false
     ) {
         self.demoMode = demoMode
         self.initialTheme = initialTheme
@@ -133,16 +175,21 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.wave4Destination = wave4Destination
         self.wave5Destination = wave5Destination
         self.wave6Destination = wave6Destination
+        self.wave7Destination = wave7Destination
+        self.wave8Destination = wave8Destination
         self.initialDraft = initialDraft
         self.simulateOffline = simulateOffline
         self.simulateMultiHost = simulateMultiHost
         self.startBiometricLocked = startBiometricLocked
+        self.disablePublicRadioDirectory = disablePublicRadioDirectory
         self.autoplayDemo = autoplayDemo
         self.autoplayWave2 = autoplayWave2
         self.autoplayWave3 = autoplayWave3
         self.autoplayWave4 = autoplayWave4
         self.autoplayWave5 = autoplayWave5
         self.autoplayWave6 = autoplayWave6
+        self.autoplayWave7 = autoplayWave7
+        self.autoplayWave8 = autoplayWave8
     }
 
     public static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> LaunchConfiguration {
@@ -295,6 +342,73 @@ public struct LaunchConfiguration: Equatable, Sendable {
             }
         }
 
+        let wave7Destination: Wave7DebugDestination
+        switch rawRoute.lowercased() {
+        case "library:docs": wave7Destination = .libraryDocs
+        case "library:recent": wave7Destination = .libraryDocsRecent
+        case "library:new-note": wave7Destination = .libraryDocsCreateNote
+        case "library:reader": wave7Destination = .libraryReader(docId: nil)
+        case "library:reader-edit": wave7Destination = .libraryReaderEdit(docId: nil)
+        case "library:wiki": wave7Destination = .libraryWiki
+        case "library:memory": wave7Destination = .libraryMemory
+        case "search": wave7Destination = .search(query: "")
+        case "terminals": wave7Destination = .terminals
+        case "terminals:detail": wave7Destination = .terminalDetail(address: nil, conversation: false)
+        case "terminals:conversation": wave7Destination = .terminalDetail(address: nil, conversation: true)
+        case "terminals:offline": wave7Destination = .terminalOffline
+        case "workspace": wave7Destination = .workspace
+        case "workspace:diff": wave7Destination = .workspaceGitDiff
+        default:
+            if routeParts.first?.lowercased() == "search", routeParts.count >= 2 {
+                wave7Destination = .search(query: routeParts.dropFirst().joined(separator: ":"))
+            } else if routeParts.first?.lowercased() == "library", routeParts.count >= 3 {
+                switch routeParts[1].lowercased() {
+                case "reader":
+                    wave7Destination = .libraryReader(docId: routeParts[2])
+                case "reader-edit":
+                    wave7Destination = .libraryReaderEdit(docId: routeParts[2])
+                default:
+                    wave7Destination = .none
+                }
+            } else if routeParts.first?.lowercased() == "terminals", routeParts.count >= 3 {
+                switch routeParts[1].lowercased() {
+                case "detail":
+                    wave7Destination = .terminalDetail(address: routeParts.dropFirst(2).joined(separator: ":"), conversation: false)
+                case "conversation":
+                    wave7Destination = .terminalDetail(address: routeParts.dropFirst(2).joined(separator: ":"), conversation: true)
+                default:
+                    wave7Destination = .none
+                }
+            } else {
+                wave7Destination = .none
+            }
+        }
+
+        let wave8Destination: Wave8DebugDestination
+        switch rawRoute.lowercased() {
+        case "voice": wave8Destination = .voice(roomId: nil)
+        case "voice:minimized": wave8Destination = .voiceMinimized(roomId: nil)
+        case "quicktalk": wave8Destination = .quickTalk
+        case "quicktalk:answered": wave8Destination = .quickTalkAnswered
+        case "briefing": wave8Destination = .briefing
+        case "briefing:playing": wave8Destination = .briefingPlaying
+        case "world_radio", "world-radio", "radio": wave8Destination = .worldRadio
+        case "world_radio:ambient", "radio:ambient": wave8Destination = .worldRadioAmbient
+        case "world_radio:mini", "radio:mini": wave8Destination = .worldRadioMiniBar
+        case "pinned_cards", "pinned-cards", "pinned": wave8Destination = .pinnedCards
+        case "pinned_cards:edit", "pinned:edit": wave8Destination = .pinnedCardEdit
+        default:
+            if routeParts.first?.lowercased() == "voice", routeParts.count >= 2 {
+                if routeParts[1].lowercased() == "minimized" {
+                    wave8Destination = .voiceMinimized(roomId: routeParts.count >= 3 ? routeParts[2] : nil)
+                } else {
+                    wave8Destination = .voice(roomId: routeParts[1])
+                }
+            } else {
+                wave8Destination = .none
+            }
+        }
+
         return LaunchConfiguration(
             demoMode: demoMode,
             initialTheme: theme,
@@ -307,16 +421,21 @@ public struct LaunchConfiguration: Equatable, Sendable {
             wave4Destination: wave4Destination,
             wave5Destination: wave5Destination,
             wave6Destination: wave6Destination,
+            wave7Destination: wave7Destination,
+            wave8Destination: wave8Destination,
             initialDraft: value(after: "--draft"),
-            simulateOffline: arguments.contains("--offline") || wave5Destination == .offline,
+            simulateOffline: arguments.contains("--offline") || wave5Destination == .offline || wave7Destination == .terminalOffline,
             simulateMultiHost: arguments.contains("--multi-host-demo"),
             startBiometricLocked: arguments.contains("--biometric-locked") || wave2Destination == .lockOverlay,
+            disablePublicRadioDirectory: arguments.contains("--byo-radio-only"),
             autoplayDemo: arguments.contains("--autoplay-demo"),
             autoplayWave2: arguments.contains("--autoplay-wave2"),
             autoplayWave3: arguments.contains("--autoplay-wave3"),
             autoplayWave4: arguments.contains("--autoplay-wave4"),
             autoplayWave5: arguments.contains("--autoplay-wave5"),
-            autoplayWave6: arguments.contains("--autoplay-wave6")
+            autoplayWave6: arguments.contains("--autoplay-wave6"),
+            autoplayWave7: arguments.contains("--autoplay-wave7"),
+            autoplayWave8: arguments.contains("--autoplay-wave8")
         )
     }
 }

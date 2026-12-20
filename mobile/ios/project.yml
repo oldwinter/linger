@@ -26,6 +26,9 @@ packages:
     path: ../native/ios/LingerPocketHandoff
   LingerEdgeBridge:
     path: ../native/ios/LingerEdgeBridge
+  LiveKit:
+    url: https://github.com/livekit/client-sdk-swift.git
+    from: 2.5.0
 
 targets:
   LingerXApp:

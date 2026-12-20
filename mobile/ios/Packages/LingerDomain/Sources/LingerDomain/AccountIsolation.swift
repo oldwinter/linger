@@ -559,6 +559,10 @@ public final class AccountIsolationCoordinator {
     public private(set) var roomMessagesCache: [String: [String]] = [:]
     public private(set) var pendingApprovalStates: [String: String] = [:]
     public private(set) var recentOpenedDocumentIDs: [String] = []
+    public private(set) var recentDocumentImages: [String: RecentDocumentImage] = [:]
+    public private(set) var recentSearchQueries: [String] = []
+    public private(set) var terminalStreamAddresses: Set<String> = []
+    public private(set) var workspaceCachedIDs: Set<String> = []
     public private(set) var liveOpsFilterState: LiveOpsFilterState = LiveOpsFilterState()
     public private(set) var liveOpsCachedRunIDs: Set<String> = []
     public private(set) var liveOpsSelectedComputerId: String?
@@ -569,6 +573,10 @@ public final class AccountIsolationCoordinator {
     public private(set) var workCachedRoutineIDs: Set<String> = []
     public private(set) var workPocketDraftDirty: Bool = false
     public private(set) var helpersCachedIDs: Set<String> = []
+    public private(set) var quickTalkUnsentDraft: String = ""
+    public private(set) var pinnedWidgetCachedIDs: Set<String> = []
+    public private(set) var briefingCachedSessionID: String?
+    public private(set) var activeVoiceSessionID: String?
     public let scopedDrafts: ScopedDraftsStore
     public let reviewEdits: ReviewEditsStore
 
@@ -590,13 +598,53 @@ public final class AccountIsolationCoordinator {
         pendingApprovalStates[decisionId] = state
     }
 
-    /// Records a recently opened document ID scoped strictly to the current session.
-    public func recordRecentDocument(_ docId: String) {
-        guard !docId.isEmpty else { return }
+    /// Records a recently opened document ID and optional strictly scoped image thumbnail metadata.
+    public func recordRecentDocument(_ docId: String, image: RecentDocumentImage? = nil) {
+        let cleanId = docId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return }
+        recentOpenedDocumentIDs.removeAll { $0 == cleanId }
+        recentOpenedDocumentIDs.insert(cleanId, at: 0)
+        if recentOpenedDocumentIDs.count > RecentDocumentsPolicy.maxRecentCount {
+            recentOpenedDocumentIDs = Array(recentOpenedDocumentIDs.prefix(RecentDocumentsPolicy.maxRecentCount))
+        }
+        let keep = Set(recentOpenedDocumentIDs)
+        recentDocumentImages = recentDocumentImages.filter { $0.key != cleanId && keep.contains($0.key) }
+        if let image {
+            recentDocumentImages[cleanId] = image
+        }
+    }
+
+    /// Removes a deleted or revoked document immediately from Recent Documents & thumbnail cache.
+    public func removeRecentDocument(_ docId: String) {
         recentOpenedDocumentIDs.removeAll { $0 == docId }
-        recentOpenedDocumentIDs.insert(docId, at: 0)
-        if recentOpenedDocumentIDs.count > 20 {
-            recentOpenedDocumentIDs = Array(recentOpenedDocumentIDs.prefix(20))
+        recentDocumentImages.removeValue(forKey: docId)
+    }
+
+    /// Records a recent global search query scoped strictly to the active host/account session.
+    public func recordRecentSearchQuery(_ query: String) {
+        recentSearchQueries = GlobalSearchEngine.insertRecentQuery(query, into: recentSearchQueries)
+    }
+
+    /// Removes a single query from recent search history.
+    public func removeRecentSearchQuery(_ query: String) {
+        recentSearchQueries.removeAll { $0 == query }
+    }
+
+    /// Clears recent search history for the active session.
+    public func clearRecentSearchQueries() {
+        recentSearchQueries.removeAll()
+    }
+
+    /// Records active terminal session addresses and workspace IDs for atomic cleanup on switch.
+    public func recordDevToolsState(
+        terminalAddress: String? = nil,
+        workspaceIDs: [String]? = nil
+    ) {
+        if let addr = terminalAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty {
+            terminalStreamAddresses.insert(addr)
+        }
+        if let ids = workspaceIDs {
+            workspaceCachedIDs.formUnion(ids.filter { !$0.isEmpty })
         }
     }
 
@@ -639,6 +687,28 @@ public final class AccountIsolationCoordinator {
     /// Records cached Helpers IDs for the active scope so host switches never leak helpers across targets.
     public func recordHelpersState(cachedHelperIDs: [String]) {
         helpersCachedIDs.formUnion(cachedHelperIDs.filter { !$0.isEmpty })
+    }
+
+    /// Records Wave 8 QuickTalk unsent draft, Pinned Cards IDs, Briefing session ID, and Voice session ID
+    /// so cross-host or cross-account switches atomically clear all companion surfaces.
+    public func recordVoiceAndCompanionState(
+        quickTalkDraft: String? = nil,
+        pinnedWidgetIDs: [String]? = nil,
+        briefingSessionID: String?? = nil,
+        activeVoiceSessionID: String?? = nil
+    ) {
+        if let quickTalkDraft {
+            self.quickTalkUnsentDraft = quickTalkDraft
+        }
+        if let pinnedWidgetIDs {
+            self.pinnedWidgetCachedIDs = Set(pinnedWidgetIDs.filter { !$0.isEmpty })
+        }
+        if let briefingSessionID {
+            self.briefingCachedSessionID = briefingSessionID
+        }
+        if let activeVoiceSessionID {
+            self.activeVoiceSessionID = activeVoiceSessionID
+        }
     }
 
     /// Synchronizes isolation state with a new `CoreScopeDTO`.
@@ -689,6 +759,10 @@ public final class AccountIsolationCoordinator {
         roomMessagesCache.removeAll()
         pendingApprovalStates.removeAll()
         recentOpenedDocumentIDs.removeAll()
+        recentDocumentImages.removeAll()
+        recentSearchQueries.removeAll()
+        terminalStreamAddresses.removeAll()
+        workspaceCachedIDs.removeAll()
         liveOpsFilterState = LiveOpsFilterState()
         liveOpsCachedRunIDs.removeAll()
         liveOpsSelectedComputerId = nil
@@ -699,6 +773,10 @@ public final class AccountIsolationCoordinator {
         workCachedRoutineIDs.removeAll()
         workPocketDraftDirty = false
         helpersCachedIDs.removeAll()
+        quickTalkUnsentDraft = ""
+        pinnedWidgetCachedIDs.removeAll()
+        briefingCachedSessionID = nil
+        activeVoiceSessionID = nil
         reviewEdits.clearAll()
         if clearPersistedDrafts {
             scopedDrafts.clearAll()
