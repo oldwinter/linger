@@ -59,6 +59,7 @@ import type {
   AttentionRoomEntry,
 } from "./action-center-summary";
 import { actionCenterMessages as m } from "./action-center.messages";
+import { liveCenterDismissMessages as dm } from "./live-center-dismiss.messages";
 import type { LiveCenterWorkItemEntry } from "./live-center-model";
 import {
   AgentTaskStatusIcon,
@@ -856,22 +857,31 @@ export function LiveCenterActiveRoomRow({
   );
 }
 
+const EMPTY_DISMISSING_RUN_IDS: ReadonlySet<string> = new Set();
+
 /**
  * Attention row for failed Room/Thread runs (with structured failure
- * diagnostics & View logs) and unread @mentions (with in-place Mark read).
+ * diagnostics, single Dismiss, & View logs) and unread @mentions (with
+ * in-place Mark read).
  */
 export function LiveCenterAttentionRoomRow({
   canMarkRead,
+  dismissingAllFailed = false,
+  dismissingRunIds = EMPTY_DISMISSING_RUN_IDS,
   entry,
   markingReadRoomIds,
+  onDismissFailedRun,
   onMarkRead,
   onNavigate,
   onOpenFailedRunLogs,
   tenantId,
 }: {
   canMarkRead: (room: TeamHubRoomListItem) => boolean;
+  dismissingAllFailed?: boolean;
+  dismissingRunIds?: ReadonlySet<string>;
   entry: AttentionRoomEntry;
   markingReadRoomIds: ReadonlySet<string>;
+  onDismissFailedRun?: (runId: string) => void;
   onMarkRead: (room: TeamHubRoomListItem) => void;
   onNavigate: () => void;
   onOpenFailedRunLogs: (
@@ -885,6 +895,10 @@ export function LiveCenterAttentionRoomRow({
   const name = roomDisplayName(room);
   const href = roomChatHref(tenantId, room);
   const marking = markingReadRoomIds.has(room.id);
+  const dismissRunId = failed && failedRun?.run_id ? failedRun.run_id : null;
+  const dismissing =
+    dismissingAllFailed ||
+    Boolean(dismissRunId && dismissingRunIds.has(dismissRunId));
 
   return (
     <div
@@ -937,10 +951,27 @@ export function LiveCenterAttentionRoomRow({
       </div>
 
       <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border/50 pt-1.5">
+        {dismissRunId && onDismissFailedRun ? (
+          <button
+            aria-label={t(dm.dismissFailedRunAria, { name })}
+            className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground disabled:opacity-50`}
+            data-dismiss-run-id={dismissRunId}
+            data-testid="dismiss-failed-run-button"
+            data-voice-risk="confirm"
+            disabled={dismissing}
+            onClick={() => onDismissFailedRun(dismissRunId)}
+            type="button"
+          >
+            <Icon icon={Cancel01Icon} size={11} />
+            <span>
+              {dismissing ? t(dm.dismissingFailedRun) : t(dm.dismissFailedRun)}
+            </span>
+          </button>
+        ) : null}
         {mentions > 0 && canMarkRead(room) ? (
           <button
             aria-label={t(m.markAsReadAria, { name })}
-            className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
+            className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
             disabled={marking}
             onClick={() => onMarkRead(room)}
             type="button"
@@ -951,7 +982,7 @@ export function LiveCenterAttentionRoomRow({
         ) : null}
         <SourceJumpLink
           aria-label={t(m.openChatAria, { name })}
-          className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover`}
+          className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover`}
           onNavigate={onNavigate}
           to={href}
         >
@@ -966,12 +997,21 @@ export function LiveCenterAttentionRoomRow({
             const childName = roomDisplayName(child.room);
             const childHref = roomChatHref(tenantId, child.room);
             const childMarking = markingReadRoomIds.has(child.room.id);
+            const childDismissRunId =
+              child.failed && child.failedRun?.run_id
+                ? child.failedRun.run_id
+                : null;
+            const childDismissing =
+              dismissingAllFailed ||
+              Boolean(
+                childDismissRunId && dismissingRunIds.has(childDismissRunId),
+              );
             return (
               <li
                 className="flex flex-col gap-1.5 rounded-lg bg-app-surface-soft/60 px-2 py-1.5"
                 key={child.room.id}
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <div className="flex min-w-0 flex-wrap items-center gap-1">
                     <span className="truncate text-xs font-medium text-foreground">
                       {childName}
@@ -985,11 +1025,32 @@ export function LiveCenterAttentionRoomRow({
                       </StatusPill>
                     ) : null}
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex shrink-0 flex-wrap items-center gap-1">
+                    {childDismissRunId && onDismissFailedRun ? (
+                      <button
+                        aria-label={t(dm.dismissFailedRunAria, {
+                          name: childName,
+                        })}
+                        className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-muted-foreground hover:bg-app-hover hover:text-foreground disabled:opacity-50`}
+                        data-dismiss-run-id={childDismissRunId}
+                        data-testid={`dismiss-failed-thread-run-${child.room.id}`}
+                        data-voice-risk="confirm"
+                        disabled={childDismissing}
+                        onClick={() => onDismissFailedRun(childDismissRunId)}
+                        type="button"
+                      >
+                        <Icon icon={Cancel01Icon} size={10} />
+                        <span>
+                          {childDismissing
+                            ? t(dm.dismissingFailedRun)
+                            : t(dm.dismissFailedRun)}
+                        </span>
+                      </button>
+                    ) : null}
                     {child.mentions > 0 && canMarkRead(child.room) ? (
                       <button
                         aria-label={t(m.markAsReadAria, { name: childName })}
-                        className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover disabled:opacity-50`}
+                        className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover disabled:opacity-50`}
                         disabled={childMarking}
                         onClick={() => onMarkRead(child.room)}
                         type="button"
@@ -1002,7 +1063,7 @@ export function LiveCenterAttentionRoomRow({
                     ) : null}
                     <SourceJumpLink
                       aria-label={t(m.openChatAria, { name: childName })}
-                      className={`inline-flex ${ROW_ACTION_HEIGHT} items-center gap-0.5 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover`}
+                      className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-0.5 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-app-hover`}
                       onNavigate={onNavigate}
                       to={childHref}
                     >

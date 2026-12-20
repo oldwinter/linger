@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { actionHomeFeedQueryKey } from "@/features/action-home/action-home-query-keys";
 import { isRunWorking } from "@/features/teamhub/run-status";
@@ -25,12 +26,15 @@ import {
   tenantRoomsQueryKey,
   tenantRoutinesQueryKey,
 } from "../room-queries";
+import { tenantSideChatsQueryKey } from "../side-chat/side-chat-queries";
 import {
   type AgentSidebarSnoozePreset,
   computeAgentSidebarSnoozeUntil,
 } from "../task-sidebar/agent-task-sidebar/agent-task-sidebar-model";
 import type { TenantRunningTask } from "../use-room-activity";
+import type { AttentionRoomEntry } from "./action-center-summary";
 import { actionCenterMessages as m } from "./action-center.messages";
+import { liveCenterDismissMessages as dm } from "./live-center-dismiss.messages";
 import { liveCenterWorkItemsQueryKey } from "./live-center-model";
 import { createTeamHubIdempotencyKey } from "./live-center-ui";
 import {
@@ -38,6 +42,82 @@ import {
   needsYouInboxQueryKey,
   type SnoozePresetId,
 } from "./use-needs-you-inbox";
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+type TenantRoomActivity = components["schemas"]["TenantRoomActivity"];
+
+/**
+ * Collects unique dismissible failed Run IDs across visible parent Rooms and
+ * their child Threads while preserving display order.
+ */
+export function collectDismissibleFailedRunIds(
+  attentionEntries: readonly AttentionRoomEntry[],
+): string[] {
+  const seen = new Set<string>();
+  const runIds: string[] = [];
+  const addRunId = (runId: string | undefined) => {
+    const trimmed = runId?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    runIds.push(trimmed);
+  };
+  for (const entry of attentionEntries) {
+    if (entry.failed) {
+      addRunId(entry.failedRun?.run_id);
+    }
+    for (const child of entry.threads) {
+      if (child.failed) {
+        addRunId(child.failedRun?.run_id);
+      }
+    }
+  }
+  return runIds;
+}
+
+/**
+ * Optimistically removes dismissed Run IDs from a cached TenantRoomActivity
+ * snapshot while preserving any unrelated failed Rooms and leaving running
+ * Rooms/Tasks intact.
+ */
+export function applyOptimisticFailedRunsDismissal(
+  previous: TenantRoomActivity | undefined,
+  runIds: readonly string[],
+): TenantRoomActivity | undefined {
+  if (!previous || runIds.length === 0) return previous;
+  const dismissedSet = new Set(runIds);
+  const previousFailedRooms = Array.isArray(previous.failed_rooms)
+    ? previous.failed_rooms
+    : [];
+  const removedRoomIds = new Set<string>();
+  const remainingFailedRooms = previousFailedRooms.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    if (dismissedSet.has(item.run_id)) {
+      if (item.room_id) removedRoomIds.add(item.room_id);
+      if (item.status_room_id) removedRoomIds.add(item.status_room_id);
+      return false;
+    }
+    return true;
+  });
+  const keptRoomIds = new Set<string>();
+  for (const item of remainingFailedRooms) {
+    if (item.room_id) keptRoomIds.add(item.room_id);
+    if (item.status_room_id) keptRoomIds.add(item.status_room_id);
+  }
+  const previousFailedRoomIds = Array.isArray(previous.failed_room_ids)
+    ? previous.failed_room_ids
+    : [];
+  const remainingFailedRoomIds = previousFailedRoomIds.filter(
+    (roomId) => !removedRoomIds.has(roomId) || keptRoomIds.has(roomId),
+  );
+  return {
+    ...previous,
+    failed_room_ids: remainingFailedRoomIds,
+    ...(previous.failed_rooms !== undefined
+      ? { failed_rooms: remainingFailedRooms }
+      : {}),
+  };
+}
 
 export function markReadCursorForRoom(
   room: TeamHubRoomListItem,
@@ -99,10 +179,24 @@ export function useLiveCenterActions({
   const [markingReadRoomIds, setMarkingReadRoomIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const [dismissingRunIds, setDismissingRunIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [dismissedState, setDismissedState] = useState<{
+    readonly runIds: Set<string>;
+    readonly tenantId: string;
+  }>(() => ({ runIds: new Set(), tenantId }));
+  const dismissedRunIds =
+    dismissedState.tenantId === tenantId
+      ? dismissedState.runIds
+      : EMPTY_STRING_SET;
+  const [dismissingAllFailed, setDismissingAllFailed] = useState(false);
   const busyWorkItemIdsRef = useRef<Set<string>>(new Set());
   const stoppingRoomIdsRef = useRef<Set<string>>(new Set());
   const stoppingTaskIdsRef = useRef<Set<string>>(new Set());
   const markingReadRoomIdsRef = useRef<Set<string>>(new Set());
+  const dismissingRunIdsRef = useRef<Set<string>>(new Set());
+  const dismissingAllFailedRef = useRef(false);
   const refreshingRef = useRef(false);
 
   useEffect(() => {
@@ -405,6 +499,120 @@ export function useLiveCenterActions({
     [queryClient, runtime, t, tenantId],
   );
 
+  const handleDismissFailedRuns = useCallback(
+    async (rawRunIds: readonly string[], options?: { batch?: boolean }) => {
+      if (!runtime) return;
+      const isBatch = Boolean(options?.batch);
+      if (dismissingAllFailedRef.current) return;
+      const uniqueRunIds: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of rawRunIds) {
+        const trimmed = raw.trim();
+        if (
+          !trimmed ||
+          seen.has(trimmed) ||
+          dismissingRunIdsRef.current.has(trimmed)
+        ) {
+          continue;
+        }
+        seen.add(trimmed);
+        uniqueRunIds.push(trimmed);
+      }
+      if (uniqueRunIds.length === 0) return;
+
+      if (isBatch) {
+        dismissingAllFailedRef.current = true;
+        setDismissingAllFailed(true);
+      }
+      for (const runId of uniqueRunIds) {
+        dismissingRunIdsRef.current.add(runId);
+      }
+      setActionError(null);
+      setDismissingRunIds((current) => {
+        const next = new Set(current);
+        for (const runId of uniqueRunIds) next.add(runId);
+        return next;
+      });
+      setDismissedState((current) => {
+        const next =
+          current.tenantId === tenantId
+            ? new Set(current.runIds)
+            : new Set<string>();
+        for (const runId of uniqueRunIds) next.add(runId);
+        return { runIds: next, tenantId };
+      });
+
+      const activityKey = tenantRoomActivityQueryKey(tenantId);
+      const previousActivity =
+        queryClient?.getQueryData<TenantRoomActivity>(activityKey);
+      if (queryClient && previousActivity) {
+        const optimistic = applyOptimisticFailedRunsDismissal(
+          previousActivity,
+          uniqueRunIds,
+        );
+        if (optimistic) {
+          queryClient.setQueryData<TenantRoomActivity>(activityKey, optimistic);
+        }
+      }
+
+      try {
+        await teamHubData(
+          runtime.client.api.POST(
+            "/v0/tenants/{tenantId}/room-activity/failed-runs/dismiss",
+            {
+              body: { run_ids: uniqueRunIds },
+              params: { path: { tenantId } },
+            },
+          ),
+        );
+        if (queryClient) {
+          await Promise.all([
+            queryClient.invalidateQueries({ queryKey: activityKey }),
+            queryClient.invalidateQueries({
+              queryKey: tenantSideChatsQueryKey(tenantId),
+            }),
+            queryClient.invalidateQueries({
+              queryKey: actionHomeFeedQueryKey(tenantId),
+            }),
+          ]);
+        }
+      } catch {
+        setDismissedState((current) => {
+          if (current.tenantId !== tenantId) return current;
+          const next = new Set(current.runIds);
+          for (const runId of uniqueRunIds) next.delete(runId);
+          return { runIds: next, tenantId };
+        });
+        if (queryClient && previousActivity !== undefined) {
+          queryClient.setQueryData<TenantRoomActivity>(
+            activityKey,
+            previousActivity,
+          );
+        }
+        setActionError(t(dm.dismissFailedRunsError));
+      } finally {
+        for (const runId of uniqueRunIds) {
+          dismissingRunIdsRef.current.delete(runId);
+        }
+        setDismissingRunIds((current) => {
+          const next = new Set(current);
+          for (const runId of uniqueRunIds) next.delete(runId);
+          return next;
+        });
+        if (isBatch) {
+          dismissingAllFailedRef.current = false;
+          setDismissingAllFailed(false);
+        }
+      }
+    },
+    [queryClient, runtime, t, tenantId],
+  );
+
+  const handleDismissFailedRun = useCallback(
+    (runId: string) => handleDismissFailedRuns([runId]),
+    [handleDismissFailedRuns],
+  );
+
   const handleRefreshAll = useCallback(async () => {
     if (refreshingRef.current) return;
     refreshingRef.current = true;
@@ -460,7 +668,12 @@ export function useLiveCenterActions({
     actionError,
     actionStatus,
     busyWorkItemIds,
+    dismissedRunIds,
+    dismissingAllFailed,
+    dismissingRunIds,
     handleDecisionSubmitted,
+    handleDismissFailedRun,
+    handleDismissFailedRuns,
     handleMarkRoomRead,
     handleQuickSnoozeWorkItem,
     handleQuickTransition,

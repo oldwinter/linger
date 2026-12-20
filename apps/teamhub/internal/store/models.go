@@ -1669,6 +1669,14 @@ type HiddenMeeting struct {
 	HiddenAt         pgtype.Timestamptz `json:"hidden_at"`
 }
 
+type HumanDismissedFailedRun struct {
+	TenantID    string             `json:"tenant_id"`
+	ActorID     string             `json:"actor_id"`
+	RunID       string             `json:"run_id"`
+	RoomID      string             `json:"room_id"`
+	DismissedAt pgtype.Timestamptz `json:"dismissed_at"`
+}
+
 type ImChannelBinding struct {
 	ID                    string             `json:"id"`
 	TenantID              string             `json:"tenant_id"`

@@ -2401,6 +2401,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/room-activity/failed-runs/dismiss": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Dismiss one or more failed Room Runs from the signed-in Human's room-activity and Live Center alerts
+     * @description Persists per-Human dismissals keyed by exact failed Local Run ID so the specified failures no longer appear in room-activity failed_rooms or failed_room_ids across refreshes, restarts, or devices. Does not alter 7-day failure analytics or Run logs, and any newer failed Run in the same Room or Thread still surfaces automatically. Repeating the same Run IDs is idempotent.
+     */
+    post: operations["dismissTenantFailedRoomRuns"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/usage-summary": {
     parameters: {
       query?: never;
@@ -18024,6 +18044,17 @@ export interface components {
       /** @description Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients. */
       running_tasks?: components["schemas"]["TenantRunningTask"][];
     };
+    DismissTenantFailedRoomRunsRequest: {
+      /** @description Specific failed Local Run IDs to dismiss for the signed-in Human in this Tenant. */
+      run_ids: string[];
+    };
+    DismissTenantFailedRoomRunsResponse: {
+      /**
+       * Format: int32
+       * @description Number of newly recorded failed Run dismissals for the signed-in Human (idempotent repeats are not re-counted).
+       */
+      dismissed_count: number;
+    };
     /**
      * @description Time window for Tenant usage aggregation.
      * @enum {string}
@@ -32555,6 +32586,35 @@ export interface operations {
           "application/json": components["schemas"]["TenantRoomActivity"];
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  dismissTenantFailedRoomRuns: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["DismissTenantFailedRoomRunsRequest"];
+      };
+    };
+    responses: {
+      /** @description Failed Run dismissals recorded idempotently for the signed-in Human. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DismissTenantFailedRoomRunsResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };

@@ -3703,6 +3703,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human untagged UI workflow endpoint.
+  - method: POST
+    path: /v0/tenants/{tenantId}/room-activity/failed-runs/dismiss
+    operation_id: dismissTenantFailedRoomRuns
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Live Center single and batch dismissal of failed Room Runs.
   - method: GET
     path: /v0/tenants/{tenantId}/rooms
     operation_id: listRooms

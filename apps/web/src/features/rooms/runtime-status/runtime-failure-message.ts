@@ -3,6 +3,7 @@ import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { formatDateTime } from "@/lib/date-format";
 
+import { liveCenterDismissMessages as dm } from "../action-center/live-center-dismiss.messages";
 import type { RuntimeExecutionFailure } from "./runtime-presentation-events";
 import { runtimeStatusMessages as m } from "./runtime-status.messages";
 
@@ -114,6 +115,55 @@ export function formatFailureTimestamp(
     },
     locale,
   );
+}
+
+/**
+ * Reports whether an ISO quota reset timestamp is valid and has already passed
+ * (<= nowMs), so UI surfaces can render past-tense reset wording instead of
+ * future tense.
+ */
+export function isQuotaResetInPast(
+  iso: string | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!iso) return false;
+  const targetMs = Date.parse(iso);
+  return Number.isFinite(targetMs) && targetMs <= nowMs;
+}
+
+/**
+ * Localizes bare runtime stage tokens (e.g. `responding`) for a terminal failed
+ * Run using stopped/interrupted phrasing so failed cards never look like the
+ * Run is still actively replying. Leaves free-form step summaries intact.
+ */
+export function formatFailedLatestActivityStage(
+  raw: string | null | undefined,
+  t: Translate,
+): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  switch (trimmed.toLowerCase()) {
+    case "responding":
+      return t(dm.failedStageResponding);
+    case "thinking":
+      return t(dm.failedStageThinking);
+    case "running":
+      return t(dm.failedStageRunning);
+    case "queued":
+      return t(dm.failedStageQueued);
+    case "planning":
+      return t(dm.failedStagePlanning);
+    case "searching":
+      return t(dm.failedStageSearching);
+    case "writing":
+      return t(dm.failedStageWriting);
+    case "waiting_tool":
+    case "tool_running":
+      return t(dm.failedStageWaitingTool);
+    default:
+      return trimmed;
+  }
 }
 
 /**

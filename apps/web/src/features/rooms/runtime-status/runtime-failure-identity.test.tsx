@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { TeamHubRuntimePresentationEventRecord } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import dismissZhCN from "@/i18n/locales/lingerx/live-center-dismiss.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { RuntimeFailureDiagnosticsDetails } from "./failure-diagnostics-card";
@@ -151,22 +152,34 @@ describe("Runtime activity failure identity rendering", () => {
         pathView.container.querySelector("[data-runtime-failure-quota-reset]"),
       ).toHaveTextContent("(in 1m)");
 
-      // Final tick at +60s (04:11:30Z) -> deadline passed, countdown cleared and no timers remain.
+      // Final tick at +60s (04:11:30Z) -> deadline passed, countdown cleared, past-tense reset copy shown, and no timers remain.
       act(() => {
         vi.advanceTimersByTime(60_000);
       });
-      expect(
-        cardView.container.querySelector("[data-runtime-failure-quota-reset]"),
-      ).not.toHaveTextContent("(in ");
-      expect(
-        pathView.container.querySelector("[data-runtime-failure-quota-reset]"),
-      ).not.toHaveTextContent("(in ");
+      const cardQuotaAfter = cardView.container.querySelector(
+        "[data-runtime-failure-quota-reset]",
+      );
+      const pathQuotaAfter = pathView.container.querySelector(
+        "[data-runtime-failure-quota-reset]",
+      );
+      expect(cardQuotaAfter).not.toHaveTextContent("(in ");
+      expect(cardQuotaAfter).toHaveTextContent("Quota reset at ");
+      expect(cardQuotaAfter).toHaveAttribute(
+        "data-runtime-failure-quota-reset-state",
+        "elapsed",
+      );
+      expect(pathQuotaAfter).not.toHaveTextContent("(in ");
+      expect(pathQuotaAfter).toHaveTextContent("Quota reset at ");
+      expect(pathQuotaAfter).toHaveAttribute(
+        "data-runtime-failure-quota-reset-state",
+        "elapsed",
+      );
       expect(vi.getTimerCount()).toBe(0);
 
       cardView.unmount();
       pathView.unmount();
 
-      // Past or missing quota_resets_at schedules zero timers.
+      // Past or missing quota_resets_at schedules zero timers and renders past tense.
       const noTimerView = render(
         <RuntimeFailureDiagnosticsDetails
           failure={{
@@ -177,6 +190,11 @@ describe("Runtime activity failure identity rendering", () => {
         />,
       );
       expect(vi.getTimerCount()).toBe(0);
+      expect(
+        noTimerView.container.querySelector(
+          "[data-runtime-failure-quota-reset]",
+        ),
+      ).toHaveTextContent("Quota reset at ");
       noTimerView.unmount();
 
       // Unmounting while a future timer is pending cleans it up cleanly.
@@ -192,6 +210,60 @@ describe("Runtime activity failure identity rendering", () => {
       expect(vi.getTimerCount()).toBe(1);
       futureView.unmount();
       expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders past-tense quota reset copy and stopped-stage last step in zh-CN and en when quota_resets_at already elapsed", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-20T13:30:00Z"));
+    try {
+      const failure = {
+        code: "rate_limited" as const,
+        quota_resets_at: "2026-12-20T01:10:23Z",
+        runtime_type: "antigravity" as const,
+        runtime_version: "1.5.30",
+      };
+      const { container, rerender } = render(
+        <RuntimeFailureDiagnosticsDetails
+          failure={failure}
+          latestActivity="responding"
+        />,
+      );
+
+      const enQuota = container.querySelector(
+        "[data-runtime-failure-quota-reset]",
+      );
+      expect(enQuota).toHaveTextContent("Quota reset at ");
+      expect(enQuota).not.toHaveTextContent("Quota resets at ");
+      expect(container).toHaveTextContent("Stopped while replying");
+
+      await setLanguage("zh-CN");
+      rerender(
+        <RuntimeFailureDiagnosticsDetails
+          failure={failure}
+          latestActivity="responding"
+        />,
+      );
+
+      const zhQuota = container.querySelector(
+        "[data-runtime-failure-quota-reset]",
+      );
+      expect(zhQuota).toHaveTextContent(
+        dismissZhCN.liveCenterDismissLingerx.failureQuotaAlreadyResetAt.split(
+          "{time}",
+        )[0]!,
+      );
+      expect(zhQuota).not.toHaveTextContent(
+        zhCN.runtimeStatus.failureQuotaResetsAt.split("{time}")[0]!,
+      );
+      expect(container).toHaveTextContent(
+        dismissZhCN.liveCenterDismissLingerx.failedStageResponding,
+      );
+      expect(container).not.toHaveTextContent(
+        zhCN.actionCenter.activityStageResponding,
+      );
     } finally {
       vi.useRealTimers();
     }

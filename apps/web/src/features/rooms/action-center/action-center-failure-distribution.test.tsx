@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { formatWakeSource } from "@/features/work-items/work-item-external-links";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import dismissZhCN from "@/i18n/locales/lingerx/live-center-dismiss.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { ActionCenterDrawer } from "./action-center-drawer";
@@ -205,6 +206,9 @@ describe("ActionCenterFailureDistribution", () => {
       zhCN.actionCenter.wakeSourceInterruptRecovery,
     );
     expect(formatLatestActivityStage("responding", translate)).toBe(
+      dismissZhCN.liveCenterDismissLingerx.failedStageResponding,
+    );
+    expect(formatLatestActivityStage("responding", translate)).not.toBe(
       zhCN.actionCenter.activityStageResponding,
     );
     expect(formatLatestActivityStage("Checking CI on PR #731", translate)).toBe(

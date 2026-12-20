@@ -306,3 +306,47 @@ func TestTenantRoomActivityPropagatesTaskQueryError(t *testing.T) {
 		t.Fatal("expected error from ListTenantRunningTasks")
 	}
 }
+
+func TestNormalizeDismissFailedRunIDsValidationAndDeduplication(t *testing.T) {
+	tooMany := make([]string, MaxDismissFailedRunIDs+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("run-%d", i)
+	}
+	cases := []struct {
+		name  string
+		input []string
+		want  []string
+	}{
+		{name: "single valid", input: []string{"local-run-9e9e2e4206fe4500b493491ae482aecf"}, want: []string{"local-run-9e9e2e4206fe4500b493491ae482aecf"}},
+		{name: "batch deduplicates preserving order", input: []string{"run-b", "run-a", "run-b"}, want: []string{"run-b", "run-a"}},
+		{name: "empty slice rejected", input: []string{}},
+		{name: "nil slice rejected", input: nil},
+		{name: "over max rejected", input: tooMany},
+		{name: "empty id rejected", input: []string{""}},
+		{name: "whitespace id rejected", input: []string{" run-1"}},
+		{name: "embedded space rejected", input: []string{"run 1"}},
+		{name: "nul byte rejected", input: []string{"run-\x00-1"}},
+		{name: "control byte rejected", input: []string{"run-\n-1"}},
+		{name: "del byte rejected", input: []string{"run-\x7f-1"}},
+		{name: "invalid utf8 rejected", input: []string{"run-\xff-1"}},
+		{name: "replacement char rejected", input: []string{"run-\ufffd-1"}},
+		{name: "overlong id rejected", input: []string{strings.Repeat("a", maxDismissFailedRunIDBytes+1)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeDismissFailedRunIDs(tc.input)
+			if tc.want == nil {
+				if !errors.Is(err, ErrInvalidDismissFailedRuns) {
+					t.Fatalf("err = %v, want ErrInvalidDismissFailedRuns", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

@@ -2,10 +2,12 @@ package integration_test
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -788,4 +790,384 @@ func TestTenantRoomActivityIncludesBackgroundTasks(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRooms(alice)
+}
+
+func TestTenantDismissFailedRoomRunsLifecycleAndSecurity(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, alice := newAgentRunEnv(t, "http://unused-agent.invalid")
+	seedRegisteredAgentComputers(t, env.pool)
+	bob := seedPeerHuman(t, env)
+	runtime := agentruntimestate.New(env.pool)
+
+	createFailedRoom := func(client *http.Client, name, runID string, addBob bool) (string, string) {
+		t.Helper()
+		roomID := createPrivateRoom(t, env, client, name, "dismiss-room-"+runID)
+		if code, body := putRoomMember(t, env, client, roomID, "actor_acme_official", "member"); code != http.StatusOK {
+			t.Fatalf("add agent %d %s", code, body)
+		}
+		if addBob {
+			if code, body := putRoomMember(t, env, client, roomID, "actor_acme_bob", "member"); code != http.StatusOK {
+				t.Fatalf("add bob %d %s", code, body)
+			}
+		}
+		ensured, err := runtime.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+			Ref:             agentruntimestate.ContextRef{Kind: "meta", AgentID: acmeOfficialAgentManagementID, RoomID: roomID},
+			TargetResidency: "active",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO agent_local_runs(run_id,context_key,status,status_room_id,terminal,attempt_count,visibility_kind,started_at,finished_at)
+			VALUES($1,$2,'failed',$3,'{"type":"failed","failure":{"code":"rate_limited","runtime_type":"antigravity","runtime_version":"1.5.30","quota_resets_at":"2026-12-20T01:10:23Z"}}'::jsonb,1,'foreground',clock_timestamp(),clock_timestamp())`,
+			runID, ensured.Context.ContextKey, roomID); err != nil {
+			t.Fatal(err)
+		}
+		return roomID, ensured.Context.ContextKey
+	}
+
+	readFailedRuns := func(client *http.Client, tenantID string) ([]string, []string) {
+		t.Helper()
+		code, _, body := env.request(client, http.MethodGet, "/v0/tenants/"+tenantID+"/room-activity", nil, "")
+		if code != http.StatusOK {
+			t.Fatalf("room-activity status=%d body=%s", code, body)
+		}
+		var result struct {
+			FailedRoomIDs []string `json:"failed_room_ids"`
+			FailedRooms   []struct {
+				RoomID string `json:"room_id"`
+				RunID  string `json:"run_id"`
+			} `json:"failed_rooms"`
+		}
+		if err := json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+		runIDs := make([]string, 0, len(result.FailedRooms))
+		for _, item := range result.FailedRooms {
+			runIDs = append(runIDs, item.RunID)
+		}
+		return result.FailedRoomIDs, runIDs
+	}
+
+	postDismissRaw := func(client *http.Client, tenantID string, raw []byte) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, env.server.URL+"/v0/tenants/"+tenantID+"/room-activity/failed-runs/dismiss", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		if _, err := buf.ReadFrom(resp.Body); err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, buf.Bytes()
+	}
+
+	postDismiss := func(client *http.Client, tenantID string, runIDs []string) (int, int32, []byte) {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{"run_ids": runIDs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, body := postDismissRaw(client, tenantID, payload)
+		if code != http.StatusOK {
+			return code, 0, body
+		}
+		var out struct {
+			DismissedCount int32 `json:"dismissed_count"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode dismiss response %s: %v", body, err)
+		}
+		return code, out.DismissedCount, body
+	}
+
+	// Auth and validation checks.
+	if code, _, _ := postDismiss(http.DefaultClient, acmeTenant, []string{"run-any"}); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status=%d, want 401", code)
+	}
+	if code, _, _ := postDismiss(alice, "tenant-does-not-exist", []string{"run-any"}); code != http.StatusNotFound {
+		t.Fatalf("missing tenant status=%d, want 404", code)
+	}
+	tooMany := make([]string, 201)
+	for i := range tooMany {
+		tooMany[i] = "run-over-" + strconv.Itoa(i)
+	}
+	tooManyJSON, _ := json.Marshal(map[string]any{"run_ids": tooMany})
+	invalidBodies := []struct {
+		name string
+		raw  []byte
+	}{
+		{"empty array", []byte(`{"run_ids":[]}`)},
+		{"over 200 items", tooManyJSON},
+		{"empty run id", []byte(`{"run_ids":[""]}`)},
+		{"overlong run id", []byte(`{"run_ids":["` + strings.Repeat("r", 257) + `"]}`)},
+		{"json escaped nul byte", []byte(`{"run_ids":["run-\u0000-bad"]}`)},
+		{"raw nul byte", []byte("{\"run_ids\":[\"run-\x00-bad\"]}")},
+		{"invalid utf8 byte", []byte("{\"run_ids\":[\"run-\xff-bad\"]}")},
+		{"unknown field", []byte(`{"run_ids":["run-1"],"extra":true}`)},
+	}
+	for _, tc := range invalidBodies {
+		if code, body := postDismissRaw(alice, acmeTenant, tc.raw); code != http.StatusBadRequest {
+			t.Fatalf("invalid input %q: status=%d want 400 body=%s", tc.name, code, body)
+		}
+	}
+
+	// Seed Room A (shared with Bob), Room B (Alice private), Room C with Thread failure.
+	roomA, ctxA := createFailedRoom(alice, "Release Coord", "run-dismiss-a1", true)
+	roomB, _ := createFailedRoom(alice, "Alice Private", "run-dismiss-b1", false)
+	roomC := createPrivateRoom(t, env, alice, "Thread Parent", "dismiss-room-thread-parent")
+	if code, body := putRoomMember(t, env, alice, roomC, "actor_acme_official", "member"); code != http.StatusOK {
+		t.Fatalf("add agent to roomC %d %s", code, body)
+	}
+	ctxC, err := runtime.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+		Ref:             agentruntimestate.ContextRef{Kind: "meta", AgentID: acmeOfficialAgentManagementID, RoomID: roomC},
+		TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const threadCID = "room_dismiss_failed_thread"
+	insertRuntimeStatusMessageFixture(t, env.pool, roomC, "msg_dismiss_thread_root", "thread root")
+	createThreadRoomFixture(t, env.pool, roomC, threadCID, "msg_dismiss_thread_root")
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO agent_local_runs(run_id,context_key,status,status_room_id,terminal,attempt_count,visibility_kind,started_at,finished_at)
+		VALUES('run-dismiss-c-thread',$1,'failed',$2,'{"type":"failed","failure":{"code":"network_error"}}'::jsonb,1,'foreground',clock_timestamp(),clock_timestamp())`,
+		ctxC.Context.ContextKey, threadCID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open SSE stream for Alice on another room so we prove dismissal broadcasts
+	// realtime room-run-status invalidation to Alice's other tabs/devices.
+	watcherSeq := currentEventWatermark(t, env, alice, "/v0/rooms/"+roomB+"/events", "latest_room_seq")
+	sseResp := openSSE(t, alice, env.server.URL+"/v0/events?room="+roomB+":"+strconv.FormatInt(watcherSeq, 10), 20*time.Second)
+	defer sseResp.Body.Close()
+	sseReader := bufio.NewReader(sseResp.Body)
+	if resync := nextSSEEvent(t, sseReader, "stream.resync"); resync.Data != `{"reason":"connected"}` {
+		t.Fatalf("resync=%+v", resync)
+	}
+
+	// Before dismissal, Alice sees all 3 failed runs and usage-summary counts rate_limited >= 2.
+	_, aliceFailedRuns := readFailedRuns(alice, acmeTenant)
+	if !slices.Contains(aliceFailedRuns, "run-dismiss-a1") || !slices.Contains(aliceFailedRuns, "run-dismiss-b1") || !slices.Contains(aliceFailedRuns, "run-dismiss-c-thread") {
+		t.Fatalf("initial alice failed runs = %v", aliceFailedRuns)
+	}
+	readRateLimitedCount := func() int64 {
+		t.Helper()
+		code, _, body := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/usage-summary?range=7d", nil, "")
+		if code != http.StatusOK {
+			t.Fatalf("usage-summary status=%d body=%s", code, body)
+		}
+		var summary struct {
+			ByFailureCode []struct {
+				Code  string `json:"code"`
+				Count int64  `json:"count"`
+			} `json:"by_failure_code"`
+		}
+		if err := json.Unmarshal(body, &summary); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range summary.ByFailureCode {
+			if entry.Code == "rate_limited" {
+				return entry.Count
+			}
+		}
+		return 0
+	}
+	rateLimitedBefore := readRateLimitedCount()
+	if rateLimitedBefore < 2 {
+		t.Fatalf("rate_limited usage summary before = %d, want >= 2", rateLimitedBefore)
+	}
+
+	// Single dismiss of run-dismiss-a1 by Alice: succeeds, broadcasts SSE invalidation,
+	// persists across fresh reads, is idempotent, does not affect Bob, usage-summary, or room run-statuses logs.
+	code, count, body := postDismiss(alice, acmeTenant, []string{"run-dismiss-a1"})
+	if code != http.StatusOK || count != 1 {
+		t.Fatalf("single dismiss status=%d count=%d body=%s", code, count, body)
+	}
+	for {
+		rec := readSSERecord(t, sseReader)
+		if rec.Event != "resource.invalidated" {
+			continue
+		}
+		var hint eventsStreamHint
+		decode(t, []byte(rec.Data), &hint)
+		if hint.TenantID == acmeTenant && hint.Resource == "room-run-status" && hint.ID == roomA {
+			break
+		}
+	}
+
+	// Repeat dismiss is idempotent with dismissed_count == 0.
+	code, count, body = postDismiss(alice, acmeTenant, []string{"run-dismiss-a1"})
+	if code != http.StatusOK || count != 0 {
+		t.Fatalf("idempotent repeat dismiss status=%d count=%d body=%s", code, count, body)
+	}
+
+	// Alice no longer sees roomA/run-dismiss-a1, while Bob still sees it.
+	aliceRoomIDs, aliceFailedRuns := readFailedRuns(alice, acmeTenant)
+	if slices.Contains(aliceRoomIDs, roomA) || slices.Contains(aliceFailedRuns, "run-dismiss-a1") {
+		t.Fatalf("alice still sees dismissed run: rooms=%v runs=%v", aliceRoomIDs, aliceFailedRuns)
+	}
+	bobRoomIDs, bobFailedRuns := readFailedRuns(bob, acmeTenant)
+	if !slices.Contains(bobRoomIDs, roomA) || !slices.Contains(bobFailedRuns, "run-dismiss-a1") {
+		t.Fatalf("bob should still see roomA failed run: rooms=%v runs=%v", bobRoomIDs, bobFailedRuns)
+	}
+
+	// 7-day failure distribution and Room run-statuses logs are unaffected.
+	if got := readRateLimitedCount(); got != rateLimitedBefore {
+		t.Fatalf("7-day rate_limited count changed after dismiss: got %d, want %d", got, rateLimitedBefore)
+	}
+	code, _, statusBody := env.request(alice, http.MethodGet, "/v0/rooms/"+roomA+"/run-statuses", nil, "")
+	if code != http.StatusOK || !strings.Contains(string(statusBody), "run-dismiss-a1") {
+		t.Fatalf("room run-statuses should retain failed run log entry: status=%d body=%s", code, statusBody)
+	}
+
+	// A newer failed Run in Room A automatically resurfaces for Alice.
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO agent_local_runs(run_id,context_key,status,status_room_id,terminal,attempt_count,visibility_kind,created_at,started_at,finished_at)
+		VALUES('run-dismiss-a2',$1,'failed',$2,'{"type":"failed","failure":{"code":"timeout"}}'::jsonb,1,'foreground',clock_timestamp()+interval '1 second',clock_timestamp()+interval '1 second',clock_timestamp()+interval '1 second')`,
+		ctxA, roomA); err != nil {
+		t.Fatal(err)
+	}
+	aliceRoomIDs, aliceFailedRuns = readFailedRuns(alice, acmeTenant)
+	if !slices.Contains(aliceRoomIDs, roomA) || !slices.Contains(aliceFailedRuns, "run-dismiss-a2") {
+		t.Fatalf("new failed run in roomA should resurface: rooms=%v runs=%v", aliceRoomIDs, aliceFailedRuns)
+	}
+
+	// Batch dismiss across Room A (new run), Room B, and Thread failure (with duplicate in batch).
+	code, count, body = postDismiss(alice, acmeTenant, []string{"run-dismiss-a2", "run-dismiss-b1", "run-dismiss-c-thread", "run-dismiss-b1"})
+	if code != http.StatusOK || count != 3 {
+		t.Fatalf("batch dismiss status=%d count=%d body=%s", code, count, body)
+	}
+	aliceRoomIDs, aliceFailedRuns = readFailedRuns(alice, acmeTenant)
+	if len(aliceRoomIDs) != 0 || len(aliceFailedRuns) != 0 {
+		t.Fatalf("expected all alice failed runs cleared (and older run-dismiss-a1 not resurrected): rooms=%v runs=%v", aliceRoomIDs, aliceFailedRuns)
+	}
+
+	// Security checks:
+	// 1. Non-member Bob cannot dismiss Alice's private Room failed Run.
+	if code, _, body := postDismiss(bob, acmeTenant, []string{"run-dismiss-b1"}); code != http.StatusNotFound {
+		t.Fatalf("non-member dismiss status=%d want 404 body=%s", code, body)
+	}
+	// 2. Non-owner Bob cannot dismiss Alice's /btw cabin failed Run even if member of parent room.
+	btwRoomID := createPrivateRoom(t, env, alice, "Alice BTW", "dismiss-btw-room")
+	if code, body := putRoomMember(t, env, alice, btwRoomID, "actor_acme_official", "member"); code != http.StatusOK {
+		t.Fatalf("add agent to btw %d %s", code, body)
+	}
+	if code, body := putRoomMember(t, env, alice, btwRoomID, "actor_acme_bob", "member"); code != http.StatusOK {
+		t.Fatalf("add bob to btw %d %s", code, body)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		UPDATE rooms SET side_chat_kind='btw', side_chat_of_room_id=$2, owner_human_actor_id='actor_acme_alice', memory_excluded=true, mute_notifications=true WHERE id=$1`,
+		btwRoomID, roomA); err != nil {
+		t.Fatal(err)
+	}
+	btwCtx, err := runtime.EnsureContext(t.Context(), agentruntimestate.EnsureContextInput{
+		Ref:             agentruntimestate.ContextRef{Kind: "meta", AgentID: acmeOfficialAgentManagementID, RoomID: btwRoomID},
+		TargetResidency: "active",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO agent_local_runs(run_id,context_key,status,status_room_id,terminal,started_at,finished_at)
+		VALUES('run-dismiss-btw-1',$1,'failed',$2,'{"type":"failed"}'::jsonb,clock_timestamp(),clock_timestamp())`,
+		btwCtx.Context.ContextKey, btwRoomID); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, body := postDismiss(bob, acmeTenant, []string{"run-dismiss-btw-1"}); code != http.StatusNotFound {
+		t.Fatalf("non-owner btw dismiss status=%d want 404 body=%s", code, body)
+	}
+	// Owner Alice CAN dismiss her own /btw cabin failed Run.
+	if code, count, body := postDismiss(alice, acmeTenant, []string{"run-dismiss-btw-1"}); code != http.StatusOK || count != 1 {
+		t.Fatalf("owner btw dismiss status=%d count=%d body=%s", code, count, body)
+	}
+
+	// 3. Cross-tenant isolation + atomic rollback when a batch mixes a valid run with a cross-tenant run.
+	roomD, _ := createFailedRoom(alice, "Atomic Batch Room", "run-dismiss-d1", false)
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO accounts(id,email,password_hash)
+		VALUES('account_other_dismiss','other-dismiss@example.com',$1)`,
+		lowCostIntegrationPasswordHash("other-dismiss@example.com", "teamhub-dev-other-dismiss")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO actors(id,tenant_id,kind,display_name,account_id)
+		VALUES('actor_other_dismiss_human','tenant_other_dismiss','human','Other Human','account_other_dismiss')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO actors(id,tenant_id,kind,display_name,handle)
+		VALUES('actor_other_dismiss_agent','tenant_other_dismiss','agent','Other Agent','@other-dismiss-agent')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO local_computers(
+			computer_id,display_name,status,owner_tenant_id,owner_actor_id,runtime_inventory,workspace_grants,runtime_diagnostics
+		) VALUES(
+			'computer_other_dismiss','Other Mac','online','tenant_other_dismiss','actor_other_dismiss_human','["codex"]','[]','[]'
+		)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO agent_registrations(
+			actor_id,tenant_id,agent_management_id,status,description,instructions,
+			runtime_model,created_by_actor_id,visibility_scope,agent_type,
+			computer_id,local_runtime_type,workspace_grant_id
+		) VALUES(
+			'actor_other_dismiss_agent','tenant_other_dismiss','mgmt_other_dismiss','active',
+			'fixture','fixture','gpt-test','actor_other_dismiss_human','workspace','general',
+			'computer_other_dismiss','codex','grant_files'
+		)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO rooms(id,tenant_id,name,created_by_actor_id)
+		VALUES('room_other_dismiss','tenant_other_dismiss','Other Room','actor_other_dismiss_human')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id,membership_epoch_id)
+		VALUES('room_other_dismiss','tenant_other_dismiss','actor_other_dismiss_human','owner','actor_other_dismiss_human','epoch_other_dismiss_h'),
+		      ('room_other_dismiss','tenant_other_dismiss','actor_other_dismiss_agent','member','actor_other_dismiss_human','epoch_other_dismiss_a')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO agent_execution_contexts(context_key,context_kind,agent_management_id,agent_actor_id,tenant_id,room_id,membership_epoch_id,target_residency)
+		VALUES('ctx_other_dismiss','meta','mgmt_other_dismiss','actor_other_dismiss_agent','tenant_other_dismiss','room_other_dismiss','epoch_other_dismiss_a','active')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO agent_local_runs(run_id,context_key,status,status_room_id,terminal,started_at,finished_at)
+		VALUES('run-other-tenant-1','ctx_other_dismiss','failed','room_other_dismiss','{"type":"failed"}'::jsonb,clock_timestamp(),clock_timestamp())`); err != nil {
+		t.Fatal(err)
+	}
+	otherHuman := env.login("other-dismiss", "teamhub-dev-other-dismiss")
+	if code, _, body := postDismiss(otherHuman, "tenant_other_dismiss", []string{"run-dismiss-d1"}); code != http.StatusNotFound {
+		t.Fatalf("cross-tenant dismiss status=%d want 404 body=%s", code, body)
+	}
+	// Mixed batch containing Alice's valid run-dismiss-d1 + cross-tenant run-other-tenant-1 must reject with 404 and NOT persist run-dismiss-d1.
+	if code, _, body := postDismiss(alice, acmeTenant, []string{"run-dismiss-d1", "run-other-tenant-1"}); code != http.StatusNotFound {
+		t.Fatalf("mixed cross-tenant batch status=%d want 404 body=%s", code, body)
+	}
+	aliceRoomIDs, aliceFailedRuns = readFailedRuns(alice, acmeTenant)
+	if !slices.Contains(aliceRoomIDs, roomD) || !slices.Contains(aliceFailedRuns, "run-dismiss-d1") {
+		t.Fatalf("failed mixed batch must roll back atomically: rooms=%v runs=%v", aliceRoomIDs, aliceFailedRuns)
+	}
+
+	// 4. Non-failed run is rejected with 404.
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO agent_local_runs(run_id,context_key,status,status_room_id,terminal,started_at,finished_at)
+		VALUES('run-dismiss-succeeded',$1,'succeeded',$2,'{"type":"succeeded"}'::jsonb,clock_timestamp()+interval '2 seconds',clock_timestamp()+interval '2 seconds')`,
+		ctxA, roomA); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, body := postDismiss(alice, acmeTenant, []string{"run-dismiss-succeeded"}); code != http.StatusNotFound {
+		t.Fatalf("succeeded run dismiss status=%d want 404 body=%s", code, body)
+	}
 }

@@ -73,6 +73,7 @@ import {
   ACTION_CENTER_COMPLETED_TTL_MS,
   type RecentlyCompletedTask,
 } from "../working-now";
+import { ActionCenterFailureDistribution } from "./action-center-failure-distribution";
 import type { ActionCenterTab } from "./action-center-summary";
 import { actionCenterMessages as m } from "./action-center.messages";
 import {
@@ -162,6 +163,7 @@ const LazyLiveCenterLivePanelsDock = lazy(() =>
 const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
 const EMPTY_WORK_ITEMS: readonly TeamHubWorkItem[] = [];
 const EMPTY_AGENTS: readonly TeamHubTenantAgent[] = [];
+const EMPTY_ATTENTION_ENTRIES = [] as const;
 const RELATIVE_TIME_TICK_MS = 30_000;
 const INITIAL_CLOSED_LIMIT = 6;
 const CLOSED_PAGE_STEP = 10;
@@ -424,12 +426,35 @@ export function LiveCenterPanel({
     [rooms],
   );
 
+  const effectiveFailedRoomsByRoomId = useMemo(() => {
+    if (!failedRoomsByRoomId || actions.dismissedRunIds.size === 0) {
+      return failedRoomsByRoomId;
+    }
+    const next = new Map<string, TenantFailedRoomRun>();
+    for (const [roomId, failedRun] of failedRoomsByRoomId) {
+      if (!actions.dismissedRunIds.has(failedRun.run_id)) {
+        next.set(roomId, failedRun);
+      }
+    }
+    return next;
+  }, [actions.dismissedRunIds, failedRoomsByRoomId]);
+
+  const effectiveFailedRoomIds = useMemo(() => {
+    if (actions.dismissedRunIds.size === 0 || !failedRoomsByRoomId) {
+      return failedRoomIds;
+    }
+    return failedRoomIds.filter((roomId) => {
+      const failedRun = failedRoomsByRoomId.get(roomId);
+      return !failedRun || !actions.dismissedRunIds.has(failedRun.run_id);
+    });
+  }, [actions.dismissedRunIds, failedRoomIds, failedRoomsByRoomId]);
+
   const model = useMemo(
     () =>
       buildLiveCenterModel({
         agents: agentsQuery.data?.items ?? EMPTY_AGENTS,
-        failedRoomIds,
-        failedRoomsByRoomId,
+        failedRoomIds: effectiveFailedRoomIds,
+        failedRoomsByRoomId: effectiveFailedRoomsByRoomId,
         filter,
         inbox: inbox.data,
         nowMs,
@@ -440,8 +465,8 @@ export function LiveCenterPanel({
       }),
     [
       agentsQuery.data?.items,
-      failedRoomIds,
-      failedRoomsByRoomId,
+      effectiveFailedRoomIds,
+      effectiveFailedRoomsByRoomId,
       filter,
       inbox.data,
       nowMs,
@@ -706,6 +731,19 @@ export function LiveCenterPanel({
     model.blockedTerminals.length > 0 ||
     model.dueTrackingItems.length > 0 ||
     model.attentionEntries.length > 0;
+  const hasFailedAttention = model.attentionEntries.some(
+    (entry) => entry.failed || entry.threads.some((child) => child.failed),
+  );
+  const historicalFailureDistribution =
+    !hasFailedAttention && !filterActive ? (
+      <ActionCenterFailureDistribution
+        allowHistoricalOnly
+        attentionEntries={EMPTY_ATTENTION_ENTRIES}
+        queryClient={queryClient ?? undefined}
+        runtime={runtime}
+        tenantId={tenantId}
+      />
+    ) : null;
   const hasSnoozedExtras =
     (view === "all" || view === "needs-you" || filter.snoozedOnly) &&
     (model.snoozedDecisions.length > 0 ||
@@ -1273,6 +1311,7 @@ export function LiveCenterPanel({
                     }
                   />
                 ) : null}
+                {historicalFailureDistribution}
 
                 <LiveCenterAutomationsSection
                   agentActorId={filter.agentActorId}
@@ -1356,6 +1395,7 @@ export function LiveCenterPanel({
                     }
                   />
                 ) : null}
+                {historicalFailureDistribution}
               </div>
             ) : view === "live" ? (
               <div className="flex flex-col gap-3.5">

@@ -14,6 +14,7 @@ import {
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { formatFailedLatestActivityStage } from "../runtime-status/runtime-failure-message";
 import type { TenantFailedRoomRun } from "../use-room-activity";
 import { actionCenterMessages as m } from "./action-center.messages";
 
@@ -106,35 +107,12 @@ export function formatFailureCodeBadge(code: string, t: Translate): string {
   }
 }
 
-/** Localizes bare runtime activity stage tokens (e.g. `responding`) while leaving free-form prose intact. */
+/** Localizes bare runtime activity stage tokens (e.g. `responding`) for failed cards while leaving free-form prose intact. */
 export function formatLatestActivityStage(
   raw: string | null | undefined,
   t: Translate,
 ): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  switch (trimmed.toLowerCase()) {
-    case "responding":
-      return t(m.activityStageResponding);
-    case "thinking":
-      return t(m.activityStageThinking);
-    case "running":
-      return t(m.activityStageRunning);
-    case "queued":
-      return t(m.activityStageQueued);
-    case "planning":
-      return t(m.activityStagePlanning);
-    case "searching":
-      return t(m.activityStageSearching);
-    case "writing":
-      return t(m.activityStageWriting);
-    case "waiting_tool":
-    case "tool_running":
-      return t(m.activityStageWaitingTool);
-    default:
-      return raw;
-  }
+  return formatFailedLatestActivityStage(raw, t);
 }
 
 function collectLocalFailureDistribution(
@@ -158,11 +136,13 @@ function collectLocalFailureDistribution(
 }
 
 export function ActionCenterFailureDistribution({
+  allowHistoricalOnly = false,
   attentionEntries,
   queryClient,
   runtime,
   tenantId,
 }: {
+  readonly allowHistoricalOnly?: boolean;
   readonly attentionEntries: readonly AttentionFailureEntry[];
   readonly queryClient: QueryClient | undefined;
   readonly runtime: TeamHubRuntime | null;
@@ -180,8 +160,20 @@ export function ActionCenterFailureDistribution({
     () => collectLocalFailureDistribution(attentionEntries),
     [attentionEntries],
   );
-  if (!hasFailedAttention) return null;
-  if (queryClient && runtime && typeof runtime.client.api?.GET === "function") {
+  const canQueryWeekly = Boolean(
+    queryClient && runtime && typeof runtime.client.api?.GET === "function",
+  );
+  if (!hasFailedAttention) {
+    if (!allowHistoricalOnly || !canQueryWeekly || !runtime) return null;
+    return (
+      <ActionCenterWeeklyFailureDistribution
+        client={runtime.client}
+        fallbackItems={fallbackItems}
+        tenantId={tenantId}
+      />
+    );
+  }
+  if (canQueryWeekly && runtime) {
     return (
       <ActionCenterWeeklyFailureDistribution
         client={runtime.client}

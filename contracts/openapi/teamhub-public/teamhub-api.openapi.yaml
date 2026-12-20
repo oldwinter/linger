@@ -2811,6 +2811,8 @@ paths:
     $ref: '../paths/teamhub-public-needs-you-inbox.yaml#/needsYouInboxUnsnooze'
   /v0/tenants/{tenantId}/room-activity:
     $ref: '../paths/room-run-control.yaml#/tenantRoomActivity'
+  /v0/tenants/{tenantId}/room-activity/failed-runs/dismiss:
+    $ref: '../paths/room-run-control.yaml#/dismissTenantFailedRoomRuns'
   /v0/tenants/{tenantId}/usage-summary:
     $ref: '../paths/room-run-control.yaml#/tenantUsageSummary'
   /v0/tenants/{tenantId}/sidebar-organization:
