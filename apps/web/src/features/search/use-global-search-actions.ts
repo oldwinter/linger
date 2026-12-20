@@ -7,7 +7,7 @@ import {
   type Dispatch,
   type SetStateAction,
 } from "react";
-import { useNavigate } from "react-router";
+import { createPath, useLocation, useNavigate } from "react-router";
 
 import { helperUiMsg } from "@/features/helpers/ui.messages";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
@@ -16,6 +16,7 @@ import { registerVoiceSearch } from "@/features/rooms/chat/voice-mode/voice-ui-b
 import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
 import { OPEN_ACTION_CENTER_EVENT } from "@/features/rooms/action-center/action-center-events";
 import { roomChatPath } from "@/features/rooms/room-routes";
+import { createSourceJumpState } from "@/features/rooms/source-jump";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useT } from "@/i18n/use-translation";
@@ -63,6 +64,7 @@ export function useOpenResult({
   tenantId: string;
 }) {
   const queryClient = useQueryClient();
+  const location = useLocation();
   const navigate = useNavigate();
   const t = useT();
   const mode = useInterfaceMode();
@@ -219,7 +221,14 @@ export function useOpenResult({
       if (debouncedRaw)
         setStore(recordGlobalSearchQuery(tenantId, debouncedRaw));
       onClose();
-      void navigate(path);
+      if (result.kind === "message") {
+        void navigate(path, {
+          replace: createPath(location) === path,
+          state: createSourceJumpState(),
+        });
+      } else {
+        void navigate(path);
+      }
     } catch (cause) {
       setOpenError(
         cause instanceof Error && cause.message

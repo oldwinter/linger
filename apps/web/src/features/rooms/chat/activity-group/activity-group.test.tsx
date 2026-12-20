@@ -729,6 +729,11 @@ describe("AgentActivityGroup inside MessageTimeline", () => {
     expect(toggleBtn).toHaveAttribute("aria-expanded", "true");
     const focusedRow = container.querySelector('[data-message-id="c2"]');
     expect(focusedRow).toHaveAttribute("data-focused", "true");
+    expect(focusedRow).toHaveClass(
+      "message-row-focused",
+      "agent-activity-row-focused",
+    );
+    expect(focusedRow).toHaveAttribute("data-focus-pulse", "odd");
   });
 
   it("renders Simplified Chinese copy cleanly when language is zh-CN", async () => {
