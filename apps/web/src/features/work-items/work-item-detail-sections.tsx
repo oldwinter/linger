@@ -10,21 +10,19 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type {
-  TeamHubWorkItem,
-  TeamHubWorkItemTimelineEntry,
-} from "@/features/teamhub/teamhub-types";
-import { formatLocale, type Translate } from "@/i18n/language";
+import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
+import { classifyTimelineEntries } from "./clarity-lingerx/work-item-clarity-model";
+import { WorkItemClarityTimeline } from "./clarity-lingerx/work-item-clarity-timeline";
 import { WorkItemAssigneePicker } from "./work-item-assignee-picker";
 import { WorkItemCopyStatus } from "./work-item-copy-status";
 import { currentDashboardActorId } from "./work-item-dashboard-filters";
 import { updateFailureMessage } from "./work-item-failure";
-import { formatWorkItemDate } from "./work-item-format";
-import { workItemStateLabel } from "./work-item-labels";
 import { workItemsMessages as m } from "./work-items.messages";
 import {
   tenantWorkItemTimelineQueryOptions,
@@ -169,15 +167,27 @@ export function WorkItemTimelineSection({
 }) {
   const { client } = useTeamHubRuntime();
   const { language, t } = useTranslation();
+  const isSimple = Boolean(useInterfaceMode()?.simple);
   const locale = formatLocale(language);
   const timeline = useQuery(
     tenantWorkItemTimelineQueryOptions(client, tenantId, workItemId),
   );
   const [allTimeline, setAllTimeline] = useState(false);
   const timelineEntries = Array.isArray(timeline.data) ? timeline.data : [];
+  const collapsedPool = isSimple
+    ? (() => {
+        const priority = classifyTimelineEntries(timelineEntries)
+          .filter((entry) => entry.isSimplePriority)
+          .map((entry) => entry.entry);
+        return priority.length > 0 ? priority : timelineEntries;
+      })()
+    : timelineEntries;
   const shownTimeline = allTimeline
     ? timelineEntries
-    : timelineEntries.slice(-limit);
+    : collapsedPool.slice(-limit);
+  const hasHiddenEntries =
+    collapsedPool.length > limit ||
+    collapsedPool.length < timelineEntries.length;
 
   return (
     <section aria-label={t(m.timeline)} className="space-y-2">
@@ -193,25 +203,8 @@ export function WorkItemTimelineSection({
       {timeline.isSuccess && !shownTimeline.length ? (
         <p className="text-sm text-app-muted">{t(m.noActivityYet)}</p>
       ) : null}
-      <ol className="space-y-2">
-        {shownTimeline.map((entry) => (
-          <li
-            className="flex items-baseline gap-2 text-xs text-app-muted"
-            key={timelineEntryKey(entry)}
-          >
-            <time
-              className="shrink-0 tabular-nums"
-              dateTime={timelineEntryTime(entry)}
-            >
-              {formatWorkItemDate(timelineEntryTime(entry), locale)}
-            </time>
-            <span className="min-w-0 text-app-body [overflow-wrap:anywhere]">
-              {timelineEntryLabel(entry, t)}
-            </span>
-          </li>
-        ))}
-      </ol>
-      {timelineEntries.length > limit ? (
+      <WorkItemClarityTimeline entries={shownTimeline} locale={locale} />
+      {hasHiddenEntries ? (
         <WorkItemExpandListToggle
           expanded={allTimeline}
           noun="event"
@@ -362,74 +355,4 @@ export function WorkItemExpandListToggle({
           })}
     </button>
   );
-}
-
-function timelineEntryKey(entry: TeamHubWorkItemTimelineEntry) {
-  return entry.type === "comment"
-    ? `comment:${entry.comment.id}`
-    : `activity:${entry.activity.id}`;
-}
-
-function timelineEntryTime(entry: TeamHubWorkItemTimelineEntry) {
-  return entry.type === "comment"
-    ? entry.comment.created_at
-    : entry.activity.occurred_at;
-}
-
-function timelineEntryLabel(entry: TeamHubWorkItemTimelineEntry, t: Translate) {
-  if (entry.type === "comment") {
-    return t(m.timelineCommented, { name: entry.comment.author.display_name });
-  }
-  const { activity } = entry;
-  return t(m.timelineActorAction, {
-    action: activityAction(activity, t),
-    name: activity.actor.display_name,
-  });
-}
-
-function activityAction(
-  activity: Extract<
-    TeamHubWorkItemTimelineEntry,
-    { type: "activity" }
-  >["activity"],
-  t: Translate,
-) {
-  switch (activity.kind) {
-    case "created":
-      return t(m.timelineCreated);
-    case "metadata_updated":
-      return t(m.timelineUpdated);
-    case "state_transitioned":
-      return activity.to_state
-        ? t(m.timelineMovedTo, {
-            state: workItemStateLabel({ state: activity.to_state }, t),
-          })
-        : t(m.timelineChangedState);
-    case "archived":
-      return t(m.timelineArchived);
-    case "unarchived":
-      return t(m.timelineUnarchived);
-    case "assignment_added":
-      return t(m.timelineAssigneeAdded);
-    case "assignment_removed":
-      return t(m.timelineAssigneeRemoved);
-    case "access_grant_added":
-      return t(m.timelineAccessGranted);
-    case "access_grant_removed":
-      return t(m.timelineAccessRevoked);
-    case "comment_edited":
-      return t(m.timelineCommentEdited);
-    case "comment_deleted":
-      return t(m.timelineCommentDeleted);
-    case "work_room_created":
-      return t(m.timelineWorkRoomCreated);
-    case "execution_control_requested":
-      return t(m.timelineExecutionChangeRequested);
-    case "task_recovery_decision":
-      return t(m.timelineRecoveryDecision);
-    case "mandate_recorded":
-      return t(m.timelineMandateRecorded);
-    default:
-      return String(activity.kind ?? "");
-  }
 }

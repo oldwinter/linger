@@ -39,6 +39,9 @@ import { formatLocale, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 
+import { deriveWorkItemWaitingBasis } from "./clarity-lingerx/work-item-clarity-model";
+import { WorkItemLifecycleStrip } from "./clarity-lingerx/work-item-lifecycle-strip";
+import { WorkItemWaitingBasisCard } from "./clarity-lingerx/work-item-waiting-basis-card";
 import {
   AgentTaskCloseGuardBanner,
   isWorkItemCloseGuardError,
@@ -417,6 +420,8 @@ export function WorkItemDetailDrawer({
         t,
       )
     : undefined;
+  const showWaitingBasisCard =
+    !editing && deriveWorkItemWaitingBasis(item).shouldShow;
 
   return (
     <>
@@ -558,6 +563,17 @@ export function WorkItemDetailDrawer({
             </p>
           ) : null}
 
+          {!editing ? (
+            <>
+              <WorkItemLifecycleStrip
+                item={item}
+                onOpenItem={openRelatedWorkItem}
+                tenantId={tenantId}
+              />
+              <WorkItemWaitingBasisCard item={item} tenantId={tenantId} />
+            </>
+          ) : null}
+
           <WorkItemSupplementalSections
             item={item}
             onOpenItem={openRelatedWorkItem}
@@ -587,7 +603,7 @@ export function WorkItemDetailDrawer({
               </>
             ) : null}
 
-            {item.wait_reason ? (
+            {!showWaitingBasisCard && item.wait_reason ? (
               <>
                 <dt className="text-muted-foreground">{t(m.waitReason)}</dt>
                 <dd className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">
@@ -596,7 +612,7 @@ export function WorkItemDetailDrawer({
               </>
             ) : null}
 
-            {item.wake_source ? (
+            {!showWaitingBasisCard && item.wake_source ? (
               <>
                 <dt className="text-muted-foreground">{t(m.wakeSource)}</dt>
                 <dd className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">
@@ -605,7 +621,8 @@ export function WorkItemDetailDrawer({
               </>
             ) : null}
 
-            {Array.isArray(item.active_automations) &&
+            {!showWaitingBasisCard &&
+            Array.isArray(item.active_automations) &&
             item.active_automations.length > 0 ? (
               <>
                 <dt className="text-muted-foreground">
@@ -645,7 +662,7 @@ export function WorkItemDetailDrawer({
               </>
             ) : null}
 
-            {item.snoozed_until ? (
+            {!showWaitingBasisCard && item.snoozed_until ? (
               <>
                 <dt className="text-muted-foreground">{t(m.snoozedUntil)}</dt>
                 <dd className="tabular-nums text-foreground">

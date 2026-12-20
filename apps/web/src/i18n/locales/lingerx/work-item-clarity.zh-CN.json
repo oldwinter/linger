@@ -1,0 +1,32 @@
+{
+  "workItemClarity": {
+    "doneMeansCollapseAria": "收起完成标准",
+    "doneMeansExpandAria": "展开完成标准",
+    "doneMeansProgressBadge": "已通过 {passed}/{total}",
+    "doneMeansReadyHint": "查看或补充标准",
+    "doneMeansSubtitle": "明确完成标准与交付依据",
+    "lifecycleHeading": "推进状态",
+    "lifecycleLockedArchived": "请先恢复此工作项后再调整状态",
+    "lifecycleLockedByAgent": "执行 Agent 正在推进，暂不可手动切换",
+    "lifecycleMoveTo": "切换至{stage}",
+    "lifecycleNextAction": "下一步：{stage}",
+    "lifecycleRegionAria": "工作项推进阶段",
+    "lifecycleUpdating": "正在更新状态…",
+    "timelineCategoryActivity": "动态",
+    "timelineCategoryAssignment": "指派",
+    "timelineCategoryComment": "评论",
+    "timelineCategoryTransition": "状态变更",
+    "waitingApprovalFallback": "等待你的审批确认后继续推进",
+    "waitingBasisRegionAria": "等待依据",
+    "waitingBasisTitle": "当前等待",
+    "waitingBudgetFallback": "已达到预算上限，当前处于暂停状态",
+    "waitingGenericFallback": "等待外部进展或后续更新",
+    "waitingInlineSeparator": "·",
+    "waitingSnoozeLabel": "延后至",
+    "waitingWakeLabel": "唤醒条件",
+    "waitingWatchersCount": {
+      "other": "{count} 个自动化值守中"
+    },
+    "waitingWatchersLabel": "值守自动化"
+  }
+}
