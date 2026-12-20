@@ -6,6 +6,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 
+import { actionHomeFeedQueryKey } from "@/features/action-home/action-home-query-keys";
 import { collectTeamHubCursorPages } from "@/features/teamhub/teamhub-cursor-pages";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import {
@@ -257,6 +258,9 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
         queryKey: needsYouInboxQueryKey(tenantId),
       });
       void queryClient.invalidateQueries({
+        queryKey: actionHomeFeedQueryKey(tenantId),
+      });
+      void queryClient.invalidateQueries({
         queryKey: ["personal-pulse", "goals", tenantId],
       });
       void queryClient.invalidateQueries({
@@ -331,6 +335,9 @@ export function useUpdateWorkItem(tenantId: string, workItemId: string) {
         queryKey: needsYouInboxQueryKey(tenantId),
       });
       void queryClient.invalidateQueries({
+        queryKey: actionHomeFeedQueryKey(tenantId),
+      });
+      void queryClient.invalidateQueries({
         queryKey: ["personal-pulse", "goals", tenantId],
       });
       void queryClient.invalidateQueries({
@@ -366,6 +373,9 @@ export function refreshWorkItemsAfterArchive(
   }
   void queryClient.invalidateQueries({
     queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
+  });
+  void queryClient.invalidateQueries({
+    queryKey: actionHomeFeedQueryKey(tenantId),
   });
   void queryClient.invalidateQueries({
     queryKey: ["personal-pulse", "goals", tenantId],
@@ -485,6 +495,9 @@ function refreshAfterAssignment(
   });
   void queryClient.invalidateQueries({
     queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
+  });
+  void queryClient.invalidateQueries({
+    queryKey: actionHomeFeedQueryKey(tenantId),
   });
   void queryClient.invalidateQueries({
     queryKey: tenantWorkItemTimelineQueryKey(tenantId, workItemId),

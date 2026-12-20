@@ -10,6 +10,7 @@ import {
 } from "@tanstack/react-query";
 import { useEffect } from "react";
 
+import { actionHomeFeedQueryKey } from "@/features/action-home/action-home-query-keys";
 import {
   externalConnectionsQueryKey,
   tenantExternalConnectionsQueryKey,
@@ -157,7 +158,12 @@ async function applyRoomEvent(
       ? refreshActiveQueries(queryClient, [
           tenantRoomActivityQueryKey(tenantId),
           tenantSideChatsQueryKey(tenantId),
-          needsYouInboxQueryKey(tenantId),
+          ...(event.event_type === "work_item.changed"
+            ? []
+            : [
+                needsYouInboxQueryKey(tenantId),
+                actionHomeFeedQueryKey(tenantId),
+              ]),
         ])
       : undefined,
     event.event_type === "agent_run.status_changed"
@@ -174,7 +180,10 @@ async function applyRoomEvent(
         ])
       : undefined,
     event.event_type === "card.changed"
-      ? refreshActiveQueries(queryClient, [needsYouInboxQueryKey(tenantId)])
+      ? refreshActiveQueries(queryClient, [
+          needsYouInboxQueryKey(tenantId),
+          actionHomeFeedQueryKey(tenantId),
+        ])
       : undefined,
     event.event_type === "work_item.changed"
       ? refreshWorkItems(queryClient, tenantId)
@@ -254,6 +263,7 @@ async function applyInvalidation(
         tenantRoomActivityQueryKey(tenantId),
         tenantSideChatsQueryKey(tenantId),
         needsYouInboxQueryKey(tenantId),
+        actionHomeFeedQueryKey(tenantId),
         routineRunsQueryPrefix(tenantId),
         ...(hint.id ? [roomContextTelemetryQueryKey(tenantId, hint.id)] : []),
       ]);
@@ -343,6 +353,7 @@ async function applyInvalidation(
         externalConnectionsQueryKey(),
         tenantExternalConnectionsQueryKey(tenantId),
         tenantRoutinesQueryKey(tenantId),
+        actionHomeFeedQueryKey(tenantId),
       ]);
       return;
     case "work-items":
@@ -385,12 +396,13 @@ function refreshAgentStatus(queryClient: QueryClient, tenantId: string) {
   ]);
 }
 
-// The Work Item dashboard, details, Task lists, and Needs You inbox of the Tenant.
+// The Work Item dashboard, details, Task lists, Needs You inbox, and Action Desk of the Tenant.
 function refreshWorkItems(queryClient: QueryClient, tenantId: string) {
   return refreshActiveQueries(queryClient, [
     ["teamhub", tenantId, "work-items"],
     ["teamhub", tenantId, "tasks"],
     needsYouInboxQueryKey(tenantId),
+    actionHomeFeedQueryKey(tenantId),
   ]);
 }
 

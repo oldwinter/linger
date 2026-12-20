@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { translate } from "@/i18n/language";
 
@@ -13,6 +14,8 @@ import {
   normalizeActionHomeFeed,
   normalizeActionHomeMuteRules,
   resolveActionHomeDetailPath,
+  resolveActionHomeError,
+  unwrapTeamHubError,
 } from "./action-home-model";
 import type { ActionHomeItem, ActionHomeMuteRule } from "./types";
 
@@ -280,5 +283,188 @@ describe("action-home model and terminology guards", () => {
       ],
     );
     expect(merged).toHaveLength(2);
+  });
+
+  it("maps structured TeamHub error codes and statuses into actionable feedback with refresh hints", () => {
+    const workItemCard: ActionHomeItem = {
+      can_mute: true,
+      category: "waiting_work_item",
+      created_at: "2026-12-20T09:00:00Z",
+      fact: "Follow up on release checklist",
+      id: "waiting:wi_1",
+      priority: "high",
+      source: "needs_you",
+      verb_kind: "resume",
+      work_item: {
+        state: "waiting",
+        version: 2,
+        work_item_id: "wi_1",
+      },
+    };
+    const decisionCard: ActionHomeItem = {
+      can_mute: false,
+      category: "decision_email",
+      created_at: "2026-12-20T09:00:00Z",
+      decision: {
+        can_quick_approve: true,
+        decision_id: "dec_1",
+        expected_version: 2,
+        kind: "connector_write",
+        message_id: "msg_1",
+        room_id: "room_1",
+        room_name: "Desk",
+      },
+      fact: "Send draft",
+      id: "decision:dec_1",
+      priority: "urgent",
+      source: "needs_you",
+      verb_kind: "send_draft",
+    };
+    const connectorCard: ActionHomeItem = {
+      can_mute: true,
+      category: "connector_expired",
+      connector: {
+        connection_id: "conn_1",
+        display_name: "Feishu Mail",
+        provider: "feishu",
+        revision: 2,
+        status: "expired",
+        supports_reauthorization: true,
+      },
+      created_at: "2026-12-20T09:00:00Z",
+      fact: "Feishu Mail",
+      id: "connector:conn_1",
+      priority: "high",
+      source: "connector_alert",
+      verb_kind: "reconnect",
+    };
+
+    const acceptance = resolveActionHomeError(
+      new TeamHubError({
+        code: "WORK_ITEM_ACCEPTANCE_REQUIRED",
+        message: "acceptance required",
+        status: 409,
+      }),
+      { item: workItemCard, t: translate, tenantId: "ten_1" },
+    );
+    expect(acceptance.shouldRefresh).toBe(true);
+    expect(acceptance.message).toBe(
+      actionHomeMessages.receiptAcceptanceRequired.source,
+    );
+    expect(acceptance.detailLink?.to).toBe("/t/ten_1/dashboard/wi_1");
+
+    const openWork = resolveActionHomeError(
+      new TeamHubError({
+        code: "WORK_ITEM_HAS_OPEN_WORK",
+        message: "open work",
+        status: 409,
+      }),
+      { item: workItemCard, t: translate, tenantId: "ten_1" },
+    );
+    expect(openWork.shouldRefresh).toBe(true);
+    expect(openWork.message).toBe(
+      actionHomeMessages.receiptBlockedByOpenWork.source,
+    );
+    expect(openWork.detailLink?.to).toBe("/t/ten_1/dashboard/wi_1");
+
+    const wrappedDigest = new Error("Digest changed", {
+      cause: new TeamHubError({
+        code: "PAYLOAD_DIGEST_MISMATCH",
+        message: "mismatch",
+        status: 409,
+      }),
+    });
+    expect(unwrapTeamHubError(wrappedDigest)?.code).toBe(
+      "PAYLOAD_DIGEST_MISMATCH",
+    );
+    const digestFeedback = resolveActionHomeError(wrappedDigest, {
+      item: decisionCard,
+      t: translate,
+      tenantId: "ten_1",
+    });
+    expect(digestFeedback.shouldRefresh).toBe(true);
+    expect(digestFeedback.message).toBe(
+      actionHomeMessages.receiptApprovalChanged.source,
+    );
+    expect(digestFeedback.detailLink?.to).toBe(
+      "/t/ten_1/rooms/room_1/chat?message=msg_1",
+    );
+
+    const connectorFeedback = resolveActionHomeError(
+      new TeamHubError({
+        code: "FEISHU_SCOPES_NOT_ENABLED",
+        message: "scopes missing",
+        status: 409,
+      }),
+      { item: connectorCard, t: translate, tenantId: "ten_1" },
+    );
+    expect(connectorFeedback.shouldRefresh).toBe(true);
+    expect(connectorFeedback.detailLink?.to).toBe("/t/ten_1/apps");
+    expect(connectorFeedback.message).toContain("Feishu Mail");
+
+    const conflict = resolveActionHomeError(
+      new TeamHubError({
+        code: "WORK_ITEM_CONFLICT",
+        message: "state conflicts",
+        status: 409,
+      }),
+      { item: workItemCard, t: translate, tenantId: "ten_1" },
+    );
+    expect(conflict.shouldRefresh).toBe(true);
+    expect(conflict.message).toBe(actionHomeMessages.receiptItemChanged.source);
+    expect(conflict.detailLink?.to).toBe("/t/ten_1/dashboard/wi_1");
+
+    const notFound = resolveActionHomeError(
+      new TeamHubError({
+        code: "NOT_FOUND",
+        message: "missing",
+        status: 404,
+      }),
+      { item: workItemCard, t: translate, tenantId: "ten_1" },
+    );
+    expect(notFound.shouldRefresh).toBe(true);
+    expect(notFound.detailLink).toBeUndefined();
+    expect(notFound.message).toBe(
+      actionHomeMessages.receiptItemUnavailable.source,
+    );
+
+    const forbidden = resolveActionHomeError(
+      new TeamHubError({
+        code: "WORK_ITEM_FORBIDDEN",
+        message: "forbidden",
+        status: 403,
+      }),
+      { item: workItemCard, t: translate, tenantId: "ten_1" },
+    );
+    expect(forbidden.shouldRefresh).toBe(true);
+    expect(forbidden.message).toBe(
+      actionHomeMessages.receiptActionForbidden.source,
+    );
+
+    const unauth = resolveActionHomeError(
+      new TeamHubError({
+        code: "UNAUTHENTICATED",
+        message: "expired",
+        status: 401,
+      }),
+      { item: workItemCard, t: translate, tenantId: "ten_1" },
+    );
+    expect(unauth.shouldRefresh).toBe(false);
+    expect(unauth.message).toBe(
+      actionHomeMessages.receiptSessionExpired.source,
+    );
+
+    const serverErr = resolveActionHomeError(
+      new TeamHubError({
+        code: "INTERNAL",
+        message: "boom",
+        status: 500,
+      }),
+      { item: workItemCard, t: translate, tenantId: "ten_1" },
+    );
+    expect(serverErr.shouldRefresh).toBe(false);
+    expect(serverErr.message).toBe(
+      actionHomeMessages.receiptActionFailed.source,
+    );
   });
 });

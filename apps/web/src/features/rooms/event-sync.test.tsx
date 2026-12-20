@@ -6,6 +6,7 @@ import {
 import { render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+import { actionHomeFeedQueryKey } from "@/features/action-home/action-home-query-keys";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { antigravityAccountsQueryKey } from "@/features/local-models/antigravity-accounts-queries";
 import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
@@ -661,6 +662,47 @@ describe("TeamHub event signals", () => {
     lab.stop();
     stopForbidden();
     stopUnsupported();
+    queryClient.clear();
+  });
+
+  it("refreshes Action Home feed on work item, card, and connection signals", async () => {
+    const queryClient = new QueryClient();
+    const actionHome = observe(queryClient, actionHomeFeedQueryKey("tenant-a"));
+    await vi.waitFor(() => expect(actionHome.fetch).toHaveBeenCalledTimes(1));
+
+    await applyTeamHubEventSignal(queryClient, {
+      event: roomEvent("work_item.changed"),
+      type: "room.event",
+    });
+    await vi.waitFor(() => expect(actionHome.fetch).toHaveBeenCalledTimes(2));
+
+    await applyTeamHubEventSignal(queryClient, {
+      event: roomEvent("card.changed"),
+      type: "room.event",
+    });
+    await vi.waitFor(() => expect(actionHome.fetch).toHaveBeenCalledTimes(3));
+
+    await applyTeamHubEventSignal(queryClient, {
+      hint: {
+        id: "conn-1",
+        resource: "connections",
+        tenant_id: "tenant-a",
+      },
+      type: "resource.invalidated",
+    });
+    await vi.waitFor(() => expect(actionHome.fetch).toHaveBeenCalledTimes(4));
+
+    await applyTeamHubEventSignal(queryClient, {
+      hint: {
+        id: "wi-1",
+        resource: "work-items",
+        tenant_id: "tenant-a",
+      },
+      type: "resource.invalidated",
+    });
+    await vi.waitFor(() => expect(actionHome.fetch).toHaveBeenCalledTimes(5));
+
+    actionHome.stop();
     queryClient.clear();
   });
 });

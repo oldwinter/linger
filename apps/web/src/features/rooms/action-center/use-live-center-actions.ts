@@ -1,6 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { actionHomeFeedQueryKey } from "@/features/action-home/action-home-query-keys";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -164,6 +165,9 @@ export function useLiveCenterActions({
           queryKey: needsYouInboxQueryKey(tenantId),
         }),
         queryClient.invalidateQueries({
+          queryKey: actionHomeFeedQueryKey(tenantId),
+        }),
+        queryClient.invalidateQueries({
           queryKey: ["teamhub", tenantId, "work-items"],
         }),
         ...(workItemId
@@ -275,6 +279,9 @@ export function useLiveCenterActions({
             }),
             queryClient.invalidateQueries({
               queryKey: needsYouInboxQueryKey(tenantId),
+            }),
+            queryClient.invalidateQueries({
+              queryKey: actionHomeFeedQueryKey(tenantId),
             }),
           ]);
         }
@@ -421,6 +428,9 @@ export function useLiveCenterActions({
           }),
           queryClient.invalidateQueries({
             queryKey: ["agent-look-around-suggestions", tenantId],
+          }),
+          queryClient.invalidateQueries({
+            queryKey: actionHomeFeedQueryKey(tenantId),
           }),
         );
       }

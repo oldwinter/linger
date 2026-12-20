@@ -719,4 +719,325 @@ describe("Action Home feed, in-place verb actions, and mute learning", () => {
       });
     }
   });
+
+  it("self-heals stale 409 conflicts with a detail link and surfaces acceptance/open-work guidance instead of a generic error", async () => {
+    const waitingCard: ActionHomeItem = {
+      can_mute: true,
+      category: "waiting_work_item",
+      context_label: "Edge AI Lead",
+      created_at: "2026-12-20T09:00:00Z",
+      fact: "Fix Compute Mesh localization",
+      id: "waiting:wi_stale_1",
+      mute_key: "needs_you.waiting_work_item",
+      mute_label: "Waiting follow-ups",
+      priority: "high",
+      secondary_verb_kind: "archive_done",
+      source: "needs_you",
+      verb_kind: "resume",
+      work_item: {
+        number: 532,
+        room_id: "room_1",
+        room_name: "Edge AI Lead",
+        state: "waiting",
+        version: 2,
+        work_item_id: "wi_stale_1",
+      },
+    };
+    let currentItems: ActionHomeItem[] = [waitingCard];
+    let feedFetches = 0;
+    let mode: "conflict" | "acceptance" | "open_work" = "conflict";
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", () => {
+        feedFetches += 1;
+        return {
+          counts: {
+            connector_alert: 0,
+            due_followup: 0,
+            look_around: 0,
+            muted: 0,
+            needs_you: currentItems.length,
+            total: currentItems.length,
+          },
+          generated_at: "2026-12-20T09:02:00Z",
+          items: currentItems,
+          muted_rules: [],
+        };
+      })
+      .on("POST", "/v0/work-items/{workItemId}/transitions", () => {
+        if (mode === "conflict") {
+          currentItems = [];
+          return teamHubErrorResponse(
+            409,
+            "WORK_ITEM_CONFLICT",
+            "Work Item state conflicts with the request",
+          );
+        }
+        if (mode === "acceptance") {
+          return teamHubErrorResponse(
+            409,
+            "WORK_ITEM_ACCEPTANCE_REQUIRED",
+            "Review and confirm the acceptance checklist in Work Item details",
+          );
+        }
+        return teamHubErrorResponse(
+          409,
+          "WORK_ITEM_HAS_OPEN_WORK",
+          "work item has open work blocking close",
+        );
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterActionHomeStrip tenantId="tenant_1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const primaryBtn = await screen.findByTestId(
+      "action-home-primary-waiting:wi_stale_1",
+    );
+    expect(feedFetches).toBe(1);
+
+    // 1. Stale 409 WORK_ITEM_CONFLICT -> refreshes feed, removes stale card, shows specific guidance + detail link.
+    fireEvent.click(primaryBtn);
+    const receipt = await screen.findByTestId("action-home-receipt");
+    expect(receipt).toHaveTextContent(/status changed/i);
+    expect(receipt).not.toHaveTextContent(/Could not complete that action/i);
+    expect(screen.getByTestId("action-home-receipt-link")).toHaveAttribute(
+      "href",
+      "/t/tenant_1/dashboard/wi_stale_1",
+    );
+    await waitFor(() => {
+      expect(feedFetches).toBeGreaterThanOrEqual(2);
+      expect(
+        screen.queryByTestId("action-home-card-waiting:wi_stale_1"),
+      ).toBeNull();
+    });
+
+    // 2. Manual refresh clears stale danger receipt and loads updated items.
+    currentItems = [waitingCard];
+    mode = "acceptance";
+    fireEvent.click(screen.getByTestId("action-home-refresh"));
+    await screen.findByTestId("action-home-card-waiting:wi_stale_1");
+    await waitFor(() => {
+      expect(screen.queryByTestId("action-home-receipt")).toBeNull();
+    });
+
+    // 3. Acceptance checklist blocker -> shows clear acceptance message + detail link.
+    fireEvent.click(
+      screen.getByTestId("action-home-secondary-waiting:wi_stale_1"),
+    );
+    expect(await screen.findByTestId("action-home-receipt")).toHaveTextContent(
+      /acceptance checklist/i,
+    );
+
+    // 4. Open work close guard -> shows open-work guidance + detail link.
+    mode = "open_work";
+    fireEvent.click(
+      screen.getByTestId("action-home-secondary-waiting:wi_stale_1"),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("action-home-receipt")).toHaveTextContent(
+        /active work or pending approvals/i,
+      );
+    });
+  });
+
+  it("uses valid two-step undo for ordinary waiting work items and omits invalid undo for waiting managed tasks", async () => {
+    const ordinaryCard: ActionHomeItem = {
+      can_mute: true,
+      category: "waiting_work_item",
+      created_at: "2026-12-20T09:00:00Z",
+      fact: "Confirm partner sign-off",
+      id: "waiting:wi_ord_1",
+      mute_key: "needs_you.waiting_work_item",
+      priority: "high",
+      secondary_verb_kind: "archive_done",
+      source: "needs_you",
+      verb_kind: "resume",
+      work_item: {
+        number: 201,
+        state: "waiting",
+        version: 3,
+        work_item_id: "wi_ord_1",
+      },
+    };
+    const managedCard: ActionHomeItem = {
+      can_mute: true,
+      category: "waiting_work_item",
+      created_at: "2026-12-20T09:00:00Z",
+      fact: "Interrupted managed task",
+      id: "waiting:wi_mgr_1",
+      mute_key: "needs_you.waiting_work_item",
+      priority: "high",
+      secondary_verb_kind: "archive_done",
+      source: "needs_you",
+      verb_kind: "review",
+      work_item: {
+        number: 532,
+        state: "waiting",
+        version: 2,
+        work_item_id: "wi_mgr_1",
+      },
+    };
+
+    const transitions: Array<{
+      expected_version?: number;
+      id: string;
+      resolution?: string;
+      state?: string;
+    }> = [];
+    let currentItems: ActionHomeItem[] = [ordinaryCard, managedCard];
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/action-home", () => ({
+        counts: {
+          connector_alert: 0,
+          due_followup: 0,
+          look_around: 0,
+          muted: 0,
+          needs_you: currentItems.length,
+          total: currentItems.length,
+        },
+        generated_at: "2026-12-20T09:02:00Z",
+        items: currentItems,
+        muted_rules: [],
+      }))
+      .on(
+        "POST",
+        "/v0/work-items/{workItemId}/transitions",
+        ({ body, params }) => {
+          const workItemId = params.workItemId ?? "";
+          const payload = (body ?? {}) as {
+            expected_version?: number;
+            resolution?: string;
+            state?: string;
+          };
+          transitions.push({
+            expected_version: payload.expected_version,
+            id: workItemId,
+            resolution: payload.resolution,
+            state: payload.state,
+          });
+          const isManaged = workItemId === "wi_mgr_1";
+          if (payload.state === "resolved") {
+            currentItems = currentItems.filter(
+              (it) => it.work_item?.work_item_id !== workItemId,
+            );
+          } else if (payload.state === "waiting" && !isManaged) {
+            currentItems = [ordinaryCard, ...currentItems];
+          }
+          return {
+            assignees: [],
+            created_at: "2026-12-20T08:00:00Z",
+            created_by: {
+              display_name: "Alex",
+              id: "actor_human_1",
+              kind: "human" as const,
+              tenant_id: "tenant_1",
+            },
+            description: "",
+            explicit_access_grants: [],
+            id: workItemId,
+            kind: isManaged ? ("task" as const) : ("issue" as const),
+            number: isManaged ? 532 : 201,
+            priority: "high" as const,
+            referenced_actors: [],
+            state: (payload.state ?? "resolved") as
+              | "open"
+              | "in_progress"
+              | "waiting"
+              | "resolved",
+            ...(isManaged
+              ? {
+                  task_execution: {
+                    control_revision: 0,
+                    control_settled_revision: 0,
+                    desired_control: "run" as const,
+                    execution_revision: 6,
+                    execution_updated_at: "2026-12-20T08:00:00Z",
+                    generation: 1,
+                    pending_control: false,
+                    status: "idle" as const,
+                  },
+                }
+              : {}),
+            tenant_id: "tenant_1",
+            title: isManaged
+              ? "Interrupted managed task"
+              : "Confirm partner sign-off",
+            updated_at: "2026-12-20T09:02:00Z",
+            updated_by: {
+              display_name: "Alex",
+              id: "actor_human_1",
+              kind: "human" as const,
+              tenant_id: "tenant_1",
+            },
+            version: (payload.expected_version ?? 1) + 1,
+          };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <LiveCenterActionHomeStrip tenantId="tenant_1" />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Archive ordinary waiting item -> Undo must reopen to "open" (v4) then return to "waiting" (v5).
+    fireEvent.click(
+      await screen.findByTestId("action-home-secondary-waiting:wi_ord_1"),
+    );
+    const undoBtn = await screen.findByTestId("action-home-undo");
+    fireEvent.click(undoBtn);
+    await waitFor(() => {
+      expect(transitions).toEqual([
+        {
+          expected_version: 3,
+          id: "wi_ord_1",
+          resolution: "completed",
+          state: "resolved",
+        },
+        {
+          expected_version: 4,
+          id: "wi_ord_1",
+          resolution: undefined,
+          state: "open",
+        },
+        {
+          expected_version: 5,
+          id: "wi_ord_1",
+          resolution: undefined,
+          state: "waiting",
+        },
+      ]);
+    });
+
+    // 2. Archive waiting managed task -> succeeds without offering an invalid resolved->waiting Undo button.
+    fireEvent.click(
+      await screen.findByTestId("action-home-secondary-waiting:wi_mgr_1"),
+    );
+    const receipt = await screen.findByTestId("action-home-receipt");
+    expect(receipt).toHaveTextContent(/Completed and archived/i);
+    expect(screen.queryByTestId("action-home-undo")).toBeNull();
+    expect(screen.getByTestId("action-home-receipt-link")).toHaveAttribute(
+      "href",
+      "/t/tenant_1/dashboard/wi_mgr_1",
+    );
+  });
 });

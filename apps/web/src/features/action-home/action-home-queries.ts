@@ -32,7 +32,13 @@ import {
   normalizeActionHomeFeed,
   normalizeActionHomeMuteRules,
   resolveActionHomeDetailPath,
+  resolveActionHomeError,
+  unwrapTeamHubError,
 } from "./action-home-model";
+import {
+  actionHomeFeedQueryKey,
+  actionHomeMutesQueryKey,
+} from "./action-home-query-keys";
 import {
   addSessionIgnoredActionId,
   readLocalActionHomeMutes,
@@ -55,13 +61,7 @@ import type {
 const LOOK_AROUND_SUGGESTION_ENDPOINT =
   "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}" as const;
 
-export function actionHomeFeedQueryKey(tenantId: string) {
-  return ["teamhub", tenantId, "action-home", "feed"] as const;
-}
-
-export function actionHomeMutesQueryKey(tenantId: string) {
-  return ["teamhub", tenantId, "action-home", "mutes"] as const;
-}
+export { actionHomeFeedQueryKey, actionHomeMutesQueryKey };
 
 function isUnsupportedStatus(error: unknown): boolean {
   return error instanceof TeamHubError && error.status === 501;
@@ -247,11 +247,24 @@ export function useActionHomeController({
         message: t(m.receiptUndone),
         tone: "neutral",
       });
-    } catch {
-      pushReceipt({
-        message: t(m.receiptUndoFailed),
-        tone: "danger",
-      });
+    } catch (error) {
+      const apiError = unwrapTeamHubError(error);
+      if (apiError && (apiError.status === 409 || apiError.status === 404)) {
+        try {
+          await invalidateRelated();
+        } catch {
+          // Best-effort refresh so stale cards sync even if refetch fails.
+        }
+        pushReceipt({
+          message: t(m.receiptUndoStale),
+          tone: "danger",
+        });
+      } else {
+        pushReceipt({
+          message: t(m.receiptUndoFailed),
+          tone: "danger",
+        });
+      }
     } finally {
       undoPendingRef.current = false;
       setUndoing(false);
@@ -514,6 +527,8 @@ export function useActionHomeController({
                 },
               );
               await invalidateRelated();
+              const canUndoResume =
+                !updated.task_execution && prevState === "waiting";
               pushReceipt({
                 detailLink: {
                   label: t(m.openResultLink),
@@ -521,15 +536,23 @@ export function useActionHomeController({
                 },
                 message: t(m.receiptResumed),
                 tone: "success",
-                undo: {
-                  label: t(m.undoAction),
-                  run: async () => {
-                    await transitionWorkItemRequest(client, wi.work_item_id, {
-                      expectedVersion: updated.version,
-                      state: prevState,
-                    });
-                  },
-                },
+                ...(canUndoResume
+                  ? {
+                      undo: {
+                        label: t(m.undoAction),
+                        run: async () => {
+                          await transitionWorkItemRequest(
+                            client,
+                            wi.work_item_id,
+                            {
+                              expectedVersion: updated.version,
+                              state: "waiting",
+                            },
+                          );
+                        },
+                      },
+                    }
+                  : {}),
               });
               return;
             }
@@ -544,6 +567,14 @@ export function useActionHomeController({
                 },
               );
               await invalidateRelated();
+              const isManagedTask = Boolean(updated.task_execution);
+              // Managed tasks only permit resolved -> in_progress (never resolved -> waiting);
+              // ordinary Work Items only permit resolved -> open, then open -> prevState.
+              const canUndoArchive = isManagedTask
+                ? prevState === "in_progress"
+                : prevState === "open" ||
+                  prevState === "in_progress" ||
+                  prevState === "waiting";
               pushReceipt({
                 detailLink: {
                   label: t(m.openResultLink),
@@ -551,22 +582,64 @@ export function useActionHomeController({
                 },
                 message: t(m.receiptWorkItemArchived),
                 tone: "success",
-                undo: {
-                  label: t(m.undoAction),
-                  run: async () => {
-                    await transitionWorkItemRequest(client, wi.work_item_id, {
-                      expectedVersion: updated.version,
-                      state: prevState,
-                    });
-                  },
-                },
+                ...(canUndoArchive
+                  ? {
+                      undo: {
+                        label: t(m.undoAction),
+                        run: async () => {
+                          if (isManagedTask) {
+                            await transitionWorkItemRequest(
+                              client,
+                              wi.work_item_id,
+                              {
+                                expectedVersion: updated.version,
+                                state: "in_progress",
+                              },
+                            );
+                            return;
+                          }
+                          const reopened = await transitionWorkItemRequest(
+                            client,
+                            wi.work_item_id,
+                            {
+                              expectedVersion: updated.version,
+                              state: "open",
+                            },
+                          );
+                          if (prevState !== "open") {
+                            await transitionWorkItemRequest(
+                              client,
+                              wi.work_item_id,
+                              {
+                                expectedVersion: reopened.version,
+                                state: prevState,
+                              },
+                            );
+                          }
+                        },
+                      },
+                    }
+                  : {}),
               });
               return;
             }
           }
-        } catch {
+        } catch (error) {
+          const feedback = resolveActionHomeError(error, {
+            item,
+            t,
+            tenantId,
+          });
+          if (feedback.shouldRefresh) {
+            try {
+              await invalidateRelated();
+            } catch {
+              // Best-effort refresh so the error receipt is always shown.
+            }
+          }
           pushReceipt({
-            message: t(m.receiptActionFailed),
+            ...(feedback.detailLink ? { detailLink: feedback.detailLink } : {}),
+            message: feedback.message,
             tone: "danger",
           });
         }
@@ -721,8 +794,20 @@ export function useActionHomeController({
         } catch (error) {
           if (!isUnsupportedStatus(error)) {
             removeLocalActionHomeMute(tenantId, ruleKey);
+            const feedback = resolveActionHomeError(error, {
+              item,
+              t,
+              tenantId,
+            });
+            if (feedback.shouldRefresh) {
+              try {
+                await invalidateRelated();
+              } catch {
+                // Best-effort refresh on mute failure.
+              }
+            }
             pushReceipt({
-              message: t(m.receiptActionFailed),
+              message: feedback.message,
               tone: "danger",
             });
             return;
@@ -788,7 +873,10 @@ export function useActionHomeController({
 
   const { refetch } = feedQuery;
   const refresh = useCallback(async () => {
-    await refetch();
+    const result = await refetch();
+    if (!result.isError) {
+      setReceipt((current) => (current?.tone === "danger" ? null : current));
+    }
   }, [refetch]);
 
   return {
