@@ -6,8 +6,8 @@ import {
   CheckmarkCircle02Icon,
   Copy01Icon,
   Download01Icon,
+  File02Icon,
   RefreshIcon,
-  SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { lazy, Suspense, useEffect, useId, useState } from "react";
@@ -29,7 +29,6 @@ import type {
   DesktopUpdatePreferencesPatch,
   DesktopUpdateState,
 } from "@/features/auth/desktop-update";
-import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
 import { AboutEvolutionAtlasButton } from "@/features/evolution-atlas/about-evolution-atlas-button";
 import { AboutWrappedButton } from "@/features/wrapped-lingerx/about-wrapped-button";
 import { formatLocale } from "@/i18n/language";
@@ -45,6 +44,12 @@ import { SettingsPageHeading } from "./settings-page-heading";
 const LazyDesktopUpdateTimeMachinePanel = lazy(() =>
   import("./desktop-update-time-machine-panel").then((mod) => ({
     default: mod.DesktopUpdateTimeMachinePanel,
+  })),
+);
+
+const LazyAboutChangelogDialog = lazy(() =>
+  import("./about-changelog-dialog").then((mod) => ({
+    default: mod.AboutChangelogDialog,
   })),
 );
 
@@ -300,6 +305,7 @@ export function AboutSettingsPage() {
   const [pathError, setPathError] = useState<string | null>(null);
   const [mirrorDraft, setMirrorDraft] = useState("");
   const [feedDraft, setFeedDraft] = useState("");
+  const [changelogOpen, setChangelogOpen] = useState(false);
 
   const updatesHeadingId = useId();
   const channelLabelId = useId();
@@ -608,13 +614,7 @@ export function AboutSettingsPage() {
 
       {/* Version & Live Update Hero */}
       <section className="rounded-2xl border border-border bg-background p-6">
-        <div
-          className={cn(
-            "flex flex-col gap-4",
-            !hasDesktopUpdateBridge &&
-              "sm:flex-row sm:items-start sm:justify-between",
-          )}
-        >
+        <div className="flex flex-col gap-4">
           <div className="flex min-w-0 items-start gap-3.5">
             <img
               alt=""
@@ -782,13 +782,14 @@ export function AboutSettingsPage() {
               )}
 
               <Button
+                data-testid="about-open-changelog"
                 onClick={() => {
-                  openDesktopUpdatePanel();
+                  setChangelogOpen(true);
                 }}
                 size="compact"
                 tone="secondary"
               >
-                <Icon icon={SparklesIcon} size={14} />
+                <Icon icon={File02Icon} size={14} />
                 <span>{t(m.whatsNew)}</span>
               </Button>
 
@@ -813,6 +814,17 @@ export function AboutSettingsPage() {
             >
               <AboutEvolutionAtlasButton />
               <AboutWrappedButton />
+              <Button
+                data-testid="about-open-changelog"
+                onClick={() => {
+                  setChangelogOpen(true);
+                }}
+                size="compact"
+                tone="secondary"
+              >
+                <Icon icon={File02Icon} size={14} />
+                <span>{t(m.whatsNew)}</span>
+              </Button>
             </div>
           )}
         </div>
@@ -1485,6 +1497,18 @@ export function AboutSettingsPage() {
           </div>
         </div>
       </section>
+      {changelogOpen ? (
+        <Suspense fallback={null}>
+          <LazyAboutChangelogDialog
+            currentVersion={displayVersion}
+            getChangelog={host.update?.getChangelog}
+            onClose={() => setChangelogOpen(false)}
+            onOpenReleases={() =>
+              void handleOpenLink("releases", GITHUB_RELEASES_URL)
+            }
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }
