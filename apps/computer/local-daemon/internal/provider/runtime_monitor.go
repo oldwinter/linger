@@ -767,7 +767,9 @@ func retainReadyRuntimesDuringTransientFailures(current, published, next Discove
 			continue
 		}
 		antigravityVersionChanged := diagnostics[index].Type == "antigravity" && previous.Version != "" && diagnostics[index].Version != "" && previous.Version != diagnostics[index].Version
-		sameExecutable := !runtimeExecutableChanged(*previous) && previous.ExecutablePath == diagnostics[index].ExecutablePath && !antigravityVersionChanged
+		sameExecutable := previous.ExecutablePath == diagnostics[index].ExecutablePath &&
+			(diagnostics[index].Type != "antigravity" || !antigravityVersionChanged) &&
+			(diagnostics[index].Type == "antigravity" || !runtimeExecutableChanged(*previous))
 		// An inconclusive probe timeout on a previously verified ready Runtime
 		// proves slowness rather than logout: retain the cached ready state
 		// with degraded provenance while backoff schedules retries. A definite
@@ -1597,6 +1599,12 @@ func runtimeExecutableChanged(diagnostic RuntimeDiagnostic) bool {
 
 func runtimeExecutablesChanged(diagnostics []RuntimeDiagnostic) bool {
 	for _, diagnostic := range diagnostics {
+		// Antigravity upgrades are validated on the regular full-refresh cadence.
+		// Its ACP auth refresh must not retire an active resident before the
+		// version change has been confirmed by full discovery.
+		if diagnostic.Type == "antigravity" {
+			continue
+		}
 		if (diagnostic.Status == "ready" || diagnostic.Status == "authentication_required") && runtimeExecutableChanged(diagnostic) {
 			return true
 		}
