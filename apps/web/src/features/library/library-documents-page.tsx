@@ -6,7 +6,14 @@ import {
   Ticket02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState, useSyncExternalStore } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -137,7 +144,36 @@ export function LibraryDocumentsPage() {
     (item): item is DocumentTreeFolder => item.node_kind === "folder",
   );
   const [extracting, setExtracting] = useState(false);
+  const [extractingReady, setExtractingReady] = useState(false);
   const [creatingFolder, setCreatingFolder] = useState(false);
+  const cancelExtracting = useCallback(() => {
+    setExtractingReady(false);
+    setExtracting(false);
+  }, []);
+  const openExtracting = useCallback(() => {
+    setExtractingReady(false);
+    setExtracting(true);
+  }, []);
+  const markExtractingReady = useCallback(() => {
+    setExtractingReady(true);
+  }, []);
+  useEffect(() => {
+    if (!extracting || extractingReady) return;
+    const cancelPendingExtract = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
+      event.preventDefault();
+      cancelExtracting();
+    };
+    document.addEventListener("keydown", cancelPendingExtract);
+    return () => document.removeEventListener("keydown", cancelPendingExtract);
+  }, [cancelExtracting, extracting, extractingReady]);
   const { browsedTree, folderId, levelDocuments, openedFolder, trail } =
     useLibraryFolderLevel({
       client,
@@ -266,8 +302,9 @@ export function LibraryDocumentsPage() {
           <DocumentTableDialog
             key={JSON.stringify([recentAccountId, tenantId])}
             accountId={recentAccountId}
+            onReady={markExtractingReady}
             tenantId={tenantId}
-            onClose={() => setExtracting(false)}
+            onClose={cancelExtracting}
           />
         </Suspense>
       ) : null}
@@ -383,9 +420,7 @@ export function LibraryDocumentsPage() {
               createBusy={createBusy}
               importRef={treeModel.importRef}
               onCreateDocument={() => treeModel.onCreateDocument(ownedFolderId)}
-              onExtractTable={
-                recentAccountId ? () => setExtracting(true) : undefined
-              }
+              onExtractTable={recentAccountId ? openExtracting : undefined}
               onImport={(file) => {
                 if (tab !== "owned") chooseTab("owned");
                 treeModel.onImport(file, ownedFolderId);
