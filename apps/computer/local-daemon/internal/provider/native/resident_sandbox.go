@@ -31,7 +31,7 @@ func residentSandboxFingerprint(profile Profile) string {
 		tempBase = filepath.Clean(trimmed)
 	}
 	transientTemps := map[string]struct{}{}
-	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR"} {
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "GOTMPDIR", "CLAUDE_CODE_TMPDIR"} {
 		for k, v := range profile.Env {
 			if !strings.EqualFold(k, key) {
 				continue

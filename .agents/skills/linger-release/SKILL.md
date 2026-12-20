@@ -72,6 +72,18 @@ Until the team explicitly cuts a milestone minor bump, every stable release (`vX
 
 ### 3. Safety Checks Before Publishing
 
+- **P0 Agent Runtime Pre-flight Gate**: Both `.github/workflows/release.yml` and `.github/workflows/desktop-release.yml` enforce `preflight-p0-agent-runtime` (macOS Seatbelt OS sandbox matrix + cross-backend Room reply delivery E2E) automatically before `prepare` and packaging. Run it locally before cutting a release tag, and run the real-binary macOS smoke command on a workstation with local CLIs installed:
+
+  ```bash
+  # Deterministic CI/Release pre-flight gate (zero API keys)
+  pnpm test:p0:agent-runtime
+
+  # Optional local real-binary macOS Seatbelt smoke (zero API spend, zero writes to live Linger state)
+  pnpm smoke:p0:release-local
+  # Require all 4 local CLIs (claude, pi, agy, codex) to be installed and verified:
+  pnpm smoke:p0:release-local -- --require-all
+  ```
+
 - **Database migrations**: If `apps/teamhub/migrations/**` changed, inspect the SQL. If any migration is irreversible (e.g. `DROP TABLE`, `DROP COLUMN`, destructive `ALTER`), trigger `desktop-release.yml` via `workflow_dispatch` with `publish=true` and `rollback_safe=false` so clients take a `pg_dump` backup before applying.
 - **Changelog**: Stable releases require a matching bilingual (`zh` + `en`) entry at the top of `docs/changelog/releases.json` merged into `main` first:
   ```bash

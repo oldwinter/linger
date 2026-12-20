@@ -164,6 +164,41 @@ func PreparePiExternalGatewayOverlay(targetDir, sourcePiDir, providerID, proxyBa
 	return writePrivateRuntimeFile(filepath.Join(cleanTarget, "models.json"), encoded)
 }
 
+// PreparePiReadOnlySweepOverlay stages an isolated, owner-only (0700/0600)
+// per-Operation Pi agent directory inside an ephemeral operation temp root for
+// read_only_sweep runs. Copying the managed config and credential files into
+// the writable temp root lets Pi acquire *.lock directories while keeping the
+// real managed pi-home directory kernel read-only.
+func PreparePiReadOnlySweepOverlay(targetDir, sourcePiDir string) error {
+	cleanTarget := filepath.Clean(strings.TrimSpace(targetDir))
+	if cleanTarget == "" || !filepath.IsAbs(cleanTarget) {
+		return errors.New("Pi sweep overlay target directory must be absolute")
+	}
+	if err := privatefs.EnsureDir(cleanTarget); err != nil {
+		return err
+	}
+	cleanSource := strings.TrimSpace(sourcePiDir)
+	if cleanSource == "" {
+		return nil
+	}
+	cleanSource = filepath.Clean(cleanSource)
+	const maxPiSweepFileBytes = 512 * 1024
+	for _, name := range []string{"models.json", "settings.json", "auth.json", "mcp-auth.json", "models-store.json"} {
+		srcPath := filepath.Join(cleanSource, name)
+		raw, err := readPiOverlaySourceFile(srcPath, maxPiSweepFileBytes)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("read Pi sweep source %s: %w", name, err)
+		}
+		if writeErr := writePrivateRuntimeFile(filepath.Join(cleanTarget, name), raw); writeErr != nil {
+			return writeErr
+		}
+	}
+	return nil
+}
+
 func readPiOverlaySourceFile(path string, maxBytes int64) ([]byte, error) {
 	file, err := privatefs.OpenRead(path, false)
 	if err != nil {

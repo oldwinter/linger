@@ -1,10 +1,13 @@
 package native
 
 import (
+	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
+	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
 func TestResidentShapeEnvDropsTempAndGoTmpDir(t *testing.T) {
@@ -39,6 +42,37 @@ func TestResidentShapeEnvDropsTempAndGoTmpDir(t *testing.T) {
 				t.Fatalf("%s shape env = %v, want %v", tc.name, got, want)
 			}
 		})
+	}
+}
+
+func TestP0ClaudeResidentIgnoresTransientClaudeCodeTmpDir(t *testing.T) {
+	tempBase := t.TempDir()
+	opTempA := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"a")
+	opTempB := filepath.Join(tempBase, localworkspace.TaskTempDirPrefix+"b")
+
+	envA := []string{"PATH=/usr/bin", "CLAUDE_CODE_TMPDIR=" + opTempA, "claude_code_tmpdir=" + opTempA}
+	envB := []string{"PATH=/usr/bin", "CLAUDE_CODE_TMPDIR=" + opTempB}
+	if !slices.Equal(claudeShapeEnv(envA), claudeShapeEnv(envB)) {
+		t.Fatalf("claudeShapeEnv differed across transient CLAUDE_CODE_TMPDIR: %v vs %v", claudeShapeEnv(envA), claudeShapeEnv(envB))
+	}
+
+	ws := filepath.Join(tempBase, "ws")
+	fpA := residentSandboxFingerprint(Profile{
+		TempBase: tempBase,
+		Env:      map[string]string{"CLAUDE_CODE_TMPDIR": opTempA},
+		SandboxPolicy: &sandbox.Policy{
+			WritablePaths: []string{ws, opTempA},
+		},
+	})
+	fpB := residentSandboxFingerprint(Profile{
+		TempBase: tempBase,
+		Env:      map[string]string{"CLAUDE_CODE_TMPDIR": opTempB},
+		SandboxPolicy: &sandbox.Policy{
+			WritablePaths: []string{ws, opTempB},
+		},
+	})
+	if fpA == "" || fpA != fpB {
+		t.Fatalf("residentSandboxFingerprint drifted across transient CLAUDE_CODE_TMPDIR: %q vs %q", fpA, fpB)
 	}
 }
 

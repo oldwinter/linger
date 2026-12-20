@@ -674,3 +674,49 @@ func TestACPPublicErrorMessageDistinguishesSocketBindFromFileAccess(t *testing.T
 		})
 	}
 }
+
+func TestP0AntigravityToolStatusStructuredErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		update acpUpdate
+		want   string
+	}{
+		{
+			name:   "completed_exit_code_zero",
+			update: acpUpdate{Status: "completed", RawOutput: json.RawMessage(`{"exit_code":0}`)},
+			want:   "completed",
+		},
+		{
+			name:   "completed_nonzero_exit_code",
+			update: acpUpdate{Status: "completed", RawOutput: json.RawMessage(`{"exit_code":1}`)},
+			want:   "failed",
+		},
+		{
+			name:   "completed_structured_error_field",
+			update: acpUpdate{Status: "completed", RawOutput: json.RawMessage(`{"error":"failed to create PTY: operation not permitted"}`)},
+			want:   "failed",
+		},
+		{
+			name:   "completed_is_error_snake_case",
+			update: acpUpdate{Status: "completed", RawOutput: json.RawMessage(`{"is_error":true}`)},
+			want:   "failed",
+		},
+		{
+			name:   "completed_isError_camel_case",
+			update: acpUpdate{Status: "completed", RawOutput: json.RawMessage(`{"isError":true}`)},
+			want:   "failed",
+		},
+		{
+			name:   "explicit_failed_status",
+			update: acpUpdate{Status: "failed"},
+			want:   "failed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := antigravityToolStatus(tc.update); got != tc.want {
+				t.Fatalf("antigravityToolStatus(%+v) = %q, want %q", tc.update, got, tc.want)
+			}
+		})
+	}
+}
