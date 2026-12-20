@@ -14,13 +14,18 @@ import {
 } from "../../src/channels/providers/dingtalk/markdown.js";
 import {
   dingtalkApiRequest,
+  fetchDingTalkStreamEndpoint,
   postDingTalkMessage,
   sendDingTalkOutboundMedia,
   testDingTalkConnection,
 } from "../../src/channels/providers/dingtalk/rest.js";
 import { DingTalkStreamClient } from "../../src/channels/providers/dingtalk/stream-client.js";
 import { DingTalkAdapter } from "../../src/channels/providers/dingtalk/adapter.js";
-import { dingTalkCardDecisionTag } from "../../src/channels/providers/dingtalk/cards.js";
+import {
+  dingTalkCardDecisionTag,
+  parseDingTalkCardAction,
+} from "../../src/channels/providers/dingtalk/cards.js";
+import { matchesDingTalkCardIdentity } from "../../src/channels/providers/dingtalk/adapter-helpers.js";
 
 describe("DingTalk Stream provider", () => {
   it("accepts only exact official API and Stream hosts", () => {
@@ -353,6 +358,171 @@ describe("DingTalk Stream provider", () => {
       expect(String(error)).not.toContain(token);
       return true;
     });
+  });
+
+  it("redacts short key-value credentials and session webhook tokens", async () => {
+    const secret = "s3cr3t";
+    const webhook = "whk";
+    await expect(
+      dingtalkApiRequest({
+        path: "/v1.0/test",
+        accessToken: "tok",
+        knownSecrets: [secret, webhook],
+        fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              message: `client_secret=${secret} sessionWebhook: ${webhook}`,
+            }),
+            { status: 400 },
+          ),
+        ),
+      }),
+    ).rejects.toSatisfy((error: unknown) => {
+      expect(String(error)).not.toContain(secret);
+      expect(String(error)).not.toContain(webhook);
+      return true;
+    });
+  });
+
+  it("keeps outer Stream frame IDs in inbound deduplication", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ accessToken: "access-token" }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            endpoint: "wss://wss-open-connection.dingtalk.com/stream",
+            ticket: "ticket",
+          }),
+          { status: 200 },
+        ),
+      );
+    const socket = {
+      onopen: null as ((event: unknown) => void) | null,
+      onmessage: null as ((event: { readonly data: unknown }) => void) | null,
+      onclose: null as
+        | ((event: {
+            readonly code?: number;
+            readonly reason?: string;
+          }) => void)
+        | null,
+      onerror: null as ((event: unknown) => void) | null,
+      readyState: 1,
+      send: vi.fn(),
+      close: vi.fn(),
+    };
+    const abort = new AbortController();
+    const onInbound = vi.fn(async () => true);
+    const adapter = new DingTalkAdapter({
+      bindingId: "binding-mock",
+      clientId: "client-id",
+      clientSecret: "client-secret",
+      remoteUserId: "owner-1",
+      logger: { log: vi.fn() } as never,
+      fetchImpl,
+      webSocketFactory: () => socket,
+    });
+    const running = adapter.start({
+      signal: abort.signal,
+      onInbound,
+      onStatus: vi.fn(async () => true),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    socket.onopen?.({});
+    const frame = JSON.stringify({
+      type: "CALLBACK",
+      topic: "/v1.0/im/bot/messages/get",
+      messageId: "outer-only-id",
+      data: {
+        conversationType: "1",
+        senderId: "owner-1",
+        text: "hello",
+      },
+    });
+    socket.onmessage?.({ data: frame });
+    socket.onmessage?.({ data: frame });
+    await vi.waitFor(() => expect(onInbound).toHaveBeenCalledTimes(1));
+    abort.abort();
+    await running;
+  });
+
+  it("rejects stale card versions and out-of-range question options", () => {
+    const decisionId = "decision-mock";
+    const tag = dingTalkCardDecisionTag(decisionId);
+    const pending = {
+      decisionId,
+      decisionKind: "agent_change",
+      kind: "question" as const,
+      version: 2,
+      title: "Question",
+      questions: [
+        {
+          id: "q1",
+          prompt: "Pick",
+          input: "radio" as const,
+          options: [{ id: "only", label: "Only", value: "only" }],
+        },
+      ],
+      currentIndex: 0,
+      answers: {},
+    };
+    const ref = {
+      tag,
+      decisionId,
+      kind: "question" as const,
+      version: 2,
+      stepIndex: 0,
+      messageId: "instance-1",
+    };
+    const stale = parseDingTalkCardAction(`qr:${tag}:1:0:0`)!;
+    const future = parseDingTalkCardAction(`qr:${tag}:3:0:0`)!;
+    const outOfRange = parseDingTalkCardAction(`qr:${tag}:2:0:1`)!;
+    expect(
+      matchesDingTalkCardIdentity(stale, ref, pending, "instance-1", String),
+    ).toBe(false);
+    expect(
+      matchesDingTalkCardIdentity(future, ref, pending, "instance-1", String),
+    ).toBe(false);
+    expect(
+      matchesDingTalkCardIdentity(
+        outOfRange,
+        ref,
+        pending,
+        "instance-1",
+        String,
+      ),
+    ).toBe(false);
+  });
+
+  it("tracks OAuth expireIn with a safety margin", async () => {
+    const now = Date.now();
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ accessToken: "token", expireIn: 120 }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            endpoint: "wss://wss-open-connection.dingtalk.com/stream",
+            ticket: "ticket",
+          }),
+          { status: 200 },
+        ),
+      );
+    const result = await fetchDingTalkStreamEndpoint({
+      clientId: "client-id",
+      clientSecret: "client-secret",
+      fetchImpl,
+    });
+    expect(result.accessTokenExpiresAtMs).toBeGreaterThan(now + 80_000);
+    expect(result.accessTokenExpiresAtMs).toBeLessThanOrEqual(now + 120_000);
   });
 
   it("accepts a first pairing callback and protects the greeting with both send guards", async () => {

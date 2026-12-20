@@ -17,6 +17,9 @@ import {
   assertSafeDingTalkStreamUrl,
   DINGTALK_API_ORIGIN,
   DINGTALK_API_TIMEOUT_MS,
+  DINGTALK_ACCESS_TOKEN_DEFAULT_TTL_MS,
+  DINGTALK_ACCESS_TOKEN_MAX_TTL_MS,
+  DINGTALK_ACCESS_TOKEN_SAFETY_MS,
   DINGTALK_FILE_HOST,
   DINGTALK_MAX_API_RESPONSE_BYTES,
   DINGTALK_MAX_INBOUND_MEDIA_BYTES,
@@ -147,6 +150,11 @@ function mapPermanentRequestError(
   knownSecrets: readonly string[],
 ): DingTalkPermanentError | undefined {
   if (!(error instanceof DingTalkApiError)) return undefined;
+  if (
+    error.httpStatus === 429 ||
+    (error.httpStatus !== undefined && error.httpStatus >= 500)
+  )
+    return undefined;
   const code = error.dingTalkCode ?? "";
   if (
     error.httpStatus === 401 ||
@@ -167,9 +175,13 @@ function mapPermanentRequestError(
       knownSecrets,
     );
   if (
-    error.httpStatus === 400 ||
-    (phase === "gateway" &&
-      /config|invalid.?param|invalid.?request/iu.test(code))
+    (phase === "gateway" && error.httpStatus === 400) ||
+    /config|invalid.?param|invalid.?request/iu.test(code) ||
+    (phase === "oauth" &&
+      error.httpStatus === 400 &&
+      /credential|invalid.?client|invalid.?secret|client.?id|client.?secret|app.?key|app.?secret/iu.test(
+        code,
+      ))
   )
     return new DingTalkPermanentError(
       "DINGTALK_CONFIG_INVALID",
@@ -375,6 +387,7 @@ export interface DingTalkStreamEndpoint {
   readonly endpoint: string;
   readonly ticket: string;
   readonly accessToken: string;
+  readonly accessTokenExpiresAtMs: number;
 }
 
 export async function fetchDingTalkStreamEndpoint(options: {
@@ -384,7 +397,7 @@ export async function fetchDingTalkStreamEndpoint(options: {
   readonly signal?: AbortSignal;
   readonly baseOriginOverride?: string;
 }): Promise<DingTalkStreamEndpoint> {
-  const knownSecrets = [options.clientSecret];
+  const knownSecrets = [options.clientSecret, options.clientId];
   let tokenResponse: Record<string, unknown>;
   try {
     tokenResponse = await dingtalkApiRequest<Record<string, unknown>>({
@@ -408,7 +421,16 @@ export async function fetchDingTalkStreamEndpoint(options: {
     throw new DingTalkPermanentError(
       "DINGTALK_UNAUTHORIZED",
       "DingTalk did not return an access token. Check the Client ID and Client Secret.",
+      [...knownSecrets, accessToken],
     );
+  const expireInRaw = tokenResponse.expireIn ?? tokenResponse.expire_in;
+  const expireInSec = Number(expireInRaw);
+  const ttlMs =
+    Number.isFinite(expireInSec) && expireInSec > 0
+      ? Math.min(DINGTALK_ACCESS_TOKEN_MAX_TTL_MS, expireInSec * 1000)
+      : DINGTALK_ACCESS_TOKEN_DEFAULT_TTL_MS;
+  const accessTokenExpiresAtMs =
+    Date.now() + Math.max(1_000, ttlMs - DINGTALK_ACCESS_TOKEN_SAFETY_MS);
   let gateway: Record<string, unknown>;
   try {
     gateway = await dingtalkApiRequest<Record<string, unknown>>({
@@ -445,6 +467,7 @@ export async function fetchDingTalkStreamEndpoint(options: {
     endpoint: assertSafeDingTalkStreamUrl(rawEndpoint),
     ticket,
     accessToken,
+    accessTokenExpiresAtMs,
   };
 }
 
@@ -549,6 +572,7 @@ export async function postDingTalkMessage(options: {
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
+  readonly knownSecrets?: readonly string[];
 }): Promise<{ readonly messageId?: string }> {
   const result = await dingtalkApiRequest<Record<string, unknown>>({
     path: "/v1.0/robot/oToMessages/batchSend",
@@ -566,6 +590,7 @@ export async function postDingTalkMessage(options: {
     beforePhysicalSend: options.beforePhysicalSend,
     disarmPhysicalSend: options.disarmPhysicalSend,
     nonIdempotent: true,
+    knownSecrets: options.knownSecrets ?? [options.accessToken],
   });
   const id = credential(
     result.processQueryKey ?? result.messageId ?? result.msgId,
@@ -585,6 +610,7 @@ export async function postDingTalkCard(options: {
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
+  readonly knownSecrets?: readonly string[];
 }): Promise<{ readonly instanceId?: string }> {
   const result = await dingtalkApiRequest<Record<string, unknown>>({
     path: "/v1.0/card/instances/createAndDeliver",
@@ -603,6 +629,7 @@ export async function postDingTalkCard(options: {
     beforePhysicalSend: options.beforePhysicalSend,
     disarmPhysicalSend: options.disarmPhysicalSend,
     nonIdempotent: true,
+    knownSecrets: options.knownSecrets ?? [options.accessToken],
   });
   const id = credential(result.instanceId ?? result.outTrackId);
   return id ? { instanceId: id } : {};
@@ -617,6 +644,7 @@ export async function updateDingTalkCard(options: {
   readonly baseOriginOverride?: string;
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
+  readonly knownSecrets?: readonly string[];
 }): Promise<void> {
   await dingtalkApiRequest({
     path: "/v1.0/card/instances",
@@ -630,6 +658,7 @@ export async function updateDingTalkCard(options: {
     beforeAttempt: options.beforeAttempt,
     beforePhysicalSend: options.beforePhysicalSend,
     nonIdempotent: true,
+    knownSecrets: options.knownSecrets ?? [options.accessToken],
   });
 }
 
@@ -639,6 +668,7 @@ export async function downloadDingTalkAttachment(options: {
   readonly fetchImpl?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly maxBytes?: number;
+  readonly knownSecrets?: readonly string[];
 }): Promise<Uint8Array> {
   const url = assertSafeDingTalkApiUrl(options.url);
   const controller = new AbortController();
@@ -733,6 +763,7 @@ export async function sendDingTalkOutboundMedia(options: {
   readonly beforeAttempt?: OutboundBeforeAttemptCheck;
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
+  readonly knownSecrets?: readonly string[];
 }): Promise<SendOutcome> {
   if (options.bytes.byteLength > DINGTALK_MAX_OUTBOUND_MEDIA_BYTES)
     return {
@@ -762,6 +793,7 @@ export async function sendDingTalkOutboundMedia(options: {
       beforePhysicalSend: options.beforePhysicalSend,
       disarmPhysicalSend: options.disarmPhysicalSend,
       nonIdempotent: true,
+      knownSecrets: options.knownSecrets ?? [options.accessToken],
     });
     const id = credential(
       response.processQueryKey ?? response.messageId ?? response.msgId,

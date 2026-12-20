@@ -35,12 +35,21 @@ import {
   splitDingTalkText,
 } from "./markdown.js";
 import {
-  downloadDingTalkAttachment,
   postDingTalkCard,
   postDingTalkMessage,
   sendDingTalkOutboundMedia,
-  updateDingTalkCard,
 } from "./rest.js";
+import {
+  scheduleDingTalkCardRedraw,
+  type DingTalkCardContext,
+  type DingTalkCardUpdateEntry,
+} from "./card-queue.js";
+import {
+  dingTalkMediaDescriptor,
+  downloadDingTalkInboundMedia,
+  type DingTalkInboundMedia,
+} from "./inbound-media.js";
+import { dingTalkMessageText } from "./message-text.js";
 import {
   DingTalkStreamClient,
   type DingTalkWebSocketFactory,
@@ -49,11 +58,11 @@ import {
   DINGTALK_CAPABILITIES,
   DINGTALK_MAX_DEDUP_ENTRIES,
   DINGTALK_MAX_DEDUP_TTL_MS,
-  DINGTALK_MAX_INBOUND_MEDIA_BYTES,
   DINGTALK_MAX_INBOUND_QUEUE,
   DINGTALK_MAX_TEXT_CHARS,
   DingTalkApiError,
   DingTalkPermanentError,
+  sanitizeDingTalkMessage,
   type DingTalkMessage,
   type DingTalkStreamFrame,
 } from "./protocol.js";
@@ -84,14 +93,9 @@ interface QueueItem {
   readonly message: DingTalkMessage;
   readonly ctx: AdapterRunContext;
   readonly attempt: number;
-}
-interface CardContext {
-  readonly instanceId: string;
-  readonly selected: Set<number>;
-  readonly revision: number;
-}
-interface CardUpdateEntry {
-  readonly controller: AbortController;
+  readonly outerMessageId?: string;
+  readonly outerEventId?: string;
+  readonly fallbackKey: string;
 }
 
 function text(value: unknown): string {
@@ -125,21 +129,6 @@ function frameMessage(frame: DingTalkStreamFrame): DingTalkMessage | undefined {
   if (raw && typeof raw === "object") return raw as DingTalkMessage;
   return undefined;
 }
-function messageText(message: DingTalkMessage): string {
-  const direct = message.text ?? message.content;
-  if (typeof direct === "string") {
-    try {
-      const parsed: unknown = JSON.parse(direct);
-      return text(record(parsed).content ?? record(parsed).text) || direct;
-    } catch {
-      return direct;
-    }
-  }
-  if (direct && typeof direct === "object")
-    return text(record(direct).content ?? record(direct).text);
-  return text(message.msg ?? message.message);
-}
-
 /** DingTalk Stream personal DM adapter with strict owner and conversation checks. */
 export class DingTalkAdapter implements ChannelAdapter {
   readonly provider = "dingtalk" as const;
@@ -157,7 +146,7 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #inFlight = new Set<string>();
   readonly #queue: QueueItem[] = [];
   readonly #quoteCache = new Map<string, string>();
-  readonly #cardUpdateQueue = new Map<string, CardUpdateEntry>();
+  readonly #cardUpdateQueue = new Map<string, DingTalkCardUpdateEntry>();
   readonly #cardLocks = new Map<string, Promise<void>>();
   readonly #deferredCardReceipts = new Map<
     string,
@@ -166,19 +155,21 @@ export class DingTalkAdapter implements ChannelAdapter {
   readonly #cardCallbackIds = new Set<string>();
   #remoteUserId: string | undefined;
   #accessToken: string | undefined;
+  #accessTokenExpiresAtMs: number | undefined;
   #cooldownUntilMs: number;
   #client: DingTalkStreamClient | undefined;
   #runSignal: AbortSignal | undefined;
   #runContext: AdapterRunContext | undefined;
   #pendingCard: PendingCardState | undefined;
   #activeCardRef: DingTalkPersistedCardRef | undefined;
-  #cardContext: CardContext | undefined;
+  #cardContext: DingTalkCardContext | undefined;
   #pendingRedraw: Record<string, unknown> | undefined;
   #draining = false;
   #connectionGeneration = 0;
 
   #clearAccessToken(): void {
     this.#accessToken = undefined;
+    this.#accessTokenExpiresAtMs = undefined;
   }
 
   constructor(options: DingTalkAdapterOptions) {
@@ -283,81 +274,24 @@ export class DingTalkAdapter implements ChannelAdapter {
     return `${card.decisionId}:${card.version}:${card.kind}:${card.kind === "question" ? card.currentIndex : 0}`;
   }
   #schedulePendingRedraw(ctx: AdapterRunContext): void {
-    const card = this.#pendingCard;
-    const ref = this.#activeCardRef;
-    const redraw = this.#pendingRedraw;
-    if (!card || !ref || !redraw || !this.#cardTemplateId) return;
-    const instanceId = text(redraw.messageId) || text(ref.messageId);
-    const revision =
-      typeof redraw.selectionRevision === "number"
-        ? redraw.selectionRevision
-        : (this.#cardContext?.revision ?? 0);
-    if (
-      instanceId !== text(ref.messageId) ||
-      (typeof redraw.decisionId === "string" &&
-        redraw.decisionId !== ref.decisionId) ||
-      (typeof redraw.version === "number" && redraw.version !== ref.version)
-    )
-      return;
-    const key = `${ref.decisionId}:${ref.version}:${instanceId}:${revision}`;
-    if (this.#cardUpdateQueue.has(key)) return;
-    const entry: CardUpdateEntry = { controller: new AbortController() };
-    this.#cardUpdateQueue.set(key, entry);
-    const selected = this.#cardContext?.selected ?? new Set<number>();
-    void (async () => {
-      try {
-        await updateDingTalkCard({
-          accessToken: this.#requireToken(),
-          instanceId,
-          card: buildDingTalkInteractiveCard(card, selected, revision),
-          fetchImpl: this.#fetchImpl,
-          signal: AbortSignal.any([ctx.signal, entry.controller.signal]),
-          baseOriginOverride: this.#baseOriginOverride,
-          beforeAttempt: ctx.verifyBindingActive,
-          beforePhysicalSend: ctx.verifyBindingActive,
-        });
-        const liveRef = this.#activeCardRef;
-        const liveRedraw = this.#pendingRedraw;
-        const sameIdentity =
-          this.#cardUpdateQueue.get(key) === entry &&
-          liveRef !== undefined &&
-          liveRef.tag === dingTalkCardDecisionTag(card.decisionId) &&
-          liveRef.decisionId === card.decisionId &&
-          liveRef.kind === card.kind &&
-          liveRef.version === card.version &&
-          text(liveRef.messageId) === instanceId &&
-          (card.kind !== "question" ||
-            liveRef.stepIndex === card.currentIndex) &&
-          liveRedraw !== undefined &&
-          liveRedraw.tag === dingTalkCardDecisionTag(card.decisionId) &&
-          text(liveRedraw.messageId) === instanceId &&
-          liveRedraw.decisionId === card.decisionId &&
-          liveRedraw.kind === card.kind &&
-          liveRedraw.version === card.version &&
-          (card.kind !== "question" ||
-            liveRedraw.stepIndex === card.currentIndex) &&
-          liveRedraw.selectionRevision === revision;
-        if (sameIdentity) {
-          this.#pendingRedraw = undefined;
-          await ctx.onStatus({
-            runtimeStatus: "connected",
-            adapterStatePatch: { pending_card_redraw: null },
-          });
-        }
-      } catch (error) {
-        if (
-          !entry.controller.signal.aborted &&
-          this.#cardUpdateQueue.get(key) === entry
-        )
-          this.#logger.log("warn", "channels.dingtalk_card_redraw_failed", {
-            binding_id: this.#bindingId,
-            error_code: error instanceof Error ? error.name : "unknown",
-          });
-      } finally {
-        if (this.#cardUpdateQueue.get(key) === entry)
-          this.#cardUpdateQueue.delete(key);
-      }
-    })();
+    scheduleDingTalkCardRedraw({
+      ctx,
+      getPendingCard: () => this.#pendingCard,
+      getActiveCardRef: () => this.#activeCardRef,
+      getPendingRedraw: () => this.#pendingRedraw,
+      getCardContext: () => this.#cardContext,
+      setPendingRedraw: (value) => {
+        this.#pendingRedraw = value;
+      },
+      cardUpdateQueue: this.#cardUpdateQueue,
+      requireToken: () => this.#requireToken(),
+      bindingId: this.#bindingId,
+      clientSecret: this.#clientSecret,
+      fetchImpl: this.#fetchImpl,
+      baseOriginOverride: this.#baseOriginOverride,
+      sleepImpl: this.#sleepImpl,
+      logger: this.#logger,
+    });
   }
   getPendingCardStatePatch(
     card: PendingCardState,
@@ -420,9 +354,11 @@ export class DingTalkAdapter implements ChannelAdapter {
       ...(this.#baseOriginOverride
         ? { baseOriginOverride: this.#baseOriginOverride }
         : {}),
-      onAccessToken: (token) => {
+      onAccessToken: (token, expiresAtMs) => {
         this.#accessToken = token;
+        this.#accessTokenExpiresAtMs = expiresAtMs;
       },
+      onDisconnected: () => this.#clearAccessToken(),
       onConnected: () => {
         this.#connectionGeneration++;
         void ctx.onStatus({
@@ -480,6 +416,7 @@ export class DingTalkAdapter implements ChannelAdapter {
           clientId: this.#clientId,
           userId: this.#remoteUserId!,
           text: chunk,
+          knownSecrets: [this.#clientSecret, token],
           fetchImpl: this.#fetchImpl,
           signal: message.signal,
           baseOriginOverride: this.#baseOriginOverride,
@@ -522,6 +459,7 @@ export class DingTalkAdapter implements ChannelAdapter {
           beforeAttempt: card.beforeAttempt,
           beforePhysicalSend: card.beforePhysicalSend,
           disarmPhysicalSend: card.disarmPhysicalSend,
+          knownSecrets: [this.#clientSecret, token],
         });
         if (!result.instanceId) return { ok: true };
         const ref = this.#newCardRef(card.state, result.instanceId);
@@ -559,6 +497,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         beforeAttempt: card.beforeAttempt,
         beforePhysicalSend: card.beforePhysicalSend,
         disarmPhysicalSend: card.disarmPhysicalSend,
+        knownSecrets: [this.#clientSecret, token],
       });
       return {
         ok: true,
@@ -578,8 +517,9 @@ export class DingTalkAdapter implements ChannelAdapter {
         errorCode: blocked.errorCode,
       };
     try {
+      const token = this.#requireToken();
       const result = await sendDingTalkOutboundMedia({
-        accessToken: this.#requireToken(),
+        accessToken: token,
         clientId: this.#clientId,
         userId: this.#remoteUserId!,
         bytes: media.bytes,
@@ -591,6 +531,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         beforeAttempt: media.beforeAttempt,
         beforePhysicalSend: media.beforePhysicalSend,
         disarmPhysicalSend: media.disarmPhysicalSend,
+        knownSecrets: [this.#clientSecret, token],
       });
       return result;
     } catch (error) {
@@ -598,11 +539,17 @@ export class DingTalkAdapter implements ChannelAdapter {
     }
   }
   #requireToken(): string {
-    if (!this.#accessToken)
+    if (
+      !this.#accessToken ||
+      !this.#accessTokenExpiresAtMs ||
+      Date.now() >= this.#accessTokenExpiresAtMs
+    ) {
+      this.#clearAccessToken();
       throw new DingTalkPermanentError(
         "DINGTALK_NOT_CONNECTED",
         "DingTalk Stream is not connected yet.",
       );
+    }
     return this.#accessToken;
   }
   #newCardRef(
@@ -662,7 +609,20 @@ export class DingTalkAdapter implements ChannelAdapter {
       return;
     }
     if (frame.type === "CALLBACK" || frame.topic?.includes("im/bot/messages")) {
-      this.#enqueue({ message, ctx, attempt: 0 });
+      const sender = text(message.senderStaffId) || text(message.senderId);
+      const fallbackKey = [
+        sender,
+        dingTalkMessageText(message),
+        text(message.createTime) || text(message.timestamp) || "",
+      ].join("|");
+      this.#enqueue({
+        message,
+        ctx,
+        attempt: 0,
+        outerMessageId: text(frame.messageId) || undefined,
+        outerEventId: text(frame.eventId) || undefined,
+        fallbackKey,
+      });
       return;
     }
   }
@@ -683,11 +643,22 @@ export class DingTalkAdapter implements ChannelAdapter {
         const item = this.#queue.shift();
         if (!item) continue;
         try {
-          await this.#handleMessage(item.message, item.ctx, item.attempt);
+          await this.#handleMessage(item);
         } catch (error) {
           this.#logger.log("warn", "channels.dingtalk_inbound_failed", {
             binding_id: this.#bindingId,
-            error: String(error).slice(0, 200),
+            error_code:
+              error instanceof DingTalkApiError
+                ? (error.dingTalkCode ?? error.name)
+                : error instanceof Error
+                  ? error.name
+                  : "unknown",
+            error_message: sanitizeDingTalkMessage(
+              error instanceof Error
+                ? error.message
+                : "DingTalk inbound delivery failed.",
+              [this.#clientSecret, this.#accessToken ?? ""],
+            ),
           });
         }
       }
@@ -695,24 +666,30 @@ export class DingTalkAdapter implements ChannelAdapter {
       this.#draining = false;
     }
   }
-  #keys(message: DingTalkMessage): string[] {
-    return [text(message.messageId), text(message.msgId), text(message.eventId)]
-      .filter(Boolean)
-      .map((value) => `dingtalk:${value}`);
+  #keys(item: QueueItem): string[] {
+    const values = [
+      item.outerMessageId,
+      item.outerEventId,
+      text(item.message.messageId),
+      text(item.message.msgId),
+      text(item.message.eventId),
+    ].filter(Boolean) as string[];
+    if (!values.length) values.push(`fallback:${item.fallbackKey}`);
+    return values.map((value) => `dingtalk:${value}`);
   }
-  #duplicate(message: DingTalkMessage): boolean {
+  #duplicate(item: QueueItem): boolean {
     const now = Date.now();
     for (const [key, at] of this.#completed)
       if (now - at > DINGTALK_MAX_DEDUP_TTL_MS) this.#completed.delete(key);
-    const keys = this.#keys(message);
+    const keys = this.#keys(item);
     if (keys.some((key) => this.#inFlight.has(key) || this.#completed.has(key)))
       return true;
     keys.forEach((key) => this.#inFlight.add(key));
     return false;
   }
-  #complete(message: DingTalkMessage): void {
+  #complete(item: QueueItem): void {
     const now = Date.now();
-    const keys = this.#keys(message);
+    const keys = this.#keys(item);
     keys.forEach((key) => {
       this.#inFlight.delete(key);
       this.#completed.set(key, now);
@@ -720,21 +697,18 @@ export class DingTalkAdapter implements ChannelAdapter {
     while (this.#completed.size > DINGTALK_MAX_DEDUP_ENTRIES)
       this.#completed.delete(this.#completed.keys().next().value as string);
   }
-  async #handleMessage(
-    message: DingTalkMessage,
-    ctx: AdapterRunContext,
-    attempt: number,
-  ): Promise<void> {
+  async #handleMessage(item: QueueItem): Promise<void> {
+    const { message, ctx, attempt } = item;
     if (message.conversationType !== "1") return;
     const sender = text(message.senderStaffId) || text(message.senderId);
-    if (!sender || this.#duplicate(message)) return;
+    if (!sender || this.#duplicate(item)) return;
     const externalId =
       text(message.messageId) ||
       text(message.msgId) ||
       text(message.eventId) ||
       `${sender}:${Date.now()}`;
     try {
-      const body = messageText(message);
+      const body = dingTalkMessageText(message);
       if (!this.#remoteUserId) {
         const code = extractDingTalkPairingCode(body);
         if (code && ctx.onClaimPairing) {
@@ -764,11 +738,11 @@ export class DingTalkAdapter implements ChannelAdapter {
             });
           }
         }
-        this.#complete(message);
+        this.#complete(item);
         return;
       }
       if (sender !== this.#remoteUserId) {
-        this.#complete(message);
+        this.#complete(item);
         return;
       }
       const quote = Boolean(
@@ -776,7 +750,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         message.quoteMessageId ||
         record(message.quote).msgId,
       );
-      const media = this.#mediaDescriptor(message);
+      const media = dingTalkMediaDescriptor(message);
       const attachments: InboundChannelMessage["attachments"] = media
         ? await this.#downloadMedia(media, ctx, attempt)
         : undefined;
@@ -795,76 +769,41 @@ export class DingTalkAdapter implements ChannelAdapter {
         receivedAtMs: Date.now(),
       });
       if (!accepted && attempt < 3 && !ctx.signal.aborted) {
-        for (const key of this.#keys(message)) this.#inFlight.delete(key);
+        for (const key of this.#keys(item)) this.#inFlight.delete(key);
         await this.#sleepImpl(
           Math.min(10_000, 500 * 2 ** attempt),
           ctx.signal,
         ).catch(() => undefined);
         if (!ctx.signal.aborted)
-          this.#enqueue({ message, ctx, attempt: attempt + 1 });
+          this.#enqueue({ ...item, attempt: attempt + 1 });
         return;
       }
-      this.#complete(message);
+      this.#complete(item);
     } catch {
-      for (const key of this.#keys(message)) this.#inFlight.delete(key);
+      for (const key of this.#keys(item)) this.#inFlight.delete(key);
       if (attempt < 3 && !ctx.signal.aborted) {
         await this.#sleepImpl(
           Math.min(10_000, 500 * 2 ** attempt),
           ctx.signal,
         ).catch(() => undefined);
         if (!ctx.signal.aborted)
-          this.#enqueue({ message, ctx, attempt: attempt + 1 });
-      } else this.#complete(message);
+          this.#enqueue({ ...item, attempt: attempt + 1 });
+      } else this.#complete(item);
     }
   }
-  #mediaDescriptor(message: DingTalkMessage):
-    | {
-        readonly url: string;
-        readonly filename: string;
-        readonly mediaType?: string;
-      }
-    | undefined {
-    const source = record(message.picture).url
-      ? record(message.picture)
-      : record(message.file);
-    const url =
-      text(source.downloadUrl) || text(source.url) || text(source.mediaId);
-    if (!url) return undefined;
-    return {
-      url,
-      filename: text(source.fileName) || text(source.name) || "attachment",
-      ...(text(source.mediaType) ? { mediaType: text(source.mediaType) } : {}),
-    };
-  }
   async #downloadMedia(
-    media: {
-      readonly url: string;
-      readonly filename: string;
-      readonly mediaType?: string;
-    },
+    media: DingTalkInboundMedia,
     ctx: AdapterRunContext,
     attempt: number,
   ): Promise<NonNullable<InboundChannelMessage["attachments"]>> {
-    try {
-      const bytes = await downloadDingTalkAttachment({
-        accessToken: this.#requireToken(),
-        url: media.url,
-        fetchImpl: this.#fetchImpl,
-        signal: ctx.signal,
-        maxBytes: DINGTALK_MAX_INBOUND_MEDIA_BYTES,
-      });
-      return [
-        {
-          filename: media.filename,
-          ...(media.mediaType ? { mediaType: media.mediaType } : {}),
-          bytes,
-        },
-      ];
-    } catch {
-      if (attempt < 3 && !ctx.signal.aborted)
-        throw new Error("DingTalk attachment retry");
-      return [];
-    }
+    return downloadDingTalkInboundMedia({
+      media,
+      accessToken: this.#requireToken(),
+      clientSecret: this.#clientSecret,
+      fetchImpl: this.#fetchImpl,
+      signal: ctx.signal,
+      attempt,
+    });
   }
 
   async #handleCardCallback(
@@ -884,13 +823,7 @@ export class DingTalkAdapter implements ChannelAdapter {
       message.data ?? message.content ?? frame.data,
     );
     const parsed = parseDingTalkCardAction(raw);
-    if (
-      !parsed ||
-      !ctx.onCardAction ||
-      !this.#remoteUserId ||
-      !this.#pendingCard
-    )
-      return;
+    if (!parsed || !ctx.onCardAction || !this.#remoteUserId) return;
     const onCardAction = ctx.onCardAction;
     const sender = text(message.senderStaffId) || text(message.senderId);
     if (sender !== this.#remoteUserId) return;
@@ -905,7 +838,9 @@ export class DingTalkAdapter implements ChannelAdapter {
       frame.data,
       text,
     );
-    const cardKey = this.#cardKey(this.#pendingCard);
+    const cardKey = this.#pendingCard
+      ? this.#cardKey(this.#pendingCard)
+      : `${parsed.tag}:${parsed.version}:${parsed.kind === "approval" ? 0 : parsed.stepIndex}`;
     await withDingTalkCardLock(this.#cardLocks, cardKey, async () => {
       const pending = this.#pendingCard;
       const ref = this.#activeCardRef;
@@ -942,24 +877,39 @@ export class DingTalkAdapter implements ChannelAdapter {
         if (selected.has(parsed.optionIndex))
           selected.delete(parsed.optionIndex);
         else selected.add(parsed.optionIndex);
-        this.#cardContext = {
-          ...this.#cardContext,
-          selected,
-          revision: this.#cardContext.revision + 1,
+        const nextRevision = this.#cardContext.revision + 1;
+        const nextRef: DingTalkPersistedCardRef = {
+          ...ref,
+          selectedCheckboxes: [...selected],
+          selectionRevision: nextRevision,
         };
-        this.#pendingRedraw = {
+        const nextRedraw = {
           tag: ref.tag,
           messageId: this.#cardContext.instanceId,
           decisionId: pending.decisionId,
           kind: pending.kind,
           version: pending.version,
           stepIndex: parsed.stepIndex,
-          selectionRevision: this.#cardContext.revision,
+          selectionRevision: nextRevision,
         };
-        await ctx.onStatus({
+        const saved = await ctx.onStatus({
           runtimeStatus: "connected",
-          adapterStatePatch: { pending_card_redraw: this.#pendingRedraw },
+          adapterStatePatch: {
+            active_card_ref: nextRef,
+            pending_card_redraw: nextRedraw,
+          },
         });
+        if (saved !== true) {
+          this.#cardCallbackIds.delete(callbackId);
+          return;
+        }
+        this.#cardContext = {
+          ...this.#cardContext,
+          selected,
+          revision: nextRevision,
+        };
+        this.#activeCardRef = nextRef;
+        this.#pendingRedraw = nextRedraw;
         this.#schedulePendingRedraw(ctx);
       }
       if (

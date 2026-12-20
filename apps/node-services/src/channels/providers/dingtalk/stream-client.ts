@@ -45,7 +45,7 @@ export interface DingTalkStreamClientOptions {
   readonly baseOriginOverride?: string;
   readonly connectTimeoutMs?: number;
   readonly onConnected?: () => void;
-  readonly onAccessToken?: (accessToken: string) => void;
+  readonly onAccessToken?: (accessToken: string, expiresAtMs: number) => void;
   readonly onDisconnected?: () => void;
   readonly onFrame: (frame: DingTalkStreamFrame) => void;
   readonly onFatalError: (error: DingTalkPermanentError) => Promise<void>;
@@ -142,7 +142,10 @@ export class DingTalkStreamClient {
           signal,
           baseOriginOverride: this.#options.baseOriginOverride,
         });
-        this.#options.onAccessToken?.(result.accessToken);
+        this.#options.onAccessToken?.(
+          result.accessToken,
+          result.accessTokenExpiresAtMs,
+        );
         endpoint = assertSafeDingTalkStreamUrl(result.endpoint);
         ticket = result.ticket;
       } catch (error) {

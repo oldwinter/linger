@@ -20,6 +20,9 @@ export const DINGTALK_MEDIA_TIMEOUT_MS = 60_000;
 export const DINGTALK_WS_CONNECT_TIMEOUT_MS = 15_000;
 export const DINGTALK_WS_RECONNECT_BASE_MS = 500;
 export const DINGTALK_WS_RECONNECT_MAX_MS = 30_000;
+export const DINGTALK_ACCESS_TOKEN_DEFAULT_TTL_MS = 2 * 60 * 60 * 1000;
+export const DINGTALK_ACCESS_TOKEN_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+export const DINGTALK_ACCESS_TOKEN_SAFETY_MS = 30_000;
 export const DINGTALK_MAX_INBOUND_QUEUE = 100;
 export const DINGTALK_MAX_DEDUP_ENTRIES = 2_000;
 export const DINGTALK_MAX_DEDUP_TTL_MS = 15 * 60_000;
@@ -147,7 +150,11 @@ export function redactDingTalkToken(
   value: string,
   ...known: readonly string[]
 ): string {
-  let output = value.replace(/[A-Za-z0-9._-]{16,}/gu, (candidate) => {
+  let output = value.replace(
+    /((?:access_token|accessToken|client_secret|clientSecret|app_secret|appSecret|ticket|sessionWebhook|session_webhook)\s*["']?\s*[:=]\s*["']?)([^&\s,"'}]+)/giu,
+    "$1<redacted>",
+  );
+  output = output.replace(/[A-Za-z0-9._-]{16,}/gu, (candidate) => {
     if (known.some((token) => token.trim() === candidate)) return "<redacted>";
     return candidate;
   });

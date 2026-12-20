@@ -61,6 +61,8 @@ export function matchesDingTalkCardIdentity(
     ref.decisionId !== pending.decisionId ||
     ref.kind !== pending.kind ||
     ref.version !== pending.version ||
+    parsed.version !== pending.version ||
+    parsed.version !== ref.version ||
     (pending.kind === "question" &&
       (parsed.kind === "approval" ||
         parsed.stepIndex !== expectedStep ||
@@ -68,6 +70,18 @@ export function matchesDingTalkCardIdentity(
     (pending.kind === "approval" && parsed.kind !== "approval")
   )
     return false;
+  if (parsed.kind === "radio" || parsed.kind === "checkbox_toggle") {
+    const question =
+      pending.kind === "question"
+        ? pending.questions[pending.currentIndex]
+        : undefined;
+    if (
+      !question ||
+      parsed.optionIndex < 0 ||
+      parsed.optionIndex >= question.options.length
+    )
+      return false;
+  }
   return (
     callbackMessageId !== undefined && text(ref.messageId) === callbackMessageId
   );
