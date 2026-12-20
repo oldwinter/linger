@@ -520,6 +520,121 @@ describe("Feishu card reference identity", () => {
       }),
     ).toBe(false);
   });
+
+  it("replays a deferred callback after cold-start card hydration", async () => {
+    const radioQuestion: PendingCardState = {
+      ...question,
+      questions: [
+        {
+          id: "q1",
+          prompt: "Choose",
+          input: "radio",
+          options: question.questions[0]?.options ?? [],
+        },
+      ],
+    };
+    class MockSocket {
+      readyState = 0;
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { readonly data: unknown }) => void) | null = null;
+      onclose: ((event: { readonly code?: number }) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      send(): void {}
+      close(code = 1000): void {
+        this.readyState = 3;
+        this.onclose?.({ code });
+      }
+      open(): void {
+        this.readyState = 1;
+        this.onopen?.({});
+      }
+    }
+    let socket: MockSocket | undefined;
+    let deferredProbes = 0;
+    let cardActions = 0;
+    const adapter = new FeishuAdapter({
+      bindingId: "binding-deferred",
+      appId: "cli_mock",
+      appSecret: "secret",
+      region: "feishu",
+      remoteUserId: "ou_owner",
+      initialPendingCard: radioQuestion,
+      logger: { log: () => undefined } as unknown as JsonLogger,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ URL: "wss://msg-frontier.feishu.cn/ws" }),
+          {
+            status: 200,
+          },
+        ),
+      webSocketFactory: () => {
+        socket = new MockSocket();
+        return socket;
+      },
+      sleepImpl: async () => undefined,
+    });
+    const controller = new AbortController();
+    const running = adapter.start({
+      signal: controller.signal,
+      onInbound: async () => true,
+      onStatus: async () => true,
+      shouldDeferCardCallback: () => {
+        deferredProbes += 1;
+        return true;
+      },
+      onCardAction: async () => {
+        cardActions += 1;
+        return "invalid";
+      },
+    });
+    while (!socket) await Promise.resolve();
+    socket.open();
+    const tag = activeRef.tag;
+    const deferredAction = parseFeishuCardAction(`qr:${tag}:3:0:0`)!;
+    expect(
+      isFeishuCardActionForActiveRef({
+        activeRef,
+        pendingCard: radioQuestion,
+        parsed: deferredAction,
+        callbackMessageId: "msg-card",
+        selectionRevision: 0,
+      }),
+    ).toBe(true);
+    socket.onmessage?.({
+      data: encodeFeishuFrame({
+        seqId: 1,
+        logId: 2,
+        service: 1,
+        method: 1,
+        headers: [{ key: "type", value: "event" }],
+        payloadEncoding: "json",
+        payloadType: "event",
+        payload: new TextEncoder().encode(
+          JSON.stringify({
+            header: {
+              event_type: "card.action.trigger",
+              event_id: "evt-deferred",
+            },
+            event: {
+              chat_type: "p2p",
+              operator: { open_id: "ou_owner" },
+              message: { message_id: "msg-card", chat_type: "p2p" },
+              action: { value: { action: `qr:${tag}:3:0:0` } },
+            },
+          }),
+        ),
+      }),
+    });
+    adapter.syncAdapterCardState({ active_card_ref: activeRef });
+    expect(adapter.getPendingCardStatePatch(radioQuestion)).toMatchObject({
+      active_card_ref: activeRef,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(deferredProbes).toBe(1);
+    expect(cardActions).toBe(1);
+    controller.abort();
+    await running;
+  });
 });
 
 describe("Feishu REST connection", () => {
