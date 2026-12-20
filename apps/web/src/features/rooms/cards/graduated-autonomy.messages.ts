@@ -20,6 +20,7 @@ export const graduatedAutonomyMessages = defineMessages("graduatedAutonomy", {
   boundarySecurityPolicyMutation: "Security policy change",
   boundaryUnknown: "Protected action boundary",
   streakProgress: "Safe streak: {count}/{required}",
+  strictApprovalBadge: "Strict approval · confirm each time",
   suggestAutoAllowPrompt:
     "This type of action has completed safely {count} times in a row. Upgrade it to automatic approval?",
   upgradeToAutoAllowAction: "Upgrade to auto-allow",

@@ -1151,5 +1151,44 @@ describe("DecisionCard", () => {
     expect(
       screen.queryByTestId("graduated-autonomy-suggestion"),
     ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("autonomy-streak-pill"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders strict approval pill without fake streak or local Auto-review badge on strict connector writes", () => {
+    const strictCard = connectorCard({
+      ...changeDetail,
+      app: "github",
+      autonomy: {
+        action_category: "connected_app.github.strict_confirm",
+        can_remember: false,
+        clean_approval_streak: 5,
+        enterprise_locked: false,
+        required_streak: 3,
+        risk_tier: "high",
+        suggest_auto_allow: false,
+      },
+      can_remember: false,
+      title: "Run GITHUB_RUN_GRAPH_QL_QUERY",
+      tool: "GITHUB_RUN_GRAPH_QL_QUERY",
+    });
+
+    renderCard(strictCard);
+    expect(screen.getByTestId("strict-approval-pill")).toHaveTextContent(
+      "Strict approval · confirm each time",
+    );
+    expect(
+      screen.queryByTestId("autonomy-streak-pill"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("autoreview-zero-egress-pill"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Always allow/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("connector-remember-scope-hint"),
+    ).not.toBeInTheDocument();
   });
 });

@@ -892,6 +892,7 @@ func (s *Service) executeWithAttribution(
 			ctx,
 			connection,
 			confirmationAction{ToolSlug: input.ToolSlug, ToolVersion: input.ToolVersion, Arguments: input.Arguments},
+			tier,
 			canRemember,
 		)
 		if irreversible {
@@ -908,7 +909,7 @@ func (s *Service) executeWithAttribution(
 	if hold {
 		return s.prepareConfirmation(ctx, connection, confirmationAction{
 			ToolSlug: input.ToolSlug, ToolVersion: input.ToolVersion, Arguments: input.Arguments,
-		}, canRemember)
+		}, tier, canRemember)
 	}
 	// Revalidate Agent authority immediately before admission, including the exact connection
 	// revision that was checked upstream. No network call holds database locks.

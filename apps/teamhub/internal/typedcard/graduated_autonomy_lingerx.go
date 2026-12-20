@@ -90,7 +90,11 @@ func validateRememberForDecision(kind string, view []byte, decision string) bool
 		if err := json.Unmarshal(view, &stored); err != nil || !stored.CanRemember {
 			return false
 		}
-		if stored.Autonomy != nil && (stored.Autonomy.EnterpriseLocked || IsIrreversibleActionCategory(stored.Autonomy.ActionCategory, stored.Autonomy.IrreversibleBoundary)) {
+		if stored.Autonomy != nil && (stored.Autonomy.EnterpriseLocked ||
+			!stored.Autonomy.CanRemember ||
+			stored.Autonomy.RiskTier == "high" ||
+			stored.Autonomy.RiskTier == "irreversible" ||
+			IsIrreversibleActionCategory(stored.Autonomy.ActionCategory, stored.Autonomy.IrreversibleBoundary)) {
 			return false
 		}
 		return true

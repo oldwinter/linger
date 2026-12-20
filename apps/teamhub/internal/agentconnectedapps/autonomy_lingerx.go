@@ -10,6 +10,10 @@ import (
 
 type skipAutonomyStreakQueryKey struct{}
 
+type autonomyStreakLookupKey struct{}
+
+type autonomyStreakLookupFunc func(ctx context.Context, tenantID string, connection externalsource.AgentToolConnection, category string) int
+
 func withSkipAutonomyStreakQuery(ctx context.Context) context.Context {
 	return context.WithValue(ctx, skipAutonomyStreakQueryKey{}, true)
 }
@@ -22,10 +26,23 @@ func skipAutonomyStreakQuery(ctx context.Context) bool {
 	return skip
 }
 
+func withAutonomyStreakLookup(ctx context.Context, lookup autonomyStreakLookupFunc) context.Context {
+	return context.WithValue(ctx, autonomyStreakLookupKey{}, lookup)
+}
+
+func autonomyStreakLookup(ctx context.Context) autonomyStreakLookupFunc {
+	if ctx == nil {
+		return nil
+	}
+	lookup, _ := ctx.Value(autonomyStreakLookupKey{}).(autonomyStreakLookupFunc)
+	return lookup
+}
+
 func (s *Service) attachConnectorAutonomy(
 	ctx context.Context,
 	connection externalsource.AgentToolConnection,
 	action confirmationAction,
+	tier toolTier,
 	card *typedcard.ConnectorWriteView,
 ) (enterpriseLocked, disableAutonomy bool) {
 	if card == nil {
@@ -58,6 +75,13 @@ func (s *Service) attachConnectorAutonomy(
 		boundary = "security_policy_mutation"
 		riskTier = "irreversible"
 		category = "connected_app." + appLower + ".security_policy_mutation"
+	case tier == tierConfirmStrict:
+		riskTier = "high"
+		category = "connected_app." + appLower + ".strict_confirm"
+	}
+
+	if tier == tierConfirmStrict {
+		card.CanRemember = false
 	}
 
 	tenantID := routeTenantID(ctx)
@@ -68,16 +92,24 @@ func (s *Service) attachConnectorAutonomy(
 	if boundary != "" || locked {
 		card.CanRemember = false
 	}
-
-	streak := 0
-	if !skipAutonomyStreakQuery(ctx) && s != nil && s.pool != nil && tenantID != "" {
-		deciderActorID := s.resolveConnectorDeciderActorID(ctx, tenantID, connection)
-		if deciderActorID != "" {
-			streak = s.queryCleanApprovalStreak(ctx, tenantID, deciderActorID, category)
-		}
+	if boundary == "" && !locked && !card.CanRemember {
+		riskTier = "high"
+		category = "connected_app." + appLower + ".strict_confirm"
 	}
 
 	eligible := boundary == "" && !locked && card.CanRemember
+	streak := 0
+	if eligible && !skipAutonomyStreakQuery(ctx) && tenantID != "" {
+		if lookup := autonomyStreakLookup(ctx); lookup != nil {
+			streak = lookup(ctx, tenantID, connection, category)
+		} else if s != nil && s.pool != nil {
+			deciderActorID := s.resolveConnectorDeciderActorID(ctx, tenantID, connection)
+			if deciderActorID != "" {
+				streak = s.queryCleanApprovalStreak(ctx, tenantID, deciderActorID, category)
+			}
+		}
+	}
+
 	card.Autonomy = &typedcard.ActionAutonomyView{
 		ActionCategory:       category,
 		RiskTier:             riskTier,
@@ -87,8 +119,6 @@ func (s *Service) attachConnectorAutonomy(
 		RequiredStreak:       typedcard.GraduatedAutonomyRequiredStreak,
 		SuggestAutoAllow:     eligible && streak >= typedcard.GraduatedAutonomyRequiredStreak,
 		EnterpriseLocked:     locked,
-		ReviewEngine:         "deterministic_fallback",
-		LocalZeroEgress:      true,
 	}
 	return enterpriseLocked, disableAutonomy
 }
@@ -97,6 +127,7 @@ func (s *Service) evaluateConnectorAutonomyBeforeExecute(
 	ctx context.Context,
 	connection externalsource.AgentToolConnection,
 	action confirmationAction,
+	tier toolTier,
 	canRemember bool,
 ) (irreversible, enterpriseLocked, disableAutonomy bool) {
 	probe := &typedcard.ConnectorWriteView{CanRemember: canRemember}
@@ -104,6 +135,7 @@ func (s *Service) evaluateConnectorAutonomyBeforeExecute(
 		withSkipAutonomyStreakQuery(ctx),
 		connection,
 		action,
+		tier,
 		probe,
 	)
 	irreversible = probe.Autonomy != nil && probe.Autonomy.IrreversibleBoundary != ""

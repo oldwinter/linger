@@ -693,3 +693,122 @@ func TestGitHubWorkspaceWriteWhitelistAndFailClosedSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyGitHubGraphQLCommitTreeAndReviewers(t *testing.T) {
+	t.Parallel()
+	boolPtr := func(v bool) *bool { return &v }
+
+	// GITHUB_RUN_GRAPH_QL_QUERY and LINEAR_RUN_QUERY_OR_MUTATION: pure AST
+	// queries classify as tierReadOnly even when the generic GraphQL executor
+	// carries a coarse tool-level destructiveHint=true.
+	pureQueries := map[string]string{
+		"shorthand":   "{ viewer { login } }",
+		"named":       "query Viewer { viewer { login } }",
+		"fragment":    "query V { viewer { ...U } } fragment U on User { login }",
+		"two queries": "query A { viewer { login } } query B { rateLimit { remaining } }",
+	}
+	for _, gqlSpec := range []struct {
+		slug, toolkit, argKey string
+	}{
+		{githubGraphQLTool, "github", "query"},
+		{linearGraphQLTool, "linear", "query_or_mutation"},
+	} {
+		plainTool := tool(gqlSpec.slug, gqlSpec.toolkit)
+		destructiveTool := tool(gqlSpec.slug, gqlSpec.toolkit)
+		destructiveTool.Annotations = &composio.ToolAnnotations{DestructiveHint: boolPtr(true)}
+		for name, query := range pureQueries {
+			args := map[string]any{gqlSpec.argKey: query}
+			if got := classifyTool(plainTool, args); got != tierReadOnly {
+				t.Errorf("%s (%s) = %v, want tierReadOnly", gqlSpec.slug, name, got)
+			}
+			if got := classifyTool(destructiveTool, args); got != tierReadOnly {
+				t.Errorf("%s (%s, destructiveHint=true) = %v, want tierReadOnly", gqlSpec.slug, name, got)
+			}
+			provider, ran, err := executeForTestWithPolicy(t, destructiveTool, externalsource.WritePolicyAlwaysAsk, args)
+			if err != nil || ran.Confirmation != nil || len(provider.executed) != 1 {
+				t.Fatalf("%s (%s, destructiveHint=true) should execute read-only query immediately: res=%+v err=%v executed=%v", gqlSpec.slug, name, ran, err, provider.executed)
+			}
+		}
+
+		// Any mutation, subscription, mixed document, fragment-only, empty,
+		// non-string, missing, or invalid GraphQL document MUST fail closed to
+		// tierConfirmStrict even when readOnlyHint=true.
+		readHintTool := tool(gqlSpec.slug, gqlSpec.toolkit)
+		readHintTool.Annotations = &composio.ToolAnnotations{ReadOnlyHint: boolPtr(true)}
+		unsafeDocs := map[string]map[string]any{
+			"mutation":      {gqlSpec.argKey: `mutation { closeIssue(input:{issueId:"1"}) { clientMutationId } }`},
+			"subscription":  {gqlSpec.argKey: `subscription { issueUpdated { id } }`},
+			"mixed":         {gqlSpec.argKey: `query Q { viewer { login } } mutation M { closeIssue(input:{issueId:"1"}) { clientMutationId } }`},
+			"fragment only": {gqlSpec.argKey: `fragment U on User { login }`},
+			"empty string":  {gqlSpec.argKey: ""},
+			"whitespace":    {gqlSpec.argKey: "   \n\t  "},
+			"non-string":    {gqlSpec.argKey: map[string]any{"query": "{ viewer { login } }"}},
+			"missing key":   {},
+			"invalid":       {gqlSpec.argKey: "not valid graphql {{{"},
+		}
+		for name, args := range unsafeDocs {
+			if got := classifyTool(readHintTool, args); got != tierConfirmStrict {
+				t.Errorf("%s (%s, readOnlyHint=true) = %v, want tierConfirmStrict", gqlSpec.slug, name, got)
+			}
+			if got := classifyTool(destructiveTool, args); got != tierConfirmStrict {
+				t.Errorf("%s (%s, destructiveHint=true) = %v, want tierConfirmStrict", gqlSpec.slug, name, got)
+			}
+		}
+	}
+
+	// GITHUB_COMMIT_MULTIPLE_FILES: argument-aware classification.
+	commitTool := tool("GITHUB_COMMIT_MULTIPLE_FILES", "github")
+	validUpsert := map[string]any{
+		"owner": "acme", "repo": "api", "branch": "feat/a", "message": "Add doc",
+		"upserts": []any{map[string]any{"path": "docs/a.md", "content": "hello"}},
+	}
+	if got := classifyTool(commitTool, validUpsert); got != tierWorkspaceWrite {
+		t.Fatalf("GITHUB_COMMIT_MULTIPLE_FILES pure upsert = %v, want tierWorkspaceWrite", got)
+	}
+	commitDestructive := tool("GITHUB_COMMIT_MULTIPLE_FILES", "github")
+	commitDestructive.Annotations = &composio.ToolAnnotations{DestructiveHint: boolPtr(true)}
+	if got := classifyTool(commitDestructive, validUpsert); got != tierConfirmStrict {
+		t.Fatalf("GITHUB_COMMIT_MULTIPLE_FILES destructiveHint = %v, want tierConfirmStrict", got)
+	}
+	for name, args := range map[string]map[string]any{
+		"with deletes": {
+			"owner": "acme", "repo": "api", "branch": "main",
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+			"deletes": []any{map[string]any{"path": "important.txt"}},
+		},
+		"force true": {
+			"owner": "acme", "repo": "api", "force": true,
+			"upserts": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"unknown top-level key": {
+			"owner": "acme", "repo": "api", "files": []any{map[string]any{"path": "a.txt", "content": "ok"}},
+		},
+		"empty upserts": {"owner": "acme", "repo": "api", "upserts": []any{}},
+	} {
+		if got := classifyTool(commitTool, args); got != tierConfirmStrict {
+			t.Errorf("GITHUB_COMMIT_MULTIPLE_FILES (%s) = %v, want tierConfirmStrict", name, got)
+		}
+	}
+
+	// GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM is a workspace write unless destructiveHint=true.
+	if got := classifyTool(tool("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM", "github"), nil); got != tierWorkspaceWrite {
+		t.Errorf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM = %v, want tierWorkspaceWrite", got)
+	}
+	syncDestructive := tool("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM", "github")
+	syncDestructive.Annotations = &composio.ToolAnnotations{DestructiveHint: boolPtr(true)}
+	if got := classifyTool(syncDestructive, nil); got != tierConfirmStrict {
+		t.Errorf("GITHUB_SYNC_FORK_BRANCH_WITH_UPSTREAM with destructiveHint = %v, want tierConfirmStrict", got)
+	}
+
+	// GITHUB_REQUEST_REVIEWERS_FOR_A_PULL_REQUEST stays strict.
+	if got := classifyTool(tool("GITHUB_REQUEST_REVIEWERS_FOR_A_PULL_REQUEST", "github"), nil); got != tierConfirmStrict {
+		t.Errorf("GITHUB_REQUEST_REVIEWERS_FOR_A_PULL_REQUEST = %v, want tierConfirmStrict", got)
+	}
+
+	// Discord readTools respects destructiveHint=true.
+	discordDestructive := tool("DISCORDBOT_LIST_GUILD_SCHEDULED_EVENTS", "discordbot")
+	discordDestructive.Annotations = &composio.ToolAnnotations{DestructiveHint: boolPtr(true)}
+	if got := classifyTool(discordDestructive, map[string]any{"guild_id": "g1"}); got != tierConfirmStrict {
+		t.Fatalf("DISCORDBOT_LIST_GUILD_SCHEDULED_EVENTS with destructiveHint = %v, want tierConfirmStrict", got)
+	}
+}

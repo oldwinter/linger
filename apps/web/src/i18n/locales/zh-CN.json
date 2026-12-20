@@ -7032,6 +7032,7 @@
     "localZeroEgressBadge": "本机 Auto-review · 0 字节外发",
     "rememberRuleForType": "记住此类规则",
     "streakProgress": "已连续稳妥完成 {count}/{required} 次",
+    "strictApprovalBadge": "严格审批 · 需逐次确认",
     "suggestAutoAllowPrompt": "这类操作已连续稳妥完成 {count} 次，要升级为自动放行吗？",
     "upgradeToAutoAllowAction": "升级为自动放行"
   },

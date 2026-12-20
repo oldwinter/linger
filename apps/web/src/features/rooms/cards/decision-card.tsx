@@ -640,7 +640,12 @@ function ApprovalDecision({
         {state === "pending" && screenshot ? (
           <div className="pb-2">{screenshot}</div>
         ) : null}
-        {canDecide && !isCliAction && write?.can_remember ? (
+        {canDecide &&
+        !isCliAction &&
+        write?.can_remember &&
+        autonomy?.can_remember !== false &&
+        !autonomy?.irreversible_boundary &&
+        !autonomy?.enterprise_locked ? (
           <p
             className="pb-1.5 text-xs text-app-muted [overflow-wrap:anywhere]"
             data-testid="connector-remember-scope-hint"
@@ -775,6 +780,7 @@ function ApprovalDecisionActions({
   const canRememberConnectorWrite =
     !isCliAction &&
     Boolean(write?.can_remember) &&
+    autonomy?.can_remember !== false &&
     !autonomy?.irreversible_boundary &&
     !autonomy?.enterprise_locked;
   return (
