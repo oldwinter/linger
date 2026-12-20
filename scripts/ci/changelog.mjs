@@ -30,7 +30,22 @@ export const CHANGELOG_ICONS = Object.freeze([
   "plug",
 ]);
 
+export const CHANGELOG_MODULES = Object.freeze([
+  "rooms",
+  "wiki",
+  "studio",
+  "briefing",
+  "models",
+  "voice",
+  "shortcuts",
+  "settings",
+  "apps",
+  "computers",
+]);
+
 const ICON_SET = new Set(CHANGELOG_ICONS);
+const MODULE_SET = new Set(CHANGELOG_MODULES);
+const SAFE_ACTION_PATH_RE = /^[a-z0-9][a-z0-9/_-]{0,119}$/i;
 const ICON_EMOJI = Object.freeze({
   sparkles: "\u2728",
   zap: "\u26a1",
@@ -147,6 +162,16 @@ export function baseSemverOf(version) {
   return match ? `${match[1]}.${match[2]}.${match[3]}` : version;
 }
 
+function isSafeActionPath(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return (
+    SAFE_ACTION_PATH_RE.test(trimmed) &&
+    !trimmed.includes("..") &&
+    !trimmed.includes("//")
+  );
+}
+
 function validateLocaleBlock(block, label, errors) {
   if (!block || typeof block !== "object" || Array.isArray(block)) {
     errors.push(`${label} must be an object`);
@@ -158,12 +183,9 @@ function validateLocaleBlock(block, label, errors) {
   ) {
     errors.push(`${label}.headline must be a non-empty string`);
   }
-  if (
-    !Array.isArray(block.highlights) ||
-    block.highlights.length < 1 ||
-    block.highlights.length > 3
-  ) {
-    errors.push(`${label}.highlights must contain 1 to 3 items`);
+  const hasValidHighlightsArray = Array.isArray(block.highlights);
+  if (!hasValidHighlightsArray || block.highlights.length > 3) {
+    errors.push(`${label}.highlights must be an array of 0 to 3 items`);
   } else {
     block.highlights.forEach((item, index) => {
       const prefix = `${label}.highlights[${index}]`;
@@ -188,6 +210,17 @@ function validateLocaleBlock(block, label, errors) {
       if (item.image !== undefined && !isHttpsUrl(item.image)) {
         errors.push(`${prefix}.image must be a valid https:// URL`);
       }
+      if (
+        item.module !== undefined &&
+        (typeof item.module !== "string" || !MODULE_SET.has(item.module))
+      ) {
+        errors.push(
+          `${prefix}.module must be one of: ${CHANGELOG_MODULES.join(", ")}`,
+        );
+      }
+      if (item.actionPath !== undefined && !isSafeActionPath(item.actionPath)) {
+        errors.push(`${prefix}.actionPath must be a safe in-app relative path`);
+      }
     });
   }
   if (block.summary !== undefined) {
@@ -198,6 +231,7 @@ function validateLocaleBlock(block, label, errors) {
       errors.push(`${label}.summary must be a non-empty string`);
     }
   }
+  let validFixesCount = 0;
   if (block.fixes !== undefined) {
     if (!Array.isArray(block.fixes) || block.fixes.length > 8) {
       errors.push(`${label}.fixes must be an array of at most 8 items`);
@@ -205,9 +239,18 @@ function validateLocaleBlock(block, label, errors) {
       block.fixes.forEach((fix, index) => {
         if (typeof fix !== "string" || fix.trim().length === 0) {
           errors.push(`${label}.fixes[${index}] must be a non-empty string`);
+        } else {
+          validFixesCount += 1;
         }
       });
     }
+  }
+  if (
+    hasValidHighlightsArray &&
+    block.highlights.length === 0 &&
+    validFixesCount === 0
+  ) {
+    errors.push(`${label} must include at least 1 highlight or 1 fix`);
   }
   if (block.knownIssues !== undefined) {
     if (!Array.isArray(block.knownIssues) || block.knownIssues.length > 8) {
@@ -329,6 +372,8 @@ export function buildChangelogFeed(
           title: h.title,
           summary: h.summary,
           ...(h.image ? { image: h.image } : {}),
+          ...(h.module ? { module: h.module } : {}),
+          ...(h.actionPath ? { actionPath: h.actionPath.trim() } : {}),
         })),
         fixes: entry.zh.fixes ?? [],
       },
@@ -339,6 +384,8 @@ export function buildChangelogFeed(
           title: h.title,
           summary: h.summary,
           ...(h.image ? { image: h.image } : {}),
+          ...(h.module ? { module: h.module } : {}),
+          ...(h.actionPath ? { actionPath: h.actionPath.trim() } : {}),
         })),
         fixes: entry.en.fixes ?? [],
       },
@@ -379,7 +426,10 @@ export function renderLingerXReleaseNotes(
   const packsDl = `https://github.com/${repo}/releases/download/${packsTag}`;
   const packsPage = `https://github.com/${repo}/releases/tag/${packsTag}`;
   const emoji =
-    (entry && ICON_EMOJI[entry.zh.highlights[0]?.icon]) || ICON_EMOJI.sparkles;
+    (entry && ICON_EMOJI[entry.zh.highlights[0]?.icon]) ||
+    (entry && entry.zh.highlights.length === 0
+      ? ICON_EMOJI.wrench
+      : ICON_EMOJI.sparkles);
 
   const lines = [];
   if (prerelease) {
@@ -436,18 +486,24 @@ export function renderLingerXReleaseNotes(
   );
 
   if (entry) {
-    lines.push(`### ${ZH_NOTES.sectionHighlights}`, "");
-    for (const h of entry.zh.highlights) {
-      lines.push(`- **${h.title}**${ZH_NOTES.colonZh}${h.summary}`);
+    if (entry.zh.highlights.length > 0) {
+      lines.push(`### ${ZH_NOTES.sectionHighlights}`, "");
+      for (const h of entry.zh.highlights) {
+        lines.push(`- **${h.title}**${ZH_NOTES.colonZh}${h.summary}`);
+      }
     }
     if (entry.zh.fixes?.length) {
-      lines.push("", `### ${ZH_NOTES.sectionFixes}`, "");
+      if (entry.zh.highlights.length > 0) lines.push("");
+      lines.push(`### ${ZH_NOTES.sectionFixes}`, "");
       for (const fix of entry.zh.fixes) {
         lines.push(`- ${fix}`);
       }
     }
     if (entry.zh.knownIssues?.length) {
-      lines.push("", `### ${ZH_NOTES.sectionKnownIssues}`, "");
+      if (entry.zh.highlights.length > 0 || entry.zh.fixes?.length) {
+        lines.push("");
+      }
+      lines.push(`### ${ZH_NOTES.sectionKnownIssues}`, "");
       for (const issue of entry.zh.knownIssues) {
         lines.push(`- ${issue}`);
       }
@@ -464,18 +520,24 @@ export function renderLingerXReleaseNotes(
     if (entry.en.summary?.trim()) {
       lines.push(entry.en.summary.trim(), "");
     }
-    lines.push("### Highlights", "");
-    for (const h of entry.en.highlights) {
-      lines.push(`- **${h.title}**: ${h.summary}`);
+    if (entry.en.highlights.length > 0) {
+      lines.push("### Highlights", "");
+      for (const h of entry.en.highlights) {
+        lines.push(`- **${h.title}**: ${h.summary}`);
+      }
     }
     if (entry.en.fixes?.length) {
-      lines.push("", "### Fixes", "");
+      if (entry.en.highlights.length > 0) lines.push("");
+      lines.push("### Fixes", "");
       for (const fix of entry.en.fixes) {
         lines.push(`- ${fix}`);
       }
     }
     if (entry.en.knownIssues?.length) {
-      lines.push("", "### Known Issues", "");
+      if (entry.en.highlights.length > 0 || entry.en.fixes?.length) {
+        lines.push("");
+      }
+      lines.push("### Known Issues", "");
       for (const issue of entry.en.knownIssues) {
         lines.push(`- ${issue}`);
       }
@@ -643,12 +705,15 @@ export function renderReleaseNotes(
   }
 
   lines.push(`## ${entry.en.headline}`, "");
-  lines.push("### Highlights", "");
-  for (const h of entry.en.highlights) {
-    lines.push(`- **${h.title}**: ${h.summary}`);
+  if (entry.en.highlights.length > 0) {
+    lines.push("### Highlights", "");
+    for (const h of entry.en.highlights) {
+      lines.push(`- **${h.title}**: ${h.summary}`);
+    }
   }
   if (entry.en.fixes?.length) {
-    lines.push("", "### Fixes", "");
+    if (entry.en.highlights.length > 0) lines.push("");
+    lines.push("### Fixes", "");
     for (const fix of entry.en.fixes) {
       lines.push(`- ${fix}`);
     }
@@ -659,7 +724,7 @@ export function renderReleaseNotes(
     lines.push(`- **${h.title}**：${h.summary}`);
   }
   if (entry.zh.fixes?.length) {
-    lines.push("");
+    if (entry.zh.highlights.length > 0) lines.push("");
     for (const fix of entry.zh.fixes) {
       lines.push(`- ${fix}`);
     }

@@ -102,11 +102,19 @@ jobs:
               exit 1
             fi
           fi
-          scripts/ci/desktop-release.sh version "$INPUT" | tee -a "$GITHUB_OUTPUT"
+          version_output="$(scripts/ci/desktop-release.sh version "$INPUT")"
+          printf '%s\n' "$version_output" | tee -a "$GITHUB_OUTPUT"
+          RELEASE_VERSION="$(printf '%s\n' "$version_output" | sed -n 's/^version=//p')"
+          RELEASE_PRERELEASE="$(printf '%s\n' "$version_output" | sed -n 's/^prerelease=//p')"
           {
             echo "publish=$PUBLISH"
             echo "dry_run=$DRY_RUN"
           } >>"$GITHUB_OUTPUT"
+          if [ "$DRY_RUN" != "true" ] && [ "$RELEASE_PRERELEASE" != "true" ]; then
+            node scripts/ci/changelog.mjs validate --require-version "$RELEASE_VERSION"
+          else
+            node scripts/ci/changelog.mjs validate
+          fi
           if [ "$PUBLISH" = "true" ] && [ "$RELEASE_REPO" != "$GITHUB_REPOSITORY" ] && [ "$HAS_RELEASE_TOKEN" != "true" ]; then
             echo "::error::Publishing to $RELEASE_REPO from $GITHUB_REPOSITORY needs the LINGER_RELEASE_TOKEN secret."
             exit 1
@@ -954,6 +962,7 @@ jobs:
           DESKTOP_UPDATE_KEY_PEM: ${{ secrets.DESKTOP_UPDATE_KEY_PEM }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
           RELEASE_DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
         shell: bash
         run: |
@@ -974,6 +983,11 @@ jobs:
           else
             echo "::error::DESKTOP_UPDATE_KEY_PEM is required to sign manifest.json for a real release."
             exit 1
+          fi
+          if [ "$RELEASE_DRY_RUN" != "true" ] && [ "$RELEASE_PRERELEASE" != "true" ]; then
+            node scripts/ci/changelog.mjs validate --require-version "$RELEASE_VERSION"
+          else
+            node scripts/ci/changelog.mjs validate
           fi
           node scripts/ci/changelog.mjs build --version "$RELEASE_VERSION" --out release/changelog.json
       - name: Partition Plan A assets and generate isolated SHA256SUMS.txt

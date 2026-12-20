@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   CHANGELOG_ICONS,
+  CHANGELOG_MODULES,
   DEFAULT_CHANGELOG_SOURCE,
   buildChangelogFeed,
   compareSemver,
@@ -355,5 +356,131 @@ describe("scripts/ci/changelog.mjs", () => {
     expect(renderPacksReleaseNotes({ version: "0.9.0" })).toContain(
       "LingerX-0.9.0-android-arm64-voice-pack.apk",
     );
+  });
+
+  it("supports pure bug-fix patch entries with empty highlights and preserves highlight module metadata", () => {
+    expect(CHANGELOG_MODULES).toContain("settings");
+    expect(CHANGELOG_MODULES).toContain("models");
+
+    const patchData: ChangelogSourceFile = {
+      schema: 1,
+      releases: [
+        {
+          version: "0.10.2",
+          publishedAt: "2026-12-20",
+          zh: {
+            headline: "Updater fallback and stability fixes",
+            highlights: [],
+            fixes: ["Fixed shell update fallback on latest and daily channels"],
+          },
+          en: {
+            headline: "Updater fallback and stability fixes",
+            highlights: [],
+            fixes: ["Fixed shell update fallback on latest and daily channels"],
+          },
+        },
+        {
+          version: "0.10.0",
+          publishedAt: "2026-12-19",
+          zh: {
+            headline: "Resource Manager release",
+            highlights: [
+              {
+                icon: "cpu",
+                module: "settings",
+                actionPath: "settings/system",
+                title: "Resource Manager",
+                summary: "CPU and memory attribution under Settings > System.",
+              },
+            ],
+            fixes: [],
+          },
+          en: {
+            headline: "Resource Manager release",
+            highlights: [
+              {
+                icon: "cpu",
+                module: "settings",
+                actionPath: "settings/system",
+                title: "Resource Manager",
+                summary: "CPU and memory attribution under Settings > System.",
+              },
+            ],
+            fixes: [],
+          },
+        },
+      ],
+    };
+
+    expect(
+      validateChangelogData(patchData, { requireVersion: "0.10.2" }),
+    ).toEqual({ valid: true, errors: [] });
+
+    // Empty highlights with no fixes must still fail validation.
+    const emptyPatch = structuredClone(patchData);
+    emptyPatch.releases[0]!.en.fixes = [];
+    const emptyCheck = validateChangelogData(emptyPatch);
+    expect(emptyCheck.valid).toBe(false);
+    expect(emptyCheck.errors.join("\n")).toContain(
+      "at least 1 highlight or 1 fix",
+    );
+
+    // Invalid module or unsafe actionPath must fail validation.
+    const badMetadata = structuredClone(patchData) as unknown as {
+      schema: number;
+      releases: Array<{
+        en: {
+          highlights: Array<{ module?: string; actionPath?: string }>;
+        };
+      }>;
+    };
+    badMetadata.releases[1]!.en.highlights[0]!.module = "invalid-module";
+    badMetadata.releases[1]!.en.highlights[0]!.actionPath = "../secret";
+    const metaCheck = validateChangelogData(badMetadata);
+    expect(metaCheck.valid).toBe(false);
+    expect(metaCheck.errors.join("\n")).toContain("module must be one of");
+    expect(metaCheck.errors.join("\n")).toContain("safe in-app relative path");
+
+    // buildChangelogFeed preserves module and actionPath and keeps empty highlights arrays.
+    const built = buildChangelogFeed(patchData, { version: "0.10.2" });
+    expect(built.releases[0]!.version).toBe("0.10.2");
+    expect(built.releases[0]!.zh.highlights).toEqual([]);
+    expect(built.releases[1]!.zh.highlights[0]).toMatchObject({
+      module: "settings",
+      actionPath: "settings/system",
+    });
+
+    // Plan A & upstream release notes omit empty Highlights headings for pure-fix releases.
+    const lingerxNotes = renderLingerXReleaseNotes(patchData, {
+      version: "0.10.2",
+      tag: "v0.10.2",
+      packsTag: "packs-v0.10.2",
+    });
+    expect(lingerxNotes).toContain("## \u{1f6e0}\ufe0f Updater fallback");
+    expect(lingerxNotes).not.toContain("### \u672c\u7248\u4eae\u70b9");
+    expect(lingerxNotes).not.toContain("### Highlights");
+    expect(lingerxNotes).toContain("### \u4fee\u590d\u4e0e\u4f18\u5316");
+    expect(lingerxNotes).toContain("### Fixes");
+
+    const upstreamNotes = renderReleaseNotes(patchData, {
+      version: "0.10.2",
+      format: "upstream",
+    });
+    expect(upstreamNotes).not.toContain("### Highlights");
+    expect(upstreamNotes).toContain("### Fixes");
+
+    // Repository releases.json contains 0.10.2 and 0.10.1 with explicit module tags.
+    const repoRaw = JSON.parse(
+      readFileSync(DEFAULT_CHANGELOG_SOURCE, "utf8"),
+    ) as ChangelogSourceFile;
+    expect(
+      validateChangelogData(repoRaw, { requireVersion: "0.10.2" }),
+    ).toEqual({ valid: true, errors: [] });
+    expect(
+      validateChangelogData(repoRaw, { requireVersion: "0.10.1" }),
+    ).toEqual({ valid: true, errors: [] });
+    const entry090 = repoRaw.releases.find((r) => r.version === "0.9.0");
+    expect(entry090?.zh.highlights[2]?.module).toBe("settings");
+    expect(entry090?.en.highlights[2]?.module).toBe("settings");
   });
 });
