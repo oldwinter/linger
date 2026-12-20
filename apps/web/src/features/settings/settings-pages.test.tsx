@@ -792,6 +792,7 @@ describe("Browser preferences", () => {
     ).toEqual([
       "Agent tables and results",
       "Last opened room",
+      "Handoff brief drafts and review state",
       "Composer drafts",
       "Local commitments and quoted excerpts",
       "Room discovery stage style and audio",
