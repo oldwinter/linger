@@ -17,8 +17,8 @@ import zhCN from "./locales/zh-CN.json";
 import type { Catalog, Message, MessageSource } from "./messages";
 import {
   compareShardPaths,
+  isZhCnShardFilename,
   mergeZhCnCatalogShards,
-  ZH_CN_SHARD_SUFFIX,
   type NamedZhCnShard,
 } from "./zh-cn-shards";
 
@@ -46,9 +46,7 @@ function readZhCnShardFiles(shardsDir: string): NamedZhCnShard[] {
     return [];
   }
   const files = readdirSync(shardsDir, { withFileTypes: true })
-    .filter(
-      (entry) => entry.isFile() && entry.name.endsWith(ZH_CN_SHARD_SUFFIX),
-    )
+    .filter((entry) => entry.isFile() && isZhCnShardFilename(entry.name))
     .map((entry) => entry.name)
     .sort(compareShardPaths);
   return files.map((file) => {
@@ -473,11 +471,24 @@ describe("message catalogs", () => {
       };
 
       expect(readZhCnShardFiles(missingDir)).toEqual([]);
-      expect(mergeZhCnCatalogShards(base, readZhCnShardFiles(missingDir))).toBe(
+      const fallbackMerged = mergeZhCnCatalogShards(
         base,
+        readZhCnShardFiles(missingDir),
       );
+      expect(Object.getPrototypeOf(fallbackMerged)).toBeNull();
+      expect(fallbackMerged.baseNs?.title).toBe("\u8bbe\u7f6e");
 
       writeFileSync(path.join(tempRoot, "README.md"), "ignored\n", "utf8");
+      writeFileSync(
+        path.join(tempRoot, ".zh-CN.json"),
+        JSON.stringify({ dotRoot: { title: "\u6807\u9898" } }),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(tempRoot, ".hidden.zh-CN.json"),
+        JSON.stringify({ dotHidden: { title: "\u6807\u9898" } }),
+        "utf8",
+      );
       writeFileSync(
         path.join(tempRoot, "z-shard.zh-CN.json"),
         JSON.stringify({ zShard: { done: "\u5b8c\u6210" } }),
@@ -496,6 +507,7 @@ describe("message catalogs", () => {
       ]);
 
       const merged = mergeZhCnCatalogShards(base, loadedShards);
+      expect(Object.getPrototypeOf(merged)).toBeNull();
       expect(Object.keys(merged)).toEqual(["baseNs", "aShard", "zShard"]);
 
       writeFileSync(

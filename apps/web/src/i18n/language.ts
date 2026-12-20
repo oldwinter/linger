@@ -6,7 +6,6 @@ import {
   type Message,
   type MessageArguments,
 } from "./messages";
-import type { ZhCnShardModule } from "./zh-cn-shards";
 
 /**
  * The languages the interface is offered in, each named in its own language.
@@ -33,18 +32,7 @@ const catalogLoaders: Record<
   Exclude<Language, typeof SOURCE_LANGUAGE>,
   () => Promise<Catalog>
 > = {
-  "zh-CN": async () => {
-    const { loadZhCnCatalogWithShards } = await import("./zh-cn-shards");
-    // Fork-only zh-CN shards stay non-eager so they never enter the English
-    // initial bundle or Room Chat static JavaScript closure.
-    const shardLoaders = import.meta.glob<ZhCnShardModule>(
-      "./locales/lingerx/*.zh-CN.json",
-    );
-    return loadZhCnCatalogWithShards(
-      () => import("./locales/zh-CN.json"),
-      shardLoaders,
-    );
-  },
+  "zh-CN": async () => (await import("./zh-cn-shards")).loadZhCnCatalog(),
 };
 
 /** Formats one message in the language of the snapshot it belongs to. */

@@ -12,8 +12,12 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import {
+  compareShardPaths,
+  isZhCnShardFilename,
+} from "../apps/web/src/i18n/zh-cn-shards.ts";
+
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const WEB_ZH_SHARD_SUFFIX = ".zh-CN.json";
 const WEB_ZH_SHARDS_DIR = "apps/web/src/i18n/locales/lingerx";
 
 type NestedCatalog = Record<
@@ -42,10 +46,6 @@ function flattenNested(catalog: NestedCatalog): [string, string][] {
   return entries;
 }
 
-function compareAscii(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 function readWebZhShardsDir(dirPath: string): {
   files: string[];
   entries: [string, string][];
@@ -54,11 +54,9 @@ function readWebZhShardsDir(dirPath: string): {
     return { files: [], entries: [] };
   }
   const files = readdirSync(dirPath, { withFileTypes: true })
-    .filter(
-      (entry) => entry.isFile() && entry.name.endsWith(WEB_ZH_SHARD_SUFFIX),
-    )
+    .filter((entry) => entry.isFile() && isZhCnShardFilename(entry.name))
     .map((entry) => entry.name)
-    .sort(compareAscii);
+    .sort(compareShardPaths);
   const entries: [string, string][] = [];
   for (const file of files) {
     const catalog = JSON.parse(
@@ -353,6 +351,16 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
       writeFileSync(
         path.join(tempRoot, "ignored.json"),
         JSON.stringify({ ignored: { bad: "\u667a\u80fd\u4f53" } }),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(tempRoot, ".zh-CN.json"),
+        JSON.stringify({ dotRoot: { bad: "\u667a\u80fd\u4f53" } }),
+        "utf8",
+      );
+      writeFileSync(
+        path.join(tempRoot, ".hidden.zh-CN.json"),
+        JSON.stringify({ dotHidden: { bad: "\u623f\u95f4" } }),
         "utf8",
       );
       writeFileSync(
