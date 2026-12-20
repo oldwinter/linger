@@ -92,7 +92,9 @@ export function AtlasReleaseTheaterModal({
   const t = useT();
   const videoRef = useRef<HTMLVideoElement>(null);
   const onRefreshStatusRef = useRef(onRefreshStatus);
-  onRefreshStatusRef.current = onRefreshStatus;
+  useEffect(() => {
+    onRefreshStatusRef.current = onRefreshStatus;
+  }, [onRefreshStatus]);
   const [autoplayNext, setAutoplayNext] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [stage, setStage] = useState<StageState>({ kind: "loading" });
@@ -337,12 +339,12 @@ export function AtlasReleaseTheaterModal({
   return (
     <ModalDialog
       ariaLabel={t(vm.theaterDialogAria, { version: entry.version })}
-      className="m-auto w-[min(1040px,calc(100vw-32px))] border border-white/10 bg-[#0B0C0F] p-0 text-[#F5F5F7] shadow-2xl"
+      className="m-auto w-[min(1040px,calc(100vw-32px))] border border-white/10 bg-zinc-950 p-0 text-zinc-100 shadow-2xl"
       closeOnBackdrop
       onClose={onClose}
     >
       <div
-        className="relative flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-2xl bg-[#0B0C0F] text-[#F5F5F7]"
+        className="relative flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-2xl bg-zinc-950 text-zinc-100"
         data-testid="atlas-release-theater"
         data-version={entry.version}
       >
@@ -354,10 +356,10 @@ export function AtlasReleaseTheaterModal({
         />
 
         {/* Top Precision Metadata Header */}
-        <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#121316] px-4 py-3 md:px-5">
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-zinc-900 px-4 py-3 md:px-5">
           <div className="flex min-w-0 flex-wrap items-center gap-2.5">
             <span
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-white/12 bg-[#1B1D22] px-2 py-0.5 font-mono text-xs font-semibold text-[#F5F5F7] tabular-nums"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-white/12 bg-zinc-800 px-2 py-0.5 font-mono text-xs font-semibold text-zinc-100 tabular-nums"
               data-testid="theater-version-pill"
             >
               <span
@@ -368,7 +370,7 @@ export function AtlasReleaseTheaterModal({
               <span>{entry.version}</span>
             </span>
 
-            <span className="hidden font-mono text-[11px] text-[#8E929B] tabular-nums sm:inline">
+            <span className="hidden font-mono text-[11px] text-zinc-400 tabular-nums sm:inline">
               {t(vm.theaterSpanLabel, {
                 baseline: baselineLabel,
                 version: entry.version,
@@ -380,20 +382,20 @@ export function AtlasReleaseTheaterModal({
             </span>
 
             <h2
-              className="truncate text-sm font-semibold tracking-tight text-[#F5F5F7]"
+              className="truncate text-sm font-semibold tracking-tight text-zinc-100"
               data-testid="theater-motif-title"
             >
               {t(entryMsgs.motif)}
             </h2>
 
-            <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-[#A1A6B0] tabular-nums">
+            <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-zinc-400 tabular-nums">
               {durationLabel}
             </span>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
             <span
-              className="inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-[#0B0C0F] px-2 py-1 text-[11px] text-[#C8CCD4]"
+              className="inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-300"
               data-testid="theater-privacy-status"
             >
               <span
@@ -411,8 +413,8 @@ export function AtlasReleaseTheaterModal({
                 className={cn(
                   "inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none",
                   confirmClearCache
-                    ? "border-[#FF6363]/50 bg-[#FF6363]/15 text-[#FFB4B4]"
-                    : "border-white/10 bg-transparent text-[#8E929B] hover:border-white/20 hover:text-[#F5F5F7]",
+                    ? "border-red-400/50 bg-red-500/15 text-red-200"
+                    : "border-white/10 bg-transparent text-zinc-400 hover:border-white/20 hover:text-zinc-100",
                 )}
                 data-testid="theater-clear-cache"
                 data-voice-risk="confirm"
@@ -435,7 +437,7 @@ export function AtlasReleaseTheaterModal({
 
             <button
               aria-label={t(vm.theaterClose)}
-              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-white/10 bg-[#1B1D22] text-[#C8CCD4] transition-colors hover:border-white/25 hover:text-white focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none"
+              className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md border border-white/10 bg-zinc-800 text-zinc-300 transition-colors hover:border-white/25 hover:text-white focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none"
               data-testid="theater-close-button"
               data-voice-close
               onClick={onClose}
@@ -449,7 +451,7 @@ export function AtlasReleaseTheaterModal({
 
         {/* Main 16:9 Darkroom Screening Stage */}
         <div
-          className="relative aspect-video w-full shrink-0 overflow-hidden bg-[#07080A]"
+          className="relative aspect-video w-full shrink-0 overflow-hidden bg-black"
           data-testid="theater-stage"
         >
           {stage.kind === "loading" ? (
@@ -457,20 +459,20 @@ export function AtlasReleaseTheaterModal({
               className="flex h-full w-full flex-col items-center justify-center gap-4 px-6 text-center"
               data-testid="theater-loading-state"
             >
-              <div className="flex size-11 items-center justify-center rounded-xl border border-white/10 bg-[#121316]">
-                <Icon className="text-[#C8CCD4]" icon={Film01Icon} size={20} />
+              <div className="flex size-11 items-center justify-center rounded-xl border border-white/10 bg-zinc-900">
+                <Icon className="text-zinc-300" icon={Film01Icon} size={20} />
               </div>
               <div className="space-y-1">
-                <p className="text-sm font-medium text-[#F5F5F7]">
+                <p className="text-sm font-medium text-zinc-100">
                   {t(vm.theaterLoading, { version: entry.version })}
                 </p>
-                <p className="font-mono text-xs text-[#8E929B]">
+                <p className="font-mono text-xs text-zinc-400">
                   {t(entryMsgs.motif)} · {durationLabel}
                 </p>
               </div>
               <div className="h-1 w-44 overflow-hidden rounded-full bg-white/10">
                 <div
-                  className="h-full w-1/2 animate-pulse rounded-full"
+                  className="h-full w-1/2 rounded-full motion-safe:animate-pulse"
                   style={{ backgroundColor: entry.accentHex }}
                 />
               </div>
@@ -480,7 +482,7 @@ export function AtlasReleaseTheaterModal({
           {stage.kind === "playing" ? (
             <video
               autoPlay
-              className="h-full w-full bg-[#07080A] object-contain outline-none"
+              className="h-full w-full bg-black object-contain outline-none"
               controls
               data-testid="theater-video-element"
               key={`${entry.version}-${reloadNonce}`}
@@ -519,7 +521,7 @@ export function AtlasReleaseTheaterModal({
         {/* Optional Cache Cleared Feedback Strip */}
         {clearedNotice ? (
           <div
-            className="flex items-center justify-between border-t border-white/10 bg-[#121316] px-4 py-1.5 text-[11px] text-[#34D399]"
+            className="flex items-center justify-between border-t border-white/10 bg-zinc-900 px-4 py-1.5 text-[11px] text-emerald-400"
             data-testid="theater-cache-cleared-notice"
             role="status"
           >
@@ -528,7 +530,7 @@ export function AtlasReleaseTheaterModal({
         ) : null}
 
         {/* Bottom Binge Switcher & Atlas Locate Strip */}
-        <footer className="flex shrink-0 flex-col gap-2.5 border-t border-white/10 bg-[#121316] px-4 py-3 md:px-5">
+        <footer className="flex shrink-0 flex-col gap-2.5 border-t border-white/10 bg-zinc-900 px-4 py-3 md:px-5">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             {/* Horizontal Episode Switcher (v0.1.0 -> v0.9.0) */}
             <div
@@ -548,8 +550,8 @@ export function AtlasReleaseTheaterModal({
                     className={cn(
                       "relative inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] transition-colors tabular-nums focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none",
                       selected
-                        ? "border-white/20 bg-[#1E2026] font-semibold text-white"
-                        : "border-white/8 bg-transparent text-[#8E929B] hover:border-white/15 hover:bg-white/[0.04] hover:text-[#E4E7EC]",
+                        ? "border-white/20 bg-zinc-800 font-semibold text-white"
+                        : "border-white/8 bg-transparent text-zinc-400 hover:border-white/15 hover:bg-white/[0.04] hover:text-zinc-200",
                     )}
                     data-active={selected ? "true" : undefined}
                     data-cached={itemCached ? "true" : "false"}
@@ -587,8 +589,8 @@ export function AtlasReleaseTheaterModal({
                 className={cn(
                   "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none",
                   autoplayNext
-                    ? "border-white/25 bg-[#1E2026] text-white"
-                    : "border-white/10 bg-transparent text-[#8E929B] hover:border-white/20 hover:text-[#E4E7EC]",
+                    ? "border-white/25 bg-zinc-800 text-white"
+                    : "border-white/10 bg-transparent text-zinc-400 hover:border-white/20 hover:text-zinc-200",
                 )}
                 data-testid="theater-autoplay-toggle"
                 onClick={() => setAutoplayNext((prev) => !prev)}
@@ -599,12 +601,12 @@ export function AtlasReleaseTheaterModal({
                   aria-hidden="true"
                   className={cn(
                     "inline-flex h-3 w-5 items-center rounded-full p-0.5 transition-colors",
-                    autoplayNext ? "bg-[#34D399]" : "bg-white/20",
+                    autoplayNext ? "bg-emerald-400" : "bg-white/20",
                   )}
                 >
                   <span
                     className={cn(
-                      "size-2 rounded-full bg-[#0B0C0F] transition-transform",
+                      "size-2 rounded-full bg-zinc-950 transition-transform",
                       autoplayNext ? "translate-x-2" : "translate-x-0",
                     )}
                   />
@@ -613,7 +615,7 @@ export function AtlasReleaseTheaterModal({
               </button>
 
               <button
-                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-white/15 bg-[#1E2026] px-2.5 text-[11px] font-medium text-[#F5F5F7] transition-colors hover:border-white/30 hover:bg-[#262932] focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none"
+                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-white/15 bg-zinc-800 px-2.5 text-[11px] font-medium text-zinc-100 transition-colors hover:border-white/30 hover:bg-zinc-700 focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none"
                 data-testid="theater-locate-in-atlas"
                 onClick={() => onLocateVersion(entry.version)}
                 type="button"
@@ -627,7 +629,7 @@ export function AtlasReleaseTheaterModal({
           </div>
 
           {/* Quiet Raycast Keyboard Hint Row */}
-          <div className="hidden items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[11px] text-[#7A7F8A] sm:flex">
+          <div className="hidden items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[11px] text-zinc-500 sm:flex">
             <span className="truncate">{t(entryMsgs.title)}</span>
             <div className="flex shrink-0 items-center gap-3 font-mono text-[10px]">
               <span>{t(vm.theaterPlayPauseHint)}</span>
@@ -679,11 +681,10 @@ function TheaterFallbackPoster({
 
   return (
     <div
-      className="relative flex h-full w-full flex-col justify-between overflow-hidden p-5 sm:p-8"
+      className="relative flex h-full w-full flex-col justify-between overflow-hidden bg-zinc-950 p-5 sm:p-8"
       data-fallback-mode={mode}
       data-testid="theater-fallback-card"
       style={{
-        backgroundColor: "#0B0C0F",
         backgroundImage:
           "radial-gradient(rgba(255,255,255,0.06) 1px, transparent 1px)",
         backgroundSize: "20px 20px",
@@ -713,7 +714,7 @@ function TheaterFallbackPoster({
             className="inline-block h-4 w-1 rounded-full"
             style={{ backgroundColor: entry.accentHex }}
           />
-          <span className="font-mono text-xs font-medium text-[#C8CCD4] tabular-nums">
+          <span className="font-mono text-xs font-medium text-zinc-300 tabular-nums">
             {baselineLabel} → {entry.version}
           </span>
         </div>
@@ -730,7 +731,7 @@ function TheaterFallbackPoster({
             style={{ backgroundColor: entry.accentHex }}
             title={entry.accentHex}
           />
-          <span className="font-mono text-xs text-[#8E929B] tabular-nums">
+          <span className="font-mono text-xs text-zinc-400 tabular-nums">
             {durationLabel}
           </span>
         </div>
@@ -738,22 +739,22 @@ function TheaterFallbackPoster({
 
       {/* Editorial Motif & Highlights Centerpiece */}
       <div className="relative z-10 my-auto max-w-2xl space-y-2.5 py-2">
-        <p className="font-mono text-[11px] tracking-wider text-[#8E929B] uppercase">
+        <p className="font-mono text-[11px] tracking-wider text-zinc-400 uppercase">
           {t(vm.fallbackKeyHighlightsLabel)}
         </p>
         <h3 className="text-xl leading-tight font-semibold tracking-tight text-white sm:text-2xl">
           {t(msgs.motif)}
         </h3>
-        <p className="text-sm font-medium text-[#D1D5DB]">{t(msgs.title)}</p>
-        <p className="text-xs leading-relaxed text-[#9CA3AF] sm:text-sm">
+        <p className="text-sm font-medium text-zinc-300">{t(msgs.title)}</p>
+        <p className="text-xs leading-relaxed text-zinc-400 sm:text-sm">
           {t(msgs.summary)}
         </p>
       </div>
 
       {/* Bottom Calm Diagnostic Banner */}
-      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#121316]/95 px-4 py-3">
+      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-zinc-900/95 px-4 py-3">
         <div className="flex min-w-0 items-start gap-2.5">
-          <span className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-white/[0.06] text-[#E5E7EB]">
+          <span className="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-white/[0.06] text-zinc-200">
             <Icon
               icon={
                 mode === "air_gapped_uncached"
@@ -766,10 +767,8 @@ function TheaterFallbackPoster({
             />
           </span>
           <div className="min-w-0 space-y-0.5">
-            <p className="text-xs font-semibold text-[#F5F5F7]">
-              {bannerTitle}
-            </p>
-            <p className="text-[11px] leading-relaxed text-[#9CA3AF]">
+            <p className="text-xs font-semibold text-zinc-100">{bannerTitle}</p>
+            <p className="text-[11px] leading-relaxed text-zinc-400">
               {bannerDescription}
             </p>
           </div>
@@ -777,7 +776,7 @@ function TheaterFallbackPoster({
 
         {onRetry ? (
           <button
-            className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-white/15 bg-[#1E2026] px-2.5 text-xs font-medium text-white transition-colors hover:border-white/30 hover:bg-[#2A2D36] focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none"
+            className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-white/15 bg-zinc-800 px-2.5 text-xs font-medium text-white transition-colors hover:border-white/30 hover:bg-zinc-700 focus-visible:ring-2 focus-visible:ring-white/40 focus-visible:outline-none"
             data-testid="theater-retry-button"
             onClick={onRetry}
             type="button"

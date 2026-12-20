@@ -785,7 +785,7 @@ function SpineVideoPreviewPopover({
 
   return (
     <div
-      className="absolute top-[98px] z-40 w-72 max-w-[calc(100%-16px)] -translate-x-1/2 overflow-hidden rounded-xl border border-app-border-strong bg-popover text-popover-foreground shadow-lg"
+      className="absolute top-[98px] z-40 w-72 max-w-[calc(100%-16px)] -translate-x-1/2 overflow-hidden rounded-xl border border-app-border-strong bg-popover text-foreground shadow-lg"
       data-testid="evolution-spine-video-preview"
       data-version={entry.version}
       onMouseEnter={onMouseEnter}

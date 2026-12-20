@@ -31,6 +31,7 @@ const (
 // AssetKind identifies the allowlisted media asset type for a version.
 type AssetKind string
 
+// Allowlisted media asset kinds served by the Evolution Atlas gateway.
 const (
 	AssetVideo  AssetKind = "video"
 	AssetPoster AssetKind = "poster"

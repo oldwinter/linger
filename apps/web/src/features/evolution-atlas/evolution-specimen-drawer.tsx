@@ -478,7 +478,7 @@ function SpecimenInspectorBody({
                   <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-secondary-foreground">
                     <span
                       aria-hidden="true"
-                      className="size-1.5 rounded-full bg-[#34D399]"
+                      className="size-1.5 rounded-full bg-app-success"
                     />
                     <span>{t(vm.inspectorCachedHint)}</span>
                   </span>
