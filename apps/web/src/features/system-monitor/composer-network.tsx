@@ -13,6 +13,7 @@ import {
 import { Icon } from "@/components/ui/icon";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
 import { onboardingLxMessages as trustMessages } from "@/features/onboarding-lx/onboarding-lx.messages";
+import { ComposerActionReceiptVisibility } from "@/features/rooms/chat/action-receipt/action-receipt-visibility-control";
 import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -289,6 +290,7 @@ export default function ComposerNetwork({
           </div>
           <div className="mt-2">{t(m.viewAll)} →</div>
         </Link>
+        <ComposerActionReceiptVisibility />
       </div>
     </div>
   );

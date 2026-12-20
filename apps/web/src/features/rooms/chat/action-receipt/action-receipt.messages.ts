@@ -63,4 +63,30 @@ export const actionReceiptMessages = defineMessages("actionReceipt", {
   toggleCollapseAria: "Hide action receipt details",
   listSeparator: ", ",
   stepCount: { one: "{count} step", other: "{count} steps" },
+
+  // Visibility preference controls & recovery toast.
+  visibilityTitle: "Message action receipts",
+  visibilityDescription:
+    "Choose when to show the summary bar under Agent replies. Background network monitoring always stays active.",
+  visibilityMenuAria: "Action receipt display options",
+  visibilityFooterLabel: "Display: {mode}",
+  visibilityAlways: "Always show",
+  visibilityAlwaysShort: "Always",
+  visibilityAlwaysHint: "Show under every multi-step Agent reply.",
+  visibilityAlwaysMenuHint: "Show on every multi-step reply",
+  visibilityEgressOnly: "Off-device only",
+  visibilityEgressOnlyShort: "Off-device",
+  visibilityEgressOnlyHint:
+    "Show only when traffic or connector writes leave this device. Local 0 B turns stay hidden.",
+  visibilityEgressOnlyMenuHint: "Hide 0 B local-only turns",
+  visibilityHidden: "Hidden",
+  visibilityHiddenMenu: "Hide action receipts",
+  visibilityHiddenHint:
+    "Hide in chat. Network activity keeps recording normally.",
+  visibilityHiddenMenuHint: "Network activity keeps recording",
+  toastEgressOnly:
+    "Showing action receipts only for off-device traffic. Re-enable anytime in Settings → System → Network activity or composer Network activity.",
+  toastHidden:
+    "Action receipts hidden in chat. Re-enable anytime in Settings → System → Network activity or composer Network activity.",
+  toastUndo: "Undo",
 });
