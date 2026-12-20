@@ -14,6 +14,7 @@ export const NEVER_REDLINE_PRESET_IDS: readonly NeverRedlinePresetId[] = [
 export const MAX_NEVER_REDLINES = 12;
 export const MAX_NEVER_REDLINE_LENGTH = 160;
 export const MAX_PERMANENT_RULES = 20;
+export const MAX_PERMANENT_RULE_LENGTH = 200;
 
 export interface ParsedDictatedBrief {
   readonly name?: string;
@@ -29,22 +30,36 @@ const PERMANENT_RULES_HEADING_PATTERN =
   /^(?:permanent\s+rules?|learned\s+rules?|\u6c38\u4e45\u89c4\u5219|\u5df2\u786e\u8ba4\u89c4\u5219)$/iu;
 const BULLET_PREFIX_PATTERN = /^(?:[-*+]\s*(?:\[[ xX]\]\s*)?|\d+[.)]\s+)/u;
 
-function normalizeRuleLine(raw: string): string {
-  return raw
-    .replace(/\r\n?/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, MAX_NEVER_REDLINE_LENGTH);
+function limitRuleLength(text: string, maxLength: number): string {
+  // HTML maxLength counts UTF-16 units. Never end on half of a surrogate pair.
+  const clipped = text.slice(0, maxLength);
+  const last = clipped.charCodeAt(clipped.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? clipped.slice(0, -1) : clipped;
+}
+
+function normalizeNeverRule(raw: string): string {
+  return limitRuleLength(
+    raw.replace(/\s+/g, " ").trim(),
+    MAX_NEVER_REDLINE_LENGTH,
+  );
+}
+
+export function normalizePermanentRule(raw: string): string {
+  return limitRuleLength(
+    raw.replace(/[\r\n]+/g, " ").trim(),
+    MAX_PERMANENT_RULE_LENGTH,
+  );
 }
 
 export function dedupeRuleLines(
   lines: readonly string[],
   limit = MAX_NEVER_REDLINES,
+  normalize = normalizeNeverRule,
 ): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of lines) {
-    const clean = normalizeRuleLine(raw);
+    const clean = normalize(raw);
     if (!clean) continue;
     const key = clean.toLowerCase();
     if (seen.has(key)) continue;
@@ -58,7 +73,6 @@ export function dedupeRuleLines(
 function extractMarkdownSection(
   instructions: string | undefined,
   headingPattern: RegExp,
-  limit: number,
 ): string[] {
   if (!instructions?.trim()) return [];
   const lines = instructions.replace(/\r\n?/g, "\n").split("\n");
@@ -76,17 +90,15 @@ function extractMarkdownSection(
     const item = trimmed.replace(BULLET_PREFIX_PATTERN, "").trim();
     if (item) collected.push(item);
   }
-  return dedupeRuleLines(collected, limit);
+  return collected;
 }
 
 /** Extracts structured `## Never` hard redlines from helper instructions. */
 export function extractNeverRedlinesFromInstructions(
   instructions?: string,
 ): string[] {
-  return extractMarkdownSection(
-    instructions,
-    NEVER_HEADING_PATTERN,
-    MAX_NEVER_REDLINES,
+  return dedupeRuleLines(
+    extractMarkdownSection(instructions, NEVER_HEADING_PATTERN),
   );
 }
 
@@ -94,10 +106,10 @@ export function extractNeverRedlinesFromInstructions(
 export function extractPermanentRulesFromInstructions(
   instructions?: string,
 ): string[] {
-  return extractMarkdownSection(
-    instructions,
-    PERMANENT_RULES_HEADING_PATTERN,
+  return dedupeRuleLines(
+    extractMarkdownSection(instructions, PERMANENT_RULES_HEADING_PATTERN),
     MAX_PERMANENT_RULES,
+    normalizePermanentRule,
   );
 }
 
@@ -137,6 +149,12 @@ export function mergeNeverRedlinesIntoInstructions(
   return base ? `${base}\n\n${block}` : block;
 }
 
+export function permanentRuleStatus(existing: readonly string[], rule: string) {
+  const key = rule.toLowerCase();
+  if (existing.some((entry) => entry.toLowerCase() === key)) return "present";
+  return existing.length >= MAX_PERMANENT_RULES ? "full" : "available";
+}
+
 /**
  * Appends one confirmed permanent rule to the `## Permanent Rules` section of
  * a helper's instructions without touching `## Never` or earlier prose.
@@ -145,17 +163,19 @@ export function appendPermanentRuleToInstructions(
   instructions: string,
   ruleText: string,
 ): string {
-  const cleanNew = normalizeRuleLine(ruleText);
+  const cleanNew = normalizePermanentRule(ruleText);
   if (!cleanNew) return instructions.trim();
   const existing = extractPermanentRulesFromInstructions(instructions);
-  const merged = dedupeRuleLines([...existing, cleanNew], MAX_PERMANENT_RULES);
+  if (permanentRuleStatus(existing, cleanNew) !== "available")
+    return instructions;
   const base = stripMarkdownSection(
     instructions,
     PERMANENT_RULES_HEADING_PATTERN,
   );
   const block = [
     "## Permanent Rules",
-    ...merged.map((rule) => `- ${rule}`),
+    ...existing.map((rule) => `- ${rule}`),
+    `- ${cleanNew}`,
   ].join("\n");
   return base ? `${base}\n\n${block}` : block;
 }

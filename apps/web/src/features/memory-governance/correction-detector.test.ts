@@ -17,6 +17,19 @@ function msg(
 }
 
 describe("detectRepeatedCorrections", () => {
+  it("keeps suggested rules within the input limit without splitting an emoji", () => {
+    const prefix = "a".repeat(199);
+    const hit = detectRepeatedCorrections({
+      currentActorId: USER_ID,
+      formatBucketRule: () => prefix + "\u{1F30D}",
+      messages: [
+        msg("m1", USER_ID, "Too wordy, please keep it short"),
+        msg("m2", USER_ID, "Still too verbose, be more concise please"),
+      ],
+    });
+    expect(hit?.suggestedRule).toBe(prefix);
+  });
+
   it("does not trigger on a single correction", () => {
     const messages = [
       msg("m1", USER_ID, "Summarize this project doc"),

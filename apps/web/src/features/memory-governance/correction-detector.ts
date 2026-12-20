@@ -1,3 +1,5 @@
+import { normalizePermanentRule } from "@/features/helpers/helper-brief";
+
 export type PreferenceBucketId =
   | "concise_replies"
   | "no_bullets"
@@ -258,8 +260,8 @@ function stableHash(input: string): string {
 
 function buildCustomRuleText(rawMessage: string): string {
   const core = stripCorrectionLeadIn(rawMessage);
-  const trimmed = core.slice(0, 200).trim();
-  if (!trimmed) return rawMessage.trim().slice(0, 200);
+  const trimmed = normalizePermanentRule(core);
+  if (!trimmed) return normalizePermanentRule(rawMessage);
   return /^[a-z]/u.test(trimmed)
     ? trimmed[0]!.toUpperCase() + trimmed.slice(1)
     : trimmed;
@@ -325,7 +327,7 @@ export function detectRepeatedCorrections(
     if (items.length < minOccurrences) continue;
     const fingerprint = `bucket:${bucketId}`;
     if (dismissed.has(fingerprint)) continue;
-    const suggestedRule = resolveBucketRule(bucketId).slice(0, 200);
+    const suggestedRule = normalizePermanentRule(resolveBucketRule(bucketId));
     const mergedShingles = new Set<string>();
     for (const item of items) {
       for (const s of item.shingles) mergedShingles.add(s);
