@@ -12,6 +12,7 @@ import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { usePendingDecisionSince } from "../../cards/use-pending-decision-since";
 import { roomMessagesInfiniteQueryOptions } from "../../room-queries";
 import { RuntimeFailureDiagnosticsDetails } from "../../runtime-status/failure-diagnostics-card";
+import { FailureDiagnosticsPackageButton } from "../../runtime-status/failure-diagnostics-package";
 import { RuntimeActivityPath } from "../../runtime-status/runtime-activity-path-view";
 import type { RuntimeActivityLifecycle } from "../../runtime-status/runtime-activity-path";
 import {
@@ -213,6 +214,14 @@ export function AgentLiveActivityPanelTab({
               )}
             </p>
           </div>
+          {runStatus?.status === "aborted" &&
+          (Boolean(runStatus.failure) ||
+            runStatus.stop_reason !== "task_terminal") ? (
+            <FailureDiagnosticsPackageButton
+              metadata={runMetadata!}
+              records={events.items}
+            />
+          ) : null}
         </header>
         {liveUsage && liveTurnTelemetry ? (
           <TurnTelemetryHeader

@@ -1,0 +1,530 @@
+import { Cancel01Icon, Download04Icon } from "@hugeicons/core-free-icons";
+import { useMemo, useState } from "react";
+
+import { Icon } from "@/components/ui/icon";
+import type {
+  TeamHubRuntimePresentationEventRecord,
+  TeamHubRunVisibilityKind,
+} from "@/features/teamhub/teamhub-types";
+import { triggerArtifactDownload } from "@/features/rooms/files/artifact-preview-loader";
+import { useT, useTranslation } from "@/i18n/use-translation";
+import type { RuntimeExecutionFailure } from "./runtime-presentation-events";
+import { runtimeStatusMessages as m } from "./runtime-status.messages";
+
+export type FailureDiagnosticTimelineKind =
+  | "request"
+  | "tool"
+  | "approval"
+  | "delivery"
+  | "failure";
+
+export interface FailureDiagnosticTimelineRow {
+  readonly detail?: string;
+  readonly kind: FailureDiagnosticTimelineKind;
+  readonly label: string;
+  readonly ordinal: string;
+  readonly outcome?: string;
+}
+
+export interface FailureDiagnosticPackageMetadata {
+  readonly agentDisplayName?: string;
+  readonly attemptCount?: number;
+  readonly failedAt?: string;
+  readonly failure?: RuntimeExecutionFailure;
+  readonly roomId?: string;
+  readonly runId?: string;
+  readonly stopReason?: string;
+  readonly visibilityKind?: TeamHubRunVisibilityKind;
+  readonly visibilityTitle?: string;
+}
+
+export interface FailureDiagnosticPackageOptions {
+  readonly includeFailure: boolean;
+  readonly includeIdentifiers: boolean;
+  readonly includeTimeline: boolean;
+}
+
+const DEFAULT_OPTIONS: FailureDiagnosticPackageOptions = {
+  includeFailure: true,
+  includeIdentifiers: false,
+  includeTimeline: true,
+};
+
+const SECRET_PATTERNS = [
+  /(Bearer\s+)[^\s]+/gi,
+  /(sk-|ghp_|github_pat_)[A-Za-z0-9_-]+/gi,
+  /([?&](?:access[_-]?token|token|api[_-]?key|password|secret)=)[^&#\s]+/gi,
+  /((?:["']?(?:access[_-]?token|token|api[_-]?key|password|secret)["']?\s*[:=]\s*["']?))[^"'\s,}]+/gi,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi,
+];
+
+export function redactDiagnosticText(value: string): string {
+  return SECRET_PATTERNS.reduce(
+    (current, pattern) => current.replace(pattern, "$1[REDACTED]"),
+    value,
+  );
+}
+
+function contentText(
+  content: readonly { content: string; label?: string }[] | undefined,
+): string | undefined {
+  const text = content
+    ?.map((block) =>
+      block.label ? `${block.label}: ${block.content}` : block.content,
+    )
+    .join(" · ")
+    .trim();
+  return text ? redactDiagnosticText(text) : undefined;
+}
+
+function activityLabel(kind: string, title: string): string {
+  return `${kind.replaceAll("_", " ")} · ${title}`;
+}
+
+/** Projects only committed public events into a diagnostic, preserving ordinal order. */
+export function buildFailureDiagnosticTimeline(
+  records: readonly TeamHubRuntimePresentationEventRecord[],
+): FailureDiagnosticTimelineRow[] {
+  const rows: FailureDiagnosticTimelineRow[] = [];
+  const activities = new Map<string, { index: number; label: string }>();
+  for (const record of records) {
+    const event = record.event;
+    switch (event.type) {
+      case "status.changed":
+        if (event.status === "stopped") {
+          if (event.outcome === "failed") {
+            rows.push({
+              detail: event.failure?.detail
+                ? redactDiagnosticText(event.failure.detail)
+                : undefined,
+              kind: "failure",
+              label: "Run stopped with failure",
+              ordinal: record.event_ordinal,
+            });
+          }
+        } else {
+          rows.push({
+            detail: event.title ? redactDiagnosticText(event.title) : undefined,
+            kind: "request",
+            label: `Run ${event.status.replaceAll("_", " ")}`,
+            ordinal: record.event_ordinal,
+          });
+        }
+        break;
+      case "activity.started": {
+        const kind =
+          event.kind === "interaction" || event.kind === "review"
+            ? "approval"
+            : "tool";
+        const row = {
+          detail: contentText(event.content),
+          kind,
+          label: activityLabel(event.kind, event.title),
+          ordinal: record.event_ordinal,
+        } satisfies FailureDiagnosticTimelineRow;
+        activities.set(event.activity_id, {
+          index: rows.length,
+          label: row.label,
+        });
+        rows.push(row);
+        break;
+      }
+      case "activity.updated": {
+        const activity = activities.get(event.activity_id);
+        if (activity && event.detail) {
+          const current = rows[activity.index];
+          if (current) {
+            rows[activity.index] = {
+              ...current,
+              detail: redactDiagnosticText(event.detail),
+            };
+          }
+        }
+        break;
+      }
+      case "activity.finished": {
+        const activity = activities.get(event.activity_id);
+        if (activity) {
+          const current = rows[activity.index];
+          if (current) {
+            rows[activity.index] = { ...current, outcome: event.outcome };
+          }
+          if (event.outcome === "failed" || event.outcome === "declined") {
+            rows.push({
+              kind: "failure",
+              label: `${activity.label} ${event.outcome}`,
+              ordinal: record.event_ordinal,
+              outcome: event.outcome,
+            });
+          }
+        }
+        break;
+      }
+      case "presentation.output_created":
+        rows.push({
+          detail: `${event.output_kind} · ${event.surface}`,
+          kind: "delivery",
+          label: "Output delivered",
+          ordinal: record.event_ordinal,
+        });
+        break;
+      case "plan.updated":
+        rows.push({
+          detail: `${event.steps.length} plan steps`,
+          kind: "request",
+          label: "Plan updated",
+          ordinal: record.event_ordinal,
+        });
+        break;
+      case "usage.updated":
+        break;
+    }
+  }
+  return rows;
+}
+
+export function buildFailureDiagnosticPackage(
+  records: readonly TeamHubRuntimePresentationEventRecord[],
+  metadata: FailureDiagnosticPackageMetadata,
+  options: FailureDiagnosticPackageOptions = DEFAULT_OPTIONS,
+) {
+  const timeline = buildFailureDiagnosticTimeline(records);
+  const firstFailure = timeline.find((row) => row.kind === "failure");
+  const hasDelivery = timeline.some((row) => row.kind === "delivery");
+  const unfinished = timeline.filter(
+    (row) => (row.kind === "tool" || row.kind === "approval") && !row.outcome,
+  ).length;
+  const unknowns = [
+    !firstFailure && "No recorded event proves where the failure began.",
+    !timeline.some((row) => row.kind === "request") &&
+      "No committed request or plan event was recorded.",
+    !timeline.some((row) => row.kind === "tool" || row.kind === "approval") &&
+      "No committed tool or approval event was recorded.",
+    unfinished > 0 && `${unfinished} operation(s) have no committed outcome.`,
+    !hasDelivery && "No committed delivery result was recorded.",
+  ].filter((value): value is string => Boolean(value));
+  const nextSteps =
+    metadata.failure?.code === "execution_outcome_unknown"
+      ? ["Inspect the affected files or external effects before retrying."]
+      : metadata.failure?.code === "interrupted"
+        ? [
+            "Review the last committed operation, then resume with a narrower step.",
+          ]
+        : firstFailure
+          ? [
+              "Address the earliest failed operation and retry only after checking its effects.",
+            ]
+          : [
+              "Collect the missing runtime or delivery evidence before retrying.",
+            ];
+  return {
+    schema_version: 1,
+    generated_at: new Date().toISOString(),
+    run: {
+      ...(options.includeIdentifiers && metadata.runId
+        ? { run_id: metadata.runId }
+        : {}),
+      ...(options.includeIdentifiers && metadata.roomId
+        ? { room_id: metadata.roomId }
+        : {}),
+      ...(metadata.agentDisplayName
+        ? { agent: redactDiagnosticText(metadata.agentDisplayName) }
+        : {}),
+      ...(metadata.failedAt ? { failed_at: metadata.failedAt } : {}),
+      ...(metadata.attemptCount !== undefined
+        ? { attempts: metadata.attemptCount }
+        : {}),
+      ...(metadata.stopReason
+        ? { stop_reason: redactDiagnosticText(metadata.stopReason) }
+        : {}),
+      ...(metadata.visibilityKind
+        ? { visibility: metadata.visibilityKind }
+        : {}),
+    },
+    earliest_provable_failure: firstFailure
+      ? {
+          ordinal: firstFailure.ordinal,
+          summary: redactDiagnosticText(firstFailure.label),
+        }
+      : null,
+    impact: {
+      committed_delivery: hasDelivery,
+      unfinished_operations: unfinished,
+    },
+    next_steps: nextSteps,
+    unknowns,
+    ...(options.includeFailure && metadata.failure
+      ? {
+          failure: {
+            code: metadata.failure.code,
+            ...(metadata.failure.detail
+              ? { detail: redactDiagnosticText(metadata.failure.detail) }
+              : {}),
+            ...(metadata.failure.runtime_type
+              ? { runtime_type: metadata.failure.runtime_type }
+              : {}),
+          },
+        }
+      : {}),
+    ...(options.includeTimeline
+      ? {
+          timeline: timeline.map((row) => ({
+            kind: row.kind,
+            label: redactDiagnosticText(row.label),
+            ordinal: row.ordinal,
+            ...(row.detail ? { detail: redactDiagnosticText(row.detail) } : {}),
+            ...(row.outcome ? { outcome: row.outcome } : {}),
+          })),
+        }
+      : {}),
+    safety: {
+      read_only: true,
+      replayed_actions: false,
+      credentials_redacted: true,
+    },
+  };
+}
+
+export function FailureDiagnosticsPackageButton({
+  metadata,
+  records,
+}: {
+  readonly metadata: FailureDiagnosticPackageMetadata;
+  readonly records: readonly TeamHubRuntimePresentationEventRecord[];
+}) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  if (!metadata.runId) return null;
+  return (
+    <>
+      <button
+        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-[11px] font-medium text-foreground hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+        data-testid="open-failure-diagnostics-package"
+        onClick={() => setOpen(true)}
+        type="button"
+      >
+        <Icon icon={Download04Icon} size={12} />
+        {t(m.failureDiagnosticsPackage)}
+      </button>
+      {open ? (
+        <FailureDiagnosticsPackageDialog
+          metadata={metadata}
+          onClose={() => setOpen(false)}
+          records={records}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function FailureDiagnosticsPackageDialog({
+  metadata,
+  onClose,
+  records,
+}: {
+  readonly metadata: FailureDiagnosticPackageMetadata;
+  readonly onClose: () => void;
+  readonly records: readonly TeamHubRuntimePresentationEventRecord[];
+}) {
+  const { t } = useTranslation();
+  const [options, setOptions] = useState(DEFAULT_OPTIONS);
+  const packageValue = useMemo(
+    () => buildFailureDiagnosticPackage(records, metadata, options),
+    [metadata, options, records],
+  );
+  const preview = JSON.stringify(packageValue, null, 2);
+  const timeline = buildFailureDiagnosticTimeline(records);
+  const exportPackage = () => {
+    triggerArtifactDownload(
+      new Blob([preview], { type: "application/json;charset=utf-8" }),
+      `lingerx-diagnostics-${
+        options.includeIdentifiers ? (metadata.runId ?? "run") : "run"
+      }.json`,
+    );
+  };
+  return (
+    <div
+      className="fixed inset-0 z-[80] flex items-center justify-center bg-black/35 p-4"
+      role="presentation"
+    >
+      <div
+        aria-label={t(m.failureDiagnosticsPackage)}
+        aria-modal="true"
+        className="flex max-h-[min(760px,calc(100dvh-32px))] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-popover shadow-2xl"
+        data-testid="failure-diagnostics-package-dialog"
+        role="dialog"
+      >
+        <header className="flex items-start gap-3 border-b border-border px-5 py-4">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-semibold text-foreground">
+              {t(m.failureDiagnosticsPackage)}
+            </h2>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">
+              {t(m.failureDiagnosticsReadOnlyHint)}
+            </p>
+          </div>
+          <button
+            aria-label={t(m.closeFailureDiagnostics)}
+            className="flex size-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground"
+            data-voice-close
+            onClick={onClose}
+            type="button"
+          >
+            <Icon icon={Cancel01Icon} size={16} />
+          </button>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          <div className="mb-4 grid gap-2 sm:grid-cols-3">
+            {(
+              [
+                [
+                  "includeTimeline",
+                  m.failureDiagnosticsTimeline,
+                  options.includeTimeline,
+                ],
+                [
+                  "includeFailure",
+                  m.failureDiagnosticsFailure,
+                  options.includeFailure,
+                ],
+                [
+                  "includeIdentifiers",
+                  m.failureDiagnosticsIdentifiers,
+                  options.includeIdentifiers,
+                ],
+              ] as const
+            ).map(([key, label, checked]) => (
+              <label
+                className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground"
+                key={key}
+              >
+                <input
+                  checked={checked}
+                  onChange={() =>
+                    setOptions((current) => ({
+                      ...current,
+                      [key]: !current[key],
+                    }))
+                  }
+                  type="checkbox"
+                />
+                {t(label)}
+              </label>
+            ))}
+          </div>
+          <section
+            aria-label={t(m.failureDiagnosticsImpact)}
+            className="mb-4 grid gap-2 sm:grid-cols-2"
+            data-testid="failure-diagnostics-summary"
+          >
+            <div className="rounded-xl border border-border bg-card p-3">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                {t(m.failureDiagnosticsEarliestFailure)}
+              </p>
+              <p className="mt-1 text-xs text-foreground">
+                {packageValue.earliest_provable_failure?.summary ??
+                  "Unknown from recorded events"}
+              </p>
+            </div>
+            <div className="rounded-xl border border-border bg-card p-3">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                {t(m.failureDiagnosticsImpact)}
+              </p>
+              <p className="mt-1 text-xs text-foreground">
+                {packageValue.impact.committed_delivery
+                  ? t(m.failureDiagnosticsDeliveryRecorded)
+                  : t(m.failureDiagnosticsNoDelivery)}
+                {packageValue.impact.unfinished_operations > 0
+                  ? ` · ${packageValue.impact.unfinished_operations} unfinished operation(s)`
+                  : ""}
+              </p>
+            </div>
+            <div className="rounded-xl border border-border bg-card p-3">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                {t(m.failureDiagnosticsNextSteps)}
+              </p>
+              <ul className="mt-1 list-disc space-y-1 pl-4 text-xs text-foreground">
+                {packageValue.next_steps.map((step) => (
+                  <li key={step}>{step}</li>
+                ))}
+              </ul>
+            </div>
+            <div className="rounded-xl border border-border bg-card p-3">
+              <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                {t(m.failureDiagnosticsUnknowns)}
+              </p>
+              {packageValue.unknowns.length > 0 ? (
+                <ul className="mt-1 list-disc space-y-1 pl-4 text-xs text-foreground">
+                  {packageValue.unknowns.map((unknown) => (
+                    <li key={unknown}>{unknown}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="mt-1 text-xs text-foreground">
+                  {t(m.failureDiagnosticsNoUnknowns)}
+                </p>
+              )}
+            </div>
+          </section>
+          <div className="mb-4 rounded-xl border border-border bg-card p-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-medium text-foreground">
+                {t(m.failureDiagnosticsTimeline)}
+              </h3>
+              <span className="text-[11px] text-muted-foreground">
+                {timeline.length} {t(m.failureDiagnosticsEvents)}
+              </span>
+            </div>
+            <ol
+              className="space-y-2"
+              data-testid="failure-diagnostics-timeline"
+            >
+              {timeline.map((row) => (
+                <li
+                  className="flex gap-2 text-xs"
+                  key={`${row.ordinal}:${row.label}`}
+                >
+                  <code className="w-8 shrink-0 text-muted-foreground">
+                    #{row.ordinal}
+                  </code>
+                  <span className="min-w-0 flex-1 text-foreground">
+                    {row.label}
+                    {row.detail ? ` · ${row.detail}` : ""}
+                  </span>
+                  {row.outcome ? (
+                    <span className="text-muted-foreground">{row.outcome}</span>
+                  ) : null}
+                </li>
+              ))}
+            </ol>
+          </div>
+          <pre
+            className="max-h-72 overflow-auto rounded-xl border border-border bg-slate-950 p-3 text-[11px] leading-4 text-slate-100"
+            data-testid="failure-diagnostics-preview"
+          >
+            {preview}
+          </pre>
+        </div>
+        <footer className="flex justify-end gap-2 border-t border-border px-5 py-3">
+          <button
+            className="rounded-lg border border-border px-3 py-2 text-xs font-medium text-foreground hover:bg-accent"
+            data-voice-close
+            onClick={onClose}
+            type="button"
+          >
+            {t(m.closeFailureDiagnostics)}
+          </button>
+          <button
+            className="inline-flex items-center gap-1.5 rounded-lg bg-foreground px-3 py-2 text-xs font-medium text-background hover:opacity-90"
+            data-testid="export-failure-diagnostics"
+            onClick={exportPackage}
+            type="button"
+          >
+            <Icon icon={Download04Icon} size={13} />
+            {t(m.exportFailureDiagnostics)}
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}
