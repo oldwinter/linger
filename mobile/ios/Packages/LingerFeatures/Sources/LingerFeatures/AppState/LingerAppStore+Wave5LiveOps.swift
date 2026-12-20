@@ -266,7 +266,7 @@ extension LingerAppStore {
         }
     }
 
-    private func ensureSourceMessageLoaded(roomId: String, messageId: String) async {
+    internal func ensureSourceMessageLoaded(roomId: String, messageId: String) async {
         await refreshRoomDetail(roomId: roomId)
         guard !core.demoMode else { return }
         var attempts = 0

@@ -562,6 +562,13 @@ public final class AccountIsolationCoordinator {
     public private(set) var liveOpsFilterState: LiveOpsFilterState = LiveOpsFilterState()
     public private(set) var liveOpsCachedRunIDs: Set<String> = []
     public private(set) var liveOpsSelectedComputerId: String?
+    public private(set) var workActiveSegment: WorkSegmentKey = .issues
+    public private(set) var workIssueFilter: WorkIssueFilter = .active
+    public private(set) var workRoutineRoomFilter: String = ""
+    public private(set) var workCachedIssueIDs: Set<String> = []
+    public private(set) var workCachedRoutineIDs: Set<String> = []
+    public private(set) var workPocketDraftDirty: Bool = false
+    public private(set) var helpersCachedIDs: Set<String> = []
     public let scopedDrafts: ScopedDraftsStore
     public let reviewEdits: ReviewEditsStore
 
@@ -609,6 +616,29 @@ public final class AccountIsolationCoordinator {
         if let selectedComputerId {
             liveOpsSelectedComputerId = selectedComputerId.isEmpty ? nil : selectedComputerId
         }
+    }
+
+    /// Records Work Center filter state, cached issue/routine IDs, and pocket dirty flag so
+    /// cross-host or cross-account transitions wipe them atomically.
+    public func recordWorkState(
+        segment: WorkSegmentKey? = nil,
+        issueFilter: WorkIssueFilter? = nil,
+        routineRoomFilter: String? = nil,
+        cachedIssueIDs: [String]? = nil,
+        cachedRoutineIDs: [String]? = nil,
+        pocketDraftDirty: Bool? = nil
+    ) {
+        if let segment { workActiveSegment = segment }
+        if let issueFilter { workIssueFilter = issueFilter }
+        if let routineRoomFilter { workRoutineRoomFilter = routineRoomFilter }
+        if let cachedIssueIDs { workCachedIssueIDs.formUnion(cachedIssueIDs.filter { !$0.isEmpty }) }
+        if let cachedRoutineIDs { workCachedRoutineIDs.formUnion(cachedRoutineIDs.filter { !$0.isEmpty }) }
+        if let pocketDraftDirty { workPocketDraftDirty = pocketDraftDirty }
+    }
+
+    /// Records cached Helpers IDs for the active scope so host switches never leak helpers across targets.
+    public func recordHelpersState(cachedHelperIDs: [String]) {
+        helpersCachedIDs.formUnion(cachedHelperIDs.filter { !$0.isEmpty })
     }
 
     /// Synchronizes isolation state with a new `CoreScopeDTO`.
@@ -662,6 +692,13 @@ public final class AccountIsolationCoordinator {
         liveOpsFilterState = LiveOpsFilterState()
         liveOpsCachedRunIDs.removeAll()
         liveOpsSelectedComputerId = nil
+        workActiveSegment = .issues
+        workIssueFilter = .active
+        workRoutineRoomFilter = ""
+        workCachedIssueIDs.removeAll()
+        workCachedRoutineIDs.removeAll()
+        workPocketDraftDirty = false
+        helpersCachedIDs.removeAll()
         reviewEdits.clearAll()
         if clearPersistedDrafts {
             scopedDrafts.clearAll()

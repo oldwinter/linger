@@ -24,6 +24,7 @@ public struct MessageActionsSheet: View {
     public let onTogglePin: () -> Void
     public let onForward: () -> Void
     public let onDraftRoutine: () -> Void
+    public let onSaveToHelper: (() -> Void)?
     public let onCopyFull: () -> Void
     public let onCopyExcerpt: () -> Void
     public let onEditResend: (() -> Void)?
@@ -42,6 +43,7 @@ public struct MessageActionsSheet: View {
         onTogglePin: @escaping () -> Void,
         onForward: @escaping () -> Void,
         onDraftRoutine: @escaping () -> Void,
+        onSaveToHelper: (() -> Void)? = nil,
         onCopyFull: @escaping () -> Void,
         onCopyExcerpt: @escaping () -> Void,
         onEditResend: (() -> Void)? = nil,
@@ -59,6 +61,7 @@ public struct MessageActionsSheet: View {
         self.onTogglePin = onTogglePin
         self.onForward = onForward
         self.onDraftRoutine = onDraftRoutine
+        self.onSaveToHelper = onSaveToHelper
         self.onCopyFull = onCopyFull
         self.onCopyExcerpt = onCopyExcerpt
         self.onEditResend = onEditResend
@@ -135,6 +138,16 @@ public struct MessageActionsSheet: View {
                             actionRow(icon: .townWork, label: TownL10n.string("graphite_routine", language: language)) {
                                 dismiss()
                                 onDraftRoutine()
+                            }
+                        }
+
+                        if !message.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                           let onSaveToHelper
+                        {
+                            TownHairline(startInset: 50, color: colors.dividerInset)
+                            actionRow(icon: .townSparkles, label: TownL10n.string("helpers_save_snippet_action", language: language)) {
+                                dismiss()
+                                onSaveToHelper()
                             }
                         }
 
@@ -667,146 +680,39 @@ public struct ComposerAttachSheet: View {
 
 // MARK: - Draft Automation Sheet (Hard Privacy Redline: Empty Initial Instruction)
 
-/// Starts strictly empty (`ChatRoutineDraft.empty(roomId:)`) with zero copied conversation text
-/// or private attachment contents; cancelling discards cleanly without saving.
+/// Wave 6 full native automation editor launched from Chat long-press on assistant replies or attachments.
+/// HARD REDLINE: starts strictly empty (`name == ""`, `instruction == ""`), never copies conversation prose
+/// or attachment contents; cancelling discards cleanly without saving anything.
 public struct ChatRoutineSheet: View {
-    @Environment(\.townColors) private var colors
-    @Environment(\.townLanguage) private var language
     @Environment(\.dismiss) private var dismiss
 
     @Bindable public var store: LingerAppStore
     public let room: RoomListItemDTO
 
-    @State private var draft: ChatRoutineDraft
-    @State private var showReviewConfirm = false
+    private let initialDraft: RoutineFormDraft
 
     public init(store: LingerAppStore, room: RoomListItemDTO) {
         self.store = store
         self.room = room
         // HARD REDLINE: strictly empty initial draft, never seeded from message text or attachments.
-        self._draft = State(initialValue: ChatRoutineDraft.empty(roomId: room.id))
+        self.initialDraft = store.makeEmptyChatRoutineDraft(roomId: room.id)
     }
 
     public var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack(spacing: 10) {
-                        TownIcon(.townShield, size: 17, tint: colors.info)
-                        Text(TownL10n.string("graphite_routine_explain", language: language))
-                            .font(TownTypography.meta)
-                            .foregroundStyle(colors.inkSecondary)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                            .fill(colors.attentionSurface)
-                    )
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(TownL10n.string("ios_routine_name_label", language: language))
-                            .font(TownTypography.eyebrow)
-                            .foregroundStyle(colors.inkMuted)
-                        TextField(TownL10n.string("ios_routine_name_placeholder", language: language), text: $draft.name)
-                            .font(TownTypography.body)
-                            .foregroundStyle(colors.ink)
-                            .padding(12)
-                            .background(
-                                RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                                    .fill(colors.surface)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                                            .stroke(colors.borderHairline, lineWidth: 0.75)
-                                    )
-                            )
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(TownL10n.string("ios_routine_instruction_label", language: language))
-                            .font(TownTypography.eyebrow)
-                            .foregroundStyle(colors.inkMuted)
-                        TextField(
-                            TownL10n.string("ios_routine_instruction_placeholder", language: language),
-                            text: $draft.instruction,
-                            axis: .vertical
-                        )
-                        .lineLimit(3 ... 7)
-                        .font(TownTypography.body)
-                        .foregroundStyle(colors.ink)
-                        .padding(12)
-                        .background(
-                            RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                                .fill(colors.surface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
-                                        .stroke(colors.borderHairline, lineWidth: 0.75)
-                                )
-                        )
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(TownL10n.string("ios_routine_schedule_label", language: language))
-                            .font(TownTypography.eyebrow)
-                            .foregroundStyle(colors.inkMuted)
-                        Picker("", selection: $draft.cadence) {
-                            ForEach(RoutineCadencePreset.allCases) { preset in
-                                Text(TownL10n.string(preset.titleKey, language: language)).tag(preset)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                    }
-
-                    Text(TownL10n.format("graphite_routine_room", language: language, room.name))
-                        .font(TownTypography.meta)
-                        .foregroundStyle(colors.inkMuted)
-                    Text(TownL10n.string("graphite_routine_target", language: language))
-                        .font(TownTypography.badge)
-                        .foregroundStyle(colors.inkSubtle)
-
-                    if store.core.demoMode {
-                        Text(TownL10n.string("graphite_routine_demo", language: language))
-                            .font(TownTypography.badge)
-                            .foregroundStyle(colors.warnText)
-                    }
-                }
-                .padding(16)
+        WorkRoutineFormSheet(
+            store: store,
+            initialDraft: initialDraft,
+            workingDraft: initialDraft,
+            fromChat: true,
+            onSaved: { _ in
+                dismiss()
+            },
+            onDismiss: {
+                dismiss()
             }
-            .background(colors.canvas.ignoresSafeArea())
-            .navigationTitle(TownL10n.string("graphite_routine", language: language))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(TownL10n.string("common_cancel", language: language)) {
-                        dismiss()
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(TownL10n.string("graphite_routine_review", language: language)) {
-                        showReviewConfirm = true
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(!draft.isValidForSubmission)
-                }
-            }
-            .alert(
-                TownL10n.string("graphite_routine_review", language: language),
-                isPresented: $showReviewConfirm
-            ) {
-                Button(TownL10n.string("graphite_routine_back", language: language), role: .cancel) {}
-                if !store.core.demoMode {
-                    Button(TownL10n.string("graphite_routine_confirm", language: language)) {
-                        Task {
-                            let ok = await store.createAutomationFromChat(draft)
-                            if ok { dismiss() }
-                        }
-                    }
-                }
-            } message: {
-                Text("\(draft.name)\n\(draft.instruction)\n\(TownL10n.format("graphite_routine_room", language: language, room.name))")
-            }
-        }
+        )
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(true)
     }
 }
