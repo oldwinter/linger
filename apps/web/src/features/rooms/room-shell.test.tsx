@@ -738,11 +738,23 @@ describe("Room shell Account menu", () => {
     expect(within(menu).getByText(identity.account.email)).toBeVisible();
     const settings = within(menu).getByRole("menuitem", { name: "Settings" });
     await waitFor(() => expect(settings).toHaveFocus());
-    for (let i = 0; i < 3; i++)
-      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
     expect(
-      within(menu).getByRole("menuitem", { name: "Log out" }),
-    ).toHaveFocus();
+      within(menu).getByRole("menuitem", { name: "Interface mode" }),
+    ).toBeVisible();
+    expect(
+      within(menu).getByRole("menuitem", { name: "Onboarding Guide" }),
+    ).toBeVisible();
+    const logout = within(menu).getByRole("menuitem", { name: "Log out" });
+    // Step down through the menu (including relocated global items) to Log out.
+    const menuItems = within(menu).getAllByRole("menuitem");
+    for (
+      let i = 0;
+      i < menuItems.length + 2 && document.activeElement !== logout;
+      i++
+    ) {
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    }
+    expect(logout).toHaveFocus();
     fireEvent.keyDown(menu, { key: "Escape" });
     expect(trigger).toHaveFocus();
     fireEvent.click(trigger);
