@@ -16,7 +16,7 @@ const state = await vi.hoisted(async () => {
   const renderTrayIconCalls: unknown[] = [];
   const createMenuSymbol = vi.fn((symbol: string) => ({
     symbol,
-    isEmpty: () => false,
+    isEmpty: (): boolean => false,
   }));
   const clipboardWriteText = vi.fn();
 
@@ -114,6 +114,7 @@ import {
   ACTION_CENTER_NAVIGATE_PATH,
   ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH,
   ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+  FALLBACK_TRAY_MENU_SF_SYMBOL,
   LOCAL_MODEL_CHECKUP_NAVIGATE_PATH,
   NETWORK_ACTIVITY_NAVIGATE_PATH,
   PINNED_CARDS_NAVIGATE_PATH,
@@ -960,10 +961,10 @@ describe("TrayModule availability", () => {
     expect(quickAsk?.acceleratorWorksWhenHidden).toBe(false);
     expect(quickAsk?.registerAccelerator).toBeUndefined();
 
-    // Checkbox omits icon per macOS HIG.
+    // Checkbox items keep their SF Symbol alongside macOS AppKit's state column.
     const keepAwake = flat.find((item) => item.label === "Keep Online");
     expect(keepAwake?.type).toBe("checkbox");
-    expect(keepAwake?.icon).toBeUndefined();
+    expect(keepAwake?.icon).toMatchObject({ symbol: "cup.and.saucer" });
 
     // autoInstallUpdatesWhenIdle: false forwarded from config changes waiting label.
     expect(
@@ -1487,5 +1488,251 @@ describe("TrayModule availability", () => {
     );
 
     await host.stop("quit");
+  });
+
+  it("attaches resolved SF Symbol icons to every interactive macOS tray item including Air-Gapped Mode, toggles, Open, and Quit", async () => {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    state.createMenuSymbol.mockClear();
+    const bus = new EventBus();
+    let airgapEnabled = false;
+    let airgapBlockedCount = 0;
+
+    const tray = new TrayModule({ quit: vi.fn(), appVersion: "0.16.20" });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [
+            {
+              bundleId: "com.apple.Safari",
+              appName: "Safari",
+              pid: 1,
+              windowIds: [],
+            },
+            {
+              bundleId: "com.apple.Notes",
+              appName: "Notes",
+              pid: 2,
+              windowIds: [],
+            },
+          ],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "busy",
+            label: "Running 2 Tasks",
+            running: 2,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => true } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "waiting", version: "0.20.0" }),
+        } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => "https://diag.example",
+        } as never,
+        {
+          ...stubModule("AirgapController"),
+          getState: () => ({
+            enabled: airgapEnabled,
+            blockedCount: airgapBlockedCount,
+          }),
+          isEnabled: () => airgapEnabled,
+        } as never,
+        {
+          ...stubModule("HudIsland"),
+          isEnabled: () => true,
+          hasCustomPosition: () => true,
+        } as never,
+        {
+          ...stubModule("PinnedCards"),
+          list: () => ({ items: [{ widgetId: "w-1" }] }),
+        } as never,
+        {
+          ...stubModule("PointChat"),
+          startSession: vi.fn(),
+        } as never,
+        {
+          ...stubModule("WorldRadio"),
+          state: () => ({
+            ...DEFAULT_WORLD_RADIO_STATE,
+            labEnabled: true,
+            playing: true,
+            city: "Tokyo",
+            stationName: "J-Wave",
+          }),
+        } as never,
+        {
+          ...stubModule("DeferredBackgroundUpgrade"),
+          state: () => ({
+            phase: "pending",
+            mode: "natural_idle",
+            runningVersion: "0.16.19",
+            targetVersion: "0.16.20",
+            activeOperations: 1,
+            activeModelInvokes: 0,
+            pendingComponents: ["daemon"],
+          }),
+        } as never,
+        tray,
+      ],
+      {
+        computerId: "cmp-1",
+      },
+      bus,
+    );
+
+    await host.start();
+    tray.setInterfaceMode("expert");
+
+    const assertEveryInteractiveItemHasIcon = () => {
+      const flat = flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+      const missingIcons = flat.filter(
+        (entry) =>
+          entry.type !== "separator" &&
+          entry.enabled !== false &&
+          entry.icon === undefined,
+      );
+      expect(missingIcons.map((entry) => entry.label)).toEqual([]);
+      return flat;
+    };
+
+    const flatOff = assertEveryInteractiveItemHasIcon();
+    const airgapOff = flatOff.find((item) => item.label === "Air-Gapped Mode");
+    expect(airgapOff?.type).toBe("checkbox");
+    expect(airgapOff?.checked).toBe(false);
+    expect(airgapOff?.icon).toMatchObject({ symbol: "airplane" });
+
+    expect(
+      flatOff.find((item) => item.label === "Open LingerX")?.icon,
+    ).toMatchObject({ symbol: "macwindow" });
+    expect(
+      flatOff.find((item) => item.label === "Quit LingerX")?.icon,
+    ).toMatchObject({ symbol: "power" });
+    expect(
+      flatOff.find((item) => item.label === "Dynamic Island HUD")?.icon,
+    ).toMatchObject({ symbol: "capsule.inset.filled" });
+    expect(
+      flatOff.find((item) => item.label === "Simple Mode")?.icon,
+    ).toMatchObject({ symbol: "leaf" });
+    expect(
+      flatOff.find((item) => item.label === "Expert Mode")?.icon,
+    ).toMatchObject({ symbol: "slider.horizontal.3" });
+
+    // Enabling Air-Gapped Mode preserves the airplane icon alongside checked: true.
+    airgapEnabled = true;
+    airgapBlockedCount = 3;
+    bus.emit("airgap.changed");
+    const flatOn = assertEveryInteractiveItemHasIcon();
+    const airgapOn = flatOn.find((item) => item.label === "Air-Gapped Mode");
+    expect(airgapOn?.type).toBe("checkbox");
+    expect(airgapOn?.checked).toBe(true);
+    expect(airgapOn?.icon).toMatchObject({ symbol: "airplane" });
+    expect(airgapOn?.sublabel).toBe(
+      "Hard-locked · 3 outbound attempts blocked",
+    );
+
+    await host.stop("quit");
+  });
+
+  it("logs a structured warning and falls back to the universal SF Symbol when a primary symbol fails to resolve", async () => {
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    const warnSpy = vi.spyOn(silentLog, "warn").mockImplementation(() => {});
+    const originalImpl = state.createMenuSymbol.getMockImplementation();
+    state.createMenuSymbol.mockImplementation((symbol: string) => {
+      if (symbol === "airplane") {
+        return { symbol, isEmpty: () => true };
+      }
+      if (symbol === "power") {
+        throw new Error("AppKit symbol lookup failure");
+      }
+      return { symbol, isEmpty: () => false };
+    });
+
+    const bus = new EventBus();
+    const tray = new TrayModule({ quit: vi.fn() });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "cmp-1" },
+      bus,
+    );
+
+    try {
+      await host.start();
+      const flat = flattenElectronMenu(
+        state.builtMenus.at(-1)!.template as MenuItemConstructorOptions[],
+      );
+      expect(
+        flat.find((item) => item.label === "Air-Gapped Mode")?.icon,
+      ).toMatchObject({ symbol: FALLBACK_TRAY_MENU_SF_SYMBOL });
+      expect(
+        flat.find((item) => item.label === "Quit LingerX")?.icon,
+      ).toMatchObject({ symbol: FALLBACK_TRAY_MENU_SF_SYMBOL });
+
+      expect(warnSpy).toHaveBeenCalledWith("tray.menu_symbol_unavailable", {
+        icon: "airgap",
+        symbol: "airplane",
+      });
+      expect(warnSpy).toHaveBeenCalledWith(
+        "tray.menu_symbol_unavailable",
+        expect.objectContaining({
+          icon: "quit",
+          symbol: "power",
+          error: expect.stringContaining("AppKit symbol lookup failure"),
+        }),
+      );
+
+      // Re-rendering cached unavailable symbols must not spam duplicate warnings.
+      const warnCountAfterStart = warnSpy.mock.calls.filter(
+        ([event]) => event === "tray.menu_symbol_unavailable",
+      ).length;
+      tray.setInterfaceMode("simple");
+      const warnCountAfterRefresh = warnSpy.mock.calls.filter(
+        ([event]) => event === "tray.menu_symbol_unavailable",
+      ).length;
+      expect(warnCountAfterRefresh).toBe(warnCountAfterStart);
+
+      await host.stop("quit");
+    } finally {
+      warnSpy.mockRestore();
+      if (originalImpl) {
+        state.createMenuSymbol.mockImplementation(originalImpl);
+      } else {
+        state.createMenuSymbol.mockImplementation((symbol: string) => ({
+          symbol,
+          isEmpty: () => false,
+        }));
+      }
+    }
   });
 });
