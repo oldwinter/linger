@@ -21,6 +21,7 @@ import type {
 } from "../../adapter.js";
 import { parsePendingCardState } from "../../pending-card-codec.js";
 import {
+  buildChannelCallbackDeferralProbe,
   parseChannelPersistedCardRef,
   resolveChannelCallbackSubmissionPayload,
   type ChannelPersistedCardRef,
@@ -81,8 +82,17 @@ interface QueuedEvent {
   readonly attempt: number;
 }
 
+interface DeferredCardCallback {
+  readonly key: string;
+  readonly payload: Record<string, unknown>;
+  readonly ctx: AdapterRunContext;
+  readonly attempt: number;
+}
+
 const MAX_DEDUP_IDS = 2_000;
 const MAX_QUOTE_CACHE = 200;
+const MAX_DEFERRED_CARD_CALLBACKS = 64;
+const MAX_DEFERRED_CARD_RETRIES = 5;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -286,7 +296,10 @@ export class FeishuAdapter implements ChannelAdapter {
   readonly #seenMessageIds = new Map<string, number>();
   readonly #quoteCache = new Map<string, string>();
   readonly #queue: QueuedEvent[] = [];
+  readonly #deferredCardQueue: DeferredCardCallback[] = [];
+  readonly #deferredCardKeys = new Set<string>();
   #draining = false;
+  #drainingDeferredCards = false;
   #remoteUserId: string | undefined;
   #runSignal: AbortSignal | undefined;
   #cooldownUntilMs: number;
@@ -321,6 +334,7 @@ export class FeishuAdapter implements ChannelAdapter {
     this.#pendingCard =
       options.initialPendingCard ??
       parsePendingCardState(record(options.initialState?.pending_card));
+    this.syncAdapterCardState(options.initialState);
   }
 
   splitText(text: string): readonly string[] {
@@ -465,6 +479,7 @@ export class FeishuAdapter implements ChannelAdapter {
       offAirgap();
       this.#client.close();
       this.#tokens.clear();
+      this.#clearDeferredCardCallbacks();
       this.#runSignal = undefined;
     }
   }
@@ -627,7 +642,7 @@ export class FeishuAdapter implements ChannelAdapter {
       stringValue(nested(payload, "header", "event_type")) ??
       stringValue(payload.type);
     if (eventType === "card.action.trigger")
-      return this.#handleCard(payload, ctx);
+      return this.#handleCard(payload, ctx, attempt);
     if (eventType !== "im.message.receive_v1" || !isP2PUserMessage(payload))
       return;
     const message = record(nested(payload, "event", "message"));
@@ -730,6 +745,7 @@ export class FeishuAdapter implements ChannelAdapter {
   async #handleCard(
     payload: Record<string, unknown>,
     ctx: AdapterRunContext,
+    attempt: number,
   ): Promise<void> {
     const cardMessage = record(nested(payload, "event", "message"));
     if (cardMessage && cardMessage.chat_type !== "p2p") return;
@@ -746,9 +762,18 @@ export class FeishuAdapter implements ChannelAdapter {
     if (!parsed) return;
     const pendingCard = this.#pendingCard;
     const decisionId = pendingCard?.decisionId;
-    if (!decisionId) return;
     const activeRef = this.#activeCardRef;
     const callbackMessageId = cardCallbackMessageId(payload);
+    if (!decisionId || !activeRef) {
+      const probe = buildChannelCallbackDeferralProbe(
+        parsed,
+        callbackMessageId,
+      );
+      if (ctx.shouldDeferCardCallback?.(probe)) {
+        this.#enqueueDeferredCardCallback(payload, ctx, attempt);
+      }
+      return;
+    }
     if (
       !isFeishuCardActionForActiveRef({
         activeRef,
@@ -765,7 +790,7 @@ export class FeishuAdapter implements ChannelAdapter {
       else this.#selection.add(parsed.optionIndex);
       this.#selectionRevision += 1;
       this.#activeCardRef = {
-        ...activeRef!,
+        ...activeRef,
         selectedCheckboxes: [...this.#selection].sort((a, b) => a - b),
         selectionRevision: this.#selectionRevision,
       };
@@ -800,6 +825,17 @@ export class FeishuAdapter implements ChannelAdapter {
     if (!resolved.ok) return;
     const answerText = resolved.answerText;
     const sender = operator;
+    const preSubmitIdentity = {
+      messageId: activeRef.messageId,
+      tag: activeRef.tag,
+      decisionId: activeRef.decisionId,
+      kind: activeRef.kind,
+      version: activeRef.version,
+      stepIndex: activeRef.stepIndex,
+      selectionRevision: activeRef.selectionRevision,
+    } as const;
+    const submittedMessageId = this.#cardMessageId;
+    const submittedDecisionId = this.#pendingCard?.decisionId;
     const outcome = await ctx.onCardAction({
       externalId:
         stringValue(nested(payload, "header", "event_id")) ??
@@ -813,20 +849,23 @@ export class FeishuAdapter implements ChannelAdapter {
       answerText,
       signal: ctx.signal,
     });
-    const submittedRef = this.#activeCardRef;
-    const submittedMessageId = this.#cardMessageId;
-    const submittedDecisionId = this.#pendingCard?.decisionId;
+    if (outcome === "deferred") {
+      this.#enqueueDeferredCardCallback(payload, ctx, attempt + 1);
+      return;
+    }
     const currentRefMatches = (): boolean => {
       const current = this.#activeCardRef;
       return Boolean(
         current &&
-        submittedRef &&
-        current.decisionId === submittedRef.decisionId &&
-        current.messageId === submittedRef.messageId &&
-        current.tag === submittedRef.tag &&
-        current.kind === submittedRef.kind &&
-        current.version === submittedRef.version &&
-        current.stepIndex === submittedRef.stepIndex,
+        current.messageId === preSubmitIdentity.messageId &&
+        current.tag === preSubmitIdentity.tag &&
+        current.decisionId === preSubmitIdentity.decisionId &&
+        current.kind === preSubmitIdentity.kind &&
+        current.version === preSubmitIdentity.version &&
+        current.stepIndex === preSubmitIdentity.stepIndex &&
+        current.selectionRevision === preSubmitIdentity.selectionRevision &&
+        this.#cardMessageId === submittedMessageId &&
+        this.#pendingCard?.decisionId === submittedDecisionId,
       );
     };
     if (
@@ -861,6 +900,69 @@ export class FeishuAdapter implements ChannelAdapter {
         fetchImpl: this.#fetchImpl,
       }).catch(() => undefined);
     }
+  }
+
+  #deferredCardKey(payload: Record<string, unknown>): string {
+    const eventId = stringValue(nested(payload, "header", "event_id")) ?? "";
+    const messageId = cardCallbackMessageId(payload) ?? "";
+    const value = cardActionValueFromEvent(
+      record(nested(payload, "event")) ?? payload,
+    );
+    return `${eventId}|${messageId}|${value}`;
+  }
+
+  #enqueueDeferredCardCallback(
+    payload: Record<string, unknown>,
+    ctx: AdapterRunContext,
+    attempt: number,
+  ): void {
+    if (
+      attempt > MAX_DEFERRED_CARD_RETRIES ||
+      ctx.signal.aborted ||
+      isNodeAirgapBlockingOutbound()
+    ) {
+      return;
+    }
+    const key = this.#deferredCardKey(payload);
+    if (this.#deferredCardKeys.has(key)) return;
+    if (this.#deferredCardQueue.length >= MAX_DEFERRED_CARD_CALLBACKS) {
+      this.#logger.log("warn", "channels.feishu_card_callback_queue_full", {
+        binding_id: this.#bindingId,
+      });
+      return;
+    }
+    this.#deferredCardKeys.add(key);
+    this.#deferredCardQueue.push({ key, payload, ctx, attempt });
+    void this.#drainDeferredCardCallbacks();
+  }
+
+  async #drainDeferredCardCallbacks(): Promise<void> {
+    if (this.#drainingDeferredCards) return;
+    this.#drainingDeferredCards = true;
+    try {
+      while (
+        this.#deferredCardQueue.length > 0 &&
+        !isNodeAirgapBlockingOutbound()
+      ) {
+        const item = this.#deferredCardQueue.shift();
+        if (!item) continue;
+        const delayMs = Math.min(5_000, 100 * 2 ** item.attempt);
+        await this.#sleepImpl(delayMs, item.ctx.signal).catch(() => undefined);
+        if (item.ctx.signal.aborted || isNodeAirgapBlockingOutbound()) {
+          this.#deferredCardKeys.delete(item.key);
+          break;
+        }
+        this.#deferredCardKeys.delete(item.key);
+        await this.#handleCard(item.payload, item.ctx, item.attempt);
+      }
+    } finally {
+      this.#drainingDeferredCards = false;
+    }
+  }
+
+  #clearDeferredCardCallbacks(): void {
+    this.#deferredCardQueue.length = 0;
+    this.#deferredCardKeys.clear();
   }
 
   #isDuplicate(

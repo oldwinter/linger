@@ -110,7 +110,15 @@ export function assertSafeFeishuWsUrl(
   value: string,
   region: FeishuRegion,
 ): string {
-  const url = new URL(value);
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new FeishuPermanentError(
+      "FEISHU_WS_URL_UNTRUSTED",
+      "Feishu returned an invalid long-connection URL. Verify the selected region and app configuration.",
+    );
+  }
   const host = normalizeHost(url.hostname);
   const allowedHosts = FEISHU_WS_ALLOWED_HOSTS[region];
   if (

@@ -89,11 +89,22 @@ func TestFeishuProviderTestAirgapAndSafeDiagnostics(t *testing.T) {
 		context.Background(),
 		"feishu",
 		map[string]any{"app_id": "cli_mock", "app_secret": "secret"},
+		map[string]any{"region": "feishu"},
+	); err != nil || !result.OK {
+		t.Fatalf("Feishu China test = %+v, %v", result, err)
+	}
+	if result, err := svc.TestProvider(
+		context.Background(),
+		"feishu",
+		map[string]any{"app_id": "cli_mock", "app_secret": "secret"},
 		map[string]any{"region": "lark"},
 	); err != nil || !result.OK {
 		t.Fatalf("Lark test = %+v, %v", result, err)
 	}
 	fn.mu.Lock()
+	if len(fn.testInputs) < 2 || fn.testInputs[0].provider != "feishu" || fn.testInputs[0].config["region"] != "feishu" || fn.testInputs[1].provider != "feishu" || fn.testInputs[1].config["region"] != "lark" {
+		t.Fatalf("Feishu/Lark test targets = %#v", fn.testInputs)
+	}
 	callsBeforeAirgap := fn.testCalls
 	fn.mu.Unlock()
 	if _, err := airgap.SetEnabled(true, "test", false); err != nil {

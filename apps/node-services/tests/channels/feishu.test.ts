@@ -3,7 +3,10 @@ import { describe, expect, it } from "vitest";
 import type { PendingCardState } from "@linger/service-kit/channel-bridge";
 import type { JsonLogger } from "@linger/service-kit/node";
 
-import { isFeishuCardActionForActiveRef } from "../../src/channels/providers/feishu/adapter.js";
+import {
+  FeishuAdapter,
+  isFeishuCardActionForActiveRef,
+} from "../../src/channels/providers/feishu/adapter.js";
 import {
   clearNodeAirgapLedger,
   getNodeAirgapSnapshot,
@@ -15,6 +18,7 @@ import {
   assertSafeFeishuWsUrl,
   decodeFeishuFrame,
   encodeFeishuFrame,
+  FeishuPermanentError,
   type FeishuFrame,
 } from "../../src/channels/providers/feishu/protocol.js";
 import {
@@ -112,6 +116,33 @@ describe("Feishu protocol hardening", () => {
           }),
       }),
     ).rejects.toMatchObject({
+      name: "FeishuPermanentError",
+      errorCode: "FEISHU_WS_URL_UNTRUSTED",
+    });
+  });
+
+  it("stops reconnecting after a malformed non-empty endpoint URL", async () => {
+    let reconnectCount = 0;
+    let fatal: FeishuPermanentError | undefined;
+    const client = new FeishuWsClient({
+      bindingId: "binding-malformed",
+      region: "feishu",
+      appId: "cli_mock",
+      appSecret: "secret",
+      logger: { log: () => undefined } as unknown as JsonLogger,
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ URL: "not-a-url" }), { status: 200 }),
+      sleepImpl: async () => {
+        reconnectCount += 1;
+      },
+      onData: () => undefined,
+      onFatalError: (error) => {
+        fatal = error;
+      },
+    });
+    await client.start(new AbortController().signal);
+    expect(reconnectCount).toBe(0);
+    expect(fatal).toMatchObject({
       name: "FeishuPermanentError",
       errorCode: "FEISHU_WS_URL_UNTRUSTED",
     });
@@ -220,6 +251,8 @@ describe("Feishu protocol hardening", () => {
     });
     controller.abort();
     await running;
+    socket.onerror?.({ reason: "mock transport failure" });
+    socket.onclose?.({ code: 1006, reason: "mock transport failure" });
     const events = getNodeAirgapSnapshot().activity_events;
     expect(events.some((event) => event.state === "active")).toBe(true);
     expect(events.some((event) => event.sent > 0)).toBe(true);
@@ -426,6 +459,27 @@ describe("Feishu card reference identity", () => {
     selectionRevision: 0,
     selectedCheckboxes: [],
   };
+
+  it("hydrates the persisted active card reference before pending-card callbacks", () => {
+    const adapter = new FeishuAdapter({
+      bindingId: "binding-hydrated",
+      appId: "cli_mock",
+      appSecret: "secret",
+      region: "feishu",
+      remoteUserId: "ou_owner",
+      initialPendingCard: question,
+      initialState: { active_card_ref: activeRef },
+      logger: { log: () => undefined } as unknown as JsonLogger,
+    });
+    expect(adapter.getPendingCardStatePatch(question)).toMatchObject({
+      active_card_ref: {
+        messageId: "msg-card",
+        decisionId: question.decisionId,
+        tag: activeRef.tag,
+        selectionRevision: 0,
+      },
+    });
+  });
 
   it("requires every active card identity field and rejects stale toggles", () => {
     const toggle = parseFeishuCardAction(`qt:${activeRef.tag}:3:0:1:0`)!;
