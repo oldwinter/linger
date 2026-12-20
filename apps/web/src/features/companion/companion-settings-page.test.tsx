@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -1158,5 +1159,83 @@ describe("CompanionSettingsPage", () => {
       within(dialog).getByRole("tab", { name: m.recoveryTabUnlock }),
     );
     expect(within(dialog).queryByText(expectedBip39Error)).toBeNull();
+  });
+
+  it("keeps Pair via QR disabled until paired phones load and polls for pending phones automatically", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const runtime = createTestTeamHubRuntime();
+      let resolveInitialPhones!: (value: {
+        items: Array<{
+          confirmation_code: string;
+          connected: boolean;
+          id: string;
+          last_seen_at: string;
+          name: string;
+          platform: "ios" | "android";
+          status: "approved" | "pending";
+        }>;
+      }) => void;
+      let phonesList: Array<{
+        confirmation_code: string;
+        connected: boolean;
+        id: string;
+        last_seen_at: string;
+        name: string;
+        platform: "ios" | "android";
+        status: "approved" | "pending";
+      }> = [
+        {
+          confirmation_code: "123456",
+          connected: true,
+          id: "phone_existing",
+          last_seen_at: "2026-12-13T08:00:00Z",
+          name: "Existing iPhone",
+          platform: "ios",
+          status: "approved",
+        },
+      ];
+      let firstPhonesRequest = true;
+
+      mockCompanionServer(runtime, { status: baseStatus() });
+      runtime.server.on("GET", "/v0/me/phones", () => {
+        if (firstPhonesRequest) {
+          firstPhonesRequest = false;
+          return new Promise((resolve) => {
+            resolveInitialPhones = resolve;
+          });
+        }
+        return { items: phonesList };
+      });
+
+      renderCompanionPage(runtime, { simple: false });
+
+      const pairButton = await screen.findByRole("button", {
+        name: "Pair / Refresh QR",
+      });
+      expect(pairButton).toBeDisabled();
+
+      resolveInitialPhones({ items: phonesList });
+      await waitFor(() => expect(pairButton).toBeEnabled());
+
+      phonesList = [
+        ...phonesList,
+        {
+          confirmation_code: "507318",
+          connected: false,
+          id: "phone_pending_new",
+          last_seen_at: "2026-12-21T01:45:00Z",
+          name: "Pixel 9",
+          platform: "android",
+          status: "pending",
+        },
+      ];
+      await act(() => vi.advanceTimersByTimeAsync(3_000));
+
+      expect(await screen.findByText("Pixel 9")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

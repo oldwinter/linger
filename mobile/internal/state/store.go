@@ -1125,6 +1125,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.phase = PhaseConnecting
 	s.sseState = realtime.StateDisconnected
 	s.transientError = ""
+	s.relayPendingCode = ""
 	s.companionHealth = nil
 	s.companionDevices = nil
 	s.companionCloudStatus = nil
@@ -1239,6 +1240,51 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				}
 			}
 			s.mu.Unlock()
+		} else if profile.Mode == config.HostModeRelay && isTerminalRelayPendingError(probeErr) {
+			_ = client.Close()
+			connCancel()
+			sessCancel()
+			if !isSuperseded() {
+				s.mu.Lock()
+				if s.connGen == myGen {
+					s.connSessionCtx = nil
+					s.connSessionCancel = nil
+					s.relayPendingCode = ""
+					s.phase = relayPendingErrorPhase(probeErr)
+					s.transientError = api.PresentError(probeErr)
+				}
+				s.mu.Unlock()
+				s.notify()
+			}
+			return probeErr
+		}
+	}
+
+	if profile.Mode == config.HostModeRelay {
+		if tr := client.RelayTransport(); tr != nil {
+			if pendingSess := tr.Session(); pendingSess != nil && pendingSess.Pending() {
+				pendingCode := pendingSess.ConfirmationCode()
+				s.mu.Lock()
+				if s.connGen != myGen {
+					s.mu.Unlock()
+					_ = client.Close()
+					connCancel()
+					sessCancel()
+					return context.Canceled
+				}
+				s.client = client
+				s.syncClientRouteLocked(client)
+				s.relayPendingCode = pendingCode
+				s.phase = PhaseConnecting
+				s.transientError = ""
+				s.statusMessage = i18n.Tf("connect.relay_pending_code", map[string]any{"code": pendingCode})
+				s.mu.Unlock()
+				s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
+				s.notify()
+				connCancel()
+				go s.waitRelayApproval(sessCtx, myGen, profile.ID, client, pendingSess)
+				return nil
+			}
 		}
 	}
 

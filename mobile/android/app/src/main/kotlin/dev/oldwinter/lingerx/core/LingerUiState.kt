@@ -88,6 +88,7 @@ data class LingerUiState(
     val lastCoreTransientError: String? = null,
     val connectReturnRoute: AppRoute? = null,
     val busy: Boolean = false,
+    val awaitingRelayApproval: Boolean = false,
     val pinProbe: PairProbeDto? = null,
     val pinProbeBusy: Boolean = false,
     val pendingPairConfirmation: PendingPairConfirmation? = null,

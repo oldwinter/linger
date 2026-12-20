@@ -186,3 +186,69 @@ fun resolveEffectiveCameraPermission(
     osGranted: Boolean,
     revokedOnResume: Boolean,
 ): Boolean = (hostGranted && !revokedOnResume) || osGranted
+
+/**
+ * Gates live CameraX QR decoding so the camera pauses while a 6-digit Relay
+ * confirmation code is awaiting desktop approval, preventing the viewfinder
+ * from re-scanning the same single-use QR code 3 seconds later and aborting
+ * the live pending session.
+ */
+fun shouldScanQrFrames(
+    isActiveDestination: Boolean,
+    busy: Boolean,
+    relayPendingCode: String,
+    hasActiveSheet: Boolean,
+    hasDecoder: Boolean,
+): Boolean =
+    isActiveDestination &&
+        !busy &&
+        relayPendingCode.isBlank() &&
+        !hasActiveSheet &&
+        hasDecoder
+
+data class RelayApprovalTransition(
+    val awaitingRelayApproval: Boolean,
+    val shouldEnterWorkspace: Boolean,
+)
+
+/**
+ * Resolves whether an incoming CoreScope snapshot completes a pending Relay
+ * confirmation-code pairing. Keeping an explicit awaiting flag prevents an
+ * intermediate snapshot (e.g. code cleared while phase is still "connecting"
+ * or "reconnecting") from stranding the phone on ConnectScreen.
+ */
+fun resolveRelayApprovalTransition(
+    isOnConnectRoute: Boolean,
+    wasAwaitingRelayApproval: Boolean,
+    previousRelayPendingCode: String,
+    incomingRelayPendingCode: String,
+    incomingPhase: String,
+    incomingDemoMode: Boolean,
+): RelayApprovalTransition {
+    if (incomingRelayPendingCode.isNotBlank()) {
+        return RelayApprovalTransition(
+            awaitingRelayApproval = true,
+            shouldEnterWorkspace = false,
+        )
+    }
+    val wasWaiting = wasAwaitingRelayApproval || previousRelayPendingCode.isNotBlank()
+    if (!wasWaiting) {
+        return RelayApprovalTransition(
+            awaitingRelayApproval = false,
+            shouldEnterWorkspace = false,
+        )
+    }
+    if (isOnConnectRoute && !incomingDemoMode && incomingPhase == "connected") {
+        return RelayApprovalTransition(
+            awaitingRelayApproval = false,
+            shouldEnterWorkspace = true,
+        )
+    }
+    val terminated = incomingDemoMode ||
+        incomingPhase == "disconnected" ||
+        incomingPhase == "expired"
+    return RelayApprovalTransition(
+        awaitingRelayApproval = !terminated && isOnConnectRoute,
+        shouldEnterWorkspace = false,
+    )
+}

@@ -947,3 +947,57 @@ public struct DeepLinkSecurityGate: Equatable, Sendable {
         pendingPairConfirmation = nil
     }
 }
+
+public struct RelayApprovalTransition: Equatable, Sendable {
+    public let awaitingRelayApproval: Bool
+    public let shouldEnterWorkspace: Bool
+
+    public init(awaitingRelayApproval: Bool, shouldEnterWorkspace: Bool) {
+        self.awaitingRelayApproval = awaitingRelayApproval
+        self.shouldEnterWorkspace = shouldEnterWorkspace
+    }
+}
+
+/// Gates live QR scanning so the camera pauses while a 6-digit Relay confirmation
+/// code is awaiting desktop approval, preventing re-scans from aborting the pending session.
+public func shouldScanQrFrames(
+    isOnConnectRoute: Bool,
+    isBusy: Bool,
+    relayPendingCode: String,
+    hasActiveSheet: Bool
+) -> Bool {
+    isOnConnectRoute
+        && !isBusy
+        && relayPendingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && !hasActiveSheet
+}
+
+/// Resolves whether an incoming CoreScope snapshot completes a pending Relay
+/// confirmation-code pairing across atomic or multi-snapshot transitions.
+public func resolveRelayApprovalTransition(
+    isOnConnectRoute: Bool,
+    wasAwaitingRelayApproval: Bool,
+    previousRelayPendingCode: String,
+    incomingRelayPendingCode: String,
+    incomingPhase: String,
+    incomingDemoMode: Bool
+) -> RelayApprovalTransition {
+    if !incomingRelayPendingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return RelayApprovalTransition(awaitingRelayApproval: true, shouldEnterWorkspace: false)
+    }
+    let wasWaiting = wasAwaitingRelayApproval
+        || !previousRelayPendingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    guard wasWaiting else {
+        return RelayApprovalTransition(awaitingRelayApproval: false, shouldEnterWorkspace: false)
+    }
+    if isOnConnectRoute && !incomingDemoMode && incomingPhase == "connected" {
+        return RelayApprovalTransition(awaitingRelayApproval: false, shouldEnterWorkspace: true)
+    }
+    let terminated = incomingDemoMode
+        || incomingPhase == "disconnected"
+        || incomingPhase == "expired"
+    return RelayApprovalTransition(
+        awaitingRelayApproval: !terminated && isOnConnectRoute,
+        shouldEnterWorkspace: false
+    )
+}

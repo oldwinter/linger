@@ -105,4 +105,94 @@ class ConnectCameraLifecycleTest {
             ),
         )
     }
+
+    @Test
+    fun `shouldScanQrFrames pauses live scanner while Relay confirmation code is pending`() {
+        assertTrue(
+            shouldScanQrFrames(
+                isActiveDestination = true,
+                busy = false,
+                relayPendingCode = "",
+                hasActiveSheet = false,
+                hasDecoder = true,
+            ),
+        )
+        assertFalse(
+            shouldScanQrFrames(
+                isActiveDestination = true,
+                busy = false,
+                relayPendingCode = "482915",
+                hasActiveSheet = false,
+                hasDecoder = true,
+            ),
+        )
+        assertFalse(
+            shouldScanQrFrames(
+                isActiveDestination = true,
+                busy = true,
+                relayPendingCode = "",
+                hasActiveSheet = false,
+                hasDecoder = true,
+            ),
+        )
+        assertFalse(
+            shouldScanQrFrames(
+                isActiveDestination = true,
+                busy = false,
+                relayPendingCode = "",
+                hasActiveSheet = true,
+                hasDecoder = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `resolveRelayApprovalTransition enters workspace across atomic and multi-snapshot approval paths`() {
+        // 1. Atomic single-snapshot transition (pending -> connected)
+        val atomic = resolveRelayApprovalTransition(
+            isOnConnectRoute = true,
+            wasAwaitingRelayApproval = true,
+            previousRelayPendingCode = "482915",
+            incomingRelayPendingCode = "",
+            incomingPhase = "connected",
+            incomingDemoMode = false,
+        )
+        assertTrue(atomic.shouldEnterWorkspace)
+        assertFalse(atomic.awaitingRelayApproval)
+
+        // 2. Multi-snapshot transition: intermediate connecting snapshot clears code before connected
+        val mid = resolveRelayApprovalTransition(
+            isOnConnectRoute = true,
+            wasAwaitingRelayApproval = true,
+            previousRelayPendingCode = "482915",
+            incomingRelayPendingCode = "",
+            incomingPhase = "connecting",
+            incomingDemoMode = false,
+        )
+        assertFalse(mid.shouldEnterWorkspace)
+        assertTrue(mid.awaitingRelayApproval)
+
+        val doneAfterMid = resolveRelayApprovalTransition(
+            isOnConnectRoute = true,
+            wasAwaitingRelayApproval = mid.awaitingRelayApproval,
+            previousRelayPendingCode = "",
+            incomingRelayPendingCode = "",
+            incomingPhase = "connected",
+            incomingDemoMode = false,
+        )
+        assertTrue(doneAfterMid.shouldEnterWorkspace)
+        assertFalse(doneAfterMid.awaitingRelayApproval)
+
+        // 3. Failure/expiry clears awaiting state and stays on ConnectScreen
+        val failed = resolveRelayApprovalTransition(
+            isOnConnectRoute = true,
+            wasAwaitingRelayApproval = true,
+            previousRelayPendingCode = "482915",
+            incomingRelayPendingCode = "",
+            incomingPhase = "disconnected",
+            incomingDemoMode = false,
+        )
+        assertFalse(failed.shouldEnterWorkspace)
+        assertFalse(failed.awaitingRelayApproval)
+    }
 }

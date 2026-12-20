@@ -50,7 +50,12 @@ func presentErrorMessage(err error) string {
 		case relaytransport.CloseHostSilent:
 			return i18n.T("err.timeout")
 		case relaytransport.CloseRefused:
-			return i18n.T("err.session_expired")
+			switch strings.ToUpper(strings.TrimSpace(ce.Reason)) {
+			case "PAIRING_EXPIRED", "INVITE_INVALID":
+				return i18n.T("err.pairing_closed")
+			default:
+				return i18n.T("err.session_expired")
+			}
 		}
 	}
 	var refusedErr *relaytransport.RefusedError
