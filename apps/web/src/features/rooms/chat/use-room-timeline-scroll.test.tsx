@@ -475,7 +475,8 @@ describe("Unread divider visibility", () => {
   }
 
   it("follows whether the divider is inside the viewport", () => {
-    render(<DividerTimeline />);
+    const view = render(<DividerTimeline />);
+    view.rerender(<DividerTimeline />);
     const timeline = screen.getByLabelText("Room timeline");
     const divider = screen.getByTestId("unread-divider");
     vi.spyOn(timeline, "getBoundingClientRect").mockReturnValue(rect(0, 200));
@@ -489,15 +490,41 @@ describe("Unread divider visibility", () => {
   });
 
   it("returns to the divider at its center", () => {
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(1000);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(200);
     const scrollIntoView = vi
       .spyOn(HTMLElement.prototype, "scrollIntoView")
       .mockImplementation(() => undefined);
-    render(<DividerTimeline />);
+    const view = render(<DividerTimeline />);
+    view.rerender(<DividerTimeline />);
+    const timeline = screen.getByLabelText("Room timeline");
+    timeline.scrollTop = 100;
+    expect(timeline.scrollHeight).toBe(1000);
+    expect(timeline.clientHeight).toBe(200);
+    expect(timeline.scrollTop).toBe(100);
+    fireEvent.scroll(timeline);
     fireEvent.click(screen.getByRole("button", { name: "Jump to divider" }));
     expect(scrollIntoView).toHaveBeenCalledWith({
       block: "center",
       inline: "nearest",
     });
+  });
+
+  it("does not jump back to the unread divider after the reader reaches latest", () => {
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(1000);
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(200);
+    const scrollIntoView = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(() => undefined);
+    const view = render(<DividerTimeline />);
+    view.rerender(<DividerTimeline />);
+    const timeline = screen.getByLabelText("Room timeline");
+    timeline.scrollTop = 1000;
+    fireEvent.scroll(timeline);
+
+    fireEvent.click(screen.getByRole("button", { name: "Jump to divider" }));
+
+    expect(scrollIntoView).not.toHaveBeenCalled();
   });
 
   it("stops following once the open room has been quiet", async () => {
