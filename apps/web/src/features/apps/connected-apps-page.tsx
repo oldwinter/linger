@@ -11,6 +11,9 @@ import {
   type MouseEvent,
   type ReactNode,
   Suspense,
+  useCallback,
+  useEffect,
+  useRef,
   useState,
 } from "react";
 import { useParams, useSearchParams } from "react-router";
@@ -139,6 +142,8 @@ export function ConnectedAppsPage() {
   const t = useT();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedApp = searchParams.get("app");
+  const pendingAppOpenRef = useRef<TeamHubExternalAppKey | null>(null);
+  const [appDialogReady, setAppDialogReady] = useState(false);
   const requestedTab = searchParams.get("tab") ?? searchParams.get("category");
   const connectedParam = searchParams.get("connected");
   const connectedOnly = connectedParam === "1" || connectedParam === "true";
@@ -361,23 +366,57 @@ export function ConnectedAppsPage() {
   // Groups decide only what the grid offers; the dialog opens for any app
   // TeamHub lists, so links like Agent Info's `?app=googledrive` still work.
   const selectedApp = allApps.find((app) => app.key === requestedApp);
+  const markAppDialogReady = useCallback(() => {
+    pendingAppOpenRef.current = null;
+    setAppDialogReady(true);
+  }, []);
 
-  function openApp(appKey: TeamHubExternalAppKey) {
-    setSearchParams(
-      (current) => {
-        const next = new URLSearchParams(current);
-        next.set("app", appKey);
-        return next;
-      },
-      { replace: true },
-    );
-  }
-
-  function closeApp() {
+  const closeApp = useCallback(() => {
+    pendingAppOpenRef.current = null;
+    setAppDialogReady(false);
     setSearchParams(
       (current) => {
         const next = new URLSearchParams(current);
         next.delete("app");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [setSearchParams]);
+
+  // The route update can be deferred while the page is busy. Keep Escape
+  // cancellable during that gap so a click cannot open a dialog after the
+  // Human has already backed out of it.
+  useEffect(() => {
+    const cancelPendingAppOpen = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
+      if (
+        pendingAppOpenRef.current === null &&
+        (!selectedApp || appDialogReady)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      closeApp();
+    };
+    document.addEventListener("keydown", cancelPendingAppOpen);
+    return () => document.removeEventListener("keydown", cancelPendingAppOpen);
+  }, [appDialogReady, closeApp, selectedApp]);
+
+  function openApp(appKey: TeamHubExternalAppKey) {
+    pendingAppOpenRef.current = appKey;
+    setAppDialogReady(false);
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.set("app", appKey);
         return next;
       },
       { replace: true },
@@ -653,6 +692,7 @@ export function ConnectedAppsPage() {
             (connection) => connection.provider === selectedApp.key,
           )}
           onClose={closeApp}
+          onReady={markAppDialogReady}
         />
       ) : null}
     </main>
