@@ -296,6 +296,17 @@ export function OnboardingLxProvider({
     setPhonePairingOpen(false);
   }, []);
 
+  useEffect(() => {
+    if (!phonePairingOpen) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      closePhonePairing();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [closePhonePairing, phonePairingOpen]);
+
   const closeGuide = useCallback(
     (options?: { readonly skipped?: boolean }) => {
       const nowIso = new Date().toISOString();
