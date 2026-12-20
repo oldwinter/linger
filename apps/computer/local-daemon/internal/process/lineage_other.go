@@ -8,42 +8,6 @@ import (
 	"syscall"
 )
 
-func setLineageRegistryDirPlatform(string) {}
-
-func trackLineageProcessPlatform(int, string, LineageTags) {}
-
-func snapshotLineageDescendantsPlatform(int, string, LineageTags) {}
-
-func snapshotOperationLineagePlatform(string) {}
-
-func snapshotTrackedLineageEntriesPlatform() []TrackedLineageEntry {
-	return nil
-}
-
-func snapshotTrackedLineageWithPlatform(fn trackedLineageVisitor) {
-	if fn != nil {
-		fn(nil)
-	}
-}
-
-func lookupProcessStartTokenPlatform(int) string {
-	return ""
-}
-
-func pruneDeadLineageEntriesPlatform([]TrackedLineageEntry) {}
-
-func reapOperationLineagePlatform(string, string) ReapReport {
-	return ReapReport{}
-}
-
-func reapDaemonLineagePlatform(string, int) ReapReport {
-	return ReapReport{}
-}
-
-func reapStaleOrphansPlatform(string, int, string) ReapReport {
-	return ReapReport{}
-}
-
 func signalOwnedGroupPlatform(pgid int, sig syscall.Signal, _ int, _ string, _ bool, _ LineageTags) error {
 	if pgid <= 0 {
 		return os.ErrProcessDone

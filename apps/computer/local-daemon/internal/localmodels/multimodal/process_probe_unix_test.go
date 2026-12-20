@@ -18,6 +18,6 @@ func assertGrandchildReaped(t *testing.T, pid int, timeout time.Duration) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	// The receipt cannot prove birth identity. The helper exits on fixture teardown.
 	t.Fatalf("grandchild pid %d survived managed sidecar exit (process group not reaped)", pid)
 }

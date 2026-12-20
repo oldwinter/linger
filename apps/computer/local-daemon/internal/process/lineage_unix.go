@@ -411,7 +411,7 @@ func recheckDaemonLiveProcess(
 	}
 }
 
-func runDaemonLineageReap(daemonInstance string, daemonPID int, ops lineageReapOps) ReapReport {
+func runDaemonLineageReap(daemonInstance string, daemonPID int, ops lineageReapOps, scopes ...LineageScope) ReapReport {
 	if ops.selfPID <= 0 {
 		ops.selfPID = os.Getpid()
 	}
@@ -435,12 +435,27 @@ func runDaemonLineageReap(daemonInstance string, daemonPID int, ops lineageReapO
 	return runLineageReapWith(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
 		registryEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 		sel := selectDaemonLineageTargetsWith(daemonInstance, daemonPID, selfPID, registryEntries, activeOps)
-		return sel(snapshot, byPID, ancestors)
+		matched, skipped := sel(snapshot, byPID, ancestors)
+		return restrictReapTargets(matched, skipped, scopes)
 	}, ops)
 }
 
-func reapDaemonLineagePlatform(daemonInstance string, daemonPID int) ReapReport {
-	report := runDaemonLineageReap(daemonInstance, daemonPID, defaultLineageReapOps())
+// Preserve the entire process table for ancestor and live-owner vetoes.
+// Only narrow eligible targets, on both the initial scan and escalation.
+func restrictReapTargets(matched map[int]matchedLineageTarget, skipped int, scopes []LineageScope) (map[int]matchedLineageTarget, int) {
+	for _, allow := range scopes {
+		for pid, target := range matched {
+			if allow == nil || target.info.StartToken == "" || !allow(pid, target.info.StartToken) {
+				delete(matched, pid)
+				skipped++
+			}
+		}
+	}
+	return matched, skipped
+}
+
+func reapDaemonLineagePlatform(daemonInstance string, daemonPID int, scopes ...LineageScope) ReapReport {
+	report := runDaemonLineageReap(daemonInstance, daemonPID, defaultLineageReapOps(), scopes...)
 	pruneAfterReap(report.Survivors)
 	return report
 }
@@ -557,7 +572,7 @@ func recheckStaleOrphanLiveProcess(
 	}
 }
 
-func runStaleOrphansReap(currentInstance string, currentPID int, ops lineageReapOps) ReapReport {
+func runStaleOrphansReap(currentInstance string, currentPID int, ops lineageReapOps, scopes ...LineageScope) ReapReport {
 	if ops.selfPID <= 0 {
 		ops.selfPID = os.Getpid()
 	}
@@ -604,14 +619,13 @@ func runStaleOrphansReap(currentInstance string, currentPID int, ops lineageReap
 			if p.PID <= 1 || p.PID == selfPID || p.PID == currentPID || ancestors[p.PID] || p.isDaemonBinary() || otherLiveDaemons[p.PID] {
 				delete(matched, pid)
 				skipped++
-				continue
 			}
 		}
-		return matched, skipped
+		return restrictReapTargets(matched, skipped, scopes)
 	}, ops)
 }
 
-func reapStaleOrphansPlatform(currentInstance string, currentPID int, _ string) ReapReport {
+func reapStaleOrphansPlatform(currentInstance string, currentPID int, _ string, scopes ...LineageScope) ReapReport {
 	selfPID := os.Getpid()
 	ops := defaultLineageReapOps()
 	ops.recheckLiveLocked = func(
@@ -648,7 +662,7 @@ func reapStaleOrphansPlatform(currentInstance string, currentPID int, _ string) 
 				continue
 			}
 		}
-		return matched, skipped
+		return restrictReapTargets(matched, skipped, scopes)
 	}, ops)
 	pruneAfterReap(report.Survivors)
 	return report

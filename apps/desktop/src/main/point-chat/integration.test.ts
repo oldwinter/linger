@@ -309,8 +309,14 @@ beforeEach(() => {
 });
 
 describe("Point & Chat full wired integration round-trip", () => {
-  it("resolves macOS helper binaries in packaged -> dev -> cached priority order", () => {
+  it("resolves macOS helper binaries in packaged -> dev -> cached priority order", ({
+    onTestFinished,
+  }) => {
     const dir = tempDirectory();
+    // A real Desktop check may have built a helper under process.cwd().
+    // Keep this fixture rooted in its private temporary tree.
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(dir);
+    onTestFinished(() => cwd.mockRestore());
     const cacheDir = path.join(dir, "cache");
     mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
     chmodSync(cacheDir, 0o700);

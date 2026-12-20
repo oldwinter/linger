@@ -1,4 +1,4 @@
-//go:build windows
+//go:build !linux && !darwin
 
 package process
 
@@ -34,10 +34,10 @@ func reapOperationLineagePlatform(string, string) ReapReport {
 	return ReapReport{}
 }
 
-func reapDaemonLineagePlatform(string, int) ReapReport {
+func reapDaemonLineagePlatform(string, int, ...LineageScope) ReapReport {
 	return ReapReport{}
 }
 
-func reapStaleOrphansPlatform(string, int, string) ReapReport {
+func reapStaleOrphansPlatform(string, int, string, ...LineageScope) ReapReport {
 	return ReapReport{}
 }

@@ -108,25 +108,24 @@ const buildOnce = (): Promise<{ daemon: string; cli: string }> =>
     buildRoot = root;
     const daemon = path.join(root, "linger-computer-daemon");
     const cli = path.join(root, "cli");
-    const results = await Promise.allSettled([
-      execFileAsync(
-        "go",
-        ["build", "-trimpath", "-o", daemon, "./cmd/linger-computer-daemon"],
-        {
-          cwd: path.resolve(process.cwd(), "../computer/local-daemon"),
-          env: { ...process.env, CGO_ENABLED: "0" },
-          timeout: 60_000,
-        },
-      ),
+    // Constrain the test daemon to its own registry, even without a PID namespace.
+    const args = ["build", "-trimpath", "-o", daemon];
+    args.push("-tags=linger_daemon_fixture", "./cmd/linger-computer-daemon");
+    const daemonBuild = execFileAsync("go", args, {
+      cwd: path.resolve(process.cwd(), "../computer/local-daemon"),
+      env: { ...process.env, CGO_ENABLED: "0" },
+      timeout: 60_000,
+    });
+    const buildCli = () =>
       execFileAsync(
         process.execPath,
-        [
-          path.resolve(process.cwd(), "../teamhub-cli/scripts/build-cli.mjs"),
-          "--outdir",
-          cli,
-        ],
+        [path.resolve("../teamhub-cli/scripts/build-cli.mjs"), "--outdir", cli],
         { timeout: 15_000 },
-      ),
+      );
+    // Build in sequence. Collect either failure before cleaning the shared root.
+    const results = await Promise.allSettled([
+      daemonBuild,
+      daemonBuild.then(buildCli, buildCli),
     ]);
     const failed = results.find(
       (result): result is PromiseRejectedResult => result.status === "rejected",

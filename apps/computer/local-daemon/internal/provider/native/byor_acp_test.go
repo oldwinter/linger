@@ -71,12 +71,19 @@ func runBYORFake(mode string) int {
 
 	switch mode {
 	case "grandchild":
-		if pidFile := os.Getenv("BYOR_FAKE_GRANDCHILD_PID_FILE"); pidFile != "" {
+		pidFile := os.Getenv("BYOR_FAKE_GRANDCHILD_PID_FILE")
+		if pidFile != "" {
 			tmp := pidFile + ".tmp"
 			_ = os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600)
 			_ = os.Rename(tmp, pidFile)
 		}
-		time.Sleep(60 * time.Second)
+		// Exit on fixture teardown without signaling an old PID.
+		for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline); {
+			if _, err := os.Stat(filepath.Dir(pidFile)); os.IsNotExist(err) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 		return 0
 
 	case "spawn-grandchild":

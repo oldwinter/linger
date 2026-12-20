@@ -36,9 +36,29 @@ var tinyPNG = []byte{
 	0x42, 0x60, 0x82,
 }
 
+// Both sidecar fixtures use the lifetime of the test directory as a
+// fallback exit signal, without sending anything to an old PID receipt.
+func spawnMockGrandchild() {
+	if grandchildFile := os.Getenv("LINGER_TEST_SPAWN_GRANDCHILD_FILE"); grandchildFile != "" {
+		if selfExe, exeErr := os.Executable(); exeErr == nil {
+			child := exec.Command(selfExe)
+			child.Env = []string{"LINGER_TEST_SLEEP_GRANDCHILD=" + filepath.Dir(grandchildFile)}
+			if startErr := child.Start(); startErr == nil {
+				_ = os.WriteFile(grandchildFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
+			}
+		}
+	}
+}
+
 func TestMain(m *testing.M) {
-	if os.Getenv("LINGER_TEST_SLEEP_GRANDCHILD") == "1" {
-		time.Sleep(30 * time.Second)
+	if dir := os.Getenv("LINGER_TEST_SLEEP_GRANDCHILD"); dir != "" {
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(dir); os.IsNotExist(err) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 		os.Exit(0)
 	}
 	if os.Getenv("LINGER_TEST_MFLUX_HELPER") == "1" {
@@ -69,15 +89,7 @@ func runMockMFluxHelperProcess(args []string) {
 		}
 		_ = os.WriteFile(probeFile, []byte(verdict), 0o600)
 	}
-	if grandchildFile := os.Getenv("LINGER_TEST_SPAWN_GRANDCHILD_FILE"); grandchildFile != "" {
-		if selfExe, exeErr := os.Executable(); exeErr == nil {
-			child := exec.Command(selfExe)
-			child.Env = []string{"LINGER_TEST_SLEEP_GRANDCHILD=1"}
-			if startErr := child.Start(); startErr == nil {
-				_ = os.WriteFile(grandchildFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
-			}
-		}
-	}
+	spawnMockGrandchild()
 	if sleepMs := os.Getenv("LINGER_TEST_SLEEP_MS"); sleepMs != "" {
 		if ms, err := strconv.Atoi(sleepMs); err == nil && ms > 0 {
 			time.Sleep(time.Duration(ms) * time.Millisecond)

@@ -569,22 +569,26 @@ func ReapOperationLineage(opID, worktreePath string) ReapReport {
 
 // ReapDaemonLineage terminates any surviving same-UID processes tagged with
 // LINGERX_MANAGED=1 owned by the specified daemon instance and PID.
-func ReapDaemonLineage(daemonInstance string, daemonPID int) ReapReport {
+func ReapDaemonLineage(daemonInstance string, daemonPID int, scopes ...LineageScope) ReapReport {
 	daemonInstance = strings.TrimSpace(daemonInstance)
 	if daemonInstance == "" || daemonPID <= 1 {
 		return ReapReport{}
 	}
-	return reapDaemonLineagePlatform(daemonInstance, daemonPID)
+	return reapDaemonLineagePlatform(daemonInstance, daemonPID, scopes...)
 }
+
+// LineageScope is an additional restriction, never evidence of ownership.
+// All supplied scopes must accept the same PID and process birth token.
+type LineageScope func(pid int, startToken string) bool
 
 // ReapStaleOrphans safely reaps orphaned child trees left behind by previously
 // exited daemon instances while strictly preserving any live daemon instance
 // (including an active old daemon during L1 Keep-Alive Hot Update).
-func ReapStaleOrphans(currentInstance string, currentPID int, taskWorkspacesRoot string) ReapReport {
+func ReapStaleOrphans(currentInstance string, currentPID int, taskWorkspacesRoot string, scopes ...LineageScope) ReapReport {
 	if currentPID <= 0 {
 		currentPID = os.Getpid()
 	}
-	return reapStaleOrphansPlatform(strings.TrimSpace(currentInstance), currentPID, strings.TrimSpace(taskWorkspacesRoot))
+	return reapStaleOrphansPlatform(strings.TrimSpace(currentInstance), currentPID, strings.TrimSpace(taskWorkspacesRoot), scopes...)
 }
 
 func isManagedWorktreePath(candidate, root string) bool {
