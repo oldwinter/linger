@@ -57,36 +57,326 @@ public extension CoreBridgeClient {
 }
 
 /// Deterministic in-memory mock bridge for SwiftUI previews and isolated unit tests.
+/// Supports multi-host switching, pairing, diagnostics, biometric lock, and offline transitions.
 public actor MockCoreBridge: CoreBridgeClient {
     private var running = false
     private var rev: UInt64 = 1
     private var dispatches = 0
     private var snapshots = 0
-    private var theme = "system"
-    private var language = "system"
-    private var demoMode = true
+    private var dispatchedHistory: [(type: String, payload: JSONValue?)] = []
 
-    public init() {}
+    public var prefs = AppPreferencesDTO()
+    public var demoMode = true
+    public var phase = "connected"
+    public var online = true
+    public var suspended = false
+    public var biometricLocked = false
+    public var relayPendingCode = ""
+    public var hosts: [HostProfileDTO]
+    public var activeHostId: String?
+    public var discovered: [DiscoveredHostDTO]
+    public var companionDevices: [CompanionDeviceDTO]
+    public var roomsByHost: [String: [RoomListItemDTO]]
+    public var decisionsByHost: [String: [PendingDecisionDTO]]
+    public var routeDiagnostics: RouteDiagnosticsDTO?
+    public var diagnosticsText: String = "LingerX iOS Diagnostics\nRoute: LAN Direct (9 ms)\nTLS: SPKI Pinned"
+    public var nextErrorByAction: [String: (code: String, message: String)] = [:]
+    public var pendingPairUri: String = ""
+    public var pendingDeepLink: String = ""
+
+    public init(
+        hosts: [HostProfileDTO] = [
+            HostProfileDTO(
+                id: "host_studio_mac",
+                name: "Studio Mac",
+                mode: "companion",
+                primaryUrl: "https://192.168.1.42:48210",
+                tailscaleUrl: "https://studio-mac.tail99.ts.net:48210",
+                relayUrl: "wss://relay.lingerx.cloud",
+                relayUrls: ["wss://relay.lingerx.cloud"],
+                hostPublicKey: "oKGiq6OkrqWmq6inqaqqq6ytrq6vsLGys7S1tre4ubq=",
+                preferredRoute: RoutePreference.auto,
+                tls: true,
+                tlsFingerprint: "7A4C-9E21-5F08-12AB",
+                desktopVersion: "0.4.2",
+                accountEmail: "alex@studio.local",
+                accountId: "acc_alex",
+                tenantId: "ten_studio",
+                lastRttMs: 9
+            ),
+            HostProfileDTO(
+                id: "host_work_mini",
+                name: "Office Mac Mini",
+                mode: "relay",
+                primaryUrl: "https://10.0.4.18:48210",
+                relayUrl: "wss://relay.lingerx.cloud",
+                relayUrls: ["wss://relay.lingerx.cloud"],
+                hostPublicKey: "uLi5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dY=",
+                preferredRoute: RoutePreference.relay,
+                tls: true,
+                desktopVersion: "0.4.2",
+                accountEmail: "work@acme.io",
+                accountId: "acc_work",
+                tenantId: "ten_acme",
+                lastRttMs: 38
+            ),
+        ]
+    ) {
+        self.hosts = hosts
+        self.activeHostId = hosts.first?.id
+        self.discovered = [
+            DiscoveredHostDTO(
+                instanceName: "Studio Mac._linger._tcp.local.",
+                hostId: "host_studio_mac",
+                name: "Studio Mac",
+                host: "192.168.1.42",
+                port: 48210,
+                protocolVersion: 1,
+                tls: true,
+                tlsFingerprint: "DEMO-7A4C-9E21-5F08",
+                pairingOpen: true,
+                baseUrl: "https://192.168.1.42:48210"
+            ),
+        ]
+        self.companionDevices = [
+            CompanionDeviceDTO(
+                deviceId: "dev_iphone_current",
+                deviceName: "Alex's iPhone",
+                platform: "ios",
+                appVersion: "0.1.0",
+                lastSeenAt: "2026-12-20T06:00:00Z",
+                isCurrent: true,
+                activeConnections: 1
+            ),
+            CompanionDeviceDTO(
+                deviceId: "dev_ipad_desk",
+                deviceName: "Studio iPad",
+                platform: "ios",
+                appVersion: "0.1.0",
+                lastSeenAt: "2026-12-19T18:30:00Z",
+                isCurrent: false,
+                activeConnections: 1
+            ),
+        ]
+        self.roomsByHost = [
+            "host_studio_mac": [
+                RoomListItemDTO(id: "room_studio_1", tenantId: "ten_studio", name: "Studio Launch", unreadMessageCount: 2),
+            ],
+            "host_work_mini": [
+                RoomListItemDTO(id: "room_work_1", tenantId: "ten_acme", name: "Acme Engineering", unreadMessageCount: 1),
+            ],
+        ]
+        self.decisionsByHost = [
+            "host_studio_mac": [
+                PendingDecisionDTO(
+                    roomId: "room_studio_1",
+                    roomName: "Studio Launch",
+                    card: DecisionCardDTO(decisionId: "dec_studio", kind: "runtime_permission", title: "Run Studio build")
+                ),
+            ],
+            "host_work_mini": [
+                PendingDecisionDTO(
+                    roomId: "room_work_1",
+                    roomName: "Acme Engineering",
+                    card: DecisionCardDTO(decisionId: "dec_work", kind: "connector_write", title: "Send Acme update")
+                ),
+            ],
+        ]
+        self.routeDiagnostics = RouteDiagnosticsDTO(
+            activeTier: "lan",
+            activeEndpoint: "https://192.168.1.42:48210",
+            preferredRoute: RoutePreference.auto,
+            spkiPinned: true,
+            spkiPinCount: 1,
+            e2eEncrypted: true,
+            rttMs: 9
+        )
+    }
+
+    public func setActionError(_ type: String, code: String, message: String) {
+        nextErrorByAction[type] = (code, message)
+    }
+
+    public func setConnectionState(phase: String, online: Bool) {
+        self.phase = phase
+        self.online = online
+        rev += 1
+    }
+
+    public func recordedActions() -> [String] {
+        dispatchedHistory.map(\.type)
+    }
 
     public func start(config: StartConfigDTO) async throws {
         running = true
         demoMode = config.demoMode
+        if prefs.biometricLock {
+            biometricLocked = true
+        }
         rev += 1
     }
 
     public func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
         dispatches += 1
         rev += 1
-        if type == "prefs.setTheme", let next = payload?.objectValue?["theme"]?.stringValue {
-            theme = next
-        } else if type == "prefs.setLanguage", let next = payload?.objectValue?["language"]?.stringValue {
-            language = next
-        } else if type == "demo.enable" {
-            demoMode = true
-        } else if type == "demo.disable" {
-            demoMode = false
+        dispatchedHistory.append((type, payload))
+
+        if let injected = nextErrorByAction.removeValue(forKey: type) {
+            return ActionResponseDTO(id: id, ok: false, rev: rev, code: injected.code, message: injected.message)
         }
+
+        switch type {
+        case "prefs.setTheme":
+            if let next = payload?.objectValue?["theme"]?.stringValue { prefs.theme = next }
+        case "prefs.setLanguage":
+            if let next = payload?.objectValue?["language"]?.stringValue { prefs.language = next }
+        case "prefs.setHaptics":
+            if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.hapticsDisabled = !enabled }
+        case "prefs.setBiometric":
+            if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.biometricLock = enabled }
+        case "prefs.setComposerReturnSends":
+            if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
+        case "lifecycle.setBiometricLocked":
+            if let locked = payload?.objectValue?["locked"]?.boolValue { biometricLocked = locked }
+        case "lifecycle.setSuspended":
+            if let next = payload?.objectValue?["suspended"]?.boolValue {
+                suspended = next
+                if next && prefs.biometricLock { biometricLocked = true }
+            }
+        case "lifecycle.openUrl":
+            let url = payload?.objectValue?["url"]?.stringValue ?? ""
+            if url.lowercased().contains("://pair") {
+                pendingPairUri = url
+                return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["kind": .string("pair"), "raw_uri": .string(url)]))
+            }
+            pendingDeepLink = url
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["kind": .string("route"), "raw_uri": .string(url)]))
+        case "lifecycle.consumePendingPairUri":
+            let uri = pendingPairUri
+            pendingPairUri = ""
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["uri": .string(uri)]))
+        case "lifecycle.consumePendingDeepLink":
+            let uri = pendingDeepLink
+            pendingDeepLink = ""
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["uri": .string(uri)]))
+        case "demo.enable":
+            demoMode = true
+            phase = "connected"
+            online = true
+        case "demo.disable":
+            demoMode = false
+        case "host.connect":
+            if let hostId = payload?.objectValue?["host_id"]?.stringValue,
+               let target = hosts.first(where: { $0.id == hostId })
+            {
+                activeHostId = target.id
+                demoMode = false
+                phase = "connected"
+                online = true
+                let isRelay = target.mode == "relay" || target.effectivePreferredRoute == RoutePreference.relay
+                routeDiagnostics = RouteDiagnosticsDTO(
+                    activeTier: isRelay ? "relay" : "lan",
+                    activeEndpoint: isRelay ? (target.relayUrl ?? target.primaryUrl) : target.primaryUrl,
+                    preferredRoute: target.effectivePreferredRoute,
+                    relayHost: isRelay ? extractEndpointHost(target.relayUrl) : "",
+                    staticPublicKeyPinned: isRelay,
+                    spkiPinned: target.tls,
+                    spkiPinCount: target.tls ? 1 : 0,
+                    e2eEncrypted: target.tls || isRelay,
+                    rttMs: Int64(target.lastRttMs ?? 12)
+                )
+            }
+        case "host.disconnect":
+            phase = "disconnected"
+            demoMode = false
+            relayPendingCode = ""
+        case "host.reconnect", "host.refresh":
+            phase = "connected"
+            online = true
+        case "host.updateMeta":
+            if let hostId = payload?.objectValue?["host_id"]?.stringValue,
+               let idx = hosts.firstIndex(where: { $0.id == hostId })
+            {
+                if let name = payload?.objectValue?["name"]?.stringValue, !name.isEmpty {
+                    hosts[idx].name = name
+                }
+                if let ts = payload?.objectValue?["tailscale_url"]?.stringValue {
+                    hosts[idx].tailscaleUrl = ts.isEmpty ? nil : ts
+                }
+            }
+        case "host.setPreferredRoute":
+            if let hostId = payload?.objectValue?["host_id"]?.stringValue,
+               let route = payload?.objectValue?["route"]?.stringValue,
+               let idx = hosts.firstIndex(where: { $0.id == hostId })
+            {
+                hosts[idx].preferredRoute = route
+            }
+        case "host.unpair":
+            if let hostId = payload?.objectValue?["host_id"]?.stringValue {
+                hosts.removeAll { $0.id == hostId }
+                if activeHostId == hostId {
+                    activeHostId = hosts.first?.id
+                    if activeHostId == nil { phase = "disconnected" }
+                }
+            }
+        case "host.probe":
+            let hostId = payload?.objectValue?["host_id"]?.stringValue ?? (activeHostId ?? "")
+            let target = hosts.first { $0.id == hostId }
+            let probe = HostProbeDTO(
+                hostId: hostId,
+                reachable: online,
+                via: target?.mode == "relay" ? "relay" : "lan",
+                rttMs: target?.lastRttMs ?? 11
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(probe))
+        case "host.tryLanUpgrade":
+            let diag = RouteDiagnosticsDTO(
+                activeTier: "lan",
+                activeEndpoint: activeHost?.primaryUrl ?? "https://192.168.1.42:48210",
+                preferredRoute: RoutePreference.auto,
+                spkiPinned: true,
+                spkiPinCount: 1,
+                e2eEncrypted: true,
+                rttMs: 6,
+                upgradeCount: 1
+            )
+            routeDiagnostics = diag
+            let result = TryLanUpgradeResultDTO(upgraded: true, routeDiagnostics: diag)
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(result))
+        case "pair.probePin":
+            let probe = PairProbeDTO(
+                protocolVersion: 1,
+                hostId: "host_probed",
+                hostName: "Studio Mac",
+                desktopVersion: "0.4.2",
+                pairingOpen: true,
+                tls: true,
+                tlsFingerprint: "0102-0304-0506-0708",
+                observedFingerprint: "0102-0304-0506-0708",
+                shortCode: "0102-0304-0506-0708",
+                rttMs: 8
+            )
+            return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(probe))
+        case "pair.withPin", "pair.withUri", "auth.loginDirect":
+            demoMode = false
+            phase = "connected"
+            online = true
+        case "pair.withRelayUri":
+            demoMode = false
+            relayPendingCode = "886200"
+        case "companion.revokeDevice":
+            if let deviceId = payload?.objectValue?["device_id"]?.stringValue {
+                companionDevices.removeAll { $0.deviceId == deviceId }
+            }
+        default:
+            break
+        }
+
         return ActionResponseDTO(id: id, ok: true, rev: rev, data: .object(["mock": .bool(true)]))
+    }
+
+    private var activeHost: HostProfileDTO? {
+        hosts.first { $0.id == activeHostId } ?? hosts.first
     }
 
     public func snapshot(scopes: [String], roomId: String?, runId: String?, sinceRev: UInt64) async -> SnapshotResponseDTO {
@@ -95,22 +385,87 @@ public actor MockCoreBridge: CoreBridgeClient {
             return SnapshotResponseDTO(ok: true, rev: rev, unchanged: true)
         }
         var data: [String: JSONValue] = [:]
+        let current = activeHost
+        let currentRooms = current.flatMap { roomsByHost[$0.id] } ?? []
+        let currentDecisions = current.flatMap { decisionsByHost[$0.id] } ?? []
+        let currentIdentity = current.map { host in
+            CurrentIdentityDTO(
+                actors: [ActorRefDTO(id: "act_\(host.accountId ?? "demo")", tenantId: host.tenantId ?? "", kind: "human", displayName: host.name)],
+                account: host.accountId.map { AccountRefDTO(id: $0, email: host.accountEmail) }
+            )
+        }
+
         if scopes.contains("core") {
             let core = CoreScopeDTO(
                 demoMode: demoMode,
-                activeHost: HostProfileDTO(id: "host_studio_mac", name: "Studio Mac"),
-                prefs: AppPreferencesDTO(theme: theme, language: language),
-                activeLocale: language == "zh-Hans" ? "zh-Hans" : "en",
-                phase: "connected",
-                online: true,
-                rttMs: 9,
-                activeVia: "lan",
-                activeRouteTier: "lan",
-                pendingDecisionCount: 1,
-                unreadRoomTotal: 3
+                activeHost: current,
+                prefs: prefs,
+                activeLocale: prefs.language == "zh-Hans" ? "zh-Hans" : "en",
+                phase: phase,
+                online: online,
+                suspended: suspended,
+                biometricLocked: biometricLocked,
+                rttMs: Int(routeDiagnostics?.rttMs ?? Int64(current?.lastRttMs ?? 9)),
+                activeVia: routeDiagnostics?.activeTier ?? "lan",
+                activeRouteTier: routeDiagnostics?.activeTier ?? "lan",
+                activeEndpoint: routeDiagnostics?.activeEndpoint ?? current?.primaryUrl,
+                relayEncrypted: routeDiagnostics?.e2eEncrypted ?? true,
+                relayHost: routeDiagnostics?.relayHost,
+                staticPublicKeyPinned: routeDiagnostics?.staticPublicKeyPinned ?? false,
+                spkiPinned: routeDiagnostics?.spkiPinned ?? true,
+                routeDiagnostics: routeDiagnostics,
+                relayPendingCode: relayPendingCode,
+                tenantId: current?.tenantId,
+                identity: currentIdentity,
+                pendingDecisionCount: currentDecisions.count,
+                unreadRoomTotal: currentRooms.reduce(0) { $0 + $1.unreadMessageCount },
+                pendingPairUri: pendingPairUri,
+                pendingDeepLink: pendingDeepLink,
+                composerReturnSends: prefs.composerReturnSends
             )
             if let encoded = try? JSONValue.from(core) {
                 data["core"] = encoded
+            }
+        }
+        if scopes.contains("hosts"), let encoded = try? JSONValue.from(hosts) {
+            data["hosts"] = encoded
+        }
+        if scopes.contains("discovered"), let encoded = try? JSONValue.from(discovered) {
+            data["discovered"] = encoded
+        }
+        if scopes.contains("rooms") {
+            let scope = RoomsScopeDTO(rooms: currentRooms, pendingDecisions: currentDecisions)
+            if let encoded = try? JSONValue.from(scope) {
+                data["rooms"] = encoded
+            }
+        }
+        if scopes.contains("live") {
+            let scope = LiveScopeDTO(pendingDecisions: currentDecisions)
+            if let encoded = try? JSONValue.from(scope) {
+                data["live"] = encoded
+            }
+        }
+        if scopes.contains("settings") {
+            let scope = SettingsScopeDTO(
+                prefs: prefs,
+                activeLocale: prefs.language == "zh-Hans" ? "zh-Hans" : "en",
+                hosts: hosts,
+                activeHost: current,
+                companionDevices: companionDevices,
+                routeDiagnostics: routeDiagnostics,
+                cacheStats: CacheStatsDTO(rooms: Int64(currentRooms.count), messages: 42, documents: 6)
+            )
+            if let encoded = try? JSONValue.from(scope) {
+                data["settings"] = encoded
+            }
+        }
+        if scopes.contains("diagnostics") {
+            let scope = DiagnosticsScopeDTO(
+                text: diagnosticsText,
+                cacheStats: CacheStatsDTO(rooms: Int64(currentRooms.count), messages: 42, documents: 6)
+            )
+            if let encoded = try? JSONValue.from(scope) {
+                data["diagnostics"] = encoded
             }
         }
         return SnapshotResponseDTO(ok: true, rev: rev, data: data)
