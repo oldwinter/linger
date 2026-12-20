@@ -289,6 +289,150 @@ describe("RunLoop zero-tool empty-turn continuation recovery", () => {
     ).toBe(true);
   });
 
+  it("fails a Meta Room recovery when message delivery is declined before NO_REPLY", async () => {
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref: META_REF,
+    });
+    const replyCheck = vi
+      .spyOn(state, "hasLocalRunReplied")
+      .mockReturnValue(false);
+    const provider = new SequenceFakeProvider([
+      { events: [TOOL_CALL_EVENT], finalResponse: "" },
+      {
+        events: [
+          {
+            type: "activity.started",
+            activityId: "declined-recovery-message",
+            kind: "message",
+            title: "Send message",
+          },
+          {
+            type: "activity.finished",
+            activityId: "declined-recovery-message",
+            outcome: "declined",
+          },
+        ],
+        finalResponse: "NO_REPLY",
+      },
+    ]);
+    const { logger, entries } = createSilentLogger();
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: META_REF,
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+    });
+
+    const runId = state.enqueueTrustedTurn([
+      makeMessage("m-declined-recovery", "@Bot check status", {
+        mentioned: true,
+        authorType: "user",
+        messageKind: "conversation",
+      }),
+    ]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    const finished = state.getLocalRun(runId);
+    state.close();
+
+    expect(provider.starts).toHaveLength(2);
+    expect(finished?.terminal).toMatchObject({
+      type: "failed",
+      failure: { code: "reply_not_sent", runtime_type: "pi" },
+    });
+    expect(replyCheck).toHaveBeenCalledWith(runId, expect.any(AbortSignal), [
+      "room:room-1",
+    ]);
+    expect(
+      entries.some(
+        (entry) => entry.event === "local_run.empty_turn_recovery_silent",
+      ),
+    ).toBe(false);
+    expect(
+      entries.some(
+        (entry) => entry.event === "local_run.empty_turn_recovery_succeeded",
+      ),
+    ).toBe(false);
+  });
+
+  it("keeps a Meta Room recovery succeeded when TeamHub confirms an earlier delivery before a decline and NO_REPLY", async () => {
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref: META_REF,
+    });
+    const replyCheck = vi
+      .spyOn(state, "hasLocalRunReplied")
+      .mockReturnValueOnce(false)
+      .mockReturnValue(true);
+    const provider = new SequenceFakeProvider([
+      { events: [TOOL_CALL_EVENT], finalResponse: "" },
+      {
+        events: [
+          {
+            type: "activity.started",
+            activityId: "delivered-recovery-message",
+            kind: "message",
+            title: "Send message",
+          },
+          {
+            type: "activity.finished",
+            activityId: "delivered-recovery-message",
+            outcome: "succeeded",
+          },
+          {
+            type: "activity.started",
+            activityId: "declined-recovery-message",
+            kind: "message",
+            title: "Send message",
+          },
+          {
+            type: "activity.finished",
+            activityId: "declined-recovery-message",
+            outcome: "declined",
+          },
+        ],
+        finalResponse: '{"action":"NO_REPLY"}',
+      },
+    ]);
+    const { logger } = createSilentLogger();
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: META_REF,
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+    });
+
+    const runId = state.enqueueTrustedTurn([
+      makeMessage("m-delivered-recovery", "@Bot check status", {
+        mentioned: true,
+        authorType: "user",
+        messageKind: "conversation",
+      }),
+    ]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    const finished = state.getLocalRun(runId);
+    state.close();
+
+    expect(provider.starts).toHaveLength(2);
+    expect(finished?.terminal).toMatchObject({
+      type: "succeeded",
+      finalResponse: "",
+    });
+    expect(replyCheck).toHaveBeenCalledWith(runId, expect.any(AbortSignal), [
+      "room:room-1",
+    ]);
+  });
+
   it("never triggers when a Room reply was already sent via teamhub message send", async () => {
     const state = new TestContextRuntimeState({
       databasePath: ":memory:",

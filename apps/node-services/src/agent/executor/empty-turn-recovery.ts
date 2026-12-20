@@ -291,6 +291,14 @@ export async function attemptEmptyTurnRecovery(
   const completedAt = performance.now();
   await attempt.settleStatusEvents();
   attempt.signal.throwIfAborted();
+  if (contextKind === "meta" && attempt.replyDelivery.messageWriteDeclined) {
+    return {
+      finalResponse: isStructuredNoReply(recoveredResponse)
+        ? ""
+        : recoveredResponse,
+      completedAt,
+    };
+  }
   if (isStructuredNoReply(recoveredResponse)) {
     attempt.state.intentionalSilence = true;
     attempt.logger.log("info", "local_run.empty_turn_recovery_silent", {
