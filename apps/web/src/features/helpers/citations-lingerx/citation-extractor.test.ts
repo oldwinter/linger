@@ -235,4 +235,66 @@ describe("citation-extractor", () => {
       "example.org",
     );
   });
+
+  it("handles long unclosed Markdown links in linear time without ReDoS backtracking", () => {
+    const unclosedWithValid = `[label](${"a".repeat(5000)} (note) see [Valid](https://example.org/fast)`;
+    const pureUnclosed = `[label](${"a".repeat(5000)} https://example.org/bare`;
+
+    const start = performance.now();
+    const first = extractMessageCitations(
+      makeMessage({ raw_message: unclosedWithValid }),
+      { page: PAGE },
+    );
+    const second = extractMessageCitations(
+      makeMessage({ raw_message: pureUnclosed }),
+      { page: PAGE },
+    );
+    const elapsedMs = performance.now() - start;
+
+    expect(elapsedMs).toBeLessThan(50);
+    expect(first).toHaveLength(1);
+    expect(first[0]?.url).toBe("https://example.org/fast");
+    expect(second).toHaveLength(1);
+    expect(second[0]?.url).toBe("https://example.org/bare");
+  });
+
+  it("masks fenced code blocks, inline code, and vault markers accurately after multi-emoji non-BMP prefixes", () => {
+    const emojiPrefix = "\u{1F680}\u{1F525}\u{2728}\u{1F389}\u{1F680}";
+    const message = makeMessage({
+      raw_message: [
+        `${emojiPrefix} Summary with inline code \`https://inline-after-emoji.example.com/ignored\`.`,
+        "```bash",
+        "curl https://fenced-after-emoji.example.com/ignored",
+        "```",
+        `${emojiPrefix} Notes [vault:lvlt_obsidian_01|Docs/Plan.md|L1-L8] and real source [Guide](https://docs.example.org/after-emoji).`,
+      ].join("\n"),
+    });
+
+    const citations = extractMessageCitations(message, { page: PAGE });
+    expect(citations).toHaveLength(1);
+    expect(citations[0]).toMatchObject({
+      host: "docs.example.org",
+      kind: "web",
+      title: "Guide",
+      url: "https://docs.example.org/after-emoji",
+    });
+    expect(citations[0]?.excerpt).toContain("real source Guide");
+    expect(citations[0]?.excerpt).not.toContain("lvlt_obsidian_01");
+  });
+
+  it("never splits UTF-16 surrogate pairs when truncating long excerpts", () => {
+    const prefix = "A".repeat(118);
+    const rocket = "\u{1F680}";
+    const message = makeMessage({
+      raw_message: `${prefix}${rocket} trailing details about [Launch](https://launch.example.org/guide).`,
+    });
+
+    const citations = extractMessageCitations(message, { page: PAGE });
+    expect(citations).toHaveLength(1);
+    const excerpt = citations[0]?.excerpt ?? "";
+    expect(excerpt.length).toBeLessThanOrEqual(120);
+    expect(excerpt.endsWith("\u2026")).toBe(true);
+    const beforeEllipsis = excerpt.charCodeAt(excerpt.length - 2);
+    expect(beforeEllipsis >= 0xd800 && beforeEllipsis <= 0xdbff).toBe(false);
+  });
 });

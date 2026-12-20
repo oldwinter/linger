@@ -143,6 +143,8 @@ describe("CitationProvenancePopover", () => {
     // Collapsed Expert mode: 2 inline chips + "+2" overflow badge.
     const chips = document.querySelectorAll("[data-citation-chip-id]");
     expect(chips).toHaveLength(2);
+    expect(chips[0]).toHaveAttribute("data-voice-risk", "never");
+    expect(chips[1]).not.toHaveAttribute("data-voice-risk");
     expect(screen.getByTestId("citations-overflow-pill")).toHaveTextContent(
       "+2",
     );
@@ -209,6 +211,7 @@ describe("CitationProvenancePopover", () => {
     // Click the inline web chip while in Flight Mode -> must NOT open external URL;
     // instead expands the provenance card highlighting that web item.
     const chips = document.querySelectorAll("[data-citation-chip-id]");
+    expect(chips[1]).toHaveAttribute("data-voice-risk", "never");
     fireEvent.click(chips[1]!);
 
     expect(onOpenUrl).not.toHaveBeenCalled();

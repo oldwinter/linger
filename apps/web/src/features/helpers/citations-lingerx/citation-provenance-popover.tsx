@@ -300,7 +300,11 @@ export function CitationProvenancePopover({
             <button
               className="inline-flex min-h-7 max-w-[180px] items-center gap-1.5 rounded-lg border border-app-border/55 bg-app-surface-soft/35 px-2 py-0.5 text-[11px] leading-4 text-app-body transition-colors duration-150 hover:border-app-border hover:bg-app-surface-soft/80 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-[24px] sm:max-w-[200px] motion-reduce:transition-none"
               data-citation-chip-id={citation.id}
-              data-voice-risk="never"
+              data-voice-risk={
+                citation.kind === "document" || airgapEnabled
+                  ? "never"
+                  : undefined
+              }
               key={citation.id}
               onClick={() => handleQuickChipClick(citation)}
               title={citation.title}

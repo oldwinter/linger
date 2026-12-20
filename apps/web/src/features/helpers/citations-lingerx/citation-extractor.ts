@@ -10,8 +10,30 @@ const VAULT_MARKER_PATTERN = /\[vault:lvlt_[^\]]*\]/giu;
 // so bare URLs embedded in CJK prose terminate before sentence punctuation.
 const BARE_URL_PATTERN =
   /https?:\/\/[^\s<>"'`\u2018-\u201f\u3000-\u303f\uff00-\uffef]+/giu;
-const TRAILING_URL_PUNCTUATION =
-  /[.,;:!?\]\u2019\u201d\u3001\u3002\u300b\u3011\uff01\uff09\uff0c\uff1a\uff1b\uff1f"'`]+$/u;
+const TRAILING_URL_PUNCTUATION_CHARS = new Set([
+  ".",
+  ",",
+  ";",
+  ":",
+  "!",
+  "?",
+  "]",
+  "\u2019",
+  "\u201d",
+  "\u3001",
+  "\u3002",
+  "\u300b",
+  "\u3011",
+  "\uff01",
+  "\uff09",
+  "\uff0c",
+  "\uff1a",
+  "\uff1b",
+  "\uff1f",
+  '"',
+  "'",
+  "`",
+]);
 
 export type ReferenceCitationKind =
   | "document"
@@ -61,10 +83,12 @@ function defaultPageUrl(): URL {
  * Replaces fenced code blocks (` ``` ` / `~~~`), inline code spans, and
  * `[vault:lvlt_...]` markers with same-length whitespace (preserving newlines)
  * so URL scanning never picks up code examples or LocalVaultCitationsCard links
- * while preserving offsets for sentence extraction.
+ * while preserving UTF-16 code-unit offsets for sentence extraction.
  */
 function maskNonCitationSpans(raw: string): string {
-  const chars = Array.from(raw);
+  // Use UTF-16 code units (`split("")`) so indices match `raw.slice(...)` and
+  // `RegExp#matchAll` offsets even when non-BMP emojis appear earlier in text.
+  const chars = raw.split("");
   const length = chars.length;
 
   const maskRange = (start: number, end: number) => {
@@ -119,7 +143,6 @@ function maskNonCitationSpans(raw: string): string {
   }
 
   // 2. Mask inline code spans on the remaining unmasked text.
-  const afterFences = chars.join("");
   let pos = 0;
   while (pos < length) {
     if (chars[pos] !== "`") {
@@ -135,9 +158,9 @@ function maskNonCitationSpans(raw: string): string {
     let foundClose = -1;
     while (cursor < length) {
       if (
-        afterFences[cursor] === "\n" &&
+        chars[cursor] === "\n" &&
         cursor + 1 < length &&
-        afterFences[cursor + 1] === "\n"
+        chars[cursor + 1] === "\n"
       ) {
         break;
       }
@@ -177,12 +200,98 @@ function maskNonCitationSpans(raw: string): string {
   return chars.join("");
 }
 
+/**
+ * Computes the matching closing `)` UTF-16 index for each `(` on the same line
+ * in a single O(n) pass so link scanning and Markdown stripping never suffer
+ * quadratic or exponential backtracking on unclosed parentheses.
+ */
+function findMatchingCloseParens(text: string): Int32Array {
+  const matches = new Int32Array(text.length).fill(-1);
+  const stack: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 92 /* '\\' */) {
+      i += 1;
+      continue;
+    }
+    if (code === 10 /* '\n' */ || code === 13 /* '\r' */) {
+      stack.length = 0;
+      continue;
+    }
+    if (code === 40 /* '(' */) {
+      stack.push(i);
+    } else if (code === 41 /* ')' */ && stack.length > 0) {
+      matches[stack.pop()!] = i;
+    }
+  }
+  return matches;
+}
+
+/**
+ * Linear-time O(n) stripper for Markdown links `[label](url)` and images
+ * `![alt](url)` with balanced parentheses in destinations.
+ */
+function stripMarkdownLinksAndImages(text: string): string {
+  if (!text.includes("[") || !text.includes(")")) {
+    return text;
+  }
+  const closeParens = findMatchingCloseParens(text);
+  const length = text.length;
+  let out = "";
+  let i = 0;
+
+  while (i < length) {
+    const isImage = text[i] === "!" && text[i + 1] === "[";
+    const bracketStart = isImage ? i + 1 : text[i] === "[" ? i : -1;
+    if (bracketStart === -1) {
+      out += text[i];
+      i += 1;
+      continue;
+    }
+
+    const closeBracket = text.indexOf("]", bracketStart + 1);
+    if (
+      closeBracket === -1 ||
+      text[closeBracket + 1] !== "(" ||
+      text.slice(bracketStart + 1, closeBracket).includes("\n")
+    ) {
+      out += text[i];
+      i += 1;
+      continue;
+    }
+
+    const openParen = closeBracket + 1;
+    const closeParen = closeParens[openParen] ?? -1;
+    if (closeParen === -1) {
+      out += text[i];
+      i += 1;
+      continue;
+    }
+
+    const label = text.slice(bracketStart + 1, closeBracket);
+    if (!isImage && label.length === 0) {
+      out += text[i];
+      i += 1;
+      continue;
+    }
+
+    out += label;
+    i = closeParen + 1;
+  }
+
+  return out;
+}
+
 function parseMarkdownLinks(source: string): {
   readonly candidates: ParsedWebCandidate[];
   readonly ranges: Range[];
 } {
   const candidates: ParsedWebCandidate[] = [];
   const ranges: Range[] = [];
+  if (!source.includes("[") || !source.includes("]") || !source.includes(")")) {
+    return { candidates, ranges };
+  }
+  const closeParens = findMatchingCloseParens(source);
   const length = source.length;
   let i = 0;
 
@@ -223,8 +332,9 @@ function parseMarkdownLinks(source: string): {
       continue;
     }
 
+    const openParen = closeBracket + 1;
     const label = source.slice(i + 1, closeBracket);
-    let destCursor = closeBracket + 2;
+    let destCursor = openParen + 1;
     while (
       destCursor < length &&
       (source[destCursor] === " " || source[destCursor] === "\t")
@@ -248,58 +358,19 @@ function parseMarkdownLinks(source: string): {
         }
       }
     } else {
-      const urlStart = destCursor;
-      let parenDepth = 0;
-      while (destCursor < length) {
-        const ch = source[destCursor]!;
-        if (ch === "\\" && destCursor + 1 < length) {
-          destCursor += 2;
-          continue;
-        }
-        if (ch === "\n" || ch === "\r") {
-          break;
-        }
-        if (ch === "(") {
-          parenDepth += 1;
-          destCursor += 1;
-          continue;
-        }
-        if (ch === ")") {
-          if (parenDepth === 0) {
-            rawUrl = source.slice(urlStart, destCursor);
-            closeParen = destCursor;
+      const matchedClose = closeParens[openParen] ?? -1;
+      if (matchedClose !== -1) {
+        const inner = source.slice(destCursor, matchedClose);
+        let urlEnd = inner.length;
+        for (let k = 0; k < inner.length; k += 1) {
+          const ch = inner[k]!;
+          if (ch === " " || ch === "\t") {
+            urlEnd = k;
             break;
           }
-          parenDepth -= 1;
-          destCursor += 1;
-          continue;
         }
-        if (ch === " " || ch === "\t") {
-          rawUrl = source.slice(urlStart, destCursor);
-          // Skip optional title until closing `)`.
-          let tail = destCursor + 1;
-          let quote: '"' | "'" | null = null;
-          while (tail < length && source[tail] !== "\n") {
-            const tch = source[tail]!;
-            if (quote) {
-              if (tch === "\\" && tail + 1 < length) {
-                tail += 2;
-                continue;
-              }
-              if (tch === quote) {
-                quote = null;
-              }
-            } else if (tch === '"' || tch === "'") {
-              quote = tch;
-            } else if (tch === ")") {
-              closeParen = tail;
-              break;
-            }
-            tail += 1;
-          }
-          break;
-        }
-        destCursor += 1;
+        rawUrl = inner.slice(0, urlEnd);
+        closeParen = matchedClose;
       }
     }
 
@@ -325,29 +396,30 @@ function parseMarkdownLinks(source: string): {
 }
 
 function trimBareUrl(raw: string): string {
-  let result = raw;
-  let changed = true;
-  while (changed && result.length > 0) {
-    changed = false;
-    const strippedPunct = result.replace(TRAILING_URL_PUNCTUATION, "");
-    if (strippedPunct !== result) {
-      result = strippedPunct;
-      changed = true;
-    }
-    if (result.endsWith(")")) {
-      let openCount = 0;
-      let closeCount = 0;
-      for (const ch of result) {
-        if (ch === "(") openCount += 1;
-        else if (ch === ")") closeCount += 1;
-      }
-      if (closeCount > openCount) {
-        result = result.slice(0, -1);
-        changed = true;
-      }
-    }
+  let end = raw.length;
+  let openCount = 0;
+  let closeCount = 0;
+  for (let i = 0; i < end; i += 1) {
+    const ch = raw[i];
+    if (ch === "(") openCount += 1;
+    else if (ch === ")") closeCount += 1;
   }
-  return result;
+
+  while (end > 0) {
+    const last = raw[end - 1]!;
+    if (TRAILING_URL_PUNCTUATION_CHARS.has(last)) {
+      end -= 1;
+      continue;
+    }
+    if (last === ")" && closeCount > openCount) {
+      closeCount -= 1;
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+
+  return raw.slice(0, end);
 }
 
 function isInsideRanges(pos: number, ranges: readonly Range[]): boolean {
@@ -396,7 +468,13 @@ function truncateText(text: string, maxLength: number): string {
   if (text.length <= maxLength) {
     return text;
   }
-  return `${text.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+  let cut = Math.max(1, maxLength - 1);
+  // Avoid slicing in the middle of a UTF-16 surrogate pair.
+  const lastCode = text.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    cut -= 1;
+  }
+  return `${text.slice(0, cut).trimEnd()}…`;
 }
 
 function decodePathSafely(pathname: string): string {
@@ -438,9 +516,7 @@ function deriveWebTitle(
 }
 
 function stripInlineMarkdown(text: string): string {
-  return text
-    .replace(/!\[([^\]]*)\]\([^)]*\)/gu, "$1")
-    .replace(/\[([^\]]+)\]\((?:[^()]*|\([^()]*\))*\)/gu, "$1")
+  return stripMarkdownLinksAndImages(text)
     .replace(/`([^`]+)`/gu, "$1")
     .replace(/\*\*([^*]+)\*\*/gu, "$1")
     .replace(/__([^_]+)__/gu, "$1")
