@@ -87,7 +87,7 @@ export declare function renderLingerXReleaseNotes(
   options?: {
     readonly version: string;
     readonly tag?: string;
-    readonly packsTag?: string;
+    readonly packsTag?: string | null;
     readonly repo?: string;
     readonly appName?: string;
     readonly prerelease?: boolean;
@@ -95,6 +95,8 @@ export declare function renderLingerXReleaseNotes(
     readonly fallbackSha?: string | null;
     readonly previousTag?: string | null;
     readonly prLines?: readonly string[];
+    readonly includeRecent?: boolean;
+    readonly recentCount?: number;
   },
 ): string;
 export declare function renderPacksReleaseNotes(options?: {
@@ -116,9 +118,11 @@ export declare function renderReleaseNotes(
     readonly format?: "upstream" | "lingerx";
     readonly repo?: string;
     readonly tag?: string;
-    readonly packsTag?: string;
+    readonly packsTag?: string | null;
     readonly appName?: string;
     readonly previousTag?: string | null;
     readonly prLines?: readonly string[];
+    readonly includeRecent?: boolean;
+    readonly recentCount?: number;
   },
 ): string;

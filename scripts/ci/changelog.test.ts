@@ -308,7 +308,7 @@ describe("scripts/ci/changelog.mjs", () => {
     expect(notes).toContain("`a98bf487`");
     expect(notes).not.toContain("simplexai-labs/linger");
 
-    // Fallback rendering when version has no entry in releases.json still yields valid Plan A layout.
+    // Fallback rendering when version has no entry in releases.json yields clean single-release layout by default.
     const fallback = renderLingerXReleaseNotes(sampleData, {
       version: "0.9.0",
       prerelease: false,
@@ -318,10 +318,21 @@ describe("scripts/ci/changelog.mjs", () => {
     expect(fallback).toContain(
       "/download/v0.9.0/LingerX-0.9.0-macos-arm64.dmg",
     );
-    expect(fallback).toContain(
+    expect(fallback).not.toContain("/download/packs-v0.9.0/");
+    expect(fallback).not.toContain("LingerX-Installer-");
+    expect(fallback).not.toContain("-offline-full");
+    expect(fallback).toContain("<summary>English Release Notes</summary>");
+
+    // Opt-in packsTag still renders legacy companion packs links when requested.
+    const fallbackWithPacks = renderLingerXReleaseNotes(sampleData, {
+      version: "0.9.0",
+      packsTag: "packs-v0.9.0",
+      prerelease: false,
+      fallbackSha: "deadbeef12345678",
+    });
+    expect(fallbackWithPacks).toContain(
       "/download/packs-v0.9.0/LingerX-Installer-0.9.0-macos-arm64.dmg",
     );
-    expect(fallback).toContain("<summary>English Release Notes</summary>");
 
     // Companion packs prerelease notes CLI.
     const cliPacks = spawnSync(
@@ -450,17 +461,21 @@ describe("scripts/ci/changelog.mjs", () => {
       actionPath: "settings/system",
     });
 
-    // Plan A & upstream release notes omit empty Highlights headings for pure-fix releases.
+    // Single-release notes omit empty Highlights headings for pure-fix releases.
     const lingerxNotes = renderLingerXReleaseNotes(patchData, {
       version: "0.10.2",
       tag: "v0.10.2",
-      packsTag: "packs-v0.10.2",
     });
     expect(lingerxNotes).toContain("## \u{1f6e0}\ufe0f Updater fallback");
     expect(lingerxNotes).not.toContain("### \u672c\u7248\u4eae\u70b9");
     expect(lingerxNotes).not.toContain("### Highlights");
     expect(lingerxNotes).toContain("### \u4fee\u590d\u4e0e\u4f18\u5316");
     expect(lingerxNotes).toContain("### Fixes");
+    expect(lingerxNotes).toContain("### \u6700\u8fd1\u7248\u672c");
+    expect(lingerxNotes).toContain("[`v0.10.0`]");
+    expect(lingerxNotes).toContain("### \u4e0b\u8f7d\u5b89\u88c5");
+    expect(lingerxNotes).not.toContain("packs-v0.10.2");
+    expect(lingerxNotes).not.toContain("Full PR List");
 
     const upstreamNotes = renderReleaseNotes(patchData, {
       version: "0.10.2",
@@ -482,5 +497,126 @@ describe("scripts/ci/changelog.mjs", () => {
     const entry090 = repoRaw.releases.find((r) => r.version === "0.9.0");
     expect(entry090?.zh.highlights[2]?.module).toBe("settings");
     expect(entry090?.en.highlights[2]?.module).toBe("settings");
+  });
+
+  it("renders Orca + upstream Linger hybrid notes without duplicate intro paragraphs, groups domain-prefixed fixes, and includes recent releases", () => {
+    const hybridData: ChangelogSourceFile = {
+      schema: 1,
+      releases: [
+        {
+          version: "0.11.0",
+          publishedAt: "2026-12-21",
+          zh: {
+            headline: "Feature release without summary",
+            highlights: [
+              {
+                icon: "sparkles",
+                title: "First feature",
+                summary: "Unique highlight copy that must appear once.",
+              },
+            ],
+            fixes: [
+              "\u684c\u9762\u7aef\uff1aFix one",
+              "\u684c\u9762\u7aef\uff1aFix two",
+              "\u79fb\u52a8\u7aef\uff1aSingle mobile fix",
+              "Plain ungrouped fix",
+            ],
+          },
+          en: {
+            headline: "Feature release without summary",
+            highlights: [
+              {
+                icon: "sparkles",
+                title: "First feature",
+                summary: "Unique EN highlight copy.",
+              },
+            ],
+            fixes: [
+              "Desktop: Fix one",
+              "Desktop: Fix two",
+              "Mobile: Single mobile fix",
+              "Plain ungrouped EN fix",
+            ],
+          },
+        },
+        {
+          version: "0.10.4",
+          publishedAt: "2026-12-20",
+          zh: {
+            headline: "Prev 1 headline",
+            highlights: [],
+            fixes: ["Fix 1"],
+          },
+          en: {
+            headline: "Prev 1 EN headline",
+            highlights: [],
+            fixes: ["Fix 1"],
+          },
+        },
+        {
+          version: "0.10.3",
+          publishedAt: "2026-12-19",
+          zh: {
+            headline: "Prev 2 headline",
+            highlights: [],
+            fixes: ["Fix 2"],
+          },
+          en: {
+            headline: "Prev 2 EN headline",
+            highlights: [],
+            fixes: ["Fix 2"],
+          },
+        },
+        {
+          version: "0.10.2",
+          publishedAt: "2026-12-18",
+          zh: {
+            headline: "Older 3 headline",
+            highlights: [],
+            fixes: ["Fix 3"],
+          },
+          en: {
+            headline: "Older 3 EN headline",
+            highlights: [],
+            fixes: ["Fix 3"],
+          },
+        },
+      ],
+    };
+
+    const notes = renderLingerXReleaseNotes(hybridData, {
+      version: "0.11.0",
+      tag: "v0.11.0",
+      previousTag: "v0.10.4",
+      fallbackSha: "1234567890abcdef",
+    });
+
+    // Highlight summary must not be duplicated into an intro paragraph.
+    expect(
+      notes.split("Unique highlight copy that must appear once.").length - 1,
+    ).toBe(1);
+
+    // Multi-item domain group nests sub-bullets; single-item group stays inline.
+    expect(notes).toContain(
+      "- **\u684c\u9762\u7aef**\n  - Fix one\n  - Fix two",
+    );
+    expect(notes).toContain("- **\u79fb\u52a8\u7aef**\uff1aSingle mobile fix");
+    expect(notes).toContain("- Plain ungrouped fix");
+    expect(notes).toContain("- **Desktop**\n  - Fix one\n  - Fix two");
+    expect(notes).toContain("- **Mobile**: Single mobile fix");
+    expect(notes).toContain("- Plain ungrouped EN fix");
+
+    // Recent releases section lists at most 2 previous stable versions.
+    expect(notes).toContain("[`v0.10.4`]");
+    expect(notes).toContain("[`v0.10.3`]");
+    expect(notes).not.toContain("[`v0.10.2`]");
+
+    // Changes appear before downloads; no packs/installer/PR-list noise.
+    expect(notes.indexOf("### \u672c\u7248\u4eae\u70b9")).toBeLessThan(
+      notes.indexOf("### \u4e0b\u8f7d\u5b89\u88c5"),
+    );
+    expect(notes).not.toContain("packs-v0.11.0");
+    expect(notes).not.toContain("LingerX-Installer-");
+    expect(notes).not.toContain("Full PR List");
   });
 });

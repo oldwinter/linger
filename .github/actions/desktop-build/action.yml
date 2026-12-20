@@ -53,6 +53,9 @@ inputs:
   companion-offline-full:
     description: When true with package-profile=offline-full, emit only the companion -offline-full installer in a dedicated parallel job.
     default: "false"
+  archive-format:
+    description: Archive format for macOS update archive and Linux tarball (both, gz, or zst).
+    default: "both"
 
 runs:
   using: composite
@@ -385,6 +388,7 @@ runs:
         LINGER_PACKAGE_PROFILE: ${{ inputs.package-profile }}
         LINGER_EMIT_OFFLINE_FULL: ${{ inputs.emit-offline-full }}
         LINGER_COMPANION_OFFLINE_FULL: ${{ inputs.companion-offline-full }}
+        LINGER_ARCHIVE_FORMAT: ${{ inputs.archive-format }}
       run: scripts/ci/desktop-release.sh build ${{ inputs.target }}
     - name: Prune unused Go build cache entries
       if: success() && inputs.companion-offline-full != 'true' && steps.gobuild.outputs.cache-hit != 'true'
@@ -467,7 +471,7 @@ runs:
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'darwin-arm64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.archive-format != 'gz' && inputs.target == 'darwin-arm64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.app.tar.zst
         archive: false
@@ -488,7 +492,7 @@ runs:
         if-no-files-found: error
         retention-days: 14
     - uses: actions/upload-artifact@v7
-      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.target == 'linux-x64'
+      if: inputs.upload-artifacts == 'true' && inputs.companion-offline-full != 'true' && inputs.archive-format != 'gz' && inputs.target == 'linux-x64'
       with:
         path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-linux-x64.tar.zst
         archive: false
