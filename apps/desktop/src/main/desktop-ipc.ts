@@ -1513,8 +1513,12 @@ export class DesktopIpcModule implements Module {
         currentOrigin &&
         sameOrigin(currentOrigin, serverUrl)
       ) {
-        contents.send(channel, payload);
-        return true;
+        try {
+          contents.send(channel, payload);
+          return true;
+        } catch {
+          return false;
+        }
       }
       return false;
     };

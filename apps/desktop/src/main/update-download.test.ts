@@ -3,7 +3,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +17,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { UpdateFetchError } from "./update-diagnostics.js";
 import {
   DownloadHttpStatusError,
+  DownloadLimitError,
   DownloadTimeoutError,
   TruncatedDownloadError,
   UpdateVerificationError,
@@ -171,8 +175,8 @@ describe("downloadUpdatePackage resilience", () => {
     const part = partFilePath(destFile, pkg);
 
     // Seed an existing 2,000-byte `.part` file to verify pre-fetch progress emission.
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(part, payload.subarray(0, 2_000));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(part, payload.subarray(0, 2_000), { mode: 0o600 });
 
     const progressLog: Array<{ bytes: number; total: number; force: boolean }> =
       [];
@@ -305,10 +309,175 @@ describe("downloadUpdatePackage resilience", () => {
           });
         },
       }),
-    ).rejects.toThrow("socket hang up");
+    ).rejects.toThrow(DownloadLimitError);
 
     // Partial file is preserved so a subsequent retry resumes instead of restarting.
     expect(existsSync(part)).toBe(true);
+    expect(existsSync(destFile)).toBe(false);
+  });
+
+  it("aborts slow-drip 1-byte continuous streams once maxDurationMs elapses and retains .part (P1-A)", async () => {
+    const dir = makeTempDir();
+    const payload = Buffer.alloc(1_024, 0x55);
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const pkg = {
+      file: "LingerX-0.10.4.tar.zst",
+      sha256,
+      size: payload.length,
+    };
+    const destFile = path.join(dir, pkg.file);
+    const part = partFilePath(destFile, pkg);
+    const timers: NodeJS.Timeout[] = [];
+    let canceled = false;
+
+    const startedAt = Date.now();
+    try {
+      await expect(
+        downloadUpdatePackage({
+          url: new URL("https://releases.example.com/LingerX-0.10.4.tar.zst"),
+          file: destFile,
+          partFile: part,
+          pkg,
+          platform: process.platform,
+          signal: new AbortController().signal,
+          maxConsecutiveFailures: 3,
+          maxDurationMs: 120,
+          retryDelayMs: 0,
+          fetch: async () => {
+            let offset = 0;
+            const stream = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                return new Promise<void>((resolve) => {
+                  const timer = setTimeout(() => {
+                    if (canceled || offset >= payload.length) {
+                      resolve();
+                      return;
+                    }
+                    controller.enqueue(payload.subarray(offset, offset + 1));
+                    offset += 1;
+                    resolve();
+                  }, 20);
+                  timers.push(timer);
+                });
+              },
+              cancel() {
+                canceled = true;
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { "content-length": String(payload.length) },
+            });
+          },
+        }),
+      ).rejects.toThrow(DownloadLimitError);
+    } finally {
+      canceled = true;
+      for (const timer of timers) clearTimeout(timer);
+    }
+
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(existsSync(destFile)).toBe(false);
+    expect(existsSync(part)).toBe(true);
+    expect(statSync(part).size).toBeGreaterThan(0);
+    expect(statSync(part).size).toBeLessThan(payload.length);
+  });
+
+  it("refuses symlink .part targets on fresh and resumed downloads without modifying the victim file (P1-F)", async () => {
+    if (process.platform === "win32") return;
+    const dir = makeTempDir();
+    const victimDir = makeTempDir();
+    const victimPath = path.join(victimDir, "victim.txt");
+    const victimSentinel = "keep-this-untouched";
+    writeFileSync(victimPath, victimSentinel, { mode: 0o600 });
+
+    const payload = Buffer.alloc(1_024, 0x33);
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const pkg = {
+      file: "LingerX-0.10.4.tar.zst",
+      sha256,
+      size: payload.length,
+    };
+    const destFile = path.join(dir, pkg.file);
+    const part = partFilePath(destFile, pkg);
+
+    // 1. Pre-planted symlink at .part path is rejected immediately.
+    symlinkSync(victimPath, part);
+    await expect(
+      downloadUpdatePackage({
+        url: new URL("https://releases.example.com/LingerX-0.10.4.tar.zst"),
+        file: destFile,
+        partFile: part,
+        pkg,
+        platform: process.platform,
+        signal: new AbortController().signal,
+        retryDelayMs: 0,
+        fetch: async () =>
+          new Response(payload, {
+            status: 200,
+            headers: { "content-length": String(payload.length) },
+          }),
+      }),
+    ).rejects.toThrow(UpdateVerificationError);
+    expect(readFileSync(victimPath, "utf8")).toBe(victimSentinel);
+    expect(existsSync(destFile)).toBe(false);
+
+    // 2. TOCTOU symlink swapped in before 206 resume append is rejected by O_NOFOLLOW.
+    rmSync(part, { force: true });
+    let attempt = 0;
+    await expect(
+      downloadUpdatePackage({
+        url: new URL("https://releases.example.com/LingerX-0.10.4.tar.zst"),
+        file: destFile,
+        partFile: part,
+        pkg,
+        platform: process.platform,
+        signal: new AbortController().signal,
+        retryDelayMs: 0,
+        fetch: async (_url, init) => {
+          attempt += 1;
+          const range = new Headers(init?.headers).get("range");
+          if (attempt === 1) {
+            let sent = false;
+            const stream = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (!sent) {
+                  sent = true;
+                  controller.enqueue(
+                    payload.subarray(0, victimSentinel.length),
+                  );
+                  return;
+                }
+                const err = new Error(
+                  "socket hang up",
+                ) as NodeJS.ErrnoException;
+                err.code = "ECONNRESET";
+                controller.error(err);
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: {
+                "content-length": String(payload.length),
+                etag: '"p1-f-etag"',
+              },
+            });
+          }
+          expect(range).toBe(`bytes=${victimSentinel.length}-`);
+          rmSync(part, { force: true });
+          symlinkSync(victimPath, part);
+          return new Response(payload.subarray(victimSentinel.length), {
+            status: 206,
+            headers: {
+              "content-range": `bytes ${victimSentinel.length}-${payload.length - 1}/${payload.length}`,
+              "content-length": String(payload.length - victimSentinel.length),
+              etag: '"p1-f-etag"',
+            },
+          });
+        },
+      }),
+    ).rejects.toThrow(UpdateVerificationError);
+    expect(readFileSync(victimPath, "utf8")).toBe(victimSentinel);
     expect(existsSync(destFile)).toBe(false);
   });
 });

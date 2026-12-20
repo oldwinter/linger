@@ -1,27 +1,33 @@
 import { createHash, type Hash } from "node:crypto";
-import { createReadStream, type RmOptions } from "node:fs";
-import { mkdir, open, rm, stat, type FileHandle } from "node:fs/promises";
+import { type RmOptions } from "node:fs";
+import { mkdir, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 
-import { renameRetrying } from "@linger/local-installation/fs-retry";
-
 import type { DesktopUpdateErrorKind } from "../shared/api.js";
-import { redactDiagnostics } from "./diagnostics-redaction.js";
 import { UpdateFetchError } from "./update-diagnostics.js";
-import { abortReason, updateFetch } from "./update-fetch.js";
+import { updateFetch } from "./update-fetch.js";
 import { ManifestError, type UpdatePackage } from "./update-manifest.js";
+import {
+  DownloadLimitError,
+  UpdateError,
+  UpdateVerificationError,
+  createDownloadDeadline,
+  openFreshPartSafe,
+  openResumablePartAndSeedHashSafe,
+  peekSafePartSize,
+  removeRegularFileIfSafe,
+  sanitizeUpdateErrorText,
+  tryPromoteCompletePartSafe,
+  verifyPartAndPromoteSafe,
+} from "./update-part-file.js";
 
-export class UpdateError extends Error {}
-
-export class UpdateVerificationError extends UpdateError {}
+export { DownloadLimitError, UpdateError, UpdateVerificationError };
 
 class FatalDownloadError extends UpdateVerificationError {}
 
 export class TruncatedDownloadError extends UpdateError {}
 
 export class DownloadTimeoutError extends UpdateError {}
-
-export class DownloadLimitError extends UpdateError {}
 
 export class DownloadHttpStatusError extends UpdateError {
   readonly status: number;
@@ -428,30 +434,6 @@ export function partFilePath(file: string, pkg: UpdatePackage): string {
   return `${file}.${pkg.sha256.slice(0, 16)}.part`;
 }
 
-async function hashPrefix(
-  filePath: string,
-  expectedLength: number,
-  signal: AbortSignal,
-): Promise<Hash | undefined> {
-  if (signal.aborted) throw abortReason(signal);
-  const hash = createHash("sha256");
-  let read = 0;
-  try {
-    for await (const chunk of createReadStream(filePath, { signal })) {
-      if (signal.aborted) throw abortReason(signal);
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      read += buf.length;
-      if (read > expectedLength) return undefined;
-      hash.update(buf);
-    }
-  } catch (error) {
-    if (signal.aborted)
-      throw error instanceof Error ? error : abortReason(signal);
-    return undefined;
-  }
-  return read === expectedLength ? hash : undefined;
-}
-
 async function sleepForRetry(
   delayMs: number,
   signal: AbortSignal,
@@ -500,8 +482,12 @@ export async function downloadUpdatePackage(
   } = options;
   if (signal.aborted) return;
 
+  const safePartBase = {
+    platform: platform as NodeJS.Platform,
+    rmOptions,
+  };
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  await rm(file, rmOptions).catch(() => undefined);
+  await removeRegularFileIfSafe(file, safePartBase).catch(() => undefined);
 
   const fetcher = options.fetch ?? updateFetch;
   const now = options.now ?? Date.now;
@@ -515,11 +501,11 @@ export async function downloadUpdatePackage(
     downloadRetryDelayMs: options.retryDelayMs,
     downloadRetryMaxDelayMs: options.maxRetryDelayMs,
   });
+  const deadlineAt = startedAt + budget.maxDurationMs;
 
   let etag: string | undefined;
   let rangeResetsRemaining = 2;
   let subRangeContinues = 0;
-  let cachedHash: { length: number; hash: Hash } | undefined;
   let totalAttempts = 0;
   let consecutiveFailures = 0;
   let retryCount = 0;
@@ -531,37 +517,43 @@ export async function downloadUpdatePackage(
     let handle: FileHandle | undefined;
     let activeBody: ReadableStream<Uint8Array> | null = null;
     let attemptStartOffset = 0;
+    let deadline: ReturnType<typeof createDownloadDeadline> | undefined;
     try {
-      let offset = 0;
-      const partStat = await stat(partFile).catch(() => undefined);
-      if (partStat?.isFile()) {
-        if (partStat.size > pkg.size) {
-          cachedHash = undefined;
-          await rm(partFile, rmOptions).catch(() => undefined);
-        } else if (partStat.size === pkg.size) {
-          const fullHash =
-            cachedHash?.length === pkg.size
-              ? cachedHash.hash
-              : await hashPrefix(partFile, pkg.size, signal);
-          cachedHash = undefined;
-          if (fullHash && fullHash.digest("hex") === pkg.sha256) {
-            onProgress?.(pkg.size, pkg.size, true);
-            await renameRetrying(partFile, file, {
-              platform: platform as NodeJS.Platform,
-              signal,
-            });
-            return;
-          }
-          await rm(partFile, rmOptions).catch(() => undefined);
-        } else {
-          offset = partStat.size;
-        }
-      } else {
-        cachedHash = undefined;
+      deadline = createDownloadDeadline({
+        deadlineAt,
+        maxDurationMs: budget.maxDurationMs,
+        now,
+        label: `Update package download (${pkg.file})`,
+      });
+      const attemptSignal = AbortSignal.any([signal, deadline.signal]);
+      const attemptPartOptions = {
+        ...safePartBase,
+        signal: attemptSignal,
+      };
+
+      if (
+        await tryPromoteCompletePartSafe(
+          partFile,
+          file,
+          pkg,
+          attemptPartOptions,
+        )
+      ) {
+        onProgress?.(pkg.size, pkg.size, true);
+        return;
       }
+
+      const existingBytes = await peekSafePartSize(
+        partFile,
+        pkg.size,
+        attemptPartOptions,
+      );
+      let offset =
+        existingBytes > 0 && existingBytes < pkg.size ? existingBytes : 0;
 
       attemptStartOffset = offset;
       onProgress?.(offset, pkg.size, true);
+      deadline.check();
 
       const response = await fetcher(
         url,
@@ -571,20 +563,22 @@ export async function downloadUpdatePackage(
                 range: `bytes=${offset}-`,
                 ...(etag ? { "if-range": etag } : {}),
               },
-              signal,
+              signal: attemptSignal,
             }
-          : { signal },
+          : { signal: attemptSignal },
       );
 
       if (signal.aborted) {
         await response.body?.cancel().catch(() => undefined);
         return;
       }
+      deadline.check();
 
       if (offset > 0 && response.status === 416) {
         await response.body?.cancel().catch(() => undefined);
-        cachedHash = undefined;
-        await rm(partFile, rmOptions).catch(() => undefined);
+        await removeRegularFileIfSafe(partFile, safePartBase).catch(
+          () => undefined,
+        );
         etag = undefined;
         if (rangeResetsRemaining > 0) {
           rangeResetsRemaining -= 1;
@@ -624,16 +618,19 @@ export async function downloadUpdatePackage(
           end >= offset &&
           end < pkg.size &&
           total === pkg.size;
-        const prefixHash = validRange
-          ? cachedHash?.length === offset
-            ? cachedHash.hash
-            : await hashPrefix(partFile, offset, signal)
+        const seeded = validRange
+          ? await openResumablePartAndSeedHashSafe(
+              partFile,
+              offset,
+              attemptPartOptions,
+            )
           : undefined;
-        cachedHash = undefined;
-        if (!prefixHash) {
+        if (!seeded) {
           activeBody = null;
           await response.body.cancel().catch(() => undefined);
-          await rm(partFile, rmOptions).catch(() => undefined);
+          await removeRegularFileIfSafe(partFile, safePartBase).catch(
+            () => undefined,
+          );
           etag = undefined;
           if (rangeResetsRemaining > 0) {
             rangeResetsRemaining -= 1;
@@ -644,7 +641,8 @@ export async function downloadUpdatePackage(
             "Update package does not match its checksum",
           );
         }
-        hash = prefixHash;
+        handle = seeded.handle;
+        hash = seeded.hash;
         append = true;
         expectedEnd = end;
         etag = strongEtag ?? etag;
@@ -667,19 +665,18 @@ export async function downloadUpdatePackage(
           );
         }
         offset = 0;
-        cachedHash = undefined;
+        handle = await openFreshPartSafe(partFile, attemptPartOptions);
         hash = createHash("sha256");
         etag = strongEtag;
         onProgress?.(0, pkg.size, true);
       }
 
-      handle = await open(partFile, append ? "a" : "w", 0o600);
       const reader = response.body.getReader();
       activeBody = null;
       const onAbort = () => {
-        void reader.cancel(signal.reason).catch(() => undefined);
+        void reader.cancel(attemptSignal.reason).catch(() => undefined);
       };
-      signal.addEventListener("abort", onAbort, { once: true });
+      attemptSignal.addEventListener("abort", onAbort, { once: true });
       let received = offset;
       let streamCompleted = false;
       try {
@@ -687,6 +684,7 @@ export async function downloadUpdatePackage(
           if (signal.aborted) {
             return;
           }
+          deadline.check();
           const { done, value } = await reader.read();
           if (done) {
             streamCompleted = true;
@@ -695,6 +693,7 @@ export async function downloadUpdatePackage(
           if (signal.aborted) {
             return;
           }
+          deadline.check();
           if (!value || value.byteLength === 0) continue;
           const chunk = Buffer.isBuffer(value)
             ? value
@@ -707,6 +706,7 @@ export async function downloadUpdatePackage(
           }
           let written = 0;
           while (written < chunk.length) {
+            deadline.check();
             const { bytesWritten } = await handle.write(
               chunk,
               written,
@@ -715,11 +715,10 @@ export async function downloadUpdatePackage(
             written += bytesWritten;
           }
           hash.update(chunk);
-          cachedHash = { length: received, hash };
           onProgress?.(received, pkg.size, false);
         }
       } finally {
-        signal.removeEventListener("abort", onAbort);
+        attemptSignal.removeEventListener("abort", onAbort);
         if (!streamCompleted) {
           await reader.cancel().catch(() => undefined);
         }
@@ -729,6 +728,7 @@ export async function downloadUpdatePackage(
       handle = undefined;
 
       if (signal.aborted) return;
+      deadline.check();
 
       // Some CDNs cap individual 206 responses to fixed byte windows; advance
       // straight to the next sub-range without discarding `.part`.
@@ -737,11 +737,7 @@ export async function downloadUpdatePackage(
         expectedEnd < pkg.size - 1 &&
         received === expectedEnd + 1
       ) {
-        if (Math.max(0, now() - startedAt) >= budget.maxDurationMs) {
-          throw new DownloadTimeoutError(
-            `Update package download exceeded max duration (${budget.maxDurationMs}ms)`,
-          );
-        }
+        deadline.check();
         if (subRangeContinues < MAX_SUB_RANGE_CONTINUES) {
           subRangeContinues += 1;
           totalAttempts -= 1;
@@ -763,9 +759,10 @@ export async function downloadUpdatePackage(
         );
       }
 
-      cachedHash = undefined;
       if (hash.digest("hex") !== pkg.sha256) {
-        await rm(partFile, rmOptions).catch(() => undefined);
+        await removeRegularFileIfSafe(partFile, safePartBase).catch(
+          () => undefined,
+        );
         etag = undefined;
         if (append && rangeResetsRemaining > 0) {
           rangeResetsRemaining -= 1;
@@ -777,12 +774,8 @@ export async function downloadUpdatePackage(
         );
       }
 
+      await verifyPartAndPromoteSafe(partFile, file, pkg, attemptPartOptions);
       onProgress?.(pkg.size, pkg.size, true);
-      await rm(file, rmOptions).catch(() => undefined);
-      await renameRetrying(partFile, file, {
-        platform: platform as NodeJS.Platform,
-        signal,
-      });
       return;
     } catch (error) {
       if (activeBody) {
@@ -794,20 +787,27 @@ export async function downloadUpdatePackage(
       }
       if (signal.aborted) return;
 
-      const classified = classifyDownloadError(error);
+      const mappedError =
+        deadline?.signal.aborted &&
+        deadline.signal.reason instanceof DownloadLimitError
+          ? deadline.signal.reason
+          : error;
+
+      const classified = classifyDownloadError(mappedError);
       if (classified.deletePart) {
-        cachedHash = undefined;
-        await rm(partFile, rmOptions).catch(() => undefined);
+        await removeRegularFileIfSafe(partFile, safePartBase).catch(
+          () => undefined,
+        );
       }
       if (!classified.retryable) {
-        throw error;
+        throw mappedError;
       }
 
-      const afterStat = await stat(partFile).catch(() => undefined);
-      const afterOffset =
-        afterStat?.isFile() && afterStat.size >= 0 && afterStat.size <= pkg.size
-          ? afterStat.size
-          : 0;
+      const afterOffset = await peekSafePartSize(
+        partFile,
+        pkg.size,
+        safePartBase,
+      ).catch(() => 0);
       const advancedBytes = Math.max(0, afterOffset - attemptStartOffset);
       const madeProgress = advancedBytes >= budget.progressResetBytes;
       if (madeProgress) {
@@ -817,12 +817,16 @@ export async function downloadUpdatePackage(
       }
 
       const elapsedMs = Math.max(0, now() - startedAt);
+      if (elapsedMs >= budget.maxDurationMs) {
+        throw new DownloadLimitError(
+          `Update package download (${pkg.file}) exceeded max duration (${budget.maxDurationMs}ms)`,
+        );
+      }
       if (
         totalAttempts >= budget.maxTotalAttempts ||
-        consecutiveFailures > budget.maxConsecutiveFailures ||
-        elapsedMs >= budget.maxDurationMs
+        consecutiveFailures > budget.maxConsecutiveFailures
       ) {
-        throw error;
+        throw mappedError;
       }
 
       const delayMs = computeDownloadRetryDelayMs({
@@ -844,13 +848,18 @@ export async function downloadUpdatePackage(
         bytesTotal: pkg.size,
         advancedBytes,
         errorKind: classified.errorKind,
-        errorMessage: redactDiagnostics(
-          error instanceof Error ? error.message : String(error),
+        errorMessage: sanitizeUpdateErrorText(
+          mappedError instanceof Error
+            ? mappedError.message
+            : String(mappedError),
         ),
       });
 
-      const keepGoing = await sleepForRetry(delayMs, signal);
+      const boundedDelayMs = Math.min(delayMs, Math.max(0, deadlineAt - now()));
+      const keepGoing = await sleepForRetry(boundedDelayMs, signal);
       if (!keepGoing) return;
+    } finally {
+      deadline?.dispose();
     }
   }
 }

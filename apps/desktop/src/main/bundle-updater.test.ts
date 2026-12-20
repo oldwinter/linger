@@ -10,6 +10,7 @@ import {
   readdir,
   readFile,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -3207,7 +3208,11 @@ describe("BundleUpdaterModule", () => {
       "Proxy connect failed via https://alice:super-secret-pass@proxy.corp.example:8443/feed?token=tok_secret_123 " +
       "Authorization: Bearer ghp_SecretTokenValue99887766 " +
       "opening '/Users/alice/Library/Application Support/LingerX/downloads/web.part' " +
-      "and C:\\Users\\alice\\AppData\\Local\\LingerX\\web.part";
+      "and open /root/.config/LingerX/secret.part " +
+      "and /srv/cache/a.part and /workspace/x/y " +
+      "and C:\\Users\\alice\\AppData\\Local\\LingerX\\web.part " +
+      "and D:\\LingerX\\secret.part " +
+      "and \\\\server\\share\\secret.part";
 
     const mockFetch: typeof fetch = async (input) => {
       const url =
@@ -3293,10 +3298,16 @@ describe("BundleUpdaterModule", () => {
         "tok_secret_123",
         "ghp_SecretTokenValue99887766",
         "/Users/alice/Library/Application Support",
+        "/root/.config/LingerX/secret.part",
+        "/srv/cache/a.part",
+        "/workspace/x/y",
         "C:\\\\Users\\\\alice\\\\AppData",
+        "D:\\\\LingerX\\\\secret.part",
+        "\\\\\\\\server\\\\share\\\\secret.part",
       ]) {
         expect(serialized).not.toContain(secret);
       }
+      expect(serialized).toContain("proxy.corp.example:8443");
       expect(serialized).toContain("[REDACTED]");
       expect(serialized).toContain("[REDACTED_PATH]");
     } finally {
@@ -3507,6 +3518,184 @@ describe("BundleUpdaterModule", () => {
       });
       expect(await readFile(victimPath, "utf8")).toBe(victimSentinel);
     } finally {
+      await host.stop("quit");
+    }
+  });
+
+  it("enforces maxDurationMs on a slow-drip 1-byte continuous bundle stream and retains .part (P1-A)", async () => {
+    const home = await makeTempDir("linger-updater-p1-a-home-");
+    const payloadV1 = await makeTempDir("linger-updater-p1-a-p1-");
+    const payloadV2 = await makeTempDir("linger-updater-p1-a-p2-");
+    const out = await makeTempDir("linger-updater-p1-a-out-");
+
+    await writeFile(path.join(payloadV1, "index.html"), "v1", "utf8");
+    await writeFile(path.join(payloadV2, "bundle.bin"), randomBytes(4 * 1024));
+
+    const basePack = await packDeterministicTarZst(payloadV1, out, "shared");
+    const webV2Pack = await packDeterministicTarZst(payloadV2, out, "web");
+    const webV2Bytes = await readFile(webV2Pack.filePath);
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "p1-a-install",
+    });
+
+    const nodeDepsHash = `sha256:${"a".repeat(64)}`;
+    const nodeDepsShortId = `nd-${"a".repeat(16)}`;
+    const webArtifactId = `web-${webV2Pack.sha256.slice(0, 12)}`;
+    const mkRef = (id: string, pack: typeof basePack) => ({
+      artifactId: `${id}-${pack.sha256.slice(0, 12)}`,
+      format: "tar.zst" as const,
+      url: `https://cdn.example.com/linger/bundles/${id}/${id}.tar.zst`,
+      sha256: pack.sha256,
+      size: pack.size,
+    });
+    const manifest: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.10.13",
+      appVersion: "0.10.13",
+      publishedAt: "2026-12-20T12:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.10.13",
+          inputHash: "1".repeat(64),
+          artifact: mkRef("web", webV2Pack),
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.10.3",
+          inputHash: "2".repeat(64),
+          nativeDepsHash: nodeDepsHash,
+          targets: { "darwin-arm64": mkRef("backend", basePack) },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": mkRef("node-native-deps", basePack) },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifest, privateKey);
+
+    const timers: NodeJS.Timeout[] = [];
+    let canceled = false;
+    const mockFetch: typeof fetch = async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/app-manifest.json")) {
+        return new Response(new Uint8Array(signed.bytes), { status: 200 });
+      }
+      if (url.endsWith("/app-manifest.json.sig")) {
+        return new Response(signed.sig, { status: 200 });
+      }
+      let offset = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          return new Promise<void>((resolve) => {
+            const timer = setTimeout(() => {
+              if (canceled || offset >= webV2Bytes.length) {
+                resolve();
+                return;
+              }
+              controller.enqueue(
+                new Uint8Array(webV2Bytes.subarray(offset, offset + 1)),
+              );
+              offset += 1;
+              resolve();
+            }, 20);
+            timers.push(timer);
+          });
+        },
+        cancel() {
+          canceled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-length": String(webV2Bytes.length) },
+      });
+    };
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      downloadIdleTimeoutMs: 5_000,
+      downloadMaxDurationMs: 120,
+      downloadRetryDelayMs: 0,
+      downloadRetryMaxDelayMs: 0,
+      fetch: mockFetch,
+      publicKey: publicPem,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus: new EventBus() },
+    );
+    await host.start();
+    const startedAt = Date.now();
+    try {
+      await store.stageNodeDepsArchive(
+        nodeDepsShortId,
+        basePack.filePath,
+        basePack.sha256,
+      );
+      await store.stageModuleArchive(
+        "backend",
+        `backend-${basePack.sha256.slice(0, 12)}`,
+        basePack.filePath,
+        basePack.sha256,
+      );
+
+      await updater.check();
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "download",
+        errorKind: "network",
+        error: expect.stringMatching(/exceeded max duration/i),
+      });
+      const partPath = path.join(
+        store.downloadsDir,
+        `${webArtifactId}.tar.zst.${webV2Pack.sha256.slice(0, 16)}.part`,
+      );
+      const partStat = await stat(partPath);
+      expect(partStat.size).toBeGreaterThan(0);
+      expect(partStat.size).toBeLessThan(webV2Bytes.length);
+    } finally {
+      canceled = true;
+      for (const timer of timers) clearTimeout(timer);
       await host.stop("quit");
     }
   });

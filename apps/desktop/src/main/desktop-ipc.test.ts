@@ -2108,6 +2108,21 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     });
     expect(f.invoke(IPC.updateConsumePendingOpenPanel)).toBeNull();
 
+    // If live contents.send() throws (e.g. renderer exits right after
+    // isDestroyed() check), clear readiness and buffer in the single pending
+    // slot so the reconnected renderer replays the intent once (P1-E).
+    f.send.mockImplementationOnce(() => {
+      throw new Error("Render frame was disposed");
+    });
+    expect(() =>
+      f.bus.emit("update.open_panel", { source: "tray", checkStarted: true }),
+    ).not.toThrow();
+    expect(f.invoke(IPC.updateConsumePendingOpenPanel)).toEqual({
+      source: "tray",
+      checkStarted: true,
+    });
+    expect(f.invoke(IPC.updateConsumePendingOpenPanel)).toBeNull();
+
     expect(() =>
       f.invoke(IPC.shortcutsSet, "https://evil.example.com", { enabled: true }),
     ).toThrow("Not allowed");

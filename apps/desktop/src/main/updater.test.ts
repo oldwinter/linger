@@ -7129,6 +7129,123 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
     expect(existsSync(path.join(capped.downloads, feed.partName))).toBe(true);
     await capped.host.stop("quit");
   });
+
+  it("aborts slow-drip 1-byte continuous shell downloads within maxDurationMs and preserves .part (P1-A)", async () => {
+    const payload = Buffer.alloc(4_096, 0x71);
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const timers: NodeJS.Timeout[] = [];
+    let canceled = false;
+
+    const slow = await setup(feed, {
+      downloadIdleTimeoutMs: 5_000,
+      downloadMaxDurationMs: 120,
+      downloadRetryDelayMs: 0,
+      fetch: async (url) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        let offset = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            return new Promise<void>((resolve) => {
+              const timer = setTimeout(() => {
+                if (canceled || offset >= payload.length) {
+                  resolve();
+                  return;
+                }
+                controller.enqueue(payload.subarray(offset, offset + 1));
+                offset += 1;
+                resolve();
+              }, 20);
+              timers.push(timer);
+            });
+          },
+          cancel() {
+            canceled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-length": String(payload.length) },
+        });
+      },
+    });
+
+    const startedAt = Date.now();
+    try {
+      await slow.updater.check();
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(slow.updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "download",
+        version: "0.17.0",
+        errorKind: "network",
+        error: expect.stringMatching(/exceeded max duration/i),
+      });
+      const partPath = path.join(slow.downloads, feed.partName);
+      expect(existsSync(partPath)).toBe(true);
+      expect(statSync(partPath).size).toBeGreaterThan(0);
+      expect(statSync(partPath).size).toBeLessThan(payload.length);
+    } finally {
+      canceled = true;
+      for (const timer of timers) clearTimeout(timer);
+      await slow.host.stop("quit");
+    }
+  });
+
+  it("classifies exhausted HTTP 416 restart-zero budget as errorKind http instead of network (P2)", async () => {
+    const payload = Buffer.alloc(4_096, 0x41);
+    const feed = signedPayloadRelease("0.17.0", payload);
+    let range416Count = 0;
+
+    const exhausted = await setup(feed, {
+      downloadRetryCount: 6,
+      downloadMaxTotalAttempts: 8,
+      downloadProgressResetBytes: 100,
+      downloadRetryDelayMs: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        const range = new Headers(init?.headers).get("range");
+        if (range) {
+          range416Count += 1;
+          return new Response("Range Not Satisfiable", { status: 416 });
+        }
+        // Full GET drops after 512 bytes so the next attempt resumes via Range and triggers 416.
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(payload.subarray(0, 512));
+              return;
+            }
+            const err = new Error("socket hang up") as NodeJS.ErrnoException;
+            err.code = "ECONNRESET";
+            controller.error(err);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-length": String(payload.length) },
+        });
+      },
+    });
+
+    try {
+      await exhausted.updater.check();
+      expect(range416Count).toBe(3);
+      expect(exhausted.updater.state()).toMatchObject({
+        kind: "failed",
+        phase: "download",
+        version: "0.17.0",
+        errorKind: "http",
+        error: expect.stringContaining("416"),
+      });
+      expect(existsSync(path.join(exhausted.downloads, feed.partName))).toBe(
+        false,
+      );
+    } finally {
+      await exhausted.host.stop("quit");
+    }
+  });
 });
 
 const expectFail = (
