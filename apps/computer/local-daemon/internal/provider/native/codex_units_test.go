@@ -1448,3 +1448,18 @@ func TestCodexDelegationCompactionAndAnswerPhases(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestCodexTransportReadLoopRunsEOFHookBeforeFail(t *testing.T) {
+	repliesR, repliesW := io.Pipe()
+	transport := newCodexTransport(&codexBrokenPipeStdin{})
+	stdoutDone := make(chan struct{})
+	go transport.readLoopWithEOFHook(repliesR, func() { close(stdoutDone) })
+
+	_ = repliesW.Close()
+	<-transport.dead
+	select {
+	case <-stdoutDone:
+	default:
+		t.Fatal("transport became dead before onEOF hook closed stdoutDone")
+	}
+}

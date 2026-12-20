@@ -345,6 +345,13 @@ func (t *codexTransport) writeReplies() {
 // readLoop consumes stdout until EOF or a scanner error, then marks the
 // transport dead.
 func (t *codexTransport) readLoop(stdout io.Reader) {
+	t.readLoopWithEOFHook(stdout, nil)
+}
+
+// readLoopWithEOFHook consumes stdout until EOF or a scanner error. On a clean
+// EOF it runs onEOF before marking the transport dead so waiters woken by the
+// dead transport already observe EOF before taking termination actions.
+func (t *codexTransport) readLoopWithEOFHook(stdout io.Reader, onEOF func()) {
 	scanner := newFrameScanner(stdout)
 	for scanner.Scan() {
 		t.route(scanner.Bytes())
@@ -352,6 +359,9 @@ func (t *codexTransport) readLoop(stdout io.Reader) {
 	if err := scanner.Err(); err != nil {
 		t.fail(fmt.Errorf("%w: %w", errCodexChildGone, err))
 		return
+	}
+	if onEOF != nil {
+		onEOF()
 	}
 	t.fail(errCodexChildGone)
 }
