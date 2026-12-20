@@ -2,6 +2,7 @@ import { lazy, Suspense } from "react";
 
 import type { RoutineDialogProps } from "./routine-dialog-content";
 export { deleteRoomRoutine } from "./routine-mutations";
+export type { RoutineDialogPrefill } from "./routine-dialog-content";
 
 const LazyRoutineDialogContent = lazy(() => import("./routine-dialog-content"));
 

@@ -39,7 +39,10 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
-import { RoutineDialog } from "@/features/rooms/task-sidebar/routine-dialog";
+import {
+  RoutineDialog,
+  type RoutineDialogPrefill,
+} from "@/features/rooms/task-sidebar/routine-dialog";
 import { deleteRoomRoutine } from "@/features/rooms/task-sidebar/routine-mutations";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -67,6 +70,7 @@ import {
   RoutinesTabCalmSkeleton,
 } from "./clarity-lingerx/routines-calm-skeleton";
 import { CreateRoutineTargetDialog } from "./create-routine-target-dialog";
+import { BrowserSelectionWatchPanel } from "./browser-selection-watch-panel";
 import { RoutineListRow } from "./routine-list-row";
 import { RoutineRunsDrawer } from "./routine-runs-drawer";
 import {
@@ -107,6 +111,7 @@ type DialogState =
       readonly kind: "create";
       readonly room: TeamHubRoomListItem;
       readonly teachPrefill?: TeachTaskAutomationPrefill;
+      readonly routinePrefill?: RoutineDialogPrefill;
     }
   | { readonly kind: "edit"; readonly routine: TeamHubScheduledRoutine };
 
@@ -308,6 +313,16 @@ export function RoutinesPage() {
   }, [agents]);
 
   const creationRooms = useMemo(() => selectableCreationRooms(rooms), [rooms]);
+
+  function openSelectionWatchAutomation(prefill: RoutineDialogPrefill) {
+    const room = creationRooms[0];
+    if (!room) {
+      showToast({ message: t(m.emptyNoRoomsHint), tone: "danger" });
+      return;
+    }
+    setSectionTab("automations");
+    setDialogState({ kind: "create", room, routinePrefill: prefill });
+  }
 
   const stats = useMemo(
     () => computeRoutineStats(routines, nowMs),
@@ -747,6 +762,9 @@ export function RoutinesPage() {
           </Suspense>
         ) : (
           <>
+            <BrowserSelectionWatchPanel
+              onEnableScheduledAutomation={openSelectionWatchAutomation}
+            />
             {/* Command-palette-style filter bar */}
             {!routinesQuery.isError ? (
               <section
@@ -1027,7 +1045,7 @@ export function RoutinesPage() {
       {dialogState?.kind === "create" ? (
         <RoutineDialog
           client={client}
-          key={`${dialogState.room.id}:create:${dialogState.teachPrefill?.skillTitle ?? "new"}`}
+          key={`${dialogState.room.id}:create:${dialogState.teachPrefill?.skillTitle ?? dialogState.routinePrefill?.name ?? "new"}`}
           initialPrefill={
             dialogState.teachPrefill
               ? {
@@ -1055,7 +1073,7 @@ export function RoutinesPage() {
                     </div>
                   ),
                 }
-              : undefined
+              : dialogState.routinePrefill
           }
           mentionActorId={
             dialogState.teachPrefill?.targetAgentActorId ??

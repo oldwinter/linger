@@ -157,4 +157,51 @@ export const routinesHubMessages = defineMessages("routinesHub", {
   lookAroundPausedToast: "Look Around paused.",
   // Webhooks aggregation tab
   webhooksManageInApps: "Manage in Connectors",
+  // Selected page region setup preview. Persistence and real browser polling
+  // remain outside this Web-only surface until the corresponding contract is approved.
+  selectionWatchTitle: "Selected page region",
+  selectionWatchSubtitle:
+    "Choose one region from a controlled browser preview, inspect the extracted value, and prepare a scheduled Automation.",
+  selectionWatchControlledBrowser: "Controlled browser",
+  selectionWatchSyntheticFixture: "Synthetic fixture",
+  selectionWatchPreviewHeading: "Read-only page preview",
+  selectionWatchSelectedBadge: "Selected",
+  selectionWatchUnrelatedChange: "Unrelated change · ignored by this selection",
+  selectionWatchSelectorLabel: "CSS selector",
+  selectionWatchSelectorPlaceholder: "#service-status",
+  selectionWatchSelectorHelp:
+    "Only this selector is compared. Click a preview region to relocate the selection.",
+  selectionWatchSelectorError:
+    "This selector is not present in the controlled preview. Choose a region or enter #service-status.",
+  selectionWatchRelocate: "Relocate selection",
+  selectionWatchRelocateHint:
+    "Select a different highlighted region in the preview.",
+  selectionWatchPreviewExtraction: "Preview extraction",
+  selectionWatchComparisonLabel: "Compare",
+  selectionWatchCompareText: "Text changes",
+  selectionWatchCompareNumber: "Numeric changes",
+  selectionWatchFrequencyLabel: "Recheck frequency",
+  selectionWatchFrequency10: "Every 10 minutes",
+  selectionWatchFrequency30: "Every 30 minutes",
+  selectionWatchFrequency60: "Every 60 minutes",
+  selectionWatchSilenceLabel: "Stay quiet when unchanged",
+  selectionWatchSilenceHint:
+    "Reuses the scheduled Automation quiet condition and reports only selected-region changes.",
+  selectionWatchResultTitle: "Extraction result",
+  selectionWatchDiffBadge: "Changed",
+  selectionWatchBaselineLabel: "Previous snapshot",
+  selectionWatchCurrentLabel: "Current snapshot",
+  selectionWatchIgnoreUnrelated: "Unrelated page changes are ignored.",
+  selectionWatchBoundaryTitle: "Read-only setup boundary",
+  selectionWatchBoundaryBody:
+    "This preview does not persist a browser watch or run a real background recheck. Enabling opens the existing scheduled Automation editor. Selector, login, and offline failures remain explicit setup guidance until a watch contract is approved.",
+  selectionWatchEnable: "Set up scheduled rechecks",
+  selectionWatchPause: "Pause preview",
+  selectionWatchResume: "Resume preview",
+  selectionWatchDelete: "Delete draft",
+  selectionWatchEnabled: "Preview enabled",
+  selectionWatchPaused: "Preview paused",
+  selectionWatchDeleted: "The selected-region draft was deleted.",
+  selectionWatchRestoreDraft: "Restore draft",
+  selectionWatchAutomationName: "Selected page region",
 });

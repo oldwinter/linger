@@ -29,6 +29,10 @@ import { RRULE_PRESET_EXPRESSIONS } from "./routine-rrule";
 import { routinesMessages as m } from "./routines.messages";
 
 export interface RoutineDialogPrefill {
+  /** Optional schedule fields used by guided Automation entry points. */
+  readonly cadenceKind?: "every_n_minutes";
+  readonly intervalMinutes?: number;
+  readonly quietWhenUnchanged?: boolean;
   readonly name?: string;
   readonly instruction?: string;
   readonly mode?: AutomationEditorMode;
@@ -83,9 +87,19 @@ export function buildInitialRoutineDraft(
     };
   }
   if (!routine && initialPrefill) {
+    const base = emptyRoutineDraft();
     return {
-      ...emptyRoutineDraft(),
+      ...base,
       ...(initialPrefill.mode ? { mode: initialPrefill.mode } : {}),
+      ...(initialPrefill.cadenceKind
+        ? { kind: initialPrefill.cadenceKind }
+        : {}),
+      ...(initialPrefill.intervalMinutes !== undefined
+        ? { intervalMinutes: initialPrefill.intervalMinutes }
+        : {}),
+      ...(initialPrefill.quietWhenUnchanged !== undefined
+        ? { quietWhenUnchanged: initialPrefill.quietWhenUnchanged }
+        : {}),
       ...(initialPrefill.mode === "event_listener"
         ? {
             kind: "event_listener" as const,
