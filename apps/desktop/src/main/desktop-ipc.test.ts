@@ -2030,6 +2030,12 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       updatedAt: "2026-12-05T09:00:00Z",
     });
 
+    f.bus.emit("update.open_panel", { source: "tray", checkStarted: true });
+    expect(f.send).toHaveBeenLastCalledWith(IPC.updateOpenPanelEvent, {
+      source: "tray",
+      checkStarted: true,
+    });
+
     expect(() =>
       f.invoke(IPC.shortcutsSet, "https://evil.example.com", { enabled: true }),
     ).toThrow("Not allowed");

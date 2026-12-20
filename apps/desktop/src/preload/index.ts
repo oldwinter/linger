@@ -14,6 +14,7 @@ import {
   type DesktopPocketNoteUpdateEvent,
   type DesktopQuickNoteShortcutState,
   type DesktopSettings,
+  type DesktopUpdateOpenPanelPayload,
   type DesktopUpdateState,
   type IMessageStatus,
   type LingerDesktopApi,
@@ -140,6 +141,16 @@ const api: LingerDesktopApi = {
       ipcRenderer.on(IPC.updateStateEvent, listener);
       return () => {
         ipcRenderer.off(IPC.updateStateEvent, listener);
+      };
+    },
+    onOpenPanel: (callback) => {
+      const listener = (
+        _event: unknown,
+        payload: DesktopUpdateOpenPanelPayload,
+      ): void => callback(payload);
+      ipcRenderer.on(IPC.updateOpenPanelEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.updateOpenPanelEvent, listener);
       };
     },
     install: () => ipcRenderer.invoke(IPC.updateInstall),

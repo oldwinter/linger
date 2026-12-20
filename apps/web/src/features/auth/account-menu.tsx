@@ -1,6 +1,7 @@
 import {
   ArrowRight01Icon,
   BookOpen01Icon,
+  CheckmarkCircle02Icon,
   ComputerIcon,
   FileDownloadIcon,
   LayoutTwoColumnIcon,
@@ -15,7 +16,7 @@ import {
   Sun02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   desktopDiagnostics,
@@ -30,6 +31,7 @@ import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Spinner } from "@/components/ui/spinner";
 import {
   type DesktopUpdate,
   normalizeVersion,
@@ -52,8 +54,8 @@ import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-cont
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { isMacLikePlatform } from "@/features/search/search-shortcut";
 import type { TeamHubCurrentIdentity } from "@/features/teamhub/teamhub-types";
-import type { Translate } from "@/i18n/language";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale, type Translate } from "@/i18n/language";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { accountMenuMessages } from "./account-menu.messages";
@@ -177,7 +179,8 @@ export function AccountMenu({
   open?: boolean;
   settingsOpen?: boolean;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const m = accountMenuMessages;
   const { preference, setPreference } = useTheme();
   const atmosphere = useLiveAtmosphere();
@@ -203,6 +206,51 @@ export function AccountMenu({
   const [diagnostics] = useState(desktopDiagnostics);
   const [savingDiagnostics, setSavingDiagnostics] = useState(false);
   const [diagnosticsFailed, setDiagnosticsFailed] = useState(false);
+  const [menuCheckFeedback, setMenuCheckFeedback] = useState<
+    | { readonly kind: "checking" }
+    | { readonly kind: "settling" }
+    | { readonly kind: "up-to-date"; readonly checkedAt: string }
+    | null
+  >(null);
+  const closeMenuRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (
+      !menuCheckFeedback ||
+      (menuCheckFeedback.kind !== "checking" &&
+        menuCheckFeedback.kind !== "settling")
+    ) {
+      return;
+    }
+    const next = desktop?.state;
+    if (
+      next &&
+      (next.kind === "available" ||
+        next.kind === "downloading" ||
+        next.kind === "ready" ||
+        next.kind === "waiting")
+    ) {
+      setMenuCheckFeedback(null);
+      const closeMenu = closeMenuRef.current;
+      closeMenuRef.current = null;
+      closeMenu?.();
+      openDesktopUpdatePanel({ mode: "sheet" });
+      return;
+    }
+    if (next?.kind === "failed") {
+      closeMenuRef.current = null;
+      setMenuCheckFeedback(null);
+      return;
+    }
+    if (menuCheckFeedback.kind === "settling" && next?.kind !== "checking") {
+      closeMenuRef.current = null;
+      setMenuCheckFeedback({
+        kind: "up-to-date",
+        checkedAt: new Date().toISOString(),
+      });
+    }
+  }, [desktop?.state, menuCheckFeedback]);
+
   const update = updatePresentation(
     desktop?.state,
     desktop?.hasBridge ?? false,
@@ -330,6 +378,42 @@ export function AccountMenu({
   if (desktop) {
     const isInstall = update.action === "install";
     const isCheck = update.action === "check";
+    const isMenuChecking =
+      menuCheckFeedback?.kind === "checking" ||
+      menuCheckFeedback?.kind === "settling" ||
+      desktop.state?.kind === "checking";
+    const isMenuUpToDate =
+      !isMenuChecking &&
+      menuCheckFeedback?.kind === "up-to-date" &&
+      (!desktop.state || desktop.state.kind === "idle");
+    const menuCheckedTime = (() => {
+      if (!isMenuUpToDate) return undefined;
+      const parsed = Date.parse(menuCheckFeedback.checkedAt);
+      if (!Number.isFinite(parsed)) return undefined;
+      try {
+        return new Intl.DateTimeFormat(locale, {
+          timeStyle: "short",
+        }).format(new Date(parsed));
+      } catch {
+        return undefined;
+      }
+    })();
+    const normalizedDesktopVersion = normalizeVersion(desktop.version);
+    const effectiveDescription = isMenuChecking
+      ? t(m.checking)
+      : isMenuUpToDate
+        ? menuCheckedTime
+          ? t(m.upToDateCheckedAt, {
+              version: normalizedDesktopVersion,
+              time: menuCheckedTime,
+            })
+          : t(m.upToDate, { version: normalizedDesktopVersion })
+        : update.status;
+    const effectiveDescriptionTone = isMenuUpToDate
+      ? ("success" as const)
+      : isMenuChecking
+        ? undefined
+        : update.tone;
     const trailing = update.attention ? (
       <span className="inline-flex max-w-[116px] items-center gap-1.5 text-xs font-medium text-foreground/80 tabular-nums">
         <span
@@ -341,7 +425,7 @@ export function AccountMenu({
           <span className="truncate">{update.version}</span>
         ) : null}
       </span>
-    ) : update.tone === "danger" ? (
+    ) : !isMenuChecking && update.tone === "danger" ? (
       <span className="inline-flex items-center">
         <span
           aria-hidden="true"
@@ -353,26 +437,56 @@ export function AccountMenu({
         <span className="truncate">{update.version}</span>
       </span>
     ) : undefined;
+    const isInlineCheckable = Boolean(
+      desktop.state?.kind === "idle" ||
+      (desktop.state?.kind === "failed" && desktop.state.phase === "check"),
+    );
     items.push({
       label: t(m.updates),
-      icon: <Icon icon={RefreshIcon} size={14} />,
-      disabled: !desktop.hasBridge,
+      icon: isMenuChecking ? (
+        <Spinner size={14} />
+      ) : isMenuUpToDate ? (
+        <Icon
+          className="text-(--app-status-success-text)"
+          icon={CheckmarkCircle02Icon}
+          size={14}
+        />
+      ) : (
+        <Icon icon={RefreshIcon} size={14} />
+      ),
+      disabled: !desktop.hasBridge || isMenuChecking,
       keepOpen: true,
-      description: update.status,
-      descriptionTone: update.tone,
-      title: update.detail ?? update.status,
+      description: effectiveDescription,
+      descriptionTone: effectiveDescriptionTone,
+      title: update.detail ?? effectiveDescription,
       trailing,
       onSelect: (close) => {
-        if (openDesktopUpdatePanel()) {
-          close();
+        if (!isInlineCheckable) {
+          if (openDesktopUpdatePanel({ mode: "sheet" })) {
+            close();
+            return;
+          }
+          if (isInstall) {
+            desktop.install();
+            close();
+          } else if (isCheck) {
+            void desktop.check();
+          }
           return;
         }
-        if (isInstall) {
-          desktop.install();
-          close();
-        } else if (isCheck) {
-          desktop.check();
-        }
+        if (isMenuChecking) return;
+        closeMenuRef.current = close;
+        setMenuCheckFeedback({ kind: "checking" });
+        void Promise.resolve(desktop.check())
+          .then(() => {
+            setMenuCheckFeedback((prev) =>
+              prev?.kind === "checking" ? { kind: "settling" } : prev,
+            );
+          })
+          .catch(() => {
+            closeMenuRef.current = null;
+            setMenuCheckFeedback(null);
+          });
       },
     });
   }
@@ -415,7 +529,17 @@ export function AccountMenu({
       <ActionMenu
         followAnchor
         label={t(m.label)}
-        onOpenChange={onOpenChange}
+        onOpenChange={(nextOpen) => {
+          if (
+            !nextOpen &&
+            menuCheckFeedback?.kind !== "checking" &&
+            menuCheckFeedback?.kind !== "settling"
+          ) {
+            setMenuCheckFeedback(null);
+            closeMenuRef.current = null;
+          }
+          onOpenChange?.(nextOpen);
+        }}
         open={open}
         placement="top-start"
         buttonClassName={cn(

@@ -556,8 +556,27 @@ export class AppMenuModule implements Module {
         newHelper: () => this.#openNewHelper(),
         showMainWindow: () => this.#showMainWindow(),
         checkForUpdates: () => {
+          this.#showMainWindow();
+          ctx.bus.emit("update.open_panel", {
+            source: "app-menu",
+            checkStarted: true,
+          });
+          const bundleUpdater =
+            this.#optional<BundleUpdaterModule>("BundleUpdater");
+          if (bundleUpdater?.shouldManageUpdates) {
+            void Promise.resolve(bundleUpdater.shouldManageUpdates()).then(
+              (managed) => {
+                if (managed) {
+                  void bundleUpdater.check();
+                } else {
+                  void updater.check();
+                }
+              },
+            );
+            return;
+          }
           void updater.check();
-          void this.#optional<BundleUpdaterModule>("BundleUpdater")?.check();
+          void bundleUpdater?.check();
         },
         installUpdate: () => {
           void installDesktopUpdate({

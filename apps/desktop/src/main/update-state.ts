@@ -25,6 +25,13 @@ export function shellUpdateView(
     progress.bytesTotal > 0
   ) {
     const bytesPerSecond = state.progress?.bytesPerSecond;
+    const resumedBytes = progress.resumedBytes ?? state.progress?.resumedBytes;
+    const retrying = progress.retrying ?? state.progress?.retrying;
+    const attempt = progress.attempt ?? state.progress?.attempt;
+    const maxAttempts = progress.maxAttempts ?? state.progress?.maxAttempts;
+    const retryDelayMs = progress.retryDelayMs ?? state.progress?.retryDelayMs;
+    const errorKind = progress.errorKind ?? state.progress?.errorKind;
+    const errorMessage = progress.errorMessage ?? state.progress?.errorMessage;
     return {
       kind: "downloading",
       version: state.version,
@@ -34,6 +41,13 @@ export function shellUpdateView(
         bytesTotal: progress.bytesTotal,
         changedModules: ["shell"],
         ...(bytesPerSecond !== undefined ? { bytesPerSecond } : {}),
+        ...(resumedBytes !== undefined ? { resumedBytes } : {}),
+        ...(retrying ? { retrying: true } : {}),
+        ...(retrying && attempt !== undefined ? { attempt } : {}),
+        ...(retrying && maxAttempts !== undefined ? { maxAttempts } : {}),
+        ...(retrying && retryDelayMs !== undefined ? { retryDelayMs } : {}),
+        ...(retrying && errorKind ? { errorKind } : {}),
+        ...(retrying && errorMessage ? { errorMessage } : {}),
       },
     };
   }
@@ -83,6 +97,16 @@ function projectBundleFailure(
     error: bundleState.error,
     ...(bundleState.phase ? { phase: bundleState.phase } : {}),
     ...(bundleState.version ? { version: bundleState.version } : {}),
+    ...(bundleState.errorKind ? { errorKind: bundleState.errorKind } : {}),
+    ...(bundleState.resumedBytes !== undefined && bundleState.resumedBytes > 0
+      ? { resumedBytes: bundleState.resumedBytes }
+      : {}),
+    ...(bundleState.bytesTotal !== undefined && bundleState.bytesTotal > 0
+      ? { bytesTotal: bundleState.bytesTotal }
+      : {}),
+    ...(bundleState.attempts !== undefined && bundleState.attempts > 0
+      ? { attempts: bundleState.attempts }
+      : {}),
   };
 }
 
@@ -150,6 +174,30 @@ export function mergeDesktopUpdateState({
         bytesDownloaded: bundleState.bytesDownloaded,
         bytesTotal: bundleState.bytesTotal,
         changedModules: bundleState.changedModules,
+        ...(bundleState.resumedBytes !== undefined &&
+        bundleState.resumedBytes > 0
+          ? { resumedBytes: bundleState.resumedBytes }
+          : {}),
+        ...(bundleState.retrying
+          ? {
+              retrying: true,
+              ...(bundleState.attempt !== undefined
+                ? { attempt: bundleState.attempt }
+                : {}),
+              ...(bundleState.maxAttempts !== undefined
+                ? { maxAttempts: bundleState.maxAttempts }
+                : {}),
+              ...(bundleState.retryDelayMs !== undefined
+                ? { retryDelayMs: bundleState.retryDelayMs }
+                : {}),
+              ...(bundleState.errorKind
+                ? { errorKind: bundleState.errorKind }
+                : {}),
+              ...(bundleState.errorMessage
+                ? { errorMessage: bundleState.errorMessage }
+                : {}),
+            }
+          : {}),
       },
     };
   }

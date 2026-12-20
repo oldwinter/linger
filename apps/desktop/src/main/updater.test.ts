@@ -491,6 +491,7 @@ describe("UpdaterModule", () => {
         fields: {
           error: "TypeError: fetch failed",
           error_category: "network",
+          error_kind: "network",
           url: "https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json",
           host: "github.com",
           consecutive_failures: 1,
@@ -522,6 +523,7 @@ describe("UpdaterModule", () => {
         fields: {
           error: "Error: timed out",
           error_category: "timeout",
+          error_kind: "network",
           url: "https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json",
           host: "github.com",
           consecutive_failures: 4,
@@ -554,6 +556,7 @@ describe("UpdaterModule", () => {
         fields: {
           error: "TypeError: fetch failed",
           error_category: "network",
+          error_kind: "network",
           url: "https://github.com/oldwinter/linger/releases/download/desktop-channel-stable/manifest.json",
           host: "github.com",
           consecutive_failures: 1,
@@ -2558,6 +2561,10 @@ describe("UpdaterModule deferred startup cleanup", () => {
       expect(win.updater.state()).toEqual({
         kind: "downloading",
         version: "0.17.0",
+        progress: {
+          bytesDownloaded: 0,
+          bytesTotal: PACKAGE.length,
+        },
       });
       expect(downloadStarted).toBe(false);
       expect(staleRmCalls).toBe(1);
@@ -2735,6 +2742,10 @@ describe("UpdaterModule deferred startup cleanup", () => {
       expect(updater.state()).toEqual({
         kind: "downloading",
         version: "0.17.0",
+        progress: {
+          bytesDownloaded: 0,
+          bytesTotal: PACKAGE.length,
+        },
       });
     } finally {
       releaseCleanup?.();
@@ -6957,18 +6968,186 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       vi.useRealTimers();
     }
   });
+
+  it("emits existing .part progress before the first network fetch, extends retry streak on meaningful byte progress, reports retry context, and enforces maxTotalAttempts while keeping .part", async () => {
+    const payload = Buffer.alloc(6_000);
+    for (let i = 0; i < payload.length; i += 1) {
+      payload[i] = (i * 19 + 7) & 0xff;
+    }
+    const feed = signedPayloadRelease("0.17.0", payload);
+    const seenStates: UpdateState[] = [];
+    let pkgCalls = 0;
+    let stateAtFirstFetchStart: UpdateState | undefined;
+
+    // 1. Seed 1,200 bytes on disk; drop after every 1,200 bytes across 4 drops
+    // (exceeding downloadRetryCount=2) and succeed via progress-streak reset.
+    const resilient = await setup(feed, {
+      downloadRetryCount: 2,
+      downloadMaxTotalAttempts: 10,
+      downloadProgressResetBytes: 500,
+      downloadRetryDelayMs: 1,
+      downloadRetryJitter: () => 0.5,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        pkgCalls += 1;
+        if (pkgCalls === 1) {
+          stateAtFirstFetchStart = resilient.updater.state();
+        }
+        const range = new Headers(init?.headers).get("range");
+        const match = /^bytes=(\d+)-$/.exec(range ?? "");
+        const offset = match ? Number(match[1]) : 0;
+        const remaining = payload.subarray(offset);
+        const chunkLen = Math.min(1_200, remaining.length);
+        const isLast = offset + chunkLen >= payload.length;
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(remaining.subarray(0, chunkLen));
+              if (isLast) {
+                controller.close();
+              }
+              return;
+            }
+            const err = new Error("read ECONNRESET") as NodeJS.ErrnoException;
+            err.code = "ECONNRESET";
+            controller.error(err);
+          },
+        });
+        return new Response(stream, {
+          status: offset > 0 ? 206 : 200,
+          headers:
+            offset > 0
+              ? {
+                  "content-range": `bytes ${offset}-${payload.length - 1}/${payload.length}`,
+                  "content-length": String(remaining.length),
+                  etag: '"strong-resume-1"',
+                }
+              : {
+                  "content-length": String(payload.length),
+                  etag: '"strong-resume-1"',
+                },
+        });
+      },
+    });
+    mkdirSync(resilient.downloads, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      path.join(resilient.downloads, feed.partName),
+      payload.subarray(0, 1_200),
+      { mode: 0o600 },
+    );
+    resilient.host.ctx.bus.on("update.progress", () => {
+      seenStates.push(resilient.updater.state());
+    });
+    resilient.host.ctx.bus.on("update.changed", () => {
+      seenStates.push(resilient.updater.state());
+    });
+
+    await resilient.updater.check();
+
+    // Cached .part bytes MUST be emitted BEFORE the first network request resolves.
+    expect(stateAtFirstFetchStart).toMatchObject({
+      kind: "downloading",
+      version: "0.17.0",
+      progress: {
+        bytesDownloaded: 1_200,
+        bytesTotal: payload.length,
+        resumedBytes: 1_200,
+      },
+    });
+    // Retry progress telemetry must be published with retrying=true and cached bytes.
+    const retryStates = seenStates.filter(
+      (s): s is Extract<UpdateState, { kind: "downloading" }> =>
+        s.kind === "downloading" && s.progress?.retrying === true,
+    );
+    expect(retryStates.length).toBeGreaterThanOrEqual(3);
+    expect(retryStates[0]?.progress).toMatchObject({
+      retrying: true,
+      attempt: 1,
+      maxAttempts: 10,
+      errorKind: "network",
+      resumedBytes: 2_400,
+    });
+    expect(pkgCalls).toBe(4);
+    expect(resilient.updater.state()).toEqual({
+      kind: "ready",
+      version: "0.17.0",
+    });
+    await resilient.host.stop("quit");
+
+    // 2. Hard total-attempt cap stops cleanly, retains .part, and surfaces errorKind + resumedBytes.
+    let capCalls = 0;
+    const capped = await setup(feed, {
+      downloadRetryCount: 2,
+      downloadMaxTotalAttempts: 3,
+      downloadProgressResetBytes: 500,
+      downloadRetryDelayMs: 0,
+      fetch: async (url, init) => {
+        if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
+        capCalls += 1;
+        const range = new Headers(init?.headers).get("range");
+        const match = /^bytes=(\d+)-$/.exec(range ?? "");
+        const offset = match ? Number(match[1]) : 0;
+        let sent = false;
+        const stream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true;
+              controller.enqueue(payload.subarray(offset, offset + 600));
+              return;
+            }
+            const err = new Error("socket hang up") as NodeJS.ErrnoException;
+            err.code = "ECONNRESET";
+            controller.error(err);
+          },
+        });
+        return new Response(stream, {
+          status: offset > 0 ? 206 : 200,
+          headers:
+            offset > 0
+              ? {
+                  "content-range": `bytes ${offset}-${payload.length - 1}/${payload.length}`,
+                  "content-length": String(payload.length - offset),
+                }
+              : { "content-length": String(payload.length) },
+        });
+      },
+    });
+
+    await capped.updater.check();
+    expect(capCalls).toBe(3);
+    expect(capped.updater.state()).toMatchObject({
+      kind: "failed",
+      phase: "download",
+      version: "0.17.0",
+      errorKind: "network",
+      resumedBytes: 1_800,
+      bytesTotal: payload.length,
+      attempts: 3,
+    });
+    expect(existsSync(path.join(capped.downloads, feed.partName))).toBe(true);
+    await capped.host.stop("quit");
+  });
 });
 
 const expectFail = (
   mod: UpdaterModule,
   error: unknown,
   phase: "check" | "download" | "install",
-) =>
-  expect(mod.state()).toEqual(
+) => {
+  const state = mod.state();
+  expect(state).toMatchObject(
     phase === "check"
       ? { kind: "failed", error, phase }
       : { kind: "failed", error, phase, version: "0.17.0" },
   );
+  if (state.kind === "failed") {
+    expect(["network", "verification", "http", "unknown"]).toContain(
+      state.errorKind,
+    );
+  }
+};
 
 const waitFor = async (condition: () => boolean): Promise<void> => {
   for (let i = 0; i < 100; i++) {

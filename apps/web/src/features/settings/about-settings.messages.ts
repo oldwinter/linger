@@ -14,10 +14,14 @@ export const aboutSettingsMessages = defineMessages("aboutSettings", {
   platformWindows: "Windows",
   platformLinux: "Linux",
   checkForUpdates: "Check for updates",
-  checkingForUpdates: "Checking…",
+  checkingForUpdates: "Checking for updates…",
   downloadUpdate: "Download update",
   downloadUpdateWithSize: "Download update ({size})",
   openDownloadPage: "Open download page",
+  openReleasePage: "Open Release page",
+  retryDownload: "Retry download",
+  redownload: "Redownload",
+  viewUpdateDetails: "View details",
   restartToUpdate: "Restart to update",
   updateNow: "Update now",
   reloadToUpdate: "Reload to apply",
@@ -44,10 +48,16 @@ export const aboutSettingsMessages = defineMessages("aboutSettings", {
   restartingApp: "Restarting…",
   restartAppFailed: "Could not restart LingerX. Try quitting and reopening.",
   statusUpToDate: "You are up to date on the {channel} channel.",
+  statusUpToDateVersion: "You're up to date (v{version})",
+  statusCheckedAt: "Checked at {time}",
   statusChecking: "Checking for updates…",
   statusDownloading: "Downloading LingerX {version}…",
   statusDownloadingProgress:
     "Downloading LingerX {version} ({percent}%, {downloaded} / {total})…",
+  statusDownloadingRetrying:
+    "Connection interrupted — resuming automatically (retry {attempt})…",
+  statusAvailableTitle: "New version available: LingerX {version}",
+  statusReadyTitle: "Update ready: LingerX {version}",
   statusAvailableDownload:
     "LingerX {version} is available ({size}). Download when ready.",
   statusAvailableExternal:
@@ -63,6 +73,12 @@ export const aboutSettingsMessages = defineMessages("aboutSettings", {
   statusInstalling: "Installing LingerX {version}…",
   statusFailed: "Update check failed: {error}",
   statusUpdateFailed: "Update failed: {error}",
+  statusDownloadFailedNetwork: "Network or proxy connection interrupted",
+  statusDownloadFailedNetworkCached:
+    "{downloaded} / {total} cached locally — retrying will resume.",
+  statusDownloadFailedVerification: "Package verification or signature failed",
+  statusDownloadFailedVerificationHint:
+    "Cached file was cleared. Redownload to fetch a clean package.",
   rollbackNotice: "Rolled back from {fromVersion} to {toVersion} ({reason}).",
   dismissNotice: "Dismiss",
   updatesHeading: "Updates",

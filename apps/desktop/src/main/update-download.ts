@@ -2,27 +2,33 @@ import { createHash, type Hash } from "node:crypto";
 import { createReadStream, type RmOptions } from "node:fs";
 import { mkdir, open, rm, stat, type FileHandle } from "node:fs/promises";
 import path from "node:path";
-import { Readable } from "node:stream";
 
 import { renameRetrying } from "@linger/local-installation/fs-retry";
 
+import type { DesktopUpdateErrorKind } from "../shared/api.js";
+import { redactDiagnostics } from "./diagnostics-redaction.js";
+import { UpdateFetchError } from "./update-diagnostics.js";
 import { abortReason, updateFetch } from "./update-fetch.js";
-import type { UpdatePackage } from "./update-manifest.js";
+import { ManifestError, type UpdatePackage } from "./update-manifest.js";
 
 export class UpdateError extends Error {}
 
-class FatalDownloadError extends UpdateError {}
+export class UpdateVerificationError extends UpdateError {}
 
-class TruncatedDownloadError extends UpdateError {}
+class FatalDownloadError extends UpdateVerificationError {}
 
-class HttpDownloadError extends UpdateError {
+export class TruncatedDownloadError extends UpdateError {}
+
+export class DownloadTimeoutError extends UpdateError {}
+
+export class DownloadHttpStatusError extends UpdateError {
   readonly status: number;
   readonly retryable: boolean;
 
-  constructor(pathname: string, status: number) {
-    super(`${pathname} returned ${status}`);
+  constructor(message: string, status: number, retryable?: boolean) {
+    super(message);
     this.status = status;
-    this.retryable = RETRYABLE_HTTP_STATUSES.has(status);
+    this.retryable = retryable ?? isRetryableHttpStatus(status);
   }
 }
 
@@ -30,6 +36,42 @@ export interface ShellDownloadProgress {
   readonly version: string;
   readonly bytesDownloaded: number;
   readonly bytesTotal: number;
+  readonly resumedBytes?: number;
+  readonly retrying?: boolean;
+  readonly attempt?: number;
+  readonly maxAttempts?: number;
+  readonly retryDelayMs?: number;
+  readonly errorKind?: DesktopUpdateErrorKind;
+  readonly errorMessage?: string;
+}
+
+export interface DownloadRetryNotice {
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly consecutiveFailures: number;
+  readonly maxConsecutiveFailures: number;
+  readonly delayMs: number;
+  readonly resumedBytes: number;
+  readonly bytesTotal: number;
+  readonly advancedBytes: number;
+  readonly errorKind: DesktopUpdateErrorKind;
+  readonly errorMessage: string;
+}
+
+export interface DownloadRetryBudget {
+  readonly maxConsecutiveFailures: number;
+  readonly maxTotalAttempts: number;
+  readonly maxDurationMs: number;
+  readonly baseDelayMs: number;
+  readonly maxDelayMs: number;
+  readonly progressResetBytes: number;
+}
+
+export interface ClassifiedDownloadError {
+  readonly errorKind: DesktopUpdateErrorKind;
+  readonly retryable: boolean;
+  readonly deletePart: boolean;
+  readonly httpStatus?: number;
 }
 
 export interface DownloadUpdatePackageOptions {
@@ -41,20 +83,337 @@ export interface DownloadUpdatePackageOptions {
   readonly signal: AbortSignal;
   readonly fetch?: (url: URL, init?: RequestInit) => Promise<Response>;
   readonly maxAttempts?: number;
+  readonly maxConsecutiveFailures?: number;
+  readonly maxDurationMs?: number;
+  readonly progressResetBytes?: number;
   readonly retryDelayMs?: number;
+  readonly maxRetryDelayMs?: number;
+  readonly retryJitter?: () => number;
+  readonly now?: () => number;
   readonly rmOptions?: RmOptions;
   readonly onProgress?: (
     bytesDownloaded: number,
     bytesTotal: number,
     force: boolean,
   ) => void;
+  readonly onRetry?: (notice: DownloadRetryNotice) => void;
 }
 
-const DEFAULT_MAX_ATTEMPTS = 4;
-const DEFAULT_RETRY_DELAY_MS = 1_500;
+export const DEFAULT_DOWNLOAD_CONSECUTIVE_RETRY_LIMIT = 8;
+export const DEFAULT_DOWNLOAD_MAX_TOTAL_ATTEMPTS = 64;
+export const DEFAULT_DOWNLOAD_MAX_DURATION_MS = 15 * 60_000;
+export const DEFAULT_DOWNLOAD_RETRY_DELAY_MS = 1_000;
+export const DEFAULT_DOWNLOAD_RETRY_MAX_DELAY_MS = 15_000;
+export const DEFAULT_DOWNLOAD_PROGRESS_RESET_BYTES = 64 * 1024;
+
 const MAX_SUB_RANGE_CONTINUES = 1_024;
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
+
+const TRANSIENT_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "ERR_SOCKET_CLOSED",
+  "TimeoutError",
+  "AbortError",
+]);
+
+const NON_RETRYABLE_LOCAL_FS_CODES = new Set([
+  "ENOSPC",
+  "EROFS",
+  "EACCES",
+  "EPERM",
+]);
+
+const RESTRICTED_NETWORK_CODES = new Set([
+  "ERR_UPDATE_RESTRICTED_IP",
+  "ERR_UPDATE_RESTRICTED_HOST",
+  "ERR_UPDATE_REDIRECT_BLOCKED",
+]);
+
+const TRANSIENT_NETWORK_MESSAGE_RE =
+  /\b(?:ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EAI_AGAIN|UND_ERR_[A-Z0-9_]+|ERR_CONNECTION_[A-Z_]+|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_[A-Z_]+|ERR_PROXY_[A-Z_]+|ERR_TIMED_OUT|ERR_SOCKET_CLOSED|ERR_TUNNEL_CONNECTION_FAILED|ERR_STREAM_PREMATURE_CLOSE)\b|socket hang up|premature close|terminated|fetch failed|timed?\s*out|connection\s+(?:reset|closed|dropped|refused|terminated)|network(?:\s+error)?|\baborted\b/i;
+
+export function isRetryableHttpStatus(status: number): boolean {
+  return RETRYABLE_HTTP_STATUSES.has(status) || (status >= 500 && status < 600);
+}
+
+function collectErrorCodes(error: unknown): string[] {
+  const codes: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current !== undefined; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (typeof current === "object" && current !== null) {
+      const code = (current as { code?: unknown }).code;
+      if (typeof code === "string" && code) codes.push(code);
+      const name = (current as { name?: unknown }).name;
+      if (typeof name === "string" && name) codes.push(name);
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return codes;
+}
+
+function collectErrorMessages(error: unknown): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current !== undefined; depth += 1) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (current instanceof Error) {
+      if (current.message) parts.push(current.message);
+      current = current.cause;
+    } else if (typeof current === "string") {
+      parts.push(current);
+      break;
+    } else if (typeof current === "object" && current !== null) {
+      const msg = (current as { message?: unknown }).message;
+      if (typeof msg === "string" && msg) parts.push(msg);
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return parts.join(" | ");
+}
+
+/**
+ * Classifies a download error into structured error kind, retry eligibility,
+ * and whether the `.part` file must be discarded. Transient network/proxy drops
+ * keep `.part` for HTTP Range resume; integrity/signature errors remove `.part`.
+ */
+export function classifyDownloadError(error: unknown): ClassifiedDownloadError {
+  if (
+    error instanceof UpdateVerificationError ||
+    error instanceof ManifestError
+  ) {
+    return {
+      errorKind: "verification",
+      retryable: false,
+      deletePart: true,
+    };
+  }
+  if (error instanceof DownloadHttpStatusError) {
+    return {
+      errorKind: error.retryable ? "network" : "http",
+      retryable: error.retryable,
+      deletePart: error.status === 416,
+      httpStatus: error.status,
+    };
+  }
+  if (error instanceof UpdateFetchError) {
+    if (error.httpStatus !== undefined) {
+      const retryable = isRetryableHttpStatus(error.httpStatus);
+      return {
+        errorKind: retryable ? "network" : "http",
+        retryable,
+        deletePart: error.httpStatus === 416,
+        httpStatus: error.httpStatus,
+      };
+    }
+    if (
+      error.errorCategory === "redirect_blocked" ||
+      error.errorCategory === "restricted_ip"
+    ) {
+      return {
+        errorKind: "network",
+        retryable: false,
+        deletePart: false,
+      };
+    }
+  }
+  if (
+    error instanceof DownloadTimeoutError ||
+    error instanceof TruncatedDownloadError
+  ) {
+    return {
+      errorKind: "network",
+      retryable: true,
+      deletePart: false,
+    };
+  }
+
+  const codes = collectErrorCodes(error);
+  if (codes.some((code) => RESTRICTED_NETWORK_CODES.has(code))) {
+    return {
+      errorKind: "network",
+      retryable: false,
+      deletePart: false,
+    };
+  }
+  if (codes.some((code) => NON_RETRYABLE_LOCAL_FS_CODES.has(code))) {
+    return {
+      errorKind: "unknown",
+      retryable: false,
+      deletePart: false,
+    };
+  }
+  if (
+    codes.some(
+      (code) =>
+        TRANSIENT_NETWORK_CODES.has(code) || code.startsWith("UND_ERR_"),
+    )
+  ) {
+    return {
+      errorKind: "network",
+      retryable: true,
+      deletePart: false,
+    };
+  }
+
+  if (error instanceof UpdateError) {
+    return {
+      errorKind: "unknown",
+      retryable: false,
+      deletePart: false,
+    };
+  }
+
+  const messages = collectErrorMessages(error);
+  if (TRANSIENT_NETWORK_MESSAGE_RE.test(messages)) {
+    return {
+      errorKind: "network",
+      retryable: true,
+      deletePart: false,
+    };
+  }
+
+  return {
+    errorKind: "network",
+    retryable: true,
+    deletePart: false,
+  };
+}
+
+export function resolveProgressResetBytes(
+  totalBytes: number,
+  override?: number,
+): number {
+  if (override !== undefined && Number.isFinite(override) && override >= 1) {
+    return Math.floor(override);
+  }
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+    return DEFAULT_DOWNLOAD_PROGRESS_RESET_BYTES;
+  }
+  return Math.min(
+    DEFAULT_DOWNLOAD_PROGRESS_RESET_BYTES,
+    Math.max(1, Math.ceil(totalBytes / 100)),
+  );
+}
+
+export function resolveDownloadRetryBudget(options: {
+  readonly totalBytes: number;
+  readonly downloadMaxAttempts?: number;
+  readonly downloadRetryCount?: number;
+  readonly downloadMaxTotalAttempts?: number;
+  readonly downloadMaxDurationMs?: number;
+  readonly downloadProgressResetBytes?: number;
+  readonly downloadRetryDelayMs?: number;
+  readonly downloadRetryMaxDelayMs?: number;
+  readonly fallbackRetryDelayMs?: number;
+}): DownloadRetryBudget {
+  let maxConsecutiveFailures: number;
+  let maxTotalAttempts: number;
+  if (options.downloadMaxAttempts !== undefined) {
+    maxTotalAttempts = Math.max(1, Math.floor(options.downloadMaxAttempts));
+    maxConsecutiveFailures = Math.max(0, maxTotalAttempts - 1);
+  } else if (options.downloadRetryCount !== undefined) {
+    maxConsecutiveFailures = Math.max(
+      0,
+      Math.floor(options.downloadRetryCount),
+    );
+    if (options.downloadMaxTotalAttempts !== undefined) {
+      maxTotalAttempts = Math.max(
+        1,
+        Math.floor(options.downloadMaxTotalAttempts),
+      );
+    } else if (maxConsecutiveFailures === 0) {
+      maxTotalAttempts = 1;
+    } else {
+      maxTotalAttempts = Math.max(
+        maxConsecutiveFailures + 1,
+        DEFAULT_DOWNLOAD_MAX_TOTAL_ATTEMPTS,
+      );
+    }
+  } else {
+    maxConsecutiveFailures = DEFAULT_DOWNLOAD_CONSECUTIVE_RETRY_LIMIT;
+    maxTotalAttempts =
+      options.downloadMaxTotalAttempts !== undefined
+        ? Math.max(1, Math.floor(options.downloadMaxTotalAttempts))
+        : DEFAULT_DOWNLOAD_MAX_TOTAL_ATTEMPTS;
+  }
+
+  const defaultBase =
+    options.fallbackRetryDelayMs !== undefined
+      ? Math.min(
+          DEFAULT_DOWNLOAD_RETRY_DELAY_MS,
+          Math.max(0, options.fallbackRetryDelayMs),
+        )
+      : DEFAULT_DOWNLOAD_RETRY_DELAY_MS;
+  const baseDelayMs = Math.max(0, options.downloadRetryDelayMs ?? defaultBase);
+  const maxDelayMs = Math.max(
+    baseDelayMs,
+    options.downloadRetryMaxDelayMs ?? DEFAULT_DOWNLOAD_RETRY_MAX_DELAY_MS,
+  );
+  const maxDurationMs =
+    options.downloadMaxDurationMs !== undefined &&
+    Number.isFinite(options.downloadMaxDurationMs) &&
+    options.downloadMaxDurationMs > 0
+      ? Math.floor(options.downloadMaxDurationMs)
+      : DEFAULT_DOWNLOAD_MAX_DURATION_MS;
+
+  return {
+    maxConsecutiveFailures,
+    maxTotalAttempts,
+    maxDurationMs,
+    baseDelayMs,
+    maxDelayMs,
+    progressResetBytes: resolveProgressResetBytes(
+      options.totalBytes,
+      options.downloadProgressResetBytes,
+    ),
+  };
+}
+
+export function computeDownloadRetryDelayMs({
+  baseDelayMs,
+  maxDelayMs,
+  consecutiveFailures,
+  madeProgress,
+  random = Math.random,
+}: {
+  readonly baseDelayMs: number;
+  readonly maxDelayMs: number;
+  readonly consecutiveFailures: number;
+  readonly madeProgress: boolean;
+  readonly random?: () => number;
+}): number {
+  if (baseDelayMs <= 0) return 0;
+  const sample = Math.min(1, Math.max(0, random()));
+  if (madeProgress) {
+    // When the previous attempt advanced bytes before a proxy/QUIC reset,
+    // reconnect quickly with slight jitter to keep large resumes fast.
+    const jitterFactor = 0.8 + sample * 0.4;
+    return Math.min(maxDelayMs, Math.round(baseDelayMs * jitterFactor));
+  }
+  const exp = Math.min(Math.max(0, consecutiveFailures - 1), 10);
+  const raw = Math.min(maxDelayMs, baseDelayMs * 2 ** exp);
+  const jitterFactor = 0.85 + sample * 0.3;
+  return Math.min(maxDelayMs, Math.round(raw * jitterFactor));
+}
 
 export function partFilePath(file: string, pkg: UpdatePackage): string {
   return `${file}.${pkg.sha256.slice(0, 16)}.part`;
@@ -110,37 +469,59 @@ async function sleepForRetry(
 
 /**
  * Streams an update package into a sha256-keyed `.part` file with HTTP `Range`
- * + strong-`ETag` `If-Range` resume and bounded transient-network retries,
- * verifying the complete SHA-256 before promoting `partFile` to `file` with
- * Windows lock retries. Abort and non-corrupt HTTP failures keep `.part` so a
- * subsequent check resumes from the bytes already flushed to disk.
+ * + strong-`ETag` `If-Range` resume, progress-aware retry budget, and bounded
+ * jittered exponential backoff, verifying the complete SHA-256 before promoting
+ * `partFile` to `file` with Windows lock retries. Abort and non-corrupt network
+ * failures keep `.part` so a subsequent check resumes from the bytes already
+ * flushed to disk.
  */
 export async function downloadUpdatePackage(
   options: DownloadUpdatePackageOptions,
 ): Promise<void> {
-  const { url, file, partFile, pkg, platform, signal, rmOptions, onProgress } =
-    options;
+  const {
+    url,
+    file,
+    partFile,
+    pkg,
+    platform,
+    signal,
+    rmOptions,
+    onProgress,
+    onRetry,
+  } = options;
   if (signal.aborted) return;
 
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   await rm(file, rmOptions).catch(() => undefined);
 
   const fetcher = options.fetch ?? updateFetch;
-  const maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
-  const baseRetryDelayMs = Math.max(
-    0,
-    options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
-  );
+  const now = options.now ?? Date.now;
+  const startedAt = now();
+  const budget = resolveDownloadRetryBudget({
+    totalBytes: pkg.size,
+    downloadMaxAttempts: options.maxAttempts,
+    downloadRetryCount: options.maxConsecutiveFailures,
+    downloadMaxDurationMs: options.maxDurationMs,
+    downloadProgressResetBytes: options.progressResetBytes,
+    downloadRetryDelayMs: options.retryDelayMs,
+    downloadRetryMaxDelayMs: options.maxRetryDelayMs,
+  });
+
   let etag: string | undefined;
   let rangeResetsRemaining = 2;
   let subRangeContinues = 0;
   let cachedHash: { length: number; hash: Hash } | undefined;
+  let totalAttempts = 0;
+  let consecutiveFailures = 0;
+  let retryCount = 0;
 
-  for (let attempt = 1; attempt <= maxAttempts; ) {
+  for (;;) {
     if (signal.aborted) return;
+    totalAttempts += 1;
 
     let handle: FileHandle | undefined;
     let activeBody: ReadableStream<Uint8Array> | null = null;
+    let attemptStartOffset = 0;
     try {
       let offset = 0;
       const partStat = await stat(partFile).catch(() => undefined);
@@ -170,6 +551,7 @@ export async function downloadUpdatePackage(
         cachedHash = undefined;
       }
 
+      attemptStartOffset = offset;
       onProgress?.(offset, pkg.size, true);
 
       const response = await fetcher(
@@ -197,14 +579,18 @@ export async function downloadUpdatePackage(
         etag = undefined;
         if (rangeResetsRemaining > 0) {
           rangeResetsRemaining -= 1;
+          totalAttempts -= 1;
           continue;
         }
-        throw new HttpDownloadError(url.pathname, 416);
+        throw new DownloadHttpStatusError(`${url.pathname} returned 416`, 416);
       }
 
       if (!response.ok || !response.body) {
         await response.body?.cancel().catch(() => undefined);
-        throw new HttpDownloadError(url.pathname, response.status);
+        throw new DownloadHttpStatusError(
+          `${url.pathname} returned ${response.status}`,
+          response.status,
+        );
       }
       activeBody = response.body;
 
@@ -242,6 +628,7 @@ export async function downloadUpdatePackage(
           etag = undefined;
           if (rangeResetsRemaining > 0) {
             rangeResetsRemaining -= 1;
+            totalAttempts -= 1;
             continue;
           }
           throw new FatalDownloadError(
@@ -278,37 +665,56 @@ export async function downloadUpdatePackage(
       }
 
       handle = await open(partFile, append ? "a" : "w", 0o600);
-      const bodyStream = Readable.fromWeb(response.body as never);
+      const reader = response.body.getReader();
       activeBody = null;
+      const onAbort = () => {
+        void reader.cancel(signal.reason).catch(() => undefined);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
       let received = offset;
-      for await (const rawChunk of bodyStream) {
-        if (signal.aborted) {
-          await handle.close().catch(() => undefined);
-          handle = undefined;
-          return;
+      let streamCompleted = false;
+      try {
+        for (;;) {
+          if (signal.aborted) {
+            return;
+          }
+          const { done, value } = await reader.read();
+          if (done) {
+            streamCompleted = true;
+            break;
+          }
+          if (signal.aborted) {
+            return;
+          }
+          if (!value || value.byteLength === 0) continue;
+          const chunk = Buffer.isBuffer(value)
+            ? value
+            : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+          received += chunk.length;
+          if (received > pkg.size) {
+            throw new FatalDownloadError(
+              "Update package is larger than announced",
+            );
+          }
+          let written = 0;
+          while (written < chunk.length) {
+            const { bytesWritten } = await handle.write(
+              chunk,
+              written,
+              chunk.length - written,
+            );
+            written += bytesWritten;
+          }
+          hash.update(chunk);
+          cachedHash = { length: received, hash };
+          onProgress?.(received, pkg.size, false);
         }
-        const chunk = Buffer.isBuffer(rawChunk)
-          ? rawChunk
-          : Buffer.from(rawChunk);
-        if (chunk.length === 0) continue;
-        received += chunk.length;
-        if (received > pkg.size) {
-          throw new FatalDownloadError(
-            "Update package is larger than announced",
-          );
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+        if (!streamCompleted) {
+          await reader.cancel().catch(() => undefined);
         }
-        let written = 0;
-        while (written < chunk.length) {
-          const { bytesWritten } = await handle.write(
-            chunk,
-            written,
-            chunk.length - written,
-          );
-          written += bytesWritten;
-        }
-        hash.update(chunk);
-        cachedHash = { length: received, hash };
-        onProgress?.(received, pkg.size, false);
+        reader.releaseLock();
       }
       await handle.close();
       handle = undefined;
@@ -324,6 +730,7 @@ export async function downloadUpdatePackage(
         subRangeContinues < MAX_SUB_RANGE_CONTINUES
       ) {
         subRangeContinues += 1;
+        totalAttempts -= 1;
         continue;
       }
 
@@ -344,6 +751,7 @@ export async function downloadUpdatePackage(
         etag = undefined;
         if (append && rangeResetsRemaining > 0) {
           rangeResetsRemaining -= 1;
+          totalAttempts -= 1;
           continue;
         }
         throw new FatalDownloadError(
@@ -367,21 +775,62 @@ export async function downloadUpdatePackage(
         handle = undefined;
       }
       if (signal.aborted) return;
-      if (error instanceof FatalDownloadError) {
+
+      const classified = classifyDownloadError(error);
+      if (classified.deletePart) {
+        cachedHash = undefined;
         await rm(partFile, rmOptions).catch(() => undefined);
+      }
+      if (!classified.retryable) {
         throw error;
       }
-      if (error instanceof HttpDownloadError && !error.retryable) {
-        if (error.status === 416) {
-          await rm(partFile, rmOptions).catch(() => undefined);
-        }
+
+      const afterStat = await stat(partFile).catch(() => undefined);
+      const afterOffset =
+        afterStat?.isFile() && afterStat.size >= 0 && afterStat.size <= pkg.size
+          ? afterStat.size
+          : 0;
+      const advancedBytes = Math.max(0, afterOffset - attemptStartOffset);
+      const madeProgress = advancedBytes >= budget.progressResetBytes;
+      if (madeProgress) {
+        consecutiveFailures = 0;
+      } else {
+        consecutiveFailures += 1;
+      }
+
+      const elapsedMs = Math.max(0, now() - startedAt);
+      if (
+        totalAttempts >= budget.maxTotalAttempts ||
+        consecutiveFailures > budget.maxConsecutiveFailures ||
+        elapsedMs >= budget.maxDurationMs
+      ) {
         throw error;
       }
-      if (attempt >= maxAttempts) {
-        throw error;
-      }
-      const delayMs = baseRetryDelayMs * 2 ** (attempt - 1);
-      attempt += 1;
+
+      const delayMs = computeDownloadRetryDelayMs({
+        baseDelayMs: budget.baseDelayMs,
+        maxDelayMs: budget.maxDelayMs,
+        consecutiveFailures,
+        madeProgress,
+        random: options.retryJitter,
+      });
+      retryCount += 1;
+      onProgress?.(afterOffset, pkg.size, true);
+      onRetry?.({
+        attempt: retryCount,
+        maxAttempts: budget.maxTotalAttempts,
+        consecutiveFailures,
+        maxConsecutiveFailures: budget.maxConsecutiveFailures,
+        delayMs,
+        resumedBytes: afterOffset,
+        bytesTotal: pkg.size,
+        advancedBytes,
+        errorKind: classified.errorKind,
+        errorMessage: redactDiagnostics(
+          error instanceof Error ? error.message : String(error),
+        ),
+      });
+
       const keepGoing = await sleepForRetry(delayMs, signal);
       if (!keepGoing) return;
     }

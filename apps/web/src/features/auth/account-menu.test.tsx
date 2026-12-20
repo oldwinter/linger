@@ -707,4 +707,56 @@ describe("AccountMenu unsaved document logout confirmation", () => {
     );
     expect(openGuide).toHaveBeenCalledWith({ mode: "revisit" });
   });
+
+  it("shows in-place checking and up-to-date feedback inside AccountMenu and opens the update sheet when a new version is found", async () => {
+    let resolveCheck!: () => void;
+    const { update, push } = installDesktop({ kind: "idle" });
+    update.check.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCheck = resolve;
+        }),
+    );
+    const onOpenPanel = vi.fn((event: Event) => event.preventDefault());
+    window.addEventListener(DESKTOP_UPDATE_PANEL_OPEN_EVENT, onOpenPanel);
+
+    try {
+      renderMenu();
+      await vi.waitFor(() => expect(update.getState).toHaveBeenCalled());
+      const menu = await openMenu();
+      const updatesRow = within(menu).getByRole("menuitem", {
+        name: "Check for Updates",
+      });
+
+      // Clicking while idle keeps the menu open and shows inline checking state.
+      fireEvent.click(updatesRow);
+      expect(update.check).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("menu", { name: "Account menu" })).toBeVisible();
+      expect(updatesRow).toHaveTextContent("Checking for updates…");
+      expect(updatesRow).toBeDisabled();
+      expect(onOpenPanel).not.toHaveBeenCalled();
+
+      // Settling in idle shows green up-to-date status with version right inside the menu row.
+      await act(async () => {
+        push({ kind: "idle" });
+        resolveCheck();
+      });
+      await vi.waitFor(() =>
+        expect(updatesRow).toHaveTextContent(/Up to date \(v0\.1\.3\)/),
+      );
+      expect(screen.getByRole("menu", { name: "Account menu" })).toBeVisible();
+      expect(onOpenPanel).not.toHaveBeenCalled();
+
+      // A second check that discovers an update closes the menu and opens the sheet directly.
+      fireEvent.click(updatesRow);
+      await act(async () => {
+        push({ kind: "ready", version: "0.1.4", scope: "shell" });
+        resolveCheck();
+      });
+      await vi.waitFor(() => expect(onOpenPanel).toHaveBeenCalledOnce());
+      expect(screen.queryByRole("menu")).toBeNull();
+    } finally {
+      window.removeEventListener(DESKTOP_UPDATE_PANEL_OPEN_EVENT, onOpenPanel);
+    }
+  });
 });

@@ -1,7 +1,11 @@
 import { EventEmitter } from "node:events";
 
 import type { Language } from "../i18n/language.js";
-import type { ConfiguredUpdateChannel, IMessageStatus } from "../shared/api.js";
+import type {
+  ConfiguredUpdateChannel,
+  DesktopUpdateOpenPanelPayload,
+  IMessageStatus,
+} from "../shared/api.js";
 import type { TeachTaskSessionSnapshot } from "../shared/teach-task.js";
 import type {
   WorldRadioCommand,
@@ -111,6 +115,7 @@ export interface BusEvents {
   "status.changed": [status: { tone: string; label: string }];
   "update.changed": [state: string];
   "update.channel_changed": [channel: ConfiguredUpdateChannel];
+  "update.open_panel": [payload: DesktopUpdateOpenPanelPayload];
   "update.progress": [];
   // V2 modular incremental update events.
   "bundle.staged": [appVersion: string, changedModules: readonly string[]];

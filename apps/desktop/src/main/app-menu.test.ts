@@ -983,4 +983,61 @@ describe("AppMenuModule", () => {
 
     await host.stop("quit");
   });
+
+  it("raises the main window and emits update.open_panel when Check for Updates is clicked from macOS App Menu", async () => {
+    const applied: MenuItemConstructorOptions[][] = [];
+    const show = vi.fn();
+    const focusApp = vi.fn();
+    const check = vi.fn(async () => {});
+    const openedPanels: unknown[] = [];
+    const bus = new EventBus();
+    bus.on("update.open_panel", (payload) => openedPanels.push(payload));
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+          check,
+          install: vi.fn(),
+        } as never,
+        { ...stubModule("QuickNote"), show: vi.fn() } as never,
+        { ...stubModule("MobileCompanion"), show: vi.fn() } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+          openLogs: vi.fn(),
+          save: vi.fn(),
+        } as never,
+        {
+          ...stubModule("WindowManager"),
+          show,
+        } as never,
+        new AppMenuModule({
+          platform: "darwin",
+          setMenu: (template) => applied.push(template),
+          focusApp,
+          quit: vi.fn(),
+        }),
+      ],
+      {},
+      bus,
+    );
+
+    await host.start();
+    const checkItem = submenuOf(applied[0]!, 0).find(
+      (item) => item.label === "Check for Updates…",
+    );
+    expect(checkItem).toBeDefined();
+    checkItem?.click?.(undefined as never, undefined, undefined as never);
+
+    expect(show).toHaveBeenCalledOnce();
+    expect(focusApp).toHaveBeenCalledOnce();
+    expect(check).toHaveBeenCalledOnce();
+    expect(openedPanels).toEqual([{ source: "app-menu", checkStarted: true }]);
+
+    await host.stop("quit");
+  });
 });

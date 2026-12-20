@@ -1,4 +1,9 @@
-import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
+import {
+  generateKeyPairSync,
+  randomBytes,
+  sign,
+  type KeyObject,
+} from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -2430,5 +2435,288 @@ describe("BundleUpdaterModule", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("resumes bundle tar.zst downloads via HTTP Range across repeated ECONNRESET drops, emits cached .part progress before fetch, and retains .part on transient failure vs removes on checksum mismatch", async () => {
+    const home = await makeTempDir("linger-updater-resume-home-");
+    const payloadV1 = await makeTempDir("linger-updater-resume-p1-");
+    const payloadV2 = await makeTempDir("linger-updater-resume-p2-");
+    const out = await makeTempDir("linger-updater-resume-out-");
+
+    await writeFile(path.join(payloadV1, "index.html"), "v1", "utf8");
+    // Write incompressible bytes so the .tar.zst spans multiple resume slices.
+    await writeFile(path.join(payloadV2, "bundle.bin"), randomBytes(16 * 1024));
+
+    const basePack = await packDeterministicTarZst(payloadV1, out, "shared");
+    const webV2Pack = await packDeterministicTarZst(payloadV2, out, "web");
+    const webV2Bytes = await readFile(webV2Pack.filePath);
+    expect(webV2Bytes.length).toBeGreaterThan(2048);
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicPem = publicKey
+      .export({ type: "spki", format: "pem" })
+      .toString();
+
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      updateFeedUrl: "https://cdn.example.com/linger",
+      updateChannel: "stable",
+      installId: "resume-test-install",
+    });
+    const bus = new EventBus();
+    const observedStates: Array<ReturnType<BundleUpdaterModule["state"]>> = [];
+
+    const nodeDepsHash = `sha256:${"a".repeat(64)}`;
+    const nodeDepsShortId = `nd-${"a".repeat(16)}`;
+    const mkRef = (id: string, pack: typeof basePack) => ({
+      artifactId: `${id}-${pack.sha256.slice(0, 12)}`,
+      format: "tar.zst" as const,
+      url: `https://cdn.example.com/linger/bundles/${id}/${id}.tar.zst`,
+      sha256: pack.sha256,
+      size: pack.size,
+    });
+
+    const manifestV2: AppManifestV3 = {
+      schema: 3,
+      channel: "stable",
+      releaseId: "r-0.10.4",
+      appVersion: "0.10.4",
+      publishedAt: "2026-12-20T12:00:00Z",
+      rollout: { percent: 100 },
+      compat: {
+        minShellVersion: "0.2.0",
+        minNativeDepsHash: nodeDepsHash,
+        runnerGatewayProtocol: 1,
+        dbSchemaEpoch: 892,
+        rollbackSafe: true,
+      },
+      bundles: {
+        web: {
+          arch: "noarch",
+          originAppVersion: "0.10.4",
+          inputHash: "1".repeat(64),
+          artifact: mkRef("web", webV2Pack),
+        },
+        backend: {
+          arch: "per-target",
+          originAppVersion: "0.10.3",
+          inputHash: "2".repeat(64),
+          nativeDepsHash: nodeDepsHash,
+          targets: { "darwin-arm64": mkRef("backend", basePack) },
+        },
+        "node-native-deps": {
+          arch: "per-target",
+          originAppVersion: "0.2.0",
+          inputHash: "3".repeat(64),
+          targets: { "darwin-arm64": mkRef("node-native-deps", basePack) },
+        },
+      },
+    };
+    const signed = makeSignedPayload(manifestV2, privateKey);
+
+    // Phase 1: Drop after 4 slices with ECONNRESET so retry budget exhausts while
+    // retaining the .part file; then Phase 2 resumes from the retained .part file
+    // and completes across 3 more transient drops (exceeding consecutive retry limit = 1).
+    let mode: "exhaust" | "resume" | "corrupt" = "exhaust";
+    const rangeHeaders: Array<string | null> = [];
+    const sliceBytes = Math.ceil(webV2Bytes.length / 5);
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/app-manifest.json")) {
+        return new Response(new Uint8Array(signed.bytes), { status: 200 });
+      }
+      if (url.endsWith("/app-manifest.json.sig")) {
+        return new Response(signed.sig, { status: 200 });
+      }
+      const headers = new Headers(init?.headers);
+      const range = headers.get("range");
+      rangeHeaders.push(range);
+      const start = range ? Number(/^bytes=(\d+)-$/.exec(range)?.[1] ?? 0) : 0;
+
+      if (mode === "corrupt") {
+        const corrupted = Buffer.from(webV2Bytes);
+        corrupted[0] = (corrupted[0] ?? 0) ^ 0xff;
+        return new Response(new Uint8Array(corrupted), {
+          status: 200,
+          headers: {
+            "content-length": String(corrupted.length),
+            etag: '"bundle-corrupt"',
+          },
+        });
+      }
+
+      if (mode === "exhaust" && start >= sliceBytes) {
+        const err = new Error("read ECONNRESET");
+        (err as NodeJS.ErrnoException).code = "ECONNRESET";
+        throw err;
+      }
+
+      const end = Math.min(webV2Bytes.length, start + sliceBytes);
+      const chunk = webV2Bytes.subarray(start, end);
+      const isFinal = end >= webV2Bytes.length;
+
+      let sent = false;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(new Uint8Array(chunk));
+            if (isFinal) {
+              controller.close();
+            }
+            return;
+          }
+          const err = new Error("read ECONNRESET");
+          (err as NodeJS.ErrnoException).code = "ECONNRESET";
+          controller.error(err);
+        },
+      });
+      return new Response(stream, {
+        status: start > 0 ? 206 : 200,
+        headers: {
+          "content-length": String(webV2Bytes.length - start),
+          ...(start > 0
+            ? {
+                "content-range": `bytes ${start}-${webV2Bytes.length - 1}/${webV2Bytes.length}`,
+              }
+            : {}),
+          etag: '"bundle-v2"',
+        },
+      });
+    };
+
+    const updater = new BundleUpdaterModule({
+      shellVersion: "0.2.0",
+      target: "darwin-arm64",
+      enabled: true,
+      checkDelayMs: 60 * 60_000,
+      downloadRetryCount: 1,
+      downloadMaxTotalAttempts: 12,
+      downloadProgressResetBytes: 512,
+      downloadRetryDelayMs: 1,
+      downloadRetryMaxDelayMs: 2,
+      downloadRetryJitter: () => 0.5,
+      progressEmitIntervalMs: 0,
+      fetch: mockFetch,
+      publicKey: publicPem,
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        updater,
+      ],
+      { config, log: noopLog, bus },
+    );
+    bus.on("bundle.update_changed", () => {
+      observedStates.push(updater.state());
+    });
+    await host.start();
+    await store.stageNodeDepsArchive(
+      nodeDepsShortId,
+      basePack.filePath,
+      basePack.sha256,
+    );
+    await store.stageModuleArchive(
+      "backend",
+      `backend-${basePack.sha256.slice(0, 12)}`,
+      basePack.filePath,
+      basePack.sha256,
+    );
+
+    // Phase 1: fails after downloading first slice and exhausting consecutive retries.
+    await updater.check();
+    const failedState = updater.state();
+    expect(failedState).toMatchObject({
+      kind: "failed",
+      phase: "download",
+      version: "0.10.4",
+      errorKind: "network",
+      resumedBytes: sliceBytes,
+      bytesTotal: webV2Bytes.length,
+    });
+    const stagingDir = store.downloadsDir;
+    const partFilesAfterNetworkFailure = (await readdir(stagingDir)).filter(
+      (name) => name.endsWith(".part"),
+    );
+    expect(partFilesAfterNetworkFailure).toHaveLength(1);
+
+    // Phase 2: restart check -> must emit existing cached bytes BEFORE fetching and
+    // resume via HTTP Range across 4 remaining slices (exceeding downloadRetryCount=1).
+    mode = "resume";
+    observedStates.length = 0;
+    rangeHeaders.length = 0;
+    await updater.check();
+
+    expect(updater.state()).toEqual({
+      kind: "staged",
+      version: "0.10.4",
+      changedModules: ["web"],
+    });
+    const firstDownloading = observedStates.find(
+      (s) => s.kind === "downloading",
+    );
+    expect(firstDownloading).toMatchObject({
+      kind: "downloading",
+      bytesDownloaded: sliceBytes,
+      resumedBytes: sliceBytes,
+      bytesTotal: webV2Bytes.length,
+    });
+    expect(
+      observedStates.some((s) => s.kind === "downloading" && s.retrying),
+    ).toBe(true);
+    expect(rangeHeaders[0]).toBe(`bytes=${sliceBytes}-`);
+    expect(rangeHeaders.length).toBeGreaterThanOrEqual(4);
+
+    // Phase 3: verification mismatch on a fresh checksum must delete .part and report errorKind: "verification".
+    const badManifest: AppManifestV3 = {
+      ...manifestV2,
+      appVersion: "0.10.5",
+      releaseId: "r-0.10.5",
+      bundles: {
+        ...manifestV2.bundles,
+        web: {
+          ...manifestV2.bundles.web,
+          originAppVersion: "0.10.5",
+          artifact: {
+            ...manifestV2.bundles.web.artifact,
+            artifactId: "web-badchecksum01",
+            sha256: "f".repeat(64),
+          },
+        },
+      },
+    };
+    const badSigned = makeSignedPayload(badManifest, privateKey);
+    signed.bytes.fill(0);
+    Object.assign(signed, badSigned);
+    mode = "corrupt";
+    await updater.check();
+    const verifyFailed = updater.state();
+    expect(verifyFailed).toMatchObject({
+      kind: "failed",
+      phase: "download",
+      errorKind: "verification",
+    });
+    expect(
+      verifyFailed.kind === "failed" ? verifyFailed.resumedBytes : undefined,
+    ).toBeUndefined();
+    const partFilesAfterChecksumMismatch = (await readdir(stagingDir)).filter(
+      (name) => name.endsWith(".part"),
+    );
+    expect(partFilesAfterChecksumMismatch).toHaveLength(0);
+
+    await host.stop("quit");
   });
 });

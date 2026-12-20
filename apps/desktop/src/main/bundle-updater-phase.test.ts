@@ -104,6 +104,8 @@ describe("BundleUpdaterModule failure phases and shellVersion floor", () => {
       target: "darwin-arm64",
       enabled: true,
       checkDelayMs: 60 * 60_000,
+      downloadRetryCount: 1,
+      downloadRetryDelayMs: 0,
       publicKey: publicPem,
       fetch: async (input) => {
         const url =
@@ -152,6 +154,7 @@ describe("BundleUpdaterModule failure phases and shellVersion floor", () => {
         kind: "failed",
         error: "Refusing direct update connection to restricted IP address",
         phase: "check",
+        errorKind: "network",
       });
 
       // Even without current.json, never downgrade below shellVersion 0.7.0.
@@ -174,11 +177,12 @@ describe("BundleUpdaterModule failure phases and shellVersion floor", () => {
       // Newer 0.7.1 manifest failing during bundle download reports phase: 'download' + version.
       mode = "download-fail";
       await updater.check();
-      expect(updater.state()).toEqual({
+      expect(updater.state()).toMatchObject({
         kind: "failed",
         error: expect.stringContaining("503"),
         phase: "download",
         version: "0.7.1",
+        errorKind: "network",
       });
     } finally {
       await host.stop("quit");

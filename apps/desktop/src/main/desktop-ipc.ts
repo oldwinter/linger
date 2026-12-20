@@ -997,6 +997,20 @@ export class DesktopIpcModule implements Module {
       await openDesktopUpdateDownloadPage({ updater, bundleUpdater });
     });
     handle(IPC.updateDownload, async () => {
+      const shellState = updater.state();
+      const shellWantsDownload =
+        (shellState.kind === "available" && shellState.downloadPending) ||
+        (shellState.kind === "failed" && shellState.phase === "download");
+      if (shellWantsDownload && typeof updater.download === "function") {
+        await updater.download();
+        return;
+      }
+      const bundleState = bundleUpdater?.state();
+      if (bundleState?.kind === "failed" && bundleState.phase === "download") {
+        await checkDesktopUpdates({ updater, bundleUpdater });
+        await orchestrator?.waitForStaging?.();
+        return;
+      }
       if (typeof updater.download === "function") {
         await updater.download();
         return;
@@ -1469,6 +1483,9 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("computer.changed", push),
       ctx.bus.on("update.changed", pushUpdate),
       ctx.bus.on("update.progress", pushUpdate),
+      ctx.bus.on("update.open_panel", (payload) =>
+        sendToWindow(IPC.updateOpenPanelEvent, payload),
+      ),
       ctx.bus.on("bundle.update_changed", pushUpdate),
       offDeferredUpgrade,
       ctx.bus.on("pocket-note.updated", (payload) =>

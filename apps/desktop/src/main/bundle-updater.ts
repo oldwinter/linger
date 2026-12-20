@@ -1,10 +1,14 @@
-import { createHash, randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createWriteStream } from "node:fs";
-import { lstat, mkdir, rename, rm } from "node:fs/promises";
+import { createHash, type Hash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  rename,
+  rm,
+  type FileHandle,
+} from "node:fs/promises";
 import path from "node:path";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 
 import type {
   BundleModuleId,
@@ -14,7 +18,10 @@ import type {
   ReleaseModuleEntry,
 } from "@linger/local-installation/release-descriptor";
 
-import type { DesktopUpdateFailurePhase } from "../shared/api.js";
+import type {
+  DesktopUpdateErrorKind,
+  DesktopUpdateFailurePhase,
+} from "../shared/api.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import {
   allowLoopbackUpdateFeed,
@@ -23,6 +30,7 @@ import {
   configuredUpdateFeedUrl,
   isAutoCheckUpdatesEnabled,
 } from "./config.js";
+import { redactDiagnostics } from "./diagnostics-redaction.js";
 import type { Module, ModuleContext } from "./modules.js";
 import {
   DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD,
@@ -31,6 +39,14 @@ import {
   formatEscalatedCheckDiagnostic,
   type UpdateCheckErrorCategory,
 } from "./update-diagnostics.js";
+import {
+  DownloadTimeoutError,
+  TruncatedDownloadError,
+  UpdateVerificationError,
+  classifyDownloadError,
+  computeDownloadRetryDelayMs,
+  resolveDownloadRetryBudget,
+} from "./update-download.js";
 import { updateFetch } from "./update-fetch.js";
 import {
   DEFAULT_FEED_URL,
@@ -62,6 +78,13 @@ export type BundleUpdaterState =
       readonly changedModules: readonly AllBundleId[];
       readonly bytesDownloaded: number;
       readonly bytesTotal: number;
+      readonly resumedBytes?: number;
+      readonly retrying?: boolean;
+      readonly attempt?: number;
+      readonly maxAttempts?: number;
+      readonly retryDelayMs?: number;
+      readonly errorKind?: DesktopUpdateErrorKind;
+      readonly errorMessage?: string;
     }
   | {
       readonly kind: "staged";
@@ -78,6 +101,10 @@ export type BundleUpdaterState =
       readonly error: string;
       readonly phase?: DesktopUpdateFailurePhase;
       readonly version?: string;
+      readonly errorKind?: DesktopUpdateErrorKind;
+      readonly resumedBytes?: number;
+      readonly bytesTotal?: number;
+      readonly attempts?: number;
     };
 
 export interface BundleUpdaterDiagnostics {
@@ -119,6 +146,14 @@ export interface BundleUpdaterOptions {
   readonly retryDelayMs?: number;
   readonly manifestTimeoutMs?: number;
   readonly downloadIdleTimeoutMs?: number;
+  readonly downloadRetryCount?: number;
+  readonly downloadMaxAttempts?: number;
+  readonly downloadMaxTotalAttempts?: number;
+  readonly downloadMaxDurationMs?: number;
+  readonly downloadProgressResetBytes?: number;
+  readonly downloadRetryDelayMs?: number;
+  readonly downloadRetryMaxDelayMs?: number;
+  readonly downloadRetryJitter?: () => number;
   readonly progressEmitIntervalMs?: number;
   readonly failureEscalationThreshold?: number;
   readonly updateCooldownMs?: number;
@@ -593,13 +628,37 @@ export class BundleUpdaterModule implements Module {
 
       failurePhase = "download";
       targetVersion = resolved.appVersion;
-      const stageResult = await this.#downloadAndStageDiff(
-        resolvedSigned,
-        feed,
-        store,
-        currentDesc,
-        stopSignal,
-      );
+      let downloadFailureDetails:
+        | {
+            readonly errorKind: DesktopUpdateErrorKind;
+            readonly resumedBytes?: number;
+            readonly bytesTotal?: number;
+            readonly attempts?: number;
+          }
+        | undefined;
+      let stageResult: {
+        readonly changedModules: AllBundleId[];
+        readonly skipped?: boolean;
+      };
+      try {
+        stageResult = await this.#downloadAndStageDiff(
+          resolvedSigned,
+          feed,
+          store,
+          currentDesc,
+          stopSignal,
+          (details) => {
+            downloadFailureDetails = details;
+          },
+        );
+      } catch (downloadError) {
+        if (downloadFailureDetails) {
+          (
+            downloadError as { __lingerFailureDetails?: unknown }
+          ).__lingerFailureDetails = downloadFailureDetails;
+        }
+        throw downloadError;
+      }
       if (stopSignal.aborted || this.#generation !== generation) {
         this.#setState({ kind: "idle" });
         return;
@@ -1002,10 +1061,30 @@ export class BundleUpdaterModule implements Module {
       readonly nodeDepsShortId?: string;
     }[],
     stopSignal: AbortSignal,
+    onFailureDetails?: (details: {
+      readonly errorKind: DesktopUpdateErrorKind;
+      readonly resumedBytes?: number;
+      readonly bytesTotal?: number;
+      readonly attempts?: number;
+    }) => void,
   ): Promise<AllBundleId[]> {
     const appChangedIds: AllBundleId[] = appTasks.map((t) => t.id);
     const bytesTotal = appTasks.reduce((sum, t) => sum + t.artifact.size, 0);
-    let bytesDownloaded = 0;
+    const preExistingPerTask = await Promise.all(
+      appTasks.map(async (task) => {
+        const destFile = path.join(
+          store.downloadsDir,
+          `${task.artifact.artifactId}.tar.zst`,
+        );
+        return this.#peekArtifactPartSize(
+          `${destFile}.${task.artifact.sha256.slice(0, 16)}.part`,
+          task.artifact.size,
+        );
+      }),
+    );
+    const initialResumed = preExistingPerTask.reduce((a, b) => a + b, 0);
+    let bytesDownloaded = initialResumed;
+    let completedBaseBytes = 0;
     const now = this.#options.now ?? (() => Date.now());
     const progressEmitIntervalMs = Math.max(
       0,
@@ -1013,34 +1092,84 @@ export class BundleUpdaterModule implements Module {
     );
     let lastProgressEmitAt = 0;
     let lastProgressEmitBytes = -1;
-    const reportDownloadProgress = (force: boolean): void => {
+    let lastProgressRetrying = false;
+    let lastProgressAttempt: number | undefined;
+
+    interface BundleProgressMeta {
+      readonly resumedBytes?: number;
+      readonly retrying?: boolean;
+      readonly attempt?: number;
+      readonly maxAttempts?: number;
+      readonly retryDelayMs?: number;
+      readonly errorKind?: DesktopUpdateErrorKind;
+      readonly errorMessage?: string;
+    }
+
+    const reportDownloadProgress = (
+      force: boolean,
+      meta?: BundleProgressMeta,
+    ): void => {
+      const clamped = Math.min(bytesTotal, Math.max(0, bytesDownloaded));
+      const isTerminalProgress = bytesTotal > 0 && clamped >= bytesTotal;
+      const retrying = !isTerminalProgress && meta?.retrying === true;
+      const resumedBytes =
+        !isTerminalProgress && meta?.resumedBytes && meta.resumedBytes > 0
+          ? Math.min(bytesTotal, meta.resumedBytes)
+          : undefined;
       const nextState: BundleUpdaterState = {
         kind: "downloading",
         version: manifest.appVersion,
         changedModules: appChangedIds,
-        bytesDownloaded,
+        bytesDownloaded: clamped,
         bytesTotal,
+        ...(resumedBytes !== undefined ? { resumedBytes } : {}),
+        ...(retrying
+          ? {
+              retrying: true,
+              ...(meta?.attempt !== undefined ? { attempt: meta.attempt } : {}),
+              ...(meta?.maxAttempts !== undefined
+                ? { maxAttempts: meta.maxAttempts }
+                : {}),
+              ...(meta?.retryDelayMs !== undefined
+                ? { retryDelayMs: meta.retryDelayMs }
+                : {}),
+              ...(meta?.errorKind ? { errorKind: meta.errorKind } : {}),
+              ...(meta?.errorMessage
+                ? { errorMessage: meta.errorMessage }
+                : {}),
+            }
+          : {}),
       };
       this.#state = nextState;
-      if (bytesDownloaded === lastProgressEmitBytes) return;
+      const retryChanged =
+        retrying !== lastProgressRetrying ||
+        (retrying && meta?.attempt !== lastProgressAttempt);
+      if (clamped === lastProgressEmitBytes && !retryChanged) return;
       const currentMs = now();
-      const isTerminalProgress =
-        bytesTotal > 0 && bytesDownloaded >= bytesTotal;
       if (
         !force &&
+        !retryChanged &&
         !isTerminalProgress &&
         currentMs - lastProgressEmitAt < progressEmitIntervalMs
       ) {
         return;
       }
       lastProgressEmitAt = currentMs;
-      lastProgressEmitBytes = bytesDownloaded;
+      lastProgressEmitBytes = clamped;
+      lastProgressRetrying = retrying;
+      lastProgressAttempt = retrying ? meta?.attempt : undefined;
       this.#ctx?.bus.emit("bundle.update_changed", nextState.kind);
     };
 
-    if (appTasks.length > 0) reportDownloadProgress(true);
+    if (appTasks.length > 0) {
+      reportDownloadProgress(
+        true,
+        initialResumed > 0 ? { resumedBytes: initialResumed } : undefined,
+      );
+    }
 
-    for (const task of appTasks) {
+    for (let i = 0; i < appTasks.length; i += 1) {
+      const task = appTasks[i]!;
       if (stopSignal.aborted) {
         throw stopSignal.reason ?? new Error("Aborted");
       }
@@ -1048,17 +1177,48 @@ export class BundleUpdaterModule implements Module {
         store.downloadsDir,
         `${task.artifact.artifactId}.tar.zst`,
       );
-      const baseDownloaded = bytesDownloaded;
+      const remainingCached = preExistingPerTask
+        .slice(i + 1)
+        .reduce((a, b) => a + b, 0);
+      const baseDownloaded = completedBaseBytes;
       await this.#downloadWithMirrors(
         feed,
         task.artifact,
         destFile,
-        (attemptBytes) => {
-          bytesDownloaded = baseDownloaded + attemptBytes;
-          reportDownloadProgress(false);
+        (attemptBytes, meta) => {
+          bytesDownloaded = baseDownloaded + attemptBytes + remainingCached;
+          reportDownloadProgress(Boolean(meta?.force || meta?.retrying), {
+            ...(meta?.resumedBytes !== undefined
+              ? {
+                  resumedBytes:
+                    baseDownloaded + meta.resumedBytes + remainingCached,
+                }
+              : {}),
+            ...(meta?.retrying ? { retrying: true } : {}),
+            ...(meta?.attempt !== undefined ? { attempt: meta.attempt } : {}),
+            ...(meta?.maxAttempts !== undefined
+              ? { maxAttempts: meta.maxAttempts }
+              : {}),
+            ...(meta?.retryDelayMs !== undefined
+              ? { retryDelayMs: meta.retryDelayMs }
+              : {}),
+            ...(meta?.errorKind ? { errorKind: meta.errorKind } : {}),
+            ...(meta?.errorMessage ? { errorMessage: meta.errorMessage } : {}),
+          });
         },
         stopSignal,
+        (details) => {
+          const totalResumed =
+            baseDownloaded + (details.resumedBytes ?? 0) + remainingCached;
+          onFailureDetails?.({
+            errorKind: details.errorKind,
+            ...(totalResumed > 0 ? { resumedBytes: totalResumed } : {}),
+            bytesTotal,
+            attempts: details.attempts,
+          });
+        },
       );
+      completedBaseBytes += task.artifact.size;
       try {
         if (stopSignal.aborted) {
           throw stopSignal.reason ?? new Error("Aborted");
@@ -1214,6 +1374,12 @@ export class BundleUpdaterModule implements Module {
     store: BundleStoreModule,
     currentDesc: LocalReleaseDescriptor | undefined,
     stopSignal: AbortSignal,
+    onFailureDetails?: (details: {
+      readonly errorKind: DesktopUpdateErrorKind;
+      readonly resumedBytes?: number;
+      readonly bytesTotal?: number;
+      readonly attempts?: number;
+    }) => void,
   ): Promise<{
     readonly changedModules: AllBundleId[];
     readonly skipped?: boolean;
@@ -1248,6 +1414,7 @@ export class BundleUpdaterModule implements Module {
       store,
       appTasks,
       stopSignal,
+      onFailureDetails,
     );
 
     const lmResult = lmPlan.readyToStage
@@ -1300,6 +1467,7 @@ export class BundleUpdaterModule implements Module {
     initialUrl: URL,
     signal: AbortSignal,
     idleTimeoutMs?: number,
+    extraHeaders?: Readonly<Record<string, string>>,
   ): Promise<Response> {
     if (!this.#options.fetch) {
       if (!isAllowedFeedUrl(initialUrl)) {
@@ -1311,6 +1479,7 @@ export class BundleUpdaterModule implements Module {
         return await updateFetch(initialUrl, {
           signal,
           ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+          ...(extraHeaders ? { headers: extraHeaders } : {}),
           allowLocal: allowLoopbackUpdateFeed(),
         });
       } catch (error) {
@@ -1325,6 +1494,10 @@ export class BundleUpdaterModule implements Module {
       }
     }
     const fetchImpl = this.#options.fetch;
+    const requestHeaders: Record<string, string> = {
+      "User-Agent": ZERO_UPLOAD_USER_AGENT,
+      ...(extraHeaders ?? {}),
+    };
     let current = initialUrl;
     let requireHttps = initialUrl.protocol === "https:";
     const initialRestricted = isRestrictedNetworkHost(initialUrl.hostname);
@@ -1357,7 +1530,7 @@ export class BundleUpdaterModule implements Module {
           redirect: "follow",
           signal,
           credentials: "omit",
-          headers: { "User-Agent": ZERO_UPLOAD_USER_AGENT },
+          headers: requestHeaders,
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1367,7 +1540,7 @@ export class BundleUpdaterModule implements Module {
               redirect: "follow",
               signal,
               credentials: "omit",
-              headers: { "User-Agent": ZERO_UPLOAD_USER_AGENT },
+              headers: requestHeaders,
             });
           } catch (fallbackError) {
             const fallbackMessage =
@@ -1539,64 +1712,283 @@ export class BundleUpdaterModule implements Module {
     return Buffer.concat(chunks, total);
   }
 
+  async #peekArtifactPartSize(
+    partPath: string,
+    expectedSize: number,
+  ): Promise<number> {
+    const info = await lstat(partPath).catch(() => undefined);
+    if (!info || info.isSymbolicLink() || !info.isFile()) return 0;
+    if (info.size <= 0 || info.size > expectedSize) return 0;
+    return info.size;
+  }
+
+  async #hashArtifactPrefix(
+    partPath: string,
+    expectedLength: number,
+    signal: AbortSignal,
+  ): Promise<Hash | undefined> {
+    const hash = createHash("sha256");
+    let read = 0;
+    try {
+      for await (const chunk of createReadStream(partPath, { signal })) {
+        if (signal.aborted) throw signal.reason ?? new Error("Aborted");
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        read += buf.length;
+        if (read > expectedLength) return undefined;
+        hash.update(buf);
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return undefined;
+    }
+    return read === expectedLength ? hash : undefined;
+  }
+
+  async #sleepRetryDelay(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) throw signal.reason ?? new Error("Aborted");
+    if (ms <= 0) return;
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new Error("Aborted"));
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      timer.unref?.();
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   async #downloadWithMirrors(
     feed: string,
     artifact: ArtifactRef,
     destPath: string,
-    onAttemptProgress: (attemptBytes: number) => void,
+    onAttemptProgress: (
+      attemptBytes: number,
+      meta?: {
+        readonly force?: boolean;
+        readonly resumedBytes?: number;
+        readonly retrying?: boolean;
+        readonly attempt?: number;
+        readonly maxAttempts?: number;
+        readonly retryDelayMs?: number;
+        readonly errorKind?: DesktopUpdateErrorKind;
+        readonly errorMessage?: string;
+      },
+    ) => void,
     stopSignal: AbortSignal,
+    onFailureDetails?: (details: {
+      readonly errorKind: DesktopUpdateErrorKind;
+      readonly resumedBytes?: number;
+      readonly attempts?: number;
+    }) => void,
   ): Promise<void> {
-    const candidates = [artifact.url, ...(artifact.mirrors ?? [])];
-    let lastError: unknown;
-    for (const candidate of candidates) {
-      if (stopSignal.aborted) {
-        throw stopSignal.reason ?? new Error("Aborted");
-      }
-      try {
-        onAttemptProgress(0);
-        await this.#downloadSingle(
-          resolveArtifactUrl(feed, candidate),
-          artifact,
-          destPath,
-          onAttemptProgress,
-          stopSignal,
-        );
-        return;
-      } catch (error) {
-        lastError = error;
-        await rm(destPath, { force: true }).catch(() => undefined);
-        if (stopSignal.aborted) {
-          throw error;
-        }
-      }
-    }
-    throw lastError instanceof Error
-      ? lastError
-      : new Error(
-          typeof lastError === "string"
-            ? lastError
-            : `Failed to download ${artifact.artifactId}`,
-        );
-  }
-
-  async #downloadSingle(
-    url: URL,
-    artifact: ArtifactRef,
-    destPath: string,
-    onAttemptProgress: (attemptBytes: number) => void,
-    stopSignal: AbortSignal,
-  ): Promise<void> {
-    if (!isAllowedFeedUrl(url)) {
-      throw new Error(`Refusing non-HTTPS artifact URL: ${url.toString()}`);
-    }
-    if (stopSignal.aborted) {
-      throw stopSignal.reason ?? new Error("Aborted");
-    }
+    const candidates = [artifact.url, ...(artifact.mirrors ?? [])].map((u) =>
+      resolveArtifactUrl(feed, u),
+    );
     const downloadsDir = path.dirname(destPath);
     await mkdir(downloadsDir, { recursive: true, mode: 0o700 });
     const dirInfo = await lstat(downloadsDir);
     if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
       throw new Error("Bundle downloads directory is not a regular directory");
+    }
+
+    const partPath = `${destPath}.${artifact.sha256.slice(0, 16)}.part`;
+    const budget = resolveDownloadRetryBudget({
+      totalBytes: artifact.size,
+      downloadMaxAttempts: this.#options.downloadMaxAttempts,
+      downloadRetryCount: this.#options.downloadRetryCount,
+      downloadMaxTotalAttempts: this.#options.downloadMaxTotalAttempts,
+      downloadMaxDurationMs: this.#options.downloadMaxDurationMs,
+      downloadProgressResetBytes: this.#options.downloadProgressResetBytes,
+      downloadRetryDelayMs: this.#options.downloadRetryDelayMs,
+      downloadRetryMaxDelayMs: this.#options.downloadRetryMaxDelayMs,
+      fallbackRetryDelayMs: this.#options.retryDelayMs,
+    });
+    const now = this.#options.now ?? Date.now;
+    const startedAt = now();
+    const etagState: { strongEtag?: string } = {};
+    let candidateIdx = 0;
+    let totalAttempts = 0;
+    let consecutiveFailures = 0;
+    let retryCount = 0;
+    let untriedMirrors = Math.max(0, candidates.length - 1);
+    let rangeResetsRemaining = 2;
+
+    for (;;) {
+      if (stopSignal.aborted) {
+        throw stopSignal.reason ?? new Error("Aborted");
+      }
+      const url = candidates[candidateIdx % candidates.length]!;
+      const existingPartBytes = await this.#peekArtifactPartSize(
+        partPath,
+        artifact.size,
+      );
+      if (existingPartBytes === artifact.size) {
+        const fullHash = await this.#hashArtifactPrefix(
+          partPath,
+          artifact.size,
+          stopSignal,
+        );
+        if (fullHash && fullHash.digest("hex") === artifact.sha256) {
+          onAttemptProgress(artifact.size, { force: true });
+          await rename(partPath, destPath);
+          return;
+        }
+        await rm(partPath, { force: true }).catch(() => undefined);
+      }
+
+      const startOffset =
+        existingPartBytes > 0 && existingPartBytes < artifact.size
+          ? existingPartBytes
+          : 0;
+      onAttemptProgress(startOffset, {
+        force: startOffset > 0,
+        ...(startOffset > 0 ? { resumedBytes: startOffset } : {}),
+      });
+
+      totalAttempts += 1;
+      try {
+        const outcome = await this.#downloadSingleAttempt(
+          url,
+          artifact,
+          partPath,
+          destPath,
+          startOffset,
+          etagState,
+          (bytes, force) =>
+            onAttemptProgress(bytes, {
+              ...(force ? { force: true } : {}),
+              ...(startOffset > 0 &&
+              bytes >= startOffset &&
+              bytes < artifact.size
+                ? { resumedBytes: startOffset }
+                : {}),
+            }),
+          stopSignal,
+        );
+        if (outcome === "restart-zero" && rangeResetsRemaining > 0) {
+          rangeResetsRemaining -= 1;
+          totalAttempts -= 1;
+          etagState.strongEtag = undefined;
+          continue;
+        }
+        if (outcome === "subrange") {
+          totalAttempts -= 1;
+          continue;
+        }
+        return;
+      } catch (error) {
+        await rm(destPath, { force: true }).catch(() => undefined);
+        if (stopSignal.aborted) {
+          throw error;
+        }
+
+        const classified = classifyDownloadError(error);
+        if (classified.deletePart) {
+          await rm(partPath, { force: true }).catch(() => undefined);
+        }
+
+        const afterOffset = await this.#peekArtifactPartSize(
+          partPath,
+          artifact.size,
+        );
+        const advancedBytes = Math.max(0, afterOffset - startOffset);
+
+        // Immediately rotate to an untried mirror with zero delay when the
+        // primary host fails before sending data (e.g. broken CDN / 503).
+        if (
+          untriedMirrors > 0 &&
+          advancedBytes === 0 &&
+          !(error instanceof UpdateVerificationError)
+        ) {
+          untriedMirrors -= 1;
+          candidateIdx += 1;
+          etagState.strongEtag = undefined;
+          continue;
+        }
+
+        const madeProgress = advancedBytes >= budget.progressResetBytes;
+        if (madeProgress) {
+          consecutiveFailures = 0;
+        } else {
+          consecutiveFailures += 1;
+        }
+        const elapsedMs = Math.max(0, now() - startedAt);
+        const canRetry =
+          classified.retryable &&
+          totalAttempts < budget.maxTotalAttempts &&
+          consecutiveFailures <= budget.maxConsecutiveFailures &&
+          elapsedMs < budget.maxDurationMs;
+
+        if (!canRetry) {
+          onFailureDetails?.({
+            errorKind: classified.errorKind,
+            ...(afterOffset > 0 ? { resumedBytes: afterOffset } : {}),
+            attempts: totalAttempts,
+          });
+          throw error;
+        }
+
+        if (candidates.length > 1 && !madeProgress) {
+          candidateIdx += 1;
+          etagState.strongEtag = undefined;
+        }
+        retryCount += 1;
+        const delayMs = computeDownloadRetryDelayMs({
+          baseDelayMs: budget.baseDelayMs,
+          maxDelayMs: budget.maxDelayMs,
+          consecutiveFailures,
+          madeProgress,
+          random: this.#options.downloadRetryJitter,
+        });
+        const redactedError = redactDiagnostics(
+          error instanceof Error ? error.message : String(error),
+        );
+        this.#ctx?.log.info("bundle_updater.download_retry", {
+          artifact: artifact.artifactId,
+          attempt: retryCount,
+          total_attempts: totalAttempts,
+          max_total_attempts: budget.maxTotalAttempts,
+          consecutive_failures: consecutiveFailures,
+          advanced_bytes: advancedBytes,
+          resumed_bytes: afterOffset,
+          delay_ms: delayMs,
+          error_kind: classified.errorKind,
+          error: redactedError,
+        });
+        onAttemptProgress(afterOffset, {
+          force: true,
+          ...(afterOffset > 0 ? { resumedBytes: afterOffset } : {}),
+          retrying: true,
+          attempt: retryCount,
+          maxAttempts: budget.maxTotalAttempts,
+          retryDelayMs: delayMs,
+          errorKind: classified.errorKind,
+          errorMessage: redactedError,
+        });
+        await this.#sleepRetryDelay(delayMs, stopSignal);
+      }
+    }
+  }
+
+  async #downloadSingleAttempt(
+    url: URL,
+    artifact: ArtifactRef,
+    partPath: string,
+    destPath: string,
+    offset: number,
+    etagState: { strongEtag?: string },
+    onAttemptProgress: (attemptBytes: number, force?: boolean) => void,
+    stopSignal: AbortSignal,
+  ): Promise<"done" | "subrange" | "restart-zero"> {
+    if (!isAllowedFeedUrl(url)) {
+      throw new Error(`Refusing non-HTTPS artifact URL: ${url.toString()}`);
+    }
+    if (stopSignal.aborted) {
+      throw stopSignal.reason ?? new Error("Aborted");
     }
     const idleTimeoutMs =
       this.#options.downloadIdleTimeoutMs ?? DOWNLOAD_IDLE_TIMEOUT_MS;
@@ -1606,7 +1998,7 @@ export class BundleUpdaterModule implements Module {
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         idleController.abort(
-          new Error(
+          new DownloadTimeoutError(
             `Download of ${artifact.artifactId} timed out after ${idleTimeoutMs}ms without data`,
           ),
         );
@@ -1614,17 +2006,30 @@ export class BundleUpdaterModule implements Module {
       idleTimer.unref?.();
     };
     const signal = AbortSignal.any([stopSignal, idleController.signal]);
-    const partPath = `${destPath}.${randomUUID()}.part`;
-    let sink: ReturnType<typeof createWriteStream> | undefined;
+    let handle: FileHandle | undefined;
     let responseBody: ReadableStream | null = null;
-    let streamConsumed = false;
     armIdleTimer();
     try {
+      const requestHeaders: Record<string, string> | undefined =
+        offset > 0
+          ? {
+              range: `bytes=${offset}-`,
+              ...(etagState.strongEtag
+                ? { "if-range": etagState.strongEtag }
+                : {}),
+            }
+          : undefined;
       const response = await this.#fetchFollowingAllowedRedirects(
         url,
         signal,
         idleTimeoutMs,
+        requestHeaders,
       );
+      if (offset > 0 && response.status === 416) {
+        await response.body?.cancel().catch(() => undefined);
+        await rm(partPath, { force: true }).catch(() => undefined);
+        return "restart-zero";
+      }
       if (!response.ok || !response.body) {
         await response.body?.cancel().catch(() => undefined);
         throw new UpdateFetchError(
@@ -1637,51 +2042,164 @@ export class BundleUpdaterModule implements Module {
         );
       }
       responseBody = response.body;
-      const declared = Number(response.headers.get("content-length") ?? "");
-      if (Number.isFinite(declared) && declared > artifact.size) {
-        await responseBody.cancel().catch(() => undefined);
-        streamConsumed = true;
-        throw new Error(
-          `Artifact ${artifact.artifactId} exceeded announced size`,
+
+      const rawEtag = response.headers.get("etag")?.trim();
+      const strongEtag =
+        rawEtag && !rawEtag.startsWith("W/") ? rawEtag : undefined;
+
+      let startOffset = 0;
+      let append = false;
+      let expectedEnd = artifact.size - 1;
+      let hash: Hash;
+      if (offset > 0 && response.status === 206) {
+        const contentRange =
+          response.headers.get("content-range")?.trim() ?? "";
+        const rangeMatch = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(
+          contentRange,
         );
+        const start = rangeMatch ? Number(rangeMatch[1]) : -1;
+        const end = rangeMatch ? Number(rangeMatch[2]) : -1;
+        const total =
+          rangeMatch && rangeMatch[3] !== "*"
+            ? Number(rangeMatch[3])
+            : artifact.size;
+        const validRange =
+          Boolean(rangeMatch) &&
+          start === offset &&
+          end >= offset &&
+          end < artifact.size &&
+          total === artifact.size;
+        const prefixHash = validRange
+          ? await this.#hashArtifactPrefix(partPath, offset, signal)
+          : undefined;
+        if (!prefixHash) {
+          await responseBody.cancel().catch(() => undefined);
+          responseBody = null;
+          await rm(partPath, { force: true }).catch(() => undefined);
+          return "restart-zero";
+        }
+        hash = prefixHash;
+        startOffset = offset;
+        append = true;
+        expectedEnd = end;
+        etagState.strongEtag = strongEtag ?? etagState.strongEtag;
+      } else {
+        const declared = Number(response.headers.get("content-length") ?? "");
+        if (Number.isFinite(declared) && declared > artifact.size) {
+          await responseBody.cancel().catch(() => undefined);
+          responseBody = null;
+          throw new UpdateVerificationError(
+            `Artifact ${artifact.artifactId} exceeded announced size`,
+          );
+        }
+        if (offset > 0) {
+          await rm(partPath, { force: true }).catch(() => undefined);
+        }
+        hash = createHash("sha256");
+        etagState.strongEtag = strongEtag;
       }
-      const hash = createHash("sha256");
-      let received = 0;
-      async function* meter(chunks: AsyncIterable<Buffer>) {
-        for await (const chunk of chunks) {
+
+      handle = await open(partPath, append ? "a" : "w", 0o600);
+      const reader = responseBody.getReader();
+      responseBody = null;
+      const onStreamAbort = () => {
+        void reader.cancel(signal.reason).catch(() => undefined);
+      };
+      signal.addEventListener("abort", onStreamAbort, { once: true });
+      let received = startOffset;
+      let streamCompleted = false;
+      try {
+        for (;;) {
+          if (signal.aborted) {
+            throw signal.reason ?? new Error("Aborted");
+          }
+          const { done, value } = await reader.read();
+          if (done) {
+            streamCompleted = true;
+            break;
+          }
+          if (signal.aborted) {
+            throw signal.reason ?? new Error("Aborted");
+          }
           armIdleTimer();
+          if (!value || value.byteLength === 0) continue;
+          const chunk = Buffer.isBuffer(value)
+            ? value
+            : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
           received += chunk.length;
           if (received > artifact.size) {
-            throw new Error(
+            throw new UpdateVerificationError(
               `Artifact ${artifact.artifactId} exceeded announced size`,
             );
           }
+          let written = 0;
+          while (written < chunk.length) {
+            const { bytesWritten } = await handle.write(
+              chunk,
+              written,
+              chunk.length - written,
+            );
+            written += bytesWritten;
+          }
           hash.update(chunk);
-          onAttemptProgress(received);
-          yield chunk;
+          onAttemptProgress(received, false);
         }
+      } finally {
+        signal.removeEventListener("abort", onStreamAbort);
+        if (!streamCompleted) {
+          await reader.cancel().catch(() => undefined);
+        }
+        reader.releaseLock();
       }
-      sink = createWriteStream(partPath, { flags: "wx", mode: 0o600 });
-      streamConsumed = true;
-      await pipeline(Readable.fromWeb(responseBody as never), meter, sink, {
-        signal,
-      });
-      if (
-        received !== artifact.size ||
-        hash.digest("hex") !== artifact.sha256
-      ) {
-        throw new Error(`Checksum mismatch for ${artifact.artifactId}`);
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      await handle.close();
+      handle = undefined;
+      if (stopSignal.aborted) {
+        throw stopSignal.reason ?? new Error("Aborted");
       }
+
+      if (received < artifact.size) {
+        if (
+          append &&
+          expectedEnd < artifact.size - 1 &&
+          received === expectedEnd + 1
+        ) {
+          return "subrange";
+        }
+        throw new TruncatedDownloadError(
+          `Artifact ${artifact.artifactId} download ended early (${received}/${artifact.size} bytes)`,
+        );
+      }
+      if (hash.digest("hex") !== artifact.sha256) {
+        await rm(partPath, { force: true }).catch(() => undefined);
+        if (append) {
+          return "restart-zero";
+        }
+        throw new UpdateVerificationError(
+          `Checksum mismatch for ${artifact.artifactId}`,
+        );
+      }
+      onAttemptProgress(artifact.size, true);
       await rename(partPath, destPath);
+      return "done";
     } catch (error) {
-      if (!streamConsumed && responseBody) {
+      if (responseBody) {
         await responseBody.cancel().catch(() => undefined);
       }
-      if (sink) {
-        if (!sink.destroyed) sink.destroy();
-        if (!sink.closed) await once(sink, "close").catch(() => undefined);
+      if (handle) {
+        await handle.close().catch(() => undefined);
       }
-      await rm(partPath, { force: true }).catch(() => undefined);
+      if (error instanceof UpdateVerificationError) {
+        await rm(partPath, { force: true }).catch(() => undefined);
+      }
+      if (
+        !stopSignal.aborted &&
+        idleController.signal.aborted &&
+        idleController.signal.reason instanceof DownloadTimeoutError
+      ) {
+        throw idleController.signal.reason;
+      }
       throw error;
     } finally {
       clearTimeout(idleTimer);
@@ -1814,12 +2332,54 @@ export class BundleUpdaterModule implements Module {
         : {}),
       ...(diagnosticSummary ? { lastDiagnostic: diagnosticSummary } : {}),
     };
+    const attachedDetails =
+      typeof error === "object" && error !== null
+        ? (
+            error as {
+              __lingerFailureDetails?: {
+                readonly errorKind: DesktopUpdateErrorKind;
+                readonly resumedBytes?: number;
+                readonly bytesTotal?: number;
+                readonly attempts?: number;
+              };
+            }
+          ).__lingerFailureDetails
+        : undefined;
+    const errorKind: DesktopUpdateErrorKind =
+      attachedDetails?.errorKind ??
+      (error instanceof UpdateVerificationError ||
+      error instanceof ManifestError
+        ? "verification"
+        : diag.errorCategory === "http_403" || diag.errorCategory === "http_4xx"
+          ? "http"
+          : diag.errorCategory === "network" ||
+              diag.errorCategory === "timeout" ||
+              diag.errorCategory === "dns" ||
+              diag.errorCategory === "tls" ||
+              diag.errorCategory === "http_5xx" ||
+              diag.errorCategory === "restricted_ip" ||
+              diag.errorCategory === "redirect_blocked"
+            ? "network"
+            : classifyDownloadError(error).errorKind);
     if (!preserveState) {
       this.#setState({
         kind: "failed",
         error: diag.message,
         phase,
         ...(version ? { version } : {}),
+        errorKind,
+        ...(attachedDetails?.resumedBytes !== undefined &&
+        attachedDetails.resumedBytes > 0
+          ? { resumedBytes: attachedDetails.resumedBytes }
+          : {}),
+        ...(attachedDetails?.bytesTotal !== undefined &&
+        attachedDetails.bytesTotal > 0
+          ? { bytesTotal: attachedDetails.bytesTotal }
+          : {}),
+        ...(attachedDetails?.attempts !== undefined &&
+        attachedDetails.attempts > 0
+          ? { attempts: attachedDetails.attempts }
+          : {}),
       });
     }
   }

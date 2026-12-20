@@ -39,11 +39,40 @@ export interface DeferredBackgroundUpgradeState {
 
 export type DesktopUpdateFailurePhase = "check" | "download" | "install";
 
+export type DesktopUpdateErrorKind =
+  | "network"
+  | "verification"
+  | "http"
+  | "unknown";
+
+export interface DesktopUpdateOpenPanelPayload {
+  readonly source: "app-menu" | "tray";
+  readonly checkStarted?: boolean;
+}
+
 export interface DesktopUpdateFailedState {
   readonly kind: "failed";
   readonly error: string;
   readonly phase?: DesktopUpdateFailurePhase;
   readonly version?: string;
+  readonly errorKind?: DesktopUpdateErrorKind;
+  readonly resumedBytes?: number;
+  readonly bytesTotal?: number;
+  readonly attempts?: number;
+}
+
+export interface DesktopUpdateDownloadProgress {
+  readonly bytesDownloaded: number;
+  readonly bytesTotal: number;
+  readonly bytesPerSecond?: number;
+  readonly changedModules?: readonly string[];
+  readonly resumedBytes?: number;
+  readonly retrying?: boolean;
+  readonly attempt?: number;
+  readonly maxAttempts?: number;
+  readonly retryDelayMs?: number;
+  readonly errorKind?: DesktopUpdateErrorKind;
+  readonly errorMessage?: string;
 }
 
 // The updater's progress as the page sees it; the same states the tray shows.
@@ -63,11 +92,6 @@ export type DesktopUpdateState =
       readonly waitingReason?: DesktopUpdateWaitingReason;
       readonly downloadPending?: boolean;
       readonly packageSize?: number;
-      readonly progress?: {
-        readonly bytesDownloaded: number;
-        readonly bytesTotal: number;
-        readonly bytesPerSecond?: number;
-        readonly changedModules?: readonly string[];
-      };
+      readonly progress?: DesktopUpdateDownloadProgress;
     }
   | DesktopUpdateFailedState;
