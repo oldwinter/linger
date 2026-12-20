@@ -8,8 +8,10 @@ import (
 )
 
 var (
+	// ErrCompletionRejected reports a definite rejection from the selected model.
 	ErrCompletionRejected = errors.New("local model rejected the request")
-	ErrBatchModelMissing  = errors.New("selected local model is unavailable")
+	// ErrBatchModelMissing reports that the selected model is no longer available.
+	ErrBatchModelMissing = errors.New("selected local model is unavailable")
 )
 
 // BatchModels bypasses the preview discovery cache. Defaults and routing aliases

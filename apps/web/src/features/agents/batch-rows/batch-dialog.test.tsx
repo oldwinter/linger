@@ -32,6 +32,7 @@ function open(runtime: ReturnType<typeof createTestTeamHubRuntime>) {
 }
 
 it("requires explicit model and confirmation, sends mapped input only and retries just one failed row", async () => {
+  clearAccountPreferenceKeys();
   const runtime = createTestTeamHubRuntime();
   const bodies: unknown[] = [];
   runtime.server
@@ -43,14 +44,15 @@ it("requires explicit model and confirmation, sends mapped input only and retrie
         : { result: "ready" };
     });
   const first = open(runtime);
-  const select = await screen.findByLabelText("Local model");
+  const select = await screen.findByRole("combobox", { name: "Local model" });
   fireEvent.change(screen.getByLabelText("Paste a table with headers"), {
     target: { value: "Ticket,Text\nA,one\nB,two\nC,three" },
   });
   await click("Text");
   const sample = screen.getByRole("button", { name: "Try first 2" });
   expect(sample).toBeDisabled();
-  fireEvent.change(select, { target: { value: "local" } });
+  fireEvent.click(select);
+  fireEvent.click(await screen.findByRole("option", { name: "local" }));
   expect(bodies).toEqual([]);
   fireEvent.click(sample);
   await screen.findByText("The model rejected this input.");
