@@ -4,15 +4,42 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const partHandleTracker = vi.hoisted(() => ({
+  active: false,
+  opened: [] as Array<{
+    readonly handle: FileHandle;
+    readonly closeSpy: ReturnType<typeof vi.fn>;
+  }>,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: (async (filePath: Parameters<typeof actual.open>[0], ...rest) => {
+      const handle = await actual.open(filePath, ...rest);
+      if (partHandleTracker.active && String(filePath).endsWith(".part")) {
+        const origClose = handle.close.bind(handle);
+        const closeSpy = vi.fn(async () => origClose());
+        handle.close = closeSpy;
+        partHandleTracker.opened.push({ handle, closeSpy });
+      }
+      return handle;
+    }) as typeof actual.open,
+  };
+});
 
 import { UpdateFetchError } from "./update-diagnostics.js";
 import {
@@ -479,5 +506,138 @@ describe("downloadUpdatePackage resilience", () => {
     ).rejects.toThrow(UpdateVerificationError);
     expect(readFileSync(victimPath, "utf8")).toBe(victimSentinel);
     expect(existsSync(destFile)).toBe(false);
+  });
+
+  it("closes the .part FileHandle on external abort both before and right after reader.read() returns (P1-A)", async () => {
+    const payload = Buffer.alloc(4_096, 0x5a);
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const pkg = {
+      file: "LingerX-0.10.4.tar.zst",
+      sha256,
+      size: payload.length,
+    };
+
+    partHandleTracker.opened.length = 0;
+    partHandleTracker.active = true;
+
+    try {
+      // Case 1: External abort fires after first chunk is written, right before the next reader.read().
+      {
+        const dir = makeTempDir();
+        const destFile = path.join(dir, pkg.file);
+        const part = partFilePath(destFile, pkg);
+        const controller = new AbortController();
+        const beforeCount = partHandleTracker.opened.length;
+        let pulls = 0;
+
+        await downloadUpdatePackage({
+          url: new URL("https://releases.example.com/LingerX-0.10.4.tar.zst"),
+          file: destFile,
+          partFile: part,
+          pkg,
+          platform: process.platform,
+          signal: controller.signal,
+          retryDelayMs: 0,
+          onProgress: (bytes) => {
+            if (bytes > 0 && !controller.signal.aborted) {
+              controller.abort();
+            }
+          },
+          fetch: async () => {
+            const stream = new ReadableStream<Uint8Array>({
+              pull(streamController) {
+                pulls += 1;
+                if (pulls === 1) {
+                  streamController.enqueue(payload.subarray(0, 512));
+                  return;
+                }
+                streamController.enqueue(payload.subarray(512, 1024));
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { "content-length": String(payload.length) },
+            });
+          },
+        });
+
+        const opened = partHandleTracker.opened.slice(beforeCount);
+        expect(opened.length).toBeGreaterThanOrEqual(1);
+        for (const entry of opened) {
+          expect(entry.closeSpy).toHaveBeenCalledTimes(1);
+          expect(entry.handle.fd).toBe(-1);
+        }
+        expect(existsSync(part)).toBe(true);
+        expect(statSync(part).size).toBe(512);
+        // Confirm no lingering lock prevents renaming the .part file.
+        const moved = `${part}.moved`;
+        renameSync(part, moved);
+        expect(existsSync(moved)).toBe(true);
+      }
+
+      // Case 2: External abort fires while the second reader.read() is in flight and resolves with a chunk.
+      {
+        const dir = makeTempDir();
+        const destFile = path.join(dir, pkg.file);
+        const part = partFilePath(destFile, pkg);
+        const controller = new AbortController();
+        const beforeCount = partHandleTracker.opened.length;
+        let pulls = 0;
+        let resolveFirstWritten!: () => void;
+        const firstWritten = new Promise<void>((resolve) => {
+          resolveFirstWritten = resolve;
+        });
+
+        await downloadUpdatePackage({
+          url: new URL("https://releases.example.com/LingerX-0.10.4.tar.zst"),
+          file: destFile,
+          partFile: part,
+          pkg,
+          platform: process.platform,
+          signal: controller.signal,
+          retryDelayMs: 0,
+          onProgress: (bytes) => {
+            if (bytes === 256) {
+              resolveFirstWritten();
+            }
+          },
+          fetch: async () => {
+            const stream = new ReadableStream<Uint8Array>({
+              async pull(streamController) {
+                pulls += 1;
+                if (pulls === 1) {
+                  streamController.enqueue(payload.subarray(0, 256));
+                  return;
+                }
+                await firstWritten;
+                // Enqueue the next chunk and abort simultaneously so reader.read()
+                // returns `{ done: false, value }` with `signal.aborted === true`.
+                streamController.enqueue(payload.subarray(256, 512));
+                controller.abort();
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { "content-length": String(payload.length) },
+            });
+          },
+        });
+
+        const opened = partHandleTracker.opened.slice(beforeCount);
+        expect(opened.length).toBeGreaterThanOrEqual(1);
+        for (const entry of opened) {
+          expect(entry.closeSpy).toHaveBeenCalledTimes(1);
+          expect(entry.handle.fd).toBe(-1);
+        }
+        expect(existsSync(part)).toBe(true);
+        expect(statSync(part).size).toBe(256);
+        const moved = `${part}.moved`;
+        renameSync(part, moved);
+        expect(existsSync(moved)).toBe(true);
+      }
+    } finally {
+      partHandleTracker.active = false;
+      partHandleTracker.opened.length = 0;
+    }
   });
 });

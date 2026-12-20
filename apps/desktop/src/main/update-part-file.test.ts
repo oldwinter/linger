@@ -88,6 +88,74 @@ describe("sanitizeUpdateErrorText (P1-D)", () => {
     expect(sanitized).toContain("HTTP/1.1 502 (1/2, application/octet-stream)");
     expect(sanitized).toContain("[REDACTED_PATH]");
   });
+
+  it("completely redacts unquoted POSIX, Windows, UNC, and file:// paths containing spaces without swallowing trailing error codes or messages", () => {
+    expect(
+      sanitizeUpdateErrorText("open /Users/cdd/My Cache/LingerX/file.part"),
+    ).toBe("open [REDACTED_PATH]");
+
+    expect(
+      sanitizeUpdateErrorText(
+        "open /Users/cdd/My Cache/My Update.tar.zst: EACCES",
+      ),
+    ).toBe("open [REDACTED_PATH]: EACCES");
+
+    expect(
+      sanitizeUpdateErrorText("open C:\\Program Files\\LingerX\\pkg.part"),
+    ).toBe("open [REDACTED_PATH]");
+
+    expect(
+      sanitizeUpdateErrorText(
+        "open C:\\Program Files (x86)\\LingerX\\My App Setup.exe failed with EACCES",
+      ),
+    ).toBe("open [REDACTED_PATH] failed with EACCES");
+
+    expect(
+      sanitizeUpdateErrorText("open \\\\server\\share\\team docs\\pkg.part"),
+    ).toBe("open [REDACTED_PATH]");
+
+    expect(
+      sanitizeUpdateErrorText(
+        "open \\\\?\\C:\\Program Files\\LingerX\\pkg.part",
+      ),
+    ).toBe("open [REDACTED_PATH]");
+
+    expect(
+      sanitizeUpdateErrorText(
+        "open /Users/cdd/My Cache/LingerX/file.part failed (EPERM)",
+      ),
+    ).toBe("open [REDACTED_PATH] failed (EPERM)");
+
+    expect(
+      sanitizeUpdateErrorText(
+        "open /Users/cdd/My Cache/My Update.tar.zst failed (EPERM)",
+      ),
+    ).toBe("open [REDACTED_PATH] failed (EPERM)");
+
+    expect(
+      sanitizeUpdateErrorText("open /Users/cdd/My Cache/My Folder: EACCES"),
+    ).toBe("open [REDACTED_PATH]: EACCES");
+
+    expect(
+      sanitizeUpdateErrorText(
+        "file:///Users/cdd/My Cache/LingerX/file.part: EACCES",
+      ),
+    ).toBe("[REDACTED_PATH]: EACCES");
+
+    const combined = sanitizeUpdateErrorText(
+      "open /Users/cdd/My Cache/LingerX/file.part and C:\\Program Files\\LingerX\\pkg.part and \\\\server\\share\\team docs\\pkg.part; HTTP/1.1 502 (1/2, application/octet-stream)",
+    );
+    expect(combined).toBe(
+      "open [REDACTED_PATH] and [REDACTED_PATH] and [REDACTED_PATH]; HTTP/1.1 502 (1/2, application/octet-stream)",
+    );
+    for (const leakedSuffix of [
+      "Cache/LingerX/file.part",
+      "Files\\LingerX\\pkg.part",
+      "docs\\pkg.part",
+    ]) {
+      expect(combined).not.toContain(leakedSuffix);
+    }
+  });
 });
 
 describe("createDownloadDeadline (P1-A)", () => {

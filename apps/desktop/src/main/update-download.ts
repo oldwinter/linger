@@ -518,6 +518,18 @@ export async function downloadUpdatePackage(
     let activeBody: ReadableStream<Uint8Array> | null = null;
     let attemptStartOffset = 0;
     let deadline: ReturnType<typeof createDownloadDeadline> | undefined;
+    const closeAttemptResources = async (): Promise<void> => {
+      if (activeBody) {
+        const bodyToCancel = activeBody;
+        activeBody = null;
+        await bodyToCancel.cancel().catch(() => undefined);
+      }
+      if (handle) {
+        const handleToClose = handle;
+        handle = undefined;
+        await handleToClose.close().catch(() => undefined);
+      }
+    };
     try {
       deadline = createDownloadDeadline({
         deadlineAt,
@@ -706,6 +718,9 @@ export async function downloadUpdatePackage(
           }
           let written = 0;
           while (written < chunk.length) {
+            if (signal.aborted) {
+              return;
+            }
             deadline.check();
             const { bytesWritten } = await handle.write(
               chunk,
@@ -724,8 +739,9 @@ export async function downloadUpdatePackage(
         }
         reader.releaseLock();
       }
-      await handle.close();
+      const handleToClose = handle;
       handle = undefined;
+      await handleToClose.close();
 
       if (signal.aborted) return;
       deadline.check();
@@ -778,13 +794,7 @@ export async function downloadUpdatePackage(
       onProgress?.(pkg.size, pkg.size, true);
       return;
     } catch (error) {
-      if (activeBody) {
-        await activeBody.cancel().catch(() => undefined);
-      }
-      if (handle) {
-        await handle.close().catch(() => undefined);
-        handle = undefined;
-      }
+      await closeAttemptResources();
       if (signal.aborted) return;
 
       const mappedError =
@@ -859,6 +869,7 @@ export async function downloadUpdatePackage(
       const keepGoing = await sleepForRetry(boundedDelayMs, signal);
       if (!keepGoing) return;
     } finally {
+      await closeAttemptResources();
       deadline?.dispose();
     }
   }

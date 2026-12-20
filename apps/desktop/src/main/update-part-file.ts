@@ -23,53 +23,423 @@ const MAX_TIMER_MS = 2_147_483_647;
 // - Redacts `file://` URLs, UNC paths (`\\server\share\...`, `\\?\...`),
 //   Windows drive paths (`[A-Za-z]:\...` and `[A-Za-z]:/...`), and general
 //   POSIX absolute paths (`/root/...`, `/usr/...`, `/srv/...`, `/run/...`,
-//   `/mnt/...`, `/workspace/...`, `/Users/...`, etc.) without touching HTTP
-//   versions (`HTTP/1.1`), counts (`1/2`), or MIME types.
+//   `/mnt/...`, `/workspace/...`, `/Users/...`, etc.) — including unquoted
+//   paths containing spaces in directory or file names — without touching HTTP
+//   versions (`HTTP/1.1`), counts (`1/2`), MIME types, or trailing error prose.
 const SAFE_NETWORK_URL_PART = String.raw`(?:https?|wss?|socks5h?|socks4a?):\/\/[^\s'"\x60,;()[\]{}]+`;
 const QUOTED_FILE_URL_PART = String.raw`(?:'file:\/\/[^'\r\n]+'|"file:\/\/[^"\r\n]+")`;
-const UNQUOTED_FILE_URL_PART = String.raw`\bfile:\/\/[^\s'"\x60,;()[\]{}]+`;
 const QUOTED_UNC_PATH_PART = String.raw`(?:'\\\\[^\s'"\\/]+\\[^\s'"\\/]+(?:\\[^'\r\n]*)?'|"\\\\[^\s'"\\/]+\\[^\s'"\\/]+(?:\\[^"\r\n]*)?")`;
-const UNQUOTED_UNC_PATH_PART = String.raw`(?<![A-Za-z0-9\\])\\\\[^\s'"\x60,;()[\]{}\\/]+\\[^\s'"\x60,;()[\]{}\\/]+(?:\\[^\s'"\x60,;()[\]{}]*)?`;
 const QUOTED_WIN_PATH_PART = String.raw`(?:'[A-Za-z]:[\\/][^'\r\n]+'|"[A-Za-z]:[\\/][^"\r\n]+")`;
-const UNQUOTED_WIN_PATH_PART = String.raw`(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'"\x60,;()[\]{}]+`;
 const QUOTED_POSIX_PATH_PART = String.raw`(?:'\/(?!\/)[A-Za-z0-9._-]+(?:\/[^'\r\n]+)+'|"\/(?!\/)[A-Za-z0-9._-]+(?:\/[^"\r\n]+)+")`;
-const UNQUOTED_POSIX_PATH_PART = String.raw`(?<![A-Za-z0-9/._\\-])\/(?!\/)[A-Za-z0-9._-]+(?:\/[^\s'"\x60,;()[\]{}]+)+`;
+const UNQUOTED_FILE_URL_ANCHOR_PART = String.raw`\bfile:\/\/`;
+const UNQUOTED_UNC_ANCHOR_PART = String.raw`(?<![A-Za-z0-9\\])\\\\[^\s'"\x60,;()[\]{}\\/]+\\`;
+const UNQUOTED_WIN_ANCHOR_PART = String.raw`(?<![A-Za-z0-9_])[A-Za-z]:[\\/]`;
+const UNQUOTED_POSIX_ANCHOR_PART = String.raw`(?<![A-Za-z0-9/._\\-])\/(?!\/)[A-Za-z0-9._-]+\/`;
 
-const UPDATE_ERROR_PATH_OR_URL_RE = new RegExp(
+const UPDATE_ERROR_TOKEN_ANCHOR_RE = new RegExp(
   [
     `(?<url>${SAFE_NETWORK_URL_PART})`,
     `(?<qfile>${QUOTED_FILE_URL_PART})`,
-    `(?<ufile>${UNQUOTED_FILE_URL_PART})`,
     `(?<qunc>${QUOTED_UNC_PATH_PART})`,
-    `(?<uunc>${UNQUOTED_UNC_PATH_PART})`,
     `(?<qwin>${QUOTED_WIN_PATH_PART})`,
-    `(?<uwin>${UNQUOTED_WIN_PATH_PART})`,
     `(?<qposix>${QUOTED_POSIX_PATH_PART})`,
-    `(?<uposix>${UNQUOTED_POSIX_PATH_PART})`,
+    `(?<ufile>${UNQUOTED_FILE_URL_ANCHOR_PART})`,
+    `(?<uunc>${UNQUOTED_UNC_ANCHOR_PART})`,
+    `(?<uwin>${UNQUOTED_WIN_ANCHOR_PART})`,
+    `(?<uposix>${UNQUOTED_POSIX_ANCHOR_PART})`,
   ].join("|"),
   "gi",
 );
 
+const PATH_HARD_STOP_CHARS = new Set([
+  "\r",
+  "\n",
+  "\t",
+  "'",
+  '"',
+  "`",
+  ",",
+  ";",
+  ":",
+  "[",
+  "]",
+  "{",
+  "}",
+  "<",
+  ">",
+  "(",
+  ")",
+]);
+
+const PATH_BOUNDARY_AFTER_SPACED_BASENAME = new Set([
+  ":",
+  ",",
+  ";",
+  "\r",
+  "\n",
+]);
+
+const PATH_PROSE_STOP_WORDS = new Set([
+  "and",
+  "or",
+  "to",
+  "from",
+  "in",
+  "on",
+  "at",
+  "by",
+  "via",
+  "for",
+  "with",
+  "into",
+  "onto",
+  "is",
+  "was",
+  "are",
+  "were",
+  "not",
+  "no",
+  "such",
+  "while",
+  "during",
+  "after",
+  "before",
+  "because",
+  "due",
+  "failed",
+  "error",
+  "returned",
+  "timed",
+  "exceeded",
+  "cannot",
+  "could",
+  "permission",
+  "denied",
+  "invalid",
+  "missing",
+  "aborted",
+  "refused",
+  "blocked",
+  "rejected",
+  "forbidden",
+  "unavailable",
+  "interrupted",
+  "opening",
+  "reading",
+  "writing",
+  "renaming",
+  "deleting",
+  "open",
+  "stat",
+  "read",
+  "write",
+  "rename",
+  "copy",
+  "mount",
+  "exec",
+  "connect",
+]);
+
+const PATH_ERRNO_RE = /^E[A-Z0-9_]{2,}$/;
+const PATH_EXTENSION_RE =
+  /[^.\s/\\]\.[A-Za-z][A-Za-z0-9]{0,9}(?:\.[A-Za-z][A-Za-z0-9]{0,9})?$/;
+const PATH_URL_OR_SCHEME_START_RE =
+  /^(?:https?|wss?|socks5h?|socks4a?|file):\/\//i;
+const PATH_DRIVE_START_RE = /^[A-Za-z]:[\\/]/;
+const PATH_HTTP_VERSION_RE = /^HTTP\/\d/i;
+const CJK_CHAR_RE = /[\u3400-\u9fff]/;
+const MAX_SPACED_SEGMENT_WORDS = 6;
+const MAX_SPACED_EXTENSIONLESS_WORDS = 3;
+
+function isPathSeparator(ch: string, allowBackslash: boolean): boolean {
+  return ch === "/" || (allowBackslash && ch === "\\");
+}
+
+function readUnquotedPathWord(
+  text: string,
+  start: number,
+  allowBackslash: boolean,
+  allowDriveColon: boolean,
+): number {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === " " || isPathSeparator(ch, allowBackslash)) break;
+    if (
+      ch === ":" &&
+      allowDriveColon &&
+      i === start + 1 &&
+      /[A-Za-z]/.test(text[start]!)
+    ) {
+      i += 1;
+      continue;
+    }
+    if (PATH_HARD_STOP_CHARS.has(ch)) {
+      if (
+        allowBackslash &&
+        ch === "(" &&
+        text.slice(i, i + 5).toLowerCase() === "(x86)"
+      ) {
+        i += 5;
+        continue;
+      }
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function consumeUnquotedPathSegments(
+  text: string,
+  prefixEnd: number,
+  allowBackslash: boolean,
+  initialAllowDriveColon: boolean,
+): number {
+  let pos = prefixEnd;
+  let allowDriveColon = initialAllowDriveColon;
+
+  while (pos < text.length) {
+    const wordEnd = readUnquotedPathWord(
+      text,
+      pos,
+      allowBackslash,
+      allowDriveColon,
+    );
+    if (wordEnd === pos) break;
+    const firstWord = text.slice(pos, wordEnd);
+    if (
+      firstWord === "->" ||
+      PATH_URL_OR_SCHEME_START_RE.test(text.slice(pos)) ||
+      (!allowDriveColon && PATH_DRIVE_START_RE.test(text.slice(pos)))
+    ) {
+      break;
+    }
+
+    const segEnd = wordEnd;
+    if (
+      segEnd < text.length &&
+      isPathSeparator(text[segEnd]!, allowBackslash)
+    ) {
+      pos = segEnd + 1;
+      allowDriveColon = false;
+      continue;
+    }
+    if (PATH_EXTENSION_RE.test(firstWord)) {
+      pos = segEnd;
+      break;
+    }
+    if (segEnd >= text.length || text[segEnd] !== " ") {
+      pos = segEnd;
+      break;
+    }
+
+    // Look ahead across spaces within this segment to consume space-containing
+    // directory names (`My Cache/`, `Program Files\`, `team docs\`) or
+    // space-containing filenames (`My Update.tar.zst`) without eating trailing
+    // error prose or codes.
+    let scan = segEnd;
+    let candidateEnd = segEnd;
+    let dirSepAt = -1;
+    let extEnd = -1;
+    let words = 0;
+    let hasCjkWord = false;
+    while (
+      words < MAX_SPACED_SEGMENT_WORDS &&
+      scan < text.length &&
+      text[scan] === " "
+    ) {
+      const nextStart = scan + 1;
+      if (nextStart >= text.length) break;
+      const nextFirst = text[nextStart]!;
+      if (nextFirst === " " || isPathSeparator(nextFirst, allowBackslash)) {
+        break;
+      }
+      const tail = text.slice(nextStart);
+      if (
+        PATH_URL_OR_SCHEME_START_RE.test(tail) ||
+        PATH_DRIVE_START_RE.test(tail) ||
+        PATH_HTTP_VERSION_RE.test(tail)
+      ) {
+        break;
+      }
+      const nextEnd = readUnquotedPathWord(
+        text,
+        nextStart,
+        allowBackslash,
+        false,
+      );
+      if (nextEnd === nextStart) break;
+      const nextWord = text.slice(nextStart, nextEnd);
+      if (
+        nextWord === "->" ||
+        PATH_ERRNO_RE.test(nextWord) ||
+        PATH_PROSE_STOP_WORDS.has(nextWord.toLowerCase())
+      ) {
+        break;
+      }
+      words += 1;
+      candidateEnd = nextEnd;
+      if (CJK_CHAR_RE.test(nextWord)) {
+        hasCjkWord = true;
+      }
+      if (
+        nextEnd < text.length &&
+        isPathSeparator(text[nextEnd]!, allowBackslash)
+      ) {
+        dirSepAt = nextEnd;
+        break;
+      }
+      if (PATH_EXTENSION_RE.test(nextWord)) {
+        extEnd = nextEnd;
+        break;
+      }
+      scan = nextEnd;
+    }
+
+    if (dirSepAt !== -1) {
+      pos = dirSepAt + 1;
+      allowDriveColon = false;
+      continue;
+    }
+    if (extEnd !== -1) {
+      pos = extEnd;
+      break;
+    }
+    if (
+      words > 0 &&
+      words <= MAX_SPACED_EXTENSIONLESS_WORDS &&
+      !hasCjkWord &&
+      (candidateEnd === text.length ||
+        PATH_BOUNDARY_AFTER_SPACED_BASENAME.has(text[candidateEnd]!))
+    ) {
+      pos = candidateEnd;
+      break;
+    }
+    pos = segEnd;
+    break;
+  }
+
+  // Trim a trailing sentence-ending period if followed by whitespace or EOF.
+  if (
+    pos > prefixEnd + 1 &&
+    text[pos - 1] === "." &&
+    text[pos - 2] !== "." &&
+    !isPathSeparator(text[pos - 2]!, allowBackslash) &&
+    (pos === text.length || /\s/.test(text[pos]!))
+  ) {
+    pos -= 1;
+  }
+  return pos;
+}
+
 /**
  * Redacts credentials, tokens, proxy auth URLs, and local filesystem paths
- * (`file://`, UNC, Windows drive-letter paths, and general POSIX absolute paths)
- * before surfacing update diagnostics to logs, renderer IPC, or tray tooltips.
+ * (`file://`, UNC, Windows drive-letter paths, and general POSIX absolute paths,
+ * including unquoted paths with spaces) before surfacing update diagnostics to
+ * logs, renderer IPC, or tray tooltips.
  */
 export function sanitizeUpdateErrorText(text: string): string {
-  return redactDiagnostics(text).replace(
-    UPDATE_ERROR_PATH_OR_URL_RE,
-    (match, ...args) => {
-      const groups = args.at(-1) as Record<string, string | undefined>;
-      if (groups.url !== undefined) return match;
-      const quoted =
-        groups.qfile ?? groups.qunc ?? groups.qwin ?? groups.qposix;
-      if (quoted !== undefined) {
-        const quote = quoted[0] ?? "'";
-        return `${quote}[REDACTED_PATH]${quote}`;
+  const redacted = redactDiagnostics(text);
+  const out: string[] = [];
+  let cursor = 0;
+  UPDATE_ERROR_TOKEN_ANCHOR_RE.lastIndex = 0;
+
+  for (;;) {
+    const match = UPDATE_ERROR_TOKEN_ANCHOR_RE.exec(redacted);
+    if (!match) break;
+    const start = match.index;
+    if (start < cursor) {
+      UPDATE_ERROR_TOKEN_ANCHOR_RE.lastIndex = cursor;
+      continue;
+    }
+    out.push(redacted.slice(cursor, start));
+
+    const groups = match.groups ?? {};
+    const anchorEnd = start + match[0].length;
+
+    if (groups.url !== undefined) {
+      out.push(match[0]);
+      cursor = anchorEnd;
+      continue;
+    }
+
+    const quoted = groups.qfile ?? groups.qunc ?? groups.qwin ?? groups.qposix;
+    if (quoted !== undefined) {
+      const quote = quoted[0] ?? "'";
+      out.push(`${quote}[REDACTED_PATH]${quote}`);
+      cursor = anchorEnd;
+      continue;
+    }
+
+    let consumedEnd = anchorEnd;
+    if (groups.ufile !== undefined) {
+      const rest = redacted.slice(anchorEnd);
+      const winDriveMatch = /^\/?[A-Za-z]:[\\/]/.exec(rest);
+      const posixRootMatch = /^\/[A-Za-z0-9._-]+\//.exec(rest);
+      if (winDriveMatch) {
+        consumedEnd = consumeUnquotedPathSegments(
+          redacted,
+          anchorEnd + winDriveMatch[0].length,
+          true,
+          false,
+        );
+      } else if (posixRootMatch) {
+        consumedEnd = consumeUnquotedPathSegments(
+          redacted,
+          anchorEnd + posixRootMatch[0].length,
+          false,
+          false,
+        );
+      } else {
+        consumedEnd = readUnquotedPathWord(redacted, anchorEnd, true, false);
       }
-      return "[REDACTED_PATH]";
-    },
-  );
+    } else if (groups.uunc !== undefined) {
+      const isExtendedPrefix = match[0].startsWith("\\\\?\\");
+      consumedEnd = consumeUnquotedPathSegments(
+        redacted,
+        anchorEnd,
+        true,
+        isExtendedPrefix,
+      );
+      if (consumedEnd === anchorEnd) {
+        out.push(match[0]);
+        cursor = anchorEnd;
+        continue;
+      }
+    } else if (groups.uwin !== undefined) {
+      consumedEnd = consumeUnquotedPathSegments(
+        redacted,
+        anchorEnd,
+        true,
+        false,
+      );
+      if (consumedEnd === anchorEnd) {
+        out.push(match[0]);
+        cursor = anchorEnd;
+        continue;
+      }
+    } else if (groups.uposix !== undefined) {
+      consumedEnd = consumeUnquotedPathSegments(
+        redacted,
+        anchorEnd,
+        false,
+        false,
+      );
+      if (consumedEnd === anchorEnd) {
+        out.push(match[0]);
+        cursor = anchorEnd;
+        continue;
+      }
+    }
+
+    out.push("[REDACTED_PATH]");
+    cursor = consumedEnd;
+    UPDATE_ERROR_TOKEN_ANCHOR_RE.lastIndex = cursor;
+  }
+
+  out.push(redacted.slice(cursor));
+  return out.join("");
 }
 
 export interface DownloadDeadline {
