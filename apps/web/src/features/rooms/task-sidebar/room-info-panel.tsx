@@ -122,7 +122,7 @@ export function RoomInfoPanel({
 
         <div
           aria-label={t(m.roomInfoSections)}
-          className="mt-6 flex items-center gap-1"
+          className="mt-6 flex items-center gap-1 border-b border-app-border/70 pb-3"
           role="tablist"
         >
           {INFO_TABS.map((item, index) => {
@@ -173,7 +173,7 @@ export function RoomInfoPanel({
 
         <div
           aria-labelledby={`${tabIdPrefix}-tab-${view}`}
-          className="pt-2"
+          className="pt-4"
           id={`${tabIdPrefix}-panel-${view}`}
           role="tabpanel"
         >

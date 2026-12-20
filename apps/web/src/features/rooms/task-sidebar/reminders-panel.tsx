@@ -7,6 +7,7 @@ import {
   Clock01Icon,
   Copy01Icon,
   Delete02Icon,
+  LogsIcon,
   PencilEdit01Icon,
   PlusSignIcon,
   Tick02Icon,
@@ -410,7 +411,7 @@ function RoutineAgenda({
     tenantId,
   };
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-5 pb-6 font-(family-name:--app-room-font)">
+    <div className="flex min-h-0 flex-1 flex-col gap-5 pt-4 pb-6 font-(family-name:--app-room-font)">
       {actionError ? (
         <p className="px-1.5 text-sm text-destructive" role="alert">
           {actionError}
@@ -680,7 +681,7 @@ function RoutineAgenda({
       ) : null}
       <SettingsGroup>
         <button
-          className="block w-full text-left transition-colors duration-150 hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+          className="block w-full text-left transition-colors duration-150 hover:bg-app-hover focus-visible:bg-app-hover focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
           disabled={roomArchived}
           onClick={onCreate}
           type="button"
@@ -823,7 +824,7 @@ function RoutineRow({
     );
   }
   return (
-    <li className="group transition-colors duration-150 hover:bg-muted/40">
+    <li className="group transition-colors duration-150 hover:bg-app-hover/50">
       <SettingsRow icon={<Icon icon={Clock01Icon} size={16} />}>
         <button
           className="-my-1 flex min-w-0 flex-1 rounded-md py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -836,14 +837,16 @@ function RoutineRow({
             title={routine.name}
           />
         </button>
-        {laterAt ? (
-          <LaterTodayButton laterAt={laterAt} routine={routine} {...toggle} />
-        ) : null}
-        <RoutineHistoryButton
-          onClick={() => onOpenHistory(routine)}
-          routineId={routine.id}
-        />
-        <RoutineSwitch routine={routine} {...toggle} />
+        <div className="flex shrink-0 items-center gap-1.5">
+          {laterAt ? (
+            <LaterTodayButton laterAt={laterAt} routine={routine} {...toggle} />
+          ) : null}
+          <RoutineHistoryButton
+            onClick={() => onOpenHistory(routine)}
+            routineId={routine.id}
+          />
+          <RoutineSwitch routine={routine} {...toggle} />
+        </div>
       </SettingsRow>
     </li>
   );
@@ -892,13 +895,14 @@ function RoutineHistoryButton({
   return (
     <button
       aria-label={t(m.historyAction)}
-      className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+      className="flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-app-hover hover:text-app-ink active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+      data-icon="logs"
       data-testid={`room-routine-history-${routineId}`}
       onClick={onClick}
       title={t(m.historyAction)}
       type="button"
     >
-      <Icon icon={Clock01Icon} size={14} />
+      <Icon icon={LogsIcon} size={14} />
     </button>
   );
 }
@@ -966,31 +970,48 @@ function InspectableRoutineRow({
   };
 
   return (
-    <li className="group transition-colors duration-150 hover:bg-muted/40">
-      <SettingsRow
-        icon={
+    <li className="group transition-colors duration-150 hover:bg-app-hover/50">
+      <div className="flex items-start gap-2.5 pl-3.5 pr-3.5 py-2.5">
+        <span
+          aria-hidden="true"
+          className="mt-0.5 flex w-5 shrink-0 items-center justify-center text-app-muted"
+        >
           <Icon
             icon={doneRow ? CheckmarkCircle02Icon : Clock01Icon}
             size={16}
           />
-        }
-      >
-        <button
-          aria-controls={detailsId}
-          aria-expanded={expanded}
-          className="-my-1 flex min-w-0 flex-1 items-center gap-2 rounded-md py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => setExpanded((current) => !current)}
-          type="button"
-        >
-          <span className="min-w-0 flex-1">
-            <span className="flex flex-wrap items-center gap-1.5">
-              <span
-                className={`truncate text-[14px] font-medium leading-[18px] ${
-                  !routine.enabled ? "text-muted-foreground" : "text-foreground"
-                }`}
-              >
-                {routine.name}
+        </span>
+        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+          <div className="flex min-w-0 items-start gap-2">
+            <button
+              aria-controls={detailsId}
+              aria-expanded={expanded}
+              className="-my-0.5 flex min-w-0 flex-1 items-start gap-1.5 rounded-md py-0.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={() => setExpanded((current) => !current)}
+              type="button"
+            >
+              <span className="min-w-0 flex-1">
+                <span
+                  className={`line-clamp-2 text-sm font-medium leading-5 ${
+                    !routine.enabled ? "text-app-muted" : "text-app-ink"
+                  }`}
+                >
+                  {routine.name}
+                </span>
+                <span className="mt-0.5 block truncate text-xs leading-4 text-app-muted">
+                  {description}
+                </span>
               </span>
+              <Icon
+                className="mt-1 shrink-0 text-app-muted"
+                icon={expanded ? ArrowDown01Icon : ArrowRight01Icon}
+                size={13}
+              />
+            </button>
+            {!doneRow ? <RoutineSwitch routine={routine} {...toggle} /> : null}
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+            <span className="flex min-w-0 flex-wrap items-center gap-1.5">
               <StatusPill tone={isCron || isRrule ? "neutral" : "info"}>
                 {t(
                   isCron
@@ -1017,42 +1038,33 @@ function InspectableRoutineRow({
                 </StatusPill>
               ) : null}
             </span>
-            <span className="mt-0.5 block truncate text-xs leading-[17px] text-muted-foreground">
-              {description}
-            </span>
-          </span>
-          <Icon
-            className="shrink-0 text-muted-foreground"
-            icon={expanded ? ArrowDown01Icon : ArrowRight01Icon}
-            size={14}
-          />
-        </button>
-        <div className="flex shrink-0 items-center gap-1">
-          <RoutineHistoryButton
-            onClick={onOpenHistory}
-            routineId={routine.id}
-          />
-          {onEdit ? (
-            <button
-              aria-label={t(m.editRoutine)}
-              className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-              onClick={onEdit}
-              title={t(m.editRoutine)}
-              type="button"
-            >
-              <Icon icon={PencilEdit01Icon} size={14} />
-            </button>
-          ) : null}
-          <RoutineDeleteButton
-            client={toggle.client}
-            onDeleted={() => onDeleted(routine.id)}
-            onError={onDeleteError}
-            routine={routine}
-            tenantId={toggle.tenantId}
-          />
-          {!doneRow ? <RoutineSwitch routine={routine} {...toggle} /> : null}
+            <div className="ml-auto flex shrink-0 items-center gap-0.5">
+              <RoutineHistoryButton
+                onClick={onOpenHistory}
+                routineId={routine.id}
+              />
+              {onEdit ? (
+                <button
+                  aria-label={t(m.editRoutine)}
+                  className="flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-app-hover hover:text-app-ink active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  onClick={onEdit}
+                  title={t(m.editRoutine)}
+                  type="button"
+                >
+                  <Icon icon={PencilEdit01Icon} size={14} />
+                </button>
+              ) : null}
+              <RoutineDeleteButton
+                client={toggle.client}
+                onDeleted={() => onDeleted(routine.id)}
+                onError={onDeleteError}
+                routine={routine}
+                tenantId={toggle.tenantId}
+              />
+            </div>
+          </div>
         </div>
-      </SettingsRow>
+      </div>
 
       {expanded ? (
         <div
@@ -1391,7 +1403,7 @@ function RoutineDeleteButton({
     <button
       data-voice-risk="never"
       aria-label={t(m.deleteRoutine)}
-      className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+      className="flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-[background-color,color,transform] duration-150 hover:bg-app-hover hover:text-destructive active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
       disabled={remove.isPending}
       onClick={() => {
         onError(null);

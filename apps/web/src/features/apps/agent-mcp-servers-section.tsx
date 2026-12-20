@@ -19,6 +19,11 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import {
+  AGENT_INFO_CARD_SURFACE_CLASS,
+  AGENT_INFO_SECTION_INSET_CLASS,
+} from "@/features/rooms/task-sidebar/right-sidebar-layout";
+
 import { agentMcpServerMessages as m } from "./agent-mcp-servers.messages";
 
 type AgentMcpServer = components["schemas"]["AgentMcpServer"];
@@ -227,8 +232,8 @@ export function AgentMcpServersSection({
 
   if (query.isPending) {
     return (
-      <section aria-label={sectionTitle} className="mt-5 flex flex-col gap-2">
-        <h3 className="px-1 text-xs font-medium text-muted-foreground">
+      <section aria-label={sectionTitle} className="flex flex-col gap-2">
+        <h3 className="px-3 text-xs font-medium text-app-muted">
           {sectionTitle}
         </h3>
         <SettingsGroup>
@@ -247,8 +252,8 @@ export function AgentMcpServersSection({
 
   if (query.error) {
     return (
-      <section aria-label={sectionTitle} className="mt-5 flex flex-col gap-2">
-        <h3 className="px-1 text-xs font-medium text-muted-foreground">
+      <section aria-label={sectionTitle} className="flex flex-col gap-2">
+        <h3 className="px-3 text-xs font-medium text-app-muted">
           {sectionTitle}
         </h3>
         <SettingsGroup>
@@ -296,13 +301,11 @@ export function AgentMcpServersSection({
   return (
     <section
       aria-label={sectionTitle}
-      className="mt-5 flex flex-col gap-2.5"
+      className="flex flex-col gap-2.5"
       ref={sectionRef}
     >
-      <div className="flex items-center justify-between gap-2 px-1">
-        <h3 className="text-xs font-medium text-muted-foreground">
-          {sectionTitle}
-        </h3>
+      <div className="flex items-center justify-between gap-2 px-3">
+        <h3 className="text-xs font-medium text-app-muted">{sectionTitle}</h3>
         <Button
           size="compact"
           tone={showAdd ? "ghost" : "secondary"}
@@ -323,191 +326,195 @@ export function AgentMcpServersSection({
       </div>
 
       {mutationError ? (
-        <p className="px-1 text-xs text-app-danger" role="alert">
+        <p className="px-3 text-xs text-app-danger" role="alert">
           {mutationError}
         </p>
       ) : null}
 
       {showAdd ? (
-        <form
-          onSubmit={handleSubmit}
-          className="flex flex-col gap-3 rounded-xl border border-border/80 bg-background/80 p-3.5 text-xs"
-        >
-          <div className="flex flex-col gap-1">
-            <label
-              htmlFor={`${formId}-name`}
-              className="font-medium text-foreground"
-            >
-              {t(m.nameLabel)}
-            </label>
-            <input
-              id={`${formId}-name`}
-              type="text"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder={t(m.namePlaceholder)}
-              className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-            />
-          </div>
+        <div className={AGENT_INFO_SECTION_INSET_CLASS}>
+          <form
+            onSubmit={handleSubmit}
+            className={`@container/mcp flex flex-col gap-3 p-3.5 text-xs ${AGENT_INFO_CARD_SURFACE_CLASS}`}
+          >
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor={`${formId}-name`}
+                className="font-medium text-foreground"
+              >
+                {t(m.nameLabel)}
+              </label>
+              <input
+                id={`${formId}-name`}
+                type="text"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                placeholder={t(m.namePlaceholder)}
+                className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+              />
+            </div>
 
-          <div className="flex flex-col gap-1">
-            <label
-              htmlFor={`${formId}-transport`}
-              className="font-medium text-foreground"
-            >
-              {t(m.transportLabel)}
-            </label>
-            <Select
-              aria-label={t(m.transportLabel)}
-              className="min-h-0 h-8 w-full rounded-md border border-input bg-background px-2.5 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
-              id={`${formId}-transport`}
-              onValueChange={(next) => setTransport(next as AgentMcpTransport)}
-              value={transport}
-              variant="field"
-            >
-              <SelectItem value="streamable_http">
-                {t(m.transportStreamableHttp)}
-              </SelectItem>
-              <SelectItem value="sse">{t(m.transportSse)}</SelectItem>
-              <SelectItem value="stdio">{t(m.transportStdio)}</SelectItem>
-            </Select>
-          </div>
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor={`${formId}-transport`}
+                className="font-medium text-foreground"
+              >
+                {t(m.transportLabel)}
+              </label>
+              <Select
+                aria-label={t(m.transportLabel)}
+                className="min-h-0 h-8 w-full rounded-md border border-input bg-background px-2.5 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
+                id={`${formId}-transport`}
+                onValueChange={(next) =>
+                  setTransport(next as AgentMcpTransport)
+                }
+                value={transport}
+                variant="field"
+              >
+                <SelectItem value="streamable_http">
+                  {t(m.transportStreamableHttp)}
+                </SelectItem>
+                <SelectItem value="sse">{t(m.transportSse)}</SelectItem>
+                <SelectItem value="stdio">{t(m.transportStdio)}</SelectItem>
+              </Select>
+            </div>
 
-          {transport === "stdio" ? (
-            <>
-              <div className="flex flex-col gap-1">
-                <label
-                  htmlFor={`${formId}-command`}
-                  className="font-medium text-foreground"
-                >
-                  {t(m.commandLabel)}
-                </label>
-                <Select
-                  aria-label={t(m.commandLabel)}
-                  className="min-h-0 h-8 w-full rounded-md border border-input bg-background px-2.5 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
-                  id={`${formId}-command`}
-                  onValueChange={setCommand}
-                  value={command}
-                  variant="field"
-                >
-                  {ALLOWED_STDIO_COMMANDS.map((cmd) => (
-                    <SelectItem key={cmd} value={cmd}>
-                      {cmd}
-                    </SelectItem>
-                  ))}
-                </Select>
-              </div>
-              <div className="flex flex-col gap-1">
-                <label
-                  htmlFor={`${formId}-args`}
-                  className="font-medium text-foreground"
-                >
-                  {t(m.argsLabel)}
-                </label>
-                <input
-                  id={`${formId}-args`}
-                  type="text"
-                  value={argsText}
-                  onChange={(event) => setArgsText(event.target.value)}
-                  placeholder={t(m.argsPlaceholder)}
-                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-                />
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="flex flex-col gap-1">
-                <label
-                  htmlFor={`${formId}-url`}
-                  className="font-medium text-foreground"
-                >
-                  {t(m.urlLabel)}
-                </label>
-                <input
-                  id={`${formId}-url`}
-                  type="url"
-                  value={url}
-                  onChange={(event) => setUrl(event.target.value)}
-                  placeholder={t(m.urlPlaceholder)}
-                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label
-                  htmlFor={`${formId}-bearer`}
-                  className="font-medium text-foreground"
-                >
-                  {t(m.bearerTokenLabel)}
-                </label>
-                <input
-                  id={`${formId}-bearer`}
-                  type="password"
-                  autoComplete="new-password"
-                  value={bearerToken}
-                  onChange={(event) => setBearerToken(event.target.value)}
-                  placeholder={t(m.bearerTokenPlaceholder)}
-                  className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-                />
-              </div>
-              <div className="grid grid-cols-1 items-end gap-2 sm:grid-cols-2">
+            {transport === "stdio" ? (
+              <>
                 <div className="flex flex-col gap-1">
                   <label
-                    htmlFor={`${formId}-header-name`}
+                    htmlFor={`${formId}-command`}
                     className="font-medium text-foreground"
                   >
-                    {t(m.headerNameLabel)}
+                    {t(m.commandLabel)}
+                  </label>
+                  <Select
+                    aria-label={t(m.commandLabel)}
+                    className="min-h-0 h-8 w-full rounded-md border border-input bg-background px-2.5 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
+                    id={`${formId}-command`}
+                    onValueChange={setCommand}
+                    value={command}
+                    variant="field"
+                  >
+                    {ALLOWED_STDIO_COMMANDS.map((cmd) => (
+                      <SelectItem key={cmd} value={cmd}>
+                        {cmd}
+                      </SelectItem>
+                    ))}
+                  </Select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor={`${formId}-args`}
+                    className="font-medium text-foreground"
+                  >
+                    {t(m.argsLabel)}
                   </label>
                   <input
-                    id={`${formId}-header-name`}
+                    id={`${formId}-args`}
                     type="text"
-                    value={headerName}
-                    onChange={(event) => setHeaderName(event.target.value)}
-                    placeholder={t(m.headerNamePlaceholder)}
+                    value={argsText}
+                    onChange={(event) => setArgsText(event.target.value)}
+                    placeholder={t(m.argsPlaceholder)}
+                    className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor={`${formId}-url`}
+                    className="font-medium text-foreground"
+                  >
+                    {t(m.urlLabel)}
+                  </label>
+                  <input
+                    id={`${formId}-url`}
+                    type="url"
+                    value={url}
+                    onChange={(event) => setUrl(event.target.value)}
+                    placeholder={t(m.urlPlaceholder)}
                     className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
                   />
                 </div>
                 <div className="flex flex-col gap-1">
                   <label
-                    htmlFor={`${formId}-header-value`}
+                    htmlFor={`${formId}-bearer`}
                     className="font-medium text-foreground"
                   >
-                    {t(m.headerValueLabel)}
+                    {t(m.bearerTokenLabel)}
                   </label>
                   <input
-                    id={`${formId}-header-value`}
+                    id={`${formId}-bearer`}
                     type="password"
                     autoComplete="new-password"
-                    value={headerValue}
-                    onChange={(event) => setHeaderValue(event.target.value)}
+                    value={bearerToken}
+                    onChange={(event) => setBearerToken(event.target.value)}
+                    placeholder={t(m.bearerTokenPlaceholder)}
                     className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
                   />
                 </div>
-              </div>
-            </>
-          )}
+                <div className="grid grid-cols-1 items-end gap-2 @min-[340px]/mcp:grid-cols-2">
+                  <div className="flex flex-col gap-1">
+                    <label
+                      htmlFor={`${formId}-header-name`}
+                      className="font-medium text-foreground"
+                    >
+                      {t(m.headerNameLabel)}
+                    </label>
+                    <input
+                      id={`${formId}-header-name`}
+                      type="text"
+                      value={headerName}
+                      onChange={(event) => setHeaderName(event.target.value)}
+                      placeholder={t(m.headerNamePlaceholder)}
+                      className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <label
+                      htmlFor={`${formId}-header-value`}
+                      className="font-medium text-foreground"
+                    >
+                      {t(m.headerValueLabel)}
+                    </label>
+                    <input
+                      id={`${formId}-header-value`}
+                      type="password"
+                      autoComplete="new-password"
+                      value={headerValue}
+                      onChange={(event) => setHeaderValue(event.target.value)}
+                      className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                    />
+                  </div>
+                </div>
+              </>
+            )}
 
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
-            {t(m.secretNotice)}
-          </p>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              {t(m.secretNotice)}
+            </p>
 
-          <div className="flex justify-end gap-2">
-            <Button
-              size="compact"
-              tone="ghost"
-              type="button"
-              onClick={() => setShowAdd(false)}
-            >
-              {t(m.cancelAdd)}
-            </Button>
-            <Button
-              size="compact"
-              type="submit"
-              disabled={createServer.isPending}
-            >
-              {createServer.isPending ? t(m.savingServer) : t(m.saveServer)}
-            </Button>
-          </div>
-        </form>
+            <div className="flex justify-end gap-2">
+              <Button
+                size="compact"
+                tone="ghost"
+                type="button"
+                onClick={() => setShowAdd(false)}
+              >
+                {t(m.cancelAdd)}
+              </Button>
+              <Button
+                size="compact"
+                type="submit"
+                disabled={createServer.isPending}
+              >
+                {createServer.isPending ? t(m.savingServer) : t(m.saveServer)}
+              </Button>
+            </div>
+          </form>
+        </div>
       ) : null}
 
       <SettingsGroup>
@@ -530,7 +537,7 @@ export function AgentMcpServersSection({
               updatingInheritRef.current = true;
               updateInherit.mutate(event.target.checked);
             }}
-            className="h-4 w-4 shrink-0 accent-foreground"
+            className="agent-connector-switch"
           />
         </SettingsRow>
 

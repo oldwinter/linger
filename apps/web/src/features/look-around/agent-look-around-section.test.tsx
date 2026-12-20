@@ -991,4 +991,43 @@ describe("AgentLookAroundSection", () => {
     ).toBeVisible();
     expect(patchBodies).toHaveLength(3);
   });
+
+  it("avoids double horizontal inset around SettingsGroup and uses container-query responsive grid for narrow sidebars", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/agents/{agentId}/look-around", () => ({
+        agent_actor_id: "actor-agent-codex",
+        enabled: true,
+        cadence_preset: "weekdays_4h",
+        interval_hours: 4,
+        active_hours_start: 9,
+        active_hours_end: 18,
+        timezone: "UTC",
+        max_duration_sec: 300,
+        scope_repos: [],
+        scope_channels: [],
+        last_status: "idle",
+        consecutive_failures: 0,
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        () => ({
+          items: [],
+          active_count: 0,
+          max_active_suggestions: 5,
+          featured_suggestions_limit: 3,
+        }),
+      );
+
+    renderSection(runtime);
+
+    const section = await screen.findByRole("region", { name: "Look Around" });
+    expect(section).not.toHaveClass("px-1.5");
+
+    const form = await screen.findByRole("button", { name: "Save schedule" });
+    const formEl = form.closest("form");
+    expect(formEl).toHaveClass("@container/lookaround");
+    expect(formEl?.parentElement).toHaveClass("px-1.5");
+  });
 });

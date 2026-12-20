@@ -514,6 +514,90 @@ describe("Agent Info", () => {
     fireEvent.blur(thirdInput);
     await waitFor(() => expect(onSaveName).toHaveBeenCalledWith(nextName));
   });
+
+  it("keeps consistent top breathing room across all 7 Agent Info sub-tabs", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/rooms/{roomId}/routines", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/agents/{agentId}/look-around", () => ({
+        agent_actor_id: "actor-agent-codex",
+        enabled: true,
+        cadence_preset: "weekdays_4h",
+        interval_hours: 4,
+        active_hours_start: 9,
+        active_hours_end: 18,
+        timezone: "UTC",
+        max_duration_sec: 300,
+        scope_repos: [],
+        scope_channels: [],
+        last_status: "idle",
+        consecutive_failures: 0,
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        () => ({
+          items: [],
+          active_count: 0,
+          max_active_suggestions: 5,
+          featured_suggestions_limit: 3,
+        }),
+      );
+
+    await setup({ runtime, roomId: "room-dm-codex" });
+
+    // Details tab
+    const detailsPanel = await screen.findByRole("tabpanel", {
+      name: "Details",
+    });
+    expect(detailsPanel).toHaveClass("pt-4");
+
+    // Tasks, Look Around, Connectors, Skills, Memory tabpanels all share pt-4 pb-6.
+    for (const tabName of [
+      "Tasks",
+      "Look Around",
+      "Connectors",
+      "Skills",
+      "Memory",
+    ]) {
+      fireEvent.click(screen.getByRole("tab", { name: tabName }));
+      const panel = await screen.findByRole("tabpanel", { name: tabName });
+      expect(panel).toHaveClass("pt-4", "pb-6");
+    }
+
+    // Automations delegates scrolling to RemindersPanel, whose agenda applies pt-4 pb-6.
+    fireEvent.click(screen.getByRole("tab", { name: "Automations" }));
+    const automationsPanel = await screen.findByRole("tabpanel", {
+      name: "Automations",
+    });
+    await within(automationsPanel).findByText(
+      "No automations in this room yet.",
+    );
+    expect(
+      within(automationsPanel).getByTestId("panel-routines").firstElementChild,
+    ).toHaveClass("pt-4", "pb-6");
+  });
+
+  it("places sticky footer actions at the end of the Details tabpanel after all sections", async () => {
+    await setup({
+      detailsActions: (
+        <PanelFooterActions label="Agent actions">
+          <PanelFooterAction danger onClick={vi.fn()}>
+            Delete Agent
+          </PanelFooterAction>
+        </PanelFooterActions>
+      ),
+    });
+
+    const detailsPanel = await screen.findByRole("tabpanel", {
+      name: "Details",
+    });
+    const footer = screen.getByRole("group", { name: "Agent actions" });
+    expect(detailsPanel.lastElementChild).toBe(footer);
+  });
 });
 
 function readTenantAgents(runtime: TestTeamHubRuntime) {

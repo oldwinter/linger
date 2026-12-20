@@ -385,7 +385,7 @@ export function RoomMembersSection({
         )}
       </SettingsGroup>
 
-      <div className="flex items-center justify-between gap-3 px-3">
+      <div className="flex items-center justify-between gap-3 px-1.5">
         <Button
           disabled={copyDisabled}
           onClick={copyMembers}
