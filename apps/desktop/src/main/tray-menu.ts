@@ -46,38 +46,66 @@ export type TrayUpdateState = UpdateState & {
   readonly scope?: UpdateScope;
 };
 
-export type TrayMenuIconName =
-  | "computer-use"
-  | "needs-you"
-  | "running"
-  | "live-center"
-  | "quick-ask"
-  | "point-chat"
-  | "quick-note"
-  | "quick-dispatch"
-  | "privacy"
-  | "privacy-alert"
-  | "resources"
-  | "resources-alert"
-  | "local-model-checkup"
-  | "local-model-checkup-alert"
-  | "airgap"
-  | "terminal"
-  | "devices"
-  | "pinned-cards"
-  | "reconnect"
-  | "mobile-companion"
-  | "pair-phone"
-  | "world-radio"
-  | "about"
-  | "evolution-atlas"
-  | "onboarding"
-  | "update"
-  | "settings"
-  | "logs"
-  | "copy-logs"
-  | "diagnostics"
-  | "send-diagnostics";
+// Single source of truth for macOS menu bar SF Symbols (all macOS 12+ /
+// SF Symbols 3.0 compatible). TrayMenuIconName derives from these keys so a
+// menu icon can never be declared without a corresponding SF Symbol mapping.
+export const TRAY_MENU_SF_SYMBOLS = {
+  "needs-you": "bell.badge",
+  running: "waveform.path.ecg",
+  "live-center": "bolt.horizontal.circle",
+  "open-app": "macwindow",
+  "quick-ask": "sparkles",
+  "point-chat": "viewfinder",
+  "quick-note": "square.and.pencil",
+  "quick-dispatch": "paperplane",
+  privacy: "lock.shield",
+  "privacy-alert": "exclamationmark.shield",
+  resources: "memorychip",
+  "resources-alert": "exclamationmark.triangle",
+  "local-model-checkup": "cpu",
+  "local-model-checkup-alert": "exclamationmark.triangle",
+  airgap: "airplane",
+  terminal: "terminal",
+  devices: "macbook.and.iphone",
+  "pinned-cards": "rectangle.on.rectangle",
+  "close-all": "xmark.rectangle",
+  "keep-online": "cup.and.saucer",
+  "hud-island": "capsule.inset.filled",
+  "reset-position": "arrow.counterclockwise",
+  "interface-simple": "leaf",
+  "interface-expert": "slider.horizontal.3",
+  reconnect: "arrow.clockwise",
+  "mobile-companion": "iphone",
+  "pair-phone": "qrcode",
+  "world-radio": "dot.radiowaves.left.and.right",
+  "radio-play": "play.circle",
+  "radio-pause": "pause.circle",
+  "radio-next": "forward.end",
+  decision: "hand.raised",
+  tracking: "clock",
+  "failed-run": "exclamationmark.circle",
+  room: "bubble.left.and.bubble.right",
+  stop: "stop.circle",
+  "stop-all": "xmark.octagon",
+  "engine-drain": "hourglass",
+  "force-switch": "bolt.circle",
+  cancel: "xmark.circle",
+  about: "info.circle",
+  "evolution-atlas": "map",
+  onboarding: "sparkles.rectangle.stack",
+  update: "arrow.triangle.2.circlepath",
+  settings: "gearshape",
+  logs: "doc.text",
+  "copy-logs": "doc.on.doc",
+  diagnostics: "wrench.and.screwdriver",
+  "send-diagnostics": "paperplane",
+  quit: "power",
+} as const satisfies Record<string, string>;
+
+export const FALLBACK_TRAY_MENU_SF_SYMBOL = "circle";
+
+export type TrayMenuSfSymbolIconName = keyof typeof TRAY_MENU_SF_SYMBOLS;
+export type TrayMenuIconName = "computer-use" | TrayMenuSfSymbolIconName;
 
 export type TrayMenuBadge =
   | { readonly type: "alerts"; readonly count: number }
@@ -138,6 +166,7 @@ export type TrayAction =
 
 export type TrayMenuItem =
   | {
+      // Non-interactive status or section header (rendered disabled without an icon).
       readonly kind: "label";
       readonly label: string;
       readonly sublabel?: string;
@@ -148,7 +177,9 @@ export type TrayMenuItem =
       readonly action: TrayAction;
       readonly label: string;
       readonly sublabel?: string;
-      readonly icon?: TrayMenuIconName;
+      // Required on every interactive menu action so newly added tray items
+      // cannot omit an icon.
+      readonly icon: TrayMenuIconName;
       readonly accelerator?: string;
       readonly badge?: TrayMenuBadge;
       readonly checked?: boolean;
@@ -163,7 +194,9 @@ export type TrayMenuItem =
       readonly kind: "submenu";
       readonly label: string;
       readonly sublabel?: string;
-      readonly icon?: TrayMenuIconName;
+      // Required on every submenu entry so every interactive row keeps a uniform
+      // icon column on macOS.
+      readonly icon: TrayMenuIconName;
       readonly badge?: TrayMenuBadge;
       readonly items: readonly TrayMenuItem[];
     };
@@ -375,6 +408,7 @@ function formatNeedsYouItem(
       return {
         kind: "action",
         action: item.roomId ? "open-room" : "open-action-center-needs-you",
+        icon: "decision",
         label,
         ...(parts.length > 0 ? { sublabel: parts.join(" · ") } : {}),
         ...(item.roomId ? { roomId: item.roomId } : {}),
@@ -394,6 +428,7 @@ function formatNeedsYouItem(
           : item.roomId
             ? "open-room"
             : "open-action-center-needs-you",
+        icon: "terminal",
         label,
         ...(sublabel ? { sublabel } : {}),
         ...(item.terminal ? { terminal: item.terminal } : {}),
@@ -407,6 +442,7 @@ function formatNeedsYouItem(
       return {
         kind: "action",
         action: "open-action-center-needs-you",
+        icon: "tracking",
         label,
         sublabel,
       };
@@ -419,6 +455,7 @@ function formatNeedsYouItem(
       return {
         kind: "action",
         action: "open-room",
+        icon: "failed-run",
         label,
         ...(parts.length > 0 ? { sublabel: parts.join(" · ") } : {}),
         roomId: item.roomId,
@@ -448,6 +485,7 @@ function formatRunningItem(
       return {
         kind: "action",
         action: "open-room",
+        icon: "running",
         label,
         ...(parts.length > 0 ? { sublabel: parts.join(" · ") } : {}),
         roomId: item.roomId,
@@ -457,6 +495,7 @@ function formatRunningItem(
       return {
         kind: "action",
         action: "open-room",
+        icon: "room",
         label,
         sublabel: t(m.activeRoomSubtitle),
         roomId: item.roomId,
@@ -475,6 +514,7 @@ function formatRunningItem(
           : item.roomId
             ? "open-room"
             : "open-terminal-workspace",
+        icon: "terminal",
         label,
         ...(sublabel ? { sublabel } : {}),
         ...(item.terminal ? { terminal: item.terminal } : {}),
@@ -501,6 +541,7 @@ function formatTerminalSubmenuItem(
   return {
     kind: "action",
     action: term.computerId ? "open-terminal" : "open-terminal-workspace",
+    icon: "terminal",
     label,
     ...(sublabel ? { sublabel } : {}),
     ...(term.computerId
@@ -759,6 +800,7 @@ function worldRadioSubmenu(
     {
       kind: "action",
       action: "world-radio-toggle",
+      icon: radio.playing ? "radio-pause" : "radio-play",
       label: radio.playing ? t(m.worldRadioPause) : t(m.worldRadioPlay),
       ...(state.worldRadioToggleAccelerator
         ? { accelerator: state.worldRadioToggleAccelerator }
@@ -767,6 +809,7 @@ function worldRadioSubmenu(
     {
       kind: "action",
       action: "world-radio-next",
+      icon: "radio-next",
       label: t(m.worldRadioRoamNext),
       ...(state.worldRadioNextAccelerator
         ? { accelerator: state.worldRadioNextAccelerator }
@@ -831,6 +874,7 @@ function devicesAndToolsSubmenu(
           {
             kind: "action" as const,
             action: "close-all-pinned-cards" as const,
+            icon: "close-all" as const,
             label: t(m.closeAllPinnedCards, { count: pinnedCount }),
           },
         ]
@@ -856,6 +900,7 @@ function devicesAndToolsSubmenu(
     {
       kind: "action",
       action: "toggle-prevent-sleep",
+      icon: "keep-online",
       label: t(
         state.closedLid === "failed"
           ? state.preventSleep
@@ -904,6 +949,7 @@ function devicesAndToolsSubmenu(
           {
             kind: "action" as const,
             action: "toggle-hud-island" as const,
+            icon: "hud-island" as const,
             label: t(m.hudIsland),
             checked: Boolean(state.hudIslandVisible),
           },
@@ -915,6 +961,7 @@ function devicesAndToolsSubmenu(
           {
             kind: "action" as const,
             action: "reset-hud-island-position" as const,
+            icon: "reset-position" as const,
             label: t(m.resetHudPosition),
           },
         ]
@@ -925,6 +972,7 @@ function devicesAndToolsSubmenu(
           {
             kind: "action" as const,
             action: "set-interface-mode" as const,
+            icon: "interface-simple" as const,
             label: t(m.interfaceModeSimple),
             radio: true,
             checked: state.interfaceMode === "simple",
@@ -933,6 +981,7 @@ function devicesAndToolsSubmenu(
           {
             kind: "action" as const,
             action: "set-interface-mode" as const,
+            icon: "interface-expert" as const,
             label: t(m.interfaceModeExpert),
             radio: true,
             checked: state.interfaceMode === "expert",
@@ -1027,6 +1076,7 @@ export const trayMenu = (
             {
               kind: "action",
               action: "open-action-center-running",
+              icon: "running",
               label: t(m.localRunningFallback, { count: counts.runningCount }),
             },
           ];
@@ -1072,7 +1122,7 @@ export const trayMenu = (
 
   // Group 2: Primary launch & quick capture.
   const group2: TrayMenuItem[] = [
-    { kind: "action", action: "open", label: t(m.open) },
+    { kind: "action", action: "open", icon: "open-app", label: t(m.open) },
     ...(!disabledModules.has("quick-capture")
       ? [
           {
@@ -1203,6 +1253,7 @@ export const trayMenu = (
     {
       kind: "action",
       action: "quit",
+      icon: "quit",
       label: t(m.quit),
       ...(isMac ? { accelerator: "Command+Q" } : {}),
     },
@@ -1239,6 +1290,7 @@ function computerUseItems(
   const entries: TrayMenuItem[] = apps.map((app) => ({
     kind: "action",
     action: "stop-computer-use-app",
+    icon: "stop",
     label: t(m.stopUsingApp, { app: app.appName || app.bundleId }),
     app,
   }));
@@ -1248,6 +1300,7 @@ function computerUseItems(
       {
         kind: "action",
         action: "stop-all-computer-use",
+        icon: "stop-all",
         label: t(m.stopAllComputerUse),
       },
     );
@@ -1288,11 +1341,13 @@ function deferredUpgradeItems(
       {
         kind: "action",
         action: "drain-background-engine",
+        icon: "engine-drain",
         label: t(m.deferredEngineDrainAction),
       },
       {
         kind: "action",
         action: "force-switch-background-engine",
+        icon: "force-switch",
         label: t(m.deferredEngineForceAction),
       },
     ];
@@ -1309,16 +1364,19 @@ function deferredUpgradeItems(
       ? {
           kind: "action",
           action: "cancel-background-engine-drain",
+          icon: "cancel",
           label: t(m.deferredEngineCancelDrainAction),
         }
       : {
           kind: "action",
           action: "drain-background-engine",
+          icon: "engine-drain",
           label: t(m.deferredEngineDrainAction),
         },
     {
       kind: "action",
       action: "force-switch-background-engine",
+      icon: "force-switch",
       label: t(m.deferredEngineForceAction),
     },
   ];
@@ -1390,6 +1448,7 @@ const updateItems = (
         {
           kind: "action",
           action: "cancel-update-wait",
+          icon: "cancel",
           label: t(m.cancelUpdateWait),
         },
       ];

@@ -65,12 +65,14 @@ import {
   ACTION_CENTER_NAVIGATE_PATH,
   ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH,
   ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+  FALLBACK_TRAY_MENU_SF_SYMBOL,
   LOCAL_MODEL_CHECKUP_NAVIGATE_PATH,
   NETWORK_ACTIVITY_NAVIGATE_PATH,
   RESOURCES_NAVIGATE_PATH,
   PINNED_CARDS_NAVIGATE_PATH,
   SETTINGS_NAVIGATE_PATH,
   TERMINAL_WORKSPACE_NAVIGATE_PATH,
+  TRAY_MENU_SF_SYMBOLS,
   resolveTrayCounts,
   trayMenu,
   trayTitle,
@@ -123,41 +125,6 @@ const MENU_SHOW_STALE_MS = 3_000;
 const ARTWORK: Record<number, TrayArtwork> = {
   1: { mark: Buffer.from(mark16), tile: Buffer.from(tile16) },
   2: { mark: Buffer.from(mark32), tile: Buffer.from(tile32) },
-};
-
-const SF_SYMBOL_BY_ICON: Readonly<
-  Record<Exclude<TrayMenuIconName, "computer-use">, string>
-> = {
-  "needs-you": "bell.badge",
-  running: "waveform.path.ecg",
-  "live-center": "bolt.horizontal.circle",
-  "quick-ask": "sparkles",
-  "point-chat": "viewfinder",
-  "quick-note": "square.and.pencil",
-  "quick-dispatch": "paperplane",
-  privacy: "lock.shield",
-  "privacy-alert": "exclamationmark.shield",
-  resources: "memorychip",
-  "resources-alert": "exclamationmark.triangle",
-  "local-model-checkup": "cpu",
-  "local-model-checkup-alert": "exclamationmark.triangle",
-  airgap: "airplane",
-  terminal: "terminal",
-  devices: "macbook.and.iphone",
-  "pinned-cards": "rectangle.on.rectangle",
-  reconnect: "arrow.clockwise",
-  "mobile-companion": "iphone",
-  "pair-phone": "qrcode",
-  "world-radio": "dot.radiowaves.left.and.right",
-  about: "info.circle",
-  "evolution-atlas": "map",
-  onboarding: "sparkles.rectangle.stack",
-  update: "arrow.triangle.2.circlepath",
-  settings: "gearshape",
-  logs: "doc.text",
-  "copy-logs": "doc.on.doc",
-  diagnostics: "wrench.and.screwdriver",
-  "send-diagnostics": "paperplane",
 };
 
 const icon = (
@@ -479,6 +446,27 @@ export class TrayModule implements Module, DesktopTrayHost {
     return this.#computerUseBadge;
   }
 
+  #createSfSymbolImage(symbol: string): {
+    readonly image: NativeImage | null;
+    readonly error?: string;
+  } {
+    try {
+      const candidate = nativeImage.createMenuSymbol(symbol);
+      if (
+        candidate &&
+        (typeof candidate.isEmpty !== "function" || !candidate.isEmpty())
+      ) {
+        return { image: candidate };
+      }
+      return { image: null };
+    } catch (error) {
+      return {
+        image: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
   #menuIcon(name: TrayMenuIconName | undefined): NativeImage | undefined {
     if (!name) return undefined;
     if (name === "computer-use") return this.#badge();
@@ -487,18 +475,18 @@ export class TrayModule implements Module, DesktopTrayHost {
     if (this.#menuIcons.has(name)) {
       return this.#menuIcons.get(name) ?? undefined;
     }
-    const symbol = SF_SYMBOL_BY_ICON[name];
-    let image: NativeImage | null = null;
-    try {
-      const candidate = nativeImage.createMenuSymbol(symbol);
-      if (
-        candidate &&
-        (typeof candidate.isEmpty !== "function" || !candidate.isEmpty())
-      ) {
-        image = candidate;
+    const symbol: string = TRAY_MENU_SF_SYMBOLS[name];
+    const primary = this.#createSfSymbolImage(symbol);
+    let image = primary.image;
+    if (!image) {
+      this.#ctx?.log.warn("tray.menu_symbol_unavailable", {
+        icon: name,
+        symbol,
+        ...(primary.error !== undefined ? { error: primary.error } : {}),
+      });
+      if (symbol !== FALLBACK_TRAY_MENU_SF_SYMBOL) {
+        image = this.#createSfSymbolImage(FALLBACK_TRAY_MENU_SF_SYMBOL).image;
       }
-    } catch {
-      image = null;
     }
     this.#menuIcons.set(name, image);
     return image ?? undefined;
@@ -733,10 +721,10 @@ export class TrayModule implements Module, DesktopTrayHost {
         submenu: item.items.map((child) => this.#item(child)),
       };
     }
-    const isToggle = item.radio === true || item.checked !== undefined;
-    // Per macOS HIG, checkbox/radio items occupy the leading state column and
-    // omit custom icons so checkmarks stay crisp and aligned.
-    const iconImage = isToggle ? undefined : this.#menuIcon(item.icon);
+    // On macOS, AppKit NSMenu keeps a dedicated leading state column for
+    // checkmarks/radio bullets alongside the icon column, so toggle items keep
+    // their SF Symbol and stay vertically aligned with sibling rows.
+    const iconImage = this.#menuIcon(item.icon);
     return {
       label: item.label,
       ...(isMac && item.sublabel ? { sublabel: item.sublabel } : {}),

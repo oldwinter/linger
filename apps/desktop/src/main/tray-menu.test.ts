@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+
 import { describe, expect, it } from "vitest";
 
 import { DEFAULT_WORLD_RADIO_STATE } from "../shared/world-radio.js";
@@ -8,10 +10,13 @@ import {
   type LiveTrayActivitySnapshot,
 } from "./pocket-handoff.js";
 import {
+  FALLBACK_TRAY_MENU_SF_SYMBOL,
+  TRAY_MENU_SF_SYMBOLS,
   trayMenu,
   trayTitle,
   trayToolTip,
   updateNotice,
+  type TrayMenuIconName,
   type TrayMenuItem,
   type TrayMenuState,
 } from "./tray-menu.js";
@@ -246,9 +251,10 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     const openItem = items.find(
       (i) => i.kind === "action" && i.action === "open",
     );
-    expect(
-      openItem && "icon" in openItem ? openItem.icon : undefined,
-    ).toBeUndefined();
+    expect(openItem).toMatchObject({
+      icon: "open-app",
+      label: "Open LingerX",
+    });
 
     const aboutItem = items.find(
       (i) => i.kind === "action" && i.action === "open-about",
@@ -268,6 +274,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     expect(quitItem).toEqual({
       kind: "action",
       action: "quit",
+      icon: "quit",
       label: "Quit LingerX",
       accelerator: "Command+Q",
     });
@@ -287,6 +294,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     expect(devicesSub!.items).toContainEqual({
       kind: "action",
       action: "toggle-prevent-sleep",
+      icon: "keep-online",
       label: "Keep Online",
       checked: true,
     });
@@ -299,6 +307,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     expect(devicesSub!.items).toContainEqual({
       kind: "action",
       action: "set-interface-mode",
+      icon: "interface-simple",
       label: "Simple Mode",
       radio: true,
       checked: false,
@@ -307,6 +316,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     expect(devicesSub!.items).toContainEqual({
       kind: "action",
       action: "set-interface-mode",
+      icon: "interface-expert",
       label: "Expert Mode",
       radio: true,
       checked: true,
@@ -550,6 +560,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     expect(devicesSub?.items).toContainEqual({
       kind: "action",
       action: "close-all-pinned-cards",
+      icon: "close-all",
       label: "Close All Pinned Cards (2)",
     });
     expect(devicesSub?.items).toContainEqual({
@@ -594,6 +605,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     ).toContainEqual({
       kind: "action",
       action: "toggle-prevent-sleep",
+      icon: "keep-online",
       checked: true,
       label: "Keep Online (Leave Lid Open)",
     });
@@ -741,6 +753,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
       {
         kind: "action",
         action: "cancel-update-wait",
+        icon: "cancel",
         label: "Cancel Waiting",
       },
     ]);
@@ -818,6 +831,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
         {
           kind: "action",
           action: "stop-computer-use-app",
+          icon: "stop",
           label: "Stop Using Notes",
           app: notes,
         },
@@ -838,12 +852,14 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
         {
           kind: "action",
           action: "stop-computer-use-app",
+          icon: "stop",
           label: "Stop Using Notes",
           app: notes,
         },
         {
           kind: "action",
           action: "stop-computer-use-app",
+          icon: "stop",
           label: "Stop Using Safari",
           app: safari,
         },
@@ -851,6 +867,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
         {
           kind: "action",
           action: "stop-all-computer-use",
+          icon: "stop-all",
           label: "Stop All Computer Use",
         },
       ],
@@ -868,6 +885,7 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     expect(findSubmenu(hidden, "Devices & Tools")?.items).toContainEqual({
       kind: "action",
       action: "toggle-hud-island",
+      icon: "hud-island",
       label: "Dynamic Island HUD",
       checked: false,
     });
@@ -887,12 +905,14 @@ describe("trayMenu (Plan 2 Raycast layout)", () => {
     expect(findSubmenu(visible, "Devices & Tools")?.items).toContainEqual({
       kind: "action",
       action: "toggle-hud-island",
+      icon: "hud-island",
       label: "Dynamic Island HUD",
       checked: true,
     });
     expect(findSubmenu(visible, "Devices & Tools")?.items).toContainEqual({
       kind: "action",
       action: "reset-hud-island-position",
+      icon: "reset-position",
       label: "Reset HUD to Top Center",
     });
   });
@@ -984,6 +1004,7 @@ describe("the tray in Chinese", () => {
     expect(all).toContainEqual({
       kind: "action",
       action: "set-interface-mode",
+      icon: "interface-simple",
       label: zhCN.tray.interfaceModeSimple,
       radio: true,
       checked: true,
@@ -1262,11 +1283,13 @@ describe("the tray in Chinese", () => {
     expect(pendingItems).toContainEqual({
       kind: "action",
       action: "drain-background-engine",
+      icon: "engine-drain",
       label: "Drain & Switch Engine After Current Tasks",
     });
     expect(pendingItems).toContainEqual({
       kind: "action",
       action: "force-switch-background-engine",
+      icon: "force-switch",
       label: "Stop Tasks & Switch Engine Now…",
     });
 
@@ -1291,6 +1314,7 @@ describe("the tray in Chinese", () => {
     expect(drainingItems).toContainEqual({
       kind: "action",
       action: "cancel-background-engine-drain",
+      icon: "cancel",
       label: "Keep Allowing New Tasks Until Idle",
     });
 
@@ -1342,6 +1366,7 @@ describe("the tray in Chinese", () => {
     expect(failedItems).toContainEqual({
       kind: "action",
       action: "drain-background-engine",
+      icon: "engine-drain",
       label: zhCN.tray.deferredEngineDrainAction,
     });
   });
@@ -1412,12 +1437,14 @@ describe("the tray in Chinese", () => {
       {
         kind: "action",
         action: "world-radio-toggle",
+        icon: "radio-pause",
         label: "Pause",
         accelerator: "CommandOrControl+Alt+Shift+P",
       },
       {
         kind: "action",
         action: "world-radio-next",
+        icon: "radio-next",
         label: "Roam Next Station",
         accelerator: "CommandOrControl+Alt+Shift+R",
       },
@@ -1449,6 +1476,7 @@ describe("the tray in Chinese", () => {
     expect(pausedRadio.items).toContainEqual({
       kind: "action",
       action: "world-radio-toggle",
+      icon: "radio-play",
       label: "Play",
     });
   });
@@ -1477,4 +1505,379 @@ describe("the tray in Chinese", () => {
       ),
     ).toBe(true);
   });
+});
+
+describe("trayMenu icon completeness and macOS SF Symbol invariants", () => {
+  const SF_SYMBOL_NAME_PATTERN = /^[a-z0-9]+(\.[a-z0-9]+)*$/;
+
+  const allIconNames = new Set<TrayMenuIconName>([
+    "computer-use",
+    ...(Object.keys(TRAY_MENU_SF_SYMBOLS) as Array<
+      keyof typeof TRAY_MENU_SF_SYMBOLS
+    >),
+  ]);
+
+  const stateMatrix: readonly {
+    readonly name: string;
+    readonly state: TrayMenuState;
+  }[] = [
+    {
+      name: "idle enrolled with airgap OFF",
+      state: {
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        airgapEnabled: false,
+        pointChatEnabled: true,
+        interfaceMode: "simple",
+        hudIslandVisible: false,
+        canSendDiagnostics: true,
+        update: { kind: "idle" },
+      },
+    },
+    {
+      name: "idle enrolled with airgap ON and blocked count",
+      state: {
+        status: { tone: "online", label: "Online · Idle", running: 0 },
+        preventSleep: true,
+        closedLid: "failed",
+        enrolled: true,
+        airgapEnabled: true,
+        airgapBlockedCount: 4,
+        pointChatEnabled: true,
+        interfaceMode: "expert",
+        hudIslandVisible: true,
+        hudIslandCustomPosition: true,
+        pinnedCardCount: 3,
+        worldRadio: {
+          ...DEFAULT_WORLD_RADIO_STATE,
+          labEnabled: true,
+          playing: true,
+          city: "Tokyo",
+          stationName: "J-Wave 81.3",
+          icyTitle: "Night Drive",
+        },
+        resourceHealth: {
+          daemonReachable: true,
+          sampledAtMs: 1_700_000_000_000,
+          hostRamTotalBytes: 24 * 1024 ** 3,
+          hostRamUsedBytes: 11.2 * 1024 ** 3,
+          hostRamAvailableBytes: 12.8 * 1024 ** 3,
+          hostSwapUsedBytes: 0,
+          hostSwapTotalBytes: 0,
+          hostCompressedBytes: 0,
+          hostMemoryPressure: "normal",
+          loadAvg: [1, 1, 1],
+          activeOperationsCount: 0,
+          parkedResidentsCount: 0,
+          loadedModelsCount: 0,
+          knownOrphanCount: 0,
+          knownOrphanBytes: 0,
+          reclaimableEstimateBytes: 0,
+          backpressureActive: false,
+          electronMemoryBytes: 100 * 1024 ** 2,
+          nativeServicesMemoryBytes: 100 * 1024 ** 2,
+          totalLingerXMemoryBytes: 200 * 1024 ** 2,
+        },
+        update: { kind: "available", version: "0.20.0", url: "https://x" },
+      },
+    },
+    {
+      name: "busy with needs-you, running items, terminals, computer-use, privacy alert, checkup alert, resource alert, and waiting update",
+      state: {
+        status: { tone: "busy", label: "Running 3 Tasks", running: 3 },
+        preventSleep: true,
+        enrolled: true,
+        now: Date.parse("2026-12-20T12:00:00Z"),
+        airgapEnabled: false,
+        canSendDiagnostics: true,
+        computerUseApps: [
+          {
+            bundleId: "com.apple.Safari",
+            appName: "Safari",
+            pid: 1,
+            windowIds: [],
+          },
+          {
+            bundleId: "com.apple.Notes",
+            appName: "Notes",
+            pid: 2,
+            windowIds: [],
+          },
+        ],
+        deferredUpgrade: {
+          phase: "pending",
+          mode: "natural_idle",
+          runningVersion: "0.16.19",
+          targetVersion: "0.16.20",
+          activeOperations: 2,
+          activeModelInvokes: 1,
+          pendingComponents: ["daemon"],
+        },
+        update: { kind: "waiting", version: "0.20.0" },
+        resourceHealth: {
+          daemonReachable: true,
+          sampledAtMs: 1_700_000_000_000,
+          hostRamTotalBytes: 24 * 1024 ** 3,
+          hostRamUsedBytes: 20.5 * 1024 ** 3,
+          hostRamAvailableBytes: 3.5 * 1024 ** 3,
+          hostSwapUsedBytes: 2 * 1024 ** 3,
+          hostSwapTotalBytes: 4 * 1024 ** 3,
+          hostCompressedBytes: 3 * 1024 ** 3,
+          hostMemoryPressure: "warning",
+          loadAvg: [4, 3, 2],
+          activeOperationsCount: 3,
+          parkedResidentsCount: 1,
+          loadedModelsCount: 1,
+          knownOrphanCount: 2,
+          knownOrphanBytes: 512 * 1024 ** 2,
+          reclaimableEstimateBytes: 512 * 1024 ** 2,
+          backpressureActive: true,
+          electronMemoryBytes: 300 * 1024 ** 2,
+          nativeServicesMemoryBytes: 500 * 1024 ** 2,
+          totalLingerXMemoryBytes: 800 * 1024 ** 2,
+        },
+        activity: baseActivity({
+          needsYouCount: 4,
+          runningCount: 3,
+          anotherMeName: "Linger",
+          needsYouItems: [
+            {
+              id: "d1",
+              kind: "decision",
+              decisionId: "d1",
+              roomId: "room-1",
+              title: "Approve release",
+              requesterName: "Ops",
+              riskTier: "high",
+            },
+            {
+              id: "t1",
+              kind: "terminal",
+              title: "codex",
+              machine: "Mac mini",
+              isRemote: false,
+              terminal: { computerId: "cmp-1", address: "main:0" },
+            },
+            {
+              id: "tr1",
+              kind: "tracking",
+              title: "Follow up on PR",
+              overdue: true,
+            },
+            {
+              id: "fr1",
+              kind: "failed_room",
+              roomId: "room-2",
+              title: "Nightly build",
+              agentName: "Runner",
+            },
+          ],
+          runningItems: [
+            {
+              id: "tk1",
+              kind: "task",
+              title: "Run checkup",
+              assigneeName: "Linger",
+              startedAt: "2026-12-20T11:45:00Z",
+              status: "running",
+              roomId: "room-3",
+            },
+            {
+              id: "rm1",
+              kind: "room",
+              title: "Design review",
+              roomId: "room-4",
+            },
+            {
+              id: "rt1",
+              kind: "terminal",
+              title: "claude",
+              isRemote: false,
+              terminal: { computerId: "cmp-1", address: "main:1" },
+            },
+          ],
+          terminals: [
+            {
+              id: "term-1",
+              label: "codex",
+              status: "blocked",
+              isRemote: false,
+              computerId: "cmp-1",
+              address: "main:0",
+            },
+            {
+              id: "term-2",
+              label: "vitest",
+              status: "working",
+              isRemote: false,
+              computerId: "cmp-1",
+              address: "main:1",
+            },
+          ],
+          networkPrivacy: {
+            available: true,
+            localOnly: false,
+            pendingApprovals: 2,
+            offDeviceBytes: 2048,
+          },
+          localModelCheckup: {
+            severity: "critical",
+            actionableCount: 2,
+            regressedCount: 0,
+            computerId: "cmp-1",
+          },
+        }),
+      },
+    },
+    {
+      name: "busy local fallback, paused world radio, advisory checkup, draining deferred upgrade, and failed update",
+      state: {
+        status: { tone: "busy", label: "Running 1 Task", running: 1 },
+        preventSleep: false,
+        enrolled: true,
+        interfaceMode: null,
+        deferredUpgrade: {
+          phase: "pending",
+          mode: "draining",
+          runningVersion: "0.16.19",
+          targetVersion: "0.16.20",
+          activeOperations: 1,
+          activeModelInvokes: 0,
+          pendingComponents: ["backend"],
+        },
+        worldRadio: {
+          ...DEFAULT_WORLD_RADIO_STATE,
+          labEnabled: true,
+          playing: false,
+        },
+        update: { kind: "failed", phase: "check", error: "timeout" },
+        activity: baseActivity({
+          needsYouCount: 0,
+          runningCount: 1,
+          runningItems: [],
+          localModelCheckup: {
+            severity: "advisory",
+            actionableCount: 1,
+            regressedCount: 0,
+          },
+        }),
+      },
+    },
+    {
+      name: "setup unenrolled offline with all optional core modules disabled",
+      state: {
+        status: { tone: "setup", label: "Not Connected", running: 0 },
+        preventSleep: false,
+        enrolled: false,
+        airgapEnabled: false,
+        disabledCoreModules: [
+          "quick-capture",
+          "terminal-workspace",
+          "companion-mesh",
+          "hud-island",
+        ],
+        update: { kind: "ready", version: "0.20.0" },
+      },
+    },
+  ];
+
+  it("assigns a valid icon to every action and submenu across all state combinations and leaves zero dead SF Symbols", () => {
+    const observedIcons = new Set<TrayMenuIconName>();
+
+    for (const scenario of stateMatrix) {
+      for (const platform of ["darwin", "win32", "linux"] as const) {
+        for (const t of [en, zh] as const) {
+          const tree = trayMenu({ ...scenario.state, platform }, t);
+          const all = flattenItems(tree);
+          for (const item of all) {
+            if (item.kind === "separator") continue;
+            if (item.kind === "label") {
+              // Only non-interactive status/section headers may omit icons.
+              expect("action" in item).toBe(false);
+              expect("items" in item).toBe(false);
+              continue;
+            }
+            expect(
+              item.icon,
+              `Missing icon on ${item.kind} "${item.label}" in scenario "${scenario.name}" (${platform})`,
+            ).toBeTruthy();
+            expect(allIconNames.has(item.icon)).toBe(true);
+            observedIcons.add(item.icon);
+            if (item.icon !== "computer-use") {
+              const symbol = TRAY_MENU_SF_SYMBOLS[item.icon];
+              expect(symbol).toMatch(SF_SYMBOL_NAME_PATTERN);
+            }
+          }
+        }
+      }
+    }
+
+    expect(FALLBACK_TRAY_MENU_SF_SYMBOL).toMatch(SF_SYMBOL_NAME_PATTERN);
+
+    // Every declared icon must be exercised by at least one state so dead
+    // symbols (like an unused mapping) cannot linger unnoticed.
+    const unusedIcons = [...allIconNames].filter(
+      (name) => !observedIcons.has(name),
+    );
+    expect(unusedIcons).toEqual([]);
+  });
+
+  it.runIf(process.platform === "darwin")(
+    "resolves every configured SF Symbol via native macOS AppKit NSImage and rejects invalid symbols",
+    () => {
+      const invalidSentinel = "linger.nonexistent.sf.symbol.sentinel";
+      const uniqueSymbols = [
+        ...new Set([
+          ...Object.values(TRAY_MENU_SF_SYMBOLS),
+          FALLBACK_TRAY_MENU_SF_SYMBOL,
+        ]),
+      ];
+      const probeScript = [
+        'ObjC.import("AppKit");',
+        "function run(argv) {",
+        "  const out = {};",
+        "  for (let i = 0; i < argv.length; i++) {",
+        "    const sym = argv[i];",
+        "    const img = $.NSImage.imageWithSystemSymbolNameAccessibilityDescription(sym, $());",
+        "    out[sym] = img && !img.isNil()",
+        "      ? { ok: true, width: Number(img.size.width), height: Number(img.size.height) }",
+        "      : { ok: false, width: 0, height: 0 };",
+        "  }",
+        "  return JSON.stringify(out);",
+        "}",
+      ].join("\n");
+
+      const raw = execFileSync(
+        "osascript",
+        [
+          "-l",
+          "JavaScript",
+          "-e",
+          probeScript,
+          ...uniqueSymbols,
+          invalidSentinel,
+        ],
+        { encoding: "utf8", timeout: 10_000 },
+      ).trim();
+
+      const results = JSON.parse(raw) as Record<
+        string,
+        {
+          readonly ok: boolean;
+          readonly width: number;
+          readonly height: number;
+        }
+      >;
+
+      // Negative control guarantees the probe truly queries AppKit.
+      expect(results[invalidSentinel]?.ok).toBe(false);
+
+      const missingSymbols = uniqueSymbols.filter((sym) => {
+        const entry = results[sym];
+        return !entry || !entry.ok || entry.width <= 0 || entry.height <= 0;
+      });
+      expect(missingSymbols).toEqual([]);
+    },
+  );
 });
