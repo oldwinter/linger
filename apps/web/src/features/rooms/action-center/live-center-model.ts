@@ -86,6 +86,7 @@ export interface LiveCenterModel {
   blockedTerminals: readonly TeamHubNeedsYouHerdrTerminalItem[];
   counts: {
     closed: number;
+    executing: number;
     inProgress: number;
     live: number;
     needsYou: number;
@@ -563,11 +564,20 @@ export function buildLiveCenterModel({
     closed: 0,
   };
   const inProgressWorkItemIds = new Set<string>();
+  let executingInProgressWorkCount = 0;
   let snoozedWorkCount = 0;
   for (const entry of rawWorkEntries) {
     rawGroupCounts[entry.group] += 1;
     if (entry.group === "in_progress") {
       inProgressWorkItemIds.add(entry.id);
+      const execStatus = entry.item.task_execution?.status;
+      if (
+        Boolean(entry.runningTask) ||
+        execStatus === "running" ||
+        execStatus === "waiting_for_approval"
+      ) {
+        executingInProgressWorkCount += 1;
+      }
     }
     if (entry.snoozed) snoozedWorkCount += 1;
   }
@@ -591,6 +601,10 @@ export function buildLiveCenterModel({
     summary.attentionItemCount;
   const totalInProgress =
     rawGroupCounts.in_progress +
+    inProgressRunningTasks.length +
+    summary.activeRunCount;
+  const totalExecuting =
+    executingInProgressWorkCount +
     inProgressRunningTasks.length +
     summary.activeRunCount;
   const totalLive = totalInProgress;
@@ -821,6 +835,7 @@ export function buildLiveCenterModel({
     blockedTerminals,
     counts: {
       closed: rawGroupCounts.closed,
+      executing: totalExecuting,
       inProgress: totalInProgress,
       live: totalLive,
       needsYou: totalNeedsYou,
