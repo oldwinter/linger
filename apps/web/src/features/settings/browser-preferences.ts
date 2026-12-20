@@ -11,6 +11,10 @@ import {
   hasHelperSidebarPreferences,
 } from "@/features/helpers/profile";
 import {
+  clearLocalDecisionDrafts,
+  hasLocalDecisionDrafts,
+} from "@/features/helpers/decision-drafts/decision-draft-storage";
+import {
   clearTemplates,
   hasTemplates,
 } from "@/features/library/document-table/templates";
@@ -158,6 +162,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasHelperSidebarPreferences,
     label: "Helper list grouping",
     module: "features/helpers/profile.ts",
+  },
+  {
+    clear: clearLocalDecisionDrafts,
+    hasAnything: hasLocalDecisionDrafts,
+    label: "Decision drafts",
+    module: "features/helpers/decision-drafts/decision-draft-storage.ts",
   },
   {
     clear: clearDesktopNotificationPauses,

@@ -9,6 +9,7 @@ import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { cn } from "@/lib/cn";
@@ -253,7 +254,7 @@ export function DecisionDraftDialog({
 
   return (
     <ModalDialog
-      className="w-[min(96vw,1120px)]"
+      className="w-[min(96vw,1120px)] px-5"
       description={t(m.localOnly)}
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -262,7 +263,7 @@ export function DecisionDraftDialog({
               {savedNotice}
             </span>
           ) : null}
-          <Button onClick={onClose} tone="ghost">
+          <Button data-voice-close onClick={onClose} tone="ghost">
             {t(m.close)}
           </Button>
           <Button onClick={saveDraft} tone="secondary">
@@ -297,7 +298,7 @@ export function DecisionDraftDialog({
       title={t(m.title)}
     >
       <div
-        className="max-h-[72vh] space-y-5 overflow-y-auto pr-1"
+        className="max-h-[72vh] space-y-5 overflow-y-auto px-5 pr-1"
         data-testid="decision-draft-dialog"
       >
         <div className="grid gap-3 sm:grid-cols-2">
@@ -489,24 +490,23 @@ export function DecisionDraftDialog({
                       />
                     </td>
                     <td className="px-3 py-2">
-                      <select
+                      <Select
                         aria-label={`Direction ${criterion.id}`}
                         className={SELECT_CLASS}
-                        onChange={(event) =>
+                        onValueChange={(value) =>
                           updateCriterion(criterion.id, {
-                            direction: event.target
-                              .value as DecisionMetricDirection,
+                            direction: value as DecisionMetricDirection,
                           })
                         }
                         value={criterion.direction}
                       >
-                        <option value="higher">
+                        <SelectItem value="higher">
                           {t(m.metricDirectionHigher)}
-                        </option>
-                        <option value="lower">
+                        </SelectItem>
+                        <SelectItem value="lower">
                           {t(m.metricDirectionLower)}
-                        </option>
-                      </select>
+                        </SelectItem>
+                      </Select>
                     </td>
                     <td className="px-3 py-2">
                       <input
@@ -668,27 +668,26 @@ export function DecisionDraftDialog({
                             type="number"
                             value={cell.value ?? ""}
                           />
-                          <select
+                          <Select
                             aria-label={`${t(m.evidenceKind)} for ${criterion.label} ${option.label}`}
                             className={SELECT_CLASS}
-                            onChange={(event) =>
+                            onValueChange={(value) =>
                               updateCell(option.id, criterion.id, {
-                                evidence: event.target
-                                  .value as DecisionEvidenceKind,
+                                evidence: value as DecisionEvidenceKind,
                               })
                             }
                             value={cell.evidence}
                           >
-                            <option value="measured">
+                            <SelectItem value="measured">
                               {t(m.evidenceMeasured)}
-                            </option>
-                            <option value="subjective">
+                            </SelectItem>
+                            <SelectItem value="subjective">
                               {t(m.evidenceSubjective)}
-                            </option>
-                            <option value="unknown">
+                            </SelectItem>
+                            <SelectItem value="unknown">
                               {t(m.evidenceUnknown)}
-                            </option>
-                          </select>
+                            </SelectItem>
+                          </Select>
                           <input
                             aria-label={`${t(m.sourceId)} for ${criterion.label} ${option.label}`}
                             className={SMALL_INPUT_CLASS}
@@ -823,6 +822,7 @@ function SourceQuote({
         ) : null}
         <button
           aria-label={`${t(m.removeSource)} ${index}`}
+          data-voice-risk="never"
           className="ml-auto rounded-md p-1 hover:bg-muted hover:text-foreground"
           onClick={onRemove}
           type="button"
