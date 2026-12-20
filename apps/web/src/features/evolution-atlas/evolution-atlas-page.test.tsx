@@ -75,7 +75,7 @@ describe("EvolutionAtlasPage", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders v0.10.0 Genesis telemetry with interactive v0.6.0–v0.10.0 ticks and starts with desktop inspector collapsed", () => {
+  it("renders v0.11.0 Genesis telemetry with interactive v0.6.0–v0.11.0 ticks and starts with desktop inspector collapsed", () => {
     expect(hasUnseenEvolutionPulse()).toBe(true);
 
     renderAtlas();
@@ -94,7 +94,7 @@ describe("EvolutionAtlasPage", () => {
     );
     expect(strip).toHaveTextContent(String(GENESIS_TELEMETRY.upstreamSyncs));
     expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-      "v0.10.0 · NOW",
+      "v0.11.0 · NOW",
     );
 
     // Intermediate minor releases are never skipped and are keyboard-reachable buttons
@@ -105,6 +105,7 @@ describe("EvolutionAtlasPage", () => {
       "v0.8.0",
       "v0.9.0",
       "v0.10.0",
+      "v0.11.0",
     ]) {
       const tick = screen.getByTestId(`evolution-spine-tick-${label}`);
       expect(tick).toHaveAttribute("role", "button");
@@ -204,7 +205,7 @@ describe("EvolutionAtlasPage", () => {
     ).toBe("collapsed");
   });
 
-  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–IV and spine ticks including v0.9.0/v0.10.0", () => {
+  it("scrolls the desktop epoch section (not hidden mobile DOM) when clicking I–IV and spine ticks including v0.9.0/v0.10.0/v0.11.0", () => {
     renderAtlas();
 
     const desktopCraft = screen.getByTestId("epoch-section-desktop-craft");
@@ -257,6 +258,20 @@ describe("EvolutionAtlasPage", () => {
     fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.10.0"));
     expect(v10ScrollSpy).toHaveBeenCalled();
     expect(v10Node).toHaveAttribute("data-selected", "true");
+
+    const v11Node = screen.getByTestId(
+      "atlas-node-ios-swift-android-local-v011",
+    );
+    const v11ScrollSpy = vi.fn();
+    v11Node.scrollIntoView = v11ScrollSpy;
+    Object.defineProperty(v11Node, "offsetParent", {
+      configurable: true,
+      get: () => document.body,
+    });
+
+    fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.11.0"));
+    expect(v11ScrollSpy).toHaveBeenCalled();
+    expect(v11Node).toHaveAttribute("data-selected", "true");
   });
 
   it("tracks dynamic running desktop and app-bundle versions on the genesis ruler and focuses the latest Era IV node for unmapped future versions (#1676)", async () => {
@@ -268,35 +283,35 @@ describe("EvolutionAtlasPage", () => {
     };
     const previous = win.lingerDesktop;
     win.lingerDesktop = {
-      version: "0.10.0",
+      version: "0.11.0",
       update: {
-        getInfo: vi.fn(async () => ({ appVersion: "0.11.0" })),
+        getInfo: vi.fn(async () => ({ appVersion: "0.12.0" })),
       },
     };
     try {
       renderAtlas();
       expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-        "v0.10.0 · NOW",
+        "v0.11.0 · NOW",
       );
       await vi.waitFor(() => {
         expect(screen.getByTestId("evolution-now-marker")).toHaveTextContent(
-          "v0.11.0 · NOW",
+          "v0.12.0 · NOW",
         );
       });
-      expect(
-        screen.getByTestId("evolution-spine-tick-v0.8.0"),
-      ).toBeInTheDocument();
       expect(
         screen.getByTestId("evolution-spine-tick-v0.9.0"),
       ).toBeInTheDocument();
       expect(
         screen.getByTestId("evolution-spine-tick-v0.10.0"),
       ).toBeInTheDocument();
-
-      // Clicking unmapped future v0.11.0 tick falls back to latest Era IV milestone, never oldest v0.5.0
-      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.11.0"));
       expect(
-        screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
+        screen.getByTestId("evolution-spine-tick-v0.11.0"),
+      ).toBeInTheDocument();
+
+      // Clicking unmapped future v0.12.0 tick falls back to latest Era IV milestone, never oldest v0.5.0
+      fireEvent.click(screen.getByTestId("evolution-spine-tick-v0.12.0"));
+      expect(
+        screen.getByTestId("atlas-node-cloud-passthrough-concurrency-v011"),
       ).toHaveAttribute("data-selected", "true");
       expect(
         screen.getByTestId("atlas-node-network-activity-telemetry"),
@@ -433,15 +448,18 @@ describe("EvolutionAtlasPage", () => {
       screen.queryByTestId("atlas-node-living-wiki-diff"),
     ).not.toBeInTheDocument();
 
-    // Toggle Recent pulse filter -> shows v0.9.0 / v0.10.0 milestones, hides v0.8.0 & v0.1.0
+    // Toggle Recent pulse filter -> shows v0.10.0 / v0.11.0 milestones, hides v0.9.0 & v0.8.0
     fireEvent.keyDown(window, { key: "Escape" });
     fireEvent.click(screen.getByTestId("evolution-filter-delta"));
+    expect(
+      screen.getByTestId("atlas-node-ios-swift-android-local-v011"),
+    ).toBeInTheDocument();
     expect(
       screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
     ).toBeInTheDocument();
     expect(
-      screen.getByTestId("atlas-node-personal-suite-plan-a-v09"),
-    ).toBeInTheDocument();
+      screen.queryByTestId("atlas-node-personal-suite-plan-a-v09"),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByTestId("atlas-node-automation-wave2-events"),
     ).not.toBeInTheDocument();
@@ -592,7 +610,7 @@ describe("EvolutionAtlasPage", () => {
     await setLanguage("zh-CN");
     renderAtlas();
 
-    // 1) zh-CN renders localized page chrome and shipped v0.10.0 milestones without hardcoded English Horizon labels
+    // 1) zh-CN renders localized page chrome and shipped v0.10.0 / v0.11.0 milestones without hardcoded English Horizon labels
     const pageText =
       screen.getByTestId("evolution-atlas-page").textContent ?? "";
     expect(pageText).not.toContain("Open PRs");
@@ -601,7 +619,7 @@ describe("EvolutionAtlasPage", () => {
       zhCN.evolutionAtlas.node_horizon_phase2_resource_manager_title,
     );
     expect(pageText).toContain(
-      zhCN.evolutionAtlas.node_native_wrapped_progressive_ui_title,
+      zhCN.evolutionAtlas.node_ios_swift_android_local_v011_title,
     );
 
     // 2) Genesis SVG sits in an overflow-x-auto wrapper with readable min-width

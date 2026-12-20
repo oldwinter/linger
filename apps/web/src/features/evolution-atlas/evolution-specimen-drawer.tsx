@@ -803,7 +803,9 @@ function PlatformTag({ platform }: { readonly platform: EvolutionPlatform }) {
       ? { icon: LaptopIcon, label: t(m.platformDesktop) }
       : platform === "android"
         ? { icon: SmartPhone01Icon, label: t(m.platformAndroid) }
-        : { icon: Globe02Icon, label: t(m.platformWeb) };
+        : platform === "ios"
+          ? { icon: SmartPhone01Icon, label: t(m.platformIos) }
+          : { icon: Globe02Icon, label: t(m.platformWeb) };
   return (
     <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] text-secondary-foreground">
       <Icon icon={spec.icon} size={11} />

@@ -54,7 +54,7 @@ function renderAtlas() {
 }
 
 describe("evolution release videos manifest & cross-language parity", () => {
-  it("stays in exact parity with the Go local-daemon embedded manifest and covers v0.1.0 through v0.10.0", () => {
+  it("stays in exact parity with the Go local-daemon embedded manifest and covers v0.1.0 through v0.11.0", () => {
     const goManifestRaw = readFileSync(
       path.join(
         repoRoot,
@@ -77,6 +77,7 @@ describe("evolution release videos manifest & cross-language parity", () => {
       "v0.9.0",
     ]);
     expect(resolveAtlasReleaseVideo("v0.10.0")?.status).toBe("upcoming");
+    expect(resolveAtlasReleaseVideo("v0.11.0")?.status).toBe("upcoming");
     expect(resolveAtlasReleaseVideo("v0.3.3")?.version).toBe("v0.3.0");
     expect(resolveAtlasReleaseVideo("v0.7.1")?.version).toBe("v0.7.0");
     expect(resolveAtlasReleaseVideo("PR #4")).toBeNull();
@@ -148,7 +149,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
 
     const { unmount } = renderAtlas();
 
-    // All 9 ready releases show spine play micro-badges; v0.10.0 shows quiet upcoming indicator.
+    // All 9 ready releases show spine play micro-badges; v0.10.0 and v0.11.0 show quiet upcoming indicators.
     for (const entry of READY_ATLAS_RELEASE_VIDEOS) {
       expect(
         screen.getByTestId(`evolution-spine-video-badge-${entry.version}`),
@@ -156,6 +157,9 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     }
     expect(
       screen.getByTestId("evolution-spine-video-upcoming-v0.10.0"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByTestId("evolution-spine-video-upcoming-v0.11.0"),
     ).toBeInTheDocument();
     expect(fetchSpy).not.toHaveBeenCalled();
 
@@ -451,16 +455,16 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       screen.queryByTestId("theater-video-element"),
     ).not.toBeInTheDocument();
 
-    // Upcoming v0.10.0 node shows quiet upcoming message in Inspector
+    // Upcoming v0.11.0 node shows quiet upcoming message in Inspector
     renderAtlas();
     fireEvent.click(
-      screen.getByTestId("atlas-node-horizon-phase2-resource-manager"),
+      screen.getByTestId("atlas-node-ios-swift-android-local-v011"),
     );
     const inspector = screen.getByTestId("evolution-specimen-inspector");
     const upcomingCard = within(inspector).getByTestId(
       "evolution-inspector-release-film",
     );
-    expect(upcomingCard).toHaveAttribute("data-version", "v0.10.0");
+    expect(upcomingCard).toHaveAttribute("data-version", "v0.11.0");
     expect(upcomingCard).toHaveTextContent(
       zhShard.evolutionAtlasVideos.inspectorUpcomingHint,
     );

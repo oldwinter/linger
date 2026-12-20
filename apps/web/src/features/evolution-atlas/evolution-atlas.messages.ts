@@ -72,6 +72,7 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
   platformWeb: "Web",
   platformDesktop: "Desktop",
   platformAndroid: "Android",
+  platformIos: "iOS",
   awakenedAuto: "Awakened through your activity",
   awakenedManual: "Marked explored",
   awakenedLabs: "Active in Labs",
@@ -607,6 +608,52 @@ export const evolutionAtlasMessages = defineMessages("evolutionAtlas", {
     "Understanding which Agent or subsystem owned background CPU and memory spikes required manual OS activity monitoring.",
   node_horizon_phase2_resource_manager_after:
     "Inspect live 4-tier process ownership and reclaim runaway worker subtrees safely from one Resource Manager view.",
+
+  // v0.11.0 Shipped Milestones
+  node_ios_swift_android_local_v011_title:
+    "Native Swift iOS Parity & Android On-Device LLM",
+  node_ios_swift_android_local_v011_summary:
+    "Completes native Swift iOS Waves 4–9 with Dynamic Island, widgets, Siri Shortcuts, live voice, and push notifications, alongside Android offline on-device LLM chat.",
+  node_ios_swift_android_local_v011_before:
+    "Mobile feature parity was Android-first and Android chat still depended on a connected host or cloud model.",
+  node_ios_swift_android_local_v011_after:
+    "Native Swift iOS delivers full desktop parity with system extensions while Android runs offline on-device chat smoothly beside the Phone Assistant.",
+
+  node_feishu_slack_im_channels_title:
+    "Feishu / Lark & Slack Pure-Outbound IM Channels",
+  node_feishu_slack_im_channels_summary:
+    "Expands personal IM channels to Feishu / Lark and Slack over zero-public-endpoint outbound connections with single-owner claim and interactive approval cards.",
+  node_feishu_slack_im_channels_before:
+    "Personal IM workflows were limited to Telegram and Discord, leaving workplace Feishu and Slack teams without native outbound routing.",
+  node_feishu_slack_im_channels_after:
+    "Connect Feishu / Lark and Slack with zero inbound port exposure, single-owner claiming, and end-to-end interactive approval cards.",
+
+  node_group_threads_steer_calm_ux_title:
+    "Group Threads, Steer-First Chat & Release Theater",
+  node_group_threads_steer_calm_ux_summary:
+    "Launches Group Room threads with @everyone routing, auto-titled side chats, steer-by-default follow-ups, element-snapping Point & Chat, and the Atlas release film theater.",
+  node_group_threads_steer_calm_ux_before:
+    "Group side discussions cluttered main timelines, follow-ups queued behind active runs, and Evolution Atlas lacked an inline video showcase.",
+  node_group_threads_steer_calm_ux_after:
+    "Spin off focused group threads, steer runs naturally with Cmd/Ctrl+Enter queueing, snap Point & Chat to UI elements, and watch cached release films in the darkroom theater.",
+
+  node_citations_dream_curation_v011_title:
+    "Source Citations, Dream Pruning & Follow-Up Chips",
+  node_citations_dream_curation_v011_summary:
+    "Unifies inline source provenance citations, structured follow-up chips for detailed replies, daily Dream memory pruning, and transparent Library curation.",
+  node_citations_dream_curation_v011_before:
+    "Verifying answer sources, acting on next steps, and inspecting background memory curation required piecing together scattered hints.",
+  node_citations_dream_curation_v011_after:
+    "Inspect inline source provenance popovers, trigger structured next-step chips, and rely on bounded daily Dream curation with flat Library hierarchy.",
+
+  node_cloud_passthrough_concurrency_v011_title:
+    "Cloud Passthrough, Concurrency Scale & Single Package",
+  node_cloud_passthrough_concurrency_v011_summary:
+    "Switches cloud model lanes to zero-queue passthrough, raises task and wake concurrency ceilings, hardens multi-bot restart recovery, and consolidates releases to 10 core files.",
+  node_cloud_passthrough_concurrency_v011_before:
+    "Cloud calls waited behind local model locks, default concurrency capped busy rooms, and releases split assets across companion pre-releases.",
+  node_cloud_passthrough_concurrency_v011_after:
+    "Cloud lanes execute immediately while protecting local silicon, concurrency scales cleanly across restarts, and every release ships as one concise 10-file package.",
 });
 
 export type EvolutionAtlasMessageMap = typeof evolutionAtlasMessages;

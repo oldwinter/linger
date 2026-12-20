@@ -29,7 +29,7 @@ export type EvolutionLineageId = (typeof EVOLUTION_LINEAGE_IDS)[number];
 export type EvolutionNodeStatus = "released" | "on_main" | "horizon";
 export type EvolutionNodeProminence = "anchor" | "milestone";
 export type EvolutionNodeTier = "core" | "expert" | "labs" | "desktop";
-export type EvolutionPlatform = "web" | "desktop" | "android";
+export type EvolutionPlatform = "web" | "desktop" | "android" | "ios";
 
 export type EvolutionActionLabelKey =
   | "actionOpenKnowledgeVaults"

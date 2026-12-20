@@ -2,6 +2,84 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.11.0",
+      "publishedAt": "2026-12-21",
+      "zh": {
+        "headline": "原生 Swift iOS 全功能对齐、Android 端侧本地对话、飞书与 Slack 渠道、群组支线话题与进化星图影院上线",
+        "summary": "本次功能版本面向全平台协作全面升级：原生 iOS 客户端完成核心体验对齐，Android 迎来离线端侧对话，飞书 / Lark 与 Slack 纯出站个人渠道正式落地，同时带来群组支线话题、追发默认插队、进化星图版本演示影院与单包极简发版体验。",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "apps",
+            "actionPath": "settings/channels",
+            "title": "原生 Swift iOS 全功能对齐、Android 端侧对话与飞书 / Slack 个人渠道",
+            "summary": "原生 Swift iOS 客户端全面对齐桌面与 Android 能力，支持灵动岛与桌面小组件、Siri 快捷指令、实时语音通话、远端推送与深度设置；Android 新增端侧本地模型离线对话，并与本机助手顺畅共存；个人 IM 渠道新增飞书 / Lark 与 Slack，纯出站零公网配置，支持单人认主与完整交互卡片审批闭环。"
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "群组支线话题、智能旁聊与丝滑对话交互重构",
+            "summary": "群组对话上线支线话题与 @everyone 提及路由，旁聊支持自动生成标题与一键回流预览；助手运行中追发默认直接插队（按 Cmd/Ctrl+Enter 排队），云端模型全面直通免排队；对话顶栏菜单瘦身并彻底解耦「移出列表」与「归档对话」，底部状态栏与右侧栏可按可用空间自适应展示全名或图标。"
+          },
+          {
+            "icon": "layout",
+            "module": "settings",
+            "actionPath": "evolution",
+            "title": "进化星图版本影院、指哪问哪元素级吸附与多任务并发扩容",
+            "summary": "进化星图内置各版本暗房演示影院，按需拉取并本地缓存，在飞行模式下优雅降级；桌面「指哪问哪」升级为窗口与界面元素级精准吸附，实时中心支持单条及批量忽略失败记录，回答新增统一来源溯源与结构化下一步建议；同步扩大默认并发与唤醒能力，并收束为 10 文件单包极简发布。"
+          }
+        ],
+        "fixes": [
+          "对话与协作：优化助手间协作动态分组折叠与内联上下文压缩、引擎切换时间线分隔提示，长对话脉络更清晰",
+          "对话与协作：支持过期审批一键重发、排队消息撤回恢复，并在浏览器实时接管退出时保留交接说明与平静计时",
+          "界面与体验：修复实时天色微光覆盖层被遮挡的问题并优化设置页实时预览效果，让氛围光效自然透出",
+          "界面与体验：精简资料库顶部冗余记忆横幅、明确链接列表操作文案，并统一系统设置视觉层次与平静状态指示点",
+          "多端与渠道：加固飞书 / Lark 与 Slack 卡片回调、断线重连与媒体传输边界，保障卡片审批与消息状态一致",
+          "多端与渠道：升级进化星图至 v0.11.0，新增原生 iOS、飞书 / Slack 渠道、群组支线话题与星图影院等里程碑节点并优化版本标尺间距",
+          "运行与稳定：提升多任务默认并发与唤醒吞吐上限，加固多助手异常重启续跑与清晰关闭提示，减少长任务中断",
+          "运行与稳定：放行纯只读数据查询以减少不必要的审批打断，隔离严格权限连接器的自动授权边界，并补齐每日记忆修剪与资料库精选透明度"
+        ]
+      },
+      "en": {
+        "headline": "Full-parity native Swift iOS app, Android on-device chat, Feishu & Slack channels, Group threads, and Evolution Atlas theater",
+        "summary": "This milestone release brings feature parity across native iOS, adds offline on-device chat to Android, expands personal IM channels to Feishu / Lark and Slack, and elevates daily chat ergonomics, Evolution Atlas release films, and single-package delivery.",
+        "highlights": [
+          {
+            "icon": "sparkles",
+            "module": "apps",
+            "actionPath": "settings/channels",
+            "title": "Full-parity native Swift iOS, Android on-device LLM chat, and Feishu / Slack channels",
+            "summary": "The native Swift iOS app now matches desktop and Android with Dynamic Island & Live Activities, Home Screen widgets, Siri Shortcuts, live voice calls, push notifications, and deep settings; Android gains offline on-device LLM chat alongside the Phone Assistant; Feishu / Lark and Slack join personal IM channels with zero-public-endpoint outbound setup, single-owner claiming, and interactive approval cards."
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Group threads, smart side chats, and steer-first chat ergonomics",
+            "summary": "Group chats add side-chat threads and @everyone routing, while side chats gain automatic titles and recap previews; follow-up messages now steer active runs by default (Cmd/Ctrl+Enter queues), cloud models bypass local queues cleanly, the header menu separates archive actions clearly, and status and sidebar controls adapt gracefully to available width."
+          },
+          {
+            "icon": "layout",
+            "module": "settings",
+            "actionPath": "evolution",
+            "title": "Evolution Atlas release theater, element-snapping Point & Chat, and higher concurrency",
+            "summary": "Evolution Atlas adds a darkroom release film theater with on-demand local caching and graceful Air-Gapped fallback; Point & Chat upgrades to window and UI-element snapping, Live Center supports single and batch dismissal of failed runs, replies add unified source provenance citations and structured follow-up chips, concurrency limits expand, and releases consolidate into a clean 10-file single package."
+          }
+        ],
+        "fixes": [
+          "Chat & Collaboration: Grouped multi-assistant activity updates into collapsible blocks and added inline context compaction and runtime switch timeline dividers",
+          "Chat & Collaboration: Added one-click expired approval re-request, queued message withdrawal recovery, and calmer live browser takeover handoff notes",
+          "UI & Experience: Unblocked the live atmosphere glow overlay across workspaces and clarified its live settings preview",
+          "UI & Experience: Removed the redundant top memory banner in Library, clarified link-list actions, and unified calm status indicators across system settings",
+          "Mobile & Channels: Hardened Feishu / Lark and Slack card callbacks, reconnect recovery, and media delivery reliability",
+          "Mobile & Channels: Upgraded Evolution Atlas to v0.11.0 with milestones for native iOS, Feishu & Slack channels, Group threads, and release theater, and eliminated spine ruler label overlap",
+          "Runtime & Reliability: Raised default task and wake concurrency ceilings and strengthened multi-assistant restart resume and shutdown guidance",
+          "Runtime & Reliability: Allowed pure read-only queries without unnecessary prompts, isolated strict connector approval autonomy, and added daily memory pruning with curation transparency"
+        ]
+      }
+    },
+    {
       "version": "0.10.4",
       "publishedAt": "2026-12-20",
       "zh": {
