@@ -185,25 +185,28 @@ type KitApplyOptions struct {
 
 // KitUpdaterOptions configures a KitUpdater instance.
 type KitUpdaterOptions struct {
-	ToolHandle              *ToolHandle
-	BundledTool             *Tool
-	BundledVersion          string
-	ToolsRoot               string
-	StateDirectory          string
-	BaseDirectory           string
-	ComputerID              string
-	LingerVersion           string
-	DaemonVersion           string
-	Target                  string
-	Environment             map[string]string
-	Library                 *Library
-	Speech                  *SpeechLibrary
-	Tts                     *TtsLibrary
-	UpdateComputerConfig    func(pythonPath, moduleDir string) error
-	PublicKeys              map[string]ed25519.PublicKey
-	MinimumRuntimeBaselines map[string]string
-	MaxCatalogModelsCap     int
-	FeedBaseURL             string
+	ToolHandle                *ToolHandle
+	BundledTool               *Tool
+	BundledVersion            string
+	ToolsRoot                 string
+	StateDirectory            string
+	BaseDirectory             string
+	ComputerID                string
+	LingerVersion             string
+	DaemonVersion             string
+	Target                    string
+	Environment               map[string]string
+	Library                   *Library
+	DesktopPublicKey          ed25519.PublicKey
+	ActiveInferenceCount      func() int
+	DisableBackgroundPrefetch bool
+	Speech                    *SpeechLibrary
+	Tts                       *TtsLibrary
+	UpdateComputerConfig      func(pythonPath, moduleDir string) error
+	PublicKeys                map[string]ed25519.PublicKey
+	MinimumRuntimeBaselines   map[string]string
+	MaxCatalogModelsCap       int
+	FeedBaseURL               string
 	// UpdateChannel configures the release channel policy ("stable" or "next";
 	// Desktop "beta"/"canary" values map to "next"). Empty or unknown values
 	// fail closed to "stable" unless overridden by LINGER_LOCALMODELS_UPDATE_CHANNEL
@@ -233,15 +236,16 @@ type KitUpdaterOptions struct {
 }
 
 type verifiedKitCandidate struct {
-	manifestRaw []byte
-	signature   string
-	manifest    KitManifestV2
-	target      string
-	kit         KitManifestTarget
-	checkedAt   time.Time
-	feedURL     string
-	channelReq  string
-	source      KitManifestSource
+	manifestKind string
+	manifestRaw  []byte
+	signature    string
+	manifest     KitManifestV2
+	target       string
+	kit          KitManifestTarget
+	checkedAt    time.Time
+	feedURL      string
+	channelReq   string
+	source       KitManifestSource
 }
 
 type kitUpdaterError struct {
@@ -302,53 +306,56 @@ func (e *kitUpdaterError) Unwrap() error {
 // job-quiesced zero-restart ToolHandle hot-swapping, kit migrate, and automatic
 // rollback.
 type KitUpdater struct {
-	toolHandle              *ToolHandle
-	bundledTool             *Tool
-	bundledKitDir           string
-	bundledVersion          string
-	toolsRoot               string
-	stateDir                string
-	baseDir                 string
-	computerID              string
-	lingerVersion           string
-	daemonVersion           string
-	target                  string
-	environment             map[string]string
-	library                 *Library
-	speech                  *SpeechLibrary
-	tts                     *TtsLibrary
-	updateComputerConfig    func(pythonPath, moduleDir string) error
-	publicKeys              map[string]ed25519.PublicKey
-	minimumRuntimeBaselines map[string]string
-	maxCatalogModelsCap     int
-	feedBaseURL             string
-	updateChannel           string
-	npmRegistries           []string
-	disableNpmFallback      bool
-	httpClient              *http.Client
-	customHTTPClient        bool
-	autoCheckEnabled        bool
-	disableAutoUpdate       bool
-	autoUpdateEnvForced     bool
-	autoUpdateEnvValue      bool
-	autoUpdatePrefEnabled   bool
-	autoUpdateRetryBase     time.Duration
-	autoUpdateMaxAttempts   int
-	disabled                bool
-	initialDelay            time.Duration
-	initialJitter           time.Duration
-	pollInterval            time.Duration
-	checkTimeout            time.Duration
-	downloadTimeout         time.Duration
-	smokeTimeout            time.Duration
-	migrateTimeout          time.Duration
-	liveVerifyTimeout       time.Duration
-	jobWaitTimeout          time.Duration
-	jobPollInterval         time.Duration
-	progressInterval        time.Duration
-	now                     func() time.Time
-	lookupDNS               func(ctx context.Context, host string) (cname string, addrs []string, err error)
-	logger                  *slog.Logger
+	toolHandle                *ToolHandle
+	bundledTool               *Tool
+	bundledKitDir             string
+	bundledVersion            string
+	toolsRoot                 string
+	stateDir                  string
+	baseDir                   string
+	computerID                string
+	lingerVersion             string
+	daemonVersion             string
+	target                    string
+	environment               map[string]string
+	library                   *Library
+	speech                    *SpeechLibrary
+	tts                       *TtsLibrary
+	updateComputerConfig      func(pythonPath, moduleDir string) error
+	publicKeys                map[string]ed25519.PublicKey
+	desktopPublicKey          ed25519.PublicKey
+	activeInferenceCountFn    func() int
+	disableBackgroundPrefetch bool
+	minimumRuntimeBaselines   map[string]string
+	maxCatalogModelsCap       int
+	feedBaseURL               string
+	updateChannel             string
+	npmRegistries             []string
+	disableNpmFallback        bool
+	httpClient                *http.Client
+	customHTTPClient          bool
+	autoCheckEnabled          bool
+	disableAutoUpdate         bool
+	autoUpdateEnvForced       bool
+	autoUpdateEnvValue        bool
+	autoUpdatePrefEnabled     bool
+	autoUpdateRetryBase       time.Duration
+	autoUpdateMaxAttempts     int
+	disabled                  bool
+	initialDelay              time.Duration
+	initialJitter             time.Duration
+	pollInterval              time.Duration
+	checkTimeout              time.Duration
+	downloadTimeout           time.Duration
+	smokeTimeout              time.Duration
+	migrateTimeout            time.Duration
+	liveVerifyTimeout         time.Duration
+	jobWaitTimeout            time.Duration
+	jobPollInterval           time.Duration
+	progressInterval          time.Duration
+	now                       func() time.Time
+	lookupDNS                 func(ctx context.Context, host string) (cname string, addrs []string, err error)
+	logger                    *slog.Logger
 
 	ctx  context.Context
 	stop context.CancelFunc
@@ -515,54 +522,57 @@ func NewKitUpdater(opts KitUpdaterOptions) *KitUpdater {
 
 	ctx, stop := context.WithCancel(context.Background())
 	u := &KitUpdater{
-		toolHandle:              handle,
-		bundledTool:             bundledTool,
-		bundledKitDir:           bundledKitDir,
-		bundledVersion:          bundledVersion,
-		toolsRoot:               toolsRoot,
-		stateDir:                stateDir,
-		baseDir:                 baseDir,
-		computerID:              strings.TrimSpace(opts.ComputerID),
-		lingerVersion:           strings.TrimSpace(opts.LingerVersion),
-		daemonVersion:           strings.TrimSpace(opts.DaemonVersion),
-		target:                  target,
-		environment:             envCopy,
-		library:                 opts.Library,
-		speech:                  opts.Speech,
-		tts:                     opts.Tts,
-		updateComputerConfig:    opts.UpdateComputerConfig,
-		publicKeys:              opts.PublicKeys,
-		minimumRuntimeBaselines: opts.MinimumRuntimeBaselines,
-		maxCatalogModelsCap:     opts.MaxCatalogModelsCap,
-		feedBaseURL:             feedBase,
-		updateChannel:           ResolveConfiguredKitChannel(opts.UpdateChannel, envCopy),
-		npmRegistries:           slices.Clone(opts.NpmRegistries),
-		disableNpmFallback:      opts.DisableNpmFallback,
-		httpClient:              client,
-		customHTTPClient:        customClient,
-		autoCheckEnabled:        !opts.DisableAutoCheck && !disabled,
-		disableAutoUpdate:       opts.DisableAutoUpdate || disabled,
-		autoUpdateEnvForced:     envAutoForced,
-		autoUpdateEnvValue:      envAutoEnabled,
-		autoUpdatePrefEnabled:   true,
-		autoUpdateRetryBase:     autoRetryBase,
-		autoUpdateMaxAttempts:   autoMaxAttempts,
-		disabled:                disabled,
-		initialDelay:            initialDelay,
-		initialJitter:           initialJitter,
-		pollInterval:            pollInterval,
-		checkTimeout:            checkTimeout,
-		downloadTimeout:         downloadTimeout,
-		smokeTimeout:            smokeTimeout,
-		migrateTimeout:          migrateTimeout,
-		liveVerifyTimeout:       liveVerifyTimeout,
-		jobWaitTimeout:          jobWaitTimeout,
-		jobPollInterval:         jobPollInterval,
-		progressInterval:        progressInterval,
-		now:                     nowFn,
-		logger:                  logger,
-		ctx:                     ctx,
-		stop:                    stop,
+		toolHandle:                handle,
+		bundledTool:               bundledTool,
+		bundledKitDir:             bundledKitDir,
+		bundledVersion:            bundledVersion,
+		toolsRoot:                 toolsRoot,
+		stateDir:                  stateDir,
+		baseDir:                   baseDir,
+		computerID:                strings.TrimSpace(opts.ComputerID),
+		lingerVersion:             strings.TrimSpace(opts.LingerVersion),
+		daemonVersion:             strings.TrimSpace(opts.DaemonVersion),
+		target:                    target,
+		environment:               envCopy,
+		library:                   opts.Library,
+		speech:                    opts.Speech,
+		tts:                       opts.Tts,
+		updateComputerConfig:      opts.UpdateComputerConfig,
+		publicKeys:                opts.PublicKeys,
+		desktopPublicKey:          append(ed25519.PublicKey(nil), opts.DesktopPublicKey...),
+		activeInferenceCountFn:    opts.ActiveInferenceCount,
+		disableBackgroundPrefetch: opts.DisableBackgroundPrefetch,
+		minimumRuntimeBaselines:   opts.MinimumRuntimeBaselines,
+		maxCatalogModelsCap:       opts.MaxCatalogModelsCap,
+		feedBaseURL:               feedBase,
+		updateChannel:             ResolveConfiguredKitChannel(opts.UpdateChannel, envCopy),
+		npmRegistries:             slices.Clone(opts.NpmRegistries),
+		disableNpmFallback:        opts.DisableNpmFallback,
+		httpClient:                client,
+		customHTTPClient:          customClient,
+		autoCheckEnabled:          !opts.DisableAutoCheck && !disabled,
+		disableAutoUpdate:         opts.DisableAutoUpdate || disabled,
+		autoUpdateEnvForced:       envAutoForced,
+		autoUpdateEnvValue:        envAutoEnabled,
+		autoUpdatePrefEnabled:     true,
+		autoUpdateRetryBase:       autoRetryBase,
+		autoUpdateMaxAttempts:     autoMaxAttempts,
+		disabled:                  disabled,
+		initialDelay:              initialDelay,
+		initialJitter:             initialJitter,
+		pollInterval:              pollInterval,
+		checkTimeout:              checkTimeout,
+		downloadTimeout:           downloadTimeout,
+		smokeTimeout:              smokeTimeout,
+		migrateTimeout:            migrateTimeout,
+		liveVerifyTimeout:         liveVerifyTimeout,
+		jobWaitTimeout:            jobWaitTimeout,
+		jobPollInterval:           jobPollInterval,
+		progressInterval:          progressInterval,
+		now:                       nowFn,
+		logger:                    logger,
+		ctx:                       ctx,
+		stop:                      stop,
 	}
 
 	initialState := KitUpdateStateIdle
@@ -1537,7 +1547,12 @@ func (u *KitUpdater) commitActivationLocked(
 	staged unpackedKitResult,
 	forceRetry bool,
 	autoUpdate bool,
+	recordSilentAudit ...bool,
 ) (KitUpdateStatus, error) {
+	silentAudit := autoUpdate
+	if len(recordSilentAudit) > 0 {
+		silentAudit = recordSilentAudit[0]
+	}
 	prevTool := u.toolHandle.Current()
 	prevOrigin := u.toolHandle.ActiveOrigin()
 	prevVersion, _, _, _ := u.inspectCurrentKit()
@@ -1602,6 +1617,7 @@ func (u *KitUpdater) commitActivationLocked(
 		hadPriorActive = true
 		priorActiveRecord = existingActive.Record
 		prevSnapshot = &ActiveKitSnapshot{
+			ManifestKind:     existingActive.Record.ManifestKind,
 			ManifestRaw:      existingActive.Record.ManifestRaw,
 			Signature:        existingActive.Record.Signature,
 			Target:           existingActive.Record.Target,
@@ -1629,6 +1645,7 @@ func (u *KitUpdater) commitActivationLocked(
 	}
 	newRecord := ActiveKitRecord{
 		Schema:           ActiveKitRecordSchema,
+		ManifestKind:     cand.manifestKind,
 		ManifestRaw:      string(cand.manifestRaw),
 		Signature:        cand.signature,
 		Target:           cand.target,
@@ -1864,7 +1881,7 @@ func (u *KitUpdater) commitActivationLocked(
 	}
 
 	appliedAt := u.now().UTC().Format(time.RFC3339)
-	if autoUpdate {
+	if silentAudit {
 		u.recordAutoUpdateSuccess(cand, prevVersion, appliedAt)
 	} else {
 		u.clearAutoUpdateAfterManualAction(cand.manifest.Version, cand.kit.SHA256)
@@ -1880,7 +1897,7 @@ func (u *KitUpdater) commitActivationLocked(
 	}
 	var appliedNotes map[string][]string
 	var appliedNotesURL string
-	if autoUpdate {
+	if silentAudit {
 		appliedNotes = cloneReleaseNotes(cand.manifest.ReleaseNotes)
 		appliedNotesURL = cand.manifest.ReleaseNotesURL
 	}
@@ -1904,8 +1921,8 @@ func (u *KitUpdater) commitActivationLocked(
 		s.RolledBackFrom = ""
 		s.RolledBackTo = ""
 		s.LastAppliedAt = appliedAt
-		s.AutoUpdated = autoUpdate
-		if autoUpdate {
+		s.AutoUpdated = silentAudit
+		if silentAudit {
 			s.AutoUpdatedAt = appliedAt
 		} else {
 			s.AutoUpdatedAt = ""
@@ -2081,7 +2098,7 @@ func (u *KitUpdater) commitRollbackLocked(ctx context.Context) (KitUpdateStatus,
 		prevSnap := *active.Record.Previous
 		prevOpts := verifyOpts
 		prevOpts.Target = prevSnap.Target
-		prevManifest, prevKit, err := VerifyAndValidateKitManifest([]byte(prevSnap.ManifestRaw), prevSnap.Signature, prevOpts)
+		prevManifest, prevKit, err := verifyActiveSnapshotManifest(prevSnap.ManifestKind, []byte(prevSnap.ManifestRaw), prevSnap.Signature, prevOpts)
 		if err != nil {
 			return u.failStatus("invalid_previous_kit", err.Error(), curVer, curOrig), err
 		}
@@ -2099,6 +2116,7 @@ func (u *KitUpdater) commitRollbackLocked(ctx context.Context) (KitUpdateStatus,
 		targetVersion = prevManifest.Version
 		rec := ActiveKitRecord{
 			Schema:           ActiveKitRecordSchema,
+			ManifestKind:     prevSnap.ManifestKind,
 			ManifestRaw:      prevSnap.ManifestRaw,
 			Signature:        prevSnap.Signature,
 			Target:           prevSnap.Target,
@@ -3225,6 +3243,7 @@ func cloneReleaseNotes(notes map[string][]string) map[string][]string {
 func (u *KitUpdater) verifyManifestOptions() VerifyKitManifestOptions {
 	return VerifyKitManifestOptions{
 		PublicKeys:              u.publicKeys,
+		DesktopPublicKey:        u.desktopPublicKey,
 		Target:                  u.target,
 		LingerVersion:           u.lingerVersion,
 		DaemonVersion:           u.daemonVersion,

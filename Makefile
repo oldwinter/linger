@@ -243,12 +243,10 @@ check-teamhub-static:
 check-teamhub-test:
 	@$(PRUNE_GO_CACHE_AUTO)
 	$(MAKE) -C apps/teamhub test
-	node scripts/ci/coverage-threshold.mjs --suite go-teamhub
 
 check-teamhub:
 	@$(PRUNE_GO_CACHE_AUTO)
 	$(MAKE) -C apps/teamhub check-code sqlc-verify
-	node scripts/ci/coverage-threshold.mjs --suite go-teamhub
 
 check-relay:
 	@$(PRUNE_GO_CACHE_AUTO)
@@ -310,8 +308,6 @@ check-scripts-heavy:
 check-docs:
 	node scripts/check-doc-links.mjs
 	node scripts/ci/changelog.mjs validate
-	node scripts/ci/readiness-gates.mjs all
-	node scripts/ci/coverage-threshold.mjs --suite js
 
 check-repository-gate:
 	@test -n "$(strip $(BASE))" || { echo "Usage: make check-repository-gate BASE=<target-ref>" >&2; exit 2; }

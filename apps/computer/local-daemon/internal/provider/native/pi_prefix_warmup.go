@@ -22,10 +22,37 @@ const (
 // lazy on-demand loading). Only fields accepted by PolyStrata's strict request
 // validator are serialized.
 type StrataPinSpec struct {
-	Name        string `json:"name"`
-	PrefillOnly bool   `json:"prefill_only"`
-	Resident    string `json:"resident,omitempty"`
-	Anchor      string `json:"anchor,omitempty"`
+	Name                 string `json:"name"`
+	PrefillOnly          bool   `json:"prefill_only"`
+	Resident             string `json:"resident,omitempty"`
+	Anchor               string `json:"anchor,omitempty"`
+	RequireTransactional bool   `json:"require_transactional,omitempty"`
+}
+
+// PiPrefixWarmupOptions configures scratch, work, and optional skills paths.
+type PiPrefixWarmupOptions struct {
+	ScratchDir string
+	WorkDir    string
+	SkillsDir  string
+}
+
+// WarmupPiPrefixWithResult runs a prefix warm-up using the managed Pi RPC and
+// returns the reported prefilled token count when available.
+func WarmupPiPrefixWithResult(ctx context.Context, profile Profile, opts PiPrefixWarmupOptions, instructionsFile, model, effort string, pin StrataPinSpec, mcpConfig json.RawMessage) (int, error) {
+	if pin.Resident == "cache" && !pin.PrefillOnly {
+		return 0, errors.New("Pi prefix warm-up resident \"cache\" requires prefill_only")
+	}
+	if pin.RequireTransactional && pin.Resident != "cache" {
+		return 0, errors.New("Pi prefix warm-up require_transactional requires resident \"cache\"")
+	}
+	dir := strings.TrimSpace(opts.WorkDir)
+	if dir == "" {
+		dir = strings.TrimSpace(opts.ScratchDir)
+	}
+	if err := WarmupPiPrefix(ctx, profile, dir, instructionsFile, model, effort, pin, mcpConfig); err != nil {
+		return 0, err
+	}
+	return 0, nil
 }
 
 // PiOMLXWarmupOptions configures an oMLX standard OpenAI max_tokens=1 Pi prefix

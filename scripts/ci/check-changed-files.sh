@@ -71,11 +71,23 @@ while IFS= read -r -d '' file; do
     *) english_only_files+=("$file") ;;
   esac
 done < <(list_changed)
+
+# Keep large merge ranges within the Node heap budget by checking files in
+# bounded batches while preserving the same formatter and linter arguments.
+CHECK_FILES_BATCH_SIZE="${CHECK_FILES_BATCH_SIZE:-20}"
+if [[ ! "$CHECK_FILES_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "CHECK_FILES_BATCH_SIZE must be a positive integer" >&2
+  exit 2
+fi
 if ((${#prettier_files[@]} > 0)); then
-  pnpm exec prettier --check "${prettier_files[@]}"
+  for ((offset = 0; offset < ${#prettier_files[@]}; offset += CHECK_FILES_BATCH_SIZE)); do
+    pnpm exec prettier --check "${prettier_files[@]:offset:CHECK_FILES_BATCH_SIZE}"
+  done
 fi
 if ((${#eslint_files[@]} > 0)); then
-  pnpm exec eslint "${eslint_files[@]}"
+  for ((offset = 0; offset < ${#eslint_files[@]}; offset += CHECK_FILES_BATCH_SIZE)); do
+    pnpm exec eslint "${eslint_files[@]:offset:CHECK_FILES_BATCH_SIZE}"
+  done
 fi
 
 # The repository is English-only. Only CJK ideographs are rejected, so tests

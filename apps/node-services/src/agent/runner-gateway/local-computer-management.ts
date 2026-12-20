@@ -253,6 +253,21 @@ export const FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION = "0.78.0";
 // welcomed with `antigravity_model_source`).
 export const FIRST_RUNTIME_SETUP_COMPUTER_VERSION = "0.79.0";
 
+// The first release that decodes `warm_prefix` on `prepare` (`target: provider`)
+// for typing-intent Layer-2 cold-Room prefix warm-up. Older Computers enforce
+// additionalProperties: false and close the connection on unknown fields.
+export const FIRST_ROOM_PREFIX_WARMUP_COMPUTER_VERSION = "0.80.0";
+
+/** Reports whether the Computer Daemon decodes `warm_prefix` on `provider.prepare`. */
+export function supportsProviderPrepareWarmPrefix(
+  daemonVersion: string | undefined,
+): boolean {
+  return isComputerVersionAtLeast(
+    daemonVersion,
+    FIRST_ROOM_PREFIX_WARMUP_COMPUTER_VERSION,
+  );
+}
+
 // The first release that decodes non-codex/claude runtimes (pi, antigravity,
 // gemini, cursor, opencode, hermes) in `execute:skills_scan`. Older Computers
 // reject unknown `runtime_type` values on `skills_scan`, so extended runtimes

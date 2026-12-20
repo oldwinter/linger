@@ -251,8 +251,14 @@ const buildDaemonAndTools = async () => {
 const buildShellSeed = async () => {
   const seedDir = path.join(desktopDir, "dist", "seed");
   await rm(seedDir, { recursive: true, force: true });
+  const target = daemonTargets.length === 1 ? daemonTargets[0] : undefined;
+  // Read working-tree distribution pins so build-time localmodels_version
+  // overlays match the kit staged into the Shell while keeping Git HEAD hashes
+  // for web/backend/node-native-deps.
   const { outFile, bytes } = await writeShellSeedManifest({
     appVersion: version,
+    ...(target ? { target } : {}),
+    distributionsFromFs: true,
     outFile: path.join(seedDir, "seed-manifest.json"),
   });
   console.log(`Shell seed manifest (${version}): ${outFile} (${bytes} bytes)`);

@@ -8,7 +8,7 @@ import (
 func TestParseLSAppInfoFront(t *testing.T) {
 	t.Parallel()
 
-	sample := `"Blender" ASN:0x0-0x123456: (in front) 
+	sample := `"Blender" ASN:0x0-0x123456: (in front)
     bundleID="org.blenderfoundation.blender"
     bundle path=[ NULL ]
 `

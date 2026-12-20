@@ -48,6 +48,7 @@ import { ChannelBrandIcon } from "../channel-icon";
 import { useRoomOutletContext } from "../room-connectivity";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
+import { useRoomComposeWarmup } from "../use-room-presence";
 import { latestRuntimeUsageEvent } from "../runtime-status/runtime-presentation-events";
 import { btwCabinShortcutLabel } from "../side-chat/btw-side-cabin-shortcut";
 import { btwSideCabinMessages } from "../side-chat/btw-side-cabin.messages";
@@ -170,6 +171,24 @@ export function shouldWarnNoAgentMentionInThread(input: {
   mentionOptionKinds: readonly string[];
 }): boolean {
   return !input.direct && input.mentionOptionKinds.includes("agent");
+}
+
+/**
+ * Whether an unmentioned message in this Room wakes a single known Agent,
+ * qualifying a cold Room for compose prefix warm-up.
+ */
+export function hasSingleWakeableAgentForCompose(input: {
+  agentDirectoryReady: boolean;
+  direct: boolean;
+  directPeerKind?: string;
+  memberAgentTypes: readonly (string | undefined)[];
+}): boolean {
+  if (input.direct) return input.directPeerKind === "agent";
+  return (
+    input.agentDirectoryReady &&
+    input.memberAgentTypes.length === 1 &&
+    input.memberAgentTypes[0] === "anotherme"
+  );
 }
 
 interface RoomChatComposerSectionProps {
@@ -409,6 +428,24 @@ export function RoomChatComposerSection({
       .map((member) => agentRegistrations.get(member.actor.id)?.agent_type),
     mentionOptionKinds: memberMentionOptions.map((actor) => actor.kind),
   });
+  const memberAgentTypes = members.items
+    .filter((member) => member.actor.kind === "agent")
+    .map((member) => agentRegistrations.get(member.actor.id)?.agent_type);
+  const composeWarmupEnabled =
+    room.participation !== "left" &&
+    !room.channel &&
+    data.messages.data.pages.every((page) => page.items.length === 0) &&
+    !state.linkedPresentedMessage &&
+    !agentStreaming.runStatuses.some(isRunWorking) &&
+    backgroundTasks.length === 0 &&
+    hasSingleWakeableAgentForCompose({
+      agentDirectoryReady: agentDirectory.isSuccess,
+      direct: room.kind === "direct",
+      directPeerKind: room.direct_peer?.kind,
+      memberAgentTypes,
+    });
+  const { onUserDraftChange: onComposeWarmupDraftChange } =
+    useRoomComposeWarmup({ client, roomId, enabled: composeWarmupEnabled });
   const [dismissedDocsErrorKey, setDismissedDocsErrorKey] = useState<
     number | undefined
   >();
@@ -1094,6 +1131,7 @@ export function RoomChatComposerSection({
         onLoadMoreDocuments={onLoadMoreDocuments}
         roomMemberIds={roomMemberIds}
         onDraftStateChange={(draft) => {
+          onComposeWarmupDraftChange(draft.body);
           setLiveDraftBody(draft.body);
           setPendingHighRiskSend((current) =>
             current && draft.body.trim() !== current.composition.body.trim()

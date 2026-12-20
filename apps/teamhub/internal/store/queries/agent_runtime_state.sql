@@ -1488,7 +1488,7 @@ RETURNING *;
 
 -- name: RequestAgentLocalRunCancellation :execrows
 UPDATE agent_local_runs SET cancellation_requested=true,updated_at=clock_timestamp()
-WHERE context_key=sqlc.arg(context_key)::text AND run_id=sqlc.arg(run_id)::text AND status='running';
+WHERE context_key=sqlc.arg(context_key)::text AND run_id=sqlc.arg(run_id)::text AND status IN ('queued','running');
 
 -- name: ClaimAgentLocalRunCancellation :execrows
 UPDATE agent_local_runs SET cancellation_requested=true,updated_at=clock_timestamp()

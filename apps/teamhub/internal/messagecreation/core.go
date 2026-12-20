@@ -151,6 +151,7 @@ type Persisted struct {
 	notice                 json.RawMessage
 	cardTitle              string
 	cardKind               string
+	continues              bool
 }
 
 // Create persists and publishes one Message in the caller's transaction.
@@ -302,6 +303,7 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		notice:    draft.Notice,
 		cardTitle: draft.CardTitle,
 		cardKind:  draft.CardKind,
+		continues: draft.Continues,
 	}, nil
 }
 
@@ -386,6 +388,7 @@ type payloadMessage struct {
 	Notice               json.RawMessage  `json:"notice,omitempty"`
 	CardTitle            string           `json:"card_title,omitempty"`
 	CardKind             string           `json:"card_kind,omitempty"`
+	Continues            bool             `json:"continues,omitempty"`
 	CreatedAt            time.Time        `json:"created_at"`
 }
 
@@ -413,7 +416,8 @@ func (message Persisted) payload() payloadMessage {
 		MessageKind: message.Message.MessageKind, DeliveryMode: deliveryMode, RawMessage: message.body,
 		Segments: message.segments, Attachments: attachments, ContextMessages: message.contexts,
 		ReplyToMessageID: message.Message.ReplyToMessageID, CardContextMessageID: message.cardContextMessageID,
-		Card: message.Card, Notice: message.notice, CardTitle: message.cardTitle, CardKind: message.cardKind, CreatedAt: message.Message.CreatedAt,
+		Card: message.Card, Notice: message.notice, CardTitle: message.cardTitle, CardKind: message.cardKind,
+		Continues: message.continues, CreatedAt: message.Message.CreatedAt,
 	}
 }
 

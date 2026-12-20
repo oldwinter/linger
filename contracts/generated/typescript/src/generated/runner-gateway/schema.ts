@@ -10352,6 +10352,9 @@ export const runnerGatewayEnvelopeSchema = {
         run_context: {
           $ref: "#/$defs/ProviderPrepareRunContext",
         },
+        warm_prefix: {
+          type: "boolean",
+        },
         target: {
           const: "provider",
         },

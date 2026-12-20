@@ -22,6 +22,7 @@ import type {
   AgentProvider,
   AgentRun,
   ExecutionSpec,
+  ProviderPresencePrepareOptions,
   ProviderRunContext,
   ProviderSessionOptions,
   ProviderSteerAck,
@@ -975,14 +976,24 @@ export class RemoteRuntimeProvider implements AgentProvider {
 
   /**
    * Advisory and never throws: after a real input was accepted, ask the Daemon
-   * to resume this Codex thread in parallel with the Run claim and run.start.
-   * Without an accepted input, or without a thread, nothing is sent.
+   * to prepare this Codex or Antigravity Runtime in parallel with the Run claim
+   * and run.start. When a pre-prepare hook is configured for Antigravity, wait
+   * for it so the prestarted process sees the same CLI environment as run.start.
    */
   prepareForAcceptedInput(
     session: RuntimeSession,
     options: { readonly acceptedInputSinceMs: number },
   ): void {
-    this.#prepare(session, "accepted_input", options.acceptedInputSinceMs);
+    const beforePrepare =
+      this.#runtime.type === "antigravity"
+        ? this.#beforePresencePrepare
+        : undefined;
+    this.#prepareWithHook(
+      session,
+      "accepted_input",
+      beforePrepare,
+      options.acceptedInputSinceMs,
+    );
   }
 
   /**
@@ -995,24 +1006,43 @@ export class RemoteRuntimeProvider implements AgentProvider {
    * so the prestarted process matches the first Run's environment; a Run that
    * started meanwhile owns the process, so nothing is sent then.
    */
-  prepareForPresence(session: RuntimeSession): void {
-    const beforePrepare = this.#beforePresencePrepare;
+  prepareForPresence(
+    session: RuntimeSession,
+    options?: ProviderPresencePrepareOptions,
+  ): void {
+    this.#prepareWithHook(
+      session,
+      "room_presence",
+      this.#beforePresencePrepare,
+      undefined,
+      options,
+    );
+  }
+
+  #prepareWithHook(
+    session: RuntimeSession,
+    source: "accepted_input" | "room_presence",
+    beforePrepare: ((signal: AbortSignal) => Promise<void>) | undefined,
+    acceptedInputSinceMs?: number,
+    presenceOptions?: ProviderPresencePrepareOptions,
+  ): void {
     if (!beforePrepare) {
-      this.#prepare(session, "room_presence");
+      this.#prepare(session, source, acceptedInputSinceMs, presenceOptions);
       return;
     }
     const skip = (reason: string) =>
       this.#logger?.log("info", "runner.provider.prepare_skipped", {
-        source: "room_presence",
+        source,
         reason,
       });
     beforePrepare(this.#closed.signal).then(
       () => {
+        if (this.#closed.signal.aborted) return;
         if (this.#activeOperations.size > 0) {
           skip("run_active");
           return;
         }
-        this.#prepare(session, "room_presence");
+        this.#prepare(session, source, acceptedInputSinceMs, presenceOptions);
       },
       // The error is not logged: it may carry credential data.
       () => {
@@ -1025,14 +1055,17 @@ export class RemoteRuntimeProvider implements AgentProvider {
     session: RuntimeSession,
     source: "accepted_input" | "room_presence",
     acceptedInputSinceMs?: number,
+    presenceOptions?: ProviderPresencePrepareOptions,
   ): void {
     let prepared: SentProviderPrepare | string;
     try {
-      // Claude, Pi, and Antigravity are prepared only for Room presence, where no input is waiting.
+      // Claude and Pi are prepared only for Room presence, where no input is waiting.
       prepared =
-        source === "accepted_input" && this.#runtime.type !== "codex"
+        source === "accepted_input" &&
+        this.#runtime.type !== "codex" &&
+        this.#runtime.type !== "antigravity"
           ? "runtime_unsupported"
-          : this.#sendProviderPrepare(session);
+          : this.#sendProviderPrepare(session, presenceOptions);
     } catch (error) {
       prepared = error instanceof Error ? error.message : String(error);
     }
@@ -1043,10 +1076,13 @@ export class RemoteRuntimeProvider implements AgentProvider {
       });
       return;
     }
+    const warmPrefix =
+      presenceOptions?.warmPrefix === true && this.#runtime.type === "pi";
     this.#logger?.log("info", "runner.provider.prepare_sent", {
       prepareId: prepared.prepareId,
       executionContextKey: prepared.executionContextKey,
       source,
+      ...(warmPrefix ? { warmPrefix: true } : {}),
       ...(acceptedInputSinceMs !== undefined
         ? {
             acceptToPrepareMs: Math.max(
@@ -1067,7 +1103,10 @@ export class RemoteRuntimeProvider implements AgentProvider {
    * materialized. Antigravity warms its ACP server for both blank and resumed
    * rooms without creating a conversation ahead of the first Run.
    */
-  #sendProviderPrepare(session: RuntimeSession): SentProviderPrepare | string {
+  #sendProviderPrepare(
+    session: RuntimeSession,
+    presenceOptions?: ProviderPresencePrepareOptions,
+  ): SentProviderPrepare | string {
     const target = this.#target;
     const executionContextKey = target.executionContextKey;
     const runtime = this.#runtime.type;
@@ -1103,6 +1142,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
         session: structuredClone(retained),
         contextViewRef: this.#contextRunResources.currentContextViewRef(),
         runContext: this.#runAuthorization(),
+        ...(presenceOptions?.warmPrefix && runtime === "pi"
+          ? { warmPrefix: true }
+          : {}),
       },
     );
     if (!prepared) return "computer_unavailable";

@@ -903,8 +903,10 @@ func piFakePrefixWarmup(mode string, args []string) int {
 				mcpConfigMode = uint32(info.Mode().Perm())
 			}
 		}
+		cwd, _ := os.Getwd()
 		encoded, _ := json.Marshal(map[string]any{
 			"prompt":              prompt,
+			"cwd":                 cwd,
 			"strata_pin":          os.Getenv(piStrataPinEnvKey),
 			"omlx_warmup":         os.Getenv(piOMLXWarmupEnvKey),
 			"defer_external_mcp":  os.Getenv(piDeferExternalMCPEnvKey),

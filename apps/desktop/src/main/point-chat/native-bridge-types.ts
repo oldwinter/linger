@@ -274,10 +274,11 @@ export function resolveMacPointHelperBinary(options: {
     if (options.here) {
       devRoots.add(path.resolve(options.here, "../.."));
       devRoots.add(path.resolve(options.here, "../../.."));
+    } else {
+      const cwd = process.cwd();
+      devRoots.add(cwd);
+      devRoots.add(path.join(cwd, "apps", "desktop"));
     }
-    const cwd = process.cwd();
-    devRoots.add(cwd);
-    devRoots.add(path.join(cwd, "apps", "desktop"));
 
     for (const root of devRoots) {
       const targetDir = path.join(root, "dist", "computer", `darwin-${arch}`);

@@ -63,6 +63,18 @@ export interface MergeUpdateStateInput {
   readonly hasCustomV2Feed: boolean;
 }
 
+const LOCALMODELS_MODULE_IDS = new Set<string>([
+  "localmodels",
+  "localmodels-python",
+]);
+
+function isLocalmodelsOnlyModules(modules: readonly string[]): boolean {
+  return (
+    modules.length > 0 &&
+    modules.every((mod) => LOCALMODELS_MODULE_IDS.has(mod))
+  );
+}
+
 function projectBundleFailure(
   bundleState: Extract<BundleUpdaterState, { kind: "failed" }>,
 ): Extract<DesktopUpdateState, { kind: "failed" }> {
@@ -88,6 +100,9 @@ export function mergeDesktopUpdateState({
   if (ACTIVE_SHELL_UPDATE_KINDS.has(shellState.kind)) return shellState;
 
   if (orchestratorState?.kind === "ready") {
+    if (orchestratorState.diff.scope === "localmodels") {
+      return { kind: "idle" };
+    }
     return {
       kind: "ready",
       version: orchestratorState.version,
@@ -96,6 +111,9 @@ export function mergeDesktopUpdateState({
     };
   }
   if (orchestratorState?.kind === "waiting") {
+    if (orchestratorState.diff.scope === "localmodels") {
+      return { kind: "idle" };
+    }
     return {
       kind: "waiting",
       version: orchestratorState.version,
@@ -104,6 +122,9 @@ export function mergeDesktopUpdateState({
     };
   }
   if (orchestratorState?.kind === "applying") {
+    if (orchestratorState.diff.scope === "localmodels") {
+      return { kind: "idle" };
+    }
     return {
       kind: "installing",
       version: orchestratorState.version,
@@ -113,9 +134,14 @@ export function mergeDesktopUpdateState({
   }
 
   if (bundleState?.kind === "downloading") {
+    if (isLocalmodelsOnlyModules(bundleState.changedModules)) {
+      return { kind: "idle" };
+    }
+    const appModules = bundleState.changedModules.filter(
+      (m) => !LOCALMODELS_MODULE_IDS.has(m),
+    );
     const onlyWeb =
-      bundleState.changedModules.length > 0 &&
-      bundleState.changedModules.every((m) => m === "web");
+      appModules.length > 0 && appModules.every((m) => m === "web");
     return {
       kind: "downloading",
       version: bundleState.version,
@@ -128,10 +154,15 @@ export function mergeDesktopUpdateState({
     };
   }
   if (bundleState?.kind === "staged") {
+    if (isLocalmodelsOnlyModules(bundleState.changedModules)) {
+      return { kind: "idle" };
+    }
     if (!orchestratorState) {
+      const appModules = bundleState.changedModules.filter(
+        (m) => !LOCALMODELS_MODULE_IDS.has(m),
+      );
       const onlyWeb =
-        bundleState.changedModules.length > 0 &&
-        bundleState.changedModules.every((m) => m === "web");
+        appModules.length > 0 && appModules.every((m) => m === "web");
       return {
         kind: "ready",
         version: bundleState.version,
@@ -149,6 +180,9 @@ export function mergeDesktopUpdateState({
     }
   }
   if (bundleState?.kind === "shell-required") {
+    if (shellState.kind === "checking") {
+      return { kind: "checking" };
+    }
     if (shellState.kind === "failed") {
       return shellState;
     }
@@ -228,6 +262,8 @@ export async function installDesktopUpdate({
 }: {
   readonly updater: {
     state(): UpdateState;
+    check?(): Promise<void>;
+    canSelfUpdate?(): boolean;
     install(options?: {
       readonly force?: boolean;
       readonly userInitiated?: boolean;
@@ -243,10 +279,35 @@ export async function installDesktopUpdate({
   };
   readonly bundleUpdater?: {
     state(): BundleUpdaterState;
+    shouldManageUpdates?(): Promise<boolean> | boolean;
+    check?(): Promise<void>;
   };
   readonly force?: boolean;
   readonly userInitiated?: boolean;
 }): Promise<void> {
+  const initialShellState = updater.state();
+  const initialBundleState = bundleUpdater?.state();
+  if (
+    initialShellState.kind === "idle" &&
+    initialBundleState?.kind === "shell-required"
+  ) {
+    if (bundleUpdater?.shouldManageUpdates && bundleUpdater.check) {
+      const managed = await bundleUpdater.shouldManageUpdates();
+      if (managed) {
+        await bundleUpdater.check();
+        const nextShellState = updater.state();
+        const nextBundleState = bundleUpdater.state();
+        if (nextShellState.kind !== "idle") return;
+        if (nextBundleState.kind !== "shell-required") return;
+        await updater.openDownloadPage(nextBundleState.minShellVersion);
+        return;
+      }
+    }
+    if (updater.canSelfUpdate?.() && updater.check) {
+      await updater.check();
+      if (updater.state().kind === "failed") return;
+    }
+  }
   const opts =
     force || userInitiated !== undefined
       ? {
@@ -269,6 +330,13 @@ export async function installDesktopUpdate({
     await (opts
       ? orchestrator!.applyStaged(opts)
       : orchestrator!.applyStaged());
+    return;
+  }
+  if (
+    shellKind === "checking" ||
+    shellKind === "downloading" ||
+    shellKind === "failed"
+  ) {
     return;
   }
   const bundleState = bundleUpdater?.state();

@@ -1251,6 +1251,60 @@ const proactiveUnsubscribe: CommandDefinition = {
     return `${typed.replay ? "Already unsubscribed" : "Unsubscribed"}: ${singleLineText(typed.subscription.id)}`;
   },
 };
+const appsCancelConfirmation: CommandDefinition = {
+  command: ["apps", "cancel-confirmation"],
+  toolName: "cancel_app_confirmation",
+  operationId: true,
+  description:
+    "Withdraw a pending connected-app confirmation or authorization card you no longer need the sponsor to approve.",
+  readOnly: false,
+  usage: ["teamhub apps cancel-confirmation <interaction-id>"],
+  arguments: ["<interaction-id>"],
+  options: {},
+  examples: ["teamhub apps cancel-confirmation decision_01abc..."],
+  notes: [
+    "Pass the interaction ID returned by a pending confirmation or authorization card.",
+    "Call this whenever you worked around a held action instead of telling the user to ignore the card.",
+  ],
+  inputSchema: {
+    type: "object",
+    properties: {
+      interactionId: { type: "string", minLength: 1, maxLength: 128 },
+    },
+    required: ["interactionId"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      status: { type: "string", enum: ["withdrawn"] },
+      interaction_id: { type: "string", minLength: 1 },
+    },
+    required: ["status", "interaction_id"],
+    additionalProperties: false,
+  },
+  normalize: async (args) => {
+    assertPositionals(args, 1);
+    const interactionId = args.positionals[0]!;
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(interactionId))
+      throw invalidFlag(
+        "<interaction-id>",
+        "invalid_format",
+        `expected an interaction ID from a pending confirmation card; got ${echo(interactionId)}.`,
+      );
+    return { input: { interactionId } };
+  },
+  execute: async (input, context) =>
+    teamHubData(
+      context.client.api.POST("/api/agent/v1/apps/confirmations/withdraw", {
+        body: {
+          interaction_id: input.interactionId as string,
+        },
+      }),
+    ),
+  render: (result) =>
+    `Withdrew confirmation ${singleLineText(result.interaction_id)}.`,
+};
 const appsSearch = definition(
   ["apps", "search"],
   "search_app_tools",
@@ -2081,6 +2135,7 @@ export const businessCommandDefinitions: readonly CommandDefinition[] = [
   ...herdrCoreCommandDefinitions,
   appsAutoRemindersList,
   appsAutoRemindersSet,
+  appsCancelConfirmation,
   appsSearch,
   appsExecute,
   ...knowledgeDefinitions,

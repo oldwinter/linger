@@ -216,6 +216,7 @@ export const commandExamples: Record<string, string[]> = {
   ],
   list_auto_reminders: [],
   set_auto_reminders: ["connection_one", "--off"],
+  cancel_app_confirmation: ["decision_one"],
   act_under_mandate: [
     "--rule",
     "pr_0123456789abcdef0123456789abcdef",

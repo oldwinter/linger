@@ -40,6 +40,7 @@ import {
   classifyChangedFiles as baseClassifyChangedFiles,
   defaultGitExec,
   hasNativeDepsLockChanged,
+  inspectDistributionDiffs,
   isTestOrDoc as baseIsTestOrDoc,
   matchesBundleSpec,
   readNodeMajorAtRef,
@@ -74,15 +75,31 @@ const DESTRUCTIVE_SQL_RE =
 
 const TEAR_TEST_RE = /\.tear\.[cm]?[jt]sx?$/;
 
+function parseReleaseTagForPlan(tag, repo) {
+  return (
+    parseReleaseTag(tag, repo) ??
+    (typeof tag === "string" && tag.startsWith("desktop-v")
+      ? parseReleaseTag(tag, "simplexai-labs/linger")
+      : null)
+  );
+}
+
 export function isTestOrDoc(filePath) {
   return baseIsTestOrDoc(filePath) || TEAR_TEST_RE.test(filePath);
 }
 
 export function classifyChangedFiles(
   files,
-  { nativeDepsLockChanged = true, changedProductionBundles = [] } = {},
+  {
+    nativeDepsLockChanged = true,
+    changedProductionBundles = [],
+    distributionDiffs = null,
+  } = {},
 ) {
-  const result = baseClassifyChangedFiles(files, { nativeDepsLockChanged });
+  const result = baseClassifyChangedFiles(files, {
+    nativeDepsLockChanged,
+    distributionDiffs,
+  });
   const other = [];
   for (const file of result.other) {
     if (SHELL_ADVISORY_PATHS.has(file)) {
@@ -153,13 +170,20 @@ function resolveRepoUnifiedMinShellFromGit({
     });
   }
 
-  const prevMinTag = `${desktopTagPrefix(repo)}${prevMin}`;
+  const candidateTags = [
+    `${desktopTagPrefix(repo)}${prevMin}`,
+    `desktop-v${prevMin}`,
+  ].filter((tag, index, tags) => tags.indexOf(tag) === index);
+  const prevMinTag =
+    candidateTags.find((tag) =>
+      gitExec(["rev-parse", "--verify", `${tag}^{commit}`], {
+        cwd: repoRoot,
+        allowFailure: true,
+      }),
+    ) ?? candidateTags[0];
   const resolvedTag = gitExec(
     ["rev-parse", "--verify", `${prevMinTag}^{commit}`],
-    {
-      cwd: repoRoot,
-      allowFailure: true,
-    },
+    { cwd: repoRoot, allowFailure: true },
   );
   if (!resolvedTag) {
     return resolveUnifiedMinShellVersion({
@@ -185,6 +209,13 @@ function resolveRepoUnifiedMinShellFromGit({
     changedFilesSincePrevMin,
     gitExec,
   );
+  const distributionDiffs = inspectDistributionDiffs(
+    repoRoot,
+    prevMinTag,
+    ref,
+    changedFilesSincePrevMin,
+    gitExec,
+  );
 
   return resolveUnifiedMinShellVersion({
     inputMinShell: normalizedInput || "auto",
@@ -193,6 +224,7 @@ function resolveRepoUnifiedMinShellFromGit({
     changedFilesSincePrevMin,
     prevMinTagFound: true,
     nativeDepsLockChanged,
+    distributionDiffs,
   });
 }
 
@@ -276,13 +308,16 @@ function missingRemoteMessage(repo) {
 }
 
 function listLocalReleaseTags(cwd, gitExec, repo) {
-  const out = gitExec(["tag", "-l", `${desktopTagPrefix(repo)}*`, "app-v*"], {
-    cwd,
-    allowFailure: true,
-  });
+  const out = gitExec(
+    ["tag", "-l", `${desktopTagPrefix(repo)}*`, "desktop-v*", "app-v*"],
+    {
+      cwd,
+      allowFailure: true,
+    },
+  );
   return out
     .split("\n")
-    .map((t) => parseReleaseTag(t.trim(), repo))
+    .map((t) => parseReleaseTagForPlan(t.trim(), repo))
     .filter(Boolean);
 }
 
@@ -368,7 +403,7 @@ function probeGithubState({ repo, channel, offline }) {
   const remoteTags = [];
   const draftTags = [];
   for (const release of releases) {
-    const parsed = parseReleaseTag(release.tagName, repo);
+    const parsed = parseReleaseTagForPlan(release.tagName, repo);
     if (parsed) (release.isDraft ? draftTags : remoteTags).push(parsed);
   }
 
@@ -401,7 +436,7 @@ function probeGithubState({ repo, channel, offline }) {
         };
       }
       downloadTag = latest.tag_name;
-      const parsedLatest = parseReleaseTag(latest.tag_name, repo);
+      const parsedLatest = parseReleaseTagForPlan(latest.tag_name, repo);
       if (parsedLatest?.kind === "desktop" && !parsedLatest.prerelease) {
         latestDesktopTag = latest.tag_name;
       }
@@ -624,7 +659,7 @@ export function evaluateReleasePlan({
     .sort((a, b) => compareSemver(b.version, a.version));
   const latestDesktop =
     (ghState.latestDesktopTag &&
-      parseReleaseTag(ghState.latestDesktopTag, repo)) ||
+      parseReleaseTagForPlan(ghState.latestDesktopTag, repo)) ||
     (!ghState.checked && stableTags.find((t) => t.kind === "desktop")) ||
     null;
 
@@ -680,9 +715,18 @@ export function evaluateReleasePlan({
     }
   }
 
+  const distributionDiffs = inspectDistributionDiffs(
+    repoRoot,
+    sinceTag,
+    ref,
+    changedFiles,
+    gitExec,
+  );
+
   const classified = classifyChangedFiles(changedFiles, {
     nativeDepsLockChanged,
     changedProductionBundles,
+    distributionDiffs,
   });
 
   const bundlePlan =
@@ -930,9 +974,12 @@ export function evaluateReleasePlan({
       web: classified.appBundles.web.length,
       backend: classified.appBundles.backend.length,
       "node-native-deps": classified.appBundles["node-native-deps"].length,
+      localmodels: classified.appBundles.localmodels.length,
+      "localmodels-python": classified.appBundles["localmodels-python"].length,
     },
     exactBundlePlan: {
       toBuild: bundlePlan.toBuild,
+      external: bundlePlan.external ?? [],
       reused: bundlePlan.reused,
     },
     migrations: classified.migrations,

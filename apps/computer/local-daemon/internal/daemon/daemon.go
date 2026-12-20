@@ -172,6 +172,12 @@ type Options struct {
 	// RuntimeSetup installs or updates managed local runtimes and drives their
 	// browser OAuth and API key flows.
 	RuntimeSetup RuntimeSetupManager
+	// WarmupRoomPrefix runs one detached Layer-2 cold-Room ephemeral prefix warm-up.
+	WarmupRoomPrefix func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
+	// ProbeRoomWarmupCapabilities probes the loaded PolyStrata server for warm-up gating.
+	ProbeRoomWarmupCapabilities func(ctx context.Context, model string) localmodels.PolyStrataWarmupCapabilities
+	// HostRAMBytes returns host total RAM in bytes as a fallback for warm-up gating.
+	HostRAMBytes func() uint64
 	// LocalVaults manages zero-copy Obsidian / Markdown local vaults and FTS5 indexes.
 	LocalVaults *localVaultService
 }
@@ -462,6 +468,7 @@ type Daemon struct {
 	sessionCompactMu    sync.Mutex
 	sessionCompacts     map[string]*sessionCompact
 	takeParkedSession   func(runtimeType, contextKey string) parkedSession
+	touchParkedResident func(runtimeType, contextKey string) bool
 	modelInvoker        ModelInvoker
 	modelInvokeMu       sync.Mutex
 	modelInvokes        map[string]*modelInvoke
@@ -512,6 +519,24 @@ type Daemon struct {
 	operationWG                     sync.WaitGroup
 	inputWG                         sync.WaitGroup
 	preparationWG                   sync.WaitGroup
+	roomWarmupWG                    sync.WaitGroup
+	warmupRoomPrefix                func(ctx context.Context, req RoomPrefixWarmupRequest) (int, error)
+	probeRoomWarmupCaps             func(ctx context.Context, model string) localmodels.PolyStrataWarmupCapabilities
+	hostRAMBytesFn                  func() uint64
+	roomWarmupDebounce              time.Duration
+	roomWarmupTimeout               time.Duration
+	roomWarmupMu                    sync.Mutex
+	roomWarmupClosed                bool
+	roomWarmupGen                   uint64
+	roomWarmupCapGen                uint64
+	roomWarmupActive                roomWarmupSlot
+	roomContextRuntimeEpoch         uint64
+	roomComposeSeq                  uint64
+	roomWarmupLatestSeq             uint64
+	roomContextRuntimes             map[string]roomContextRuntimeRecord
+	roomPrepareAgents               map[string]roomPrepareRecord
+	roomWarmupWarmed                map[string]roomWarmupWarmedEntry
+	roomWarmupCapCache              map[string]roomWarmupCapEntry
 	cleanupWG                       sync.WaitGroup
 	herdrCoreStreamsMu              sync.Mutex
 	herdrCoreStreams                map[string]*herdrCoreAttachBridge
@@ -655,6 +680,10 @@ func New(options Options) (*Daemon, error) {
 		providerPrepares:               make(map[string]*providerPrepare),
 		sessionCompacts:                make(map[string]*sessionCompact),
 		takeParkedSession:              takeNativeParkedSession,
+		touchParkedResident:            native.TouchParkedResidentForContextRuntime,
+		warmupRoomPrefix:               options.WarmupRoomPrefix,
+		probeRoomWarmupCaps:            options.ProbeRoomWarmupCapabilities,
+		hostRAMBytesFn:                 options.HostRAMBytes,
 		modelInvoker:                   options.ModelInvoker,
 		modelInvokes:                   make(map[string]*modelInvoke),
 		localModels:                    options.LocalModels,
@@ -1249,6 +1278,7 @@ func (d *Daemon) DrainWithReason(reason string) {
 	d.shutdownReason = reason
 	d.cancelPreparedOperations("")
 	d.cancelProviderPrepares(providerPrepareAll, "drain")
+	d.closeRoomPrefixWarmup()
 	d.cancelSessionCompacts(sessionCompactAll, "drain")
 	d.cancelModelInvokes("drain")
 	d.cancelAllTtsStreams()
@@ -1285,6 +1315,7 @@ func (d *Daemon) InterruptForUpdate(ctx context.Context, reason string) {
 	d.shutdownReason = reason
 	d.cancelPreparedOperations("")
 	d.cancelProviderPrepares(providerPrepareAll, "drain")
+	d.closeRoomPrefixWarmup()
 	d.cancelSessionCompacts(sessionCompactAll, "drain")
 	d.cancelModelInvokes("drain")
 	d.cancelAllTtsStreams()
@@ -1347,6 +1378,7 @@ func (d *Daemon) WaitForOperations() {
 	// Workers may start Operations and preparations, so they finish first.
 	d.dispatcher.Load().waitWorkers()
 	d.preparationWG.Wait()
+	d.roomWarmupWG.Wait()
 	d.operationWG.Wait()
 	d.inputWG.Wait()
 	d.cleanupWG.Wait()

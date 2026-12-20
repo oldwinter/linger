@@ -34,7 +34,9 @@ import zlib, { createZstdCompress } from "node:zlib";
 
 import {
   BUNDLE_IDS,
+  LOCALMODELS_BUNDLE_IDS,
   PLATFORM_TARGETS,
+  matchesPrevExternalBundle,
   planBundleBuilds,
   resolveDbSchemaEpoch,
 } from "./compute-bundle-inputs.mjs";
@@ -582,6 +584,37 @@ export function assembleManifestV3({
     }
   }
 
+  for (const bundleId of LOCALMODELS_BUNDLE_IDS) {
+    const entry = plan.bundles?.[bundleId];
+    if (!entry) continue;
+
+    if (entry.action === "REUSED" && entry.inherited) {
+      bundles[bundleId] = structuredClone(entry.inherited);
+      continue;
+    }
+
+    const prevEntry = prevManifest?.bundles?.[bundleId];
+    if (matchesPrevExternalBundle(entry, prevEntry)) {
+      bundles[bundleId] = structuredClone(prevEntry);
+      continue;
+    }
+
+    if (!entry.targets || Object.keys(entry.targets).length === 0) {
+      throw new Error(
+        `External bundle ${bundleId} is missing resolved target artifacts in plan`,
+      );
+    }
+
+    bundles[bundleId] = {
+      arch: "per-target",
+      originAppVersion: appVersion,
+      inputHash: entry.inputHash,
+      ...(entry.version ? { version: entry.version } : {}),
+      ...(entry.cliContract ? { cliContract: entry.cliContract } : {}),
+      targets: structuredClone(entry.targets),
+    };
+  }
+
   return {
     schema: 3,
     channel,
@@ -625,6 +658,7 @@ export function summarizeManifestRelease({
   const changedBundles = [];
   const inheritedBundles = [];
   const filesToUpload = [];
+  const externalBundles = [];
 
   for (const bundleId of BUNDLE_IDS) {
     const entry = plan.bundles[bundleId];
@@ -666,6 +700,33 @@ export function summarizeManifestRelease({
     }
   }
 
+  for (const bundleId of LOCALMODELS_BUNDLE_IDS) {
+    const entry = plan.bundles?.[bundleId];
+    const manifestEntry = manifest.bundles?.[bundleId];
+    if (!entry || !manifestEntry) continue;
+    const inherited =
+      (entry.action === "REUSED" && Boolean(entry.inherited)) ||
+      matchesPrevExternalBundle(entry, prevManifest?.bundles?.[bundleId]);
+    if (inherited) {
+      inheritedBundles.push(bundleId);
+    } else {
+      changedBundles.push(bundleId);
+    }
+    const targetEntries = Object.values(manifestEntry.targets ?? {});
+    externalBundles.push({
+      bundleId,
+      status: inherited ? "inherited" : "changed",
+      originAppVersion: manifestEntry.originAppVersion,
+      ...(manifestEntry.version ? { version: manifestEntry.version } : {}),
+      targets: Object.keys(manifestEntry.targets ?? {}),
+      maxSize: targetEntries.reduce(
+        (max, art) =>
+          typeof art?.size === "number" && art.size > max ? art.size : max,
+        0,
+      ),
+    });
+  }
+
   return {
     appVersion: manifest.appVersion,
     channel: manifest.channel,
@@ -673,6 +734,7 @@ export function summarizeManifestRelease({
     changedBundles,
     inheritedBundles,
     filesToUpload,
+    ...(externalBundles.length > 0 ? { externalBundles } : {}),
   };
 }
 
@@ -758,6 +820,7 @@ if (
     const plan = planBundleBuilds(repoRoot, {
       ref: flag("--ref") ?? "HEAD",
       useFs: args.includes("--fs"),
+      distributionsFromFs: args.includes("--distributions-from-fs"),
       targets,
       prevManifest,
     });
@@ -908,6 +971,19 @@ if (
         /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(
           src,
         )?.[0] ?? null;
+      if (!expectedPublicKeyPem) {
+        const sharedSrc = await readFile(
+          path.join(
+            repoRoot,
+            "packages/local-installation/src/desktop-app-manifest.ts",
+          ),
+          "utf8",
+        );
+        expectedPublicKeyPem =
+          /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(
+            sharedSrc,
+          )?.[0] ?? null;
+      }
     }
     const written = await writeSignedManifestV3(outDir, manifest, {
       privateKeyPem,

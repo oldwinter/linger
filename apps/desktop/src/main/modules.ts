@@ -123,6 +123,7 @@ export interface BusEvents {
     toVersion: string,
     reason: string,
   ];
+  "release.localmodels_failed": [appVersion: string, reason: string];
   "web.reload_ready": [appVersion: string];
   "world-radio.state-changed": [state: WorldRadioDesktopState];
   "world-radio.command": [command: WorldRadioCommand];

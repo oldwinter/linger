@@ -52,6 +52,13 @@ const (
 	DecisionKindCliActionConfirmation = "cli_action_confirmation"
 	DecisionKindSecureForm            = "secure_form"
 	DecisionKindWebSiteAuth           = "web_site_auth"
+
+	// OutcomeCodeWithdrawnByAgent marks an expired decision card that its
+	// requesting Agent explicitly withdrew before a Human decided it.
+	OutcomeCodeWithdrawnByAgent = "withdrawn_by_agent"
+	// OutcomeCodeStoppedByUser marks an expired decision card invalidated by
+	// an explicit user Stop on the originating Run.
+	OutcomeCodeStoppedByUser = "stopped_by_user"
 )
 
 // decisionTTL bounds how long a Connector write or Agent change waits for its
@@ -75,6 +82,8 @@ type DecisionCommand struct {
 	// RunID is the Local Run that asked, recorded on the card Message so the
 	// Run's reply obligations wait for the decision.
 	RunID string
+	// ClaimedRunID carries the raw Run claim from the incoming request header.
+	ClaimedRunID string
 	// AlterEgoTaskID is set when a delegated Task's AlterEgo asked: the result
 	// then wakes that Task instead of @mentioning the Agent in the Room. A
 	// permission card of an AlterEgo Context sets it from the Context.
@@ -285,6 +294,21 @@ func (s *Service) CreateDecision(
 		return CreateResult{}, err
 	}
 	defer tx.Rollback(ctx)
+	if command.ConnectorWrite != nil {
+		checkRunID := strings.TrimSpace(command.RunID)
+		if checkRunID == "" {
+			checkRunID = strings.TrimSpace(command.ClaimedRunID)
+		}
+		if checkRunID != "" {
+			stopped, err := isOwnedRunExplicitlyStopped(ctx, tx, checkRunID, agentManagementID, command.Principal)
+			if err != nil {
+				return CreateResult{}, err
+			}
+			if stopped {
+				return CreateResult{}, ErrRunStopped
+			}
+		}
+	}
 	// A pending connection card is reused, so its lookup and insert run under
 	// the Room membership lock. Non-blocking search_key tips take their wider
 	// Human-level cooldown lock first so lock order stays Human -> Room -> rows.
@@ -358,7 +382,7 @@ func (s *Service) CreateDecision(
 	var pending CreateResult
 	switch {
 	case command.ConnectorWrite != nil:
-		pending, found, err = reusePendingConnectorWrite(ctx, tx, queries, authority.TenantID, authority.RoomID, author.ID, decider.ID, command.ConnectorWrite.Request.ActionDigest, command.AlterEgoTaskID)
+		pending, found, err = reusePendingConnectorWrite(ctx, tx, queries, authority.TenantID, authority.RoomID, author.ID, decider.ID, command.ConnectorWrite.Request.ConnectionID, command.ConnectorWrite.Request.ActionDigest, command.ConnectorWrite.Request.SourceRoomID, command.AlterEgoTaskID)
 	case command.ConnectionAuth != nil:
 		pending, found, err = s.reusePendingConnectionAuth(ctx, tx, authority.TenantID, authority.RoomID, author.ID, decider.ID, *command.ConnectionAuth, command.AlterEgoTaskID)
 	case command.ProviderKey != nil:
@@ -507,7 +531,7 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 	if utf8.RuneCountInString(command.Comment) > 10000 ||
 		kind != DecisionKindQuestion && len(command.Answers) > 0 ||
 		kind != DecisionKindConnectionAuth && command.ConnectionID != "" ||
-		kind != DecisionKindConnectorWrite && kind != DecisionKindRuntimePermission && command.Remember ||
+		kind != DecisionKindConnectorWrite && kind != DecisionKindRuntimePermission && kind != DecisionKindConnectionAuth && command.Remember ||
 		kind != DecisionKindRuntimePermission && kind != DecisionKindWebSiteAuth && command.ApprovalScope != "" ||
 		kind != DecisionKindSecureForm && strings.TrimSpace(command.SavedVaultRef) != "" ||
 		kind != DecisionKindProfileSetupSources && (len(command.Links) > 0 || len(command.AttachmentUploadIDs) > 0) {
@@ -545,10 +569,11 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 		// The status is the authorization's, which apply works out.
 		connectionID := strings.TrimSpace(command.ConnectionID)
 		if command.Decision != "approve" && command.Decision != "deny" || command.Comment != "" ||
-			(command.Decision == "approve") != (connectionID != "") || len(connectionID) > 128 {
+			(command.Decision == "approve") != (connectionID != "") || len(connectionID) > 128 ||
+			(command.Decision == "deny" && command.Remember) {
 			return decisionAnswer{}, "", ErrInvalid
 		}
-		return decisionAnswer{Decision: command.Decision, ConnectionID: connectionID}, "denied", nil
+		return decisionAnswer{Decision: command.Decision, ConnectionID: connectionID, Remember: command.Remember}, "denied", nil
 	case DecisionKindBrowserConnection:
 		// Connecting answers the card from the Computer confirmation path.
 		// From the card itself, the owner can decline once ("deny") or skip and
@@ -847,7 +872,7 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 			return decisionOutcome{}, err
 		}
 	case authority.Kind == DecisionKindConnectionAuth && answer.Decision == "approve":
-		if status, err = d.service.beginConnectionAuthorization(ctx, tx, authority, answer.ConnectionID, d.accountID); err != nil {
+		if status, err = d.service.beginConnectionAuthorization(ctx, tx, authority, answer.ConnectionID, d.accountID, answer.Remember); err != nil {
 			return decisionOutcome{}, err
 		}
 		if status == "authorizing" {
@@ -1220,8 +1245,9 @@ func decisionEnded(status string) bool {
 }
 
 type decisionStoredResult struct {
-	Outcome string          `json:"outcome"`
-	Data    json.RawMessage `json:"data,omitempty"`
+	Outcome     string          `json:"outcome"`
+	OutcomeCode string          `json:"outcome_code,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
 }
 
 // decisionNoticeText tells the requesting Agent how its decision ended; a
@@ -1355,6 +1381,7 @@ type decisionCard struct {
 	Title         string          `json:"title"`
 	Status        string          `json:"status"`
 	Outcome       string          `json:"outcome,omitempty"`
+	OutcomeCode   string          `json:"outcome_code,omitempty"`
 	ExpiresAt     *time.Time      `json:"expires_at,omitempty"`
 	PayloadDigest string          `json:"payload_digest,omitempty"`
 	TriggerSource string          `json:"trigger_source,omitempty"`
@@ -1510,6 +1537,7 @@ func encodeDecisionCard(
 			return nil, err
 		}
 		card.Outcome = result.Outcome
+		card.OutcomeCode = result.OutcomeCode
 	}
 	if len(decision.Answer) > 0 {
 		card.Answer = &decisionAnswer{}

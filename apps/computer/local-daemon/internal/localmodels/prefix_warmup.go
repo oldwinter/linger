@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"slices"
@@ -38,6 +39,105 @@ type PolyStrataReasoningEffortMeta struct {
 	EffortPosition   string
 	DefaultEffort    string
 	SupportedEfforts []string
+}
+
+// PolyStrataWarmupCapabilities describes the PolyStrata state relevant to
+// deciding whether a room prefix warm-up is worthwhile.
+type PolyStrataWarmupCapabilities struct {
+	AllCached              *bool
+	EphemeralTransactional bool
+	PromptPerSecond        float64
+	RAMTotalGiB            float64
+	Probed                 bool
+}
+
+// ProbePolyStrataWarmupCapabilities reads warm-up capabilities from a local
+// PolyStrata status endpoint and returns empty capabilities on probe failure.
+func ProbePolyStrataWarmupCapabilities(ctx context.Context, client *http.Client, baseURL, apiKey string) PolyStrataWarmupCapabilities {
+	loopbackBase, ok := parseLoopbackBaseURL(baseURL)
+	if !ok {
+		return PolyStrataWarmupCapabilities{}
+	}
+	root := strings.TrimSuffix(strings.TrimRight(loopbackBase, "/"), "/v1")
+	safeClient := loopbackProbeClient(client)
+	probeCtx, cancel := context.WithTimeout(ctx, polyStrataEffortProbeTimeout)
+	defer cancel()
+	doc, err := readLoopbackJSON(probeCtx, safeClient, root+"/v1/status", apiKey)
+	if err != nil || doc == nil {
+		return PolyStrataWarmupCapabilities{}
+	}
+	return parsePolyStrataWarmupCapabilities(doc)
+}
+
+func parsePolyStrataWarmupCapabilities(doc map[string]any) PolyStrataWarmupCapabilities {
+	caps := PolyStrataWarmupCapabilities{Probed: true}
+	if allCached, ok := doc["all_cached"].(bool); ok {
+		v := allCached
+		caps.AllCached = &v
+	}
+	if tx, ok := doc["ephemeral_transactional"].(bool); ok {
+		caps.EphemeralTransactional = tx
+	}
+	if timings, ok := doc["last_timings"].(map[string]any); ok {
+		if pps, ok := positiveFiniteFloat64(timings["prompt_per_second"]); ok {
+			caps.PromptPerSecond = pps
+		}
+	}
+	if machine, ok := doc["machine"].(map[string]any); ok {
+		if ram, ok := machine["ram"].(map[string]any); ok {
+			if v, ok := positiveFiniteFloat64(ram["total_gib"]); ok {
+				caps.RAMTotalGiB = v
+			}
+		}
+	}
+	if caps.RAMTotalGiB <= 0 {
+		if hardware, ok := doc["hardware"].(map[string]any); ok {
+			if v, ok := positiveFiniteFloat64(hardware["ram_total_gib"]); ok {
+				caps.RAMTotalGiB = v
+			}
+		}
+	}
+	if caps.RAMTotalGiB <= 0 {
+		if v, ok := positiveFiniteFloat64(doc["ram_total_gib"]); ok {
+			caps.RAMTotalGiB = v
+		}
+	}
+	return caps
+}
+
+func positiveFiniteFloat64(raw any) (float64, bool) {
+	v, ok := raw.(float64)
+	return v, ok && !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
+}
+
+// ShouldRunRoomPrefixWarmup reports whether the observed capabilities warrant
+// room prefix warm-up and identifies the decision reason.
+func ShouldRunRoomPrefixWarmup(caps PolyStrataWarmupCapabilities, hostRAMBytes uint64) (bool, string) {
+	if !caps.EphemeralTransactional {
+		return false, "ephemeral_warmup_unsupported"
+	}
+	if caps.AllCached != nil && *caps.AllCached {
+		return false, "model_all_cached"
+	}
+	if caps.PromptPerSecond >= 600 && !math.IsNaN(caps.PromptPerSecond) && !math.IsInf(caps.PromptPerSecond, 0) {
+		return false, "fast_prefill"
+	}
+	if caps.AllCached != nil && !*caps.AllCached {
+		return true, "expert_offload"
+	}
+	if caps.PromptPerSecond > 0 && caps.PromptPerSecond < 500 && !math.IsNaN(caps.PromptPerSecond) && !math.IsInf(caps.PromptPerSecond, 0) {
+		return true, "slow_prefill"
+	}
+	ramGiB := caps.RAMTotalGiB
+	if math.IsNaN(ramGiB) || math.IsInf(ramGiB, 0) || ramGiB <= 0 {
+		if hostRAMBytes > 0 {
+			ramGiB = float64(hostRAMBytes) / (1024 * 1024 * 1024)
+		}
+	}
+	if ramGiB > 0 && ramGiB <= 24.5 {
+		return true, "low_ram_fallback"
+	}
+	return false, "sufficient_ram_or_unknown"
 }
 
 func loopbackProbeClient(client *http.Client) *http.Client {
@@ -578,4 +678,64 @@ func (l *Library) cancelAllPrefixWarmupsLocked() {
 		}
 	}
 	clear(l.prefixWarmed)
+}
+
+// PolyStrataWarmupEndpoint returns the loopback endpoint and API key for a loaded PolyStrata model.
+func (l *Library) PolyStrataWarmupEndpoint(model string) (baseURL, apiKey string, ok bool) {
+	if l == nil || strings.TrimSpace(model) == "" {
+		return "", "", false
+	}
+	l.mu.Lock()
+	var modelID, endpointURL, specBaseURL, specAPIKeyFile string
+	if l.current != nil && l.current.Available {
+		for i := range l.current.Models {
+			m := &l.current.Models[i]
+			if m.State != "loaded" || !isPolyStrataEngine(m.Engine) {
+				continue
+			}
+			if !sameLocalPiModel(m.PiModel, model) && !strings.EqualFold(strings.TrimSpace(m.ID), strings.TrimSpace(model)) {
+				continue
+			}
+			if m.Endpoint == nil || strings.TrimSpace(m.Endpoint.BaseURL) == "" {
+				continue
+			}
+			modelID, endpointURL = m.ID, m.Endpoint.BaseURL
+			for j := range l.specs {
+				if sameLocalPiModel(l.specs[j].PiModel, m.PiModel) {
+					specBaseURL, specAPIKeyFile = l.specs[j].BaseURL, l.specs[j].APIKeyFile
+					break
+				}
+			}
+			break
+		}
+	}
+	l.mu.Unlock()
+	if endpointURL == "" {
+		return "", "", false
+	}
+	toolStateDir := ""
+	if tool := l.currentTool(); tool != nil {
+		toolStateDir = tool.StateDirectory
+	}
+	apiKey = resolveWarmupEndpointAPIKey(toolStateDir, modelID, endpointURL, specBaseURL, specAPIKeyFile)
+	return endpointURL, apiKey, true
+}
+
+// HostRAMBytes returns the latest reported host total RAM in bytes.
+func (l *Library) HostRAMBytes() uint64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.current == nil || l.current.Host == nil {
+		return 0
+	}
+	return l.current.Host.RamTotalBytes
+}
+
+func (l *Library) notifyBeforeModelTeardown() {
+	if l != nil && l.beforeModelTeardown != nil {
+		l.beforeModelTeardown()
+	}
 }

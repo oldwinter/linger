@@ -120,6 +120,7 @@ type App struct {
 	logger                          *slog.Logger
 	broker                          *realtime.Broker
 	roomPresence                    roomPresenceThrottle
+	roomComposePresence             roomPresenceThrottle
 	phoneRoomPresence               roomPresenceThrottle
 	realtimeListener                *realtime.Listener
 	streamsDone                     context.Context
@@ -223,7 +224,7 @@ type App struct {
 	agentDocumentCreations         agentDocumentCreateService
 	agentDocumentComments          *agentdocument.CommentTool
 	agentDocumentSemanticMutations agentDocumentSemanticService
-	agentSendMessages              *agentsendmessage.Service
+	agentSendMessages              agentSendMessageService
 	agentCreationApprovals         agentCreationApprovalService
 	taskDelegation                 *taskdelegation.Service
 	agentConnectedApps             *agentconnectedapps.Service
@@ -1197,6 +1198,7 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool, push *mobil
 		documenttext.AddJobWorkers(riverWorkers, textWorker)
 	}
 	river.AddWorker(riverWorkers, &stoppedTaskApprovalsWorker{app: a})
+	river.AddWorker(riverWorkers, &stoppedRunApprovalsWorker{app: a})
 	river.AddWorker(riverWorkers, a.collaboration.MessageAttachmentExpiryWorker())
 	river.AddWorker(riverWorkers, &decisionRunWorker{app: a})
 	a.mailCanvas.AddWorker(riverWorkers)

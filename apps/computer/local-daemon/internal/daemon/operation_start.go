@@ -176,6 +176,11 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	if viewErr != nil {
 		return finishDeferred(d.finishContextViewFailure(ctx, deferred, command, viewErr))
 	}
+	// Cancel any speculative Layer-2 Room warm-up and read-only parkedOnly
+	// compose prepares as soon as a real Operation enters admission so the local
+	// inference engine is immediately free and starts never wait on compose resolves.
+	d.cancelRoomPrefixWarmup()
+	d.cancelProviderPrepares(providerPrepareParkedOnly, "operation_start")
 	resolveStartedAt := time.Now()
 	spec, err := d.operationResolver.Resolve(ctx, command, command.Payload)
 	resolveMs := time.Since(resolveStartedAt).Milliseconds()
@@ -237,6 +242,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	d.activeMu.Lock()
 	d.activeOperations[command.OperationID] = active
 	d.activeMu.Unlock()
+	d.cancelRoomPrefixWarmup()
 	acceptedRevision := d.authorityRevision
 	// Capture the welcomed feature flags before releasing admissionMu and
 	// returning to the connection loop so a transient stream drop during gateway

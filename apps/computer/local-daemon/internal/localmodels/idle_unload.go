@@ -380,6 +380,7 @@ func (l *Library) AcquireUse(piModel string) func() {
 // local Pi model ID together with its idempotent release function. It never
 // grants an active lease to an idle or otherwise non-loaded model row.
 func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
+	releasePrefetchPreemption := l.beginUserPrefetchPreemption()
 	trimmed := strings.TrimSpace(piModel)
 	l.mu.Lock()
 	var ids []string
@@ -482,12 +483,14 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		cancel()
 	}
 	if len(leased) == 0 {
+		releasePrefetchPreemption()
 		return "", func() {}, false
 	}
 
 	var once sync.Once
 	return leasedPiModel, func() {
 		once.Do(func() {
+			releasePrefetchPreemption()
 			var deferred []deferredEngineUpgradeLaunch
 			l.mu.Lock()
 			for _, id := range leased {

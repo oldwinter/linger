@@ -3,8 +3,10 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
@@ -17,6 +19,24 @@ import (
 )
 
 const maxConnectedAppSanitizeDepth = 64
+
+func connectorOperationHash(roomID string, input agentconnectedapps.ExecuteInput) []byte {
+	encoded, _ := json.Marshal(struct {
+		RoomID       string         `json:"room_id"`
+		ConnectionID string         `json:"connection_id"`
+		ToolSlug     string         `json:"tool_slug"`
+		ToolVersion  string         `json:"tool_version"`
+		Arguments    map[string]any `json:"arguments"`
+	}{
+		RoomID:       roomID,
+		ConnectionID: strings.TrimSpace(input.ConnectionID),
+		ToolSlug:     strings.TrimSpace(input.ToolSlug),
+		ToolVersion:  strings.TrimSpace(input.ToolVersion),
+		Arguments:    input.Arguments,
+	})
+	sum := sha256.Sum256(encoded)
+	return sum[:]
+}
 
 // neutralizeConnectedAppData recursively neutralizes reserved prompt-fence XML
 // tags (e.g. `</untrusted_data>`, `<system-reminder>`) in untrusted external
@@ -59,11 +79,64 @@ func neutralizeConnectedAppData(value any, depth int) any {
 	}
 }
 
+func (a *App) lookupConnectorWriteDecisionReplay(c *gin.Context, token string, input agentconnectedapps.ExecuteInput) bool {
+	operationID := strings.TrimSpace(c.GetHeader("X-TeamHub-Operation-Id"))
+	if operationID == "" {
+		return false
+	}
+	ctx := c.Request.Context()
+	auth, err := a.agentAuth.Authorize(ctx, token, "execute_app_tool")
+	if err != nil || auth.Principal == nil || auth.SponsorActorID == "" {
+		return false
+	}
+	roomID, err := a.sponsorConfirmationRoom(ctx, auth)
+	if err != nil {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, api.AgentApiErrorCodeDependencyUnavailable, "Connected app execution is temporarily unavailable")
+		return true
+	}
+	if roomID == "" {
+		return false
+	}
+	hash := connectorOperationHash(roomID, input)
+	spec := typedcard.ConnectorOperationSpec{
+		ConnectionID: input.ConnectionID,
+		ToolSlug:     input.ToolSlug,
+		ToolVersion:  input.ToolVersion,
+		Arguments:    input.Arguments,
+	}
+	decision, found, err := a.typedCards.LookupConnectorWriteDecisionReplay(ctx, roomID, auth.AgentActorID, operationID, hash, spec)
+	if err != nil {
+		return a.writeDecisionRequestError(c, err)
+	}
+	if !found {
+		return false
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"status": "confirmation_pending", "room_id": roomID, "message_id": decision.MessageID, "interaction_id": decision.DecisionID})
+	return true
+}
+
 // writeConnectedAppResult answers a connected app call: the tool's data, or,
 // for a write that needs the sponsor's confirmation, the receipt of the card
 // TeamHub posts instead of running it. The sponsor's approval runs the stored
 // call later in the decision.run job.
-func (a *App) writeConnectedAppResult(c *gin.Context, token string, result agentconnectedapps.Result) {
+func (a *App) writeConnectedAppResult(c *gin.Context, token string, first any, rest ...agentconnectedapps.Result) {
+	input := agentconnectedapps.ExecuteInput{}
+	var result agentconnectedapps.Result
+	switch value := first.(type) {
+	case agentconnectedapps.ExecuteInput:
+		input = value
+		if len(rest) != 1 {
+			a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Connected Apps could not complete the request")
+			return
+		}
+		result = rest[0]
+	case agentconnectedapps.Result:
+		result = value
+	default:
+		a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Connected Apps could not complete the request")
+		return
+	}
 	c.Header("Cache-Control", "no-store")
 	if result.Confirmation == nil {
 		c.JSON(http.StatusOK, gin.H{"data": neutralizeConnectedAppData(result.Data, 0)})
@@ -86,6 +159,7 @@ func (a *App) writeConnectedAppResult(c *gin.Context, token string, result agent
 	}
 	// Check provenance against the command's source Room before posting a card
 	// in the sponsor's direct chat. The redirect does not change its writing Run.
+	claimedRunID := messagecreation.RunClaim(ctx)
 	runID, err := a.typedCards.RunClaim(ctx, auth.TenantID, auth.AgentActorID, auth.RoomID)
 	if err != nil {
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, api.AgentApiErrorCodeDependencyUnavailable, "Confirmation is temporarily unavailable")
@@ -93,20 +167,21 @@ func (a *App) writeConnectedAppResult(c *gin.Context, token string, result agent
 	}
 	// A retried operation replays its card; a new operation of an identical
 	// call reuses a pending card in the same Room.
-	key := c.GetHeader("X-TeamHub-Operation-Id")
+	key := strings.TrimSpace(c.GetHeader("X-TeamHub-Operation-Id"))
 	if key == "" {
 		key = "connector-confirmation-" + idgen.New("request")
 	}
-	hash := sha256.Sum256([]byte(roomID + "\x00" + prepared.Digest))
+	hash := connectorOperationHash(roomID, input)
 	// An ineligible source claim must not be checked again against the card's
 	// redirected Room and accidentally acquire another Run there.
 	cardCtx := messagecreation.WithRunClaim(ctx, "")
-	card, err := a.typedCards.CreateDecision(cardCtx, roomID, auth.AgentID, key, hash[:], typedcard.DecisionCommand{
-		Principal: auth.Principal, DeciderActorID: auth.SponsorActorID, RunID: runID.String,
+	card, err := a.typedCards.CreateDecision(cardCtx, roomID, auth.AgentID, key, hash, typedcard.DecisionCommand{
+		Principal: auth.Principal, DeciderActorID: auth.SponsorActorID, RunID: runID.String, ClaimedRunID: claimedRunID,
 		AlterEgoTaskID: auth.ParticipantTaskID,
 		ConnectorWrite: &typedcard.ConnectorWriteDecision{
 			Request: typedcard.ConnectorWriteRequest{
 				ConnectionID: prepared.Connection.ID, ActionDigest: prepared.Digest, Action: prepared.Action,
+				SourceRoomID: auth.RoomID,
 			},
 			View: prepared.Card,
 		},
@@ -115,6 +190,59 @@ func (a *App) writeConnectedAppResult(c *gin.Context, token string, result agent
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "confirmation_pending", "room_id": roomID, "message_id": card.MessageID, "interaction_id": card.DecisionID})
+}
+
+// withdrawConnectorConfirmation withdraws a pending connector_write or
+// connection_auth card that this Agent context no longer needs.
+func (a *App) withdrawConnectorConfirmation(c *gin.Context) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return
+	}
+	var input struct {
+		InteractionID string `json:"interaction_id"`
+	}
+	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 4096), &input, "invalid withdrawal request"); err != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidInput, "Invalid withdrawal request")
+		return
+	}
+	interactionID := strings.TrimSpace(input.InteractionID)
+	if interactionID == "" || len(interactionID) > 128 || strings.ContainsAny(interactionID, "\r\n\x00") {
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidInput, "Invalid interaction ID")
+		return
+	}
+	ctx := c.Request.Context()
+	auth, err := a.agentAuth.Authorize(ctx, token, "execute_app_tool")
+	if a.writeAgentAuthError(c, "withdraw connector confirmation", err) {
+		return
+	}
+	if auth.Principal == nil {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Confirmation withdrawal requires an Agent credential")
+		return
+	}
+	err = a.typedCards.WithdrawDecision(ctx, typedcard.WithdrawDecisionCommand{
+		Principal:      auth.Principal,
+		AgentActorID:   auth.AgentActorID,
+		TenantID:       auth.TenantID,
+		SourceRoomID:   auth.RoomID,
+		AlterEgoTaskID: auth.ParticipantTaskID,
+		DecisionID:     interactionID,
+	})
+	c.Header("Cache-Control", "no-store")
+	switch {
+	case err == nil:
+		c.JSON(http.StatusOK, gin.H{"status": "withdrawn", "interaction_id": interactionID})
+	case errors.Is(err, typedcard.ErrInvalid):
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidInput, "Invalid withdrawal request")
+	case errors.Is(err, typedcard.ErrNotFound):
+		a.writeAgentAPIError(c, http.StatusNotFound, api.AgentApiErrorCodeNotFound, "Confirmation interaction was not found")
+	case errors.Is(err, typedcard.ErrForbidden):
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Confirmation interaction cannot be withdrawn from this context")
+	case errors.Is(err, typedcard.ErrConflict):
+		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeConflict, "Confirmation interaction is no longer pending")
+	default:
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, api.AgentApiErrorCodeDependencyUnavailable, "Confirmation withdrawal is temporarily unavailable")
+	}
 }
 
 // writeDecisionRequestError answers a decision card that could not be posted.

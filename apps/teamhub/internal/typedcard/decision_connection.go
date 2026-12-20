@@ -31,7 +31,12 @@ type ConnectionAuthDecision struct {
 	Prompt       string
 	AppKey       string
 	Account      string
+	SourceRoomID string
 	ReusePending bool
+}
+
+type connectionAuthRequest struct {
+	SourceRoomID string `json:"source_room_id,omitempty"`
 }
 
 // ProviderKeyDecision asks a Human for the deployment's Composio API key,
@@ -74,7 +79,7 @@ func (command ConnectionAuthDecision) draft() (decisionDraft, error) {
 	if err != nil || appKey == "" || utf8.RuneCountInString(appKey) > 120 || utf8.RuneCountInString(account) > 240 {
 		return decisionDraft{}, ErrInvalid
 	}
-	return decisionDraft{kind: DecisionKindConnectionAuth, text: prompt, request: struct{}{},
+	return decisionDraft{kind: DecisionKindConnectionAuth, text: prompt, request: connectionAuthRequest{SourceRoomID: strings.TrimSpace(command.SourceRoomID)},
 		view: connectionView{Prompt: prompt, AppKey: appKey, Account: account}, lifetime: connectionAuthorizationTTL, connection: true}, nil
 }
 
@@ -302,7 +307,7 @@ func pendingConnectionCard(ctx context.Context, tx pgx.Tx, query string, args ..
 // beginConnectionAuthorization records the Human's consent to the Connection
 // they chose before OAuth completes, and grants it at once when it is
 // already active. It never accepts a client-provided "authorized" result.
-func (s *Service) beginConnectionAuthorization(ctx context.Context, tx pgx.Tx, authority store.GetDecisionAuthorityRow, connectionID, accountID string) (string, error) {
+func (s *Service) beginConnectionAuthorization(ctx context.Context, tx pgx.Tx, authority store.GetDecisionAuthorityRow, connectionID, accountID string, remember bool) (string, error) {
 	var view connectionView
 	if err := json.Unmarshal(authority.View, &view); err != nil {
 		return "", err
@@ -330,11 +335,29 @@ func (s *Service) beginConnectionAuthorization(ctx context.Context, tx pgx.Tx, a
 	}
 	switch {
 	case connectionStatus == "active":
-		if err := connections.GrantAgentConnectionInTx(ctx, tx, accountID, connectionID, authority.RequestedByActorID); err != nil {
+		if remember {
+			if policy, ok := connections.(interface {
+				GrantAgentConnectionWithPolicyInTx(context.Context, pgx.Tx, string, string, string, string) error
+			}); ok {
+				if err := policy.GrantAgentConnectionWithPolicyInTx(ctx, tx, accountID, connectionID, authority.RequestedByActorID, "always_allow"); err != nil {
+					return "", err
+				}
+			} else {
+				if err := connections.GrantAgentConnectionInTx(ctx, tx, accountID, connectionID, authority.RequestedByActorID); err != nil {
+					return "", err
+				}
+				if err := connections.SetAgentConnectionWritePolicyInTx(ctx, tx, accountID, connectionID, authority.RequestedByActorID, "always_allow"); err != nil {
+					return "", err
+				}
+			}
+		} else if err := connections.GrantAgentConnectionInTx(ctx, tx, accountID, connectionID, authority.RequestedByActorID); err != nil {
 			return "", err
 		}
 		return "succeeded", nil
 	case connectionStatus == "pending" || reauthorizing:
+		if remember {
+			return "", ErrInvalid
+		}
 		return "authorizing", nil
 	default:
 		return "", ErrConflict
@@ -693,10 +716,11 @@ func connectionCardView(kind string, view connectionView, rawAnswer []byte) (jso
 		}
 	}
 	encoded, err := json.Marshal(struct {
-		AppKey       string `json:"app_key"`
-		Account      string `json:"account,omitempty"`
-		ConnectionID string `json:"connection_id,omitempty"`
-	}{view.AppKey, view.Account, answer.ConnectionID})
+		AppKey            string `json:"app_key"`
+		Account           string `json:"account,omitempty"`
+		ConnectionID      string `json:"connection_id,omitempty"`
+		CanRememberActive bool   `json:"can_remember_active,omitempty"`
+	}{view.AppKey, view.Account, answer.ConnectionID, true})
 	return encoded, nil, err
 }
 

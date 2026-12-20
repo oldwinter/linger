@@ -12,6 +12,7 @@ type antigravityIdentityState struct {
 	present            bool
 	status             string
 	version            string
+	lastReadyVersion   string
 	accountEmail       string
 	accountKeyHash     string
 	executableOverride string
@@ -67,7 +68,23 @@ func antigravityIdentityTransition(prev, next antigravityIdentityState) antigrav
 		return antigravityTransition{}
 	}
 	if prev.status != next.status {
+		// A transient diagnostic error is not proof that the account or parked
+		// runtime became unusable. Invalidate only when the failed probe reports
+		// a different executable version from the last verified ready version.
+		if prev.status == "ready" && next.status == "error" {
+			return antigravityTransition{changed: prev.version != "" && next.version != "" && prev.version != next.version}
+		}
+		// A fresh resident created while the diagnostic was in error must remain
+		// usable after recovery. The error transition already handled any version
+		// change that required invalidation. An error without a version leaves the
+		// last verified version authoritative until recovery reveals a replacement.
+		if prev.status == "error" && next.status == "ready" {
+			return antigravityTransition{changed: prev.version == "" && prev.lastReadyVersion != "" && next.version != "" && prev.lastReadyVersion != next.version}
+		}
 		return antigravityTransition{changed: true}
+	}
+	if prev.status == "error" {
+		return antigravityTransition{changed: prev.lastReadyVersion != "" && next.version != "" && prev.lastReadyVersion != next.version}
 	}
 	if prev.status != "ready" {
 		return antigravityTransition{}
@@ -95,6 +112,17 @@ func (d *Daemon) reconcileAntigravityStateLocked(next antigravityIdentityState, 
 	}
 	prev := d.antigravityState
 	tr := antigravityIdentityTransition(prev, next)
+	if prev.status == "ready" && prev.version != "" {
+		next.lastReadyVersion = prev.version
+	} else {
+		next.lastReadyVersion = prev.lastReadyVersion
+	}
+	if next.status == "ready" && next.version != "" {
+		next.lastReadyVersion = next.version
+	}
+	if next.status == "error" && tr.changed && next.version != "" {
+		next.lastReadyVersion = next.version
+	}
 	d.antigravityState = next
 	d.antigravityAccountKeyHash = next.accountKeyHash
 	// Only the monitor knows which urgent request preceded this probe.

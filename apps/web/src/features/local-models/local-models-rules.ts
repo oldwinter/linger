@@ -788,11 +788,34 @@ function maxHardwareCapacity(view: LocalModelsView) {
     );
   }
   const unifiedOrSystem = pools.map((pool) => pool.total_bytes);
-  return Math.max(
-    view.computer?.host?.ram_total_bytes ?? 0,
-    ...unifiedOrSystem,
-    0,
-  );
+  if (unifiedOrSystem.length) return Math.max(...unifiedOrSystem);
+  return view.computer?.host?.ram_total_bytes ?? 0;
+}
+
+const GIB = 1024 ** 3;
+const MAX_RESERVED_RAM_BYTES = 2 * GIB;
+const MAX_RESERVED_RAM_FRACTION = 0.05;
+const STANDARD_RAM_TIERS_GIB = [
+  16, 24, 32, 36, 48, 64, 96, 128, 192, 256, 384, 512,
+] as const;
+
+/**
+ * Snaps OS-usable system RAM up to a standard physical tier when BIOS or an
+ * integrated GPU carves out a small reservation just below that tier.
+ */
+function nominalRamCapacityBytes(usableBytes: number): number {
+  if (usableBytes <= 0) return 0;
+  for (const tierGiB of STANDARD_RAM_TIERS_GIB) {
+    const tierBytes = tierGiB * GIB;
+    if (usableBytes >= tierBytes) continue;
+    const tolerance = Math.min(
+      MAX_RESERVED_RAM_BYTES,
+      Math.round(tierBytes * MAX_RESERVED_RAM_FRACTION),
+    );
+    if (tierBytes - usableBytes <= tolerance) return tierBytes;
+    break;
+  }
+  return usableBytes;
 }
 
 /**
@@ -820,7 +843,8 @@ export function memoryReclaimable(
     );
     return (
       systemPools.some((pool) => poolOtherBytes(pool) > 0) &&
-      reason.need_bytes <= ramCapacity
+      (reason.have_bytes === undefined || reason.have_bytes < ramCapacity) &&
+      reason.need_bytes <= nominalRamCapacityBytes(ramCapacity)
     );
   }
   const gpus = viewPools.filter((pool) => pool.kind === "gpu");

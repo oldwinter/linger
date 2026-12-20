@@ -1254,7 +1254,8 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 		t.proc.explicitEffortSet = false
 		t.proc.mu.Unlock()
 
-		if spec.Model != "" && spec.Model != antigravityDefaultModel {
+		appliedEffort := defaultEffort
+		if spec.Model != "" && spec.Model != antigravityDefaultModel && spec.Model != defaultModel {
 			var options []acpConfigOption
 			var failOut *Outcome
 			options, defaultModel, failOut = t.configureModelOption(started, sessionID, spec.Model, true, offeredModels, offeredPairs, defaultModel)
@@ -1267,11 +1268,12 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			t.proc.mu.Lock()
 			t.proc.appliedModel = spec.Model
 			t.proc.explicitModelSet = true
-			t.proc.appliedEffort = acpConfigValue(options, "thought_level")
+			appliedEffort = acpConfigValue(options, "thought_level")
+			t.proc.appliedEffort = appliedEffort
 			t.proc.offeredEfforts = slices.Clone(offeredEfforts)
 			t.proc.mu.Unlock()
 		}
-		if spec.Effort != "" {
+		if spec.Effort != "" && spec.Effort != appliedEffort {
 			if len(offeredEfforts) > 0 && !slices.Contains(offeredEfforts, spec.Effort) {
 				return t.thinkingLevelNotOfferedOutcome(started, spec.Effort, offeredEfforts, "session_config", nil)
 			}

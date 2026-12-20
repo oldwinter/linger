@@ -210,6 +210,17 @@ func residentStoresForProvider(provider string) []residentStore {
 	}
 }
 
+// residentStoreForRuntime returns the primary interactive resident store for
+// runtimeType. A runtime may expose more than one store, so callers that need
+// to retire every store use residentStoresForProvider directly.
+func residentStoreForRuntime(runtimeType string) residentStore {
+	stores := residentStoresForProvider(runtimeType)
+	if len(stores) == 0 {
+		return nil
+	}
+	return stores[0]
+}
+
 // residentStores lists the provider tables in stop order: Codex, Claude,
 // Pi, Antigravity. A provider without a table yet contributes nil.
 func residentStores() []residentStore {
@@ -221,6 +232,32 @@ func residentStores() []residentStore {
 		}
 	}
 	return out
+}
+
+func retireStores(stores []residentStore, match func(*residency) bool) func() (int, error) {
+	type pending struct {
+		count int
+		wait  func() error
+	}
+	marked := make([]pending, 0, len(stores))
+	for _, store := range stores {
+		if store == nil {
+			continue
+		}
+		count, wait := store.retireScope(match)
+		marked = append(marked, pending{count: count, wait: wait})
+	}
+	return func() (int, error) {
+		total := 0
+		var errs []error
+		for _, entry := range marked {
+			total += entry.count
+			if err := entry.wait(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return total, errors.Join(errs...)
+	}
 }
 
 func isRegisteredResidentStore(target residentStore) bool {
@@ -323,6 +360,39 @@ func StopParkedResidentsForContext(contextKey string) (int, error) {
 	return RetireParkedResidentsForContext(contextKey)()
 }
 
+// RetireOtherParkedResidentsForContext marks parked interactive Context
+// processes of every Runtime other than keepRuntimeType as retiring and
+// returns the wait that stops them. It leaves the Context release fence alone
+// so the replacement runtime can park for the same Context.
+func RetireOtherParkedResidentsForContext(keepRuntimeType, contextKey string) func() (int, error) {
+	if contextKey == "" {
+		return func() (int, error) { return 0, nil }
+	}
+	keep := residentStoreForRuntime(keepRuntimeType)
+	var stores []residentStore
+	for _, runtimeType := range []string{"codex", "claude", "pi", "antigravity"} {
+		if runtimeType == keepRuntimeType {
+			continue
+		}
+		for _, store := range residentStoresForProvider(runtimeType) {
+			if store == nil || store == keep {
+				continue
+			}
+			stores = append(stores, store)
+		}
+	}
+	return retireStores(stores, func(r *residency) bool { return r.contextKey == contextKey })
+}
+
+// StopOtherParkedResidentsForContext stops parked processes for a Context
+// belonging to every interactive Runtime other than keepRuntimeType.
+func StopOtherParkedResidentsForContext(keepRuntimeType, contextKey string) (int, error) {
+	if contextKey == "" {
+		return 0, nil
+	}
+	return RetireOtherParkedResidentsForContext(keepRuntimeType, contextKey)()
+}
+
 // StopParkedResidentsForAgent stops an Agent's parked processes of every
 // provider and waits for their exit.
 func StopParkedResidentsForAgent(agentID string) (int, error) {
@@ -356,6 +426,21 @@ func TouchParkedResidentForContext(contextKey string) bool {
 	}
 	found := false
 	for _, store := range residentStores() {
+		if store.touchParkedFor(contextKey) {
+			found = true
+		}
+	}
+	return found
+}
+
+// TouchParkedResidentForContextRuntime reports whether a live process of
+// runtimeType is parked for a Context and renews its idle reclaim deadline.
+func TouchParkedResidentForContextRuntime(runtimeType, contextKey string) bool {
+	if contextKey == "" {
+		return false
+	}
+	found := false
+	for _, store := range residentStoresForProvider(runtimeType) {
 		if store.touchParkedFor(contextKey) {
 			found = true
 		}
