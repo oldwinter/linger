@@ -37,6 +37,7 @@ export interface GraduatedAutonomyBannerProps {
   readonly autonomy: CardActionAutonomy;
   readonly canDecide: boolean;
   readonly disabled: boolean;
+  readonly isPending?: boolean;
   readonly onUpgradeAutoAllow?: () => void;
 }
 
@@ -49,14 +50,16 @@ export function GraduatedAutonomyBanner({
   autonomy,
   canDecide,
   disabled,
+  isPending = canDecide,
   onUpgradeAutoAllow,
 }: GraduatedAutonomyBannerProps) {
   const t = useT();
   if (!autonomy || typeof autonomy !== "object") return null;
   const showSuggestion =
+    isPending &&
     canDecide &&
     autonomy.suggest_auto_allow &&
-    autonomy.can_remember &&
+    autonomy.can_remember === true &&
     !autonomy.irreversible_boundary &&
     !autonomy.enterprise_locked &&
     Boolean(onUpgradeAutoAllow);
@@ -65,11 +68,12 @@ export function GraduatedAutonomyBanner({
   const showIrreversiblePill = Boolean(autonomy.irreversible_boundary);
   const showEnterpriseLockPill = Boolean(autonomy.enterprise_locked);
   const showStrictApprovalPill =
-    !autonomy.can_remember &&
+    isPending &&
+    autonomy.can_remember === false &&
     !autonomy.irreversible_boundary &&
     !autonomy.enterprise_locked;
   const showStreakPill =
-    autonomy.can_remember &&
+    autonomy.can_remember === true &&
     !autonomy.irreversible_boundary &&
     !autonomy.enterprise_locked &&
     autonomy.clean_approval_streak > 0 &&
