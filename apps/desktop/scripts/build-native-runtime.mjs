@@ -20,6 +20,7 @@
 // both the services and the shared Node.js binary and refreshes the manifest.
 //
 //   node scripts/build-native-runtime.mjs --target win32-x64 --source linger-<label>.tar.gz [--shipped-source ARCHIVE] [--output DIR]
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import {
@@ -38,7 +39,10 @@ import { availableParallelism, tmpdir } from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import zlib, { createZstdCompress } from "node:zlib";
+
+const execFileAsync = promisify(execFile);
 
 import { build } from "esbuild";
 
@@ -433,6 +437,9 @@ export async function buildRuntime(
   const voicePackOutput = options.voicePackOutput
     ? path.resolve(options.voicePackOutput)
     : undefined;
+  const workspaceDir = options.workspaceDir
+    ? path.resolve(options.workspaceDir)
+    : undefined;
   const { commit, sourceArchiveSha256 } = await resolveSourceArchive(
     archive,
     options.shippedArchive,
@@ -449,37 +456,63 @@ export async function buildRuntime(
     return result;
   };
   try {
-    const source = path.join(work, "source");
+    let source = path.join(work, "source");
     const root = path.join(work, ROOT);
     const services = path.join(root, "node-services");
     const web = path.join(root, "web");
-    await mkdir(source);
-    await run("tar", ["-xzf", archive, "-C", source, "--strip-components=1"]);
     const selfContainedPnpmEnv = {
       ...process.env,
       // Keep the temporary source checkout and deployed externals tree self-contained.
       pnpm_config_enable_global_virtual_store: "false",
     };
-    await timed("install", () =>
-      run(
-        "pnpm",
-        [
-          "install",
-          "--filter",
-          "@linger/node-services...",
-          "--filter",
-          "@linger/web...",
-          "--frozen-lockfile",
-          "--prefer-offline",
-          "--reporter",
-          "append-only",
-        ],
-        { cwd: source, env: selfContainedPnpmEnv },
-      ),
-    );
+    if (workspaceDir) {
+      const { stdout: headOut } = await execFileAsync(
+        "git",
+        ["rev-parse", "--verify", "HEAD^{commit}"],
+        { cwd: workspaceDir },
+      );
+      const head = headOut.trim();
+      if (head !== commit) {
+        throw new Error(
+          `Workspace commit (${head}) does not match source archive commit (${commit})`,
+        );
+      }
+      source = workspaceDir;
+      timings.install = 0;
+      console.log(
+        "native runtime: reusing pre-installed workspace node_modules (install=0s)",
+      );
+    } else {
+      await mkdir(source);
+      await run("tar", ["-xzf", archive, "-C", source, "--strip-components=1"]);
+      await timed("install", () =>
+        run(
+          "pnpm",
+          [
+            "install",
+            "--filter",
+            "@linger/node-services...",
+            "--filter",
+            "@linger/web...",
+            "--frozen-lockfile",
+            "--prefer-offline",
+            "--ignore-scripts",
+            "--reporter",
+            "append-only",
+          ],
+          { cwd: source, env: selfContainedPnpmEnv },
+        ),
+      );
+    }
     const [, { bundled, packages }, downloadedNode] = await Promise.all([
       timed("web", async () => {
         const webSource = path.join(source, "apps/web");
+        if (workspaceDir) {
+          await rm(path.join(webSource, "dist"), {
+            recursive: true,
+            force: true,
+          });
+        }
         // Forward --skip-precompress to build:assets so Web keeps one build
         // recipe while skipping .gz/.br twins the loopback host does not serve.
         await run(
@@ -527,6 +560,8 @@ export async function buildRuntime(
         });
         const packagesResult = await timed("externals", async () => {
           const deployed = path.join(work, "deploy");
+          const deployStoreDir =
+            process.env.LINGER_PNPM_DEPLOY_STORE_DIR?.trim();
           await run(
             "pnpm",
             [
@@ -535,6 +570,8 @@ export async function buildRuntime(
               "deploy",
               "--config.inject-workspace-packages=true",
               "--config.node-linker=hoisted",
+              ...(deployStoreDir ? [`--store-dir=${deployStoreDir}`] : []),
+              "--prefer-offline",
               "--prod",
               // Every native package here ships prebuilt per platform.
               "--ignore-scripts",
@@ -651,7 +688,7 @@ export async function buildRuntime(
             [zlib.constants.ZSTD_c_windowLog]: 24,
             [zlib.constants.ZSTD_c_nbWorkers]: Math.min(
               availableParallelism(),
-              4,
+              16,
             ),
           },
         }),

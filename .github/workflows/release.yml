@@ -54,6 +54,7 @@ env:
   LINGER_NATIVE_DEPS_URL: ${{ secrets.LINGER_NATIVE_DEPS_URL || vars.LINGER_NATIVE_DEPS_URL || 'https://github.com/simplexai-labs/linger/releases/download/native-deps' }}
   APPLE_CODESIGN_VERSION: 0.29.0
   APPLE_CODESIGN_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+  APPLE_CODESIGN_DARWIN_ARM64_SHA256: d1a532150adaf90048260d76359261aa716abafc45c53c5dc18845029184334a
   APPLE_CODESIGN_DARWIN_X64_SHA256: 14ef11bedd51a8d95eafd767939ae96d5900e5a61511bef75bb21db6e7c74140
 
 jobs:
@@ -125,40 +126,15 @@ jobs:
           fi
           echo "Release repository: $RELEASE_REPO (dry_run=$DRY_RUN, publish=$PUBLISH)"
 
-  build-macos-window-share:
-    name: build-helper (darwin-arm64)
-    needs: prepare
-    # Use the standard Intel macOS 26 pool rather than the contended macOS arm64
-    # pool (macos-15), which has suffered 15-minute runner acquisition timeouts;
-    # swiftc cross-compiles arm64-apple-macos14.0 on any macOS host.
-    runs-on: macos-26-intel
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - name: Compile macOS ScreenCaptureKit window-share helper
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/window-share"
-          swiftc -O -target arm64-apple-macos14.0 \
-            apps/desktop/packaging/mac/linger-window-share.swift \
-            apps/desktop/packaging/mac/FloatingPIP.swift \
-            -o "$RUNNER_TEMP/window-share/linger-window-share"
-          chmod 0755 "$RUNNER_TEMP/window-share/linger-window-share"
-          file "$RUNNER_TEMP/window-share/linger-window-share"
-      # An unarchived artifact takes the file's name and ignores `name`, so
-      # the download below asks for linger-window-share.
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ runner.temp }}/window-share/linger-window-share
-          archive: false
-          if-no-files-found: error
-          retention-days: 1
-
+  # Build, sign, and package darwin-arm64 natively on Apple Silicon in a single
+  # job: compiles the ScreenCaptureKit Swift helper inline (~4s), produces
+  # native ULMO DMGs with full Finder HFS+ layout directly via hdiutil, and
+  # eliminates the slow/flaky 3-job Linux UDBZ -> macos-26-intel ULMO hop.
   build:
     name: build (darwin-arm64)
-    needs: [prepare, build-macos-window-share]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    needs: prepare
+    runs-on: ${{ vars.RELEASE_MACOS_RUNNER || 'macos-26' }}
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: read
@@ -195,23 +171,11 @@ jobs:
           EOF
           echo "CURL_HOME=$guards" >>"$GITHUB_ENV"
           echo "PYTHONPATH=$guards${PYTHONPATH:+:$PYTHONPATH}" >>"$GITHUB_ENV"
-      - uses: actions/download-artifact@v8
-        with:
-          name: linger-window-share
-          path: ${{ runner.temp }}/window-share
-          skip-decompress: true
-      - name: Mark macOS window-share helper executable
-        run: chmod 0755 "${{ runner.temp }}/window-share/linger-window-share"
       - uses: ./.github/actions/desktop-build
-        env:
-          # Defer DMG signing/notarization to package-macos-dmg, which converts
-          # the HFS+ volume to LZMA ULMO on macOS before signing/notarizing it.
-          LINGER_MACOS_SKIP_DMG_SIGNING: "1"
         with:
           target: darwin-arm64
-          docker-image: dmgtool
+          docker-image: ""
           require-macos-signing: "false"
-          macos-window-share-bin: ${{ runner.temp }}/window-share/linger-window-share
           ghcr-token: ${{ github.token }}
           diagnostics-upload-url: ${{ secrets.LINGER_DIAGNOSTICS_UPLOAD_URL }}
           macos-developer-id-p12-base64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
@@ -221,168 +185,26 @@ jobs:
           macos-self-signed-password: ${{ secrets.MACOS_SELF_SIGNED_PASSWORD }}
           package-profile: slim
           emit-offline-full: "true"
-          upload-artifacts: "false"
-      - name: Stage intermediate UDBZ DMGs for macOS ULMO conversion
+          upload-artifacts: "true"
+      - name: Verify ScreenCaptureKit helper was compiled natively
         run: |
           set -euo pipefail
-          mv "$RELEASE_OUT/assets/LingerX-$DESKTOP_VERSION-macos-arm64.dmg" \
-            "$RELEASE_OUT/assets/macos-arm64-dmg-udbz.dmg"
-          mv "$RELEASE_OUT/assets/LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg" \
-            "$RELEASE_OUT/assets/macos-arm64-offline-full-dmg-udbz.dmg"
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.app.tar.gz
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.app.tar.zst
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-voice-darwin-arm64.tar.zst
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-optional-computer-use-darwin-arm64.tar.zst
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ env.RELEASE_OUT }}/assets/macos-arm64-dmg-udbz.dmg
-          archive: false
-          if-no-files-found: error
-          retention-days: 1
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ env.RELEASE_OUT }}/assets/macos-arm64-offline-full-dmg-udbz.dmg
-          archive: false
-          if-no-files-found: error
-          retention-days: 1
-
-  # Recompress both macOS DMGs (slim and offline-full) from UDBZ (bzip2) to
-  # ULMO (LZMA) using native macOS hdiutil while preserving the HFS+ Finder
-  # layout and stapled app.
-  package-macos-dmg:
-    name: package-dmg (darwin-arm64, ULMO)
-    needs: [prepare, build]
-    runs-on: macos-26-intel
-    timeout-minutes: 45
-    env:
-      DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: macos-arm64-dmg-udbz.dmg
-          path: ${{ runner.temp }}/dmg-in
-          skip-decompress: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: macos-arm64-offline-full-dmg-udbz.dmg
-          path: ${{ runner.temp }}/dmg-in
-          skip-decompress: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: LingerX-${{ needs.prepare.outputs.version }}-macos-arm64.app.tar.gz
-          path: ${{ runner.temp }}/dmg-out
-          skip-decompress: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: LingerX-${{ needs.prepare.outputs.version }}-macos-arm64.app.tar.zst
-          path: ${{ runner.temp }}/dmg-out
-          skip-decompress: true
-      - name: Install macOS rcodesign when Developer ID signing is configured
-        env:
-          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
-        run: |
-          set -euo pipefail
-          if [ -z "$MACOS_DEVELOPER_ID_P12_BASE64" ]; then
-            echo "Skipping macOS rcodesign install: MACOS_DEVELOPER_ID_P12_BASE64 is not set."
-            exit 0
+          helper="apps/desktop/dist/computer/darwin-arm64/LingerWindowShare.app/Contents/MacOS/linger-window-share"
+          if [ ! -x "$helper" ]; then
+            echo "::error::Native macOS build did not produce executable $helper"
+            exit 1
           fi
-          name="apple-codesign-$APPLE_CODESIGN_VERSION-x86_64-apple-darwin"
-          archive="$RUNNER_TEMP/$name.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" \
-            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$APPLE_CODESIGN_VERSION/$name.tar.gz"
-          echo "$APPLE_CODESIGN_DARWIN_X64_SHA256  $archive" | shasum -a 256 -c -
-          tar -xzf "$archive" -C "$RUNNER_TEMP"
-          echo "RCODESIGN=$RUNNER_TEMP/$name/rcodesign" >>"$GITHUB_ENV"
-      - name: Convert DMGs to ULMO and sign/notarize
-        env:
-          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
-          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
-          MACOS_NOTARY_KEY_JSON: ${{ secrets.MACOS_NOTARY_KEY_JSON }}
-        run: |
-          set -euo pipefail
-          umask 077
-          keys="$RUNNER_TEMP/signing"
-          mkdir -p "$keys" "$RUNNER_TEMP/dmg-out"
-          sign_args=()
-          if [ -n "$MACOS_DEVELOPER_ID_P12_BASE64" ]; then
-            printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | base64 -d >"$keys/developer-id.p12"
-            printf '%s' "$MACOS_DEVELOPER_ID_PASSWORD" >"$keys/developer-id.password"
-            sign_args+=(
-              --rcodesign "${RCODESIGN:?RCODESIGN must be installed for Developer ID signing}"
-              --developer-id "$keys/developer-id.p12"
-              --developer-id-password "$keys/developer-id.password"
-            )
-            if [ -n "$MACOS_NOTARY_KEY_JSON" ]; then
-              printf '%s' "$MACOS_NOTARY_KEY_JSON" >"$keys/notary.json"
-              sign_args+=(--notary-key "$keys/notary.json")
-            fi
-          fi
-          python3 apps/desktop/packaging/mac/package.py \
-            --convert-dmg-ulmo "$RUNNER_TEMP/dmg-in/macos-arm64-dmg-udbz.dmg" \
-            --output-dmg "$RUNNER_TEMP/dmg-out/LingerX-$DESKTOP_VERSION-macos-arm64.dmg" \
-            ${sign_args[@]+"${sign_args[@]}"}
-          python3 apps/desktop/packaging/mac/package.py \
-            --convert-dmg-ulmo "$RUNNER_TEMP/dmg-in/macos-arm64-offline-full-dmg-udbz.dmg" \
-            --output-dmg "$RUNNER_TEMP/dmg-out/LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg" \
-            ${sign_args[@]+"${sign_args[@]}"}
-          cd "$RUNNER_TEMP/dmg-out"
-          shasum -a 256 \
-            "LingerX-$DESKTOP_VERSION-macos-arm64.dmg" \
-            "LingerX-$DESKTOP_VERSION-macos-arm64-offline-full.dmg" \
-            "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.gz" \
-            "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.zst" > macos-arm64.sha256
-      - name: Remove signing files
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/signing"
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ runner.temp }}/dmg-out/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.dmg
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ runner.temp }}/dmg-out/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64-offline-full.dmg
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@v7
-        with:
-          path: ${{ runner.temp }}/dmg-out/macos-arm64.sha256
-          archive: false
-          if-no-files-found: error
-          retention-days: 14
+          helper_info="$(file "$helper")"
+          grep -q 'arm64' <<<"$helper_info" || {
+            echo "::error::$helper is not an arm64 Mach-O binary ($helper_info)"
+            exit 1
+          }
 
-  # Split from the darwin-arm64 build so linux-x64 starts immediately after
-  # prepare instead of waiting on the macOS ScreenCaptureKit helper runner.
   build-linux:
     name: build (linux-x64)
     needs: prepare
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    runs-on: ${{ vars.RELEASE_LINUX_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: read
@@ -432,8 +254,8 @@ jobs:
   build-win32:
     name: build (win32-x64)
     needs: prepare
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    runs-on: ${{ vars.RELEASE_LINUX_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: read
@@ -483,7 +305,7 @@ jobs:
 
   windows-smoke:
     needs: [prepare, build-win32]
-    runs-on: windows-2022
+    runs-on: ${{ vars.RELEASE_WINDOWS_RUNNER || 'windows-2022' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -514,7 +336,7 @@ jobs:
   build-web-installer:
     name: build-web-installer (macos, linux, windows)
     needs: prepare
-    runs-on: macos-26-intel
+    runs-on: ${{ vars.RELEASE_MACOS_RUNNER || 'macos-26' }}
     timeout-minutes: 25
     env:
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -523,10 +345,28 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - id: go-version
+        run: |
+          go_ver=$(sed -n 's/^toolchain go//p' apps/web-installer/go.mod | head -n 1)
+          [ -n "$go_ver" ] || go_ver=$(sed -n 's/^go //p' apps/web-installer/go.mod | head -n 1)
+          echo "go=$go_ver" >>"$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.tool_cache }}/go/${{ steps.go-version.outputs.go }}
+          key: toolcache-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-version.outputs.go }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: apps/web-installer/go.mod
           cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: web-installer-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-version.outputs.go }}-${{ hashFiles('apps/web-installer/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            web-installer-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-version.outputs.go }}-${{ hashFiles('apps/web-installer/go.sum') }}-
+            web-installer-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-version.outputs.go }}-
       - name: Build 3-platform web installers and enforce <= 10 MB size gate
         run: |
           set -euo pipefail
@@ -544,11 +384,17 @@ jobs:
             echo "Skipping macOS rcodesign install: no macOS signing certificate configured."
             exit 0
           fi
-          name="apple-codesign-$APPLE_CODESIGN_VERSION-x86_64-apple-darwin"
+          if [ "$(uname -m)" = "arm64" ]; then
+            name="apple-codesign-$APPLE_CODESIGN_VERSION-aarch64-apple-darwin"
+            expected_sha="$APPLE_CODESIGN_DARWIN_ARM64_SHA256"
+          else
+            name="apple-codesign-$APPLE_CODESIGN_VERSION-x86_64-apple-darwin"
+            expected_sha="$APPLE_CODESIGN_DARWIN_X64_SHA256"
+          fi
           archive="$RUNNER_TEMP/$name.tar.gz"
           curl -fsSL --retry 3 -o "$archive" \
             "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$APPLE_CODESIGN_VERSION/$name.tar.gz"
-          echo "$APPLE_CODESIGN_DARWIN_X64_SHA256  $archive" | shasum -a 256 -c -
+          echo "$expected_sha  $archive" | shasum -a 256 -c -
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           echo "RCODESIGN=$RUNNER_TEMP/$name/rcodesign" >>"$GITHUB_ENV"
       - name: Sign and notarize macOS Web Installer DMG (when configured)
@@ -615,10 +461,10 @@ jobs:
           retention-days: 14
 
   build-android:
-    name: build (android-arm64)
+    name: build (android-arm64, slim)
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       GOTOOLCHAIN: auto
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -637,6 +483,14 @@ jobs:
             ~/.cache/go-build
           key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
           restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
+      - id: mobile-gobuild-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: mobile-gobuild-arm64-${{ runner.os }}-${{ hashFiles('mobile/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            mobile-gobuild-arm64-${{ runner.os }}-${{ hashFiles('mobile/go.sum') }}-
+            mobile-gobuild-arm64-${{ runner.os }}-
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -650,7 +504,7 @@ jobs:
           key: mobile-hybrid-gradle-${{ runner.os }}-${{ hashFiles('mobile/android/gradle/libs.versions.toml', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/build.gradle.kts', 'mobile/android/app/build.gradle.kts') }}
           restore-keys: |
             mobile-hybrid-gradle-${{ runner.os }}-
-      - name: Install Android SDK platform, build-tools, NDK & CMake
+      - name: Install missing Android SDK components (NDK & CMake)
         timeout-minutes: 15
         run: |
           set -euo pipefail
@@ -660,13 +514,16 @@ jobs:
           echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
           echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
           echo "$sdk/platform-tools" >>"$GITHUB_PATH"
-          yes | "$sdkmanager" --licenses >/dev/null || true
-          "$sdkmanager" \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "ndk;27.2.12479018" \
-            "cmake;3.22.1"
+          missing=()
+          [ -d "$sdk/platform-tools" ] || missing+=("platform-tools")
+          [ -d "$sdk/platforms/android-36" ] || missing+=("platforms;android-36")
+          [ -d "$sdk/build-tools/36.0.0" ] || missing+=("build-tools;36.0.0")
+          [ -d "$sdk/ndk/27.2.12479018" ] || missing+=("ndk;27.2.12479018")
+          [ -d "$sdk/cmake/3.22.1" ] || missing+=("cmake;3.22.1")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            yes | "$sdkmanager" --licenses >/dev/null || true
+            "$sdkmanager" "${missing[@]}"
+          fi
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
       - name: Build arm64-v8a liblingercore.so and verify 16 KB ELF alignment
         timeout-minutes: 15
@@ -675,8 +532,8 @@ jobs:
           go -C mobile mod download
           bash mobile/scripts/build-android-core.sh arm64-v8a
           bash mobile/scripts/check-hybrid-v2.sh --verify-elf mobile/android/app/src/main/jniLibs/arm64-v8a/liblingercore.so
-      - name: Build Android ARM64 APK
-        timeout-minutes: 30
+      - name: Build slim Android ARM64 APK and Voice Pack Split APK
+        timeout-minutes: 25
         working-directory: mobile/android
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -688,10 +545,10 @@ jobs:
           chmod +x gradlew
           umask 077
           keystore="$RUNNER_TEMP/release-keystore.p12"
-          init_script="$(mktemp /tmp/linger-gradle-mirror.XXXXXX.gradle)"
+          init_script="/tmp/linger-gradle-mirror.gradle"
           trap 'rm -f "$init_script" "$keystore"' EXIT
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            base64 -d <<<"$ANDROID_KEYSTORE_BASE64" >"$keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d >"$keystore"
             export ANDROID_KEYSTORE_PATH="$keystore"
           fi
           cat >"$init_script" <<'EOF'
@@ -731,15 +588,24 @@ jobs:
           EOF
           mkdir -p "$RELEASE_OUT/assets" "$RELEASE_OUT/voice-pack"
           apk="app/build/outputs/apk/release/app-release.apk"
+          workers="$(nproc 2>/dev/null || echo 4)"
 
-          echo "==> Building slim Android ARM64 APK (on-demand voice pack)..."
-          ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
+          # Skip redundant lintVitalRelease (already enforced by mobile-ci.yml)
+          # and extract LiveKit voice libs in the same Gradle invocation so
+          # build-android-voice-pack.sh avoids spawning a second cold JVM.
+          echo "==> Building slim Android ARM64 APK + extracting voice pack libs (workers=$workers)..."
+          ./gradlew --no-daemon --max-workers="$workers" --init-script "$init_script" \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
             -Dorg.gradle.internal.repository.max.retries=5 \
             -Dorg.gradle.internal.repository.initial.backoff=2000 \
             "-PlingerVersionName=${RELEASE_VERSION}" \
             "-Plinger.bundleVoiceNativeLibs=false" \
             "-Plinger.voicePackRepo=${RELEASE_REPO}" \
-            :app:assembleRelease
+            "-Plinger.voicePackAbi=arm64-v8a" \
+            -x lintVitalRelease \
+            -x lintVitalAnalyzeRelease \
+            -x lintVitalReportRelease \
+            :app:assembleRelease :app:extractVoicePackNativeLibs
           if [ ! -f "$apk" ]; then
             echo "::error::Expected slim release APK at mobile/android/$apk"
             exit 1
@@ -757,35 +623,22 @@ jobs:
             --variant release \
             --abi arm64-v8a \
             --base-apk "$slim_apk" \
+            --libs-dir app/build/intermediates/voice-pack-libs/arm64-v8a \
             --out-dir "$RELEASE_OUT/voice-pack" \
             --apk-filename "$voice_apk_name" \
             --gradle-init-script "$init_script"
           cp "$RELEASE_OUT/voice-pack/$voice_apk_name" "$RELEASE_OUT/assets/$voice_apk_name"
           cp "$RELEASE_OUT/voice-pack/voice-pack-manifest-arm64-v8a.json" \
             "$RELEASE_OUT/assets/voice-pack-manifest-arm64-v8a.json"
-
-          echo "==> Building offline-full Android ARM64 APK (voice libs bundled)..."
-          ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
-            -Dorg.gradle.internal.repository.max.retries=5 \
-            -Dorg.gradle.internal.repository.initial.backoff=2000 \
-            "-PlingerVersionName=${RELEASE_VERSION}" \
-            "-Plinger.bundleVoiceNativeLibs=true" \
-            "-Plinger.voicePackRepo=${RELEASE_REPO}" \
-            :app:assembleRelease
-          if [ ! -f "$apk" ]; then
-            echo "::error::Expected offline-full release APK at mobile/android/$apk"
-            exit 1
-          fi
-          bash ../scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a --expect-voice-bundled
-          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
-          echo "OK: offline-full APK zipalign -c -P 16 4 passed"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
-          cp "$apk" "$RELEASE_OUT/assets/LingerX-$RELEASE_VERSION-android-arm64-offline-full.apk"
-
           ls -lh "$RELEASE_OUT/assets"
       - name: Remove temporary Android signing files
         if: always()
         run: rm -f "$RUNNER_TEMP/release-keystore.p12"
+      - uses: actions/cache/save@v6
+        if: success() && steps.mobile-gobuild-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.mobile-gobuild-cache.outputs.cache-primary-key }}
       - uses: actions/cache/save@v6
         if: success() && github.ref == 'refs/heads/main' && steps.mobile-go-cache.outputs.cache-hit != 'true'
         with:
@@ -818,6 +671,161 @@ jobs:
           archive: false
           if-no-files-found: error
           retention-days: 7
+
+  # Run offline-full Android APK assembly in parallel with slim + voice-pack so
+  # R8 minification for both variants overlaps instead of running back-to-back.
+  build-android-offline-full:
+    name: build (android-arm64, offline-full)
+    needs: prepare
+    runs-on: ${{ vars.RELEASE_LINUX_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    env:
+      GOTOOLCHAIN: auto
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_OUT: ${{ github.workspace }}/.linger-runtime/mobile-release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: mobile/go.mod
+          cache: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/go-build
+          key: mobile-gobuild-arm64-${{ runner.os }}-${{ hashFiles('mobile/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            mobile-gobuild-arm64-${{ runner.os }}-${{ hashFiles('mobile/go.sum') }}-
+            mobile-gobuild-arm64-${{ runner.os }}-
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: mobile-hybrid-gradle-${{ runner.os }}-${{ hashFiles('mobile/android/gradle/libs.versions.toml', 'mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/build.gradle.kts', 'mobile/android/app/build.gradle.kts') }}
+          restore-keys: |
+            mobile-hybrid-gradle-${{ runner.os }}-
+      - name: Install missing Android SDK components (NDK & CMake)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          echo "ANDROID_HOME=$sdk" >>"$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >>"$GITHUB_ENV"
+          echo "$sdk/cmdline-tools/latest/bin" >>"$GITHUB_PATH"
+          echo "$sdk/platform-tools" >>"$GITHUB_PATH"
+          missing=()
+          [ -d "$sdk/platform-tools" ] || missing+=("platform-tools")
+          [ -d "$sdk/platforms/android-36" ] || missing+=("platforms;android-36")
+          [ -d "$sdk/build-tools/36.0.0" ] || missing+=("build-tools;36.0.0")
+          [ -d "$sdk/ndk/27.2.12479018" ] || missing+=("ndk;27.2.12479018")
+          [ -d "$sdk/cmake/3.22.1" ] || missing+=("cmake;3.22.1")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            yes | "$sdkmanager" --licenses >/dev/null || true
+            "$sdkmanager" "${missing[@]}"
+          fi
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+      - name: Build arm64-v8a liblingercore.so and verify 16 KB ELF alignment
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          go -C mobile mod download
+          bash mobile/scripts/build-android-core.sh arm64-v8a
+          bash mobile/scripts/check-hybrid-v2.sh --verify-elf mobile/android/app/src/main/jniLibs/arm64-v8a/liblingercore.so
+      - name: Build offline-full Android ARM64 APK
+        timeout-minutes: 25
+        working-directory: mobile/android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          umask 077
+          keystore="$RUNNER_TEMP/release-keystore.p12"
+          init_script="/tmp/linger-gradle-mirror.gradle"
+          trap 'rm -f "$init_script" "$keystore"' EXIT
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d >"$keystore"
+            export ANDROID_KEYSTORE_PATH="$keystore"
+          fi
+          cat >"$init_script" <<'EOF'
+          beforeSettings { settings ->
+            settings.pluginManagement {
+              repositories {
+                google {
+                  content {
+                    includeGroupByRegex("com\\.android.*")
+                    includeGroupByRegex("com\\.google.*")
+                    includeGroupByRegex("androidx.*")
+                  }
+                }
+                maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+                }
+              }
+            }
+            settings.dependencyResolutionManagement {
+              repositories {
+                google()
+                maven {
+                  name = "GoogleMavenCentralMirror"
+                  url = java.net.URI.create("https://maven-central.storage-download.googleapis.com/maven2")
+                }
+                maven {
+                  name = "JitPackLiveKitAudioSwitch"
+                  url = java.net.URI.create("https://jitpack.io")
+                  content {
+                    includeGroup("com.github.davidliu")
+                  }
+                }
+              }
+            }
+          }
+          EOF
+          mkdir -p "$RELEASE_OUT/assets"
+          apk="app/build/outputs/apk/release/app-release.apk"
+          workers="$(nproc 2>/dev/null || echo 4)"
+
+          echo "==> Building offline-full Android ARM64 APK (workers=$workers)..."
+          ./gradlew --no-daemon --max-workers="$workers" --init-script "$init_script" \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.internal.repository.max.retries=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            "-PlingerVersionName=${RELEASE_VERSION}" \
+            "-Plinger.bundleVoiceNativeLibs=true" \
+            "-Plinger.voicePackRepo=${RELEASE_REPO}" \
+            -x lintVitalRelease \
+            -x lintVitalAnalyzeRelease \
+            -x lintVitalReportRelease \
+            :app:assembleRelease
+          if [ ! -f "$apk" ]; then
+            echo "::error::Expected offline-full release APK at mobile/android/$apk"
+            exit 1
+          fi
+          bash ../scripts/check-hybrid-v2.sh --verify-apk "$apk" arm64-v8a --expect-voice-bundled
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+          echo "OK: offline-full APK zipalign -c -P 16 4 passed"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          cp "$apk" "$RELEASE_OUT/assets/LingerX-$RELEASE_VERSION-android-arm64-offline-full.apk"
+          ls -lh "$RELEASE_OUT/assets"
+      - name: Remove temporary Android signing files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-keystore.p12"
       - uses: actions/upload-artifact@v7
         with:
           path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.RELEASE_VERSION }}-android-arm64-offline-full.apk
@@ -830,12 +838,12 @@ jobs:
       [
         prepare,
         build,
-        package-macos-dmg,
         build-linux,
         build-win32,
         windows-smoke,
         build-web-installer,
         build-android,
+        build-android-offline-full,
       ]
     if: needs.prepare.outputs.publish == 'true' || needs.prepare.outputs.dry_run == 'true'
     runs-on: ubuntu-24.04
@@ -1128,15 +1136,11 @@ jobs:
             local target_run_id="$1"
             local match_prefix="${2:-}"
             local installer_prefix="${3:-}"
-            local deleted=0
+            local ids=()
             local artifact_id
             while IFS= read -r artifact_id; do
               [ -n "$artifact_id" ] || continue
-              if timeout 30s gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null; then
-                deleted=$((deleted + 1))
-              else
-                echo "::warning::Failed to delete staging artifact $artifact_id from run $target_run_id"
-              fi
+              ids+=("$artifact_id")
             done < <(
               (
                 timeout 30s gh api --paginate \
@@ -1161,8 +1165,13 @@ jobs:
                     '
               ) || true
             )
-            if [ "$deleted" -gt 0 ]; then
-              echo "Pruned $deleted staging artifact(s) from run $target_run_id."
+            if [ "${#ids[@]}" -gt 0 ]; then
+              printf '%s\n' "${ids[@]}" | xargs -P 8 -I {} bash -c '
+                if ! timeout 30s gh api -X DELETE "repos/$1/actions/artifacts/$2" >/dev/null; then
+                  echo "::warning::Failed to delete staging artifact $2 from run $3"
+                fi
+              ' _ "$GITHUB_REPOSITORY" "{}" "$target_run_id"
+              echo "Pruned ${#ids[@]} staging artifact(s) from run $target_run_id."
             fi
           }
 
@@ -1228,8 +1237,16 @@ jobs:
           retention-days: 3
 
   prune-caches:
-    needs: [build, build-linux, build-win32, build-android]
-    if: ${{ always() && !cancelled() && (needs.build.result != 'skipped' || needs.build-linux.result != 'skipped' || needs.build-win32.result != 'skipped' || needs.build-android.result != 'skipped') }}
+    needs:
+      [
+        build,
+        build-linux,
+        build-win32,
+        build-android,
+        build-android-offline-full,
+        build-web-installer,
+      ]
+    if: ${{ always() && !cancelled() && (needs.build.result != 'skipped' || needs.build-linux.result != 'skipped' || needs.build-win32.result != 'skipped' || needs.build-android.result != 'skipped' || needs.build-android-offline-full.result != 'skipped' || needs.build-web-installer.result != 'skipped') }}
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
@@ -1251,7 +1268,13 @@ jobs:
             --keep-latest desktop-downloads-darwin-arm64- \
             --keep-latest desktop-downloads-linux-x64- \
             --keep-latest desktop-downloads-win32-x64- \
+            --keep-latest pnpm-deploy-darwin-arm64- \
+            --keep-latest pnpm-deploy-linux-x64- \
+            --keep-latest pnpm-deploy-win32-x64- \
+            --keep-latest node-modules-macOS-ARM64- \
+            --keep-latest web-installer-go- \
             --keep-latest mobile-go-Linux-X64- \
+            --keep-latest mobile-gobuild-arm64- \
             --keep-latest mobile-hybrid-gradle-Linux- \
             --drop-prefix mobile-gradle-Linux- \
             --drop-prefix mygo-Linux-X64- \

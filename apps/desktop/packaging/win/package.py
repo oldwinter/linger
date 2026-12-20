@@ -42,7 +42,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 DESKTOP = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.dirname(HERE))
-from archive import sha256  # noqa: E402
+from archive import sha256, tar_zst  # noqa: E402
 import computer_tools  # noqa: E402
 from native_bundle import (  # noqa: E402
     check_runtime,
@@ -452,22 +452,50 @@ def stage_app(
 
 NSIS_ASSETS = (
     "installer.nsi",
+    "extract-payload.mjs",
     "linger-nsis-sidebar-164x314.bmp",
     "linger-nsis-header-150x57.bmp",
 )
 NSIS_ZH_LOCALE = os.path.join(
     DESKTOP, "src", "i18n", "locales", "win-installer-zh-CN.nsh"
 )
+NSIS_PAYLOAD_EXCLUDE = ("resources/runtime/bin/node.exe",)
+
+
+def build_payload_archive(stage, payload_path):
+    """Packs the staged Windows app (except bundled node.exe) into a solid .tar.zst."""
+    node_exe = os.path.join(stage, "resources", "runtime", "bin", "node.exe")
+    if not os.path.isfile(node_exe) or os.path.getsize(node_exe) <= 0:
+        sys.exit(f"Windows stage is missing non-empty {node_exe}")
+    unpacked_bytes = 0
+    for root, _, files in os.walk(stage):
+        for name in files:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, stage).replace(os.sep, "/")
+            if rel in NSIS_PAYLOAD_EXCLUDE or os.path.islink(full):
+                continue
+            unpacked_bytes += os.path.getsize(full)
+    tar_zst(stage, ".", payload_path, exclude=NSIS_PAYLOAD_EXCLUDE)
+    unpacked_kb = max(1, (unpacked_bytes + 1023) // 1024)
+    return unpacked_kb, sha256(payload_path)
 
 
 def build_setup(workdir, version, output):
+    stage = os.path.join(workdir, "LingerX")
+    payload_path = os.path.join(workdir, "payload.tar.zst")
+    unpacked_kb, payload_sha = build_payload_archive(stage, payload_path)
     for name in NSIS_ASSETS:
         shutil.copy(os.path.join(HERE, name), workdir)
     shutil.copy(NSIS_ZH_LOCALE, workdir)
     wintool(workdir, "makensis", "-INPUTCHARSET", "UTF8", "-V2",
             f"-DVERSION={version}", f"-DNUMERIC_VERSION={version.split('-')[0]}",
-            "-DSTAGE=LingerX", "-DOUTPUT=LingerX-setup.exe", "installer.nsi")
+            "-DSTAGE=LingerX", "-DOUTPUT=LingerX-setup.exe",
+            f"-DPAYLOAD_SHA256={payload_sha}",
+            f"-DPAYLOAD_UNPACKED_KB={unpacked_kb}",
+            "installer.nsi")
     shutil.move(os.path.join(workdir, "LingerX-setup.exe"), output)
+    if os.path.exists(payload_path):
+        os.remove(payload_path)
 
 
 # Extensions already compressed with high-entropy formats; storing them skips
@@ -476,6 +504,24 @@ PRECOMPRESSED_EXTENSIONS = (".gz", ".tgz", ".zst", ".zip", ".xz", ".bz2", ".png"
 
 
 def build_zip(stage, output):
+    seven_zip = next((shutil.which(name) for name in ("7z", "7zz", "7za") if shutil.which(name)), None)
+    if seven_zip:
+        if os.path.exists(output):
+            os.remove(output)
+        run(
+            seven_zip,
+            "a",
+            "-tzip",
+            "-mm=Deflate",
+            "-mx=5",
+            "-mmt=on",
+            "-bd",
+            os.path.abspath(output),
+            os.path.basename(stage),
+            cwd=os.path.dirname(stage),
+            stdout=subprocess.DEVNULL,
+        )
+        return
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         for root, _, files in os.walk(stage):
             for name in sorted(files):

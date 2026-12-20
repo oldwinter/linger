@@ -252,5 +252,99 @@ class LinuxSlimProfileTest(unittest.TestCase):
         )
 
 
+class FastPackagingHelpersTest(unittest.TestCase):
+    def setUp(self):
+        self.mac = _load_module("mac_package_fast", ("mac", "package.py"))
+        self.win = _load_module("win_package_fast", ("win", "package.py"))
+        self.root = tempfile.mkdtemp(prefix="linger-fast-pkg-")
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def test_win_build_payload_archive_excludes_node_exe_and_hashes_output(self):
+        import hashlib
+        import subprocess
+
+        stage = os.path.join(self.root, "LingerX")
+        os.makedirs(os.path.join(stage, "resources", "runtime", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(stage, "resources", "app"), exist_ok=True)
+        with open(os.path.join(stage, "LingerX.exe"), "wb") as out:
+            out.write(b"MZ-app-binary" * 256)
+        with open(os.path.join(stage, "resources", "app", "package.json"), "w", encoding="utf-8") as out:
+            out.write('{"name":"lingerx-desktop"}\n')
+        with open(os.path.join(stage, "resources", "runtime", "bin", "node.exe"), "wb") as out:
+            out.write(b"MZ-node-binary" * 512)
+
+        payload_path = os.path.join(self.root, "payload.tar.zst")
+        unpacked_kb, digest = self.win.build_payload_archive(stage, payload_path)
+
+        self.assertGreaterEqual(unpacked_kb, 1)
+        self.assertTrue(os.path.isfile(payload_path))
+        with open(payload_path, "rb") as src:
+            actual_digest = hashlib.sha256(src.read()).hexdigest()
+        self.assertEqual(digest, actual_digest)
+
+        zstd_bin = shutil.which("zstd")
+        if zstd_bin:
+            tar_bytes = subprocess.check_output([zstd_bin, "-dc", payload_path])
+            import io
+            import tarfile
+
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+                names = {m.name.lstrip("./") for m in tf.getmembers()}
+            self.assertIn("LingerX.exe", names)
+            self.assertIn("resources/app/package.json", names)
+            self.assertNotIn("resources/runtime/bin/node.exe", names)
+
+    def test_win_build_zip_produces_prefixed_archive(self):
+        stage = os.path.join(self.root, "LingerX")
+        os.makedirs(os.path.join(stage, "resources"), exist_ok=True)
+        with open(os.path.join(stage, "LingerX.exe"), "wb") as out:
+            out.write(b"MZ-app")
+        with open(os.path.join(stage, "resources", "data.txt"), "w", encoding="utf-8") as out:
+            out.write("hello")
+
+        zip_path = os.path.join(self.root, "LingerX-1.0.0-x64.zip")
+        self.win.build_zip(stage, zip_path)
+
+        with zipfile.ZipFile(zip_path) as archive:
+            names = set(archive.namelist())
+        self.assertIn("LingerX/LingerX.exe", names)
+        self.assertIn("LingerX/resources/data.txt", names)
+
+    def test_mac_build_dmg_ulmo_uses_real_cnids_for_finder_layout(self):
+        stage = os.path.join(self.root, "stage")
+        os.makedirs(os.path.join(stage, "LingerX.app"), exist_ok=True)
+        os.symlink("/Applications", os.path.join(stage, "Applications"))
+        workdir = os.path.join(self.root, "work")
+        os.makedirs(workdir, exist_ok=True)
+        output = os.path.join(self.root, "out", "LingerX.dmg")
+
+        calls = []
+
+        def fake_run(*cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ("hdiutil", "convert"):
+                out_idx = cmd.index("-o") + 1
+                with open(cmd[out_idx], "wb") as out:
+                    out.write(b"ULMO")
+
+        with (
+            mock.patch.object(self.mac, "hdiutil_available", return_value=True),
+            mock.patch.object(self.mac, "_dsstore_python", return_value="/fake/venv/python3"),
+            mock.patch.object(self.mac, "run", side_effect=fake_run),
+            mock.patch.object(self.mac, "_detach_dmg_mount") as detach_mock,
+            mock.patch.object(self.mac, "dmg_format_of", return_value="ULMO"),
+        ):
+            self.mac.build_dmg_ulmo(stage, workdir, output, "LingerX 1.0.0")
+
+        detach_mock.assert_called_once()
+        dsstore_calls = [c for c in calls if c[0] == "/fake/venv/python3"]
+        self.assertEqual(len(dsstore_calls), 1)
+        # dsstore.py receives: <out>, <volname>, <bg_dir_cnid>, <bg_cnid>
+        self.assertEqual(len(dsstore_calls[0]), 6)
+        self.assertTrue(dsstore_calls[0][4].isdigit())
+        self.assertTrue(dsstore_calls[0][5].isdigit())
+        self.assertTrue(any(c[:2] == ("hdiutil", "convert") and "ULMO" in c for c in calls))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,10 +17,12 @@ InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 !define APP_ID "dev.oldwinter.lingerx.desktop"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 RequestExecutionLevel user
-; Use solid LZMA compression with datablock deduplication so identical
-; binaries and DLLs are stored once and compressible payloads share one solid
-; stream (well within NSIS's 2 GiB datablock limit).
-SetCompressor /SOLID lzma
+; The application tree is pre-compressed with multi-threaded solid Zstandard
+; (--long=27) by package.py into payload.tar.zst and embedded verbatim via
+; `SetCompress off` (which requires non-solid NSIS compression). NSIS compresses
+; only the bootstrapper, bundled node.exe (which carries native libzstd to
+; unpack payload.tar.zst with SHA-256 verification), and helper scripts.
+SetCompressor lzma
 SetDatablockOptimize on
 
 VIProductVersion "${NUMERIC_VERSION}.0"
@@ -361,22 +363,37 @@ Function StopEarlierLinger
 FunctionEnd
 
 Section "LingerX"
+  AddSize ${PAYLOAD_UNPACKED_KB}
   SetOutPath "$INSTDIR"
   Call StopEarlierLinger
   Call CloseLinger
   ; An update replaces the whole app folder.
   StrCpy $Replacing 1
   RMDir /r "$INSTDIR\resources"
-  ; Group pre-compressed archives after regular files so they do not pollute
-  ; the solid LZMA dictionary mid-stream.
-  File /r /x *.tar.gz /x *.tar.zst /x *.tgz /x *.zip "${STAGE}\*"
-  SetOutPath "$INSTDIR"
+  ; Extract the bundled Node.js runtime (with native libzstd) to its final
+  ; destination, then stream-extract the pre-compressed solid .tar.zst payload.
+  SetOutPath "$INSTDIR\resources\runtime\bin"
+  File "${STAGE}\resources\runtime\bin\node.exe"
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\extract-payload.mjs" "extract-payload.mjs"
   SetCompress off
-  File /nonfatal /r "${STAGE}\*.tar.gz"
-  File /nonfatal /r "${STAGE}\*.tar.zst"
-  File /nonfatal /r "${STAGE}\*.tgz"
-  File /nonfatal /r "${STAGE}\*.zip"
+  File "/oname=$PLUGINSDIR\payload.tar.zst" "payload.tar.zst"
   SetCompress auto
+  DetailPrint "Extracting LingerX application files..."
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_FILE", t "$PLUGINSDIR\payload.tar.zst")'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_EXTRACT_DEST", t "$INSTDIR")'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_SHA256", t "${PAYLOAD_SHA256}")'
+  nsExec::ExecToLog '"$INSTDIR\resources\runtime\bin\node.exe" "$PLUGINSDIR\extract-payload.mjs"'
+  Pop $0
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_FILE", n)'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_EXTRACT_DEST", n)'
+  System::Call 'Kernel32::SetEnvironmentVariable(t "LINGERX_PAYLOAD_SHA256", n)'
+  Delete "$PLUGINSDIR\payload.tar.zst"
+  StrCmp $0 "0" payload_extracted
+  DetailPrint "Failed to extract LingerX payload (exit code $0)."
+  SetErrorLevel 1
+  Abort
+  payload_extracted:
   SetOutPath "$INSTDIR"
   FileOpen $0 "${STOP_MARKER}" w
   FileClose $0

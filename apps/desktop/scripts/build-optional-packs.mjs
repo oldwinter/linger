@@ -194,12 +194,14 @@ export async function createDeterministicPackArchive(
     yield Buffer.alloc(1024, 0);
   }
 
+  const zstdWorkers = Math.max(1, Math.min(os.availableParallelism(), 16));
   const encoder =
     format === "tar.zst"
       ? createZstdCompress({
           params: {
             [zlib.constants.ZSTD_c_compressionLevel]: 12,
             [zlib.constants.ZSTD_c_windowLog]: 24,
+            [zlib.constants.ZSTD_c_nbWorkers]: zstdWorkers,
           },
         })
       : createGzip({ level: 6 });
@@ -305,60 +307,70 @@ export async function buildOptionalPacks({
       ? outputDir
       : path.join(outputDir, "bundles", "optional-packs");
     await mkdir(bundlesDir, { recursive: true });
-    for (const meta of applicable) {
-      const sourceDir = packDirs[meta.id];
-      if (!sourceDir || !existsSync(sourceDir)) continue;
-      const tmpArchive = path.join(
-        outputDir,
-        `.${meta.id}-${target}.${format}`,
-      );
-      const packed = await createDeterministicPackArchive(
-        sourceDir,
-        tmpArchive,
-        format,
-      );
-      const shortHash = packed.sha256.slice(0, 12);
-      const fileName = releaseAssets
-        ? `${appName}-${pkgVersion}-optional-${meta.id}-${target}.${format}`
-        : `${meta.id}-${target}-${shortHash}.${format}`;
-      const finalArchive = path.join(bundlesDir, fileName);
-      await cp(tmpArchive, finalArchive);
-      await rm(tmpArchive, { force: true });
-      const relativeUrl = releaseAssets
-        ? `download/${tagPrefix}${pkgVersion}/${fileName}`
-        : `bundles/optional-packs/${fileName}`;
-      const mirrors = formatMirrors(mirrorBases, relativeUrl);
-      const componentEntry = {
-        id: meta.id,
-        label: meta.label,
-        description: meta.description,
-        mode: meta.mode,
-        required: meta.required,
-        defaultSelected: meta.defaultSelected,
-        target,
-        format,
-        url: relativeUrl,
-        ...(mirrors.length > 0 ? { mirrors } : {}),
-        sizeBytes: packed.sizeBytes,
-        sha256: packed.sha256,
-        extractTo: meta.extractTo,
-      };
-      components.push(componentEntry);
-      packs[meta.id] = {
-        ...componentEntry,
-        platforms: meta.platforms,
-        file: finalArchive,
-        unpackedBytes: packed.unpackedBytes,
-        fileCount: packed.fileCount,
-        ...(meta.codesignTeamId && target.startsWith("darwin-")
-          ? {
-              codesign: {
-                teamId: meta.codesignTeamId,
-                binaries: meta.macosCodesignBinaries,
-              },
-            }
-          : {}),
-      };
+    const builtPacks = await Promise.all(
+      applicable.map(async (meta) => {
+        const sourceDir = packDirs[meta.id];
+        if (!sourceDir || !existsSync(sourceDir)) return null;
+        const tmpArchive = path.join(
+          outputDir,
+          `.${meta.id}-${target}.${format}`,
+        );
+        const packed = await createDeterministicPackArchive(
+          sourceDir,
+          tmpArchive,
+          format,
+        );
+        const shortHash = packed.sha256.slice(0, 12);
+        const fileName = releaseAssets
+          ? `${appName}-${pkgVersion}-optional-${meta.id}-${target}.${format}`
+          : `${meta.id}-${target}-${shortHash}.${format}`;
+        const finalArchive = path.join(bundlesDir, fileName);
+        await cp(tmpArchive, finalArchive);
+        await rm(tmpArchive, { force: true });
+        const relativeUrl = releaseAssets
+          ? `download/${tagPrefix}${pkgVersion}/${fileName}`
+          : `bundles/optional-packs/${fileName}`;
+        const mirrors = formatMirrors(mirrorBases, relativeUrl);
+        const componentEntry = {
+          id: meta.id,
+          label: meta.label,
+          description: meta.description,
+          mode: meta.mode,
+          required: meta.required,
+          defaultSelected: meta.defaultSelected,
+          target,
+          format,
+          url: relativeUrl,
+          ...(mirrors.length > 0 ? { mirrors } : {}),
+          sizeBytes: packed.sizeBytes,
+          sha256: packed.sha256,
+          extractTo: meta.extractTo,
+        };
+        return {
+          meta,
+          componentEntry,
+          packEntry: {
+            ...componentEntry,
+            platforms: meta.platforms,
+            file: finalArchive,
+            unpackedBytes: packed.unpackedBytes,
+            fileCount: packed.fileCount,
+            ...(meta.codesignTeamId && target.startsWith("darwin-")
+              ? {
+                  codesign: {
+                    teamId: meta.codesignTeamId,
+                    binaries: meta.macosCodesignBinaries,
+                  },
+                }
+              : {}),
+          },
+        };
+      }),
+    );
+    for (const item of builtPacks) {
+      if (!item) continue;
+      components.push(item.componentEntry);
+      packs[item.meta.id] = item.packEntry;
     }
   }
 

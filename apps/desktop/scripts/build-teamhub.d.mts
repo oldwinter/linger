@@ -7,6 +7,7 @@ export interface TeamhubManifest {
 }
 export interface BuildTeamhubOptions {
   shippedArchive?: string;
+  workspaceDir?: string;
 }
 export interface ResolvedSourceArchive {
   commit: string;

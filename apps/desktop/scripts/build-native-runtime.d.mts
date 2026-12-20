@@ -43,6 +43,7 @@ export interface RuntimeManifest {
 }
 export interface BuildRuntimeOptions {
   shippedArchive?: string;
+  workspaceDir?: string;
   profile?: "slim" | "offline-full";
   voicePackOutput?: string;
 }

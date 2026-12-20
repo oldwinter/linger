@@ -505,16 +505,34 @@ describe("Release workflow & packaging static gates", () => {
     }
     expect(signMacosCount).toBeGreaterThan(0);
 
-    // 2. apps/desktop/packaging/mac/package.py
+    // 2. apps/desktop/packaging/mac/package.py (invoked directly by release.yml or via desktop-release.sh)
     const macPackageSpec = collectPythonArgparseFlags(
       readRepoFile("apps/desktop/packaging/mac/package.py"),
     );
+    const desktopReleaseText = readRepoFile("scripts/ci/desktop-release.sh");
+    const packageDarwinMatch = /^package_darwin\(\)\s*\{[\s\S]*?^\}/m.exec(
+      desktopReleaseText,
+    );
+    expect(
+      packageDarwinMatch?.[0],
+      "scripts/ci/desktop-release.sh should define package_darwin()",
+    ).toBeTruthy();
+    const macPackageRuns = [
+      ...allReleaseRuns,
+      {
+        location: "scripts/ci/desktop-release.sh (package_darwin)",
+        run: packageDarwinMatch?.[0] ?? "",
+      },
+    ];
     let macPackageCount = 0;
-    for (const step of allReleaseRuns) {
-      for (const inv of extractCommandInvocations(
-        step.run,
-        "apps/desktop/packaging/mac/package.py",
-      )) {
+    for (const step of macPackageRuns) {
+      for (const inv of [
+        ...extractCommandInvocations(
+          step.run,
+          "apps/desktop/packaging/mac/package.py",
+        ),
+        ...extractCommandInvocations(step.run, "packaging/mac/package.py"),
+      ]) {
         macPackageCount += 1;
         for (const flag of inv.flags) {
           expect(

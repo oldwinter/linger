@@ -142,21 +142,41 @@ export async function buildTeamhub(
     archive,
     options.shippedArchive,
   );
+  const workspaceDir = options.workspaceDir
+    ? path.resolve(options.workspaceDir)
+    : undefined;
   await rm(output, { recursive: true, force: true });
   await mkdir(output, { recursive: true });
-  const work = await mkdtemp(path.join(tmpdir(), "linger-teamhub-"));
+  const work = workspaceDir
+    ? undefined
+    : await mkdtemp(path.join(tmpdir(), "linger-teamhub-"));
   try {
-    // The package holds one folder, `<name>-<label>/`.
-    await run("tar", [
-      "-xzf",
-      archive,
-      "-C",
-      work,
-      "--strip-components=1",
-    ]).catch(() => {
-      throw new Error(`Could not unpack ${archive}`);
-    });
-    const teamhub = path.join(work, "apps/teamhub");
+    let sourceRoot = workspaceDir;
+    if (workspaceDir) {
+      const head = (
+        await capture("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
+          cwd: workspaceDir,
+        })
+      ).trim();
+      if (head !== commit) {
+        throw new Error(
+          `Workspace commit (${head}) does not match source archive commit (${commit})`,
+        );
+      }
+    } else {
+      // The package holds one folder, `<name>-<label>/`.
+      await run("tar", [
+        "-xzf",
+        archive,
+        "-C",
+        work,
+        "--strip-components=1",
+      ]).catch(() => {
+        throw new Error(`Could not unpack ${archive}`);
+      });
+      sourceRoot = work;
+    }
+    const teamhub = path.join(sourceRoot, "apps/teamhub");
     const env = {
       ...process.env,
       CGO_ENABLED: "0",
@@ -216,7 +236,7 @@ export async function buildTeamhub(
       ),
     );
   } finally {
-    await rm(work, { recursive: true, force: true });
+    if (work) await rm(work, { recursive: true, force: true });
   }
   return verifyTeamhub(output, target, sourceArchiveSha256);
 }

@@ -1492,6 +1492,7 @@ describe("desktop-release.sh package Docker images", () => {
         PATH: `${fixture.bin}${delimiter}${process.env.PATH ?? ""}`,
         DESKTOP_VERSION: version,
         RELEASE_OUT: fixture.out,
+        LINGER_MACOS_DMG_FORMAT: "udbz",
         DESKTOP_PACKAGING_IMAGE_PREFIX: "ghcr.io/simplexai-labs/linger/desktop",
       },
       fixture.script,
@@ -1541,6 +1542,7 @@ describe("desktop-release.sh package Docker images", () => {
         PATH: `${fixture.bin}${delimiter}${process.env.PATH ?? ""}`,
         DESKTOP_VERSION: version,
         RELEASE_OUT: fixture.out,
+        LINGER_MACOS_DMG_FORMAT: "udbz",
         DESKTOP_PACKAGING_IMAGE_PREFIX:
           "ghcr.io/simplexai-labs/linger/desktop/",
       },
@@ -1570,6 +1572,7 @@ describe("desktop-release.sh package Docker images", () => {
         PATH: `${fixture.bin}${delimiter}${process.env.PATH ?? ""}`,
         DESKTOP_VERSION: version,
         RELEASE_OUT: fixture.out,
+        LINGER_MACOS_DMG_FORMAT: "udbz",
         DESKTOP_PACKAGING_IMAGE_PREFIX: "ghcr.io/simplexai-labs/linger/desktop",
       },
       fixture.script,
@@ -1582,5 +1585,24 @@ describe("desktop-release.sh package Docker images", () => {
       `build --label linger.dockerfile.sha256=${dockerfileSha} -t dmgtool`,
     );
     expect(calls).not.toContain("build -q");
+  });
+
+  it("skips dmgtool Docker image when packaging native ULMO DMG", () => {
+    const fixture = setupPackage("exit 1");
+
+    const result = run(
+      ["package", "darwin-arm64"],
+      {
+        PATH: `${fixture.bin}${delimiter}${process.env.PATH ?? ""}`,
+        DESKTOP_VERSION: version,
+        RELEASE_OUT: fixture.out,
+        LINGER_MACOS_DMG_FORMAT: "ulmo",
+      },
+      fixture.script,
+    );
+
+    expect(result.status).toBe(0);
+    expect(existsSync(fixture.log)).toBe(false);
+    expect(result.stdout).toContain(`LingerX-${version}-macos-arm64.dmg`);
   });
 });
