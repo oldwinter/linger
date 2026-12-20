@@ -91,6 +91,7 @@ fun ConnectNearbyEmptyArea(
     isActiveDestination: Boolean,
     onEnterDemo: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenLocalChat: (() -> Unit)? = null,
     icebreakerDelayMs: Long = CONNECT_ICEBREAKER_DELAY_MS,
 ) {
     val colors = TownTheme.colors
@@ -134,6 +135,7 @@ fun ConnectNearbyEmptyArea(
         ) {
             ConnectNoDesktopIcebreakerCard(
                 onEnterDemo = onEnterDemo,
+                onOpenLocalChat = onOpenLocalChat,
                 modifier = Modifier.padding(vertical = 4.dp),
             )
         }
@@ -149,6 +151,7 @@ fun ConnectNearbyEmptyArea(
 fun ConnectNoDesktopIcebreakerCard(
     onEnterDemo: () -> Unit,
     modifier: Modifier = Modifier,
+    onOpenLocalChat: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -207,13 +210,23 @@ fun ConnectNoDesktopIcebreakerCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            if (onOpenLocalChat != null) {
+                TownCompactButton(
+                    label = stringResource(R.string.ondevice_connect_icebreaker_cta),
+                    onClick = {
+                        haptics?.tick()
+                        onOpenLocalChat()
+                    },
+                    primary = true,
+                )
+            }
             TownCompactButton(
                 label = stringResource(R.string.onboarding_connect_try_demo),
                 onClick = {
                     haptics?.tick()
                     onEnterDemo()
                 },
-                primary = true,
+                primary = onOpenLocalChat == null,
             )
             TownCompactButton(
                 label = if (copiedFallback) {

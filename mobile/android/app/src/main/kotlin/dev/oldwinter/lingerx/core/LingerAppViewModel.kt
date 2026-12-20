@@ -212,6 +212,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     )
     val worldRadio = WorldRadioController(application.applicationContext, viewModelScope, { _uiState.value.nativeCoreActive }, { m, e -> showToast(m, isError = e) }, ::appString)
 
+    /** Native on-device LiteRT-LM inference, local model manager, and Phone Pi bridge controller. */
+    val onDevice: dev.oldwinter.lingerx.ondevice.OnDeviceController by lazy {
+        dev.oldwinter.lingerx.ondevice.OnDeviceController(
+            appContext = application.applicationContext,
+            scope = viewModelScope,
+            desktopNotesProvider = { collectCachedLocalSnippets() },
+            onShowToast = { msg, isError -> showToast(message = msg, isError = isError) },
+        )
+    }
+
     private fun seedLocalDemoCaches(seed: LingerUiState) {
         val msgsByRoom = defaultPreviewMessages()
         localMessages.clear()
@@ -1003,6 +1013,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun navigateBack(): Boolean {
         return when (val route = _uiState.value.route) {
+            is AppRoute.LocalChat, is AppRoute.OnDeviceSettings -> navigateBackFromOnDeviceRoute(route)
             is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> navigateBackFromHelpersRoute(route)
             is AppRoute.Briefing -> {
                 val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
@@ -2231,6 +2242,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         voicePack.resolveAutoResumeRoom(safeRoomId, current.nativeCoreActive && current.core.isConnected)?.let(::openVoice)
     }
     override fun onCleared() {
+        runCatching { onDevice.close() }
         drafts.flush(); toastDismissJob?.cancel(); refreshJob?.cancel(); voicePack.cancelDownload(); terminals.reset(); companion.reset(); worldRadio.release(); voiceController.disconnect(); CoreBridge.stop(); super.onCleared()
     }
 

@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dual-entry points (Connect screen, Rooms list, More/Edge AI) -->
+    <string name="ondevice_connect_entry_label">Start phone offline chat first</string>
+    <string name="ondevice_connect_entry_hint">On-device</string>
+    <string name="ondevice_connect_icebreaker_cta">Phone offline chat</string>
+    <string name="ondevice_rooms_section_eyebrow">On-device</string>
+    <string name="ondevice_rooms_card_title">Phone Offline Chat</string>
+    <string name="ondevice_rooms_card_subtitle_ready">%1$s · %2$s · Private on phone</string>
+    <string name="ondevice_rooms_card_subtitle_server">Local model service · %1$s</string>
+    <string name="ondevice_rooms_card_subtitle_pi">Phone Pi Assistant · On-device</string>
+    <string name="ondevice_rooms_card_subtitle_setup">Run local models offline without pairing a computer</string>
+    <string name="ondevice_rooms_settings_a11y">On-device model settings</string>
+    <string name="ondevice_more_entry_title">On-Device Models</string>
+    <string name="ondevice_more_entry_subtitle">Offline phone chat, local models &amp; Phone Pi</string>
+    <string name="ondevice_edge_card_title">Phone On-Device LLM &amp; Offline Chat</string>
+    <string name="ondevice_edge_card_sub">Run Qwen3 / Gemma 4 directly on this phone, or connect Phone Pi alongside your paired computer.</string>
+    <string name="ondevice_edge_open_chat_btn">Open offline chat</string>
+    <string name="ondevice_edge_manage_models_btn">Manage models</string>
+
+    <!-- Local Chat screen -->
+    <string name="ondevice_chat_title">Phone Offline Chat</string>
+    <string name="ondevice_chat_privacy_badge">On-device · Zero network</string>
+    <string name="ondevice_chat_pill_litert_loaded">On-device · %1$s · %2$s</string>
+    <string name="ondevice_chat_pill_litert_unloaded">On-device · %1$s</string>
+    <string name="ondevice_chat_pill_litert_empty">On-device · No model yet</string>
+    <string name="ondevice_chat_pill_local_server">Local server · 127.0.0.1</string>
+    <string name="ondevice_chat_pill_phone_pi">Phone Pi Assistant</string>
+    <string name="ondevice_chat_sessions_a11y">Local chat sessions</string>
+    <string name="ondevice_chat_settings_a11y">On-device model settings</string>
+    <string name="ondevice_chat_composer_placeholder">Ask your phone offline…</string>
+    <string name="ondevice_chat_composer_placeholder_pi">Ask Phone Pi Assistant…</string>
+    <string name="ondevice_chat_stop_a11y">Stop generating</string>
+    <string name="ondevice_chat_thinking_label">Reasoning</string>
+    <string name="ondevice_chat_generating_placeholder">Generating on phone…</string>
+    <string name="ondevice_chat_loading_model_banner">Loading %1$s into phone memory…</string>
+    <string name="ondevice_chat_metrics_fmt">%1$s · TTFT %2$s · %3$s tok/s</string>
+    <string name="ondevice_chat_metrics_ttft_only">%1$s · TTFT %2$s</string>
+    <string name="ondevice_chat_metrics_aborted">Stopped</string>
+    <string name="ondevice_chat_empty_no_model_title">Private AI right on your phone</string>
+    <string name="ondevice_chat_empty_no_model_body">Download a compact model once and chat completely offline—even in airplane mode or while your computer sleeps.</string>
+    <string name="ondevice_chat_empty_hw_tip">%1$s · %2$s RAM · Recommended %3$d context</string>
+    <string name="ondevice_chat_empty_download_btn">Choose &amp; download a model</string>
+    <string name="ondevice_chat_empty_import_btn">Import local .litertlm file</string>
+    <string name="ondevice_chat_empty_ready_title">Ready on this phone</string>
+    <string name="ondevice_chat_empty_ready_body">Messages stay strictly on this phone and never touch desktop sync or external clouds.</string>
+    <string name="ondevice_chat_empty_server_title">Local model service</string>
+    <string name="ondevice_chat_empty_server_body">Connected to %1$s on this phone. Make sure your local server is running before sending.</string>
+    <string name="ondevice_chat_empty_pi_title">Phone Pi Assistant</string>
+    <string name="ondevice_chat_empty_pi_body">Talk to your phone-local Pi coding assistant while keeping your desktop connection intact.</string>
+    <string name="ondevice_chat_configure_btn">Configure in settings</string>
+    <string name="ondevice_chat_tool_running">Running…</string>
+    <string name="ondevice_chat_tool_done">Done</string>
+    <string name="ondevice_chat_tool_error">Error</string>
+
+    <!-- Local Chat: Source & Model Switcher Sheet -->
+    <string name="ondevice_switcher_title">Local execution mode</string>
+    <string name="ondevice_switcher_subtitle">Switch backend without affecting your paired desktop.</string>
+    <string name="ondevice_source_litert_title">Built-in on-device model</string>
+    <string name="ondevice_source_litert_sub">Runs inside LingerX with zero network traffic</string>
+    <string name="ondevice_source_server_title">Phone local model service</string>
+    <string name="ondevice_source_server_sub">Connect to a local service on 127.0.0.1 (e.g. llama-server)</string>
+    <string name="ondevice_source_pi_title">Phone Pi Assistant</string>
+    <string name="ondevice_source_pi_sub">Run Pi coding agent locally on this phone</string>
+    <string name="ondevice_switcher_downloaded_eyebrow">Downloaded models</string>
+    <string name="ondevice_switcher_no_models">No downloaded models yet.</string>
+    <string name="ondevice_switcher_manage_btn">Download or import models</string>
+
+    <!-- Local Chat: Sessions Sheet -->
+    <string name="ondevice_sessions_title">Local conversations</string>
+    <string name="ondevice_sessions_new_btn">New local chat</string>
+    <string name="ondevice_sessions_clear_btn">Clear current chat</string>
+    <string name="ondevice_sessions_msg_count">%1$d messages</string>
+    <string name="ondevice_sessions_delete_a11y">Delete conversation</string>
+    <string name="ondevice_sessions_active_badge">Active</string>
+
+    <!-- On-Device Models & Settings Screen -->
+    <string name="ondevice_settings_title">On-Device Models</string>
+    <string name="ondevice_settings_subtitle">Offline phone inference &amp; Phone Pi</string>
+    <string name="ondevice_hw_card_title">Phone capability</string>
+    <string name="ondevice_hw_badge_dimensity">Dimensity Flagship</string>
+    <string name="ondevice_hw_badge_mediatek">MediaTek</string>
+    <string name="ondevice_hw_badge_high_ram">12 GB+ Ready</string>
+    <string name="ondevice_hw_badge_standard_ram">Standard RAM</string>
+    <string name="ondevice_hw_summary">%1$s · %2$s total RAM (%3$s free) · Safe context %4$d</string>
+    <string name="ondevice_hw_loaded_status">Loaded: %1$s (%2$s)</string>
+    <string name="ondevice_hw_unloaded_status">No model currently loaded in memory</string>
+    <string name="ondevice_hw_loading_status">Initializing model in background…</string>
+    <string name="ondevice_hw_unload_btn">Unload &amp; free RAM</string>
+    <string name="ondevice_hw_open_chat_btn">Start offline chat</string>
+
+    <string name="ondevice_catalog_title">On-device model catalog</string>
+    <string name="ondevice_catalog_sub">Zero weights bundled in APK · Storage used: %1$s</string>
+    <string name="ondevice_mirror_label">Download source</string>
+    <string name="ondevice_mirror_hf">Hugging Face</string>
+    <string name="ondevice_mirror_cn">CN Mirror (hf-mirror)</string>
+    <string name="ondevice_import_btn">Import local .litertlm</string>
+    <string name="ondevice_importing_btn">Importing…</string>
+    <string name="ondevice_tier_flagship_rec">Recommended · 12 GB</string>
+    <string name="ondevice_tier_fast_test">Fast first test</string>
+    <string name="ondevice_tier_lightweight">Lightweight</string>
+    <string name="ondevice_tier_flagship_google">12 GB Flagship</string>
+    <string name="ondevice_tier_ultra_fast">Ultra-fast</string>
+    <string name="ondevice_tier_imported">Imported</string>
+    <string name="ondevice_model_meta_fmt">%1$s · %2$s · ~%3$d MB RAM</string>
+    <string name="ondevice_model_download_btn">Download</string>
+    <string name="ondevice_model_resume_btn">Resume</string>
+    <string name="ondevice_model_pause_btn">Pause</string>
+    <string name="ondevice_model_load_btn">Load</string>
+    <string name="ondevice_model_loaded_badge">Loaded</string>
+    <string name="ondevice_model_delete_a11y">Delete model</string>
+    <string name="ondevice_model_delete_title">Delete %1$s?</string>
+    <string name="ondevice_model_delete_body">Removes the local model file from phone storage. You can download or import it again anytime.</string>
+    <string name="ondevice_model_delete_confirm">Delete</string>
+    <string name="ondevice_download_progress_fmt">%1$s / %2$s · %3$s/s</string>
+    <string name="ondevice_download_paused_fmt">Paused · %1$s / %2$s</string>
+
+    <string name="ondevice_runtime_card_title">Inference settings</string>
+    <string name="ondevice_accel_label">Hardware accelerator</string>
+    <string name="ondevice_accel_auto">Auto</string>
+    <string name="ondevice_accel_gpu">GPU</string>
+    <string name="ondevice_accel_cpu">CPU</string>
+    <string name="ondevice_accel_npu">NPU (Exp)</string>
+    <string name="ondevice_accel_hint">Auto prefers GPU acceleration and automatically falls back to CPU if GPU initialization fails.</string>
+    <string name="ondevice_context_label">Context window</string>
+    <string name="ondevice_tools_toggle_label">Offline phone tools</string>
+    <string name="ondevice_tools_toggle_sub">Let the local model read time, battery/RAM status, and search cached local notes without internet.</string>
+    <string name="ondevice_thinking_toggle_label">Show reasoning steps</string>
+    <string name="ondevice_thinking_toggle_sub">Display model thought process when supported (for example Qwen3 / Gemma 4).</string>
+
+    <!-- Collapsed Advanced Section: Phone Pi & Local Model Service -->
+    <string name="ondevice_advanced_title">Advanced: Phone Pi Assistant &amp; Local Service</string>
+    <string name="ondevice_advanced_sub">Optional local tools for Termux llama-server and Phone Pi</string>
+
+    <string name="ondevice_share_title">In-app local model sharing</string>
+    <string name="ondevice_share_sub">Bind 127.0.0.1 only with Bearer token so Termux Pi can reuse LingerX\'s loaded model without double memory usage.</string>
+    <string name="ondevice_share_toggle_label">Enable local model sharing (127.0.0.1)</string>
+    <string name="ondevice_share_status_on">Listening · %1$s</string>
+    <string name="ondevice_share_status_off">Off</string>
+    <string name="ondevice_share_token_label">Auth token: %1$s</string>
+    <string name="ondevice_share_copy_token">Copy token</string>
+    <string name="ondevice_share_rotate_token">Rotate</string>
+    <string name="ondevice_share_copy_models_json">Copy Pi models.json</string>
+
+    <string name="ondevice_ext_server_title">Local OpenAI-compatible model service</string>
+    <string name="ondevice_ext_server_sub">Connect to Termux llama-server (e.g. Qwen3.5-4B GGUF Vulkan) or mnn-llm on 127.0.0.1.</string>
+    <string name="ondevice_ext_server_url_label">Loopback endpoint URL</string>
+    <string name="ondevice_ext_server_model_label">Model name (optional, auto-detected)</string>
+    <string name="ondevice_ext_server_token_label">Bearer token (optional)</string>
+    <string name="ondevice_loopback_only_error">Only loopback addresses (127.0.0.1 or localhost) are allowed.</string>
+    <string name="ondevice_probe_btn">Test connection</string>
+    <string name="ondevice_probing_btn">Testing…</string>
+    <string name="ondevice_probe_ok_fmt">Connected · %1$s (%2$d ms)</string>
+    <string name="ondevice_copy_llama_cmd_btn">Copy Termux llama-server command</string>
+    <string name="ondevice_use_server_chat_btn">Chat with local service</string>
+
+    <string name="ondevice_pi_title">Phone Pi Agent bridge</string>
+    <string name="ondevice_pi_sub">Run Pi coding agent inside Termux on 127.0.0.1 alongside your desktop connection.</string>
+    <string name="ondevice_pi_url_label">Phone Pi bridge URL</string>
+    <string name="ondevice_pi_token_label">Bridge Bearer token</string>
+    <string name="ondevice_pi_token_placeholder">Bearer token printed by android-pi-bridge.mjs</string>
+    <string name="ondevice_placeholder_optional">Optional</string>
+    <string name="ondevice_pi_cwd_label">Workspace subfolder (optional)</string>
+    <string name="ondevice_pi_model_label">Model override (optional)</string>
+    <string name="ondevice_pi_copy_setup_btn">Copy Termux Pi install &amp; launch command</string>
+    <string name="ondevice_pi_open_chat_btn">Chat with Phone Pi</string>
+
+    <string name="ondevice_toast_copied_token">Auth token copied</string>
+    <string name="ondevice_toast_rotated_token">Generated new auth token</string>
+    <string name="ondevice_toast_copied_cmd">Termux command copied</string>
+    <string name="ondevice_toast_copied_json">Pi models.json copied</string>
+    <string name="ondevice_toast_settings_saved">Local service settings saved</string>
+</resources>

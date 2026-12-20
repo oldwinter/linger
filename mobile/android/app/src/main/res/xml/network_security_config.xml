@@ -8,6 +8,13 @@
         </trust-anchors>
     </base-config>
 
+    <!-- Permit cleartext strictly for on-phone loopback bridges (127.0.0.1 / localhost)
+         such as Termux llama-server and the local Phone Pi bridge. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+
     <debug-overrides>
         <trust-anchors>
             <certificates src="user" />

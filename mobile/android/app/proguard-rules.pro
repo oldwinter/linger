@@ -24,3 +24,16 @@
 -keepclasseswithmembers class dev.oldwinter.lingerx.core.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# Preserve kotlinx.serialization serializers for on-device chat/settings models.
+-keep,includedescriptorclasses class dev.oldwinter.lingerx.ondevice.**$$serializer { *; }
+-keepclassmembers class dev.oldwinter.lingerx.ondevice.** {
+    *** Companion;
+}
+-keepclasseswithmembers class dev.oldwinter.lingerx.ondevice.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
+# Preserve LiteRT-LM JNI entrypoints, callbacks, and OpenApiTool hooks across R8 minification.
+-keep class com.google.ai.edge.litertlm.** { *; }
+-dontwarn com.google.ai.edge.litertlm.**

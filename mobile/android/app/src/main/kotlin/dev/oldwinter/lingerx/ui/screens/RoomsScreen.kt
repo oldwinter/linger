@@ -146,6 +146,7 @@ fun RoomsScreen(
     activeHelpersCount: Int = 0,
     archivedHelpersCount: Int = 0,
     topBanner: (@Composable () -> Unit)? = null,
+    onDeviceEntry: (@Composable () -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -527,6 +528,11 @@ fun RoomsScreen(
                                 LiveTextAction(stringResource(R.string.graphite_all_pending, modes.pending),
                                     onClick = onOpenLiveApprovals)
                             }
+                        }
+                    }
+                    if (onDeviceEntry != null && !searchOpen && filter == RoomsFilter.ALL) {
+                        item(key = "ondevice_pinned_entry") {
+                            onDeviceEntry()
                         }
                     }
                     if (visibleSections.firstOrNull()?.showHeader == false && !searchOpen && filter == RoomsFilter.ALL) {

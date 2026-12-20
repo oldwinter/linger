@@ -190,6 +190,7 @@ fun ConnectScreen(
     onSelectTheme: (String) -> Unit,
     onSelectLanguage: (String) -> Unit,
     onEnterDemo: () -> Unit,
+    onOpenLocalChat: (() -> Unit)? = null,
     onRequestCameraPermission: () -> Unit = {},
     onDecodeQrFrame: ((width: Int, height: Int, luma: ByteArray) -> QrDecodeResultDto?)? = null,
     icebreakerDelayMs: Long = CONNECT_ICEBREAKER_DELAY_MS,
@@ -618,6 +619,7 @@ fun ConnectScreen(
                             relayPendingCode = relayPendingCode,
                             isActiveDestination = isActiveDestination,
                             onEnterDemo = onEnterDemo,
+                            onOpenLocalChat = onOpenLocalChat,
                             icebreakerDelayMs = icebreakerDelayMs,
                         )
                     }
@@ -633,6 +635,15 @@ fun ConnectScreen(
                     Spacer(Modifier.height(10.dp))
 
                     // Quiet flush 0.5dp alternative rows (Arm A restraint)
+                    if (onOpenLocalChat != null) {
+                        ConnectActionRow(
+                            iconRes = R.drawable.ic_town_cpu,
+                            label = stringResource(R.string.ondevice_connect_entry_label),
+                            trailingHint = stringResource(R.string.ondevice_connect_entry_hint),
+                            onClick = onOpenLocalChat,
+                        )
+                        TownHairline(startInset = 44.dp)
+                    }
                     ConnectActionRow(
                         iconRes = R.drawable.ic_town_lock,
                         label = stringResource(R.string.connect_pair_code),

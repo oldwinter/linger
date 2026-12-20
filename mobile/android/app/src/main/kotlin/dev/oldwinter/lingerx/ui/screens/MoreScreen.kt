@@ -138,6 +138,7 @@ fun MoreScreen(
     onOpenQuickTalk: () -> Unit = {},
     onOpenPinnedCards: () -> Unit = {},
     onOpenHelpers: (() -> Unit)? = null,
+    onOpenOnDeviceSettings: (() -> Unit)? = null,
     onOpenSettingsDetail: (SettingsDetailSection) -> Unit = {},
     onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier,
@@ -292,6 +293,15 @@ fun MoreScreen(
                             }
                             WorkspaceRow(R.drawable.ic_town_waveform, stringResource(R.string.companion_entry_quicktalk_title),
                                 onOpenQuickTalk, tint = colors.voiceAction)
+                            if (onOpenOnDeviceSettings != null) {
+                                TownHairline(startInset = 37.dp)
+                                WorkspaceRow(
+                                    R.drawable.ic_town_cpu,
+                                    stringResource(R.string.ondevice_more_entry_title),
+                                    onOpenOnDeviceSettings,
+                                    caption = stringResource(R.string.ondevice_more_entry_subtitle),
+                                )
+                            }
                             TownHairline(startInset = 37.dp)
                             WorkspaceRow(R.drawable.ic_town_settings, stringResource(R.string.graphite_settings), { page = MorePage.SETTINGS })
                             ExploreEntry()

@@ -360,5 +360,8 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.session)
 
+    // Native LiteRT-LM on-device LLM runtime (zero model weights bundled in APK).
+    implementation(libs.litertlm.android)
+
     testImplementation(libs.junit)
 }

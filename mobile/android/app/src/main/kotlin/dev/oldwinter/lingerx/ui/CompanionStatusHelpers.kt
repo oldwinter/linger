@@ -6,6 +6,7 @@ import dev.oldwinter.lingerx.core.HostProfileDto
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.LingerUiState
 import dev.oldwinter.lingerx.core.RouteDiagnosticsDto
+import dev.oldwinter.lingerx.core.openLocalChat
 import dev.oldwinter.lingerx.core.tryLanUpgrade
 import dev.oldwinter.lingerx.ui.screens.ConnectScreen
 
@@ -94,6 +95,7 @@ internal fun RenderCompanionConnectDestination(
         onSelectTheme = { viewModel.setThemePreference(it) },
         onSelectLanguage = { viewModel.setLanguagePreference(it) },
         onEnterDemo = { viewModel.enableDemoAndEnter() },
+        onOpenLocalChat = { viewModel.openLocalChat(returnTo = AppRoute.Connect) },
         onRequestCameraPermission = onRequestCameraPermission,
         onDecodeQrFrame = { width, height, luma ->
             viewModel.decodeQrFrame(width, height, luma)
