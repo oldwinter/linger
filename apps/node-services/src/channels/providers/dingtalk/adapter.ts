@@ -970,9 +970,14 @@ export class DingTalkAdapter implements ChannelAdapter {
           text,
         )
       ) {
-        ctx.shouldDeferCardCallback?.(
-          buildChannelCallbackDeferralProbe(parsed, callbackId),
+        this.#cardCallbackIds.delete(callbackId);
+        const shouldDefer = await Promise.resolve(
+          ctx.shouldDeferCardCallback?.(
+            buildChannelCallbackDeferralProbe(parsed, callbackId),
+          ),
         );
+        if (shouldDefer)
+          this.#deferCardCallback(message, frame, ctx, callbackId, attempt + 1);
         return;
       }
       const answerText =
