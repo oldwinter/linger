@@ -567,6 +567,28 @@ func TestAntigravityInitializeProtocolIncompatibilityPreserved(t *testing.T) {
 		}
 	})
 
+	t.Run("jsonrpc_loopback_bind_eperm_not_misclassified_as_runtime_files", func(t *testing.T) {
+		h := newAgyHarness(t, "init-rpc-error", map[string]string{
+			agyFakeInitErrCodeEnv: "-32603",
+			agyFakeInitErrMsgEnv:  "Failed to start Antigravity: language server failed to start: listen tcp 127.0.0.1:0: bind: operation not permitted",
+		})
+		run, err := h.runtime.Start(t.Context(), "hi", RunSpec{Dir: h.dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, outcome := drainAgy(t, run)
+		if outcome.Status != statusFailed || outcome.FailureCode != "" {
+			t.Fatalf("outcome = %+v, want empty FailureCode", outcome)
+		}
+		wantDetail := "Antigravity could not bind its local loopback port (blocked by sandbox or OS permissions)"
+		if outcome.PublicDetail != wantDetail {
+			t.Fatalf("PublicDetail = %q, want %q", outcome.PublicDetail, wantDetail)
+		}
+		if strings.Contains(outcome.PublicDetail, "local runtime files") {
+			t.Fatalf("loopback socket bind error was misclassified as local runtime files: %q", outcome.PublicDetail)
+		}
+	})
+
 	t.Run("jsonrpc_auth_required", func(t *testing.T) {
 		h := newAgyHarness(t, "init-rpc-error", map[string]string{
 			agyFakeInitErrCodeEnv: "-32000",
@@ -601,5 +623,54 @@ func TestSanitizeAntigravityStderrRedactsSecretsAndBoundsLength(t *testing.T) {
 		if strings.Contains(got, forbidden) {
 			t.Fatalf("sanitized stderr leaked %q: %q", forbidden, got)
 		}
+	}
+}
+
+func TestACPPublicErrorMessageDistinguishesSocketBindFromFileAccess(t *testing.T) {
+	cases := []struct {
+		name string
+		err  *acpError
+		want string
+	}{
+		{
+			name: "ipv4_loopback_bind_eperm",
+			err:  &acpError{Code: -32603, Message: "Failed to start Antigravity: language server failed to start: listen tcp 127.0.0.1:0: bind: operation not permitted"},
+			want: "Antigravity could not bind its local loopback port (blocked by sandbox or OS permissions)",
+		},
+		{
+			name: "ipv6_loopback_bind_eperm",
+			err:  &acpError{Code: -32603, Message: "listen tcp6 [::1]:0: bind: operation not permitted"},
+			want: "Antigravity could not bind its local loopback port (blocked by sandbox or OS permissions)",
+		},
+		{
+			name: "byor_socket_bind_permission_denied",
+			err:  &acpError{Code: -32603, Message: "listen tcp 127.0.0.1:8080: bind: permission denied", label: "Cursor CLI"},
+			want: "Cursor CLI could not bind its local loopback port (blocked by sandbox or OS permissions)",
+		},
+		{
+			name: "file_open_eperm_under_language_server_start",
+			err:  &acpError{Code: -32603, Message: "Failed to start Antigravity: language server failed to start: open /tmp/installation_id: operation not permitted"},
+			want: "Antigravity could not access its local runtime files",
+		},
+		{
+			name: "file_permission_denied",
+			err:  &acpError{Code: -32603, Message: "open /tmp/settings.json: permission denied"},
+			want: "Antigravity could not access its local runtime files",
+		},
+		{
+			name: "generic_language_server_start_failure",
+			err:  &acpError{Code: -32603, Message: "Failed to start Antigravity: language server failed to start: unexpected EOF"},
+			want: "Antigravity language server failed to start",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := acpPublicErrorMessage("fallback", tc.err); got != tc.want {
+				t.Fatalf("acpPublicErrorMessage(%q) = %q, want %q", tc.err.Message, got, tc.want)
+			}
+			if acpIsSessionNotFound(tc.err) {
+				t.Fatalf("acpIsSessionNotFound(%q) = true, want false", tc.err.Message)
+			}
+		})
 	}
 }

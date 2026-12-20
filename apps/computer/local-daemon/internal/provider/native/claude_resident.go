@@ -19,6 +19,7 @@ type claudeShape struct {
 	args       []string
 	env        []string
 	initialize string
+	sandbox    string
 	mcp        string
 }
 
@@ -38,6 +39,7 @@ func (s *claudeShape) differs(want *claudeShape) []string {
 	add(strings.Join(s.args, "\x00") != strings.Join(want.args, "\x00"), "args")
 	add(strings.Join(s.env, "\x00") != strings.Join(want.env, "\x00"), "env")
 	add(s.initialize != want.initialize, "initialize")
+	add(s.sandbox != want.sandbox, "sandbox")
 	return fields
 }
 

@@ -28,7 +28,9 @@ func (r *claudeRuntime) prestart(ctx context.Context, spec RunSpec, resolved, ro
 		shape: &claudeShape{
 			execPath: resolved, cwd: spec.Dir, args: shaped,
 			env:        claudeShapeEnv(childEnvironment(ClaudeEnvironment(r.profile.Env))),
-			initialize: string(initialize), mcp: mcpShape,
+			initialize: string(initialize),
+			sandbox:    residentSandboxFingerprint(r.profile),
+			mcp:        mcpShape,
 		},
 	}
 

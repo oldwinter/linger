@@ -2,6 +2,36 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.10.3",
+      "publishedAt": "2026-12-20",
+      "zh": {
+        "headline": "macOS 沙箱运行修复（Antigravity 与 Codex）、防误中断重启保护与技能中心体验升级",
+        "highlights": [],
+        "fixes": [
+          "修复 macOS 沙箱拦截本地回环端口监听导致冷启动 Antigravity 助手任务立即失败的问题，并统一预热常驻进程沙箱隔离与端口绑定失败提示",
+          "修复 macOS 沙箱下 Codex 助手冷启动读取配置受阻的问题，并加固隔离凭证投影与只读工具保护",
+          "桌面端在助手运行期间重启或应用更新前增加忙碌状态确认与优雅排空保护，避免中断进行中的任务",
+          "改进版本更新说明的核心亮点排序逻辑，确保纯修复补丁与功能版本合并展示清晰准确",
+          "全面焕新技能中心、聊天斜杠技能选择器与助手抽屉技能预览，并新增跨对话与会议的本地待办审阅及动作回执可见性控制",
+          "修复年度回顾横幅与桌面标题栏按钮重叠、最新消息处残留未读跳转按钮及本地知识库镜像页眉可读性问题",
+          "同步优化 Antigravity 首条消息启动延迟、输入意图本地模型前缀预热、macOS 悬浮画中画卡片栈及 Computer Use 实时截图流"
+        ]
+      },
+      "en": {
+        "headline": "macOS sandbox fixes for Antigravity and Codex, busy-restart protection, and Skills Hub polish",
+        "highlights": [],
+        "fixes": [
+          "Fixed macOS sandbox blocking loopback TCP port binding on cold-started Antigravity runs, aligned prewarmed resident confinement, and distinguished loopback bind failures from runtime file-access errors",
+          "Fixed macOS sandbox startup failures for Codex runs and hardened isolated credential projection and read-only tool protection",
+          "Added busy-run confirmation and clean drain guards before Desktop app restarts and updates so active tasks are not interrupted",
+          "Improved What's New highlight ranking and release changelog validation across feature and bug-fix patch releases",
+          "Overhauled Skills Hub, chat slash-skill selection, and Agent drawer Skills preview, alongside local commitment review across chats and meetings and action receipt visibility controls",
+          "Fixed desktop titlebar overlap on the Wrapped banner, stale unread-jump buttons at the latest message, and vault mirror header readability",
+          "Synced faster Antigravity first-message startup, typing-intent local model prefix warm-up, simplified macOS Floating PiP card stacks, and streamed Computer Use screenshots"
+        ]
+      }
+    },
+    {
       "version": "0.10.2",
       "publishedAt": "2026-12-20",
       "zh": {

@@ -25,11 +25,13 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 	if key == "" || !antigravityResidents.enabled() {
 		return nil, fmt.Errorf("%w: Antigravity residency is unavailable", ErrProviderPrepareNotEligible)
 	}
+	if isAntigravityReadOnlySweep(r.profile, spec) || antigravitySandboxReadOnlySweep(r.profile) {
+		return nil, fmt.Errorf("%w: Antigravity read_only_sweep does not prestart residents", ErrProviderPrepareNotEligible)
+	}
 	fence := captureReleaseFence(r.profile)
 	epoch := antigravityResidents.currentEpoch()
 	hookEP, hookArgs := antigravityHookConfig(r.profile.Logger)
-	launchArgs, err := antigravityLaunchArgs(spec.RuntimeHome, hookArgs)
-	if err != nil {
+	if _, err := antigravityLaunchArgs(spec.RuntimeHome, hookArgs); err != nil {
 		return nil, err
 	}
 	hookDir := ""
@@ -61,19 +63,27 @@ func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program
 			return nil, fmt.Errorf("Antigravity process temp directory could not be retained: %w", err)
 		}
 	}
-	proc, err := startACP(profileInvocation(program, nil, r.profile.Env), spec.Dir, r.profile.Logger, nil, launchArgs...)
+	launchEnv, err := prepareAntigravityLaunchEnv(r.profile, spec, hookDir, hookArgs)
 	if err != nil {
 		if releaseTemp != nil {
 			_ = releaseTemp()
 		}
 		return nil, err
 	}
-	proc.runtimeHome = cleanAntigravityRuntimeHome(spec.RuntimeHome)
+	releaseAllTemp := chainAntigravityCleanup(launchEnv.cleanup, releaseTemp)
+	proc, err := startACP(profileInvocation(program, nil, r.profile.Env).WithSandbox(launchEnv.sandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
+	if err != nil {
+		if releaseAllTemp != nil {
+			_ = releaseAllTemp()
+		}
+		return nil, err
+	}
+	proc.runtimeHome = launchEnv.runtimeHome
 	proc.res.bindEpoch(epoch)
-	proc.res.bindLive(key, r.profile, proc.runtimeHome, proc.pid, "antigravity", proc.alive)
+	proc.res.bindLive(key, r.profile, cleanAntigravityRuntimeHome(spec.RuntimeHome), proc.pid, "antigravity", proc.alive)
 	proc.hookEP = hookEP
-	proc.storeRoot = antigravityAppDataDir(spec.RuntimeHome, r.profile.Env)
-	proc.releaseTemp = releaseTemp
+	proc.storeRoot = launchEnv.storeRoot
+	proc.releaseTemp = releaseAllTemp
 	spec.Readiness.spawned()
 
 	caps, err := acpInitialize(ctx, proc.conn)

@@ -35,6 +35,7 @@ type antigravityShape struct {
 	agentID     string
 	hookDir     string
 	runtimeHome string
+	sandbox     string
 	mcp         string
 	mcpEligible bool
 }
@@ -75,6 +76,7 @@ func antigravityShapeFor(program string, profile Profile, spec RunSpec, hookDir,
 		agentID:     profile.AgentID,
 		hookDir:     hookDir,
 		runtimeHome: cleanAntigravityRuntimeHome(spec.RuntimeHome),
+		sandbox:     residentSandboxFingerprint(profile),
 		mcp:         mcpShape,
 		mcpEligible: mcpEligible,
 	}
@@ -97,6 +99,7 @@ func (s *antigravityShape) differsBase(want *antigravityShape) []string {
 	add(s.agentID != want.agentID, "agent_id")
 	add(s.hookDir != want.hookDir, "hook_dir")
 	add(s.runtimeHome != want.runtimeHome, "runtime_home")
+	add(s.sandbox != want.sandbox, "sandbox")
 	return fields
 }
 

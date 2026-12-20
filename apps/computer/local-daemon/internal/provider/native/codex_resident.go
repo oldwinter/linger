@@ -68,6 +68,7 @@ func codexMismatch(profile Profile, spec RunSpec, executable string) func(*codex
 	home := strings.TrimSpace(profile.Env["CODEX_HOME"])
 	launchConfigArgs := codexLaunchConfigArgs(profile, spec, home, slog.New(slog.DiscardHandler))
 	wantEnvDigest := codexEnvDigest(profile.Env)
+	wantSandboxPrint := residentSandboxFingerprint(profile)
 	return func(p *codexProcess) []string {
 		var fields []string
 		add := func(differs bool, name string) {
@@ -88,6 +89,7 @@ func codexMismatch(profile Profile, spec RunSpec, executable string) func(*codex
 		readOnlySweep := spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep
 		add(p.readOnlySweep != readOnlySweep, "read_only_sweep")
 		add(codexNormalizeModelProvider(p.modelProvider) != codexNormalizeModelProvider(profile.CodexModelProvider), "model_provider")
+		add(p.sandboxPrint != wantSandboxPrint, "sandbox")
 		return fields
 	}
 }

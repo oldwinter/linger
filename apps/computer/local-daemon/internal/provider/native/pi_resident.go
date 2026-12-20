@@ -34,6 +34,7 @@ type piShape struct {
 	skills          string
 	settings        string
 	projectSettings string
+	sandbox         string
 	mcp             string
 	contextWindow   int
 }
@@ -57,6 +58,7 @@ func (s *piShape) differs(want *piShape, checkMCP bool) []string {
 	add(s.skills != want.skills, "skills")
 	add(s.settings != want.settings, "settings")
 	add(s.projectSettings != want.projectSettings, "project_settings")
+	add(s.sandbox != want.sandbox, "sandbox")
 	if checkMCP {
 		add(s.mcp != want.mcp, "mcp")
 	}
@@ -116,6 +118,7 @@ func piShapeFor(program string, args []string, profile Profile, spec RunSpec, ef
 		skills:          profile.ResidentSkillDigest,
 		settings:        profile.PiConfigDigest,
 		projectSettings: project,
+		sandbox:         residentSandboxFingerprint(profile),
 		mcp:             mcpShape,
 		contextWindow:   spec.ContextWindow,
 	}, nil

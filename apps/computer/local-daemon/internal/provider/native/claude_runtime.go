@@ -122,7 +122,9 @@ func (r *claudeRuntime) Start(ctx context.Context, prompt string, spec RunSpec) 
 		launch.shape = &claudeShape{
 			execPath: resolved, cwd: spec.Dir, args: shaped,
 			env:        claudeShapeEnv(childEnvironment(ClaudeEnvironment(r.profile.Env))),
-			initialize: string(launch.initialize), mcp: mcpShape,
+			initialize: string(launch.initialize),
+			sandbox:    residentSandboxFingerprint(r.profile),
+			mcp:        mcpShape,
 		}
 	}
 
