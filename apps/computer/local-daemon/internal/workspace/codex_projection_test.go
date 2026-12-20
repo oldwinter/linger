@@ -373,3 +373,43 @@ func TestProjectedAuthenticationIsReadableInCodexAndInvokeHomes(t *testing.T) {
 	}
 	assertProjectedAuth(t, invokeHome, updated, false)
 }
+
+func TestProjectAuthenticationCopySkipsUnchangedRewriteAndRepairsMode(t *testing.T) {
+	home, opts := projectionFixture(t)
+	sourceAuth := filepath.Join(opts.SharedHome, "auth.json")
+	projectionWrite(t, sourceAuth, `{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`)
+
+	if _, err := PrepareCodexHome(home, opts, nil); err != nil {
+		t.Fatal(err)
+	}
+	projected := filepath.Join(home, "auth.json")
+	before, err := os.Lstat(projected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PrepareCodexHome(home, opts, nil); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Lstat(projected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("unchanged auth.json was unnecessarily unlinked and recreated")
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(projected, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PrepareCodexHome(home, opts, nil); err != nil {
+			t.Fatal(err)
+		}
+		repaired, err := os.Lstat(projected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if repaired.Mode().Perm() != 0o600 {
+			t.Fatalf("repaired auth.json perm = %o, want 0600", repaired.Mode().Perm())
+		}
+	}
+}

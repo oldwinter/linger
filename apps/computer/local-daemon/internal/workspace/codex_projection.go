@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -538,15 +539,19 @@ func projectAuthenticationCopy(root *os.Root, source string) error {
 	if !info.Mode().IsRegular() {
 		return errors.New("Codex authentication source is not a regular file")
 	}
-	if err := removeProjectionFile(root, "auth.json"); err != nil {
-		return err
-	}
 	data, err := readProjectionSource(path)
 	if err != nil {
 		return err
 	}
 	if data == nil {
 		return errors.New("Codex authentication source disappeared")
+	}
+	if existingInfo, statErr := root.Lstat("auth.json"); statErr == nil && existingInfo.Mode().IsRegular() {
+		if existing, readErr := root.ReadFile("auth.json"); readErr == nil && bytes.Equal(existing, data) {
+			if runtime.GOOS == "windows" || existingInfo.Mode().Perm() == 0600 {
+				return nil
+			}
+		}
 	}
 	return replaceProjectionFile(root, "auth.json", data)
 }
