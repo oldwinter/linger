@@ -542,7 +542,7 @@ describe("Room Chat", () => {
     fireEvent.change(editor, { target: { selectionStart: 4, value: "@Cod" } });
     expect(screen.queryByRole("option", { name: /Codex/ })).toBeNull();
     fireEvent.change(editor, { target: { value: "Still deliver this" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     await waitFor(() => expect(createMessage).toHaveBeenCalledOnce());
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));

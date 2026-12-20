@@ -1733,7 +1733,7 @@ describe("RoomSurface command availability", () => {
 
     fireEvent.change(composer, { target: { value: "@Cod" } });
     fireEvent.click(screen.getByRole("option", { name: /Codex/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(screen.getByRole("button", { name: "Steer message" }));
 
     await waitFor(() =>
       expect(screen.queryByText("Sending...")).not.toBeInTheDocument(),

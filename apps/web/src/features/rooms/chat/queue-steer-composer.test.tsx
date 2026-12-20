@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type {
@@ -130,20 +136,34 @@ function QueuedBarHarness({
 }
 
 describe("Universal Queue / Steer Composer", () => {
-  it("hides the delivery-mode toggle when idle and omits deliveryMode on send", async () => {
+  it("hides follow-up controls when idle, ignores Meta/Control holds, and omits deliveryMode on send", async () => {
     const onSend = vi.fn().mockResolvedValue(undefined);
     renderWithQuery(<MessageComposer onSend={onSend} />);
 
     expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
+    const sendButton = screen.getByRole("button", { name: "Send message" });
+    expect(sendButton).not.toHaveAttribute("data-delivery-mode");
+
+    // Holding Meta or Control while idle must never morph the send button to Queue.
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    expect(sendButton).toHaveAttribute("aria-label", "Send message");
+    expect(sendButton).not.toHaveAttribute("data-delivery-mode");
+    fireEvent.keyUp(window, { key: "Meta", metaKey: false });
+
+    fireEvent.keyDown(window, { ctrlKey: true, key: "Control" });
+    expect(sendButton).toHaveAttribute("aria-label", "Send message");
+    expect(sendButton).not.toHaveAttribute("data-delivery-mode");
+    fireEvent.keyUp(window, { ctrlKey: false, key: "Control" });
+
     const input = screen.getByRole("textbox", { name: "Message Room" });
     fireEvent.change(input, { target: { value: "Hello idle room" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.click(sendButton, { metaKey: true });
 
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend.mock.calls[0]![0]).not.toHaveProperty("deliveryMode");
   });
 
-  it("shows Queue (default) / Steer toggle while working, sends explicit steer, and resets back to Queue", async () => {
+  it("defaults to Steer while working, supports manual Queue toggle with post-send reset, and resets on idle", async () => {
     const onSend = vi.fn().mockResolvedValue(undefined);
     const { rerender } = renderWithQuery(
       <MessageComposer agentWorking onSend={onSend} />,
@@ -151,46 +171,170 @@ describe("Universal Queue / Steer Composer", () => {
 
     const toggle = screen.getByTestId("composer-delivery-mode-toggle");
     expect(toggle).toBeVisible();
-    const queueBtn = screen.getByRole("button", { name: "Queue" });
-    const steerBtn = screen.getByRole("button", { name: "Steer" });
-    expect(queueBtn).toHaveAttribute("aria-pressed", "true");
-    expect(steerBtn).toHaveAttribute("aria-pressed", "false");
+    expect(toggle).toHaveAttribute("data-delivery-mode", "steer");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+
+    const sendButton = screen.getByTestId("composer-send-button");
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "steer");
+    expect(sendButton).toHaveAttribute("aria-label", "Steer message");
+    expect(sendButton).toHaveTextContent("Steer");
 
     const input = screen.getByRole("textbox", { name: "Message Room" });
-    fireEvent.change(input, { target: { value: "Queued follow-up" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    fireEvent.change(input, { target: { value: "Default steer via click" } });
+    fireEvent.click(sendButton);
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend.mock.calls[0]![0]).toMatchObject({
-      body: "Queued follow-up",
+      body: "Default steer via click",
+      deliveryMode: "steer",
+    });
+
+    // Plain Enter also steers by default.
+    fireEvent.change(input, { target: { value: "Default steer via Enter" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(2));
+    expect(onSend.mock.calls[1]![0]).toMatchObject({
+      body: "Default steer via Enter",
+      deliveryMode: "steer",
+    });
+
+    // Manual toggle switches to Queue and resets back to Steer after send.
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("data-delivery-mode", "queue");
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "queue");
+    expect(sendButton).toHaveAttribute("aria-label", "Queue message");
+    expect(sendButton).toHaveTextContent("Queue");
+
+    fireEvent.change(input, { target: { value: "Manually queued follow-up" } });
+    fireEvent.click(sendButton);
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(3));
+    expect(onSend.mock.calls[2]![0]).toMatchObject({
+      body: "Manually queued follow-up",
+      deliveryMode: "queue",
+    });
+    await waitFor(() => {
+      expect(sendButton).toHaveAttribute("data-delivery-mode", "steer");
+      expect(toggle).toHaveAttribute("aria-pressed", "false");
+    });
+
+    // Selecting Queue then becoming idle hides controls and resets to Steer on next run.
+    fireEvent.click(toggle);
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "queue");
+    rerender(<MessageComposer agentWorking={false} onSend={onSend} />);
+    expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
+    expect(screen.getByTestId("composer-send-button")).not.toHaveAttribute(
+      "data-delivery-mode",
+    );
+    rerender(<MessageComposer agentWorking onSend={onSend} />);
+    expect(screen.getByTestId("composer-send-button")).toHaveAttribute(
+      "data-delivery-mode",
+      "steer",
+    );
+  });
+
+  it("morphs send button live while Meta/Control is held, sends Queue on Cmd/Ctrl+Enter or Cmd/Ctrl+click, and resets on blur/visibilitychange", async () => {
+    const onSend = vi.fn().mockResolvedValue(undefined);
+    renderWithQuery(<MessageComposer agentWorking onSend={onSend} />);
+
+    const input = screen.getByRole("textbox", { name: "Message Room" });
+    const sendButton = screen.getByTestId("composer-send-button");
+    fireEvent.change(input, { target: { value: "Queued via Cmd+Enter" } });
+
+    // Holding Meta switches button style/label/aria-label live to Queue.
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "queue");
+    expect(sendButton).toHaveAttribute("data-queue-modifier-held", "true");
+    expect(sendButton).toHaveAttribute("aria-label", "Queue message");
+    expect(sendButton).toHaveTextContent("Queue");
+
+    // Cmd+Enter queues.
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend.mock.calls[0]![0]).toMatchObject({
+      body: "Queued via Cmd+Enter",
       deliveryMode: "queue",
     });
 
-    fireEvent.click(steerBtn);
-    expect(steerBtn).toHaveAttribute("aria-pressed", "true");
-    fireEvent.change(input, { target: { value: "Urgent steer" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    // Releasing Meta immediately restores Steer.
+    fireEvent.keyUp(window, { key: "Meta", metaKey: false });
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "steer");
+    expect(sendButton).toHaveAttribute("data-queue-modifier-held", "false");
+    expect(sendButton).toHaveAttribute("aria-label", "Steer message");
+    expect(sendButton).toHaveTextContent("Steer");
+
+    // Ctrl+Enter also queues cross-platform.
+    fireEvent.change(input, { target: { value: "Queued via Ctrl+Enter" } });
+    fireEvent.keyDown(window, { ctrlKey: true, key: "Control" });
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "queue");
+    fireEvent.keyDown(input, { ctrlKey: true, key: "Enter" });
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(2));
     expect(onSend.mock.calls[1]![0]).toMatchObject({
-      body: "Urgent steer",
-      deliveryMode: "steer",
+      body: "Queued via Ctrl+Enter",
+      deliveryMode: "queue",
     });
-    // Auto-resets to default Queue after sending a steer.
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Queue" })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      ),
-    );
+    fireEvent.keyUp(window, { ctrlKey: false, key: "Control" });
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "steer");
 
-    // Selecting steer then becoming idle hides toggle and resets to Queue on next run.
-    fireEvent.click(screen.getByRole("button", { name: "Steer" }));
-    rerender(<MessageComposer agentWorking={false} onSend={onSend} />);
-    expect(screen.queryByTestId("composer-delivery-mode-toggle")).toBeNull();
-    rerender(<MessageComposer agentWorking onSend={onSend} />);
-    expect(screen.getByRole("button", { name: "Queue" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
+    // Holding Meta and clicking send submits as Queue (WYSIWYG).
+    fireEvent.change(input, { target: { value: "Queued via Meta+click" } });
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "queue");
+    fireEvent.click(sendButton, { metaKey: true });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(3));
+    expect(onSend.mock.calls[2]![0]).toMatchObject({
+      body: "Queued via Meta+click",
+      deliveryMode: "queue",
+    });
+    fireEvent.keyUp(window, { key: "Meta", metaKey: false });
+
+    // Holding Control and clicking send submits as Queue too.
+    fireEvent.change(input, { target: { value: "Queued via Ctrl+click" } });
+    fireEvent.keyDown(window, { ctrlKey: true, key: "Control" });
+    fireEvent.click(sendButton, { ctrlKey: true });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(4));
+    expect(onSend.mock.calls[3]![0]).toMatchObject({
+      body: "Queued via Ctrl+click",
+      deliveryMode: "queue",
+    });
+
+    // Window blur immediately clears held modifier state (Cmd+Tab protection).
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "steer");
+    expect(sendButton).toHaveAttribute("data-queue-modifier-held", "false");
+
+    // Document visibilitychange (hidden) also clears held modifier state.
+    fireEvent.keyDown(window, { key: "Meta", metaKey: true });
+    expect(sendButton).toHaveAttribute("data-delivery-mode", "queue");
+    const originalHidden = Object.getOwnPropertyDescriptor(
+      Document.prototype,
+      "hidden",
     );
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => true,
+    });
+    try {
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(sendButton).toHaveAttribute("data-delivery-mode", "steer");
+      expect(sendButton).toHaveAttribute("data-queue-modifier-held", "false");
+    } finally {
+      if (originalHidden) {
+        Object.defineProperty(Document.prototype, "hidden", originalHidden);
+      }
+      Reflect.deleteProperty(document, "hidden");
+    }
+
+    // Shift+Enter and IME composition Enter never send.
+    fireEvent.change(input, { target: { value: "Keep editing" } });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.compositionEnd(input);
+    expect(onSend).toHaveBeenCalledTimes(4);
   });
 
   it("loads queued messages only when active, suppresses idle-starting flash, and supports Steer and Cancel", async () => {

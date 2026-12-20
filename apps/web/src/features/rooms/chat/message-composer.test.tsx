@@ -3328,11 +3328,9 @@ describe("MessageComposer history", () => {
       "sm:min-w-[min(100%,14rem)]",
     );
     expect(deliveryToggle).toHaveClass("shrink-0", "whitespace-nowrap");
-    expect(screen.getByRole("button", { name: "Queue" })).toHaveClass(
-      "whitespace-nowrap",
-    );
-    expect(screen.getByRole("button", { name: "Steer" })).toHaveClass(
-      "whitespace-nowrap",
+    expect(screen.getByTestId("composer-send-button")).toHaveAttribute(
+      "data-delivery-mode",
+      "steer",
     );
 
     // Group room without a direct model switch keeps natural intrinsic basis so
@@ -3399,17 +3397,13 @@ describe("MessageComposer history", () => {
     expect(screen.getByText("MacBook Pro")).toBeVisible();
   });
 
-  it("submits directly as steer on Cmd+Shift+Enter or Alt+Enter while an Agent is working", async () => {
+  it("submits as steer on Enter and as queue on Cmd+Enter or Ctrl+Enter while an Agent is working", async () => {
     const onSend = vi.fn();
     render(<MessageComposer agentWorking onSend={onSend} />);
 
     const editor = screen.getByRole("textbox");
     fireEvent.change(editor, { target: { value: "Focus on tests first" } });
-    fireEvent.keyDown(editor, {
-      key: "Enter",
-      metaKey: true,
-      shiftKey: true,
-    });
+    fireEvent.keyDown(editor, { key: "Enter" });
 
     await waitFor(() => {
       expect(onSend).toHaveBeenCalledWith(
@@ -3420,17 +3414,32 @@ describe("MessageComposer history", () => {
       );
     });
 
-    fireEvent.change(editor, { target: { value: "Skip snapshots" } });
+    fireEvent.change(editor, { target: { value: "Queue via Cmd" } });
     fireEvent.keyDown(editor, {
-      altKey: true,
+      key: "Enter",
+      metaKey: true,
+    });
+
+    await waitFor(() => {
+      expect(onSend).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          body: "Queue via Cmd",
+          deliveryMode: "queue",
+        }),
+      );
+    });
+
+    fireEvent.change(editor, { target: { value: "Queue via Ctrl" } });
+    fireEvent.keyDown(editor, {
+      ctrlKey: true,
       key: "Enter",
     });
 
     await waitFor(() => {
       expect(onSend).toHaveBeenLastCalledWith(
         expect.objectContaining({
-          body: "Skip snapshots",
-          deliveryMode: "steer",
+          body: "Queue via Ctrl",
+          deliveryMode: "queue",
         }),
       );
     });

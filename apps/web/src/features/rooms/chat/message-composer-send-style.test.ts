@@ -60,6 +60,23 @@ describe("composer disabled send button styles", () => {
       "var(--app-action-foreground)",
     );
   });
+
+  it("styles active Queue follow-up send buttons distinctly with semantic theme tokens", () => {
+    const queueRule = styleRules(chatSurfaceSheet.sheet!.cssRules).find(
+      (rule) =>
+        rule.selectorText ===
+        '.message-composer-send[data-delivery-mode="queue"]',
+    );
+
+    expect(queueRule).toBeDefined();
+    expect(queueRule!.style.background).toBe("var(--composer-send-queue)");
+    expect(queueRule!.style.borderColor).toBe(
+      "var(--composer-send-queue-border)",
+    );
+    expect(queueRule!.style.color).toBe(
+      "var(--composer-send-queue-foreground)",
+    );
+  });
 });
 
 function styleRules(rules: CSSRuleList): CSSStyleRule[] {

@@ -1049,7 +1049,10 @@ button.question-choice:focus-visible {
   background: var(--composer-send);
   color: var(--app-action-foreground);
   transition:
-    background-color 140ms var(--ease-town-out),
+    background-color 150ms var(--ease-town-out),
+    border-color 150ms var(--ease-town-out),
+    color 150ms var(--ease-town-out),
+    box-shadow 150ms var(--ease-town-out),
     scale 110ms var(--chat-own-send-ease);
 }
 
@@ -1067,6 +1070,44 @@ button.question-choice:focus-visible {
   opacity: 1;
   box-shadow: none;
   cursor: default;
+}
+
+.message-composer-send[data-delivery-mode] {
+  width: auto;
+  min-width: 4.75rem;
+  height: 32px;
+  padding: 0 12px;
+  gap: 5px;
+  border: 1px solid transparent;
+  border-radius: var(--composer-action-radius);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.message-composer-send[data-delivery-mode="queue"] {
+  background: var(--composer-send-queue);
+  border-color: var(--composer-send-queue-border);
+  color: var(--composer-send-queue-foreground);
+  box-shadow: none;
+}
+
+.message-composer-send[data-delivery-mode="queue"]:hover:not(:disabled) {
+  background: var(--composer-send-queue-hover);
+}
+
+.message-composer-send[data-delivery-mode="queue"][data-queue-modifier-held="true"]:not(
+    :disabled
+  ) {
+  box-shadow: 0 0 0 2px var(--composer-send-queue-ring);
+}
+
+.message-composer-send[data-delivery-mode="queue"]:disabled {
+  background: var(--composer-send-queue-disabled);
+  border-color: var(--composer-send-queue-disabled-border);
+  color: var(--composer-send-queue-disabled-foreground);
+  box-shadow: none;
 }
 
 .message-composer-send:active:not(:disabled) {
@@ -1745,6 +1786,34 @@ button.question-choice:focus-visible {
     z-index: 1;
   }
 
+  .message-composer-send[data-delivery-mode] {
+    width: auto;
+    min-width: 4.75rem;
+    height: 2rem;
+    margin: 0;
+    background: var(--composer-send);
+  }
+
+  .message-composer-send[data-delivery-mode]::before {
+    content: none;
+  }
+
+  .message-composer-send[data-delivery-mode]:hover:not(:disabled) {
+    background: var(--composer-send-hover);
+  }
+
+  .message-composer-send[data-delivery-mode="queue"] {
+    background: var(--composer-send-queue);
+  }
+
+  .message-composer-send[data-delivery-mode="queue"]:hover:not(:disabled) {
+    background: var(--composer-send-queue-hover);
+  }
+
+  .message-composer-send[data-delivery-mode="queue"]:disabled {
+    background: var(--composer-send-queue-disabled);
+  }
+
   .actor-profile-inline-trigger,
   button.agent-mention {
     display: inline-flex;
@@ -1997,6 +2066,11 @@ button.question-choice:focus-visible {
   .message-composer-send {
     width: 44px !important;
     height: 44px !important;
+  }
+
+  .message-composer-send[data-delivery-mode] {
+    width: auto !important;
+    height: 2.25rem !important;
   }
 }
 
