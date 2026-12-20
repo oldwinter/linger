@@ -1,4 +1,5 @@
 import {
+  type InfiniteData,
   useMutation,
   useQuery,
   useQueryClient,
@@ -6,20 +7,22 @@ import {
   useSuspenseQuery,
 } from "@tanstack/react-query";
 import {
+  AlarmClockIcon,
   Archive02Icon,
   ArchiveRestoreIcon,
+  BellIcon,
+  BellOffIcon,
   CheckListIcon,
   Clock01Icon,
   Delete02Icon,
-  FileAddIcon,
   Login01Icon,
   Logout01Icon,
+  Moon02Icon,
   Search01Icon,
   Share08Icon,
   SidebarRightIcon,
   StopIcon,
   UserGroupIcon,
-  WorkflowSquare01Icon,
 } from "@hugeicons/core-free-icons";
 import {
   lazy,
@@ -43,9 +46,10 @@ import {
   useSearchParams,
 } from "react-router";
 
+import type { ActionMenuItem } from "@/components/ui/action-menu";
 import type { HelperPurpose } from "@/features/helpers/profile";
 import {
-  buildRoomHeaderHelperActions,
+  buildAgentIdentityMenuSections,
   RoomHelperSnippetDialogSlot,
   RoomHelperWorkspaceSlot,
   useRoomHelperSurface,
@@ -63,7 +67,11 @@ import type {
   RoomShellOutletContext,
   SearchRoomScope,
 } from "@/features/search/room-search-scope";
-import { useRoomSearchShortcut } from "@/features/search/search-shortcut";
+import {
+  isMacLikePlatform,
+  useRoomSearchShortcut,
+} from "@/features/search/search-shortcut";
+import { useRoomTeachTask } from "@/features/teach-task/entry";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useT } from "@/i18n/use-translation";
@@ -72,6 +80,7 @@ import type { RoomRealtimeStatus } from "@/features/teamhub/event-transport";
 import type {
   TeamHubActor,
   TeamHubMessage,
+  TeamHubMessagePage,
   TeamHubRoom,
   TeamHubRoomMember,
   TeamHubRoomPage,
@@ -88,6 +97,7 @@ import { PinnedMessagesControl } from "./chat/message-pins/pinned-messages-contr
 import { handOffPath } from "./hand-off";
 import { rememberLastRoom } from "./last-room";
 import type { AgentComputerIdentity } from "./agent-computer-identity";
+import { canDeleteTenantAgent } from "./members/agent-permissions";
 import { RoomHeaderIdentityPill } from "./room-header-identity";
 import { useAgentComputerDirectory } from "./use-agent-computer-directory";
 import {
@@ -95,11 +105,22 @@ import {
   type RoomOutletContext,
 } from "./room-connectivity";
 import { RoomHeaderMenu } from "./room-header-menu";
+import {
+  clearRoomMentionSnooze,
+  isRoomMentionMuted,
+  muteRoomMention,
+  roomMentionSnoozeUntil,
+  setRoomMentionSnooze,
+  unmuteRoomMention,
+  useRoomMentionMute,
+  useRoomMentionSnooze,
+} from "./room-mention-snooze";
 import { requireRoomRouteParam } from "./room-route-params";
 import {
   documentQueryKey,
   roomMembersQueryOptions,
   roomMessagesInfiniteQueryOptions,
+  roomMessagesQueryKey,
   roomQueryOptions,
   teamHubIdentityQueryOptions,
   tenantActorsQueryOptions,
@@ -107,6 +128,12 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryKey,
 } from "./room-queries";
+import {
+  clearRoomSnooze,
+  roomSnoozeUntil,
+  setRoomSnooze,
+  useRoomSnooze,
+} from "./room-snooze";
 import { selectAutoOpenMessageFile } from "./auto-open-message-file";
 import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 import { stepOutPath } from "./step-out";
@@ -135,6 +162,7 @@ import { RoomPresentationBoundary } from "./room-presentation-boundary";
 import { MobileNavigationButton } from "./mobile-navigation";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import { RoomWatchLink } from "./room-watch-link";
+import { resolveSideChatDisplayTitle } from "./side-chat/clarity-lingerx/side-chat-title-model";
 import { SideChatHeaderButton } from "./side-chat/side-chat-header-button";
 import { SideChatStrip } from "./side-chat/side-chat-strip";
 import { sideChatMessages } from "./side-chat/side-chat.messages";
@@ -180,6 +208,17 @@ const LazyCompareBranch = lazy(async () => ({
 
 const LazyRoomDeleteDialog = lazy(async () => ({
   default: (await import("./room-delete-dialog")).RoomDeleteDialog,
+}));
+
+const LazySingleAgentExportDialog = lazy(async () => ({
+  default: (
+    await import("@/features/agents/package/agent-package-export-dialog")
+  ).SingleAgentExportDialog,
+}));
+
+const LazyAgentDeleteDialog = lazy(async () => ({
+  default: (await import("./room-nav-agent-delete-dialog"))
+    .RoomNavAgentDeleteDialog,
 }));
 
 const LazyBtwSideCabin = lazy(async () => ({
@@ -330,6 +369,8 @@ function RoomSurfaceContent({
     ? tenantAgentAvailability.items
     : EMPTY_AVAILABILITY;
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [exportAgentOpen, setExportAgentOpen] = useState(false);
+  const [deleteAgentOpen, setDeleteAgentOpen] = useState(false);
   const [panelLoadingRevealed, setPanelLoadingRevealed] = useState(false);
   const revealPanelLoading = useCallback(
     () => setPanelLoadingRevealed(true),
@@ -851,6 +892,7 @@ function RoomSurfaceContent({
               tabIndex={-1}
             >
               <RoomHeader
+                accountId={identity.account.id}
                 currentActorId={currentActorId}
                 currentActorIsOwner={currentActorIsOwner}
                 directAgent={directAgent}
@@ -870,7 +912,9 @@ function RoomSurfaceContent({
                 members={members.items}
                 onAppliedRoomSeq={setLastAppliedRoomSeq}
                 onArchiveHelper={() => helperSurface.setHelperArchiveOpen(true)}
+                onDeleteAgent={() => setDeleteAgentOpen(true)}
                 onEditHelper={() => helperSurface.setHelperEditOpen(true)}
+                onExportAgent={() => setExportAgentOpen(true)}
                 onOpenSearch={shell?.openRoomSearch}
                 onRestoreHelper={() => helperSurface.setHelperRestoreOpen(true)}
                 onMessageCreated={openDeliveredMessageFile}
@@ -879,20 +923,7 @@ function RoomSurfaceContent({
                 }}
                 onJumpToPinnedMessage={openPinnedMessage}
                 onOpenAgent={openProfile}
-                onOpenCollaboration={openCollaboration}
                 onOpenDelete={() => setDeleteOpen(true)}
-                onOpenFiles={() =>
-                  openPanelTabFromRoom({
-                    kind: "file",
-                    title: PANEL_COLLECTION_TAB_TITLES.file,
-                  })
-                }
-                onOpenRoutines={() =>
-                  openPanelTabFromRoom({
-                    kind: "routines",
-                    title: PANEL_COLLECTION_TAB_TITLES.routines,
-                  })
-                }
                 onOpenSettings={() =>
                   openPanelTabFromRoom({
                     kind: "roomSettings",
@@ -1099,6 +1130,27 @@ function RoomSurfaceContent({
                 />
               </Suspense>
             ) : null}
+            {exportAgentOpen && directAgent ? (
+              <Suspense fallback={null}>
+                <LazySingleAgentExportDialog
+                  agentId={directAgent.actor.id}
+                  agentName={roomTitle}
+                  onClose={() => setExportAgentOpen(false)}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
+            {deleteAgentOpen && directAgent ? (
+              <Suspense fallback={null}>
+                <LazyAgentDeleteDialog
+                  agentId={directAgent.actor.id}
+                  fallbackRoomId={mode?.anotherMeRoomId}
+                  name={roomTitle}
+                  onClose={() => setDeleteAgentOpen(false)}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
             <RoomHelperSnippetDialogSlot
               directAgent={directAgent}
               state={helperSurface}
@@ -1139,6 +1191,7 @@ function roomProfileSearchParams(current: URLSearchParams, actorId?: string) {
 }
 
 function RoomHeader({
+  accountId,
   activePanelTabId,
   canCreateSideChat,
   canDeleteDeletedAgentRoom,
@@ -1158,16 +1211,15 @@ function RoomHeader({
   onAppliedRoomSeq,
   onArchiveHelper,
   onCreateSideChat,
+  onDeleteAgent,
   onEditHelper,
+  onExportAgent,
   onMessageCreated,
   onRestoreHelper,
   onTeamMdPublished,
   onJumpToPinnedMessage,
   onOpenAgent,
-  onOpenCollaboration,
   onOpenDelete,
-  onOpenFiles,
-  onOpenRoutines,
   onOpenSearch,
   onOpenSettings,
   onTogglePanel,
@@ -1179,6 +1231,7 @@ function RoomHeader({
   roomId,
   tenantId,
 }: {
+  accountId: string;
   activePanelTabId: string | null;
   canCreateSideChat: boolean;
   canDeleteDeletedAgentRoom: boolean;
@@ -1198,16 +1251,15 @@ function RoomHeader({
   onAppliedRoomSeq: (roomSeq: number) => void;
   onArchiveHelper?: () => void;
   onCreateSideChat: () => void;
+  onDeleteAgent?: () => void;
   onEditHelper?: () => void;
+  onExportAgent?: () => void;
   onMessageCreated: (message: TeamHubMessage) => void;
   onRestoreHelper?: () => void;
   onTeamMdPublished: () => void;
   onJumpToPinnedMessage: (messageId: string) => void;
   onOpenAgent: (actorId: string) => void;
-  onOpenCollaboration: () => void;
   onOpenDelete: () => void;
-  onOpenFiles: () => void;
-  onOpenRoutines: () => void;
   onOpenSearch?: (room: SearchRoomScope) => void;
   onOpenSettings: () => void;
   onTogglePanel: () => void;
@@ -1220,18 +1272,25 @@ function RoomHeader({
   tenantId: string;
 }) {
   const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const mode = useInterfaceMode();
   const simple = isChatView && mode?.simple;
   const activity = useRoomActivity(tenantId, true);
   const { runningRoomIds } = activity;
-  const [taskShortcutRoom, setTaskShortcutRoom] = useState<string>();
+  const [seenTaskPanelRoom, setSeenTaskPanelRoom] = useState<string>();
+  if (taskPanelOpen && seenTaskPanelRoom !== roomId) {
+    setSeenTaskPanelRoom(roomId);
+  }
   const showTaskShortcut =
     taskPanelOpen ||
     runningRoomIds.includes(roomId) ||
-    taskShortcutRoom === roomId;
+    seenTaskPanelRoom === roomId;
   const archiveRoom = useRoomArchive(tenantId, { showErrorToast: true });
+  const mentionMute = useRoomMentionMute(accountId);
+  const mentionSnooze = useRoomMentionSnooze(accountId);
+  const roomSnooze = useRoomSnooze(accountId);
   const t = useT();
   const isDirectRoom = room.kind === "direct";
   const isSideChat = Boolean(room.side_chat_of_room_id);
@@ -1246,56 +1305,68 @@ function RoomHeader({
   const archivedSideChats = standardSideChats.filter((item) =>
     Boolean(item.archived_at),
   );
+  const defaultSideChatTitle = t(sideChatMessages.newSideChat);
+  const archivedSideChatOptions = archivedSideChats.map((item) => {
+    const cachedMessages = queryClient.getQueryData<
+      InfiniteData<TeamHubMessagePage>
+    >(roomMessagesQueryKey(tenantId, item.id));
+    return {
+      id: item.id,
+      title: resolveSideChatDisplayTitle({
+        cachedMessages,
+        defaultTitle: defaultSideChatTitle,
+        latestMessageText: item.latest_message?.raw_message,
+        rawTitle: item.title,
+      }).title,
+    };
+  });
   const offerSideChat =
     isDirectRoom &&
     canCreateSideChat &&
     !isSideChat &&
     !sideChatsQuery.isPending &&
     activeSideChats.length === 0;
-  const archivedSideChatsMenuAction =
-    isDirectRoom &&
-    !isSideChat &&
-    activeSideChats.length === 0 &&
-    archivedSideChats.length > 0
-      ? [
-          {
-            children: archivedSideChats.map((item) => ({
-              label:
-                (typeof item.title === "string" ? item.title : "").trim() ||
-                t(sideChatMessages.newSideChat),
-              onSelect: () => {
-                void navigate(
-                  `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.id)}/chat`,
-                );
-              },
-            })),
-            icon: <Icon icon={Archive02Icon} size={14} />,
-            label: t(sideChatMessages.archivedToggle, {
-              count: archivedSideChats.length,
-            }),
-            separatorBefore: true,
-            voiceRisk: "never" as const,
-          },
-        ]
-      : [];
   const isArchived = Boolean(room.archived_at || room.direct_peer_archived);
   const canManageArchive =
     currentActorIsOwner && isArchivableRoom(room) && !room.direct_peer_archived;
-  const helperMenuActions = buildRoomHeaderHelperActions({
-    canManageArchive,
-    helperCanArchive,
-    helperCanEdit,
-    isArchived,
-    onArchiveHelper,
-    onEditHelper,
-    onRestoreHelper,
-    t,
-  });
   const headerPeer =
     room.direct_peer?.kind === "agent" ? room.direct_peer : undefined;
+  const isDeletedDirectAgent = Boolean(
+    isDirectRoom &&
+    room.direct_peer_active === false &&
+    !room.direct_peer_archived,
+  );
+  const openDirectAgentTeachTask = useRoomTeachTask(roomId, headerPeer?.id);
+  const canExportAgent = Boolean(
+    directAgent &&
+    currentActorId !== undefined &&
+    directAgent.created_by?.id === currentActorId,
+  );
+  const canDeleteAgent = canDeleteTenantAgent(directAgent, currentActorId);
+  const agentMenuSections =
+    headerPeer && !isDeletedDirectAgent
+      ? buildAgentIdentityMenuSections({
+          canDeleteAgent,
+          canExportAgent,
+          helperCanArchive,
+          helperCanEdit,
+          isArchived,
+          onArchiveHelper,
+          onDeleteAgent,
+          onEditHelper,
+          onExportAgent,
+          onOpenAgentSettings: () => onOpenAgent(headerPeer.id),
+          onRestoreHelper,
+          onTeachTask: openDirectAgentTeachTask
+            ? () => openDirectAgentTeachTask("composer_menu")
+            : undefined,
+          roomName: room.name,
+          t,
+        })
+      : undefined;
+
   const headerRef = useRef<HTMLElement>(null);
   const [compact, setCompact] = useState(false);
-  const showHeaderSideChatButton = !compact && offerSideChat;
 
   useLayoutEffect(() => {
     const header = headerRef.current;
@@ -1313,72 +1384,247 @@ function RoomHeader({
     return () => observer.disconnect();
   }, []);
 
-  const roomActions = [
+  const isMac = isMacLikePlatform();
+  const roomSearchShortcut = isMac ? "⌘F" : "Ctrl F";
+  const steerShortcut = isMac ? "⌘⇧↵" : "Ctrl Shift ↵";
+  const steerPath = steerRunPath(tenantId, roomId);
+  const handoffRoute = handOffPath(tenantId, roomId);
+  const stepOutRoute = stepOutPath(tenantId, roomId);
+
+  const conversationActions: ActionMenuItem[] = [
+    ...(onOpenSearch
+      ? [
+          {
+            icon: <Icon icon={Search01Icon} size={14} />,
+            id: "room-search",
+            label: t(roomSurfaceMessages.searchThisRoom),
+            onSelect: () => onOpenSearch({ id: roomId, name: room.name }),
+            shortcut: roomSearchShortcut,
+          },
+        ]
+      : []),
+    ...(runningRoomIds.includes(roomId) && steerPath !== pathname
+      ? [
+          {
+            icon: <Icon icon={StopIcon} size={14} />,
+            id: "room-steer-run",
+            label: t(roomSurfaceMessages.steerThisRun),
+            onSelect: () => void navigate(steerPath),
+            shortcut: steerShortcut,
+          },
+        ]
+      : []),
+    ...(!simple && room.kind !== "thread" && handoffRoute !== pathname
+      ? [
+          {
+            icon: <Icon icon={Share08Icon} size={14} />,
+            id: "room-hand-off",
+            label: t(roomSurfaceMessages.handOff),
+            onSelect: () => void navigate(handoffRoute),
+          },
+        ]
+      : []),
+  ];
+
+  const mentionsMuted = isRoomMentionMuted(mentionMute, roomId);
+  const mentionsSnoozed = Boolean(mentionSnooze[roomId]);
+  const roomHidden = Boolean(roomSnooze[roomId]);
+  const dndChildren: ActionMenuItem[] = [
+    ...(mentionsMuted
+      ? [
+          {
+            icon: <Icon icon={BellIcon} size={14} />,
+            id: "dnd-unmute-mentions",
+            label: t(roomSurfaceMessages.dndUnmuteMentions),
+            onSelect: () => unmuteRoomMention(accountId, roomId),
+          },
+        ]
+      : [
+          {
+            description: t(roomSurfaceMessages.dndMentions1HourDescription),
+            icon: <Icon icon={Clock01Icon} size={14} />,
+            id: "dnd-mentions-1h",
+            label: t(roomSurfaceMessages.dndMentions1Hour),
+            onSelect: () => {
+              const now = new Date();
+              setRoomMentionSnooze(
+                accountId,
+                roomId,
+                roomMentionSnoozeUntil("hour", now),
+                now,
+              );
+            },
+          },
+          {
+            icon: <Icon icon={AlarmClockIcon} size={14} />,
+            id: "dnd-mentions-morning",
+            label: t(roomSurfaceMessages.dndMentionsUntilMorning),
+            onSelect: () => {
+              const now = new Date();
+              setRoomMentionSnooze(
+                accountId,
+                roomId,
+                roomMentionSnoozeUntil("morning", now),
+                now,
+              );
+            },
+          },
+          ...(mentionsSnoozed
+            ? [
+                {
+                  icon: <Icon icon={BellIcon} size={14} />,
+                  id: "dnd-resume-mentions",
+                  label: t(roomSurfaceMessages.dndResumeMentions),
+                  onSelect: () =>
+                    clearRoomMentionSnooze(accountId, roomId, new Date()),
+                },
+              ]
+            : []),
+          {
+            icon: <Icon icon={BellOffIcon} size={14} />,
+            id: "dnd-mute-always",
+            label: t(roomSurfaceMessages.dndMuteMentionsAlways),
+            onSelect: () => muteRoomMention(accountId, roomId, new Date()),
+          },
+        ]),
+    ...(roomHidden
+      ? [
+          {
+            icon: <Icon icon={BellIcon} size={14} />,
+            id: "dnd-show-room",
+            label: t(roomSurfaceMessages.dndShowRoomAgain),
+            onSelect: () => clearRoomSnooze(accountId, roomId, new Date()),
+            separatorBefore: true,
+          },
+        ]
+      : [
+          {
+            description: t(roomSurfaceMessages.dndHideRoomDescription),
+            icon: <Icon icon={Clock01Icon} size={14} />,
+            id: "dnd-hide-room-1h",
+            label: t(roomSurfaceMessages.dndHideRoom1Hour),
+            onSelect: () => {
+              const now = new Date();
+              setRoomSnooze(
+                accountId,
+                roomId,
+                roomSnoozeUntil("hour", now),
+                now,
+              );
+            },
+            separatorBefore: true,
+          },
+          {
+            icon: <Icon icon={Moon02Icon} size={14} />,
+            id: "dnd-hide-room-morning",
+            label: t(roomSurfaceMessages.dndHideRoomUntilMorning),
+            onSelect: () => {
+              const now = new Date();
+              setRoomSnooze(
+                accountId,
+                roomId,
+                roomSnoozeUntil("morning", now),
+                now,
+              );
+            },
+          },
+        ]),
+  ];
+
+  const notificationAndViewActions: ActionMenuItem[] = [
     {
-      icon: FileAddIcon,
-      label: t(roomSurfaceMessages.addDocumentAction),
-      onSelect: onOpenFiles,
+      children: dndChildren,
+      icon: (
+        <Icon
+          icon={mentionsMuted || mentionsSnoozed ? BellOffIcon : BellIcon}
+          size={14}
+        />
+      ),
+      id: "room-dnd",
+      label: t(roomSurfaceMessages.doNotDisturbSettings),
     },
     ...(room.kind === "room" && !isSideChat
       ? [
           {
-            icon: WorkflowSquare01Icon,
-            label: t(roomSurfaceMessages.howWorkMoves),
-            onSelect: onOpenCollaboration,
-          },
-          {
-            icon: UserGroupIcon,
+            icon: <Icon icon={UserGroupIcon} size={14} />,
+            id: "room-who-can-manage",
             label: t(roomSurfaceMessages.whoCanManage),
             onSelect: onOpenSettings,
           },
+          ...(stepOutRoute !== pathname
+            ? [
+                {
+                  icon: (
+                    <Icon
+                      icon={
+                        room.participation === "left"
+                          ? Login01Icon
+                          : Logout01Icon
+                      }
+                      size={14}
+                    />
+                  ),
+                  id: "room-step-out",
+                  label: t(
+                    room.participation === "left"
+                      ? roomSurfaceMessages.comeBack
+                      : roomSurfaceMessages.stepOut,
+                  ),
+                  onSelect: () => void navigate(stepOutRoute),
+                },
+              ]
+            : []),
         ]
       : []),
-    ...(runningRoomIds.includes(roomId)
-      ? [
-          {
-            icon: StopIcon,
-            label: t(roomSurfaceMessages.steerThisRun),
-            path: steerRunPath(tenantId, roomId),
-          },
-        ]
-      : []),
-    ...(room.kind !== "thread"
-      ? [
-          {
-            icon: Share08Icon,
-            label: t(roomSurfaceMessages.handOff),
-            path: handOffPath(tenantId, roomId),
-          },
-        ]
-      : []),
-    ...(room.kind === "room" && !isSideChat
-      ? [
-          {
-            icon: Clock01Icon,
-            label: t(roomSurfaceMessages.routinesAction),
-            onSelect: onOpenRoutines,
-          },
-          {
-            icon: room.participation === "left" ? Login01Icon : Logout01Icon,
-            label: t(
-              room.participation === "left"
-                ? roomSurfaceMessages.comeBack
-                : roomSurfaceMessages.stepOut,
-            ),
-            path: stepOutPath(tenantId, roomId),
-          },
-        ]
-      : []),
-  ]
-    .filter((action) => !("path" in action) || action.path !== pathname)
-    .map((action) => ({
-      icon: <Icon icon={action.icon} size={14} />,
-      label: action.label,
-      onSelect:
-        "onSelect" in action
-          ? action.onSelect
-          : () => void navigate(action.path),
-    }));
+    {
+      icon: <Icon icon={SidebarRightIcon} size={14} />,
+      id: "room-toggle-right-workspace",
+      label: t(
+        panelOpen
+          ? roomSurfaceMessages.collapseRightWorkspace
+          : roomSurfaceMessages.openRightWorkspace,
+      ),
+      onSelect: onTogglePanel,
+    },
+  ];
+
+  const lifecycleActions: ActionMenuItem[] = canManageArchive
+    ? [
+        {
+          description: isArchived
+            ? undefined
+            : t(roomSurfaceMessages.archiveThisRoomDescription),
+          disabled: archiveRoom.isPending,
+          icon: (
+            <Icon
+              icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
+              size={14}
+            />
+          ),
+          id: "room-archive",
+          label: t(
+            isArchived
+              ? roomSurfaceMessages.restoreRoom
+              : roomSurfaceMessages.archiveThisRoom,
+          ),
+          onSelect: () =>
+            archiveRoom.mutate({
+              archived: !isArchived,
+              roomId,
+              roomName: room.name,
+            }),
+          voiceRisk: "never",
+        },
+        {
+          danger: true,
+          icon: <Icon icon={Delete02Icon} size={14} />,
+          id: "room-delete",
+          label: t(roomSurfaceMessages.deleteThisRoom),
+          onSelect: onOpenDelete,
+          voiceRisk: "never",
+        },
+      ]
+    : [];
 
   const detailsTabId = headerPeer
     ? panelTabKey("agentInfo", { actorId: headerPeer.id })
@@ -1388,7 +1634,10 @@ function RoomHeader({
   return (
     <header
       ref={headerRef}
-      className={`room-chat-header room-header ${isChatView ? "room-header--chat" : ""} grid h-(--app-header-height) shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 bg-app-surface pl-3 pr-4`}
+      className={cn(
+        `room-chat-header room-header ${isChatView ? "room-header--chat" : ""} grid h-(--app-header-height) shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center bg-app-surface`,
+        compact ? "gap-1.5 px-2.5" : "gap-2 pl-3 pr-4",
+      )}
     >
       <div className="flex min-w-0 items-center">
         {simple ? (
@@ -1413,10 +1662,11 @@ function RoomHeader({
       <div className="flex min-w-0 items-center gap-2">
         {room.channel ? null : (
           <>
-            {/* Avatar + name chip; the avatar button covers the whole chip and
-                opens the Agent or Room page in the side panel, collapsing only
-                when that page is already active. */}
+            {/* Avatar + name chip; clicking the body opens the Agent or Room
+                page in the side panel, and the integrated chevron opens the
+                Agent entity menu for Direct Agent Rooms. */}
             <RoomHeaderIdentityPill
+              agentMenuSections={agentMenuSections}
               detailsOpen={detailsOpen}
               directAgent={directAgent}
               directAgentAvailability={directAgentAvailability}
@@ -1430,9 +1680,7 @@ function RoomHeader({
               onTogglePanel={onTogglePanel}
               roomName={room.name}
             />
-            {isDirectRoom &&
-            room.direct_peer_active === false &&
-            !room.direct_peer_archived ? (
+            {isDeletedDirectAgent ? (
               <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
                 {t(roomSurfaceMessages.roomDeleted)}
               </span>
@@ -1451,15 +1699,22 @@ function RoomHeader({
       <div
         className={cn(
           "flex shrink-0 items-center justify-end",
-          compact ? "gap-1" : "gap-3",
+          compact ? "gap-1" : "gap-2",
         )}
       >
         <RoomResourceCapsule compact={compact} tenantId={tenantId} />
-        {!simple && showHeaderSideChatButton ? (
+        {!simple && offerSideChat ? (
           <SideChatHeaderButton
+            archivedSideChats={archivedSideChatOptions}
             compact={compact}
             creating={creatingSideChat}
+            menuOnly={compact}
             onCreate={onCreateSideChat}
+            onOpenArchivedSideChat={(sideChatId) => {
+              void navigate(
+                `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(sideChatId)}/chat`,
+              );
+            }}
           />
         ) : null}
         {!simple && <RoomWatchLink roomId={roomId} tenantId={tenantId} />}
@@ -1575,79 +1830,13 @@ function RoomHeader({
         ) : null}
         {simple ? <OnboardingLxChecklistPill /> : null}
         <RoomHeaderMenu
+          conversationActions={conversationActions}
           directAgentActorId={
             room.kind === "direct" ? headerPeer?.id : undefined
           }
-          actions={[
-            ...(compact && !simple && offerSideChat
-              ? [
-                  {
-                    disabled: creatingSideChat,
-                    label: t(sideChatMessages.newSideChatAria),
-                    onSelect: onCreateSideChat,
-                  },
-                ]
-              : []),
-            ...(simple || compact
-              ? [
-                  {
-                    icon: <Icon icon={Search01Icon} size={14} />,
-                    label: t(roomSurfaceMessages.searchThisRoom),
-                    onSelect: () =>
-                      onOpenSearch?.({ id: roomId, name: room.name }),
-                  },
-                ]
-              : []),
-            ...roomActions,
-            ...(!simple && !showTaskShortcut
-              ? [
-                  {
-                    label: t(roomSurfaceMessages.showTaskPanel),
-                    onSelect: () => {
-                      setTaskShortcutRoom(roomId);
-                      onToggleTaskPanel();
-                    },
-                  },
-                ]
-              : []),
-            ...helperMenuActions.editActions,
-            ...archivedSideChatsMenuAction,
-            ...helperMenuActions.lifecycleActions,
-            ...(canManageArchive
-              ? [
-                  {
-                    disabled: archiveRoom.isPending,
-                    icon: (
-                      <Icon
-                        icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
-                        size={14}
-                      />
-                    ),
-                    label: t(
-                      isArchived
-                        ? roomSurfaceMessages.restoreRoom
-                        : roomSurfaceMessages.archiveRoom,
-                    ),
-                    onSelect: () =>
-                      archiveRoom.mutate({
-                        archived: !isArchived,
-                        roomId,
-                        roomName: room.name,
-                      }),
-                    separatorBefore: true,
-                    voiceRisk: "never" as const,
-                  },
-                  {
-                    danger: true,
-                    icon: <Icon icon={Delete02Icon} size={14} />,
-                    label: t(roomSurfaceMessages.deleteRoom),
-                    onSelect: onOpenDelete,
-                    voiceRisk: "never" as const,
-                  },
-                ]
-              : []),
-          ]}
+          lifecycleActions={lifecycleActions}
           name={room.name}
+          notificationAndViewActions={notificationAndViewActions}
           roomId={roomId}
           tenantId={tenantId}
         />

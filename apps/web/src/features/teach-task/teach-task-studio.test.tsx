@@ -21,7 +21,11 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { buildAgentIdentityMenuSections } from "@/features/helpers/room-helper-host";
+import { RoomHeaderIdentityPill } from "@/features/rooms/room-header-identity";
 import { RoomHeaderMenu } from "@/features/rooms/room-header-menu";
+import { translate } from "@/i18n/language";
+import { useRoomTeachTask } from "./entry";
 import {
   TeachTaskContext,
   useOptionalTeachTask,
@@ -221,6 +225,52 @@ describe("Local Teach-a-Task Studio and all 3 entry points", () => {
     const dryRun = vi
       .spyOn(dryRunService, "executeSafeSampleDryRun")
       .mockImplementation((input) => preview({ ...input, client: undefined }));
+    function HeaderControls({
+      roomId,
+      agentId,
+    }: {
+      roomId: string;
+      agentId?: string;
+    }) {
+      const openDirectTeach = useRoomTeachTask(roomId, agentId);
+      const agentMenuSections =
+        agentId && openDirectTeach
+          ? buildAgentIdentityMenuSections({
+              onTeachTask: () => openDirectTeach("composer_menu"),
+              roomName: "Current",
+              t: translate,
+            })
+          : undefined;
+      return (
+        <>
+          <RoomHeaderIdentityPill
+            agentMenuSections={agentMenuSections}
+            detailsOpen={false}
+            headerPeer={
+              agentId
+                ? {
+                    display_name: "Current",
+                    id: agentId,
+                    kind: "agent",
+                    tenant_id: TENANT_ID,
+                  }
+                : undefined
+            }
+            members={[]}
+            onOpenAgent={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onTogglePanel={vi.fn()}
+            roomName="Current"
+          />
+          <RoomHeaderMenu
+            roomId={roomId}
+            directAgentActorId={agentId}
+            tenantId={TENANT_ID}
+            name="Current"
+          />
+        </>
+      );
+    }
     function Header({ roomId, agentId }: { roomId: string; agentId?: string }) {
       const preferences = useInterfacePreferences("acc-1");
       const studio = useOptionalTeachTask()!;
@@ -251,12 +301,7 @@ describe("Local Teach-a-Task Studio and all 3 entry points", () => {
               },
             }}
           >
-            <RoomHeaderMenu
-              roomId={roomId}
-              directAgentActorId={agentId}
-              tenantId={TENANT_ID}
-              name="Current"
-            />
+            <HeaderControls agentId={agentId} roomId={roomId} />
           </TeachTaskContext>
         </InterfaceContext>
       );
@@ -288,12 +333,32 @@ describe("Local Teach-a-Task Studio and all 3 entry points", () => {
       ["room-group", undefined],
     ] as const) {
       rerender(view(roomId, agentId));
-      fireEvent.click(
-        screen.getByRole("button", { name: "More actions for Current" }),
-      );
-      fireEvent.click(
-        screen.getByRole("menuitem", { name: "Show Assistant How" }),
-      );
+      if (agentId) {
+        // Direct Agent rooms host "Show Assistant How" in the topbar identity capsule, not "...".
+        fireEvent.click(
+          screen.getByRole("button", { name: "More actions for Current" }),
+        );
+        expect(
+          screen.queryByRole("menuitem", { name: /Show Assistant How/ }),
+        ).toBeNull();
+        fireEvent.keyDown(
+          screen.getByRole("menu", { name: "More actions for Current" }),
+          { key: "Escape" },
+        );
+        fireEvent.click(
+          screen.getByTestId("room-header-identity-menu-trigger"),
+        );
+        fireEvent.click(
+          screen.getByRole("menuitem", { name: /Show Assistant How/ }),
+        );
+      } else {
+        fireEvent.click(
+          screen.getByRole("button", { name: "More actions for Current" }),
+        );
+        fireEvent.click(
+          screen.getByRole("menuitem", { name: "Show Assistant How" }),
+        );
+      }
       expect(openStudio).toHaveBeenLastCalledWith({
         entry: "composer_menu",
         roomId,

@@ -294,6 +294,10 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
       "\u83dc\u5355\u5206\u7ec4",
       "\u5feb\u6377\u952e",
       "\u5371\u9669\u64cd\u4f5c",
+      "\u5f52\u6863\u6b64\u52a9\u624b",
+      "\u5f52\u6863\u6b64\u65c1\u804a",
+      "\u67e5\u770b\u5df2\u5f52\u6863\u65c1\u804a",
+      "\u514d\u6253\u6270\u8bbe\u7f6e",
       "mobile/internal/i18n/locales/zh-Hans.json",
     ];
     for (const token of requiredDocTokens) {
@@ -327,6 +331,23 @@ describe("cross-platform zh-CN / zh-Hans glossary governance", () => {
     expect(webZh.chat?.archivedBannerOwner).toContain("\u81ea\u52a8\u5316");
     expect(webZh.cliActionCards?.roomArchiveImpact).toContain(
       "\u81ea\u52a8\u5316",
+    );
+    expect(webZh.chat?.archiveThisAssistant).toBe(
+      "\u5f52\u6863\u6b64\u52a9\u624b\u2026",
+    );
+    expect(webZh.chat?.archiveThisRoom).toBe("\u5f52\u6863\u6b64 Room");
+    expect(webZh.chat?.doNotDisturbSettings).toBe(
+      "\u514d\u6253\u6270\u8bbe\u7f6e",
+    );
+    expect(webZh.sideChat?.viewArchivedSideChats).toBe(
+      "\u67e5\u770b\u5df2\u5f52\u6863\u65c1\u804a\uff08{count}\uff09",
+    );
+    expect(webZh.sideChat?.closeAction).toBe("\u5f52\u6863\u6b64\u65c1\u804a");
+    expect(webZh.sideChat?.closeOtherSideChats).toBe(
+      "\u5f52\u6863\u5176\u4ed6\u65c1\u804a",
+    );
+    expect(webZh.sideChat?.closeAllSideChats).toBe(
+      "\u5f52\u6863\u5168\u90e8\u65c1\u804a",
     );
   });
 

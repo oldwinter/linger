@@ -4,6 +4,7 @@ import {
   ArrowDown01Icon,
   ArrowTurnBackwardIcon,
   Cancel01Icon,
+  Clock04Icon,
   Edit02Icon,
   GitBranchIcon,
   PinIcon,
@@ -825,7 +826,7 @@ export function SideChatStrip({
         }
         items.push({
           disabled: mutating,
-          icon: Cancel01Icon,
+          icon: Archive02Icon,
           id: "close-others",
           label: t(
             isGroup
@@ -1030,7 +1031,7 @@ export function SideChatStrip({
               }
               type="button"
             >
-              <Icon icon={Archive02Icon} size={13} />
+              <Icon icon={Clock04Icon} size={13} />
               <span>
                 {t(sideChatMessages.archivedToggle, {
                   count: archivedItems.length,

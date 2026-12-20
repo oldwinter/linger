@@ -47,6 +47,26 @@ describe("ActionMenu", () => {
     expect(menu.querySelector('[role="separator"]')).toHaveClass("border-t");
   });
 
+  it("drops empty sections before rendering separators and exposes triggerTestId", () => {
+    render(
+      <ActionMenu
+        label="Actions"
+        sections={[
+          { items: [], label: "Empty" },
+          { items: [{ label: "Search" }], label: "Active" },
+        ]}
+        triggerTestId="custom-menu-trigger"
+      />,
+    );
+
+    const trigger = screen.getByTestId("custom-menu-trigger");
+    expect(trigger).toHaveClass("size-8");
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Actions" });
+    expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(0);
+    expect(within(menu).getByRole("group", { name: "Active" })).toBeVisible();
+  });
+
   it("exposes shortcuts as right-aligned kbd badges", () => {
     render(
       <ActionMenu

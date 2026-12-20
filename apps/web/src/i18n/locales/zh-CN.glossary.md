@@ -11,26 +11,28 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 
 ## Key Disambiguations
 
-| English                                    | Chinese                           | Disambiguation                                                       |
-| ------------------------------------------ | --------------------------------- | -------------------------------------------------------------------- |
-| Computer / Local Computer (machine)        | 电脑 / 本地电脑                   | Hardware machine, not the background program                         |
-| Mobile App / Relay / Pairing / Bean        | 手机端 / 中继 / 配对 / Bean       | Matches `GLOSSARY.md`; avoid 同步服务器 / 绑定                       |
-| Memory (Computer vs Agent)                 | 内存 vs 记忆                      | Never mix RAM with Agent memory                                      |
-| Topics (Meeting vs Wiki)                   | 议题 vs 主题                      | Meeting agenda topics vs Wiki topics                                 |
-| Create (menu vs confirm button)            | 新建 vs 创建                      | Menu entry opens flow; button commits                                |
-| Allow/Deny vs Approve/Decline              | 允许/拒绝 vs 批准/拒绝            | Permission prompt vs approval card                                   |
-| Token vs API key                           | 令牌 vs API 密钥                  | Session/auth token vs provider key                                   |
-| Read aloud / engine / model / voice        | 朗读 / 朗读引擎 / 朗读模型 / 音色 | Avoid bare `TTS 引擎` / `TTS 模型`                                   |
-| Dictation / Cloud dictation (Soniox)       | 听写 / 云端听写（Soniox）         | Avoid bare `Soniox 云端`                                             |
-| Thinking / Thinking effort / Reasoning     | 思考深度                          | Unified across Agent settings                                        |
-| Thread / Messages / Chat / Direct chat     | 话题 / 消息 / 对话 / 私聊         | Distinct UI scopes                                                   |
-| Library / Connectors / Space / Workspace   | 资料库 / 连接器 / 空间 / 工作区   | Distinct navigation concepts                                         |
-| Automation / Automations                   | 自动化                            | Unified product term; never `Routine` / `例程` / `例行` / `定时任务` |
-| Wake / Watch / Pause / Enable (Automation) | 唤醒 / 监听 / 暂停 / 启用         | Automation lifecycle verbs                                           |
-| Research Analyst / Code Reviewer           | 研究分析员 / 代码审查员           | Starter Agent names                                                  |
-| New Agent                                  | 新 Agent                          | Default name of a blank general Agent                                |
-| Action menu / menu section                 | 操作菜单 / 菜单分组               | Context actions and their optional labeled groups                    |
-| Shortcut / danger action                   | 快捷键 / 危险操作                 | Keyboard hint and destructive action terminology in menus            |
+| English                                    | Chinese                               | Disambiguation                                                              |
+| ------------------------------------------ | ------------------------------------- | --------------------------------------------------------------------------- |
+| Computer / Local Computer (machine)        | 电脑 / 本地电脑                       | Hardware machine, not the background program                                |
+| Mobile App / Relay / Pairing / Bean        | 手机端 / 中继 / 配对 / Bean           | Matches `GLOSSARY.md`; avoid 同步服务器 / 绑定                              |
+| Memory (Computer vs Agent)                 | 内存 vs 记忆                          | Never mix RAM with Agent memory                                             |
+| Topics (Meeting vs Wiki)                   | 议题 vs 主题                          | Meeting agenda topics vs Wiki topics                                        |
+| Create (menu vs confirm button)            | 新建 vs 创建                          | Menu entry opens flow; button commits                                       |
+| Allow/Deny vs Approve/Decline              | 允许/拒绝 vs 批准/拒绝                | Permission prompt vs approval card                                          |
+| Token vs API key                           | 令牌 vs API 密钥                      | Session/auth token vs provider key                                          |
+| Read aloud / engine / model / voice        | 朗读 / 朗读引擎 / 朗读模型 / 音色     | Avoid bare `TTS 引擎` / `TTS 模型`                                          |
+| Dictation / Cloud dictation (Soniox)       | 听写 / 云端听写（Soniox）             | Avoid bare `Soniox 云端`                                                    |
+| Thinking / Thinking effort / Reasoning     | 思考深度                              | Unified across Agent settings                                               |
+| Thread / Messages / Chat / Direct chat     | 话题 / 消息 / 对话 / 私聊             | Distinct UI scopes                                                          |
+| Library / Connectors / Space / Workspace   | 资料库 / 连接器 / 空间 / 工作区       | Distinct navigation concepts                                                |
+| Automation / Automations                   | 自动化                                | Unified product term; never `Routine` / `例程` / `例行` / `定时任务`        |
+| Wake / Watch / Pause / Enable (Automation) | 唤醒 / 监听 / 暂停 / 启用             | Automation lifecycle verbs                                                  |
+| Research Analyst / Code Reviewer           | 研究分析员 / 代码审查员               | Starter Agent names                                                         |
+| New Agent                                  | 新 Agent                              | Default name of a blank general Agent                                       |
+| Action menu / menu section                 | 操作菜单 / 菜单分组                   | Context actions and their optional labeled groups                           |
+| Shortcut / danger action                   | 快捷键 / 危险操作                     | Keyboard hint and destructive action terminology in menus                   |
+| Archive (Assistant / Side Chat / Room)     | 归档此助手 / 归档此旁聊 / 归档此 Room | Always name the archived object; use `查看已归档旁聊` for read-only history |
+| Do not disturb (mentions / Room)           | 免打扰设置 / 免打扰                   | Unified notification quieting copy in conversation menus                    |
 
 ## Style
 

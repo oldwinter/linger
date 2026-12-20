@@ -1,14 +1,19 @@
 import {
   Archive02Icon,
   ArchiveRestoreIcon,
+  Delete02Icon,
+  PlayIcon,
   SparklesIcon,
+  Upload04Icon,
 } from "@hugeicons/core-free-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 
-import type { ActionMenuItem } from "@/components/ui/action-menu";
+import type { ActionMenuItem, MenuSection } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
+import { roomSurfaceMessages } from "@/features/rooms/room-surface.messages";
+import { teachTaskEntryMessages } from "@/features/teach-task/entry";
 import type {
   TeamHubRoom,
   TeamHubRoomListItem,
@@ -17,11 +22,9 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { Translate } from "@/i18n/language";
 
-import { helperChatMsg } from "./chat.messages";
 import { ActiveGuardrailsPill } from "./guardrails-lingerx/active-guardrails-pill";
 import type { HelperSnippetDraft } from "./helper-selection-control";
 import { buildHelperDirectory, resolveHelperProfile } from "./profile";
-import { helperUiMsg } from "./ui.messages";
 
 const LazyHelperRoomWorkspace = lazy(async () => ({
   default: (await import("./helper-room-workspace")).HelperRoomWorkspace,
@@ -242,62 +245,124 @@ export function RoomHelperSnippetDialogSlot({
   );
 }
 
-/** Builds overflow menu items for adjusting, archiving, or restoring a Direct Helper. */
-export function buildRoomHeaderHelperActions({
-  canManageArchive,
-  helperCanArchive,
-  helperCanEdit,
-  isArchived,
+/**
+ * Builds sectioned actions for the topbar Agent identity capsule menu:
+ * assistant configuration/teaching/export on top, and lifecycle (archive/delete)
+ * anchored at the bottom with `voiceRisk: "never"`.
+ */
+export function buildAgentIdentityMenuSections({
+  canDeleteAgent = false,
+  canExportAgent = false,
+  helperCanArchive = false,
+  helperCanEdit = false,
+  isArchived = false,
   onArchiveHelper,
+  onDeleteAgent,
   onEditHelper,
+  onExportAgent,
+  onOpenAgentSettings,
   onRestoreHelper,
+  onTeachTask,
+  roomName,
   t,
 }: {
-  readonly canManageArchive: boolean;
+  readonly canDeleteAgent?: boolean;
+  readonly canExportAgent?: boolean;
   readonly helperCanArchive?: boolean;
   readonly helperCanEdit?: boolean;
-  readonly isArchived: boolean;
+  readonly isArchived?: boolean;
   readonly onArchiveHelper?: () => void;
+  readonly onDeleteAgent?: () => void;
   readonly onEditHelper?: () => void;
+  readonly onExportAgent?: () => void;
+  readonly onOpenAgentSettings?: () => void;
   readonly onRestoreHelper?: () => void;
+  readonly onTeachTask?: () => void;
+  readonly roomName: string;
   readonly t: Translate;
-}): {
-  readonly editActions: ActionMenuItem[];
-  readonly lifecycleActions: ActionMenuItem[];
-} {
-  const editActions: ActionMenuItem[] =
-    helperCanEdit && onEditHelper
-      ? [
-          {
-            icon: <Icon icon={SparklesIcon} size={14} />,
-            label: t(helperUiMsg.adjustHelperAction),
-            onSelect: onEditHelper,
-          },
-        ]
-      : [];
-  const lifecycleActions: ActionMenuItem[] =
-    !canManageArchive && helperCanArchive
-      ? [
-          {
-            icon: (
-              <Icon
-                icon={isArchived ? ArchiveRestoreIcon : Archive02Icon}
-                size={14}
-              />
-            ),
-            label: t(
-              isArchived
-                ? helperChatMsg.restoreHelperAction
-                : helperUiMsg.archiveHelperAction,
-            ),
-            onSelect: () => {
-              if (isArchived) onRestoreHelper?.();
-              else onArchiveHelper?.();
-            },
-            separatorBefore: true,
-            voiceRisk: "never" as const,
-          },
-        ]
-      : [];
-  return { editActions, lifecycleActions };
+}): MenuSection[] {
+  const assistantItems: ActionMenuItem[] = [];
+  if (helperCanEdit && onEditHelper) {
+    assistantItems.push({
+      description: t(roomSurfaceMessages.adjustAssistantSettingsDescription),
+      icon: <Icon icon={SparklesIcon} size={14} />,
+      id: "agent-adjust-settings",
+      label: t(roomSurfaceMessages.adjustAssistantSettings),
+      onSelect: onEditHelper,
+    });
+  } else if (!isArchived && onOpenAgentSettings) {
+    assistantItems.push({
+      description: t(roomSurfaceMessages.adjustAssistantSettingsDescription),
+      icon: <Icon icon={SparklesIcon} size={14} />,
+      id: "agent-adjust-settings",
+      label: t(roomSurfaceMessages.adjustAssistantSettings),
+      onSelect: onOpenAgentSettings,
+    });
+  }
+  if (!isArchived && onTeachTask) {
+    assistantItems.push({
+      icon: <Icon icon={PlayIcon} size={14} />,
+      id: "agent-teach-task",
+      label: t(teachTaskEntryMessages.actionLabel),
+      onSelect: onTeachTask,
+      shortcut: t(teachTaskEntryMessages.slashCommand),
+    });
+  }
+  if (canExportAgent && onExportAgent) {
+    assistantItems.push({
+      icon: <Icon icon={Upload04Icon} size={14} />,
+      id: "agent-export-config",
+      label: t(roomSurfaceMessages.exportAssistantConfig),
+      onSelect: onExportAgent,
+      voiceRisk: "never",
+    });
+  }
+
+  const lifecycleItems: ActionMenuItem[] = [];
+  if (helperCanArchive) {
+    if (isArchived && onRestoreHelper) {
+      lifecycleItems.push({
+        icon: <Icon icon={ArchiveRestoreIcon} size={14} />,
+        id: "agent-restore",
+        label: t(roomSurfaceMessages.restoreThisAssistant),
+        onSelect: onRestoreHelper,
+        voiceRisk: "never",
+      });
+    } else if (!isArchived && onArchiveHelper) {
+      lifecycleItems.push({
+        description: t(roomSurfaceMessages.archiveThisAssistantDescription),
+        icon: <Icon icon={Archive02Icon} size={14} />,
+        id: "agent-archive",
+        label: t(roomSurfaceMessages.archiveThisAssistant),
+        onSelect: onArchiveHelper,
+        voiceRisk: "never",
+      });
+    }
+  }
+  if (canDeleteAgent && onDeleteAgent) {
+    lifecycleItems.push({
+      danger: true,
+      icon: <Icon icon={Delete02Icon} size={14} />,
+      id: "agent-delete",
+      label: t(roomSurfaceMessages.deleteThisAssistant),
+      onSelect: onDeleteAgent,
+      voiceRisk: "never",
+    });
+  }
+
+  const sections: MenuSection[] = [];
+  if (assistantItems.length > 0) {
+    sections.push({
+      items: assistantItems,
+      label: t(roomSurfaceMessages.agentMenuSection, { name: roomName }),
+    });
+  }
+  if (lifecycleItems.length > 0) {
+    sections.push({
+      danger: true,
+      items: lifecycleItems,
+      label: t(roomSurfaceMessages.lifecycleSection),
+    });
+  }
+  return sections;
 }

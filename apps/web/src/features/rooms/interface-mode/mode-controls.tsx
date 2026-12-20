@@ -3,7 +3,10 @@ import {
   ArrowLeft01Icon,
   Cancel01Icon,
   Clock01Icon,
+  LayoutTwoColumnIcon,
+  PlayIcon,
   Search01Icon,
+  Settings01Icon,
   SidebarLeftIcon,
   SparklesIcon,
   PlusSignIcon,
@@ -11,11 +14,13 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
+import { desktopPlatform } from "@/app/desktop-shell";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useCoreModuleEnabled } from "@/features/core-modules";
 import { crewEntryMessages as crewEntry } from "@/features/crew/crew-entry.messages";
+import { isMacLikePlatform } from "@/features/search/search-shortcut";
 import { useT } from "@/i18n/use-translation";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -210,88 +215,95 @@ export function ComposerTools({ attach }: { attach: () => void }) {
   );
 }
 
+function settingsShortcutBadge(): string {
+  const platform = desktopPlatform();
+  return platform === "darwin" ||
+    (platform === undefined && isMacLikePlatform())
+    ? "⌘,"
+    : "Ctrl ,";
+}
+
 export function useModeMenu(roomId?: string, directAgentActorId?: string) {
   const openTeachTask = useRoomTeachTask(roomId, directAgentActorId);
   const t = useT();
   const mode = useInterfaceMode();
-  const onboarding = useOptionalOnboardingLx();
-  const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const [exploring, setExploring] = useState(false);
+
+  // Expert Mode moves global entries (Interface mode, Pair Phone, Onboarding Guide)
+  // to the bottom-left Account menu & Cmd+K, and Direct Agent teaching to the
+  // topbar Agent identity capsule. Only Simple Mode keeps a compact 2-item
+  // Mode & settings section here so Simple Mode stays strictly leaner than Expert.
+  const simple = Boolean(mode?.simple);
   const items: ActionMenuItem[] = [];
-  if (mode) {
+  if (mode && simple) {
     const showExploreEntry = Boolean(mode.showExplore || exploring);
-    if (showExploreEntry)
-      items.push({ label: t(m.explore), onSelect: () => mode.explore() });
-    items.push({
-      label: t(m.mode),
-      children: (["simple", "expert"] as const).map((key) => {
-        const isSelectedDefault =
-          (mode.simple || mode.preview) === (key === "simple");
-        return {
-          checked: isSelectedDefault,
-          id: `interface-mode:${key}`,
-          label: t(m[key]),
-          onSelect: () => mode.choose(key),
-          trailing: isSelectedDefault ? (
-            <Icon icon={Tick02Icon} size={14} />
-          ) : undefined,
-        };
-      }),
-    });
-    if (mode.simple) {
-      const currentRhythm = mode.replyRhythm ?? "concise";
-      if (mode.setReplyRhythm) {
-        items.push({
-          label: t(m.rhythmLabel),
-          children: (["concise", "detailed"] as const).map((rhythm) => {
-            const active = currentRhythm === rhythm;
+    items.push(
+      {
+        children: [
+          ...(["simple", "expert"] as const).map((key) => {
+            const isSelectedDefault =
+              (mode.simple || mode.preview) === (key === "simple");
             return {
-              checked: active,
-              id: `reply-rhythm:${rhythm}`,
-              label: t(
-                rhythm === "concise" ? m.rhythmConcise : m.rhythmDetailed,
-              ),
-              onSelect: () => mode.setReplyRhythm?.(rhythm),
-              trailing: active ? (
+              checked: isSelectedDefault,
+              id: `interface-mode:${key}`,
+              label: t(m[key]),
+              onSelect: () => mode.choose(key),
+              trailing: isSelectedDefault ? (
                 <Icon icon={Tick02Icon} size={14} />
               ) : undefined,
             };
           }),
-        });
-      }
-      items.push(
-        { label: t(m.actions), onSelect: mode.openActions },
-        { label: t(m.settings), onSelect: mode.openSettings },
-        ...(showExploreEntry
-          ? []
-          : [{ label: t(m.preview), onSelect: () => mode.explore() }]),
-      );
-    }
-    if (openTeachTask && !mode.simple) {
-      items.push({
-        label: t(teachTaskEntryMessages.actionLabel),
-        onSelect: () => openTeachTask("composer_menu"),
-      });
-    }
-    if (onboarding) {
-      if (companionMeshEnabled) {
-        items.push({
-          label: t(onboardingLxEntryMessages.pairPhoneLabel),
-          onSelect: () => onboarding.openPhonePairing(),
-        });
-      }
-      items.push({
-        label: t(onboardingLxEntryMessages.guideLabel),
-        onSelect: () => onboarding.openGuide({ mode: "revisit" }),
-      });
-    }
+          {
+            id: showExploreEntry
+              ? "interface-mode:explore"
+              : "interface-mode:preview",
+            label: t(showExploreEntry ? m.explore : m.preview),
+            onSelect: () => mode.explore(),
+            separatorBefore: true,
+          },
+        ],
+        icon: <Icon icon={LayoutTwoColumnIcon} size={14} />,
+        id: "mode-switch",
+        label: t(m.mode),
+      },
+      {
+        icon: <Icon icon={Settings01Icon} size={14} />,
+        id: "mode-settings",
+        label: t(m.settings),
+        onSelect: mode.openSettings,
+        shortcut: settingsShortcutBadge(),
+      },
+    );
   }
+
+  // Group Rooms have no single Agent identity capsule on the left; keep
+  // "Show Assistant How" reachable in Group Room conversation actions.
+  const groupTeachAction: ActionMenuItem | undefined =
+    !simple && !directAgentActorId && openTeachTask
+      ? {
+          icon: <Icon icon={PlayIcon} size={14} />,
+          id: "room-teach-task",
+          label: t(teachTaskEntryMessages.actionLabel),
+          onSelect: () => openTeachTask("composer_menu"),
+          trailing: (
+            <kbd
+              aria-hidden="true"
+              className="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 text-[10px] font-medium leading-none text-muted-foreground"
+            >
+              {t(teachTaskEntryMessages.slashCommand)}
+            </kbd>
+          ),
+        }
+      : undefined;
+
   return {
+    groupTeachAction,
     items,
     onOpenChange: (open: boolean) => {
       setExploring(open && Boolean(mode?.showExplore));
       if (open && mode?.showExplore) mode.markExplored();
     },
+    simple,
   };
 }
 
