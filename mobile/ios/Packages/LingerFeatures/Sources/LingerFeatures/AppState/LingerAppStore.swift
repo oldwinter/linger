@@ -159,6 +159,19 @@ public final class LingerAppStore {
     public var helpersShowCreateSheet: Bool = false
     public var helpersSaveSnippetTarget: MessageDTO?
 
+    // Wave 7 Library (Docs, Wiki, Memory), Global Search, Terminals & Workspace state
+    public private(set) var docsController: DocsController
+    public private(set) var wikiMemoryController: WikiMemoryController
+    public private(set) var globalSearchController: GlobalSearchController
+    public private(set) var terminalsController: TerminalsController
+    public private(set) var workspaceController: WorkspaceController
+    public var librarySubTab: LibraryTabKey = .docs
+    public var libraryNavigationPath: [LibraryNavDestination] = []
+    public var showGlobalSearchModal: Bool = false
+    public var globalSearchInitialQuery: String = ""
+    public var debugOpenCreateNoteOnLaunch: Bool = false
+    public var debugOpenReaderEditOnLaunch: Bool = false
+
     // Security, Isolation & Discovery
     public let isolation: AccountIsolationCoordinator
     public let lockController: AppLockController
@@ -173,6 +186,7 @@ public final class LingerAppStore {
     public var autoplayWave4: Bool { launchConfig.autoplayWave4 }
     public var autoplayWave5: Bool { launchConfig.autoplayWave5 }
     public var autoplayWave6: Bool { launchConfig.autoplayWave6 }
+    public var autoplayWave7: Bool { launchConfig.autoplayWave7 }
 
     internal let bridge: any CoreBridgeClient
     internal let launchConfig: LaunchConfiguration
@@ -262,6 +276,37 @@ public final class LingerAppStore {
             onRefreshScopes: { _ in },
             onRecordIsolation: { _ in }
         )
+        self.docsController = DocsController(
+            bridge: bridge,
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
+            languageProvider: { launchConfig.initialLanguage ?? .system },
+            onToast: { _, _ in },
+            onRefreshScopes: { _ in }
+        )
+        self.wikiMemoryController = WikiMemoryController(
+            bridge: bridge,
+            languageProvider: { launchConfig.initialLanguage ?? .system },
+            onToast: { _, _ in }
+        )
+        self.globalSearchController = GlobalSearchController(
+            bridge: bridge,
+            isolation: self.isolation,
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
+            languageProvider: { launchConfig.initialLanguage ?? .system }
+        )
+        self.terminalsController = TerminalsController(
+            bridge: bridge,
+            isDemoMode: { launchConfig.demoMode },
+            isOffline: { launchConfig.simulateOffline },
+            languageProvider: { launchConfig.initialLanguage ?? .system },
+            onToast: { _, _ in }
+        )
+        self.workspaceController = WorkspaceController(
+            bridge: bridge,
+            isOffline: { launchConfig.simulateOffline }
+        )
         self.simulatedOfflineOverride = launchConfig.simulateOffline
         self.opsController = OpsController(
             gateway: CoreBridgeOpsGateway(bridge: bridge),
@@ -301,6 +346,86 @@ public final class LingerAppStore {
             },
             onRecordIsolation: { [weak self] helperIds in
                 self?.isolation.recordHelpersState(cachedHelperIDs: helperIds)
+            }
+        )
+        self.docsController = DocsController(
+            bridge: bridge,
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            },
+            onRefreshScopes: { [weak self] scopes in
+                await self?.refreshAllScopes(scopes: scopes)
+            },
+            onRecordRecentOpen: { [weak self] docId, image in
+                self?.isolation.recordRecentDocument(docId, image: image)
+            },
+            onRemoveRecentDoc: { [weak self] docId in
+                self?.isolation.removeRecentDocument(docId)
+            }
+        )
+        self.wikiMemoryController = WikiMemoryController(
+            bridge: bridge,
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            }
+        )
+        self.globalSearchController = GlobalSearchController(
+            bridge: bridge,
+            isolation: self.isolation,
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            demoDocumentsProvider: { [weak self] in
+                guard let self else { return [] }
+                var seen: Set<String> = []
+                var all: [DocItemDTO] = []
+                for tree in self.docsController.treesByKey.values {
+                    for doc in tree.documents where seen.insert(doc.id).inserted {
+                        all.append(doc)
+                    }
+                    for node in tree.nodes {
+                        if let doc = node.document, seen.insert(doc.id).inserted {
+                            all.append(doc)
+                        }
+                    }
+                }
+                for doc in self.libraryScope.documents where seen.insert(doc.id).inserted {
+                    all.append(doc)
+                }
+                if all.isEmpty && self.core.demoMode {
+                    all = Wave7DemoFixtures.demoDocsTree(view: .my, roomId: "", language: self.languagePreference).documents
+                }
+                return all
+            },
+            demoRoomsProvider: { [weak self] in self?.roomsScope.rooms ?? [] },
+            demoIssuesProvider: { [weak self] in self?.workController.issues ?? [] },
+            demoRoutinesProvider: { [weak self] in self?.workController.routines ?? [] },
+            demoHelpersProvider: { [weak self] in self?.helpersController.activeHelpers ?? [] }
+        )
+        self.terminalsController = TerminalsController(
+            bridge: bridge,
+            isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            languageProvider: { [weak self] in self?.languagePreference ?? .system },
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            },
+            onRefreshLiveScope: { [weak self] in
+                await self?.refreshAllScopes(scopes: ["core", "live"])
+            },
+            onRecordTerminalAddress: { [weak self] address in
+                self?.isolation.recordDevToolsState(terminalAddress: address)
+            }
+        )
+        self.workspaceController = WorkspaceController(
+            bridge: bridge,
+            isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
+            onRecordWorkspaces: { [weak self] ids in
+                self?.isolation.recordDevToolsState(workspaceIDs: ids)
             }
         )
     }
@@ -561,6 +686,7 @@ public final class LingerAppStore {
             await applyWave4DebugLaunchConfiguration()
             await applyWave5DebugLaunchConfiguration()
             await applyWave6DebugLaunchConfiguration()
+            await applyWave7DebugLaunchConfiguration()
             await flushDeepLinksIfReady()
         } catch {
             startupError = error.localizedDescription
@@ -732,6 +858,7 @@ public final class LingerAppStore {
                 }
                 workController.syncScope(scopeKey)
                 helpersController.syncScope(scopeKey)
+                syncWave7ControllersWithCurrentScope()
                 rebindModeSession()
             }
             if let decodedHosts = resp.decodeScope([HostProfileDTO].self, forKey: "hosts") {
@@ -1579,6 +1706,14 @@ public final class LingerAppStore {
                 openHelpers()
             case .helper(let helperId):
                 openHelperDetail(helperId)
+            case .search(let query):
+                openGlobalSearch(initialQuery: query, fromLibrary: false)
+            case .document(let docId):
+                openDocumentReader(docId: docId, title: "", fromLibraryStack: false)
+            case .terminals:
+                openTerminals()
+            case .workspace(let cwd):
+                openWorkspaceBrowser(initialCwd: cwd)
             case .pair, .none:
                 break
             }
@@ -1680,6 +1815,9 @@ public final class LingerAppStore {
                     }
                     await self.handleWave5DirtyScopes(dirty)
                     await self.handleWave6DirtyScopes(dirty)
+                    await self.handleWave7DirtyScopes(dirty)
+                case "terminals.output":
+                    self.handleWave7TerminalOutputEvent(envelope.data)
                 case "route.changed":
                     if let ev = try? envelope.data?.decode(RouteEventDTO.self),
                        ev.kind == "upgrade",

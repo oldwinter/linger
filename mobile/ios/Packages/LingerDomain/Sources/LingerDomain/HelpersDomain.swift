@@ -58,6 +58,9 @@ public enum HelpersNavDestination: Hashable, Sendable {
     case helperDetail(String)
     case archivedHelpers
     case roomChat(roomId: String, focusMessageId: String? = nil)
+    case terminalsList
+    case terminalDetail(address: String, computerId: String, preferConversation: Bool = false)
+    case workspaceBrowser(initialCwd: String? = nil)
 }
 
 // MARK: - Grouping & Update Patch

@@ -2193,23 +2193,26 @@ public struct TenantAgentDTO: Codable, Sendable, Equatable, Identifiable {
 }
 
 public struct LibraryScopeDTO: Codable, Sendable, Equatable {
+    public var documents: [DocItemDTO]
     public var agents: [TenantAgentDTO]
     public var actors: [ActorRefDTO]
     public var skillManifests: [SkillManifestDTO]
     public var actorAvatars: [String: ResolvedAvatarDTO]
 
     enum CodingKeys: String, CodingKey {
-        case agents, actors
+        case documents, agents, actors
         case skillManifests = "skill_manifests"
         case actorAvatars = "actor_avatars"
     }
 
     public init(
+        documents: [DocItemDTO] = [],
         agents: [TenantAgentDTO] = [],
         actors: [ActorRefDTO] = [],
         skillManifests: [SkillManifestDTO] = [],
         actorAvatars: [String: ResolvedAvatarDTO] = [:]
     ) {
+        self.documents = documents
         self.agents = agents
         self.actors = actors
         self.skillManifests = skillManifests
@@ -2218,6 +2221,7 @@ public struct LibraryScopeDTO: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.documents = (try? c.decode([DocItemDTO].self, forKey: .documents)) ?? []
         self.agents = (try? c.decode([TenantAgentDTO].self, forKey: .agents)) ?? []
         self.actors = (try? c.decode([ActorRefDTO].self, forKey: .actors)) ?? []
         self.skillManifests = (try? c.decode([SkillManifestDTO].self, forKey: .skillManifests)) ?? []

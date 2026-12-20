@@ -46,6 +46,13 @@ extension LingerAppStore {
         if copy.skillManifests.isEmpty {
             copy.skillManifests = Wave3DemoFixtures.defaultSkills(language: languagePreference)
         }
+        if copy.documents.isEmpty {
+            copy.documents = Wave7DemoFixtures.demoDocsTree(
+                view: .my,
+                roomId: "",
+                language: languagePreference
+            ).documents
+        }
         return copy
     }
 
@@ -71,6 +78,7 @@ extension LingerAppStore {
         focusCoordinator.reset()
         clearWave5LiveOpsState()
         clearWave6WorkAndHelpersState()
+        clearWave7LibrarySearchTerminalsState()
         draftRevision &+= 1
     }
 

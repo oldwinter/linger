@@ -76,6 +76,23 @@ public enum Wave6DebugDestination: Equatable, Sendable {
     case chatRoutineFull(roomId: String, messageId: String)
 }
 
+public enum Wave7DebugDestination: Equatable, Sendable {
+    case none
+    case libraryDocs
+    case libraryDocsRecent
+    case libraryDocsCreateNote
+    case libraryReader(docId: String?)
+    case libraryReaderEdit(docId: String?)
+    case libraryWiki
+    case libraryMemory
+    case search(query: String)
+    case terminals
+    case terminalDetail(address: String?, conversation: Bool)
+    case terminalOffline
+    case workspace
+    case workspaceGitDiff
+}
+
 public struct LaunchConfiguration: Equatable, Sendable {
     public let demoMode: Bool
     public let initialTheme: AppThemePreference?
@@ -88,6 +105,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let wave4Destination: Wave4DebugDestination
     public let wave5Destination: Wave5DebugDestination
     public let wave6Destination: Wave6DebugDestination
+    public let wave7Destination: Wave7DebugDestination
     public let initialDraft: String?
     public let simulateOffline: Bool
     public let simulateMultiHost: Bool
@@ -98,6 +116,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let autoplayWave4: Bool
     public let autoplayWave5: Bool
     public let autoplayWave6: Bool
+    public let autoplayWave7: Bool
 
     public init(
         demoMode: Bool = false,
@@ -111,6 +130,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         wave4Destination: Wave4DebugDestination = .none,
         wave5Destination: Wave5DebugDestination = .none,
         wave6Destination: Wave6DebugDestination = .none,
+        wave7Destination: Wave7DebugDestination = .none,
         initialDraft: String? = nil,
         simulateOffline: Bool = false,
         simulateMultiHost: Bool = false,
@@ -120,7 +140,8 @@ public struct LaunchConfiguration: Equatable, Sendable {
         autoplayWave3: Bool = false,
         autoplayWave4: Bool = false,
         autoplayWave5: Bool = false,
-        autoplayWave6: Bool = false
+        autoplayWave6: Bool = false,
+        autoplayWave7: Bool = false
     ) {
         self.demoMode = demoMode
         self.initialTheme = initialTheme
@@ -133,6 +154,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.wave4Destination = wave4Destination
         self.wave5Destination = wave5Destination
         self.wave6Destination = wave6Destination
+        self.wave7Destination = wave7Destination
         self.initialDraft = initialDraft
         self.simulateOffline = simulateOffline
         self.simulateMultiHost = simulateMultiHost
@@ -143,6 +165,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.autoplayWave4 = autoplayWave4
         self.autoplayWave5 = autoplayWave5
         self.autoplayWave6 = autoplayWave6
+        self.autoplayWave7 = autoplayWave7
     }
 
     public static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> LaunchConfiguration {
@@ -295,6 +318,48 @@ public struct LaunchConfiguration: Equatable, Sendable {
             }
         }
 
+        let wave7Destination: Wave7DebugDestination
+        switch rawRoute.lowercased() {
+        case "library:docs": wave7Destination = .libraryDocs
+        case "library:recent": wave7Destination = .libraryDocsRecent
+        case "library:new-note": wave7Destination = .libraryDocsCreateNote
+        case "library:reader": wave7Destination = .libraryReader(docId: nil)
+        case "library:reader-edit": wave7Destination = .libraryReaderEdit(docId: nil)
+        case "library:wiki": wave7Destination = .libraryWiki
+        case "library:memory": wave7Destination = .libraryMemory
+        case "search": wave7Destination = .search(query: "")
+        case "terminals": wave7Destination = .terminals
+        case "terminals:detail": wave7Destination = .terminalDetail(address: nil, conversation: false)
+        case "terminals:conversation": wave7Destination = .terminalDetail(address: nil, conversation: true)
+        case "terminals:offline": wave7Destination = .terminalOffline
+        case "workspace": wave7Destination = .workspace
+        case "workspace:diff": wave7Destination = .workspaceGitDiff
+        default:
+            if routeParts.first?.lowercased() == "search", routeParts.count >= 2 {
+                wave7Destination = .search(query: routeParts.dropFirst().joined(separator: ":"))
+            } else if routeParts.first?.lowercased() == "library", routeParts.count >= 3 {
+                switch routeParts[1].lowercased() {
+                case "reader":
+                    wave7Destination = .libraryReader(docId: routeParts[2])
+                case "reader-edit":
+                    wave7Destination = .libraryReaderEdit(docId: routeParts[2])
+                default:
+                    wave7Destination = .none
+                }
+            } else if routeParts.first?.lowercased() == "terminals", routeParts.count >= 3 {
+                switch routeParts[1].lowercased() {
+                case "detail":
+                    wave7Destination = .terminalDetail(address: routeParts.dropFirst(2).joined(separator: ":"), conversation: false)
+                case "conversation":
+                    wave7Destination = .terminalDetail(address: routeParts.dropFirst(2).joined(separator: ":"), conversation: true)
+                default:
+                    wave7Destination = .none
+                }
+            } else {
+                wave7Destination = .none
+            }
+        }
+
         return LaunchConfiguration(
             demoMode: demoMode,
             initialTheme: theme,
@@ -307,8 +372,9 @@ public struct LaunchConfiguration: Equatable, Sendable {
             wave4Destination: wave4Destination,
             wave5Destination: wave5Destination,
             wave6Destination: wave6Destination,
+            wave7Destination: wave7Destination,
             initialDraft: value(after: "--draft"),
-            simulateOffline: arguments.contains("--offline") || wave5Destination == .offline,
+            simulateOffline: arguments.contains("--offline") || wave5Destination == .offline || wave7Destination == .terminalOffline,
             simulateMultiHost: arguments.contains("--multi-host-demo"),
             startBiometricLocked: arguments.contains("--biometric-locked") || wave2Destination == .lockOverlay,
             autoplayDemo: arguments.contains("--autoplay-demo"),
@@ -316,7 +382,8 @@ public struct LaunchConfiguration: Equatable, Sendable {
             autoplayWave3: arguments.contains("--autoplay-wave3"),
             autoplayWave4: arguments.contains("--autoplay-wave4"),
             autoplayWave5: arguments.contains("--autoplay-wave5"),
-            autoplayWave6: arguments.contains("--autoplay-wave6")
+            autoplayWave6: arguments.contains("--autoplay-wave6"),
+            autoplayWave7: arguments.contains("--autoplay-wave7")
         )
     }
 }
