@@ -8,7 +8,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { readTsFunctionBlock } from "./wave2-desktop-companion-idor-ratchet.mjs";
+import * as desktopCompanionGuard from "./wave2-desktop-companion-idor-ratchet.mjs";
 import {
   evaluateMonotonicGaps,
   readTsMethodBlock,
@@ -22,6 +22,7 @@ const GUARD_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT_DEFAULT = path.resolve(GUARD_DIR, "../..");
 const GUARD_ID = "round49-model-queue-concurrency-ratchet";
 const BASELINE_KEY = "round49_model_queue_concurrency_legacy_gaps";
+const { readTsFunctionBlock } = desktopCompanionGuard;
 
 const FILES = {
   queueConfig:
