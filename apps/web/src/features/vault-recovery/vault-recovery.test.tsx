@@ -294,6 +294,25 @@ describe("VaultRecoveryPage", () => {
     await screen.findByText("Local edits applied. Safety snapshot saved.");
   });
 
+  it("keeps the title readable when desktop header actions are present (#1843)", async () => {
+    const desktopBridge: DesktopVaultMirrorBridge = {
+      openFolder: vi.fn(async () => ({ ok: true as const })),
+      revealPath: vi.fn(async () => ({ ok: true as const })),
+      openInObsidian: vi.fn(async () => ({ ok: true as const })),
+    };
+    renderPage({ desktopBridge });
+
+    await screen.findByRole("button", { name: "Open Local Folder" });
+    const header = screen.getByTestId("vault-recovery-header");
+    const headerTitle = screen.getByTestId("vault-recovery-header-title");
+    const headerActions = screen.getByTestId("vault-recovery-header-actions");
+
+    expect(header).toHaveClass("flex-col");
+    expect(headerTitle).toHaveClass("w-full");
+    expect(headerActions).toHaveClass("w-full");
+    expect(within(headerActions).getAllByRole("button")).toHaveLength(5);
+  });
+
   it("shows Web-only ZIP download fallback when desktop bridge is absent", async () => {
     const client = makeFakeClient({
       is_local_installation: false,

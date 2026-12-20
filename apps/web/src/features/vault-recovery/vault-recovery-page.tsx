@@ -434,8 +434,14 @@ export function VaultRecoveryPage({
     <main className="mx-auto w-full max-w-5xl space-y-5 pb-12">
       {/* Header & Top Quick Actions */}
       <header className="rounded-2xl border border-app-border bg-app-surface p-5">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0 flex-1 space-y-1">
+        <div
+          className="flex flex-col gap-3"
+          data-testid="vault-recovery-header"
+        >
+          <div
+            className="w-full space-y-1"
+            data-testid="vault-recovery-header-title"
+          >
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-lg font-semibold text-app-ink">
                 {t(m.pageTitle)}
@@ -451,7 +457,7 @@ export function VaultRecoveryPage({
           </div>
 
           <div
-            className="flex min-w-0 max-w-full flex-wrap items-center gap-2"
+            className="flex w-full min-w-0 max-w-full flex-wrap items-center gap-2"
             data-testid="vault-recovery-header-actions"
           >
             {canOpenDesktopFolder ? (
