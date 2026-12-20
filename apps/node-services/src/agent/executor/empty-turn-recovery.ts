@@ -100,7 +100,7 @@ export interface EmptyTurnRecoveryCandidate {
   readonly aborted: boolean;
   readonly replyDelivery: Pick<
     ReplyDelivery,
-    "awaitingHuman" | "replyUndelivered" | "counts"
+    "awaitingHuman" | "replyUndelivered" | "messageWriteDeclined" | "counts"
   >;
   readonly observedMessages: readonly Message[];
   readonly stopHook: {
@@ -131,6 +131,7 @@ export function isEmptyTurnRecoveryCandidate(
   }
   if (input.contextKind === "meta") {
     if (input.stopHook.replyConfirmed || input.stopHook.blocked) return false;
+    if (input.replyDelivery.messageWriteDeclined) return false;
     if (input.replyDelivery.replyUndelivered) return false;
     if (input.replyDelivery.counts().deliveredMessageWrites > 0) return false;
   }
@@ -200,7 +201,7 @@ export interface EmptyTurnRecoveryAttempt {
   readonly signal: AbortSignal;
   readonly replyDelivery: Pick<
     ReplyDelivery,
-    "awaitingHuman" | "replyUndelivered" | "counts"
+    "awaitingHuman" | "replyUndelivered" | "messageWriteDeclined" | "counts"
   >;
   readonly observedMessages: readonly Message[];
   readonly stopHook: { replyConfirmed: boolean; readonly blocked: boolean };

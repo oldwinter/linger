@@ -224,6 +224,7 @@ export interface RunStopHookInput {
   /** True when the Runtime reports it is returning from a prior stop block. */
   readonly stopHookActive: boolean;
   readonly canDraftRoomReply?: true;
+  readonly messageWriteDeclined?: true;
   /** Original inputs this Run took up so far (initial messages and applied steers). */
   readonly inputs: readonly Message[];
 }
