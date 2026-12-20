@@ -3012,9 +3012,14 @@ describe("Copy folder contents", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Open folder Design" }),
     );
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Copy contents" }),
+    const copyButton = await screen.findByRole("button", {
+      name: "Copy link list",
+    });
+    expect(copyButton).toHaveAttribute(
+      "title",
+      "Copy all 2 visible document links as a Markdown list",
     );
+    fireEvent.click(copyButton);
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(
@@ -3029,7 +3034,7 @@ describe("Copy folder contents", () => {
     expect(await screen.findByText("Copied")).toBeVisible();
   });
 
-  it("omits Copy contents while the tree loads with no documents", async () => {
+  it("omits Copy link list while the tree loads with no documents", async () => {
     const runtime = await signedInRuntime();
     runtime.server.on(
       "GET",
@@ -3042,10 +3047,10 @@ describe("Copy folder contents", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "Library" }),
     ).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Copy contents" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy link list" })).toBeNull();
   });
 
-  it("omits Copy contents in an empty folder", async () => {
+  it("omits Copy link list in an empty folder", async () => {
     const runtime = await signedInRuntime();
     seedFolder(runtime, "copy-contents-empty", { name: "Empty" });
     renderPage(runtime);
@@ -3055,7 +3060,7 @@ describe("Copy folder contents", () => {
     );
 
     expect(await screen.findByText("This folder is empty")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Copy contents" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy link list" })).toBeNull();
   });
 
   it("reports a refused clipboard write instead of Copied", async () => {
@@ -3083,7 +3088,7 @@ describe("Copy folder contents", () => {
       await screen.findByRole("button", { name: "Open folder Design" }),
     );
     fireEvent.click(
-      await screen.findByRole("button", { name: "Copy contents" }),
+      await screen.findByRole("button", { name: "Copy link list" }),
     );
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Copy failed");

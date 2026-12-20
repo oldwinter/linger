@@ -28,10 +28,12 @@ import {
   formatShortGigabytes,
   getDesktopResourcesApi,
   resourceStatusToneClass,
+  type ResourceFeedback,
   type ResourceHealth,
   type ResourceSnapshot,
   type WebDesktopResourcesApi,
 } from "./resource-manager-client";
+import { formatActionFeedback } from "./resource-manager-format";
 import { resourceManagerMessages as m } from "./resource-manager.messages";
 import { useResourceHealth } from "./use-resource-manager";
 
@@ -145,10 +147,18 @@ function ResourceCapsulePopover({
   const navigate = useNavigate();
   const [snapshot, setSnapshot] = useState<ResourceSnapshot | null>(null);
   const [relieving, setRelieving] = useState(false);
-  const [reliefError, setReliefError] = useState<string | null>(null);
+  const [reliefFeedback, setReliefFeedback] = useState<ResourceFeedback | null>(
+    null,
+  );
+  const [trackedTenantId, setTrackedTenantId] = useState(tenantId);
   const [coords, setCoords] = useState<PopoverCoords>(() =>
     computeCapsulePopoverCoords(anchorRef.current),
   );
+
+  if (trackedTenantId !== tenantId) {
+    setTrackedTenantId(tenantId);
+    setReliefFeedback(null);
+  }
 
   useEffect(() => {
     let active = true;
@@ -182,20 +192,23 @@ function ResourceCapsulePopover({
   const reclaimBytes =
     snapshot?.summary.reclaimableEstimateBytes ??
     health.reclaimableEstimateBytes;
+  const isCritical = health.hostMemoryPressure === "critical";
+  const isWarning = health.hostMemoryPressure === "warning";
+  const isElevated = isCritical || isWarning || health.knownOrphanCount > 0;
 
   async function handleRelief() {
     setRelieving(true);
-    setReliefError(null);
+    setReliefFeedback(null);
     try {
       const res = await client.runAction({ action: "one_click_relief" });
-      if (!res.ok) {
-        setReliefError(t(m.actionFailed));
-      }
+      setReliefFeedback(
+        formatActionFeedback({ action: "one_click_relief" }, res, t),
+      );
       await onReliefDone();
       const updated = await client.getSnapshot().catch(() => null);
       if (updated) setSnapshot(updated);
     } catch {
-      setReliefError(t(m.actionFailed));
+      setReliefFeedback({ tone: "danger", text: t(m.actionFailed) });
     } finally {
       setRelieving(false);
     }
@@ -211,18 +224,46 @@ function ResourceCapsulePopover({
       role="dialog"
       style={{ left: `${coords.left}px`, top: `${coords.top}px` }}
     >
-      <div className="flex items-center justify-between gap-2 pb-2.5">
-        <div className="flex items-center gap-2">
-          <Icon className="text-muted-foreground" icon={CpuIcon} size={15} />
-          <span className="text-xs font-semibold text-foreground">
+      <div className="flex items-center justify-between gap-2 pb-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Icon
+            className="shrink-0 text-muted-foreground"
+            icon={CpuIcon}
+            size={15}
+          />
+          <span className="truncate text-xs font-semibold text-foreground">
             {t(m.popoverTitle)}
           </span>
+          {isElevated ? (
+            <span
+              className={cn(
+                "shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                resourceStatusToneClass(isCritical ? "danger" : "warning"),
+              )}
+              data-testid="popover-pressure-badge"
+            >
+              {isCritical ? t(m.statusCritical) : t(m.statusBusy)}
+            </span>
+          ) : null}
         </div>
-        <span className="font-mono text-xs font-medium text-muted-foreground tabular-nums">
+        <span className="shrink-0 font-mono text-xs font-medium text-muted-foreground tabular-nums">
           {formatShortGigabytes(health.hostRamUsedBytes)} /{" "}
           {formatShortGigabytes(health.hostRamTotalBytes)}
         </span>
       </div>
+
+      {reclaimBytes > 0 || isElevated ? (
+        <p
+          className="pb-2.5 text-[11px] leading-4 text-muted-foreground tabular-nums"
+          data-testid="popover-relief-hint"
+        >
+          {reclaimBytes > 0
+            ? t(m.reclaimablePreview, {
+                size: formatResourceMemory(reclaimBytes),
+              })
+            : t(m.popoverReliefSafeHint)}
+        </p>
+      ) : null}
 
       <div className="border-t border-border/60 pt-2.5">
         <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">
@@ -258,22 +299,23 @@ function ResourceCapsulePopover({
         )}
       </div>
 
-      {reliefError ? (
+      {reliefFeedback ? (
         <div
           className={cn(
             "mt-2.5 rounded-lg border px-2.5 py-1.5 text-[11px]",
-            resourceStatusToneClass("danger"),
+            resourceStatusToneClass(reliefFeedback.tone),
           )}
-          data-testid="popover-relief-error"
-          role="alert"
+          data-testid="popover-relief-feedback"
+          role={reliefFeedback.tone === "success" ? "status" : "alert"}
         >
-          {reliefError}
+          {reliefFeedback.text}
         </div>
       ) : null}
 
       <div className="mt-3 flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">
         <Button
           data-testid="popover-one-click-relief"
+          data-voice-risk="never"
           disabled={relieving}
           loading={relieving}
           onClick={() => void handleRelief()}
@@ -281,11 +323,13 @@ function ResourceCapsulePopover({
           tone="primary"
         >
           <Icon icon={CleanIcon} size={13} />
-          {reclaimBytes > 0
-            ? t(m.oneClickReliefWithSize, {
-                size: formatResourceMemory(reclaimBytes),
-              })
-            : t(m.oneClickRelief)}
+          {relieving
+            ? t(m.oneClickReliefRunning)
+            : reclaimBytes > 0
+              ? t(m.oneClickReliefWithSize, {
+                  size: formatResourceMemory(reclaimBytes),
+                })
+              : t(m.oneClickRelief)}
         </Button>
         <Button
           data-testid="popover-view-all"
@@ -376,15 +420,18 @@ export function ResourceHealthCapsule({
   const isElevated =
     health.hostMemoryPressure !== "normal" || health.knownOrphanCount > 0;
 
-  // Owner rule: Simple Mode hides the capsule completely when host is healthy and has 0 orphans.
-  if (isSimple && !isElevated) {
+  // Owner rule: Simple Mode hides the capsule completely when host is healthy
+  // and has 0 orphans, unless the popover is already open so the user can read
+  // relief confirmation before dismissing it.
+  if (isSimple && !isElevated && !open) {
     return null;
   }
 
   const isCritical = health.hostMemoryPressure === "critical";
   const memory = formatShortGigabytes(health.hostRamUsedBytes);
-  const warning =
-    health.knownOrphanCount > 0
+  const simpleLabel = !isElevated
+    ? t(m.statusHealthy)
+    : health.knownOrphanCount > 0
       ? t(m.capsuleSimpleLeftovers, { count: health.knownOrphanCount })
       : t(m.capsuleSimpleHigh);
   const pressure = t(
@@ -441,7 +488,7 @@ export function ResourceHealthCapsule({
         )}
         {!compact && (
           <span className="whitespace-nowrap tabular-nums">
-            {isSimple ? warning : memory}
+            {isSimple ? simpleLabel : memory}
           </span>
         )}
       </button>

@@ -49,10 +49,7 @@ import { OnboardingLxProvider } from "@/features/onboarding-lx/context";
 import { TeachTaskProvider } from "@/features/teach-task/entry";
 import { isBriefingSourceRoomEligible } from "@/features/pinned-widgets/tear-off";
 
-import {
-  ShellMemoryPressureBanner,
-  ShellTopbarCapsules,
-} from "@/features/resource-manager/shell-topbar-capsules";
+import { ShellTopbarCapsules } from "@/features/resource-manager/shell-topbar-capsules";
 import { TearOffHost } from "@/features/pinned-widgets/tear-off-host";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";
@@ -1205,7 +1202,6 @@ function RoomShellContent({
                   {settingsOpen ? null : <SimpleNonChatBar />}
                   <VoiceCallCapsuleHost anotherMeActorId={anotherMeActorId} />
                   <WrappedBanner />
-                  <ShellMemoryPressureBanner tenantId={tenantId} />
                   {onConnectComputer ? (
                     <div
                       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"

@@ -18,7 +18,6 @@ import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
-import { MemoryPressureBanner } from "./memory-pressure-banner";
 import {
   DEFAULT_RESOURCE_POLICY,
   type ResourceHealth,
@@ -960,7 +959,7 @@ describe("Direct Resource Manager routing independence (P1-11)", () => {
 });
 
 describe("Shared single in-flight health polling (P2-19)", () => {
-  it("deduplicates health polling to a single IPC call across simultaneous desktop capsule, mobile capsule, and banner mounts", async () => {
+  it("deduplicates health polling to a single IPC call across simultaneous desktop and compact capsule mounts", async () => {
     const client = makeMockClient(
       makeHealth({ hostMemoryPressure: "critical", knownOrphanCount: 2 }),
       makeSnapshot(),
@@ -972,7 +971,6 @@ describe("Shared single in-flight health polling (P2-19)", () => {
         <>
           <ResourceHealthCapsule client={client} compact tenantId="tenant-1" />
           <ResourceHealthCapsule client={client} tenantId="tenant-1" />
-          <MemoryPressureBanner client={client} tenantId="tenant-1" />
         </>,
       ),
     );
@@ -980,7 +978,7 @@ describe("Shared single in-flight health polling (P2-19)", () => {
     await waitFor(() => {
       expect(screen.getAllByTestId("resource-health-capsule")).toHaveLength(2);
     });
-    expect(screen.getByTestId("memory-pressure-banner")).toBeInTheDocument();
+    expect(screen.queryByTestId("memory-pressure-banner")).toBeNull();
     await act(async () => {
       await Promise.resolve();
     });
@@ -1006,11 +1004,54 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
     expect(screen.queryByTestId("resource-health-capsule")).toBeNull();
   });
 
-  it("surfaces gently in Simple Mode when pressure is elevated or orphans exist, and opens popover with Top 3", async () => {
-    const client = makeMockClient(
-      makeHealth({ hostMemoryPressure: "warning", knownOrphanCount: 2 }),
+  it("surfaces gently in Simple Mode when pressure is elevated or orphans exist, and runs One-Click Relief with confirmation feedback", async () => {
+    let relieved = false;
+    const baseClient = makeMockClient(
+      makeHealth({ hostMemoryPressure: "critical", knownOrphanCount: 2 }),
       makeSnapshot(),
     );
+    const client: WebDesktopResourcesApi = {
+      ...baseClient,
+      getHealth: vi.fn(async () =>
+        relieved
+          ? makeHealth({
+              hostMemoryPressure: "normal",
+              knownOrphanCount: 0,
+              knownOrphanBytes: 0,
+              reclaimableEstimateBytes: 0,
+            })
+          : makeHealth({
+              hostMemoryPressure: "critical",
+              knownOrphanCount: 2,
+              reclaimableEstimateBytes: 4.5 * GIB,
+            }),
+      ),
+      getSnapshot: vi.fn(async () =>
+        makeSnapshot(
+          relieved
+            ? {
+                summary: {
+                  ...makeSnapshot().summary,
+                  orphanCount: 0,
+                  orphanBytes: 0,
+                  reclaimableEstimateBytes: 0,
+                },
+              }
+            : {},
+        ),
+      ),
+      runAction: vi.fn(async (req) => {
+        relieved = true;
+        return {
+          ok: true,
+          action: req.action,
+          affectedCount: 2,
+          reclaimedBytesEstimate: 480 * MIB,
+          confirmedCount: 2,
+          failedCount: 0,
+        };
+      }),
+    };
     render(
       wrapWithInterfaceMode(
         true,
@@ -1024,8 +1065,66 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
     fireEvent.click(capsule);
     const popover = await screen.findByTestId("resource-health-popover");
     expect(popover).toBeInTheDocument();
-    expect(screen.getByTestId("popover-one-click-relief")).toBeInTheDocument();
+    expect(screen.getByTestId("popover-pressure-badge")).toHaveTextContent(
+      "Memory High",
+    );
+    expect(screen.getByTestId("popover-relief-hint")).toHaveTextContent(
+      /Active chats stay untouched/,
+    );
+    const reliefButton = screen.getByTestId("popover-one-click-relief");
+    expect(reliefButton).toHaveAttribute("data-voice-risk", "never");
     expect(screen.getByTestId("popover-view-all")).toBeInTheDocument();
+
+    // Clicking One-Click Relief keeps the popover open in Simple Mode so the user reads confirmation.
+    fireEvent.click(reliefButton);
+    await waitFor(() => {
+      expect(client.runAction).toHaveBeenCalledWith({
+        action: "one_click_relief",
+      });
+    });
+    const feedback = await screen.findByTestId("popover-relief-feedback");
+    expect(feedback).toHaveAttribute("role", "status");
+    expect(feedback).toHaveTextContent(
+      /Freed about 480 MB without interrupting active chats/,
+    );
+
+    // Dismissing the popover after memory recovers hides the Simple Mode capsule cleanly.
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("resource-health-capsule")).toBeNull();
+    });
+  });
+
+  it("navigates to Resource Manager when clicking View All inside the status bar popover", async () => {
+    const client = makeMockClient(
+      makeHealth({ hostMemoryPressure: "critical", knownOrphanCount: 1 }),
+      makeSnapshot(),
+    );
+    render(
+      <MemoryRouter initialEntries={["/t/tenant-1/library"]}>
+        <InterfaceContext value={{ simple: false } as never}>
+          <Routes>
+            <Route
+              element={
+                <ResourceHealthCapsule client={client} tenantId="tenant-1" />
+              }
+              path="/t/:tenantId/library"
+            />
+            <Route
+              element={
+                <div data-testid="resources-route-target">Resources</div>
+              }
+              path="/t/:tenantId/settings/system"
+            />
+          </Routes>
+        </InterfaceContext>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByTestId("resource-health-capsule"));
+    fireEvent.click(await screen.findByTestId("popover-view-all"));
+    await screen.findByTestId("resources-route-target");
+    expect(screen.queryByTestId("resource-health-popover")).toBeNull();
   });
 
   it("keeps compact memory warnings named, keyboard dismissible and icon-only", async () => {

@@ -105,12 +105,9 @@ export const resourceManagerMessages = defineMessages("resourceManager", {
   popoverTopConsumers: "Top Memory Consumers",
   popoverTopEmpty: "No heavy LingerX workloads active.",
   popoverLeftoversItem: "Background Leftovers ({count})",
+  popoverReliefSafeHint:
+    "Free idle background memory without interrupting active chats.",
   popoverViewAll: "View All",
-  bannerCriticalText:
-    "Computer memory is running low ({used} / {total}). Free idle background memory without affecting active chats.",
-  bannerOrphanText:
-    "{count} background leftover item(s) are using {size}. Clean them up safely in one click.",
-  bannerDismiss: "Dismiss",
   // Expert mode (Orca Resource Manager parity)
   expertPressureNormal: "NORMAL",
   expertPressureWarning: "WARNING",

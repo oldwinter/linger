@@ -33,8 +33,8 @@ import {
 import { resetLanguageForTest } from "@/i18n/language";
 
 import { ExpertProcessTree } from "../expert-process-tree";
-import { MemoryPressureBanner } from "../memory-pressure-banner";
 import { MinimalResourceView } from "../minimal-resource-view";
+import { ResourceHealthCapsule } from "../resource-health-capsule";
 import {
   DEFAULT_RESOURCE_POLICY,
   type ResourceHealth,
@@ -734,27 +734,28 @@ describe("System Town Polish: data-voice-risk Boundary Enforcement", () => {
       within(expContainer).getByRole("button", { name: "Simple View" }),
     ).not.toHaveAttribute("data-voice-risk");
 
-    // 3. MemoryPressureBanner
+    // 3. ResourceHealthCapsule popover (sole status-bar relief surface)
     const client = makeMockClient(makeHealth(), snapshot);
-    const { container: bannerContainer } = render(
+    render(
       <MemoryRouter initialEntries={["/t/ten-a/rooms"]}>
-        <MemoryPressureBanner client={client} tenantId="ten-a" />
+        <ResourceHealthCapsule
+          client={client}
+          defaultOpen
+          modeOverride="expert"
+          tenantId="ten-a"
+        />
       </MemoryRouter>,
     );
     await waitFor(() => {
-      expect(
-        within(bannerContainer).getByTestId("memory-pressure-banner"),
-      ).toBeInTheDocument();
+      expect(screen.getByTestId("resource-health-popover")).toBeInTheDocument();
     });
-    expect(
-      within(bannerContainer).getByRole("button", { name: "One-Click Relief" }),
-    ).toHaveAttribute("data-voice-risk", "never");
-    expect(
-      within(bannerContainer).getByRole("button", { name: "View All" }),
-    ).not.toHaveAttribute("data-voice-risk");
-    expect(
-      within(bannerContainer).getByRole("button", { name: "Dismiss" }),
-    ).toHaveAttribute("data-voice-close");
+    expect(screen.getByTestId("popover-one-click-relief")).toHaveAttribute(
+      "data-voice-risk",
+      "never",
+    );
+    expect(screen.getByTestId("popover-view-all")).not.toHaveAttribute(
+      "data-voice-risk",
+    );
 
     // 4. Local ModelRow (useModel + unload/download)
     const loadedModel = makeLocalModel({
@@ -868,33 +869,6 @@ describe("System Town Polish: Cross-Tenant & Mode Switch State Isolation", () =>
       expect(
         screen.getByTestId("resource-manager-minimal-view"),
       ).toBeInTheDocument();
-    });
-  });
-
-  it("re-shows MemoryPressureBanner after switching tenantId", async () => {
-    const client = makeMockClient(makeHealth());
-    const { rerender } = render(
-      <MemoryRouter initialEntries={["/t/tenant-a/rooms"]}>
-        <MemoryPressureBanner client={client} tenantId="tenant-a" />
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByTestId("memory-pressure-banner")).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
-    expect(
-      screen.queryByTestId("memory-pressure-banner"),
-    ).not.toBeInTheDocument();
-
-    rerender(
-      <MemoryRouter initialEntries={["/t/tenant-b/rooms"]}>
-        <MemoryPressureBanner client={client} tenantId="tenant-b" />
-      </MemoryRouter>,
-    );
-
-    await waitFor(() => {
-      expect(screen.getByTestId("memory-pressure-banner")).toBeInTheDocument();
     });
   });
 });
