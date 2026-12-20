@@ -1,0 +1,33 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const workItemClarityMessages = defineMessages("workItemClarity", {
+  lifecycleRegionAria: "Work item progress stages",
+  lifecycleHeading: "Progress",
+  lifecycleLockedByAgent: "Managed by the running Agent",
+  lifecycleLockedArchived: "Restore this item before changing its status",
+  lifecycleMoveTo: "Move to {stage}",
+  lifecycleNextAction: "Next: {stage}",
+  lifecycleUpdating: "Updating status\u2026",
+  waitingBasisRegionAria: "Waiting basis",
+  waitingBasisTitle: "Waiting on",
+  waitingApprovalFallback: "Waiting for your approval before continuing",
+  waitingBudgetFallback: "Paused because the task budget was reached",
+  waitingGenericFallback: "Paused until the next update arrives",
+  waitingWakeLabel: "Wakes when",
+  waitingSnoozeLabel: "Snoozed until",
+  waitingWatchersLabel: "Active watchers",
+  waitingWatchersCount: {
+    one: "1 automation watching",
+    other: "{count} automations watching",
+  },
+  waitingInlineSeparator: "\u00b7",
+  doneMeansSubtitle: "Clear completion criteria and proof",
+  doneMeansReadyHint: "View or add criteria",
+  doneMeansProgressBadge: "{passed}/{total} passed",
+  doneMeansExpandAria: "Expand completion criteria",
+  doneMeansCollapseAria: "Collapse completion criteria",
+  timelineCategoryTransition: "Status change",
+  timelineCategoryComment: "Comment",
+  timelineCategoryAssignment: "Assignment",
+  timelineCategoryActivity: "Update",
+});

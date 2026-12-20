@@ -25,6 +25,7 @@ import { formatLocale, type Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { WorkItemWaitingInlineBasis } from "./clarity-lingerx/work-item-waiting-basis-card";
 import { WorkItemCardMenu } from "./work-item-card-menu";
 import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
 import { WorkItemExecutionBadge } from "./work-item-execution-badge";
@@ -539,11 +540,10 @@ export function WorkItemListView({
                                   </span>
                                 </Link>
                               ) : null}
-                              {item.wait_reason ? (
-                                <span className="mt-0.5 line-clamp-1 text-xs text-app-muted [overflow-wrap:anywhere]">
-                                  {item.wait_reason}
-                                </span>
-                              ) : null}
+                              <WorkItemWaitingInlineBasis
+                                item={item}
+                                locale={locale}
+                              />
                               {item.mandate ? (
                                 <WorkItemMandateNote
                                   className="mt-0.5"

@@ -50,9 +50,9 @@ export function workItemStatusDotClassName(
 ): string {
   switch (status) {
     case "running":
-      return "bg-app-link animate-pulse motion-reduce:animate-none";
+      return "bg-app-link ring-2 ring-(--app-info)/25";
     case "waiting_for_approval":
-      return "bg-app-warning animate-pulse motion-reduce:animate-none";
+      return "bg-app-warning ring-2 ring-(--app-status-warning-border)";
     case "in_progress":
       return "bg-app-link";
     case "waiting":
