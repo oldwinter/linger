@@ -70,9 +70,17 @@ describe("What an agent can do", () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: "Disable" }));
-    expect(await screen.findByRole("button", { name: "Enable" })).toBeVisible();
-    expect(screen.getByText("Disabled")).toBeVisible();
+    const toggle = await screen.findByRole("switch", {
+      name: /Disable \//i,
+    });
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+    expect(
+      await screen.findByRole("switch", {
+        name: /Enable \//i,
+      }),
+    ).not.toBeChecked();
+    expect(screen.getByText(/Disabled/)).toBeVisible();
     expect(puts[0]).toMatchObject({
       enabled: false,
       expected_binding_version: 1,
@@ -80,7 +88,7 @@ describe("What an agent can do", () => {
     });
   });
 
-  it("separates always-on built-in skills from custom configurable skills", async () => {
+  it("separates collapsed built-in skills from custom configurable skills and reveals descriptions on expand", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.seed.tenantAgents = runtime.seed.tenantAgents.map((agent) =>
       agent.actor.id === "actor-codex"
@@ -88,6 +96,7 @@ describe("What an agent can do", () => {
             ...agent,
             skill_bindings: [
               {
+                description: "Core TeamHub workspace helpers.",
                 enabled: true,
                 is_default: true,
                 manifest_version: "1.0.0",
@@ -131,14 +140,15 @@ describe("What an agent can do", () => {
     );
 
     expect(
-      await screen.findByRole("heading", { name: /Included by default/ }),
+      await screen.findByRole("heading", { name: "Included by default" }),
     ).toBeVisible();
+    // Collapsed by default until expanded or filtered.
+    expect(screen.queryByText("/TeamHub Basics")).toBeNull();
+    expect(screen.getByText("No custom Skills bound yet.")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand" }));
     expect(screen.getByText("/TeamHub Basics")).toBeVisible();
-    expect(screen.getByText("Always on")).toBeVisible();
-    expect(
-      screen.getByText(
-        "No custom Skills bound yet. Upload a SKILL.md or add one from the Library.",
-      ),
-    ).toBeVisible();
+    expect(screen.getByText("Core TeamHub workspace helpers.")).toBeVisible();
+    expect(screen.queryByText("Always on")).toBeNull();
   });
 });

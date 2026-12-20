@@ -1,8 +1,7 @@
 import {
   AlertCircleIcon,
   FileCodeIcon,
-  SparklesIcon,
-  Upload01Icon,
+  Upload04Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
@@ -10,6 +9,10 @@ import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "@/components/ui/segmented-tabs";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -35,6 +38,10 @@ import { skillsMessages as m } from "./skills.messages";
 
 export type SkillUploadDialogMode = "write" | "upload";
 
+export interface SkillUploadResultMeta {
+  readonly name: string;
+}
+
 export function SkillUploadDialog({
   agents,
   fixedAgentId,
@@ -47,7 +54,10 @@ export function SkillUploadDialog({
   readonly fixedAgentId?: string;
   readonly initialMode?: SkillUploadDialogMode;
   readonly onClose: () => void;
-  readonly onUploaded?: (binding: TeamHubAgentSkillBinding) => void;
+  readonly onUploaded?: (
+    binding: TeamHubAgentSkillBinding,
+    meta?: SkillUploadResultMeta,
+  ) => void;
   readonly tenantId: string;
 }) {
   const t = useT();
@@ -58,9 +68,7 @@ export function SkillUploadDialog({
   const [mode, setMode] = useState<SkillUploadDialogMode>(initialMode);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [body, setBody] = useState(
-    "# Instructions\n\nDescribe the exact workflow, tools, and guardrails for this Skill.\n",
-  );
+  const [body, setBody] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(() => {
@@ -77,13 +85,14 @@ export function SkillUploadDialog({
         throw new Error(t(m.targetAgentRequired));
       }
       let fileToUpload: File;
+      let displayName: string;
       if (mode === "write") {
         const slug = normalizeSkillSlug(name);
         if (!isValidSkillName(slug)) {
           throw new Error(t(m.skillNameInvalid));
         }
         if (!description.trim()) {
-          throw new Error(t(m.editFrontmatterMissing));
+          throw new Error(t(m.skillDescriptionRequired));
         }
         const markdown = buildSkillMarkdown({
           body,
@@ -93,11 +102,15 @@ export function SkillUploadDialog({
         fileToUpload = new File([markdown], "SKILL.md", {
           type: "text/markdown",
         });
+        displayName = slug;
       } else {
         if (!selectedFile) {
           throw new Error(t(m.choosePackageFile));
         }
         fileToUpload = selectedFile;
+        displayName =
+          selectedFile.name.replace(/\.(?:zip|md)$/i, "").trim() ||
+          selectedFile.name;
       }
 
       const [primaryAgentId, ...extraAgentIds] = targetIds;
@@ -137,10 +150,10 @@ export function SkillUploadDialog({
       }
 
       await invalidateSkillQueries(queryClient, tenantId);
-      return { binding, failedExtras };
+      return { binding, displayName, failedExtras };
     },
-    onSuccess: ({ binding, failedExtras }) => {
-      onUploaded?.(binding);
+    onSuccess: ({ binding, displayName, failedExtras }) => {
+      onUploaded?.(binding, { name: displayName });
       if (failedExtras.length > 0) {
         setPartialWarning(
           t(m.uploadPartialBindWarning, { detail: failedExtras.join(", ") }),
@@ -170,7 +183,33 @@ export function SkillUploadDialog({
     setValidationError(null);
   }
 
+  function openFilePicker() {
+    fileInputRef.current?.click();
+  }
+
   const normalizedSlug = normalizeSkillSlug(name);
+  const nonAsciiNameTyped = name.trim().length > 0 && !normalizedSlug;
+
+  const modeTabs: readonly SegmentedTab<SkillUploadDialogMode>[] = [
+    {
+      id: "write",
+      label: (
+        <>
+          <Icon icon={FileCodeIcon} size={14} />
+          <span>{t(m.modeWriteTab)}</span>
+        </>
+      ),
+    },
+    {
+      id: "upload",
+      label: (
+        <>
+          <Icon icon={Upload04Icon} size={14} />
+          <span>{t(m.modeUploadTab)}</span>
+        </>
+      ),
+    },
+  ];
 
   return (
     <ModalDialog
@@ -212,58 +251,28 @@ export function SkillUploadDialog({
       title={mode === "write" ? t(m.dialogCreateTitle) : t(m.dialogUploadTitle)}
     >
       <div className="flex flex-col gap-5 px-5 py-4">
-        <div
-          className="inline-flex w-fit rounded-lg border border-border bg-muted/40 p-0.5"
-          role="tablist"
-        >
-          <button
-            aria-selected={mode === "write"}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              mode === "write"
-                ? "bg-card text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-            onClick={() => {
-              setMode("write");
-              setValidationError(null);
-            }}
-            role="tab"
-            type="button"
-          >
-            <Icon icon={FileCodeIcon} size={14} />
-            {t(m.modeWriteTab)}
-          </button>
-          <button
-            aria-selected={mode === "upload"}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-              mode === "upload"
-                ? "bg-card text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-            onClick={() => {
-              setMode("upload");
-              setValidationError(null);
-            }}
-            role="tab"
-            type="button"
-          >
-            <Icon icon={Upload01Icon} size={14} />
-            {t(m.modeUploadTab)}
-          </button>
-        </div>
+        <SegmentedTabs
+          items={modeTabs}
+          label={t(m.uploadModeTabsLabel)}
+          onChange={(nextMode) => {
+            setMode(nextMode);
+            setValidationError(null);
+          }}
+          value={mode}
+        />
 
         {mode === "write" ? (
           <div className="flex flex-col gap-3.5">
             <div>
               <label
-                className="block text-xs font-medium text-foreground"
+                className="block text-xs font-medium text-app-ink"
                 htmlFor="skill-create-name"
               >
                 {t(m.skillNameLabel)}
               </label>
               <div className="mt-1 flex items-center gap-2">
                 <input
-                  className="w-full rounded-lg border border-border bg-background px-3 py-2 font-mono text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="w-full rounded-lg border border-app-border bg-background px-3 py-2 font-mono text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
                   id="skill-create-name"
                   maxLength={64}
                   onChange={(event) => {
@@ -275,25 +284,31 @@ export function SkillUploadDialog({
                   value={name}
                 />
                 {normalizedSlug ? (
-                  <span className="shrink-0 rounded-md bg-muted px-2 py-1 font-mono text-xs text-muted-foreground">
+                  <span className="shrink-0 rounded-md bg-muted px-2 py-1 font-mono text-xs text-app-muted">
                     /{normalizedSlug}
                   </span>
                 ) : null}
               </div>
-              <p className="mt-1 text-[11px] text-muted-foreground">
-                {t(m.skillNameHint)}
+              <p
+                className={`mt-1 text-xs ${
+                  nonAsciiNameTyped ? "text-app-warning" : "text-app-muted"
+                }`}
+              >
+                {nonAsciiNameTyped
+                  ? t(m.skillNameAsciiHint)
+                  : t(m.skillNameHint)}
               </p>
             </div>
 
             <div>
               <label
-                className="block text-xs font-medium text-foreground"
+                className="block text-xs font-medium text-app-ink"
                 htmlFor="skill-create-description"
               >
                 {t(m.skillDescriptionLabel)}
               </label>
               <input
-                className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="mt-1 w-full rounded-lg border border-app-border bg-background px-3 py-2 text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
                 id="skill-create-description"
                 maxLength={1024}
                 onChange={(event) => {
@@ -308,13 +323,13 @@ export function SkillUploadDialog({
 
             <div>
               <label
-                className="block text-xs font-medium text-foreground"
+                className="block text-xs font-medium text-app-ink"
                 htmlFor="skill-create-body"
               >
                 {t(m.skillBodyLabel)}
               </label>
               <textarea
-                className="mt-1 min-h-48 w-full resize-y rounded-lg border border-border bg-background p-3 font-mono text-xs leading-5 text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="mt-1 min-h-48 w-full resize-y rounded-lg border border-app-border bg-background p-3 font-mono text-xs leading-5 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
                 id="skill-create-body"
                 onChange={(event) => setBody(event.target.value)}
                 placeholder={t(m.skillBodyPlaceholder)}
@@ -325,11 +340,14 @@ export function SkillUploadDialog({
           </div>
         ) : (
           <div
-            className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-8 text-center transition-colors ${
+            aria-label={t(m.choosePackageFile)}
+            className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-6 py-8 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
               dragActive
                 ? "border-foreground bg-muted/60"
-                : "border-border bg-muted/20 hover:bg-muted/35"
+                : "border-app-border bg-muted/20 hover:border-border-hover hover:bg-muted/35"
             }`}
+            data-voice-risk="never"
+            onClick={openFilePicker}
             onDragLeave={() => setDragActive(false)}
             onDragOver={(event) => {
               event.preventDefault();
@@ -340,36 +358,46 @@ export function SkillUploadDialog({
               setDragActive(false);
               handleChosenFile(event.dataTransfer.files[0]);
             }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                openFilePicker();
+              }
+            }}
+            role="button"
+            tabIndex={0}
           >
-            <span className="grid size-10 place-items-center rounded-full bg-card text-foreground shadow-xs">
-              <Icon icon={SparklesIcon} size={18} />
+            <span className="grid size-10 place-items-center rounded-full bg-app-surface text-app-ink shadow-xs">
+              <Icon icon={Upload04Icon} size={18} />
             </span>
-            <p className="mt-3 text-sm font-medium text-foreground">
+            <p className="mt-3 text-sm font-medium text-app-ink">
               {t(m.dropzoneTitle)}
             </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {t(m.dropzoneHint)}
-            </p>
+            <p className="mt-1 text-xs text-app-muted">{t(m.dropzoneHint)}</p>
             <input
               accept=".zip,.md,text/markdown,application/zip"
               aria-label={t(m.choosePackageFile)}
               className="sr-only"
               onChange={(event) => handleChosenFile(event.target.files?.[0])}
+              onClick={(event) => event.stopPropagation()}
               ref={fileInputRef}
               type="file"
             />
             <Button
               className="mt-4"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={(event) => {
+                event.stopPropagation();
+                openFilePicker();
+              }}
               size="compact"
               tone="secondary"
               type="button"
             >
-              <Icon icon={Upload01Icon} size={14} />
+              <Icon icon={Upload04Icon} size={14} />
               {t(m.choosePackageFile)}
             </Button>
             {selectedFile ? (
-              <p className="mt-3 rounded-md bg-card px-3 py-1.5 font-mono text-xs text-foreground shadow-outline">
+              <p className="mt-3 rounded-md bg-app-surface px-3 py-1.5 font-mono text-xs text-app-ink shadow-outline">
                 {t(m.selectedFileMeta, {
                   name: selectedFile.name,
                   size: formatSkillBytes(selectedFile.size),
@@ -382,10 +410,10 @@ export function SkillUploadDialog({
         {!fixedAgentId ? (
           <section className="flex flex-col gap-2">
             <div>
-              <h3 className="text-xs font-medium text-foreground">
+              <h3 className="text-xs font-medium text-app-ink">
                 {t(m.targetAgentsLabel)}
               </h3>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
+              <p className="mt-0.5 text-xs text-app-muted">
                 {t(m.targetAgentsHint)}
               </p>
             </div>
@@ -398,7 +426,7 @@ export function SkillUploadDialog({
                       className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
                         checked
                           ? "border-foreground/50 bg-accent text-foreground"
-                          : "border-border bg-card text-muted-foreground hover:text-foreground"
+                          : "border-app-border bg-app-surface text-app-muted hover:text-app-ink"
                       }`}
                       key={agent.actor.id}
                     >
@@ -422,7 +450,7 @@ export function SkillUploadDialog({
                 })}
               </div>
             ) : (
-              <p className="text-xs text-muted-foreground" role="status">
+              <p className="text-xs text-app-muted" role="status">
                 {t(m.noOwnedAgents)}
               </p>
             )}
@@ -431,7 +459,7 @@ export function SkillUploadDialog({
 
         {validationError ? (
           <div
-            className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            className="flex items-start gap-2 rounded-lg border border-app-danger-border bg-app-status-danger-surface px-3 py-2 text-xs text-app-danger"
             role="alert"
           >
             <Icon
@@ -445,7 +473,7 @@ export function SkillUploadDialog({
 
         {partialWarning ? (
           <div
-            className="flex items-start gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs text-foreground"
+            className="flex items-start gap-2 rounded-lg border border-app-border bg-muted/50 px-3 py-2 text-xs text-app-ink"
             role="status"
           >
             <Icon

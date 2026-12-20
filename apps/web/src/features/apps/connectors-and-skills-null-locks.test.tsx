@@ -233,7 +233,10 @@ describe("Apps & Skills [null] resilience and same-frame double-click locks (#17
         </TeamHubRuntimeProvider>
       </QueryClientProvider>,
     );
-    expect(await screen.findByText(/Custom skills \(0\)/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Custom Skills" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("No custom Skills bound yet.")).toBeInTheDocument();
     cleanup();
 
     const router = createMemoryRouter(

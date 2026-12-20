@@ -418,16 +418,19 @@ describe("Agent Info", () => {
     expect(screen.getByText("Local · Mac Studio · Codex")).toBeVisible();
   });
 
-  it("surfaces a Skills & capabilities link to the agent's can-do page from Details", async () => {
-    const { registration } = await setup();
-    const link = await screen.findByRole("link", {
+  it("switches directly to the in-drawer Skills tab from Details and gives Skills tab top breathing room without conflicting px-4", async () => {
+    await setup();
+    const button = await screen.findByRole("button", {
       name: /Skills & capabilities/i,
     });
-    expect(link).toBeVisible();
-    expect(link).toHaveAttribute(
-      "href",
-      `/t/tenant-northstar/agents/${registration.actor.id}/can-do`,
-    );
+    expect(button).toBeVisible();
+    fireEvent.click(button);
+
+    const skillsTab = screen.getByRole("tab", { name: "Skills" });
+    expect(skillsTab).toHaveAttribute("aria-selected", "true");
+    const panel = screen.getByRole("tabpanel", { name: "Skills" });
+    expect(panel).toHaveClass("pt-4", "pb-6");
+    expect(panel).not.toHaveClass("px-4");
   });
 
   it("shows a subtle pencil cue, guards IME Enter, and pins footer actions sticky at the bottom", async () => {

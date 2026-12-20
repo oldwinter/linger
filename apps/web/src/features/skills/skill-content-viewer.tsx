@@ -1,14 +1,21 @@
 import {
+  AlertCircleIcon,
   CheckmarkCircle02Icon,
   Copy01Icon,
+  EyeIcon,
   FileCodeIcon,
   PencilEdit02Icon,
+  SourceCodeIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "@/components/ui/segmented-tabs";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubAgentSkillBinding } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -20,6 +27,7 @@ import {
   formatSkillBytes,
   parseSkillFrontmatterPreview,
 } from "./skill-frontmatter";
+import { SkillMarkdownPreview } from "./skill-markdown-preview";
 import {
   invalidateSkillQueries,
   skillManifestContentQueryOptions,
@@ -29,13 +37,18 @@ import { skillsMessages as m } from "./skills.messages";
 
 const SkillRehearsal = lazy(() => import("./rehearsal/skill-rehearsal"));
 
+type ContentViewMode = "preview" | "source";
+
 /**
- * Displays verified `SKILL.md` content and immutable package file index for a Skill Manifest.
- * When `editableAgentId` is provided (and the Skill is not a built-in platform default),
- * power users can edit `SKILL.md` inline and publish a new immutable SemVer version.
+ * Displays verified `SKILL.md` content (rendered Markdown preview or raw source)
+ * and immutable package file index for a Skill Manifest. When `editableAgentId`
+ * is provided (and the Skill is not a built-in platform default), users can edit
+ * `SKILL.md` inline and publish a new immutable SemVer version.
  */
 export function SkillContentViewer({
   editableAgentId,
+  initialEditing = false,
+  initialRehearsing = false,
   rehearsal,
   manifestVersion,
   onPublished,
@@ -43,6 +56,8 @@ export function SkillContentViewer({
   tenantId,
 }: {
   readonly editableAgentId?: string;
+  readonly initialEditing?: boolean;
+  readonly initialRehearsing?: boolean;
   readonly rehearsal?: Target;
   readonly manifestVersion: string;
   readonly onPublished?: (binding: TeamHubAgentSkillBinding) => void;
@@ -52,13 +67,15 @@ export function SkillContentViewer({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const [rehearsing, setRehearsing] = useState(false);
+  const [viewMode, setViewMode] = useState<ContentViewMode>("preview");
+  const [rehearsing, setRehearsing] = useState(initialRehearsing);
   const [appliedVersion, setAppliedVersion] = useState("");
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [copied, setCopied] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const [publishedVersion, setPublishedVersion] = useState<string | null>(null);
+  const initialEditAppliedRef = useRef(false);
 
   const contentQuery = useQuery(
     skillManifestContentQueryOptions(
@@ -68,6 +85,27 @@ export function SkillContentViewer({
       manifestVersion,
     ),
   );
+
+  const loadedSkillMd =
+    typeof contentQuery.data?.skill_md === "string"
+      ? contentQuery.data.skill_md
+      : "";
+  const loadedCanEdit =
+    Boolean(editableAgentId) &&
+    Boolean(contentQuery.data && !contentQuery.data.is_default);
+
+  useEffect(() => {
+    if (
+      initialEditing &&
+      !initialEditAppliedRef.current &&
+      contentQuery.data &&
+      loadedCanEdit
+    ) {
+      initialEditAppliedRef.current = true;
+      setDraft(loadedSkillMd);
+      setEditing(true);
+    }
+  }, [contentQuery.data, initialEditing, loadedCanEdit, loadedSkillMd]);
 
   const publishMutation = useMutation({
     mutationFn: async (nextMarkdown: string) => {
@@ -121,7 +159,7 @@ export function SkillContentViewer({
 
   if (contentQuery.isPending) {
     return (
-      <p className="text-xs text-muted-foreground" role="status">
+      <p className="text-xs text-app-muted" role="status">
         {t(m.loadingContent)}
       </p>
     );
@@ -129,7 +167,7 @@ export function SkillContentViewer({
 
   if (contentQuery.isError || !contentQuery.data) {
     return (
-      <div className="flex items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-app-danger-border bg-app-status-danger-surface px-3 py-2 text-xs text-app-danger">
         <span>{t(m.loadContentFailed)}</span>
         <Button
           onClick={() => void contentQuery.refetch()}
@@ -151,6 +189,10 @@ export function SkillContentViewer({
       )
     : [];
   const canEdit = Boolean(editableAgentId) && !content.is_default;
+  const editsSharedOriginal =
+    canEdit &&
+    Boolean(content.access_scope) &&
+    content.access_scope !== "owner";
 
   const target =
     canEdit &&
@@ -163,6 +205,7 @@ export function SkillContentViewer({
     rehearsal.binding.skill.manifest_version === manifestVersion
       ? rehearsal
       : undefined;
+
   if (rehearsing && target) {
     return (
       <Suspense fallback={<p role="status">{t(r.loading)}</p>}>
@@ -193,15 +236,47 @@ export function SkillContentViewer({
       </Suspense>
     );
   }
+
+  const viewTabs: readonly SegmentedTab<ContentViewMode>[] = [
+    {
+      id: "preview",
+      label: (
+        <>
+          <Icon icon={EyeIcon} size={13} />
+          <span>{t(m.viewModePreview)}</span>
+        </>
+      ),
+    },
+    {
+      id: "source",
+      label: (
+        <>
+          <Icon icon={SourceCodeIcon} size={13} />
+          <span>{t(m.viewModeSource)}</span>
+        </>
+      ),
+    },
+  ];
+
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-          <Icon icon={FileCodeIcon} size={14} />
-          <span>SKILL.md</span>
-          <span className="font-mono text-[11px] font-normal text-muted-foreground">
-            v{content.manifest_version}
-          </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-app-ink">
+            <Icon className="text-app-muted" icon={FileCodeIcon} size={14} />
+            <span>SKILL.md</span>
+            <span className="font-mono text-[11px] font-normal tabular-nums text-app-muted">
+              v{content.manifest_version}
+            </span>
+          </div>
+          {!editing ? (
+            <SegmentedTabs
+              items={viewTabs}
+              label={t(m.viewModeLabel)}
+              onChange={setViewMode}
+              value={viewMode}
+            />
+          ) : null}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {target ? (
@@ -279,55 +354,76 @@ export function SkillContentViewer({
       </div>
 
       {appliedVersion && appliedVersion === manifestVersion && target ? (
-        <p role="status" className="text-xs text-foreground">
+        <p role="status" className="text-xs text-app-ink">
           {t(r.applied, { version: appliedVersion, agent: target.agentName })}
         </p>
       ) : null}
       {publishedVersion ? (
-        <p className="text-xs text-foreground" role="status">
+        <p className="text-xs text-app-ink" role="status">
           {t(m.saveSucceeded, { version: publishedVersion })}
         </p>
       ) : null}
 
       {editing ? (
         <div className="flex flex-col gap-2">
-          <p className="text-[11px] text-muted-foreground">
-            {t(m.editingSkillMdHint)}
-          </p>
+          {editsSharedOriginal ? (
+            <div
+              className="flex items-start gap-2 rounded-lg border border-app-border bg-muted/50 px-3 py-2 text-xs text-app-body"
+              role="note"
+            >
+              <Icon
+                className="mt-0.5 shrink-0 text-app-warning"
+                icon={AlertCircleIcon}
+                size={14}
+              />
+              <span>{t(m.editingSharedSkillForkNotice)}</span>
+            </div>
+          ) : null}
+          <p className="text-xs text-app-muted">{t(m.editingSkillMdHint)}</p>
           <textarea
             aria-label="SKILL.md"
-            className="min-h-64 w-full resize-y rounded-lg border border-border bg-background p-3 font-mono text-xs leading-5 text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="min-h-72 w-full resize-y rounded-lg border border-app-border bg-background p-3 font-mono text-xs leading-5 text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
             onChange={(event) => setDraft(event.target.value)}
-            rows={14}
+            rows={16}
             value={draft}
           />
           {editError ? (
-            <p className="text-xs text-destructive" role="alert">
+            <p className="text-xs text-app-danger" role="alert">
               {editError}
             </p>
           ) : null}
         </div>
+      ) : viewMode === "preview" ? (
+        <SkillMarkdownPreview
+          emptyLabel={t(m.emptyPreviewNotice)}
+          markdown={skillMd}
+        />
       ) : (
-        <pre className="workspace-scrollbar max-h-80 overflow-auto rounded-lg border border-border/80 bg-muted/30 p-3 font-mono text-xs leading-5 whitespace-pre-wrap text-foreground">
+        <pre className="workspace-scrollbar max-h-[52vh] overflow-auto rounded-xl border border-app-border bg-muted/30 p-3.5 font-mono text-xs leading-5 whitespace-pre-wrap text-app-ink">
           {skillMd}
         </pre>
       )}
 
       {files.length > 0 ? (
         <div className="flex flex-col gap-1.5">
-          <h4 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
-            {t(m.packageFilesHeading)} ({files.length})
-          </h4>
-          <ul className="divide-y divide-border/60 rounded-lg border border-border/70 bg-card text-xs">
+          <div className="flex items-center gap-1.5">
+            <h4 className="text-xs font-medium text-app-muted">
+              {t(m.packageFilesHeading)}
+            </h4>
+            <span className="text-xs tabular-nums text-app-muted">
+              ({files.length})
+            </span>
+          </div>
+          <ul className="divide-y divide-app-border/70 rounded-xl border border-app-border bg-app-surface text-xs">
             {files.map((file) => (
               <li
-                className="flex items-center justify-between gap-2 px-3 py-1.5"
+                className="flex items-center justify-between gap-2 px-3 py-2"
                 key={file.path}
               >
-                <span className="min-w-0 truncate font-mono text-foreground">
+                <span className="min-w-0 truncate font-mono text-app-ink">
                   {file.path}
                 </span>
-                <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                <span className="shrink-0 font-mono text-[11px] tabular-nums text-app-muted">
                   {formatSkillBytes(file.size_bytes ?? 0)}
                 </span>
               </li>

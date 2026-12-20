@@ -164,13 +164,16 @@ describe("SkillsSettingsPage", () => {
       await screen.findByRole("button", { name: /\/review-changes/i }),
     );
 
-    // Inspects verified SKILL.md content from the new endpoint.
+    // Inspects verified SKILL.md content (Preview by default, Source on tab switch).
     expect(
-      await screen.findByText(/# review-changes/i, undefined, {
+      await screen.findByText("review-changes", undefined, {
         timeout: 5_000,
       }),
     ).toBeVisible();
-    expect(screen.getByText("Package files (1)")).toBeVisible();
+    expect(screen.getByText("Package files")).toBeVisible();
+    expect(screen.getByText("(1)")).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "Source" }));
+    expect(screen.getByText(/# review-changes/i)).toBeVisible();
 
     // Edits SKILL.md inline and publishes v1.0.1.
     fireEvent.click(screen.getByRole("button", { name: "Edit SKILL.md" }));
@@ -629,20 +632,25 @@ describe("SkillsSettingsPage", () => {
       </QueryClientProvider>,
     );
 
-    // 1. Rapid double-click on Disable fires only one PUT.
-    const disableButton = await screen.findByRole("button", {
-      name: "Disable",
+    // 1. Rapid double-click on Disable switch fires only one PUT.
+    const disableSwitch = await screen.findByRole("switch", {
+      name: "Disable /code-audit",
     });
-    fireEvent.click(disableButton);
-    fireEvent.click(disableButton);
+    fireEvent.click(disableSwitch);
+    fireEvent.click(disableSwitch);
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
     releasePut();
-    expect(await screen.findByRole("button", { name: "Enable" })).toBeVisible();
+    expect(
+      await screen.findByRole("switch", { name: "Enable /code-audit" }),
+    ).not.toBeChecked();
     expect(putSpy).toHaveBeenCalledTimes(1);
 
-    // 2. Rapid double-click on Save config fires only one PUT.
-    fireEvent.click(screen.getByRole("button", { name: "Config" }));
-    const configTextarea = screen.getByRole("textbox");
+    // 2. Rapid double-click on Save config inside JSON config modal fires only one PUT.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Actions for /code-audit" }),
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "JSON config" }));
+    const configTextarea = screen.getByLabelText("Non-secret JSON config");
     fireEvent.change(configTextarea, {
       target: { value: '{"strict": true}' },
     });
@@ -658,24 +666,36 @@ describe("SkillsSettingsPage", () => {
     );
     expect(putSpy).toHaveBeenCalledTimes(2);
 
-    // 3. Rapid double-click on Bind from Library fires only one PUT.
-    fireEvent.click(screen.getByRole("button", { name: "Add from Library" }));
+    // 3. Rapid double-click on Bind inside Library picker modal fires only one PUT.
+    fireEvent.click(screen.getByRole("button", { name: "Add Skill" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Add from Skill Library" }),
+    );
     const bindButton = await screen.findByRole("button", { name: "Bind" });
     fireEvent.click(bindButton);
     fireEvent.click(bindButton);
     await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(3));
     releasePut();
     await waitFor(() =>
-      expect(screen.getByText("/release-notes")).toBeVisible(),
+      expect(
+        within(screen.getByRole("list", { name: "Custom Skills" })).getByText(
+          "/release-notes",
+        ),
+      ).toBeVisible(),
     );
     expect(putSpy).toHaveBeenCalledTimes(3);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
-    // 4. Rapid double-click on Unbind fires only one DELETE.
-    const unbindButton = screen.getByRole("button", {
-      name: "Remove code-audit",
-    });
-    fireEvent.click(unbindButton);
-    fireEvent.click(unbindButton);
+    // 4. Rapid double-click on Remove inside ConfirmDialog fires only one DELETE.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Actions for /code-audit" }),
+    );
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Remove from Agent" }),
+    );
+    const confirmRemove = await screen.findByRole("button", { name: "Remove" });
+    fireEvent.click(confirmRemove);
+    fireEvent.click(confirmRemove);
     await waitFor(() => expect(deleteSpy).toHaveBeenCalledTimes(1));
     releaseDelete();
     await waitFor(() =>
@@ -686,6 +706,299 @@ describe("SkillsSettingsPage", () => {
       ).toBeNull(),
     );
     expect(deleteSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("collapses built-in Skills into domain summary, auto-expands on filter with descriptions in compact mode, and opens wide ModalDialog on click", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.seed.tenantAgents = runtime.seed.tenantAgents.map((agent) =>
+      agent.actor.id === "actor-codex"
+        ? {
+            ...agent,
+            skill_bindings: [
+              {
+                description: "Create or edit Word DOCX files.",
+                enabled: true,
+                is_default: true,
+                manifest_version: "1.0.0",
+                name: "docx",
+                skill_id: "simplexai_builtin_docx",
+              },
+              {
+                description: "Design multi-Agent room protocols.",
+                enabled: true,
+                is_default: true,
+                manifest_version: "1.0.2",
+                name: "collaborate",
+                skill_id: "simplexai_collaborate",
+              },
+            ],
+          }
+        : agent,
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings",
+      ({ params }) => ({
+        agent_actor_id: params.agentId,
+        binding_version: 1,
+        items: [],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content",
+      () => ({
+        access_scope: "platform",
+        availability: "active",
+        file_count: 1,
+        files: [{ path: "SKILL.md", size_bytes: 220 }],
+        is_default: true,
+        manifest_version: "1.0.0",
+        package_name: "docx",
+        skill_id: "simplexai_builtin_docx",
+        skill_md:
+          '---\nname: docx\ndescription: "Create or edit Word DOCX files."\n---\n\n# Word Documents\n\nInspect styles first.\n',
+      }),
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <AgentSkillsManager
+              agentId="actor-codex"
+              compact
+              tenantId="tenant-northstar"
+            />
+          ),
+          path: "/t/:tenantId/rooms/r1",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/rooms/r1"] },
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Collapsed by default with domain summary and deep link to Skills Hub.
+    expect(
+      await screen.findByText("Documents & media (1) · Collaboration (1)"),
+    ).toBeVisible();
+    expect(screen.queryByText("/docx")).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Open Skills Hub" }),
+    ).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/skills?tab=agents&agent=actor-codex",
+    );
+
+    // Filtering auto-expands matching built-in Skills and shows their descriptions even when compact=true.
+    fireEvent.change(screen.getByRole("searchbox", { name: "Filter Skills" }), {
+      target: { value: "word" },
+    });
+    expect(screen.getByText("/docx")).toBeVisible();
+    expect(screen.getByText("Create or edit Word DOCX files.")).toBeVisible();
+    expect(screen.queryByText("/collaborate")).toBeNull();
+
+    // Clicking the row opens the wide ModalDialog with Preview / Source tabs.
+    fireEvent.click(screen.getByRole("button", { name: /\/docx/i }));
+    expect(await screen.findByRole("dialog")).toBeVisible();
+    expect(await screen.findByRole("tab", { name: "Preview" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("tab", { name: "Source" })).toBeVisible();
+  });
+
+  it("guides Chinese name input and empty description cleanly in SkillUploadDialog and uses readable name after publish", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-bindings",
+      ({ params }) => ({
+        agent_actor_id: params.agentId,
+        binding_version: 1,
+        items: [],
+      }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/skill-packages",
+      ({ params }) => ({
+        agent_actor_id: params.agentId,
+        binding_version: 2,
+        config: {},
+        enabled: true,
+        id: "binding-new",
+        skill: {
+          manifest_version: "1.0.0",
+          skill_id: "skill_01opaqueid",
+        },
+        tenant_id: "tenant-northstar",
+        updated_at: "2026-12-20T00:00:00Z",
+        updated_by_actor_id: "actor-jenny",
+      }),
+    );
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <AgentSkillsManager
+              agentId="actor-codex"
+              compact
+              tenantId="tenant-northstar"
+            />
+          ),
+          path: "/t/:tenantId/rooms/r1",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/rooms/r1"] },
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add Skill" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "New SKILL.md" }));
+
+    // Body starts empty so localized placeholder shows instead of hardcoded English template.
+    const bodyInput = screen.getByLabelText<HTMLTextAreaElement>(
+      "Instructions (Markdown)",
+    );
+    expect(bodyInput.value).toBe("");
+
+    // Typing non-ASCII name surfaces a helpful ASCII slug hint.
+    const nameInput = screen.getByLabelText("Skill name (slash slug)");
+    fireEvent.change(nameInput, {
+      target: { value: "\u4ee3\u7801\u5ba1\u67e5" },
+    });
+    expect(
+      screen.getByText(/Slash slugs require lowercase ASCII letters/i),
+    ).toBeVisible();
+
+    // Valid name with empty description shows clear field validation instead of YAML error.
+    fireEvent.change(nameInput, { target: { value: "code-review" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create & Bind" }));
+    expect(
+      await screen.findByText(
+        "Enter a short description explaining when and how Agents should apply this Skill.",
+      ),
+    ).toBeVisible();
+
+    // Filling description and publishing reports readable slug instead of raw skill_id.
+    fireEvent.change(screen.getByLabelText("Description"), {
+      target: { value: "Review pull requests thoroughly." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create & Bind" }));
+    expect(
+      await screen.findByText('Skill "code-review" published and bound.'),
+    ).toBeVisible();
+  });
+
+  it("hides duplicate harness badge and misleading import label in fixedRuntimeType LocalSkillsPanel and shows filtered m / n count", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.seed.localComputers = [
+      {
+        ...runtime.seed.localComputers[0]!,
+        computer_id: "computer-jenny-mac",
+        display_name: "Jenny Mac",
+        runtimes: [{ models: [], status: "ready", type: "codex" }],
+        status: "online",
+      },
+    ];
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans",
+      ({ params }) => ({
+        computer_id: params.computerId,
+        expires_at: "2026-12-20T00:00:00Z",
+        items: [
+          {
+            candidate_ref: "c1",
+            description: "Sketch interfaces first.",
+            file_count: 1,
+            importability: "ready" as const,
+            name: "architect",
+            native_enabled: true,
+            native_source: "codex",
+            normalizations: [],
+            package_sha256: "1".repeat(64),
+            risk_flags: [],
+            size_bytes: 512,
+          },
+          {
+            candidate_ref: "c2",
+            description: "Check blast radius.",
+            file_count: 2,
+            importability: "ready" as const,
+            name: "blast-radius",
+            native_enabled: true,
+            native_source: "agents",
+            normalizations: [],
+            package_sha256: "2".repeat(64),
+            risk_flags: ["contains_scripts"],
+            size_bytes: 1024,
+          },
+        ],
+        runtime_type: "codex" as const,
+        scan_id: "scan-codex",
+      }),
+    );
+
+    const { LocalSkillsPanel } = await import("./local-skills-panel");
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <LocalSkillsPanel
+            fixedComputerId="computer-jenny-mac"
+            fixedRuntimeType="codex"
+            tenantId="tenant-northstar"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("/architect")).toBeVisible();
+    expect(screen.getByText("/blast-radius")).toBeVisible();
+    // Duplicate harness badge and misleading Package-ready copy are gone.
+    expect(screen.queryByText("Codex")).toBeNull();
+    expect(screen.queryByText("Package-ready")).toBeNull();
+    expect(
+      screen.getAllByText("Inherited natively (read-only)").length,
+    ).toBeGreaterThan(0);
+
+    // Filtering displays m / n count.
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        "Filter local Skills by name, harness, or source…",
+      ),
+      { target: { value: "blast" } },
+    );
+    expect(screen.getByText("Showing 1 / 2 local Skills")).toBeVisible();
+    expect(screen.queryByText("/architect")).toBeNull();
   });
 });
 
