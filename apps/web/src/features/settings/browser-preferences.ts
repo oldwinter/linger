@@ -54,6 +54,10 @@ import {
   hasRoomSidebarOrganization,
 } from "@/features/rooms/sidebar-organization/sidebar-organization-storage";
 import {
+  clearWorkflowTemplates,
+  hasWorkflowTemplates,
+} from "@/features/rooms/task-sidebar/workflow-template-storage";
+import {
   clearGlobalSearchHistory,
   hasGlobalSearchHistory,
 } from "@/features/search/global-search-recent";
@@ -152,6 +156,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     label: "Room list order and sections",
     module:
       "features/rooms/sidebar-organization/sidebar-organization-storage.ts",
+  },
+  {
+    clear: clearWorkflowTemplates,
+    hasAnything: () => hasWorkflowTemplates(),
+    label: "Workflow templates",
+    module: "features/rooms/task-sidebar/workflow-template-storage.ts",
   },
   {
     clear: clearHelperSidebarPreferences,

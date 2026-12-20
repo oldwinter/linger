@@ -17,6 +17,7 @@ import { subscribeRoomSnooze } from "@/features/rooms/room-snooze";
 import { subscribeRoomUnreadFilter } from "@/features/rooms/room-unread-filter";
 import { subscribePrimaryNavPreferences } from "@/features/rooms/primary-navigation/primary-nav-storage";
 import { subscribeRoomSidebarOrganization } from "@/features/rooms/sidebar-organization/sidebar-organization-storage";
+import { subscribeWorkflowTemplates } from "@/features/rooms/task-sidebar/workflow-template-storage";
 import { subscribeGlobalSearchHistory } from "@/features/search/global-search-recent";
 import { subscribeRehearsalCases } from "@/features/skills/rehearsal/cases";
 import { subscribeRecentSkills } from "@/features/skills/skill-recent-storage";
@@ -43,6 +44,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
     m.prefPrimaryNavigation,
   "features/rooms/sidebar-organization/sidebar-organization-storage.ts":
     m.prefRoomSidebarOrganization,
+  "features/rooms/task-sidebar/workflow-template-storage.ts":
+    m.prefWorkflowTemplates,
   "features/helpers/profile.ts": m.prefHelperSidebar,
   "features/rooms/desktop-notification-pause.ts":
     m.prefDesktopNotificationPause,
@@ -89,6 +92,7 @@ export function BrowserPreferencesSettings({
       subscribeRoomUnreadFilter(refresh),
       subscribePrimaryNavPreferences(refresh),
       subscribeRoomSidebarOrganization(refresh),
+      subscribeWorkflowTemplates(refresh),
       subscribeHelperSidebarPreferences(refresh),
       subscribeDesktopNotificationPause(refresh),
       subscribeGlobalSearchHistory(refresh),

@@ -799,6 +799,7 @@ describe("Browser preferences", () => {
       "Room list filter",
       "Left navigation order and visibility",
       "Room list order and sections",
+      "Workflow templates",
       "Helper list grouping",
       "Desktop notification pause",
       "Recent searches",
