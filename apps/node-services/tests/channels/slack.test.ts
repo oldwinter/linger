@@ -61,7 +61,10 @@ function approvalCard() {
   };
 }
 
-function checkboxCard(): PendingCardState {
+function checkboxCard(): Extract<
+  PendingCardState,
+  { readonly kind: "question" }
+> {
   return {
     kind: "question",
     decisionId: "decision_checkbox_slack",
@@ -459,6 +462,44 @@ describe("Slack Socket Mode provider", () => {
       errorCode: "SLACK_MEDIA_TOO_LARGE",
     });
     expect(readerCalls).toBe(0);
+  });
+
+  it("classifies streamed oversized non-idempotent responses by HTTP class", async () => {
+    const oversizedResponse = (status: number): Response =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(4 * 1024 * 1024 + 1));
+            controller.close();
+          },
+        }),
+        { status },
+      );
+
+    for (const status of [500, 502]) {
+      await expect(
+        postSlackMessage({
+          botToken: BOT_TOKEN,
+          channel: "D123",
+          text: "oversized response",
+          fetchImpl: async () => oversizedResponse(status),
+        }),
+      ).rejects.toMatchObject({
+        ambiguousDelivery: true,
+        confirmedNotSent: false,
+      });
+    }
+    await expect(
+      postSlackMessage({
+        botToken: BOT_TOKEN,
+        channel: "D123",
+        text: "oversized response",
+        fetchImpl: async () => oversizedResponse(400),
+      }),
+    ).rejects.toMatchObject({
+      ambiguousDelivery: false,
+      confirmedNotSent: true,
+    });
   });
 
   it("rejects oversized outbound media before any physical fetch", async () => {
@@ -893,6 +934,115 @@ describe("Slack Round 2 card and retry hardening", () => {
     socket.emit(action(`qs:${tag}:2:0:0`, "submit"));
     await waitForCondition(() => submittedAnswers.length === 1);
     expect(submittedAnswers).toEqual(["1,2"]);
+    controller.abort();
+    await running;
+  });
+
+  it("rejects a queued old callback after the pending card advances", async () => {
+    const first = checkboxCard();
+    const next = {
+      ...first,
+      currentIndex: 1,
+      questions: [
+        ...first.questions,
+        {
+          id: "next",
+          prompt: "Choose more items",
+          input: "checkbox" as const,
+          options: [
+            { id: "c", label: "C" },
+            { id: "d", label: "D" },
+          ],
+        },
+      ],
+    } satisfies PendingCardState;
+    const messageId = "1710000000.425";
+    const channel = "DOWNER";
+    const ref = {
+      tag: slackCardDecisionTag(first.decisionId),
+      decisionId: first.decisionId,
+      kind: "question" as const,
+      version: first.version,
+      stepIndex: 0,
+      messageId,
+      channel,
+      selectedCheckboxes: [],
+      selectionRevision: 0,
+    };
+    const socket = new SlackTestSocket();
+    let submitStarted = false;
+    let releaseSubmit!: (result: "submitted") => void;
+    let cardStatusWrites = 0;
+    const adapter = new SlackAdapter({
+      bindingId: "binding_mock",
+      appToken: APP_TOKEN,
+      botToken: BOT_TOKEN,
+      remoteUserId: "UOWNER",
+      initialPendingCard: first,
+      initialState: { active_card_ref: ref, dm_channel_id: channel },
+      logger: createJsonLogger({ service: "slack-test", write: () => {} }),
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        return url.endsWith("apps.connections.open")
+          ? jsonResponse({
+              ok: true,
+              url: "wss://wss-primary.slack.com/socket",
+            })
+          : jsonResponse({ ok: true, ts: messageId });
+      },
+      webSocketFactory: () => socket,
+      sleepImpl: async () => undefined,
+    });
+    const controller = new AbortController();
+    const action = (value: string, envelopeId: string) => ({
+      type: "interactive",
+      envelope_id: envelopeId,
+      payload: {
+        type: "block_actions",
+        user: { id: "UOWNER" },
+        channel: { id: channel },
+        message: { ts: messageId },
+        actions: [{ action_id: value, action_ts: envelopeId }],
+      },
+    });
+    const context: AdapterRunContext = {
+      signal: controller.signal,
+      onInbound: async () => true,
+      onStatus: async (update) => {
+        if (update.adapterStatePatch?.active_card_ref) cardStatusWrites += 1;
+        return true;
+      },
+      onCardAction: async () => {
+        submitStarted = true;
+        return new Promise<"submitted">((resolve) => {
+          releaseSubmit = resolve;
+        });
+      },
+    };
+    const running = adapter.start(context);
+    await waitForCondition(() => socket.onmessage != null);
+    socket.open();
+    const tag = slackCardDecisionTag(first.decisionId);
+    socket.emit(action(`qs:${tag}:2:0:0`, "submit-old"));
+    await waitForCondition(() => submitStarted);
+    socket.emit(action(`qt:${tag}:2:0:0:0`, "toggle-old"));
+    adapter.syncPendingCard(next);
+    releaseSubmit("submitted");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(cardStatusWrites).toBe(0);
+    expect(adapter.getPendingCardStatePatch(next)).toMatchObject({
+      active_card_ref: {
+        decisionId: first.decisionId,
+        stepIndex: 1,
+        selectedCheckboxes: [],
+        selectionRevision: 0,
+      },
+    });
     controller.abort();
     await running;
   });

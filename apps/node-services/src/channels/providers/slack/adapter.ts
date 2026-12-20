@@ -760,6 +760,27 @@ export class SlackAdapter implements ChannelAdapter {
     );
   }
 
+  #pendingCardMatchesInteraction(
+    pending: PendingCardState | undefined,
+    ref: SlackPersistedCardRef,
+    parsedStepIndex?: number,
+  ): boolean {
+    if (
+      !pending ||
+      pending.decisionId !== ref.decisionId ||
+      pending.version !== ref.version ||
+      pending.kind !== ref.kind
+    )
+      return false;
+    if (pending.kind === "question") {
+      return (
+        ref.stepIndex === pending.currentIndex &&
+        parsedStepIndex === pending.currentIndex
+      );
+    }
+    return ref.stepIndex === undefined && parsedStepIndex === undefined;
+  }
+
   #pendingRedrawMatches(ref: SlackPersistedCardRef): boolean {
     const redraw = this.#pendingRedraw;
     if (!redraw) return false;
@@ -1116,7 +1137,6 @@ export class SlackAdapter implements ChannelAdapter {
     payload: Record<string, unknown>,
     ctx: AdapterRunContext,
     attempt: number,
-    pending: Extract<PendingCardState, { readonly kind: "question" }>,
     active: SlackPersistedCardRef,
     parsed: ReturnType<typeof parseSlackCardAction> & {
       readonly kind: "checkbox_toggle";
@@ -1127,10 +1147,17 @@ export class SlackAdapter implements ChannelAdapter {
   ): Promise<void> {
     const currentActive = this.#activeCardRef;
     const currentContext = this.#cardContext;
+    const currentPending = this.#pendingCard;
     if (
       !currentActive ||
       !currentContext ||
+      currentPending?.kind !== "question" ||
       !this.#cardLogicalIdentityMatches(active, channel) ||
+      !this.#pendingCardMatchesInteraction(
+        currentPending,
+        active,
+        parsed.stepIndex,
+      ) ||
       parsed.selectionRevision === undefined ||
       parsed.selectionRevision > (currentActive.selectionRevision ?? 0) ||
       currentContext.revision !== currentActive.selectionRevision
@@ -1179,7 +1206,12 @@ export class SlackAdapter implements ChannelAdapter {
     if (
       ctx.signal.aborted ||
       isNodeAirgapBlockingOutbound() ||
-      !this.#cardIdentityMatches(beforeIdentity)
+      !this.#cardIdentityMatches(beforeIdentity) ||
+      !this.#pendingCardMatchesInteraction(
+        this.#pendingCard,
+        beforeIdentity,
+        parsed.stepIndex,
+      )
     )
       return;
     this.#cardContext = {
@@ -1198,8 +1230,10 @@ export class SlackAdapter implements ChannelAdapter {
       key: `${channel}:${callbackMessageId}`,
       channel,
       ts: callbackMessageId,
-      text: pending.questions[pending.currentIndex]?.prompt ?? pending.title,
-      blocks: buildSlackCardBlocks(pending, nextSelected, nextRevision),
+      text:
+        currentPending.questions[currentPending.currentIndex]?.prompt ??
+        currentPending.title,
+      blocks: buildSlackCardBlocks(currentPending, nextSelected, nextRevision),
       ref: nextRef,
       clearPendingRedraw: true,
       ctx,
@@ -1290,7 +1324,6 @@ export class SlackAdapter implements ChannelAdapter {
           payload,
           ctx,
           attempt,
-          pending,
           active,
           parsed,
           channel,
@@ -1310,6 +1343,11 @@ export class SlackAdapter implements ChannelAdapter {
           !currentActive ||
           !currentPending ||
           !this.#cardLogicalIdentityMatches(active, channel) ||
+          !this.#pendingCardMatchesInteraction(
+            currentPending,
+            active,
+            parsed.kind === "approval" ? undefined : parsed.stepIndex,
+          ) ||
           (parsed.kind === "checkbox_submit" &&
             (parsed.selectionRevision === undefined ||
               parsed.selectionRevision >
@@ -1357,7 +1395,11 @@ export class SlackAdapter implements ChannelAdapter {
         if (result !== "submitted") return;
         const activeSubmitTarget =
           this.#cardGeneration === preSubmitGeneration &&
-          this.#pendingCard?.decisionId === preSubmitPending.decisionId &&
+          this.#pendingCardMatchesInteraction(
+            this.#pendingCard,
+            preSubmitRef,
+            parsed.kind === "approval" ? undefined : parsed.stepIndex,
+          ) &&
           this.#cardIdentityMatches(preSubmitRef);
         const productionAlreadyCleared =
           this.#pendingCard === undefined &&

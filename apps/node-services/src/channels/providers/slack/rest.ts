@@ -103,7 +103,7 @@ async function readResponseBytes(
           endpoint: "response",
           httpStatus: 413,
           message: "Slack response exceeded the size limit.",
-          confirmedNotSent: response.status >= 400,
+          confirmedNotSent: response.status >= 400 && response.status < 500,
         });
       }
       chunks.push(chunk);
