@@ -19040,6 +19040,38 @@ type CliActionDiffItem struct {
 // CliActionRiskFlag Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
 type CliActionRiskFlag string
 
+// CommitmentExcerpt defines model for CommitmentExcerpt.
+type CommitmentExcerpt struct {
+	// Day Local calendar day of this excerpt (YYYY-MM-DD).
+	Day     string `json:"day"`
+	Speaker string `json:"speaker"`
+	Text    string `json:"text"`
+}
+
+// CommitmentPreviewRequest defines model for CommitmentPreviewRequest.
+type CommitmentPreviewRequest struct {
+	Excerpts []CommitmentExcerpt `json:"excerpts"`
+}
+
+// CommitmentPreviewResponse defines model for CommitmentPreviewResponse.
+type CommitmentPreviewResponse struct {
+	Suggestions []CommitmentSuggestion `json:"suggestions"`
+}
+
+// CommitmentSuggestion defines model for CommitmentSuggestion.
+type CommitmentSuggestion struct {
+	Action    string `json:"action"`
+	Ambiguous bool   `json:"ambiguous"`
+
+	// Due Local calendar day (YYYY-MM-DD) or empty if unknown.
+	Due   string `json:"due"`
+	Index int    `json:"index"`
+
+	// Owner An explicitly named promisor in the quote, or empty for the speaker.
+	Owner string `json:"owner"`
+	Quote string `json:"quote"`
+}
+
 // CommuteBriefing defines model for CommuteBriefing.
 type CommuteBriefing struct {
 	// Days Rolling number of 24-hour periods ending now.
@@ -37802,6 +37834,9 @@ type ScanLocalSkillsJSONRequestBody = LocalSkillScanRequest
 
 // CreateTenantSharedMcpServerJSONRequestBody defines body for CreateTenantSharedMcpServer for application/json ContentType.
 type CreateTenantSharedMcpServerJSONRequestBody = AgentMcpServerCreateRequest
+
+// PreviewCommitmentsJSONRequestBody defines body for PreviewCommitments for application/json ContentType.
+type PreviewCommitmentsJSONRequestBody = CommitmentPreviewRequest
 
 // CreateTenantMyDocumentFolderJSONRequestBody defines body for CreateTenantMyDocumentFolder for application/json ContentType.
 type CreateTenantMyDocumentFolderJSONRequestBody = DocumentFolderCreateRequest

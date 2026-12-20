@@ -3041,6 +3041,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human library folder organization, history UI, or document editor workflow plumbing.
+  - method: POST
+    path: /v0/tenants/{tenantId}/me/commitment-preview
+    operation_id: previewCommitments
+    domain: work-items
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Host owner previews locally selected excerpts for personal review. No Agent action or stored server state.
   - method: GET
     path: /v0/tenants/{tenantId}/me/document-tree
     operation_id: getTenantMyDocumentTree

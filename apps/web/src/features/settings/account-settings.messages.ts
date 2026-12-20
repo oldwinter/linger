@@ -172,6 +172,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   prefLastOpenedRoom: "Last opened room",
   prefAgentTables: "Agent tables and results",
   prefComposerDrafts: "Composer drafts",
+  prefCommitmentLedgers: "Local commitments and quoted excerpts",
   prefRoomDeckPreferences: "Room discovery stage style and audio",
   prefRoomMentionPreferences: "Room mention snoozes and mutes",
   prefSnoozedRooms: "Snoozed Rooms",

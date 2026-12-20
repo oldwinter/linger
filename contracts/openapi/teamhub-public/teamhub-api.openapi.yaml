@@ -7539,6 +7539,32 @@ paths:
                 $ref: '../components/proactive.yaml#/components/schemas/ProactiveRuleBook'
         '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
         '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+  /v0/tenants/{tenantId}/me/commitment-preview:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    post:
+      tags: [Work Items]
+      operationId: previewCommitments
+      summary: Preview possible commitments in selected excerpts with the host's local model.
+      description: Host owner only. Stateless, tool-free, and limited to 8000 characters across excerpts. Never contacts a cloud provider, creates tasks, or sends reminders.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/commitments.yaml#/components/schemas/CommitmentPreviewRequest'
+      responses:
+        '200':
+          description: Grounded suggestions for the Human to review.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/commitments.yaml#/components/schemas/CommitmentPreviewResponse'
+        '400': { $ref: '../components/common.yaml#/components/responses/BadRequest' }
+        '401': { $ref: '../components/common.yaml#/components/responses/Unauthenticated' }
+        '403': { $ref: '../components/common.yaml#/components/responses/Forbidden' }
+        '404': { $ref: '../components/common.yaml#/components/responses/NotFound' }
+        '503': { $ref: '../components/common.yaml#/components/responses/ServiceUnavailable' }
   /v0/tenants/{tenantId}/me/meetings/{captureSessionId}:
     parameters:
       - $ref: '#/components/parameters/TenantId'

@@ -6757,6 +6757,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/me/commitment-preview": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Preview possible commitments in selected excerpts with the host's local model.
+     * @description Host owner only. Stateless, tool-free, and limited to 8000 characters across excerpts. Never contacts a cloud provider, creates tasks, or sends reminders.
+     */
+    post: operations["previewCommitments"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/me/meetings/{captureSessionId}": {
     parameters: {
       query?: never;
@@ -22459,6 +22481,28 @@ export interface components {
     };
     ProactiveRuleMandateRequest: {
       mandate: components["schemas"]["ProactiveMandate"];
+    };
+    CommitmentExcerpt: {
+      /** @description Local calendar day of this excerpt (YYYY-MM-DD). */
+      day: string;
+      speaker: string;
+      text: string;
+    };
+    CommitmentPreviewRequest: {
+      excerpts: components["schemas"]["CommitmentExcerpt"][];
+    };
+    CommitmentSuggestion: {
+      index: number;
+      quote: string;
+      action: string;
+      /** @description An explicitly named promisor in the quote, or empty for the speaker. */
+      owner: string;
+      /** @description Local calendar day (YYYY-MM-DD) or empty if unknown. */
+      due: string;
+      ambiguous: boolean;
+    };
+    CommitmentPreviewResponse: {
+      suggestions: components["schemas"]["CommitmentSuggestion"][];
     };
     /** @description One topical point of a module; it needs non-empty text or at least one item. */
     PersonalProfilePoint: {
@@ -40017,6 +40061,37 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  previewCommitments: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CommitmentPreviewRequest"];
+      };
+    };
+    responses: {
+      /** @description Grounded suggestions for the Human to review. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CommitmentPreviewResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   hideMeeting: {

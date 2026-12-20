@@ -3,6 +3,10 @@ import {
   hasBatchRows,
 } from "@/features/agents/batch-rows/batch-storage";
 import {
+  clearCommitmentLedgers,
+  hasCommitmentLedgers,
+} from "@/features/commitments/ledger";
+import {
   clearHelperSidebarPreferences,
   hasHelperSidebarPreferences,
 } from "@/features/helpers/profile";
@@ -101,6 +105,12 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRoomDrafts,
     label: "Composer drafts",
     module: "features/rooms/room-drafts.ts",
+  },
+  {
+    clear: clearCommitmentLedgers,
+    hasAnything: hasCommitmentLedgers,
+    label: "Local commitments and quoted excerpts",
+    module: "features/commitments/ledger.ts",
   },
   {
     clear: clearRoomDeckPreferences,

@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { subscribeBatchRows } from "@/features/agents/batch-rows/batch-storage";
+import { subscribeCommitmentLedgers } from "@/features/commitments/ledger";
 import { subscribeHelperSidebarPreferences } from "@/features/helpers/profile";
 import { subscribeTemplates } from "@/features/library/document-table/templates";
 import { subscribeRecentDocuments } from "@/features/library/recent-documents";
@@ -31,6 +32,7 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/agents/batch-rows/batch-storage.ts": m.prefAgentTables,
   "features/rooms/last-room.ts": m.prefLastOpenedRoom,
   "features/rooms/room-drafts.ts": m.prefComposerDrafts,
+  "features/commitments/ledger.ts": m.prefCommitmentLedgers,
   "features/rooms/room-deck/room-deck-preferences.ts":
     m.prefRoomDeckPreferences,
   "features/rooms/room-mention-snooze.ts": m.prefRoomMentionPreferences,
@@ -78,6 +80,7 @@ export function BrowserPreferencesSettings({
       subscribeBatchRows(refresh),
       subscribeLastRoom(refresh),
       subscribeRoomComposerDrafts(refresh),
+      subscribeCommitmentLedgers(refresh),
       subscribeRoomDeckPreferences(refresh),
       subscribeRoomMentionPreferences(refresh),
       subscribeRoomSnooze(refresh),
