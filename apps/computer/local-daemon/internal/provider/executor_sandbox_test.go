@@ -171,3 +171,77 @@ func TestBuildOperationSandboxPolicyCodexProjectedAssetsAndSharedTask(t *testing
 		t.Fatalf("readOnlySweep must not grant writable SharedTask.WritableTaskRoot: %v", sweepPolicy.WritablePaths)
 	}
 }
+
+func TestBuildOperationSandboxPolicySealsManagedRuntimeToolsReadOnly(t *testing.T) {
+	root := t.TempDir()
+	hostHome := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "workspace")
+	runtimeHome := filepath.Join(root, "runtime-home")
+	opTemp := filepath.Join(root, "op-temp")
+	stateDir := filepath.Join(root, "state")
+	teamhubBin := filepath.Join(root, "store", "teamhub-cli")
+	nodeBin := filepath.Join(root, "desktop", "node", "bin", "node")
+	toolsNodeBin := filepath.Join(root, "LingerX.app", "Contents", "MacOS", "LingerX")
+	codexWrapper := filepath.Join(root, "bin", "codex")
+	webAccessConfig := filepath.Join(stateDir, "runtime", "web-access.json")
+
+	for _, dir := range []string{
+		hostHome,
+		workDir,
+		runtimeHome,
+		opTemp,
+		teamhubBin,
+		filepath.Dir(nodeBin),
+		filepath.Dir(toolsNodeBin),
+		filepath.Dir(codexWrapper),
+		filepath.Dir(webAccessConfig),
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{nodeBin, toolsNodeBin, codexWrapper, webAccessConfig} {
+		if err := os.WriteFile(file, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	spec := OperationSpec{
+		OperationKind:    "run.start",
+		Provider:         "codex",
+		ExecutablePath:   codexWrapper,
+		WorkingDirectory: workDir,
+		TeamHubCLIBin:    teamhubBin,
+		Environment: map[string]string{
+			"LINGER_CLI_NODE_PATH":     nodeBin,
+			"LINGER_TOOLS_NODE_PATH":   toolsNodeBin,
+			"LINGER_WEB_ACCESS_CONFIG": webAccessConfig,
+		},
+	}
+
+	policy, opts := buildOperationSandboxPolicy(spec, false, hostHome, runtimeHome, opTemp, "", stateDir, "", nil)
+	if policy == nil {
+		t.Fatal("expected non-nil sandbox policy for codex run.start")
+	}
+	if opts.RequireEnforcement != (runtime.GOOS == "darwin") {
+		t.Fatal("sandbox enforcement requirement did not match active platform")
+	}
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("policy.Validate: %v", err)
+	}
+	for _, wantRO := range []string{
+		codexWrapper,
+		teamhubBin,
+		nodeBin,
+		toolsNodeBin,
+		filepath.Join(root, "LingerX.app", "Contents"),
+		webAccessConfig,
+	} {
+		if !slices.Contains(policy.ReadOnlyPaths, wantRO) {
+			t.Fatalf("policy.ReadOnlyPaths missing %q: %v", wantRO, policy.ReadOnlyPaths)
+		}
+	}
+	if !slices.Contains(policy.DeniedPaths, filepath.Join(hostHome, ".codex")) {
+		t.Fatalf("policy.DeniedPaths must keep denying host ~/.codex: %v", policy.DeniedPaths)
+	}
+}

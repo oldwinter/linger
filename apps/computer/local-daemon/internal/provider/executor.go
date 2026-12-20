@@ -1595,7 +1595,7 @@ func buildOperationSandboxPolicy(
 	if spec.OperationKind != "run.start" {
 		return nil, sandbox.ApplyOptions{}
 	}
-	readOnlyPaths := appendContextWorkspaceReadOnlyPaths(nil, spec, readOnlySweep)
+	readOnlyPaths := appendManagedRuntimeToolReadOnlyPaths(appendContextWorkspaceReadOnlyPaths(nil, spec, readOnlySweep), spec)
 	if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
 		switch spec.Provider {
 		case "codex", "claude", "antigravity":
