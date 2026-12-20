@@ -13,9 +13,38 @@ const LazyConciseReplyCard = lazy(async () => ({
   default: (await import("./concise-reply-card")).ConciseReplyCard,
 }));
 
+const LazyFollowupChipsStrip = lazy(
+  () => import("./followup-lingerx/followup-chips-strip"),
+);
+
+/**
+ * Compact O(n) pre-check so ordinary prose replies never load the lazy
+ * follow-up extractor chunk. Skips fenced code blocks and bounds tail scans.
+ */
+function hasPotentialFollowupListMarker(body: string): boolean {
+  const n = body.length;
+  let fence = "";
+  let ordered = 0;
+  const tail =
+    n > 24_000 ? body.slice(body.indexOf("\n", n - 16_000) + 1 || n) : body;
+  for (const line of tail.split("\n")) {
+    const raw = line.trimStart();
+    if (raw.startsWith("```") || raw.startsWith("~~~")) {
+      fence = fence === raw[0] ? "" : fence || raw[0]!;
+      ordered = 0;
+    } else if (!fence && line.length - raw.length < 4) {
+      if (/^[-*+]\s+\[[ \t]\]\s/.test(raw)) return true;
+      ordered = /^[1-9]\d?[.)]\s/.test(raw) ? ordered + 1 : raw ? 0 : ordered;
+      if (ordered > 1) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Renders either the Simple Mode concise rhythm card (loaded lazily only when
- * active) or standard MessageMarkdown depending on workspace interface mode.
+ * active) or standard MessageMarkdown (with optional lazy follow-up chips on
+ * structured completed Agent replies) depending on workspace interface mode.
  */
 export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   authorKind,
@@ -29,6 +58,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   onOpenUrl,
   onQuickFollowUp,
   segments,
+  streaming = false,
 }: {
   readonly authorKind: "agent" | "human";
   readonly body: string;
@@ -41,6 +71,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   readonly onOpenUrl?: (url: string) => void;
   readonly onQuickFollowUp?: (prompt: string) => void;
   readonly segments?: readonly TeamHubMessageSegment[];
+  readonly streaming?: boolean;
 }) {
   const interfaceMode = useInterfaceMode();
   const setReplyRhythm = interfaceMode?.setReplyRhythm;
@@ -77,11 +108,12 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
     />
   );
 
+  const agentPlain = authorKind === "agent" && !hasCard;
+
   if (
     interfaceMode?.simple &&
     (interfaceMode.replyRhythm ?? "concise") === "concise" &&
-    authorKind === "agent" &&
-    !hasCard
+    agentPlain
   ) {
     return (
       <Suspense fallback={markdownFallback}>
@@ -95,8 +127,28 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
           onQuickFollowUp={onQuickFollowUp}
           onSwitchToDetailed={onSwitchToDetailed}
           segments={segments}
+          streaming={streaming}
         />
       </Suspense>
+    );
+  }
+
+  if (
+    agentPlain &&
+    !streaming &&
+    onQuickFollowUp &&
+    hasPotentialFollowupListMarker(body)
+  ) {
+    return (
+      <>
+        {markdownFallback}
+        <Suspense fallback={null}>
+          <LazyFollowupChipsStrip
+            body={body}
+            onQuickFollowUp={onQuickFollowUp}
+          />
+        </Suspense>
+      </>
     );
   }
 

@@ -1,0 +1,989 @@
+/**
+ * Pure single-pass O(n) structural follow-up chip extractor for completed
+ * Agent replies in Expert and Detailed modes.
+ *
+ * Strictly extracts chips from objective Markdown structure only (never by
+ * matching natural-language prose keywords):
+ * 1. Priority 1: unchecked task list items (`- [ ] `, `* [ ] `, `+ [ ] `).
+ * 2. Priority 2 (only when Priority 1 is empty): a trailing contiguous
+ *    numbered list block (`1. ` / `1) `) with at least 2 valid items in the
+ *    second half / tail of the reply.
+ *
+ * Skips fenced code blocks, drops any candidate containing sensitive
+ * credentials (preferring zero chips over leaking secrets), runs in bounded
+ * O(n) time without backtracking regexes, and truncates safely by Unicode
+ * code point without splitting UTF-16 surrogate pairs.
+ */
+
+export interface FollowupChip {
+  readonly id: string;
+  readonly kind: "task" | "ordered";
+  readonly label: string;
+  readonly prompt: string;
+}
+
+const MAX_FULL_SCAN_CHARS = 24_000;
+const TAIL_SCAN_CHARS = 16_000;
+const MAX_CANDIDATE_LINE_CHARS = 2_048;
+const MAX_CHIPS = 3;
+const MAX_LABEL_CODE_POINTS = 48;
+const MAX_PROMPT_CODE_POINTS = 240;
+const MIN_MEANINGFUL_CODE_POINTS = 2;
+const MAX_ORDERED_TRAILING_NON_SPACE = 200;
+
+const SECRET_PREFIXES_CASE_SENSITIVE: readonly string[] = [
+  "sk-",
+  "pk_live_",
+  "pk_test_",
+  "rk_live_",
+  "rk_test_",
+  "ghp_",
+  "gho_",
+  "ghu_",
+  "ghs_",
+  "ghr_",
+  "github_pat_",
+  "xoxb-",
+  "xoxp-",
+  "xoxa-",
+  "xoxr-",
+  "xoxs-",
+  "glpat-",
+  "npm_",
+  "whsec_",
+  "AIza",
+  "AKIA",
+];
+
+const SENSITIVE_KEY_PREFIXES_LOWER: readonly string[] = [
+  "bearer:",
+  "bearer=",
+  "authorization=",
+  "authorization:",
+  "cookie=",
+  "cookie:",
+  "set-cookie=",
+  "set-cookie:",
+  "decision_id=",
+  "decision_id:",
+  "payload_digest=",
+  "payload_digest:",
+  "action_digest=",
+  "action_digest:",
+  "sha256:",
+  "sha512:",
+  "sha1:",
+  "access_token=",
+  "access_token:",
+  "refresh_token=",
+  "refresh_token:",
+  "api_key=",
+  "api_key:",
+  "apikey=",
+  "apikey:",
+  "x-api-key=",
+  "x-api-key:",
+  "x-auth-token=",
+  "x-auth-token:",
+  "private_key=",
+  "private_key:",
+  "client_secret=",
+  "client_secret:",
+  "secret=",
+  "secret:",
+  "password=",
+  "password:",
+  "token=",
+  "token:",
+  "credential=",
+];
+
+const STANDALONE_SENSITIVE_KEYS_LOWER = new Set([
+  "decision_id",
+  "payload_digest",
+  "action_digest",
+  "api_key",
+  "apikey",
+  "x-api-key",
+  "x-auth-token",
+  "private_key",
+  "client_secret",
+  "access_token",
+  "refresh_token",
+  "authorization",
+  "password",
+  "secret",
+  "token",
+  "cookie",
+  "set-cookie",
+]);
+
+const AUTH_SCHEME_KEYWORDS_LOWER = new Set([
+  "bearer",
+  "basic",
+  "token",
+  "digest",
+  "oauth",
+  "apikey",
+  "aws4-hmac-sha256",
+]);
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function isBidiOrZeroWidth(code: number): boolean {
+  return (
+    code === 0x061c ||
+    code === 0x200b ||
+    code === 0x200c ||
+    code === 0x200e ||
+    code === 0x200f ||
+    code === 0x2060 ||
+    code === 0xfeff ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
+function isSpaceCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0x0d ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function isWrapperPunctuation(code: number): boolean {
+  return (
+    code === 0x22 /* " */ ||
+    code === 0x27 /* ' */ ||
+    code === 0x60 /* ` */ ||
+    code === 0x28 /* ( */ ||
+    code === 0x29 /* ) */ ||
+    code === 0x5b /* [ */ ||
+    code === 0x5d /* ] */ ||
+    code === 0x7b /* { */ ||
+    code === 0x7d /* } */ ||
+    code === 0x2c /* , */ ||
+    code === 0x3b /* ; */ ||
+    code === 0x2e /* . */ ||
+    code === 0x3c /* < */ ||
+    code === 0x3e /* > */
+  );
+}
+
+function isSchemeChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x2b /* + */ ||
+    code === 0x2d /* - */ ||
+    code === 0x2e /* . */
+  );
+}
+
+function isUrlBoundary(code: number): boolean {
+  return (
+    isSpaceCode(code) ||
+    code === 0x2f /* / */ ||
+    code === 0x3f /* ? */ ||
+    code === 0x23 /* # */ ||
+    code === 0x29 /* ) */ ||
+    code === 0x5d /* ] */ ||
+    code === 0x22 /* " */ ||
+    code === 0x27 /* ' */ ||
+    code === 0x60 /* ` */ ||
+    code === 0x3c /* < */ ||
+    code === 0x3e /* > */
+  );
+}
+
+/**
+ * Single-pass O(n) detector for URLs containing embedded `user:pass@host`
+ * credentials anywhere in a line (bare, quoted, backticked, or inside
+ * Markdown link targets), while leaving normal query-string emails untouched.
+ */
+function hasEmbeddedUrlCredentialsInText(text: string): boolean {
+  let cursor = 0;
+  const len = text.length;
+  while (cursor < len) {
+    const schemeSep = text.indexOf("://", cursor);
+    if (schemeSep === -1) return false;
+    const authorityStart = schemeSep + 3;
+    let authorityEnd = authorityStart;
+    while (
+      authorityEnd < len &&
+      !isUrlBoundary(text.charCodeAt(authorityEnd))
+    ) {
+      authorityEnd += 1;
+    }
+    if (
+      schemeSep > 0 &&
+      isSchemeChar(text.charCodeAt(schemeSep - 1)) &&
+      authorityEnd > authorityStart
+    ) {
+      let atIndex = -1;
+      for (let i = authorityStart; i < authorityEnd; i += 1) {
+        if (text.charCodeAt(i) === 0x40 /* @ */) {
+          atIndex = i;
+        }
+      }
+      if (atIndex > authorityStart) {
+        for (let i = authorityStart; i < atIndex; i += 1) {
+          if (text.charCodeAt(i) === 0x3a /* : */) {
+            return true;
+          }
+        }
+      }
+    }
+    cursor = authorityEnd > authorityStart ? authorityEnd : authorityStart;
+  }
+  return false;
+}
+
+function stripOuterPunctuation(token: string): string {
+  let start = 0;
+  let end = token.length;
+  while (start < end && isWrapperPunctuation(token.charCodeAt(start))) {
+    start += 1;
+  }
+  while (end > start && isWrapperPunctuation(token.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return token.slice(start, end);
+}
+
+function looksLikeJwt(core: string): boolean {
+  return core.length >= 12 && core.startsWith("eyJ");
+}
+
+function looksLikeSecretPrefix(core: string): boolean {
+  if (looksLikeJwt(core)) return true;
+  for (const prefix of SECRET_PREFIXES_CASE_SENSITIVE) {
+    if (core.startsWith(prefix) && core.length > prefix.length + 2) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSensitiveKeyPrefix(lower: string): boolean {
+  for (const prefix of SENSITIVE_KEY_PREFIXES_LOWER) {
+    if (lower.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function hasSensitiveQueryParam(token: string): boolean {
+  const qIndex = token.indexOf("?");
+  if (qIndex === -1) return false;
+  let cursor = qIndex + 1;
+  while (cursor < token.length) {
+    let end = token.indexOf("&", cursor);
+    if (end === -1) end = token.length;
+    const segment = stripOuterPunctuation(
+      token.slice(cursor, end),
+    ).toLowerCase();
+    if (segment && hasSensitiveKeyPrefix(segment)) {
+      return true;
+    }
+    cursor = end + 1;
+  }
+  return false;
+}
+
+function splitTokensLinear(text: string): string[] {
+  const tokens: string[] = [];
+  let start = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (isSpaceCode(code)) {
+      if (start !== -1) {
+        tokens.push(text.slice(start, i));
+        start = -1;
+      }
+    } else if (start === -1) {
+      start = i;
+    }
+  }
+  if (start !== -1) {
+    tokens.push(text.slice(start));
+  }
+  return tokens;
+}
+
+/**
+ * Single-pass O(n) sensitive credential detector. Better to drop a candidate
+ * chip than ever place credentials into a follow-up chip or composer draft.
+ */
+export function containsSensitiveCredential(rawText: string): boolean {
+  if (!rawText) return false;
+  if (hasEmbeddedUrlCredentialsInText(rawText)) return true;
+
+  const tokens = splitTokensLinear(rawText);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const rawToken = tokens[i]!;
+    const core = stripOuterPunctuation(rawToken);
+    if (!core) continue;
+    const lower = core.toLowerCase();
+
+    if (lower.startsWith("-----begin")) return true;
+    if (looksLikeSecretPrefix(core)) return true;
+    if (hasSensitiveKeyPrefix(lower)) return true;
+    if (hasSensitiveQueryParam(rawToken)) return true;
+
+    // Inspect Markdown link URL segment if `[label](url)` is glued into one token.
+    const linkOpen = rawToken.indexOf("](");
+    if (linkOpen !== -1) {
+      const linkTarget = stripOuterPunctuation(rawToken.slice(linkOpen + 2));
+      if (linkTarget) {
+        const targetLower = linkTarget.toLowerCase();
+        if (
+          looksLikeSecretPrefix(linkTarget) ||
+          hasSensitiveKeyPrefix(targetLower) ||
+          hasSensitiveQueryParam(linkTarget)
+        ) {
+          return true;
+        }
+      }
+    }
+
+    const nextRaw = tokens[i + 1];
+    if (nextRaw !== undefined) {
+      const nextCore = stripOuterPunctuation(nextRaw);
+      const nextLower = nextCore.toLowerCase();
+      if (lower === "bearer" && nextCore.length > 0) {
+        return true;
+      }
+      if (
+        lower === "authorization" &&
+        (nextRaw === "=" ||
+          nextRaw === ":" ||
+          AUTH_SCHEME_KEYWORDS_LOWER.has(nextLower) ||
+          nextCore.length > 0)
+      ) {
+        return true;
+      }
+      if (STANDALONE_SENSITIVE_KEYS_LOWER.has(lower)) {
+        if (nextRaw === "=" || nextRaw === ":" || nextCore.length > 0) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Single-pass O(n) Unicode code-point truncation that never splits UTF-16
+ * surrogate pairs and strips any pre-existing lone surrogates.
+ */
+export function truncateCodePointsSafe(
+  text: string,
+  maxCodePoints: number,
+): string {
+  if (maxCodePoints <= 0 || text.length === 0) return "";
+  const parts: string[] = [];
+  let count = 0;
+  let truncated = false;
+
+  for (let i = 0; i < text.length; ) {
+    const code = text.charCodeAt(i);
+    if (isHighSurrogate(code)) {
+      if (i + 1 < text.length && isLowSurrogate(text.charCodeAt(i + 1))) {
+        if (count >= maxCodePoints) {
+          truncated = true;
+          break;
+        }
+        parts.push(text.slice(i, i + 2));
+        count += 1;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (isLowSurrogate(code)) {
+      i += 1;
+      continue;
+    }
+    if (count >= maxCodePoints) {
+      truncated = true;
+      break;
+    }
+    parts.push(text[i]!);
+    count += 1;
+    i += 1;
+  }
+
+  if (!truncated) return parts.join("");
+  while (parts.length > 0 && parts[parts.length - 1] === " ") {
+    parts.pop();
+  }
+  return `${parts.join("")}\u2026`;
+}
+
+/**
+ * Strips inline Markdown formatting (`[label](url)`, inline code backticks,
+ * emphasis markers), control/Bidi/zero-width characters, and lone surrogates
+ * in strict O(n) single-pass time.
+ */
+function cleanCandidateTextLinear(rawLine: string): string {
+  const input =
+    rawLine.length > MAX_CANDIDATE_LINE_CHARS
+      ? rawLine.slice(0, MAX_CANDIDATE_LINE_CHARS)
+      : rawLine;
+  const len = input.length;
+
+  // Pass 1: unwrap Markdown links `[label](url)` -> `label`, inline code
+  // `` `code` `` -> `code`, and emphasis tokens (`**`, `__`, `~~`, `*`) in O(n).
+  const unwrapped: string[] = [];
+  let noMoreCloseBracket = false;
+  let noMoreCloseParen = false;
+  let noMoreBacktick = false;
+
+  for (let i = 0; i < len; ) {
+    const ch = input[i]!;
+
+    // Inline code span: skip backtick delimiters and preserve inner literal text.
+    if (ch === "`") {
+      let openEnd = i;
+      while (openEnd < len && input[openEnd] === "`") openEnd += 1;
+      const tickCount = openEnd - i;
+      if (!noMoreBacktick) {
+        let closeStart = -1;
+        let scan = openEnd;
+        while (scan < len) {
+          if (input[scan] === "`") {
+            let runEnd = scan;
+            while (runEnd < len && input[runEnd] === "`") runEnd += 1;
+            if (runEnd - scan === tickCount) {
+              closeStart = scan;
+              break;
+            }
+            scan = runEnd;
+            continue;
+          }
+          scan += 1;
+        }
+        if (closeStart !== -1) {
+          unwrapped.push(input.slice(openEnd, closeStart));
+          i = closeStart + tickCount;
+          continue;
+        }
+        if (tickCount === 1) {
+          noMoreBacktick = true;
+        }
+      }
+      // Unmatched backtick(s): drop delimiter.
+      i = openEnd;
+      continue;
+    }
+
+    // Markdown link `[label](url)` -> keep `label`, drop `(url)`.
+    if (ch === "[" && !noMoreCloseBracket && !noMoreCloseParen) {
+      let closeBracket = -1;
+      let abortedByNested = false;
+      for (let j = i + 1; j < len; j += 1) {
+        const jc = input[j]!;
+        if (jc === "[") {
+          abortedByNested = true;
+          break;
+        }
+        if (jc === "]") {
+          closeBracket = j;
+          break;
+        }
+      }
+      if (closeBracket === -1 && !abortedByNested) {
+        noMoreCloseBracket = true;
+      }
+      if (
+        closeBracket > i + 1 &&
+        closeBracket + 1 < len &&
+        input[closeBracket + 1] === "("
+      ) {
+        let closeParen = -1;
+        let abortedUrl = false;
+        for (let k = closeBracket + 2; k < len; k += 1) {
+          const kc = input[k]!;
+          if (kc === ")") {
+            closeParen = k;
+            break;
+          }
+          if (kc === "(" || isSpaceCode(input.charCodeAt(k))) {
+            abortedUrl = true;
+            break;
+          }
+        }
+        if (closeParen === -1 && !abortedUrl) {
+          noMoreCloseParen = true;
+        }
+        if (closeParen !== -1) {
+          unwrapped.push(input.slice(i + 1, closeBracket));
+          i = closeParen + 1;
+          continue;
+        }
+      }
+    }
+
+    // Double emphasis / strikethrough markers: `**`, `__`, `~~`.
+    if (
+      (ch === "*" || ch === "_" || ch === "~") &&
+      i + 1 < len &&
+      input[i + 1] === ch
+    ) {
+      i += 2;
+      continue;
+    }
+
+    // Single `*` emphasis marker.
+    if (ch === "*") {
+      i += 1;
+      continue;
+    }
+
+    unwrapped.push(ch);
+    i += 1;
+  }
+
+  // Pass 2: strip control/Bidi/zero-width/lone surrogates and collapse spaces.
+  const joined = unwrapped.join("");
+  const parts: string[] = [];
+  let inSpace = true;
+
+  for (let i = 0; i < joined.length; ) {
+    const code = joined.charCodeAt(i);
+    if (isSpaceCode(code)) {
+      if (!inSpace) {
+        parts.push(" ");
+        inSpace = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (isHighSurrogate(code)) {
+      if (i + 1 < joined.length && isLowSurrogate(joined.charCodeAt(i + 1))) {
+        parts.push(joined.slice(i, i + 2));
+        inSpace = false;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (isLowSurrogate(code)) {
+      i += 1;
+      continue;
+    }
+    if (
+      code < 0x20 ||
+      (code >= 0x7f && code <= 0x9f) ||
+      isBidiOrZeroWidth(code)
+    ) {
+      i += 1;
+      continue;
+    }
+    parts.push(joined[i]!);
+    inSpace = false;
+    i += 1;
+  }
+
+  if (parts.length > 0 && parts[parts.length - 1] === " ") {
+    parts.pop();
+  }
+  return parts.join("");
+}
+
+function isMeaningfulCodePoint(cp: number): boolean {
+  // ASCII alphanumeric
+  if (
+    (cp >= 0x30 && cp <= 0x39) ||
+    (cp >= 0x41 && cp <= 0x5a) ||
+    (cp >= 0x61 && cp <= 0x7a)
+  ) {
+    return true;
+  }
+  // Reject ASCII punctuation / spaces
+  if (cp <= 0x7f) return false;
+  // Reject common CJK / general punctuation blocks
+  if (
+    (cp >= 0x2000 && cp <= 0x206f) ||
+    (cp >= 0x3000 && cp <= 0x303f) ||
+    (cp >= 0xff00 && cp <= 0xff0f) ||
+    (cp >= 0xff1a && cp <= 0xff20) ||
+    (cp >= 0xff3b && cp <= 0xff40) ||
+    (cp >= 0xff5b && cp <= 0xff65)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function hasEnoughMeaningfulChars(text: string): boolean {
+  let count = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined && isMeaningfulCodePoint(cp)) {
+      count += 1;
+      if (count >= MIN_MEANINGFUL_CODE_POINTS) return true;
+    }
+  }
+  return false;
+}
+
+function buildChipFromRaw(
+  rawText: string,
+  kind: "task" | "ordered",
+  index: number,
+  seen: Set<string>,
+): FollowupChip | null {
+  if (containsSensitiveCredential(rawText)) return null;
+  const cleaned = cleanCandidateTextLinear(rawText);
+  if (!cleaned) return null;
+  if (containsSensitiveCredential(cleaned)) return null;
+  if (!hasEnoughMeaningfulChars(cleaned)) return null;
+
+  const prompt = truncateCodePointsSafe(cleaned, MAX_PROMPT_CODE_POINTS);
+  const dedupeKey = prompt.toLowerCase();
+  if (seen.has(dedupeKey)) return null;
+  seen.add(dedupeKey);
+
+  const label = truncateCodePointsSafe(prompt, MAX_LABEL_CODE_POINTS);
+  return {
+    id: `${kind}-${index}`,
+    kind,
+    label,
+    prompt,
+  };
+}
+
+function parseTaskCandidate(
+  text: string,
+  start: number,
+  end: number,
+): string | null {
+  if (start + 5 >= end) return null;
+  const bullet = text.charCodeAt(start);
+  if (
+    bullet !== 0x2d /* - */ &&
+    bullet !== 0x2a /* * */ &&
+    bullet !== 0x2b /* + */
+  ) {
+    return null;
+  }
+  let p = start + 1;
+  if (
+    p >= end ||
+    (text.charCodeAt(p) !== 0x20 && text.charCodeAt(p) !== 0x09)
+  ) {
+    return null;
+  }
+  while (
+    p < end &&
+    (text.charCodeAt(p) === 0x20 || text.charCodeAt(p) === 0x09)
+  ) {
+    p += 1;
+  }
+  if (
+    p + 3 >= end ||
+    text.charCodeAt(p) !== 0x5b /* [ */ ||
+    (text.charCodeAt(p + 1) !== 0x20 && text.charCodeAt(p + 1) !== 0x09) ||
+    text.charCodeAt(p + 2) !== 0x5d /* ] */ ||
+    (text.charCodeAt(p + 3) !== 0x20 && text.charCodeAt(p + 3) !== 0x09)
+  ) {
+    return null;
+  }
+  p += 4;
+  while (
+    p < end &&
+    (text.charCodeAt(p) === 0x20 || text.charCodeAt(p) === 0x09)
+  ) {
+    p += 1;
+  }
+  return p < end ? text.slice(p, end) : null;
+}
+
+function parseOrderedCandidate(
+  text: string,
+  start: number,
+  end: number,
+): string | null {
+  if (start + 3 >= end) return null;
+  const first = text.charCodeAt(start);
+  if (first < 0x31 /* 1 */ || first > 0x39 /* 9 */) return null;
+  let p = start + 1;
+  if (p < end) {
+    const second = text.charCodeAt(p);
+    if (second >= 0x30 /* 0 */ && second <= 0x39 /* 9 */) {
+      p += 1;
+    }
+  }
+  if (p + 1 >= end) return null;
+  const delim = text.charCodeAt(p);
+  if (delim !== 0x2e /* . */ && delim !== 0x29 /* ) */) return null;
+  p += 1;
+  if (text.charCodeAt(p) !== 0x20 && text.charCodeAt(p) !== 0x09) return null;
+  while (
+    p < end &&
+    (text.charCodeAt(p) === 0x20 || text.charCodeAt(p) === 0x09)
+  ) {
+    p += 1;
+  }
+  return p < end ? text.slice(p, end) : null;
+}
+
+function countNonSpaceChars(text: string, start: number, end: number): number {
+  let count = 0;
+  for (let i = start; i < end; i += 1) {
+    if (!isSpaceCode(text.charCodeAt(i))) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+interface OrderedBlock {
+  readonly items: string[];
+  endOffset: number;
+}
+
+/**
+ * Extracts up to 3 structured follow-up chips from a completed Agent reply.
+ * Returns `[]` for ordinary narrative prose, checked-only lists, code blocks,
+ * or credential-bearing candidates.
+ */
+export function extractFollowupChips(body: string): readonly FollowupChip[] {
+  if (typeof body !== "string" || body.length < 6) return [];
+
+  let scanStart = 0;
+  if (body.length > MAX_FULL_SCAN_CHARS) {
+    scanStart = body.length - TAIL_SCAN_CHARS;
+    const nextNewline = body.indexOf("\n", scanStart);
+    if (nextNewline === -1) return [];
+    scanStart = nextNewline + 1;
+  }
+
+  const scanLen = body.length - scanStart;
+  if (scanLen < 6) return [];
+
+  const taskChips: FollowupChip[] = [];
+  const taskSeen = new Set<string>();
+
+  let currentOrdered: OrderedBlock | null = null;
+  let lastOrdered: OrderedBlock | null = null;
+  let blankLinesInOrdered = 0;
+
+  let fenceChar = 0;
+  let fenceLen = 0;
+
+  let cursor = scanStart;
+  while (cursor < body.length) {
+    let lineEnd = cursor;
+    while (lineEnd < body.length) {
+      const code = body.charCodeAt(lineEnd);
+      if (code === 0x0a /* \n */ || code === 0x0d /* \r */) break;
+      lineEnd += 1;
+    }
+    const nextCursor =
+      lineEnd < body.length &&
+      body.charCodeAt(lineEnd) === 0x0d &&
+      lineEnd + 1 < body.length &&
+      body.charCodeAt(lineEnd + 1) === 0x0a
+        ? lineEnd + 2
+        : lineEnd + 1;
+
+    // Skip up to 3 leading ASCII spaces/tabs.
+    let p = cursor;
+    let indent = 0;
+    while (
+      p < lineEnd &&
+      indent < 3 &&
+      (body.charCodeAt(p) === 0x20 || body.charCodeAt(p) === 0x09)
+    ) {
+      p += 1;
+      indent += 1;
+    }
+
+    const firstCode = p < lineEnd ? body.charCodeAt(p) : 0;
+
+    // Fenced code block open/close (` ``` ` or `~~~`).
+    if (firstCode === 0x60 /* ` */ || firstCode === 0x7e /* ~ */) {
+      let q = p;
+      while (q < lineEnd && body.charCodeAt(q) === firstCode) q += 1;
+      const runLen = q - p;
+      if (runLen >= 3) {
+        if (fenceChar === 0) {
+          // CommonMark: backtick info string may not contain backticks.
+          let validOpen = true;
+          if (firstCode === 0x60) {
+            for (let k = q; k < lineEnd; k += 1) {
+              if (body.charCodeAt(k) === 0x60) {
+                validOpen = false;
+                break;
+              }
+            }
+          }
+          if (validOpen) {
+            fenceChar = firstCode;
+            fenceLen = runLen;
+            if (currentOrdered) {
+              lastOrdered = currentOrdered;
+              currentOrdered = null;
+            }
+            blankLinesInOrdered = 0;
+            cursor = nextCursor;
+            continue;
+          }
+        } else if (fenceChar === firstCode && runLen >= fenceLen) {
+          let tail = q;
+          while (
+            tail < lineEnd &&
+            (body.charCodeAt(tail) === 0x20 || body.charCodeAt(tail) === 0x09)
+          ) {
+            tail += 1;
+          }
+          if (tail === lineEnd) {
+            fenceChar = 0;
+            fenceLen = 0;
+            cursor = nextCursor;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (fenceChar !== 0) {
+      cursor = nextCursor;
+      continue;
+    }
+
+    // Blank line check
+    let nonSpace = p;
+    while (
+      nonSpace < lineEnd &&
+      (body.charCodeAt(nonSpace) === 0x20 || body.charCodeAt(nonSpace) === 0x09)
+    ) {
+      nonSpace += 1;
+    }
+    if (nonSpace === lineEnd) {
+      if (currentOrdered) {
+        blankLinesInOrdered += 1;
+        if (blankLinesInOrdered > 1) {
+          lastOrdered = currentOrdered;
+          currentOrdered = null;
+          blankLinesInOrdered = 0;
+        }
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    // Priority 1: Unchecked task list item (`- [ ] `, `* [ ] `, `+ [ ] `)
+    const taskRaw = parseTaskCandidate(body, p, lineEnd);
+    if (taskRaw !== null) {
+      if (currentOrdered) {
+        lastOrdered = currentOrdered;
+        currentOrdered = null;
+        blankLinesInOrdered = 0;
+      }
+      if (taskChips.length < MAX_CHIPS) {
+        const chip = buildChipFromRaw(
+          taskRaw,
+          "task",
+          taskChips.length,
+          taskSeen,
+        );
+        if (chip) taskChips.push(chip);
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    // Priority 2: Ordered list item (`1. ` / `1) `)
+    const orderedRaw = parseOrderedCandidate(body, p, lineEnd);
+    if (orderedRaw !== null) {
+      blankLinesInOrdered = 0;
+      if (!currentOrdered) {
+        currentOrdered = {
+          items: [orderedRaw],
+          endOffset: lineEnd - scanStart,
+        };
+      } else {
+        currentOrdered.items.push(orderedRaw);
+        currentOrdered.endOffset = lineEnd - scanStart;
+      }
+      cursor = nextCursor;
+      continue;
+    }
+
+    // Any other non-blank line closes an open ordered block.
+    if (currentOrdered) {
+      lastOrdered = currentOrdered;
+      currentOrdered = null;
+      blankLinesInOrdered = 0;
+    }
+
+    cursor = nextCursor;
+  }
+
+  if (currentOrdered) {
+    lastOrdered = currentOrdered;
+  }
+
+  if (taskChips.length > 0) {
+    return taskChips;
+  }
+
+  if (!lastOrdered || lastOrdered.items.length < 2) {
+    return [];
+  }
+
+  // Ordered block must sit in the second half / tail of the reply.
+  if (lastOrdered.endOffset < scanLen * 0.5) {
+    return [];
+  }
+  const trailingNonSpace = countNonSpaceChars(
+    body,
+    scanStart + lastOrdered.endOffset,
+    body.length,
+  );
+  if (trailingNonSpace > MAX_ORDERED_TRAILING_NON_SPACE) {
+    return [];
+  }
+
+  const orderedChips: FollowupChip[] = [];
+  const orderedSeen = new Set<string>();
+  for (const rawItem of lastOrdered.items) {
+    const chip = buildChipFromRaw(
+      rawItem,
+      "ordered",
+      orderedChips.length,
+      orderedSeen,
+    );
+    if (chip) {
+      orderedChips.push(chip);
+      if (orderedChips.length >= MAX_CHIPS) break;
+    }
+  }
+
+  return orderedChips.length >= 2 ? orderedChips : [];
+}

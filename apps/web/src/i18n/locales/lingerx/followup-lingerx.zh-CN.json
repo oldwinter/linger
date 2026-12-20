@@ -1,0 +1,8 @@
+{
+  "followupLingerx": {
+    "chipTooltipHint": "{prompt}（仅填入草稿框）",
+    "groupAria": "建议的下一步操作",
+    "stagedAnnouncement": "已填入草稿框",
+    "stripLabel": "顺手继续"
+  }
+}

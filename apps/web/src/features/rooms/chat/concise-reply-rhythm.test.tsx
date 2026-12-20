@@ -145,4 +145,73 @@ describe("Simple Mode concise reply rhythm", () => {
     fireEvent.click(screen.getByTestId("concise-switch-detailed"));
     expect(onSwitchToDetailed).toHaveBeenCalledTimes(1);
   });
+
+  it("preserves clickable action chips in expanded full view, suppresses them while streaming, and aligns voice markers", () => {
+    const onQuickFollowUp = vi.fn();
+    const onSwitchToDetailed = vi.fn();
+    const markdown = [
+      "Build passed cleanly.",
+      "",
+      "Detailed diagnostic breakdown across every workspace package along with timing diagnostics and cache hit rates for each target.",
+      "",
+      "| Package | Time |",
+      "| --- | --- |",
+      "| web | 4.2s |",
+      "",
+      "- [ ] Push the release tag",
+      "- [ ] Verify canary metrics",
+    ].join("\n");
+
+    const { rerender } = render(
+      <ConciseReplyCard
+        body={markdown}
+        onQuickFollowUp={onQuickFollowUp}
+        onSwitchToDetailed={onSwitchToDetailed}
+      />,
+    );
+
+    const expandButton = screen.getByTestId("concise-expand-button");
+    expect(expandButton).not.toHaveAttribute("data-voice-risk");
+
+    const tableTrigger = screen.getByRole("button", { name: /Table card/i });
+    expect(tableTrigger).not.toHaveAttribute("data-voice-risk");
+    expect(tableTrigger).not.toHaveAttribute("data-voice-close");
+    fireEvent.click(tableTrigger);
+    expect(tableTrigger).toHaveAttribute("data-voice-close", "");
+
+    const collapsedChips = screen.getByTestId("concise-action-chips");
+    for (const button of collapsedChips.querySelectorAll("button")) {
+      expect(button).not.toHaveAttribute("data-voice-risk");
+    }
+
+    fireEvent.click(expandButton);
+    expect(screen.getByTestId("concise-reply-expanded")).toBeVisible();
+
+    const expandedChips = screen.getByTestId("concise-action-chips");
+    expect(expandedChips).toBeVisible();
+    const firstExpandedChip = screen.getByRole("button", {
+      name: "Push the release tag",
+    });
+    expect(firstExpandedChip).not.toHaveAttribute("data-voice-risk");
+    fireEvent.click(firstExpandedChip);
+    expect(onQuickFollowUp).toHaveBeenCalledWith("Push the release tag");
+
+    const collapseButton = screen.getByTestId("concise-collapse-button");
+    expect(collapseButton).not.toHaveAttribute("data-voice-risk");
+    expect(collapseButton).toHaveAttribute("data-voice-close", "");
+
+    const switchDetailedButton = screen.getByTestId("concise-switch-detailed");
+    expect(switchDetailedButton).not.toHaveAttribute("data-voice-risk");
+
+    // Suppress action chips while streaming.
+    rerender(
+      <ConciseReplyCard
+        body={markdown}
+        onQuickFollowUp={onQuickFollowUp}
+        onSwitchToDetailed={onSwitchToDetailed}
+        streaming
+      />,
+    );
+    expect(screen.queryByTestId("concise-action-chips")).toBeNull();
+  });
 });
