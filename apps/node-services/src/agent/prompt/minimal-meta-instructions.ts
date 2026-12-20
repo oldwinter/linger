@@ -113,8 +113,13 @@ const minimalExternalChannelNote = (
 };
 
 const currentContext = (input: MetaInstructionsInput): string => {
+  const forkNote = input.forkedFromMessageId
+    ? ` (forked from message ${input.forkedFromMessageId})`
+    : "";
   const roomDescription = input.sideChatOfRoomId
-    ? `a parallel Side Chat of direct chat ${input.sideChatOfRoomId}${input.forkedFromMessageId ? ` (forked from message ${input.forkedFromMessageId})` : ""}`
+    ? input.roomKind === "direct"
+      ? `a parallel Side Chat of direct chat ${input.sideChatOfRoomId}${forkNote}`
+      : `a parallel Group Thread (Side Chat) of collaboration Room ${input.sideChatOfRoomId}${forkNote}`
     : input.roomKind === "direct"
       ? "a direct chat with one Human"
       : "a collaboration Room";

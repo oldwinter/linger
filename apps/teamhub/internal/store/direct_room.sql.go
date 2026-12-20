@@ -402,9 +402,15 @@ func (q *Queries) IsChannelRoom(ctx context.Context, roomID string) (bool, error
 
 const isDirectRoom = `-- name: IsDirectRoom :one
 SELECT EXISTS(
-  SELECT 1 FROM rooms
-  WHERE id=$1::text
-    AND (direct_agent_actor_id IS NOT NULL OR side_chat_of_room_id IS NOT NULL)
+  SELECT 1 FROM rooms r
+  LEFT JOIN rooms parent
+    ON parent.id=r.side_chat_of_room_id
+   AND parent.tenant_id=r.tenant_id
+  WHERE r.id=$1::text
+    AND (
+      r.direct_agent_actor_id IS NOT NULL
+      OR (r.side_chat_of_room_id IS NOT NULL AND parent.direct_agent_actor_id IS NOT NULL)
+    )
 )::boolean
 `
 

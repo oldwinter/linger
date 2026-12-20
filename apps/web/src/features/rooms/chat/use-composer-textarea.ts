@@ -49,7 +49,7 @@ export function useComposerTextarea({
     updateBody,
     visibleBody,
   },
-  insertion: { insertMentionAtCursor },
+  insertion: { insertEveryoneMentionAtCursor, insertMentionAtCursor },
   picker: { closePicker },
   quoteReply: { stageQuoteReply },
   ref,
@@ -87,6 +87,7 @@ export function useComposerTextarea({
       // Continue an existing draft rather than typing ahead of it.
       textarea?.setSelectionRange(textarea.value.length, textarea.value.length);
     },
+    insertEveryoneMention: insertEveryoneMentionAtCursor,
     insertMention: insertMentionAtCursor,
     insertMentionQuietly: (actor) =>
       insertMentionAtCursor(actor, { focus: false }),

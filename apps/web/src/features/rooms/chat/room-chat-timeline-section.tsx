@@ -10,6 +10,7 @@ import {
 
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type {
+  TeamHubActorRef,
   TeamHubMessage,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
@@ -98,8 +99,12 @@ export function RoomChatTimelineSection({
   const translation = useTranslation();
   const { t } = translation;
   const interfaceMode = useInterfaceMode();
-  const { onForkToSideChat, onSaveHelperSnippet, openPanelTab } =
-    useRoomOutletContext();
+  const {
+    onForkToSideChat,
+    onSaveHelperSnippet,
+    openPanelTab,
+    parentGroupRoomName,
+  } = useRoomOutletContext();
   const {
     actorItems,
     client,
@@ -129,6 +134,7 @@ export function RoomChatTimelineSection({
     interactions,
     loadingDocumentIds,
     linkedPresentedMessage,
+    memberMentionOptions,
     memoryRevisions,
     mentionOptions,
     onboarding,
@@ -341,6 +347,30 @@ export function RoomChatTimelineSection({
         .filter((actor) => actor.id !== currentActorId),
     [currentActorId, members.items],
   );
+  const isGroupEmptyState =
+    room.kind === "room" &&
+    !room.channel &&
+    !room.parent_room_id &&
+    !showHelperIntro;
+  const emptyStateGroupName = isGroupEmptyState
+    ? (parentGroupRoomName ?? room.name)
+    : undefined;
+  const emptyStateGroupAgents = useMemo(
+    () =>
+      isGroupEmptyState
+        ? memberMentionOptions.filter((actor) => actor.kind === "agent")
+        : [],
+    [isGroupEmptyState, memberMentionOptions],
+  );
+  const onInsertEmptyStateMention = useCallback(
+    (actor: TeamHubActorRef) => {
+      composerRef.current?.insertMention(actor);
+    },
+    [composerRef],
+  );
+  const onInsertEmptyStateEveryoneMention = useCallback(() => {
+    composerRef.current?.insertEveryoneMention();
+  }, [composerRef]);
   const onRestoreToDraft = useCallback(
     async (clientId: string) => {
       const pending = conversation.pendingMessages.find(
@@ -453,10 +483,22 @@ export function RoomChatTimelineSection({
               </Suspense>
             ) : (
               <MessageTimelineEmptyState
+                groupName={emptyStateGroupName}
                 helper={
                   showHelperIntro ? actions.directAgentRegistration : undefined
                 }
                 members={emptyStateMembers}
+                mentionAgents={emptyStateGroupAgents}
+                onInsertEveryoneMention={
+                  isGroupEmptyState && canStart
+                    ? onInsertEmptyStateEveryoneMention
+                    : undefined
+                }
+                onInsertMention={
+                  isGroupEmptyState && canStart
+                    ? onInsertEmptyStateMention
+                    : undefined
+                }
                 onSelectStarterPrompt={
                   canStart ? onSelectStarterPrompt : undefined
                 }

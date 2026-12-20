@@ -45,6 +45,10 @@ import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
+import {
+  findEveryoneMentionMatches,
+  hasEveryoneMentionToken,
+} from "@/features/teamhub/everyone-mention";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import {
   documentReferenceKey,
@@ -157,6 +161,7 @@ export interface MessageComposition {
  */
 export function showsNoAgentMentionHint(input: {
   documentContextCount: number;
+  everyoneMentionEnabled?: boolean;
   fileCount: number;
   hasAgentMembers?: boolean;
   body: string;
@@ -169,7 +174,8 @@ export function showsNoAgentMentionHint(input: {
     (input.body.trim() !== "" ||
       input.fileCount > 0 ||
       input.documentContextCount > 0) &&
-    !input.mentions.some((mention) => mention.kind === "agent")
+    !input.mentions.some((mention) => mention.kind === "agent") &&
+    !(input.everyoneMentionEnabled && hasEveryoneMentionToken(input.body))
   );
 }
 
@@ -188,6 +194,7 @@ export interface MessageComposerHandle {
   canAcceptFiles: () => boolean;
   clearCommittedBody: (body: string) => void;
   clearDraft: () => void;
+  insertEveryoneMention: (options?: { focus?: boolean }) => void;
   insertMention: (actor: TeamHubActorRef) => void;
   /** Places a mention without moving focus into the composer. */
   insertMentionQuietly: (actor: TeamHubActorRef) => void;
@@ -219,6 +226,10 @@ export interface MessageComposerProps {
   documentOptions?: MessageDocumentOption[];
   documentOptionsReady?: boolean;
   draftDocumentIssues?: ReadonlyMap<string, DraftDocumentIssue>;
+  /** Enables `@everyone` broadcast option and highlight in Group Rooms / Group Threads. */
+  everyoneMentionEnabled?: boolean;
+  /** Number of active Agents in the Group Room notified by `@everyone`. */
+  everyoneMentionAgentCount?: number;
   /** Where sent messages are kept for ArrowUp and ArrowDown to bring back. */
   historyScope?: RoomDraftScope;
   /** A collaboration Room with Agents; warns before sending without one. */
@@ -362,6 +373,8 @@ function useMessageComposer(
     documentOptions: catalogDocumentOptions = EMPTY_CATALOG_DOCUMENT_OPTIONS,
     documentOptionsReady,
     draftDocumentIssues,
+    everyoneMentionAgentCount = 0,
+    everyoneMentionEnabled = false,
     historyScope,
     initialDocumentReferences = EMPTY_DOCUMENT_REFERENCES,
     initialDocumentContexts = EMPTY_DOCUMENT_CONTEXTS,
@@ -469,6 +482,8 @@ function useMessageComposer(
     directAgent,
     documentMentionsEnabled,
     draft,
+    everyoneMentionAgentCount,
+    everyoneMentionEnabled,
     mentionComputerIdentities,
     mentionComputerLabels,
     mentionOptions,
@@ -607,6 +622,7 @@ function useMessageComposer(
     documentMentionsEnabled,
     documentOptions: draft.documentOptions,
     documentReferences: currentReferences.documentReferences,
+    everyoneMentionEnabled,
     unresolvedDocuments: currentReferences.unresolvedDocuments,
     removeDocumentReference: draft.removeDocumentReference,
     dismissQuoteReply: quoteReply.dismissQuoteReply,
@@ -854,6 +870,7 @@ function MessageComposerView({
               ? ""
               : body,
           documentContextCount: documentContexts.length,
+          everyoneMentionEnabled: controller.everyoneMentionEnabled,
           fileCount: selectedFiles.length,
           hasAgentMembers,
           mentions,
@@ -982,6 +999,7 @@ function ComposerEditor({
     documentMentionsEnabled,
     documentOptions,
     documentReferences,
+    everyoneMentionEnabled,
     handleKeyDown,
     handlePaste,
     highlightContentRef,
@@ -1127,6 +1145,7 @@ function ComposerEditor({
         directAgent={directAgent}
         documentOptions={documentOptions}
         documentReferences={documentReferences}
+        everyoneMentionEnabled={everyoneMentionEnabled}
         highlightContentRef={highlightContentRef}
         mentions={mentions}
         mentionTokens={mentionTokens}
@@ -1400,6 +1419,7 @@ function DocumentContextChips({
 }
 
 type ComposerReferenceMatch = { start: number; end: number; token: string } & (
+  | { kind: "everyone" }
   | { kind: "actor"; actor: TeamHubActorRef }
   | { kind: "document"; document: MessageDocumentOption }
   | { kind: "skill"; skill: MessageSkillOption }
@@ -1416,6 +1436,7 @@ function ComposerHighlight({
   directAgent,
   documentOptions,
   documentReferences,
+  everyoneMentionEnabled,
   highlightContentRef,
   mentions,
   mentionTokens,
@@ -1427,6 +1448,7 @@ function ComposerHighlight({
   directAgent?: TeamHubActorRef;
   documentOptions: MessageDocumentOption[];
   documentReferences: RoomComposerDocumentReference[];
+  everyoneMentionEnabled?: boolean;
   highlightContentRef: RefObject<HTMLDivElement | null>;
   mentions: TeamHubActorRef[];
   mentionTokens?: Readonly<Record<string, string>>;
@@ -1442,6 +1464,7 @@ function ComposerHighlight({
     skillReferences,
     skillOptions,
     directAgent,
+    everyoneMentionEnabled,
   );
   const content = [];
   let cursor = 0;
@@ -1481,6 +1504,19 @@ function ComposerHighlight({
           skill={reference.skill}
           token={reference.token}
         />,
+      );
+      cursor = reference.end;
+      continue;
+    }
+    if (reference.kind === "everyone") {
+      content.push(
+        <span
+          className="message-composer-reference"
+          data-reference-kind="everyone"
+          key={`everyone-${reference.start}`}
+        >
+          {reference.token}
+        </span>,
       );
       cursor = reference.end;
       continue;
@@ -1551,15 +1587,20 @@ function findComposerReferenceMatches(
   skillReferences: TeamHubMessageSkillReference[],
   skillOptions: MessageSkillOption[],
   directAgent?: TeamHubActorRef,
+  everyoneMentionEnabled = false,
 ) {
   const hasLocalSkillOptions = skillOptions.some(
     (option) => option.structured === false,
   );
+  const everyoneMatches = everyoneMentionEnabled
+    ? findEveryoneMentionMatches(body)
+    : [];
   if (
     mentions.length === 0 &&
     documentReferences.length === 0 &&
     skillReferences.length === 0 &&
-    !(directAgent?.kind === "agent" && hasLocalSkillOptions)
+    !(directAgent?.kind === "agent" && hasLocalSkillOptions) &&
+    everyoneMatches.length === 0
   ) {
     return [];
   }
@@ -1612,6 +1653,19 @@ function findComposerReferenceMatches(
     if (document) {
       matches.push({ ...position, kind: "document", document });
     }
+  }
+  if (everyoneMatches.length > 0) {
+    for (const everyoneMatch of everyoneMatches) {
+      const overlaps = matches.some(
+        (existing) =>
+          everyoneMatch.start < existing.end &&
+          everyoneMatch.end > existing.start,
+      );
+      if (!overlaps) {
+        matches.push({ ...everyoneMatch, kind: "everyone" });
+      }
+    }
+    matches.sort((first, second) => first.start - second.start);
   }
   return matches;
 }
@@ -2525,9 +2579,11 @@ function MentionMenu({
                         Boolean(admittableAgentIds?.has(item.actor.id))
                       }
                       key={
-                        item.kind === "actor"
-                          ? `actor-${item.actor.id}`
-                          : `document-${item.document.documentId}`
+                        item.kind === "everyone"
+                          ? "everyone"
+                          : item.kind === "actor"
+                            ? `actor-${item.actor.id}`
+                            : `document-${item.document.documentId}`
                       }
                       mentionToken={
                         item.kind === "actor"
@@ -2565,9 +2621,11 @@ function MentionMenu({
                     Boolean(admittableAgentIds?.has(item.actor.id))
                   }
                   key={
-                    item.kind === "actor"
-                      ? `actor-${item.actor.id}`
-                      : `document-${item.document.documentId}`
+                    item.kind === "everyone"
+                      ? "everyone"
+                      : item.kind === "actor"
+                        ? `actor-${item.actor.id}`
+                        : `document-${item.document.documentId}`
                   }
                   mentionToken={
                     item.kind === "actor"

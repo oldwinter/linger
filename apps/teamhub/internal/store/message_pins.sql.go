@@ -21,7 +21,7 @@ JOIN rooms room
  AND room.deletion_started_at IS NULL
  AND room.deleted_at IS NULL
 LEFT JOIN rooms parent_room
-  ON parent_room.id=room.parent_room_id
+  ON parent_room.id=coalesce(room.parent_room_id, room.side_chat_of_room_id)
  AND parent_room.tenant_id=room.tenant_id
 JOIN actors caller
   ON caller.tenant_id=message.tenant_id
@@ -35,7 +35,7 @@ WHERE message.id=$2::text
   AND message.room_id=$3::text
   AND message.message_kind='conversation'
   AND (
-      room.parent_room_id IS NULL
+      (room.parent_room_id IS NULL AND room.side_chat_of_room_id IS NULL)
       OR (
           parent_room.id IS NOT NULL
           AND parent_room.archived_at IS NULL
@@ -117,7 +117,7 @@ WITH pinned AS (
 SELECT pin.message_id,pin.pinned_by_actor_id,pin.created_at AS pinned_at,
        m.id,m.tenant_id,m.room_id,m.room_seq,m.author_actor_id,m.body,m.segments,
        m.card_context_message_id,m.message_kind,m.delivery_mode,m.notice,m.card_title,m.card_kind,
-       m.created_at,m.reply_to_message_id,
+       m.created_at,m.reply_to_message_id,m.mention_everyone,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,
        author.account_id AS author_account_id,author.handle AS author_handle,
@@ -151,6 +151,7 @@ type ListMessagePinsForRoomRow struct {
 	CardKind             pgtype.Text        `json:"card_kind"`
 	CreatedAt            pgtype.Timestamptz `json:"created_at"`
 	ReplyToMessageID     pgtype.Text        `json:"reply_to_message_id"`
+	MentionEveryone      bool               `json:"mention_everyone"`
 	HasCard              bool               `json:"has_card"`
 	AuthorKind           string             `json:"author_kind"`
 	AuthorDisplayName    string             `json:"author_display_name"`
@@ -187,6 +188,7 @@ func (q *Queries) ListMessagePinsForRoom(ctx context.Context, roomID string) ([]
 			&i.CardKind,
 			&i.CreatedAt,
 			&i.ReplyToMessageID,
+			&i.MentionEveryone,
 			&i.HasCard,
 			&i.AuthorKind,
 			&i.AuthorDisplayName,

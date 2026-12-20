@@ -9,6 +9,7 @@ import {
   PinIcon,
   SentIcon,
   Tick02Icon,
+  UserGroupIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -31,11 +32,15 @@ import { showToast } from "@/components/ui/toast-store";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubActorRef,
   TeamHubRoom,
+  TeamHubRoomMember,
   TeamHubSideChatSummary,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+
+import { ActorAvatar } from "../members/actor-avatar";
 
 import {
   roomContextTelemetryQueryOptions,
@@ -64,6 +69,8 @@ interface SideChatStripProps {
   mainChatLabel: string;
   onCreateSideChat: () => void;
   onCompareBranch?: () => void;
+  parentMembers?: readonly TeamHubRoomMember[];
+  parentRoomKind?: "direct" | "group";
   runningRoomIds: readonly string[];
   tenantId: string;
 }
@@ -234,6 +241,8 @@ export function SideChatStrip({
   mainChatLabel,
   onCreateSideChat,
   onCompareBranch,
+  parentMembers,
+  parentRoomKind = "direct",
   runningRoomIds,
   tenantId,
 }: SideChatStripProps) {
@@ -243,6 +252,7 @@ export function SideChatStrip({
   const navigate = useNavigate();
   const t = useT();
   const isSideChat = Boolean(currentRoom.side_chat_of_room_id);
+  const isGroup = parentRoomKind === "group";
 
   const sideChatsQuery = useQuery(
     roomSideChatsQueryOptions(client, tenantId, directRoomId, true),
@@ -509,9 +519,36 @@ export function SideChatStrip({
     },
   });
 
-  if (!isSideChat && activeItems.length === 0) {
+  if (
+    isGroup
+      ? !canCreate &&
+        !isSideChat &&
+        activeItems.length === 0 &&
+        archivedItems.length === 0
+      : !isSideChat && activeItems.length === 0
+  ) {
     return null;
   }
+
+  const defaultTabTitle = t(
+    isGroup ? sideChatMessages.newGroupThread : sideChatMessages.newSideChat,
+  );
+  function resolveSideChatTitle(rawTitle: unknown): string {
+    const trimmed = typeof rawTitle === "string" ? rawTitle.trim() : "";
+    if (!trimmed) return defaultTabTitle;
+    if (isGroup && trimmed === "New thread") return defaultTabTitle;
+    return trimmed;
+  }
+  const groupPreviewActors: TeamHubActorRef[] = isGroup
+    ? [
+        ...(parentMembers ?? [])
+          .filter((member) => member.actor.kind === "agent")
+          .map((member) => member.actor),
+        ...(parentMembers ?? [])
+          .filter((member) => member.actor.kind !== "agent")
+          .map((member) => member.actor),
+      ].slice(0, 2)
+    : [];
 
   const mainChatRunning = runningRoomIds.includes(directRoomId);
   const mutating = updateMutation.isPending || batchArchiveMutation.isPending;
@@ -600,7 +637,11 @@ export function SideChatStrip({
           disabled: creating,
           icon: Add01Icon,
           id: "new-side-chat",
-          label: t(sideChatMessages.newSideChatAction),
+          label: t(
+            isGroup
+              ? sideChatMessages.newGroupThreadAction
+              : sideChatMessages.newSideChatAction,
+          ),
           onSelect: onCreateSideChat,
           testId: "side-chat-context-new",
         });
@@ -610,7 +651,11 @@ export function SideChatStrip({
           disabled: mutating,
           icon: Archive02Icon,
           id: "close-all",
-          label: t(sideChatMessages.closeAllSideChats),
+          label: t(
+            isGroup
+              ? sideChatMessages.closeAllGroupThreads
+              : sideChatMessages.closeAllSideChats,
+          ),
           onSelect: () =>
             archiveMultipleSideChats(activeItems.map((item) => item.id)),
           separatorBefore: items.length > 0,
@@ -634,9 +679,7 @@ export function SideChatStrip({
             roomId: currentRoom.id,
             target: {
               id: item.id,
-              title:
-                (typeof item.title === "string" ? item.title : "").trim() ||
-                t(sideChatMessages.newSideChat),
+              title: resolveSideChatTitle(item.title),
             },
           }),
         testId: "side-chat-context-rename",
@@ -652,9 +695,7 @@ export function SideChatStrip({
             kind: "open-recap",
             target: {
               id: item.id,
-              title:
-                (typeof item.title === "string" ? item.title : "").trim() ||
-                t(sideChatMessages.newSideChat),
+              title: resolveSideChatTitle(item.title),
             },
           }),
         testId: "side-chat-context-recap",
@@ -694,7 +735,11 @@ export function SideChatStrip({
           disabled: mutating,
           icon: Cancel01Icon,
           id: "close-others",
-          label: t(sideChatMessages.closeOtherSideChats),
+          label: t(
+            isGroup
+              ? sideChatMessages.closeOtherGroupThreads
+              : sideChatMessages.closeOtherSideChats,
+          ),
           onSelect: () => archiveMultipleSideChats(otherIds),
           testId: "side-chat-context-close-others",
           voiceClose: true,
@@ -709,8 +754,13 @@ export function SideChatStrip({
 
   return (
     <div
-      aria-label={t(sideChatMessages.sideChatsRegion)}
+      aria-label={t(
+        isGroup
+          ? sideChatMessages.groupThreadsRegion
+          : sideChatMessages.sideChatsRegion,
+      )}
       className="@container flex w-full min-w-0 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-app-surface px-3 py-1.5"
+      data-parent-room-kind={parentRoomKind}
       data-testid="side-chat-strip"
       role="region"
     >
@@ -745,33 +795,46 @@ export function SideChatStrip({
                 event.preventDefault();
               }
             }}
-            title={t(sideChatMessages.pinnedMainChatTitle, {
-              name: mainChatLabel,
-            })}
+            title={t(
+              isGroup
+                ? sideChatMessages.groupMainChatTitle
+                : sideChatMessages.pinnedMainChatTitle,
+              {
+                name: mainChatLabel,
+              },
+            )}
             type="button"
           >
-            <span
-              aria-hidden="true"
-              className="inline-flex shrink-0 text-app-muted/80"
-              data-testid="side-chat-main-pin-icon"
-            >
-              <Icon icon={PinIcon} size={11} />
-            </span>
-            <span
-              aria-label={
-                mainChatRunning
-                  ? t(sideChatMessages.runningStatus)
-                  : t(sideChatMessages.idleStatus)
-              }
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                mainChatRunning
-                  ? "motion-safe:animate-pulse bg-app-success"
-                  : "bg-muted-foreground/40",
-              )}
-            />
-            <span className="max-w-32 truncate">
-              {t(sideChatMessages.mainChatTab)}
+            {isGroup ? (
+              <GroupTabMiniAvatars actors={groupPreviewActors} />
+            ) : (
+              <span
+                aria-hidden="true"
+                className="inline-flex shrink-0 text-app-muted/80"
+                data-testid="side-chat-main-pin-icon"
+              >
+                <Icon icon={PinIcon} size={11} />
+              </span>
+            )}
+            {!isGroup || mainChatRunning ? (
+              <span
+                aria-label={
+                  mainChatRunning
+                    ? t(sideChatMessages.runningStatus)
+                    : t(sideChatMessages.idleStatus)
+                }
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  mainChatRunning
+                    ? "motion-safe:animate-pulse bg-app-success"
+                    : "bg-muted-foreground/40",
+                )}
+              />
+            ) : null}
+            <span className="max-w-36 truncate">
+              {isGroup && mainChatLabel
+                ? mainChatLabel
+                : t(sideChatMessages.mainChatTab)}
             </span>
           </button>
           <span
@@ -786,6 +849,9 @@ export function SideChatStrip({
             active={item.id === currentRoom.id}
             closing={mutating}
             directRoomId={directRoomId}
+            displayTitle={resolveSideChatTitle(item.title)}
+            groupPreviewActors={groupPreviewActors}
+            isGroup={isGroup}
             item={item}
             key={item.id}
             onClose={() => archiveSideChat(item.id)}
@@ -811,6 +877,9 @@ export function SideChatStrip({
             archived
             closing={mutating}
             directRoomId={directRoomId}
+            displayTitle={resolveSideChatTitle(currentSideChat.title)}
+            groupPreviewActors={groupPreviewActors}
+            isGroup={isGroup}
             item={currentSideChat}
             onContextMenu={(event) =>
               openSideChatContextMenu(event, currentSideChat, true)
@@ -827,14 +896,23 @@ export function SideChatStrip({
 
         {canCreate ? (
           <button
-            aria-label={t(sideChatMessages.newSideChatAria)}
+            aria-label={t(
+              isGroup
+                ? sideChatMessages.newGroupThreadAria
+                : sideChatMessages.newSideChatAria,
+            )}
             className="inline-flex size-9 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:size-7 pointer-coarse:size-9"
             data-testid="side-chat-strip-add"
             disabled={creating}
             onClick={onCreateSideChat}
-            title={t(sideChatMessages.newSideChatTooltip, {
-              shortcut: sideChatShortcutLabel(),
-            })}
+            title={t(
+              isGroup
+                ? sideChatMessages.newGroupThreadTooltip
+                : sideChatMessages.newSideChatTooltip,
+              {
+                shortcut: sideChatShortcutLabel(),
+              },
+            )}
             type="button"
           >
             <Icon icon={Add01Icon} size={14} />
@@ -869,9 +947,7 @@ export function SideChatStrip({
                 data-testid="side-chat-archived-menu"
               >
                 {archivedItems.map((item) => {
-                  const itemTitle =
-                    (typeof item.title === "string" ? item.title : "").trim() ||
-                    t(sideChatMessages.newSideChat);
+                  const itemTitle = resolveSideChatTitle(item.title);
                   return (
                     <div
                       className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-app-hover"
@@ -1237,11 +1313,51 @@ function SideChatContextPressureRing({
   );
 }
 
+function GroupTabMiniAvatars({
+  actors,
+}: {
+  readonly actors: readonly TeamHubActorRef[];
+}) {
+  if (actors.length === 0) {
+    return (
+      <span
+        aria-hidden="true"
+        className="inline-flex shrink-0 text-app-muted/80"
+      >
+        <Icon icon={UserGroupIcon} size={12} />
+      </span>
+    );
+  }
+  return (
+    <span
+      aria-hidden="true"
+      className="inline-flex shrink-0 items-center -space-x-1"
+    >
+      {actors.map((actor) => (
+        <span
+          className="inline-flex rounded-full ring-1 ring-app-surface"
+          key={actor.id}
+        >
+          <ActorAvatar
+            actorId={actor.id}
+            kind={actor.kind}
+            name={actor.display_name}
+            size="micro"
+          />
+        </span>
+      ))}
+    </span>
+  );
+}
+
 function SideChatTabPill({
   active,
   archived = false,
   closing = false,
   directRoomId,
+  displayTitle,
+  groupPreviewActors = [],
+  isGroup = false,
   item,
   onClose,
   onContextMenu,
@@ -1254,6 +1370,9 @@ function SideChatTabPill({
   archived?: boolean;
   closing?: boolean;
   directRoomId: string;
+  displayTitle: string;
+  groupPreviewActors?: readonly TeamHubActorRef[];
+  isGroup?: boolean;
   item: TeamHubSideChatSummary;
   onClose?: () => void;
   onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
@@ -1265,12 +1384,16 @@ function SideChatTabPill({
   const t = useT();
   const unread = !active ? (item.unread_message_count ?? 0) : 0;
   const canClose = !archived && Boolean(onClose);
-  const displayTitle =
-    (typeof item.title === "string" ? item.title : "").trim() ||
-    t(sideChatMessages.newSideChat);
+  const pillRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!active) return;
+    pillRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [active]);
 
   return (
     <div
+      ref={pillRef}
       className={cn(
         "group relative inline-flex h-9 shrink-0 items-center rounded-full text-xs font-medium transition-colors duration-150 sm:h-7 pointer-coarse:h-9",
         active
@@ -1305,19 +1428,22 @@ function SideChatTabPill({
         title={displayTitle}
         type="button"
       >
-        <span
-          aria-label={
-            running
-              ? t(sideChatMessages.runningStatus)
-              : t(sideChatMessages.idleStatus)
-          }
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            running
-              ? "motion-safe:animate-pulse bg-app-success"
-              : "bg-muted-foreground/40",
-          )}
-        />
+        {isGroup ? <GroupTabMiniAvatars actors={groupPreviewActors} /> : null}
+        {!isGroup || running ? (
+          <span
+            aria-label={
+              running
+                ? t(sideChatMessages.runningStatus)
+                : t(sideChatMessages.idleStatus)
+            }
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              running
+                ? "motion-safe:animate-pulse bg-app-success"
+                : "bg-muted-foreground/40",
+            )}
+          />
+        ) : null}
         <span className="max-w-36 truncate">{displayTitle}</span>
         {!archived ? (
           <SideChatContextPressureRing

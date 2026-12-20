@@ -166,6 +166,8 @@ type Message struct {
 	ReplyToMessageID string
 	// LocalRunID is the Run that wrote the Message, when one is known.
 	LocalRunID string
+	// MentionEveryone is true when a Human broadcast @everyone in a Group Room.
+	MentionEveryone bool
 }
 
 type actorRef struct {

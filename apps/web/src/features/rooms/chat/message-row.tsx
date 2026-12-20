@@ -42,6 +42,7 @@ import { focusPulseAttributes } from "../source-jump";
 import { useCanTearOffMessage } from "./use-can-tear-off-room";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
+import { hasEveryoneMentionToken } from "@/features/teamhub/everyone-mention";
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
 import { FileTypeIcon } from "@/features/library/workspace-file-icon";
@@ -656,6 +657,7 @@ function ConversationMessageRow({
           body={cleanBody}
           documentTitles={documentTitles}
           hasCard={Boolean(message.card || message.card_title)}
+          mentionEveryone={Boolean(message.mention_everyone)}
           mentions={presentationMentions}
           onOpenActor={onOpenProfile}
           onOpenMessageFile={onOpenMessageFile}
@@ -1583,6 +1585,9 @@ export function PendingMessageRow({
                   <MessageMarkdown
                     authorKind="human"
                     body={body}
+                    mentionEveryone={
+                      !directAgentPeer && hasEveryoneMentionToken(body)
+                    }
                     mentions={mentions}
                     mentionTokens={message.mentionTokens}
                     onOpenActor={onOpenProfile}

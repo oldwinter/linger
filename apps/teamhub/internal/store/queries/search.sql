@@ -62,7 +62,7 @@ WITH page AS (
 )
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments, m.message_kind, m.delivery_mode,
        m.card_context_message_id, m.card_title, m.card_kind, m.created_at,
-       m.reply_to_message_id,
+       m.reply_to_message_id, m.mention_everyone,
        author.kind AS author_kind, author.display_name AS author_display_name,
        author.account_id AS author_account_id, author.handle AS author_handle,
        author.created_at AS author_created_at,
@@ -78,7 +78,7 @@ FROM page
 JOIN messages m ON m.id=page.id
 JOIN rooms r ON r.id=m.room_id
 LEFT JOIN rooms parent_room
-  ON parent_room.id=r.parent_room_id AND parent_room.tenant_id=r.tenant_id AND parent_room.deleted_at IS NULL
+  ON parent_room.id=coalesce(r.parent_room_id, r.side_chat_of_room_id) AND parent_room.tenant_id=r.tenant_id AND parent_room.deleted_at IS NULL
 JOIN actors author ON author.id=m.author_actor_id AND author.tenant_id=m.tenant_id
 LEFT JOIN actors direct_peer
   ON direct_peer.id=r.direct_agent_actor_id AND direct_peer.tenant_id=r.tenant_id

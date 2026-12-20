@@ -74,7 +74,7 @@ func (a *App) listRoomSideChats(c *gin.Context) {
 	case errors.Is(err, collaboration.ErrSideChatInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Side Chat filter is invalid")
 	case errors.Is(err, collaboration.ErrSideChatParentNotDirect):
-		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for 1:1 Direct Rooms")
+		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for top-level Direct or Group Rooms")
 	case err != nil:
 		a.notFoundOrError(c, "list Side Chats", err)
 	default:
@@ -98,7 +98,7 @@ func (a *App) createRoomSideChat(c *gin.Context) {
 	case errors.Is(err, collaboration.ErrSideChatInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Side Chat creation request is invalid")
 	case errors.Is(err, collaboration.ErrSideChatParentNotDirect):
-		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for 1:1 Direct Rooms")
+		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for top-level Direct or Group Rooms")
 	case errors.Is(err, collaboration.ErrDirectRoomPeerInactive):
 		a.writeError(c, http.StatusConflict, "DIRECT_ROOM_PEER_INACTIVE", "The target Agent is unavailable")
 	case errors.Is(err, collaboration.ErrSideChatTargetAgentUnavailable):
@@ -106,9 +106,9 @@ func (a *App) createRoomSideChat(c *gin.Context) {
 	case errors.Is(err, collaboration.ErrSideChatTargetAgentNotFound):
 		a.writeError(c, http.StatusNotFound, "AGENT_NOT_FOUND", "Target Agent was not found")
 	case errors.Is(err, collaboration.ErrRoomParticipationLeft):
-		a.writeError(c, http.StatusConflict, "ROOM_PARTICIPATION_LEFT", "Rejoin this Room before opening a /btw Side Cabin")
+		a.writeError(c, http.StatusConflict, "ROOM_PARTICIPATION_LEFT", "Rejoin this Room before opening a Side Chat")
 	case errors.Is(err, collaboration.ErrRoomArchived):
-		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before opening a /btw Side Cabin")
+		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before opening a Side Chat")
 	case errors.Is(err, idempotency.ErrConflict):
 		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "This branch request ID was already used with different input")
 	case errors.Is(err, collaboration.ErrSideChatForkMessageNotFound):
@@ -143,7 +143,9 @@ func (a *App) updateRoomSideChat(c *gin.Context) {
 	case errors.Is(err, collaboration.ErrSideChatInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Side Chat update request is invalid")
 	case errors.Is(err, collaboration.ErrSideChatParentNotDirect):
-		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for 1:1 Direct Rooms")
+		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for top-level Direct or Group Rooms")
+	case errors.Is(err, collaboration.ErrRoomArchived):
+		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore the parent Room before restoring this Side Chat")
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "SIDE_CHAT_NOT_FOUND", "Side Chat was not found")
 	case err != nil:
@@ -191,7 +193,7 @@ func (a *App) recapRoomSideChat(c *gin.Context) {
 	case errors.Is(err, collaboration.ErrSideChatInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Side Chat recap request is invalid")
 	case errors.Is(err, collaboration.ErrSideChatParentNotDirect):
-		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for 1:1 Direct Rooms")
+		a.writeError(c, http.StatusConflict, "SIDE_CHAT_PARENT_NOT_DIRECT", "Side Chats are only available for top-level Direct or Group Rooms")
 	case errors.Is(err, collaboration.ErrDirectRoomPeerInactive):
 		a.writeError(c, http.StatusConflict, "DIRECT_ROOM_PEER_INACTIVE", "The Direct Room Agent is unavailable")
 	case errors.Is(err, collaboration.ErrRoomParticipationLeft):

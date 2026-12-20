@@ -82,6 +82,8 @@ export interface RoomOutletContext {
   registerComposerFocuser?: (handler: (() => boolean) | null) => void;
   /** Appends a text snippet (such as a Diff review annotation) into the Room composer. */
   insertComposerDraft?: (text: string) => boolean;
+  /** Parent Group Room name when viewing a Group Room or one of its Group Threads. */
+  parentGroupRoomName?: string;
   status: RoomRealtimeStatus;
 }
 

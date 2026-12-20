@@ -41,6 +41,7 @@ import type {
   TeamHubMessageDocumentSegment,
   TeamHubMessageSegment,
 } from "@/features/teamhub/teamhub-types";
+import { findEveryoneMentionMatchesInPlainText } from "@/features/teamhub/everyone-mention";
 import {
   formatTeamHubMentionToken,
   teamHubActorMentionTokens,
@@ -79,6 +80,7 @@ const HIGHLIGHT_LANGUAGE_PATTERN =
 const mentionUrlPrefix = "linger-actor:";
 const documentUrlPrefix = "linger-document:";
 const skillUrlPrefix = "linger-skill:";
+const everyoneUrl = "linger-everyone:";
 
 // Require GFM double tildes (~~deleted~~) so single-tilde numeric ranges such
 // as 13~23℃ or 1~2 render as literal text instead of strikethrough.
@@ -135,6 +137,7 @@ interface MessageMarkdownProps {
   segments?: readonly TeamHubMessageSegment[];
   documentReferences?: readonly TeamHubMessageDocumentSegment[];
   documentTitles?: Readonly<Record<string, string>>;
+  mentionEveryone?: boolean;
   mentions?: readonly TeamHubActorRef[];
   mentionTokens?: Readonly<Record<string, string>>;
   onOpenActor?: (actorId: string) => void;
@@ -217,6 +220,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   body,
   segments,
   documentReferences = EMPTY_DOCUMENT_REFERENCES,
+  mentionEveryone = false,
   mentions = EMPTY_MENTIONS,
   mentionTokens,
   variant,
@@ -315,11 +319,15 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
                   ),
                 ]
               : []),
-            structuredReferencePlugin(inlineLinks),
+            structuredReferencePlugin(
+              inlineLinks,
+              Boolean(mentionEveryone && authorKind === "human"),
+            ),
           ]}
           skipHtml
           unwrapDisallowed
           urlTransform={(url) =>
+            url === everyoneUrl ||
             mentionsByUrl.has(url) ||
             documentsByUrl.has(url) ||
             skillsByUrl.has(url)
@@ -424,6 +432,14 @@ function MarkdownLink({
     readOnlyReferences,
   } = useContext(MarkdownActionsContext);
   const t = useT();
+
+  if (href === everyoneUrl) {
+    return (
+      <mark className="everyone-mention" data-reference-kind="everyone">
+        {children}
+      </mark>
+    );
+  }
 
   const skill = href ? skillsByUrl.get(href) : undefined;
   if (skill) {
@@ -802,7 +818,10 @@ interface InlineLink {
   url: string;
 }
 
-function structuredReferencePlugin(linksByToken: Map<string, InlineLink>) {
+function structuredReferencePlugin(
+  linksByToken: Map<string, InlineLink>,
+  highlightEveryone = false,
+) {
   const tokens = [...linksByToken.keys()].sort(
     (first, second) => second.length - first.length,
   );
@@ -811,16 +830,41 @@ function structuredReferencePlugin(linksByToken: Map<string, InlineLink>) {
     : null;
 
   return () => (tree: MarkdownNode) => {
-    if (tokenPattern) {
-      replaceReferenceText(tree, linksByToken, tokenPattern);
+    if (tokenPattern || highlightEveryone) {
+      replaceReferenceText(tree, linksByToken, tokenPattern, highlightEveryone);
     }
   };
+}
+
+function splitEveryoneTextNodes(text: string): MarkdownNode[] {
+  const matches = findEveryoneMentionMatchesInPlainText(text);
+  if (matches.length === 0) {
+    return [{ type: "text", value: text }];
+  }
+  const nodes: MarkdownNode[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    if (match.start > cursor) {
+      nodes.push({ type: "text", value: text.slice(cursor, match.start) });
+    }
+    nodes.push({
+      children: [{ type: "text", value: match.token }],
+      type: "link",
+      url: everyoneUrl,
+    });
+    cursor = match.end;
+  }
+  if (cursor < text.length) {
+    nodes.push({ type: "text", value: text.slice(cursor) });
+  }
+  return nodes;
 }
 
 function replaceReferenceText(
   parent: MarkdownNode,
   linksByToken: Map<string, InlineLink>,
-  tokenPattern: RegExp,
+  tokenPattern: RegExp | null,
+  highlightEveryone: boolean,
   inactive = false,
 ) {
   const literal =
@@ -829,13 +873,13 @@ function replaceReferenceText(
     parent.type === "inlineCode" ||
     parent.type === "link" ||
     parent.type === "linkReference";
-  if (literal && parent.value) {
+  if (literal && parent.value && tokenPattern) {
     parent.value = parent.value.replace(
       tokenPattern,
       (token) => linksByToken.get(token)?.source ?? token,
     );
   }
-  if (parent.url) {
+  if (parent.url && tokenPattern) {
     parent.url = parent.url.replace(
       tokenPattern,
       (token) => linksByToken.get(token)?.source ?? token,
@@ -845,22 +889,41 @@ function replaceReferenceText(
 
   parent.children = parent.children.flatMap<MarkdownNode>((child) => {
     if (child.type !== "text" || !child.value) {
-      replaceReferenceText(child, linksByToken, tokenPattern, literal);
+      replaceReferenceText(
+        child,
+        linksByToken,
+        tokenPattern,
+        highlightEveryone,
+        literal,
+      );
       return [child];
+    }
+
+    if (!tokenPattern) {
+      return !literal && highlightEveryone
+        ? splitEveryoneTextNodes(child.value)
+        : [child];
     }
 
     return child.value
       .split(tokenPattern)
       .filter(Boolean)
-      .map<MarkdownNode>((part) => {
+      .flatMap<MarkdownNode>((part) => {
         const link = linksByToken.get(part);
-        return link && !literal
-          ? {
-              children: [{ type: "text", value: link.label }],
-              type: "link",
-              url: link.url,
-            }
-          : { type: "text", value: link?.source ?? part };
+        if (link) {
+          return !literal
+            ? [
+                {
+                  children: [{ type: "text", value: link.label }],
+                  type: "link",
+                  url: link.url,
+                },
+              ]
+            : [{ type: "text", value: link.source }];
+        }
+        return !literal && highlightEveryone
+          ? splitEveryoneTextNodes(part)
+          : [{ type: "text", value: part }];
       });
   });
 }

@@ -88,9 +88,20 @@ WHERE tenant_id=sqlc.arg(tenant_id)::text
 SELECT membership.room_id
 FROM room_members membership
 WHERE membership.tenant_id=$1 AND membership.actor_id=$2
-  AND NOT EXISTS (SELECT 1 FROM rooms direct
+  AND NOT EXISTS (
+    SELECT 1 FROM rooms direct
+    LEFT JOIN rooms parent
+      ON parent.id=direct.side_chat_of_room_id
+     AND parent.tenant_id=direct.tenant_id
     WHERE direct.id=membership.room_id
-      AND (direct.direct_agent_actor_id IS NOT NULL OR direct.side_chat_of_room_id IS NOT NULL))
+      AND (
+        direct.direct_agent_actor_id IS NOT NULL
+        OR (
+          direct.side_chat_of_room_id IS NOT NULL
+          AND (direct.side_chat_kind='btw' OR parent.direct_agent_actor_id IS NOT NULL)
+        )
+      )
+  )
 ORDER BY membership.room_id;
 
 -- name: ListAgentRoomIDsForPendingDecisionCheck :many
@@ -706,7 +717,7 @@ SELECT EXISTS(
       OR r.channel_agent_actor_id IS NOT NULL
       OR (
         r.side_chat_of_room_id IS NOT NULL
-        AND (r.side_chat_kind='standard' OR parent.direct_agent_actor_id IS NOT NULL)
+        AND parent.direct_agent_actor_id IS NOT NULL
       )
     )
 )::boolean;

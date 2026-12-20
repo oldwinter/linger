@@ -152,9 +152,12 @@ export function SidebarSideChatList({
         const isFailed = !isRunning && failedRoomIds.has(item.id);
         const unreadCount = item.unread_message_count ?? 0;
         const hasUnread = unreadCount > 0;
+        const rawTitle =
+          typeof item.title === "string" ? item.title.trim() : "";
         const title =
-          (typeof item.title === "string" ? item.title : "").trim() ||
-          t(sideChatMessages.newSideChat);
+          rawTitle === "New thread"
+            ? t(sideChatMessages.newGroupThread)
+            : rawTitle || t(sideChatMessages.newSideChat);
         const activityIso = sideChatActivityIso(item);
         const activityLabel = formatRelativeActivityTime(
           activityIso,

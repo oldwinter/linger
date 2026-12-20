@@ -119,6 +119,8 @@ func (tx *hardeningFakeTx) QueryRow(_ context.Context, sql string, args ...any) 
 		return fakeRow{values: []any{tx.roomTenantID}}
 	case strings.Contains(sql, "-- name: IsDirectRoom "):
 		return fakeRow{values: []any{false}}
+	case strings.Contains(sql, "-- name: IsSideChatRoom "):
+		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: IsChannelRoom "):
 		return fakeRow{values: []any{false}}
 	case strings.Contains(sql, "-- name: IsThreadRoom "):
@@ -260,6 +262,10 @@ func (tx *hardeningFakeTx) Query(_ context.Context, sql string, args ...any) (pg
 		}
 		return &fakeRows{values: tx.historyPages[idx]}, nil
 	case strings.Contains(sql, "-- name: ListMessageAttachments "):
+		return &fakeRows{}, nil
+	case strings.Contains(sql, "-- name: ListActiveStandardSideChatIDsByParentRoom "):
+		return &fakeRows{}, nil
+	case strings.Contains(sql, "-- name: ListLiveChildSideChatIDsByParentRoom "):
 		return &fakeRows{}, nil
 	default:
 		return nil, fmt.Errorf("unexpected Query SQL: %s", sql)
@@ -456,7 +462,7 @@ func TestResolveAndAdmitMessageMentionsPropagatesDBErrors(t *testing.T) {
 			mentionMembers:  map[string]bool{agent.ID: false},
 			registrationErr: pgx.ErrNoRows,
 		}
-		_, err := resolveAndAdmitMessageMentions(t.Context(), store.New(tx), "tenant_1", "room_1", caller, mentionContent)
+		_, err := resolveAndAdmitMessageMentions(t.Context(), store.New(tx), "tenant_1", "room_1", caller, mentionContent, nil)
 		if !errors.Is(err, ErrInvalidMention) {
 			t.Fatalf("err=%v want ErrInvalidMention", err)
 		}
@@ -470,7 +476,7 @@ func TestResolveAndAdmitMessageMentionsPropagatesDBErrors(t *testing.T) {
 			mentionMembers:  map[string]bool{agent.ID: false},
 			registrationErr: dbErr,
 		}
-		_, err := resolveAndAdmitMessageMentions(t.Context(), store.New(tx), "tenant_1", "room_1", caller, mentionContent)
+		_, err := resolveAndAdmitMessageMentions(t.Context(), store.New(tx), "tenant_1", "room_1", caller, mentionContent, nil)
 		if !errors.Is(err, dbErr) {
 			t.Fatalf("err=%v want %v", err, dbErr)
 		}
@@ -534,7 +540,7 @@ func TestNewServiceClonesSigningKeyAndDefaultsLoggerUnderRace(t *testing.T) {
 
 func TestCopyRoomHistoryFlattensChronologicallyAndBreaksStuckCursor(t *testing.T) {
 	makeRow := func(id, kind, body string) []any {
-		row := make([]any, 21)
+		row := make([]any, 22)
 		row[0] = id
 		row[1] = "tenant_1"
 		row[2] = "room_1"
@@ -545,8 +551,10 @@ func TestCopyRoomHistoryFlattensChronologicallyAndBreaksStuckCursor(t *testing.T
 		row[8] = kind
 		row[9] = "queue"
 		row[13] = pgtype.Timestamptz{Time: time.Date(2026, 8, 17, 10, 0, 0, 0, time.UTC), Valid: true}
-		row[16] = "human"
-		row[17] = "Alice"
+		row[15] = false
+		row[16] = false
+		row[17] = "human"
+		row[18] = "Alice"
 		return row
 	}
 	page1 := make([][]any, 0, 200)

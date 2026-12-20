@@ -56,6 +56,28 @@ func (q *Queries) SetRoomParticipation(ctx context.Context, arg SetRoomParticipa
 	return err
 }
 
+const setSideChatParticipationReadStates = `-- name: SetSideChatParticipationReadStates :exec
+INSERT INTO room_member_states(room_id,actor_id,read_through_room_seq,left_at,left_room_seq,participation_epoch_id)
+SELECT child.id,$1,child.next_room_seq,CASE WHEN $2::boolean THEN clock_timestamp() ELSE NULL END,child.next_room_seq,membership.membership_epoch_id
+FROM rooms child
+JOIN room_members membership ON membership.room_id=child.id AND membership.actor_id=$1
+WHERE child.side_chat_of_room_id=$3::text
+  AND child.side_chat_kind='standard'
+  AND child.deleted_at IS NULL
+ON CONFLICT (room_id,actor_id) DO UPDATE SET left_room_seq=excluded.left_room_seq,left_at=excluded.left_at,participation_epoch_id=excluded.participation_epoch_id,read_through_room_seq=greatest(room_member_states.read_through_room_seq,excluded.read_through_room_seq)
+`
+
+type SetSideChatParticipationReadStatesParams struct {
+	ActorID string `json:"actor_id"`
+	HasLeft bool   `json:"has_left"`
+	RoomID  string `json:"room_id"`
+}
+
+func (q *Queries) SetSideChatParticipationReadStates(ctx context.Context, arg SetSideChatParticipationReadStatesParams) error {
+	_, err := q.db.Exec(ctx, setSideChatParticipationReadStates, arg.ActorID, arg.HasLeft, arg.RoomID)
+	return err
+}
+
 const setThreadParticipationReadStates = `-- name: SetThreadParticipationReadStates :exec
 INSERT INTO room_member_states(room_id,actor_id,read_through_room_seq,left_at,left_room_seq,participation_epoch_id)
 SELECT child.id,$1,child.next_room_seq,CASE WHEN $2::boolean THEN clock_timestamp() ELSE NULL END,child.next_room_seq,membership.membership_epoch_id

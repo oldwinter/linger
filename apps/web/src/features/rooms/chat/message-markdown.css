@@ -652,6 +652,32 @@ button.agent-mention:focus-visible {
   color: color-mix(in srgb, var(--agent-mention-color) 55%, black);
 }
 
+/* Broadcast @everyone mention pill in Group Rooms and Group Threads. */
+.everyone-mention {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: var(--app-control-radius);
+  background: var(--app-mention-surface);
+  color: var(--app-mention-text);
+  font-weight: 600;
+  line-height: inherit;
+  white-space: nowrap;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble
+  .everyone-mention {
+  background: rgba(255, 255, 255, 0.18);
+  color: inherit;
+}
+
+.room-message-card[data-current-actor="true"]
+  .room-message-bubble[data-bubble-tone="light"]
+  .everyone-mention {
+  background: rgba(0, 0, 0, 0.08);
+  color: inherit;
+}
+
 /* The writer's own bubble uses a dark surface in both light and dark themes,
    so embedded fenced code blocks always use dark-calibrated surfaces, chrome,
    fade masks, and high-contrast syntax tokens. */

@@ -84,6 +84,10 @@ type Draft struct {
 	// names the Agent it wakes by its card's authority. Unset, the references
 	// must name current members of the collaboration Room.
 	Mentions []store.Actor
+	// MentionEveryone marks a Human conversation Message that addressed
+	// @everyone in a Group Room or Group Side Chat, expanding Mentions to
+	// include every active Agent member of the Room.
+	MentionEveryone bool
 	// SuppressMentionSignals keeps a conversation's mentions from waking or
 	// obliging anyone.
 	SuppressMentionSignals bool
@@ -185,7 +189,8 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		kind != "conversation" && kind != "agent_runtime" && kind != "task_terminal_notice" && kind != "room_notice" ||
 		!validCardTitle(draft.CardTitle, kind) || draft.CardKind != "" && (draft.CardKind != "profile" || draft.CardTitle == "") ||
 		draft.FiredRoutine != nil && (kind != "agent_runtime" || draft.FiredRoutine.ID == "" || draft.FiredRoutine.Instruction == "") ||
-		draft.HumanWaiting && kind != "agent_runtime" {
+		draft.HumanWaiting && kind != "agent_runtime" ||
+		draft.MentionEveryone && (draft.Author.Kind != "human" || kind != "conversation") {
 		return Persisted{}, ErrInvalid
 	}
 	var firedRoutineID, firedRoutineInstruction pgtype.Text
@@ -225,7 +230,7 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		if err != nil {
 			return Persisted{}, err
 		}
-	} else if !mentionsMatch(content.Segments, mentions) {
+	} else if !mentionsMatch(content.Segments, mentions, draft.MentionEveryone) {
 		return Persisted{}, ErrInvalidReference
 	}
 	// A Thread has no members of its own; its skills belong to the parent Room.
@@ -271,6 +276,7 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 		Continues:               draft.Continues,
 		ExternalTrigger:         draft.ExternalTrigger,
 		ExternalNonOwner:        draft.ExternalNonOwner,
+		MentionEveryone:         draft.MentionEveryone,
 	})
 	if err != nil {
 		return Persisted{}, err
@@ -295,7 +301,7 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 			DeliveryMode: message.DeliveryMode,
 			RawMessage:   message.Body, Segments: append([]Segment(nil), content.Segments...),
 			CreatedAt: message.CreatedAt.Time, ReplyToMessageID: draft.ReplyToMessageID,
-			LocalRunID: message.LocalRunID.String,
+			LocalRunID: message.LocalRunID.String, MentionEveryone: message.MentionEveryone,
 		},
 		tenantID: draft.TenantID, thread: threadRoom, body: message.Body, segments: segments,
 		attachments: visible, contexts: contexts, mentionIDs: mentionIDs,
@@ -389,6 +395,7 @@ type payloadMessage struct {
 	CardTitle            string           `json:"card_title,omitempty"`
 	CardKind             string           `json:"card_kind,omitempty"`
 	Continues            bool             `json:"continues,omitempty"`
+	MentionEveryone      bool             `json:"mention_everyone,omitempty"`
 	CreatedAt            time.Time        `json:"created_at"`
 }
 
@@ -417,7 +424,7 @@ func (message Persisted) payload() payloadMessage {
 		Segments: message.segments, Attachments: attachments, ContextMessages: message.contexts,
 		ReplyToMessageID: message.Message.ReplyToMessageID, CardContextMessageID: message.cardContextMessageID,
 		Card: message.Card, Notice: message.notice, CardTitle: message.cardTitle, CardKind: message.cardKind,
-		Continues: message.continues, CreatedAt: message.Message.CreatedAt,
+		Continues: message.continues, MentionEveryone: message.Message.MentionEveryone, CreatedAt: message.Message.CreatedAt,
 	}
 }
 
@@ -477,8 +484,10 @@ func draftAttachments(ctx context.Context, queries *store.Queries, draft Draft, 
 }
 
 // mentionsMatch checks writer-resolved mentions against the reference
-// segments: each named Actor once, with the kind the segment names.
-func mentionsMatch(segments []Segment, mentions []store.Actor) bool {
+// segments: each named Actor once, with the kind the segment names. When
+// allowExtraAgents is true (an @everyone broadcast), additional distinct active
+// Agent members of the Room are permitted alongside explicit references.
+func mentionsMatch(segments []Segment, mentions []store.Actor, allowExtraAgents bool) bool {
 	expected := map[string]string{}
 	for _, segment := range segments {
 		if segment.Type != "reference" {
@@ -493,11 +502,27 @@ func mentionsMatch(segments []Segment, mentions []store.Actor) bool {
 		}
 		expected[segment.Target] = kind
 	}
-	if len(expected) != len(mentions) {
-		return false
-	}
+	seen := make(map[string]struct{}, len(mentions))
 	for _, target := range mentions {
-		if expected[target.ID] != target.Kind {
+		if target.ID == "" {
+			return false
+		}
+		if _, duplicate := seen[target.ID]; duplicate {
+			return false
+		}
+		seen[target.ID] = struct{}{}
+		if expectedKind, found := expected[target.ID]; found {
+			if expectedKind != target.Kind {
+				return false
+			}
+			continue
+		}
+		if !allowExtraAgents || target.Kind != "agent" {
+			return false
+		}
+	}
+	for actorID := range expected {
+		if _, found := seen[actorID]; !found {
 			return false
 		}
 	}

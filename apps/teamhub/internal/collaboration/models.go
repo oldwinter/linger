@@ -93,8 +93,7 @@ func directRoomModel(room store.Room, creator, peer store.Actor, peerActive, pee
 	return model
 }
 
-func sideChatRoomModel(room store.Room, creator, peer store.Actor, peerActive, peerArchived bool) httpapi.Room {
-	model := directRoomModel(room, creator, peer, peerActive, peerArchived)
+func applySideChatRoomFields(model *httpapi.Room, room store.Room) {
 	if room.SideChatOfRoomID.Valid {
 		parent := room.SideChatOfRoomID.String
 		model.SideChatOfRoomId = &parent
@@ -112,6 +111,17 @@ func sideChatRoomModel(room store.Room, creator, peer store.Actor, peerActive, p
 		forked := room.ForkedFromMessageID.String
 		model.ForkedFromMessageId = &forked
 	}
+}
+
+func sideChatRoomModel(room store.Room, creator, peer store.Actor, peerActive, peerArchived bool) httpapi.Room {
+	model := directRoomModel(room, creator, peer, peerActive, peerArchived)
+	applySideChatRoomFields(&model, room)
+	return model
+}
+
+func groupSideChatRoomModel(room store.Room, creator store.Actor) httpapi.Room {
+	model := roomModel(room, creator)
+	applySideChatRoomFields(&model, room)
 	return model
 }
 
@@ -217,7 +227,7 @@ func roomListItemModel(row store.ListRoomsForTenantAccountRow, creator store.Act
 	return model
 }
 
-func messageModel(id, tenantID, roomID string, roomSeq pgtype.Int8, body string, segments []byte, messageKind, deliveryMode string, cardContextMessageID, replyToMessageID, cardTitle, cardKind pgtype.Text, createdAt pgtype.Timestamptz, author store.Actor) (httpapi.Message, error) {
+func messageModel(id, tenantID, roomID string, roomSeq pgtype.Int8, body string, segments []byte, messageKind, deliveryMode string, cardContextMessageID, replyToMessageID, cardTitle, cardKind pgtype.Text, mentionEveryone bool, createdAt pgtype.Timestamptz, author store.Actor) (httpapi.Message, error) {
 	content, err := storedMessageContent(body, segments)
 	if err != nil {
 		return httpapi.Message{}, err
@@ -248,6 +258,10 @@ func messageModel(id, tenantID, roomID string, roomSeq pgtype.Int8, body string,
 	if cardKind.Valid {
 		kind := httpapi.MessageCardKind(cardKind.String)
 		model.CardKind = &kind
+	}
+	if mentionEveryone {
+		value := true
+		model.MentionEveryone = &value
 	}
 	return model, nil
 }

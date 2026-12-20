@@ -1,3 +1,4 @@
+import { EVERYONE_MENTION_TOKEN } from "@/features/teamhub/everyone-mention";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import { composerMessages } from "./composer.messages";
@@ -89,7 +90,26 @@ export function useComposerReferenceInsertion({
     setMentionSelection(0);
   }
 
+  function insertEveryoneMention() {
+    if (!mentionQuery) {
+      return;
+    }
+    const next = replaceComposerToken(
+      body,
+      mentionQuery,
+      EVERYONE_MENTION_TOKEN,
+    );
+    pendingCaretRef.current = next.cursor;
+    updateBody(next.body);
+    closePicker();
+    setMentionSelection(0);
+  }
+
   function insertAtPickerItem(item: AtPickerItem) {
+    if (item.kind === "everyone") {
+      insertEveryoneMention();
+      return;
+    }
     if (item.kind === "actor") {
       insertMention(item.actor);
       return;
@@ -229,8 +249,28 @@ export function useComposerReferenceInsertion({
     closePicker();
   }
 
+  function insertEveryoneMentionAtCursor(options?: { focus?: boolean }) {
+    const textarea = textareaRef.current;
+    const cursor = textarea?.selectionStart ?? body.length;
+    const before = body.slice(0, cursor);
+    const after = body.slice(textarea?.selectionEnd ?? cursor);
+    const prefix = before.length > 0 && !/\s$/.test(before) ? " " : "";
+    const suffix = after.length === 0 || !/^\s/.test(after) ? " " : "";
+    const nextBody = `${before}${prefix}${EVERYONE_MENTION_TOKEN}${suffix}${after}`;
+    const caret =
+      before.length +
+      prefix.length +
+      EVERYONE_MENTION_TOKEN.length +
+      suffix.length;
+    if (options?.focus !== false || document.activeElement === textarea)
+      pendingCaretRef.current = caret;
+    updateBody(nextBody);
+    closePicker();
+  }
+
   return {
     insertAtPickerItem,
+    insertEveryoneMentionAtCursor,
     insertMentionAtCursor,
     insertSkill,
   };

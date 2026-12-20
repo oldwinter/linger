@@ -1473,6 +1473,7 @@ describe("Room navigation pins", () => {
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
     ).toEqual([
+      translate(roomListMessages.newSideChat),
       translate(roomListMessages.pin),
       translate(roomListMessages.rename),
       translate(roomListMessages.moveUp),

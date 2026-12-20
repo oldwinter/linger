@@ -54,14 +54,8 @@ func TestBtwSideCabinIsolationLeaksAndParentRevocation(t *testing.T) {
 		t.Fatal("expected parent Group Room to have an active mobile push target for Alice")
 	}
 
-	// 1. Standard side chats remain forbidden on Group Rooms.
-	status, _, body := env.request(alice, http.MethodPost, "/v0/rooms/"+groupRoomID+"/side-chats", map[string]any{}, "")
-	if status != http.StatusConflict || !containsJSONText(body, "SIDE_CHAT_PARENT_NOT_DIRECT") {
-		t.Fatalf("standard side chat on group room status=%d body=%s, want 409 SIDE_CHAT_PARENT_NOT_DIRECT", status, body)
-	}
-
-	// 2. Alice opens a /btw Side Cabin in the Group Room targeting @official.
-	status, _, body = env.request(alice, http.MethodPost, "/v0/rooms/"+groupRoomID+"/side-chats", map[string]any{
+	// 1. Alice opens a /btw Side Cabin in the Group Room targeting @official.
+	status, _, body := env.request(alice, http.MethodPost, "/v0/rooms/"+groupRoomID+"/side-chats", map[string]any{
 		"kind":                  "btw",
 		"target_agent_actor_id": "actor_acme_official",
 	}, "")
@@ -80,6 +74,12 @@ func TestBtwSideCabinIsolationLeaksAndParentRevocation(t *testing.T) {
 	decode(t, body, &btw)
 	if btw.ID == "" || btw.SideChatOfRoomID != groupRoomID || btw.SideChatKind != "btw" || !btw.MemoryExcluded || !btw.MuteNotifications || btw.UnreadMessageCount != 0 {
 		t.Fatalf("unexpected /btw side cabin payload: %+v", btw)
+	}
+
+	// 2. Nested Side Chats inside a /btw Side Cabin remain forbidden.
+	status, _, body = env.request(alice, http.MethodPost, "/v0/rooms/"+btw.ID+"/side-chats", map[string]any{}, "")
+	if status != http.StatusConflict || !containsJSONText(body, "SIDE_CHAT_PARENT_NOT_DIRECT") {
+		t.Fatalf("nested standard side chat on /btw cabin status=%d body=%s, want 409 SIDE_CHAT_PARENT_NOT_DIRECT", status, body)
 	}
 
 	// Verify 2-member closure [alice, official], Group /btw gets room_kind='collaboration' (NOT 'direct'),

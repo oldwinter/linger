@@ -1,4 +1,4 @@
-import { Message01Icon } from "@hugeicons/core-free-icons";
+import { Message01Icon, UserGroupIcon } from "@hugeicons/core-free-icons";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
@@ -10,22 +10,107 @@ import type {
 import { useT } from "@/i18n/use-translation";
 
 import { ActorAvatar } from "../members/actor-avatar";
+import { RoomAvatar } from "../members/room-avatar";
 import { chatMessages } from "./chat.messages";
 
 const MAX_EMPTY_STATE_MEMBERS = 5;
+const MAX_EMPTY_STATE_MENTION_PILLS = 8;
 
 /** Invites the first Message in a Room that has none. */
 export function MessageTimelineEmptyState({
+  groupName,
   helper,
   members,
+  mentionAgents,
+  onInsertEveryoneMention,
+  onInsertMention,
   onSelectStarterPrompt,
 }: {
+  readonly groupName?: string;
   readonly helper?: TeamHubTenantAgent;
   readonly members?: readonly TeamHubActorRef[];
+  readonly mentionAgents?: readonly TeamHubActorRef[];
+  readonly onInsertEveryoneMention?: () => void;
+  readonly onInsertMention?: (actor: TeamHubActorRef) => void;
   readonly onSelectStarterPrompt?: (prompt: string) => void;
 }) {
   const t = useT();
   const scope = helper?.description?.trim() || helper?.helper_rule?.trim();
+
+  if (groupName && !helper) {
+    const visibleAgents =
+      mentionAgents?.slice(0, MAX_EMPTY_STATE_MENTION_PILLS) ?? [];
+    const showQuickPills =
+      (visibleAgents.length > 0 && Boolean(onInsertMention)) ||
+      Boolean(onInsertEveryoneMention);
+
+    return (
+      <div
+        className="mx-auto flex max-w-lg flex-col items-center px-4 text-center"
+        data-testid="room-empty-state"
+      >
+        <RoomAvatar
+          members={(members && members.length > 0
+            ? members
+            : visibleAgents
+          ).map((actor) => actor)}
+          size="lg"
+        />
+        <h2 className="mt-4 text-lg font-semibold tracking-tight wrap-anywhere text-app-ink">
+          {groupName}
+        </h2>
+        <p className="mt-1.5 max-w-md text-sm wrap-anywhere text-app-muted">
+          {t(chatMessages.emptyGroupTimelineBody)}
+        </p>
+        {showQuickPills ? (
+          <div
+            aria-label={t(chatMessages.emptyGroupMentionPillsLabel)}
+            className="mt-5 flex flex-wrap items-center justify-center gap-2"
+            data-testid="room-empty-state-mention-pills"
+            role="group"
+          >
+            {onInsertMention
+              ? visibleAgents.map((agent) => (
+                  <button
+                    className="inline-flex h-8 max-w-full items-center gap-1.5 rounded-full border border-border/80 bg-card py-1 pl-1.5 pr-3 text-xs font-medium text-app-ink shadow-2xs transition-colors duration-150 hover:border-border hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                    data-testid={`empty-state-mention-${agent.id}`}
+                    key={agent.id}
+                    onClick={() => onInsertMention(agent)}
+                    type="button"
+                  >
+                    <ActorAvatar
+                      actorId={agent.id}
+                      kind="agent"
+                      name={agent.display_name}
+                      size="xxs"
+                    />
+                    <span className="max-w-36 truncate">
+                      @{agent.display_name}
+                    </span>
+                  </button>
+                ))
+              : null}
+            {onInsertEveryoneMention ? (
+              <button
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border/80 bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors duration-150 hover:border-border hover:bg-app-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                data-testid="empty-state-mention-everyone"
+                onClick={onInsertEveryoneMention}
+                type="button"
+              >
+                <Icon
+                  className="shrink-0 text-app-muted"
+                  icon={UserGroupIcon}
+                  size={13}
+                />
+                <span>{t(chatMessages.emptyGroupEveryonePill)}</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   const visibleMembers = members?.slice(0, MAX_EMPTY_STATE_MEMBERS) ?? [];
   const hiddenMemberCount = Math.max(
     0,

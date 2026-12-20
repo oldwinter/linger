@@ -30,9 +30,9 @@ export interface MetaInstructionsInput {
   readonly representedHuman: AgentRepresentedHuman | AgentSponsorIdentity;
   readonly roomId: string;
   readonly roomKind: MetaRoomKind;
-  /** Parent Direct Room ID when this Meta Context is a parallel Side Chat. */
+  /** Parent Direct or Group Room ID when this Meta Context is a parallel Side Chat. */
   readonly sideChatOfRoomId?: string;
-  /** Parent Direct Room Message ID when this Side Chat was forked from a Message. */
+  /** Parent Room Message ID when this Side Chat was forked from a Message. */
   readonly forkedFromMessageId?: string;
   readonly roomChannel?: MetaRoomChannel;
   /** TeamHub has a Composio API key, so the connected app commands work. */
@@ -381,8 +381,13 @@ ${fileDeliveryLine}`;
 };
 
 const currentContext = (input: MetaInstructionsInput): string => {
+  const forkNote = input.forkedFromMessageId
+    ? ` (forked from message ${input.forkedFromMessageId})`
+    : "";
   const roomDescription = input.sideChatOfRoomId
-    ? `a parallel Side Chat of direct chat ${input.sideChatOfRoomId}${input.forkedFromMessageId ? ` (forked from message ${input.forkedFromMessageId})` : ""} running independently alongside the main direct chat with full direct-chat permissions`
+    ? input.roomKind === "direct"
+      ? `a parallel Side Chat of direct chat ${input.sideChatOfRoomId}${forkNote} running independently alongside the main direct chat with full direct-chat permissions`
+      : `a parallel Group Thread (Side Chat) of collaboration Room ${input.sideChatOfRoomId}${forkNote} running independently alongside the main Group Room with standard collaboration Room permissions`
     : input.roomKind === "direct"
       ? "a direct chat between you and one Human"
       : "a collaboration Room";

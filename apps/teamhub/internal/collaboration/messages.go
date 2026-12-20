@@ -123,6 +123,18 @@ func (s *Service) CreateMessageWithTxGuard(
 	if err != nil {
 		return idempotency.Result{}, err
 	}
+	var mirrorSideChatIDs []string
+	if len(memberTargets) > 0 && room.ID == collaborationRoomID && !room.ParentRoomID.Valid && !room.SideChatOfRoomID.Valid && !room.DirectHumanActorID.Valid && !room.ChannelKind.Valid {
+		mirrorSideChatIDs, err = queries.ListActiveStandardSideChatIDsByParentRoom(ctx, room.ID)
+		if err != nil {
+			return idempotency.Result{}, err
+		}
+		if len(mirrorSideChatIDs) > 0 {
+			if err := roomcreation.LockMemberships(ctx, queries, mirrorSideChatIDs...); err != nil {
+				return idempotency.Result{}, err
+			}
+		}
+	}
 	missingMembers, err := messagecreation.LockMessageMembers(ctx, queries, collaborationRoomID, memberTargets)
 	if err != nil {
 		return idempotency.Result{}, err
@@ -132,15 +144,33 @@ func (s *Service) CreateMessageWithTxGuard(
 	if err := tenantmembership.LockAgents(ctx, queries, missingMembers...); err != nil {
 		return idempotency.Result{}, err
 	}
+	if len(missingMembers) > 0 && len(mirrorSideChatIDs) > 0 {
+		for _, sideChatID := range mirrorSideChatIDs {
+			for _, actorID := range missingMembers {
+				if err := lockRoomMembershipForUpdate(ctx, queries, sideChatID, actorID); err != nil {
+					return idempotency.Result{}, err
+				}
+			}
+		}
+	}
 	// Admission of a missing Agent member rebinds its per-room meta Context, so
 	// Contexts lock before the rooms lock below. Existing members take no Context lock.
-	if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, missingMembers, []string{collaborationRoomID}); err != nil {
+	contextRoomIDs := []string{collaborationRoomID}
+	if len(missingMembers) > 0 && len(mirrorSideChatIDs) > 0 {
+		contextRoomIDs = append(contextRoomIDs, mirrorSideChatIDs...)
+	}
+	if err := agentruntimestate.LockRoomMembershipContexts(ctx, queries, missingMembers, contextRoomIDs); err != nil {
 		return idempotency.Result{}, err
 	}
-	// A Thread Message also writes its parent's Thread summary, so both Rooms
-	// lock here, in id order.
+	// A Thread Message also writes its parent's Thread summary, and mention
+	// admission mirrors membership to standard Group Side Chats, so every
+	// written Room locks here in id order.
+	deliveryRoomIDs := []string{room.ID, collaborationRoomID}
+	if len(missingMembers) > 0 && len(mirrorSideChatIDs) > 0 {
+		deliveryRoomIDs = append(deliveryRoomIDs, mirrorSideChatIDs...)
+	}
 	if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
-		TenantID: room.TenantID, RoomIds: []string{room.ID, collaborationRoomID},
+		TenantID: room.TenantID, RoomIds: deliveryRoomIDs,
 	}); err != nil {
 		return idempotency.Result{}, err
 	}
@@ -168,7 +198,11 @@ func (s *Service) CreateMessageWithTxGuard(
 	if err := validateMessageSkills(ctx, queries, room.TenantID, collaborationRoomID, content); err != nil {
 		return idempotency.Result{}, err
 	}
-	mentionTargets, err := resolveAndAdmitMessageMentions(ctx, queries, room.TenantID, room.ID, actor, content)
+	mentionTargets, err := resolveAndAdmitMessageMentions(ctx, queries, room.TenantID, room.ID, actor, content, mirrorSideChatIDs)
+	if err != nil {
+		return idempotency.Result{}, err
+	}
+	mentionTargets, mentionEveryone, err := expandEveryoneMentions(ctx, queries, room, collaborationRoomID, content, mentionTargets)
 	if err != nil {
 		return idempotency.Result{}, err
 	}
@@ -225,7 +259,8 @@ func (s *Service) CreateMessageWithTxGuard(
 		DeliveryMode:      deliveryMode,
 		Content:           messagecreation.Content{RawMessage: content.rawMessage, Segments: segments},
 		ContextMessageIDs: content.contextMessageIDs, Attachments: attachments,
-		Validated: true, Mentions: mentionTargets, SuppressMentionSignals: content.voiceLiveTurn != nil,
+		Validated: true, Mentions: mentionTargets, MentionEveryone: mentionEveryone,
+		SuppressMentionSignals: content.voiceLiveTurn != nil,
 	})
 	switch {
 	case errors.Is(err, messagecreation.ErrInvalidContext):

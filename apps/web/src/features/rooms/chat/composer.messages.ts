@@ -5,6 +5,7 @@ export const composerMessages = defineMessages("composer", {
   // The input itself.
   messageRoom: "Message Room",
   messageThisRoom: "Message this Room",
+  messageGroup: "Message the group, @ to mention an Agent",
   noAgentMentioned:
     "No Agent is mentioned, so this message will not start one. Type @ to wake an Agent.",
   messagePeer: "Message {name}",
@@ -90,6 +91,13 @@ export const composerMessages = defineMessages("composer", {
   agent: "Agent",
   person: "Person",
   doc: "Doc",
+  everyoneOptionLabel: "@everyone",
+  everyoneOptionDescription: {
+    one: "Notify {count} Agent in this group",
+    other: "Notify all {count} Agents in this group",
+  },
+  everyoneOptionDescriptionZero: "Notify everyone in this group",
+  everyoneBadge: "All",
   mentionJoinsRoom: "Joins room",
   updatedRecently: "Updated recently",
   updatedToday: "Updated today {time}",

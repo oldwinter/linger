@@ -2300,6 +2300,7 @@ type Message struct {
 	DeliveryMode            string             `json:"delivery_mode"`
 	ExternalTrigger         bool               `json:"external_trigger"`
 	ExternalNonOwner        bool               `json:"external_non_owner"`
+	MentionEveryone         bool               `json:"mention_everyone"`
 }
 
 type MessageCard struct {

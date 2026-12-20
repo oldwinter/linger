@@ -27497,6 +27497,9 @@ type Message struct {
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
 
+	// MentionEveryone Present and true when a Human conversation Message in a Group Room or Group Side Chat broadcast-mentions all active Agents via @everyone (case-insensitive) or its localized alias. Omitted when false.
+	MentionEveryone *bool `json:"mention_everyone,omitempty"`
+
 	// MessageKind Product-level Message rendering and behavior category. conversation is Human-visible and Agent-inbox material. agent_runtime is Agent Inbox material and must not appear in the Human timeline, unread, latest_message, or room summary. room_notice is a Human-only timeline line about an Agent creation, a new member, or an Agent identity change; it never reaches an Agent and is not counted as unread or shown as latest_message.
 	MessageKind MessageKind `json:"message_kind"`
 
@@ -30091,7 +30094,7 @@ type Room struct {
 	// RootMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RootMessageId *Id `json:"root_message_id,omitempty"`
 
-	// SideChatKind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+	// SideChatKind Side Chat variant. standard attaches a parallel Side Chat (or Group Thread) to a Direct Room or Group Room; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
 	SideChatKind *SideChatKind `json:"side_chat_kind,omitempty"`
 
 	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -31820,7 +31823,7 @@ type SideChatCreateRequest struct {
 	// InitialPrompt Optional opening Human message posted immediately into the new Side Chat to wake its Agent.
 	InitialPrompt *string `json:"initial_prompt,omitempty"`
 
-	// Kind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+	// Kind Side Chat variant. standard attaches a parallel Side Chat (or Group Thread) to a Direct Room or Group Room; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
 	Kind                    *SideChatKind         `json:"kind,omitempty"`
 	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`
 
@@ -31837,7 +31840,7 @@ type SideChatCreateRequest struct {
 // SideChatEphemeralFilter Controls whether unpromoted Quick Ask ephemeral Side Chats are excluded (default), returned exclusively, or included alongside regular Side Chats.
 type SideChatEphemeralFilter string
 
-// SideChatKind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+// SideChatKind Side Chat variant. standard attaches a parallel Side Chat (or Group Thread) to a Direct Room or Group Room; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
 type SideChatKind string
 
 // SideChatList defines model for SideChatList.
@@ -31907,7 +31910,7 @@ type SideChatSummary struct {
 	// RunState Current Meta Agent execution state for this Side Chat.
 	RunState SideChatRunState `json:"run_state"`
 
-	// SideChatKind Side Chat variant. standard attaches a parallel Direct Room Side Chat; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
+	// SideChatKind Side Chat variant. standard attaches a parallel Side Chat (or Group Thread) to a Direct Room or Group Room; btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin to either a Direct Room or a Group Room.
 	SideChatKind *SideChatKind `json:"side_chat_kind,omitempty"`
 
 	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.

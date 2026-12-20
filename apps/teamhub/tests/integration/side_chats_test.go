@@ -307,19 +307,9 @@ func TestDirectRoomSideChatLifecycleAndConcurrency(t *testing.T) {
 		t.Fatalf("recap card in main Direct Room got disposition=%q, want skip", disposition)
 	}
 
-	// Verify non-direct group Room cannot host Side Chats.
-	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/rooms", map[string]any{
-		"name": "Group Room " + suffix,
-	}, "")
-	if status != http.StatusCreated {
-		t.Fatalf("create group room status=%d body=%s", status, body)
-	}
-	var groupRoom struct {
-		ID string `json:"id"`
-	}
-	decode(t, body, &groupRoom)
-	status, _, body = env.request(alice, http.MethodPost, "/v0/rooms/"+groupRoom.ID+"/side-chats", map[string]any{}, "")
+	// Verify nested Side Chats (a Side Chat of a Side Chat) are still rejected.
+	status, _, body = env.request(alice, http.MethodPost, "/v0/rooms/"+sc2.ID+"/side-chats", map[string]any{}, "")
 	if status != http.StatusConflict || !containsJSONText(body, "SIDE_CHAT_PARENT_NOT_DIRECT") {
-		t.Fatalf("expected SIDE_CHAT_PARENT_NOT_DIRECT on group room, status=%d body=%s", status, body)
+		t.Fatalf("expected SIDE_CHAT_PARENT_NOT_DIRECT on nested side chat, status=%d body=%s", status, body)
 	}
 }

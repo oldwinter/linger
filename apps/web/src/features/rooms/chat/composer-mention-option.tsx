@@ -1,4 +1,4 @@
-import { File01Icon } from "@hugeicons/core-free-icons";
+import { File01Icon, UserGroupIcon } from "@hugeicons/core-free-icons";
 import { memo } from "react";
 
 import { Icon } from "@/components/ui/icon";
@@ -16,6 +16,7 @@ import type { MessageDocumentOption } from "./message-composer-references";
 import { formatMentionToken } from "./message-mentions";
 
 export type MentionPickerItem =
+  | { agentCount: number; kind: "everyone" }
   | { actor: TeamHubActorRef; kind: "actor" }
   | { document: MessageDocumentOption; kind: "document" };
 
@@ -95,6 +96,9 @@ export const MentionOption = memo(function MentionOption({
       className={`flex h-[44px] w-full items-center gap-2 rounded-md px-2 text-left ${
         active ? "bg-app-selected" : "hover:bg-app-hover"
       }`}
+      data-testid={
+        item.kind === "everyone" ? "mention-option-everyone" : undefined
+      }
       id={id}
       onClick={() => onSelect(item)}
       onMouseDown={(event) => event.preventDefault()}
@@ -113,7 +117,14 @@ export const MentionOption = memo(function MentionOption({
       tabIndex={-1}
       type="button"
     >
-      {item.kind === "actor" ? (
+      {item.kind === "everyone" ? (
+        <span
+          aria-hidden="true"
+          className="grid size-7 shrink-0 place-items-center rounded-md bg-primary/10 text-primary"
+        >
+          <Icon icon={UserGroupIcon} size={16} />
+        </span>
+      ) : item.kind === "actor" ? (
         <ActorAvatar
           actorId={item.actor.id}
           kind={item.actor.kind}
@@ -131,22 +142,30 @@ export const MentionOption = memo(function MentionOption({
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1.5">
           <span className="min-w-0 truncate text-sm font-medium">
-            {item.kind === "actor"
-              ? item.actor.display_name
-              : item.document.name}
+            {item.kind === "everyone"
+              ? t(composerMessages.everyoneOptionLabel)
+              : item.kind === "actor"
+                ? item.actor.display_name
+                : item.document.name}
           </span>
           {item.kind === "actor" && computerIdentity ? (
             <AgentHostTag identity={computerIdentity} showLocalName />
           ) : null}
         </span>
         <span className="block truncate text-[12px] text-app-subtle">
-          {item.kind === "actor"
-            ? item.actor.kind === "agent"
-              ? computerIdentity || hasDisambiguatedToken
-                ? actorMentionToken
-                : (computerLabel ?? t(composerMessages.agent))
-              : actorMentionToken
-            : documentUpdatedLabel(item.document.updatedAt, translation)}
+          {item.kind === "everyone"
+            ? item.agentCount > 0
+              ? t(composerMessages.everyoneOptionDescription, {
+                  count: item.agentCount,
+                })
+              : t(composerMessages.everyoneOptionDescriptionZero)
+            : item.kind === "actor"
+              ? item.actor.kind === "agent"
+                ? computerIdentity || hasDisambiguatedToken
+                  ? actorMentionToken
+                  : (computerLabel ?? t(composerMessages.agent))
+                : actorMentionToken
+              : documentUpdatedLabel(item.document.updatedAt, translation)}
         </span>
       </span>
       {joinsRoom ? (
@@ -163,11 +182,13 @@ export const MentionOption = memo(function MentionOption({
       ) : (
         <span className="shrink-0 text-[10px] font-medium text-app-muted">
           {t(
-            item.kind === "document"
-              ? composerMessages.doc
-              : item.actor.kind === "agent"
-                ? composerMessages.agent
-                : composerMessages.person,
+            item.kind === "everyone"
+              ? composerMessages.everyoneBadge
+              : item.kind === "document"
+                ? composerMessages.doc
+                : item.actor.kind === "agent"
+                  ? composerMessages.agent
+                  : composerMessages.person,
           )}
         </span>
       )}

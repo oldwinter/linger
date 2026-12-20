@@ -22,6 +22,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   body,
   documentTitles,
   hasCard,
+  mentionEveryone = false,
   mentions,
   onOpenActor,
   onOpenMessageFile,
@@ -33,6 +34,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   readonly body: string;
   readonly documentTitles: Readonly<Record<string, string>>;
   readonly hasCard: boolean;
+  readonly mentionEveryone?: boolean;
   readonly mentions?: readonly TeamHubActorRef[];
   readonly onOpenActor?: (actorId: string) => void;
   readonly onOpenMessageFile: (document: TeamHubMessageDocumentSegment) => void;
@@ -66,6 +68,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
       authorKind={authorKind}
       body={body}
       documentTitles={documentTitles}
+      mentionEveryone={mentionEveryone}
       mentions={mentions}
       onOpenActor={onOpenActor}
       onOpenDocument={onOpenDocument}

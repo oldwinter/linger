@@ -4,9 +4,10 @@ components:
       type: string
       enum: [standard, btw]
       description: >-
-        Side Chat variant. standard attaches a parallel Direct Room Side Chat;
-        btw attaches a stealth, owner-isolated, memory-excluded, muted Side Cabin
-        to either a Direct Room or a Group Room.
+        Side Chat variant. standard attaches a parallel Side Chat (or Group
+        Thread) to a Direct Room or Group Room; btw attaches a stealth,
+        owner-isolated, memory-excluded, muted Side Cabin to either a Direct
+        Room or a Group Room.
     SideChatRunState:
       type: string
       enum: [running, idle]
