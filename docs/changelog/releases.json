@@ -2,6 +2,126 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.10.2",
+      "publishedAt": "2026-12-20",
+      "zh": {
+        "headline": "更新检测回退、队列恢复与桌面稳定性修复",
+        "highlights": [
+          {
+            "icon": "wrench",
+            "title": "桌面更新检测增加可靠回退",
+            "summary": "当 Bundle updater 的版本清单不可用时，自动回退到 Shell updater，恢复 latest 渠道对补丁版本的检测与安装。"
+          },
+          {
+            "icon": "cpu",
+            "title": "本地模型进程表与 Windows 资源管理增强",
+            "summary": "进程表支持按所选本地模型展示运行行，Windows 端补齐资源管理进程枚举，便于查看与处理本机运行负载。"
+          },
+          {
+            "icon": "shield",
+            "title": "跨端稳定性与安全边界加固",
+            "summary": "修复队列恢复和规则持久化竞态，增强 Air-Gap 状态监听、近期界面空数据容错及 Cursor ACP 错误分类。"
+          }
+        ],
+        "fixes": [
+          "修复 Bundle updater 缺少版本清单时无法回退 Shell updater，导致 latest 渠道漏检更新的问题",
+          "修复队列恢复与规则持久化之间的竞态，避免任务状态或规则丢失",
+          "修复 Air-Gap 状态监听错误导致进程崩溃的问题",
+          "修复近期界面空集合与 Connected Apps 对话框 Escape 取消路径的稳定性问题",
+          "补齐 Windows 资源管理进程枚举与本地模型进程表展示",
+          "限制发布渠道 API 载荷并完善桌面、TeamHub、Companion 和 CI 门禁"
+        ]
+      },
+      "en": {
+        "headline": "Updater fallback, queue recovery, and desktop stability fixes",
+        "highlights": [
+          {
+            "icon": "wrench",
+            "title": "Reliable desktop update fallback",
+            "summary": "When the Bundle updater manifest is unavailable, the client now falls back to the Shell updater so latest-channel patch detection and installation continue to work."
+          },
+          {
+            "icon": "cpu",
+            "title": "Local-model process visibility and Windows resource coverage",
+            "summary": "Process-table rows can show the selected local model, while Windows resource-manager enumeration is completed for clearer local workload inspection."
+          },
+          {
+            "icon": "shield",
+            "title": "Cross-platform reliability and boundary hardening",
+            "summary": "Fixes queue-recovery and rule-persistence races, hardens Air-Gap state watching, recent UI null handling, and Cursor ACP error classification."
+          }
+        ],
+        "fixes": [
+          "Restored Shell updater fallback when the Bundle updater manifest is missing, preventing latest-channel update misses",
+          "Fixed queue-recovery and rule-persistence races that could lose task state or rules",
+          "Prevented Air-Gap watcher failures from crashing the process",
+          "Hardened recent UI empty collections and Escape cancellation for the Connected Apps dialog",
+          "Completed Windows resource-manager process enumeration and local-model process-table rows",
+          "Bound release-channel API payloads and tightened desktop, TeamHub, Companion, and CI gates"
+        ]
+      }
+    },
+    {
+      "version": "0.10.1",
+      "publishedAt": "2026-12-20",
+      "zh": {
+        "headline": "跨端网络可见性、任务协作与本地工作区增强",
+        "highlights": [
+          {
+            "icon": "plug",
+            "title": "跨设备网络活动透明可见",
+            "summary": "新增跨设备边界的网络活动追踪，帮助用户了解本机与外部服务之间的连接状态和数据流向。"
+          },
+          {
+            "icon": "sparkles",
+            "title": "任务、文档与助手协作流程增强",
+            "summary": "支持共享任务预算并恢复暂停委派，改进交付证据复核、日历可用性排程、来源关联表格提取和助手事实冲突处理。"
+          },
+          {
+            "icon": "layout",
+            "title": "桌面与移动端工作区完善",
+            "summary": "桌面端支持本地文件整理预览、恢复与撤销，移动端加入 Graphite 工作区、消息链接和草稿复核体验，并补齐 Windows 沉浸式标题栏。"
+          }
+        ],
+        "fixes": [
+          "修复模型并发状态不可见或无法配置的问题",
+          "修复 Web 重复 readiness 导入及延迟文档表格对话框无法用 Escape 取消的问题",
+          "修复编辑评论时文档滚动位置丢失的问题",
+          "增强本地文件整理的预览、恢复和撤销安全路径",
+          "完善离线消息分享脱敏、Skill 本地纠错预演与离线场景回放隔离边界",
+          "修复发布渠道脚本缓冲区不足和 TeamHub 待审批队列收口问题"
+        ]
+      },
+      "en": {
+        "headline": "Cross-device network visibility, collaboration, and local workspace improvements",
+        "highlights": [
+          {
+            "icon": "plug",
+            "title": "Transparent cross-device network activity",
+            "summary": "Adds network-activity tracing across the device boundary so users can inspect connection state and data flow between the local machine and external services."
+          },
+          {
+            "icon": "sparkles",
+            "title": "Stronger task, document, and Agent collaboration",
+            "summary": "Shares task and time budgets across delegations, resumes paused work, and improves delivery-evidence review, calendar-aware planning, source-linked table extraction, and Agent fact conflict handling."
+          },
+          {
+            "icon": "layout",
+            "title": "More complete desktop and mobile workspaces",
+            "summary": "Adds preview, resume, and undo for local file organization, brings the Graphite workspace, message links, and draft review to mobile, and adds the Windows immersive title bar."
+          }
+        ],
+        "fixes": [
+          "Made model concurrency visible and configurable",
+          "Fixed duplicate Web readiness imports and Escape cancellation for the lazy document-table dialog",
+          "Preserved document scroll position while editing comments",
+          "Hardened preview, resume, and undo paths for local file organization",
+          "Strengthened offline message redaction, local Skill correction rehearsal, and offline scene replay boundaries",
+          "Fixed release-channel buffer exhaustion and completed the TeamHub pending-approval queue path"
+        ]
+      }
+    },
+    {
       "version": "0.10.0",
       "publishedAt": "2026-12-19",
       "zh": {
