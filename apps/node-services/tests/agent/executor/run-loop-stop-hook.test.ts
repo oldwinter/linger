@@ -36,6 +36,7 @@ function makeRoomMessage(
     rawMessage: text,
     segments: [{ type: "text", content: text }],
     acceptedNotification: {
+      inboxId: "room:room-1",
       messages: [
         {
           mentioned,
@@ -73,6 +74,7 @@ function makeMetaContext(): FeatureContext {
 
 class StopHookFakeProvider implements AgentProvider {
   readonly starts: Array<{ input: AgentInput; spec: ExecutionSpec }> = [];
+  afterEvents?: (spec: ExecutionSpec) => Promise<void>;
   readonly #onStart: (
     spec: ExecutionSpec,
     emit: (event: RunEvent) => void,
@@ -102,6 +104,7 @@ class StopHookFakeProvider implements AgentProvider {
   ): Promise<AgentRun> {
     this.starts.push({ input, spec });
     const emitted: RunEvent[] = [];
+    const afterEvents = this.afterEvents;
     const resultPromise = this.#onStart(spec, (event) => {
       emitted.push(event);
     });
@@ -113,6 +116,7 @@ class StopHookFakeProvider implements AgentProvider {
         for (const event of emitted) {
           yield event;
         }
+        await afterEvents?.(spec);
       })(),
       wait: () => resultPromise,
       cancel: () => undefined,
@@ -143,6 +147,213 @@ function createSilentLogger(): {
 }
 
 describe("RunLoop + room-reply-guard stop hook", () => {
+  const declined = {
+    hook: true,
+    progress: false,
+    delivered: false,
+    silent: false,
+    outcome: "declined",
+  } as const;
+  it.each([
+    declined,
+    { ...declined, hook: false },
+    { ...declined, silent: true },
+    { ...declined, progress: true },
+    { ...declined, progress: true, delivered: true },
+    { ...declined, progress: true, delivered: null },
+    { ...declined, delivered: true },
+  ] as const)(
+    "requests no retry after an explicit message-write refusal (hook=$hook, progress=$progress, delivered=$delivered, silent=$silent)",
+    async ({ hook, progress, delivered, outcome, silent }) => {
+      const composed = composeContextFeatures({
+        context: makeMetaContext(),
+        features: [
+          createRoomReplyGuardFeature({
+            readReplyStatus: async () => ({ replied: false }),
+          }),
+        ],
+      });
+      const state = new TestContextRuntimeState({
+        databasePath: ":memory:",
+        ref: ROOM_REF,
+      });
+      const check = vi
+        .spyOn(state, "hasLocalRunReplied")
+        .mockImplementation(() => {
+          if (delivered === null) throw new Error("TeamHub unavailable");
+          return delivered;
+        });
+      const decisions: unknown[] = [];
+      const provider = new StopHookFakeProvider(async (spec, emit) => {
+        if (spec.toolFreeContinuation) return { finalResponse: "NO_REPLY" };
+        emit({
+          type: "tool.called",
+          callId: "send",
+          toolName: "exec_command",
+          input: {},
+        });
+        for (const activityId of progress ? ["progress", "send"] : ["send"]) {
+          emit({
+            type: "activity.started",
+            activityId,
+            kind: "message",
+            title: "exec_command",
+          });
+          emit({
+            type: "activity.finished",
+            activityId,
+            outcome: activityId === "send" ? outcome : "succeeded",
+          });
+        }
+        return { finalResponse: silent ? "NO_REPLY" : "" };
+      });
+      // Codex asks to stop after the status stream has reported the refusal.
+      if (hook) {
+        provider.afterEvents = async (spec) => {
+          if (!spec.onStopHook) return;
+          decisions.push(
+            await spec.onStopHook(
+              { runtime: "codex", attempt: 0, stopHookActive: false },
+              new AbortController().signal,
+            ),
+          );
+        };
+      }
+      const loop = new RunLoop({
+        logger: createSilentLogger().logger,
+        executionContextRef: ROOM_REF,
+        provider,
+        runtimeName: "codex",
+        runtimeSession: { threadId: "thread-1" },
+        state,
+        prepareInput: (m) => m,
+        onRunEvent: () => [],
+        onRunBeforeStop: (input, signal) =>
+          composed.evaluateRunBeforeStop(input, signal),
+      });
+      const runId = state.enqueueTrustedTurn([
+        makeRoomMessage("m1", "@Helper hi", true),
+      ]);
+      loop.start();
+      await loop.drain({ cancelActive: false });
+      state.close();
+
+      expect(provider.starts).toHaveLength(1);
+      expect(decisions).toEqual(hook ? [{ action: "allow" }] : []);
+      expect(check).toHaveBeenCalledExactlyOnceWith(
+        runId,
+        expect.any(AbortSignal),
+        ["room:room-1"],
+      );
+      expect(state.getLocalRun(runId)?.terminal).toMatchObject(
+        delivered
+          ? { type: "succeeded" }
+          : { type: "failed", failure: { code: "reply_not_sent" } },
+      );
+    },
+  );
+
+  it.each([
+    {
+      label: "an unrelated permission decline",
+      events: [
+        {
+          type: "activity.started",
+          activityId: "permission",
+          kind: "tool",
+          title: "other_tool",
+        },
+        {
+          type: "activity.finished",
+          activityId: "permission",
+          outcome: "declined",
+        },
+      ] as const,
+    },
+    {
+      label: "an ordinary command failure with exit code 71",
+      events: [
+        {
+          type: "activity.started",
+          activityId: "command",
+          kind: "command",
+          title: "exec_command",
+        },
+        {
+          type: "tool.returned",
+          callId: "command",
+          toolName: "exec_command",
+          isError: true,
+          output: "Process exited with code 71",
+        },
+        {
+          type: "activity.finished",
+          activityId: "command",
+          outcome: "failed",
+        },
+      ] as const,
+    },
+  ])("keeps the normal reminder after $label", async ({ events }) => {
+    const composed = composeContextFeatures({
+      context: makeMetaContext(),
+      features: [
+        createRoomReplyGuardFeature({
+          readReplyStatus: async () => ({ replied: false }),
+        }),
+      ],
+    });
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref: ROOM_REF,
+    });
+    const check = vi.spyOn(state, "hasLocalRunReplied").mockReturnValue(false);
+    const decisions: unknown[] = [];
+    const provider = new StopHookFakeProvider(async (_spec, emit) => {
+      for (const event of events) emit(event);
+      return { finalResponse: "private text" };
+    });
+    provider.afterEvents = async (spec) => {
+      if (!spec.onStopHook) return;
+      decisions.push(
+        await spec.onStopHook(
+          { runtime: "codex", attempt: 0, stopHookActive: false },
+          new AbortController().signal,
+        ),
+      );
+    };
+    const loop = new RunLoop({
+      logger: createSilentLogger().logger,
+      executionContextRef: ROOM_REF,
+      provider,
+      runtimeName: "codex",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+      onRunBeforeStop: (input, signal) =>
+        composed.evaluateRunBeforeStop(input, signal),
+    });
+    const runId = state.enqueueTrustedTurn([
+      makeRoomMessage("m1", "@Helper hi", true),
+    ]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    state.close();
+
+    expect(provider.starts).toHaveLength(1);
+    expect(decisions).toEqual([
+      { action: "block", reason: ROOM_REPLY_REMINDER },
+    ]);
+    expect(check).toHaveBeenCalledExactlyOnceWith(
+      runId,
+      expect.any(AbortSignal),
+    );
+    expect(state.getLocalRun(runId)?.terminal).toMatchObject({
+      type: "failed",
+      failure: { code: "reply_not_sent" },
+    });
+  });
+
   it("succeeds without shell heuristics when stop hook confirms a reply landed", async () => {
     const readReplyStatus = vi.fn(async () => ({ replied: true }));
     const composed = composeContextFeatures({

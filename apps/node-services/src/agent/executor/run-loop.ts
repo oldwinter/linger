@@ -55,7 +55,12 @@ import type { ExecutionContextRef, TaskSkill } from "./context-ref.js";
 import { renderTaskSkillReminder } from "../prompt/environment-knowledge.js";
 import type { RunStopHookEvaluation } from "../agent-features/compose.js";
 import type { RunStopHookInput } from "../agent-features/contracts.js";
-import { awaitsReply, ReplyDelivery, stopHookInput } from "./reply-delivery.js";
+import {
+  awaitedReplyInboxIds,
+  awaitsReply,
+  ReplyDelivery,
+  stopHookInput,
+} from "./reply-delivery.js";
 import {
   attemptEmptyTurnRecovery,
   createEmptyTurnState,
@@ -2872,7 +2877,8 @@ export class RunLoop {
    * it. Because activity classification inspects shell text for display and can
    * miss compound scripts or decision cards, TeamHub confirms whether a visible
    * reply landed before failing the Run unless the Stop hook already confirmed
-   * delivery. After the Stop hook blocked once without confirming a reply, a
+   * delivery. An explicitly declined send needs positive confirmation even
+   * after a progress write. After the Stop hook blocked without a refusal, a
    * delivered write may still be only a --continuing acknowledgement, so
    * TeamHub is asked too; only its definite answer fails the Run then. Task
    * Runs report through their final response and keep it.
@@ -2892,7 +2898,11 @@ export class RunLoop {
     const suspectedUndelivered =
       roomRun && !stopHook.replyConfirmed && replyDelivery.replyUndelivered;
     const suspectedNotSent =
-      roomRun && !stopHook.replyConfirmed && replyDelivery.replyNotSent;
+      roomRun &&
+      !stopHook.replyConfirmed &&
+      !suspectedUndelivered &&
+      (replyDelivery.replyNotSent ||
+        (replyDelivery.awaitingHuman && replyDelivery.messageWriteDeclined));
     const blockedUnconfirmed =
       roomRun &&
       stopHook.blocked &&
@@ -2907,6 +2917,9 @@ export class RunLoop {
         confirmedReplied = await this.#state.hasLocalRunReplied(
           runId,
           this.#terminalRecoveryStop.signal,
+          ...(replyDelivery.messageWriteDeclined
+            ? [awaitedReplyInboxIds(execution.observedMessages)]
+            : []),
         );
         checkedNotReplied = !confirmedReplied;
       } catch (error) {
@@ -2920,7 +2933,8 @@ export class RunLoop {
       stopHook.blocked &&
       (stopHook.replyConfirmed ||
         confirmedReplied ||
-        replyDelivery.counts().deliveredMessageWrites > 0) &&
+        (!replyDelivery.messageWriteDeclined &&
+          replyDelivery.counts().deliveredMessageWrites > 0)) &&
       !checkedNotReplied
     ) {
       this.#logger.log("info", "local_run.stop_hook_recovered", { runId });

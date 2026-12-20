@@ -68,7 +68,13 @@ export function createRoomReplyGuardFeature(
         const blockedRuns = new Set<string>();
         return {
           async onRunBeforeStop(context, input, signal) {
-            if (input.stopHookActive || blockedRuns.has(input.runId)) {
+            // Leave confirmation to the terminal check. Never request another
+            // send after the Runtime explicitly refused a message write.
+            if (
+              input.messageWriteDeclined ||
+              input.stopHookActive ||
+              blockedRuns.has(input.runId)
+            ) {
               return { action: "allow" };
             }
             // A Human's mention decides the reminder; a Task report alone

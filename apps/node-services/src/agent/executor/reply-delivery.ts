@@ -13,6 +13,7 @@ export class ReplyDelivery {
   readonly #started = new Map<string, "message" | "message_read">();
   #awaitingHuman = false;
   #draftBlocked = false;
+  #messageWriteDeclined = false;
   #failedWrites = 0;
   #deliveredWrites = 0;
   #failedReads = 0;
@@ -49,7 +50,14 @@ export class ReplyDelivery {
       this.#deliveredWrites += 1;
     } else if (event.outcome === "failed") {
       this.#failedWrites += 1;
+    } else if (event.outcome === "declined") {
+      this.#messageWriteDeclined = true;
     }
+  }
+
+  /** A refused write must not prompt another send or count as a failed command. */
+  get messageWriteDeclined(): boolean {
+    return this.#messageWriteDeclined;
   }
 
   /**
@@ -248,11 +256,15 @@ export function stopHookInput(
     !active.steerOperations.size &&
     !active.replyDelivery.draftBlocked &&
     execution.observedMessages.length === execution.messages.length;
+  const messageWriteDeclined =
+    active?.runId === execution.runId &&
+    active.replyDelivery.messageWriteDeclined;
   return {
     runId: execution.runId,
     attempt: event.attempt,
     stopHookActive: event.stopHookActive,
     inputs: execution.observedMessages,
+    ...(messageWriteDeclined ? { messageWriteDeclined: true as const } : {}),
     ...(canDraftRoomReply ? { canDraftRoomReply: true as const } : {}),
   };
 }

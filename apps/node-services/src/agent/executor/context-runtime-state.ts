@@ -176,6 +176,7 @@ export interface ContextRuntimeStatePort {
   hasLocalRunReplied(
     runId: string,
     signal?: AbortSignal,
+    awaitedInboxIds?: readonly string[],
   ): RuntimeStateAwaitable<boolean>;
   enqueueSteer(
     groupId: string,
@@ -961,6 +962,7 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
   async hasLocalRunReplied(
     runId: string,
     signal?: AbortSignal,
+    awaitedInboxIds?: readonly string[],
   ): Promise<boolean> {
     this.#assertOpen();
     const result = await this.#client.getRunReplyStatus(
@@ -968,6 +970,11 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
       runId,
       signal,
     );
+    const repliedInboxIds = result.replied_inbox_ids;
+    if (result.replied && awaitedInboxIds?.length) {
+      if (!repliedInboxIds) return false;
+      return awaitedInboxIds.every((id) => repliedInboxIds.includes(id));
+    }
     return result.replied;
   }
 

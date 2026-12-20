@@ -152,6 +152,7 @@ describe("ReplyDelivery", () => {
       expect(delivery.draftBlocked).toBe(false);
       for (const event of writeEvents("send", outcome)) delivery.observe(event);
       expect(delivery.draftBlocked).toBe(true);
+      expect(delivery.messageWriteDeclined).toBe(outcome === "declined");
     },
   );
 
@@ -379,6 +380,22 @@ describe("ReplyDelivery", () => {
       });
     },
   );
+
+  it("keeps the ordinary reply guard after a declined message read", () => {
+    const delivery = new ReplyDelivery();
+    delivery.observe({
+      type: "activity.started",
+      activityId: "read",
+      kind: "message_read",
+      title: "exec_command",
+    });
+    delivery.observe({
+      type: "activity.finished",
+      activityId: "read",
+      outcome: "declined",
+    });
+    expect(delivery.messageWriteDeclined).toBe(false);
+  });
 
   it("leaves an awaiting-human reply unsent when its message write is canceled", () => {
     const delivery = new ReplyDelivery();
