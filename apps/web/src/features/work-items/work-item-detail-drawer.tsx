@@ -567,6 +567,7 @@ export function WorkItemDetailDrawer({
             <>
               <WorkItemLifecycleStrip
                 item={item}
+                key={item.id}
                 onOpenItem={openRelatedWorkItem}
                 tenantId={tenantId}
               />

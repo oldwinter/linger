@@ -73,7 +73,8 @@ export function WorkItemDoneMeansCard({
   readonly renderReview: () => ReactNode;
 }) {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  const [openItemId, setOpenItemId] = useState<string | null>(null);
+  const open = openItemId === item.id;
   const contentId = useId();
 
   const cachedIdentity = usePassiveQueryData<CachedIdentityData>(
@@ -113,7 +114,9 @@ export function WorkItemDoneMeansCard({
           open && "rounded-b-none border-b border-border/70",
         )}
         data-testid="work-item-done-means-toggle"
-        onClick={() => setOpen((current) => !current)}
+        onClick={() =>
+          setOpenItemId((prev) => (prev === item.id ? null : item.id))
+        }
         title={open ? t(cm.doneMeansCollapseAria) : t(cm.doneMeansExpandAria)}
         type="button"
       >

@@ -3,7 +3,7 @@ import {
   SquareLock02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
@@ -31,7 +31,18 @@ import { workItemClarityMessages as cm } from "./work-item-clarity.messages";
 interface CloseGuardBlock {
   readonly error: TeamHubError;
   readonly expectedVersion: number;
+  readonly itemId: string;
   readonly resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
+}
+
+interface ScopedPendingStage {
+  readonly itemId: string;
+  readonly stageId: LifecycleStageId;
+}
+
+interface ScopedError {
+  readonly itemId: string;
+  readonly message: string;
 }
 
 function stageLabel(
@@ -94,73 +105,113 @@ export function WorkItemLifecycleStrip({
   const t = useT();
   const isSimple = Boolean(useInterfaceMode()?.simple);
   const transition = useWorkItemTransition(tenantId, item.id);
-  const pendingRef = useRef(false);
-  const [pendingStage, setPendingStage] = useState<LifecycleStageId | null>(
+  const activeItemIdRef = useRef(item.id);
+  const inFlightItemIdsRef = useRef<Set<string>>(new Set());
+  const [pendingState, setPendingState] = useState<ScopedPendingStage | null>(
     null,
   );
-  const [transitionError, setTransitionError] = useState<string | null>(null);
-  const [closeGuard, setCloseGuard] = useState<CloseGuardBlock | null>(null);
+  const [errorState, setErrorState] = useState<ScopedError | null>(null);
+  const [closeGuardState, setCloseGuardState] =
+    useState<CloseGuardBlock | null>(null);
+
+  useLayoutEffect(() => {
+    activeItemIdRef.current = item.id;
+  }, [item.id]);
 
   const lifecycle = deriveWorkItemLifecycle(item);
-  const isBusy = pendingStage !== null || transition.isPending;
+  const pendingStage =
+    pendingState?.itemId === item.id ? pendingState.stageId : null;
+  const transitionError =
+    errorState?.itemId === item.id ? errorState.message : null;
+  const closeGuard =
+    closeGuardState?.itemId === item.id ? closeGuardState : null;
+  const isBusy = pendingStage !== null;
 
   async function runTransition(
     stageId: LifecycleStageId,
     spec: WorkItemTransitionSpec,
   ) {
-    if (pendingRef.current) return;
-    pendingRef.current = true;
-    setPendingStage(stageId);
-    setTransitionError(null);
-    setCloseGuard(null);
+    const targetItemId = item.id;
+    const targetVersion = item.version;
+    if (inFlightItemIdsRef.current.has(targetItemId)) return;
+    inFlightItemIdsRef.current.add(targetItemId);
+    setPendingState({ itemId: targetItemId, stageId });
+    setErrorState(null);
+    setCloseGuardState(null);
     try {
       await transition.mutateAsync({
-        expectedVersion: item.version,
+        expectedVersion: targetVersion,
         resolution: spec.resolution,
         state: spec.state,
       });
     } catch (cause) {
+      if (activeItemIdRef.current !== targetItemId) {
+        return;
+      }
       if (isWorkItemCloseGuardError(cause) && spec.state === "resolved") {
-        setCloseGuard({
+        setCloseGuardState({
           error: cause,
-          expectedVersion: item.version,
+          expectedVersion: targetVersion,
+          itemId: targetItemId,
           resolution: spec.resolution,
         });
       } else {
-        setTransitionError(updateFailureMessage(cause, t));
+        setErrorState({
+          itemId: targetItemId,
+          message: updateFailureMessage(cause, t),
+        });
       }
     } finally {
-      pendingRef.current = false;
-      setPendingStage(null);
+      inFlightItemIdsRef.current.delete(targetItemId);
+      setPendingState((current) =>
+        current?.itemId === targetItemId ? null : current,
+      );
     }
   }
 
   async function handleForceClose(reason: string) {
-    if (!closeGuard || pendingRef.current) return;
-    pendingRef.current = true;
-    setPendingStage("done");
-    setTransitionError(null);
+    const targetItemId = item.id;
+    const activeGuard =
+      closeGuardState?.itemId === targetItemId ? closeGuardState : null;
+    if (!activeGuard || inFlightItemIdsRef.current.has(targetItemId)) return;
+    inFlightItemIdsRef.current.add(targetItemId);
+    setPendingState({ itemId: targetItemId, stageId: "done" });
+    setErrorState(null);
     try {
       await transition.mutateAsync({
-        expectedVersion: closeGuard.expectedVersion,
+        expectedVersion: activeGuard.expectedVersion,
         force: true,
         forceReason: reason,
-        resolution: closeGuard.resolution,
+        resolution: activeGuard.resolution,
         state: "resolved",
       });
-      setCloseGuard(null);
+      setCloseGuardState((current) =>
+        current?.itemId === targetItemId ? null : current,
+      );
     } catch (cause) {
+      if (activeItemIdRef.current !== targetItemId) {
+        return;
+      }
       if (isWorkItemCloseGuardError(cause)) {
-        setCloseGuard((current) =>
-          current ? { ...current, error: cause } : null,
+        setCloseGuardState((current) =>
+          current?.itemId === targetItemId
+            ? { ...current, error: cause }
+            : current,
         );
       } else {
-        setCloseGuard(null);
-        setTransitionError(updateFailureMessage(cause, t));
+        setCloseGuardState((current) =>
+          current?.itemId === targetItemId ? null : current,
+        );
+        setErrorState({
+          itemId: targetItemId,
+          message: updateFailureMessage(cause, t),
+        });
       }
     } finally {
-      pendingRef.current = false;
-      setPendingStage(null);
+      inFlightItemIdsRef.current.delete(targetItemId);
+      setPendingState((current) =>
+        current?.itemId === targetItemId ? null : current,
+      );
     }
   }
 
@@ -299,7 +350,8 @@ export function WorkItemLifecycleStrip({
         <AgentTaskCloseGuardBanner
           error={closeGuard.error}
           isSubmitting={isBusy}
-          onDismiss={() => setCloseGuard(null)}
+          key={closeGuard.itemId}
+          onDismiss={() => setCloseGuardState(null)}
           onForceClose={(reason) => void handleForceClose(reason)}
           onOpenItem={onOpenItem}
         />

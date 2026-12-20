@@ -275,6 +275,113 @@ describe("WorkItemLifecycleStrip", () => {
     expect(nextBtn).toHaveAttribute("data-voice-risk", "never");
     expect(nextBtn).toHaveTextContent("Next: In progress");
   });
+
+  it("isolates closeGuard, transitionError, and in-flight lock across item.id switches without unmounting", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const actor = runtime.seed.identity.actors[0]!;
+    const itemA = makeItem(actor, {
+      id: "wi-parent-a",
+      state: "in_progress",
+      version: 5,
+    });
+    const itemB = makeItem(actor, {
+      id: "wi-child-b",
+      state: "open",
+      version: 2,
+    });
+
+    let rejectStaleA!: (reason?: unknown) => void;
+    let staleAttemptA = 0;
+    const calls: Array<{ body: unknown; workItemId: string }> = [];
+
+    runtime.server.on("POST", TRANSITION_PATH, async ({ body, params }) => {
+      const workItemId = params.workItemId!;
+      calls.push({ body, workItemId });
+      if (workItemId === itemA.id) {
+        staleAttemptA += 1;
+        if (staleAttemptA === 1) {
+          return Response.json(
+            {
+              error: {
+                code: "WORK_ITEM_HAS_OPEN_WORK",
+                details: [
+                  {
+                    code: "open_child_work_item",
+                    reason: "Blocking child task (wi-child-b)",
+                  },
+                ],
+                message: "Open child work remains",
+                request_id: "test-leak-guard",
+              },
+            },
+            { status: 409 },
+          );
+        }
+        await new Promise<void>((_resolve, reject) => {
+          rejectStaleA = reject;
+        });
+      }
+      return { ...itemB, state: "in_progress", version: 3 };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const renderStrip = (currentItem: TeamHubWorkItem) => (
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider
+              value={{ choose: vi.fn(), simple: false } as never}
+            >
+              <WorkItemLifecycleStrip
+                item={currentItem}
+                tenantId={actor.tenant_id}
+              />
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const { rerender } = render(renderStrip(itemA));
+
+    // 1. Trigger 409 WORK_ITEM_HAS_OPEN_WORK on itemA.
+    fireEvent.click(screen.getByTestId("work-item-lifecycle-stage-done"));
+    expect(await screen.findByTestId("close-guard-banner")).toBeVisible();
+
+    // 2. Switch to itemB on the exact same component instance (no key change).
+    rerender(renderStrip(itemB));
+    expect(screen.queryByTestId("close-guard-banner")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // 3. Switch back to itemA, trigger an in-flight transition, then switch to itemB
+    // while itemA's request is still pending.
+    rerender(renderStrip(itemA));
+    fireEvent.click(screen.getByTestId("work-item-lifecycle-stage-waiting"));
+    await waitFor(() => expect(calls).toHaveLength(2));
+
+    rerender(renderStrip(itemB));
+    const itemBInProgress = screen.getByTestId(
+      "work-item-lifecycle-stage-in-progress",
+    );
+    expect(itemBInProgress).toBeEnabled();
+
+    // Reject stale itemA request while itemB is active; itemB must not show error or banner.
+    rejectStaleA(new Error("Stale A failure"));
+    await Promise.resolve();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByTestId("close-guard-banner")).toBeNull();
+
+    // Clicking itemB's transition works cleanly and never sends force-close.
+    fireEvent.click(itemBInProgress);
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[2]).toEqual({
+      body: { expected_version: 2, state: "in_progress" },
+      workItemId: itemB.id,
+    });
+  });
 });
 
 describe("WorkItemWaitingBasisCard & WorkItemWaitingInlineBasis", () => {
@@ -456,6 +563,67 @@ describe("WorkItemDoneMeansCard via WorkItemAcceptance", () => {
     fireEvent.click(screen.getByText("Acceptance checklist"));
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(await screen.findByText("Zero lock errors")).toBeVisible();
+  });
+
+  it("auto-collapses on item.id switch without unmounting and triggers zero GET requests for itemB", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const actor = runtime.seed.identity.actors[0]!;
+    const itemA = makeItem(actor, { id: "wi-accept-a", state: "open" });
+    const itemB = makeItem(actor, { id: "wi-accept-b", state: "open" });
+
+    const fetchedIds: string[] = [];
+    runtime.server.on("GET", ACCEPTANCE_PATH, ({ params }) => {
+      fetchedIds.push(params.workItemId!);
+      return {
+        evidence: [],
+        history: [],
+        item_version: 3,
+        open_rework: false,
+        revision: 1,
+        rows: [
+          {
+            id: `row-${params.workItemId}`,
+            label: `Criteria for ${params.workItemId}`,
+            status: "pending",
+          },
+        ],
+      };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const renderAcceptance = (currentItem: TeamHubWorkItem) => (
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <WorkItemAcceptance item={currentItem} />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+
+    const { rerender } = render(renderAcceptance(itemA));
+
+    // Expand itemA and wait for its acceptance GET.
+    fireEvent.click(screen.getByTestId("work-item-done-means-toggle"));
+    expect(screen.getByTestId("work-item-done-means-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(await screen.findByText("Criteria for wi-accept-a")).toBeVisible();
+    expect(fetchedIds).toEqual(["wi-accept-a"]);
+
+    // Switch same WorkItemAcceptance / WorkItemDoneMeansCard instance to itemB (no key change).
+    rerender(renderAcceptance(itemB));
+
+    expect(screen.getByTestId("work-item-done-means-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(screen.queryByTestId("work-item-done-means-body")).toBeNull();
+    expect(fetchedIds).toEqual(["wi-accept-a"]);
   });
 });
 
