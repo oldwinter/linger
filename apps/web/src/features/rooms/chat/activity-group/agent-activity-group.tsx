@@ -432,7 +432,7 @@ function AgentActivityRow({
     <div
       className={cn(
         "min-w-0 max-w-full rounded-md",
-        focused && "bg-app-accent-surface ring-1 ring-app-focus/40",
+        focused && "message-row-focused agent-activity-row-focused",
       )}
       data-activity-entry-id={entry.id}
       data-activity-entry-kind={entry.kind}

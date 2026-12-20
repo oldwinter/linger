@@ -5,12 +5,13 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import { createPath, useLocation, useNavigate } from "react-router";
 
 import { openOAuthUrl } from "@/features/apps/oauth-popup";
 import { needsYouInboxQueryKey as buildNeedsYouInboxQueryKey } from "@/features/rooms/action-center/needs-you-query-key";
 import { computeSnoozeUntil } from "@/features/rooms/action-center/use-needs-you-inbox";
 import { createRoomCardDecisionController as buildRoomCardDecisionController } from "@/features/rooms/cards/room-card-decision-controller";
+import { createSourceJumpState } from "@/features/rooms/source-jump";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import {
   TeamHubError,
@@ -160,6 +161,7 @@ export function useActionHomeController({
   readonly tenantId: string;
 }): ActionHomeController {
   const t = useT();
+  const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const localMutes = useLocalActionHomeMutes(tenantId);
@@ -283,7 +285,10 @@ export function useActionHomeController({
         const targetPath = resolveActionHomeDetailPath(tenantId, item);
         if (targetPath) {
           onNavigate?.();
-          void navigate(targetPath);
+          void navigate(targetPath, {
+            replace: createPath(location) === targetPath,
+            state: createSourceJumpState(),
+          });
         }
         return;
       }
@@ -648,6 +653,7 @@ export function useActionHomeController({
     [
       client,
       invalidateRelated,
+      location,
       navigate,
       onNavigate,
       pushReceipt,

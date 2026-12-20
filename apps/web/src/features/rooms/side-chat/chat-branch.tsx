@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLayoutEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import { createPath, useLocation, useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
@@ -22,6 +22,7 @@ import { messageLink } from "../message-link";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { teamHubQueryRoot } from "../room-queries";
 import { roomChatPath } from "../room-routes";
+import { createSourceJumpState } from "../source-jump";
 import { sideChatMessages as messages } from "./side-chat.messages";
 import {
   createRoomSideChat,
@@ -159,6 +160,7 @@ export function CompareBranchDialog({
   onClose,
 }: ComparisonProps) {
   const t = useT();
+  const location = useLocation();
   const navigate = useNavigate();
   const { client } = useTeamHubRuntime();
   const path = roomChatPath(tenantId, parentId);
@@ -339,7 +341,11 @@ export function CompareBranchDialog({
                 tone="ghost"
                 onClick={() => {
                   onClose();
-                  void navigate(messageLink(path, messageId));
+                  const targetPath = messageLink(path, messageId);
+                  void navigate(targetPath, {
+                    replace: createPath(location) === targetPath,
+                    state: createSourceJumpState(),
+                  });
                 }}
               >
                 {t(messages.branchOrigin)}

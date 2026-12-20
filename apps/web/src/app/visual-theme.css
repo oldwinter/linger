@@ -132,6 +132,15 @@
   --composer-send-queue-disabled: hsl(var(--town-info) / 0.07);
   --composer-send-queue-disabled-border: hsl(var(--town-info) / 0.26);
   --composer-send-queue-disabled-foreground: hsl(208 62% 40%);
+  /* Jump-target spotlight for focused chat messages: warm porcelain-amber wash
+     with a crisp hairline and soft ambient lift that frames embedded cards. */
+  --chat-focus-surface-start: hsl(var(--town-warning) / 0.095);
+  --chat-focus-surface-mid: hsl(var(--town-warning) / 0.055);
+  --chat-focus-surface-end: hsl(var(--town-muted) / 0.38);
+  --chat-focus-border: hsl(36 58% 46% / 0.24);
+  --chat-focus-specular: hsl(0 0% 100% / 0.72);
+  --chat-focus-shadow:
+    0 1px 2px rgb(26 24 20 / 0.03), 0 8px 22px -6px hsl(37 78% 44% / 0.14);
   /* File-type tints come from the Town nature palette. */
   --composer-attachment-pdf-surface: color-mix(
     in srgb,
@@ -304,6 +313,13 @@
   --composer-send-queue-disabled: hsl(var(--town-info) / 0.09);
   --composer-send-queue-disabled-border: hsl(var(--town-info) / 0.28);
   --composer-send-queue-disabled-foreground: hsl(213 55% 68%);
+  --chat-focus-surface-start: hsl(var(--town-warning) / 0.125);
+  --chat-focus-surface-mid: hsl(var(--town-warning) / 0.068);
+  --chat-focus-surface-end: hsl(225 18% 72% / 0.036);
+  --chat-focus-border: hsl(var(--town-warning) / 0.3);
+  --chat-focus-specular: hsl(40 100% 94% / 0.1);
+  --chat-focus-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.36), 0 10px 26px -6px hsl(37 84% 58% / 0.18);
   --app-overlay: rgba(0, 0, 0, 0.55);
   --app-voice-island-control: hsl(var(--town-foreground) / 0.08);
   --app-voice-island-control-hover: hsl(var(--town-foreground) / 0.14);
@@ -443,6 +459,12 @@
   --composer-send-queue-disabled: hsl(var(--town-info) / 0.11);
   --composer-send-queue-disabled-border: hsl(var(--town-info) / 0.32);
   --composer-send-queue-disabled-foreground: hsl(213 55% 70%);
+  --chat-focus-surface-start: hsl(var(--town-warning) / 0.14);
+  --chat-focus-surface-mid: hsl(var(--town-warning) / 0.075);
+  --chat-focus-surface-end: hsl(0 0% 100% / 0.035);
+  --chat-focus-border: hsl(var(--town-warning) / 0.34);
+  --chat-focus-specular: hsl(40 100% 94% / 0.12);
+  --chat-focus-shadow: 0 10px 26px -6px hsl(37 84% 58% / 0.2);
   --app-atmosphere-glow: none;
   --app-atmosphere-preview: none;
   --app-atmosphere-rim: transparent;

@@ -21,10 +21,11 @@ import {
   useRef,
   useState,
 } from "react";
-import { useNavigate } from "react-router";
+import { createPath, useLocation, useNavigate } from "react-router";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { createSourceJumpState } from "@/features/rooms/source-jump";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -107,6 +108,7 @@ export function AgentTaskItemDetail({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const { client } = useTeamHubRuntime();
+  const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const paneRef = useRef<HTMLDivElement>(null);
@@ -504,11 +506,15 @@ export function AgentTaskItemDetail({
                     onJumpToRoom(jumpRoomId, jumpMessageId);
                   } else {
                     const base = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(jumpRoomId)}/chat`;
-                    void navigate(
-                      jumpMessageId
-                        ? `${base}?message=${encodeURIComponent(jumpMessageId)}`
-                        : base,
-                    );
+                    if (jumpMessageId) {
+                      const targetPath = `${base}?message=${encodeURIComponent(jumpMessageId)}`;
+                      void navigate(targetPath, {
+                        replace: createPath(location) === targetPath,
+                        state: createSourceJumpState(),
+                      });
+                    } else {
+                      void navigate(base);
+                    }
                   }
                 }}
                 type="button"

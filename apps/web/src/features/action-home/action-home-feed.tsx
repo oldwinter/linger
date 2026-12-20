@@ -14,6 +14,7 @@ import { Link, useInRouterContext } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { SourceJumpLink } from "@/features/rooms/source-jump-link";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -282,14 +283,14 @@ export function ActionHomeFeed({
               </Button>
             ) : null}
             {controller.receipt.detailLink && inRouter ? (
-              <Link
+              <SourceJumpLink
                 className="inline-flex h-7 items-center rounded-md border border-border bg-app-surface-soft px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent"
                 data-testid="action-home-receipt-link"
-                onClick={onNavigate}
+                onNavigate={onNavigate}
                 to={controller.receipt.detailLink.to}
               >
                 {controller.receipt.detailLink.label}
-              </Link>
+              </SourceJumpLink>
             ) : null}
             <button
               aria-label={t(m.collapseStrip)}

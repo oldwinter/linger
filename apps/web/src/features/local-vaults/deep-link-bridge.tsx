@@ -4,6 +4,7 @@ import { useLocation, useNavigate, useParams } from "react-router";
 
 import { showToast } from "@/components/ui/toast-store";
 import { useOptionalOnboardingLx } from "@/features/onboarding-lx/context";
+import { createSourceJumpState } from "@/features/rooms/source-jump";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { translate } from "@/i18n/language";
@@ -120,11 +121,17 @@ export function DeepLinkShellBridge({ tenantId }: DeepLinkShellBridgeProps) {
 
         case "room": {
           const base = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(event.roomId)}/chat`;
-          void navigate(
-            event.messageId
-              ? `${base}?message=${encodeURIComponent(event.messageId)}`
-              : base,
-          );
+          if (event.messageId) {
+            const targetPath = `${base}?message=${encodeURIComponent(event.messageId)}`;
+            void navigate(targetPath, {
+              replace:
+                `${window.location.pathname}${window.location.search}` ===
+                targetPath,
+              state: createSourceJumpState(),
+            });
+          } else {
+            void navigate(base);
+          }
           return;
         }
 
