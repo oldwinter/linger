@@ -314,15 +314,11 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     render(<ModeMenuHarness showExplore />);
     fireEvent.click(screen.getByRole("button", { name: "Room actions" }));
 
-    // Should not show both "Explore the full workspace" and "Preview Expert mode".
-    expect(
-      screen.getByRole("menuitem", { name: "Explore the full workspace" }),
-    ).toBeVisible();
-    expect(
-      screen.queryByRole("menuitem", { name: "Preview Expert mode" }),
-    ).toBeNull();
+    // Simple mode keeps top-level mode controls compact (Interface mode + Settings).
+    expect(screen.getAllByRole("menuitem")).toHaveLength(2);
 
-    // Open the Interface mode submenu and verify radio semantics + trailing tick icon.
+    // Open the Interface mode submenu and verify radio semantics, trailing tick,
+    // and single Explore/Preview entry without duplicates.
     const modeItem = screen.getByRole("menuitem", { name: "Interface mode" });
     fireEvent.keyDown(modeItem, { key: "ArrowRight" });
 
@@ -336,6 +332,12 @@ describe("Simple/Expert dual-mode and first-time directory onboarding UX (#941)"
     expect(expertRadio).toHaveAttribute("aria-checked", "false");
     expect(simpleRadio.querySelector("svg")).not.toBeNull();
     expect(expertRadio.querySelector("svg")).toBeNull();
+    expect(
+      screen.getByRole("menuitem", { name: "Explore the full workspace" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("menuitem", { name: "Preview Expert mode" }),
+    ).toBeNull();
   });
 
   it("renders single-layer inline zero-jargon launcher without double-modal stacking and supports desktop folder picking", async () => {

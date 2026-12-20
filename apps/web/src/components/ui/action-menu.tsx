@@ -75,8 +75,9 @@ export function ActionMenu({
   sections,
   label,
   menuClassName = "app-popover-card fixed z-[100] w-[232px] p-1",
-  separatorClassName = "-mx-1 my-1 border-t border-border/60",
+  separatorClassName = "-mx-1 my-0.5 border-t border-border/60",
   trigger = <Icon icon={MoreHorizontalIcon} size={16} />,
+  triggerTestId,
   "data-voice-risk": triggerVoiceRisk,
 }: {
   /** Optional viewport coordinates (e.g. from right-click) overriding the trigger rect. */
@@ -100,6 +101,7 @@ export function ActionMenu({
   sections?: MenuSection[];
   separatorClassName?: string;
   trigger?: ReactNode;
+  triggerTestId?: string;
   /** What Voice Mode risks by clicking the trigger, as `data-voice-risk`. */
   "data-voice-risk"?: "confirm" | "never";
 }) {
@@ -369,6 +371,7 @@ export function ActionMenu({
         aria-haspopup="menu"
         aria-label={label}
         className={buttonClassName}
+        data-testid={triggerTestId}
         data-voice-risk={triggerVoiceRisk}
         onPointerEnter={(event) => {
           if (!openOnHover || event.pointerType === "touch") return;
@@ -459,7 +462,7 @@ export function ActionMenu({
                           />
                         ) : null}
                         {section.label ? (
-                          <div className="px-2 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                          <div className="px-2 pb-0.5 pt-1 text-[11px] font-medium leading-4 uppercase tracking-wide text-muted-foreground">
                             {section.label}
                           </div>
                         ) : null}
@@ -533,8 +536,9 @@ function normalizeMenuSections(
   sections?: MenuSection[],
 ): MenuSection[] {
   if (!sections?.length) return [{ items }];
-  const regular = sections.filter((section) => !section.danger);
-  const danger = sections.filter((section) => section.danger);
+  const nonEmpty = sections.filter((section) => section.items.length > 0);
+  const regular = nonEmpty.filter((section) => !section.danger);
+  const danger = nonEmpty.filter((section) => section.danger);
   return [...regular, ...danger];
 }
 
@@ -717,7 +721,7 @@ function ActionMenuItemButton({
           </span>
           {item.description ? (
             <span
-              className={`block truncate text-[11px] leading-4 ${
+              className={`line-clamp-2 whitespace-normal text-[11px] leading-4 ${
                 item.descriptionTone === "danger"
                   ? "text-app-danger"
                   : "text-muted-foreground"

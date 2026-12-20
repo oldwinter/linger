@@ -1,3 +1,7 @@
+import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
+
+import { ActionMenu, type MenuSection } from "@/components/ui/action-menu";
+import { Icon } from "@/components/ui/icon";
 import type { HelperPurpose } from "@/features/helpers/profile";
 import { HelperPurposeBadge } from "@/features/helpers/helper-purpose-badge";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
@@ -8,6 +12,7 @@ import type {
   TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { AgentHostTag } from "./agent-computer-badge";
 import type { AgentComputerIdentity } from "./agent-computer-identity";
@@ -22,9 +27,11 @@ type DirectAgentAvailability =
 /**
  * Room or Direct Agent header identity pill: avatar button (with optional
  * AgentStatusDot) + title + quiet `<AgentHostTag />` when multi-computer, plus
+ * an integrated Agent entity menu chevron (`▾`) for Direct Agent Rooms and an
  * optional clickable `<HelperPurposeBadge />` when the helper has a purpose.
  */
 export function RoomHeaderIdentityPill({
+  agentMenuSections,
   detailsOpen,
   directAgent,
   directAgentAvailability,
@@ -38,6 +45,7 @@ export function RoomHeaderIdentityPill({
   onTogglePanel,
   roomName,
 }: {
+  agentMenuSections?: MenuSection[];
   detailsOpen: boolean;
   directAgent?: TeamHubTenantAgent;
   directAgentAvailability?: DirectAgentAvailability;
@@ -52,62 +60,94 @@ export function RoomHeaderIdentityPill({
   roomName: string;
 }) {
   const t = useT();
+  const hasAgentMenu = Boolean(
+    headerPeer &&
+    agentMenuSections &&
+    agentMenuSections.some((section) => section.items.length > 0),
+  );
   return (
     <div className="flex min-w-0 max-w-full items-center gap-1.5">
       <div
-        className="relative flex h-8 min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-full bg-app-surface pl-1 pr-3 shadow-outline transition-colors duration-150 hover:bg-app-hover"
+        className="flex h-8 min-w-0 max-w-full items-center overflow-hidden rounded-full bg-app-surface shadow-outline"
+        data-testid="room-header-identity-capsule"
         title={roomName}
       >
-        <button
-          aria-expanded={detailsOpen}
-          aria-label={t(
-            detailsOpen
-              ? roomSurfaceMessages.closeDetails
-              : roomSurfaceMessages.openDetails,
-            { name: roomName },
+        <div
+          className={cn(
+            "relative flex h-full min-w-0 max-w-full items-center gap-2 overflow-hidden pl-1 transition-colors duration-150 hover:bg-app-hover",
+            hasAgentMenu ? "pr-2" : "pr-3",
           )}
-          className="flex shrink-0 items-center justify-center rounded-full after:absolute after:inset-0 after:rounded-full after:content-[''] focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-app-focus"
-          data-voice-close={detailsOpen || undefined}
-          onClick={() => {
-            if (detailsOpen) onTogglePanel();
-            else if (headerPeer) onOpenAgent(headerPeer.id);
-            else onOpenSettings();
-          }}
-          type="button"
         >
-          {headerPeer ? (
-            <span className="relative block">
-              <ActorAvatar
-                actorId={headerPeer.id}
-                kind="agent"
-                name={roomName}
-                size="xs"
-              />
-              {directAgent && directAgentAvailability ? (
-                <AgentStatusDot
-                  availability={directAgentAvailability}
-                  className="absolute -right-0.5 -bottom-0.5"
+          <button
+            aria-expanded={detailsOpen}
+            aria-label={t(
+              detailsOpen
+                ? roomSurfaceMessages.closeDetails
+                : roomSurfaceMessages.openDetails,
+              { name: roomName },
+            )}
+            className="flex shrink-0 items-center justify-center rounded-full after:absolute after:inset-0 after:content-[''] focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-app-focus"
+            data-voice-close={detailsOpen || undefined}
+            onClick={() => {
+              if (detailsOpen) onTogglePanel();
+              else if (headerPeer) onOpenAgent(headerPeer.id);
+              else onOpenSettings();
+            }}
+            type="button"
+          >
+            {headerPeer ? (
+              <span className="relative block">
+                <ActorAvatar
+                  actorId={headerPeer.id}
+                  kind="agent"
+                  name={roomName}
+                  size="xs"
                 />
-              ) : null}
-            </span>
-          ) : (
-            <RoomAvatar
-              members={members.map((member) => member.actor)}
-              size="header"
+                {directAgent && directAgentAvailability ? (
+                  <AgentStatusDot
+                    availability={directAgentAvailability}
+                    className="absolute -right-0.5 -bottom-0.5"
+                  />
+                ) : null}
+              </span>
+            ) : (
+              <RoomAvatar
+                members={members.map((member) => member.actor)}
+                size="header"
+              />
+            )}
+          </button>
+          <h1
+            aria-label={roomName}
+            className="pointer-events-none min-w-0 max-w-80 truncate text-sm leading-[18px] font-medium text-foreground [[data-desktop-shell]_&]:max-w-56"
+          >
+            {roomName}
+          </h1>
+          {headerPeer && directAgentComputer ? (
+            <AgentHostTag
+              className="pointer-events-none hidden sm:inline-flex"
+              identity={directAgentComputer}
             />
-          )}
-        </button>
-        <h1
-          aria-label={roomName}
-          className="pointer-events-none min-w-0 max-w-80 truncate text-sm leading-[18px] font-medium text-foreground [[data-desktop-shell]_&]:max-w-56"
-        >
-          {roomName}
-        </h1>
-        {headerPeer && directAgentComputer ? (
-          <AgentHostTag
-            className="pointer-events-none hidden sm:inline-flex"
-            identity={directAgentComputer}
-          />
+          ) : null}
+        </div>
+        {hasAgentMenu ? (
+          <>
+            <span
+              aria-hidden="true"
+              className="h-4 w-px shrink-0 bg-border/60"
+            />
+            <ActionMenu
+              buttonClassName="flex size-8 shrink-0 items-center justify-center rounded-r-full text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink aria-expanded:bg-app-hover aria-expanded:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-app-focus"
+              label={t(roomSurfaceMessages.agentActionsMenu, {
+                name: roomName,
+              })}
+              menuClassName="app-popover-card fixed z-[100] w-[280px] p-1"
+              placement="bottom-start"
+              sections={agentMenuSections}
+              trigger={<Icon icon={ArrowDown01Icon} size={14} />}
+              triggerTestId="room-header-identity-menu-trigger"
+            />
+          </>
         ) : null}
       </div>
       {headerPeer && helperPurpose ? (

@@ -275,13 +275,16 @@ describe("Side Chat UI", () => {
     expect(onForkToSideChat).toHaveBeenCalledWith(message);
   });
 
-  it("renders header create button in English and Chinese and invokes onCreate", async () => {
+  it("renders header split button in English and Chinese, aligns ghost styling, invokes onCreate, and opens archived Side Chats menu", async () => {
     const onCreate = vi.fn();
+    const onOpenArchived = vi.fn();
     const { rerender } = render(
       <SideChatHeaderButton
+        archivedSideChats={[{ id: "room_sc_arch_1", title: "Latency triage" }]}
         compact={false}
         creating={false}
         onCreate={onCreate}
+        onOpenArchivedSideChat={onOpenArchived}
       />,
     );
     const button = screen.getByTestId("side-chat-create-button");
@@ -303,6 +306,25 @@ describe("Side Chat UI", () => {
     fireEvent.click(button);
     expect(onCreate).toHaveBeenCalledTimes(1);
 
+    // Split dropdown exposes New Side Chat shortcut and read-only archived Side Chats.
+    const menuTrigger = screen.getByTestId("side-chat-menu-trigger");
+    expect(menuTrigger).toHaveClass("size-8");
+    fireEvent.click(menuTrigger);
+    const menu = screen.getByRole("menu", { name: "Side Chat options" });
+    const newItem = within(menu).getByRole("menuitem", {
+      name: /New Side Chat/,
+    });
+    expect(newItem.querySelector("kbd")).toHaveTextContent(/⌘⌥S|Ctrl Alt S/);
+    const archivedItem = within(menu).getByRole("menuitem", {
+      name: /View archived Side Chats \(1\)/,
+    });
+    expect(archivedItem).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.keyDown(archivedItem, { key: "ArrowRight" });
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Latency triage" }),
+    );
+    expect(onOpenArchived).toHaveBeenCalledWith("room_sc_arch_1");
+
     rerender(
       <SideChatHeaderButton compact creating={false} onCreate={onCreate} />,
     );
@@ -317,6 +339,28 @@ describe("Side Chat UI", () => {
     expect(compactButton.getAttribute("title")).toMatch(
       /^Open a persistent Side Chat \(.+\)$/,
     );
+
+    rerender(
+      <SideChatHeaderButton
+        archivedSideChats={[{ id: "room_sc_arch_1", title: "Latency triage" }]}
+        compact
+        creating={false}
+        menuOnly
+        onCreate={onCreate}
+        onOpenArchivedSideChat={onOpenArchived}
+      />,
+    );
+    expect(screen.queryByTestId("side-chat-create-button")).toBeNull();
+    const mobileMenuTrigger = screen.getByTestId("side-chat-menu-trigger");
+    expect(mobileMenuTrigger).toHaveClass("size-8");
+    fireEvent.click(mobileMenuTrigger);
+    expect(
+      within(screen.getByRole("menu", { name: "Side Chat options" })).getByRole(
+        "menuitem",
+        { name: /View archived Side Chats \(1\)/ },
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(mobileMenuTrigger);
 
     rerender(
       <SideChatHeaderButton
@@ -1178,7 +1222,7 @@ describe("Side Chat UI", () => {
       }
     });
 
-    it("hides SideChatStrip, keeps + Side Chat in header, and exposes archived Side Chats in header menu when only archived Side Chats exist", async () => {
+    it("hides SideChatStrip, keeps Side Chat split button in header, and moves archived Side Chats out of header overflow menu into the Side Chat split dropdown", async () => {
       const router = await renderDirectRoomSurface({
         sideChats: [
           makeSideChat({
@@ -1196,14 +1240,31 @@ describe("Side Chat UI", () => {
         ).toBeVisible();
         expect(screen.queryByTestId("side-chat-strip")).not.toBeInTheDocument();
 
+        // Archived Side Chats must NOT appear inside RoomHeaderMenu ("...").
         fireEvent.click(
           screen.getByRole("button", { name: "More actions for Codex" }),
         );
-        const menu = await screen.findByRole("menu", {
+        const headerMenu = await screen.findByRole("menu", {
           name: "More actions for Codex",
         });
         expect(
-          within(menu).getByRole("menuitem", { name: /Archived \(1\)/ }),
+          within(headerMenu).queryByRole("menuitem", { name: /Archived/i }),
+        ).toBeNull();
+        fireEvent.keyDown(headerMenu, { key: "Escape" });
+
+        // They live in the Side Chat split button dropdown with history semantics.
+        fireEvent.click(screen.getByTestId("side-chat-menu-trigger"));
+        const sideChatMenu = await screen.findByRole("menu", {
+          name: "Side Chat options",
+        });
+        const viewArchived = within(sideChatMenu).getByRole("menuitem", {
+          name: /View archived Side Chats \(1\)/,
+        });
+        expect(viewArchived).toBeVisible();
+        expect(viewArchived).toHaveAttribute("data-voice-risk", "never");
+        fireEvent.keyDown(viewArchived, { key: "ArrowRight" });
+        expect(
+          await screen.findByRole("menuitem", { name: "Archived branch" }),
         ).toBeVisible();
       } finally {
         router.dispose();

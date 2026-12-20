@@ -14,6 +14,7 @@ import type {
   DesktopOnboardingLxOpenRequest,
   DesktopOnboardingLxState,
 } from "@/app/desktop-shell";
+import { AccountMenu } from "@/features/auth/account-menu";
 import { LocalComputerGate } from "@/features/local-computer/local-computer-gate";
 import {
   ModeCommands,
@@ -554,6 +555,14 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
                 tenantId="tenant-northstar"
               >
                 <OnboardingLxChecklistPill />
+                <AccountMenu
+                  identity={runtime.seed.identity}
+                  isPending={false}
+                  onLogout={vi.fn()}
+                  onNavigate={vi.fn()}
+                  onOpenSettings={vi.fn()}
+                  tenantId="tenant-northstar"
+                />
                 <ModeCommands close={vi.fn()} query="" />
                 <ModeMenuSpy
                   onItems={(labels) => {
@@ -601,8 +610,17 @@ describe("in-app shared onboarding modal, checklist, and re-entry", () => {
       ).not.toBeInTheDocument(),
     );
 
-    // Re-entry exists in both Cmd+K (ModeCommands) and overflow menu (useModeMenu).
-    expect(capturedMenuLabels).toContain("Onboarding Guide");
+    // Global Onboarding Guide moved out of chat header overflow (useModeMenu)
+    // to AccountMenu and Cmd+K (ModeCommands).
+    expect(capturedMenuLabels).not.toContain("Onboarding Guide");
+    fireEvent.click(screen.getByRole("button", { name: "Account menu" }));
+    expect(
+      screen.getByRole("menuitem", { name: "Onboarding Guide" }),
+    ).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu", { name: "Account menu" }), {
+      key: "Escape",
+    });
+
     fireEvent.click(screen.getByRole("button", { name: "Onboarding Guide" }));
     expect(
       await screen.findByTestId("onboarding-lx-revisit-badge"),

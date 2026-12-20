@@ -1,15 +1,19 @@
 import {
   ArrowRight01Icon,
+  BookOpen01Icon,
   ComputerIcon,
   FileDownloadIcon,
+  LayoutTwoColumnIcon,
   Logout01Icon,
   Moon02Icon,
   MoonEclipseIcon,
   Orbit01Icon,
   RefreshIcon,
   Settings01Icon,
+  SmartPhone01Icon,
   SparklesIcon,
   Sun02Icon,
+  Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useState, useSyncExternalStore } from "react";
 
@@ -35,11 +39,16 @@ import {
   getLogoutConfirmationSnapshot,
   subscribeLogoutConfirmation,
 } from "@/features/auth/use-logout";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { openDesktopUpdatePanel } from "@/features/desktop-update/desktop-update-panel-trigger";
 import {
   hasUnseenEvolutionPulse,
   subscribeEvolutionAtlasChange,
 } from "@/features/evolution-atlas/evolution-atlas-storage";
+import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
+import { onboardingLxEntryMessages } from "@/features/onboarding-lx/onboarding-lx-entry.messages";
+import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { isMacLikePlatform } from "@/features/search/search-shortcut";
 import type { TeamHubCurrentIdentity } from "@/features/teamhub/teamhub-types";
@@ -172,6 +181,9 @@ export function AccountMenu({
   const m = accountMenuMessages;
   const { preference, setPreference } = useTheme();
   const atmosphere = useLiveAtmosphere();
+  const interfaceMode = useInterfaceMode();
+  const onboarding = useOptionalOnboardingLx();
+  const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const workspaceState = useDesktopLocalWorkspaceState();
   const isLocalWorkspace = workspaceState !== "remote";
   const currentActor = Array.isArray(identity.actors)
@@ -217,6 +229,54 @@ export function AccountMenu({
       onSelect: openGeneral,
     },
   ];
+
+  if (interfaceMode) {
+    items.push({
+      id: "account-interface-mode",
+      label: t(modeMessages.mode),
+      icon: <Icon icon={LayoutTwoColumnIcon} size={14} />,
+      children: (["simple", "expert"] as const).map((key) => {
+        const isSelectedDefault =
+          (interfaceMode.simple || interfaceMode.preview) ===
+          (key === "simple");
+        return {
+          checked: isSelectedDefault,
+          id: `account-interface-mode:${key}`,
+          label: t(modeMessages[key]),
+          onSelect: () => {
+            onNavigate();
+            interfaceMode.choose(key);
+          },
+          trailing: isSelectedDefault ? (
+            <Icon icon={Tick02Icon} size={14} />
+          ) : undefined,
+        };
+      }),
+    });
+  }
+
+  if (onboarding) {
+    if (companionMeshEnabled) {
+      items.push({
+        id: "account-pair-phone",
+        label: t(onboardingLxEntryMessages.pairPhoneLabel),
+        icon: <Icon icon={SmartPhone01Icon} size={14} />,
+        onSelect: () => {
+          onNavigate();
+          onboarding.openPhonePairing();
+        },
+      });
+    }
+    items.push({
+      id: "account-onboarding-guide",
+      label: t(onboardingLxEntryMessages.guideLabel),
+      icon: <Icon icon={BookOpen01Icon} size={14} />,
+      onSelect: () => {
+        onNavigate();
+        onboarding.openGuide({ mode: "revisit" });
+      },
+    });
+  }
 
   if (onOpenEvolutionAtlas) {
     items.push({

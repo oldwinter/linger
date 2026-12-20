@@ -6,6 +6,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { useEffect, useRef } from "react";
 import { createMemoryRouter, Outlet } from "react-router";
@@ -142,15 +143,18 @@ describe("RoomSurface /btw Side Cabin coordination (#938, #1193)", () => {
       </QueryClientProvider>,
     );
 
+    // Open the Agent Tasks tab in the right panel sidebar (Wave 2 removed
+    // duplicate "Open task sidebar" from the header overflow menu).
     fireEvent.click(
-      await screen.findByRole("button", { name: /More actions for/ }),
+      await screen.findByRole("button", { name: "Show sidebar" }),
     );
-    expect(
-      screen.queryByTestId("room-header-task-sidebar-toggle"),
-    ).not.toBeInTheDocument();
+    const panel = await screen.findByRole("complementary", {
+      name: "Panel sidebar",
+    });
     fireEvent.click(
-      screen.getByRole("menuitem", { name: "Open task sidebar" }),
+      within(panel).getByRole("button", { name: "Add panel view" }),
     );
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Tasks/ }));
     const taskToggle = await screen.findByTestId(
       "room-header-task-sidebar-toggle",
     );

@@ -11,6 +11,8 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AccountMenu } from "@/features/auth/account-menu";
+import { OnboardingLxContext } from "@/features/onboarding-lx/bridge";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import {
   type DesktopUpdateState,
   useDesktopUpdate,
@@ -644,5 +646,65 @@ describe("AccountMenu unsaved document logout confirmation", () => {
         zhCN.accountMenu.checkFailed.replace("{error}", err),
       ),
     ).toBeVisible();
+  });
+
+  it("hosts relocated global Interface mode, Pair Phone, and Onboarding Guide entries when shell contexts are active", async () => {
+    const choose = vi.fn();
+    const openPhonePairing = vi.fn();
+    const openGuide = vi.fn();
+    const onNavigate = vi.fn();
+
+    render(
+      <InterfaceContext
+        value={
+          {
+            choose,
+            preview: false,
+            simple: false,
+          } as unknown as React.ContextType<typeof InterfaceContext>
+        }
+      >
+        <OnboardingLxContext
+          value={
+            {
+              openGuide,
+              openPhonePairing,
+            } as unknown as React.ContextType<typeof OnboardingLxContext>
+          }
+        >
+          <AccountMenu
+            identity={identity}
+            isPending={false}
+            onLogout={vi.fn()}
+            onNavigate={onNavigate}
+            onOpenSettings={vi.fn()}
+            tenantId="tenant-1"
+          />
+        </OnboardingLxContext>
+      </InterfaceContext>,
+    );
+
+    const menu = await openMenu();
+    const modeItem = within(menu).getByRole("menuitem", {
+      name: "Interface mode",
+    });
+    fireEvent.keyDown(modeItem, { key: "ArrowRight" });
+    fireEvent.click(
+      await screen.findByRole("menuitemradio", { name: "Simple mode" }),
+    );
+    expect(choose).toHaveBeenCalledWith("simple");
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+
+    const reopened = await openMenu();
+    fireEvent.click(
+      within(reopened).getByRole("menuitem", { name: "Pair Phone" }),
+    );
+    expect(openPhonePairing).toHaveBeenCalledOnce();
+
+    const reopenedAgain = await openMenu();
+    fireEvent.click(
+      within(reopenedAgain).getByRole("menuitem", { name: "Onboarding Guide" }),
+    );
+    expect(openGuide).toHaveBeenCalledWith({ mode: "revisit" });
   });
 });

@@ -41,6 +41,7 @@ import type { SearchRoomScope } from "@/features/search/room-search-scope";
 
 import { RoomChat } from "./chat/room-chat";
 import { HandOffPage } from "./hand-off-page";
+import { InterfaceContext } from "./interface-mode/workspace-context";
 import {
   roomDocumentsQueryOptions,
   roomMembersQueryOptions,
@@ -161,18 +162,29 @@ describe("RoomSurface command availability", () => {
         }),
       );
       for (const name of [
-        "Search this Room",
-        "Add a document",
-        "How work moves",
-        "Who can manage",
-        "Hand off",
-        "Step out",
+        /^Search this Room/,
+        /^Hand off/,
         translate(roomSurfaceMessages.copyRoomLink),
+        "Do not disturb",
+        "Who can manage",
+        "Step out",
+        "Open right workspace",
+        /^Archive this Room/,
+        "Delete this Room…",
       ]) {
         expect(screen.getByRole("menuitem", { name })).toBeEnabled();
       }
+      // Wave 2: retired right-sidebar duplicates stay out of header overflow.
+      for (const retired of [
+        "Add a document",
+        "How work moves",
+        "Automations",
+        "Open task sidebar",
+      ]) {
+        expect(screen.queryByRole("menuitem", { name: retired })).toBeNull();
+      }
       fireEvent.click(
-        screen.getByRole("menuitem", { name: "Search this Room" }),
+        screen.getByRole("menuitem", { name: /^Search this Room/ }),
       );
       expect(openRoomSearch).toHaveBeenCalledWith({
         id: "room-all",
@@ -183,11 +195,15 @@ describe("RoomSurface command availability", () => {
           name: translate(roomListMessages.moreActions, { name: "all" }),
         }),
       );
-      fireEvent.click(screen.getByRole("menuitem", { name: "Add a document" }));
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "Open right workspace" }),
+      );
       expect(router.state.location.pathname).toBe(
         "/t/tenant-northstar/rooms/room-all/chat",
       );
-      expect(await screen.findByRole("tab", { name: "Files" })).toBeVisible();
+      expect(
+        await screen.findByRole("complementary", { name: "Panel sidebar" }),
+      ).toBeVisible();
     } finally {
       geometry.mockRestore();
     }
@@ -241,7 +257,7 @@ describe("RoomSurface command availability", () => {
         }),
       );
       expect(
-        screen.getByRole("menuitem", { name: "Steer this run" }),
+        screen.getByRole("menuitem", { name: /^Steer this run/ }),
       ).toBeEnabled();
     } finally {
       geometry.mockRestore();
@@ -271,7 +287,9 @@ describe("RoomSurface command availability", () => {
           name: translate(roomListMessages.moreActions, { name: "Codex" }),
         }),
       );
-      fireEvent.click(screen.getByRole("menuitem", { name: "Delete Room" }));
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "Delete this Room…" }),
+      );
       expect(
         await screen.findByRole("dialog", { name: "Delete Room" }),
       ).toBeVisible();
@@ -535,47 +553,31 @@ describe("RoomSurface command availability", () => {
     );
   });
 
-  it.each([
-    ["Add a document", "Files"],
-    ["How work moves", "Collaboration"],
-    ["Who can manage", "Room settings"],
-  ])(
-    "opens %s in the right-side panel without unmounting chat",
-    async (label, tabName) => {
-      const router = await renderRoomSurface();
-      const header = await screen.findByRole("banner");
-      fireEvent.click(
-        within(header).getByRole("button", {
-          name: translate(roomListMessages.moreActions, { name: "all" }),
-        }),
-      );
-      fireEvent.click(await screen.findByRole("menuitem", { name: label }));
-      expect(await screen.findByRole("tab", { name: tabName })).toBeVisible();
-      expect(router.state.location.pathname).toBe(
-        "/t/tenant-northstar/rooms/room-all/chat",
-      );
-      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-      if (label === "Add a document") {
-        expect(
-          await screen.findByRole("link", { name: "Add a document" }),
-        ).toHaveAttribute(
-          "href",
-          "/t/tenant-northstar/rooms/room-all/add-document",
-        );
-      }
-      if (label === "Who can manage") {
-        expect(
-          await screen.findByRole("link", { name: "Who can manage" }),
-        ).toHaveAttribute(
-          "href",
-          "/t/tenant-northstar/rooms/room-all/who-manages",
-        );
-      }
-    },
-  );
+  it("opens Who can manage in the right-side panel without unmounting chat", async () => {
+    const router = await renderRoomSurface();
+    const header = await screen.findByRole("banner");
+    fireEvent.click(
+      within(header).getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "all" }),
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Who can manage" }),
+    );
+    expect(
+      await screen.findByRole("tab", { name: "Room settings" }),
+    ).toBeVisible();
+    expect(router.state.location.pathname).toBe(
+      "/t/tenant-northstar/rooms/room-all/chat",
+    );
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(
+      await screen.findByRole("link", { name: "Who can manage" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/rooms/room-all/who-manages");
+  });
 
   it.each([
-    ["Hand off", "hand-off"],
+    [/^Hand off/, "hand-off"],
     ["Step out", "step-out"],
   ])("opens %s from the Room actions menu", async (label, path) => {
     const router = await renderRoomSurface();
@@ -601,14 +603,14 @@ describe("RoomSurface command availability", () => {
     });
     more.focus();
     fireEvent.click(more);
-    const addDocument = await screen.findByRole("menuitem", {
-      name: "Add a document",
+    const searchItem = await screen.findByRole("menuitem", {
+      name: /^Search this Room/,
     });
-    await waitFor(() => expect(addDocument).toHaveFocus());
-    fireEvent.keyDown(addDocument, { key: "ArrowDown" });
-    const workMoves = screen.getByRole("menuitem", { name: "How work moves" });
-    expect(workMoves).toHaveFocus();
-    fireEvent.keyDown(workMoves, { key: "Escape" });
+    await waitFor(() => expect(searchItem).toHaveFocus());
+    fireEvent.keyDown(searchItem, { key: "ArrowDown" });
+    const handOff = screen.getByRole("menuitem", { name: /^Hand off/ });
+    expect(handOff).toHaveFocus();
+    fireEvent.keyDown(handOff, { key: "Escape" });
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
     expect(more).toHaveFocus();
   });
@@ -631,9 +633,13 @@ describe("RoomSurface command availability", () => {
         name: translate(roomListMessages.moreActions, { name: "all" }),
       }),
     );
-    fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Steer this run" }),
+    const steerItem = await screen.findByRole("menuitem", {
+      name: /^Steer this run/,
+    });
+    expect(steerItem.querySelector("kbd")).toHaveTextContent(
+      /⌘⇧↵|Ctrl Shift ↵/,
     );
+    fireEvent.click(steerItem);
     await waitFor(() =>
       expect(router.state.location.pathname).toBe(
         "/t/tenant-northstar/rooms/room-all/steer",
@@ -641,16 +647,30 @@ describe("RoomSurface command availability", () => {
     );
   });
 
-  it("omits inactive run commands, group-only actions, and room participation from a direct chat menu", async () => {
+  it("converges direct Agent overflow menu to 5 sectioned items, keeps Copy link before lifecycle, and routes Agent actions to the identity capsule", async () => {
     await renderRoomSurface("room-dm-codex");
     fireEvent.click(
       await screen.findByRole("button", {
         name: translate(roomListMessages.moreActions, { name: "Codex" }),
       }),
     );
+    const menu = screen.getByRole("menu", {
+      name: translate(roomListMessages.moreActions, { name: "Codex" }),
+    });
+    expect(
+      within(menu).getByRole("group", { name: "This conversation" }),
+    ).toBeVisible();
+    expect(
+      within(menu).getByRole("group", { name: "Notifications & view" }),
+    ).toBeVisible();
+    expect(within(menu).queryByRole("group", { name: "Lifecycle" })).toBeNull();
+    expect(within(menu).getAllByRole("menuitem")).toHaveLength(5);
     expect(screen.queryByRole("link", { name: "Watch the work" })).toBeNull();
     expect(
-      screen.queryByRole("menuitem", { name: "Steer this run" }),
+      screen.queryByRole("menuitem", { name: /^Steer this run/ }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("menuitem", { name: "Add a document" }),
     ).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: "How work moves" }),
@@ -660,15 +680,51 @@ describe("RoomSurface command availability", () => {
     ).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Automations" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Step out" })).toBeNull();
-    expect(screen.getByRole("menuitem", { name: "Hand off" })).toBeVisible();
+    expect(
+      screen.queryByRole("menuitem", { name: /Archive this assistant/ }),
+    ).toBeNull();
+    expect(screen.getByRole("menuitem", { name: /^Hand off/ })).toBeVisible();
     expect(
       screen.getByRole("menuitem", {
         name: translate(roomSurfaceMessages.copyRoomLink),
       }),
     ).toBeVisible();
+
+    // Open Do not disturb submenu inside Notifications & view.
+    const dndItem = within(menu).getByRole("menuitem", {
+      name: "Do not disturb",
+    });
+    fireEvent.keyDown(dndItem, { key: "ArrowRight" });
+    expect(
+      await screen.findByRole("menuitem", {
+        name: /Do not disturb for 1 hour/,
+      }),
+    ).toBeVisible();
+    fireEvent.keyDown(menu, { key: "Escape" });
+
+    // Agent entity actions live on the topbar left identity capsule.
+    fireEvent.click(screen.getByTestId("room-header-identity-menu-trigger"));
+    const identityMenu = screen.getByRole("menu", {
+      name: "Assistant actions for Codex",
+    });
+    expect(
+      within(identityMenu).getByRole("menuitem", {
+        name: /Adjust assistant settings…/,
+      }),
+    ).toBeVisible();
+    expect(
+      within(identityMenu).getByRole("menuitem", {
+        name: /Archive this assistant…/,
+      }),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      within(identityMenu).getByRole("menuitem", {
+        name: "Delete this assistant…",
+      }),
+    ).toHaveAttribute("data-voice-risk", "never");
   });
 
-  it("opens Group Room Routines from the overflow menu", async () => {
+  it("opens Group Room Automations from the right workspace sidebar instead of the overflow menu", async () => {
     const runtime = surfaceRuntime();
     runtime.server.on("GET", "/v0/rooms/{roomId}/routines", () => ({
       items: [],
@@ -680,12 +736,16 @@ describe("RoomSurface command availability", () => {
         name: translate(roomListMessages.moreActions, { name: "all" }),
       }),
     );
+    expect(screen.queryByRole("menuitem", { name: "Automations" })).toBeNull();
     fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Automations" }),
+      screen.getByRole("menuitem", { name: "Open right workspace" }),
     );
     const sidebar = await screen.findByRole("complementary", {
       name: "Panel sidebar",
     });
+    fireEvent.click(
+      await within(sidebar).findByRole("button", { name: /Automations/ }),
+    );
     expect(
       await within(sidebar).findByRole("tab", { name: "Automations" }),
     ).toBeVisible();
@@ -831,7 +891,9 @@ describe("RoomSurface command availability", () => {
         }),
       }),
     );
-    fireEvent.click(screen.getByRole("menuitem", { name: "Delete Room" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Delete this Room…" }),
+    );
 
     const dialog = await screen.findByRole("dialog", { name: "Delete Room" });
     expect(dialog).toHaveTextContent(
@@ -1958,21 +2020,18 @@ describe("RoomSurface command availability", () => {
     expect(await screen.findByRole("main")).toBeVisible();
   });
 
-  it("toggles the Agent Tasks sidebar from the Room header and persists the pinned preference", async () => {
+  it("toggles the Agent Tasks sidebar from the Room header when running and persists the pinned preference", async () => {
     window.localStorage.clear();
     const runtime = surfaceRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+      failed_room_ids: [],
+      running_room_ids: ["room-dm-codex"],
+    }));
     await renderRoomSurface("room-dm-codex", "", runtime);
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: /More actions for/ }),
-    );
-    expect(
-      screen.queryByTestId("room-header-task-sidebar-toggle"),
-    ).not.toBeInTheDocument();
-    fireEvent.click(
-      screen.getByRole("menuitem", { name: "Open task sidebar" }),
-    );
     const toggle = await screen.findByTestId("room-header-task-sidebar-toggle");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle);
     expect(await screen.findByTestId("agent-task-sidebar-panel")).toBeVisible();
     expect(toggle).toHaveAttribute("aria-pressed", "true");
     expect(
@@ -1990,6 +2049,118 @@ describe("RoomSurface command availability", () => {
         "linger.agent-task-sidebar.pinned.v1:account-jenny",
       ),
     ).toBe("0");
+  });
+
+  it("keeps Simple mode header overflow strictly leaner than Expert mode and places Copy Room link before Lifecycle in Group Rooms", async () => {
+    const runtime = surfaceRuntime();
+    // 1. Check Group Room ordering: Copy Room link appears strictly before Archive/Delete.
+    await renderRoomSurface("room-all", "", runtime);
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "all" }),
+      }),
+    );
+    const groupMenu = screen.getByRole("menu", {
+      name: translate(roomListMessages.moreActions, { name: "all" }),
+    });
+    const groupItems = within(groupMenu).getAllByRole("menuitem");
+    const copyIndex = groupItems.findIndex((item) =>
+      item.textContent?.includes(translate(roomSurfaceMessages.copyRoomLink)),
+    );
+    const archiveIndex = groupItems.findIndex((item) =>
+      item.textContent?.includes(
+        translate(roomSurfaceMessages.archiveThisRoom),
+      ),
+    );
+    const deleteIndex = groupItems.findIndex((item) =>
+      item.textContent?.includes(translate(roomSurfaceMessages.deleteThisRoom)),
+    );
+    expect(copyIndex).toBeGreaterThanOrEqual(0);
+    expect(archiveIndex).toBeGreaterThan(copyIndex);
+    expect(deleteIndex).toBeGreaterThan(archiveIndex);
+    expect(groupItems[archiveIndex]).toHaveAttribute(
+      "data-voice-risk",
+      "never",
+    );
+    expect(groupItems[deleteIndex]).toHaveAttribute("data-voice-risk", "never");
+    expect(groupItems[deleteIndex]).toHaveClass("text-destructive");
+
+    // 2. Compare Expert vs Simple item counts on Direct Agent Room (anti-inversion).
+    const simpleRouter = createMemoryRouter(
+      [
+        {
+          element: <Outlet context={{ openRoomSearch: () => {} }} />,
+          path: "/t/:tenantId",
+          children: [
+            {
+              element: <RoomSurface />,
+              path: "rooms/:roomId",
+              children: [{ element: <div />, path: "chat" }],
+            },
+          ],
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/rooms/room-dm-codex/chat"] },
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const simpleView = render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <InterfaceContext
+            value={
+              {
+                busy: false,
+                choose: vi.fn(),
+                completed: vi.fn(),
+                createRoom: vi.fn(),
+                direct: true,
+                explore: vi.fn(),
+                inChat: true,
+                invite: vi.fn(),
+                markExplored: vi.fn(),
+                openActions: vi.fn(),
+                openSearch: vi.fn(),
+                openSettings: vi.fn(),
+                pending: 0,
+                preview: false,
+                returnToChat: vi.fn(),
+                rooms: [],
+                setRequest: vi.fn(),
+                showExplore: false,
+                simple: true,
+              } as unknown as React.ContextType<typeof InterfaceContext>
+            }
+          >
+            <RouterProvider router={simpleRouter} />
+          </InterfaceContext>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    try {
+      const simpleMore = await within(simpleView.container).findByRole(
+        "button",
+        {
+          name: translate(roomListMessages.moreActions, { name: "Codex" }),
+        },
+      );
+      fireEvent.click(simpleMore);
+      const simpleMenu = screen.getByRole("menu", {
+        name: translate(roomListMessages.moreActions, { name: "Codex" }),
+      });
+      const simpleItems = within(simpleMenu).getAllByRole("menuitem");
+      // Simple mode (4 items) stays strictly below Expert mode (5 items).
+      expect(simpleItems).toHaveLength(4);
+      expect(
+        within(simpleMenu).getByRole("menuitem", { name: "Interface mode" }),
+      ).toBeVisible();
+      expect(
+        within(simpleMenu).getByRole("menuitem", { name: /^Settings/ }),
+      ).toBeVisible();
+    } finally {
+      simpleView.unmount();
+    }
   });
 
   it("keeps the Room usable when the identity actors payload is null", async () => {
