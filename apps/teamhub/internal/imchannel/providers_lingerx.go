@@ -48,7 +48,6 @@ var registeredProviders = []ProviderDescriptor{
 		AuthMode:                 AuthModeInteractiveQR,
 		RequiresOwnerPairingCode: false,
 	},
-	//nolint:gosec // provider metadata contains public identifiers and hostnames, not credentials.
 	{
 		ID:                          "telegram",
 		DisplayName:                 "Telegram",
@@ -60,7 +59,6 @@ var registeredProviders = []ProviderDescriptor{
 		NormalizeCredentials:        normalizeTelegramCredentials,
 		NormalizeConfig:             normalizeDisplayLabelConfig,
 	},
-	//nolint:gosec // provider metadata contains public identifiers and hostnames, not credentials.
 	{
 		ID:                          "discord",
 		DisplayName:                 "Discord",
@@ -72,7 +70,6 @@ var registeredProviders = []ProviderDescriptor{
 		NormalizeCredentials:        normalizeDiscordCredentials,
 		NormalizeConfig:             normalizeDisplayLabelConfig,
 	},
-	//nolint:gosec // provider metadata contains public identifiers and hostnames, not credentials.
 	{
 		ID:                          "feishu",
 		DisplayName:                 "Feishu / Lark",

@@ -2,6 +2,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useState } from "react";
 
 import { useT } from "@/i18n/use-translation";
+import { Select, SelectItem } from "@/components/ui/select";
 
 import type { ChannelSetupStep } from "../channel-setup-guide";
 import { feishuBindingErrorHint, feishuErrorMessage } from "../channel-status";
@@ -117,15 +118,16 @@ export function FeishuChannelCard({
             >
               {t(fm.regionLabel)}
             </label>
-            <select
-              className="h-9 rounded-lg border border-border bg-background px-3 text-foreground text-sm"
+            <Select
+              aria-label={t(fm.regionLabel)}
+              className="w-full"
               id="feishu-region"
-              onChange={(event) => setRegion(event.target.value as Region)}
+              onValueChange={(value) => setRegion(value as Region)}
               value={region}
             >
-              <option value="feishu">{t(fm.regionFeishu)}</option>
-              <option value="lark">{t(fm.regionLark)}</option>
-            </select>
+              <SelectItem value="feishu">{t(fm.regionFeishu)}</SelectItem>
+              <SelectItem value="lark">{t(fm.regionLark)}</SelectItem>
+            </Select>
           </div>
           <div className="flex flex-col gap-1.5">
             <label
