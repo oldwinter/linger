@@ -194,14 +194,15 @@ export async function createDeterministicPackArchive(
     yield Buffer.alloc(1024, 0);
   }
 
-  const zstdWorkers = Math.max(1, Math.min(os.availableParallelism(), 16));
+  // Omit ZSTD_c_nbWorkers here: Node 26.5.0's ZstdCompress can throw
+  // ERR_STREAM_PUSH_AFTER_EOF when flushing multi-worker streams concurrently.
+  // Parallelism across packs is handled by Promise.all() in the caller.
   const encoder =
     format === "tar.zst"
       ? createZstdCompress({
           params: {
             [zlib.constants.ZSTD_c_compressionLevel]: 12,
             [zlib.constants.ZSTD_c_windowLog]: 24,
-            [zlib.constants.ZSTD_c_nbWorkers]: zstdWorkers,
           },
         })
       : createGzip({ level: 6 });
