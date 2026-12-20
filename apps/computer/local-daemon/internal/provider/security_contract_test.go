@@ -350,7 +350,7 @@ func TestSecurityContractBYORRealSubprocessIsolationAndSafeFlags(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.provider, func(t *testing.T) {
-			captureFile := filepath.Join(root, "capture-"+tc.provider+".json")
+			captureFile := filepath.Join(workDir, "capture-"+tc.provider+".json")
 			wrapperPath := filepath.Join(binDir, "fake-"+tc.provider)
 			wrapper := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestSecurityContractBYORHelperProcess$ -- \"$@\"\n", testExe)
 			if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {

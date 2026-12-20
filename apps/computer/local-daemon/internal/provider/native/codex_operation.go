@@ -459,7 +459,11 @@ func (op *codexOperation) runTurn(ctx context.Context) codexFailure {
 			defer unregisterStop()
 		}
 	}
-	params := map[string]any{"threadId": thread, "input": []any{map[string]any{"type": "text", "text": op.prompt}}}
+	params := map[string]any{
+		"threadId":      thread,
+		"input":         []any{map[string]any{"type": "text", "text": op.prompt}},
+		"sandboxPolicy": codexExternalSandboxPolicy(),
+	}
 	if op.spec.Effort != "" {
 		params["effort"] = op.spec.Effort
 	}

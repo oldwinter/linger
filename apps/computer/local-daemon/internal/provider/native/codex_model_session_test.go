@@ -277,6 +277,10 @@ func TestCodexModelSessionsKeepOneThreadPerSession(t *testing.T) {
 	if turn["effort"] != "low" || turn["outputSchema"].(map[string]any)["type"] != "object" {
 		t.Fatalf("turn/start params %v", turn)
 	}
+	policy, ok := turn["sandboxPolicy"].(map[string]any)
+	if !ok || policy["type"] != "externalSandbox" || policy["networkAccess"] != "restricted" {
+		t.Fatalf("turn/start sandbox policy = %v", turn["sandboxPolicy"])
+	}
 	if input := turn["input"].([]any)[0].(map[string]any); input["text"] != "<action/>" {
 		t.Fatalf("turn input %v", input)
 	}

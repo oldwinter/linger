@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os/exec"
 	"syscall"
@@ -41,6 +42,11 @@ func ownedCommand(ctx context.Context, inv Invocation, args ...string) *exec.Cmd
 				logger = slog.Default()
 			}
 			logger.Warn("process.sandbox.apply_failed", "program", inv.Program, "error", err)
+			// A command with a failed sandbox application must never remain
+			// launchable. exec.Cmd.Start checks Err before creating a child, so
+			// preserving the command for diagnostics while setting Err gives the
+			// caller a fail-closed start error and cannot run inv.Program.
+			cmd.Err = fmt.Errorf("sandbox apply failed: %w", err)
 		} else if applied.Cleanup != nil && inv.OnSandboxCleanup != nil {
 			inv.OnSandboxCleanup(applied.Cleanup)
 		}

@@ -47,9 +47,9 @@ func propGenInvalidPolicyPath(t *rapid.T) string {
 	).Draw(t, "invalidPath")
 }
 
-// TestPropertyDefaultSensitivePathsKeychainExclusion verifies commit 56858db3a
-// (sandbox-default-sensitive-paths-keychain-exclusion) and bdee29b37.
-func TestPropertyDefaultSensitivePathsKeychainExclusion(t *testing.T) {
+// TestPropertyDefaultSensitivePathsKeychainInclusion verifies that host
+// credentials, including macOS Keychains and Codex credentials, are denied.
+func TestPropertyDefaultSensitivePathsKeychainInclusion(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "")
 
 	requiredRel := []string{
@@ -59,7 +59,9 @@ func TestPropertyDefaultSensitivePathsKeychainExclusion(t *testing.T) {
 		".kube",
 		".docker",
 		".netrc",
+		".codex",
 		filepath.Join(".config", "magpie"),
+		filepath.Join("Library", "Keychains"),
 	}
 
 	rapid.Check(t, func(t *rapid.T) {
@@ -97,9 +99,6 @@ func TestPropertyDefaultSensitivePathsKeychainExclusion(t *testing.T) {
 			rel, err := filepath.Rel(cleanHome, p)
 			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				t.Fatalf("DefaultSensitivePaths returned path %q outside home %q", p, cleanHome)
-			}
-			if strings.Contains(filepath.ToSlash(p), "Library/Keychains") {
-				t.Fatalf("DefaultSensitivePaths must never deny Library/Keychains, got %q", p)
 			}
 		}
 	})

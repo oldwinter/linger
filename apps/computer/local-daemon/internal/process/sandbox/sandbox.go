@@ -180,6 +180,9 @@ type Policy struct {
 	// Daemon desktop-bridge.sock) that sandboxed child processes must never
 	// connect to, bind, read, or write.
 	DeniedUnixSockets []string
+	// AllowNetworkOutbound preserves the existing Runtime capability to reach
+	// model endpoints and local proxies. Unix socket paths remain denied below.
+	AllowNetworkOutbound bool
 }
 
 const (
@@ -259,12 +262,6 @@ func (p Policy) WithDesktopBridgeIsolation(stateDir, socketPath string) Policy {
 // so sandboxed runtimes cannot read upstream provider keys in providers.json or
 // tamper with settings.json.
 //
-// On macOS, ~/Library/Keychains is intentionally excluded because native macOS
-// runtimes and CLIs (Antigravity, Claude Code, GitHub CLI, and
-// Security.framework TLS trust checks) authenticate via Apple Keychain; denying
-// ~/Library/Keychains at the OS sandbox layer breaks sign-in for non-prestarted
-// Runs and background Tasks.
-//
 // Platform limitation disclosure: on Windows, BackendWindowsACLJob enforces
 // protected read-only DACLs on ReadOnlyPaths plus restricted tokens and Job
 // Objects, but does not enforce kernel-level read denial on arbitrary
@@ -292,7 +289,9 @@ func DefaultSensitivePathsWithEnv(hostHome string, env map[string]string) []stri
 		".kube",
 		".docker",
 		".netrc",
+		".codex",
 		filepath.Join(".config", "magpie"),
+		filepath.Join("Library", "Keychains"),
 	}
 	out := make([]string, 0, len(relPaths)+1)
 	for _, rel := range relPaths {
@@ -355,10 +354,11 @@ func StandardPolicy(hostHome, workspaceDir, operationTemp string, managedReadOnl
 		writable = append(writable, operationTemp)
 	}
 	return Policy{
-		ReadOnlySweep: false,
-		ReadOnlyPaths: slices.Clone(managedReadOnlyDirs),
-		WritablePaths: writable,
-		DeniedPaths:   DefaultSensitivePaths(hostHome),
+		ReadOnlySweep:        false,
+		ReadOnlyPaths:        slices.Clone(managedReadOnlyDirs),
+		WritablePaths:        writable,
+		DeniedPaths:          DefaultSensitivePaths(hostHome),
+		AllowNetworkOutbound: true,
 	}
 }
 
@@ -376,10 +376,11 @@ func ReadOnlySweepPolicy(hostHome, workspaceDir, operationTemp string, managedRe
 		writable = append(writable, operationTemp)
 	}
 	return Policy{
-		ReadOnlySweep: true,
-		ReadOnlyPaths: readOnly,
-		WritablePaths: writable,
-		DeniedPaths:   DefaultSensitivePaths(hostHome),
+		ReadOnlySweep:        true,
+		ReadOnlyPaths:        readOnly,
+		WritablePaths:        writable,
+		DeniedPaths:          DefaultSensitivePaths(hostHome),
+		AllowNetworkOutbound: true,
 	}
 }
 
