@@ -213,6 +213,38 @@ func (s *Service) ConfigureProvider(
 	if !s.Available() {
 		return PairingChallengeResult{}, ErrUnavailable
 	}
+	// Editing a DingTalk binding may intentionally leave the secret blank. Reuse
+	// the sealed value and optional card template from the existing binding while
+	// still requiring both fields for a first-time configuration.
+	if provider == "dingtalk" {
+		if existing, existingErr := s.getBindingForActor(ctx, tenantID, humanActorID, provider); existingErr == nil {
+			if rawSecret, ok := credentials["client_secret"].(string); !ok || strings.TrimSpace(rawSecret) == "" {
+				if plaintext, openErr := s.box.Open(existing.SealedCredentials); openErr == nil {
+					var existingCredentials map[string]any
+					if json.Unmarshal(plaintext, &existingCredentials) == nil {
+						if credentials == nil {
+							credentials = map[string]any{}
+						}
+						if _, present := credentials["client_id"]; !present || strings.TrimSpace(fmt.Sprint(credentials["client_id"])) == "" {
+							credentials["client_id"] = existingCredentials["client_id"]
+						}
+						credentials["client_secret"] = existingCredentials["client_secret"]
+					}
+				}
+			}
+			if cfg == nil {
+				cfg = map[string]any{}
+			}
+			var existingConfig map[string]any
+			if json.Unmarshal(existing.ConfigJson, &existingConfig) == nil {
+				if _, present := cfg["card_template_id"]; !present || strings.TrimSpace(fmt.Sprint(cfg["card_template_id"])) == "" {
+					if value, ok := existingConfig["card_template_id"]; ok {
+						cfg["card_template_id"] = value
+					}
+				}
+			}
+		}
+	}
 	normCreds, err := desc.NormalizeCredentials(credentials)
 	if err != nil {
 		return PairingChallengeResult{}, err

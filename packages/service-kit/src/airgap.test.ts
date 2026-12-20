@@ -52,6 +52,21 @@ describe("@linger/service-kit/airgap & strict loopback parity", () => {
     expect(sanitizeAirgapTarget("wss://wss-evil.slack.com/socket")).toBe("…");
   });
 
+  it("keeps DingTalk activity limited to exact official hosts", () => {
+    expect(
+      sanitizeAirgapTarget("https://api.dingtalk.com/v1.0/oauth2/accessToken"),
+    ).toBe("api.dingtalk.com");
+    expect(sanitizeAirgapTarget("https://oapi.dingtalk.com/robot/send")).toBe(
+      "oapi.dingtalk.com",
+    );
+    expect(
+      sanitizeAirgapTarget("wss://wss-open-connection.dingtalk.com/stream"),
+    ).toBe("wss-open-connection.dingtalk.com");
+    expect(
+      sanitizeAirgapTarget("https://tenant.api.dingtalk.com/v1.0/file"),
+    ).toBe("…");
+  });
+
   it("rejects adversarial non-loopback, subdomain, non-canonical, and IPv6 variants", () => {
     const blocked = [
       "",

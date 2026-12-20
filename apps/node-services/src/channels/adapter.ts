@@ -289,6 +289,7 @@ export interface AuthoritativeChannelRuntimeState {
 export const CLEARABLE_TRANSIENT_RUNTIME_ERROR_CODES: ReadonlySet<string> =
   new Set<string>([
     "DISCORD_NETWORK_ERROR",
+    "DINGTALK_NETWORK_ERROR",
     "TELEGRAM_NETWORK_ERROR",
     "WECHAT_NETWORK_ERROR",
     "WECHAT_API_ERROR",

@@ -36,9 +36,14 @@ func (a *App) openDirectRoom(c *gin.Context) {
 
 func (a *App) openAnotherMeChannel(c *gin.Context) {
 	channel := httpapi.RoomChannel(c.Param("channel"))
-	if _, ok := collaboration.ChannelRoomDisplayName(channel); !ok {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Channel is invalid")
-		return
+	// DingTalk Stream is a supported Another Me direct channel alongside the
+	// registry-backed providers. Keep this explicit so the route cannot reject
+	// the provider before collaboration room creation sees it.
+	if channel != httpapi.RoomChannel("dingtalk") {
+		if _, ok := collaboration.ChannelRoomDisplayName(channel); !ok {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Channel is invalid")
+			return
+		}
 	}
 	result, err := a.collaboration.OpenAnotherMeChannel(
 		c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), channel,

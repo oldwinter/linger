@@ -1,6 +1,7 @@
 import type { ChannelAdapter, ChannelProvider } from "../adapter.js";
 import type { InternalIMChannelBinding } from "../teamhub-client.js";
 import { discordChannelPlugin } from "./discord/index.js";
+import { dingTalkChannelPlugin } from "./dingtalk/index.js";
 import { feishuChannelPlugin } from "./feishu/index.js";
 import { slackChannelPlugin } from "./slack/index.js";
 import { telegramChannelPlugin } from "./telegram/index.js";
@@ -117,5 +118,6 @@ export function createDefaultChannelProviderRegistry(): ChannelProviderRegistry 
     discordChannelPlugin,
     feishuChannelPlugin,
     slackChannelPlugin,
+    dingTalkChannelPlugin,
   ]);
 }

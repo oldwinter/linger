@@ -34,12 +34,15 @@ type ProviderDescriptor struct {
 var telegramBotTokenRe = regexp.MustCompile(`^\d{3,20}:[A-Za-z0-9_-]{10,256}$`)
 
 const (
-	discordBotTokenMinLen = 8
-	discordBotTokenMaxLen = 512
-	feishuAppIDMaxLen     = 256
-	feishuAppSecretMaxLen = 512
-	slackAppTokenMaxLen   = 512
-	slackBotTokenMaxLen   = 512
+	discordBotTokenMinLen      = 8
+	discordBotTokenMaxLen      = 512
+	feishuAppIDMaxLen          = 256
+	feishuAppSecretMaxLen      = 512
+	slackAppTokenMaxLen        = 512
+	slackBotTokenMaxLen        = 512
+	dingTalkClientIDMaxLen     = 256
+	dingTalkClientSecretMaxLen = 512
+	dingTalkCardTemplateMaxLen = 256
 )
 
 var registeredProviders = []ProviderDescriptor{
@@ -93,6 +96,17 @@ var registeredProviders = []ProviderDescriptor{
 		InvalidCredentialsMessage:   "Enter an App-Level Token beginning with xapp- and a Bot Token beginning with xoxb-.",
 		NormalizeCredentials:        normalizeSlackCredentials,
 		NormalizeConfig:             normalizeDisplayLabelConfig,
+	},
+	{
+		ID:                          "dingtalk",
+		DisplayName:                 "DingTalk",
+		AirgapTargetHost:            "api.dingtalk.com",
+		AuthMode:                    AuthModeCredentialsPairingCode,
+		RequiresOwnerPairingCode:    true,
+		InvalidCredentialsErrorCode: "INVALID_DINGTALK_CREDENTIALS",
+		InvalidCredentialsMessage:   "Enter a non-empty DingTalk Client ID and Client Secret.",
+		NormalizeCredentials:        normalizeDingTalkCredentials,
+		NormalizeConfig:             normalizeDingTalkConfig,
 	},
 }
 
@@ -287,4 +301,62 @@ func normalizeDisplayLabelConfig(raw map[string]any) (map[string]any, error) {
 		}
 	}
 	return out, nil
+}
+
+func normalizeDingTalkCredentials(raw map[string]any) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: client_id and client_secret are required", ErrInvalid)
+	}
+	clientID, idOK := raw["client_id"].(string)
+	clientSecret, secretOK := raw["client_secret"].(string)
+	if !idOK || !secretOK {
+		return nil, fmt.Errorf("%w: client_id and client_secret must be strings", ErrInvalid)
+	}
+	clientID = strings.TrimSpace(clientID)
+	clientSecret = strings.TrimSpace(clientSecret)
+	if !isValidDingTalkCredential(clientID, dingTalkClientIDMaxLen) || !isValidDingTalkCredential(clientSecret, dingTalkClientSecretMaxLen) {
+		return nil, fmt.Errorf("%w: client_id and client_secret must be printable non-empty values", ErrInvalid)
+	}
+	return map[string]any{"client_id": clientID, "client_secret": clientSecret}, nil
+}
+
+func normalizeDingTalkConfig(raw map[string]any) (map[string]any, error) {
+	out := map[string]any{}
+	if len(raw) == 0 {
+		return out, nil
+	}
+	for _, key := range []string{"card_template_id", "display_label"} {
+		if value, ok := raw[key].(string); ok {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			maxLen := dingTalkCardTemplateMaxLen
+			if key == "display_label" {
+				maxLen = 128
+			}
+			if len(value) > maxLen {
+				value = value[:maxLen]
+			}
+			if !isValidDingTalkCredential(value, maxLen) {
+				return nil, fmt.Errorf("%w: %s contains control characters", ErrInvalid, key)
+			}
+			out[key] = value
+		} else if raw[key] != nil {
+			return nil, fmt.Errorf("%w: %s must be a string", ErrInvalid, key)
+		}
+	}
+	return out, nil
+}
+
+func isValidDingTalkCredential(value string, maxLen int) bool {
+	if value == "" || len(value) > maxLen {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }

@@ -8,6 +8,7 @@ components:
         - discord
         - feishu
         - slack
+        - dingtalk
       description: Network IM channel provider identifier.
     IMChannelRuntimeStatus:
       type: string
@@ -155,6 +156,40 @@ components:
         config:
           type: object
           additionalProperties: true
+
+    DingTalkChannelCredentials:
+      type: object
+      additionalProperties: false
+      required:
+        - client_id
+        - client_secret
+      properties:
+        client_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: DingTalk AppKey or Client ID. Never returned after configuration.
+        client_secret:
+          type: string
+          minLength: 1
+          maxLength: 512
+          writeOnly: true
+          description: DingTalk AppSecret or Client Secret. Sealed with secretbox at rest.
+
+    DingTalkChannelConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        card_template_id:
+          type: string
+          maxLength: 256
+          description: Optional DingTalk interactive card template ID.
+        display_label:
+          type: string
+          maxLength: 128
+        remote_user_id:
+          type: string
+          maxLength: 256
     IMChannelTestResponse:
       type: object
       additionalProperties: false

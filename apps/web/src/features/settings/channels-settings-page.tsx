@@ -29,6 +29,7 @@ import { DiscordChannelCard } from "./channels/providers/discord-channel-card";
 import { FeishuChannelCard } from "./channels/providers/feishu-channel-card";
 import { TelegramChannelCard } from "./channels/providers/telegram-channel-card";
 import { SlackChannelCard } from "./channels/providers/slack-channel-card";
+import { DingTalkChannelCard } from "./channels/providers/dingtalk-channel-card";
 import { channelsMessages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
 import { SettingsPageHeading } from "./settings-page-heading";
@@ -758,6 +759,9 @@ export function ChannelsSettingsPage() {
   const slackBinding = bindings.find(
     (binding) => binding?.provider === "slack",
   );
+  const dingtalkBinding = bindings.find(
+    (binding) => binding?.provider === "dingtalk",
+  );
   const showWeChat = supportedProviders
     ? supportedProviders.has("wechat")
     : channelsQuery.isPending;
@@ -765,13 +769,15 @@ export function ChannelsSettingsPage() {
   const showDiscord = Boolean(supportedProviders?.has("discord"));
   const showFeishu = Boolean(supportedProviders?.has("feishu"));
   const showSlack = Boolean(supportedProviders?.has("slack"));
+  const showDingTalk = Boolean(supportedProviders?.has("dingtalk"));
   const hasVisibleChannelCard =
     Boolean(imessage && imessageStatus) ||
     showWeChat ||
     showTelegram ||
     showDiscord ||
     showFeishu ||
-    showSlack;
+    showSlack ||
+    showDingTalk;
   const wechatStatus = weChatStatusMeta(wechatBinding, t);
   const wechatError = bindingErrorHint(wechatBinding, t);
   const busy = toggleMutation.isPending || disconnectMutation.isPending;
@@ -864,6 +870,14 @@ export function ChannelsSettingsPage() {
                 available={Boolean(data?.available)}
                 binding={slackBinding}
                 defaultOpen={!slackBinding}
+                loading={channelsQuery.isPending}
+              />
+            ) : null}
+            {showDingTalk ? (
+              <DingTalkChannelCard
+                available={Boolean(data?.available)}
+                binding={dingtalkBinding}
+                defaultOpen={!dingtalkBinding}
                 loading={channelsQuery.isPending}
               />
             ) : null}
