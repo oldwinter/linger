@@ -32,7 +32,7 @@ const catalogLoaders: Record<
   Exclude<Language, typeof SOURCE_LANGUAGE>,
   () => Promise<Catalog>
 > = {
-  "zh-CN": async () => (await import("./locales/zh-CN.json")).default,
+  "zh-CN": async () => (await import("./zh-cn-shards")).loadZhCnCatalog(),
 };
 
 /** Formats one message in the language of the snapshot it belongs to. */
