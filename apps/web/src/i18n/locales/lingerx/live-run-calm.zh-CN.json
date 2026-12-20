@@ -1,0 +1,22 @@
+{
+  "liveRunCalm": {
+    "calmActionsCount": {
+      "other": "已完成 {count} 项操作"
+    },
+    "calmRetryingAttempt": "正在自动重试（第 {attempt} 次）",
+    "calmRetryingGeneric": "正在自动恢复连接…",
+    "calmTidyingContext": "正在整理对话要点",
+    "expertCacheWarming": "上下文缓存重建中",
+    "expertUsageTokens": "{tokens} tokens",
+    "hideTechnicalDetails": "收起细节",
+    "progressAllDone": "全部 {total} 步已完成",
+    "progressLabel": "步骤进度",
+    "progressSummary": "已完成 {completed}/{total} 步",
+    "showTechnicalDetails": "运行细节",
+    "stageNarrativeQueued": "本地模型排队中，稍后自动继续…",
+    "stageNarrativeThinking": "正在梳理思路，准备下一步…",
+    "stageNarrativeTools": "正在调用所需工具处理…",
+    "stageNarrativeWriting": "正在整理并撰写回复…",
+    "technicalDetailsRegionAria": "运行指标详情"
+  }
+}

@@ -1,25 +1,18 @@
 import { Cancel01Icon, SentIcon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import {
-  type CSSProperties,
-  type FormEvent,
-  useEffect,
-  useMemo,
-  useState,
-} from "react";
+import { type FormEvent, useEffect, useId, useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { formatCompactTokens } from "@/components/ui/telemetry-viz";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubRunStatus,
   TeamHubRuntimePresentationEventRecord,
-  TeamHubUsageUpdatedEvent,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import {
   projectRuntimeChatPresentation,
   type RuntimeActivityPresentation,
@@ -35,9 +28,21 @@ import { latestPlan, type SteerPlanStep } from "../steer-run";
 import { steerRunMessages } from "../steer-run.messages";
 import type { MessageComposition } from "./message-composer";
 import { liveRunCapsuleMessages as m } from "./live-run-capsule.messages";
+import {
+  deriveCalmRunProgress,
+  deriveCalmRunTelemetry,
+  resolveLiveRunDisplayMode,
+  type LiveRunDisplayMode,
+} from "./live-run-lingerx/live-run-calm-model";
+import {
+  LiveRunCalmProgressStrip,
+  LiveRunCalmTechnicalDetailsRow,
+  LiveRunCalmTelemetryLayer,
+} from "./live-run-lingerx/live-run-calm-summary";
 
 export interface LiveRunDetailsPanelProps {
   client: TeamHubClient;
+  displayMode?: LiveRunDisplayMode;
   onSendSteer: (composition: MessageComposition) => Promise<void> | void;
   onViewActivity?: () => void;
   roomId: string;
@@ -58,6 +63,7 @@ const EMPTY_EVENTS: readonly TeamHubRuntimePresentationEventRecord[] = [];
  */
 export function LiveRunDetailsPanel({
   client,
+  displayMode,
   onSendSteer,
   onViewActivity,
   roomId,
@@ -68,6 +74,15 @@ export function LiveRunDetailsPanel({
   tenantId,
 }: LiveRunDetailsPanelProps) {
   const t = useT();
+  const interfaceMode = useInterfaceMode();
+  const resolvedDisplayMode = resolveLiveRunDisplayMode(
+    displayMode,
+    interfaceMode?.simple,
+  );
+  const technicalDetailsId = useId();
+  const [expandedDetailsRunId, setExpandedDetailsRunId] = useState<
+    string | null
+  >(null);
   const [steerDraft, setSteerDraft] = useState("");
   const [steerPending, setSteerPending] = useState(false);
   const [steerSentFor, setSteerSentFor] = useState<string | null>(null);
@@ -114,6 +129,23 @@ export function LiveRunDetailsPanel({
     () => resolveRecoveryState(presentation),
     [presentation],
   );
+  const progress = useMemo(
+    () => deriveCalmRunProgress(steps, activeToolTitle),
+    [activeToolTitle, steps],
+  );
+  const telemetry = useMemo(
+    () =>
+      deriveCalmRunTelemetry({
+        compacting: recoveryState.compacting,
+        latestUsage,
+        retryInfo: recoveryState.retry,
+      }),
+    [latestUsage, recoveryState.compacting, recoveryState.retry],
+  );
+  const showTechnicalDetails =
+    resolvedDisplayMode === "simple" &&
+    expandedDetailsRunId === run.id &&
+    telemetry.hasTechnicalDetails;
 
   async function handleSteerSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -189,14 +221,35 @@ export function LiveRunDetailsPanel({
           showLocalWaitStage={phaseState.showLocalWaitStage}
           toolCount={phaseState.toolCount}
         />
-        <LiveRunTelemetryBadges
-          compacting={recoveryState.compacting}
+        <LiveRunCalmTelemetryLayer
+          displayMode={resolvedDisplayMode}
           latestUsage={latestUsage}
-          retryInfo={recoveryState.retry}
+          onToggleTechnicalDetails={() =>
+            setExpandedDetailsRunId((current) =>
+              current === run.id ? null : run.id,
+            )
+          }
+          showTechnicalDetails={showTechnicalDetails}
+          technicalDetailsId={technicalDetailsId}
+          telemetry={telemetry}
         />
       </div>
 
+      {showTechnicalDetails ? (
+        <LiveRunCalmTechnicalDetailsRow
+          id={technicalDetailsId}
+          telemetry={telemetry}
+        />
+      ) : null}
+
       <RestartResumeDetailsCallout run={run} />
+
+      <LiveRunCalmProgressStrip
+        activeStage={phaseState.stage}
+        displayMode={resolvedDisplayMode}
+        progress={progress}
+        toolCount={phaseState.toolCount}
+      />
 
       {steps.length > 0 ? (
         <ol
@@ -229,11 +282,7 @@ export function LiveRunDetailsPanel({
             </li>
           ))}
         </ol>
-      ) : (
-        <p className="text-xs text-app-muted" role="status">
-          {activeToolTitle ?? t(m.noPlanYet)}
-        </p>
-      )}
+      ) : null}
 
       <form
         className="flex items-center gap-1.5"
@@ -307,7 +356,7 @@ function StepStatusGlyph({ status }: { status: SteerPlanStep["status"] }) {
     return (
       <span
         aria-hidden="true"
-        className="mt-1 size-2 shrink-0 rounded-full bg-app-info motion-safe:animate-pulse"
+        className="mt-1 size-2 shrink-0 rounded-full bg-app-info ring-2 ring-(--app-info)/25"
       />
     );
   }
@@ -530,7 +579,7 @@ function LiveRunPhaseStepper({
                 className={cn(
                   "size-1.5 shrink-0 rounded-full",
                   isCurrent
-                    ? "bg-[var(--telemetry-compute)] motion-safe:animate-pulse"
+                    ? "bg-[var(--telemetry-compute)] ring-2 ring-[var(--telemetry-compute)]/25"
                     : isDone
                       ? "bg-[var(--telemetry-ok)]"
                       : "bg-border",
@@ -542,103 +591,5 @@ function LiveRunPhaseStepper({
         );
       })}
     </ol>
-  );
-}
-
-function LiveRunTelemetryBadges({
-  compacting,
-  latestUsage,
-  retryInfo,
-}: {
-  readonly compacting: boolean;
-  readonly latestUsage?: TeamHubUsageUpdatedEvent;
-  readonly retryInfo?: ParsedModelRetryInfo;
-}) {
-  const t = useT();
-  const usageTokens = latestUsage
-    ? latestUsage.last_usage.input +
-      latestUsage.last_usage.cache_read +
-      latestUsage.last_usage.cache_write +
-      latestUsage.last_usage.output
-    : 0;
-  const hasUsagePill = Boolean(
-    latestUsage && (usageTokens > 0 || latestUsage.request_count > 0),
-  );
-
-  if (!retryInfo && !compacting && !hasUsagePill) return null;
-
-  const retryLabel =
-    retryInfo?.attempt && retryInfo?.httpStatus
-      ? t(m.retryBadgeAttemptHttp, {
-          attempt: retryInfo.attempt,
-          status: retryInfo.httpStatus,
-        })
-      : retryInfo?.attempt
-        ? t(m.retryBadgeAttempt, { attempt: retryInfo.attempt })
-        : t(m.retryBadgeGeneric);
-
-  return (
-    <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] tabular-nums">
-      {retryInfo ? (
-        <span
-          className="town-badge h-5 px-1.5 text-[10.5px] text-foreground"
-          data-testid="live-run-retry-badge"
-          style={
-            { "--town-badge-dot": "var(--telemetry-warn)" } as CSSProperties
-          }
-        >
-          <span>{retryLabel}</span>
-        </span>
-      ) : null}
-      {compacting ? (
-        <span
-          className="town-badge h-5 px-1.5 text-[10.5px] text-foreground"
-          data-testid="live-run-compaction-badge"
-          style={
-            {
-              "--town-badge-dot": "var(--telemetry-compressed)",
-            } as CSSProperties
-          }
-        >
-          <span>{t(m.compactionBadge)}</span>
-        </span>
-      ) : null}
-      {hasUsagePill && latestUsage ? (
-        <span
-          className="town-badge h-5 px-1.5 font-mono text-[10.5px] text-secondary-foreground"
-          data-testid="live-run-usage-pill"
-          style={
-            {
-              "--town-badge-dot": latestUsage.kv_degraded_reason
-                ? "var(--telemetry-warn)"
-                : "var(--telemetry-compute)",
-            } as CSSProperties
-          }
-          title={
-            latestUsage.kv_degraded_reason
-              ? t(m.liveUsageKvDegraded)
-              : undefined
-          }
-        >
-          <span>
-            {[
-              usageTokens > 0
-                ? t(m.liveUsageTokens, {
-                    tokens: formatCompactTokens(usageTokens),
-                  })
-                : null,
-              latestUsage.request_count > 0
-                ? t(m.liveUsageSteps, { count: latestUsage.request_count })
-                : null,
-              latestUsage.tool_count > 0
-                ? t(m.liveUsageTools, { count: latestUsage.tool_count })
-                : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </span>
-        </span>
-      ) : null}
-    </div>
   );
 }

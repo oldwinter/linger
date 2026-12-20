@@ -1,7 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
+import type { ContextType } from "react";
 import { describe, expect, it, vi } from "vitest";
 
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type {
   TeamHubRunStatus,
@@ -389,5 +391,102 @@ describe("LiveRunDetailsPanel and unified AgentStreamingStatusDock", () => {
     const localStepper = await screen.findByTestId("live-run-phase-stepper");
     expect(localStepper).toHaveAttribute("data-active-stage", "0");
     expect(localStepper).toHaveTextContent("Local wait");
+  });
+
+  it("de-jargons telemetry and eliminates pulse animations inside Simple Mode workspaces", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const run = makeRun();
+    const simpleMode = {
+      ComposerTools: () => null,
+      Invitation: () => null,
+      busy: false,
+      createRoom: () => undefined,
+      direct: true,
+      inChat: true,
+      mode: "simple",
+      openActions: () => undefined,
+      openSearch: () => undefined,
+      openSettings: () => undefined,
+      pending: 0,
+      rooms: [],
+      simple: true,
+    } as unknown as NonNullable<ContextType<typeof InterfaceContext>>;
+
+    const { container } = renderWithQuery(
+      <InterfaceContext.Provider value={simpleMode}>
+        <AgentStreamingStatusDock
+          liveRunControls={{
+            client: runtime.client,
+            onSendSteer: vi.fn(),
+            roomId: "room-live",
+            roomKind: "direct",
+            tenantId: "tenant-northstar",
+          }}
+          runStatuses={[run]}
+          runtimePresentationEventsByRunStatusId={{
+            [run.id]: [
+              makePlanEvent(),
+              {
+                event: {
+                  activity_id: "retry-simple",
+                  content: [
+                    {
+                      content: JSON.stringify({ attempt: 2, http_status: 429 }),
+                      format: "json",
+                    },
+                  ],
+                  kind: "recovery",
+                  title: "model_retry",
+                  type: "activity.started",
+                },
+                event_ordinal: "2",
+                segment_id: "seg-1",
+              },
+              {
+                event: {
+                  cumulative_usage: {
+                    cache_read: 40_000,
+                    cache_write: 1_000,
+                    input: 5_000,
+                    output: 2_000,
+                  },
+                  kv_degraded_reason: "kv_cache_evicted",
+                  last_usage: {
+                    cache_read: 18_000,
+                    cache_write: 500,
+                    input: 2_500,
+                    output: 1_000,
+                  },
+                  request_count: 3,
+                  tool_count: 2,
+                  tool_error_count: 0,
+                  tool_total_ms: 640,
+                  type: "usage.updated",
+                },
+                event_ordinal: "3",
+                segment_id: "seg-1",
+              },
+            ],
+          }}
+        />
+      </InterfaceContext.Provider>,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand live run details" }),
+    );
+    expect(await screen.findByTestId("live-run-details-panel")).toBeVisible();
+    expect(screen.queryByTestId("live-run-usage-pill")).toBeNull();
+    expect(screen.getByTestId("live-run-calm-retry-notice")).toHaveTextContent(
+      "Retrying automatically (attempt 2)",
+    );
+    expect(
+      screen.getByRole("progressbar", { name: "Step progress" }),
+    ).toHaveAttribute("aria-valuenow", "1");
+    expect(
+      container.querySelectorAll(
+        '[class*="animate-pulse"], [class*="animate-ping"]',
+      ),
+    ).toHaveLength(0);
   });
 });
