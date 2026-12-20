@@ -19,6 +19,7 @@ import (
 	"github.com/flynn/noise"
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/pairedphone"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/retention"
 )
 
@@ -625,5 +626,269 @@ func TestMobileReviewInviteExpiredFallsBackToStandardInvite(t *testing.T) {
 	})
 	if refused.hello["code"] != "INVITE_INVALID" {
 		t.Fatalf("expired review token hello = %v, want INVITE_INVALID", refused.hello)
+	}
+}
+
+func TestRemovePairedPhoneRevokesSessionAndHandlesEdgeCases(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	settings := config.ForTest()
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	settings.Mobile = config.MobileConfig{
+		StaticKeySecret: secret,
+		LANAddress:      "127.0.0.1:0",
+		PushServiceURL:  "https://push.example.com",
+	}
+	env := newPersistentSessionEnvWithConfig(t, settings)
+	alice := env.login("alice", alicePassword)
+	bob := seedPeerHuman(t, env)
+
+	pairAndApprove := func(name, platform string) (string, *mobilePhone, pairingCode, []byte, noise.DHKey) {
+		t.Helper()
+		code := waitForPairingCode(t, env, alice)
+		hostKey, err := base64.RawURLEncoding.DecodeString(code.HostKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		static, err := noise.DH25519.GenerateKeypair(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		phone := dialMobilePhone(t, code.LAN[0], hostKey, static, map[string]any{
+			"type": "pair", "invite": code.Invite, "name": name, "platform": platform,
+		})
+		if phone.hello["type"] != "pending" {
+			t.Fatalf("pair hello = %v, want pending", phone.hello)
+		}
+		phoneID, _ := phone.hello["phone_id"].(string)
+		if status, _, body := env.request(alice, http.MethodPost, "/v0/me/phones/"+phoneID+"/approve", nil, ""); status != http.StatusNoContent {
+			t.Fatalf("approve %s = %d %s", phoneID, status, body)
+		}
+		phone.awaitControl("approved")
+		return phoneID, phone, code, hostKey, static
+	}
+
+	// 1. Pair and approve an Android phone, attach push + Live Activity grants,
+	// verify session rotation ('phone_rotated'), then remove concurrently ('phone_removed').
+	phoneID, phone, code, hostKey, static := pairAndApprove("vivo V2545A", "android")
+	if status, body, _ := phone.do(http.MethodPut, "/v0/me/phone/push-grant", map[string]any{
+		"grant": "sealed-push-grant", "service_url": "https://push.example.com",
+	}); status != http.StatusNoContent {
+		t.Fatalf("put push grant = %d %s", status, body)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		UPDATE paired_phones
+		SET push_to_start_grant = 'pts-grant', active_activity_grant = 'act-grant', activity_id = 'act-1'
+		WHERE id = $1
+	`, phoneID); err != nil {
+		t.Fatalf("seed live activity grants: %v", err)
+	}
+
+	var originalSessionID string
+	if err := env.pool.QueryRow(t.Context(), `SELECT session_id FROM paired_phones WHERE id = $1`, phoneID).Scan(&originalSessionID); err != nil {
+		t.Fatalf("query original session_id: %v", err)
+	}
+	// Put the device session inside the refresh window (< 14 days remaining) so
+	// Resume must rotate it and revoke the previous session with 'phone_rotated'.
+	if _, err := env.pool.Exec(t.Context(), `
+		UPDATE auth_sessions
+		SET expires_at = now() + interval '5 days'
+		WHERE id = $1
+	`, originalSessionID); err != nil {
+		t.Fatalf("shorten session lifetime for rotation: %v", err)
+	}
+	_ = phone.conn.Close()
+	rotated := dialMobilePhone(t, code.LAN[0], hostKey, static, map[string]any{"type": "resume"})
+	if rotated.hello["type"] != "welcome" || rotated.hello["phone_id"] != phoneID {
+		t.Fatalf("rotated resume = %v", rotated.hello)
+	}
+	var rotatedReason string
+	if err := env.pool.QueryRow(t.Context(), `SELECT revoked_reason FROM auth_sessions WHERE id = $1`, originalSessionID).Scan(&rotatedReason); err != nil {
+		t.Fatalf("query rotated session reason: %v", err)
+	}
+	if rotatedReason != "phone_rotated" {
+		t.Fatalf("rotated session revoked_reason = %q, want phone_rotated", rotatedReason)
+	}
+	var activeSessionID string
+	if err := env.pool.QueryRow(t.Context(), `SELECT session_id FROM paired_phones WHERE id = $1`, phoneID).Scan(&activeSessionID); err != nil {
+		t.Fatalf("query rotated active session_id: %v", err)
+	}
+	if activeSessionID == originalSessionID {
+		t.Fatalf("expected session rotation to allocate a new session id, still %s", activeSessionID)
+	}
+
+	// Another account must receive 404 PHONE_NOT_FOUND, never 500 or 204.
+	if status, _, body := env.request(bob, http.MethodDelete, "/v0/me/phones/"+phoneID, nil, ""); status != http.StatusNotFound || !strings.Contains(string(body), "PHONE_NOT_FOUND") {
+		t.Fatalf("bob delete alice phone = %d %s, want 404 PHONE_NOT_FOUND", status, body)
+	}
+	if status, _, body := env.request(alice, http.MethodDelete, "/v0/me/phones/phone_does_not_exist", nil, ""); status != http.StatusNotFound || !strings.Contains(string(body), "PHONE_NOT_FOUND") {
+		t.Fatalf("delete unknown phone = %d %s, want 404 PHONE_NOT_FOUND", status, body)
+	}
+
+	// Fire concurrent duplicate DELETE requests to confirm atomic, idempotent removal.
+	const concurrentDeletes = 4
+	statuses := make([]int, concurrentDeletes)
+	bodies := make([][]byte, concurrentDeletes)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrentDeletes; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			statuses[idx], _, bodies[idx] = env.request(alice, http.MethodDelete, "/v0/me/phones/"+phoneID, nil, "")
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < concurrentDeletes; i++ {
+		if statuses[i] != http.StatusNoContent {
+			t.Fatalf("concurrent delete[%d] = %d %s, want 204", i, statuses[i], bodies[i])
+		}
+	}
+	// A subsequent repeat DELETE on an already-removed phone stays idempotent.
+	if status, _, body := env.request(alice, http.MethodDelete, "/v0/me/phones/"+phoneID, nil, ""); status != http.StatusNoContent {
+		t.Fatalf("repeat delete = %d %s, want 204", status, body)
+	}
+
+	// The live WebSocket must be disconnected immediately.
+	if _, err := rotated.next(); err == nil {
+		if _, err := rotated.next(); err == nil {
+			t.Fatal("removed phone session stayed open")
+		}
+	}
+
+	// Verify DB state: phone marked removed, push & Live Activity grants cleared,
+	// and device auth_sessions row revoked with revoked_reason='phone_removed'.
+	var (
+		removedAtValid      bool
+		pushGrantNil        bool
+		pushServiceURLNil   bool
+		pushToStartGrant    string
+		activeActivityGrant string
+		activityID          string
+		removedReason       string
+	)
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT p.removed_at IS NOT NULL,
+		       p.push_grant IS NULL,
+		       p.push_service_url IS NULL,
+		       p.push_to_start_grant,
+		       p.active_activity_grant,
+		       p.activity_id,
+		       s.revoked_reason
+		FROM paired_phones p
+		JOIN auth_sessions s ON s.id = p.session_id
+		WHERE p.id = $1
+	`, phoneID).Scan(
+		&removedAtValid,
+		&pushGrantNil,
+		&pushServiceURLNil,
+		&pushToStartGrant,
+		&activeActivityGrant,
+		&activityID,
+		&removedReason,
+	); err != nil {
+		t.Fatalf("verify removed phone state: %v", err)
+	}
+	if !removedAtValid || !pushGrantNil || !pushServiceURLNil || pushToStartGrant != "" || activeActivityGrant != "" || activityID != "" {
+		t.Fatalf(
+			"removed phone grants not cleared: removed=%v pushGrantNil=%v pushServiceURLNil=%v pts=%q act=%q actID=%q",
+			removedAtValid, pushGrantNil, pushServiceURLNil, pushToStartGrant, activeActivityGrant, activityID,
+		)
+	}
+	if removedReason != "phone_removed" {
+		t.Fatalf("removed device session revoked_reason = %q, want phone_removed", removedReason)
+	}
+
+	// Removed phone must disappear from GET /v0/me/phones and fail resume.
+	if status, _, body := env.request(alice, http.MethodGet, "/v0/me/phones", nil, ""); status != http.StatusOK || strings.Contains(string(body), phoneID) {
+		t.Fatalf("GET /v0/me/phones after removal = %d %s", status, body)
+	}
+	again := dialMobilePhone(t, code.LAN[0], hostKey, static, map[string]any{"type": "resume"})
+	if again.hello["code"] != "PHONE_REMOVED" {
+		t.Fatalf("removed phone resume = %v, want PHONE_REMOVED", again.hello)
+	}
+
+	// 2. Removing a pending (unapproved, session_id IS NULL) phone succeeds.
+	pendingCode := waitForPairingCode(t, env, alice)
+	pendingHostKey, err := base64.RawURLEncoding.DecodeString(pendingCode.HostKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingStatic, err := noise.DH25519.GenerateKeypair(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingPhone := dialMobilePhone(t, pendingCode.LAN[0], pendingHostKey, pendingStatic, map[string]any{
+		"type": "pair", "invite": pendingCode.Invite, "name": "Pending Phone", "platform": "ios",
+	})
+	pendingPhoneID, _ := pendingPhone.hello["phone_id"].(string)
+	if status, _, body := env.request(alice, http.MethodDelete, "/v0/me/phones/"+pendingPhoneID, nil, ""); status != http.StatusNoContent {
+		t.Fatalf("delete pending phone = %d %s, want 204", status, body)
+	}
+	_ = pendingPhone.conn.Close()
+
+	// 3. Removing an approved phone with a detached session (session_id IS NULL) succeeds.
+	detachedPhoneID, detachedPhone, _, _, _ := pairAndApprove("Detached Phone", "android")
+	_ = detachedPhone.conn.Close()
+	if _, err := env.pool.Exec(t.Context(), `UPDATE paired_phones SET session_id = NULL WHERE id = $1`, detachedPhoneID); err != nil {
+		t.Fatalf("detach phone session: %v", err)
+	}
+	if status, _, body := env.request(alice, http.MethodDelete, "/v0/me/phones/"+detachedPhoneID, nil, ""); status != http.StatusNoContent {
+		t.Fatalf("delete detached-session phone = %d %s, want 204", status, body)
+	}
+
+	// 4. Removing an approved phone whose session was already revoked keeps the prior reason.
+	alreadyRevokedPhoneID, alreadyRevokedPhone, _, _, _ := pairAndApprove("Already Revoked Phone", "ios")
+	_ = alreadyRevokedPhone.conn.Close()
+	var alreadyRevokedSessionID string
+	if err := env.pool.QueryRow(t.Context(), `SELECT session_id FROM paired_phones WHERE id = $1`, alreadyRevokedPhoneID).Scan(&alreadyRevokedSessionID); err != nil {
+		t.Fatalf("query already revoked phone session_id: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `UPDATE auth_sessions SET revoked_at = now(), revoked_reason = 'logout' WHERE id = $1`, alreadyRevokedSessionID); err != nil {
+		t.Fatalf("pre-revoke phone session: %v", err)
+	}
+	if status, _, body := env.request(alice, http.MethodDelete, "/v0/me/phones/"+alreadyRevokedPhoneID, nil, ""); status != http.StatusNoContent {
+		t.Fatalf("delete already-revoked phone = %d %s, want 204", status, body)
+	}
+	var preservedReason string
+	if err := env.pool.QueryRow(t.Context(), `SELECT revoked_reason FROM auth_sessions WHERE id = $1`, alreadyRevokedSessionID).Scan(&preservedReason); err != nil {
+		t.Fatalf("query preserved reason: %v", err)
+	}
+	if preservedReason != "logout" {
+		t.Fatalf("preserved revoked_reason = %q, want logout", preservedReason)
+	}
+
+	// 5. Removing a Desktop Companion-bound paired phone revokes its dedicated session cleanly.
+	companionTok := make([]byte, 32)
+	_, _ = rand.Read(companionTok)
+	companionSessionID := "session_companion_remove_test"
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO auth_sessions (id, account_id, token_hash, expires_at)
+		VALUES ($1, 'account_alice', $2, now() + interval '30 days')
+	`, companionSessionID, companionTok); err != nil {
+		t.Fatalf("seed companion auth_session: %v", err)
+	}
+	companionPhoneID, err := pairedphone.New(env.pool).EnsureCompanionPhone(
+		t.Context(), "account_alice", companionSessionID, "dev_vivo_v2545a", "vivo V2545A", "android",
+	)
+	if err != nil {
+		t.Fatalf("EnsureCompanionPhone: %v", err)
+	}
+	if status, _, body := env.request(alice, http.MethodDelete, "/v0/me/phones/"+companionPhoneID, nil, ""); status != http.StatusNoContent {
+		t.Fatalf("delete companion phone = %d %s, want 204", status, body)
+	}
+	var companionReason string
+	if err := env.pool.QueryRow(t.Context(), `SELECT revoked_reason FROM auth_sessions WHERE id = $1`, companionSessionID).Scan(&companionReason); err != nil {
+		t.Fatalf("query companion session reason: %v", err)
+	}
+	if companionReason != "phone_removed" {
+		t.Fatalf("companion session revoked_reason = %q, want phone_removed", companionReason)
+	}
+
+	// 6. Retention sweeps revoked device sessions cleanly after removal.
+	if err := retention.Sweep(t.Context(), env.pool, retention.Core); err != nil {
+		t.Fatalf("retention.Sweep: %v", err)
+	}
+	if countRows(t, env, `SELECT count(*) FROM auth_sessions WHERE id IN ($1, $2, $3)`, originalSessionID, activeSessionID, companionSessionID) != 0 {
+		t.Fatal("revoked device sessions survived retention sweep")
 	}
 }
