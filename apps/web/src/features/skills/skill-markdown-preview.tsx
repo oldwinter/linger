@@ -2,8 +2,13 @@ import type { ReactNode } from "react";
 
 import { parseSkillFrontmatterPreview } from "./skill-frontmatter";
 
-const INLINE_TOKEN_PATTERN =
-  /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*\n]+)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+const INLINE_TOKEN_PARTS = [
+  "`([^`]+)`",
+  "\\*\\*([^*]+)\\*\\*",
+  "\\*([^*\n]+)\\*",
+  "\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)",
+] as const;
+const INLINE_TOKEN_PATTERN = new RegExp(INLINE_TOKEN_PARTS.join("|"), "g");
 
 /** Strips leading YAML frontmatter (`--- ... ---`) so the rendered preview shows clean prose. */
 export function stripSkillFrontmatter(markdown: string): string {

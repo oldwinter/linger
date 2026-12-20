@@ -346,6 +346,7 @@ export function SkillUploadDialog({
                 ? "border-foreground bg-muted/60"
                 : "border-app-border bg-muted/20 hover:border-border-hover hover:bg-muted/35"
             }`}
+            data-voice-risk="never"
             onClick={openFilePicker}
             onDragLeave={() => setDragActive(false)}
             onDragOver={(event) => {

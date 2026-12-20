@@ -34,6 +34,64 @@ interface ScannedLocalSkillEntry {
   readonly runtimeType: TeamHubLocalRuntimeType;
 }
 
+export interface LocalInheritedSkillPlacement {
+  readonly computerId: string;
+  readonly runtimeType: TeamHubLocalRuntimeType;
+}
+
+/**
+ * Gently reads local computer online state and the 5-minute cached scan for one
+ * local Agent placement so collapsed headers can show live counts without blocking.
+ */
+export function useLocalInheritedSkillsSummary(
+  tenantId: string,
+  placement: LocalInheritedSkillPlacement | null,
+) {
+  const { client } = useTeamHubRuntime();
+  const computersQuery = useQuery({
+    ...localComputersQueryOptions(client, tenantId),
+    enabled: Boolean(placement),
+  });
+  const computer = useMemo(
+    () =>
+      placement
+        ? (computersQuery.data?.items ?? []).find(
+            (item) => item?.computer_id === placement.computerId,
+          )
+        : undefined,
+    [computersQuery.data?.items, placement],
+  );
+  const isOnline = computer?.status === "online";
+  const scanQuery = useQuery({
+    ...localSkillsScanQueryOptions(
+      client,
+      tenantId,
+      placement?.computerId ?? "",
+      placement?.runtimeType ?? "codex",
+    ),
+    enabled: Boolean(placement && isOnline),
+  });
+  const items = useMemo(
+    () =>
+      Array.isArray(scanQuery.data?.items)
+        ? scanQuery.data.items.filter(
+            (item): item is NonNullable<typeof item> =>
+              Boolean(item && typeof item === "object"),
+          )
+        : [],
+    [scanQuery.data?.items],
+  );
+  return {
+    computer,
+    computersPending: computersQuery.isPending,
+    isOnline,
+    items,
+    scanError: scanQuery.isError,
+    scanPending: scanQuery.isPending,
+    scanSuccess: scanQuery.isSuccess,
+  };
+}
+
 /**
  * Scans and displays inherited local Skills on a connected Local Computer across
  * Codex, Claude Code, Pi, Antigravity, Gemini CLI, Cursor, OpenCode, and Hermes.

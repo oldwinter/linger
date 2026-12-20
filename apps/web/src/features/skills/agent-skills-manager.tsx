@@ -30,7 +30,6 @@ import {
   SettingsRow,
   SettingsRowText,
 } from "@/components/ui/settings-group";
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import {
   teamHubIdentityQueryOptions,
   tenantAgentsQueryOptions,
@@ -41,7 +40,10 @@ import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
-import { LocalSkillsPanel } from "./local-skills-panel";
+import {
+  LocalSkillsPanel,
+  useLocalInheritedSkillsSummary,
+} from "./local-skills-panel";
 import { SkillContentViewer } from "./skill-content-viewer";
 import {
   formatLocalSkillRuntimeLabel,
@@ -55,7 +57,6 @@ import {
   agentSkillBindingsQueryOptions,
   deleteAgentSkillBinding,
   invalidateSkillQueries,
-  localSkillsScanQueryOptions,
   putAgentSkillBinding,
   skillManifestsQueryOptions,
 } from "./skills-queries";
@@ -256,42 +257,15 @@ export function AgentSkillsManager({
     [placement],
   );
 
-  const computersQuery = useQuery({
-    ...localComputersQueryOptions(client, tenantId),
-    enabled: Boolean(localPlacement),
-  });
-  const localComputer = useMemo(
-    () =>
-      localPlacement
-        ? (computersQuery.data?.items ?? []).find(
-            (computer) => computer?.computer_id === localPlacement.computerId,
-          )
-        : undefined,
-    [computersQuery.data?.items, localPlacement],
-  );
-  const isLocalComputerOnline = localComputer?.status === "online";
-  // Gently warm/read the 5-minute cached scan only when the local computer is online
-  // so the collapsed summary card can display live count & online status without blocking first paint.
-  const localScanQuery = useQuery({
-    ...localSkillsScanQueryOptions(
-      client,
-      tenantId,
-      localPlacement?.computerId ?? "",
-      localPlacement?.runtimeType ?? "codex",
-    ),
-    enabled: Boolean(localPlacement && isLocalComputerOnline),
-  });
-
-  const localScannedItems = useMemo(
-    () =>
-      Array.isArray(localScanQuery.data?.items)
-        ? localScanQuery.data.items.filter(
-            (item): item is NonNullable<typeof item> =>
-              Boolean(item && typeof item === "object"),
-          )
-        : [],
-    [localScanQuery.data?.items],
-  );
+  const {
+    computer: localComputer,
+    computersPending: localComputersPending,
+    isOnline: isLocalComputerOnline,
+    items: localScannedItems,
+    scanError: localScanError,
+    scanPending: localScanPending,
+    scanSuccess: localScanSuccess,
+  } = useLocalInheritedSkillsSummary(tenantId, localPlacement);
 
   const allAgentSkills = useMemo(
     () =>
@@ -679,7 +653,7 @@ export function AgentSkillsManager({
           <Icon className="shrink-0" icon={Search01Icon} size={13} />
           <input
             aria-label={t(m.filterSkillsLabel)}
-            className="min-w-0 flex-1 bg-transparent text-xs text-app-ink outline-none placeholder:text-app-placeholder"
+            className="w-full min-w-0 flex-1 bg-transparent text-xs leading-4 text-app-ink outline-none placeholder:text-app-placeholder"
             onChange={(event) => setFilterQuery(event.target.value)}
             placeholder={t(m.filterSkillsPlaceholder)}
             role="searchbox"
@@ -1020,7 +994,7 @@ export function AgentSkillsManager({
           ariaLabel={`${t(m.localSkillsShortHeading)} · ${localRuntimeLabel}`}
           label={`${t(m.localSkillsShortHeading)} · ${localRuntimeLabel}`}
           meta={
-            isLocalComputerOnline && localScanQuery.isSuccess
+            isLocalComputerOnline && localScanSuccess
               ? isFiltering
                 ? `${matchingLocalCount} / ${localScannedItems.length}`
                 : String(localScannedItems.length)
@@ -1036,15 +1010,15 @@ export function AgentSkillsManager({
             <SettingsRow icon={<Icon icon={LaptopIcon} size={16} />}>
               <span className="min-w-0 flex-1">
                 <span className="line-clamp-2 text-xs font-medium leading-4 text-app-ink">
-                  {computersQuery.isPending
+                  {localComputersPending
                     ? t(m.loadingSkills)
                     : !isLocalComputerOnline
                       ? t(m.localSummaryOffline, {
                           computer: localComputerName,
                         })
-                      : localScanQuery.isPending
+                      : localScanPending
                         ? t(m.scanningLocalSkills)
-                        : localScanQuery.isError
+                        : localScanError
                           ? t(m.localSummaryUnavailable)
                           : localScannedItems.length > 0
                             ? t(m.localSummaryReady, {
@@ -1056,7 +1030,7 @@ export function AgentSkillsManager({
                               })}
                 </span>
               </span>
-              {!computersQuery.isPending ? (
+              {!localComputersPending ? (
                 <span
                   className={`town-badge shrink-0 ${
                     isLocalComputerOnline
@@ -1261,22 +1235,18 @@ export function AgentSkillsManager({
           title={t(m.addFromLibraryButton)}
         >
           <div className="flex flex-col gap-3 px-5 py-4">
-            <div className="relative">
-              <Icon
-                className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-app-muted"
-                icon={Search01Icon}
-                size={14}
-              />
+            <label className="flex h-9 items-center gap-2 rounded-lg border border-app-border bg-background px-3 text-app-muted transition-colors hover:border-border-hover focus-within:border-foreground/60 focus-within:ring-2 focus-within:ring-ring/40">
+              <Icon className="shrink-0" icon={Search01Icon} size={14} />
               <input
                 aria-label={t(m.librarySearchPlaceholder)}
-                className="w-full rounded-lg border border-app-border bg-background py-2 pr-3 pl-8 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                className="w-full min-w-0 flex-1 bg-transparent text-xs leading-4 text-app-ink outline-none placeholder:text-app-placeholder"
                 onChange={(event) => setLibrarySearchQuery(event.target.value)}
                 placeholder={t(m.librarySearchPlaceholder)}
                 role="searchbox"
                 type="text"
                 value={librarySearchQuery}
               />
-            </div>
+            </label>
 
             {bindableLibrarySkills.length === 0 ? (
               <p className="py-4 text-center text-xs text-app-muted">
