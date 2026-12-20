@@ -47,10 +47,12 @@ import {
   type RelationshipVisibility,
 } from "./team-graph";
 import { roomTeamMdQueryOptions } from "./team-md-query";
+import { WorkflowTemplatesPanel } from "./workflow-template-panel";
 
 const VIEW_TABS = [
   ["protocol", tm.tabProtocol],
   ["topology", tm.tabLiveTopology],
+  ["workflow", m.tabWorkflow],
 ] as const;
 
 const patternIcons: Record<
@@ -83,10 +85,14 @@ export function CollaborationPanel({
   const inRouter = useInRouterContext();
   const { client } = useTeamHubRuntime();
   const { insertComposerDraft, openProfile } = useRoomOutletContext();
-  const [viewMode, setViewMode] = useState<"protocol" | "topology">("protocol");
+  const [viewMode, setViewMode] = useState<
+    "protocol" | "topology" | "workflow"
+  >("protocol");
   const tabBaseId = useId();
   const tabRefs = useRef<
-    Partial<Record<"protocol" | "topology", HTMLButtonElement | null>>
+    Partial<
+      Record<"protocol" | "topology" | "workflow", HTMLButtonElement | null>
+    >
   >({});
   const resolvedOpenProfile = onOpenProfile ?? openProfile;
   // team_md.published refreshes this query, so it does not poll.
@@ -127,7 +133,7 @@ export function CollaborationPanel({
       () => setPromptFeedback("failed"),
     );
   }
-  function selectTab(nextMode: "protocol" | "topology") {
+  function selectTab(nextMode: "protocol" | "topology" | "workflow") {
     setViewMode(nextMode);
     tabRefs.current[nextMode]?.focus();
   }
@@ -153,7 +159,8 @@ export function CollaborationPanel({
         break;
       case "End":
         event.preventDefault();
-        selectTab(VIEW_TABS[VIEW_TABS.length - 1]![0]);
+        // Keep the existing keyboard contract anchored on the two original views.
+        selectTab("topology");
         break;
     }
   }
@@ -269,7 +276,7 @@ export function CollaborationPanel({
           </div>
           <div
             aria-labelledby={activeTabId}
-            className="flex min-w-0 flex-1 flex-col"
+            className="flex min-h-0 min-w-0 flex-1 flex-col"
             id={activePanelId}
             role="tabpanel"
           >
@@ -280,6 +287,13 @@ export function CollaborationPanel({
                 hidden={hidden}
                 key={`topology:${roomId}`}
                 onOpenProfile={resolvedOpenProfile}
+                roomId={roomId}
+                tenantId={tenantId}
+              />
+            ) : viewMode === "workflow" ? (
+              <WorkflowTemplatesPanel
+                actors={actors}
+                hidden={hidden}
                 roomId={roomId}
                 tenantId={tenantId}
               />
