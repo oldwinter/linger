@@ -278,21 +278,21 @@ export function slackErrorMessage(
   switch (errorCode) {
     case "INVALID_SLACK_CREDENTIALS":
     case "SLACK_INVALID_TOKEN":
-      return "Slack rejected the token. Use the current xapp- App-Level Token and xoxb- Bot Token.";
+      return t(sm.errorInvalidCredentials);
     case "SLACK_MISSING_SCOPE":
-      return "Enable connections:write and the required IM, chat, and files scopes in the Slack app.";
+      return t(sm.errorMissingScope);
     case "SLACK_SOCKET_MODE_DISABLED":
-      return "Enable Socket Mode in the Slack app settings and try again.";
+      return t(sm.errorSocketModeDisabled);
     case "SLACK_TOKEN_TYPE_MISMATCH":
-      return "Use an xapp- App-Level Token for Socket Mode and an xoxb- Bot Token for Slack API calls.";
+      return t(sm.errorTokenTypeMismatch);
     case "AIRGAP_BLOCKED":
       return t(sm.errorAirgapBlocked);
     case "NO_ANOTHER_ME":
-      return "Set up Another Me before chatting with LingerX from Slack.";
+      return t(sm.errorNoAnotherMe);
     case "SLACK_NETWORK_ERROR":
-      return "Could not reach Slack. Check the network or proxy settings.";
+      return t(sm.errorNetwork);
     default:
-      return t(sm.actionFailed);
+      return t(sm.errorGeneric);
   }
 }
 

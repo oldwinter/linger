@@ -71,5 +71,19 @@ export const slackChannelMessages = defineMessages("slackChannel", {
   disconnecting: "Disconnecting…",
   errorAirgapBlocked:
     "Air-Gapped Mode is active. Turn it off to connect to Slack.",
+  errorGeneric:
+    "Slack connection failed. Check the app settings and try again.",
+  errorInvalidCredentials:
+    "Slack rejected the token. Use the current App-Level Token and Bot Token.",
+  errorMissingScope:
+    "Enable connections:write and the required IM, chat, and files scopes in the Slack app.",
+  errorNoAnotherMe:
+    "Set up Another Me before chatting with LingerX from Slack.",
+  errorNetwork: "Could not reach Slack. Check the network or proxy settings.",
+  errorRateLimited: "Slack is rate limiting requests. Try again shortly.",
+  errorSocketModeDisabled:
+    "Enable Socket Mode in the Slack app settings and try again.",
+  errorTokenTypeMismatch:
+    "Use an App-Level Token for Socket Mode and a Bot Token for Slack API calls.",
   actionFailed: "Could not update Slack channel. Try again.",
 });
