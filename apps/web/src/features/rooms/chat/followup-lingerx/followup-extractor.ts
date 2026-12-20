@@ -33,6 +33,8 @@ const MAX_ORDERED_TRAILING_NON_SPACE = 200;
 
 const SECRET_PREFIXES_CASE_SENSITIVE: readonly string[] = [
   "sk-",
+  "sk_live_",
+  "sk_test_",
   "pk_live_",
   "pk_test_",
   "rk_live_",
@@ -50,9 +52,14 @@ const SECRET_PREFIXES_CASE_SENSITIVE: readonly string[] = [
   "xoxs-",
   "glpat-",
   "npm_",
+  "pypi-",
+  "hf_",
+  "sbp_",
+  "dop_v1_",
   "whsec_",
   "AIza",
   "AKIA",
+  "ASIA",
 ];
 
 const SENSITIVE_KEY_PREFIXES_LOWER: readonly string[] = [
@@ -71,8 +78,11 @@ const SENSITIVE_KEY_PREFIXES_LOWER: readonly string[] = [
   "action_digest=",
   "action_digest:",
   "sha256:",
+  "sha256=",
   "sha512:",
+  "sha512=",
   "sha1:",
+  "sha1=",
   "access_token=",
   "access_token:",
   "refresh_token=",
@@ -93,9 +103,14 @@ const SENSITIVE_KEY_PREFIXES_LOWER: readonly string[] = [
   "secret:",
   "password=",
   "password:",
+  "passwd=",
+  "passwd:",
   "token=",
   "token:",
   "credential=",
+  "credential:",
+  "credentials=",
+  "credentials:",
 ];
 
 const STANDALONE_SENSITIVE_KEYS_LOWER = new Set([
@@ -112,10 +127,77 @@ const STANDALONE_SENSITIVE_KEYS_LOWER = new Set([
   "refresh_token",
   "authorization",
   "password",
+  "passwd",
   "secret",
   "token",
   "cookie",
   "set-cookie",
+]);
+
+const SENSITIVE_KEY_NAMES_LOWER = new Set([
+  ...STANDALONE_SENSITIVE_KEYS_LOWER,
+  "bearer",
+  "pwd",
+  "api-key",
+  "private-key",
+  "client-secret",
+  "access-token",
+  "refresh-token",
+  "auth_token",
+  "auth-token",
+  "credential",
+  "credentials",
+  "signing_key",
+  "signing-key",
+  "webhook_signing",
+  "webhook-signing",
+  "jwt",
+  "sha256",
+  "sha512",
+  "sha1",
+  "x-hub-signature",
+  "x-hub-signature-256",
+  "signature",
+]);
+
+const SENSITIVE_KEY_SUFFIXES_LOWER: readonly string[] = [
+  "_api_key",
+  "_apikey",
+  "_token",
+  "_secret",
+  "_password",
+  "_passwd",
+  "_private_key",
+  "_credential",
+  "_credentials",
+  "_jwt",
+  "_signing",
+  "_signature",
+  "_key_id",
+  "_key",
+  "-api-key",
+  "-apikey",
+  "-auth-token",
+  "-token",
+  "-secret",
+  "-password",
+  "-passwd",
+  "-private-key",
+  "-credential",
+  "-credentials",
+  "-jwt",
+  "-signing",
+  "-signature",
+  "-signature-256",
+  "-key",
+];
+
+const QUERY_SENSITIVE_KEYS_LOWER = new Set([
+  ...SENSITIVE_KEY_NAMES_LOWER,
+  "auth",
+  "key",
+  "sig",
+  "session",
 ]);
 
 const AUTH_SCHEME_KEYWORDS_LOWER = new Set([
@@ -251,6 +333,15 @@ function hasEmbeddedUrlCredentialsInText(text: string): boolean {
             return true;
           }
         }
+        // Also catch colon-less PAT / token userinfo (e.g. https://ghp_xxx@github.com/...),
+        // while keeping harmless usernames like ssh://git@github.com/org/repo intact.
+        const userinfo = text.slice(authorityStart, atIndex);
+        if (
+          looksLikeSecretPrefix(userinfo) ||
+          hasSensitiveKeyPrefix(userinfo.toLowerCase())
+        ) {
+          return true;
+        }
       }
     }
     cursor = authorityEnd > authorityStart ? authorityEnd : authorityStart;
@@ -291,20 +382,158 @@ function hasSensitiveKeyPrefix(lower: string): boolean {
   return false;
 }
 
-function hasSensitiveQueryParam(token: string): boolean {
-  const qIndex = token.indexOf("?");
-  if (qIndex === -1) return false;
-  let cursor = qIndex + 1;
-  while (cursor < token.length) {
-    let end = token.indexOf("&", cursor);
-    if (end === -1) end = token.length;
-    const segment = stripOuterPunctuation(
-      token.slice(cursor, end),
-    ).toLowerCase();
-    if (segment && hasSensitiveKeyPrefix(segment)) {
+function isKeyIdentifier(lower: string): boolean {
+  if (lower.length < 2) return false;
+  let hasLetter = false;
+  for (let i = 0; i < lower.length; i += 1) {
+    const code = lower.charCodeAt(i);
+    if (code >= 0x61 && code <= 0x7a) {
+      hasLetter = true;
+      continue;
+    }
+    if (
+      (code >= 0x30 && code <= 0x39) ||
+      code === 0x5f /* _ */ ||
+      code === 0x2d /* - */
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return hasLetter;
+}
+
+function isSensitiveKeyName(lower: string): boolean {
+  if (!isKeyIdentifier(lower)) return false;
+  if (SENSITIVE_KEY_NAMES_LOWER.has(lower)) return true;
+  for (const suffix of SENSITIVE_KEY_SUFFIXES_LOWER) {
+    if (lower.length > suffix.length && lower.endsWith(suffix)) {
       return true;
     }
-    cursor = end + 1;
+  }
+  return false;
+}
+
+function isQuerySensitiveKeyName(lower: string): boolean {
+  if (QUERY_SENSITIVE_KEYS_LOWER.has(lower)) return true;
+  return isSensitiveKeyName(lower);
+}
+
+function safeDecodeQueryValue(rawVal: string): string {
+  if (!rawVal.includes("%")) return rawVal;
+  try {
+    return decodeURIComponent(rawVal);
+  } catch {
+    return rawVal;
+  }
+}
+
+function isSensitiveValue(rawVal: string): boolean {
+  const val = stripOuterPunctuation(rawVal);
+  if (!val) return false;
+  if (looksLikeSecretPrefix(val)) return true;
+  const lower = val.toLowerCase();
+  if (lower.startsWith("-----begin")) return true;
+  if (hasSensitiveKeyPrefix(lower)) return true;
+  const decoded = safeDecodeQueryValue(val);
+  if (decoded !== val) {
+    const decodedClean = stripOuterPunctuation(decoded);
+    if (
+      decodedClean &&
+      (looksLikeSecretPrefix(decodedClean) ||
+        hasSensitiveKeyPrefix(decodedClean.toLowerCase()))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSensitiveKeyValueToken(core: string, depth = 0): boolean {
+  if (depth > 2 || !core || core.includes("://")) return false;
+  let sepIdx = -1;
+  for (let i = 0; i < core.length; i += 1) {
+    const code = core.charCodeAt(i);
+    if (code === 0x3d /* = */ || code === 0x3a /* : */) {
+      sepIdx = i;
+      break;
+    }
+  }
+  if (sepIdx <= 0 || sepIdx + 1 >= core.length) return false;
+
+  const leftKey = stripOuterPunctuation(core.slice(0, sepIdx)).toLowerCase();
+  const rightRaw = core.slice(sepIdx + 1);
+  const rightVal = stripOuterPunctuation(rightRaw);
+
+  if (rightVal) {
+    if (isSensitiveValue(rightVal)) return true;
+    if (isSensitiveKeyName(leftKey)) return true;
+    if (hasSensitiveKeyValueToken(rightVal, depth + 1)) return true;
+  }
+
+  return false;
+}
+
+function scanQuerySegments(queryPart: string): boolean {
+  let cursor = 0;
+  while (cursor < queryPart.length) {
+    let end = queryPart.length;
+    for (let i = cursor; i < queryPart.length; i += 1) {
+      const code = queryPart.charCodeAt(i);
+      if (
+        code === 0x26 /* & */ ||
+        code === 0x23 /* # */ ||
+        code === 0x29 /* ) */ ||
+        code === 0x5d /* ] */ ||
+        code === 0x22 /* " */ ||
+        code === 0x27 /* ' */ ||
+        code === 0x60 /* ` */ ||
+        code === 0x3c /* < */ ||
+        code === 0x3e /* > */
+      ) {
+        end = i;
+        break;
+      }
+    }
+    const rawSegment = queryPart.slice(cursor, end);
+    if (rawSegment) {
+      const eqIdx = rawSegment.indexOf("=");
+      if (eqIdx === -1) {
+        if (isSensitiveValue(rawSegment)) return true;
+      } else {
+        const keyLower = stripOuterPunctuation(
+          rawSegment.slice(0, eqIdx),
+        ).toLowerCase();
+        const val = stripOuterPunctuation(rawSegment.slice(eqIdx + 1));
+        if (val) {
+          if (isSensitiveValue(val)) return true;
+          if (isQuerySensitiveKeyName(keyLower)) return true;
+        }
+      }
+    }
+    if (end >= queryPart.length) break;
+    const delim = queryPart.charCodeAt(end);
+    if (delim === 0x26 /* & */ || delim === 0x23 /* # */) {
+      cursor = end + 1;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+function hasSensitiveQueryParam(token: string): boolean {
+  const qIndex = token.indexOf("?");
+  if (qIndex !== -1 && scanQuerySegments(token.slice(qIndex + 1))) {
+    return true;
+  }
+  const hashIndex = token.indexOf("#");
+  if (
+    hashIndex !== -1 &&
+    (qIndex === -1 || hashIndex < qIndex) &&
+    scanQuerySegments(token.slice(hashIndex + 1))
+  ) {
+    return true;
   }
   return false;
 }
@@ -348,6 +577,7 @@ export function containsSensitiveCredential(rawText: string): boolean {
     if (looksLikeSecretPrefix(core)) return true;
     if (hasSensitiveKeyPrefix(lower)) return true;
     if (hasSensitiveQueryParam(rawToken)) return true;
+    if (hasSensitiveKeyValueToken(core)) return true;
 
     // Inspect Markdown link URL segment if `[label](url)` is glued into one token.
     const linkOpen = rawToken.indexOf("](");
@@ -358,7 +588,8 @@ export function containsSensitiveCredential(rawText: string): boolean {
         if (
           looksLikeSecretPrefix(linkTarget) ||
           hasSensitiveKeyPrefix(targetLower) ||
-          hasSensitiveQueryParam(linkTarget)
+          hasSensitiveQueryParam(linkTarget) ||
+          hasSensitiveKeyValueToken(linkTarget)
         ) {
           return true;
         }
@@ -381,7 +612,11 @@ export function containsSensitiveCredential(rawText: string): boolean {
       ) {
         return true;
       }
-      if (STANDALONE_SENSITIVE_KEYS_LOWER.has(lower)) {
+      if (
+        STANDALONE_SENSITIVE_KEYS_LOWER.has(lower) ||
+        (lower.includes("_") && isSensitiveKeyName(lower)) ||
+        (lower.includes("-") && isSensitiveKeyName(lower))
+      ) {
         if (nextRaw === "=" || nextRaw === ":" || nextCore.length > 0) {
           return true;
         }
@@ -794,6 +1029,74 @@ export function extractFollowupChips(body: string): readonly FollowupChip[] {
 
   let fenceChar = 0;
   let fenceLen = 0;
+
+  // For long inputs (> 24 KB), linearly track code-fence open/close state from
+  // offset 0 up to scanStart so the tail scan never starts inside an open fence.
+  if (scanStart > 0) {
+    let preCursor = 0;
+    while (preCursor < scanStart) {
+      let preLineEnd = preCursor;
+      while (preLineEnd < scanStart) {
+        const code = body.charCodeAt(preLineEnd);
+        if (code === 0x0a /* \n */ || code === 0x0d /* \r */) break;
+        preLineEnd += 1;
+      }
+      const nextPreCursor =
+        preLineEnd < scanStart &&
+        body.charCodeAt(preLineEnd) === 0x0d &&
+        preLineEnd + 1 < scanStart &&
+        body.charCodeAt(preLineEnd + 1) === 0x0a
+          ? preLineEnd + 2
+          : preLineEnd + 1;
+
+      let p = preCursor;
+      let indent = 0;
+      while (
+        p < preLineEnd &&
+        indent < 3 &&
+        (body.charCodeAt(p) === 0x20 || body.charCodeAt(p) === 0x09)
+      ) {
+        p += 1;
+        indent += 1;
+      }
+      const firstCode = p < preLineEnd ? body.charCodeAt(p) : 0;
+      if (firstCode === 0x60 /* ` */ || firstCode === 0x7e /* ~ */) {
+        let q = p;
+        while (q < preLineEnd && body.charCodeAt(q) === firstCode) q += 1;
+        const runLen = q - p;
+        if (runLen >= 3) {
+          if (fenceChar === 0) {
+            let validOpen = true;
+            if (firstCode === 0x60) {
+              for (let k = q; k < preLineEnd; k += 1) {
+                if (body.charCodeAt(k) === 0x60) {
+                  validOpen = false;
+                  break;
+                }
+              }
+            }
+            if (validOpen) {
+              fenceChar = firstCode;
+              fenceLen = runLen;
+            }
+          } else if (fenceChar === firstCode && runLen >= fenceLen) {
+            let tail = q;
+            while (
+              tail < preLineEnd &&
+              (body.charCodeAt(tail) === 0x20 || body.charCodeAt(tail) === 0x09)
+            ) {
+              tail += 1;
+            }
+            if (tail === preLineEnd) {
+              fenceChar = 0;
+              fenceLen = 0;
+            }
+          }
+        }
+      }
+      preCursor = nextPreCursor;
+    }
+  }
 
   let cursor = scanStart;
   while (cursor < body.length) {

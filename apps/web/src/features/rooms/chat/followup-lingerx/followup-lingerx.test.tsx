@@ -189,6 +189,81 @@ describe("followup-extractor", () => {
     expect(safeChips[0]!.label).toContain("Read https://docs.acme.example");
   });
 
+  it("blocks glued env-vars, header:value pairs, colon-less PAT URLs, and query-param / Markdown-link secrets while allowing safe pairs", () => {
+    const bypassCases = [
+      "Export OPENAI_API_KEY=sk-proj-abc1234567890",
+      "Set GITHUB_TOKEN=ghp_1234567890abcdef in CI",
+      "Configure AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
+      "Rotate STRIPE_KEY=rk_live_51N9x8y7z6w5v4u3t",
+      "Update WEBHOOK_SIGNING=whsec_abcdef987654321",
+      "Verify MY_JWT=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig",
+      "Check MY_SECRET=supersecretvalue before rollout",
+      "Update DB_PASSWORD=hunter2 in vault",
+      "Pass X-Custom:sk-proj-secret1234567890 header",
+      "Verify sha256=deadbeef12345678 checksum",
+      "Check sha1=0123456789abcdef and sha512=fedcba9876543210",
+      "Inspect X-Hub-Signature-256:sha256=deadbeef12345678",
+      'Set OPENAI_API_KEY="sk-proj-quoted123456"',
+      "Run (GITHUB_TOKEN=ghp_wrapped1234567890) check",
+      "Check DB_PASSWORD='hunter2'; in staging",
+      "Set API_TOKEN=abc12345 and ACCESS_SECRET=xyz98765",
+      "Update PRIVATE_KEY=myprivkeyvalue and AUTH_CREDENTIAL=credval123",
+      "Send X-Auth-Token:abc12345 or X-Api-Key:abc12345",
+      "Clone https://ghp_1234567890abcdef@github.com/org/repo.git",
+      "Call https://sk-proj-secret123456@api.example.com/v1",
+      "Clone https://github_pat_11ABCDEF012345@github.com/org/repo.git",
+      "Clone https://glpat-abcdef1234567890@gitlab.com/org/repo.git",
+      "Fetch https://x-access-token:tok12345@github.com/org/repo.git",
+      "Open [prod link](https://api.example.com/hook?key=whsec_1234567890)",
+      "Inspect [doc](https://api.example.com/v1?auth=eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.sig)",
+      "Fetch https://api.example.com/v1?p=sk-proj-secret123456",
+      "Fetch https://api.example.com/v1?q=ghp_1234567890abcdef",
+      "Check https://api.example.com/v1?sig=9f86d081884c7d65",
+    ];
+
+    for (const item of bypassCases) {
+      expect(containsSensitiveCredential(item), item).toBe(true);
+      expect(extractFollowupChips(`- [ ] ${item}`), item).toEqual([]);
+    }
+
+    const safeCases = [
+      "Check https://example.com/support?contact=alice@acme.example&page=2&tab=overview",
+      "Inspect [status](https://example.com/runs?env=prod&limit=10)",
+      "Clone ssh://git@github.com/org/repo cleanly",
+      "Run checks with mode=strict and timeout=30s",
+      "Confirm step:1 on port=8080 with env=staging and status:ready",
+    ];
+
+    for (const item of safeCases) {
+      expect(containsSensitiveCredential(item), item).toBe(false);
+      expect(extractFollowupChips(`- [ ] ${item}`), item).toHaveLength(1);
+    }
+  });
+
+  it("tracks long-message (> 24 KB) fence state before tail scan so open fences never leak chips", () => {
+    const longFiller = "const fillerLine = 'ordinary code line';\n".repeat(700);
+    expect(longFiller.length).toBeGreaterThan(24_000);
+
+    const openLongFence = [
+      "```markdown",
+      longFiller,
+      "- [ ] Inside unclosed long code fence",
+      "```",
+    ].join("\n");
+    expect(extractFollowupChips(openLongFence)).toEqual([]);
+
+    const closedThenTask = [
+      "```markdown",
+      "short code block",
+      "```",
+      longFiller,
+      "- [ ] Legitimate task after long prose",
+    ].join("\n");
+    const chips = extractFollowupChips(closedThenTask);
+    expect(chips).toHaveLength(1);
+    expect(chips[0]!.label).toBe("Legitimate task after long prose");
+  });
+
   it("truncates safely by Unicode code point without splitting non-BMP UTF-16 surrogate pairs", () => {
     const emojiBlock = "\u{1F680}\u{1F4CC}\u2705\u{1F6E1}\uFE0F";
     const longTask = `${"A".repeat(45)}${emojiBlock}${"B".repeat(250)}`;
@@ -301,6 +376,35 @@ describe("FollowupChipsStrip & AdaptiveMessageBody integration", () => {
     );
 
     expect(await screen.findByTestId("followup-chips-strip")).toBeVisible();
+  });
+
+  it("does not treat inline triple-backtick code lines as opening a fenced block in AdaptiveMessageBody", async () => {
+    const onQuickFollowUp = vi.fn();
+    const inlineTripleBacktickBody = [
+      "```inline-code``` is a single-line inline code span.",
+      "",
+      "- [ ] Verify rollout metrics after inline code",
+    ].join("\n");
+
+    renderWithMode(
+      <AdaptiveMessageBody
+        authorKind="agent"
+        body={inlineTripleBacktickBody}
+        documentTitles={{}}
+        hasCard={false}
+        onOpenMessageFile={() => undefined}
+        onQuickFollowUp={onQuickFollowUp}
+      />,
+      { simple: false },
+    );
+
+    const strip = await screen.findByTestId("followup-chips-strip");
+    expect(strip).toBeVisible();
+    expect(
+      screen.getByRole("button", {
+        name: "Verify rollout metrics after inline code",
+      }),
+    ).toBeVisible();
   });
 
   it("suppresses follow-up chips when streaming, for human messages, card messages, prose, or read-only rooms", async () => {

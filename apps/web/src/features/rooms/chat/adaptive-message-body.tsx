@@ -29,7 +29,11 @@ function hasPotentialFollowupListMarker(body: string): boolean {
     n > 24_000 ? body.slice(body.indexOf("\n", n - 16_000) + 1 || n) : body;
   for (const line of tail.split("\n")) {
     const raw = line.trimStart();
-    if (raw.startsWith("```") || raw.startsWith("~~~")) {
+    if (
+      (raw.startsWith("```") &&
+        (fence === "`" || !raw.slice(3).includes("`"))) ||
+      raw.startsWith("~~~")
+    ) {
       fence = fence === raw[0] ? "" : fence || raw[0]!;
       ordered = 0;
     } else if (!fence && line.length - raw.length < 4) {
