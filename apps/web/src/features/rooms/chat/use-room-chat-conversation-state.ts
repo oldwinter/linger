@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type {
   TeamHubActorRef,
   TeamHubDocument,
@@ -9,6 +10,7 @@ import type {
   TeamHubSkillManifest,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import type { AgentMemoryActivityEvent } from "./activity-group/activity-group-model";
 
 import { useDesktopComputer } from "../../local-computer/desktop-computer";
 import { useT } from "@/i18n/use-translation";
@@ -54,6 +56,7 @@ import type { RoomChatData } from "./use-room-chat-data";
 
 const EMPTY_LIVE_REPLY_IDS: ReadonlySet<string> = new Set();
 const EMPTY_BACKGROUND_TASKS: readonly TenantRunningTask[] = [];
+const EMPTY_MEMORY_REVISIONS: readonly AgentMemoryActivityEvent[] = [];
 const EMPTY_ROOM_NAMES_BY_ID: Readonly<Record<string, string>> = {};
 const EMPTY_ROOM_DOCUMENTS: TeamHubDocument[] = [];
 const EMPTY_TENANT_AGENTS: TeamHubTenantAgent[] = [];
@@ -237,6 +240,66 @@ export function useRoomChatConversationState({
     roomId,
     tenantId,
   });
+  const directPeerAgent =
+    room.kind === "direct" && room.direct_peer?.kind === "agent"
+      ? room.direct_peer
+      : undefined;
+  const directAgentMemoryHistory = useQuery({
+    queryKey: [
+      "teamhub",
+      tenantId,
+      "agent-memory-history",
+      directPeerAgent?.id ?? "",
+    ] as const,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET(
+          "/v0/tenants/{tenantId}/agents/{agentId}/memory/history",
+          {
+            params: {
+              path: {
+                agentId: directPeerAgent!.id,
+                tenantId,
+              },
+              query: { limit: 25 },
+            },
+          },
+        ),
+      ),
+    enabled: Boolean(
+      directPeerAgent &&
+      room.participation !== "left" &&
+      !onboarding.messagesHeld &&
+      presentedMessages.length > 0,
+    ),
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const memoryRevisions = useMemo<readonly AgentMemoryActivityEvent[]>(() => {
+    if (!directPeerAgent) return EMPTY_MEMORY_REVISIONS;
+    const rawItems = directAgentMemoryHistory.data?.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      return EMPTY_MEMORY_REVISIONS;
+    }
+    const events: AgentMemoryActivityEvent[] = [];
+    for (const revision of rawItems) {
+      if (!revision || typeof revision !== "object") continue;
+      if (revision.source === "human_edit") continue;
+      if (
+        (revision.added_lines ?? 0) <= 0 &&
+        (revision.removed_lines ?? 0) <= 0
+      )
+        continue;
+      events.push({
+        agent: directPeerAgent,
+        createdAt: revision.created_at,
+        id: revision.id,
+        revision,
+      });
+    }
+    return events.length > 0 ? events : EMPTY_MEMORY_REVISIONS;
+  }, [directAgentMemoryHistory.data?.items, directPeerAgent]);
   const currentActor = identity.actors.find(
     (actor) => actor.tenant_id === tenantId && actor.id === currentActorId,
   );
@@ -600,6 +663,7 @@ export function useRoomChatConversationState({
     interactions,
     linkedPresentedMessage,
     memberMentionOptions,
+    memoryRevisions,
     mentionOptions,
     onboarding,
     orderedMessages,

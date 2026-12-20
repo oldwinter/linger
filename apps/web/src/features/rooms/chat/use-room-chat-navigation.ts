@@ -178,6 +178,15 @@ export function useRoomChatNavigation(
         });
         clearProfileParam();
       },
+      openAgentMemory(actor: TeamHubActorRef) {
+        openPanelTab({
+          kind: "agentInfo",
+          actorId: actor.id,
+          agentInfoTab: "memory",
+          title: actor.display_name,
+        });
+        clearProfileParam();
+      },
       openDocumentContext(context: RoomComposerDocumentContext) {
         previewDocument({
           id: context.documentId,
