@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { useOptionalVoiceMaterials } from "../chat/voice-mode/voice-materials-context";
 import { useT } from "@/i18n/use-translation";
 import { voiceChatMessages as m } from "../chat/voice-mode/voice-chat.messages";
+import type { DecisionSelectionInput } from "@/features/helpers/decision-drafts/decision-draft-model";
 
 const maximumQuoteLength = 10_000;
 const controlSelector = "[data-document-voice-selection-control]";
@@ -33,11 +34,13 @@ interface SelectedQuote {
 export function DocumentVoiceSelectionControl({
   documentId,
   title,
+  onCreateDecisionDraft,
   versionId,
   rootRef,
 }: {
   documentId: string;
   title: string;
+  onCreateDecisionDraft?: (selection: DecisionSelectionInput) => void;
   versionId?: string;
   rootRef: RefObject<HTMLElement | null>;
 }) {
@@ -116,6 +119,23 @@ export function DocumentVoiceSelectionControl({
     } else setFailed(true);
   };
 
+  const createDecisionDraft = () => {
+    const root = rootRef.current;
+    if (
+      !root ||
+      readVisibleDocumentQuote(root, selection.range) !== selection.quote
+    ) {
+      setSelection(null);
+      return;
+    }
+    onCreateDecisionDraft?.({
+      content: selection.quote,
+      sourceDocumentId: documentId,
+      sourceLabel: title,
+    });
+    setSelection(null);
+  };
+
   return (
     <div
       className="shrink-0 bg-app-surface px-3 py-2"
@@ -137,6 +157,18 @@ export function DocumentVoiceSelectionControl({
         <Icon icon={QuoteDownIcon} size={14} />
         {t(m.addToVoice)}
       </Button>
+      {onCreateDecisionDraft ? (
+        <Button
+          className="mt-2 w-full justify-center"
+          onClick={createDecisionDraft}
+          onMouseDown={(event) => event.preventDefault()}
+          size="compact"
+          tone="ghost"
+          type="button"
+        >
+          {t(m.buildDecisionDraft)}
+        </Button>
+      ) : null}
       {failed ? (
         <p className="mt-2 text-xs text-app-danger" role="alert">
           {materials.error || t(m.addFailed)}

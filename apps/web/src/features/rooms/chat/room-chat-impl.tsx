@@ -18,6 +18,7 @@ import { useRoomChatConversationState } from "./use-room-chat-conversation-state
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { RoomChatTimelineSection } from "./room-chat-timeline-section";
 import { RoomChatComposerSection } from "./room-chat-composer-section";
+import type { DecisionDraftSelection } from "@/features/helpers/helper-selection-control";
 
 const LazyAnotherMeIntro = lazy(async () => ({
   default: (await import("./another-me-intro")).AnotherMeIntro,
@@ -46,6 +47,11 @@ const TaskConversationDialog = lazy(async () => {
 const LazyHelperMessageSelectionControl = lazy(async () => ({
   default: (await import("@/features/helpers/helper-selection-control"))
     .HelperMessageSelectionControl,
+}));
+const LazyDecisionDraftDialog = lazy(async () => ({
+  default: (
+    await import("@/features/helpers/decision-drafts/decision-draft-dialog")
+  ).DecisionDraftDialog,
 }));
 const LazySimpleChatActionStrip = lazy(() =>
   import("@/features/action-home/action-home-hosts").then((mod) => ({
@@ -108,6 +114,8 @@ export function RoomChatImpl() {
         ))),
   );
   const [canStart, setCanStart] = useState(false);
+  const [decisionDraftSelection, setDecisionDraftSelection] =
+    useState<DecisionDraftSelection | null>(null);
   const focusedRouteKeyRef = useRef<string | null>(null);
   const markedRoomIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -233,14 +241,23 @@ export function RoomChatImpl() {
         ) : null}
         {!room.archived_at &&
         !room.direct_peer_archived &&
-        onSaveHelperSnippet &&
         !voiceSelectionActive ? (
           <Suspense fallback={null}>
             <LazyHelperMessageSelectionControl
               enabled
+              onCreateDecisionDraft={setDecisionDraftSelection}
               onSaveSelection={onSaveHelperSnippet}
               roomId={roomId}
               root={timeline.timelineElement}
+            />
+          </Suspense>
+        ) : null}
+        {decisionDraftSelection ? (
+          <Suspense fallback={null}>
+            <LazyDecisionDraftDialog
+              initialSelection={decisionDraftSelection}
+              onClose={() => setDecisionDraftSelection(null)}
+              tenantId={tenantId}
             />
           </Suspense>
         ) : null}

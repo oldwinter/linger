@@ -1,4 +1,5 @@
 import { DocumentVoiceSelectionControl } from "./document-voice-selection-control";
+import type { DecisionSelectionInput } from "@/features/helpers/decision-drafts/decision-draft-model";
 import {
   lazy,
   Suspense,
@@ -52,6 +53,12 @@ const DocumentCommentsPanel = lazy(() =>
   })),
 );
 
+const LazyDecisionDraftDialog = lazy(async () => ({
+  default: (
+    await import("@/features/helpers/decision-drafts/decision-draft-dialog")
+  ).DecisionDraftDialog,
+}));
+
 export type { RoomDocumentMenuActions } from "./room-document-actions-menu";
 
 export function UnifiedDocumentPage() {
@@ -80,6 +87,8 @@ export function UnifiedDocumentSidebar({
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const model = useUnifiedDocumentPageModel({ documentId, tenantId });
+  const [decisionDraftSelection, setDecisionDraftSelection] =
+    useState<DecisionSelectionInput | null>(null);
   return (
     <div
       className={
@@ -100,9 +109,19 @@ export function UnifiedDocumentSidebar({
       {!hidden && model.document && !model.error ? (
         <DocumentVoiceSelectionControl
           documentId={documentId}
+          onCreateDecisionDraft={setDecisionDraftSelection}
           title={model.document.title}
           rootRef={rootRef}
         />
+      ) : null}
+      {decisionDraftSelection ? (
+        <Suspense fallback={null}>
+          <LazyDecisionDraftDialog
+            initialSelection={decisionDraftSelection}
+            onClose={() => setDecisionDraftSelection(null)}
+            tenantId={tenantId}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

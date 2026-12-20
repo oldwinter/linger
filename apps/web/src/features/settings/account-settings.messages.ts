@@ -181,6 +181,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   prefRoomSidebarOrganization: "Room list order and sections",
   prefWorkflowTemplates: "Workflow templates",
   prefHelperSidebar: "Helper list grouping",
+  prefDecisionDrafts: "Decision drafts",
   prefDesktopNotificationPause: "Desktop notification pause",
   prefRecentSearches: "Recent searches",
   prefDocumentTableTemplates: "Document table templates",

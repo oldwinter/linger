@@ -8,6 +8,7 @@ export const voiceChatMessages = defineMessages("voiceChat", {
   fileAdded: "{filename} added to voice",
   messageSelection: "Selected message voice context",
   documentSelection: "Selected document voice context",
+  buildDecisionDraft: "Build decision table",
   selections: "Selected voice materials",
   removeSelection: "Remove selection from {title}",
   liveDraft: "Live voice draft",

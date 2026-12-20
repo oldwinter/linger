@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { subscribeBatchRows } from "@/features/agents/batch-rows/batch-storage";
 import { subscribeCommitmentLedgers } from "@/features/commitments/ledger";
 import { subscribeHelperSidebarPreferences } from "@/features/helpers/profile";
+import { subscribeLocalDecisionDrafts } from "@/features/helpers/decision-drafts/decision-draft-storage";
 import { subscribeTemplates } from "@/features/library/document-table/templates";
 import { subscribeRecentDocuments } from "@/features/library/recent-documents";
 import { subscribeMeetingPlaybackSpeed } from "@/features/memory/meeting-playback-speed";
@@ -47,6 +48,8 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/rooms/task-sidebar/workflow-template-storage.ts":
     m.prefWorkflowTemplates,
   "features/helpers/profile.ts": m.prefHelperSidebar,
+  "features/helpers/decision-drafts/decision-draft-storage.ts":
+    m.prefDecisionDrafts,
   "features/rooms/desktop-notification-pause.ts":
     m.prefDesktopNotificationPause,
   "features/search/global-search-recent.ts": m.prefRecentSearches,
@@ -94,6 +97,7 @@ export function BrowserPreferencesSettings({
       subscribeRoomSidebarOrganization(refresh),
       subscribeWorkflowTemplates(refresh),
       subscribeHelperSidebarPreferences(refresh),
+      subscribeLocalDecisionDrafts(refresh),
       subscribeDesktopNotificationPause(refresh),
       subscribeGlobalSearchHistory(refresh),
       subscribeRecentDocuments(refresh),
