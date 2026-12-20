@@ -22,6 +22,7 @@ import {
   lazy,
   type ReactNode,
   Suspense,
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -44,6 +45,8 @@ import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { useWikiDocuments } from "./knowledge-sidebar-trees";
+import { DreamCurationCard } from "./clarity-lingerx/dream-curation-card";
+import { extractSafeUnicodeInitials } from "./clarity-lingerx/dream-curation-model";
 import { useWikiGraphNodes } from "./wiki-graph-queries";
 import { RecentWikiPagesStrip } from "./recent-wiki-pages-strip";
 import { WikiOvernightWait } from "./wiki-overnight-wait";
@@ -162,12 +165,7 @@ export function pageName(page: TeamHubDocument) {
 }
 
 export function initials(name: string) {
-  const words = name.trim().split(/\s+/u).filter(Boolean);
-  return (
-    words.length > 1
-      ? `${words[0]![0]}${words[words.length - 1]![0]}`
-      : (words[0] ?? "?").slice(0, 2)
-  ).toUpperCase();
+  return extractSafeUnicodeInitials(name);
 }
 
 /** When the page last changed, as a short date. */
@@ -303,7 +301,7 @@ export function WikiHomePage() {
   }
 
   return (
-    <main className="workspace-content-viewport workspace-scrollbar wiki-landing min-w-0 flex-1 overflow-y-auto bg-app-surface [scrollbar-gutter:stable]">
+    <main className="workspace-content-viewport workspace-scrollbar wiki-landing min-w-0 flex-1 overflow-y-auto bg-app-canvas [scrollbar-gutter:stable]">
       {/* Same column, heading and tabs as the Library page. */}
       <div className="workspace-file-browser">
         <DesktopBarTitle>
@@ -405,7 +403,7 @@ function WikiGraphQuickLink({ tenantId }: { tenantId: string }) {
   if (collection.pages.length === 0) return null;
   return (
     <Link
-      className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground shadow-xs transition-colors hover:border-border-hover hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       title={t(m.knowledgeGraphHint)}
       to={`/t/${encodeURIComponent(tenantId)}/library/wiki/graph`}
     >
@@ -540,6 +538,7 @@ function WikiOverview({
   const featured = useWikiLiveFocus(previews);
   const anotherMe = useAnotherMeActorId(tenantId);
   const pageRefresh = useRequestWikiRefresh(tenantId);
+  const [prevTenantId, setPrevTenantId] = useState(tenantId);
   const [refreshingPageTitle, setRefreshingPageTitle] = useState<string | null>(
     null,
   );
@@ -549,6 +548,15 @@ function WikiOverview({
   const searchBodies = useRef(
     new Map<string, { source: string; text: string }>(),
   );
+  if (prevTenantId !== tenantId) {
+    setPrevTenantId(tenantId);
+    setQuery("");
+    setActiveResultIndex(-1);
+    setRefreshingPageTitle(null);
+  }
+  useEffect(() => {
+    searchBodies.current.clear();
+  }, [tenantId]);
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const base = `/t/${encodeURIComponent(tenantId)}/library/wiki`;
@@ -752,6 +760,7 @@ function WikiOverview({
         ) : null}
       </div>
       <RecentWikiPagesStrip tenantId={tenantId} />
+      {overviewPending ? null : <DreamCurationCard tenantId={tenantId} />}
       {overviewPending || nothingYet ? null : (
         <label className="mb-5 flex h-9 w-full items-center gap-2 rounded-lg border border-app-border bg-app-surface px-3 text-app-muted transition-colors hover:border-app-border-strong focus-within:border-app-ink focus-within:ring-2 focus-within:ring-app-focus/40">
           <Icon icon={Search01Icon} size={14} />
@@ -825,7 +834,7 @@ function WikiOverview({
           className="flex flex-col gap-6 pt-1"
         >
           {totalMatches === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-app-border py-12 text-center">
+            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-app-border bg-card py-12 text-center">
               <p className="text-sm text-app-muted">
                 {t(m.noPagesMatch, { query: needle })}
               </p>
@@ -1243,6 +1252,7 @@ function EntryCard({
                   <button
                     aria-label={t(m.refreshPage, { title: name })}
                     className="absolute top-1/2 right-0 flex size-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background/80 hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+                    data-voice-risk="never"
                     disabled={refreshDisabled}
                     onClick={() => onRefreshPage(entry)}
                     title={t(m.refreshPage, { title: name })}

@@ -182,6 +182,7 @@ export function PinnedWidgetsPage() {
     [skillsQuery.data],
   );
 
+  const [prevTenantId, setPrevTenantId] = useState(tenantId);
   const [closingAll, setClosingAll] = useState(false);
   const [creatorOpen, setCreatorOpen] = useState(false);
   const [creatorTemplate, setCreatorTemplate] =
@@ -192,6 +193,18 @@ export function PinnedWidgetsPage() {
   } | null>(null);
   const mountedRef = useRef(true);
   const bannerTimerRef = useRef<number | undefined>(undefined);
+
+  if (prevTenantId !== tenantId) {
+    setPrevTenantId(tenantId);
+    setCreatorOpen(false);
+    setCreatorTemplate("daily_todo");
+    setBanner(null);
+  }
+
+  useEffect(() => {
+    window.clearTimeout(bannerTimerRef.current);
+    bannerTimerRef.current = undefined;
+  }, [tenantId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -269,7 +282,7 @@ export function PinnedWidgetsPage() {
       </span>
       {desktopState.available ? (
         <span
-          className="inline-flex min-h-7 items-center rounded-md border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-xs font-medium tabular-nums text-primary"
+          className="inline-flex min-h-7 items-center rounded-md border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] px-2.5 py-0.5 text-xs font-medium tabular-nums text-[var(--app-card-info-text)]"
           data-testid="pinned-widgets-desktop-quota"
         >
           {t(m.desktopQuota, { count: activeFloatingCount, max: maxDesktop })}
@@ -278,6 +291,7 @@ export function PinnedWidgetsPage() {
       {desktopState.available && desktopState.items.length > 0 ? (
         <Button
           data-voice-close
+          data-voice-risk="never"
           disabled={closingAll}
           onClick={() => void handleCloseAllFloating()}
           size="compact"
@@ -316,6 +330,7 @@ export function PinnedWidgetsPage() {
     <LibrarySubpageShell
       backLabel={t(m.backToLibrary)}
       backTo={`/t/${encodeURIComponent(tenantId)}/library`}
+      canvasClassName="bg-app-canvas"
       headerActions={headerActions}
       maxWidthClassName="max-w-5xl"
       subtitle={t(m.pageSubtitle)}
@@ -368,7 +383,7 @@ export function PinnedWidgetsPage() {
         </div>
       ) : items.length === 0 ? (
         <section
-          className="flex flex-col items-center justify-center rounded-2xl bg-card px-6 py-14 text-center shadow-outline"
+          className="flex flex-col items-center justify-center rounded-2xl border border-border bg-card px-6 py-14 text-center"
           data-testid="pinned-widgets-empty"
         >
           <div className="mb-3 flex size-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
@@ -406,7 +421,7 @@ export function PinnedWidgetsPage() {
               {t(m.emptyCtaGoToChat)}
             </Link>
           </div>
-          <div className="mt-5 grid w-full max-w-lg grid-cols-2 gap-2 text-left">
+          <div className="mt-5 grid w-full max-w-lg grid-cols-1 gap-2 text-left sm:grid-cols-2">
             {(
               [
                 { kind: "daily_todo", label: lm.templateDailyTodo },
@@ -908,7 +923,7 @@ function PinnedWidgetCardTile({
   return (
     <article
       className={cn(
-        "flex min-w-0 flex-col gap-3 rounded-2xl border border-border bg-card p-4 shadow-xs transition-colors",
+        "flex min-w-0 flex-col gap-3 rounded-2xl border border-border bg-card p-4 transition-colors",
         widget.size_preset === "wide" && "lg:col-span-2",
       )}
       data-size-preset={widget.size_preset}
@@ -920,7 +935,7 @@ function PinnedWidgetCardTile({
             <div className="flex flex-wrap items-center gap-1.5">
               <input
                 aria-label={t(m.renameInputLabel)}
-                className="h-8 min-w-44 flex-1 rounded-lg border border-border bg-background px-2.5 text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="h-8 min-w-0 basis-full flex-1 rounded-lg border border-border bg-background px-2.5 text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:basis-auto"
                 maxLength={MAX_PINNED_WIDGET_TITLE_CHARS}
                 onChange={(event) => setTitleDraft(event.target.value)}
                 onKeyDown={(event) => {
@@ -941,6 +956,7 @@ function PinnedWidgetCardTile({
                 value={titleDraft}
               />
               <Button
+                data-voice-risk="never"
                 disabled={busy !== null}
                 onClick={() => void handleSaveTitle()}
                 size="compact"
@@ -983,7 +999,7 @@ function PinnedWidgetCardTile({
                 <Icon icon={PencilEdit01Icon} size={13} />
               </button>
               {isFloating || widget.desktop_pinned ? (
-                <span className="inline-flex shrink-0 items-center rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                <span className="inline-flex shrink-0 items-center rounded-full border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-card-info-text)]">
                   {t(m.floatingBadge)}
                 </span>
               ) : null}
@@ -1031,7 +1047,7 @@ function PinnedWidgetCardTile({
       ) : null}
 
       <div
-        className="workspace-scrollbar overflow-y-auto rounded-xl"
+        className="workspace-scrollbar overflow-y-auto rounded-xl bg-app-surface-soft/45"
         style={{ maxHeight: sizePreviewMaxHeight(widget.size_preset) }}
       >
         <HtmlFragmentFrame
@@ -1090,6 +1106,7 @@ function PinnedWidgetCardTile({
                     ? "bg-app-surface text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground",
                 )}
+                data-voice-risk="never"
                 disabled={busy !== null}
                 key={preset}
                 onClick={() => void handleChangeSize(preset)}
@@ -1105,6 +1122,7 @@ function PinnedWidgetCardTile({
           {desktopAvailable ? (
             <Button
               data-voice-close={isFloating ? "" : undefined}
+              data-voice-risk="never"
               disabled={busy !== null}
               onClick={() => void handleToggleFloat()}
               size="compact"

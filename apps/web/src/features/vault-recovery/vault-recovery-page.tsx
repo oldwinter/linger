@@ -34,6 +34,7 @@ import {
   type VaultMirrorRedactionFinding,
   type VaultMirrorSettingsPatchRequest,
 } from "@/features/teamhub/teamhub-vault-mirror-client";
+import { parseValidRecoveryTriggerParam } from "@/features/wiki/clarity-lingerx/dream-curation-model";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -95,6 +96,9 @@ export function VaultRecoveryPage({
     searchParams.get("tab") === "snapshots" ? "snapshots" : "mirror";
   const selectedSnapshotParam =
     searchParams.get("snapshot")?.trim() || undefined;
+  const urlTriggerFilter = parseValidRecoveryTriggerParam(
+    searchParams.get("trigger"),
+  );
 
   const client = useMemo(
     () => clientOverride ?? createVaultMirrorClient(),
@@ -103,12 +107,16 @@ export function VaultRecoveryPage({
   const desktopBridge = desktopBridgeOverride ?? desktopVaultMirror();
   const platform = desktopPlatform();
 
+  const [prevTenantId, setPrevTenantId] = useState(tenantId);
+  const [prevUrlTrigger, setPrevUrlTrigger] = useState<
+    RecoverySnapshotTrigger | ""
+  >(urlTriggerFilter);
   const [selectedFilePath, setSelectedFilePath] = useState<string | undefined>(
     undefined,
   );
   const [triggerFilter, setTriggerFilter] = useState<
     RecoverySnapshotTrigger | ""
-  >("");
+  >(urlTriggerFilter);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [blockedSecrets, setBlockedSecrets] = useState<
@@ -120,6 +128,22 @@ export function VaultRecoveryPage({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [backupNote, setBackupNote] = useState("");
   const [downloadingZip, setDownloadingZip] = useState(false);
+
+  if (prevTenantId !== tenantId) {
+    setPrevTenantId(tenantId);
+    setPrevUrlTrigger(urlTriggerFilter);
+    setSelectedFilePath(undefined);
+    setTriggerFilter(urlTriggerFilter);
+    setNotice(null);
+    setErrorText(null);
+    setBlockedSecrets([]);
+    setUndoRollbackSafetyId(null);
+    setCreateDialogOpen(false);
+    setBackupNote("");
+  } else if (prevUrlTrigger !== urlTriggerFilter) {
+    setPrevUrlTrigger(urlTriggerFilter);
+    setTriggerFilter(urlTriggerFilter);
+  }
 
   const syncPendingRef = useRef(false);
   const createSnapshotPendingRef = useRef(false);

@@ -769,7 +769,7 @@ export function LivePanelCard({
   return (
     <article
       className={cn(
-        "flex min-w-0 flex-col gap-3 rounded-2xl border border-border bg-card shadow-xs transition-colors",
+        "flex min-w-0 flex-col gap-3 rounded-2xl border border-border bg-card transition-colors",
         isCompact ? "p-3" : "p-4",
         variant === "full" && widget.size_preset === "wide" && "lg:col-span-2",
       )}
@@ -787,7 +787,7 @@ export function LivePanelCard({
               <h2 className="truncate text-sm font-semibold text-foreground">
                 {widget.title}
               </h2>
-              <span className="inline-flex shrink-0 items-center rounded-full border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+              <span className="inline-flex shrink-0 items-center rounded-full border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--app-card-info-text)]">
                 {t(m.livePanelBadge)}
               </span>
             </div>
@@ -826,6 +826,7 @@ export function LivePanelCard({
           <Button
             aria-label={t(m.refreshNow)}
             data-testid={`live-panel-refresh-${widget.id}`}
+            data-voice-risk="never"
             disabled={busyOp === "refresh"}
             onClick={() => void handleRefresh()}
             size="compact"
@@ -981,6 +982,7 @@ export function LivePanelCard({
                 ? "border-primary/40 bg-primary/10 text-primary"
                 : "border-border bg-app-surface text-muted-foreground hover:text-foreground",
             )}
+            data-voice-risk="never"
             disabled={busyOp !== null}
             onClick={() => void handleToggleDock("dock_home")}
             type="button"
@@ -998,6 +1000,7 @@ export function LivePanelCard({
                 ? "border-primary/40 bg-primary/10 text-primary"
                 : "border-border bg-app-surface text-muted-foreground hover:text-foreground",
             )}
+            data-voice-risk="never"
             disabled={busyOp !== null}
             onClick={() => void handleToggleDock("dock_sidebar")}
             type="button"
@@ -1015,6 +1018,7 @@ export function LivePanelCard({
                 ? "border-primary/40 bg-primary/10 text-primary"
                 : "border-border bg-app-surface text-muted-foreground hover:text-foreground",
             )}
+            data-voice-risk="never"
             disabled={busyOp !== null}
             onClick={() => void handleToggleFloat()}
             type="button"
