@@ -6,7 +6,6 @@ import { useT } from "@/i18n/use-translation";
 
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 
-import { ActorAvatar } from "../members/actor-avatar";
 import type { PanelCreateChoice } from "./panel-create-items";
 import { resolvePanelCreateIcon } from "./panel-tab-icons";
 import { routinesMessages } from "./routines.messages";
@@ -86,12 +85,12 @@ export function PanelEmptyState({
               onClick={onOpenAgentInfo}
               type="button"
             >
-              <ActorAvatar
-                actorId={agent.id}
-                kind="agent"
-                name={agent.display_name}
-                size="nav"
-              />
+              <span
+                aria-hidden="true"
+                className="grid size-8 shrink-0 place-items-center rounded-lg bg-app-hover text-app-ink"
+              >
+                <Icon icon={resolvePanelCreateIcon("agentInfo")} size={16} />
+              </span>
               <span className="min-w-0 flex-1">
                 <span className="block text-sm font-semibold text-app-ink">
                   {t(m.agentInfo)}

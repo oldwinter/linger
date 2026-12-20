@@ -382,23 +382,26 @@ export function ResourceHealthCapsule({
   }
 
   const isCritical = health.hostMemoryPressure === "critical";
-  const dotClass = isCritical
-    ? "bg-[var(--app-status-danger-text)]"
-    : isElevated
-      ? "bg-[var(--app-status-warning-text)]"
-      : "bg-[var(--app-status-success-text)]";
-
-  const pillToneClass = isCritical
-    ? resourceStatusToneClass("danger")
-    : isElevated
-      ? resourceStatusToneClass("warning")
-      : "border-border/80 bg-app-surface text-muted-foreground hover:bg-app-hover hover:text-foreground";
-
-  const label = isSimple
-    ? health.knownOrphanCount > 0
+  const memory = formatShortGigabytes(health.hostRamUsedBytes);
+  const warning =
+    health.knownOrphanCount > 0
       ? t(m.capsuleSimpleLeftovers, { count: health.knownOrphanCount })
-      : t(m.capsuleSimpleHigh)
-    : formatShortGigabytes(health.hostRamUsedBytes);
+      : t(m.capsuleSimpleHigh);
+  const pressure = t(
+    isCritical
+      ? m.expertPressureCritical
+      : health.hostMemoryPressure === "warning"
+        ? m.expertPressureWarning
+        : m.expertPressureNormal,
+  );
+  const description =
+    health.knownOrphanCount > 0
+      ? t(m.capsuleAriaWithLeftovers, {
+          memory,
+          pressure,
+          count: health.knownOrphanCount,
+        })
+      : t(m.capsuleAriaLabel, { memory, pressure });
 
   return (
     <div
@@ -410,10 +413,16 @@ export function ResourceHealthCapsule({
         aria-controls={popoverId}
         aria-expanded={open}
         aria-haspopup="dialog"
-        aria-label={t(m.capsuleAriaLabel)}
+        aria-label={description}
+        title={description}
         className={cn(
-          "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          pillToneClass,
+          "inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-md text-xs transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          compact ? "w-7" : "px-1.5",
+          isCritical
+            ? "text-[var(--app-status-danger-text)]"
+            : isElevated
+              ? "text-[var(--app-status-warning-text)]"
+              : "text-muted-foreground hover:text-foreground",
         )}
         data-desktop-no-drag=""
         data-resource-pressure={health.hostMemoryPressure}
@@ -427,14 +436,12 @@ export function ResourceHealthCapsule({
         ) : (
           <span
             aria-hidden="true"
-            className={cn("h-1.5 w-1.5 rounded-full", dotClass)}
+            className="size-1.5 rounded-full bg-[var(--app-status-success-text)]"
           />
         )}
-        {compact && !isElevated ? null : (
-          <span
-            className={cn("truncate tabular-nums", !isSimple && "font-mono")}
-          >
-            {label}
+        {!compact && (
+          <span className="whitespace-nowrap tabular-nums">
+            {isSimple ? warning : memory}
           </span>
         )}
       </button>

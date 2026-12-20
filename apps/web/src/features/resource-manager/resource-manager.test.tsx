@@ -1028,7 +1028,36 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
     expect(screen.getByTestId("popover-view-all")).toBeInTheDocument();
   });
 
-  it("stays visible as monospace GB pill in Expert Mode even when host is healthy", async () => {
+  it("keeps compact memory warnings named, keyboard dismissible and icon-only", async () => {
+    const client = makeMockClient(
+      makeHealth({ hostMemoryPressure: "critical", knownOrphanCount: 2 }),
+      makeSnapshot(),
+    );
+    render(
+      wrapWithInterfaceMode(
+        true,
+        <ResourceHealthCapsule compact client={client} tenantId="tenant-1" />,
+      ),
+    );
+    const capsule = await screen.findByRole("button", {
+      name: /Computer memory health.*11.4 GB.*CRITICAL.*2 Leftover/,
+    });
+    expect(capsule).toHaveAttribute(
+      "title",
+      capsule.getAttribute("aria-label"),
+    );
+    expect(capsule).toHaveClass("w-7", "h-7", "focus-visible:ring-2");
+    expect(capsule.textContent).toBe("");
+    expect(capsule.querySelector("svg")).toBeInTheDocument();
+    expect(capsule).toHaveAttribute("aria-haspopup", "dialog");
+    fireEvent.click(capsule);
+    expect(capsule).toHaveAttribute("aria-expanded", "true");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(capsule).toHaveAttribute("aria-expanded", "false");
+    expect(capsule).toHaveFocus();
+  });
+
+  it("keeps the Expert memory amount readable without a filled capsule", async () => {
     const client = makeMockClient(
       makeHealth({
         hostMemoryPressure: "normal",
@@ -1045,6 +1074,9 @@ describe("ResourceHealthCapsule adaptive visibility", () => {
 
     const capsule = await screen.findByTestId("resource-health-capsule");
     expect(capsule).toHaveTextContent("11.4 GB");
+    expect(capsule).toHaveClass("px-1.5", "gap-1");
+    expect(capsule).not.toHaveClass("border");
+    expect(capsule).toHaveAccessibleName(/Computer memory health.*11.4 GB/);
   });
 
   it("registers Cmd+K jump entry pointing to /settings/system?tab=resources", () => {
