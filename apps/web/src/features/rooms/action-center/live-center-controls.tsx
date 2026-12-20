@@ -33,6 +33,7 @@ import {
   type LiveCenterFilterState,
   type LiveCenterView,
 } from "./live-center-model";
+import { normalizeAgentIdentityToken } from "./live-center-row-meta";
 import {
   AgentTaskStatusIcon,
   LIVE_CENTER_FILTER_ITEM_BTN,
@@ -411,7 +412,15 @@ export function LiveCenterRecentlyCompletedSection({
                     </p>
                   )}
                   <p className="truncate text-[11px] text-muted-foreground">
-                    {[item.assigneeName, originRoomName, completedLabel]
+                    {[
+                      item.assigneeName,
+                      originRoomName &&
+                      normalizeAgentIdentityToken(originRoomName) !==
+                        normalizeAgentIdentityToken(item.assigneeName)
+                        ? originRoomName
+                        : undefined,
+                      completedLabel,
+                    ]
                       .filter(Boolean)
                       .join(" · ")}
                   </p>

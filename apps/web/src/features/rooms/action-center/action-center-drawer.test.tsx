@@ -1094,8 +1094,17 @@ describe("ActionCenterDrawer", () => {
     expect(within(waitingRegion).queryByText("checks_pending")).toBeNull();
     expect(within(waitingRegion).getByText("Quota reset")).toBeVisible();
     expect(within(waitingRegion).queryByText(/quota_reset/)).toBeNull();
+    // Same-agent delegated specialist is deduplicated on Live Center rows while preserving attribution tooltip.
+    expect(within(waitingRegion).getAllByText("Security Auditor")).toHaveLength(
+      1,
+    );
     expect(
-      within(waitingRegion).getByText("Executing Agent: Security Auditor"),
+      within(waitingRegion).queryByText("Executing Agent: Security Auditor"),
+    ).toBeNull();
+    expect(
+      within(waitingRegion).getByTitle(
+        "Delegated by Command Center to Security Auditor",
+      ),
     ).toBeVisible();
     expect(
       within(waitingRegion).getByRole("button", { name: "Resume" }),

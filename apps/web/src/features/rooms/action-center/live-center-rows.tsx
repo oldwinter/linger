@@ -24,13 +24,10 @@ import type {
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
 import {
-  delegatedSpecialistAgent,
-  WorkItemSpecialistBadge,
-} from "@/features/work-items/work-item-delegated-specialist";
-import {
   ExternalLinkChips,
   formatWakeSource,
 } from "@/features/work-items/work-item-external-links";
+import { workItemsMessages as wm } from "@/features/work-items/work-items.messages";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 import { formatDateTime } from "@/lib/date-format";
@@ -60,7 +57,12 @@ import type {
 } from "./action-center-summary";
 import { actionCenterMessages as m } from "./action-center.messages";
 import { liveCenterDismissMessages as dm } from "./live-center-dismiss.messages";
+import { liveCenterLayoutMessages as lm } from "./live-center-layout.messages";
 import type { LiveCenterWorkItemEntry } from "./live-center-model";
+import {
+  normalizeAgentIdentityToken,
+  resolveLiveCenterRowAgentPresentation,
+} from "./live-center-row-meta";
 import {
   AgentTaskStatusIcon,
   LIVE_CENTER_ACTION_HEIGHT as ROW_ACTION_HEIGHT,
@@ -146,7 +148,11 @@ export function LiveCenterSectionHeader({
 }) {
   const content = (
     <>
-      {icon}
+      {icon ? (
+        <span className="flex size-4 shrink-0 items-center justify-center">
+          {icon}
+        </span>
+      ) : null}
       <span className="truncate">{title}</span>
       {count !== undefined && count > 0 ? (
         <span className="text-[11px] tabular-nums text-muted-foreground/80">
@@ -172,7 +178,7 @@ export function LiveCenterSectionHeader({
     return (
       <button
         aria-expanded={!collapsed}
-        className="group/section flex h-7 min-w-0 items-center gap-1.5 rounded-sm px-1.5 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        className="group/section flex h-7 min-w-0 items-center gap-2 rounded-sm px-2 text-left text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         onClick={onToggle}
         type="button"
       >
@@ -182,7 +188,7 @@ export function LiveCenterSectionHeader({
   }
 
   return (
-    <div className="flex h-7 min-w-0 items-center gap-1.5 px-1.5 text-xs font-medium text-muted-foreground">
+    <div className="flex h-7 min-w-0 items-center gap-2 px-2 text-xs font-medium text-muted-foreground">
       {content}
     </div>
   );
@@ -290,14 +296,85 @@ export function LiveCenterWorkItemRow({
     : [];
 
   const externalLinks = item.external_links ?? [];
-  const showMetadataLine =
-    Boolean(agentActor?.display_name) ||
-    Boolean(roomName) ||
-    Boolean(item.wait_reason) ||
-    Boolean(item.wake_source) ||
-    Boolean(entry.snoozedUntil) ||
-    Boolean(delegatedSpecialistAgent(item)) ||
-    externalLinks.length > 0;
+  const {
+    delegatedCoordinatorName,
+    delegatedExecutor,
+    delegatedSpecialistId,
+    distinctRoomName,
+    liveExecutionStartedAt,
+    liveExecutionState,
+    primaryAgent,
+  } = resolveLiveCenterRowAgentPresentation({
+    agentActor,
+    item,
+    roomName,
+    runningTask: entry.runningTask,
+  });
+
+  const delegationTooltip =
+    primaryAgent && delegatedExecutor
+      ? t(lm.delegatedExecutionTooltip, {
+          executor: delegatedExecutor.display_name,
+          owner: primaryAgent.display_name,
+        })
+      : primaryAgent && delegatedSpecialistId && delegatedCoordinatorName
+        ? t(wm.delegatedSpecialistTitle, {
+            coordinator: delegatedCoordinatorName,
+            specialist: primaryAgent.display_name,
+          })
+        : undefined;
+
+  const activeExecutorName =
+    delegatedExecutor?.display_name ?? primaryAgent?.display_name ?? "";
+  const liveExecutionElapsed = liveExecutionStartedAt
+    ? formatTaskElapsed(liveExecutionStartedAt, nowMs)
+    : undefined;
+  const liveExecutionTooltip =
+    liveExecutionState === "waiting_for_approval"
+      ? activeExecutorName
+        ? t(lm.awaitingApprovalByAgentTooltip, { agent: activeExecutorName })
+        : t(m.waitingForApprovalBadge)
+      : liveExecutionState === "running"
+        ? activeExecutorName && liveExecutionElapsed
+          ? t(lm.runningByAgentDurationTooltip, {
+              agent: activeExecutorName,
+              duration: liveExecutionElapsed,
+            })
+          : activeExecutorName
+            ? t(lm.runningByAgentTooltip, { agent: activeExecutorName })
+            : liveExecutionElapsed
+              ? t(m.runningFor, { duration: liveExecutionElapsed })
+              : t(m.runningTaskBadge)
+        : undefined;
+
+  const liveExecutionBadge = liveExecutionState ? (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px text-[10px] leading-3.5 font-medium",
+        liveExecutionState === "waiting_for_approval"
+          ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+          : "bg-(--app-status-success-surface) text-(--app-status-success-text)",
+      )}
+      data-live-execution={liveExecutionState}
+      data-testid={`live-center-work-item-execution-${item.id}`}
+      title={liveExecutionTooltip}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          "size-1.5 shrink-0 rounded-full motion-safe:animate-pulse",
+          liveExecutionState === "waiting_for_approval"
+            ? "bg-app-warning"
+            : "bg-app-success",
+        )}
+      />
+      <span>
+        {liveExecutionState === "waiting_for_approval"
+          ? t(m.waitingForApprovalBadge)
+          : t(m.runningTaskBadge)}
+      </span>
+    </span>
+  ) : null;
 
   const hasQuickActions =
     canResume ||
@@ -319,7 +396,7 @@ export function LiveCenterWorkItemRow({
       role="listitem"
     >
       <div className="relative flex min-w-0 items-start gap-2">
-        <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
+        <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
           <AgentTaskStatusIcon
             group={group}
             muted={snoozed}
@@ -328,18 +405,21 @@ export function LiveCenterWorkItemRow({
         </span>
 
         <button
-          className="flex min-w-0 flex-1 flex-col gap-0.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          aria-label={t(tm.openItem, {
+            number: item.number,
+            title: item.title,
+          })}
+          className="flex min-w-0 flex-1 flex-col gap-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           onClick={onOpen}
           onKeyDown={onKeyDown}
           ref={registerRef}
           title={item.title}
           type="button"
         >
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className={LIVE_CENTER_MONO_META}>#{item.number}</span>
+          <div className="flex min-w-0 items-center gap-2">
             <span
               className={cn(
-                "min-w-0 flex-1 truncate text-[13px] leading-5 font-medium",
+                "min-w-0 flex-1 truncate text-[13px] leading-5 font-medium tracking-[-0.005em]",
                 isClosed || snoozed
                   ? "text-muted-foreground"
                   : "text-foreground",
@@ -349,7 +429,7 @@ export function LiveCenterWorkItemRow({
             </span>
             <span
               className={cn(
-                "shrink-0 text-[11px] tabular-nums text-muted-foreground",
+                "shrink-0 text-[11px] tabular-nums text-muted-foreground/80",
                 hasQuickActions &&
                   "group-hover/item:invisible group-focus-within/item:invisible group-has-[[aria-expanded=true]]/item:invisible",
               )}
@@ -360,39 +440,153 @@ export function LiveCenterWorkItemRow({
             </span>
           </div>
 
-          {showMetadataLine ? (
-            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-4 text-muted-foreground">
-              {agentActor ? (
-                <span className="inline-flex min-w-0 items-center gap-1">
+          <div
+            className="flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-4 text-muted-foreground"
+            data-testid={`live-center-work-item-meta-${item.id}`}
+          >
+            {primaryAgent && delegatedExecutor ? (
+              <span
+                className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 text-foreground/75"
+                data-delegated-specialist={delegatedSpecialistId}
+                data-testid={`live-center-delegation-${item.id}`}
+                title={delegationTooltip}
+              >
+                <span className="inline-flex min-w-0 max-w-full items-center gap-1">
                   <ActorAvatar
-                    actorId={agentActor.id}
+                    actorId={primaryAgent.id}
                     kind="agent"
-                    name={agentActor.display_name}
+                    name={primaryAgent.display_name}
+                    showTitle={false}
+                    size="micro"
+                  />
+                  <span
+                    className="min-w-0 truncate"
+                    title={primaryAgent.display_name}
+                  >
+                    {primaryAgent.display_name}
+                  </span>
+                </span>
+                <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                  <span className="inline-flex min-w-0 items-center gap-1">
+                    <span
+                      aria-hidden="true"
+                      className="shrink-0 text-muted-foreground/65"
+                    >
+                      →
+                    </span>
+                    <span className="inline-flex min-w-0 items-center gap-1 rounded bg-muted/75 px-1 py-px text-foreground/85 ring-1 ring-inset ring-border/60 group-hover/item:bg-card/85">
+                      <ActorAvatar
+                        actorId={delegatedExecutor.id}
+                        kind="agent"
+                        name={delegatedExecutor.display_name}
+                        showTitle={false}
+                        size="micro"
+                      />
+                      <span
+                        className="min-w-0 truncate font-medium"
+                        title={delegatedExecutor.display_name}
+                      >
+                        {delegatedExecutor.display_name}
+                      </span>
+                    </span>
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="shrink-0 text-muted-foreground/45"
+                  >
+                    ·
+                  </span>
+                  <span
+                    className={cn(
+                      LIVE_CENTER_MONO_META,
+                      "text-muted-foreground/75",
+                    )}
+                  >
+                    #{item.number}
+                  </span>
+                  {liveExecutionBadge}
+                </span>
+              </span>
+            ) : primaryAgent ? (
+              <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+                <span
+                  className="inline-flex min-w-0 items-center gap-1"
+                  data-delegated-specialist={delegatedSpecialistId}
+                >
+                  <ActorAvatar
+                    actorId={primaryAgent.id}
+                    kind="agent"
+                    name={primaryAgent.display_name}
                     showTitle={false}
                     size="micro"
                   />
                   <span
                     className="min-w-0 truncate text-foreground/75"
-                    title={agentActor.display_name}
+                    title={delegationTooltip ?? primaryAgent.display_name}
                   >
-                    {agentActor.display_name}
+                    {primaryAgent.display_name}
                   </span>
                 </span>
-              ) : null}
-              {roomName && roomName !== agentActor?.display_name ? (
-                <span className="min-w-0 truncate" title={roomName}>
-                  {roomName}
+                <span
+                  aria-hidden="true"
+                  className="shrink-0 text-muted-foreground/45"
+                >
+                  ·
                 </span>
-              ) : null}
-              {item.wake_source ? (
-                <span className="inline-flex items-center gap-0.5">
+                <span
+                  className={cn(
+                    LIVE_CENTER_MONO_META,
+                    "text-muted-foreground/75",
+                  )}
+                >
+                  #{item.number}
+                </span>
+                {liveExecutionBadge}
+              </span>
+            ) : (
+              <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+                <span
+                  className={cn(
+                    LIVE_CENTER_MONO_META,
+                    "text-muted-foreground/75",
+                  )}
+                >
+                  #{item.number}
+                </span>
+                {liveExecutionBadge}
+              </span>
+            )}
+            {distinctRoomName ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="shrink-0 text-muted-foreground/45"
+                >
+                  ·
+                </span>
+                <span
+                  className="min-w-0 truncate text-muted-foreground"
+                  title={distinctRoomName}
+                >
+                  {distinctRoomName}
+                </span>
+              </>
+            ) : null}
+            {item.wake_source ? (
+              <>
+                <span
+                  aria-hidden="true"
+                  className="shrink-0 text-muted-foreground/45"
+                >
+                  ·
+                </span>
+                <span className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground">
                   <Icon icon={Clock01Icon} size={10} />
                   <span>{formatWakeSource(item.wake_source, t)}</span>
                 </span>
-              ) : null}
-              <WorkItemSpecialistBadge item={item} />
-            </div>
-          ) : null}
+              </>
+            ) : null}
+          </div>
 
           {item.wait_reason ? (
             <p className="line-clamp-2 min-w-0 text-xs leading-4 text-muted-foreground [overflow-wrap:anywhere]">
@@ -683,7 +877,9 @@ export function LiveCenterRunningTaskRow({
           <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
             {[
               task.assignee_name,
-              originRoomName
+              originRoomName &&
+              normalizeAgentIdentityToken(originRoomName) !==
+                normalizeAgentIdentityToken(task.assignee_name)
                 ? t(m.originRoomLabel, { name: originRoomName })
                 : undefined,
             ]

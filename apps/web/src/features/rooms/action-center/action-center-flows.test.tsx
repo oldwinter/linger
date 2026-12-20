@@ -404,8 +404,16 @@ describe("ActionCenterDrawer external access, delegated specialist, snooze, and 
     const waitingRegion = await screen.findByRole("region", {
       name: "Waiting",
     });
+    expect(within(waitingRegion).getAllByText("Security Auditor")).toHaveLength(
+      1,
+    );
     expect(
-      within(waitingRegion).getByText("Executing Agent: Security Auditor"),
+      within(waitingRegion).queryByText("Executing Agent: Security Auditor"),
+    ).toBeNull();
+    expect(
+      within(waitingRegion).getByTitle(
+        "Delegated by Command Center to Security Auditor",
+      ),
     ).toBeVisible();
     expect(within(waitingRegion).getByText("GitHub · PR #408")).toBeVisible();
 
