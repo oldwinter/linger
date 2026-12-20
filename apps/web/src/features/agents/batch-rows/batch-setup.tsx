@@ -1,6 +1,7 @@
 import { useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 
 import type { Batch } from "./batch";
@@ -88,19 +89,20 @@ export function BatchSetup({
         <label htmlFor={id} className="font-medium">
           {t(m.model)}
         </label>
-        <select
-          id={id}
-          value={models.includes(model) ? model : ""}
-          onChange={(event) => setModel(event.target.value)}
+        <Select
+          aria-label={t(m.model)}
           className={field + " order-last basis-full sm:order-none sm:flex-1"}
+          id={id}
+          onValueChange={setModel}
+          placeholder={t(m.choose)}
+          value={models.includes(model) ? model : ""}
         >
-          <option value="">{t(m.choose)}</option>
           {models.map((name) => (
-            <option key={name} value={name}>
+            <SelectItem key={name} value={name}>
               {name}
-            </option>
+            </SelectItem>
           ))}
-        </select>
+        </Select>
         <Button size="compact" onClick={refresh}>
           {t(m.refresh)}
         </Button>

@@ -20,10 +20,10 @@ func TestBatchModelExactDiscoveryAndNoFallback(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/models":
 			if removed.Load() {
-				fmt.Fprint(w, `{"data":[{"id":"other"}]}`)
+				_, _ = fmt.Fprint(w, `{"data":[{"id":"other"}]}`)
 				return
 			}
-			fmt.Fprint(w, `{"data":[{"id":"auto"},{"id":"default"},{"id":"other"},{"id":"a--b"},{"id":"embedding-x"}]}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"auto"},{"id":"default"},{"id":"other"},{"id":"a--b"},{"id":"embedding-x"}]}`)
 		case "/v1/chat/completions":
 			var wire map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
@@ -34,16 +34,16 @@ func TestBatchModelExactDiscoveryAndNoFallback(t *testing.T) {
 			}
 			switch posts.Add(1) {
 			case 2:
-				http.Error(w, "rejected", 400)
+				http.Error(w, "rejected", http.StatusBadRequest)
 				return
 			case 3:
-				http.Error(w, "timeout", 504)
+				http.Error(w, "timeout", http.StatusGatewayTimeout)
 				return
 			case 4:
-				fmt.Fprint(w, `{"choices":[{"message":{"content":"untrusted","tool_calls":[{}]}}]}`)
+				_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"untrusted","tool_calls":[{}]}}]}`)
 				return
 			}
-			fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+			_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"ok"}}]}`)
 		default:
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}

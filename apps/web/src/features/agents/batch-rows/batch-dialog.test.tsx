@@ -50,7 +50,8 @@ it("requires explicit model and confirmation, sends mapped input only and retrie
   await click("Text");
   const sample = screen.getByRole("button", { name: "Try first 2" });
   expect(sample).toBeDisabled();
-  fireEvent.change(select, { target: { value: "local" } });
+  fireEvent.click(select);
+  fireEvent.click(await screen.findByRole("option", { name: "local" }));
   expect(bodies).toEqual([]);
   fireEvent.click(sample);
   await screen.findByText("The model rejected this input.");
