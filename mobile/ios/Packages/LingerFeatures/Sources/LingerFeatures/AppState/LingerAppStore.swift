@@ -112,6 +112,32 @@ public final class LingerAppStore {
     public var debugExpandAnswerReceipts: Bool = false
     internal var demoResolvedDecisionCards: [String: DecisionCardDTO] = [:]
 
+    // Wave 5 Live Ops, Run Watch, Agents & Compute state
+    public var liveSubTab: LiveTabKey = .overview
+    public var liveNavigationPath: [LiveNavDestination] = []
+    public var liveFilterState: LiveOpsFilterState = LiveOpsFilterState()
+    public var liveScrollAnchorId: String?
+    public var liveLastReturnedItemId: String?
+    public var liveRoundTripFocusCount: Int = 0
+    public private(set) var opsController: OpsController
+    public var runWatchEventsByRunId: [String: [ParsedPresentationEventDTO]] = [:]
+    public var runWatchSyncingByRunId: [String: Bool] = [:]
+    public var runWatchBusyByRunId: [String: Bool] = [:]
+    public var runWatchErrorByRunId: [String: String] = [:]
+    public var liveTerminalBusySessionIds: Set<String> = []
+    public var liveSnoozeTargetDecision: PendingDecisionDTO?
+    public var liveStopRunTarget: RoomRunStatusDTO?
+    public var liveStopTaskTarget: TenantRunningTaskDTO?
+    public var liveDestructiveTerminalTarget: (terminal: BlockedTerminalDTO, replyText: String)?
+    public var debugScrollComputeToModelsOnLaunch: Bool = false
+    public var debugScrollComputeToModelsTrigger: UInt64 = 0
+    internal var demoStoppedRunIds: Set<String> = []
+    internal var demoResumedRunsByOldId: [String: RoomRunStatusDTO] = [:]
+    internal var demoCancelledTaskIds: Set<String> = []
+    internal var demoSnoozedDecisionIds: Set<String> = []
+    internal var demoUnsnoozedDecisionIds: Set<String> = []
+    internal var demoResolvedTerminalSessionIds: Set<String> = []
+
     // Security, Isolation & Discovery
     public let isolation: AccountIsolationCoordinator
     public let lockController: AppLockController
@@ -124,6 +150,7 @@ public final class LingerAppStore {
     public var autoplayWave2: Bool { launchConfig.autoplayWave2 }
     public var autoplayWave3: Bool { launchConfig.autoplayWave3 }
     public var autoplayWave4: Bool { launchConfig.autoplayWave4 }
+    public var autoplayWave5: Bool { launchConfig.autoplayWave5 }
 
     internal let bridge: any CoreBridgeClient
     internal let launchConfig: LaunchConfiguration
@@ -194,7 +221,14 @@ public final class LingerAppStore {
             initiallyEnabled: launchConfig.startBiometricLocked,
             initiallyLocked: launchConfig.startBiometricLocked
         )
+        self.opsController = OpsController(gateway: CoreBridgeOpsGateway(bridge: bridge))
         self.simulatedOfflineOverride = launchConfig.simulateOffline
+        self.opsController = OpsController(
+            gateway: CoreBridgeOpsGateway(bridge: bridge),
+            onToast: { [weak self] message, isError in
+                self?.showToast(message, isError: isError)
+            }
+        )
     }
 
     // MARK: - Computed Helpers
@@ -370,7 +404,8 @@ public final class LingerAppStore {
     }
 
     public func avatarSpec(forActorId actorId: String, fallbackSeed: String) -> TownAvatarSpec {
-        let resolved = roomsScope.actorAvatars[actorId]
+        let resolved = opsController.state.actorAvatars[actorId]
+            ?? roomsScope.actorAvatars[actorId]
             ?? liveScope.actorAvatars[actorId]
             ?? libraryScope.actorAvatars[actorId]
         return TownAvatarSpec.from(
@@ -440,6 +475,7 @@ public final class LingerAppStore {
             applyWave2DebugLaunchConfiguration()
             await applyWave3DebugLaunchConfiguration()
             await applyWave4DebugLaunchConfiguration()
+            await applyWave5DebugLaunchConfiguration()
             await flushDeepLinksIfReady()
         } catch {
             startupError = error.localizedDescription
@@ -1548,10 +1584,12 @@ public final class LingerAppStore {
                 if Task.isCancelled { break }
                 switch envelope.type {
                 case "snapshot.changed":
+                    let dirty = envelope.data?.objectValue?["dirty"]?.arrayValue?.compactMap(\.stringValue) ?? []
                     await self.refreshAllScopes()
                     if let activeRoom = self.activeOpenRoomId {
                         await self.refreshRoomDetail(roomId: activeRoom)
                     }
+                    await self.handleWave5DirtyScopes(dirty)
                 case "route.changed":
                     if let ev = try? envelope.data?.decode(RouteEventDTO.self),
                        ev.kind == "upgrade",

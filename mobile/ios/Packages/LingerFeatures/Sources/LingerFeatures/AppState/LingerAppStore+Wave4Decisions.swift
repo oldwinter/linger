@@ -220,11 +220,23 @@ extension LingerAppStore {
             roomDetailsById[roomId] = detail
         }
         roomsScope.pendingDecisions.removeAll { $0.card.decisionId == card.decisionId }
-        liveScope = LiveScopeDTO(
-            pendingDecisions: liveScope.pendingDecisions.filter { $0.card.decisionId != card.decisionId },
-            blockedTerminals: liveScope.blockedTerminals,
-            actorAvatars: liveScope.actorAvatars,
-            needsYouAvailable: liveScope.needsYouAvailable
+        liveScope = enrichWave5LiveScope(
+            LiveScopeDTO(
+                activeRuns: liveScope.activeRuns,
+                runningTasks: liveScope.runningTasks,
+                pendingDecisions: liveScope.pendingDecisions.filter { $0.card.decisionId != card.decisionId },
+                snoozedDecisions: liveScope.snoozedDecisions,
+                blockedTerminals: liveScope.blockedTerminals,
+                snoozedTerminals: liveScope.snoozedTerminals,
+                waitingWorkItems: liveScope.waitingWorkItems,
+                snoozedWorkItems: liveScope.snoozedWorkItems,
+                computers: liveScope.computers,
+                localModels: liveScope.localModels,
+                modelSource: liveScope.modelSource,
+                actorAvatars: liveScope.actorAvatars,
+                needsYouAvailable: liveScope.needsYouAvailable,
+                needsYouCounts: liveScope.needsYouCounts
+            )
         )
 
         if submission.outbound {

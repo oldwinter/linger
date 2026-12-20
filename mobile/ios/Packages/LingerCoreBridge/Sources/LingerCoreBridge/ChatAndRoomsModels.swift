@@ -385,15 +385,49 @@ public struct RoomRunStatusAgentRefDTO: Codable, Sendable, Equatable {
     }
 }
 
+public enum RunStatusConstants {
+    public static let active = "active"
+    public static let completed = "completed"
+    public static let aborted = "aborted"
+}
+
+public enum RunRecoveryOriginConstants {
+    public static let autoRestart = "auto_restart"
+    public static let manualResume = "manual_resume"
+}
+
+public enum RunRecoverySuppressionConstants {
+    public static let manualQuit = "manual_quit"
+    public static let stale = "stale"
+    public static let disabled = "disabled"
+    public static let attemptCapReached = "attempt_cap_reached"
+    public static let fastCrash = "fast_crash"
+}
+
 public struct RoomRunStatusDTO: Codable, Sendable, Equatable, Identifiable {
     public var id: String { runId }
     public let runId: String
     public let roomId: String
     public let agent: RoomRunStatusAgentRefDTO
-    public let status: String
+    public var status: String
     public let visibilityTitle: String?
     public let eventOrdinal: Int64
+    public let replied: Bool
+    public let stopReason: String?
+    public let createdAt: String
     public let updatedAt: String
+    public let finishedAt: String?
+    public let failure: AgentRuntimeExecutionFailureDTO?
+    public let usage: RoomRunUsageSummaryDTO?
+    public let recoveryOrigin: String?
+    public let resumedFromRunId: String?
+    public var resumeAvailable: Bool?
+    public let recoverySuppressionReason: String?
+    public let recoveryInterruptedCause: String?
+    public let recoveryAttemptNumber: Int?
+    public let recoveryMaxAttempts: Int?
+    /// Explicit origin message ID when returned by server/corebridge for safe source jump.
+    public let sourceMessageId: String?
 
     enum CodingKeys: String, CodingKey {
         case runId = "run_id"
@@ -401,21 +435,65 @@ public struct RoomRunStatusDTO: Codable, Sendable, Equatable, Identifiable {
         case agent, status
         case visibilityTitle = "visibility_title"
         case eventOrdinal = "event_ordinal"
+        case replied
+        case stopReason = "stop_reason"
+        case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case finishedAt = "finished_at"
+        case failure, usage
+        case recoveryOrigin = "recovery_origin"
+        case resumedFromRunId = "resumed_from_run_id"
+        case resumeAvailable = "resume_available"
+        case recoverySuppressionReason = "recovery_suppression_reason"
+        case recoveryInterruptedCause = "recovery_interrupted_cause"
+        case recoveryAttemptNumber = "recovery_attempt_number"
+        case recoveryMaxAttempts = "recovery_max_attempts"
+        case sourceMessageId = "source_message_id"
     }
 
     public var isActive: Bool {
-        status.lowercased() == "active"
+        status.lowercased() == RunStatusConstants.active
+    }
+
+    public var isAutoResumed: Bool {
+        recoveryOrigin == RunRecoveryOriginConstants.autoRestart
+    }
+
+    public var isManualResumed: Bool {
+        recoveryOrigin == RunRecoveryOriginConstants.manualResume
+    }
+
+    public var canManualResume: Bool {
+        resumeAvailable == true && !isActive
+    }
+
+    public var isCapExhausted: Bool {
+        recoverySuppressionReason == RunRecoverySuppressionConstants.attemptCapReached
+            || recoverySuppressionReason == RunRecoverySuppressionConstants.fastCrash
     }
 
     public init(
         runId: String = "",
         roomId: String = "",
         agent: RoomRunStatusAgentRefDTO = RoomRunStatusAgentRefDTO(),
-        status: String = "active",
+        status: String = RunStatusConstants.active,
         visibilityTitle: String? = nil,
         eventOrdinal: Int64 = 0,
-        updatedAt: String = ""
+        replied: Bool = false,
+        stopReason: String? = nil,
+        createdAt: String = "",
+        updatedAt: String = "",
+        finishedAt: String? = nil,
+        failure: AgentRuntimeExecutionFailureDTO? = nil,
+        usage: RoomRunUsageSummaryDTO? = nil,
+        recoveryOrigin: String? = nil,
+        resumedFromRunId: String? = nil,
+        resumeAvailable: Bool? = nil,
+        recoverySuppressionReason: String? = nil,
+        recoveryInterruptedCause: String? = nil,
+        recoveryAttemptNumber: Int? = nil,
+        recoveryMaxAttempts: Int? = nil,
+        sourceMessageId: String? = nil
     ) {
         self.runId = runId
         self.roomId = roomId
@@ -423,7 +501,21 @@ public struct RoomRunStatusDTO: Codable, Sendable, Equatable, Identifiable {
         self.status = status
         self.visibilityTitle = visibilityTitle
         self.eventOrdinal = eventOrdinal
+        self.replied = replied
+        self.stopReason = stopReason
+        self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.finishedAt = finishedAt
+        self.failure = failure
+        self.usage = usage
+        self.recoveryOrigin = recoveryOrigin
+        self.resumedFromRunId = resumedFromRunId
+        self.resumeAvailable = resumeAvailable
+        self.recoverySuppressionReason = recoverySuppressionReason
+        self.recoveryInterruptedCause = recoveryInterruptedCause
+        self.recoveryAttemptNumber = recoveryAttemptNumber
+        self.recoveryMaxAttempts = recoveryMaxAttempts
+        self.sourceMessageId = sourceMessageId
     }
 
     public init(from decoder: any Decoder) throws {
@@ -434,7 +526,21 @@ public struct RoomRunStatusDTO: Codable, Sendable, Equatable, Identifiable {
         self.status = (try? c.decode(String.self, forKey: .status)) ?? ""
         self.visibilityTitle = try? c.decodeIfPresent(String.self, forKey: .visibilityTitle)
         self.eventOrdinal = (try? c.decode(Int64.self, forKey: .eventOrdinal)) ?? 0
+        self.replied = (try? c.decode(Bool.self, forKey: .replied)) ?? false
+        self.stopReason = try? c.decodeIfPresent(String.self, forKey: .stopReason)
+        self.createdAt = (try? c.decode(String.self, forKey: .createdAt)) ?? ""
         self.updatedAt = (try? c.decode(String.self, forKey: .updatedAt)) ?? ""
+        self.finishedAt = try? c.decodeIfPresent(String.self, forKey: .finishedAt)
+        self.failure = try? c.decodeIfPresent(AgentRuntimeExecutionFailureDTO.self, forKey: .failure)
+        self.usage = try? c.decodeIfPresent(RoomRunUsageSummaryDTO.self, forKey: .usage)
+        self.recoveryOrigin = try? c.decodeIfPresent(String.self, forKey: .recoveryOrigin)
+        self.resumedFromRunId = try? c.decodeIfPresent(String.self, forKey: .resumedFromRunId)
+        self.resumeAvailable = try? c.decodeIfPresent(Bool.self, forKey: .resumeAvailable)
+        self.recoverySuppressionReason = try? c.decodeIfPresent(String.self, forKey: .recoverySuppressionReason)
+        self.recoveryInterruptedCause = try? c.decodeIfPresent(String.self, forKey: .recoveryInterruptedCause)
+        self.recoveryAttemptNumber = try? c.decodeIfPresent(Int.self, forKey: .recoveryAttemptNumber)
+        self.recoveryMaxAttempts = try? c.decodeIfPresent(Int.self, forKey: .recoveryMaxAttempts)
+        self.sourceMessageId = try? c.decodeIfPresent(String.self, forKey: .sourceMessageId)
     }
 }
 
@@ -443,33 +549,63 @@ public struct TenantRunningTaskDTO: Codable, Sendable, Equatable, Identifiable {
     public let taskId: String
     public let workItemId: String
     public let originRoomId: String
+    public let assigneeAgentId: String
+    public let assigneeName: String
+    public let assigneeRoomId: String
+    public let startedAt: String
+    public let latestSummary: String
     public let title: String
     public let status: String
+    /// Optional explicit source message ID when directly attached to the task record.
+    public let originMessageId: String?
 
     enum CodingKeys: String, CodingKey {
         case taskId = "task_id"
         case workItemId = "work_item_id"
         case originRoomId = "origin_room_id"
+        case assigneeAgentId = "assignee_agent_id"
+        case assigneeName = "assignee_name"
+        case assigneeRoomId = "assignee_room_id"
+        case startedAt = "started_at"
+        case latestSummary = "latest_summary"
         case title, status
+        case originMessageId = "origin_message_id"
     }
 
     public var isWaitingForApproval: Bool {
-        let lower = status.lowercased()
-        return lower == "waiting_approval" || lower == "blocked" || lower == "waiting_input"
+        let lower = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "waiting_for_approval" || lower == "waiting_approval" || lower == "blocked" || lower == "waiting_input"
+    }
+
+    public var isRunning: Bool {
+        let lower = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "running" || lower == "in_progress" || lower == "working" || lower == "active"
     }
 
     public init(
         taskId: String = "",
         workItemId: String = "",
         originRoomId: String = "",
+        assigneeAgentId: String = "",
+        assigneeName: String = "",
+        assigneeRoomId: String = "",
+        startedAt: String = "",
+        latestSummary: String = "",
         title: String = "",
-        status: String = "running"
+        status: String = "running",
+        originMessageId: String? = nil
     ) {
         self.taskId = taskId
         self.workItemId = workItemId
         self.originRoomId = originRoomId
+        self.assigneeAgentId = assigneeAgentId
+        self.assigneeName = assigneeName
+        self.assigneeRoomId = assigneeRoomId
+        self.startedAt = startedAt
+        self.latestSummary = latestSummary
         self.title = title
         self.status = status
+        self.originMessageId = originMessageId
     }
 
     public init(from decoder: any Decoder) throws {
@@ -477,8 +613,14 @@ public struct TenantRunningTaskDTO: Codable, Sendable, Equatable, Identifiable {
         self.taskId = (try? c.decode(String.self, forKey: .taskId)) ?? ""
         self.workItemId = (try? c.decode(String.self, forKey: .workItemId)) ?? ""
         self.originRoomId = (try? c.decode(String.self, forKey: .originRoomId)) ?? ""
+        self.assigneeAgentId = (try? c.decode(String.self, forKey: .assigneeAgentId)) ?? ""
+        self.assigneeName = (try? c.decode(String.self, forKey: .assigneeName)) ?? ""
+        self.assigneeRoomId = (try? c.decode(String.self, forKey: .assigneeRoomId)) ?? ""
+        self.startedAt = (try? c.decode(String.self, forKey: .startedAt)) ?? ""
+        self.latestSummary = (try? c.decode(String.self, forKey: .latestSummary)) ?? ""
         self.title = (try? c.decode(String.self, forKey: .title)) ?? ""
         self.status = (try? c.decode(String.self, forKey: .status)) ?? "running"
+        self.originMessageId = try? c.decodeIfPresent(String.self, forKey: .originMessageId)
     }
 }
 

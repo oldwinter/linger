@@ -1079,31 +1079,6 @@ public struct CurrentIdentityDTO: Codable, Sendable, Equatable {
     }
 }
 
-public struct NeedsYouInboxCountsDTO: Codable, Sendable, Equatable {
-    public let needsYou: Int
-    public let waiting: Int
-    public let snoozed: Int
-
-    enum CodingKeys: String, CodingKey {
-        case needsYou = "needs_you"
-        case waiting
-        case snoozed
-    }
-
-    public init(needsYou: Int = 0, waiting: Int = 0, snoozed: Int = 0) {
-        self.needsYou = needsYou
-        self.waiting = waiting
-        self.snoozed = snoozed
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.needsYou = (try? c.decode(Int.self, forKey: .needsYou)) ?? 0
-        self.waiting = (try? c.decode(Int.self, forKey: .waiting)) ?? 0
-        self.snoozed = (try? c.decode(Int.self, forKey: .snoozed)) ?? 0
-    }
-}
-
 public struct CoreScopeDTO: Codable, Sendable, Equatable {
     public var demoMode: Bool
     public var activeTab: Int
@@ -1858,32 +1833,49 @@ public struct PendingDecisionDTO: Codable, Sendable, Equatable, Identifiable {
     public let roomId: String
     public let roomName: String
     public let roomKind: String
+    public let parentRoomId: String?
+    public let alterEgoTaskId: String?
     public let messageId: String
     public let card: DecisionCardDTO
+    public let createdAt: String
     public let snoozed: Bool
+    public let snoozedUntil: String?
 
     enum CodingKeys: String, CodingKey {
         case roomId = "room_id"
         case roomName = "room_name"
         case roomKind = "room_kind"
+        case parentRoomId = "parent_room_id"
+        case alterEgoTaskId = "alter_ego_task_id"
         case messageId = "message_id"
-        case card, snoozed
+        case card
+        case createdAt = "created_at"
+        case snoozed
+        case snoozedUntil = "snoozed_until"
     }
 
     public init(
         roomId: String,
         roomName: String,
         roomKind: String = "group",
+        parentRoomId: String? = nil,
+        alterEgoTaskId: String? = nil,
         messageId: String = "",
         card: DecisionCardDTO,
-        snoozed: Bool = false
+        createdAt: String = "",
+        snoozed: Bool = false,
+        snoozedUntil: String? = nil
     ) {
         self.roomId = roomId
         self.roomName = roomName
         self.roomKind = roomKind
+        self.parentRoomId = parentRoomId
+        self.alterEgoTaskId = alterEgoTaskId
         self.messageId = messageId
         self.card = card
+        self.createdAt = createdAt
         self.snoozed = snoozed
+        self.snoozedUntil = snoozedUntil
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1891,9 +1883,13 @@ public struct PendingDecisionDTO: Codable, Sendable, Equatable, Identifiable {
         self.roomId = (try? c.decode(String.self, forKey: .roomId)) ?? ""
         self.roomName = (try? c.decode(String.self, forKey: .roomName)) ?? ""
         self.roomKind = (try? c.decode(String.self, forKey: .roomKind)) ?? "group"
+        self.parentRoomId = try? c.decodeIfPresent(String.self, forKey: .parentRoomId)
+        self.alterEgoTaskId = try? c.decodeIfPresent(String.self, forKey: .alterEgoTaskId)
         self.messageId = (try? c.decode(String.self, forKey: .messageId)) ?? ""
         self.card = (try? c.decode(DecisionCardDTO.self, forKey: .card)) ?? DecisionCardDTO()
+        self.createdAt = (try? c.decode(String.self, forKey: .createdAt)) ?? ""
         self.snoozed = (try? c.decode(Bool.self, forKey: .snoozed)) ?? false
+        self.snoozedUntil = try? c.decodeIfPresent(String.self, forKey: .snoozedUntil)
     }
 }
 
@@ -1943,67 +1939,226 @@ public struct RoomsScopeDTO: Codable, Sendable, Equatable {
 
 public struct BlockedTerminalDTO: Codable, Sendable, Equatable, Identifiable {
     public let id: String
+    public let computerId: String
     public let computerName: String
+    public let computerOnline: Bool
+    public let address: String
+    public let machine: String?
+    public let turn: Int
+    public let statusMs: Int64
+    public let app: String?
     public let name: String
+    public let cwd: String?
     public let title: String
+    public let roomId: String?
     public let roomName: String
+    public let blockKind: String?
+    public let blockReason: String?
+    public let tail: String?
+    public let updatedAt: String?
+    public let snoozed: Bool
+    public let snoozedUntil: String?
 
     enum CodingKeys: String, CodingKey {
         case id
+        case computerId = "computer_id"
         case computerName = "computer_name"
-        case name, title
+        case computerOnline = "computer_online"
+        case address, machine, turn
+        case statusMs = "status_ms"
+        case app, name, cwd, title
+        case roomId = "room_id"
         case roomName = "room_name"
+        case blockKind = "block_kind"
+        case blockReason = "block_reason"
+        case tail
+        case updatedAt = "updated_at"
+        case snoozed
+        case snoozedUntil = "snoozed_until"
     }
 
-    public init(id: String = "", computerName: String = "", name: String = "", title: String = "", roomName: String = "") {
+    public init(
+        id: String = "",
+        computerId: String = "",
+        computerName: String = "",
+        computerOnline: Bool = true,
+        address: String = "",
+        machine: String? = nil,
+        turn: Int = 0,
+        statusMs: Int64 = 0,
+        app: String? = nil,
+        name: String = "",
+        cwd: String? = nil,
+        title: String = "",
+        roomId: String? = nil,
+        roomName: String = "",
+        blockKind: String? = nil,
+        blockReason: String? = nil,
+        tail: String? = nil,
+        updatedAt: String? = nil,
+        snoozed: Bool = false,
+        snoozedUntil: String? = nil
+    ) {
         self.id = id
+        self.computerId = computerId
         self.computerName = computerName
+        self.computerOnline = computerOnline
+        self.address = address
+        self.machine = machine
+        self.turn = turn
+        self.statusMs = statusMs
+        self.app = app
         self.name = name
+        self.cwd = cwd
         self.title = title
+        self.roomId = roomId
         self.roomName = roomName
+        self.blockKind = blockKind
+        self.blockReason = blockReason
+        self.tail = tail
+        self.updatedAt = updatedAt
+        self.snoozed = snoozed
+        self.snoozedUntil = snoozedUntil
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = (try? c.decode(String.self, forKey: .id)) ?? ""
+        self.computerId = (try? c.decode(String.self, forKey: .computerId)) ?? ""
         self.computerName = (try? c.decode(String.self, forKey: .computerName)) ?? ""
+        self.computerOnline = (try? c.decode(Bool.self, forKey: .computerOnline)) ?? true
+        self.address = (try? c.decode(String.self, forKey: .address)) ?? ""
+        self.machine = try? c.decodeIfPresent(String.self, forKey: .machine)
+        if let intTurn = try? c.decode(Int.self, forKey: .turn) {
+            self.turn = intTurn
+        } else if let strTurn = try? c.decode(String.self, forKey: .turn), let parsed = Int(strTurn) {
+            self.turn = parsed
+        } else {
+            self.turn = 0
+        }
+        self.statusMs = (try? c.decode(Int64.self, forKey: .statusMs)) ?? 0
+        self.app = try? c.decodeIfPresent(String.self, forKey: .app)
         self.name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        self.cwd = try? c.decodeIfPresent(String.self, forKey: .cwd)
         self.title = (try? c.decode(String.self, forKey: .title)) ?? ""
+        self.roomId = try? c.decodeIfPresent(String.self, forKey: .roomId)
         self.roomName = (try? c.decode(String.self, forKey: .roomName)) ?? ""
+        self.blockKind = try? c.decodeIfPresent(String.self, forKey: .blockKind)
+        self.blockReason = try? c.decodeIfPresent(String.self, forKey: .blockReason)
+        self.tail = try? c.decodeIfPresent(String.self, forKey: .tail)
+        self.updatedAt = try? c.decodeIfPresent(String.self, forKey: .updatedAt)
+        self.snoozed = (try? c.decode(Bool.self, forKey: .snoozed)) ?? false
+        self.snoozedUntil = try? c.decodeIfPresent(String.self, forKey: .snoozedUntil)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(computerId, forKey: .computerId)
+        try c.encode(computerName, forKey: .computerName)
+        try c.encode(computerOnline, forKey: .computerOnline)
+        try c.encode(address, forKey: .address)
+        try c.encodeIfPresent(machine, forKey: .machine)
+        try c.encode(turn, forKey: .turn)
+        try c.encode(statusMs, forKey: .statusMs)
+        try c.encodeIfPresent(app, forKey: .app)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(cwd, forKey: .cwd)
+        try c.encode(title, forKey: .title)
+        try c.encodeIfPresent(roomId, forKey: .roomId)
+        try c.encode(roomName, forKey: .roomName)
+        try c.encodeIfPresent(blockKind, forKey: .blockKind)
+        try c.encodeIfPresent(blockReason, forKey: .blockReason)
+        try c.encodeIfPresent(tail, forKey: .tail)
+        try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        try c.encode(snoozed, forKey: .snoozed)
+        if let snoozedUntil, !snoozedUntil.isEmpty {
+            try c.encode(snoozedUntil, forKey: .snoozedUntil)
+        }
     }
 }
 
 public struct LiveScopeDTO: Codable, Sendable, Equatable {
-    public let pendingDecisions: [PendingDecisionDTO]
-    public let blockedTerminals: [BlockedTerminalDTO]
-    public let actorAvatars: [String: ResolvedAvatarDTO]
-    public let needsYouAvailable: Bool
+    public var activeRuns: [RoomRunStatusDTO]
+    public var runningTasks: [TenantRunningTaskDTO]
+    public var pendingDecisions: [PendingDecisionDTO]
+    public var snoozedDecisions: [PendingDecisionDTO]
+    public var blockedTerminals: [BlockedTerminalDTO]
+    public var snoozedTerminals: [BlockedTerminalDTO]
+    public var waitingWorkItems: [NeedsYouInboxWorkItemEntryDTO]
+    public var snoozedWorkItems: [NeedsYouInboxWorkItemEntryDTO]
+    public var computers: [LocalComputerDTO]
+    public var localModels: LocalModelsViewDTO?
+    public var modelSource: ModelSourceViewDTO?
+    public var actorAvatars: [String: ResolvedAvatarDTO]
+    public var needsYouAvailable: Bool
+    public var needsYouCounts: NeedsYouInboxCountsDTO
 
     enum CodingKeys: String, CodingKey {
+        case activeRuns = "active_runs"
+        case runningTasks = "running_tasks"
         case pendingDecisions = "pending_decisions"
+        case snoozedDecisions = "snoozed_decisions"
         case blockedTerminals = "blocked_terminals"
+        case snoozedTerminals = "snoozed_terminals"
+        case waitingWorkItems = "waiting_work_items"
+        case snoozedWorkItems = "snoozed_work_items"
+        case computers
+        case localModels = "local_models"
+        case modelSource = "model_source"
         case actorAvatars = "actor_avatars"
         case needsYouAvailable = "needs_you_available"
+        case needsYouCounts = "needs_you_counts"
     }
 
     public init(
+        activeRuns: [RoomRunStatusDTO] = [],
+        runningTasks: [TenantRunningTaskDTO] = [],
         pendingDecisions: [PendingDecisionDTO] = [],
+        snoozedDecisions: [PendingDecisionDTO] = [],
         blockedTerminals: [BlockedTerminalDTO] = [],
+        snoozedTerminals: [BlockedTerminalDTO] = [],
+        waitingWorkItems: [NeedsYouInboxWorkItemEntryDTO] = [],
+        snoozedWorkItems: [NeedsYouInboxWorkItemEntryDTO] = [],
+        computers: [LocalComputerDTO] = [],
+        localModels: LocalModelsViewDTO? = nil,
+        modelSource: ModelSourceViewDTO? = nil,
         actorAvatars: [String: ResolvedAvatarDTO] = [:],
-        needsYouAvailable: Bool = false
+        needsYouAvailable: Bool = false,
+        needsYouCounts: NeedsYouInboxCountsDTO = NeedsYouInboxCountsDTO()
     ) {
+        self.activeRuns = activeRuns
+        self.runningTasks = runningTasks
         self.pendingDecisions = pendingDecisions
+        self.snoozedDecisions = snoozedDecisions
         self.blockedTerminals = blockedTerminals
+        self.snoozedTerminals = snoozedTerminals
+        self.waitingWorkItems = waitingWorkItems
+        self.snoozedWorkItems = snoozedWorkItems
+        self.computers = computers
+        self.localModels = localModels
+        self.modelSource = modelSource
         self.actorAvatars = actorAvatars
         self.needsYouAvailable = needsYouAvailable
+        self.needsYouCounts = needsYouCounts
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.activeRuns = (try? c.decode([RoomRunStatusDTO].self, forKey: .activeRuns)) ?? []
+        self.runningTasks = (try? c.decode([TenantRunningTaskDTO].self, forKey: .runningTasks)) ?? []
         self.pendingDecisions = (try? c.decode([PendingDecisionDTO].self, forKey: .pendingDecisions)) ?? []
+        self.snoozedDecisions = (try? c.decode([PendingDecisionDTO].self, forKey: .snoozedDecisions)) ?? []
         self.blockedTerminals = (try? c.decode([BlockedTerminalDTO].self, forKey: .blockedTerminals)) ?? []
+        self.snoozedTerminals = (try? c.decode([BlockedTerminalDTO].self, forKey: .snoozedTerminals)) ?? []
+        self.waitingWorkItems = (try? c.decode([NeedsYouInboxWorkItemEntryDTO].self, forKey: .waitingWorkItems)) ?? []
+        self.snoozedWorkItems = (try? c.decode([NeedsYouInboxWorkItemEntryDTO].self, forKey: .snoozedWorkItems)) ?? []
+        self.computers = (try? c.decode([LocalComputerDTO].self, forKey: .computers)) ?? []
+        self.localModels = try? c.decodeIfPresent(LocalModelsViewDTO.self, forKey: .localModels)
+        self.modelSource = try? c.decodeIfPresent(ModelSourceViewDTO.self, forKey: .modelSource)
         self.actorAvatars = (try? c.decode([String: ResolvedAvatarDTO].self, forKey: .actorAvatars)) ?? [:]
         self.needsYouAvailable = (try? c.decode(Bool.self, forKey: .needsYouAvailable)) ?? false
+        self.needsYouCounts = (try? c.decode(NeedsYouInboxCountsDTO.self, forKey: .needsYouCounts)) ?? NeedsYouInboxCountsDTO()
     }
 }
 

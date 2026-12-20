@@ -559,6 +559,9 @@ public final class AccountIsolationCoordinator {
     public private(set) var roomMessagesCache: [String: [String]] = [:]
     public private(set) var pendingApprovalStates: [String: String] = [:]
     public private(set) var recentOpenedDocumentIDs: [String] = []
+    public private(set) var liveOpsFilterState: LiveOpsFilterState = LiveOpsFilterState()
+    public private(set) var liveOpsCachedRunIDs: Set<String> = []
+    public private(set) var liveOpsSelectedComputerId: String?
     public let scopedDrafts: ScopedDraftsStore
     public let reviewEdits: ReviewEditsStore
 
@@ -587,6 +590,24 @@ public final class AccountIsolationCoordinator {
         recentOpenedDocumentIDs.insert(docId, at: 0)
         if recentOpenedDocumentIDs.count > 20 {
             recentOpenedDocumentIDs = Array(recentOpenedDocumentIDs.prefix(20))
+        }
+    }
+
+    /// Records Live Ops filter state, cached run watch IDs, and selected compute target for the active scope
+    /// so cross-host or cross-account transitions wipe them atomically.
+    public func recordLiveOpsState(
+        filterState: LiveOpsFilterState? = nil,
+        cachedRunId: String? = nil,
+        selectedComputerId: String? = nil
+    ) {
+        if let filterState {
+            liveOpsFilterState = filterState
+        }
+        if let cachedRunId, !cachedRunId.isEmpty {
+            liveOpsCachedRunIDs.insert(cachedRunId)
+        }
+        if let selectedComputerId {
+            liveOpsSelectedComputerId = selectedComputerId.isEmpty ? nil : selectedComputerId
         }
     }
 
@@ -638,6 +659,9 @@ public final class AccountIsolationCoordinator {
         roomMessagesCache.removeAll()
         pendingApprovalStates.removeAll()
         recentOpenedDocumentIDs.removeAll()
+        liveOpsFilterState = LiveOpsFilterState()
+        liveOpsCachedRunIDs.removeAll()
+        liveOpsSelectedComputerId = nil
         reviewEdits.clearAll()
         if clearPersistedDrafts {
             scopedDrafts.clearAll()

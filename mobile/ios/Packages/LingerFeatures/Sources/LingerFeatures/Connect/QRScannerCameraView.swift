@@ -152,6 +152,7 @@ public struct QRScannerCameraView: UIViewRepresentable {
             self.onDetectedPayload = onDetectedPayload
         }
 
+        @MainActor
         func configureSessionIfNeeded(for previewView: CameraPreviewContainerView) {
             guard !configured else { return }
             configured = true

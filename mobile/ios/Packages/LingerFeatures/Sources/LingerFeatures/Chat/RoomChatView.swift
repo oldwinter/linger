@@ -17,6 +17,7 @@ public struct RoomChatView: View {
     @Bindable public var store: LingerAppStore
     public let roomId: String
     public let showBackButton: Bool
+    public let onBackOverride: (() -> Void)?
 
     @State private var draftText: String = ""
     @State private var scrollState = ChatScrollState()
@@ -52,10 +53,16 @@ public struct RoomChatView: View {
         let url: URL
     }
 
-    public init(store: LingerAppStore, roomId: String, showBackButton: Bool = true) {
+    public init(
+        store: LingerAppStore,
+        roomId: String,
+        showBackButton: Bool = true,
+        onBackOverride: (() -> Void)? = nil
+    ) {
         self.store = store
         self.roomId = roomId
         self.showBackButton = showBackButton
+        self.onBackOverride = onBackOverride
     }
 
     private var detail: RoomDetailScopeDTO {
@@ -146,7 +153,18 @@ public struct RoomChatView: View {
                 threadParentBanner(parentId: pid, parentName: pName)
             }
 
-            if store.isStreamingOrRunning(roomId: roomId) {
+            if let bannerRun = store.chatBannerRun(forRoomId: roomId) {
+                RunWatchChatBanner(
+                    run: bannerRun,
+                    busy: store.runWatchBusyByRunId[bannerRun.id] == true,
+                    onOpenRunWatch: {
+                        store.openRunWatchFromChat(roomId: roomId, runId: bannerRun.id)
+                    },
+                    onResume: {
+                        Task { await store.resumeInterruptedRun(roomId: roomId, runId: bannerRun.id) }
+                    }
+                )
+            } else if store.isStreamingOrRunning(roomId: roomId) {
                 activeRunProgressBanner
             }
 
@@ -437,10 +455,16 @@ public struct RoomChatView: View {
             if showBackButton {
                 TownCompactIconButton(
                     icon: .townBack,
-                    accessibilityLabel: TownL10n.string("chat_back_a11y", language: language)
+                    accessibilityLabel: onBackOverride != nil
+                        ? TownL10n.string("ios_live_return_live_a11y", language: language)
+                        : TownL10n.string("chat_back_a11y", language: language)
                 ) {
-                    store.popCurrentRoom()
-                    dismiss()
+                    if let onBackOverride {
+                        onBackOverride()
+                    } else {
+                        store.popCurrentRoom()
+                        dismiss()
+                    }
                 }
             }
 
@@ -915,8 +939,7 @@ public struct RoomChatView: View {
         scrollState.observeMessages(count: messages.count, appendedDelta: 0)
         highlightedMessageId = target.messageId
         let isLastMessage = messages.last?.id == target.messageId
-        let isDecisionCard = messages.first(where: { $0.id == target.messageId })?.card != nil
-        let scrollAnchor: UnitPoint = isLastMessage ? .bottom : (isDecisionCard ? .top : .center)
+        let scrollAnchor: UnitPoint = isLastMessage ? .bottom : .top
         if isLastMessage {
             scrollState.setAtBottom(true)
         }

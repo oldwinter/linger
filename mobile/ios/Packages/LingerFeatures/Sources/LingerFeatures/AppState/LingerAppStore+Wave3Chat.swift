@@ -37,19 +37,7 @@ extension LingerAppStore {
     }
 
     internal func enrichedLiveScope(_ raw: LiveScopeDTO) -> LiveScopeDTO {
-        guard core.demoMode else { return raw }
-        var pending = raw.pendingDecisions.filter { demoResolvedDecisionCards[$0.card.decisionId] == nil }
-        if demoResolvedDecisionCards[Wave4DemoFixtures.weeklyDraftDecisionId] == nil,
-           !pending.contains(where: { $0.card.decisionId == Wave4DemoFixtures.weeklyDraftDecisionId })
-        {
-            pending.insert(Wave4DemoFixtures.makeWeeklyPendingDecision(language: languagePreference), at: 0)
-        }
-        return LiveScopeDTO(
-            pendingDecisions: pending,
-            blockedTerminals: raw.blockedTerminals,
-            actorAvatars: raw.actorAvatars,
-            needsYouAvailable: raw.needsYouAvailable
-        )
+        enrichWave5LiveScope(raw)
     }
 
     internal func enrichedLibraryScope(_ raw: LibraryScopeDTO) -> LibraryScopeDTO {
@@ -81,6 +69,7 @@ extension LingerAppStore {
         outboundDeliveryTracker.reset()
         closeMailCanvas()
         focusCoordinator.reset()
+        clearWave5LiveOpsState()
         draftRevision &+= 1
     }
 

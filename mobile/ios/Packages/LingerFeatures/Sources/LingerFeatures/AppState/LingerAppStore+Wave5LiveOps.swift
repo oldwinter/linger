@@ -1,0 +1,790 @@
+import Foundation
+import LingerCoreBridge
+import LingerDesignSystem
+import LingerDomain
+
+// MARK: - Wave 5 Live Ops, Run Watch, Recovery & Round-Trip Store Extension
+
+extension LingerAppStore {
+    // MARK: - Computed Live Ops Overview & Tab Badge Counts (1:1 with Android PR #1386 & #1802)
+
+    public var liveRoomNamesMap: [String: String] {
+        var map: [String: String] = [:]
+        for room in roomsScope.rooms where !room.id.isEmpty {
+            map[room.id] = room.name
+        }
+        for dec in liveScope.pendingDecisions where !dec.roomId.isEmpty && !dec.roomName.isEmpty {
+            if map[dec.roomId] == nil { map[dec.roomId] = dec.roomName }
+        }
+        for term in liveScope.blockedTerminals {
+            if let rid = term.roomId, !rid.isEmpty, !term.roomName.isEmpty, map[rid] == nil {
+                map[rid] = term.roomName
+            }
+        }
+        return map
+    }
+
+    public var liveOverviewSnapshot: LiveOverviewSnapshot {
+        LiveOverviewEngine.project(scope: liveScope, filters: liveFilterState)
+    }
+
+    public var liveUnfilteredOverviewCount: Int {
+        LiveOverviewEngine.project(scope: liveScope, filters: LiveOpsFilterState()).totalVisibleCount
+    }
+
+    public var liveAvailableRooms: [LiveFilterFacetOption] {
+        LiveOverviewEngine.availableRooms(scope: liveScope, roomNames: liveRoomNamesMap)
+    }
+
+    public var liveAvailableAssistants: [LiveFilterFacetOption] {
+        LiveOverviewEngine.availableAgents(scope: liveScope)
+    }
+
+    public var liveNeedsYouCount: Int {
+        max(
+            LiveRunsOrdering.needsYouCount(liveScope),
+            core.pendingDecisionCount + core.blockedTerminalCount
+        )
+    }
+
+    public var liveRunsBadgeCount: Int {
+        LiveRunsOrdering.runningCount(liveScope)
+    }
+
+    public var liveAgentsBadgeCount: Int {
+        opsController.state.agents.count
+    }
+
+    public func runStatus(forRunId runId: String, roomId: String? = nil) -> RoomRunStatusDTO? {
+        if let found = liveScope.activeRuns.first(where: { $0.runId == runId }) {
+            return found
+        }
+        if let roomId, let found = roomDetailsById[roomId]?.runStatuses.first(where: { $0.runId == runId }) {
+            return found
+        }
+        for detail in roomDetailsById.values {
+            if let found = detail.runStatuses.first(where: { $0.runId == runId }) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// Active or recently aborted run banner for a Room Chat screen (1:1 with Android RunWatchChatBanner).
+    public func chatBannerRun(forRoomId roomId: String) -> RoomRunStatusDTO? {
+        let fromDetail = roomDetailsById[roomId]?.runStatuses ?? []
+        let fromLive = liveScope.activeRuns.filter { $0.roomId == roomId }
+        var byId: [String: RoomRunStatusDTO] = [:]
+        for r in fromLive { byId[r.runId] = r }
+        for r in fromDetail { byId[r.runId] = r }
+        return RunPresentationFold.bannerRun(from: Array(byId.values))
+    }
+
+    public func roomDisplayName(forRoomId roomId: String) -> String {
+        if let name = liveRoomNamesMap[roomId], !name.isEmpty {
+            return name
+        }
+        return roomId
+    }
+
+    // MARK: - Live Filter Mutation & Isolation Recording
+
+    public func updateLiveFilter(_ mutate: (inout LiveOpsFilterState) -> Void) {
+        var next = liveFilterState
+        mutate(&next)
+        liveFilterState = next
+        isolation.recordLiveOpsState(filterState: next)
+    }
+
+    public func resetLiveFilters() {
+        liveFilterState.clearFilters()
+        isolation.recordLiveOpsState(filterState: liveFilterState)
+    }
+
+    public func selectLiveSubTab(_ tab: LiveTabKey) {
+        liveSubTab = tab
+        liveFilterState.activeTab = tab
+        if tab == .agents && !opsController.state.agentsLoaded && !opsController.state.agentsLoading {
+            Task { await opsController.refreshAgents() }
+        } else if tab == .compute && !opsController.state.computeLoaded && !opsController.state.computeLoading {
+            Task { await opsController.refreshCompute() }
+        }
+    }
+
+    // MARK: - Source Message Jump Round-Trip (PR #1386 & #1802 Hard Invariants)
+
+    /// Opens an explicit `(roomId, messageId)` source anchor from Live Ops, pushing `.sourceChat(roomId)`
+    /// onto `liveNavigationPath` while strictly preserving `liveSubTab`, `liveFilterState`, and `liveScrollAnchorId`.
+    /// - Refuses to jump when `sourceMessageId` or `roomId` is missing (returns `false`, preserves detail view).
+    /// - Re-triggers `MessageFocusCoordinator` with a fresh monotonic token on EVERY call, so jumping twice
+    ///   to the exact same message always scrolls and highlights again.
+    @discardableResult
+    public func openSourceFromLive(
+        _ source: MessageSource,
+        scrollAnchorId: String? = nil
+    ) async -> Bool {
+        guard source.hasExplicitSourceAnchor else {
+            showToast(TownL10n.string("ios_live_source_unavailable", language: languagePreference))
+            return false
+        }
+        let roomId = source.roomId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let messageId = source.messageId.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let scrollAnchorId, !scrollAnchorId.isEmpty {
+            liveScrollAnchorId = scrollAnchorId
+            liveFilterState.scrollAnchorId = scrollAnchorId
+        }
+
+        // Request fresh monotonic focus token BEFORE pushing so RoomChatView highlights on appear every time.
+        focusCoordinator.requestFocus(roomId: roomId, messageId: messageId)
+        liveRoundTripFocusCount &+= 1
+
+        // Preload room detail & locate message across up to 3 history pages if needed.
+        await ensureSourceMessageLoaded(roomId: roomId, messageId: messageId)
+
+        let destination = LiveNavDestination.sourceChat(roomId: roomId)
+        if liveNavigationPath.last != destination {
+            liveNavigationPath.append(destination)
+        }
+        return true
+    }
+
+    /// Resolves a background task's source message anchor (`originMessageId` or `work.detail` lookup).
+    /// When no explicit `sourceMessageId` exists, keeps the user on task detail without mis-jumping or crashing.
+    @discardableResult
+    public func openTaskSourceFromLive(
+        _ task: TenantRunningTaskDTO,
+        scrollAnchorId: String? = nil
+    ) async -> Bool {
+        if let scrollAnchorId, !scrollAnchorId.isEmpty {
+            liveScrollAnchorId = scrollAnchorId
+            liveFilterState.scrollAnchorId = scrollAnchorId
+        }
+
+        if let direct = task.directMessageSource {
+            return await openSourceFromLive(direct, scrollAnchorId: scrollAnchorId)
+        }
+
+        // In live connected mode, query `work.detail` in case the server carries an explicit origin_message_id.
+        if !core.demoMode && !task.workItemId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let resp = await bridge.dispatch(
+                type: "work.detail",
+                payload: .object(["work_id": .string(task.workItemId)])
+            )
+            if resp.ok, let decoded = try? resp.data?.decode(WorkItemDetailResponseLiteDTO.self),
+               let item = decoded.item,
+               let resolvedMsgId = item.originMessageId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !resolvedMsgId.isEmpty
+            {
+                let resolvedRoomId = (item.originRoomId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? item.originRoomId!
+                    : task.originRoomId
+                let resolvedSource = MessageSource(roomId: resolvedRoomId, messageId: resolvedMsgId)
+                if resolvedSource.hasExplicitSourceAnchor {
+                    return await openSourceFromLive(resolvedSource, scrollAnchorId: scrollAnchorId)
+                }
+            }
+        }
+
+        // Missing source message anchor: stay safely in task detail (NEVER jump blindly or crash).
+        let detailDest = LiveNavDestination.taskDetail(taskId: task.taskId)
+        if liveNavigationPath.last != detailDest {
+            liveNavigationPath.append(detailDest)
+        }
+        showToast(TownL10n.string("ios_live_source_unavailable", language: languagePreference))
+        return false
+    }
+
+    /// Opens a run's explicit source message if present; otherwise stays on Run Watch without mis-jumping.
+    @discardableResult
+    public func openRunSourceFromLive(
+        _ run: RoomRunStatusDTO,
+        scrollAnchorId: String? = nil
+    ) async -> Bool {
+        if let scrollAnchorId, !scrollAnchorId.isEmpty {
+            liveScrollAnchorId = scrollAnchorId
+            liveFilterState.scrollAnchorId = scrollAnchorId
+        }
+        if let source = run.explicitMessageSource {
+            return await openSourceFromLive(source, scrollAnchorId: scrollAnchorId)
+        }
+        showToast(TownL10n.string("ios_live_source_unavailable", language: languagePreference))
+        return false
+    }
+
+    public func openRunWatchFromLive(
+        roomId: String,
+        runId: String,
+        scrollAnchorId: String? = nil
+    ) {
+        if let scrollAnchorId, !scrollAnchorId.isEmpty {
+            liveScrollAnchorId = scrollAnchorId
+            liveFilterState.scrollAnchorId = scrollAnchorId
+        }
+        isolation.recordLiveOpsState(cachedRunId: runId)
+        let dest = LiveNavDestination.runWatch(roomId: roomId, runId: runId)
+        if liveNavigationPath.last != dest {
+            liveNavigationPath.append(dest)
+        }
+        Task { await syncRunPresentation(roomId: roomId, runId: runId) }
+    }
+
+    public func openRunWatchFromChat(roomId: String, runId: String) {
+        isolation.recordLiveOpsState(cachedRunId: runId)
+        let dest = LiveNavDestination.runWatch(roomId: roomId, runId: runId)
+        if activeTab == .live {
+            if liveNavigationPath.last != dest {
+                liveNavigationPath.append(dest)
+            }
+        } else {
+            activeTab = .live
+            route = .main(.live)
+            liveNavigationPath = [dest]
+        }
+        Task { await syncRunPresentation(roomId: roomId, runId: runId) }
+    }
+
+    public func switchRunWatch(roomId: String, newRunId: String) {
+        let trimmed = newRunId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isolation.recordLiveOpsState(cachedRunId: trimmed)
+        let dest = LiveNavDestination.runWatch(roomId: roomId, runId: trimmed)
+        if case .runWatch = liveNavigationPath.last {
+            liveNavigationPath[liveNavigationPath.count - 1] = dest
+        } else {
+            liveNavigationPath.append(dest)
+        }
+        Task { await syncRunPresentation(roomId: roomId, runId: trimmed) }
+    }
+
+    /// Pops the top Live navigation screen, restoring Live Ops with intact filters and scroll anchor.
+    public func popLiveNavigation() {
+        guard !liveNavigationPath.isEmpty else { return }
+        liveNavigationPath.removeLast()
+        if liveNavigationPath.isEmpty {
+            liveLastReturnedItemId = liveScrollAnchorId
+        }
+    }
+
+    private func ensureSourceMessageLoaded(roomId: String, messageId: String) async {
+        await refreshRoomDetail(roomId: roomId)
+        guard !core.demoMode else { return }
+        var attempts = 0
+        while attempts < 3 {
+            let detail = roomDetailsById[roomId]
+            if detail?.messages.contains(where: { $0.id == messageId }) == true {
+                return
+            }
+            guard detail?.hasMore == true, let oldestId = detail?.messages.first?.id, !oldestId.isEmpty else {
+                return
+            }
+            let resp = await bridge.dispatch(
+                type: "rooms.loadOlder",
+                payload: .object([
+                    "room_id": .string(roomId),
+                    "before_message_id": .string(oldestId),
+                ])
+            )
+            if !resp.ok { return }
+            await refreshRoomDetail(roomId: roomId)
+            attempts += 1
+        }
+    }
+
+    // MARK: - Live Inbox & Run Operations (Real Go CoreBridge Dispatches)
+
+    public func refreshLiveCenter() async {
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        if !core.demoMode {
+            _ = await bridge.dispatch(type: "inbox.refresh", payload: nil)
+        }
+        await refreshAllScopes(scopes: ["core", "rooms", "live", "library"])
+        if liveSubTab == .agents {
+            await opsController.refreshAgents()
+        } else if liveSubTab == .compute {
+            let cid = opsController.state.selectedComputerId
+            await opsController.refreshCompute(computerId: cid.isEmpty ? nil : cid)
+        }
+    }
+
+    public func snoozeDecision(_ item: PendingDecisionDTO, preset: SnoozePreset) async {
+        let untilIso = preset.iso8601Until()
+        liveSnoozeTargetDecision = nil
+
+        if core.demoMode {
+            demoSnoozedDecisionIds.insert(item.card.decisionId)
+            demoUnsnoozedDecisionIds.remove(item.card.decisionId)
+            liveScope = enrichWave5LiveScope(liveScope)
+            showToast(TownL10n.string("runwatch_snoozed_toast", language: languagePreference))
+            return
+        }
+
+        let resp = await bridge.dispatch(
+            type: "inbox.snooze",
+            payload: .object([
+                "kind": .string(NeedsYouItemKind.decision),
+                "id": .string(item.card.decisionId),
+                "until": .string(untilIso),
+            ])
+        )
+        if resp.ok {
+            showToast(TownL10n.string("runwatch_snoozed_toast", language: languagePreference))
+            await refreshAllScopes(scopes: ["core", "live", "rooms"])
+        } else {
+            showToast(CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference), isError: true)
+        }
+    }
+
+    public func unsnoozeDecision(_ item: PendingDecisionDTO) async {
+        if core.demoMode {
+            demoSnoozedDecisionIds.remove(item.card.decisionId)
+            demoUnsnoozedDecisionIds.insert(item.card.decisionId)
+            liveScope = enrichWave5LiveScope(liveScope)
+            showToast(TownL10n.string("runwatch_unsnoozed_toast", language: languagePreference))
+            return
+        }
+
+        let resp = await bridge.dispatch(
+            type: "inbox.unsnooze",
+            payload: .object([
+                "kind": .string(NeedsYouItemKind.decision),
+                "id": .string(item.card.decisionId),
+            ])
+        )
+        if resp.ok {
+            showToast(TownL10n.string("runwatch_unsnoozed_toast", language: languagePreference))
+            await refreshAllScopes(scopes: ["core", "live", "rooms"])
+        } else {
+            showToast(CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference), isError: true)
+        }
+    }
+
+    public func sendTerminalReply(terminal: BlockedTerminalDTO, text: String) async {
+        let key = terminal.address.isEmpty ? terminal.id : terminal.address
+        guard !liveTerminalBusySessionIds.contains(key) else { return }
+        liveTerminalBusySessionIds.insert(key)
+        defer { liveTerminalBusySessionIds.remove(key) }
+
+        let resp = await bridge.dispatch(
+            type: "inbox.replyTerminal",
+            payload: .object([
+                "address": .string(terminal.address),
+                "computer_id": .string(terminal.computerId),
+                "text": .string(text),
+            ])
+        )
+        if core.demoMode {
+            demoResolvedTerminalSessionIds.insert(terminal.id)
+            liveScope = enrichWave5LiveScope(liveScope)
+            showToast(TownL10n.string("live_terminal_sent_toast", language: languagePreference))
+            return
+        }
+        if resp.ok {
+            showToast(TownL10n.string("live_terminal_sent_toast", language: languagePreference))
+            await refreshAllScopes(scopes: ["core", "live"])
+        } else {
+            showToast(CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference), isError: true)
+        }
+    }
+
+    // MARK: - Run Watch Presentation Sync, Stop, Redeliver & L2 Restart-Resume
+
+    public func syncRunPresentation(roomId: String, runId: String) async {
+        guard !runId.isEmpty else { return }
+        runWatchSyncingByRunId[runId] = true
+        runWatchErrorByRunId.removeValue(forKey: runId)
+        defer { runWatchSyncingByRunId[runId] = false }
+
+        if core.demoMode {
+            runWatchEventsByRunId[runId] = Wave5DemoFixtures.makeDemoPresentationEvents(
+                for: runId,
+                language: languagePreference
+            )
+            return
+        }
+
+        let resp = await bridge.dispatch(
+            type: "runs.syncPresentation",
+            payload: .object([
+                "room_id": .string(roomId),
+                "run_id": .string(runId),
+            ])
+        )
+        if !resp.ok, let msg = CoreErrorSanitizer.sanitize(resp.message) {
+            runWatchErrorByRunId[runId] = msg
+        }
+
+        let snap = await bridge.snapshot(scopes: ["run:\(runId)", "live"])
+        if snap.ok {
+            if let decoded = snap.decodeScope(RunScopeDTO.self, forKey: "run:\(runId)") {
+                runWatchEventsByRunId[runId] = decoded.events
+            }
+            if let decodedLive = snap.decodeScope(LiveScopeDTO.self, forKey: "live") {
+                liveScope = enrichedLiveScope(decodedLive)
+            }
+        }
+    }
+
+    public func cancelRun(roomId: String, runId: String) async {
+        guard !runId.isEmpty else { return }
+        runWatchBusyByRunId[runId] = true
+        liveStopRunTarget = nil
+        defer { runWatchBusyByRunId[runId] = false }
+
+        if core.demoMode {
+            demoStoppedRunIds.insert(runId)
+            liveScope = enrichWave5LiveScope(liveScope)
+            showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
+            return
+        }
+
+        let resp = await bridge.dispatch(
+            type: "runs.cancel",
+            payload: .object([
+                "room_id": .string(roomId),
+                "run_id": .string(runId),
+            ])
+        )
+        if resp.ok {
+            showToast(TownL10n.string("runwatch_stop_requested_toast", language: languagePreference))
+            await syncRunPresentation(roomId: roomId, runId: runId)
+            await refreshAllScopes(scopes: ["core", "live", "rooms"])
+        } else {
+            let msg = CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference)
+            runWatchErrorByRunId[runId] = msg
+            showToast(msg, isError: true)
+        }
+    }
+
+    public func redeliverRunInputs(roomId: String, runId: String) async {
+        guard !runId.isEmpty else { return }
+        runWatchBusyByRunId[runId] = true
+        defer { runWatchBusyByRunId[runId] = false }
+
+        if core.demoMode {
+            showToast(TownL10n.string("runwatch_redelivered_toast", language: languagePreference))
+            return
+        }
+
+        let resp = await bridge.dispatch(
+            type: "runs.redeliver",
+            payload: .object([
+                "room_id": .string(roomId),
+                "run_id": .string(runId),
+            ])
+        )
+        if resp.ok {
+            showToast(TownL10n.string("runwatch_redelivered_toast", language: languagePreference))
+            await syncRunPresentation(roomId: roomId, runId: runId)
+        } else {
+            let msg = CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference)
+            runWatchErrorByRunId[runId] = msg
+            showToast(msg, isError: true)
+        }
+    }
+
+    /// Executes L2 Restart-Resume (`runs.resume`) honoring all 4 HTTP 200 states (`resumed`, `already_resumed`,
+    /// `already_active`, `not_resumable`) plus transport failure, switching Run Watch to the resumed run ID.
+    @discardableResult
+    public func resumeInterruptedRun(roomId: String, runId: String) async -> RunResumeOutcome {
+        guard !runId.isEmpty else {
+            return RunResumeOutcome(kind: .failed)
+        }
+        runWatchBusyByRunId[runId] = true
+        defer { runWatchBusyByRunId[runId] = false }
+
+        if core.demoMode {
+            if let existing = runStatus(forRunId: runId, roomId: roomId),
+               !existing.canManualResume
+            {
+                let outcome = RunResumeOutcome(kind: .notResumable)
+                showToast(TownL10n.string("runwatch_recovery_not_resumable_toast", language: languagePreference), isError: true)
+                return outcome
+            }
+            let newId = "\(runId)_resumed"
+            let base = runStatus(forRunId: runId, roomId: roomId)
+            let resumed = RoomRunStatusDTO(
+                runId: newId,
+                roomId: roomId,
+                agent: base?.agent ?? RoomRunStatusAgentRefDTO(id: "act_ada", displayName: "Ada"),
+                status: RunStatusConstants.active,
+                visibilityTitle: base?.visibilityTitle,
+                createdAt: ISO8601DateFormatter().string(from: Date()),
+                updatedAt: ISO8601DateFormatter().string(from: Date()),
+                usage: base?.usage,
+                recoveryOrigin: RunRecoveryOriginConstants.manualResume,
+                resumedFromRunId: runId,
+                recoveryInterruptedCause: base?.recoveryInterruptedCause,
+                recoveryAttemptNumber: (base?.recoveryAttemptNumber ?? 0) + 1,
+                recoveryMaxAttempts: base?.recoveryMaxAttempts ?? 3,
+                sourceMessageId: base?.sourceMessageId
+            )
+            demoResumedRunsByOldId[runId] = resumed
+            liveScope = enrichWave5LiveScope(liveScope)
+            runWatchEventsByRunId[newId] = Wave5DemoFixtures.makeDemoPresentationEvents(for: newId, language: languagePreference)
+            showToast(TownL10n.string("runwatch_recovery_resumed_toast", language: languagePreference))
+            switchRunWatch(roomId: roomId, newRunId: newId)
+            return RunResumeOutcome(kind: .resumed, resumedRunId: newId)
+        }
+
+        let resp = await bridge.dispatch(
+            type: "runs.resume",
+            payload: .object([
+                "room_id": .string(roomId),
+                "run_id": .string(runId),
+                "request_id": .string("ios:\(UUID().uuidString)"),
+            ])
+        )
+        let outcome = parseManualResumeOutcome(resp)
+        switch outcome.kind {
+        case .resumed:
+            showToast(TownL10n.string("runwatch_recovery_resumed_toast", language: languagePreference))
+        case .alreadyResumed:
+            showToast(TownL10n.string("runwatch_recovery_already_resumed_toast", language: languagePreference))
+        case .alreadyActive:
+            showToast(TownL10n.string("runwatch_recovery_already_active_toast", language: languagePreference))
+        case .notResumable:
+            let msg = TownL10n.string("runwatch_recovery_not_resumable_toast", language: languagePreference)
+            runWatchErrorByRunId[runId] = msg
+            showToast(msg, isError: true)
+        case .failed:
+            let msg = CoreErrorSanitizer.sanitize(outcome.errorMessage)
+                ?? TownL10n.string("runwatch_recovery_resume_failed_toast", language: languagePreference)
+            runWatchErrorByRunId[runId] = msg
+            showToast(msg, isError: true)
+        }
+
+        await refreshAllScopes(scopes: ["core", "live", "rooms"])
+        if outcome.shouldSwitchRun, let newId = outcome.resumedRunId {
+            switchRunWatch(roomId: roomId, newRunId: newId)
+        } else {
+            await syncRunPresentation(roomId: roomId, runId: runId)
+        }
+        return outcome
+    }
+
+    public func cancelBackgroundTask(_ task: TenantRunningTaskDTO) async {
+        liveStopTaskTarget = nil
+        if core.demoMode {
+            demoCancelledTaskIds.insert(task.taskId)
+            liveScope = enrichWave5LiveScope(liveScope)
+            showToast(TownL10n.string("runwatch_live_task_stopped_toast", language: languagePreference))
+            return
+        }
+
+        let resp = await bridge.dispatch(
+            type: "runs.cancelTask",
+            payload: .object([
+                "room_id": .string(task.originRoomId),
+                "task_id": .string(task.taskId),
+            ])
+        )
+        if resp.ok {
+            showToast(TownL10n.string("runwatch_live_task_stopped_toast", language: languagePreference))
+            await refreshAllScopes(scopes: ["core", "live"])
+        } else {
+            showToast(CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("common_error", language: languagePreference), isError: true)
+        }
+    }
+
+    public func openDirectChatWithAgent(agentActorId: String, displayName: String) async {
+        if core.demoMode {
+            if let existing = roomsScope.rooms.first(where: { $0.isDirect && $0.name.localizedCaseInsensitiveContains(displayName) }) {
+                activeTab = .rooms
+                route = .main(.rooms)
+                await openRoom(existing.id)
+                return
+            }
+            activeTab = .rooms
+            route = .main(.rooms)
+            await openRoom(Wave3DemoFixtures.weeklyRoomId)
+            return
+        }
+
+        let resp = await bridge.dispatch(
+            type: "rooms.openDirect",
+            payload: .object(["agent_actor_id": .string(agentActorId)])
+        )
+        if resp.ok, let roomId = resp.data?.objectValue?["room_id"]?.stringValue, !roomId.isEmpty {
+            await refreshAllScopes(scopes: ["rooms"])
+            activeTab = .rooms
+            route = .main(.rooms)
+            await openRoom(roomId)
+        } else if let msg = CoreErrorSanitizer.sanitize(resp.message) {
+            showToast(msg, isError: true)
+        }
+    }
+
+    // MARK: - Demo LiveScope Augmentation & Atomic Isolation Wipe
+
+    internal func enrichWave5LiveScope(_ raw: LiveScopeDTO) -> LiveScopeDTO {
+        guard core.demoMode else { return raw }
+
+        var pending = raw.pendingDecisions.filter {
+            demoResolvedDecisionCards[$0.card.decisionId] == nil && !demoSnoozedDecisionIds.contains($0.card.decisionId)
+        }
+        if demoResolvedDecisionCards[Wave4DemoFixtures.weeklyDraftDecisionId] == nil,
+           !demoSnoozedDecisionIds.contains(Wave4DemoFixtures.weeklyDraftDecisionId),
+           !pending.contains(where: { $0.card.decisionId == Wave4DemoFixtures.weeklyDraftDecisionId })
+        {
+            pending.insert(Wave4DemoFixtures.makeWeeklyPendingDecision(language: languagePreference), at: 0)
+        }
+
+        var snoozed = raw.snoozedDecisions.filter { !demoUnsnoozedDecisionIds.contains($0.card.decisionId) }
+        for item in Wave5DemoFixtures.makeDemoSnoozedDecisions(language: languagePreference, unsnoozedIds: demoUnsnoozedDecisionIds)
+        where !snoozed.contains(where: { $0.card.decisionId == item.card.decisionId })
+        {
+            snoozed.append(item)
+        }
+        for rawPending in raw.pendingDecisions where demoSnoozedDecisionIds.contains(rawPending.card.decisionId) {
+            if !snoozed.contains(where: { $0.card.decisionId == rawPending.card.decisionId }) {
+                snoozed.append(rawPending)
+            }
+        }
+        if demoSnoozedDecisionIds.contains(Wave4DemoFixtures.weeklyDraftDecisionId) {
+            let weekly = Wave4DemoFixtures.makeWeeklyPendingDecision(language: languagePreference)
+            if !snoozed.contains(where: { $0.card.decisionId == weekly.card.decisionId }) {
+                snoozed.append(weekly)
+            }
+        }
+
+        let runs = Wave5DemoFixtures.makeDemoRuns(
+            language: languagePreference,
+            stoppedRunIds: demoStoppedRunIds,
+            resumedRuns: demoResumedRunsByOldId
+        )
+        let tasks = Wave5DemoFixtures.makeDemoTasks(
+            language: languagePreference,
+            cancelledTaskIds: demoCancelledTaskIds
+        )
+        let terminals = raw.blockedTerminals.isEmpty
+            ? Wave5DemoFixtures.makeDemoBlockedTerminals(language: languagePreference, resolvedIds: demoResolvedTerminalSessionIds)
+            : raw.blockedTerminals.filter { !demoResolvedTerminalSessionIds.contains($0.id) }
+
+        return LiveScopeDTO(
+            activeRuns: runs,
+            runningTasks: tasks,
+            pendingDecisions: pending,
+            snoozedDecisions: snoozed,
+            blockedTerminals: terminals,
+            snoozedTerminals: raw.snoozedTerminals,
+            waitingWorkItems: raw.waitingWorkItems,
+            snoozedWorkItems: raw.snoozedWorkItems,
+            computers: raw.computers,
+            localModels: raw.localModels,
+            modelSource: raw.modelSource,
+            actorAvatars: raw.actorAvatars,
+            needsYouAvailable: true,
+            needsYouCounts: NeedsYouInboxCountsDTO(
+                needsYou: pending.count + terminals.count,
+                waiting: tasks.filter(\.isWaitingForApproval).count,
+                decisions: pending.count,
+                herdrTerminals: terminals.count,
+                workItems: raw.waitingWorkItems.count,
+                snoozed: snoozed.count
+            )
+        )
+    }
+
+    internal func clearWave5LiveOpsState() {
+        liveNavigationPath.removeAll()
+        liveFilterState = LiveOpsFilterState()
+        liveScrollAnchorId = nil
+        liveLastReturnedItemId = nil
+        liveSubTab = .overview
+        runWatchEventsByRunId.removeAll()
+        runWatchSyncingByRunId.removeAll()
+        runWatchBusyByRunId.removeAll()
+        runWatchErrorByRunId.removeAll()
+        liveTerminalBusySessionIds.removeAll()
+        liveSnoozeTargetDecision = nil
+        liveStopRunTarget = nil
+        liveStopTaskTarget = nil
+        liveDestructiveTerminalTarget = nil
+        demoStoppedRunIds.removeAll()
+        demoResumedRunsByOldId.removeAll()
+        demoCancelledTaskIds.removeAll()
+        demoSnoozedDecisionIds.removeAll()
+        demoUnsnoozedDecisionIds.removeAll()
+        demoResolvedTerminalSessionIds.removeAll()
+        opsController.resetAll()
+    }
+
+    internal func handleWave5DirtyScopes(_ dirty: [String]) async {
+        await opsController.onDirty(dirty: dirty, activeTab: liveSubTab)
+        if case .runWatch(let roomId, let runId) = liveNavigationPath.last,
+           RunPresentationFold.shouldReload(dirty: dirty, runId: runId)
+        {
+            await syncRunPresentation(roomId: roomId, runId: runId)
+        }
+    }
+
+    // MARK: - Debug / Simulator QA Route Hydration
+
+    internal func applyWave5DebugLaunchConfiguration() async {
+        #if DEBUG
+        guard launchConfig.wave5Destination != .none else { return }
+        route = .main(.live)
+        activeTab = .live
+        liveScope = enrichWave5LiveScope(liveScope)
+
+        switch launchConfig.wave5Destination {
+        case .none:
+            break
+        case .overview:
+            liveSubTab = .overview
+            await opsController.refreshAgents(silent: true)
+            await opsController.refreshCompute(silent: true)
+        case .overviewFiltered:
+            liveSubTab = .overview
+            updateLiveFilter { filter in
+                filter.roomIdFilter = Wave3DemoFixtures.weeklyRoomId
+                filter.agentIdFilter = "act_scout"
+            }
+            await opsController.refreshAgents(silent: true)
+        case .needsYou:
+            liveSubTab = .needsYou
+        case .runs:
+            liveSubTab = .runs
+        case .runWatch(let runId):
+            liveSubTab = .runs
+            let resolvedId = runId.isEmpty ? Wave5DemoFixtures.activeRunId : runId
+            let rid = runStatus(forRunId: resolvedId)?.roomId ?? Wave3DemoFixtures.weeklyRoomId
+            openRunWatchFromLive(roomId: rid, runId: resolvedId)
+        case .runWatchRecovery:
+            liveSubTab = .runs
+            openRunWatchFromLive(roomId: "room_acme", runId: Wave5DemoFixtures.interruptedRunId)
+        case .agents:
+            liveSubTab = .agents
+            await opsController.refreshAgents()
+        case .agentsAvatar:
+            liveSubTab = .agents
+            await opsController.refreshAgents()
+            if let first = opsController.state.agents.first {
+                opsController.openAvatarPicker(for: first)
+            }
+        case .compute:
+            liveSubTab = .compute
+            await opsController.refreshCompute()
+        case .computeModels:
+            liveSubTab = .compute
+            debugScrollComputeToModelsOnLaunch = true
+            await opsController.refreshCompute()
+            debugScrollComputeToModelsTrigger &+= 1
+        case .computeCheckup:
+            liveSubTab = .compute
+            await opsController.refreshCompute()
+            if let target = opsController.state.modelTargetId {
+                await opsController.openLocalHealthSheet(computerId: target)
+            }
+        case .offline:
+            liveSubTab = .overview
+            updateLiveFilter { filter in
+                filter.roomIdFilter = Wave3DemoFixtures.weeklyRoomId
+            }
+        }
+        #endif
+    }
+}
