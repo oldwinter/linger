@@ -6,6 +6,7 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import {
   ActionMenu,
   computeAnchorPointPosition,
+  isEditableContextMenuTarget,
   isPointInSubmenuSafeTriangle,
   type MenuPlacement,
 } from "./action-menu";
@@ -973,5 +974,114 @@ describe("ActionMenu", () => {
         submenuRect,
       ),
     ).toBe(false);
+  });
+
+  it("omits scrim in anchorPoint context mode so right-clicking target B switches directly from A to B in one click", () => {
+    function TwoTargets() {
+      const [active, setActive] = useState<{
+        id: "A" | "B";
+        point: { x: number; y: number };
+      } | null>(null);
+      return (
+        <div>
+          {(["A", "B"] as const).map((id) => (
+            <div
+              data-testid={`target-${id}`}
+              key={id}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                setActive({
+                  id,
+                  point: { x: event.clientX, y: event.clientY },
+                });
+              }}
+            >
+              <span>{`Target ${id}`}</span>
+              <ActionMenu
+                anchorPoint={active?.id === id ? active.point : null}
+                items={[{ label: `Action ${id}` }]}
+                label={`Menu ${id}`}
+                onOpenChange={(next) => {
+                  if (!next) {
+                    setActive((current) =>
+                      current?.id === id ? null : current,
+                    );
+                  }
+                }}
+                open={active?.id === id}
+              />
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    render(<TwoTargets />);
+    const targetA = screen.getByTestId("target-A");
+    const targetB = screen.getByTestId("target-B");
+
+    fireEvent.contextMenu(targetA, { clientX: 80, clientY: 90 });
+    expect(screen.getByRole("menu", { name: "Menu A" })).toBeVisible();
+    expect(document.querySelector(".app-menu-scrim")).toBeNull();
+
+    // Right-clicking B while A is open closes A and opens B in a single step.
+    fireEvent.pointerDown(targetB, { button: 2, clientX: 220, clientY: 140 });
+    fireEvent.contextMenu(targetB, { clientX: 220, clientY: 140 });
+    expect(screen.queryByRole("menu", { name: "Menu A" })).toBeNull();
+    expect(screen.getByRole("menu", { name: "Menu B" })).toBeVisible();
+  });
+
+  it("classifies editable context-menu targets including bare contenteditable and plaintext-only while allowing xterm helper textarea", () => {
+    const host = document.createElement("div");
+    host.innerHTML = `
+      <input id="inp" />
+      <textarea id="ta"></textarea>
+      <textarea id="xterm-ta" class="xterm-helper-textarea"></textarea>
+      <select id="sel"></select>
+      <div id="ce-bare" contenteditable><span id="ce-bare-child">a</span></div>
+      <div id="ce-true" contenteditable="true"><span id="ce-island" contenteditable="false"><b id="ce-island-child">b</b></span></div>
+      <div id="ce-plain" contenteditable="plaintext-only">c</div>
+      <div id="plain">d</div>
+    `;
+    document.body.append(host);
+    try {
+      expect(isEditableContextMenuTarget(host.querySelector("#inp"))).toBe(
+        true,
+      );
+      expect(isEditableContextMenuTarget(host.querySelector("#ta"))).toBe(true);
+      expect(isEditableContextMenuTarget(host.querySelector("#sel"))).toBe(
+        true,
+      );
+      expect(isEditableContextMenuTarget(host.querySelector("#xterm-ta"))).toBe(
+        true,
+      );
+      expect(
+        isEditableContextMenuTarget(host.querySelector("#xterm-ta"), {
+          allowXtermHelperTextarea: true,
+        }),
+      ).toBe(false);
+      expect(
+        isEditableContextMenuTarget(host.querySelector("#ce-bare-child")),
+      ).toBe(true);
+      expect(
+        isEditableContextMenuTarget(
+          host.querySelector("#ce-bare-child")!.firstChild,
+        ),
+      ).toBe(true);
+      expect(isEditableContextMenuTarget(host.querySelector("#ce-true"))).toBe(
+        true,
+      );
+      expect(
+        isEditableContextMenuTarget(host.querySelector("#ce-island-child")),
+      ).toBe(false);
+      expect(isEditableContextMenuTarget(host.querySelector("#ce-plain"))).toBe(
+        true,
+      );
+      expect(isEditableContextMenuTarget(host.querySelector("#plain"))).toBe(
+        false,
+      );
+    } finally {
+      host.remove();
+    }
   });
 });

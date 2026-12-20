@@ -7672,6 +7672,8 @@
     "confirmTerminateProcessAction": "确认终止进程",
     "terminateProcessDescription": "立即结束此终端进程",
     "paneSplitMenu": "分屏",
+    "paneSplitAndWorkItemMenu": "分屏与工作项",
+    "paneTerminalToolsMenu": "终端工具",
     "paneActionsSection": "终端操作",
     "paneLayoutSection": "窗格与控制",
     "paneLifecycleSection": "进程"
@@ -13462,6 +13464,7 @@
     "renameAndOrganizeDescription": "重命名、移到分组或调整顺序",
     "organizePosition": "整理位置",
     "organizePositionDescription": "重命名、调整顺序或移到分组",
+    "manageAssistant": "管理助手",
     "reorderSubSection": "调整顺序",
     "createSectionLabel": "新建",
     "organizeSidebarSection": "整理侧栏",

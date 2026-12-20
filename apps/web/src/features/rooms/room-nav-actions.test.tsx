@@ -505,27 +505,42 @@ describe("Inline rename & AgentRowMenu stability guards (#631)", () => {
         name: translate(roomListMessages.moreActions, { name: "Another Me" }),
       }),
     );
-    await waitFor(() =>
-      expect(
-        screen.getByRole("menuitem", {
-          name: translate(roomSurfaceMessages.viewAssistantProfile),
-        }),
-      ).toBeVisible(),
+    const anotherMeMenu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.moreActions, { name: "Another Me" }),
+    });
+    const anotherMeManageTrigger = await within(anotherMeMenu).findByRole(
+      "menuitem",
+      {
+        name: translate(roomListMessages.manageAssistant),
+      },
     );
     expect(
-      screen.queryByRole("menuitem", {
+      within(anotherMeMenu).getAllByRole("menuitem").length,
+    ).toBeLessThanOrEqual(6);
+    fireEvent.click(anotherMeManageTrigger);
+    const anotherMeManageSubmenu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.manageAssistant),
+    });
+    expect(
+      within(anotherMeManageSubmenu).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.viewAssistantProfile),
+      }),
+    ).toBeVisible();
+    expect(
+      within(anotherMeManageSubmenu).queryByRole("menuitem", {
         name: translate(roomSurfaceMessages.adjustAssistantSettings),
       }),
     ).toBeNull();
     expect(
-      screen.queryByRole("menuitem", {
+      within(anotherMeMenu).queryByRole("menuitem", {
         name: translate(roomSurfaceMessages.deleteThisAssistant),
       }),
     ).toBeNull();
     unmount();
 
-    // Switch to a sponsor-owned custom helper -> exposes Adjust settings + Delete with voiceRisk="never".
-    render(
+    // Switch to a sponsor-owned custom helper with ALL actions enabled (unread + organization + edit + archive + delete):
+    // top-level items stay strictly <= 6 while preserving every action and voiceRisk="never".
+    const { unmount: unmountResearcher } = render(
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtimeFor(server)}>
           <AgentRowMenu
@@ -533,9 +548,20 @@ describe("Inline rename & AgentRowMenu stability guards (#631)", () => {
             markReadThrough={5}
             name="Researcher"
             onAdjustHelper={onAdjustHelper}
+            onArchiveHelper={vi.fn()}
             onStartRename={vi.fn()}
             onTogglePin={() => undefined}
             onViewProfile={onViewProfile}
+            organization={{
+              canMoveDown: true,
+              canMoveUp: true,
+              currentCustomSectionId: null,
+              customSections: [{ id: "sec-1", name: "Core", roomIds: [] }],
+              onCreateSectionForRoom: vi.fn(),
+              onMoveDown: vi.fn(),
+              onMoveToSection: vi.fn(),
+              onMoveUp: vi.fn(),
+            }}
             pinned={false}
             roomId="room-researcher"
             tenantId={tenantId}
@@ -549,14 +575,72 @@ describe("Inline rename & AgentRowMenu stability guards (#631)", () => {
         name: translate(roomListMessages.moreActions, { name: "Researcher" }),
       }),
     );
-    const adjustItem = await screen.findByRole("menuitem", {
-      name: translate(roomSurfaceMessages.adjustAssistantSettings),
+    const researcherMenu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.moreActions, { name: "Researcher" }),
     });
-    expect(adjustItem).toBeVisible();
-    const deleteItem = screen.getByRole("menuitem", {
+    const manageTrigger = await within(researcherMenu).findByRole("menuitem", {
+      name: translate(roomListMessages.manageAssistant),
+    });
+    const researcherTopItems = within(researcherMenu).getAllByRole("menuitem");
+    expect(researcherTopItems.length).toBeLessThanOrEqual(6);
+    const deleteItem = within(researcherMenu).getByRole("menuitem", {
       name: translate(roomSurfaceMessages.deleteThisAssistant),
     });
     expect(deleteItem).toHaveAttribute("data-voice-risk", "never");
+
+    expect(manageTrigger).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(manageTrigger);
+    const manageSubmenu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.manageAssistant),
+    });
+    expect(
+      within(manageSubmenu).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.adjustAssistantSettings),
+      }),
+    ).toBeVisible();
+    expect(
+      within(manageSubmenu).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.exportAssistantConfig),
+      }),
+    ).toHaveAttribute("data-voice-risk", "never");
+    expect(
+      within(manageSubmenu).getByRole("menuitem", {
+        name: translate(roomSurfaceMessages.archiveThisAssistant),
+      }),
+    ).toHaveAttribute("data-voice-risk", "never");
+    unmountResearcher();
+
+    // Standalone (no organization) + unread + full sponsor permissions + onArchive also stays <= 6.
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtimeFor(server)}>
+          <AgentRowMenu
+            agentId="actor-researcher"
+            markReadThrough={5}
+            name="Researcher"
+            onAdjustHelper={onAdjustHelper}
+            onArchive={vi.fn()}
+            onStartRename={vi.fn()}
+            onTogglePin={() => undefined}
+            onViewProfile={onViewProfile}
+            pinned={false}
+            roomId="room-researcher"
+            tenantId={tenantId}
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "Researcher" }),
+      }),
+    );
+    const standaloneMenu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.moreActions, { name: "Researcher" }),
+    });
+    expect(
+      within(standaloneMenu).getAllByRole("menuitem").length,
+    ).toBeLessThanOrEqual(6);
   });
 
   it("organizes RoomRowMenu into 3 sections with folded Notifications & Rename submenus and voice-safe lifecycle actions", async () => {

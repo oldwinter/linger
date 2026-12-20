@@ -44,6 +44,7 @@ import { focusPulseAttributes } from "../source-jump";
 import { useCanTearOffMessage } from "./use-can-tear-off-room";
 import {
   ActionMenu,
+  isEditableContextMenuTarget,
   type ActionMenuItem,
   type MenuSection,
 } from "@/components/ui/action-menu";
@@ -587,10 +588,11 @@ function ConversationMessageRow({
 
   function handleMessageContextMenu(event: ReactMouseEvent<HTMLElement>) {
     if (event.defaultPrevented || event.shiftKey) return;
+    if (isEditableContextMenuTarget(event.target)) return;
     const target = event.target instanceof Element ? event.target : null;
     if (
       target?.closest(
-        '[data-message-file-item], .message-row-actions, [role="menu"], input, textarea, select, [contenteditable="true"]',
+        '[data-message-file-item], .message-row-actions, [role="menu"]',
       )
     ) {
       return;

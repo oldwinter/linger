@@ -23,7 +23,10 @@ import {
 } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 
-import { ActionMenu } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  isEditableContextMenuTarget,
+} from "@/components/ui/action-menu";
 import { Spinner } from "@/components/ui/spinner";
 import { subscribeRevealCurrent } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
 import { documentQueryKey } from "@/features/rooms/room-queries";
@@ -886,7 +889,14 @@ function SharedFolderNode({
       <div
         className={`group flex h-9 min-w-0 items-center gap-1 rounded-md hover:bg-app-hover focus-within:bg-app-hover ${input.dragTargetId === item.id ? "bg-app-selected" : ""}`}
         onContextMenu={(event) => {
-          if (isRenaming || event.shiftKey) return;
+          if (
+            isRenaming ||
+            event.defaultPrevented ||
+            event.shiftKey ||
+            isEditableContextMenuTarget(event.target)
+          ) {
+            return;
+          }
           event.preventDefault();
           event.stopPropagation();
           setContextAnchor({ x: event.clientX, y: event.clientY });
@@ -1005,7 +1015,13 @@ function SharedDocumentNode({
       // The open Document's row scrolls into view, as in My pages.
       ref={(node) => revealCurrentTreeNode(node, current)}
       onContextMenu={(event) => {
-        if (event.shiftKey) return;
+        if (
+          event.defaultPrevented ||
+          event.shiftKey ||
+          isEditableContextMenuTarget(event.target)
+        ) {
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         setContextAnchor({ x: event.clientX, y: event.clientY });

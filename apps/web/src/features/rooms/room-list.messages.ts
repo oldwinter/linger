@@ -254,6 +254,7 @@ export const roomListMessages = defineMessages("roomList", {
   renameAndOrganizeDescription: "Rename, move to a section, or reorder",
   organizePosition: "Organize position",
   organizePositionDescription: "Rename, reorder, or move to a section",
+  manageAssistant: "Manage assistant",
   reorderSubSection: "Order",
   createSectionLabel: "Create",
   organizeSidebarSection: "Organize sidebar",

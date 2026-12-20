@@ -22,6 +22,7 @@ import {
   PencilEdit02Icon,
   PinIcon,
   PinOffIcon,
+  SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -1020,15 +1021,13 @@ export function AgentRowMenu({
     t,
   });
 
-  // When rendered standalone without sidebar organization actions, keep inline
-  // Rename directly reachable in the assistant section.
+  // Keep top-level items strictly <= 6 in every permission combination:
+  // Conversation (<= 4: Mark as read, Pin, Copy link, Organize position ▸)
+  // + Assistant (<= 1: single direct item or folded Manage assistant ▸ submenu)
+  // + Lifecycle (<= 1: red Delete this assistant…, or Archive/Restore when Delete is absent).
   const assistantSection = identitySections.find((section) => !section.danger);
   const lifecycleSection = identitySections.find((section) => section.danger);
-  const mergedAssistantItems: ActionMenuItem[] = [
-    ...(!organization && renameItem ? [renameItem] : []),
-    ...(assistantSection?.items ?? []),
-  ];
-  const mergedLifecycleItems: ActionMenuItem[] = [
+  const rawLifecycleItems: ActionMenuItem[] = [
     ...(onArchive
       ? [
           {
@@ -1043,25 +1042,81 @@ export function AgentRowMenu({
       : []),
     ...(lifecycleSection?.items ?? []),
   ];
+  const deleteLifecycleItem = rawLifecycleItems.find(
+    (item) => item.id === "agent-delete",
+  );
+  const nonDeleteLifecycleItems = rawLifecycleItems.filter(
+    (item) => item.id !== "agent-delete",
+  );
+
+  const assistantSubItems: ActionMenuItem[] = [
+    ...(!organization && renameItem ? [renameItem] : []),
+    ...(assistantSection?.items ?? []),
+  ];
+  const topLifecycleItems: ActionMenuItem[] = [];
+  if (deleteLifecycleItem) {
+    // Anchor red Delete at bottom while folding Archive/Restore into Manage assistant
+    // so top-level stays strictly <= 6 and voiceRisk="never" is preserved.
+    if (nonDeleteLifecycleItems.length > 0) {
+      assistantSubItems.push(
+        ...nonDeleteLifecycleItems.map((item, idx) =>
+          idx === 0
+            ? {
+                ...item,
+                sectionLabelBefore: t(roomSurfaceMessages.lifecycleSection),
+                separatorBefore: assistantSubItems.length > 0,
+              }
+            : item,
+        ),
+      );
+    }
+    topLifecycleItems.push(deleteLifecycleItem);
+  } else if (nonDeleteLifecycleItems.length > 1) {
+    assistantSubItems.push(
+      ...nonDeleteLifecycleItems.map((item, idx) =>
+        idx === 0
+          ? {
+              ...item,
+              sectionLabelBefore: t(roomSurfaceMessages.lifecycleSection),
+              separatorBefore: assistantSubItems.length > 0,
+            }
+          : item,
+      ),
+    );
+  } else {
+    topLifecycleItems.push(...nonDeleteLifecycleItems);
+  }
+
+  const topAssistantItems: ActionMenuItem[] =
+    assistantSubItems.length > 1
+      ? [
+          {
+            children: assistantSubItems,
+            icon: <Icon icon={SparklesIcon} size={14} />,
+            id: "agent-manage",
+            label: t(roomListMessages.manageAssistant),
+          },
+        ]
+      : assistantSubItems;
 
   const sections: MenuSection[] = [
     {
       items: conversationItems,
       label: t(roomListMessages.conversationSection),
     },
-    ...(mergedAssistantItems.length > 0
+    ...(topAssistantItems.length > 0
       ? [
           {
-            items: mergedAssistantItems,
+            items: topAssistantItems,
             label: t(roomSurfaceMessages.agentMenuSection, { name }),
           },
         ]
       : []),
-    ...(mergedLifecycleItems.length > 0
+    ...(topLifecycleItems.length > 0
       ? [
           {
             danger: true,
-            items: mergedLifecycleItems,
+            items: topLifecycleItems,
             label: t(roomSurfaceMessages.lifecycleSection),
           },
         ]

@@ -24,7 +24,11 @@ import {
 } from "react";
 import { Link } from "react-router";
 
-import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
+import {
+  ActionMenu,
+  isEditableContextMenuTarget,
+  type ActionMenuItem,
+} from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { preloadUnifiedDocumentPage } from "@/features/rooms/documents/document-route-preload";
 import type {
@@ -302,7 +306,14 @@ function PersonalFolderNode({
       <div
         className={`group flex h-9 min-w-0 items-center gap-1 rounded-md hover:bg-app-hover focus-within:bg-app-hover ${input.externalDrop?.parentId === item.id ? "bg-app-selected" : ""}`}
         onContextMenu={(event) => {
-          if (isRenaming || event.shiftKey) return;
+          if (
+            isRenaming ||
+            event.defaultPrevented ||
+            event.shiftKey ||
+            isEditableContextMenuTarget(event.target)
+          ) {
+            return;
+          }
           event.preventDefault();
           event.stopPropagation();
           setContextAnchor({ x: event.clientX, y: event.clientY });
@@ -539,7 +550,13 @@ function PersonalDocumentNode({
       documentId={document.id}
       draggable
       onContextMenu={(event) => {
-        if (event.shiftKey) return;
+        if (
+          event.defaultPrevented ||
+          event.shiftKey ||
+          isEditableContextMenuTarget(event.target)
+        ) {
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         setContextAnchor({ x: event.clientX, y: event.clientY });

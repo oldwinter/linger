@@ -35,7 +35,10 @@ import { createPortal } from "react-dom";
 import { Link, useLocation, useNavigate } from "react-router";
 
 import { useTheme } from "@/app/theme";
-import type { ActionMenuItem } from "@/components/ui/action-menu";
+import {
+  isEditableContextMenuTarget,
+  type ActionMenuItem,
+} from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
@@ -702,7 +705,14 @@ export function RoomSecondaryNavigation({
     event: MouseEvent<HTMLDivElement>,
     roomId: string,
   ) {
-    if (renaming?.roomId === roomId) return;
+    if (
+      renaming?.roomId === roomId ||
+      event.defaultPrevented ||
+      event.shiftKey ||
+      isEditableContextMenuTarget(event.target)
+    ) {
+      return;
+    }
     if (window.getSelection()?.toString()) return;
     event.preventDefault();
     const isKeyboard = event.clientX === 0 && event.clientY === 0;

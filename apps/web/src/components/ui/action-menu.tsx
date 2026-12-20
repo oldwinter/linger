@@ -185,7 +185,7 @@ export function ActionMenu({
   const effectiveCloseOnBlur = closeOnBlur ?? isContextMode;
   const effectiveCloseOnContextMenuOutside =
     closeOnContextMenuOutside ?? isContextMode;
-  const effectiveShowScrim = showScrim ?? !openOnHover;
+  const effectiveShowScrim = showScrim ?? (!openOnHover && !isContextMode);
 
   function cancelHoverClose() {
     if (hoverCloseTimer.current !== undefined) {
@@ -801,6 +801,47 @@ const MENU_GAP = 6;
 const MENU_MARGIN = 8;
 const SAFE_TRIANGLE_GRACE_MS = 220;
 const SAFE_TRIANGLE_PAD_PX = 12;
+
+/**
+ * Returns true when a contextmenu event target is inside an editable control
+ * (input, textarea, select, or active contenteditable including bare
+ * `contenteditable` and `plaintext-only`) so native browser menus stay intact.
+ * Pass `allowXtermHelperTextarea: true` for xterm.js hosts where the hidden
+ * `.xterm-helper-textarea` represents the terminal canvas itself.
+ */
+export function isEditableContextMenuTarget(
+  target: EventTarget | null,
+  options?: { allowXtermHelperTextarea?: boolean },
+): boolean {
+  const element =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  if (!element) return false;
+  if (
+    options?.allowXtermHelperTextarea &&
+    element.matches("textarea.xterm-helper-textarea")
+  ) {
+    return false;
+  }
+  if (element.closest("input, textarea, select")) {
+    return true;
+  }
+  let current: Element | null = element;
+  while (current) {
+    if (current.hasAttribute("contenteditable")) {
+      const value = (
+        current.getAttribute("contenteditable") ?? ""
+      ).toLowerCase();
+      if (value === "false") return false;
+      if (value !== "inherit") return true;
+    }
+    current = current.parentElement;
+  }
+  return false;
+}
 
 export function isPointInSubmenuSafeTriangle(
   point: { x: number; y: number },

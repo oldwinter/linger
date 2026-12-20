@@ -848,4 +848,45 @@ describe("Wave 3A message bubble right-click and 3-segment overflow menu", () =>
       getSelectionSpy.mockRestore();
     }
   });
+
+  it("lets native context menu pass through on bare contenteditable and plaintext-only targets inside a message", () => {
+    const { container } = render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <TeamHubRuntimeProvider runtime={noopRuntime}>
+            <MessageRow
+              {...baseRowProps}
+              message={makeMessage({
+                raw_message: "Editable host test",
+                segments: [{ content: "Editable host test", type: "text" }],
+              })}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const bubble = container.querySelector(".room-message-bubble")!;
+    const bareEditable = document.createElement("div");
+    bareEditable.setAttribute("contenteditable", "");
+    bareEditable.textContent = "bare editable";
+    const plainEditable = document.createElement("div");
+    plainEditable.setAttribute("contenteditable", "plaintext-only");
+    plainEditable.textContent = "plaintext editable";
+    bubble.append(bareEditable, plainEditable);
+
+    for (const target of [bareEditable, plainEditable]) {
+      const event = new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 200,
+        clientY: 160,
+      });
+      target.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+      expect(
+        screen.queryByRole("menu", { name: "More message actions" }),
+      ).toBeNull();
+    }
+  });
 });

@@ -926,6 +926,9 @@ export function TerminalWorkspace({
                 writable: boolean,
                 controls?: LazyXtermPaneControls,
               ): MenuSection[] => {
+                // Keep top-level compact pane items strictly <= 6 across all
+                // states (live + linked work item + split + writable):
+                // [Find, Terminal tools ▸] | [Split (& work item) ▸, Take Over / Release, Close pane] | [Terminate process].
                 const terminalItems: ActionMenuItem[] = [];
                 if (controls && paneMode === "terminal") {
                   terminalItems.push(
@@ -936,29 +939,31 @@ export function TerminalWorkspace({
                       onSelect: () => controls.openSearch(),
                     },
                     {
-                      id: "upload",
-                      label: t(m.uploadFileAction),
-                      icon: <Icon icon={Attachment01Icon} size={14} />,
-                      onSelect: () => controls.triggerUpload(),
-                    },
-                    {
-                      id: "clear",
-                      label: t(m.contextClear),
-                      icon: <Icon icon={EraserIcon} size={14} />,
-                      onSelect: () => controls.clearScreen(),
-                    },
-                    {
-                      id: "text-size",
-                      label: t(m.paneTextSizeSection, {
-                        size: controls.fontSize,
-                      }),
+                      id: "terminal-tools",
+                      label: t(m.paneTerminalToolsMenu),
                       icon: <Icon icon={TextFontIcon} size={14} />,
                       children: [
+                        {
+                          id: "upload",
+                          label: t(m.uploadFileAction),
+                          icon: <Icon icon={Attachment01Icon} size={14} />,
+                          onSelect: () => controls.triggerUpload(),
+                        },
+                        {
+                          id: "clear",
+                          label: t(m.contextClear),
+                          icon: <Icon icon={EraserIcon} size={14} />,
+                          onSelect: () => controls.clearScreen(),
+                        },
                         {
                           id: "zoom-in",
                           label: t(m.fontZoomIncrease),
                           icon: <Icon icon={Add01Icon} size={14} />,
                           onSelect: () => controls.zoomIn(),
+                          sectionLabelBefore: t(m.paneTextSizeSection, {
+                            size: controls.fontSize,
+                          }),
+                          separatorBefore: true,
                         },
                         {
                           id: "zoom-out",
@@ -978,34 +983,51 @@ export function TerminalWorkspace({
                 }
 
                 const layoutItems: ActionMenuItem[] = [];
-                if (!disabled && current) {
+                const canSplitPane = !disabled && Boolean(current);
+                const workItemAction: ActionMenuItem | undefined =
+                  workItem && onOpenWorkItem
+                    ? {
+                        id: "work-item",
+                        label: t(m.workItemBadge, { id: workItem }),
+                        icon: <Icon icon={File01Icon} size={14} />,
+                        onSelect: () => onOpenWorkItem(workItem),
+                      }
+                    : undefined;
+                if (canSplitPane) {
+                  const splitChildren: ActionMenuItem[] = [
+                    {
+                      id: "split-horizontal",
+                      label: t(m.contextSplitRight),
+                      icon: <Icon icon={Layout2ColumnIcon} size={14} />,
+                      onSelect: () => void newShell("horizontal"),
+                    },
+                    {
+                      id: "split-vertical",
+                      label: t(m.contextSplitDown),
+                      icon: <Icon icon={Layout2RowIcon} size={14} />,
+                      onSelect: () => void newShell("vertical"),
+                    },
+                    ...(workItemAction
+                      ? [
+                          {
+                            ...workItemAction,
+                            separatorBefore: true,
+                          },
+                        ]
+                      : []),
+                  ];
                   layoutItems.push({
                     id: "split-pane",
-                    label: t(m.paneSplitMenu),
+                    label: t(
+                      workItemAction
+                        ? m.paneSplitAndWorkItemMenu
+                        : m.paneSplitMenu,
+                    ),
                     icon: <Icon icon={Layout2ColumnIcon} size={14} />,
-                    children: [
-                      {
-                        id: "split-horizontal",
-                        label: t(m.contextSplitRight),
-                        icon: <Icon icon={Layout2ColumnIcon} size={14} />,
-                        onSelect: () => void newShell("horizontal"),
-                      },
-                      {
-                        id: "split-vertical",
-                        label: t(m.contextSplitDown),
-                        icon: <Icon icon={Layout2RowIcon} size={14} />,
-                        onSelect: () => void newShell("vertical"),
-                      },
-                    ],
+                    children: splitChildren,
                   });
-                }
-                if (workItem && onOpenWorkItem) {
-                  layoutItems.push({
-                    id: "work-item",
-                    label: t(m.workItemBadge, { id: workItem }),
-                    icon: <Icon icon={File01Icon} size={14} />,
-                    onSelect: () => onOpenWorkItem(workItem),
-                  });
+                } else if (workItemAction) {
+                  layoutItems.push(workItemAction);
                 }
                 if (controls && paneMode === "terminal") {
                   layoutItems.push({

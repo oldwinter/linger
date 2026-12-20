@@ -366,6 +366,8 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   confirmTerminateProcessAction: "Confirm terminate",
   terminateProcessDescription: "Stops the running process immediately",
   paneSplitMenu: "Split pane",
+  paneSplitAndWorkItemMenu: "Split & work item",
+  paneTerminalToolsMenu: "Terminal tools",
   paneActionsSection: "Terminal",
   paneLayoutSection: "Pane & control",
   paneLifecycleSection: "Process",

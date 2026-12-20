@@ -341,6 +341,29 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
     const textarea = xtermView.querySelector("textarea")!;
     fireEvent.keyDown(textarea, { key: "f", metaKey: true });
     const searchInput = await screen.findByTestId("herdr-xterm-search-input");
+    // Right-clicking the nested terminal search <input> preserves the native context menu.
+    const searchCtxEvent = new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      clientX: 180,
+      clientY: 60,
+    });
+    searchInput.dispatchEvent(searchCtxEvent);
+    expect(searchCtxEvent.defaultPrevented).toBe(false);
+    expect(screen.queryByTestId("herdr-pane-context-menu")).toBeNull();
+
+    // Shift+Right-Click on the terminal canvas also lets the native menu pass through.
+    const shiftCtxEvent = new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      clientX: 120,
+      clientY: 160,
+      shiftKey: true,
+    });
+    canvasHost.dispatchEvent(shiftCtxEvent);
+    expect(shiftCtxEvent.defaultPrevented).toBe(false);
+    expect(screen.queryByTestId("herdr-pane-context-menu")).toBeNull();
+
     fireEvent.change(searchInput, { target: { value: "Powerline" } });
     await waitFor(() =>
       expect(screen.getByTestId("herdr-xterm-search-count")).toHaveTextContent(
@@ -520,10 +543,32 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
     expect(menuTriggers[0]).toHaveClass("size-8");
     fireEvent.click(menuTriggers[0]!);
     const menu = await screen.findByRole("menu", { name: "Pane actions" });
+    // Even at maximum state (live + writable + split + linked work item), top-level items stay <= 6.
+    const topLevelItems = within(menu).getAllByRole("menuitem");
+    expect(topLevelItems.length).toBeLessThanOrEqual(6);
     expect(within(menu).getByRole("menuitem", { name: "Find…" })).toBeVisible();
+    const toolsTrigger = within(menu).getByRole("menuitem", {
+      name: "Terminal tools",
+    });
+    expect(toolsTrigger).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(toolsTrigger);
+    const toolsSubmenu = await screen.findByRole("menu", {
+      name: "Terminal tools",
+    });
     expect(
-      within(menu).getByRole("menuitem", { name: "Split pane" }),
-    ).toHaveAttribute("aria-haspopup", "menu");
+      within(toolsSubmenu).getByRole("menuitem", { name: "Upload file" }),
+    ).toBeVisible();
+    expect(
+      within(toolsSubmenu).getByRole("menuitem", { name: "Clear screen" }),
+    ).toBeVisible();
+    expect(
+      within(toolsSubmenu).getByRole("menuitem", { name: "Larger text" }),
+    ).toBeVisible();
+
+    const splitTaskTrigger = within(menu).getByRole("menuitem", {
+      name: "Split & work item",
+    });
+    expect(splitTaskTrigger).toHaveAttribute("aria-haspopup", "menu");
     expect(
       within(menu).getByRole("menuitem", { name: "Close pane (keep running)" }),
     ).toBeVisible();
@@ -535,7 +580,16 @@ describe("Terminal Round 2 Lane 1: P1-B, P1-C, P1-D, and Proposal B", () => {
     expect(
       within(menu).queryByRole("menuitemradio", { name: "Transcript" }),
     ).toBeNull();
-    fireEvent.click(within(menu).getByRole("menuitem", { name: /task-42/ }));
+    fireEvent.click(splitTaskTrigger);
+    const splitSubmenu = await screen.findByRole("menu", {
+      name: "Split & work item",
+    });
+    expect(
+      within(splitSubmenu).getByRole("menuitem", { name: "Split right" }),
+    ).toBeVisible();
+    fireEvent.click(
+      within(splitSubmenu).getByRole("menuitem", { name: /task-42/ }),
+    );
     expect(onOpenWorkItem).toHaveBeenCalledWith("task-42");
   });
 

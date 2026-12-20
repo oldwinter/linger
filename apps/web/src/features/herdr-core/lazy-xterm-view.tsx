@@ -28,6 +28,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { isEditableContextMenuTarget } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { commonMessages } from "@/i18n/common.messages";
@@ -686,8 +687,18 @@ export function LazyXtermView({
   }
 
   function handleCanvasContextMenu(event: MouseEvent<HTMLDivElement>) {
-    // Allow Shift+Right-Click to access the native browser menu (Inspect, etc.).
-    if (event.shiftKey) return;
+    // Allow Shift+Right-Click, editable controls (such as the floating search
+    // input), and the search bar itself to use the native browser context menu.
+    if (event.defaultPrevented || event.shiftKey) return;
+    if (
+      isEditableContextMenuTarget(event.target, {
+        allowXtermHelperTextarea: true,
+      })
+    ) {
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('[role="search"]')) return;
     event.preventDefault();
     event.stopPropagation();
     rememberFocus();
