@@ -1285,6 +1285,7 @@ function MeetingVersionReader({
           </Button>
           {onEditTranscript ? (
             <Button
+              data-voice-close={transcriptEditorOpen || undefined}
               onClick={onEditTranscript}
               size="compact"
               tone={transcriptEditorOpen ? "secondary" : "ghost"}
