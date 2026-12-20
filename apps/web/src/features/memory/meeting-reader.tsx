@@ -114,6 +114,7 @@ import {
 import { MeetingFloorStrip } from "./meeting-floor-strip";
 import { meetingFloor } from "./meeting-floor";
 import { MeetingSpeakerPart } from "./meeting-speaker-part";
+import { MeetingTranscriptEditor } from "./meeting-transcript-editor-view";
 import {
   meetingSpeakerPart,
   meetingSpeakerPartText,
@@ -196,6 +197,7 @@ export function MeetingReader({
   const [hearingPace, setHearingPace] = useState(false);
   const [paceBusy, setPaceBusy] = useState(false);
   const [paceOffer, setPaceOffer] = useState(true);
+  const [transcriptEditorOpen, setTranscriptEditorOpen] = useState(false);
   const paceAbort = useRef<AbortController | undefined>(undefined);
   useEffect(() => {
     setPace(undefined);
@@ -205,6 +207,7 @@ export function MeetingReader({
     paceAbort.current?.abort();
     return () => paceAbort.current?.abort();
   }, [entry.id]);
+  useEffect(() => setTranscriptEditorOpen(false), [entry.id]);
   function hearPace() {
     if (hearingPace) {
       paceAbort.current?.abort();
@@ -952,21 +955,35 @@ export function MeetingReader({
           </div>
         )}
         {tab === "transcript" ? (
-          <MeetingVersionReader
-            key={meeting.transcript_version_id}
-            captureId={meeting.capture_id}
-            documentId={meeting.transcript_document_id}
-            filename="transcript.md"
-            meetingLineUrl={(seconds) =>
-              new URL(
-                meetingLineOpenUrl(meetingPath(tenantId, entry.id), seconds),
-                window.location.origin,
-              ).toString()
-            }
-            spokenSeconds={spokenSeconds}
-            variant="document"
-            versionId={meeting.transcript_version_id}
-          />
+          <>
+            <MeetingVersionReader
+              key={meeting.transcript_version_id}
+              captureId={meeting.capture_id}
+              documentId={meeting.transcript_document_id}
+              filename="transcript.md"
+              meetingLineUrl={(seconds) =>
+                new URL(
+                  meetingLineOpenUrl(meetingPath(tenantId, entry.id), seconds),
+                  window.location.origin,
+                ).toString()
+              }
+              onEditTranscript={() => setTranscriptEditorOpen((open) => !open)}
+              spokenSeconds={spokenSeconds}
+              transcriptEditorOpen={transcriptEditorOpen}
+              variant="document"
+              versionId={meeting.transcript_version_id}
+            />
+            {transcriptEditorOpen ? (
+              <MeetingTranscriptEditor
+                client={client}
+                recordingDocumentId={meeting.recording_document_id}
+                recordingFilename={meeting.recording_filename}
+                recordingVersionId={meeting.recording_version_id}
+                transcriptDocumentId={meeting.transcript_document_id}
+                transcriptVersionId={meeting.transcript_version_id}
+              />
+            ) : null}
+          </>
         ) : null}
       </div>
     </article>
@@ -996,7 +1013,9 @@ function MeetingVersionReader({
   paceBusy,
   sessionTitle,
   meetingLineUrl,
+  onEditTranscript,
   startAt,
+  transcriptEditorOpen,
   variant,
 }: {
   /** Whose listening positions the player remembers. */
@@ -1031,6 +1050,8 @@ function MeetingVersionReader({
   meetingLineUrl?: (startSeconds: number) => string;
   /** Opens the recording at a copied line instead of the remembered place. */
   startAt?: number;
+  onEditTranscript?: () => void;
+  transcriptEditorOpen?: boolean;
   variant: "player" | "document";
 }) {
   const { client } = useTeamHubRuntime();
@@ -1262,6 +1283,19 @@ function MeetingVersionReader({
           >
             {partSpeaker ? t(m.copyThisPart) : t(m.copyTranscript)}
           </Button>
+          {onEditTranscript ? (
+            <Button
+              onClick={onEditTranscript}
+              size="compact"
+              tone={transcriptEditorOpen ? "secondary" : "ghost"}
+            >
+              {t(
+                transcriptEditorOpen
+                  ? m.closeTranscriptEditor
+                  : m.editTranscript,
+              )}
+            </Button>
+          ) : null}
         </>
       ) : null}
       <Button
