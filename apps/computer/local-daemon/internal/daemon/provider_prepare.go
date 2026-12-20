@@ -95,6 +95,15 @@ type providerPrepareRequest struct {
 // handleProviderPrepare admits one prepare without taking the Context's
 // Operation slot or the Operation ledger.
 func (d *Daemon) handleProviderPrepare(ctx context.Context, stream transport.Stream, command protocol.Command) error {
+	// Keep the pressure fence at the public admission path so speculative
+	// prepares cannot spawn while the host is under memory pressure.
+	pressure := strings.ToLower(strings.TrimSpace(d.CurrentHostMemoryPressure()))
+	if pressure != "" && pressure != "normal" {
+		var request providerPrepareRequest
+		if err := json.Unmarshal(command.Payload, &request); err == nil && request.PrepareID != "" && command.ExecutionContextKey != "" && d.runtimeEnabled(command.RuntimeType) && supportsProviderPrepareRuntime(command.RuntimeType) {
+			return d.sendProviderPrepared(ctx, stream, command, request.PrepareID, "not_eligible", "Skipped speculative provider prewarm under host memory pressure", 0)
+		}
+	}
 	return d.handleProviderPrepareWithComposeSeq(ctx, stream, command, 0)
 }
 
