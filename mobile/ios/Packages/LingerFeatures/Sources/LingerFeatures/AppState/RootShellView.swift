@@ -212,10 +212,36 @@ public struct RootShellView: View {
                 .environment(\.townColors, colors)
                 .environment(\.townLanguage, store.languagePreference)
         }
+        .sheet(
+            isPresented: Binding(
+                get: { !showLockCover && store.pendingSharePayload != nil },
+                set: { presented in
+                    if !presented, let payload = store.pendingSharePayload {
+                        store.discardSharePayload(payload)
+                    }
+                }
+            )
+        ) {
+            if let payload = store.pendingSharePayload {
+                ShareIntakeSheetView(
+                    payload: payload,
+                    onSendToChat: { store.importSharePayloadToChat($0) },
+                    onSaveToLibrary: { store.importSharePayloadToLibrary($0) },
+                    onDiscard: { store.discardSharePayload($0) }
+                )
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, store.languagePreference)
+            }
+        }
+        .onChange(of: systemColorScheme) { _, nextScheme in
+            store.setSystemDark(nextScheme == .dark)
+        }
         .task {
             await store.ensureStarted(systemDark: systemColorScheme == .dark)
             #if DEBUG
-            if store.autoplayWave8 {
+            if store.autoplayWave9 {
+                await runWave9AutoplayWalkthrough()
+            } else if store.autoplayWave8 {
                 await runWave8AutoplayWalkthrough()
             } else if store.autoplayWave7 {
                 await runWave7AutoplayWalkthrough()
@@ -237,6 +263,72 @@ public struct RootShellView: View {
     }
 
     #if DEBUG
+    private func runWave9AutoplayWalkthrough() async {
+        // 1. More Hub -> enter desktop-sourced blue-white Settings cover
+        store.activeTab = .more
+        store.route = .main(.more)
+        store.moreSubPage = .home
+        try? await Task.sleep(for: .milliseconds(1100))
+
+        store.moreSubPage = .settings
+        store.refreshDiskCacheSizeNow()
+        try? await Task.sleep(for: .milliseconds(1400))
+
+        // 2. Search for a collapsed tool ("Push" or its localized zh-Hans equivalent) -> ONLY matching items surface from collapsed group -> open it!
+        let searchTerm = store.languagePreference == .zhHans ? "\u{63A8}\u{9001}" : "Push"
+        store.settingsSearchQuery = searchTerm
+        try? await Task.sleep(for: .milliseconds(1500))
+        store.openSettingsDetail(.pushNotifications)
+        await store.settingsDepthController.loadPushState()
+        try? await Task.sleep(for: .milliseconds(1400))
+
+        // Sync Live Activity grant via real Go corebridge C-ABI, then toggle back & clear search to restore collapsed state
+        await store.syncLiveActivityGrantNow()
+        try? await Task.sleep(for: .milliseconds(1100))
+        store.dismissToast()
+        store.popMoreNavigation()
+        store.settingsSearchQuery = ""
+        try? await Task.sleep(for: .milliseconds(900))
+
+        // 3. Toggle Dark -> Light and Language zh-Hans -> EN -> zh-Hans while preserving Settings context
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1200))
+        await store.setLanguage(.en)
+        try? await Task.sleep(for: .milliseconds(1200))
+        await store.setLanguage(.zhHans)
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(900))
+
+        // 4. Open iOS Extensions Hub (Live Activity, Widgets, Action Button, EdgeBridge, Share)
+        store.openSettingsDetail(.iosExtensions)
+        await store.companionSurfacesController.loadPinnedCards(refresh: false)
+        store.refreshWidgetSnapshots(showToast: false)
+        try? await Task.sleep(for: .milliseconds(1500))
+        store.popMoreNavigation()
+
+        // 5. Open Connection & Diagnostics -> probe hosts
+        store.moreSubPage = .connection
+        store.seedMultiHostDemoFixtures()
+        try? await Task.sleep(for: .milliseconds(1200))
+        await store.probeAllHosts()
+        try? await Task.sleep(for: .milliseconds(1000))
+        store.dismissToast()
+        store.moreSubPage = .home
+
+        // 6. Seamless 5-domain grand finale tour: Rooms -> Live Ops -> Work -> Library -> More
+        store.selectTab(.rooms)
+        try? await Task.sleep(for: .milliseconds(1000))
+        store.selectTab(.live)
+        try? await Task.sleep(for: .milliseconds(1000))
+        store.openWorkTab(segment: .issues)
+        try? await Task.sleep(for: .milliseconds(1000))
+        store.openLibraryTab(.docs)
+        try? await Task.sleep(for: .milliseconds(1000))
+        store.selectTab(.more)
+        store.moreSubPage = .settings
+        try? await Task.sleep(for: .milliseconds(1000))
+    }
+
     private func runWave8AutoplayWalkthrough() async {
         // 1. Open Weekly Product Report room -> tap coral Voice button -> Live Voice + captions
         store.syncWave8ControllersWithCurrentScope()

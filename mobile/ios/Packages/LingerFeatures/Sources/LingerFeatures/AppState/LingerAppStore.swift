@@ -4,6 +4,7 @@ import LingerDesignSystem
 import LingerDomain
 import LingerEdgeBridge
 import LingerPocketHandoff
+import Network
 import SwiftUI
 
 public struct NativeExtensionsStatus: Equatable, Sendable {
@@ -181,6 +182,20 @@ public final class LingerAppStore {
     public var commuteCreationTarget: (roomId: String, messageId: String)?
     public var debugOpenPinnedCardEditor: Bool = false
 
+    // Wave 9 Deep Settings, Experimental Features (Labs), APNs, Widgets, Live Activity, EdgeBridge & Share state
+    public private(set) var settingsDepthController: SettingsDepthController
+    public let experimentalFeaturesStore: ExperimentalFeaturesStore
+    public var experimentalFeaturesSession: ExperimentalFeaturesSession
+    public let apnsManager: APNsNotificationManager
+    public private(set) var liveActivityController: LiveActivityBridgeController
+    public let edgeBridgeController: EdgeBridgeHostController
+    public let widgetSnapshotStore: AppGroupWidgetSnapshotStore
+    public let shareHandoffStore: ShareHandoffStore
+    public var settingsSearchQuery: String = ""
+    public var showLicensesSheet: Bool = false
+    public var pendingSharePayload: ShareHandoffPayload?
+    internal var networkPathMonitor: NWPathMonitor?
+
     // Security, Isolation & Discovery
     public let isolation: AccountIsolationCoordinator
     public let lockController: AppLockController
@@ -197,9 +212,11 @@ public final class LingerAppStore {
     public var autoplayWave6: Bool { launchConfig.autoplayWave6 }
     public var autoplayWave7: Bool { launchConfig.autoplayWave7 }
     public var autoplayWave8: Bool { launchConfig.autoplayWave8 }
+    public var autoplayWave9: Bool { launchConfig.autoplayWave9 }
 
     internal let bridge: any CoreBridgeClient
     internal let launchConfig: LaunchConfiguration
+    internal var coreDataDirPath: String = ""
     internal var coreCacheDirPath: String = ""
     internal var demoExtraRooms: [RoomListItemDTO] = []
     internal var demoWeeklyLoadedEarlier: Bool = false
@@ -210,9 +227,9 @@ public final class LingerAppStore {
     private var lastSnapshotRev: UInt64 = 0
     private var lastCoreTransientError: String?
     private var eventTask: Task<Void, Never>?
-    private var simulatedExtraHosts: [HostProfileDTO] = []
-    private var simulatedActiveHostOverride: HostProfileDTO?
-    private var simulatedOfflineOverride: Bool = false
+    internal var simulatedExtraHosts: [HostProfileDTO] = []
+    internal var simulatedActiveHostOverride: HostProfileDTO?
+    internal var simulatedOfflineOverride: Bool = false
     private var simulatedRelayPendingCode: String?
 
     public init(
@@ -341,6 +358,21 @@ public final class LingerAppStore {
             featureConfig: radioConfig,
             isDemoMode: { launchConfig.demoMode },
             languageProvider: { launchConfig.initialLanguage ?? .system }
+        )
+        let labsStore = ExperimentalFeaturesStore()
+        self.experimentalFeaturesStore = labsStore
+        self.experimentalFeaturesSession = labsStore.bind(core: initialCore)
+        self.settingsDepthController = SettingsDepthController(
+            bridge: bridge,
+            toastHandler: { _ in }
+        )
+        self.apnsManager = APNsNotificationManager()
+        self.edgeBridgeController = EdgeBridgeHostController()
+        self.widgetSnapshotStore = AppGroupWidgetSnapshotStore()
+        self.shareHandoffStore = ShareHandoffStore()
+        self.liveActivityController = LiveActivityBridgeController(
+            syncGrant: { _, _, _ in nil },
+            clearGrant: { _, _ in nil }
         )
         self.simulatedOfflineOverride = launchConfig.simulateOffline
         self.opsController = OpsController(
@@ -530,6 +562,31 @@ public final class LingerAppStore {
             },
             pauseBriefing: { [weak self] in
                 self?.companionSurfacesController.pauseBriefingForAudioFocus() ?? false
+            }
+        )
+        self.settingsDepthController = SettingsDepthController(
+            bridge: bridge,
+            toastHandler: { [weak self] message in
+                self?.showToast(message)
+            }
+        )
+        self.liveActivityController = LiveActivityBridgeController(
+            syncGrant: { [weak self] token, tokenKind, activityId in
+                guard let self else { return nil }
+                return await self.settingsDepthController.syncLiveActivityGrant(
+                    token: token,
+                    tokenKind: tokenKind,
+                    activityId: activityId,
+                    language: self.languagePreference
+                )
+            },
+            clearGrant: { [weak self] tokenKind, activityId in
+                guard let self else { return nil }
+                return await self.settingsDepthController.clearLiveActivityGrant(
+                    tokenKind: tokenKind,
+                    activityId: activityId,
+                    language: self.languagePreference
+                )
             }
         )
     }
@@ -741,6 +798,7 @@ public final class LingerAppStore {
         lastResolvedSystemDark = systemDark
 
         let dirs = prepareCoreDirectories()
+        coreDataDirPath = dirs.dataDir
         coreCacheDirPath = dirs.cacheDir
         let config = StartConfigDTO(
             dataDir: dirs.dataDir,
@@ -792,7 +850,11 @@ public final class LingerAppStore {
             await applyWave6DebugLaunchConfiguration()
             await applyWave7DebugLaunchConfiguration()
             await applyWave8DebugLaunchConfiguration()
+            await applyWave9DebugLaunchConfiguration()
+            configureWave9NativeExtensions()
+            refreshDiskCacheSizeNow()
             await flushDeepLinksIfReady()
+            flushDeferredNotificationIfReady()
         } catch {
             startupError = error.localizedDescription
             showToast(CoreErrorSanitizer.sanitize(error.localizedDescription) ?? error.localizedDescription, isError: true)
@@ -967,6 +1029,7 @@ public final class LingerAppStore {
                 helpersController.syncScope(scopeKey)
                 syncWave7ControllersWithCurrentScope()
                 syncWave8ControllersWithCurrentScope()
+                syncWave9WithCurrentScope(purged: purged)
                 rebindModeSession()
             }
             if let decodedHosts = resp.decodeScope([HostProfileDTO].self, forKey: "hosts") {
@@ -1037,6 +1100,12 @@ public final class LingerAppStore {
         activeTab = tab
         route = .main(tab)
         recordActiveInteraction()
+        Task {
+            _ = await bridge.dispatch(
+                type: "lifecycle.setActiveTab",
+                payload: .object(["tab": .integer(Int64(tab.rawValue))])
+            )
+        }
     }
 
     public func recordActiveInteraction() {
@@ -1314,6 +1383,7 @@ public final class LingerAppStore {
         isolation.reset(reason: .hostSwitched)
         clearWave3TransientChatState()
         clearWave8VoiceAndCompanionState()
+        settingsDepthController.resetForScopeChange()
         hostProbes.removeAll()
         simulatedOfflineOverride = false
 
@@ -1577,6 +1647,7 @@ public final class LingerAppStore {
         defer { isBusy = false }
         let resp = await bridge.dispatch(type: "cache.clear")
         await refreshAllScopes(scopes: ["core", "settings"])
+        refreshDiskCacheSizeNow()
         if resp.ok {
             showToast(TownL10n.string("settings_toast_cache_cleared", language: languagePreference))
         } else {
@@ -1634,6 +1705,17 @@ public final class LingerAppStore {
         }
     }
 
+    public func setSystemDark(_ isDark: Bool) {
+        guard lastResolvedSystemDark != isDark else { return }
+        lastResolvedSystemDark = isDark
+        Task {
+            _ = await bridge.dispatch(
+                type: "lifecycle.setSystemDark",
+                payload: .object(["is_dark": .bool(isDark)])
+            )
+        }
+    }
+
     public func setLanguage(_ next: AppLanguagePreference) async {
         languagePreference = next
         core.prefs.language = next.rawValue
@@ -1641,10 +1723,20 @@ public final class LingerAppStore {
             type: "prefs.setLanguage",
             payload: .object(["language": .string(next.rawValue)])
         )
+        _ = await bridge.dispatch(
+            type: "lifecycle.setLocale",
+            payload: .object(["locale": .string(next.resolvedCode)])
+        )
         await refreshAllScopes(scopes: core.demoMode ? ["core", "settings", "rooms", "library"] : ["core", "settings"])
         if core.demoMode, let rid = activeOpenRoomId {
             await refreshRoomDetail(roomId: rid)
         }
+    }
+
+    /// Batch preference update forwarding `prefs.update` to Go `corebridge` for full parity.
+    public func updatePreferencesBatch(_ patch: [String: JSONValue]) async {
+        _ = await bridge.dispatch(type: "prefs.update", payload: .object(patch))
+        await refreshAllScopes(scopes: ["core", "settings"])
     }
 
     public func setHapticsEnabled(_ enabled: Bool) async {
@@ -1731,6 +1823,9 @@ public final class LingerAppStore {
                 payload: .object(["locked": .bool(false)])
             )
             await flushDeepLinksIfReady()
+            flushDeferredNotificationIfReady()
+            drainPendingShareHandoffIfUnlocked()
+            refreshWidgetSnapshots(showToast: false)
         }
         return outcome
     }
@@ -1834,8 +1929,16 @@ public final class LingerAppStore {
                 openBriefing()
             case .worldRadio:
                 openWorldRadio()
-            case .pinnedCards:
+            case .pinnedCards, .widget:
                 openPinnedCards()
+            case .settings(let section):
+                if let section {
+                    openSettingsDetail(section)
+                } else {
+                    openMoreSettings()
+                }
+            case .share(let shareUri):
+                handleIncomingShareDeepLink(shareUri)
             case .pair, .none:
                 break
             }

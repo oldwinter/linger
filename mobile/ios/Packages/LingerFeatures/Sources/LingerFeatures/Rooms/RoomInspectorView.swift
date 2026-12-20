@@ -195,43 +195,85 @@ public struct RoomInspectorView: View {
 
     private var membersSection: some View {
         let members = inspect?.members ?? (room?.memberPreview.map { RoomMemberDTO(roomId: roomId, actor: $0, role: "member") } ?? [])
-        return VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(members.enumerated()), id: \.element.id) { idx, member in
-                HStack(spacing: 12) {
-                    if member.actor.kind.lowercased() == "human" {
-                        TownHumanInitialAvatarView(displayName: member.actor.displayName, seed: member.actor.id, size: 36)
-                    } else {
-                        TownAgentAvatarView(
-                            spec: store.avatarSpec(forActorId: member.actor.id, fallbackSeed: member.actor.displayName),
-                            size: 36
-                        )
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(member.actor.displayName)
-                            .font(TownTypography.rowTitle)
-                            .foregroundStyle(colors.ink)
-                        Text(TownL10n.string(member.isOwner ? "room_admin_role_owner" : "room_admin_role_member", language: language))
-                            .font(TownTypography.badge)
-                            .foregroundStyle(colors.inkMuted)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+        let existingIds = Set(members.map(\.actor.id))
+        let addableAgents = store.libraryScope.agents.filter { !existingIds.contains($0.actor.id) }
 
-                if idx < members.count - 1 {
-                    TownHairline(startInset: 62, color: colors.dividerInset)
+        return VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(members.enumerated()), id: \.element.id) { idx, member in
+                    HStack(spacing: 12) {
+                        if member.actor.kind.lowercased() == "human" {
+                            TownHumanInitialAvatarView(displayName: member.actor.displayName, seed: member.actor.id, size: 36)
+                        } else {
+                            TownAgentAvatarView(
+                                spec: store.avatarSpec(forActorId: member.actor.id, fallbackSeed: member.actor.displayName),
+                                size: 36
+                            )
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(member.actor.displayName)
+                                .font(TownTypography.rowTitle)
+                                .foregroundStyle(colors.ink)
+                            Text(TownL10n.string(member.isOwner ? "room_admin_role_owner" : "room_admin_role_member", language: language))
+                                .font(TownTypography.badge)
+                                .foregroundStyle(colors.inkMuted)
+                        }
+                        Spacer()
+                        if !member.isOwner && member.actor.id != store.core.currentActorId() {
+                            TownCompactButton(
+                                label: TownL10n.string("ios_w9_room_member_remove", language: language),
+                                destructive: true
+                            ) {
+                                Task { await store.removeRoomMember(roomId: roomId, actorId: member.actor.id) }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+
+                    if idx < members.count - 1 {
+                        TownHairline(startInset: 62, color: colors.dividerInset)
+                    }
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                    .fill(colors.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
+                            .stroke(colors.borderHairline, lineWidth: 0.75)
+                    )
+            )
+
+            if !addableAgents.isEmpty {
+                Menu {
+                    ForEach(addableAgents) { agent in
+                        Button {
+                            Task { await store.addRoomMember(roomId: roomId, actorId: agent.actor.id) }
+                        } label: {
+                            Text(agent.actor.displayName)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        TownIcon(.townPlus, size: 15, tint: colors.ink)
+                        Text(TownL10n.string("ios_w9_room_member_add", language: language))
+                            .font(TownTypography.button)
+                            .foregroundStyle(colors.ink)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(
+                        RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                            .fill(colors.surface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: TownRadius.control, style: .continuous)
+                                    .stroke(colors.borderHairline, lineWidth: 0.75)
+                            )
+                    )
                 }
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                .fill(colors.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: TownRadius.card, style: .continuous)
-                        .stroke(colors.borderHairline, lineWidth: 0.75)
-                )
-        )
     }
 
     private var pinsAndDocsSection: some View {

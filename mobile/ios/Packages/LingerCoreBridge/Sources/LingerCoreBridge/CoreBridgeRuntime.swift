@@ -119,7 +119,7 @@ public actor CoreBridgeRuntime: CoreBridgeClient {
         label: "dev.oldwinter.lingerx.corebridge.lifecycle",
         qos: .userInitiated
     )
-    private let hostRouter: HostBridgeRouter
+    public nonisolated let hostRouter: HostBridgeRouter
     private let eventCounter = OSAllocatedUnfairLock(initialState: 0)
     private let eventContinuations = OSAllocatedUnfairLock(
         initialState: [UUID: AsyncStream<EventEnvelopeDTO>.Continuation]()

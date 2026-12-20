@@ -4,6 +4,23 @@ import os
 /// Thread-safe native iOS HostBridge handler invoked synchronously from Go worker goroutines.
 public final class HostBridgeRouter: Sendable {
     public typealias OpenURLHandler = @Sendable (String) -> Bool
+    public typealias PushRegisterHandler = @Sendable () -> Result<String, HostBridgePushError>
+    public typealias PushConfigureHandler = @Sendable ([String: JSONValue]) -> Bool
+
+    public struct HostBridgePushError: Error, Sendable, Equatable {
+        public let code: String
+        public let message: String
+
+        public init(code: String = "PUSH_UNAVAILABLE", message: String) {
+            self.code = code
+            self.message = message
+        }
+    }
+
+    private struct PushHandlers {
+        var register: PushRegisterHandler?
+        var configure: PushConfigureHandler?
+    }
 
     private let secretStore: any SecretStore
     private let appVersion: String
@@ -12,19 +29,37 @@ public final class HostBridgeRouter: Sendable {
     private let openURLHandler: OpenURLHandler
     private let prefsLock = OSAllocatedUnfairLock(initialState: [String: JSONValue]())
     private let callCounter = OSAllocatedUnfairLock(initialState: Int64(0))
+    private let pushHandlersLock = OSAllocatedUnfairLock(initialState: PushHandlers())
 
     public init(
         secretStore: any SecretStore = KeychainSecretStore(),
         appVersion: String = "0.1.0",
         versionCode: Int64 = 1,
         cacheDir: String = NSTemporaryDirectory(),
-        openURLHandler: @escaping OpenURLHandler = { _ in false }
+        openURLHandler: @escaping OpenURLHandler = { _ in false },
+        pushRegisterHandler: PushRegisterHandler? = nil,
+        pushConfigureHandler: PushConfigureHandler? = nil
     ) {
         self.secretStore = secretStore
         self.appVersion = appVersion
         self.versionCode = versionCode
         self.cacheDir = cacheDir
         self.openURLHandler = openURLHandler
+        self.pushHandlersLock.withLock {
+            $0.register = pushRegisterHandler
+            $0.configure = pushConfigureHandler
+        }
+    }
+
+    /// Installs or updates the live APNs push bridge handlers after app startup.
+    public func setPushHandlers(
+        register: PushRegisterHandler?,
+        configure: PushConfigureHandler? = nil
+    ) {
+        pushHandlersLock.withLock {
+            $0.register = register
+            $0.configure = configure
+        }
     }
 
     public var totalCallsHandled: Int64 {
@@ -144,8 +179,36 @@ public final class HostBridgeRouter: Sendable {
             }
             return HostCallResponseDTO(ok: false, code: "Unsupported", message: "URL launch declined")
 
-        case "push.configure", "push.register":
-            return HostCallResponseDTO(ok: false, code: "Unsupported", message: "APNs wiring scheduled in Wave 9")
+        case "push.configure":
+            let handler = pushHandlersLock.withLock { $0.configure }
+            if let handler {
+                let ok = handler(args)
+                return HostCallResponseDTO(ok: ok, code: ok ? nil : "PUSH_CONFIGURE_FAILED")
+            }
+            // APNs on iOS uses native Apple entitlements rather than Firebase client config.
+            return HostCallResponseDTO(ok: true, data: .object(["transport": .string("direct_apns")]))
+
+        case "push.register":
+            let handler = pushHandlersLock.withLock { $0.register }
+            guard let handler else {
+                return HostCallResponseDTO(
+                    ok: false,
+                    code: "PUSH_TOKEN_PENDING",
+                    message: "APNs device token unavailable until signed remote notification registration completes."
+                )
+            }
+            switch handler() {
+            case .success(let canonicalToken):
+                return HostCallResponseDTO(
+                    ok: true,
+                    data: .object([
+                        "token": .string(canonicalToken),
+                        "transport": .string("direct_apns"),
+                    ])
+                )
+            case .failure(let err):
+                return HostCallResponseDTO(ok: false, code: err.code, message: err.message)
+            }
 
         default:
             return HostCallResponseDTO(ok: false, code: "Unsupported", message: "Unhandled host op: \(req.op)")

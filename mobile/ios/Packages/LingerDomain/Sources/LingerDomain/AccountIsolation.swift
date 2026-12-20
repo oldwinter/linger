@@ -577,15 +577,20 @@ public final class AccountIsolationCoordinator {
     public private(set) var pinnedWidgetCachedIDs: Set<String> = []
     public private(set) var briefingCachedSessionID: String?
     public private(set) var activeVoiceSessionID: String?
+    public private(set) var settingsDepthCachedScope: String?
+    public let profilePortraitCache: ScopedProfilePortraitCache
+    public var onPurgeExtensionSnapshots: (() -> Void)?
     public let scopedDrafts: ScopedDraftsStore
     public let reviewEdits: ReviewEditsStore
 
     public init(
         scopedDrafts: ScopedDraftsStore = ScopedDraftsStore(),
-        reviewEdits: ReviewEditsStore = ReviewEditsStore()
+        reviewEdits: ReviewEditsStore = ReviewEditsStore(),
+        profilePortraitCache: ScopedProfilePortraitCache = ScopedProfilePortraitCache()
     ) {
         self.scopedDrafts = scopedDrafts
         self.reviewEdits = reviewEdits
+        self.profilePortraitCache = profilePortraitCache
     }
 
     /// Records cached room messages for the active scope (used by Wave 3+ chat and verified by isolation tests).
@@ -711,6 +716,12 @@ public final class AccountIsolationCoordinator {
         }
     }
 
+    /// Records the active scope key that last populated Settings Depth screens so host/account
+    /// switches can detect and wipe stale profile/rules/integrations/privacy caches atomically.
+    public func recordSettingsDepthScope(_ scopeKey: String?) {
+        settingsDepthCachedScope = scopeKey
+    }
+
     /// Synchronizes isolation state with a new `CoreScopeDTO`.
     /// - Returns `true` if a boundary transition occurred and caches were atomically purged.
     /// - Offline / reconnecting transitions on the **same** `(host, account, tenant)` preserve
@@ -777,6 +788,9 @@ public final class AccountIsolationCoordinator {
         pinnedWidgetCachedIDs.removeAll()
         briefingCachedSessionID = nil
         activeVoiceSessionID = nil
+        settingsDepthCachedScope = nil
+        profilePortraitCache.clear()
+        onPurgeExtensionSnapshots?()
         reviewEdits.clearAll()
         if clearPersistedDrafts {
             scopedDrafts.clearAll()

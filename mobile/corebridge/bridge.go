@@ -174,6 +174,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 		OnPocketSync:            rt.syncPendingPocket,
 		Updater:                 updMgr,
 		PushProvider:            rt.pushProv,
+		PushHTTPClient:          opts.PushHTTPClient,
 		AndroidProgressNotifier: progressNotifier,
 		OnNotify: func() {
 			rt.coalescer.MarkDirty("core", "hosts", "discovered", "rooms", "live", "work", "library", "helpers", "settings")

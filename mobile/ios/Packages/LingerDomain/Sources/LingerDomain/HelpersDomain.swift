@@ -64,6 +64,7 @@ public enum HelpersNavDestination: Hashable, Sendable {
     case briefing
     case worldRadio
     case pinnedCards
+    case settingsDetail(SettingsDetailSection)
 }
 
 // MARK: - Grouping & Update Patch

@@ -321,12 +321,18 @@ func (r *Runtime) dispatchSettingsDepthAction(
 		data, code, err := r.handleSettingsPrivacyDecide(ctx, payload)
 		return data, code, true, err
 
-	// 6. Push Notifications
+	// 6. Push Notifications & iOS Live Activity Grants
 	case "settings.push.get":
 		data, code, err := r.handleSettingsPushGet()
 		return data, code, true, err
 	case "push.configure":
 		data, code, err := r.handlePushConfigure(ctx, payload)
+		return data, code, true, err
+	case "push.syncLiveActivityGrant":
+		data, code, err := r.handlePushSyncLiveActivityGrant(ctx, payload)
+		return data, code, true, err
+	case "push.clearLiveActivityGrant":
+		data, code, err := r.handlePushClearLiveActivityGrant(ctx, payload)
 		return data, code, true, err
 
 	// 7. Companion Sync, Entitlement & Transparent Relay Diagnostics (read-only)
@@ -1563,22 +1569,23 @@ var (
 type settingsDepthDemoState struct {
 	mu sync.Mutex
 
-	ruleBook        api.ProactiveRuleBookC2
-	account         api.AccountProfile
-	personal        api.PersonalProfileC2
-	insights        []api.PersonalInsight
-	externalApps    api.ExternalAppList
-	connections     []api.ExternalConnectionC2
-	grantsByConn    map[string][]api.ExternalConnectionAgentAccess
-	webSearch       api.WebSearchBackendList
-	voicePolicy     api.VoiceMediaPolicyC2
-	edgeEngine      *edgemodel.EdgeModel
-	edgePrefs       config.EdgeAIPreferences
-	edgeCache       SettingsEdgeCacheSummaryDTO
-	privacyComps    []SettingsPrivacyComputerDTO
-	privacyOverview map[string]*api.PrivacyRouterOverview
-	pushState       SettingsPushStateDTO
-	revSeq          int
+	ruleBook           api.ProactiveRuleBookC2
+	account            api.AccountProfile
+	personal           api.PersonalProfileC2
+	insights           []api.PersonalInsight
+	externalApps       api.ExternalAppList
+	connections        []api.ExternalConnectionC2
+	grantsByConn       map[string][]api.ExternalConnectionAgentAccess
+	webSearch          api.WebSearchBackendList
+	voicePolicy        api.VoiceMediaPolicyC2
+	edgeEngine         *edgemodel.EdgeModel
+	edgePrefs          config.EdgeAIPreferences
+	edgeCache          SettingsEdgeCacheSummaryDTO
+	privacyComps       []SettingsPrivacyComputerDTO
+	privacyOverview    map[string]*api.PrivacyRouterOverview
+	pushState          SettingsPushStateDTO
+	liveActivityGrants map[string]string
+	revSeq             int
 }
 
 func settingsDepthDemoFor(d *demoState) *settingsDepthDemoState {
@@ -2659,4 +2666,59 @@ func (s *settingsDepthDemoState) configurePush(
 	cp := s.pushState
 	cp.RouteOptions = append([]string(nil), s.pushState.RouteOptions...)
 	return cp, "", nil
+}
+
+func (s *settingsDepthDemoState) syncLiveActivityGrant(
+	tokenKind, rawToken, activityID string,
+	handoffEnabled *bool,
+) (SettingsLiveActivityGrantResultDTO, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.liveActivityGrants == nil {
+		s.liveActivityGrants = map[string]string{}
+	}
+	preview := pushbridge.MaskToken(rawToken)
+	s.liveActivityGrants[tokenKind] = preview
+	if handoffEnabled != nil && !*handoffEnabled {
+		s.pushState.Status.LiveActivityGrantActive = false
+	} else {
+		s.pushState.Status.LiveActivityGrantActive = len(s.liveActivityGrants) > 0
+	}
+	expiresAt := time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339)
+
+	cp := s.pushState
+	cp.RouteOptions = append([]string(nil), s.pushState.RouteOptions...)
+	return SettingsLiveActivityGrantResultDTO{
+		Synced:                  true,
+		TokenKind:               tokenKind,
+		ActivityID:              activityID,
+		TokenPreview:            preview,
+		ExpiresAt:               expiresAt,
+		LiveActivityGrantActive: cp.Status.LiveActivityGrantActive,
+		State:                   cp,
+		Demo:                    true,
+	}, "", nil
+}
+
+func (s *settingsDepthDemoState) clearLiveActivityGrant(tokenKind string) SettingsLiveActivityGrantResultDTO {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if tokenKind == "" {
+		s.liveActivityGrants = map[string]string{}
+	} else if s.liveActivityGrants != nil {
+		delete(s.liveActivityGrants, tokenKind)
+	}
+	s.pushState.Status.LiveActivityGrantActive = len(s.liveActivityGrants) > 0
+
+	cp := s.pushState
+	cp.RouteOptions = append([]string(nil), s.pushState.RouteOptions...)
+	return SettingsLiveActivityGrantResultDTO{
+		Cleared:                 true,
+		TokenKind:               tokenKind,
+		LiveActivityGrantActive: cp.Status.LiveActivityGrantActive,
+		State:                   cp,
+		Demo:                    true,
+	}
 }

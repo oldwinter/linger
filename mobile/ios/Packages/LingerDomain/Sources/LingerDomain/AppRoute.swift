@@ -74,6 +74,9 @@ public enum DeepLinkDestination: Equatable, Sendable {
     case briefing
     case worldRadio
     case pinnedCards
+    case widget(String?)
+    case settings(SettingsDetailSection?)
+    case share(String)
 }
 
 /// Fast client-side destination extraction matching Android `DeepLinkRoutes`.
@@ -132,6 +135,13 @@ public enum DeepLinkRoutes {
             return .worldRadio
         case "pinned", "pinned-cards", "pinned_cards", "widgets":
             return .pinnedCards
+        case "widget":
+            return .widget(segments.count >= 2 ? segments[1] : nil)
+        case "settings":
+            let rawSection = segments.count >= 2 ? segments[1].lowercased() : ""
+            return .settings(SettingsDetailSection.fromDeepLinkSlug(rawSection))
+        case "share":
+            return .share(trimmed)
         default:
             return .none
         }

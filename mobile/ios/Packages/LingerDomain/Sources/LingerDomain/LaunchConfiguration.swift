@@ -108,6 +108,14 @@ public enum Wave8DebugDestination: Equatable, Sendable {
     case pinnedCardEdit
 }
 
+public enum Wave9DebugDestination: Equatable, Sendable {
+    case none
+    case moreSettingsSearch(String)
+    case settingsDetail(SettingsDetailSection)
+    case settingsLicenses
+    case settingsShareIntake
+}
+
 public struct LaunchConfiguration: Equatable, Sendable {
     public let demoMode: Bool
     public let initialTheme: AppThemePreference?
@@ -122,6 +130,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let wave6Destination: Wave6DebugDestination
     public let wave7Destination: Wave7DebugDestination
     public let wave8Destination: Wave8DebugDestination
+    public let wave9Destination: Wave9DebugDestination
     public let initialDraft: String?
     public let simulateOffline: Bool
     public let simulateMultiHost: Bool
@@ -135,6 +144,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let autoplayWave6: Bool
     public let autoplayWave7: Bool
     public let autoplayWave8: Bool
+    public let autoplayWave9: Bool
 
     public init(
         demoMode: Bool = false,
@@ -150,6 +160,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         wave6Destination: Wave6DebugDestination = .none,
         wave7Destination: Wave7DebugDestination = .none,
         wave8Destination: Wave8DebugDestination = .none,
+        wave9Destination: Wave9DebugDestination = .none,
         initialDraft: String? = nil,
         simulateOffline: Bool = false,
         simulateMultiHost: Bool = false,
@@ -162,7 +173,8 @@ public struct LaunchConfiguration: Equatable, Sendable {
         autoplayWave5: Bool = false,
         autoplayWave6: Bool = false,
         autoplayWave7: Bool = false,
-        autoplayWave8: Bool = false
+        autoplayWave8: Bool = false,
+        autoplayWave9: Bool = false
     ) {
         self.demoMode = demoMode
         self.initialTheme = initialTheme
@@ -177,6 +189,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.wave6Destination = wave6Destination
         self.wave7Destination = wave7Destination
         self.wave8Destination = wave8Destination
+        self.wave9Destination = wave9Destination
         self.initialDraft = initialDraft
         self.simulateOffline = simulateOffline
         self.simulateMultiHost = simulateMultiHost
@@ -190,6 +203,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.autoplayWave6 = autoplayWave6
         self.autoplayWave7 = autoplayWave7
         self.autoplayWave8 = autoplayWave8
+        self.autoplayWave9 = autoplayWave9
     }
 
     public static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> LaunchConfiguration {
@@ -409,6 +423,30 @@ public struct LaunchConfiguration: Equatable, Sendable {
             }
         }
 
+        let wave9Destination: Wave9DebugDestination
+        switch rawRoute.lowercased() {
+        case "settings:licenses": wave9Destination = .settingsLicenses
+        case "settings:share": wave9Destination = .settingsShareIntake
+        case "settings:companion": wave9Destination = .settingsDetail(.companion)
+        case "settings:rules": wave9Destination = .settingsDetail(.rules)
+        case "settings:profile": wave9Destination = .settingsDetail(.profile)
+        case "settings:integrations": wave9Destination = .settingsDetail(.integrations)
+        case "settings:edge": wave9Destination = .settingsDetail(.edgeAI)
+        case "settings:privacy": wave9Destination = .settingsDetail(.privacyRouter)
+        case "settings:push": wave9Destination = .settingsDetail(.pushNotifications)
+        case "settings:labs": wave9Destination = .settingsDetail(.labs)
+        case "settings:extensions", "settings:ios": wave9Destination = .settingsDetail(.iosExtensions)
+        default:
+            if routeParts.first?.lowercased() == "settings",
+               routeParts.count >= 3,
+               routeParts[1].lowercased() == "search"
+            {
+                wave9Destination = .moreSettingsSearch(routeParts.dropFirst(2).joined(separator: ":"))
+            } else {
+                wave9Destination = .none
+            }
+        }
+
         return LaunchConfiguration(
             demoMode: demoMode,
             initialTheme: theme,
@@ -423,6 +461,7 @@ public struct LaunchConfiguration: Equatable, Sendable {
             wave6Destination: wave6Destination,
             wave7Destination: wave7Destination,
             wave8Destination: wave8Destination,
+            wave9Destination: wave9Destination,
             initialDraft: value(after: "--draft"),
             simulateOffline: arguments.contains("--offline") || wave5Destination == .offline || wave7Destination == .terminalOffline,
             simulateMultiHost: arguments.contains("--multi-host-demo"),
@@ -435,7 +474,8 @@ public struct LaunchConfiguration: Equatable, Sendable {
             autoplayWave5: arguments.contains("--autoplay-wave5"),
             autoplayWave6: arguments.contains("--autoplay-wave6"),
             autoplayWave7: arguments.contains("--autoplay-wave7"),
-            autoplayWave8: arguments.contains("--autoplay-wave8")
+            autoplayWave8: arguments.contains("--autoplay-wave8"),
+            autoplayWave9: arguments.contains("--autoplay-wave9")
         )
     }
 }

@@ -5,6 +5,7 @@ import SwiftUI
 
 @main
 struct LingerXApp: App {
+    @UIApplicationDelegateAdaptor(LingerAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var store = LingerAppStore(
@@ -15,6 +16,9 @@ struct LingerXApp: App {
     var body: some Scene {
         WindowGroup {
             RootShellView(store: store)
+                .onAppear {
+                    appDelegate.apnsManager = store.apnsManager
+                }
                 .onOpenURL { url in
                     store.handleIncomingURL(url)
                 }

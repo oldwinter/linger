@@ -1406,15 +1406,18 @@ public struct SettingsScopeDTO: Codable, Sendable, Equatable {
     public var companionDevices: [CompanionDeviceDTO]
     public var routeDiagnostics: RouteDiagnosticsDTO?
     public var cacheStats: CacheStatsDTO
+    public var update: UpdaterSnapshotDTO?
+    public var pushStatus: PushStatusDTO?
 
     enum CodingKeys: String, CodingKey {
-        case prefs
+        case prefs, update
         case activeLocale = "active_locale"
         case hosts
         case activeHost = "active_host"
         case companionDevices = "companion_devices"
         case routeDiagnostics = "route_diagnostics"
         case cacheStats = "cache_stats"
+        case pushStatus = "push_status"
     }
 
     public init(
@@ -1424,7 +1427,9 @@ public struct SettingsScopeDTO: Codable, Sendable, Equatable {
         activeHost: HostProfileDTO? = nil,
         companionDevices: [CompanionDeviceDTO] = [],
         routeDiagnostics: RouteDiagnosticsDTO? = nil,
-        cacheStats: CacheStatsDTO = CacheStatsDTO()
+        cacheStats: CacheStatsDTO = CacheStatsDTO(),
+        update: UpdaterSnapshotDTO? = nil,
+        pushStatus: PushStatusDTO? = nil
     ) {
         self.prefs = prefs
         self.activeLocale = activeLocale
@@ -1433,6 +1438,8 @@ public struct SettingsScopeDTO: Codable, Sendable, Equatable {
         self.companionDevices = companionDevices
         self.routeDiagnostics = routeDiagnostics
         self.cacheStats = cacheStats
+        self.update = update
+        self.pushStatus = pushStatus
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1444,6 +1451,8 @@ public struct SettingsScopeDTO: Codable, Sendable, Equatable {
         self.companionDevices = (try? c.decode([CompanionDeviceDTO].self, forKey: .companionDevices)) ?? []
         self.routeDiagnostics = try? c.decodeIfPresent(RouteDiagnosticsDTO.self, forKey: .routeDiagnostics)
         self.cacheStats = (try? c.decode(CacheStatsDTO.self, forKey: .cacheStats)) ?? CacheStatsDTO()
+        self.update = try? c.decodeIfPresent(UpdaterSnapshotDTO.self, forKey: .update)
+        self.pushStatus = try? c.decodeIfPresent(PushStatusDTO.self, forKey: .pushStatus)
     }
 }
 

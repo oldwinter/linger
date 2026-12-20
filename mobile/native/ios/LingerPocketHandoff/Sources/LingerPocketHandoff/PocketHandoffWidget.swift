@@ -32,8 +32,8 @@ public struct PocketRGBColor: Equatable, Hashable, Sendable {
     }
 }
 
-/// Town Light (`#F5F4F0`) and Town Dark (`#07080A`) semantic token palette shared
-/// between WidgetKit Live Activity views and cross-platform Swift unit tests.
+/// Scheme A Graphite Workbench Light (`#F7F7F3`) and Dark (`#121416`) semantic token palette
+/// shared between WidgetKit Live Activity views and cross-platform Swift unit tests.
 public struct PocketHandoffThemePalette: Equatable, Sendable {
     public let isDark: Bool
     public let background: PocketRGBColor
@@ -49,26 +49,26 @@ public struct PocketHandoffThemePalette: Equatable, Sendable {
 
     public static let townLight = PocketHandoffThemePalette(
         isDark: false,
-        background: PocketRGBColor(hex: "#F5F4F0"),
+        background: PocketRGBColor(hex: "#F7F7F3"),
         surface: PocketRGBColor(hex: "#FFFFFF"),
-        border: PocketRGBColor(hex: "#E2DFD7"),
-        textPrimary: PocketRGBColor(hex: "#171716"),
-        textMuted: PocketRGBColor(hex: "#5C5A55"),
-        brand: PocketRGBColor(hex: "#2563EB"),
-        riskNone: PocketRGBColor(hex: "#2563EB"),
-        riskLow: PocketRGBColor(hex: "#16794B"),
-        riskMedium: PocketRGBColor(hex: "#9A5B00"),
-        riskHigh: PocketRGBColor(hex: "#C9352B")
+        border: PocketRGBColor(hex: "#E6E6DF"),
+        textPrimary: PocketRGBColor(hex: "#1A1A16"),
+        textMuted: PocketRGBColor(hex: "#66655B"),
+        brand: PocketRGBColor(hex: "#FF7262"),
+        riskNone: PocketRGBColor(hex: "#0969B8"),
+        riskLow: PocketRGBColor(hex: "#3D7D63"),
+        riskMedium: PocketRGBColor(hex: "#C77B00"),
+        riskHigh: PocketRGBColor(hex: "#B8320A")
     )
 
     public static let townDark = PocketHandoffThemePalette(
         isDark: true,
-        background: PocketRGBColor(hex: "#07080A"),
-        surface: PocketRGBColor(hex: "#121316"),
-        border: PocketRGBColor(hex: "#2A2C32"),
+        background: PocketRGBColor(hex: "#121416"),
+        surface: PocketRGBColor(hex: "#1A1D21"),
+        border: PocketRGBColor(hex: "#32353B"),
         textPrimary: PocketRGBColor(hex: "#F5F5F7"),
         textMuted: PocketRGBColor(hex: "#A6AAB4"),
-        brand: PocketRGBColor(hex: "#FF6363"),
+        brand: PocketRGBColor(hex: "#FF7262"),
         riskNone: PocketRGBColor(hex: "#86BAFF"),
         riskLow: PocketRGBColor(hex: "#5ED9AC"),
         riskMedium: PocketRGBColor(hex: "#F5BD66"),

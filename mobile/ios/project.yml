@@ -63,9 +63,32 @@ targets:
         product: LingerPocketHandoff
       - package: LingerEdgeBridge
         product: LingerEdgeBridge
+      - target: LingerXWidgets
+        embed: true
+        codeSign: false
     scheme:
       testTargets:
         - LingerXTests
+
+  LingerXWidgets:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: LingerXWidgets
+        excludes:
+          - "**/*.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.oldwinter.lingerx.ios.widgets
+        PRODUCT_NAME: LingerXWidgets
+        INFOPLIST_FILE: LingerXWidgets/Info.plist
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: LingerPocketHandoff
+        product: LingerPocketHandoff
 
   LingerXTests:
     type: bundle.unit-test

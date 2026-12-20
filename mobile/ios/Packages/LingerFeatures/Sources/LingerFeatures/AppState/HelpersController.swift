@@ -1013,6 +1013,16 @@ public final class HelpersController {
             obj["description"] = .string(title.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
+        // Preflight plan step (helpers.fromConversation.plan) for full Go corebridge parity
+        _ = await bridge.dispatch(
+            type: "helpers.fromConversation.plan",
+            payload: .object([
+                "room_id": .string(originRoomId),
+                "message_id": .string(originMessageId),
+                "content": .string(content.trimmingCharacters(in: .whitespacesAndNewlines)),
+            ])
+        )
+
         let resp = await bridge.dispatch(type: "helpers.fromConversation.commit", payload: .object(obj))
         guard gen == scopeGeneration else { return false }
         busyAction = nil
