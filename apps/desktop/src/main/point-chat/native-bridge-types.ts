@@ -13,21 +13,31 @@ import {
 import os from "node:os";
 import path from "node:path";
 
-import type { PointChatBounds } from "../../shared/point-chat.js";
+import type {
+  PointChatBounds,
+  PointChatMatchQuality,
+} from "../../shared/point-chat.js";
 import type { Logger } from "../log.js";
 import {
   createPointNativeBridge as createNativeAxBridge,
   type NativeExtractedContext,
   type NativeHoverResult,
   type NativePointRect,
+  type NativeWindowCaptureInput,
+  type NativeWindowCaptureResult,
   type PointNativeBridge as NativeAxBridge,
 } from "./native-ax.js";
+
+export type { NativeWindowCaptureInput, NativeWindowCaptureResult };
 
 export interface NativePointHit {
   readonly found: boolean;
   readonly mode?: "element" | "window";
   readonly token?: string;
+  readonly windowId?: number;
   readonly bounds: PointChatBounds;
+  readonly windowBounds?: PointChatBounds;
+  readonly matchQuality?: PointChatMatchQuality;
   readonly appName: string;
   readonly bundleId?: string;
   readonly appPath?: string;
@@ -44,8 +54,12 @@ export interface NativePointHit {
 export interface NativePointInspectResult {
   readonly found: boolean;
   readonly mode?: "element" | "window";
+  readonly reason?: string;
   readonly token?: string;
+  readonly windowId?: number;
   readonly bounds: PointChatBounds;
+  readonly windowBounds?: PointChatBounds;
+  readonly matchQuality?: PointChatMatchQuality;
   readonly appName: string;
   readonly bundleId?: string;
   readonly appPath?: string;
@@ -65,6 +79,7 @@ export interface NativePointInspectResult {
 
 export interface NativePointHitOptions {
   readonly excludePid?: number;
+  readonly excludePids?: readonly number[];
 }
 
 export interface NativePointInspectInput {
@@ -72,11 +87,14 @@ export interface NativePointInspectInput {
   readonly x?: number;
   readonly y?: number;
   readonly excludePid?: number;
+  readonly excludePids?: readonly number[];
 }
 
 export interface PointNativeBridge {
   isAvailable?(): boolean;
   warmup?(): Promise<void>;
+  beginSession?(): Promise<void>;
+  endSession?(): Promise<void>;
   hitTest(
     x: number,
     y: number,
@@ -91,6 +109,9 @@ export interface PointNativeBridge {
     y: number,
     options?: NativePointHitOptions,
   ): Promise<NativePointHit | null>;
+  captureWindow?(
+    input: NativeWindowCaptureInput,
+  ): Promise<NativeWindowCaptureResult | null>;
   dispose?(): void | Promise<void>;
 }
 
@@ -104,6 +125,7 @@ export interface PointNativeBridgeLoadOptions {
   readonly helperBinaryPath?: string | null;
   readonly cacheDir?: string;
   readonly excludePid?: number;
+  readonly excludePids?: readonly number[];
   readonly dipToPhysicalPoint?: (pt: { x: number; y: number }) => {
     x: number;
     y: number;
@@ -331,7 +353,10 @@ function mapHoverToHit(hit: NativeHoverResult): NativePointHit {
     found: hit.found,
     mode: hit.kind === "window_fallback" ? "window" : "element",
     ...(hit.token ? { token: hit.token } : {}),
+    ...(hit.windowId !== undefined ? { windowId: hit.windowId } : {}),
     bounds: hit.bounds,
+    ...(hit.windowBounds ? { windowBounds: hit.windowBounds } : {}),
+    ...(hit.matchQuality ? { matchQuality: hit.matchQuality } : {}),
     appName: hit.appName || "Screen",
     ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
     ...(hit.appPath ? { appPath: hit.appPath } : {}),
@@ -351,6 +376,19 @@ function mapContextToInspect(
   token: string | undefined,
   depthMeta?: { readonly scopeDepth: number; readonly maxScopeDepth: number },
 ): NativePointInspectResult {
+  if (!ctx.found && ctx.reason) {
+    return {
+      found: false,
+      reason: ctx.reason,
+      ...(token ? { token } : {}),
+      bounds: ctx.bounds,
+      appName: "",
+      label: "",
+      isSecure: false,
+      scopeDepth: depthMeta?.scopeDepth ?? 0,
+      maxScopeDepth: depthMeta?.maxScopeDepth ?? 0,
+    };
+  }
   const label =
     firstNonEmpty(
       ctx.title,
@@ -378,7 +416,10 @@ function mapContextToInspect(
     found: ctx.found,
     mode: ctx.kind === "window_fallback" ? "window" : "element",
     ...(token ? { token } : {}),
+    ...(ctx.windowId !== undefined ? { windowId: ctx.windowId } : {}),
     bounds: ctx.bounds,
+    ...(ctx.windowBounds ? { windowBounds: ctx.windowBounds } : {}),
+    ...(ctx.matchQuality ? { matchQuality: ctx.matchQuality } : {}),
     appName: ctx.appName || "Screen",
     ...(ctx.bundleId ? { bundleId: ctx.bundleId } : {}),
     ...(ctx.appPath ? { appPath: ctx.appPath } : {}),
@@ -397,6 +438,30 @@ function mapContextToInspect(
   };
 }
 
+function mergeExcludePids(
+  ...sources: readonly (number | readonly number[] | undefined)[]
+): readonly number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
+  const add = (pid: number): void => {
+    if (!Number.isFinite(pid) || pid <= 0) return;
+    const normalized = Math.trunc(pid);
+    if (seen.has(normalized)) return;
+    seen.add(normalized);
+    out.push(normalized);
+  };
+  for (const src of sources) {
+    if (typeof src === "number") {
+      add(src);
+    } else if (Array.isArray(src)) {
+      for (const pid of src) {
+        if (typeof pid === "number") add(pid);
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Adapts Track 2A's low-level `NativeAxBridge` (`hoverAt`, `adjustDepth`,
  * `extractContext`) to `PointChatController`'s `PointNativeBridge` contract.
@@ -406,6 +471,7 @@ export function adaptNativeAxBridge(
   options: {
     readonly available?: boolean;
     readonly defaultExcludePid?: number;
+    readonly defaultExcludePids?: readonly number[];
   } = {},
 ): PointNativeBridge {
   const tokenDepths = new Map<
@@ -426,21 +492,29 @@ export function adaptNativeAxBridge(
     });
   };
 
-  const excludePidsFor = (override?: number): readonly number[] => {
-    const pid = override ?? options.defaultExcludePid;
-    return typeof pid === "number" && Number.isFinite(pid) && pid > 0
-      ? [pid]
-      : [];
-  };
+  const excludePidsFor = (opts?: {
+    readonly excludePid?: number;
+    readonly excludePids?: readonly number[];
+  }): readonly number[] =>
+    mergeExcludePids(
+      opts?.excludePids,
+      opts?.excludePid,
+      options.defaultExcludePids,
+      options.defaultExcludePid,
+    );
 
   return {
     isAvailable: () => available,
     warmup: () => axBridge.warmup(),
+    beginSession: () =>
+      axBridge.beginSession ? axBridge.beginSession() : Promise.resolve(),
+    endSession: () =>
+      axBridge.endSession ? axBridge.endSession() : Promise.resolve(),
     hitTest: async (x, y, opts) => {
       const res = await axBridge.hoverAt({
         x,
         y,
-        excludePids: excludePidsFor(opts?.excludePid),
+        excludePids: excludePidsFor(opts),
       });
       if (!res) return null;
       const mapped = mapHoverToHit(res);
@@ -459,19 +533,22 @@ export function adaptNativeAxBridge(
         ...(input.token ? { token: input.token } : {}),
         x: input.x ?? 0,
         y: input.y ?? 0,
-        excludePids: excludePidsFor(input.excludePid),
+        excludePids: excludePidsFor(input),
       });
       if (!res) return null;
       const depthMeta = input.token ? tokenDepths.get(input.token) : undefined;
       return mapContextToInspect(res, input.token, depthMeta);
     },
     windowAt: async (x, y, opts) => {
-      const res = await axBridge.hoverAt({
-        x,
-        y,
-        excludePids: excludePidsFor(opts?.excludePid),
-      });
+      const req = { x, y, excludePids: excludePidsFor(opts) };
+      const res = axBridge.windowAt
+        ? await axBridge.windowAt(req)
+        : await axBridge.hoverAt(req);
       return res ? mapHoverToHit(res) : null;
+    },
+    captureWindow: async (input) => {
+      if (!axBridge.captureWindow) return null;
+      return axBridge.captureWindow(input);
     },
     dispose: () => {
       tokenDepths.clear();
@@ -484,10 +561,13 @@ export function createNoopPointNativeBridge(): PointNativeBridge {
   return {
     isAvailable: () => false,
     warmup: async () => undefined,
+    beginSession: async () => undefined,
+    endSession: async () => undefined,
     hitTest: async () => null,
     adjustScope: async () => null,
     inspect: async () => null,
     windowAt: async () => null,
+    captureWindow: async () => null,
     dispose: () => undefined,
   };
 }
@@ -576,6 +656,7 @@ export function createWiredPointNativeBridge(
   return adaptNativeAxBridge(axBridge, {
     available: true,
     defaultExcludePid: options.excludePid ?? process.pid,
+    ...(options.excludePids ? { defaultExcludePids: options.excludePids } : {}),
   });
 }
 
@@ -613,6 +694,9 @@ export async function loadPointNativeBridge(
           return adaptNativeAxBridge(created, {
             available: true,
             defaultExcludePid: options.excludePid ?? process.pid,
+            ...(options.excludePids
+              ? { defaultExcludePids: options.excludePids }
+              : {}),
           });
         }
       }

@@ -4,6 +4,7 @@ import { app, screen } from "electron";
 
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import { PointChatController } from "./controller.js";
+import { collectLingerExcludePids } from "./controller-helpers.js";
 import type { NativePointRect } from "./native-ax.js";
 import type {
   PointNativeBridge,
@@ -27,6 +28,7 @@ function buildPlatformNativeBridgeOptions(
     isPackaged: Boolean(app?.isPackaged),
     here,
     excludePid: process.pid,
+    excludePids: collectLingerExcludePids(),
     dipToPhysicalPoint: (pt: { x: number; y: number }) => {
       if (typeof screen?.dipToScreenPoint !== "function") return pt;
       try {

@@ -1,5 +1,6 @@
 import { isAirgapPermittedUrl } from "@linger/service-kit/airgap";
 import {
+  app,
   BrowserWindow,
   nativeTheme,
   screen,
@@ -39,15 +40,22 @@ import type { DesktopPermissionHost } from "../system-permissions.js";
 import type { WindowManagerModule } from "../window-manager.js";
 import {
   buildPointChatEnvelope,
+  buildTargetCaptureRecord,
   isSecureFieldIndicator,
+  projectCaptureForCardState,
   sanitizePointChatCapture,
   type SanitizedPointChatCaptureFields,
 } from "./context-envelope.js";
 import type {
   NativePointHit,
   NativePointInspectResult,
+  NativeWindowCaptureInput,
+  NativeWindowCaptureResult,
 } from "./native-bridge-types.js";
 import {
+  POINT_CHAT_JPEG_QUALITY,
+  POINT_CHAT_MAX_PNG_BYTES,
+  POINT_CHAT_MAX_SCREENSHOT_EDGE,
   captureScreenRegionHidingWindows,
   type CroppedScreenshot,
   type ScreenCropDeps,
@@ -60,11 +68,17 @@ import {
 } from "./service.js";
 import {
   FALLBACK_POINT_CHAT_WORK_AREA,
+  POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
+  POINT_CHAT_CARD_COMPACT_WIDTH,
+  POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT,
+  POINT_CHAT_CARD_EXPANDED_WIDTH,
   POINT_CHAT_MAX_DISPLAYS,
   buildPointCardWindowOptions,
   buildPointOverlayWindowOptions,
+  computeAnchoredCardBounds,
   computeMorphedCardBounds,
   pointChatCardShadowInset,
+  pointChatCardSurface,
   selectTargetDisplay,
   type PointChatAnchorPlacement,
 } from "./geometry.js";
@@ -482,6 +496,48 @@ export function attachScreenTopologyListeners(
   };
 }
 
+export function collectLingerExcludePids(): readonly number[] {
+  const pids = new Set<number>();
+  if (Number.isFinite(process.pid) && process.pid > 0) {
+    pids.add(Math.trunc(process.pid));
+  }
+  try {
+    const metrics = app?.getAppMetrics?.();
+    if (Array.isArray(metrics)) {
+      for (const metric of metrics) {
+        const pid = metric?.pid;
+        if (typeof pid === "number" && Number.isFinite(pid) && pid > 0) {
+          pids.add(Math.trunc(pid));
+        }
+      }
+    }
+  } catch {
+    // Ignore when app.getAppMetrics is unavailable in isolated unit tests.
+  }
+  return [...pids];
+}
+
+export function readCurrentCursorScreenPoint(): {
+  readonly x: number;
+  readonly y: number;
+} | null {
+  try {
+    const pt = screen.getCursorScreenPoint?.();
+    if (
+      pt &&
+      typeof pt.x === "number" &&
+      typeof pt.y === "number" &&
+      Number.isFinite(pt.x) &&
+      Number.isFinite(pt.y)
+    ) {
+      return { x: pt.x, y: pt.y };
+    }
+  } catch {
+    // Ignore when screen cursor coordinates are unavailable.
+  }
+  return null;
+}
+
 export function buildHoverPayload(
   hit: NativePointHit,
   appIconDataUrl?: string,
@@ -490,7 +546,10 @@ export function buildHoverPayload(
     found: hit.found,
     mode: hit.mode ?? "element",
     ...(hit.token ? { token: hit.token } : {}),
+    ...(hit.windowId !== undefined ? { windowId: hit.windowId } : {}),
     bounds: hit.bounds,
+    ...(hit.windowBounds ? { windowBounds: hit.windowBounds } : {}),
+    ...(hit.matchQuality ? { matchQuality: hit.matchQuality } : {}),
     appName: hit.appName || "Screen",
     ...(hit.bundleId ? { bundleId: hit.bundleId } : {}),
     ...(appIconDataUrl ? { appIconDataUrl } : {}),
@@ -763,6 +822,48 @@ export function mergePointChatSettingsPatch(
   };
 }
 
+export interface NativeWindowCaptureTarget {
+  readonly windowId?: number;
+  readonly pid?: number;
+  readonly captureWindow?: (
+    input: NativeWindowCaptureInput,
+  ) => Promise<NativeWindowCaptureResult | null>;
+}
+
+async function tryNativeMacWindowCapture(params: {
+  readonly platform: PointChatPlatform;
+  readonly mode: PointChatCaptureMode;
+  readonly bounds: PointChatBounds;
+  readonly target?: NativeWindowCaptureTarget;
+}): Promise<CroppedScreenshot | null> {
+  if (params.platform !== "darwin") return null;
+  if (params.mode !== "window" && params.mode !== "element") return null;
+  const target = params.target;
+  if (
+    !target?.captureWindow ||
+    typeof target.windowId !== "number" ||
+    !Number.isFinite(target.windowId) ||
+    target.windowId <= 0 ||
+    typeof target.pid !== "number" ||
+    !Number.isFinite(target.pid) ||
+    target.pid <= 0
+  ) {
+    return null;
+  }
+  try {
+    return await target.captureWindow({
+      windowId: target.windowId,
+      pid: target.pid,
+      ...(params.mode === "element" ? { cropBounds: params.bounds } : {}),
+      maxEdge: POINT_CHAT_MAX_SCREENSHOT_EDGE,
+      maxPngBytes: POINT_CHAT_MAX_PNG_BYTES,
+      jpegQuality: POINT_CHAT_JPEG_QUALITY,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function captureCommitScreenshot(params: {
   readonly platform: PointChatPlatform;
   readonly bounds: PointChatBounds;
@@ -775,6 +876,7 @@ export async function captureCommitScreenshot(params: {
   readonly hideDelayMs: number;
   readonly targetOverlay?: OverlayEntry;
   readonly deps?: ScreenCropDeps;
+  readonly nativeWindowTarget?: NativeWindowCaptureTarget;
   readonly isAborted: () => boolean;
 }): Promise<{
   readonly screenshot: CroppedScreenshot | null;
@@ -794,6 +896,18 @@ export async function captureCommitScreenshot(params: {
   }
   if (params.platform === "darwin" && !params.perms.screenRecordingGranted) {
     return { screenshot: null, unavailableReason: "permission_denied" };
+  }
+  const nativeShot = await tryNativeMacWindowCapture({
+    platform: params.platform,
+    mode: params.mode,
+    bounds: params.bounds,
+    target: params.nativeWindowTarget,
+  });
+  if (params.isAborted()) {
+    return { screenshot: null, unavailableReason: "capture_failed" };
+  }
+  if (nativeShot) {
+    return { screenshot: nativeShot };
   }
   const screenshot = await captureScreenRegionHidingWindows({
     bounds: params.bounds,
@@ -991,6 +1105,219 @@ export function pruneOverlaysOutsideTargetDisplay(
   return { targetDisplay, targetDisplayId };
 }
 
+export function buildPointChatCardState(params: {
+  readonly stage: PointChatStage;
+  readonly platform: PointChatPlatform;
+  readonly connected: boolean;
+  readonly signedIn: boolean;
+  readonly airgapEnabled: boolean;
+  readonly perms: PermissionSnapshot;
+  readonly capture: PointChatTargetCapture | null;
+  readonly isTextOnly: boolean;
+  readonly includeScreenshot: boolean;
+  readonly includeSurrounding: boolean;
+  readonly pendingScreenshot: CroppedScreenshot | null;
+  readonly agents: readonly PointChatAgentOption[];
+  readonly selectedAgentActorId: string;
+  readonly sideChatId: string | null;
+  readonly messages: readonly PointChatTurnMessage[];
+  readonly activeRun: PointChatActiveRunInfo | null;
+  readonly error: { readonly code: string; readonly message: string } | null;
+}): PointChatCardState {
+  const capture = projectCaptureForCardState({
+    capture: params.capture,
+    isTextOnly: params.isTextOnly,
+    includeScreenshot: params.includeScreenshot,
+    screenshot: params.pendingScreenshot,
+  });
+  return {
+    stage: params.stage,
+    theme: currentThemeKind(),
+    platform: params.platform,
+    surface: pointChatCardSurface(params.platform),
+    shadowInset: pointChatCardShadowInset(params.platform),
+    connected: params.connected,
+    signedIn: params.signedIn,
+    airgapEnabled: params.airgapEnabled,
+    accessibilityGranted: params.perms.accessibilityGranted,
+    screenRecordingGranted: params.perms.screenRecordingGranted,
+    screenRecordingRelaunchRequired:
+      params.perms.screenRecordingRelaunchRequired,
+    voiceAvailable: params.connected && params.signedIn,
+    capture,
+    includeScreenshot: params.isTextOnly ? false : params.includeScreenshot,
+    includeSurrounding: params.includeSurrounding,
+    agents: params.agents,
+    selectedAgentActorId: params.selectedAgentActorId,
+    sideChatId: params.sideChatId,
+    messages: params.messages,
+    activeRun: params.activeRun,
+    error: params.error,
+  };
+}
+
+export function resolveAnchoredCardLayout(params: {
+  readonly target: PointChatBounds;
+  readonly workArea: PointChatBounds;
+  readonly stage: "composer" | "chat";
+  readonly platform: PointChatPlatform;
+}): {
+  readonly bounds: PointChatBounds;
+  readonly placement: PointChatAnchorPlacement;
+} {
+  return computeAnchoredCardBounds({
+    target: params.target,
+    workArea: params.workArea,
+    stage: params.stage,
+    cardWidth:
+      params.stage === "chat"
+        ? POINT_CHAT_CARD_EXPANDED_WIDTH
+        : POINT_CHAT_CARD_COMPACT_WIDTH,
+    cardHeight:
+      params.stage === "chat"
+        ? POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT
+        : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
+    shadowInset: pointChatCardShadowInset(params.platform),
+  });
+}
+
+export function buildNativeWindowCaptureTarget(params: {
+  readonly captureWindow?: (
+    input: NativeWindowCaptureInput,
+  ) => Promise<NativeWindowCaptureResult | null>;
+  readonly windowId?: number;
+  readonly pid?: number;
+}): NativeWindowCaptureTarget | undefined {
+  if (
+    !params.captureWindow ||
+    params.windowId === undefined ||
+    params.pid === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    windowId: params.windowId,
+    pid: params.pid,
+    captureWindow: params.captureWindow,
+  };
+}
+
+export function resolveCommitElementFields(params: {
+  readonly inspected: NativePointInspectResult | null | undefined;
+  readonly matchedHover: PointChatHoverPayload | null | undefined;
+  readonly inputMode: "element" | "window";
+  readonly inputBounds: PointChatBounds;
+  readonly hoverWasSecure: boolean;
+}): {
+  readonly mode: PointChatCaptureMode;
+  readonly bounds: PointChatBounds;
+  readonly sanitized: SanitizedPointChatCaptureFields;
+  readonly scopeDepth: number;
+  readonly maxScopeDepth: number;
+  readonly windowId?: number;
+  readonly pid?: number;
+  readonly suppressScreenshotReason?: PointChatTargetCapture["screenshotUnavailableReason"];
+} {
+  const { inspected, matchedHover } = params;
+  const mode: PointChatCaptureMode = inspected?.mode ?? params.inputMode;
+  const isSecure = inspected
+    ? inspected.isSecure || params.hoverWasSecure
+    : params.hoverWasSecure;
+  const suppressScreenshotReason:
+    | PointChatTargetCapture["screenshotUnavailableReason"]
+    | undefined =
+    !inspected && mode === "element"
+      ? isSecure
+        ? "secure_field"
+        : "capture_failed"
+      : undefined;
+  const sanitized = sanitizeInspectedElement({
+    inspected,
+    matchedHover,
+    mode,
+    isSecure,
+  });
+  const windowId = inspected?.windowId ?? matchedHover?.windowId;
+  return {
+    mode,
+    bounds: inspected?.bounds ?? params.inputBounds,
+    sanitized,
+    scopeDepth: inspected?.scopeDepth ?? matchedHover?.scopeDepth ?? 0,
+    maxScopeDepth: inspected?.maxScopeDepth ?? matchedHover?.maxScopeDepth ?? 0,
+    ...(windowId !== undefined ? { windowId } : {}),
+    ...(inspected?.pid !== undefined ? { pid: inspected.pid } : {}),
+    ...(suppressScreenshotReason ? { suppressScreenshotReason } : {}),
+  };
+}
+
+export function reconcileSelectedAgentActorId(
+  agents: readonly PointChatAgentOption[],
+  currentActorId: string,
+): string {
+  if (agents.length === 0) return currentActorId;
+  const anotherMe = agents.find((a) => a.isAnotherMe) ?? agents[0]!;
+  if (
+    currentActorId === "another-me" ||
+    !agents.some((a) => a.actorId === currentActorId)
+  ) {
+    return anotherMe.actorId;
+  }
+  return currentActorId;
+}
+
+export function buildCommittedCapture(params: {
+  readonly captureId: string;
+  readonly capturedAt: string;
+  readonly mode: PointChatCaptureMode;
+  readonly bounds: PointChatBounds;
+  readonly displayId: string;
+  readonly displayBounds: PointChatBounds;
+  readonly sanitized: SanitizedPointChatCaptureFields;
+  readonly appIconDataUrl?: string;
+  readonly scopeDepth: number;
+  readonly maxScopeDepth: number;
+  readonly screenshot: CroppedScreenshot | null;
+  readonly screenshotUnavailableReason?: PointChatTargetCapture["screenshotUnavailableReason"];
+}): PointChatTargetCapture {
+  return buildTargetCaptureRecord({
+    captureId: params.captureId,
+    capturedAt: params.capturedAt,
+    mode: params.mode,
+    bounds: params.bounds,
+    displayId: params.displayId,
+    displayBounds: params.displayBounds,
+    sanitized: params.sanitized,
+    ...(params.appIconDataUrl ? { appIconDataUrl: params.appIconDataUrl } : {}),
+    scopeDepth: params.scopeDepth,
+    maxScopeDepth: params.maxScopeDepth,
+    ...(params.screenshot
+      ? {
+          screenshotDataUrl: params.screenshot.dataUrl,
+          screenshotByteLength: params.screenshot.byteLength,
+        }
+      : {}),
+    ...(params.screenshotUnavailableReason
+      ? { screenshotUnavailableReason: params.screenshotUnavailableReason }
+      : {}),
+  });
+}
+
+export function destroyOverlayMap(overlays: Map<string, OverlayEntry>): void {
+  for (const entry of overlays.values()) {
+    if (!entry.window.isDestroyed()) entry.window.destroy();
+  }
+  overlays.clear();
+}
+
+export function findOverlayBySender(
+  overlays: ReadonlyMap<string, OverlayEntry>,
+  sender: WebContents,
+): OverlayEntry | undefined {
+  return [...overlays.values()].find(
+    (e) => !e.window.isDestroyed() && e.window.webContents === sender,
+  );
+}
+
 export async function captureScreenshotOnDemandForCard(params: {
   readonly capture: PointChatTargetCapture;
   readonly platform: PointChatPlatform;
@@ -999,6 +1326,7 @@ export async function captureScreenshotOnDemandForCard(params: {
   readonly overlays: ReadonlyMap<string, OverlayEntry>;
   readonly cardWindow: BrowserWindow | undefined;
   readonly deps?: ScreenCropDeps;
+  readonly nativeWindowTarget?: NativeWindowCaptureTarget;
   readonly isAborted: () => boolean;
 }): Promise<
   | { readonly kind: "permission_denied" }
@@ -1006,6 +1334,15 @@ export async function captureScreenshotOnDemandForCard(params: {
 > {
   if (params.platform === "darwin" && !params.screenRecordingGranted) {
     return { kind: "permission_denied" };
+  }
+  const nativeShot = await tryNativeMacWindowCapture({
+    platform: params.platform,
+    mode: params.capture.mode,
+    bounds: params.capture.bounds,
+    target: params.nativeWindowTarget,
+  });
+  if (nativeShot) {
+    return { kind: "captured", shot: nativeShot };
   }
   const shot = await captureScreenRegionHidingWindows({
     bounds: params.capture.bounds,

@@ -905,4 +905,90 @@ describe("Point & Chat full wired integration round-trip", () => {
     await host.stop("quit");
     expect(dispose).toHaveBeenCalledOnce();
   });
+
+  it("forwards dedicated windowAt, session lifecycle, captureWindow, excludePids, and window_changed through adaptNativeAxBridge", async () => {
+    const beginSession = vi.fn(async () => undefined);
+    const endSession = vi.fn(async () => undefined);
+    const hoverAt = vi.fn(async () => null);
+    const windowAt = vi.fn(async () => ({
+      found: true,
+      kind: "window_fallback" as const,
+      pid: 5150,
+      windowId: 7777,
+      appName: "Orca",
+      bundleId: "com.stablyai.orca",
+      windowTitle: "Main",
+      isSecure: false,
+      bounds: { x: 10, y: 20, width: 1200, height: 800 },
+      windowBounds: { x: 10, y: 20, width: 1200, height: 800 },
+      matchQuality: "exact" as const,
+      depthIndex: 0,
+      maxDepthIndex: 0,
+    }));
+    const extractContext = vi.fn(async () => ({
+      found: false,
+      kind: "window_fallback" as const,
+      reason: "window_changed",
+      appName: "",
+      isSecure: false,
+      bounds: { x: 0, y: 0, width: 0, height: 0 },
+      surrounding: [],
+      truncated: false,
+    }));
+    const captureWindow = vi.fn(async () => ({
+      bytes: Buffer.from([1, 2, 3]),
+      byteLength: 3,
+      mediaType: "image/png" as const,
+      filename: "point-chat-capture.png",
+      dataUrl: "data:image/png;base64,AQID",
+      width: 200,
+      height: 100,
+    }));
+
+    const adapted = adaptNativeAxBridge(
+      {
+        warmup: async () => undefined,
+        beginSession,
+        endSession,
+        hoverAt,
+        windowAt,
+        adjustDepth: async () => null,
+        extractContext,
+        captureWindow,
+        dispose: () => undefined,
+      },
+      { defaultExcludePid: 100, defaultExcludePids: [100, 101] },
+    );
+
+    await adapted.beginSession?.();
+    const win = await adapted.windowAt?.(50, 60, {
+      excludePid: 102,
+      excludePids: [101, 103],
+    });
+    expect(beginSession).toHaveBeenCalledOnce();
+    expect(windowAt).toHaveBeenCalledWith({
+      x: 50,
+      y: 60,
+      excludePids: [101, 103, 102, 100],
+    });
+    expect(hoverAt).not.toHaveBeenCalled();
+    expect(win).toMatchObject({
+      found: true,
+      mode: "window",
+      windowId: 7777,
+      matchQuality: "exact",
+      windowBounds: { x: 10, y: 20, width: 1200, height: 800 },
+    });
+
+    const inspected = await adapted.inspect({ token: "pt_1", x: 50, y: 60 });
+    expect(inspected).toMatchObject({
+      found: false,
+      reason: "window_changed",
+    });
+
+    const shot = await adapted.captureWindow?.({ windowId: 7777, pid: 5150 });
+    expect(shot?.width).toBe(200);
+    await adapted.endSession?.();
+    expect(endSession).toHaveBeenCalledOnce();
+  });
 });

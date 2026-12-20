@@ -1,11 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import {
-  session,
-  type BrowserWindow,
-  type Session,
-  type WebContents,
-} from "electron";
+import { session, type BrowserWindow, type Session } from "electron";
 
 import {
   DEFAULT_POINT_CHAT_SETTINGS,
@@ -34,8 +29,6 @@ import { onShellThemeChange } from "../shell-theme.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import {
   buildOptimisticTurnMessage,
-  buildTargetCaptureRecord,
-  projectCaptureForCardState,
   type SanitizedPointChatCaptureFields,
 } from "./context-envelope.js";
 import * as ch from "./controller-helpers.js";
@@ -49,10 +42,7 @@ import {
   POINT_CHAT_CARD_COMPACT_WIDTH,
   POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT,
   POINT_CHAT_CARD_EXPANDED_WIDTH,
-  computeAnchoredCardBounds,
   normalizePointChatPlatform,
-  pointChatCardShadowInset,
-  pointChatCardSurface,
   pointChatCardUsesTransparency,
   type PointChatAnchorPlacement,
 } from "./geometry.js";
@@ -151,8 +141,13 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #sideChatAgentActorId: string | null = null;
   #activeHoverToken: string | null = null;
   #activeHoverDisplayId: string | null = null;
+  #hasPointerHover = false;
   #lastHover: PointChatHoverPayload | null = null;
   readonly #hoverByToken = new Map<string, PointChatHoverPayload>();
+  #captureWindowMeta: {
+    readonly windowId?: number;
+    readonly pid?: number;
+  } | null = null;
   #pendingRunSinceMs: number | null = null;
   #pendingRunMinAgentMsgs = 0;
   #dictationArmedUntil = 0;
@@ -207,6 +202,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
         ...this.#options.nativeBridgeOptions,
         log: ctx.log,
         excludePid: process.pid,
+        excludePids: ch.collectLingerExcludePids(),
       }));
 
     const pages = this.#session();
@@ -216,7 +212,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
     const unregisterIpc = registerPointChatWindowIpc({
       isOverlaySender: (event) =>
         ch.isVerifiedPointChatSender(
-          this.#overlayEntryBySender(event.sender)?.window.webContents,
+          ch.findOverlayBySender(this.#overlays, event.sender)?.window
+            .webContents,
           event,
           "/overlay",
         ),
@@ -227,7 +224,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
           "/chat",
         ),
       getOverlayStateForSender: (event) =>
-        this.#overlayEntryBySender(event.sender)?.state ?? null,
+        ch.findOverlayBySender(this.#overlays, event.sender)?.state ?? null,
       hoverAt: (input) => this.#handleHoverAt(input),
       adjustScope: (input) => this.#handleAdjustScope(input),
       commitElement: (input) => this.#handleCommitElement(input),
@@ -409,7 +406,9 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#resetTransientSessionState("picking");
 
     this.#openPickingOverlays();
-    void this.#nativeBridge?.warmup?.().catch(() => undefined);
+    const startGen = this.#sessionGen;
+    void this.#nativeBridge?.beginSession?.().catch(() => undefined);
+    this.#probeInitialCursorHover(startGen);
     void this.#refreshAgents(false);
     this.#ctx.bus.emit("point-chat.state-changed");
     return { ok: true };
@@ -420,6 +419,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#commitInFlight = false;
     this.#submitInFlight = false;
     this.#repointing = false;
+    void this.#nativeBridge?.endSession?.().catch(() => undefined);
     this.#stopWatching();
     this.#destroyAllOverlays();
     this.#destroyCardWindow();
@@ -439,6 +439,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
       this.#commitInFlight = false;
       this.#clearHoverState();
       this.#destroyAllOverlays();
+      void this.#nativeBridge?.endSession?.().catch(() => undefined);
       this.#stage = this.#sideChatId ? "chat" : this.#preRepointStage;
       this.#cardWindow.show();
       this.#cardWindow.focus();
@@ -450,43 +451,31 @@ export class PointChatController implements Module, PointChatDesktopHost {
   }
 
   getCardState(): PointChatCardState {
-    const perms = this.#probePermissions();
-    const isTextOnly = this.#selectedAgent()?.supportsVision === false;
-    const capture = projectCaptureForCardState({
-      capture: this.#capture,
-      isTextOnly,
-      includeScreenshot: this.#includeScreenshot,
-      screenshot: this.#pendingScreenshot,
-    });
-
-    return {
+    return ch.buildPointChatCardState({
       stage: this.#stage,
-      theme: ch.currentThemeKind(),
       platform: this.#platform,
-      surface: pointChatCardSurface(this.#platform),
-      shadowInset: pointChatCardShadowInset(this.#platform),
       connected: this.#connected,
       signedIn: this.#signedIn,
       airgapEnabled: this.#isAirgapEnabled(),
-      accessibilityGranted: perms.accessibilityGranted,
-      screenRecordingGranted: perms.screenRecordingGranted,
-      screenRecordingRelaunchRequired: perms.screenRecordingRelaunchRequired,
-      voiceAvailable: this.#connected && this.#signedIn,
-      capture,
-      includeScreenshot: isTextOnly ? false : this.#includeScreenshot,
+      perms: this.#probePermissions(),
+      capture: this.#capture,
+      isTextOnly: this.#selectedAgent()?.supportsVision === false,
+      includeScreenshot: this.#includeScreenshot,
       includeSurrounding: this.#includeSurrounding,
+      pendingScreenshot: this.#pendingScreenshot,
       agents: this.#agents,
       selectedAgentActorId: this.#selectedAgentActorId,
       sideChatId: this.#sideChatId,
       messages: this.#messages,
       activeRun: this.#activeRun,
       error: this.#error,
-    };
+    });
   }
 
   #resetTransientSessionState(stage: PointChatStage): void {
     this.#stage = stage;
     this.#capture = null;
+    this.#captureWindowMeta = null;
     this.#pendingScreenshot = null;
     this.#pendingTurnCapture = false;
     this.#sideChatId = null;
@@ -507,6 +496,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
   #clearHoverState(): void {
     this.#activeHoverToken = null;
     this.#activeHoverDisplayId = null;
+    this.#hasPointerHover = false;
     this.#lastHover = null;
     this.#hoverByToken.clear();
   }
@@ -570,12 +560,29 @@ export class PointChatController implements Module, PointChatDesktopHost {
     );
   }
 
+  #probeInitialCursorHover(gen: number): void {
+    const warmup = this.#nativeBridge?.warmup?.().catch(() => undefined);
+    const cursor = ch.readCurrentCursorScreenPoint();
+    if (!cursor) return;
+    void Promise.resolve(warmup).then(() => {
+      if (!this.#isPickingGen(gen) || this.#hasPointerHover) return;
+      void this.#runHoverProbe(gen, cursor);
+    });
+  }
+
   async #handleHoverAt(input: {
     readonly x: number;
     readonly y: number;
   }): Promise<PointChatHoverPayload | null> {
     if (!this.#isPickingGen(this.#sessionGen)) return null;
-    const gen = this.#sessionGen;
+    this.#hasPointerHover = true;
+    return this.#runHoverProbe(this.#sessionGen, input);
+  }
+
+  async #runHoverProbe(
+    gen: number,
+    input: { readonly x: number; readonly y: number },
+  ): Promise<PointChatHoverPayload | null> {
     this.#activeHoverDisplayId = ch.focusOverlayAtPoint(
       this.#overlays,
       this.#activeHoverDisplayId,
@@ -584,6 +591,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
     );
     const hit = await this.#nativeBridge?.hitTest(input.x, input.y, {
       excludePid: process.pid,
+      excludePids: ch.collectLingerExcludePids(),
     });
     if (!this.#isPickingGen(gen)) return null;
     if (!hit?.found) {
@@ -652,29 +660,30 @@ export class PointChatController implements Module, PointChatDesktopHost {
         x: input.x,
         y: input.y,
         excludePid: process.pid,
+        excludePids: ch.collectLingerExcludePids(),
       });
       if (gen !== this.#sessionGen || this.#stopping) {
         return { ok: false, error: "Session cancelled." };
       }
+      if (
+        inspected &&
+        !inspected.found &&
+        inspected.reason === "window_changed"
+      ) {
+        this.#clearHoverState();
+        this.#updateHoverAcrossOverlays(null);
+        return {
+          ok: false,
+          error: "Target window moved or closed. Please point again.",
+        };
+      }
 
-      const mode: PointChatCaptureMode = inspected?.mode ?? input.mode;
-      const isSecure = inspected
-        ? inspected.isSecure || hoverWasSecure
-        : hoverWasSecure;
-      const suppressScreenshotReason:
-        | PointChatTargetCapture["screenshotUnavailableReason"]
-        | undefined =
-        !inspected && mode === "element"
-          ? isSecure
-            ? "secure_field"
-            : "capture_failed"
-          : undefined;
-
-      const sanitized = ch.sanitizeInspectedElement({
+      const resolved = ch.resolveCommitElementFields({
         inspected,
         matchedHover,
-        mode,
-        isSecure,
+        inputMode: input.mode,
+        inputBounds: input.bounds,
+        hoverWasSecure,
       });
       const appIconDataUrl =
         (await this.#iconCache.getIconDataUrl(inspected?.appPath)) ??
@@ -685,14 +694,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
       return await this.#finalizeCommit({
         gen,
-        mode,
-        bounds: inspected?.bounds ?? input.bounds,
-        sanitized,
+        ...resolved,
         appIconDataUrl,
-        scopeDepth: inspected?.scopeDepth ?? matchedHover?.scopeDepth ?? 0,
-        maxScopeDepth:
-          inspected?.maxScopeDepth ?? matchedHover?.maxScopeDepth ?? 0,
-        ...(suppressScreenshotReason ? { suppressScreenshotReason } : {}),
       });
     } finally {
       if (gen === this.#sessionGen) {
@@ -713,7 +716,10 @@ export class PointChatController implements Module, PointChatDesktopHost {
       const hint = await this.#nativeBridge?.windowAt?.(
         Math.round(input.bounds.x + input.bounds.width / 2),
         Math.round(input.bounds.y + input.bounds.height / 2),
-        { excludePid: process.pid },
+        {
+          excludePid: process.pid,
+          excludePids: ch.collectLingerExcludePids(),
+        },
       );
       if (gen !== this.#sessionGen || this.#stopping) {
         return { ok: false, error: "Session cancelled." };
@@ -750,6 +756,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
     readonly appIconDataUrl?: string;
     readonly scopeDepth: number;
     readonly maxScopeDepth: number;
+    readonly windowId?: number;
+    readonly pid?: number;
     readonly suppressScreenshotReason?: PointChatTargetCapture["screenshotUnavailableReason"];
   }): Promise<{ readonly ok: boolean; readonly error?: string }> {
     if (this.#stopping || input.gen !== this.#sessionGen) {
@@ -773,6 +781,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
         hideDelayMs: this.#captureHideDelayMs,
         targetOverlay,
         deps: this.#options.screenCropDeps,
+        nativeWindowTarget: ch.buildNativeWindowCaptureTarget({
+          captureWindow: this.#nativeBridge?.captureWindow,
+          windowId: input.windowId,
+          pid: input.pid,
+        }),
         isAborted: () => this.#stopping || input.gen !== this.#sessionGen,
       });
 
@@ -782,11 +795,16 @@ export class PointChatController implements Module, PointChatDesktopHost {
 
     this.#repointing = false;
     this.#clearHoverState();
+    void this.#nativeBridge?.endSession?.().catch(() => undefined);
     ch.lockTargetOverlayWindow(targetOverlay, perms, input.bounds, input.mode);
 
     this.#pendingScreenshot = screenshot;
     this.#pendingTurnCapture = true;
-    this.#capture = buildTargetCaptureRecord({
+    this.#captureWindowMeta =
+      input.windowId !== undefined || input.pid !== undefined
+        ? { windowId: input.windowId, pid: input.pid }
+        : null;
+    this.#capture = ch.buildCommittedCapture({
       captureId: this.#uuid(),
       capturedAt: new Date(this.#now()).toISOString(),
       mode: input.mode,
@@ -794,16 +812,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
       displayId: targetDisplayId,
       displayBounds: targetDisplay.bounds,
       sanitized: input.sanitized,
-      ...(input.appIconDataUrl ? { appIconDataUrl: input.appIconDataUrl } : {}),
+      appIconDataUrl: input.appIconDataUrl,
       scopeDepth: input.scopeDepth,
       maxScopeDepth: input.maxScopeDepth,
-      ...(screenshot
-        ? {
-            screenshotDataUrl: screenshot.dataUrl,
-            screenshotByteLength: screenshot.byteLength,
-          }
-        : {}),
-      ...(screenshotUnavailableReason ? { screenshotUnavailableReason } : {}),
+      screenshot,
+      screenshotUnavailableReason,
     });
 
     const nextStage: PointChatStage = this.#sideChatId ? "chat" : "composer";
@@ -824,19 +837,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
     workArea: PointChatBounds,
     stage: "composer" | "chat",
   ): void {
-    const anchored = computeAnchoredCardBounds({
+    const anchored = ch.resolveAnchoredCardLayout({
       target: targetBounds,
       workArea,
       stage,
-      cardWidth:
-        stage === "chat"
-          ? POINT_CHAT_CARD_EXPANDED_WIDTH
-          : POINT_CHAT_CARD_COMPACT_WIDTH,
-      cardHeight:
-        stage === "chat"
-          ? POINT_CHAT_CARD_EXPANDED_DEFAULT_HEIGHT
-          : POINT_CHAT_CARD_COMPACT_DEFAULT_HEIGHT,
-      shadowInset: pointChatCardShadowInset(this.#platform),
+      platform: this.#platform,
     });
     this.#cardAnchorPlacement = anchored.placement;
     this.#cardWorkArea = { ...workArea };
@@ -883,20 +888,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
     } else if (!resolved.error && this.#error?.code === "AGENTS_LOAD_FAILED") {
       this.#error = null;
     }
-    this.#reconcileSelectedAgent();
+    this.#selectedAgentActorId = ch.reconcileSelectedAgentActorId(
+      this.#agents,
+      this.#selectedAgentActorId,
+    );
     this.#pushCardState();
-  }
-
-  #reconcileSelectedAgent(): void {
-    if (this.#agents.length === 0) return;
-    const anotherMe =
-      this.#agents.find((a) => a.isAnotherMe) ?? this.#agents[0]!;
-    if (
-      this.#selectedAgentActorId === "another-me" ||
-      !this.#agents.some((a) => a.actorId === this.#selectedAgentActorId)
-    ) {
-      this.#selectedAgentActorId = anotherMe.actorId;
-    }
   }
 
   #selectedAgent(): PointChatAgentOption | undefined {
@@ -938,8 +934,8 @@ export class PointChatController implements Module, PointChatDesktopHost {
       ch.buildLocalCapturePreviewEntry({
         capture,
         prompt,
-        ...(screenshotPreviewUrl ? { screenshotPreviewUrl } : {}),
-        ...(messageId ? { messageId } : {}),
+        screenshotPreviewUrl,
+        messageId,
       }),
     );
   }
@@ -998,6 +994,11 @@ export class PointChatController implements Module, PointChatDesktopHost {
       overlays: this.#overlays,
       cardWindow: this.#cardWindow,
       deps: this.#options.screenCropDeps,
+      nativeWindowTarget: ch.buildNativeWindowCaptureTarget({
+        captureWindow: this.#nativeBridge?.captureWindow,
+        windowId: this.#captureWindowMeta?.windowId,
+        pid: this.#captureWindowMeta?.pid,
+      }),
       isAborted: () => this.#stopping || gen !== this.#sessionGen,
     });
     if (outcome.kind === "permission_denied") {
@@ -1266,6 +1267,9 @@ export class PointChatController implements Module, PointChatDesktopHost {
     }
     this.#stage = "picking";
     this.#openPickingOverlays();
+    const repointGen = this.#sessionGen;
+    void this.#nativeBridge?.beginSession?.().catch(() => undefined);
+    this.#probeInitialCursorHover(repointGen);
     this.#ctx?.bus.emit("point-chat.state-changed");
   }
 
@@ -1432,10 +1436,7 @@ export class PointChatController implements Module, PointChatDesktopHost {
   }
 
   #destroyAllOverlays(): void {
-    for (const entry of this.#overlays.values()) {
-      if (!entry.window.isDestroyed()) entry.window.destroy();
-    }
-    this.#overlays.clear();
+    ch.destroyOverlayMap(this.#overlays);
   }
 
   #destroyCardWindow(): void {
@@ -1460,12 +1461,6 @@ export class PointChatController implements Module, PointChatDesktopHost {
     this.#cardWindow.webContents.send(
       POINT_CHAT_IPC.cardState,
       this.getCardState(),
-    );
-  }
-
-  #overlayEntryBySender(sender: WebContents): OverlayEntry | undefined {
-    return [...this.#overlays.values()].find(
-      (e) => !e.window.isDestroyed() && e.window.webContents === sender,
     );
   }
 
