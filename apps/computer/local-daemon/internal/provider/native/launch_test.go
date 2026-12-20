@@ -13,7 +13,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 )
+
+// Keep the sandbox failure regression at the owned command boundary so a
+// failed Apply cannot start the fixture executable.
 
 func TestLaunchTelemetryLogsNoArgvToken(t *testing.T) {
 	invocation := NewInvocation("/opt/fixture/codex", []string{"wrapper-private"})
@@ -99,6 +104,23 @@ func TestHelperOutputRejectsAssignedStreams(t *testing.T) {
 	cmd.Stderr = &bytes.Buffer{}
 	if _, err := runCombined(context.Background(), cmd); err == nil || cmd.Process != nil {
 		t.Fatalf("combined mode ran with assigned stderr: %v", err)
+	}
+}
+
+func TestSandboxApplyFailurePreventsOriginalCommandStart(t *testing.T) {
+	invocation := fixtureInvocation(t, "print", map[string]string{"FIXTURE_STDOUT": "started"})
+	invocation.SandboxPolicy = &sandbox.Policy{ReadOnlyPaths: []string{"relative/path"}}
+
+	cmd := ownedCommand(context.Background(), invocation)
+	output, err := runOutput(context.Background(), cmd)
+	if err == nil || !strings.Contains(err.Error(), "sandbox apply failed") {
+		t.Fatalf("run error = %v, want sandbox apply failure", err)
+	}
+	if cmd.Process != nil {
+		t.Fatal("sandbox apply failure started a process")
+	}
+	if string(output) != "" {
+		t.Fatalf("original command produced output after sandbox failure: %q", output)
 	}
 }
 

@@ -51,10 +51,10 @@ func TestCodexDeliverableOutput(t *testing.T) {
 			if out.CompactionCount == nil {
 				t.Fatal("compaction count must be set")
 			}
+			assertCodexExternalSandboxPolicy(t, fake.requests("turn/start"))
 		})
 	}
 }
-
 func codexResidentCapForTest(t *testing.T, limit int) {
 	withResidentCap(t, codexResidents, limit)
 }

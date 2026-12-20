@@ -813,9 +813,10 @@ func (s *codexModelServer) runTurn(ctx context.Context, threadID string, call Co
 		turn.stopDeltas()
 	}()
 	params := map[string]any{
-		"threadId": threadID,
-		"input":    []any{map[string]any{"type": "text", "text": call.Input}},
-		"effort":   call.Effort,
+		"threadId":      threadID,
+		"input":         []any{map[string]any{"type": "text", "text": call.Input}},
+		"effort":        call.Effort,
+		"sandboxPolicy": codexExternalSandboxPolicy(),
 	}
 	if len(call.OutputSchema) > 0 {
 		params["outputSchema"] = call.OutputSchema
