@@ -34,6 +34,7 @@ export interface ConciseReplyCardProps {
   readonly onOpenUrl?: (url: string) => void;
   readonly onQuickFollowUp?: (prompt: string) => void;
   readonly onSwitchToDetailed?: () => void;
+  readonly streaming?: boolean;
 }
 
 function visualCardIcon(kind: ConciseVisualCard["kind"]) {
@@ -63,6 +64,7 @@ export function ConciseReplyCard({
   onQuickFollowUp,
   onSwitchToDetailed,
   segments,
+  streaming = false,
 }: ConciseReplyCardProps) {
   const t = useT();
   const structure = useMemo(() => analyzeConciseReply(body), [body]);
@@ -72,7 +74,7 @@ export function ConciseReplyCard({
   );
 
   const actionChips =
-    structure.actionChips.length > 0 && onQuickFollowUp ? (
+    !streaming && structure.actionChips.length > 0 && onQuickFollowUp ? (
       <div
         className={cn(
           "flex min-w-0 max-w-full flex-wrap gap-1.5",
@@ -83,7 +85,6 @@ export function ConciseReplyCard({
         {structure.actionChips.map((chip) => (
           <button
             className="inline-flex min-w-0 max-w-full items-center gap-1 overflow-hidden rounded-full border border-app-border bg-app-surface px-2.5 py-1 text-xs font-medium text-app-ink transition-colors duration-150 hover:border-app-border-strong hover:bg-app-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
-            data-voice-risk="never"
             key={chip.id}
             onClick={() => onQuickFollowUp(chip.prompt)}
             type="button"
@@ -133,11 +134,12 @@ export function ConciseReplyCard({
           onOpenUrl={onOpenUrl}
           segments={segments}
         />
+        {actionChips}
         <div className="flex flex-wrap items-center gap-2 pt-0.5 text-xs text-app-muted">
           <button
             className="inline-flex items-center gap-1 rounded-full border border-app-border bg-app-surface px-2.5 py-1 font-medium text-app-muted transition-colors hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
             data-testid="concise-collapse-button"
-            data-voice-risk="never"
+            data-voice-close=""
             onClick={() => setExpandedFull(false)}
             type="button"
           >
@@ -148,7 +150,6 @@ export function ConciseReplyCard({
             <button
               className="inline-flex items-center gap-1 rounded-full px-2 py-1 font-medium text-app-muted transition-colors hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
               data-testid="concise-switch-detailed"
-              data-voice-risk="never"
               onClick={onSwitchToDetailed}
               type="button"
             >
@@ -215,7 +216,7 @@ export function ConciseReplyCard({
                 <button
                   aria-expanded={isOpen}
                   className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-app-ink transition-colors hover:bg-app-surface-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-                  data-voice-risk="never"
+                  data-voice-close={isOpen ? "" : undefined}
                   onClick={() => toggleVisual(card.id)}
                   type="button"
                 >
@@ -264,7 +265,6 @@ export function ConciseReplyCard({
             aria-expanded={false}
             className="inline-flex items-center gap-1.5 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-1 text-xs font-medium text-app-muted transition-colors duration-150 hover:border-app-border-strong hover:bg-app-surface-soft hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
             data-testid="concise-expand-button"
-            data-voice-risk="never"
             onClick={() => setExpandedFull(true)}
             type="button"
           >
