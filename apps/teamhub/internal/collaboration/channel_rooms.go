@@ -27,6 +27,11 @@ func ChannelRoomDisplayName(channel httpapi.RoomChannel) (string, bool) {
 		return "Slack", true
 	case "dingtalk":
 		return "DingTalk", true
+
+	case "matrix":
+		return "Matrix", true
+	case "mattermost":
+		return "Mattermost", true
 	default:
 		return "", false
 	}

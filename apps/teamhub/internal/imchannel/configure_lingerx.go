@@ -186,6 +186,17 @@ func (s *Service) TestProvider(ctx context.Context, provider string, credentials
 			return NodeTestResult{}, cfgErr
 		}
 	}
+	if provider == "matrix" || provider == "mattermost" {
+		urlKey := "homeserver_url"
+		if provider == "mattermost" {
+			urlKey = "server_url"
+		}
+		value, _ := normCreds[urlKey].(string)
+		allowPrivate, _ := normCfg["allow_private_network"].(bool)
+		if err := ValidateLingerXSelfHostedURL(value, allowPrivate, provider == "matrix"); err != nil {
+			return NodeTestResult{OK: false, ErrorCode: "INVALID_SELF_HOSTED_URL", Message: "The self-hosted server URL is not allowed by the SSRF policy."}, nil
+		}
+	}
 	if err := checkAirgapBlocked(desc, "auth", normCfg); err != nil {
 		return NodeTestResult{}, err
 	}
@@ -245,6 +256,13 @@ func (s *Service) ConfigureProvider(
 			}
 		}
 	}
+	if provider == "matrix" || provider == "mattermost" {
+		var preserveErr error
+		credentials, cfg, preserveErr = s.preserveSelfHostedEdit(ctx, tenantID, humanActorID, provider, credentials, cfg)
+		if preserveErr != nil {
+			return PairingChallengeResult{}, preserveErr
+		}
+	}
 	normCreds, err := desc.NormalizeCredentials(credentials)
 	if err != nil {
 		return PairingChallengeResult{}, err
@@ -254,6 +272,20 @@ func (s *Service) ConfigureProvider(
 		normCfg, err = desc.NormalizeConfig(cfg)
 		if err != nil {
 			return PairingChallengeResult{}, err
+		}
+	}
+	if provider == "matrix" || provider == "mattermost" {
+		urlKey := "homeserver_url"
+		if provider == "mattermost" {
+			urlKey = "server_url"
+		}
+		value, _ := normCreds[urlKey].(string)
+		allowPrivate, _ := normCfg["allow_private_network"].(bool)
+		if err := ValidateLingerXSelfHostedURL(value, allowPrivate, provider == "matrix"); err != nil {
+			return PairingChallengeResult{}, err
+		}
+		if _, ok := normCfg[urlKey]; !ok {
+			normCfg[urlKey] = value
 		}
 	}
 
@@ -374,6 +406,59 @@ func (s *Service) ConfigureProvider(
 		return res, revokeErr
 	}
 	return res, nil
+}
+
+// preserveSelfHostedEdit keeps the encrypted token and non-secret endpoint
+// when the settings form submits an empty token during an edit.
+func (s *Service) preserveSelfHostedEdit(ctx context.Context, tenantID, humanActorID, provider string, credentials, cfg map[string]any) (map[string]any, map[string]any, error) {
+	outCreds := make(map[string]any, len(credentials)+2)
+	for key, value := range credentials {
+		outCreds[key] = value
+	}
+	outCfg := make(map[string]any, len(cfg)+2)
+	for key, value := range cfg {
+		outCfg[key] = value
+	}
+	token, _ := outCreds["access_token"].(string)
+	if strings.TrimSpace(token) != "" {
+		return outCreds, outCfg, nil
+	}
+	existing, err := s.getBindingForActor(ctx, tenantID, humanActorID, provider)
+	if errors.Is(err, ErrNotFound) {
+		return outCreds, outCfg, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	plaintext, err := s.box.Open(existing.SealedCredentials)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open existing channel credentials: %w", err)
+	}
+	var previous map[string]any
+	if err := json.Unmarshal(plaintext, &previous); err != nil {
+		return nil, nil, fmt.Errorf("decode existing channel credentials: %w", err)
+	}
+	if previousToken, ok := previous["access_token"].(string); ok && strings.TrimSpace(previousToken) != "" {
+		outCreds["access_token"] = previousToken
+	}
+	urlKey := "homeserver_url"
+	if provider == "mattermost" {
+		urlKey = "server_url"
+	}
+	if currentURL, _ := outCreds[urlKey].(string); strings.TrimSpace(currentURL) == "" {
+		if previousURL, ok := previous[urlKey].(string); ok && strings.TrimSpace(previousURL) != "" {
+			outCreds[urlKey] = previousURL
+		}
+	}
+	if _, present := outCfg["allow_private_network"]; !present && len(existing.ConfigJson) > 0 {
+		var previousConfig map[string]any
+		if err := json.Unmarshal(existing.ConfigJson, &previousConfig); err == nil {
+			if value, ok := previousConfig["allow_private_network"].(bool); ok {
+				outCfg["allow_private_network"] = value
+			}
+		}
+	}
+	return outCreds, outCfg, nil
 }
 
 // RefreshPairingCode rotates the binding ID, clears any previously claimed owner,

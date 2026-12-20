@@ -14,6 +14,7 @@
 | 04   | [本地模型、隐私保护与网络流量透明](./04-local-models-and-privacy.md)  | 本地模型（PolyStrata / oMLX / llama.cpp）、3+1 统一引擎热切换、冷房间前缀预热、云端零排队直通与并发上限、多 Bot 重启恢复、Privacy Airlock 与来源 Favicon 隐私控制          |
 | 05   | [集成终端、跨设备协同与进阶能力](./05-terminal-and-power-features.md) | Herdr Core 终端与 Worktree、Open Kitchen 交接备注、Android 端侧模型与 Phone Pi、原生 Swift iOS、Slack/飞书等 6 大通道、Evolution Atlas 视频影院、Companion 与 Core Modules |
 | 06   | [CLI 工具、日志诊断与常见问题排查](./06-cli-and-troubleshooting.md)   | `linger-computer` / `teamhub`（含 `side-chat` 与 `apps cancel-confirmation`）/`linger` / 企业运维 CLI、日志与脱敏诊断包、并发/多 Bot 恢复与全通道故障排查                  |
+| 07   | [外部个人 IM 通道](./07-messaging-channels.md)                        | Telegram、Discord、飞书/Lark、Slack、钉钉、Matrix、Mattermost 的纯出站配置、六位配对码、决策卡、Air-Gapped Mode 与自托管 SSRF 安全建议                                     |
 | 维护 | [文档持续自动维护规范](./MAINTENANCE.md)                              | 事实核验铁律、上游低冲突规则、基于 `.sync-state.json` 的增量更新流程与自检命令                                                                                             |
 
 ## 新手 5 分钟上手路径

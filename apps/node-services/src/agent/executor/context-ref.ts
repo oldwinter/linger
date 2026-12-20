@@ -194,7 +194,9 @@ export type MetaRoomChannel =
   | "telegram"
   | "discord"
   | "slack"
-  | "dingtalk";
+  | "dingtalk"
+  | "matrix"
+  | "mattermost";
 
 export const META_ROOM_CHANNELS: ReadonlySet<MetaRoomChannel> = new Set([
   "imessage",
@@ -203,6 +205,9 @@ export const META_ROOM_CHANNELS: ReadonlySet<MetaRoomChannel> = new Set([
   "discord",
   "slack",
   "dingtalk",
+
+  "matrix",
+  "mattermost",
 ]);
 
 export function isMetaRoomChannel(value: unknown): value is MetaRoomChannel {

@@ -3,7 +3,9 @@ import type { InternalIMChannelBinding } from "../teamhub-client.js";
 import { discordChannelPlugin } from "./discord/index.js";
 import { dingTalkChannelPlugin } from "./dingtalk/index.js";
 import { feishuChannelPlugin } from "./feishu/index.js";
+import { matrixChannelPlugin } from "./matrix/index.js";
 import { slackChannelPlugin } from "./slack/index.js";
+import { mattermostChannelPlugin } from "./mattermost/index.js";
 import { telegramChannelPlugin } from "./telegram/index.js";
 import type {
   ChannelConnectivityTestResult,
@@ -119,5 +121,8 @@ export function createDefaultChannelProviderRegistry(): ChannelProviderRegistry 
     feishuChannelPlugin,
     slackChannelPlugin,
     dingTalkChannelPlugin,
+
+    matrixChannelPlugin,
+    mattermostChannelPlugin,
   ]);
 }

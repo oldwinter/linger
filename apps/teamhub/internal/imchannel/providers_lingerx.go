@@ -43,6 +43,9 @@ const (
 	dingTalkClientIDMaxLen     = 256
 	dingTalkClientSecretMaxLen = 512
 	dingTalkCardTemplateMaxLen = 256
+	selfHostedURLMaxLen        = 2048
+	matrixTokenMaxLen          = 4096
+	mattermostTokenMaxLen      = 4096
 )
 
 var registeredProviders = []ProviderDescriptor{
@@ -107,6 +110,28 @@ var registeredProviders = []ProviderDescriptor{
 		InvalidCredentialsMessage:   "Enter a non-empty DingTalk Client ID and Client Secret.",
 		NormalizeCredentials:        normalizeDingTalkCredentials,
 		NormalizeConfig:             normalizeDingTalkConfig,
+	},
+	{
+		ID:                          "matrix",
+		DisplayName:                 "Matrix",
+		AirgapTargetHost:            "matrix",
+		AuthMode:                    AuthModeCredentialsPairingCode,
+		RequiresOwnerPairingCode:    true,
+		InvalidCredentialsErrorCode: "INVALID_MATRIX_CREDENTIALS",
+		InvalidCredentialsMessage:   "Enter a valid Matrix homeserver URL and access token.",
+		NormalizeCredentials:        normalizeMatrixCredentials,
+		NormalizeConfig:             normalizeMatrixConfig,
+	},
+	{
+		ID:                          "mattermost",
+		DisplayName:                 "Mattermost",
+		AirgapTargetHost:            "mattermost",
+		AuthMode:                    AuthModeCredentialsPairingCode,
+		RequiresOwnerPairingCode:    true,
+		InvalidCredentialsErrorCode: "INVALID_MATTERMOST_CREDENTIALS",
+		InvalidCredentialsMessage:   "Enter a valid Mattermost server URL and bot access token.",
+		NormalizeCredentials:        normalizeMattermostCredentials,
+		NormalizeConfig:             normalizeMattermostConfig,
 	},
 }
 
@@ -359,4 +384,87 @@ func isValidDingTalkCredential(value string, maxLen int) bool {
 		}
 	}
 	return true
+}
+
+func normalizeSelfHostedConfig(raw map[string]any, field string) (map[string]any, error) {
+	value, ok := raw[field].(string)
+	if !ok && raw[field] != nil {
+		return nil, fmt.Errorf("%w: %s must be a string", ErrInvalid, field)
+	}
+	allowPrivate := false
+	if raw["allow_private_network"] != nil {
+		var boolOK bool
+		allowPrivate, boolOK = raw["allow_private_network"].(bool)
+		if !boolOK {
+			return nil, fmt.Errorf("%w: allow_private_network must be a boolean", ErrInvalid)
+		}
+	}
+	if strings.TrimSpace(value) != "" {
+		if err := ValidateLingerXSelfHostedURL(value, allowPrivate, field == "server_url"); err != nil {
+			return nil, err
+		}
+	}
+	out := map[string]any{"allow_private_network": allowPrivate}
+	if strings.TrimSpace(value) != "" {
+		out[field] = strings.TrimSpace(value)
+	}
+	if label, ok := raw["display_label"].(string); ok && strings.TrimSpace(label) != "" {
+		trimmed := strings.TrimSpace(label)
+		if len(trimmed) > 128 {
+			trimmed = trimmed[:128]
+		}
+		out["display_label"] = trimmed
+	}
+	return out, nil
+}
+
+func normalizeMatrixCredentials(raw map[string]any) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: homeserver_url and access_token are required", ErrInvalid)
+	}
+	urlValue, ok := raw["homeserver_url"].(string)
+	if !ok || strings.TrimSpace(urlValue) == "" {
+		return nil, fmt.Errorf("%w: homeserver_url is required", ErrInvalid)
+	}
+	token, ok := raw["access_token"].(string)
+	if !ok || !isValidSelfHostedToken(token, matrixTokenMaxLen) {
+		return nil, fmt.Errorf("%w: access_token is invalid", ErrInvalid)
+	}
+	return map[string]any{"homeserver_url": strings.TrimSpace(urlValue), "access_token": strings.TrimSpace(token)}, nil
+}
+
+func normalizeMattermostCredentials(raw map[string]any) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: server_url and access_token are required", ErrInvalid)
+	}
+	serverURL, ok := raw["server_url"].(string)
+	if !ok || strings.TrimSpace(serverURL) == "" {
+		return nil, fmt.Errorf("%w: server_url is required", ErrInvalid)
+	}
+	token, ok := raw["access_token"].(string)
+	if !ok || !isValidSelfHostedToken(token, mattermostTokenMaxLen) {
+		return nil, fmt.Errorf("%w: access_token is invalid", ErrInvalid)
+	}
+	return map[string]any{"server_url": strings.TrimSpace(serverURL), "access_token": strings.TrimSpace(token)}, nil
+}
+
+func isValidSelfHostedToken(raw string, maxLen int) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxLen {
+		return false
+	}
+	for _, r := range trimmed {
+		if r < 0x21 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeMatrixConfig(raw map[string]any) (map[string]any, error) {
+	return normalizeSelfHostedConfig(raw, "homeserver_url")
+}
+
+func normalizeMattermostConfig(raw map[string]any) (map[string]any, error) {
+	return normalizeSelfHostedConfig(raw, "server_url")
 }

@@ -366,6 +366,9 @@ export const EXTERNAL_CHANNEL_LABELS: Record<MetaRoomChannel, string> = {
   discord: "Discord",
   slack: "Slack",
   dingtalk: "DingTalk",
+
+  matrix: "Matrix",
+  mattermost: "Mattermost",
 };
 
 const externalChannelNote = (channel: MetaRoomChannel | undefined): string => {

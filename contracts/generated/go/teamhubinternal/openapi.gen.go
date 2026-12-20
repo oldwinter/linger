@@ -1276,12 +1276,14 @@ func (e HerdrCoreTerminalStatusState) Valid() bool {
 
 // Defines values for IMChannelProvider.
 const (
-	IMChannelProviderDingtalk IMChannelProvider = "dingtalk"
-	IMChannelProviderDiscord  IMChannelProvider = "discord"
-	IMChannelProviderFeishu   IMChannelProvider = "feishu"
-	IMChannelProviderSlack    IMChannelProvider = "slack"
-	IMChannelProviderTelegram IMChannelProvider = "telegram"
-	IMChannelProviderWechat   IMChannelProvider = "wechat"
+	IMChannelProviderDingtalk   IMChannelProvider = "dingtalk"
+	IMChannelProviderDiscord    IMChannelProvider = "discord"
+	IMChannelProviderFeishu     IMChannelProvider = "feishu"
+	IMChannelProviderMatrix     IMChannelProvider = "matrix"
+	IMChannelProviderMattermost IMChannelProvider = "mattermost"
+	IMChannelProviderSlack      IMChannelProvider = "slack"
+	IMChannelProviderTelegram   IMChannelProvider = "telegram"
+	IMChannelProviderWechat     IMChannelProvider = "wechat"
 )
 
 // Valid indicates whether the value is a known member of the IMChannelProvider enum.
@@ -1292,6 +1294,10 @@ func (e IMChannelProvider) Valid() bool {
 	case IMChannelProviderDiscord:
 		return true
 	case IMChannelProviderFeishu:
+		return true
+	case IMChannelProviderMatrix:
+		return true
+	case IMChannelProviderMattermost:
 		return true
 	case IMChannelProviderSlack:
 		return true
@@ -2881,12 +2887,14 @@ func (e RecordAnotherMeBackgroundCallRequestOutcome) Valid() bool {
 
 // Defines values for RoomChannel.
 const (
-	RoomChannelDingtalk RoomChannel = "dingtalk"
-	RoomChannelDiscord  RoomChannel = "discord"
-	RoomChannelImessage RoomChannel = "imessage"
-	RoomChannelSlack    RoomChannel = "slack"
-	RoomChannelTelegram RoomChannel = "telegram"
-	RoomChannelWechat   RoomChannel = "wechat"
+	RoomChannelDingtalk   RoomChannel = "dingtalk"
+	RoomChannelDiscord    RoomChannel = "discord"
+	RoomChannelImessage   RoomChannel = "imessage"
+	RoomChannelMatrix     RoomChannel = "matrix"
+	RoomChannelMattermost RoomChannel = "mattermost"
+	RoomChannelSlack      RoomChannel = "slack"
+	RoomChannelTelegram   RoomChannel = "telegram"
+	RoomChannelWechat     RoomChannel = "wechat"
 )
 
 // Valid indicates whether the value is a known member of the RoomChannel enum.
@@ -2897,6 +2905,10 @@ func (e RoomChannel) Valid() bool {
 	case RoomChannelDiscord:
 		return true
 	case RoomChannelImessage:
+		return true
+	case RoomChannelMatrix:
+		return true
+	case RoomChannelMattermost:
 		return true
 	case RoomChannelSlack:
 		return true

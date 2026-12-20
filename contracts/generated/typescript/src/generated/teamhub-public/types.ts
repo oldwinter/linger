@@ -12376,7 +12376,9 @@ export interface components {
       | "telegram"
       | "discord"
       | "slack"
-      | "dingtalk";
+      | "dingtalk"
+      | "matrix"
+      | "mattermost";
     /**
      * @description Personal Room participation; leaving preserves membership and its role.
      * @enum {string}
@@ -27114,7 +27116,9 @@ export interface components {
       | "discord"
       | "feishu"
       | "slack"
-      | "dingtalk";
+      | "dingtalk"
+      | "matrix"
+      | "mattermost";
     /**
      * @description Live operational state of one IM channel binding.
      * @enum {string}

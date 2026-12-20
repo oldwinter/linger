@@ -9,6 +9,8 @@ components:
         - feishu
         - slack
         - dingtalk
+        - matrix
+        - mattermost
       description: Network IM channel provider identifier.
     IMChannelRuntimeStatus:
       type: string
