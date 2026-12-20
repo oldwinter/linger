@@ -7,7 +7,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -53,11 +53,14 @@ export function AppManageDialog({
   app,
   connections,
   onClose,
+  onReady,
 }: {
   app: TeamHubExternalApp;
   connections: TeamHubExternalConnection[];
   onClose: () => void;
+  onReady?: () => void;
 }) {
+  useLayoutEffect(() => onReady?.(), [onReady]);
   const t = useT();
   const [disconnecting, setDisconnecting] =
     useState<TeamHubExternalConnection | null>(null);
