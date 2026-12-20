@@ -1,0 +1,122 @@
+import rawManifest from "./evolution-release-videos.manifest.json";
+
+export type AtlasReleaseVideoStatus = "ready" | "upcoming";
+
+export interface AtlasReleaseVideoEntry {
+  readonly version: string;
+  readonly baselineVersion: string;
+  readonly accentHex: string;
+  readonly surfaceHex: string;
+  readonly durationSec: number;
+  readonly videoKey: string;
+  readonly posterKey: string;
+  readonly sha256: string;
+  readonly sizeBytes: number;
+  readonly posterSha256: string;
+  readonly posterSizeBytes: number;
+  readonly status: AtlasReleaseVideoStatus;
+}
+
+export interface AtlasReleaseVideosManifest {
+  readonly schemaVersion: number;
+  readonly defaultBaseUrl: string;
+  readonly releases: readonly AtlasReleaseVideoEntry[];
+}
+
+export const ATLAS_RELEASE_VIDEOS_MANIFEST =
+  rawManifest as AtlasReleaseVideosManifest;
+
+export const ATLAS_RELEASE_VIDEOS: readonly AtlasReleaseVideoEntry[] =
+  ATLAS_RELEASE_VIDEOS_MANIFEST.releases;
+
+export const READY_ATLAS_RELEASE_VIDEOS: readonly AtlasReleaseVideoEntry[] =
+  ATLAS_RELEASE_VIDEOS.filter((entry) => entry.status === "ready");
+
+export const ATLAS_RELEASE_VIDEO_BY_VERSION: Readonly<
+  Record<string, AtlasReleaseVideoEntry>
+> = Object.fromEntries(
+  ATLAS_RELEASE_VIDEOS.map((entry) => [entry.version, entry]),
+);
+
+const MINOR_SERIES_MAP: Readonly<Record<string, AtlasReleaseVideoEntry>> =
+  Object.fromEntries(
+    ATLAS_RELEASE_VIDEOS.map((entry) => {
+      const minorMatch = /^(v\d+\.\d+)/iu.exec(entry.version);
+      return [minorMatch ? minorMatch[1]!.toLowerCase() : entry.version, entry];
+    }),
+  );
+
+/**
+ * Resolves a release video entry from an exact tag (`v0.9.0`), a patch tag
+ * (`v0.3.3`, `v0.7.1`), or a minor prefix (`v0.3`).
+ */
+export function resolveAtlasReleaseVideo(
+  versionOrPrefix: string | undefined,
+): AtlasReleaseVideoEntry | null {
+  if (!versionOrPrefix) return null;
+  const trimmed = versionOrPrefix.trim();
+  if (!trimmed) return null;
+  const direct = ATLAS_RELEASE_VIDEO_BY_VERSION[trimmed];
+  if (direct) return direct;
+  const minorMatch = /^(v\d+\.\d+)/iu.exec(trimmed);
+  if (!minorMatch) return null;
+  return MINOR_SERIES_MAP[minorMatch[1]!.toLowerCase()] ?? null;
+}
+
+export function normalizeAtlasVideoBaseUrl(raw: string | undefined): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return "";
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return "";
+    }
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback =
+      host === "127.0.0.1" || host === "localhost" || host === "::1";
+    if (!isLoopback && parsed.protocol !== "https:") {
+      return "";
+    }
+    return parsed.href.replace(/\/+$/u, "");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Resolves the effective public R2 base URL for direct Web fallback playback.
+ * Runtime Vite env `VITE_LINGERX_ATLAS_VIDEO_BASE_URL` overrides the manifest's
+ * `defaultBaseUrl`. Returns `""` when not yet configured.
+ */
+export function resolveConfiguredAtlasVideoBaseUrl(override?: string): string {
+  if (override !== undefined) {
+    return normalizeAtlasVideoBaseUrl(override);
+  }
+  const rawFromEnv: unknown = import.meta.env.VITE_LINGERX_ATLAS_VIDEO_BASE_URL;
+  const fromEnv = normalizeAtlasVideoBaseUrl(
+    typeof rawFromEnv === "string" ? rawFromEnv : undefined,
+  );
+  if (fromEnv) return fromEnv;
+  return normalizeAtlasVideoBaseUrl(
+    ATLAS_RELEASE_VIDEOS_MANIFEST.defaultBaseUrl,
+  );
+}
+
+export function formatReleaseDuration(durationSec: number): string {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return "—";
+  const rounded = Math.round(durationSec);
+  if (rounded < 60) return `${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatCacheBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+}

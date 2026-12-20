@@ -148,6 +148,7 @@ import {
   pinnedCardUpdateInput,
 } from "./pinned-cards-ipc-schema.js";
 import type { DesktopPinnedCardsHost } from "./pinned-cards.js";
+import { registerAtlasVideosIpc } from "./atlas-videos/gateway-reader.js";
 import { registerWorldRadioIpc } from "./world-radio/ipc.js";
 
 export interface DesktopMobileCompanionHost {
@@ -1525,6 +1526,7 @@ export class DesktopIpcModule implements Module {
       ),
       registerTeachTaskIpc(handleMainFrame, sendToWindow, ctx),
       registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),
+      registerAtlasVideosIpc({ handle: handleMainFrame, ctx }),
     );
   }
 

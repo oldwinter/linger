@@ -62,6 +62,7 @@
         "LINGER_WEB_CONTROL_TOKEN",
         "LINGER_WEB_ROOT",
         "PORT",
+        "VITE_LINGERX_ATLAS_VIDEO_BASE_URL",
         "WEB_ALLOWED_DEV_HOSTS"
       ]
     },
@@ -148,6 +149,7 @@
         "LINGER_WEB_ACCESS_CONFIG",
         "LINGER_WEB_URL",
         "LINGER_WINDOWS_RUNTIME_DIR",
+        "LINGERX_ATLAS_VIDEO_BASE_URL",
         "MSYS2_ARG_CONV_EXCL",
         "MSYS_NO_PATHCONV",
         "NO_AT_BRIDGE",

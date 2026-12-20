@@ -538,6 +538,9 @@ const api: LingerDesktopApi = {
       };
     },
   },
+  atlasVideos: {
+    getBridge: () => ipcRenderer.invoke(IPC.atlasVideosGetBridge),
+  },
   pointChat: {
     getSettings: () => ipcRenderer.invoke(POINT_CHAT_IPC.getSettings),
     updateSettings: (patch) =>

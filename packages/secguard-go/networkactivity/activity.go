@@ -31,6 +31,7 @@ const (
 	SourceGarden     = "garden"
 	SourceGateway    = "gateway"
 	SourceWorldRadio = "world_radio"
+	SourceAtlasVideo = "atlas_video"
 	SourceTrustA2A   = "trust_a2a"
 	SourceBrowser    = "browser"
 )
@@ -163,7 +164,7 @@ func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, 
 		kind = "unknown"
 	}
 	cleanedHost := target(targetHost)
-	if source == SourceWorldRadio || source == SourceBrowser {
+	if source == SourceWorldRadio || source == SourceBrowser || source == SourceAtlasVideo {
 		cleanedHost = sanitizeWorldRadioHost(targetHost)
 	}
 	l.record(Event{

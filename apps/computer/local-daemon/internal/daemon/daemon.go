@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/atlasvideos"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/googleoauth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
@@ -140,6 +141,9 @@ type Options struct {
 	// WorldRadioAllowedOrigins registers additional CORS origins (such as the
 	// configured Hub server origin) permitted to call the loopback World Radio gateway.
 	WorldRadioAllowedOrigins []string
+	// AtlasVideos overrides the loopback Evolution Atlas release videos gateway.
+	// When nil and StateDirectory is set, Daemon initializes a default instance.
+	AtlasVideos *atlasvideos.Gateway
 	// ModelSource inspects, tests and switches the Computer's active model source.
 	ModelSource ModelSourceManager
 	// DownloadSourceFile is Linger's private installer/region.json. Empty disables
@@ -484,6 +488,7 @@ type Daemon struct {
 	localTts            LocalTtsLibrary
 	localMedia          *LocalMediaService
 	worldRadio          *worldradio.Gateway
+	atlasVideos         *atlasvideos.Gateway
 	externalGateway     *ExternalGatewayService
 	modelSource         ModelSourceManager
 	systemTelemetry     SystemTelemetryProvider
@@ -806,6 +811,7 @@ func New(options Options) (*Daemon, error) {
 		d.SetLocalModelsKitUpdater(options.LocalModelsKit)
 	}
 	d.worldRadio = resolveDefaultWorldRadio(d, options.WorldRadio, options.WorldRadioAllowedOrigins)
+	d.atlasVideos = resolveDefaultAtlasVideos(d, options.AtlasVideos, options.WorldRadioAllowedOrigins)
 	return d, nil
 }
 
@@ -917,6 +923,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 			slog.Warn("world_radio.gateway_start_failed", "error", radioErr)
 		}
 	}
+	if d.atlasVideos != nil && d.stateDirectory != "" {
+		if atlasErr := d.atlasVideos.Start(); atlasErr != nil {
+			slog.Warn("atlas_videos.gateway_start_failed", "error", atlasErr)
+		}
+	}
 	if d.localAiControl != nil && d.localAiControl.AirlockActive() {
 		if _, ok := d.modelSource.(airlockAwareModelSource); ok {
 			d.reconcileAirlockGateway()
@@ -946,6 +957,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if d.worldRadio != nil {
 			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = d.worldRadio.Close(closeCtx)
+			closeCancel()
+		}
+		if d.atlasVideos != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = d.atlasVideos.Close(closeCtx)
 			closeCancel()
 		}
 		_, _ = native.StopAllParkedResidents()
