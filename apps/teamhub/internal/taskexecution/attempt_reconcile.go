@@ -571,12 +571,16 @@ func stopTaskAttempt(
 				"waiting", "", "idle", InterruptResumeLimitReasonCode, waitReason, InterruptEscalatedWakeSource, reports, factPayload)
 		}
 		resumeAfter := now.UTC().Add(InterruptRecoveryBackoff(consecutive, DefaultInterruptRecoveryGrace)).Truncate(time.Second)
+		preInterruptAt := resolvePreInterruptActivityAt(snapshot, attempt, now)
 		factPayload["auto_resume_eligible"] = true
 		factPayload["auto_resume_count"] = consecutive
 		factPayload["max_auto_resumes"] = MaxAutoInterruptResumes
 		factPayload["wait_reason"] = outcome.waitReason
 		factPayload["wake_source"] = outcome.wakeSource
 		factPayload["resume_after"] = resumeAfter.Format(time.RFC3339)
+		if !preInterruptAt.IsZero() {
+			factPayload["pre_interrupt_activity_at"] = preInterruptAt.UTC().Format(time.RFC3339)
+		}
 		if outcome.interruptReason != "" {
 			factPayload["interrupt_reason"] = outcome.interruptReason
 		}
@@ -588,6 +592,33 @@ func stopTaskAttempt(
 		}
 	}
 	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, outcome.workItemState, "", outcome.status, outcome.stopReason, outcome.waitReason, outcome.wakeSource, reports, factPayload)
+}
+
+func resolvePreInterruptActivityAt(
+	snapshot store.LockTaskExecutionSnapshotRow,
+	attempt store.TaskAttempt,
+	now time.Time,
+) time.Time {
+	var anchor time.Time
+	consider := func(ts pgtype.Timestamptz) {
+		if !ts.Valid || ts.Time.IsZero() {
+			return
+		}
+		u := ts.Time.UTC()
+		if anchor.IsZero() || u.After(anchor) {
+			anchor = u
+		}
+	}
+	consider(snapshot.TaskExecutionUpdatedAt)
+	consider(attempt.UpdatedAt)
+	consider(attempt.CreatedAt)
+	if !now.IsZero() {
+		clamped := now.UTC()
+		if anchor.IsZero() || clamped.Before(anchor) {
+			return clamped
+		}
+	}
+	return anchor
 }
 
 func settleTaskStatusWithWaiting(

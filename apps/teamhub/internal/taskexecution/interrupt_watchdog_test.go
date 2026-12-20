@@ -10,6 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 func TestClassifyAttemptInterruptDistinguishesInfraAndPermanentErrors(t *testing.T) {
@@ -630,5 +633,69 @@ func TestInterruptReconnectTriggerDeduplicatesAndClosesCleanly(t *testing.T) {
 	// Immediate heartbeat right after sweep respects MinInterval throttle.
 	if trigger.Trigger("tenant_1", "comp_1") {
 		t.Fatal("expected MinInterval throttle right after completed sweep")
+	}
+}
+
+func TestCandidateLastActivityAtPrefersPreInterruptActivityAt(t *testing.T) {
+	t.Parallel()
+
+	nightActivity := time.Date(2026, 12, 19, 23, 0, 0, 0, time.UTC)
+	morningReconcile := time.Date(2026, 12, 20, 10, 0, 1, 0, time.UTC)
+
+	withPreInterrupt := InterruptedTaskCandidate{
+		ExecutionUpdatedAt:           morningReconcile,
+		UpdatedAt:                    morningReconcile,
+		LatestInterruptFactCreatedAt: &morningReconcile,
+		LatestInterruptFactPayload: []byte(
+			`{"auto_resume_eligible":true,"interrupt_reason":"process_interrupted","pre_interrupt_activity_at":"` +
+				nightActivity.Format(time.RFC3339) + `"}`,
+		),
+	}
+	if got := candidateLastActivityAt(withPreInterrupt); !got.Equal(nightActivity) {
+		t.Fatalf("candidateLastActivityAt(with pre_interrupt_activity_at) = %s, want %s", got, nightActivity)
+	}
+
+	legacy := InterruptedTaskCandidate{
+		ExecutionUpdatedAt:           morningReconcile,
+		UpdatedAt:                    morningReconcile.Add(2 * time.Second),
+		LatestInterruptFactCreatedAt: &nightActivity,
+		LatestInterruptFactPayload:   []byte(`{"auto_resume_eligible":true,"interrupt_reason":"update_install"}`),
+	}
+	if got := candidateLastActivityAt(legacy); !got.Equal(nightActivity) {
+		t.Fatalf("candidateLastActivityAt(legacy fallback) = %s, want %s", got, nightActivity)
+	}
+}
+
+func TestResolvePreInterruptActivityAt(t *testing.T) {
+	t.Parallel()
+
+	attemptCreated := time.Date(2026, 12, 19, 22, 50, 0, 0, time.UTC)
+	taskUpdated := time.Date(2026, 12, 19, 22, 55, 0, 0, time.UTC)
+	morningNow := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	got := resolvePreInterruptActivityAt(
+		store.LockTaskExecutionSnapshotRow{
+			TaskExecutionUpdatedAt: pgtype.Timestamptz{Time: taskUpdated, Valid: true},
+		},
+		store.TaskAttempt{
+			CreatedAt: pgtype.Timestamptz{Time: attemptCreated, Valid: true},
+			UpdatedAt: pgtype.Timestamptz{Time: attemptCreated, Valid: true},
+		},
+		morningNow,
+	)
+	if !got.Equal(taskUpdated) {
+		t.Fatalf("resolvePreInterruptActivityAt = %s, want %s", got, taskUpdated)
+	}
+
+	// Future clock skew is clamped to now.
+	skewed := resolvePreInterruptActivityAt(
+		store.LockTaskExecutionSnapshotRow{
+			TaskExecutionUpdatedAt: pgtype.Timestamptz{Time: morningNow.Add(5 * time.Minute), Valid: true},
+		},
+		store.TaskAttempt{},
+		morningNow,
+	)
+	if !skewed.Equal(morningNow) {
+		t.Fatalf("resolvePreInterruptActivityAt(clock skew) = %s, want %s", skewed, morningNow)
 	}
 }

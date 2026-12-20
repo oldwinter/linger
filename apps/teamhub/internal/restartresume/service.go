@@ -27,6 +27,9 @@ type Options struct {
 	SweepBatchLimit int32         // <=0 => DefaultSweepBatchLimit (50)
 	Now             func() time.Time
 	JitterFraction  func() float64 // returns [0, 1); nil uses math/rand/v2
+	// TaskSweep invokes InterruptedTaskWatchdog after stagger follow-ups or
+	// work-settled slot releases so waiting Delegated Tasks drain promptly.
+	TaskSweep func(ctx context.Context) error
 }
 
 type taskDispatchLease struct {
@@ -64,6 +67,7 @@ type Service struct {
 	lastCompSweepAt      map[string]time.Time
 	pendingWorkSweep     bool
 	activeTaskDispatches map[string]taskDispatchLease
+	taskSweep            func(ctx context.Context) error
 }
 
 // New builds an L2 Restart-Resume Recovery Service backed by pool.
@@ -130,6 +134,38 @@ func New(pool *pgxpool.Pool, opts Options) *Service {
 		pendingCompSweeps:    make(map[string]struct{}),
 		lastCompSweepAt:      make(map[string]time.Time),
 		activeTaskDispatches: make(map[string]taskDispatchLease),
+		taskSweep:            opts.TaskSweep,
+	}
+}
+
+// SetTaskSweep registers the callback that sweeps waiting Delegated Tasks
+// after stagger delays or concurrency slot releases.
+func (s *Service) SetTaskSweep(fn func(ctx context.Context) error) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.taskSweep = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) getTaskSweep() func(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	fn := s.taskSweep
+	s.mu.Unlock()
+	return fn
+}
+
+func (s *Service) runTaskSweep(ctx context.Context) {
+	fn := s.getTaskSweep()
+	if fn == nil {
+		return
+	}
+	if err := fn(ctx); err != nil && s.ctx.Err() == nil {
+		s.logger.WarnContext(ctx, "restart_resume.task_sweep_failed", "error", err)
 	}
 }
 
@@ -153,6 +189,8 @@ func (s *Service) OnEpochStarted() {
 	}
 	s.mu.Lock()
 	clear(s.computerOnlineAt)
+	clear(s.lastCompSweepAt)
+	clear(s.lastDispatchByComp)
 	clear(s.activeTaskDispatches)
 	s.mu.Unlock()
 }
@@ -166,7 +204,40 @@ func (s *Service) OnComputerOffline(computerID string) {
 	}
 	s.mu.Lock()
 	delete(s.computerOnlineAt, cid)
+	delete(s.lastCompSweepAt, cid)
+	delete(s.lastDispatchByComp, cid)
 	s.mu.Unlock()
+}
+
+func (s *Service) computerOnlineTime(computerID string) (time.Time, bool) {
+	cid := strings.TrimSpace(computerID)
+	if s == nil || cid == "" {
+		return time.Time{}, false
+	}
+	s.mu.Lock()
+	onlineAt, ok := s.computerOnlineAt[cid]
+	s.mu.Unlock()
+	if !ok || onlineAt.IsZero() {
+		return time.Time{}, false
+	}
+	return onlineAt.UTC(), true
+}
+
+// effectiveStalenessNow anchors the StalenessWindowMinutes check at the
+// Computer's continuous online timestamp when it reconnected after
+// lastActivityAt, so Bots waiting in the concurrency queue do not expire while
+// earlier recoveries run. Overnight/offline Computers still measure full
+// downtime up to reconnect, and real now enforces hard 24h ManualCTARetention.
+func (s *Service) effectiveStalenessNow(computerID string, lastActivityAt, now time.Time) time.Time {
+	nowUTC := now.UTC()
+	if lastActivityAt.IsZero() {
+		return nowUTC
+	}
+	onlineAt, ok := s.computerOnlineTime(computerID)
+	if !ok || onlineAt.Before(lastActivityAt.UTC()) || onlineAt.After(nowUTC) {
+		return nowUTC
+	}
+	return onlineAt
 }
 
 // OnComputerOnline records when computerID first came online and triggers a
@@ -225,13 +296,21 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 			s.reconcileTrackedTaskDispatches(ctx, s.nowFn(), matchingTaskIDs)
 		}
 	}
-	if s.pool == nil {
+	if s.pool == nil && s.getTaskSweep() == nil {
 		return nil
+	}
+	s.scheduleWorkSettledSweep(tenantID, agentActorID)
+	return nil
+}
+
+func (s *Service) scheduleWorkSettledSweep(tenantID, agentActorID string) {
+	if s == nil || (s.pool == nil && s.getTaskSweep() == nil) {
+		return
 	}
 	s.mu.Lock()
 	if s.closed || s.isShuttingDown() || s.pendingWorkSweep {
 		s.mu.Unlock()
-		return nil
+		return
 	}
 	s.pendingWorkSweep = true
 	s.wg.Add(1)
@@ -254,8 +333,8 @@ func (s *Service) OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID
 			s.logger.WarnContext(runCtx, "restart_resume.work_settled_sweep_failed",
 				"tenant_id", tenantID, "agent_actor_id", agentActorID, "error", err)
 		}
+		s.runTaskSweep(runCtx)
 	}()
-	return nil
 }
 
 func (s *Service) remainingSettleDelay(computerID string, now time.Time) time.Duration {
@@ -298,6 +377,9 @@ func (s *Service) runDelayedComputerSweep(tenantID, computerID string, delay tim
 		s.logger.InfoContext(runCtx, "restart_resume.computer_online_sweep_completed",
 			"tenant_id", tenantID, "computer_id", computerID,
 			"dispatched", stats.Dispatched, "deferred", stats.Deferred, "suppressed", stats.Suppressed)
+	}
+	if stats.Deferred == 0 {
+		s.runTaskSweep(runCtx)
 	}
 }
 

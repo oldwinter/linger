@@ -996,3 +996,221 @@ func TestMultiHopProjectionCauseAndMaxAttemptsFloor(t *testing.T) {
 		t.Fatalf("GetRestartRecoveryByResumedRunID emitted attempt=%d > max=%d", resumedRow.AttemptNumber, resumedRow.MaxAutoAttempts)
 	}
 }
+
+func TestMultiBotConcurrencyQueueDoesNotExpireAsStaleWhileComputerStaysOnline(t *testing.T) {
+	f := newFixture(t, 10*time.Second, -1)
+	ctx := t.Context()
+
+	// Seed 3 fresh Room runs on the same Computer while MaxConcurrentResumes = 2.
+	k1, r1, _, _ := f.addSecondaryMetaContext("wave1", "codex", "gpt-5.3-codex")
+	k2, r2, _, _ := f.addSecondaryMetaContext("wave2", "codex", "gpt-5.3-codex")
+	k3, r3, _, _ := f.addSecondaryMetaContext("wave3", "codex", "gpt-5.3-codex")
+
+	interruptedAt := f.now.Add(-30 * time.Second)
+	f.seedRunInContext(k1, r1, "run-wave-1", "msg-wave-1", "foreground", true, interruptedAt, interruptedAt.Add(3*time.Second))
+	f.seedRunInContext(k2, r2, "run-wave-2", "msg-wave-2", "foreground", true, interruptedAt, interruptedAt.Add(2*time.Second))
+	f.seedRunInContext(k3, r3, "run-wave-3", "msg-wave-3", "foreground", true, interruptedAt, interruptedAt.Add(1*time.Second))
+
+	for _, pair := range [][2]string{{"run-wave-1", k1}, {"run-wave-2", k2}, {"run-wave-3", k3}} {
+		ts := interruptedAt
+		rec, err := f.svc.RecordInterruptedRun(ctx, restartresume.InterruptedRunObservation{
+			RunID: pair[0], ContextKey: pair[1], PreTerminateUpdatedAt: &ts,
+		})
+		if err != nil {
+			t.Fatalf("record %s: %v", pair[0], err)
+		}
+		if rec.RecoveryState != restartresume.StateScheduled {
+			t.Fatalf("record %s state = %+v, want scheduled", pair[0], rec)
+		}
+	}
+
+	// Computer reconnects right after interruption; record online anchor and
+	// advance fake clock past the 10s settle window deterministically.
+	f.svc.OnComputerOnline(f.tenantID, f.computerID)
+	f.setNow(f.now.Add(15 * time.Second))
+	// First sweep dispatches 2/3 runs (global cap = 2); run-wave-3 stays queued.
+	s1, err := f.svc.Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep #1: %v", err)
+	}
+	if s1.Dispatched != 2 || s1.Deferred != 1 {
+		t.Fatalf("Sweep #1 stats = %+v, want Dispatched=2 Deferred=1", s1)
+	}
+
+	// Advance clock 25 minutes (> 20m StalenessWindowMinutes) while Runs #1/#2
+	// execute and the Computer remains continuously online.
+	f.setNow(f.now.Add(25 * time.Minute))
+	queries := store.New(f.pool)
+	rec1, err := queries.GetRestartRecoveryBySourceRunID(ctx, "run-wave-1")
+	if err != nil || !rec1.ResumedRunID.Valid {
+		t.Fatalf("rec1 = %+v err=%v", rec1, err)
+	}
+	// Run #1 completes and frees concurrency slot 1/2.
+	f.mustExec(`UPDATE agent_local_runs SET status='succeeded', finished_at=clock_timestamp(), updated_at=clock_timestamp() WHERE run_id=$1`, rec1.ResumedRunID.String)
+
+	// Sweep #2 must dispatch run-wave-3 instead of demoting it to stale_manual_only!
+	s2, err := f.svc.Sweep(ctx)
+	if err != nil {
+		t.Fatalf("Sweep #2: %v", err)
+	}
+	if s2.Dispatched != 1 || s2.Suppressed != 0 {
+		t.Fatalf("Sweep #2 stats = %+v, want Dispatched=1 Suppressed=0", s2)
+	}
+	rec3, err := queries.GetRestartRecoveryBySourceRunID(ctx, "run-wave-3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec3.RecoveryState != restartresume.StateResumed {
+		t.Fatalf("run-wave-3 state = (%s, %s), want resumed", rec3.RecoveryState, rec3.SuppressionReason.String)
+	}
+
+	// Complete Run #2 so a concurrency slot is open for a Delegated Task that
+	// was also interrupted at interruptedAt and waited 25m in the queue.
+	rec2, err := queries.GetRestartRecoveryBySourceRunID(ctx, "run-wave-2")
+	if err != nil || !rec2.ResumedRunID.Valid {
+		t.Fatalf("rec2 = %+v err=%v", rec2, err)
+	}
+	f.mustExec(`UPDATE agent_local_runs SET status='succeeded', finished_at=clock_timestamp(), updated_at=clock_timestamp() WHERE run_id=$1`, rec2.ResumedRunID.String)
+
+	taskGateOnline, err := f.svc.EvaluateTaskCandidate(ctx, taskexecution.InterruptRecoveryGateRequest{
+		TaskID:         "task-wave-4",
+		TenantID:       f.tenantID,
+		ComputerID:     f.computerID,
+		AgentActorID:   f.agentActorID,
+		LastActivityAt: interruptedAt,
+		Now:            f.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !taskGateOnline.Allow {
+		t.Fatalf("waiting delegated task on continuously online computer should be allowed, got %+v", taskGateOnline)
+	}
+
+	// Once the Computer disconnects (OnComputerOffline) and reconnects 35m later,
+	// staleness MUST suppress the 35m-old interruption.
+	f.svc.OnComputerOffline(f.computerID)
+	f.setNow(f.now.Add(10 * time.Minute))
+	f.svc.OnComputerOnline(f.tenantID, f.computerID)
+	f.setNow(f.now.Add(15 * time.Second))
+	taskGateAfterOffline, err := f.svc.EvaluateTaskCandidate(ctx, taskexecution.InterruptRecoveryGateRequest{
+		TaskID:         "task-wave-5",
+		TenantID:       f.tenantID,
+		ComputerID:     f.computerID,
+		AgentActorID:   f.agentActorID,
+		LastActivityAt: interruptedAt,
+		Now:            f.now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskGateAfterOffline.Allow || taskGateAfterOffline.Defer || taskGateAfterOffline.Reason != restartresume.SuppressionStale {
+		t.Fatalf("task after 35m offline reconnect = %+v, want suppressed stale", taskGateAfterOffline)
+	}
+}
+
+func TestManualQuitHintStillSuppressesDelegatedTaskAfterStartEpochConsumesHint(t *testing.T) {
+	f := newFixture(t, -1, -1)
+	ctx := t.Context()
+
+	f.mustExec(`INSERT INTO agent_service_epochs (epoch) VALUES ('epoch-mq-task-1')`)
+
+	// Record a real DB timestamp before manual_quit to simulate a Delegated Task
+	// whose pre-interrupt activity occurred right before the user clicked Quit.
+	var preQuitActivity time.Time
+	if err := f.pool.QueryRow(ctx, `SELECT clock_timestamp() - interval '30 seconds'`).Scan(&preQuitActivity); err != nil {
+		t.Fatal(err)
+	}
+	// Desktop reports structured manual_quit hint before shutdown.
+	if _, err := f.svc.RecordShutdownHint(ctx, f.tenantID, f.humanActorID, f.computerID, restartresume.ShutdownHintManualQuit); err != nil {
+		t.Fatalf("RecordShutdownHint: %v", err)
+	}
+
+	// Next launch runs StartEpoch, which consumes shutdown hints for Room/Doc runs.
+	if _, err := f.runtimeState.StartEpoch(ctx, "epoch-mq-task-2"); err != nil {
+		t.Fatalf("StartEpoch: %v", err)
+	}
+	f.mustExec(`UPDATE local_computers SET status = 'online', last_seen_at = clock_timestamp() WHERE computer_id = $1`, f.computerID)
+
+	var postEpochActivity time.Time
+	if err := f.pool.QueryRow(ctx, `SELECT clock_timestamp() + interval '10 seconds'`).Scan(&postEpochActivity); err != nil {
+		t.Fatal(err)
+	}
+
+	// Task A (active BEFORE manual_quit & StartEpoch) MUST still be suppressed!
+	decPreQuit, err := f.svc.EvaluateTaskCandidate(ctx, taskexecution.InterruptRecoveryGateRequest{
+		TaskID:         "task-pre-quit",
+		TenantID:       f.tenantID,
+		ComputerID:     f.computerID,
+		AgentActorID:   f.agentActorID,
+		LastActivityAt: preQuitActivity.UTC(),
+		Now:            postEpochActivity.UTC(),
+	})
+	if err != nil {
+		t.Fatalf("EvaluateTaskCandidate(pre-quit): %v", err)
+	}
+	if decPreQuit.Allow || decPreQuit.Defer || decPreQuit.Reason != restartresume.SuppressionManualQuit {
+		t.Fatalf("pre-quit delegated task after StartEpoch = %+v, want suppressed manual_quit", decPreQuit)
+	}
+
+	// Task B (started AFTER StartEpoch consumed the hint) MUST NOT be suppressed!
+	decPostEpoch, err := f.svc.EvaluateTaskCandidate(ctx, taskexecution.InterruptRecoveryGateRequest{
+		TaskID:         "task-post-epoch",
+		TenantID:       f.tenantID,
+		ComputerID:     f.computerID,
+		AgentActorID:   f.agentActorID,
+		LastActivityAt: postEpochActivity.UTC(),
+		Now:            postEpochActivity.Add(30 * time.Second).UTC(),
+	})
+	if err != nil {
+		t.Fatalf("EvaluateTaskCandidate(post-epoch): %v", err)
+	}
+	if !decPostEpoch.Allow {
+		t.Fatalf("post-epoch delegated task should not be suppressed by consumed manual_quit hint, got %+v", decPostEpoch)
+	}
+}
+
+func TestStaggeredTaskGateTriggersTaskSweepFollowUp(t *testing.T) {
+	f := newFixture(t, -1, 20*time.Millisecond)
+	ctx := t.Context()
+
+	taskSweepCalled := make(chan struct{}, 2)
+	f.svc.SetTaskSweep(func(_ context.Context) error {
+		select {
+		case taskSweepCalled <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+
+	// Task #1 dispatches and stamps lastDispatchByComp for this Computer.
+	f.svc.NoteTaskDispatched(taskexecution.InterruptTaskDispatchRecord{
+		TaskID:       "task-stagger-1",
+		TenantID:     f.tenantID,
+		ComputerID:   f.computerID,
+		AgentActorID: f.agentActorID,
+		DispatchedAt: f.now,
+	})
+
+	// Task #2 evaluated immediately hits stagger_window and must trigger follow-up TaskSweep.
+	dec, err := f.svc.EvaluateTaskCandidate(ctx, taskexecution.InterruptRecoveryGateRequest{
+		TaskID:         "task-stagger-2",
+		TenantID:       f.tenantID,
+		ComputerID:     f.computerID,
+		AgentActorID:   f.agentActorID,
+		LastActivityAt: f.now.Add(-1 * time.Minute),
+		Now:            f.now,
+	})
+	if err != nil {
+		t.Fatalf("EvaluateTaskCandidate(stagger): %v", err)
+	}
+	if dec.Allow || !dec.Defer || dec.Reason != "stagger_window" {
+		t.Fatalf("expected defer(stagger_window), got %+v", dec)
+	}
+
+	select {
+	case <-taskSweepCalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stagger follow-up to invoke TaskSweep")
+	}
+}

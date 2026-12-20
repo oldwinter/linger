@@ -219,6 +219,7 @@ func (s *Service) dispatchCandidateTx(
 		StartedAt:                optionalTimePtr(snap.StartedAt),
 		FinishedAt:               optionalTimePtr(snap.FinishedAt),
 		Now:                      now,
+		StalenessNow:             s.effectiveStalenessNow(snap.ComputerID, rec.LastActivityAt.Time.UTC(), now),
 		Settings:                 settings,
 		SettleWindow:             -1,
 		ContextTerminated:        snap.TerminatedAt.Valid,
@@ -523,6 +524,7 @@ func (s *Service) scheduleStaggerFollowUp() {
 		runCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 		defer cancel()
 		_, _ = s.Sweep(runCtx)
+		s.runTaskSweep(runCtx)
 	}()
 }
 
@@ -553,7 +555,11 @@ func (s *Service) EvaluateTaskCandidate(
 		}
 	}
 	if !req.LastActivityAt.IsZero() {
-		age := now.Sub(req.LastActivityAt.UTC())
+		if now.Sub(req.LastActivityAt.UTC()) > ManualCTARetention {
+			return taskexecution.InterruptRecoveryGateDecision{Allow: false, Reason: SuppressionExpired}, nil
+		}
+		stalenessNow := s.effectiveStalenessNow(req.ComputerID, req.LastActivityAt, now)
+		age := stalenessNow.Sub(req.LastActivityAt.UTC())
 		if age > time.Duration(settings.StalenessWindowMinutes)*time.Minute {
 			return taskexecution.InterruptRecoveryGateDecision{Allow: false, Reason: SuppressionStale}, nil
 		}
@@ -610,6 +616,9 @@ func (s *Service) EvaluateTaskCandidate(
 		return taskexecution.InterruptRecoveryGateDecision{Allow: false, Defer: true, Reason: "concurrency_capped"}, nil
 	}
 	if !s.canDispatchOnComputerNow(req.ComputerID, now) {
+		if s.getTaskSweep() != nil {
+			s.scheduleStaggerFollowUp()
+		}
 		return taskexecution.InterruptRecoveryGateDecision{Allow: false, Defer: true, Reason: "stagger_window"}, nil
 	}
 	return taskexecution.InterruptRecoveryGateDecision{Allow: true, IsLocalModel: isLocalModel}, nil
@@ -646,7 +655,8 @@ func (s *Service) NoteTaskDispatched(rec taskexecution.InterruptTaskDispatchReco
 	s.mu.Unlock()
 }
 
-// NoteTaskSettled explicitly releases the tracked concurrency lease for taskID.
+// NoteTaskSettled explicitly releases the tracked concurrency lease for taskID
+// and schedules a follow-up sweep so deferred recoveries can claim the freed slot.
 func (s *Service) NoteTaskSettled(taskID string) {
 	if s == nil {
 		return
@@ -656,6 +666,10 @@ func (s *Service) NoteTaskSettled(taskID string) {
 		return
 	}
 	s.mu.Lock()
+	_, removed := s.activeTaskDispatches[trimmed]
 	delete(s.activeTaskDispatches, trimmed)
 	s.mu.Unlock()
+	if removed {
+		s.scheduleWorkSettledSweep("", "")
+	}
 }

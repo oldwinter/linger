@@ -49,3 +49,36 @@ func TestOnlineHooksRunOnEveryOnlineObservation(t *testing.T) {
 		})
 	}
 }
+
+func TestOfflineHooksRunOnlyOnNonOnlineObservations(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status string
+		want   int
+	}{
+		{"online ignored", "online", 0},
+		{"offline triggers", "offline", 1},
+		{"upgrade_required triggers", "upgrade_required", 1},
+		{"removed triggers", "removed", 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			service := &Service{}
+			service.OnLocalComputerOffline(func(_ context.Context, observed LocalComputer) error {
+				if observed.ComputerID != "computer_hook" || observed.Status != test.status {
+					t.Fatalf("hook observed %+v", observed)
+				}
+				calls++
+				return nil
+			})
+			service.notifyLocalComputerOffline(t.Context(), LocalComputer{
+				ComputerID: "computer_hook",
+				Status:     test.status,
+				Owner:      LocalComputerOwner{TenantID: "tenant_hook", OwnerActorID: "actor_hook"},
+			})
+			if calls != test.want {
+				t.Fatalf("offline hook calls=%d want %d", calls, test.want)
+			}
+		})
+	}
+}
