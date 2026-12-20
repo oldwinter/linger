@@ -464,6 +464,10 @@ export async function buildRuntime(
       ...process.env,
       // Keep the temporary source checkout and deployed externals tree self-contained.
       pnpm_config_enable_global_virtual_store: "false",
+      // desktop-release.sh bumps apps/desktop/package.json's version right before
+      // compile; allow pnpm subcommands in a verified workspace checkout to run
+      // without tripping pnpm v11's workspace-metadata guard.
+      pnpm_config_verify_deps_before_run: "false",
     };
     if (workspaceDir) {
       const { stdout: headOut } = await execFileAsync(

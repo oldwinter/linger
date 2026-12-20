@@ -588,14 +588,15 @@ jobs:
           EOF
           mkdir -p "$RELEASE_OUT/assets" "$RELEASE_OUT/voice-pack"
           apk="app/build/outputs/apk/release/app-release.apk"
-          workers="$(nproc 2>/dev/null || echo 4)"
-
           # Skip redundant lintVitalRelease (already enforced by mobile-ci.yml)
           # and extract LiveKit voice libs in the same Gradle invocation so
           # build-android-voice-pack.sh avoids spawning a second cold JVM.
-          echo "==> Building slim Android ARM64 APK + extracting voice pack libs (workers=$workers)..."
-          ./gradlew --no-daemon --max-workers="$workers" --init-script "$init_script" \
-            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+          # Keep --max-workers=2 and -Xmx4g with ParallelGC on 4-vCPU runners
+          # to avoid CPU/GC thrashing between Kotlin daemon and R8.
+          echo "==> Building slim Android ARM64 APK + extracting voice pack libs..."
+          ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            -Dkotlin.daemon.jvmargs="-Xmx2g -XX:+UseParallelGC" \
             -Dorg.gradle.internal.repository.max.retries=5 \
             -Dorg.gradle.internal.repository.initial.backoff=2000 \
             "-PlingerVersionName=${RELEASE_VERSION}" \
@@ -799,11 +800,10 @@ jobs:
           EOF
           mkdir -p "$RELEASE_OUT/assets"
           apk="app/build/outputs/apk/release/app-release.apk"
-          workers="$(nproc 2>/dev/null || echo 4)"
-
-          echo "==> Building offline-full Android ARM64 APK (workers=$workers)..."
-          ./gradlew --no-daemon --max-workers="$workers" --init-script "$init_script" \
-            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+          echo "==> Building offline-full Android ARM64 APK..."
+          ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            -Dkotlin.daemon.jvmargs="-Xmx2g -XX:+UseParallelGC" \
             -Dorg.gradle.internal.repository.max.retries=5 \
             -Dorg.gradle.internal.repository.initial.backoff=2000 \
             "-PlingerVersionName=${RELEASE_VERSION}" \
@@ -1166,11 +1166,20 @@ jobs:
               ) || true
             )
             if [ "${#ids[@]}" -gt 0 ]; then
-              printf '%s\n' "${ids[@]}" | xargs -P 8 -I {} bash -c '
-                if ! timeout 30s gh api -X DELETE "repos/$1/actions/artifacts/$2" >/dev/null; then
-                  echo "::warning::Failed to delete staging artifact $2 from run $3"
+              local running=0
+              for artifact_id in "${ids[@]}"; do
+                (
+                  if ! timeout 30s gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null; then
+                    echo "::warning::Failed to delete staging artifact $artifact_id from run $target_run_id"
+                  fi
+                ) &
+                running=$((running + 1))
+                if [ "$running" -ge 8 ]; then
+                  wait -n || true
+                  running=$((running - 1))
                 fi
-              ' _ "$GITHUB_REPOSITORY" "{}" "$target_run_id"
+              done
+              wait || true
               echo "Pruned ${#ids[@]} staging artifact(s) from run $target_run_id."
             fi
           }
