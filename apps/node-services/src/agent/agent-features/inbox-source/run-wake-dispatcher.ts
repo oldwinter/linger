@@ -104,7 +104,10 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
     }
     this.#recordEarlyWake(contextKey, kind);
     void Promise.resolve()
-      .then(() => this.#claimContext(contextKey))
+      .then(() => {
+        if (this.#stop.signal.aborted) return;
+        return this.#claimContext(contextKey);
+      })
       .catch((error: unknown) =>
         this.#logger.log("warn", RUN_WAKE_LOG_EVENTS.claimFailed, {
           contextKey,

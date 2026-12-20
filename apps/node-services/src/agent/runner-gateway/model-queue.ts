@@ -275,17 +275,9 @@ export class ModelQueue {
       now,
     });
     if (state && limit.probing === undefined) state.probeWave = undefined;
-    let gateCleared = false;
-    if (isByokManagedRange(limit.range)) {
-      if (signal.type === "overload") {
-        if (state?.batchCohort) state.batchCohort = undefined;
-        this.#recordGateOverload(key, state, endpoint, signal, now);
-      } else {
-        const gate = this.#gates.get(key);
-        if (gate && now >= gate.cooldownUntil) {
-          gateCleared = this.#clearGate(key, endpoint);
-        }
-      }
+    if (isByokManagedRange(limit.range) && signal.type === "overload") {
+      if (state?.batchCohort) state.batchCohort = undefined;
+      this.#recordGateOverload(key, state, endpoint, signal, now);
     }
     if (state?.batchCohort && limit.range.strategy === "batch_tps") {
       if (signal.type === "latency") {
@@ -333,8 +325,7 @@ export class ModelQueue {
     if (
       state &&
       !options?.deferDrain &&
-      (gateCleared ||
-        (!limit.probing && limit.canStartProbe(now)) ||
+      ((!limit.probing && limit.canStartProbe(now)) ||
         now >= limit.nextRecoveryAt())
     )
       this.#drain(state);

@@ -97,6 +97,7 @@ export class TaskTracker {
       // call's own reports (`started_in_this_call`), and any new report that
       // arrives later during this call still triggers once tracked.
       const earlier = !tracked && !task.started_in_this_call;
+      const was = tracked?.state;
       if (!tracked) {
         tracked = { state: task.state, seen: new Set() };
         this.tasks.set(task.task_id, tracked);
@@ -108,7 +109,6 @@ export class TaskTracker {
       for (const reply of fresh) tracked.seen.add(reply.message_id);
       const replies = fresh.map((reply) => reply.text);
       if (replies.length) notes.push({ ...base, kind: "report", replies });
-      const was = tracked.state;
       tracked.state = task.state;
       if (task.state === "waiting_for_approval") {
         if (earlier || was !== "waiting_for_approval")

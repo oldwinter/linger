@@ -3561,6 +3561,45 @@ describe("ModelQueue BYOK scheduling", () => {
     extra3.value!.release(done);
   });
 
+  it("does not let a pre-429 latency report clear recovery while the half-open probe is active", async () => {
+    const pi: ModelEndpoint = { computerId: "runner-local", runtimeType: "pi" };
+    const queue = new ModelQueue(() => ({ initial: 4, max: 4, fixed: true }));
+
+    // A is still running when B receives the rate-limit signal. C and D are
+    // held by the shared gate even though the fixed endpoint has spare slots.
+    const oldResponse = await queue.acquire(pi, run("old-response"), signal);
+    const overloaded = await queue.acquire(pi, run("overloaded"), signal);
+    queue.observe(pi, { type: "overload", reason: "rate_limit" });
+    overloaded.release({ outcome: "rate_limited" });
+
+    const probe = track(queue.acquire(pi, run("probe"), signal));
+    const follower = track(queue.acquire(pi, run("follower"), signal));
+    await flush();
+    expect(probe.value).toBeUndefined();
+    expect(follower.value).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(probe.value).toBeDefined();
+    expect(follower.value).toBeUndefined();
+
+    // This report arrived now, but its first item ended before the overload.
+    // It is telemetry from A, not evidence that C recovered the endpoint.
+    await vi.advanceTimersByTimeAsync(501);
+    queue.observe(pi, latency(200, "run", 5_602));
+    await flush();
+    expect(follower.value).toBeUndefined();
+
+    oldResponse.release(done);
+    await flush();
+    expect(follower.value).toBeUndefined();
+
+    // The half-open lease is the only event that may clear the gate.
+    probe.value!.release(done);
+    await flush();
+    expect(follower.value).toBeDefined();
+    follower.value!.release(done);
+  });
+
   it("promotes unfixed BYOK concurrency via comparable batch TPS cohorts and aborts on resuming chat", async () => {
     const pi: ModelEndpoint = { computerId: "runner-local", runtimeType: "pi" };
     const yields: number[] = [];

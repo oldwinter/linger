@@ -133,6 +133,20 @@ describe("TaskTracker", () => {
     ).toMatchObject([{ taskId: "t1", kind: "report" }]);
   });
 
+  it.each([
+    ["waiting_for_approval", "approval"],
+    ["failed", "failed"],
+  ] as const)(
+    "announces a current-call %s task on the first snapshot after restart",
+    (state, kind) => {
+      const restarted = new TaskTracker();
+      expect(restarted.apply([task(state)]).updates).toMatchObject([
+        { taskId: "t1", kind },
+      ]);
+      expect(restarted.apply([task(state)]).updates).toEqual([]);
+    },
+  );
+
   it("tells an urgent app event once", () => {
     const tracker = new TaskTracker();
     const alert = { alert_id: "a1", text: "Lisa asks about the quote" };

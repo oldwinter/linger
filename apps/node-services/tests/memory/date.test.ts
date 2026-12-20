@@ -48,6 +48,26 @@ describe("Memory business days", () => {
     expect(previousDate(date)).toBe(previous);
   });
 
+  it.each([
+    ["0099-12-31", "0099-12-30", "0100-01-01"],
+    ["0100-01-01", "0099-12-31", "0100-01-02"],
+    ["0999-12-31", "0999-12-30", "1000-01-01"],
+  ])(
+    "keeps four-digit years through date parsing and windows: %s",
+    (date, previous, next) => {
+      vi.stubEnv("TZ", "UTC");
+      const instant = new Date(`${date}T00:00:00Z`);
+
+      expect(assertDateString(date)).toBe(date);
+      expect(localDate(instant)).toBe(date);
+      expect(previousDate(date)).toBe(previous);
+      expect(localDateWindow(date)).toEqual({
+        startIso: `${date}T00:00:00.000Z`,
+        endIso: `${next}T00:00:00.000Z`,
+      });
+    },
+  );
+
   it("puts the Daily window on the process zone's midnights, DST included", () => {
     vi.stubEnv("TZ", "America/New_York");
     expect(localTimeZone()).toBe("America/New_York");
