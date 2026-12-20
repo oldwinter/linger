@@ -1275,6 +1275,7 @@ func (e HerdrCoreTerminalStatusState) Valid() bool {
 const (
 	IMChannelProviderDiscord  IMChannelProvider = "discord"
 	IMChannelProviderFeishu   IMChannelProvider = "feishu"
+	IMChannelProviderSlack    IMChannelProvider = "slack"
 	IMChannelProviderTelegram IMChannelProvider = "telegram"
 	IMChannelProviderWechat   IMChannelProvider = "wechat"
 )
@@ -1285,6 +1286,8 @@ func (e IMChannelProvider) Valid() bool {
 	case IMChannelProviderDiscord:
 		return true
 	case IMChannelProviderFeishu:
+		return true
+	case IMChannelProviderSlack:
 		return true
 	case IMChannelProviderTelegram:
 		return true

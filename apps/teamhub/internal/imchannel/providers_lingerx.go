@@ -38,6 +38,8 @@ const (
 	discordBotTokenMaxLen = 512
 	feishuAppIDMaxLen     = 256
 	feishuAppSecretMaxLen = 512
+	slackAppTokenMaxLen   = 512
+	slackBotTokenMaxLen   = 512
 )
 
 var registeredProviders = []ProviderDescriptor{
@@ -80,6 +82,17 @@ var registeredProviders = []ProviderDescriptor{
 		InvalidCredentialsMessage:   "Enter a non-empty Feishu App ID and App Secret.",
 		NormalizeCredentials:        normalizeFeishuCredentials,
 		NormalizeConfig:             normalizeFeishuConfig,
+	},
+	{
+		ID:                          "slack",
+		DisplayName:                 "Slack",
+		AirgapTargetHost:            "slack.com",
+		AuthMode:                    AuthModeCredentialsPairingCode,
+		RequiresOwnerPairingCode:    true,
+		InvalidCredentialsErrorCode: "INVALID_SLACK_CREDENTIALS",
+		InvalidCredentialsMessage:   "Enter an App-Level Token beginning with xapp- and a Bot Token beginning with xoxb-.",
+		NormalizeCredentials:        normalizeSlackCredentials,
+		NormalizeConfig:             normalizeDisplayLabelConfig,
 	},
 }
 
@@ -217,6 +230,35 @@ func normalizeFeishuConfig(raw map[string]any) (map[string]any, error) {
 		}
 	}
 	return out, nil
+}
+
+func normalizeSlackCredentials(raw map[string]any) (map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: app_token and bot_token are required", ErrInvalid)
+	}
+	appToken, appOK := raw["app_token"].(string)
+	botToken, botOK := raw["bot_token"].(string)
+	if !appOK || !botOK {
+		return nil, fmt.Errorf("%w: app_token and bot_token must be strings", ErrInvalid)
+	}
+	appToken = strings.TrimSpace(appToken)
+	botToken = strings.TrimSpace(botToken)
+	if !isValidSlackToken(appToken, "xapp-", slackAppTokenMaxLen) || !isValidSlackToken(botToken, "xoxb-", slackBotTokenMaxLen) {
+		return nil, fmt.Errorf("%w: invalid Slack token format", ErrInvalid)
+	}
+	return map[string]any{"app_token": appToken, "bot_token": botToken}, nil
+}
+
+func isValidSlackToken(value, prefix string, maxLen int) bool {
+	if !strings.HasPrefix(value, prefix) || len(value) <= len(prefix) || len(value) > maxLen {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x21 || r > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeDisplayLabelConfig(raw map[string]any) (map[string]any, error) {

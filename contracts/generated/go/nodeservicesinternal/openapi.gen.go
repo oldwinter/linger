@@ -936,6 +936,7 @@ func (e IMChannelPairingStatus) Valid() bool {
 const (
 	Discord  IMChannelProvider = "discord"
 	Feishu   IMChannelProvider = "feishu"
+	Slack    IMChannelProvider = "slack"
 	Telegram IMChannelProvider = "telegram"
 	Wechat   IMChannelProvider = "wechat"
 )
@@ -946,6 +947,8 @@ func (e IMChannelProvider) Valid() bool {
 	case Discord:
 		return true
 	case Feishu:
+		return true
+	case Slack:
 		return true
 	case Telegram:
 		return true
