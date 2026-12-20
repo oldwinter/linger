@@ -10,6 +10,7 @@ import {
 } from "./panel-tab-types";
 
 const prefix = "linger.panel-tabs.v3:";
+let nextAgentInfoTabRequestId = 0;
 
 function key(scope: PanelTabScope) {
   return `${prefix}${[scope.accountId, scope.tenantId, scope.roomId]
@@ -87,11 +88,19 @@ export function openPanelTab(
   const preserveActivity =
     storesActivity && Boolean(input.preserveAgentInfoActivity);
   if (existing) {
+    const requestedSubTab =
+      input.kind === "agentInfo" ? input.agentInfoTab : undefined;
     state.tabs[id] = {
       ...existing,
       agentInfoTab:
         input.kind === "agentInfo"
-          ? (input.agentInfoTab ?? existing.agentInfoTab)
+          ? (requestedSubTab ?? existing.agentInfoTab)
+          : undefined,
+      agentInfoTabRequestId:
+        input.kind === "agentInfo"
+          ? requestedSubTab
+            ? ++nextAgentInfoTabRequestId
+            : existing.agentInfoTabRequestId
           : undefined,
       activityRoomId: storesActivity
         ? (input.activityRoomId ??
@@ -128,6 +137,10 @@ export function openPanelTab(
       id,
       kind: input.kind,
       agentInfoTab: input.kind === "agentInfo" ? input.agentInfoTab : undefined,
+      agentInfoTabRequestId:
+        input.kind === "agentInfo" && input.agentInfoTab
+          ? ++nextAgentInfoTabRequestId
+          : undefined,
       activityRunId: storesActivity ? input.activityRunId : undefined,
       activityRoomId: storesActivity ? input.activityRoomId : undefined,
       activityRunStatusId: storesActivity

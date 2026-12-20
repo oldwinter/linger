@@ -18,6 +18,7 @@ import type {
   TeamHubMessageFileSegment,
 } from "@/features/teamhub/teamhub-types";
 
+import type { PanelAgentInfoSubTab } from "../task-sidebar/panel-tab-types";
 import { useRoomOutletContext } from "../room-connectivity";
 import { messageLinkId } from "../message-link";
 import { readSourceJumpNonce } from "../source-jump";
@@ -165,10 +166,14 @@ export function useRoomChatNavigation(
         });
         clearProfileParam();
       },
-      openAgentInfo(actor: TeamHubActorRef) {
+      openAgentInfo(
+        actor: TeamHubActorRef,
+        agentInfoTab?: PanelAgentInfoSubTab,
+      ) {
         openPanelTab({
           kind: "agentInfo",
           actorId: actor.id,
+          ...(agentInfoTab ? { agentInfoTab } : {}),
           title: actor.display_name,
         });
         clearProfileParam();

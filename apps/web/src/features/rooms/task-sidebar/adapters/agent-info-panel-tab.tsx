@@ -25,12 +25,14 @@ export function AgentInfoPanelTab({
   actor,
   hidden,
   initialTab,
+  initialTabRequestId,
   roomId,
   tenantId,
 }: {
   actor?: TeamHubActor;
   hidden: boolean;
   initialTab?: AgentInfoTab;
+  initialTabRequestId?: number;
   roomId: string;
   tenantId: string;
 }) {
@@ -47,6 +49,7 @@ export function AgentInfoPanelTab({
         <AgentProfileContent
           actor={actor}
           initialTab={initialTab}
+          initialTabRequestId={initialTabRequestId}
           roomId={roomId}
           tenantId={tenantId}
         />

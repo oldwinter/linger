@@ -363,12 +363,16 @@ describe("SkillsSettingsPage", () => {
 
     renderSkillsPage(runtime);
 
-    expect(
-      await screen.findByRole("button", { name: /\/review-changes/i }),
-    ).toBeVisible();
-    const bindButtons = await screen.findAllByRole("button", { name: "Bind" });
-    expect(bindButtons.length).toBeGreaterThan(0);
-    fireEvent.click(bindButtons[0]!);
+    const reviewBtn = await screen.findByRole("button", {
+      name: /\/review-changes/i,
+    });
+    expect(reviewBtn).toBeVisible();
+    fireEvent.click(reviewBtn);
+    const bindSwitches = await screen.findAllByRole("switch", {
+      name: /Enable \/review-changes for/i,
+    });
+    expect(bindSwitches.length).toBeGreaterThan(0);
+    fireEvent.click(bindSwitches[0]!);
     await waitFor(() => expect(putSpy).toHaveBeenCalledOnce());
   });
 

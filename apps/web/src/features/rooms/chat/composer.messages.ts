@@ -110,7 +110,7 @@ export const composerMessages = defineMessages("composer", {
   slashSkillsTitle: "Manage Skills",
   slashSkillsDescription:
     "Browse, upload, edit, bind, or scan local Computer Skills",
-  slashSkillsHint: "Opens Settings → Skills",
+  slashSkillsHint: "Opens the Agent Skills drawer or Skills Hub",
   slashPickerKeyboardHint: "↑↓ navigate · Enter/Tab select · Esc close",
   commandHintSlashLabel: "Commands",
   commandHintSlashAria: "Insert / for commands",

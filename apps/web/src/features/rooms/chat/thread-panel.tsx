@@ -5,7 +5,9 @@ import {
 } from "@tanstack/react-query";
 import {
   type ComponentProps,
+  lazy,
   type PropsWithChildren,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -44,7 +46,7 @@ import { useT } from "@/i18n/use-translation";
 
 import { AgentAvatarStatusContext } from "../members/agent-avatar-status-context";
 import { RoomArchivedBanner } from "../room-archived-banner";
-import { useRoomOutletContext } from "../room-connectivity";
+import { noopOpenPanelTab, useRoomOutletContext } from "../room-connectivity";
 
 import { createRoomCardDecisionController } from "../cards/room-card-decision-controller";
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
@@ -57,7 +59,18 @@ import {
   skillOptionRecentKey,
   type MessageSkillOption,
 } from "./message-composer-references";
-import { shouldWarnNoAgentMentionInThread } from "./room-chat-composer-section";
+import {
+  MessageSkillOpenProvider,
+  type MessageSkillReference,
+} from "./message-markdown";
+import {
+  resolveRoomSkillsDrawerAgent,
+  shouldWarnNoAgentMentionInThread,
+} from "./room-chat-composer-section";
+
+const LazySkillReferenceModal = lazy(
+  () => import("@/features/skills/skill-reference-modal"),
+);
 import { useRoomComposerOptions } from "./use-room-chat-conversation-state";
 import {
   createDirectRoomMessagePresenter,
@@ -184,9 +197,8 @@ function ThreadPanelContent({
     },
     [tenantId],
   );
-  const openManageSkills = useCallback(() => {
-    void navigate(`/t/${encodeURIComponent(tenantId)}/settings/skills`);
-  }, [navigate, tenantId]);
+  const [inspectedSkill, setInspectedSkill] =
+    useState<MessageSkillReference | null>(null);
   const { retryOpenThread, threadOpenError, threadRoomId } = useThreadRoom(
     rootMessage,
     participating,
@@ -196,7 +208,7 @@ function ThreadPanelContent({
     onRoomResolved?.(threadRoomId);
   }, [onRoomResolved, threadRoomId]);
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const { openRoomSearch } = useRoomOutletContext();
+  const { openPanelTab, openRoomSearch } = useRoomOutletContext();
   // The Thread Room is searched like a Room; the chip says which Thread by the
   // Message that started it, the same title the panel's tab carries.
   const threadTitle = panelTabTitle(markdownPlainText(rootMessage.raw_message));
@@ -260,6 +272,46 @@ function ThreadPanelContent({
     tenantId,
   });
   const navigation = useRoomChatNavigation(client, tenantId, parentRoomId);
+  const openManageSkills = useCallback(
+    (scopedAgent?: TeamHubActorRef | null) => {
+      const targetAgent = resolveRoomSkillsDrawerAgent({
+        directAgentPeer,
+        roomMembers: rowContext.members,
+        scopedAgent,
+      });
+      if (targetAgent && openPanelTab !== noopOpenPanelTab) {
+        navigation.openAgentInfo(targetAgent, "skills");
+        return;
+      }
+      const query = targetAgent
+        ? `?tab=agents&agent=${encodeURIComponent(targetAgent.id)}`
+        : "";
+      void navigate(
+        `/t/${encodeURIComponent(tenantId)}/settings/skills${query}`,
+      );
+    },
+    [
+      directAgentPeer,
+      navigate,
+      navigation,
+      openPanelTab,
+      rowContext.members,
+      tenantId,
+    ],
+  );
+  const handleOpenSkillAgentDrawer = useCallback(
+    (targetActorId?: string) => {
+      const scoped = targetActorId
+        ? rowContext.members.find(
+            (member) =>
+              member.actor.id === targetActorId &&
+              member.actor.kind === "agent",
+          )?.actor
+        : undefined;
+      openManageSkills(scoped);
+    },
+    [openManageSkills, rowContext.members],
+  );
   const { filePreviewError, previewMessageFile } = useMessageFilePreview(
     navigation.openMessageFile,
   );
@@ -656,54 +708,66 @@ function ThreadPanelContent({
           />
         </div>
       </header>
-      <ThreadTimeline
-        agentWorking={threadAgentWorking}
-        canLoadEarlier={messagesQuery.hasNextPage}
-        currentActorId={currentActorId}
-        hasPending={conversation.pendingMessages.length > 0}
-        isError={messagesQuery.isError}
-        loadingEarlier={messagesQuery.isFetchingNextPage}
-        onLoadEarlier={() => void loadEarlierReplies()}
-        onRetry={() => void messagesQuery.refetch()}
-        onRetryOpen={retryOpenThread}
-        openError={threadOpenError}
-        opening={threadOpening}
-        pendingAnchors={conversation.pendingMessages}
-        renderMessage={renderMessage}
-        renderPendingMessage={(clientId, index, hasLeadingNotice) => {
-          const message = pendingRepliesById.get(clientId);
-          if (!message) return null;
-          return (
-            <PendingMessageRow
-              actorId={currentActorId}
-              actorName={
-                rowContext.actorDisplayNames[currentActorId ?? ""] ??
-                t(commonMessages.you)
-              }
-              directAgentPeer={directPeer}
-              message={message}
-              onCancel={conversation.delivery.cancelMessage}
-              onOpenProfile={onOpenProfile}
-              onRestoreToDraft={handleRestorePendingReply}
-              onRetry={conversation.delivery.retryMessage}
-              startsGroup={
-                hasLeadingNotice ||
-                (index === 0 && replies.at(-1)?.author.id !== currentActorId)
-              }
-            />
-          );
-        }}
-        replies={presentedReplies}
-        rootMessage={presentedRoot}
-        terminalRunNotices={threadTerminalRunConfig}
-        timeline={timeline}
-      >
-        {parentRoom.data?.participation === "left" ? (
-          <ChatTimelineNotice role="status">
-            {t(chatMessages.leftRoom)}
-          </ChatTimelineNotice>
-        ) : null}
-      </ThreadTimeline>
+      <MessageSkillOpenProvider onOpenSkill={setInspectedSkill}>
+        <ThreadTimeline
+          agentWorking={threadAgentWorking}
+          canLoadEarlier={messagesQuery.hasNextPage}
+          currentActorId={currentActorId}
+          hasPending={conversation.pendingMessages.length > 0}
+          isError={messagesQuery.isError}
+          loadingEarlier={messagesQuery.isFetchingNextPage}
+          onLoadEarlier={() => void loadEarlierReplies()}
+          onRetry={() => void messagesQuery.refetch()}
+          onRetryOpen={retryOpenThread}
+          openError={threadOpenError}
+          opening={threadOpening}
+          pendingAnchors={conversation.pendingMessages}
+          renderMessage={renderMessage}
+          renderPendingMessage={(clientId, index, hasLeadingNotice) => {
+            const message = pendingRepliesById.get(clientId);
+            if (!message) return null;
+            return (
+              <PendingMessageRow
+                actorId={currentActorId}
+                actorName={
+                  rowContext.actorDisplayNames[currentActorId ?? ""] ??
+                  t(commonMessages.you)
+                }
+                directAgentPeer={directPeer}
+                message={message}
+                onCancel={conversation.delivery.cancelMessage}
+                onOpenProfile={onOpenProfile}
+                onRestoreToDraft={handleRestorePendingReply}
+                onRetry={conversation.delivery.retryMessage}
+                startsGroup={
+                  hasLeadingNotice ||
+                  (index === 0 && replies.at(-1)?.author.id !== currentActorId)
+                }
+              />
+            );
+          }}
+          replies={presentedReplies}
+          rootMessage={presentedRoot}
+          terminalRunNotices={threadTerminalRunConfig}
+          timeline={timeline}
+        >
+          {parentRoom.data?.participation === "left" ? (
+            <ChatTimelineNotice role="status">
+              {t(chatMessages.leftRoom)}
+            </ChatTimelineNotice>
+          ) : null}
+        </ThreadTimeline>
+      </MessageSkillOpenProvider>
+      {inspectedSkill ? (
+        <Suspense fallback={null}>
+          <LazySkillReferenceModal
+            onClose={() => setInspectedSkill(null)}
+            onOpenAgentSkills={handleOpenSkillAgentDrawer}
+            skill={inspectedSkill}
+            tenantId={tenantId}
+          />
+        </Suspense>
+      ) : null}
       <ThreadReplyDock
         dock={threadDock}
         filePreviewError={filePreviewError}

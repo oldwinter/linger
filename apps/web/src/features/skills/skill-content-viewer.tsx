@@ -46,21 +46,31 @@ type ContentViewMode = "preview" | "source";
  * `SKILL.md` inline and publish a new immutable SemVer version.
  */
 export function SkillContentViewer({
+  editDisabledReason,
+  editRequestNonce,
+  editTargetAgentName,
   editableAgentId,
   initialEditing = false,
   initialRehearsing = false,
   rehearsal,
   manifestVersion,
+  onCancelEdit,
   onPublished,
+  onRequestEditTarget,
   skillId,
   tenantId,
 }: {
+  readonly editDisabledReason?: string;
+  readonly editRequestNonce?: number;
+  readonly editTargetAgentName?: string;
   readonly editableAgentId?: string;
   readonly initialEditing?: boolean;
   readonly initialRehearsing?: boolean;
   readonly rehearsal?: Target;
   readonly manifestVersion: string;
+  readonly onCancelEdit?: () => void;
   readonly onPublished?: (binding: TeamHubAgentSkillBinding) => void;
+  readonly onRequestEditTarget?: () => void;
   readonly skillId: string;
   readonly tenantId: string;
 }) {
@@ -76,6 +86,7 @@ export function SkillContentViewer({
   const [editError, setEditError] = useState<string | null>(null);
   const [publishedVersion, setPublishedVersion] = useState<string | null>(null);
   const initialEditAppliedRef = useRef(false);
+  const lastEditRequestNonceRef = useRef(editRequestNonce ?? 0);
 
   const contentQuery = useQuery(
     skillManifestContentQueryOptions(
@@ -106,6 +117,21 @@ export function SkillContentViewer({
       setEditing(true);
     }
   }, [contentQuery.data, initialEditing, loadedCanEdit, loadedSkillMd]);
+
+  useEffect(() => {
+    if (
+      editRequestNonce !== undefined &&
+      editRequestNonce !== lastEditRequestNonceRef.current &&
+      contentQuery.data &&
+      loadedCanEdit
+    ) {
+      lastEditRequestNonceRef.current = editRequestNonce;
+      setDraft(loadedSkillMd);
+      setEditError(null);
+      setPublishedVersion(null);
+      setEditing(true);
+    }
+  }, [contentQuery.data, editRequestNonce, loadedCanEdit, loadedSkillMd]);
 
   const publishMutation = useMutation({
     mutationFn: async (nextMarkdown: string) => {
@@ -318,6 +344,27 @@ export function SkillContentViewer({
                   <Icon icon={PencilEdit02Icon} size={13} />
                   {t(m.editSkillMd)}
                 </Button>
+              ) : !content.is_default && onRequestEditTarget ? (
+                <Button
+                  onClick={onRequestEditTarget}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={PencilEdit02Icon} size={13} />
+                  {t(m.editSkillMd)}
+                </Button>
+              ) : !content.is_default && editDisabledReason ? (
+                <Button
+                  disabled
+                  size="compact"
+                  title={editDisabledReason}
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={PencilEdit02Icon} size={13} />
+                  {t(m.editSkillMd)}
+                </Button>
               ) : null}
             </>
           ) : (
@@ -327,6 +374,7 @@ export function SkillContentViewer({
                 onClick={() => {
                   setEditing(false);
                   setEditError(null);
+                  onCancelEdit?.();
                 }}
                 size="compact"
                 tone="secondary"
@@ -364,8 +412,27 @@ export function SkillContentViewer({
         </p>
       ) : null}
 
+      {!editing && !canEdit && !content.is_default && editDisabledReason ? (
+        <p className="text-xs text-app-muted">{editDisabledReason}</p>
+      ) : null}
+
       {editing ? (
         <div className="flex flex-col gap-2">
+          {editTargetAgentName ? (
+            <div
+              className="flex items-start gap-2 rounded-lg border border-app-border bg-muted/40 px-3 py-2 text-xs text-app-body"
+              role="note"
+            >
+              <Icon
+                className="mt-0.5 shrink-0 text-app-muted"
+                icon={AlertCircleIcon}
+                size={14}
+              />
+              <span>
+                {t(m.editingBindTargetNotice, { agent: editTargetAgentName })}
+              </span>
+            </div>
+          ) : null}
           {editsSharedOriginal ? (
             <div
               className="flex items-start gap-2 rounded-lg border border-app-border bg-muted/50 px-3 py-2 text-xs text-app-body"

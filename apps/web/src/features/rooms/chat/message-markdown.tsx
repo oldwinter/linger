@@ -3,7 +3,7 @@ import {
   ArrowUp01Icon,
   Copy01Icon,
   File01Icon,
-  SparklesIcon,
+  FileCodeIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -120,6 +120,13 @@ const agentElements = [
   "tr",
 ];
 
+export interface MessageSkillReference {
+  readonly label: string;
+  readonly manifestVersion: string;
+  readonly skillId: string;
+  readonly target?: string;
+}
+
 interface MessageMarkdownProps {
   variant?: "activity-thought" | "activity-output";
   readOnlyReferences?: boolean;
@@ -132,7 +139,27 @@ interface MessageMarkdownProps {
   mentionTokens?: Readonly<Record<string, string>>;
   onOpenActor?: (actorId: string) => void;
   onOpenDocument?: (document: TeamHubMessageDocumentSegment) => void;
+  onOpenSkill?: (skill: MessageSkillReference) => void;
   onOpenUrl?: (url: string) => void;
+}
+
+const MessageSkillOpenContext = createContext<
+  ((skill: MessageSkillReference) => void) | undefined
+>(undefined);
+
+/** Provides a scoped `/skill` chip click handler to descendant MessageMarkdown trees. */
+export function MessageSkillOpenProvider({
+  children,
+  onOpenSkill,
+}: {
+  readonly children: ReactNode;
+  readonly onOpenSkill?: (skill: MessageSkillReference) => void;
+}) {
+  return (
+    <MessageSkillOpenContext.Provider value={onOpenSkill}>
+      {children}
+    </MessageSkillOpenContext.Provider>
+  );
 }
 
 const MarkdownActionsContext = createContext<
@@ -141,6 +168,7 @@ const MarkdownActionsContext = createContext<
     | "documentTitles"
     | "onOpenActor"
     | "onOpenDocument"
+    | "onOpenSkill"
     | "onOpenUrl"
     | "readOnlyReferences"
   >
@@ -152,15 +180,19 @@ export function MessageMarkdown({
   documentTitles,
   onOpenActor,
   onOpenDocument,
+  onOpenSkill,
   onOpenUrl,
   readOnlyReferences,
   ...content
 }: MessageMarkdownProps) {
+  const inheritedOnOpenSkill = useContext(MessageSkillOpenContext);
+  const resolvedOnOpenSkill = onOpenSkill ?? inheritedOnOpenSkill;
   const actions = useMemo(
     () => ({
       documentTitles,
       onOpenActor,
       onOpenDocument,
+      onOpenSkill: resolvedOnOpenSkill,
       onOpenUrl,
       readOnlyReferences,
     }),
@@ -168,6 +200,7 @@ export function MessageMarkdown({
       documentTitles,
       onOpenActor,
       onOpenDocument,
+      resolvedOnOpenSkill,
       onOpenUrl,
       readOnlyReferences,
     ],
@@ -189,7 +222,12 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   variant,
 }: Omit<
   MessageMarkdownProps,
-  "documentTitles" | "onOpenActor" | "onOpenDocument" | "readOnlyReferences"
+  | "documentTitles"
+  | "onOpenActor"
+  | "onOpenDocument"
+  | "onOpenSkill"
+  | "onOpenUrl"
+  | "readOnlyReferences"
 >) {
   const t = useT();
   const mentionContent = prepareMentionContent(
@@ -382,15 +420,29 @@ function MarkdownLink({
     documentTitles = {},
     onOpenActor,
     onOpenDocument,
+    onOpenSkill,
     readOnlyReferences,
   } = useContext(MarkdownActionsContext);
   const t = useT();
 
   const skill = href ? skillsByUrl.get(href) : undefined;
   if (skill) {
+    const interactive = Boolean(onOpenSkill && !readOnlyReferences);
+    const Reference = interactive ? "button" : "span";
     return (
-      <span
-        className="inline-flex max-w-full items-center gap-1 rounded-md bg-[var(--app-mention-surface)] px-1.5 py-0.5 align-baseline font-mono text-[0.92em] font-medium text-[var(--app-mention-text)]"
+      <Reference
+        {...(interactive && {
+          "aria-label": t(chatMessages.inspectSkill, { name: skill.label }),
+          onClick: () =>
+            onOpenSkill?.({
+              label: skill.label,
+              manifestVersion: skill.manifestVersion,
+              skillId: skill.skillId,
+              target: skill.target,
+            }),
+          type: "button" as const,
+        })}
+        className="inline-flex max-w-full items-center gap-1 rounded-md border border-current/20 bg-current/[0.08] px-1.5 py-0.5 align-baseline font-mono text-[0.92em] font-medium text-inherit transition-colors duration-150 motion-reduce:transition-none [&:is(button)]:cursor-pointer [&:is(button):hover]:bg-current/[0.15] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
         data-reference-kind="skill"
         data-skill-id={skill.skillId}
         title={
@@ -399,9 +451,9 @@ function MarkdownLink({
             : skill.label
         }
       >
-        <Icon className="shrink-0 opacity-75" icon={SparklesIcon} size={12} />
+        <Icon className="shrink-0 opacity-75" icon={FileCodeIcon} size={12} />
         <span className="truncate">{skill.label}</span>
-      </span>
+      </Reference>
     );
   }
 
@@ -647,6 +699,7 @@ interface SkillToken {
   manifestVersion: string;
   skillId: string;
   source: string;
+  target?: string;
 }
 
 function prepareMentionContent(
@@ -710,6 +763,7 @@ function prepareMentionContent(
           manifestVersion: segment.manifest_version,
           skillId: segment.skill_id,
           source: rawContent,
+          target: segment.target,
         });
         return token;
       }

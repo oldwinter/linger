@@ -277,7 +277,7 @@ export interface MessageComposerProps {
   /** Called when a user selects a Skill from the `/` palette. */
   onSkillSelected?: (skill: MessageSkillOption) => void;
   /** Opens the Skills management view from the `/` palette footer. */
-  onManageSkills?: () => void;
+  onManageSkills?: (scopedAgent?: TeamHubActorRef | null) => void;
   /** Replaces the icon send control with a labelled confirm button. */
   submitLabel?: string;
   /**
@@ -883,6 +883,7 @@ function ComposerPickerMenus({
     atPickerItems,
     availableMentionTabs,
     availableSkillSources,
+    closePicker,
     effectiveSkillSourceFilter,
     insertAtPickerItem,
     insertSkill,
@@ -937,7 +938,14 @@ function ComposerPickerMenus({
           availableSources={availableSkillSources}
           items={slashPickerItems}
           listId={mentionListId}
-          onManageSkills={onManageSkills}
+          onManageSkills={
+            onManageSkills
+              ? (scopedAgent) => {
+                  closePicker();
+                  onManageSkills(scopedAgent);
+                }
+              : undefined
+          }
           onSelectCommand={selectSlashCommand}
           onSelectSkill={insertSkill}
           onSelectionChange={setMentionSelection}

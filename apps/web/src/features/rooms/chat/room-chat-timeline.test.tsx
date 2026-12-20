@@ -805,4 +805,90 @@ describe("Room Chat", () => {
       await screen.findByText("Switched room message");
     }
   });
+
+  it("opens read-only Skill detail modal on /skill chip click and opens right Agent drawer Skills tab from / Manage Skills", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const dmRoomId = "room-dm-codex";
+    const codex = runtime.seed.actors.find(
+      (actor) => actor.id === "actor-codex",
+    )!;
+    runtime.seed.messagesByRoom.set(dmRoomId, [
+      {
+        ...message("message-skill-chip", "Run /review-changes on this diff"),
+        room_id: dmRoomId,
+        segments: [
+          { content: "Run ", type: "text" },
+          {
+            content: "/review-changes",
+            manifest_version: "1.0.0",
+            skill_id: "skill-review-changes",
+            target: codex.id,
+            type: "skill",
+          },
+          { content: " on this diff", type: "text" },
+        ],
+      },
+    ]);
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content",
+      () => ({
+        access_scope: "owner",
+        availability: "active",
+        file_count: 1,
+        files: [{ path: "SKILL.md", size_bytes: 200 }],
+        is_default: false,
+        manifest_version: "1.0.0",
+        package_name: "review-changes",
+        skill_id: "skill-review-changes",
+        skill_md:
+          '---\nname: review-changes\ndescription: "Review code diffs."\n---\n\n# Checklist\n\nCheck edge cases.\n',
+      }),
+    );
+
+    await renderRoomChat(
+      runtime,
+      testQueryClient(),
+      `/t/tenant-northstar/rooms/${dmRoomId}/chat`,
+    );
+
+    // Clicking the /skill chip in a sent message opens the lazy read-only Skill detail ModalDialog.
+    const skillChip = await screen.findByRole("button", {
+      name: "Inspect Skill /review-changes",
+    });
+    fireEvent.click(skillChip);
+    const modal = await screen.findByRole("dialog", {
+      name: "/review-changes",
+    });
+    expect(
+      await within(modal).findByRole("tab", {
+        name: "Preview",
+        selected: true,
+      }),
+    ).toBeVisible();
+    expect(
+      within(modal).queryByRole("button", { name: "Edit SKILL.md" }),
+    ).toBeNull();
+    fireEvent.click(within(modal).getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "/review-changes" }),
+      ).toBeNull(),
+    );
+
+    // Opening `/` and clicking Manage Skills opens the right Agent drawer on the Skills tab instead of leaving the Room.
+    const composer = screen.getByPlaceholderText(
+      new RegExp(`Message ${codex.display_name}`, "i"),
+    );
+    fireEvent.change(composer, { target: { selectionStart: 1, value: "/" } });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Manage Skills" }),
+    );
+    expect(openPanelTab).toHaveBeenCalledWith({
+      actorId: codex.id,
+      agentInfoTab: "skills",
+      kind: "agentInfo",
+      title: codex.display_name,
+    });
+  });
 });

@@ -116,6 +116,7 @@ export function AgentInfoContent({
   canEditName = false,
   currentActorId,
   initialTab = "basic",
+  initialTabRequestId,
   nameBusy = false,
   nameError,
   onSaveName,
@@ -136,6 +137,7 @@ export function AgentInfoContent({
   canEditName?: boolean;
   currentActorId?: string;
   initialTab?: AgentInfoTab;
+  initialTabRequestId?: number;
   nameBusy?: boolean;
   nameError?: string;
   onSaveName?: (name: string) => Promise<unknown>;
@@ -151,10 +153,11 @@ export function AgentInfoContent({
 }) {
   const t = useT();
   const [tab, setTab] = useState<AgentInfoTab>(initialTab);
-  const [prevInitialTab, setPrevInitialTab] =
-    useState<AgentInfoTab>(initialTab);
-  if (prevInitialTab !== initialTab) {
-    setPrevInitialTab(initialTab);
+  const initialTabKey = `${initialTab}\u0000${initialTabRequestId ?? ""}`;
+  const [prevInitialTabKey, setPrevInitialTabKey] =
+    useState<string>(initialTabKey);
+  if (prevInitialTabKey !== initialTabKey) {
+    setPrevInitialTabKey(initialTabKey);
     setTab(initialTab);
   }
   const [showRuntimeDetails, setShowRuntimeDetails] = useState(false);

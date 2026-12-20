@@ -256,12 +256,15 @@ describe("Apps & Skills [null] resilience and same-frame double-click locks (#17
       </QueryClientProvider>,
     );
 
-    const bindButtons = await screen.findAllByRole("button", {
-      name: /^Bind$/i,
+    fireEvent.click(
+      await screen.findByRole("button", { name: /\/review-changes/i }),
+    );
+    const bindSwitches = await screen.findAllByRole("switch", {
+      name: /Enable \/review-changes for/i,
     });
-    const firstBind = bindButtons[0]!;
-    fireEvent.click(firstBind);
-    fireEvent.click(firstBind);
+    const firstSwitch = bindSwitches[0]!;
+    fireEvent.click(firstSwitch);
+    fireEvent.click(firstSwitch);
     await waitFor(() => expect(bindSpy).toHaveBeenCalledTimes(1));
     resolveBind({
       agent_actor_id: agentId,
