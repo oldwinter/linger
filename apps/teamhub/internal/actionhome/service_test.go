@@ -604,3 +604,229 @@ func TestActionHomeOverdueTrackingItemPreservesRealRevision1524(t *testing.T) {
 		t.Fatalf("unexpected complete result: %+v", res)
 	}
 }
+
+func TestActionHomeWorkItemVerbsMatchTransitionContract(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	svc := New(Config{Now: func() time.Time { return fixedNow }})
+	owner := Owner{TenantID: "ten_1", ActorID: "act_human_1"}
+	roomName := "Edge AI Lead"
+	interruptReason := "Interrupted by LingerX update, restart, or Computer reconnect (process_interrupted); waiting to resume automatically."
+
+	sources := SourcesInput{
+		NeedsYou: needsyouinbox.Inbox{
+			WaitingWorkItems: []needsyouinbox.WorkItemEntry{
+				{
+					// 1. Ordinary waiting Work Item -> resume + archive_done.
+					OriginRoomName: &roomName,
+					WorkItem: workitem.Item{
+						ID:        "wi_ordinary_waiting",
+						Kind:      "issue",
+						Number:    101,
+						Version:   2,
+						Title:     "Confirm rollout checklist",
+						State:     "waiting",
+						UpdatedAt: fixedNow.Add(-10 * time.Minute),
+					},
+				},
+				{
+					// 2. Ordinary waiting Work Item with unresolved child -> resume + review (no archive_done).
+					OriginRoomName: &roomName,
+					WorkItem: workitem.Item{
+						ID:      "wi_ordinary_with_child",
+						Kind:    "issue",
+						Number:  102,
+						Version: 2,
+						Title:   "Coordinate parent release",
+						State:   "waiting",
+						ChildWorkItems: []workitem.HierarchyRef{
+							{ID: "wi_child_open", Number: 103, Title: "Subtask", State: "in_progress"},
+						},
+						UpdatedAt: fixedNow.Add(-15 * time.Minute),
+					},
+				},
+				{
+					// 3. Interrupted idle managed delegated Task -> review + archive_done (NEVER resume).
+					OriginRoomName: &roomName,
+					WorkItem: workitem.Item{
+						ID:         "wi_managed_interrupted",
+						Kind:       "task",
+						Number:     532,
+						Version:    2,
+						Title:      "Fix Compute Mesh localization",
+						State:      "waiting",
+						WaitReason: &interruptReason,
+						TaskExecution: &workitem.TaskExecutionSummary{
+							Generation: 1,
+							Status:     "idle",
+							ReasonCode: "interrupted_for_recovery",
+						},
+						UpdatedAt: fixedNow.Add(-20 * time.Minute),
+					},
+				},
+				{
+					// 4. Budget-paused running managed delegated Task -> review only (no resume, no archive_done).
+					OriginRoomName: &roomName,
+					WorkItem: workitem.Item{
+						ID:      "wi_managed_budget_paused",
+						Kind:    "task",
+						Number:  533,
+						Version: 3,
+						Title:   "Long-running audit paused on budget",
+						State:   "waiting",
+						TaskExecution: &workitem.TaskExecutionSummary{
+							Generation: 1,
+							Status:     "running",
+							ReasonCode: "budget_exhausted",
+						},
+						UpdatedAt: fixedNow.Add(-25 * time.Minute),
+					},
+				},
+				{
+					// 5. Managed task awaiting approval (state=in_progress, needsApproval=true) -> review only.
+					OriginRoomName: &roomName,
+					NeedsApproval:  true,
+					WorkItem: workitem.Item{
+						ID:      "wi_managed_approval",
+						Kind:    "task",
+						Number:  534,
+						Version: 4,
+						Title:   "Waiting for approval in room",
+						State:   "in_progress",
+						TaskExecution: &workitem.TaskExecutionSummary{
+							Generation: 1,
+							Status:     "waiting_for_approval",
+						},
+						UpdatedAt: fixedNow.Add(-30 * time.Minute),
+					},
+				},
+				{
+					// 6. Idle managed waiting task with unresolved child -> review only (no archive_done).
+					OriginRoomName: &roomName,
+					WorkItem: workitem.Item{
+						ID:      "wi_managed_with_child",
+						Kind:    "task",
+						Number:  535,
+						Version: 1,
+						Title:   "Delegated parent with open child",
+						State:   "waiting",
+						ChildWorkItems: []workitem.HierarchyRef{
+							{ID: "wi_sub_1", Number: 536, Title: "Subtask", State: "open"},
+						},
+						TaskExecution: &workitem.TaskExecutionSummary{
+							Generation: 1,
+							Status:     "idle",
+						},
+						UpdatedAt: fixedNow.Add(-35 * time.Minute),
+					},
+				},
+				{
+					// 7. Resolved work item defensively skipped.
+					OriginRoomName: &roomName,
+					WorkItem: workitem.Item{
+						ID:        "wi_already_resolved",
+						Kind:      "issue",
+						Number:    537,
+						Version:   5,
+						Title:     "Already closed",
+						State:     "resolved",
+						UpdatedAt: fixedNow.Add(-40 * time.Minute),
+					},
+				},
+			},
+		},
+		WorkItems: []workitem.Item{
+			{
+				// 8. Human-assigned running managed task -> review only (no archive_done).
+				ID:        "wi_wrapup_running",
+				Kind:      "task",
+				Number:    601,
+				Version:   2,
+				Title:     "Running delegated follow-up",
+				State:     "in_progress",
+				Assignees: []workitem.Assignment{{Actor: workitem.Actor{ID: owner.ActorID}}},
+				TaskExecution: &workitem.TaskExecutionSummary{
+					Generation: 1,
+					Status:     "running",
+				},
+				UpdatedAt: fixedNow.Add(-5 * time.Minute),
+			},
+			{
+				// 9. Human-assigned work item with unresolved child -> review only.
+				ID:        "wi_wrapup_blocked_child",
+				Kind:      "issue",
+				Number:    602,
+				Version:   1,
+				Title:     "Parent follow-up with open child",
+				State:     "in_progress",
+				Assignees: []workitem.Assignment{{Actor: workitem.Actor{ID: owner.ActorID}}},
+				ChildWorkItems: []workitem.HierarchyRef{
+					{ID: "wi_wrapup_child", Number: 603, Title: "Open child", State: "open"},
+				},
+				UpdatedAt: fixedNow.Add(-6 * time.Minute),
+			},
+			{
+				// 10. Human-assigned idle managed task -> archive_done + review.
+				ID:        "wi_wrapup_idle_managed",
+				Kind:      "task",
+				Number:    604,
+				Version:   2,
+				Title:     "Idle delegated follow-up ready to close",
+				State:     "in_progress",
+				Assignees: []workitem.Assignment{{Actor: workitem.Actor{ID: owner.ActorID}}},
+				TaskExecution: &workitem.TaskExecutionSummary{
+					Generation: 1,
+					Status:     "idle",
+				},
+				UpdatedAt: fixedNow.Add(-7 * time.Minute),
+			},
+		},
+	}
+
+	feed, err := svc.BuildFeed(owner, sources, 20)
+	if err != nil {
+		t.Fatalf("BuildFeed: %v", err)
+	}
+	byID := make(map[string]httpapi.ActionHomeItem, len(feed.Items))
+	for _, it := range feed.Items {
+		byID[it.Id] = it
+	}
+
+	if _, exists := byID["waiting:wi_already_resolved"]; exists {
+		t.Fatalf("resolved work item must not appear in Action Home feed")
+	}
+
+	expectVerbs := func(id string, wantPrimary httpapi.ActionHomeVerbKind, wantSecondary *httpapi.ActionHomeVerbKind) {
+		t.Helper()
+		it, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing card %q in feed", id)
+		}
+		if it.VerbKind != wantPrimary {
+			t.Fatalf("%s primary verb = %q, want %q", id, it.VerbKind, wantPrimary)
+		}
+		if wantSecondary == nil {
+			if it.SecondaryVerbKind != nil {
+				t.Fatalf("%s secondary verb = %q, want nil", id, *it.SecondaryVerbKind)
+			}
+			return
+		}
+		if it.SecondaryVerbKind == nil || *it.SecondaryVerbKind != *wantSecondary {
+			t.Fatalf("%s secondary verb = %v, want %q", id, it.SecondaryVerbKind, *wantSecondary)
+		}
+	}
+
+	archiveVerb := httpapi.ActionHomeVerbKindArchiveDone
+	reviewVerb := httpapi.ActionHomeVerbKindReview
+
+	expectVerbs("waiting:wi_ordinary_waiting", httpapi.ActionHomeVerbKindResume, &archiveVerb)
+	expectVerbs("waiting:wi_ordinary_with_child", httpapi.ActionHomeVerbKindResume, &reviewVerb)
+	expectVerbs("waiting:wi_managed_interrupted", httpapi.ActionHomeVerbKindReview, &archiveVerb)
+	expectVerbs("waiting:wi_managed_budget_paused", httpapi.ActionHomeVerbKindReview, nil)
+	expectVerbs("waiting:wi_managed_approval", httpapi.ActionHomeVerbKindReview, nil)
+	expectVerbs("waiting:wi_managed_with_child", httpapi.ActionHomeVerbKindReview, nil)
+	expectVerbs("followup_work_item:wi_wrapup_running", httpapi.ActionHomeVerbKindReview, nil)
+	expectVerbs("followup_work_item:wi_wrapup_blocked_child", httpapi.ActionHomeVerbKindReview, nil)
+	expectVerbs("followup_work_item:wi_wrapup_idle_managed", httpapi.ActionHomeVerbKindArchiveDone, &reviewVerb)
+}

@@ -269,7 +269,7 @@ func (s *Service) BuildFeed(owner Owner, input SourcesInput, limit int) (httpapi
 		}
 	}
 	for _, entry := range input.NeedsYou.WaitingWorkItems {
-		if entry.Snoozed || entry.WorkItem.ArchivedAt != nil {
+		if entry.Snoozed || entry.WorkItem.ArchivedAt != nil || entry.WorkItem.State == "resolved" {
 			continue
 		}
 		if _, already := seenWorkItems[entry.WorkItem.ID]; already {
@@ -659,7 +659,23 @@ func buildWaitingWorkItemActionItem(entry needsyouinbox.WorkItemEntry) httpapi.A
 	}
 	muteKey := "needs_you.waiting_work_item"
 	muteLabel := "Waiting follow-ups"
-	archiveVerb := httpapi.ActionHomeVerbKindArchiveDone
+	canResume := canResumeWorkItemInActionHome(item, entry.NeedsApproval)
+	canResolve := canResolveWorkItemInActionHome(item, entry.NeedsApproval)
+	verbKind := httpapi.ActionHomeVerbKindReview
+	var secondary *httpapi.ActionHomeVerbKind
+	if canResume {
+		verbKind = httpapi.ActionHomeVerbKindResume
+		if canResolve {
+			archiveVerb := httpapi.ActionHomeVerbKindArchiveDone
+			secondary = &archiveVerb
+		} else {
+			reviewVerb := httpapi.ActionHomeVerbKindReview
+			secondary = &reviewVerb
+		}
+	} else if canResolve {
+		archiveVerb := httpapi.ActionHomeVerbKindArchiveDone
+		secondary = &archiveVerb
+	}
 	var number *int
 	if item.Number > 0 {
 		n := int(item.Number)
@@ -675,8 +691,8 @@ func buildWaitingWorkItemActionItem(entry needsyouinbox.WorkItemEntry) httpapi.A
 		Source:            httpapi.ActionHomeSourceNeedsYou,
 		Category:          "waiting_work_item",
 		Priority:          httpapi.ActionHomePriorityHigh,
-		VerbKind:          httpapi.ActionHomeVerbKindResume,
-		SecondaryVerbKind: &archiveVerb,
+		VerbKind:          verbKind,
+		SecondaryVerbKind: secondary,
 		Fact:              fact,
 		ContextLabel:      optionalString(contextLabel),
 		CreatedAt:         item.UpdatedAt.UTC(),
@@ -862,7 +878,13 @@ func buildWrapUpWorkItemActionItem(item workitem.Item) httpapi.ActionHomeItem {
 	if item.Priority == "urgent" || item.Priority == "high" {
 		priority = httpapi.ActionHomePriorityHigh
 	}
-	reviewVerb := httpapi.ActionHomeVerbKindReview
+	verbKind := httpapi.ActionHomeVerbKindReview
+	var secondary *httpapi.ActionHomeVerbKind
+	if canResolveWorkItemInActionHome(item, false) {
+		verbKind = httpapi.ActionHomeVerbKindArchiveDone
+		reviewVerb := httpapi.ActionHomeVerbKindReview
+		secondary = &reviewVerb
+	}
 	muteKey := "due_followup.work_item_wrapup"
 	muteLabel := defaultMuteLabel(httpapi.ActionHomeSourceDueFollowup, "work_item_wrapup")
 	var number *int
@@ -884,8 +906,8 @@ func buildWrapUpWorkItemActionItem(item workitem.Item) httpapi.ActionHomeItem {
 		Source:            httpapi.ActionHomeSourceDueFollowup,
 		Category:          "work_item_wrapup",
 		Priority:          priority,
-		VerbKind:          httpapi.ActionHomeVerbKindArchiveDone,
-		SecondaryVerbKind: &reviewVerb,
+		VerbKind:          verbKind,
+		SecondaryVerbKind: secondary,
 		Fact:              sanitizeFact(item.Title, maxFactRunes),
 		ContextLabel:      optionalString(contextLabel),
 		CreatedAt:         item.UpdatedAt.UTC(),
@@ -901,6 +923,41 @@ func buildWrapUpWorkItemActionItem(item workitem.Item) httpapi.ActionHomeItem {
 			RoomName:   item.OriginRoomName,
 		},
 	}
+}
+
+func hasUnresolvedChildWorkItems(item workitem.Item) bool {
+	for _, child := range item.ChildWorkItems {
+		if child.State != "resolved" {
+			return true
+		}
+	}
+	return false
+}
+
+// canResumeWorkItemInActionHome reports whether POST /v0/work-items/{id}/transitions
+// with state="in_progress" is permitted for a Human from item's current state.
+// Delegated managed Tasks (TaskExecution != nil) reject manual waiting->in_progress
+// transitions with 409 WORK_ITEM_CONFLICT because their runtime owns execution.
+func canResumeWorkItemInActionHome(item workitem.Item, needsApproval bool) bool {
+	return item.State == "waiting" && item.TaskExecution == nil && !needsApproval
+}
+
+// canResolveWorkItemInActionHome reports whether POST /v0/work-items/{id}/transitions
+// with state="resolved" is permitted without hitting a guaranteed Close Guard or
+// active managed-task conflict.
+func canResolveWorkItemInActionHome(item workitem.Item, needsApproval bool) bool {
+	if needsApproval || hasUnresolvedChildWorkItems(item) {
+		return false
+	}
+	if item.TaskExecution != nil {
+		switch item.TaskExecution.Status {
+		case "idle", "failed", "canceled":
+		default:
+			return false
+		}
+		return item.State == "in_progress" || item.State == "waiting"
+	}
+	return item.State == "open" || item.State == "in_progress" || item.State == "waiting"
 }
 
 func isWorkItemAssignedToHuman(item workitem.Item, humanActorID string) bool {

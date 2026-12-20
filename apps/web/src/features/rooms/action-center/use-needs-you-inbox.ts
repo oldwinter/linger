@@ -5,6 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useContext, useMemo, useState } from "react";
 
+import { actionHomeFeedQueryKey } from "@/features/action-home/action-home-query-keys";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -179,6 +180,9 @@ export function useNeedsYouInbox(
             queryKey: needsYouInboxQueryKey(tenantId),
           }),
           queryClient.invalidateQueries({
+            queryKey: actionHomeFeedQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
             queryKey: ["teamhub", tenantId, "work-items"],
           }),
         ]);
@@ -206,6 +210,9 @@ export function useNeedsYouInbox(
         await Promise.all([
           queryClient.invalidateQueries({
             queryKey: needsYouInboxQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: actionHomeFeedQueryKey(tenantId),
           }),
           queryClient.invalidateQueries({
             queryKey: ["teamhub", tenantId, "work-items"],
@@ -240,9 +247,14 @@ export function useNeedsYouInbox(
             },
           ),
         );
-        await queryClient.invalidateQueries({
-          queryKey: needsYouInboxQueryKey(tenantId),
-        });
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: needsYouInboxQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: actionHomeFeedQueryKey(tenantId),
+          }),
+        ]);
       });
     },
     [queryClient, runtime, tenantId, withPending],
@@ -267,6 +279,9 @@ export function useNeedsYouInbox(
         await Promise.all([
           queryClient.invalidateQueries({
             queryKey: needsYouInboxQueryKey(tenantId),
+          }),
+          queryClient.invalidateQueries({
+            queryKey: actionHomeFeedQueryKey(tenantId),
           }),
           queryClient.invalidateQueries({
             queryKey: ["teamhub", tenantId, "work-items"],

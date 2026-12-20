@@ -1,3 +1,4 @@
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { formatLocale, type Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
@@ -303,4 +304,120 @@ export function resolveActionHomeDetailPath(
     return `/t/${encodedTenant}/dashboard`;
   }
   return null;
+}
+
+const CONNECTOR_SETUP_ERROR_CODES = new Set([
+  "FEISHU_SCOPES_NOT_ENABLED",
+  "FEISHU_COMPUTER_OFFLINE",
+  "LARK_CLI_NOT_INSTALLED",
+]);
+
+export interface ActionHomeFailureFeedback {
+  readonly detailLink?: { readonly label: string; readonly to: string };
+  readonly message: string;
+  readonly shouldRefresh: boolean;
+}
+
+/** Extracts an underlying TeamHubError even when wrapped in a domain Error cause. */
+export function unwrapTeamHubError(error: unknown): TeamHubError | null {
+  if (error instanceof TeamHubError) return error;
+  if (error instanceof Error && error.cause instanceof TeamHubError) {
+    return error.cause;
+  }
+  return null;
+}
+
+/**
+ * Translates structured TeamHub error codes and HTTP statuses into plain,
+ * actionable feedback and indicates when the Action Home feed should refresh
+ * to clear stale state.
+ */
+export function resolveActionHomeError(
+  error: unknown,
+  {
+    item,
+    t,
+    tenantId,
+  }: {
+    readonly item: ActionHomeItem;
+    readonly t: Translate;
+    readonly tenantId: string;
+  },
+): ActionHomeFailureFeedback {
+  const apiError = unwrapTeamHubError(error);
+  if (!apiError) {
+    return {
+      message: t(m.receiptActionFailed),
+      shouldRefresh: false,
+    };
+  }
+
+  const detailPath = resolveActionHomeDetailPath(tenantId, item);
+  const detailLink = detailPath
+    ? { label: t(m.openResultLink), to: detailPath }
+    : undefined;
+
+  if (apiError.code === "WORK_ITEM_ACCEPTANCE_REQUIRED") {
+    return {
+      detailLink,
+      message: t(m.receiptAcceptanceRequired),
+      shouldRefresh: true,
+    };
+  }
+  if (apiError.code === "WORK_ITEM_HAS_OPEN_WORK") {
+    return {
+      detailLink,
+      message: t(m.receiptBlockedByOpenWork),
+      shouldRefresh: true,
+    };
+  }
+  if (apiError.code === "PAYLOAD_DIGEST_MISMATCH") {
+    return {
+      detailLink,
+      message: t(m.receiptApprovalChanged),
+      shouldRefresh: true,
+    };
+  }
+  if (item.connector && CONNECTOR_SETUP_ERROR_CODES.has(apiError.code)) {
+    return {
+      detailLink: {
+        label: t(m.openResultLink),
+        to: `/t/${encodeURIComponent(tenantId)}/apps`,
+      },
+      message: t(m.receiptConnectorNeedsSetup, {
+        app: item.connector.display_name,
+      }),
+      shouldRefresh: true,
+    };
+  }
+  if (apiError.status === 404) {
+    return {
+      message: t(m.receiptItemUnavailable),
+      shouldRefresh: true,
+    };
+  }
+  if (apiError.status === 409) {
+    return {
+      detailLink,
+      message: t(m.receiptItemChanged),
+      shouldRefresh: true,
+    };
+  }
+  if (apiError.status === 403) {
+    return {
+      detailLink,
+      message: t(m.receiptActionForbidden),
+      shouldRefresh: true,
+    };
+  }
+  if (apiError.status === 401) {
+    return {
+      message: t(m.receiptSessionExpired),
+      shouldRefresh: false,
+    };
+  }
+  return {
+    message: t(m.receiptActionFailed),
+    shouldRefresh: false,
+  };
 }

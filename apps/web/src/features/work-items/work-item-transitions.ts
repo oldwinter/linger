@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
+import { actionHomeFeedQueryKey } from "@/features/action-home/action-home-query-keys";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -344,6 +345,9 @@ export function useBoardWorkItemTransition(tenantId: string) {
         item,
       );
       void queryClient.invalidateQueries({ queryKey: dashboardPrefix });
+      void queryClient.invalidateQueries({
+        queryKey: actionHomeFeedQueryKey(tenantId),
+      });
       void queryClient.invalidateQueries({
         queryKey: tenantWorkItemTargetQueryKey(tenantId, variables.workItemId),
       });

@@ -66,7 +66,24 @@ export const actionHomeMessages = defineMessages("actionHome", {
     "Muted “{label}”. You can restore it anytime in Settings.",
   receiptUndone: "Undone — restored to your Action Desk.",
   receiptActionFailed: "Could not complete that action. Try again.",
+  receiptAcceptanceRequired:
+    "Confirm the acceptance checklist in details before completing.",
+  receiptBlockedByOpenWork:
+    "This item still has active work or pending approvals — open details to finish it.",
+  receiptApprovalChanged:
+    "This approval's details changed — review it in the conversation before deciding.",
+  receiptConnectorNeedsSetup:
+    "{app} needs setup in Connected Apps before reconnecting.",
+  receiptItemChanged:
+    "This item's status changed, so the list was refreshed. Open details if it still needs action.",
+  receiptItemUnavailable:
+    "This item is no longer available. Refreshed your Action Desk.",
+  receiptActionForbidden:
+    "You do not have permission to run this action right now.",
+  receiptSessionExpired: "Your session expired. Sign in again and retry.",
   receiptUndoFailed: "Could not undo that change.",
+  receiptUndoStale:
+    "This item already changed again, so undo could not run. Refreshed your Action Desk.",
 
   muteCategoryWaiting: "Waiting follow-ups",
   muteCategoryCleanup: "Cleanup tips",
