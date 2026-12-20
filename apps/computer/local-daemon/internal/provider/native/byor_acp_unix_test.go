@@ -30,15 +30,8 @@ func TestBYORACPStopKillsGrandchildProcessTree(t *testing.T) {
 			return os.RemoveAll(tempDir)
 		}, nil
 	})
-	t.Cleanup(func() {
-		raw, err := os.ReadFile(pidFile)
-		if err != nil {
-			return
-		}
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
-	})
+	// The PID receipt is only a liveness assertion. It may already be
+	// stale at cleanup, so the helper instead watches its private directory.
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

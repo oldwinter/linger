@@ -534,10 +534,6 @@ wait
 	if b1PID <= 1 || b2PID <= 1 {
 		t.Fatal("timed out waiting for B1 and B2 PIDs")
 	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(b1PID, syscall.SIGKILL)
-		_ = syscall.Kill(b2PID, syscall.SIGKILL)
-	})
 
 	// Register B1 and B2 under active op-B in the lineage registry.
 	b1Info, ok1 := inspectLiveLineageProcess(b1PID)
@@ -545,6 +541,16 @@ wait
 	if !ok1 || !ok2 || b1Info.StartToken == "" || b2Info.StartToken == "" {
 		t.Fatalf("failed to inspect live B1(%d)/B2(%d): ok1=%v ok2=%v", b1PID, b2PID, ok1, ok2)
 	}
+	// The private receipt names both children, but the leader may already
+	// have been reaped by the time cleanup runs. Pin identities while live.
+	leader, ok := inspectLiveLineageProcess(b1Info.PPID)
+	if !ok || leader.PPID != os.Getpid() || leader.PGID != leader.PID || b1Info.PGID != leader.PID || b2Info.PGID != leader.PID {
+		t.Fatal("unconfirmed test process group")
+	}
+	t.Cleanup(func() {
+		signalVerifiedLineageProcessAtomic(b1PID, b1Info.StartToken, syscall.SIGKILL, nil)
+		signalVerifiedLineageProcessAtomic(b2PID, b2Info.StartToken, syscall.SIGKILL, nil)
+	})
 	lineageRegistry.recordBatch([]lineageRegistryEntry{
 		{PID: b1PID, StartToken: b1Info.StartToken, OperationID: opB, DaemonInstance: CurrentDaemonInstanceID(), DaemonPID: os.Getpid()},
 		{PID: b2PID, StartToken: b2Info.StartToken, OperationID: opB, DaemonInstance: CurrentDaemonInstanceID(), DaemonPID: os.Getpid()},

@@ -36,6 +36,36 @@ func TestHelperOutputAndCombinedModes(t *testing.T) {
 	}
 }
 
+// A system sleep can have an unreadable environment on macOS. That is
+// correctly protected by the ownership guard. Use a real, inspectable child
+// with the same inherited pipes and publish readiness only after exec.
+func TestOwnedPipeHolder(t *testing.T) {
+	receipt := os.Getenv("OWNED_PIPE_RECEIPT")
+	if receipt == "" {
+		return
+	}
+	parent, err := strconv.Atoi(os.Getenv("OWNED_PIPE_PARENT"))
+	if err != nil || parent <= 1 {
+		t.Fatal("invalid parent")
+	}
+	if err := os.WriteFile(receipt, []byte(strconv.Itoa(parent)+" "+strconv.Itoa(os.Getpid())+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Second)
+	os.Exit(0)
+}
+
+func pipeHolderExecutable(t *testing.T) string {
+	t.Helper()
+	path, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+const startPipeHolder = `OWNED_PIPE_PARENT=$$ OWNED_PIPE_RECEIPT="$RECEIPT" "$PIPE_HOLDER" -test.run='^TestOwnedPipeHolder$' &`
+
 func TestHelperCancellationKillsWholeTree(t *testing.T) {
 	receiptDir := filepath.Join(t.TempDir(), "dir with spaces")
 	if err := os.MkdirAll(receiptDir, 0o755); err != nil {
@@ -43,9 +73,13 @@ func TestHelperCancellationKillsWholeTree(t *testing.T) {
 	}
 	receipt := filepath.Join(receiptDir, "pids")
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	inv := NewInvocation("/bin/sh", []string{"-c", startPipeHolder + " wait"}).WithEnvironment(map[string]string{
+		"PATH": "/usr/bin:/bin", "RECEIPT": receipt, "PIPE_HOLDER": pipeHolderExecutable(t),
+	})
 	done := make(chan error, 1)
 	go func() {
-		_, err := runOutput(ctx, ownedCommand(ctx, shellInvocation(`sleep 40 & echo "$$ $!" > "$1"; wait`, "sh", receipt)))
+		_, err := runOutput(ctx, ownedCommand(ctx, inv))
 		done <- err
 	}()
 	pids := waitForPIDs(t, receipt, 2)

@@ -23,7 +23,7 @@ if [ "$1" = "--fixture-warmup" ]; then exit 0; fi
 if [ "$1" = "--version" ]; then
  echo version >> "$HOME/attempts"
  if [ ! -f "$HOME/first.pid" ]; then
-  /bin/sleep 30 &
+  PROBE_WAIT=version "$PROBE_CHILD" -test.run='^TestProbeTimeoutChild$' &
   echo "$!" > "$HOME/first.pid"
   wait
  fi
@@ -43,7 +43,7 @@ done
 	}
 	warmVersionFixture(t, executable)
 	result, err := Discover(t.Context(), DiscoveryOptions{
-		Environment:     map[string]string{"HOME": root, "PATH": root},
+		Environment:     map[string]string{"HOME": root, "PATH": root, "PROBE_CHILD": probeChildExecutable(t)},
 		ConfiguredPaths: map[string]string{"pi": executable}, Timeout: 500 * time.Millisecond,
 	})
 	if err != nil {
@@ -87,6 +87,7 @@ func TestDiscoveryVersionFailuresRemainBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	warmVersionFixture(t, executable)
+	const wait = `PROBE_WAIT=version "$PROBE_CHILD" -test.run='^TestProbeTimeoutChild$'`
 	for _, tc := range []struct {
 		name, body, status string
 		attempts           int
@@ -94,9 +95,9 @@ func TestDiscoveryVersionFailuresRemainBounded(t *testing.T) {
 		// started, so the caller cases do not race a wall-clock deadline.
 		cancelAfter int
 	}{
-		{name: "persistent timeout", body: "/bin/sleep 30", status: "error", attempts: 2},
-		{name: "caller canceled", body: "/bin/sleep 30", status: "error", attempts: 1, cancelAfter: 1},
-		{name: "caller canceled during retry", body: "/bin/sleep 30", status: "error", attempts: 2, cancelAfter: 2},
+		{name: "persistent timeout", body: wait, status: "error", attempts: 2},
+		{name: "caller canceled", body: wait, status: "error", attempts: 1, cancelAfter: 1},
+		{name: "caller canceled during retry", body: wait, status: "error", attempts: 2, cancelAfter: 2},
 		{name: "execution error", body: "exit 7", status: "error", attempts: 1},
 		{name: "empty version", body: "exit 0", status: "error", attempts: 1},
 		{name: "unparseable version", body: "echo starting", status: "error", attempts: 1},
@@ -113,7 +114,10 @@ func TestDiscoveryVersionFailuresRemainBounded(t *testing.T) {
 			started := time.Now()
 			// A fast failure never waits on the budget, so a generous one keeps
 			// a loaded host from turning it into a timeout and a retry.
-			result, err := Discover(ctx, DiscoveryOptions{Environment: map[string]string{"HOME": root, "PATH": root, "FIXTURE_BODY": tc.body}, ConfiguredPaths: map[string]string{"pi": executable}, Timeout: 2 * time.Second})
+			result, err := Discover(ctx, DiscoveryOptions{
+				Environment:     map[string]string{"HOME": root, "PATH": root, "FIXTURE_BODY": tc.body, "PROBE_CHILD": probeChildExecutable(t)},
+				ConfiguredPaths: map[string]string{"pi": executable}, Timeout: 2 * time.Second,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}

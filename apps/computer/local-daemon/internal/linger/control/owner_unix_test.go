@@ -23,11 +23,21 @@ func startOwner(t *testing.T, stateDirectory string) (*exec.Cmd, processRecord) 
 	}
 	done := make(chan struct{})
 	go func() { _ = child.Wait(); close(done) }()
+	var record processRecord
 	t.Cleanup(func() {
-		_ = syscall.Kill(-child.Process.Pid, syscall.SIGKILL)
+		select {
+		case <-done:
+			return
+		default:
+		}
+		// Reuse the owner generation check, never signal a stale numeric PGID.
+		if record.PID > 1 && record.StartTime != "" {
+			if err := terminateProcessGroup(context.Background(), record, time.Second, time.Second); err != nil {
+				t.Errorf("fixture teardown: %v", err)
+			}
+		}
 		<-done
 	})
-	var record processRecord
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		table, err := readProcessTable(context.Background())

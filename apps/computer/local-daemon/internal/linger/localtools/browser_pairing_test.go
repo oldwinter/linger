@@ -436,29 +436,7 @@ func TestActiveDisconnectStopsInUseSessionAndSettlesActionJournal(t *testing.T) 
 
 	// Start a mock MCP server that answers initialize and then hangs on tools/call until killed.
 	calledMarker := filepath.Join(t.TempDir(), "tools-call-started")
-	script := filepath.Join(t.TempDir(), "hang-mcp.sh")
-	body := `#!/bin/sh
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}\n' "$id"
-      ;;
-    *'"method":"tools/call"'*)
-      : > "$HANG_MCP_CALLED"
-      sleep 30
-      ;;
-  esac
-done
-`
-	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	client, err := startClient(t.Context(), "/bin/sh", []string{script}, workDir, append(os.Environ(), "HANG_MCP_CALLED="+calledMarker))
-	if err != nil {
-		t.Fatalf("startClient: %v", err)
-	}
-	t.Cleanup(func() { _ = client.close() })
+	client := hangingMCPClient(t, workDir, calledMarker)
 
 	op := &operation{
 		manager: m,

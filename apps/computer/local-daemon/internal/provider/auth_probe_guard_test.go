@@ -345,6 +345,29 @@ func TestAuthProbeSingleFlightDeduplication(t *testing.T) {
 	}
 }
 
+// Keep a real second process with inherited pipes. On macOS the environment
+// of /bin/sleep can be unreadable, so ownership checks must protect it.
+func TestProbeTimeoutChild(t *testing.T) {
+	switch os.Getenv("PROBE_WAIT") {
+	case "auth":
+		time.Sleep(5 * time.Second)
+	case "version":
+		time.Sleep(30 * time.Second)
+	default:
+		return
+	}
+	os.Exit(0)
+}
+
+func probeChildExecutable(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exe
+}
+
 func TestRuntimeMonitorTimeoutRetainsReadyAppliesBackoffAndReportsRealLogout(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fixture uses POSIX shebang")
@@ -370,7 +393,7 @@ while IFS= read -r line; do
       echo x >> "$COUNT_FILE"
       case "$mode" in
         timeout)
-          sleep 5
+          PROBE_WAIT=auth "$PROBE_CHILD" -test.run='^TestProbeTimeoutChild$'
           ;;
         unauth)
           printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"login required"}}\n'
@@ -406,10 +429,11 @@ done
 
 	setMode("ready")
 	env := map[string]string{
-		"HOME":       root,
-		"PATH":       "/usr/bin:/bin",
-		"MODE_FILE":  modeFile,
-		"COUNT_FILE": countFile,
+		"HOME":        root,
+		"PATH":        "/usr/bin:/bin",
+		"MODE_FILE":   modeFile,
+		"COUNT_FILE":  countFile,
+		"PROBE_CHILD": probeChildExecutable(t),
 	}
 	opts := DiscoveryOptions{
 		Runtimes:        []string{"cursor"},

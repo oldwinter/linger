@@ -51,8 +51,8 @@ func TestLineageHelperProcess(t *testing.T) {
 			fmt.Fprintf(os.Stderr, "read grandchild: %v\n", err)
 			os.Exit(2)
 		}
-		grandchildPID := strings.TrimSpace(line)
-		fmt.Printf("%d %s\n", escaped.Process.Pid, grandchildPID)
+		// Report birth tokens before the launcher exits and reparents the tree.
+		fmt.Printf("%d %s %s\n", escaped.Process.Pid, lookupProcessStartTokenPlatform(escaped.Process.Pid), strings.TrimSpace(line))
 		// Exit immediately so the escaped process and grandchild outlive their
 		// original parent in an independent PGID/session.
 		os.Exit(0)
@@ -68,11 +68,74 @@ func TestLineageHelperProcess(t *testing.T) {
 			fmt.Fprintf(os.Stderr, "start grandchild: %v\n", err)
 			os.Exit(2)
 		}
-		fmt.Printf("%d\n", grandchild.Process.Pid)
+		fmt.Printf("%d %s\n", grandchild.Process.Pid, lookupProcessStartTokenPlatform(grandchild.Process.Pid))
 		time.Sleep(60 * time.Second)
 		os.Exit(0)
 	default:
 		os.Exit(2)
+	}
+}
+
+// Capture each direct child before Wait. Do not signal its former process
+// group during cleanup: the child may already have exited and been reaped.
+func fixtureChild(t *testing.T, cmd *exec.Cmd) lineageTargetKey {
+	t.Helper()
+	p, ok := inspectLiveLineageProcess(cmd.Process.Pid)
+	if !ok || p.PPID != os.Getpid() || p.StartToken == "" || cmd.ProcessState != nil {
+		t.Fatal("cannot confirm child identity")
+	}
+	return lineageTargetKey{pid: p.PID, startToken: p.StartToken}
+}
+
+func cleanupLineageChild(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	key := fixtureChild(t, cmd)
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			signalVerifiedLineageProcessAtomic(key.pid, key.startToken, syscall.SIGKILL, nil)
+			_ = cmd.Wait()
+		}
+	})
+}
+
+func launchDetachedPair(t *testing.T, launcher *exec.Cmd) (lineageTargetKey, lineageTargetKey) {
+	t.Helper()
+	out, err := launcher.CombinedOutput()
+	if err != nil {
+		t.Fatalf("launcher failed: %v", err)
+	}
+	var parent, child lineageTargetKey
+	if n, err := fmt.Sscan(string(out), &parent.pid, &parent.startToken, &child.pid, &child.startToken); err != nil || n != 4 {
+		t.Fatal("missing detached process identities")
+	}
+	for _, key := range []lineageTargetKey{parent, child} {
+		if !verifyProcessIdentity(key.pid, key.startToken) {
+			t.Fatal("detached process identity changed")
+		}
+		t.Cleanup(func() {
+			signalVerifiedLineageProcessAtomic(key.pid, key.startToken, syscall.SIGKILL, nil)
+		})
+	}
+	return parent, child
+}
+
+func childScope(t *testing.T, cmds ...*exec.Cmd) LineageScope {
+	t.Helper()
+	keys := make([]lineageTargetKey, 0, len(cmds))
+	for _, cmd := range cmds {
+		keys = append(keys, fixtureChild(t, cmd))
+	}
+	return fixtureScope(keys...)
+}
+
+func fixtureScope(keys ...lineageTargetKey) LineageScope {
+	return func(pid int, birth string) bool {
+		for _, key := range keys {
+			if key.pid == pid && birth != "" && key.startToken == birth {
+				return true
+			}
+		}
+		return false
 	}
 }
 
@@ -89,13 +152,7 @@ func startHelperSleeper(t *testing.T, extraEnv ...string) *exec.Cmd {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start helper sleeper: %v", err)
 	}
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	})
+	cleanupLineageChild(t, cmd)
 	return cmd
 }
 
@@ -137,24 +194,8 @@ func TestReapOperationLineageCrossPGIDAndSafety(t *testing.T) {
 		EnvOperationID+"="+opID,
 		EnvAgentID+"=agent-test",
 	)
-	out, err := launcher.CombinedOutput()
-	if err != nil {
-		t.Fatalf("launcher failed: %v\noutput: %s", err, string(out))
-	}
-	fields := strings.Fields(strings.TrimSpace(string(out)))
-	if len(fields) != 2 {
-		t.Fatalf("unexpected launcher output %q", string(out))
-	}
-	escapedPID, err1 := strconv.Atoi(fields[0])
-	grandchildPID, err2 := strconv.Atoi(fields[1])
-	if err1 != nil || err2 != nil {
-		t.Fatalf("parse pids from %q: %v %v", string(out), err1, err2)
-	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(-escapedPID, syscall.SIGKILL)
-		_ = syscall.Kill(escapedPID, syscall.SIGKILL)
-		_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
-	})
+	escaped, grandchild := launchDetachedPair(t, launcher)
+	escapedPID, grandchildPID := escaped.pid, grandchild.pid
 
 	if !pidIsAlive(escapedPID) || !pidIsAlive(grandchildPID) {
 		t.Fatalf("expected escaped=%d and grandchild=%d to be alive before reap", escapedPID, grandchildPID)
@@ -234,7 +275,7 @@ func TestReapStaleOrphansPreservesLiveDaemonAndReapsDeadDaemon(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	report := ReapStaleOrphans(CurrentDaemonInstanceID(), os.Getpid(), "")
+	report := ReapStaleOrphans(CurrentDaemonInstanceID(), os.Getpid(), "", childScope(t, staleOrphan, liveForeignDaemon, liveForeignChild, ownChild))
 	if report.Matched < 1 || report.Remaining != 0 {
 		t.Fatalf("unexpected stale orphan reap report: %+v", report)
 	}
@@ -274,7 +315,13 @@ func TestReapDaemonLineageOnlyTargetsSpecifiedInstance(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	report := ReapDaemonLineage(instA, os.Getpid())
+	// Same ownership tags as targetA, but never registered to this fixture.
+	outside := startHelperSleeper(t, EnvManaged+"=1", EnvDaemonInstance+"="+instA, EnvDaemonPID+"="+strconv.Itoa(os.Getpid()), EnvOperationID+"=op-a")
+	outsideKey := fixtureChild(t, outside)
+	report := ReapDaemonLineage(instA, os.Getpid(), childScope(t, targetA, otherB))
+	if !verifyProcessIdentity(outsideKey.pid, outsideKey.startToken) {
+		t.Fatal("daemon shutdown crossed the fixture boundary")
+	}
 	if report.Matched != 1 || report.Remaining != 0 {
 		t.Fatalf("unexpected daemon lineage reap report: %+v", report)
 	}
@@ -303,12 +350,7 @@ func TestSnapshotLineageProcessesPopulatesCWDForSystemBinary(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start /bin/sleep: %v", err)
 	}
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
-			_ = cmd.Wait()
-		}
-	})
+	cleanupLineageChild(t, cmd)
 
 	var found *lineageProcessInfo
 	deadline := time.Now().Add(2 * time.Second)
@@ -361,9 +403,11 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 		t.Fatalf("Start(/bin/sh): %v", err)
 	}
 	t.Cleanup(func() {
-		_ = Signal(shCmd, syscall.SIGKILL)
-		_ = shCmd.Wait()
-		Release(shCmd)
+		if shCmd.ProcessState == nil {
+			_ = Signal(shCmd, syscall.SIGKILL)
+			_ = shCmd.Wait()
+			Release(shCmd)
+		}
 	})
 
 	// Also start a standalone Setsid /bin/sleep (and /bin/zsh when present)
@@ -380,10 +424,7 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 	if err := setsidSleep.Start(); err != nil {
 		t.Fatalf("start setsid /bin/sleep: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(setsidSleep.Process.Pid, syscall.SIGKILL)
-		_ = setsidSleep.Wait()
-	})
+	cleanupLineageChild(t, setsidSleep)
 	TrackOperationProcess(opID, setsidSleep.Process.Pid)
 
 	var zshCmd *exec.Cmd
@@ -399,10 +440,7 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 		if err := zshCmd.Start(); err != nil {
 			t.Fatalf("start setsid /bin/zsh: %v", err)
 		}
-		t.Cleanup(func() {
-			_ = syscall.Kill(zshCmd.Process.Pid, syscall.SIGKILL)
-			_ = zshCmd.Wait()
-		})
+		cleanupLineageChild(t, zshCmd)
 		TrackOperationProcess(opID, zshCmd.Process.Pid)
 	}
 
@@ -419,10 +457,7 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 	if err := wtSleep.Start(); err != nil {
 		t.Fatalf("start worktree /bin/sleep: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(wtSleep.Process.Pid, syscall.SIGKILL)
-		_ = wtSleep.Wait()
-	})
+	cleanupLineageChild(t, wtSleep)
 
 	time.Sleep(60 * time.Millisecond)
 
@@ -475,20 +510,14 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 	if err := staleSleep.Start(); err != nil {
 		t.Fatalf("start stale /bin/sleep: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(staleSleep.Process.Pid, syscall.SIGKILL)
-		_ = staleSleep.Wait()
-	})
+	cleanupLineageChild(t, staleSleep)
 
 	liveForeignSleep := exec.Command("/bin/sleep", "30")
 	liveForeignSleep.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := liveForeignSleep.Start(); err != nil {
 		t.Fatalf("start live foreign /bin/sleep: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(liveForeignSleep.Process.Pid, syscall.SIGKILL)
-		_ = liveForeignSleep.Wait()
-	})
+	cleanupLineageChild(t, liveForeignSleep)
 
 	trackLineageProcessPlatform(staleSleep.Process.Pid, "", LineageTags{
 		DaemonInstance: "daemon-crashed-1302",
@@ -507,7 +536,7 @@ func TestReapOperationAndStaleOrphansHandleSIPStrippedSystemBinaries(t *testing.
 	lineageRegistry.loadedDir = ""
 	lineageRegistry.mu.Unlock()
 
-	staleReport := ReapStaleOrphans(CurrentDaemonInstanceID(), os.Getpid(), "")
+	staleReport := ReapStaleOrphans(CurrentDaemonInstanceID(), os.Getpid(), "", childScope(t, staleSleep, liveForeignSleep, liveForeignDaemon, wtSleep))
 	if staleReport.Matched < 1 || staleReport.Remaining != 0 {
 		t.Fatalf("ReapStaleOrphans with persisted registry = %+v, want Matched>=1 Remaining==0", staleReport)
 	}
@@ -537,28 +566,12 @@ func TestReapStaleOrphansNeverKillsUntaggedWorktreeUserProcess(t *testing.T) {
 	launcher := exec.Command(exe, "-test.run=^TestLineageHelperProcess$")
 	launcher.Dir = wtDir
 	launcher.Env = append(os.Environ(), "LINGERX_TEST_LINEAGE_HELPER=spawn-escaped")
-	out, err := launcher.CombinedOutput()
-	if err != nil {
-		t.Fatalf("launcher failed: %v\noutput: %s", err, string(out))
-	}
-	fields := strings.Fields(strings.TrimSpace(string(out)))
-	if len(fields) != 2 {
-		t.Fatalf("unexpected launcher output %q", string(out))
-	}
-	escapedPID, err1 := strconv.Atoi(fields[0])
-	grandchildPID, err2 := strconv.Atoi(fields[1])
-	if err1 != nil || err2 != nil {
-		t.Fatalf("parse pids from %q: %v %v", string(out), err1, err2)
-	}
-	t.Cleanup(func() {
-		_ = syscall.Kill(-escapedPID, syscall.SIGKILL)
-		_ = syscall.Kill(escapedPID, syscall.SIGKILL)
-		_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
-	})
+	escaped, grandchild := launchDetachedPair(t, launcher)
+	escapedPID, grandchildPID := escaped.pid, grandchild.pid
 
 	time.Sleep(50 * time.Millisecond)
 
-	report := ReapStaleOrphans(CurrentDaemonInstanceID(), os.Getpid(), taskWorkspacesRoot)
+	report := ReapStaleOrphans(CurrentDaemonInstanceID(), os.Getpid(), taskWorkspacesRoot, fixtureScope(escaped, grandchild))
 	if report.Matched != 0 || report.Signaled != 0 {
 		t.Fatalf("expected ReapStaleOrphans to skip untagged path-only process, got %+v", report)
 	}

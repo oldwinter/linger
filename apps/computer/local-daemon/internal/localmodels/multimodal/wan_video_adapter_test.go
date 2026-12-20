@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -49,15 +48,7 @@ func runMockWanHelperProcess(args []string) {
 		}
 		_ = os.WriteFile(probeFile, []byte(verdict), 0o600)
 	}
-	if grandchildFile := os.Getenv("LINGER_TEST_SPAWN_GRANDCHILD_FILE"); grandchildFile != "" {
-		if selfExe, exeErr := os.Executable(); exeErr == nil {
-			child := exec.Command(selfExe)
-			child.Env = []string{"LINGER_TEST_SLEEP_GRANDCHILD=1"}
-			if startErr := child.Start(); startErr == nil {
-				_ = os.WriteFile(grandchildFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
-			}
-		}
-	}
+	spawnMockGrandchild()
 	if sleepMs := os.Getenv("LINGER_TEST_SLEEP_MS"); sleepMs != "" {
 		if ms, err := strconv.Atoi(sleepMs); err == nil && ms > 0 {
 			time.Sleep(time.Duration(ms) * time.Millisecond)
