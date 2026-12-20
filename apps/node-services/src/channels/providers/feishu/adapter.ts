@@ -89,10 +89,29 @@ interface DeferredCardCallback {
   readonly attempt: number;
 }
 
+interface CardIdentity {
+  readonly messageId: string | undefined;
+  readonly tag: string;
+  readonly decisionId: string;
+  readonly kind: "approval" | "question" | undefined;
+  readonly version: number | undefined;
+  readonly stepIndex: number | undefined;
+  readonly selectionRevision: number | undefined;
+}
+
+interface QueuedCardPatch {
+  readonly messageId: string;
+  readonly card: Record<string, unknown>;
+  readonly identity: CardIdentity;
+  readonly ctx: AdapterRunContext;
+  readonly attempt: number;
+}
+
 const MAX_DEDUP_IDS = 2_000;
 const MAX_QUOTE_CACHE = 200;
 const MAX_DEFERRED_CARD_CALLBACKS = 64;
 const MAX_DEFERRED_CARD_RETRIES = 5;
+const MAX_CARD_PATCHES = 64;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -298,8 +317,13 @@ export class FeishuAdapter implements ChannelAdapter {
   readonly #queue: QueuedEvent[] = [];
   readonly #deferredCardQueue: DeferredCardCallback[] = [];
   readonly #deferredCardKeys = new Set<string>();
+  readonly #seenCardActionIds = new Map<string, number>();
+  readonly #cardPatchQueue: string[] = [];
+  readonly #cardPatchKeys = new Set<string>();
+  readonly #cardPatches = new Map<string, QueuedCardPatch>();
   #draining = false;
   #drainingDeferredCards = false;
+  #drainingCardPatches = false;
   #remoteUserId: string | undefined;
   #runSignal: AbortSignal | undefined;
   #cooldownUntilMs: number;
@@ -480,6 +504,8 @@ export class FeishuAdapter implements ChannelAdapter {
       this.#client.close();
       this.#tokens.clear();
       this.#clearDeferredCardCallbacks();
+      this.#clearCardPatches();
+      this.#seenCardActionIds.clear();
       this.#runSignal = undefined;
     }
   }
@@ -760,18 +786,22 @@ export class FeishuAdapter implements ChannelAdapter {
     );
     const parsed = parseFeishuCardAction(value);
     if (!parsed) return;
+    if (attempt === 0 && this.#isDuplicateCardAction(payload)) return;
     const pendingCard = this.#pendingCard;
     const decisionId = pendingCard?.decisionId;
     const activeRef = this.#activeCardRef;
     const callbackMessageId = cardCallbackMessageId(payload);
-    if (!decisionId || !activeRef) {
+    const deferIfNeeded = (): void => {
       const probe = buildChannelCallbackDeferralProbe(
         parsed,
         callbackMessageId,
       );
       if (ctx.shouldDeferCardCallback?.(probe)) {
-        this.#enqueueDeferredCardCallback(payload, ctx, attempt);
+        this.#enqueueDeferredCardCallback(payload, ctx, attempt + 1);
       }
+    };
+    if (!decisionId || !activeRef) {
+      deferIfNeeded();
       return;
     }
     if (
@@ -782,36 +812,59 @@ export class FeishuAdapter implements ChannelAdapter {
         callbackMessageId,
         selectionRevision: this.#selectionRevision,
       })
-    )
+    ) {
+      // A persisted card can advance while the adapter still holds its prior
+      // snapshot. Give the supervisor a chance to hydrate before rejecting.
+      deferIfNeeded();
       return;
+    }
     if (parsed.kind === "checkbox_toggle") {
-      if (this.#selection.has(parsed.optionIndex))
-        this.#selection.delete(parsed.optionIndex);
-      else this.#selection.add(parsed.optionIndex);
-      this.#selectionRevision += 1;
-      this.#activeCardRef = {
+      const beforeIdentity = this.#cardIdentity(activeRef);
+      const nextSelection = new Set(this.#selection);
+      if (nextSelection.has(parsed.optionIndex))
+        nextSelection.delete(parsed.optionIndex);
+      else nextSelection.add(parsed.optionIndex);
+      const nextRevision = this.#selectionRevision + 1;
+      const nextActiveCardRef: ChannelPersistedCardRef<string> = {
         ...activeRef,
-        selectedCheckboxes: [...this.#selection].sort((a, b) => a - b),
-        selectionRevision: this.#selectionRevision,
+        selectedCheckboxes: [...nextSelection].sort((a, b) => a - b),
+        selectionRevision: nextRevision,
       };
       const card = buildFeishuInteractiveCard(
         pendingCard,
-        this.#selection,
-        this.#selectionRevision,
+        nextSelection,
+        nextRevision,
       );
-      await ctx.onStatus({
-        runtimeStatus: "connected",
-        adapterStatePatch: this.getPendingCardStatePatch(pendingCard),
-      });
+      const persisted = await ctx
+        .onStatus({
+          runtimeStatus: "connected",
+          adapterStatePatch: { active_card_ref: nextActiveCardRef },
+        })
+        .then((result) => result === true)
+        .catch(() => false);
+      if (!persisted) {
+        this.#enqueueDeferredCardCallback(payload, ctx, attempt + 1);
+        return;
+      }
+      if (
+        ctx.signal.aborted ||
+        isNodeAirgapBlockingOutbound() ||
+        !this.#cardIdentityMatches(beforeIdentity) ||
+        this.#pendingCard !== pendingCard
+      ) {
+        return;
+      }
+      this.#selection = nextSelection;
+      this.#selectionRevision = nextRevision;
+      this.#activeCardRef = nextActiveCardRef;
       if (this.#cardMessageId) {
-        await updateFeishuInteractiveCard({
-          region: this.#region,
-          tokenManager: this.#tokens,
+        this.#enqueueCardPatch({
           messageId: this.#cardMessageId,
           card: card as unknown as Record<string, unknown>,
-          signal: ctx.signal,
-          fetchImpl: this.#fetchImpl,
-        }).catch(() => undefined);
+          identity: this.#cardIdentity(nextActiveCardRef),
+          ctx,
+          attempt,
+        });
       }
       return;
     }
@@ -849,7 +902,7 @@ export class FeishuAdapter implements ChannelAdapter {
       answerText,
       signal: ctx.signal,
     });
-    if (outcome === "deferred") {
+    if (outcome === "deferred" || outcome === "error") {
       this.#enqueueDeferredCardCallback(payload, ctx, attempt + 1);
       return;
     }
@@ -891,14 +944,13 @@ export class FeishuAdapter implements ChannelAdapter {
           })),
         };
       });
-      await updateFeishuInteractiveCard({
-        region: this.#region,
-        tokenManager: this.#tokens,
+      this.#enqueueCardPatch({
         messageId: submittedMessageId,
         card: { ...card, elements: disabledElements },
-        signal: ctx.signal,
-        fetchImpl: this.#fetchImpl,
-      }).catch(() => undefined);
+        identity: preSubmitIdentity,
+        ctx,
+        attempt,
+      });
     }
   }
 
@@ -909,6 +961,141 @@ export class FeishuAdapter implements ChannelAdapter {
       record(nested(payload, "event")) ?? payload,
     );
     return `${eventId}|${messageId}|${value}`;
+  }
+
+  #isDuplicateCardAction(payload: Record<string, unknown>): boolean {
+    const now = Date.now();
+    this.#pruneSeen(this.#seenCardActionIds, now);
+    const eventId = stringValue(nested(payload, "header", "event_id"));
+    const messageId = cardCallbackMessageId(payload) ?? "";
+    const value = cardActionValueFromEvent(
+      record(nested(payload, "event")) ?? payload,
+    );
+    const key = eventId
+      ? `event:${eventId}`
+      : `action:${messageId}:${value ?? ""}`;
+    if (this.#seenCardActionIds.has(key)) return true;
+    this.#seenCardActionIds.set(key, now);
+    while (this.#seenCardActionIds.size > MAX_DEDUP_IDS)
+      this.#seenCardActionIds.delete(
+        this.#seenCardActionIds.keys().next().value as string,
+      );
+    return false;
+  }
+
+  #cardIdentity(
+    ref: Pick<
+      ChannelPersistedCardRef<string>,
+      | "messageId"
+      | "tag"
+      | "decisionId"
+      | "kind"
+      | "version"
+      | "stepIndex"
+      | "selectionRevision"
+    >,
+  ): CardIdentity {
+    return {
+      messageId: ref.messageId,
+      tag: ref.tag,
+      decisionId: ref.decisionId,
+      kind: ref.kind,
+      version: ref.version,
+      stepIndex: ref.stepIndex,
+      selectionRevision: ref.selectionRevision,
+    };
+  }
+
+  #cardIdentityMatches(identity: CardIdentity): boolean {
+    const current = this.#activeCardRef;
+    if (!current) return false;
+    const currentIdentity = this.#cardIdentity(current);
+    return (
+      this.#cardMessageId === identity.messageId &&
+      currentIdentity.messageId === identity.messageId &&
+      currentIdentity.tag === identity.tag &&
+      currentIdentity.decisionId === identity.decisionId &&
+      currentIdentity.kind === identity.kind &&
+      currentIdentity.version === identity.version &&
+      currentIdentity.stepIndex === identity.stepIndex &&
+      currentIdentity.selectionRevision === identity.selectionRevision
+    );
+  }
+
+  #enqueueCardPatch(item: QueuedCardPatch): void {
+    if (
+      item.attempt > MAX_DEFERRED_CARD_RETRIES ||
+      item.ctx.signal.aborted ||
+      isNodeAirgapBlockingOutbound()
+    ) {
+      return;
+    }
+    const existing = this.#cardPatches.get(item.messageId);
+    if (!existing && this.#cardPatches.size >= MAX_CARD_PATCHES) {
+      this.#logger.log("warn", "channels.feishu_card_patch_queue_full", {
+        binding_id: this.#bindingId,
+      });
+      return;
+    }
+    this.#cardPatches.set(item.messageId, item);
+    if (!this.#cardPatchKeys.has(item.messageId)) {
+      this.#cardPatchKeys.add(item.messageId);
+      this.#cardPatchQueue.push(item.messageId);
+    }
+    void this.#drainCardPatches();
+  }
+
+  async #drainCardPatches(): Promise<void> {
+    if (this.#drainingCardPatches) return;
+    this.#drainingCardPatches = true;
+    try {
+      while (
+        this.#cardPatchQueue.length > 0 &&
+        !isNodeAirgapBlockingOutbound()
+      ) {
+        const messageId = this.#cardPatchQueue.shift();
+        if (!messageId) continue;
+        this.#cardPatchKeys.delete(messageId);
+        const item = this.#cardPatches.get(messageId);
+        if (!item) continue;
+        const delayMs = Math.min(5_000, 100 * 2 ** item.attempt);
+        await this.#sleepImpl(delayMs, item.ctx.signal).catch(() => undefined);
+        if (this.#cardPatches.get(messageId) !== item) continue;
+        if (
+          item.ctx.signal.aborted ||
+          isNodeAirgapBlockingOutbound() ||
+          !this.#cardIdentityMatches(item.identity)
+        ) {
+          this.#cardPatches.delete(messageId);
+          continue;
+        }
+        try {
+          await updateFeishuInteractiveCard({
+            region: this.#region,
+            tokenManager: this.#tokens,
+            messageId: item.messageId,
+            card: item.card,
+            signal: item.ctx.signal,
+            fetchImpl: this.#fetchImpl,
+          });
+          if (this.#cardPatches.get(messageId) === item)
+            this.#cardPatches.delete(messageId);
+        } catch {
+          if (this.#cardPatches.get(messageId) === item) {
+            this.#cardPatches.delete(messageId);
+            this.#enqueueCardPatch({ ...item, attempt: item.attempt + 1 });
+          }
+        }
+      }
+    } finally {
+      this.#drainingCardPatches = false;
+    }
+  }
+
+  #clearCardPatches(): void {
+    this.#cardPatchQueue.length = 0;
+    this.#cardPatchKeys.clear();
+    this.#cardPatches.clear();
   }
 
   #enqueueDeferredCardCallback(
@@ -949,12 +1136,13 @@ export class FeishuAdapter implements ChannelAdapter {
         const delayMs = Math.min(5_000, 100 * 2 ** item.attempt);
         await this.#sleepImpl(delayMs, item.ctx.signal).catch(() => undefined);
         if (item.ctx.signal.aborted || isNodeAirgapBlockingOutbound()) {
-          this.#deferredCardKeys.delete(item.key);
+          this.#clearDeferredCardCallbacks();
           break;
         }
         this.#deferredCardKeys.delete(item.key);
         await this.#handleCard(item.payload, item.ctx, item.attempt);
       }
+      if (isNodeAirgapBlockingOutbound()) this.#clearDeferredCardCallbacks();
     } finally {
       this.#drainingDeferredCards = false;
     }
