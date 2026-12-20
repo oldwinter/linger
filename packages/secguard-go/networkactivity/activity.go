@@ -24,16 +24,17 @@ const Retention = 15 * time.Minute
 
 // Canonical traffic source names recorded in networkactivity events.
 const (
-	SourceModel      = "model"
-	SourceSearch     = "search"
-	SourceSync       = "sync"
-	SourceRelay      = "relay"
-	SourceGarden     = "garden"
-	SourceGateway    = "gateway"
-	SourceWorldRadio = "world_radio"
-	SourceAtlasVideo = "atlas_video"
-	SourceTrustA2A   = "trust_a2a"
-	SourceBrowser    = "browser"
+	SourceModel           = "model"
+	SourceSearch          = "search"
+	SourceSync            = "sync"
+	SourceRelay           = "relay"
+	SourceGarden          = "garden"
+	SourceGateway         = "gateway"
+	SourceWorldRadio      = "world_radio"
+	SourceAtlasVideo      = "atlas_video"
+	SourceCitationFavicon = "citation_favicon"
+	SourceTrustA2A        = "trust_a2a"
+	SourceBrowser         = "browser"
 )
 
 // ReasonBlockedByAirgap tags network activity events stopped before dialing by
@@ -164,7 +165,7 @@ func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, 
 		kind = "unknown"
 	}
 	cleanedHost := target(targetHost)
-	if source == SourceWorldRadio || source == SourceBrowser || source == SourceAtlasVideo {
+	if source == SourceWorldRadio || source == SourceBrowser || source == SourceAtlasVideo || source == SourceCitationFavicon {
 		cleanedHost = sanitizeWorldRadioHost(targetHost)
 	}
 	l.record(Event{

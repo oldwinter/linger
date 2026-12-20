@@ -639,6 +639,220 @@ function findDocumentExcerpt(
  * code blocks/spans, and `[vault:lvlt_...]` markers (which are rendered by
  * `LocalVaultCitationsCard`).
  */
+const RESOURCE_PAIR_SEGMENTS = new Set([
+  "abs",
+  "articles",
+  "blob",
+  "commit",
+  "commits",
+  "discussions",
+  "doc",
+  "docs",
+  "dp",
+  "issue",
+  "issues",
+  "notes",
+  "p",
+  "pages",
+  "pdf",
+  "posts",
+  "pull",
+  "pulls",
+  "releases",
+  "rfc",
+  "status",
+  "tag",
+  "tree",
+  "v",
+  "video",
+  "watch",
+  "wiki",
+]);
+
+function parsedPathSegments(rawUrl: string | undefined): {
+  readonly segments: readonly string[];
+  readonly search: string;
+} {
+  if (!rawUrl) return { segments: [], search: "" };
+  try {
+    const parsed = new URL(rawUrl);
+    const decoded = decodePathSafely(parsed.pathname).replace(/\/+$/u, "");
+    const segments = decoded
+      .split("/")
+      .map((part) => part.trim())
+      .filter(Boolean);
+    return { segments, search: parsed.search };
+  } catch {
+    return { segments: [], search: "" };
+  }
+}
+
+function compactSearchSuffix(search: string): string {
+  if (!search || search === "?") return "";
+  return truncateText(search, 24);
+}
+
+/**
+ * Reports whether a web citation carries a meaningful human-authored title
+ * distinct from its bare host or auto-generated `host/path` fallback.
+ */
+export function hasDistinctWebTitle(citation: ReferenceCitation): boolean {
+  if (citation.kind !== "web") return false;
+  const title = citation.title.trim();
+  if (!title || /^https?:\/\//i.test(title)) return false;
+
+  const lowerTitle = title.toLowerCase();
+  const host = (citation.host ?? "").trim().toLowerCase();
+  if (!host) return true;
+
+  if (
+    lowerTitle === host ||
+    lowerTitle === `www.${host}` ||
+    lowerTitle.startsWith(`${host}/`) ||
+    lowerTitle.startsWith(`www.${host}/`)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function extractDistinctPathLabel(
+  citation: ReferenceCitation,
+  siblings: readonly ReferenceCitation[],
+): string | null {
+  const { segments, search } = parsedPathSegments(citation.url);
+  const siblingInfos = siblings
+    .filter((item) => item.id !== citation.id)
+    .map((item) => parsedPathSegments(item.url));
+
+  const samePathCollision = siblingInfos.some(
+    (other) =>
+      other.segments.length === segments.length &&
+      other.segments.every((seg, idx) => seg === segments[idx]),
+  );
+
+  if (segments.length === 0) {
+    return search ? compactSearchSuffix(search) : null;
+  }
+
+  let base: string;
+  if (segments.length === 1) {
+    base = `/${segments[0]!}`;
+  } else {
+    const prev = segments[segments.length - 2]!;
+    const last = segments[segments.length - 1]!;
+    if (RESOURCE_PAIR_SEGMENTS.has(prev.toLowerCase())) {
+      base = `/${prev}/${last}`;
+    } else {
+      const lastCollides = siblingInfos.some(
+        (other) =>
+          other.segments.length > 0 &&
+          other.segments[other.segments.length - 1] === last,
+      );
+      if (!lastCollides) {
+        base = `\u2026/${last}`;
+      } else if (segments.length === 2) {
+        base = `/${prev}/${last}`;
+      } else {
+        base = `\u2026/${prev}/${last}`;
+      }
+    }
+  }
+
+  if (samePathCollision && search) {
+    return `${base}${compactSearchSuffix(search)}`;
+  }
+  return base;
+}
+
+/**
+ * Computes compact, distinctive chip labels for all citations in a message so
+ * same-domain links (e.g. multiple GitHub PRs or bare docs URLs) never collapse
+ * into identical repeated host pills.
+ */
+export function deriveCitationChipLabels(
+  citations: readonly ReferenceCitation[],
+): ReadonlyMap<string, string> {
+  const labels = new Map<string, string>();
+  const webByHost = new Map<string, ReferenceCitation[]>();
+
+  for (const citation of citations) {
+    if (citation.kind !== "web") continue;
+    const hostKey = (citation.host ?? "").trim().toLowerCase();
+    if (!hostKey) continue;
+    const group = webByHost.get(hostKey);
+    if (group) group.push(citation);
+    else webByHost.set(hostKey, [citation]);
+  }
+
+  for (const citation of citations) {
+    if (citation.kind !== "web") {
+      labels.set(citation.id, citation.title);
+      continue;
+    }
+
+    const hostKey = (citation.host ?? "").trim().toLowerCase();
+    const sameHostSiblings = hostKey ? (webByHost.get(hostKey) ?? []) : [];
+
+    if (hasDistinctWebTitle(citation)) {
+      labels.set(citation.id, citation.title);
+      continue;
+    }
+
+    if (sameHostSiblings.length > 1) {
+      const tail = extractDistinctPathLabel(citation, sameHostSiblings);
+      if (tail) {
+        labels.set(citation.id, tail);
+        continue;
+      }
+    }
+
+    labels.set(citation.id, citation.host ?? citation.title);
+  }
+
+  // Second pass: if two citations on the same host share an identical label
+  // (for example, two Markdown links both titled "View PR"), append a compact
+  // distinguishing path tail.
+  for (const sameHostSiblings of webByHost.values()) {
+    if (sameHostSiblings.length < 2) continue;
+    const byLabel = new Map<string, ReferenceCitation[]>();
+    for (const item of sameHostSiblings) {
+      const current = labels.get(item.id) ?? item.title;
+      const bucket = byLabel.get(current);
+      if (bucket) bucket.push(item);
+      else byLabel.set(current, [item]);
+    }
+    for (const [sharedLabel, group] of byLabel) {
+      if (group.length < 2) continue;
+      for (const item of group) {
+        const tail = extractDistinctPathLabel(item, group);
+        if (tail && tail !== sharedLabel) {
+          labels.set(item.id, `${sharedLabel} \u00b7 ${tail}`);
+        }
+      }
+    }
+  }
+
+  return labels;
+}
+
+/**
+ * Formats the full hover tooltip (`title`) for a citation chip, preserving
+ * both the human-readable title and sanitized domain/path.
+ */
+export function formatCitationChipTooltip(citation: ReferenceCitation): string {
+  if (citation.kind !== "web") {
+    return citation.title;
+  }
+  const sanitized = citation.url
+    ? formatSanitizedUrlDisplay(citation.url)
+    : (citation.host ?? "");
+  if (hasDistinctWebTitle(citation) && sanitized) {
+    return `${citation.title} \u00b7 ${sanitized}`;
+  }
+  return sanitized || citation.title;
+}
+
 export function extractMessageCitations(
   message: TeamHubMessage,
   options?: ExtractCitationsOptions,

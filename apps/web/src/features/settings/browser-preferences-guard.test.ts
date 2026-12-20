@@ -31,6 +31,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Coarse local module visit counters (`linger.desktopUpdate.recentActivity.v1`) used strictly to rank What's New highlights locally; not a user preference.",
   "features/evolution-atlas/evolution-atlas-storage.ts":
     "Evolution Atlas seen-edition watermark and explored-milestone markers (`lingerx.evolutionAtlas.*`), managed inline inside the Evolution Atlas; clearing browser caches must not reset explored progress.",
+  "features/helpers/citations-lingerx/citation-favicon-preference.ts":
+    "Citation website favicon auto-load privacy preference (`linger.citation-favicons.auto-load.v1`), owned by Settings -> System -> Network activity; clearing browser caches must not silently re-enable an explicitly turned-off privacy switch.",
   "features/herdr-core/terminal-project.ts":
     "Per-account, Computer and Room terminal layout and local launch receipts, managed inside the terminal workspace.",
   "features/labs/experimental-features-store.ts":

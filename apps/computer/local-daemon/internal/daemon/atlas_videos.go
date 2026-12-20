@@ -3,9 +3,11 @@ package daemon
 import (
 	"log/slog"
 	"net/url"
+	"path/filepath"
 	"strings"
 
 	av "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/atlasvideos"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/citationfavicons"
 )
 
 func resolveDefaultAtlasVideos(d *Daemon, explicit *av.Gateway, extraAllowedOrigins []string) *av.Gateway {
@@ -23,11 +25,17 @@ func resolveDefaultAtlasVideos(d *Daemon, explicit *av.Gateway, extraAllowedOrig
 	}
 	allowed = append(allowed, extraAllowedOrigins...)
 
+	faviconProxy := citationfavicons.New(citationfavicons.Options{
+		CacheDirectory: filepath.Join(d.stateDirectory, "favicons"),
+	})
+
 	gw, err := av.NewGateway(av.GatewayOptions{
 		StateDirectory: d.stateDirectory,
 		AllowedOrigins: allowed,
+		FaviconHandler: faviconProxy,
 	})
 	if err != nil {
+		faviconProxy.Close()
 		slog.Warn("atlas_videos.init_failed", "error", err)
 		return nil
 	}
