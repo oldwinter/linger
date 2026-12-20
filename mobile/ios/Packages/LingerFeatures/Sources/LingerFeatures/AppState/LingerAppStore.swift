@@ -70,10 +70,36 @@ public final class LingerAppStore {
     public var bannerError: String?
     public var toastMessage: String?
     public var toastIsError: Bool = false
+    public var toastActionLabel: String?
+    public var toastAction: (() -> Void)?
     public var isStarting: Bool = false
     public var startupError: String?
     public var lastHealthCheckPassed: Bool?
     public var activeShowcaseSheet: Wave1ShowcaseSection
+
+    // Wave 3 Rooms & Chat state
+    public var chatNavigationPath: [String] = []
+    public var selectedRoomId: String?
+    public var roomDetailsById: [String: RoomDetailScopeDTO] = [:]
+    public var roomInspectById: [String: RoomInspectDTO] = [:]
+    public var pinnedMessageIdsByRoom: [String: Set<String>] = [:]
+    public var mutedRoomIds: Set<String> = []
+    public var uploadsByRoom: [String: [ComposerUploadItem]] = [:]
+    public var streamingMessageByRoom: [String: MessageDTO] = [:]
+    public var focusCoordinator: MessageFocusCoordinator = MessageFocusCoordinator()
+    public var draftRevision: UInt64 = 0
+    public var isLoadingEarlierByRoom: [String: Bool] = [:]
+    public var showRoomCreateSheet: Bool = false
+    public var showRoomOrganizeSheet: Bool = false
+    public var roomsInitialSearchQuery: String = ""
+    public var roomsSearchOpen: Bool = false
+    public var debugOpenLightboxOnLaunch: Bool = false
+    public var debugActionsMessageId: String?
+    public var debugRoutineMessageId: String?
+    public var debugOpenInspectorOnLaunch: Bool = false
+    public var debugScrollUpOnLaunch: Bool = false
+    public var debugScrollUpTrigger: UInt64 = 0
+    public var debugJumpToLatestTrigger: UInt64 = 0
 
     // Security, Isolation & Discovery
     public let isolation: AccountIsolationCoordinator
@@ -85,9 +111,16 @@ public final class LingerAppStore {
     // Debug / QA playback flags
     public var autoplayDemo: Bool { launchConfig.autoplayDemo }
     public var autoplayWave2: Bool { launchConfig.autoplayWave2 }
+    public var autoplayWave3: Bool { launchConfig.autoplayWave3 }
 
-    private let bridge: any CoreBridgeClient
-    private let launchConfig: LaunchConfiguration
+    internal let bridge: any CoreBridgeClient
+    internal let launchConfig: LaunchConfiguration
+    internal var coreCacheDirPath: String = ""
+    internal var demoExtraRooms: [RoomListItemDTO] = []
+    internal var demoWeeklyLoadedEarlier: Bool = false
+    internal var demoLocalSentMessagesByRoom: [String: [MessageDTO]] = [:]
+    internal var demoStreamTasksByRoom: [String: Task<Void, Never>] = [:]
+    internal var lastResolvedSystemDark: Bool = false
     private var started = false
     private var lastSnapshotRev: UInt64 = 0
     private var lastCoreTransientError: String?
@@ -345,8 +378,10 @@ public final class LingerAppStore {
 
         _ = TownFontRegistry.registerBundledFonts()
         probeNativeExtensions()
+        lastResolvedSystemDark = systemDark
 
         let dirs = prepareCoreDirectories()
+        coreCacheDirPath = dirs.cacheDir
         let config = StartConfigDTO(
             dataDir: dirs.dataDir,
             cacheDir: dirs.cacheDir,
@@ -391,6 +426,7 @@ public final class LingerAppStore {
             }
 
             applyWave2DebugLaunchConfiguration()
+            await applyWave3DebugLaunchConfiguration()
             await flushDeepLinksIfReady()
         } catch {
             startupError = error.localizedDescription
@@ -543,6 +579,7 @@ public final class LingerAppStore {
 
                 if prevDemo && !decodedCore.demoMode {
                     isolation.reset(reason: .demoModeToggled)
+                    clearWave3TransientChatState()
                 }
 
                 // Sync lock state from core (e.g. cold-start lock)
@@ -555,7 +592,10 @@ public final class LingerAppStore {
 
                 // Reconcile multi-host / multi-account isolation boundary
                 let scopeKey = decodedCore.identityScopeKey(nativeCoreActive: diagnostics.isNativeActive)
-                isolation.reconcile(with: scopeKey, biometricLocked: lockController.isLocked)
+                let purged = isolation.reconcile(with: scopeKey, biometricLocked: lockController.isLocked)
+                if purged {
+                    clearWave3TransientChatState()
+                }
                 rebindModeSession()
             }
             if let decodedHosts = resp.decodeScope([HostProfileDTO].self, forKey: "hosts") {
@@ -565,13 +605,13 @@ public final class LingerAppStore {
                 coreDiscoveredHosts = decodedDiscovered
             }
             if let decodedRooms = resp.decodeScope(RoomsScopeDTO.self, forKey: "rooms") {
-                roomsScope = decodedRooms
+                roomsScope = enrichedRoomsScope(decodedRooms)
             }
             if let decodedLive = resp.decodeScope(LiveScopeDTO.self, forKey: "live") {
                 liveScope = decodedLive
             }
             if let decodedLibrary = resp.decodeScope(LibraryScopeDTO.self, forKey: "library") {
-                libraryScope = decodedLibrary
+                libraryScope = enrichedLibraryScope(decodedLibrary)
             }
             if let decodedSettings = resp.decodeScope(SettingsScopeDTO.self, forKey: "settings") {
                 let existingDevices = settingsScope.companionDevices
@@ -901,6 +941,7 @@ public final class LingerAppStore {
 
         // Atomic anti-leak barrier BEFORE activating the target host.
         isolation.reset(reason: .hostSwitched)
+        clearWave3TransientChatState()
         hostProbes.removeAll()
         simulatedOfflineOverride = false
 
@@ -1090,6 +1131,7 @@ public final class LingerAppStore {
         isBusy = true
         defer { isBusy = false }
         isolation.reset(reason: .disconnected)
+        clearWave3TransientChatState()
         simulatedActiveHostOverride = nil
         simulatedOfflineOverride = false
         _ = await bridge.dispatch(type: "demo.disable")
@@ -1212,6 +1254,9 @@ public final class LingerAppStore {
             payload: .object(["theme": .string(next.rawValue)])
         )
         await refreshAllScopes(scopes: ["core", "settings"])
+        if core.demoMode, let rid = activeOpenRoomId {
+            await refreshRoomDetail(roomId: rid)
+        }
     }
 
     public func setLanguage(_ next: AppLanguagePreference) async {
@@ -1221,7 +1266,10 @@ public final class LingerAppStore {
             type: "prefs.setLanguage",
             payload: .object(["language": .string(next.rawValue)])
         )
-        await refreshAllScopes(scopes: ["core", "settings"])
+        await refreshAllScopes(scopes: core.demoMode ? ["core", "settings", "rooms", "library"] : ["core", "settings"])
+        if core.demoMode, let rid = activeOpenRoomId {
+            await refreshRoomDetail(roomId: rid)
+        }
     }
 
     public func setHapticsEnabled(_ enabled: Bool) async {
@@ -1388,8 +1436,9 @@ public final class LingerAppStore {
             switch destination {
             case .approvals:
                 selectTab(.live)
-            case .room:
+            case .room(let roomId):
                 selectTab(.rooms)
+                Task { await openRoom(roomId) }
             case .helpers, .helper:
                 selectTab(.more)
             case .pair, .none:
@@ -1457,13 +1506,22 @@ public final class LingerAppStore {
         Task { _ = await bridge.dispatch(type: "lifecycle.clearError") }
     }
 
-    public func showToast(_ message: String, isError: Bool = false) {
+    public func showToast(
+        _ message: String,
+        isError: Bool = false,
+        actionLabel: String? = nil,
+        onAction: (() -> Void)? = nil
+    ) {
         toastMessage = message
         toastIsError = isError
+        toastActionLabel = actionLabel
+        toastAction = onAction
     }
 
     public func dismissToast() {
         toastMessage = nil
+        toastActionLabel = nil
+        toastAction = nil
     }
 
     // MARK: - Core Event Stream & Helpers
@@ -1478,6 +1536,9 @@ public final class LingerAppStore {
                 switch envelope.type {
                 case "snapshot.changed":
                     await self.refreshAllScopes()
+                    if let activeRoom = self.activeOpenRoomId {
+                        await self.refreshRoomDetail(roomId: activeRoom)
+                    }
                 case "route.changed":
                     if let ev = try? envelope.data?.decode(RouteEventDTO.self),
                        ev.kind == "upgrade",

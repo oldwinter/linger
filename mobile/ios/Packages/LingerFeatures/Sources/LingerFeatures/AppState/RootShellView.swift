@@ -73,11 +73,16 @@ public struct RootShellView: View {
             }
 
             if let toast = store.toastMessage, !showLockCover {
-                TownToastBar(message: toast, isError: store.toastIsError) {
+                TownToastBar(
+                    message: toast,
+                    isError: store.toastIsError,
+                    actionLabel: store.toastActionLabel,
+                    onAction: store.toastAction
+                ) {
                     store.dismissToast()
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular ? 20 : 72)
+                .padding(.bottom, store.route == .connect || horizontalSizeClass == .regular || !store.chatNavigationPath.isEmpty ? 20 : 72)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -146,7 +151,9 @@ public struct RootShellView: View {
         .task {
             await store.ensureStarted(systemDark: systemColorScheme == .dark)
             #if DEBUG
-            if store.autoplayWave2 {
+            if store.autoplayWave3 {
+                await runWave3AutoplayWalkthrough()
+            } else if store.autoplayWave2 {
                 await runWave2AutoplayWalkthrough()
             } else if store.autoplayDemo {
                 await runAutoplayWalkthrough()
@@ -156,6 +163,42 @@ public struct RootShellView: View {
     }
 
     #if DEBUG
+    private func runWave3AutoplayWalkthrough() async {
+        // 1. Rooms Home with Scheme A status grouping (Needs confirmation / In progress / Completed)
+        store.activeTab = .rooms
+        store.route = .main(.rooms)
+        try? await Task.sleep(for: .milliseconds(1800))
+
+        // 2. Open Weekly Report chat showing rich Markdown, GFM table, obsidian Swift code plate & attachments
+        await store.openRoom(Wave3DemoFixtures.weeklyRoomId)
+        try? await Task.sleep(for: .milliseconds(2200))
+
+        // 3. Type scoped draft and toggle Light -> Dark appearance proving draft retention
+        let sampleDraft = TownL10n.string("ios_demo_weekly_draft_sample", language: store.languagePreference)
+        store.updateDraft(roomId: Wave3DemoFixtures.weeklyRoomId, text: sampleDraft)
+        try? await Task.sleep(for: .milliseconds(1200))
+        await store.setTheme(.light)
+        try? await Task.sleep(for: .milliseconds(1400))
+        await store.setTheme(.dark)
+        try? await Task.sleep(for: .milliseconds(1200))
+
+        // 4. Scroll up away from bottom (showing Jump-to-Latest pill) then tap Jump-to-Latest
+        store.debugScrollUpTrigger &+= 1
+        try? await Task.sleep(for: .milliseconds(1600))
+        store.debugJumpToLatestTrigger &+= 1
+        try? await Task.sleep(for: .milliseconds(1400))
+
+        // 5. Return to Rooms Home, open search & filter
+        store.popCurrentRoom()
+        try? await Task.sleep(for: .milliseconds(1100))
+        store.roomsSearchOpen = true
+        store.roomsInitialSearchQuery = "Scout"
+        try? await Task.sleep(for: .milliseconds(1500))
+        store.roomsSearchOpen = false
+        store.roomsInitialSearchQuery = ""
+        try? await Task.sleep(for: .milliseconds(1000))
+    }
+
     private func runWave2AutoplayWalkthrough() async {
         store.seedMultiHostDemoFixtures()
         // 1. Connect screen -> open PIN / manual pairing -> enter workspace
@@ -229,20 +272,23 @@ public struct RootShellView: View {
     #endif
 
     private var compactBottomBarShell: some View {
-        VStack(spacing: 0) {
+        let hideBottomBar = store.activeTab == .rooms && !store.chatNavigationPath.isEmpty
+        return VStack(spacing: 0) {
             tabContent(for: store.activeTab)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            TownHairline(color: colors.borderHairline)
+            if !hideBottomBar {
+                TownHairline(color: colors.borderHairline)
 
-            HStack(spacing: 0) {
-                ForEach(visibleTabs) { tab in
-                    bottomBarButton(tab)
+                HStack(spacing: 0) {
+                    ForEach(visibleTabs) { tab in
+                        bottomBarButton(tab)
+                    }
                 }
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+                .background(colors.dockGlass)
             }
-            .padding(.top, 6)
-            .padding(.bottom, 4)
-            .background(colors.dockGlass)
         }
         .background(colors.canvasFlush.ignoresSafeArea())
     }

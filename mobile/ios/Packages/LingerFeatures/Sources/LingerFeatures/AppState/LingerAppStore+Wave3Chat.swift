@@ -1,0 +1,1111 @@
+import Foundation
+import LingerCoreBridge
+import LingerDesignSystem
+import LingerDomain
+import SwiftUI
+
+extension LingerAppStore {
+    /// Currently open room in the chat navigation stack or split-view detail column.
+    public var activeOpenRoomId: String? {
+        chatNavigationPath.last ?? selectedRoomId
+    }
+
+    // MARK: - Demo Scope Enrichment
+
+    internal func enrichedRoomsScope(_ raw: RoomsScopeDTO) -> RoomsScopeDTO {
+        guard core.demoMode else { return raw }
+        var copy = raw
+        if !copy.rooms.contains(where: { $0.id == Wave3DemoFixtures.weeklyRoomId }) {
+            let weekly = Wave3DemoFixtures.makeWeeklyRoomItem(language: languagePreference)
+            copy.rooms.insert(weekly, at: 0)
+        }
+        for extra in demoExtraRooms where !copy.rooms.contains(where: { $0.id == extra.id }) {
+            copy.rooms.insert(extra, at: 0)
+        }
+        return copy
+    }
+
+    internal func enrichedLibraryScope(_ raw: LibraryScopeDTO) -> LibraryScopeDTO {
+        guard core.demoMode else { return raw }
+        var copy = raw
+        if copy.skillManifests.isEmpty {
+            copy.skillManifests = Wave3DemoFixtures.defaultSkills(language: languagePreference)
+        }
+        return copy
+    }
+
+    internal func clearWave3TransientChatState() {
+        for task in demoStreamTasksByRoom.values {
+            task.cancel()
+        }
+        demoStreamTasksByRoom.removeAll()
+        chatNavigationPath.removeAll()
+        selectedRoomId = nil
+        roomDetailsById.removeAll()
+        roomInspectById.removeAll()
+        pinnedMessageIdsByRoom.removeAll()
+        mutedRoomIds.removeAll()
+        uploadsByRoom.removeAll()
+        streamingMessageByRoom.removeAll()
+        demoExtraRooms.removeAll()
+        demoLocalSentMessagesByRoom.removeAll()
+        demoWeeklyLoadedEarlier = false
+        focusCoordinator.reset()
+        draftRevision &+= 1
+    }
+
+    internal func applyWave3DebugLaunchConfiguration() async {
+        #if DEBUG
+        if let seedDraft = launchConfig.initialDraft, !seedDraft.isEmpty {
+            switch launchConfig.wave3Destination {
+            case .chat(let rid, _), .chatLightbox(let rid), .chatActions(let rid, _),
+                 .chatRoutine(let rid, _), .chatInspector(let rid), .chatScrolledUp(let rid):
+                updateDraft(roomId: rid, text: seedDraft)
+            default:
+                updateDraft(roomId: Wave3DemoFixtures.weeklyRoomId, text: seedDraft)
+            }
+        }
+        switch launchConfig.wave3Destination {
+        case .none:
+            break
+        case .roomsSearch(let q):
+            route = .main(.rooms)
+            activeTab = .rooms
+            roomsSearchOpen = true
+            roomsInitialSearchQuery = q
+        case .roomsCreate:
+            route = .main(.rooms)
+            activeTab = .rooms
+            showRoomCreateSheet = true
+        case .roomsOrganize:
+            route = .main(.rooms)
+            activeTab = .rooms
+            showRoomOrganizeSheet = true
+        case .chat(let roomId, let focusMessageId):
+            route = .main(.rooms)
+            activeTab = .rooms
+            await openRoom(roomId, focusMessageId: focusMessageId)
+        case .chatLightbox(let roomId):
+            route = .main(.rooms)
+            activeTab = .rooms
+            await openRoom(roomId)
+            debugOpenLightboxOnLaunch = true
+        case .chatActions(let roomId, let messageId):
+            route = .main(.rooms)
+            activeTab = .rooms
+            await openRoom(roomId, focusMessageId: messageId)
+            debugActionsMessageId = messageId
+        case .chatRoutine(let roomId, let messageId):
+            route = .main(.rooms)
+            activeTab = .rooms
+            await openRoom(roomId, focusMessageId: messageId)
+            debugRoutineMessageId = messageId
+        case .chatInspector(let roomId):
+            route = .main(.rooms)
+            activeTab = .rooms
+            await openRoom(roomId)
+            await loadRoomInspector(roomId: roomId)
+            debugOpenInspectorOnLaunch = true
+        case .chatScrolledUp(let roomId):
+            route = .main(.rooms)
+            activeTab = .rooms
+            await openRoom(roomId)
+            debugScrollUpOnLaunch = true
+        }
+        #endif
+    }
+
+    // MARK: - Scoped Drafts & Pending Attachments (Device/Account/Tenant/Room Isolated)
+
+    public func draftStorageKey(for roomId: String) -> String {
+        let owner = core.modeAccount() ?? (core.demoMode ? "demo" : "local")
+        let target = core.draftTarget(owner: owner)
+        let hostId = activeHostProfile?.id ?? (core.demoMode ? "host_studio_mac" : "")
+        return draftKey(target: target, roomId: roomId, hostId: hostId)
+    }
+
+    public func draftText(for roomId: String) -> String {
+        _ = draftRevision
+        return isolation.scopedDrafts.open(key: draftStorageKey(for: roomId))
+    }
+
+    public func updateDraft(roomId: String, text: String) {
+        let key = draftStorageKey(for: roomId)
+        isolation.scopedDrafts.edit(key: key, text: text)
+        draftRevision &+= 1
+        Task {
+            _ = await bridge.dispatch(
+                type: "rooms.setDraft",
+                payload: .object([
+                    "room_id": .string(roomId),
+                    "text": .string(text),
+                ])
+            )
+        }
+    }
+
+    public func pendingUploads(for roomId: String) -> [ComposerUploadItem] {
+        _ = draftRevision
+        if let inMem = uploadsByRoom[roomId] {
+            return inMem
+        }
+        let restored = isolation.scopedDrafts.openAttachments(key: draftStorageKey(for: roomId))
+        if !restored.isEmpty {
+            uploadsByRoom[roomId] = restored
+        }
+        return restored
+    }
+
+    private func persistUploads(roomId: String, items: [ComposerUploadItem]) {
+        if items.isEmpty {
+            uploadsByRoom.removeValue(forKey: roomId)
+        } else {
+            uploadsByRoom[roomId] = items
+        }
+        isolation.scopedDrafts.setAttachments(key: draftStorageKey(for: roomId), attachments: items)
+        draftRevision &+= 1
+    }
+
+    // MARK: - Room Navigation, Focus Anchors & History Pagination
+
+    public func openRoom(_ roomId: String, focusMessageId: String? = nil) async {
+        guard !roomId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        selectedRoomId = roomId
+        if chatNavigationPath.last != roomId {
+            chatNavigationPath.append(roomId)
+        }
+        if let focusMessageId, !focusMessageId.isEmpty {
+            _ = focusCoordinator.requestFocus(roomId: roomId, messageId: focusMessageId)
+        }
+        // Hydrate scoped attachments if persisted from an earlier visit / appearance toggle.
+        let key = draftStorageKey(for: roomId)
+        let savedAttachments = isolation.scopedDrafts.openAttachments(key: key)
+        if !savedAttachments.isEmpty && uploadsByRoom[roomId] == nil {
+            uploadsByRoom[roomId] = savedAttachments
+        }
+        await refreshRoomDetail(roomId: roomId, loadFromServer: true)
+        await refreshPinnedMessages(roomId: roomId)
+    }
+
+    public func requestMessageFocus(roomId: String, messageId: String) {
+        _ = focusCoordinator.requestFocus(roomId: roomId, messageId: messageId)
+    }
+
+    public func popCurrentRoom() {
+        if !chatNavigationPath.isEmpty {
+            chatNavigationPath.removeLast()
+        }
+        selectedRoomId = chatNavigationPath.last
+    }
+
+    public func roomDetail(for roomId: String) -> RoomDetailScopeDTO {
+        if let existing = roomDetailsById[roomId] {
+            return existing
+        }
+        if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
+            let built = Wave3DemoFixtures.makeWeeklyRoomDetail(
+                language: languagePreference,
+                isDark: themePreference.isDark(systemColorScheme: lastResolvedSystemDark ? .dark : .light),
+                actorAvatars: roomsScope.actorAvatars,
+                includeEarlier: demoWeeklyLoadedEarlier
+            )
+            return built
+        }
+        let fallbackRoom = roomsScope.rooms.first { $0.id == roomId }
+        return RoomDetailScopeDTO(
+            roomId: roomId,
+            room: fallbackRoom,
+            messages: demoLocalSentMessagesByRoom[roomId] ?? [],
+            hasMore: false,
+            draft: draftText(for: roomId),
+            actorAvatars: roomsScope.actorAvatars
+        )
+    }
+
+    public func refreshRoomDetail(roomId: String, loadFromServer: Bool = false) async {
+        if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
+            var detail = Wave3DemoFixtures.makeWeeklyRoomDetail(
+                language: languagePreference,
+                isDark: themePreference.isDark(systemColorScheme: lastResolvedSystemDark ? .dark : .light),
+                actorAvatars: roomsScope.actorAvatars,
+                includeEarlier: demoWeeklyLoadedEarlier
+            )
+            if let extra = demoLocalSentMessagesByRoom[roomId], !extra.isEmpty {
+                let existingIds = Set(detail.messages.map(\.id))
+                detail.messages.append(contentsOf: extra.filter { !existingIds.contains($0.id) })
+            }
+            if let existing = roomDetailsById[roomId] {
+                // Preserve optimistic reactions toggled locally in synthetic demo room.
+                let reactionsById = Dictionary(uniqueKeysWithValues: existing.messages.map { ($0.id, $0.reactions) })
+                for idx in detail.messages.indices {
+                    if let saved = reactionsById[detail.messages[idx].id], !saved.isEmpty {
+                        detail.messages[idx].reactions = saved
+                    }
+                }
+            }
+            roomDetailsById[roomId] = detail
+            isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
+            return
+        }
+
+        if loadFromServer {
+            _ = await bridge.dispatch(
+                type: "rooms.loadMessages",
+                payload: .object(["room_id": .string(roomId), "older": .bool(false)])
+            )
+        }
+        let scopeKey = "room:\(roomId)"
+        let snap = await bridge.snapshot(scopes: [scopeKey], roomId: roomId, runId: nil, sinceRev: 0)
+        if snap.ok, var detail = snap.decodeScope(RoomDetailScopeDTO.self, forKey: scopeKey) {
+            // Preserve local failed messages so user can retry without them vanishing on refresh.
+            if let existing = roomDetailsById[roomId] {
+                let failed = existing.messages.filter(\.sendFailed)
+                if !failed.isEmpty {
+                    let existingIds = Set(detail.messages.map(\.id))
+                    detail.messages.append(contentsOf: failed.filter { !existingIds.contains($0.id) })
+                }
+            }
+            if let localExtra = demoLocalSentMessagesByRoom[roomId], !localExtra.isEmpty {
+                let existingIds = Set(detail.messages.map(\.id))
+                detail.messages.append(contentsOf: localExtra.filter { !existingIds.contains($0.id) })
+            }
+            roomDetailsById[roomId] = detail
+            isolation.cacheRoomMessages(detail.messages.map(\.id), roomId: roomId)
+        }
+    }
+
+    public func loadEarlierMessages(roomId: String) async {
+        guard isLoadingEarlierByRoom[roomId] != true else { return }
+        isLoadingEarlierByRoom[roomId] = true
+        defer { isLoadingEarlierByRoom[roomId] = false }
+
+        if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
+            guard !demoWeeklyLoadedEarlier else { return }
+            demoWeeklyLoadedEarlier = true
+            await refreshRoomDetail(roomId: roomId)
+            return
+        }
+
+        let resp = await bridge.dispatch(
+            type: "rooms.loadMessages",
+            payload: .object(["room_id": .string(roomId), "older": .bool(true)])
+        )
+        if resp.ok {
+            await refreshRoomDetail(roomId: roomId)
+        } else if let err = CoreErrorSanitizer.sanitize(resp.message) {
+            showToast(err, isError: true)
+        }
+    }
+
+    // MARK: - Sending, Retrying, Streaming & Stopping
+
+    public func sendMessage(
+        roomId: String,
+        text: String,
+        replyToId: String? = nil
+    ) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentUploads = pendingUploads(for: roomId)
+        guard isComposerSendEnabled(draft: trimmed, uploads: currentUploads) else { return }
+
+        let readyUploads = currentUploads.filter { $0.status == .uploaded && !($0.uploadId?.isEmpty ?? true) }
+        let uploadIds = readyUploads.compactMap(\.uploadId)
+        let draftKey = draftStorageKey(for: roomId)
+        let finishSend = isolation.scopedDrafts.beginSending(key: draftKey)
+        persistUploads(roomId: roomId, items: [])
+        draftRevision &+= 1
+
+        if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
+            let author = ActorRefDTO(id: core.currentActorId().isEmpty ? "act_alex" : core.currentActorId(), tenantId: "ten_demo", kind: "human", displayName: "Alex")
+            let attachments = readyUploads.map { up in
+                MessageAttachmentDTO(
+                    documentId: "doc_\(up.uploadId ?? up.localId)",
+                    documentVersionId: "dv_\(up.localId)",
+                    filename: up.filename,
+                    mediaType: up.mediaType,
+                    sizeBytes: up.sizeBytes,
+                    localPreviewPath: up.isImage ? up.stagedPath : nil
+                )
+            }
+            let nextSeq = (roomDetail(for: roomId).messages.compactMap(\.roomSeq).max() ?? 5) + 1
+            let sent = MessageDTO(
+                id: "msg_local_\(UUID().uuidString.prefix(8))",
+                tenantId: "ten_demo",
+                roomId: roomId,
+                roomSeq: nextSeq,
+                author: author,
+                rawMessage: trimmed,
+                attachments: attachments,
+                replyToMessageId: replyToId,
+                createdAt: ISO8601DateFormatter().string(from: Date())
+            )
+            demoLocalSentMessagesByRoom[roomId, default: []].append(sent)
+            finishSend(true)
+            await refreshRoomDetail(roomId: roomId)
+            startDemoStreamingReply(roomId: roomId, promptText: trimmed)
+            return
+        }
+
+        var payload: [String: JSONValue] = [
+            "room_id": .string(roomId),
+            "text": .string(trimmed),
+            "observe_delivery": .bool(true),
+        ]
+        if let replyToId, !replyToId.isEmpty {
+            payload["reply_to_id"] = .string(replyToId)
+        }
+        if !uploadIds.isEmpty {
+            payload["upload_ids"] = .array(uploadIds.map { .string($0) })
+        }
+
+        let resp = await bridge.dispatch(type: "rooms.sendMessage", payload: .object(payload))
+        if resp.ok {
+            finishSend(true)
+            await refreshRoomDetail(roomId: roomId)
+            await refreshAllScopes(scopes: ["core", "rooms"])
+            if core.demoMode {
+                startDemoStreamingReply(roomId: roomId, promptText: trimmed)
+            }
+        } else {
+            finishSend(false)
+            persistUploads(roomId: roomId, items: readyUploads)
+            let author = ActorRefDTO(
+                id: core.currentActorId().isEmpty ? "act_alex" : core.currentActorId(),
+                tenantId: core.tenantId ?? "",
+                kind: "human",
+                displayName: activeHostProfile?.name ?? "You"
+            )
+            let failedMsg = MessageDTO(
+                id: "msg_failed_\(UUID().uuidString.prefix(8))",
+                tenantId: core.tenantId ?? "",
+                roomId: roomId,
+                author: author,
+                rawMessage: trimmed,
+                replyToMessageId: replyToId,
+                createdAt: ISO8601DateFormatter().string(from: Date()),
+                sendFailed: true
+            )
+            var detail = roomDetail(for: roomId)
+            detail.messages.append(failedMsg)
+            roomDetailsById[roomId] = detail
+            showToast(
+                CoreErrorSanitizer.sanitize(resp.message)
+                    ?? TownL10n.string("ios_chat_send_failed", language: languagePreference),
+                isError: true
+            )
+        }
+    }
+
+    public func retryFailedMessage(roomId: String, message: MessageDTO) async {
+        removeLocalMessage(roomId: roomId, messageId: message.id)
+        await sendMessage(roomId: roomId, text: message.rawMessage, replyToId: message.replyToMessageId)
+    }
+
+    public func removeLocalMessage(roomId: String, messageId: String) {
+        if var detail = roomDetailsById[roomId] {
+            detail.messages.removeAll { $0.id == messageId }
+            roomDetailsById[roomId] = detail
+        }
+        demoLocalSentMessagesByRoom[roomId]?.removeAll { $0.id == messageId }
+    }
+
+    public func isStreamingOrRunning(roomId: String) -> Bool {
+        if streamingMessageByRoom[roomId] != nil { return true }
+        return roomDetail(for: roomId).runStatuses.contains(where: \.isActive)
+    }
+
+    public func stopGenerating(roomId: String) async {
+        if let task = demoStreamTasksByRoom.removeValue(forKey: roomId) {
+            task.cancel()
+        }
+        if let partial = streamingMessageByRoom.removeValue(forKey: roomId),
+           !partial.rawMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            demoLocalSentMessagesByRoom[roomId, default: []].append(partial)
+            await refreshRoomDetail(roomId: roomId)
+        }
+        let activeRuns = roomDetail(for: roomId).runStatuses.filter(\.isActive)
+        for run in activeRuns {
+            _ = await bridge.dispatch(
+                type: "runs.cancel",
+                payload: .object(["room_id": .string(roomId), "run_id": .string(run.runId)])
+            )
+        }
+        await refreshRoomDetail(roomId: roomId)
+    }
+
+    private func startDemoStreamingReply(roomId: String, promptText: String) {
+        demoStreamTasksByRoom[roomId]?.cancel()
+        let scout = ActorRefDTO(id: "act_scout", tenantId: "ten_demo", kind: "agent", displayName: "Scout")
+        let chunks: [String] = (1 ... 5).map { idx in
+            TownL10n.string("ios_demo_stream_chunk_\(idx)", language: languagePreference)
+        }
+
+        let streamId = "msg_stream_\(UUID().uuidString.prefix(8))"
+        let thinking = TownL10n.string("ios_demo_weekly_m2_thinking", language: languagePreference)
+        demoStreamTasksByRoom[roomId] = Task { [weak self] in
+            guard let self else { return }
+            var acc = ""
+            for chunk in chunks {
+                if Task.isCancelled { return }
+                acc += chunk
+                self.streamingMessageByRoom[roomId] = MessageDTO(
+                    id: streamId,
+                    tenantId: "ten_demo",
+                    roomId: roomId,
+                    roomSeq: Int64(self.roomDetail(for: roomId).messages.count + 1),
+                    author: scout,
+                    rawMessage: acc,
+                    createdAt: ISO8601DateFormatter().string(from: Date()),
+                    thinkingSummary: thinking
+                )
+                try? await Task.sleep(for: .milliseconds(160))
+            }
+            guard !Task.isCancelled else { return }
+            if let finalMsg = self.streamingMessageByRoom.removeValue(forKey: roomId) {
+                self.demoLocalSentMessagesByRoom[roomId, default: []].append(finalMsg)
+                await self.refreshRoomDetail(roomId: roomId)
+            }
+            self.demoStreamTasksByRoom.removeValue(forKey: roomId)
+        }
+    }
+
+    // MARK: - Attachments Staging, Upload, Cancel, Retry & Media Fetch
+
+    public func stageAndUploadAttachment(
+        roomId: String,
+        data: Data,
+        rawFilename: String,
+        mediaType: String
+    ) async {
+        let filename = sanitizeAttachmentFilename(rawFilename)
+        guard !data.isEmpty else {
+            showToast(TownL10n.string("chat_actions_upload_read_failed", language: languagePreference), isError: true)
+            return
+        }
+        guard Int64(data.count) <= maxAttachmentUploadBytes else {
+            showToast(TownL10n.string("chat_actions_upload_too_large", language: languagePreference), isError: true)
+            return
+        }
+
+        let fm = FileManager.default
+        let baseCache = coreCacheDirPath.isEmpty
+            ? (fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory)
+            : URL(fileURLWithPath: coreCacheDirPath, isDirectory: true)
+        let uploadsDir = baseCache.appendingPathComponent("uploads", isDirectory: true)
+        try? fm.createDirectory(at: uploadsDir, withIntermediateDirectories: true)
+        let localId = UUID().uuidString
+        let stagedURL = uploadsDir.appendingPathComponent("\(localId)-\(filename)")
+        do {
+            try data.write(to: stagedURL, options: .atomic)
+        } catch {
+            showToast(TownL10n.string("chat_actions_upload_read_failed", language: languagePreference), isError: true)
+            return
+        }
+
+        let item = ComposerUploadItem(
+            localId: localId,
+            roomId: roomId,
+            filename: filename,
+            mediaType: mediaType,
+            sizeBytes: Int64(data.count),
+            stagedPath: stagedURL.path,
+            status: .uploading
+        )
+        var list = pendingUploads(for: roomId)
+        list.append(item)
+        persistUploads(roomId: roomId, items: list)
+
+        await performUpload(roomId: roomId, item: item)
+    }
+
+    public func retryUpload(roomId: String, localId: String) async {
+        var list = pendingUploads(for: roomId)
+        guard let idx = list.firstIndex(where: { $0.localId == localId }) else { return }
+        list[idx].status = .uploading
+        list[idx].errorMessage = nil
+        let target = list[idx]
+        persistUploads(roomId: roomId, items: list)
+        await performUpload(roomId: roomId, item: target)
+    }
+
+    public func cancelOrRemoveUpload(roomId: String, localId: String) async {
+        var list = pendingUploads(for: roomId)
+        guard let idx = list.firstIndex(where: { $0.localId == localId }) else { return }
+        let removed = list.remove(at: idx)
+        persistUploads(roomId: roomId, items: list)
+
+        if let uploadId = removed.uploadId, !uploadId.isEmpty {
+            _ = await bridge.dispatch(
+                type: "rooms.cancelUpload",
+                payload: .object([
+                    "room_id": .string(roomId),
+                    "upload_id": .string(uploadId),
+                ])
+            )
+        }
+        try? FileManager.default.removeItem(atPath: removed.stagedPath)
+    }
+
+    private func performUpload(roomId: String, item: ComposerUploadItem) async {
+        let resp = await bridge.dispatch(
+            type: "rooms.uploadAttachment",
+            payload: .object([
+                "room_id": .string(roomId),
+                "path": .string(item.stagedPath),
+                "filename": .string(item.filename),
+                "media_type": .string(item.mediaType),
+                "idempotency_key": .string(item.idempotencyKey),
+            ])
+        )
+        var list = pendingUploads(for: roomId)
+        guard let idx = list.firstIndex(where: { $0.localId == item.localId }) else { return }
+        if resp.ok, let decoded = try? resp.data?.decode(UploadAttachmentResponseDTO.self), !decoded.upload.id.isEmpty {
+            list[idx].status = .uploaded
+            list[idx].uploadId = decoded.upload.id
+            list[idx].errorMessage = nil
+        } else {
+            list[idx].status = .failed
+            list[idx].errorMessage = CoreErrorSanitizer.sanitize(resp.message)
+                ?? TownL10n.string("chat_actions_upload_failed", language: languagePreference)
+        }
+        persistUploads(roomId: roomId, items: list)
+    }
+
+    public func fetchAuthenticatedMedia(path: String, forceRefresh: Bool = false) async -> URL? {
+        let resp = await bridge.dispatch(
+            type: "media.fetch",
+            payload: .object([
+                "url": .string(path),
+                "force_refresh": .bool(forceRefresh),
+            ])
+        )
+        guard resp.ok, let res = try? resp.data?.decode(MediaFetchResultDTO.self), !res.path.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: res.path)
+    }
+
+    // MARK: - Message Actions (Reactions, Pins, Forward, Thread, Automation)
+
+    public func toggleMessageReaction(roomId: String, message: MessageDTO, reactionId: String) async {
+        let actorId = core.currentActorId().isEmpty ? "act_alex" : core.currentActorId()
+        let currentlyReacted = message.reactions.first { $0.reactionId == reactionId }?.isReactedBy(actorId) == true
+        let add = !currentlyReacted
+
+        if var detail = roomDetailsById[roomId],
+           let idx = detail.messages.firstIndex(where: { $0.id == message.id })
+        {
+            detail.messages[idx].reactions = applyOptimisticReaction(
+                detail.messages[idx].reactions,
+                reactionId: reactionId,
+                actorId: actorId,
+                add: add
+            )
+            roomDetailsById[roomId] = detail
+        }
+
+        if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
+            return
+        }
+
+        let resp = await bridge.dispatch(
+            type: add ? "rooms.react" : "rooms.unreact",
+            payload: .object([
+                "room_id": .string(roomId),
+                "message_id": .string(message.id),
+                "reaction_id": .string(reactionId),
+            ])
+        )
+        if !resp.ok {
+            await refreshRoomDetail(roomId: roomId)
+            showToast(TownL10n.string("chat_actions_action_failed", language: languagePreference), isError: true)
+        }
+    }
+
+    public func isMessagePinned(roomId: String, messageId: String) -> Bool {
+        pinnedMessageIdsByRoom[roomId]?.contains(messageId) == true
+    }
+
+    public func refreshPinnedMessages(roomId: String) async {
+        if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
+            if pinnedMessageIdsByRoom[roomId] == nil {
+                pinnedMessageIdsByRoom[roomId] = [Wave3DemoFixtures.weeklyPinnedMessageId]
+            }
+            return
+        }
+        let resp = await bridge.dispatch(
+            type: "rooms.listPins",
+            payload: .object(["room_id": .string(roomId)])
+        )
+        if resp.ok, let decoded = try? resp.data?.decode(ListPinsResponseDTO.self) {
+            pinnedMessageIdsByRoom[roomId] = Set(decoded.messages.map(\.id))
+        }
+    }
+
+    public func togglePinMessage(roomId: String, messageId: String) async {
+        let nextPinned = !isMessagePinned(roomId: roomId, messageId: messageId)
+        if nextPinned {
+            pinnedMessageIdsByRoom[roomId, default: []].insert(messageId)
+        } else {
+            pinnedMessageIdsByRoom[roomId]?.remove(messageId)
+        }
+        let resp = await bridge.dispatch(
+            type: nextPinned ? "rooms.pinMessage" : "rooms.unpinMessage",
+            payload: .object(["room_id": .string(roomId), "message_id": .string(messageId)])
+        )
+        if resp.ok || core.demoMode {
+            showToast(TownL10n.string(nextPinned ? "chat_actions_pinned_toast" : "chat_actions_unpinned_toast", language: languagePreference))
+        } else {
+            await refreshPinnedMessages(roomId: roomId)
+            showToast(TownL10n.string("chat_actions_action_failed", language: languagePreference), isError: true)
+        }
+    }
+
+    public func forwardMessage(fromRoomId: String, messageId: String, toRoom: RoomListItemDTO) async {
+        if core.demoMode && fromRoomId == Wave3DemoFixtures.weeklyRoomId {
+            if let source = roomDetail(for: fromRoomId).messages.first(where: { $0.id == messageId }) {
+                let fwd = MessageDTO(
+                    id: "msg_fwd_\(UUID().uuidString.prefix(8))",
+                    tenantId: source.tenantId,
+                    roomId: toRoom.id,
+                    author: ActorRefDTO(id: "act_alex", tenantId: "ten_demo", kind: "human", displayName: "Alex"),
+                    rawMessage: source.rawMessage,
+                    attachments: source.attachments,
+                    createdAt: ISO8601DateFormatter().string(from: Date())
+                )
+                demoLocalSentMessagesByRoom[toRoom.id, default: []].append(fwd)
+                showToast(TownL10n.format("chat_actions_forwarded_toast", language: languagePreference, toRoom.name))
+                return
+            }
+        }
+        let resp = await bridge.dispatch(
+            type: "rooms.forwardMessage",
+            payload: .object([
+                "room_id": .string(fromRoomId),
+                "message_id": .string(messageId),
+                "target_room_id": .string(toRoom.id),
+            ])
+        )
+        if resp.ok {
+            showToast(TownL10n.format("chat_actions_forwarded_toast", language: languagePreference, toRoom.name))
+            await refreshAllScopes(scopes: ["rooms"])
+        } else {
+            showToast(TownL10n.string("chat_actions_action_failed", language: languagePreference), isError: true)
+        }
+    }
+
+    public func openOrCreateThread(roomId: String, message: MessageDTO) async {
+        if let existingId = message.thread?.threadRoomId, !existingId.isEmpty {
+            await openRoom(existingId)
+            return
+        }
+        let resp = await bridge.dispatch(
+            type: "rooms.openThread",
+            payload: .object(["room_id": .string(roomId), "message_id": .string(message.id)])
+        )
+        if resp.ok, let opened = try? resp.data?.decode(OpenThreadResponseDTO.self), !opened.threadRoomId.isEmpty {
+            await openRoom(opened.threadRoomId)
+        } else if core.demoMode {
+            let syntheticThreadId = "thread_\(message.id)"
+            let root = MessageDTO(
+                id: message.id,
+                tenantId: message.tenantId,
+                roomId: syntheticThreadId,
+                roomSeq: 1,
+                author: message.author,
+                rawMessage: message.rawMessage,
+                createdAt: message.createdAt
+            )
+            let parentName = roomsScope.rooms.first { $0.id == roomId }?.name ?? roomId
+            let threadRoom = RoomListItemDTO(
+                id: syntheticThreadId,
+                tenantId: message.tenantId,
+                kind: "thread",
+                name: parentName,
+                parentRoomId: roomId,
+                rootMessageId: message.id
+            )
+            roomDetailsById[syntheticThreadId] = RoomDetailScopeDTO(
+                roomId: syntheticThreadId,
+                room: threadRoom,
+                messages: [root],
+                actorAvatars: roomsScope.actorAvatars
+            )
+            await openRoom(syntheticThreadId)
+        } else {
+            showToast(TownL10n.string("chat_actions_action_failed", language: languagePreference), isError: true)
+        }
+    }
+
+    /// Creates an automation strictly from user-entered fields (NEVER message content or files).
+    public func createAutomationFromChat(_ draft: ChatRoutineDraft) async -> Bool {
+        guard draft.isValidForSubmission else { return false }
+        guard !core.demoMode, core.online, core.isConnected, !lockController.isLocked else {
+            showToast(
+                TownL10n.string(core.demoMode ? "graphite_routine_demo" : "graphite_access", language: languagePreference)
+            )
+            return false
+        }
+        let cadencePayload: JSONValue = switch draft.cadence {
+        case .manual:
+            .object(["kind": .string("manual")])
+        case .daily:
+            .object(["kind": .string("daily"), "hour": .integer(9), "minute": .integer(0)])
+        case .weekly:
+            .object(["kind": .string("weekly"), "weekday": .integer(5), "hour": .integer(17), "minute": .integer(0)])
+        }
+        var payload: [String: JSONValue] = [
+            "room_id": .string(draft.roomId),
+            "name": .string(draft.name.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "instruction": .string(draft.instruction.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "cadence": cadencePayload,
+        ]
+        if let mentionId = draft.mentionActorId, !mentionId.isEmpty {
+            payload["mention_actor_id"] = .string(mentionId)
+        }
+        let resp = await bridge.dispatch(type: "work.routine.create", payload: .object(payload))
+        if resp.ok {
+            showToast(TownL10n.string("work_routines_toast_saved", language: languagePreference))
+            return true
+        }
+        showToast(CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("chat_actions_action_failed", language: languagePreference), isError: true)
+        return false
+    }
+
+    // MARK: - Rooms Home Actions (Create, Direct, Pin, Unread, Mute, Leave, Archive, Organize, Inspector)
+
+    public func createGroupRoom(name: String, description: String, memberIds: [String]) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let resp = await bridge.dispatch(
+            type: "rooms.create",
+            payload: .object([
+                "name": .string(trimmed),
+                "description": .string(description.trimmingCharacters(in: .whitespacesAndNewlines)),
+                "member_ids": .array(memberIds.map { .string($0) }),
+            ])
+        )
+        if resp.ok, let room = try? resp.data?.objectValue?["room"]?.decode(RoomListItemDTO.self) {
+            await refreshAllScopes(scopes: ["core", "rooms"])
+            await openRoom(room.id)
+        } else if core.demoMode {
+            let selectedMembers = libraryScope.agents
+                .filter { memberIds.contains($0.actor.id) }
+                .map(\.actor)
+            let created = RoomListItemDTO(
+                id: "room_demo_\(UUID().uuidString.prefix(8))",
+                tenantId: "ten_demo",
+                kind: "group",
+                name: trimmed,
+                description: description.isEmpty ? nil : description,
+                createdBy: ActorRefDTO(id: "act_alex", tenantId: "ten_demo", kind: "human", displayName: "Alex"),
+                memberPreview: selectedMembers,
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            demoExtraRooms.insert(created, at: 0)
+            roomsScope = enrichedRoomsScope(roomsScope)
+            await openRoom(created.id)
+        } else {
+            showToast(CoreErrorSanitizer.sanitize(resp.message) ?? TownL10n.string("chat_actions_action_failed", language: languagePreference), isError: true)
+        }
+    }
+
+    public func openDirectConversation(with peer: ActorRefDTO) async {
+        if let existing = roomsScope.rooms.first(where: { $0.isDirect && $0.directPeer?.id == peer.id }) {
+            await openRoom(existing.id)
+            return
+        }
+        let resp = await bridge.dispatch(
+            type: "rooms.openDirect",
+            payload: .object(["peer_actor_id": .string(peer.id)])
+        )
+        if resp.ok, let room = try? resp.data?.objectValue?["room"]?.decode(RoomListItemDTO.self) {
+            await refreshAllScopes(scopes: ["core", "rooms"])
+            await openRoom(room.id)
+        } else if core.demoMode {
+            let created = RoomListItemDTO(
+                id: "room_dm_\(peer.id)",
+                tenantId: "ten_demo",
+                kind: "direct",
+                name: peer.displayName,
+                directPeer: peer,
+                memberPreview: [peer],
+                updatedAt: ISO8601DateFormatter().string(from: Date())
+            )
+            demoExtraRooms.insert(created, at: 0)
+            roomsScope = enrichedRoomsScope(roomsScope)
+            await openRoom(created.id)
+        } else {
+            showToast(TownL10n.string("chat_direct_open_failed", language: languagePreference), isError: true)
+        }
+    }
+
+    public func toggleRoomPin(_ room: RoomListItemDTO) async {
+        let nextPinned = !room.isPinned
+        let resp = await bridge.dispatch(
+            type: "rooms.togglePin",
+            payload: .object(["room_id": .string(room.id), "pinned": .bool(nextPinned)])
+        )
+        if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
+            roomsScope.rooms[idx].pinnedAt = nextPinned ? ISO8601DateFormatter().string(from: Date()) : nil
+        }
+        if resp.ok || core.demoMode {
+            showToast(TownL10n.string(nextPinned ? "rooms_pinned_toast" : "rooms_unpinned_toast", language: languagePreference))
+        }
+        await refreshAllScopes(scopes: ["core", "rooms"])
+    }
+
+    public func toggleRoomUnread(_ room: RoomListItemDTO) async {
+        let prevUnread = room.unreadMessageCount
+        if prevUnread > 0 {
+            _ = await bridge.dispatch(type: "rooms.markRead", payload: .object(["room_id": .string(room.id)]))
+            if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
+                roomsScope.rooms[idx].unreadMessageCount = 0
+            }
+            showToast(
+                TownL10n.string("rooms_marked_read_toast", language: languagePreference),
+                actionLabel: TownL10n.string("common_undo", language: languagePreference)
+            ) { [weak self] in
+                guard let self else { return }
+                if let idx = self.roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
+                    self.roomsScope.rooms[idx].unreadMessageCount = prevUnread
+                }
+                self.dismissToast()
+            }
+        } else {
+            if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
+                roomsScope.rooms[idx].unreadMessageCount = 1
+            }
+            showToast(TownL10n.string("rooms_marked_unread_toast", language: languagePreference))
+        }
+        await refreshAllScopes(scopes: ["core", "rooms"])
+    }
+
+    public func markAllRoomsRead() async {
+        let prevCounts = Dictionary(
+            uniqueKeysWithValues: roomsScope.rooms.filter { $0.unreadMessageCount > 0 }.map { ($0.id, $0.unreadMessageCount) }
+        )
+        _ = await bridge.dispatch(type: "rooms.markAllRead")
+        for idx in roomsScope.rooms.indices {
+            roomsScope.rooms[idx].unreadMessageCount = 0
+        }
+        showToast(
+            TownL10n.string("rooms_marked_all_read_toast", language: languagePreference),
+            actionLabel: prevCounts.isEmpty ? nil : TownL10n.string("common_undo", language: languagePreference)
+        ) { [weak self] in
+            guard let self else { return }
+            for (rid, count) in prevCounts {
+                if let idx = self.roomsScope.rooms.firstIndex(where: { $0.id == rid }) {
+                    self.roomsScope.rooms[idx].unreadMessageCount = count
+                }
+            }
+            self.dismissToast()
+        }
+        await refreshAllScopes(scopes: ["core", "rooms"])
+    }
+
+    public func toggleRoomMute(_ room: RoomListItemDTO) {
+        if mutedRoomIds.contains(room.id) {
+            mutedRoomIds.remove(room.id)
+            showToast(TownL10n.string("ios_rooms_unmuted_toast", language: languagePreference))
+        } else {
+            mutedRoomIds.insert(room.id)
+            showToast(TownL10n.string("ios_rooms_muted_toast", language: languagePreference))
+        }
+    }
+
+    public func setRoomParticipation(_ room: RoomListItemDTO, status: String) async {
+        _ = await bridge.dispatch(
+            type: "rooms.setParticipation",
+            payload: .object(["room_id": .string(room.id), "status": .string(status)])
+        )
+        if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
+            roomsScope.rooms[idx].participation = status
+        }
+        if status == "left" {
+            showToast(
+                TownL10n.format("participation_left_toast", language: languagePreference, room.name),
+                actionLabel: TownL10n.string("common_undo", language: languagePreference)
+            ) { [weak self] in
+                guard let self else { return }
+                Task { await self.setRoomParticipation(room, status: "joined") }
+            }
+        } else {
+            showToast(TownL10n.format("participation_rejoined_toast", language: languagePreference, room.name))
+        }
+        await refreshAllScopes(scopes: ["core", "rooms"])
+    }
+
+    public func setRoomArchive(_ room: RoomListItemDTO, archived: Bool) async {
+        let resp = await bridge.dispatch(
+            type: "rooms.archive",
+            payload: .object(["room_id": .string(room.id), "archived": .bool(archived)])
+        )
+        if let idx = roomsScope.rooms.firstIndex(where: { $0.id == room.id }) {
+            roomsScope.rooms[idx].archivedAt = archived ? ISO8601DateFormatter().string(from: Date()) : nil
+        }
+        if resp.ok || core.demoMode {
+            showToast(
+                TownL10n.format(archived ? "room_admin_toast_archived" : "room_admin_toast_restored", language: languagePreference, room.name)
+            )
+        }
+        await refreshAllScopes(scopes: ["core", "rooms"])
+    }
+
+    public func setRoomSortMode(_ mode: RoomSortMode, unpinnedOrder: [String]) async {
+        _ = await bridge.dispatch(
+            type: "rooms.setSortMode",
+            payload: .object([
+                "sort_mode": .string(mode.rawValue),
+                "current_unpinned_order": .array(unpinnedOrder.map { .string($0) }),
+            ])
+        )
+        roomsScope.organization.sortMode = mode.rawValue
+        await refreshAllScopes(scopes: ["rooms"])
+    }
+
+    public func createCustomSection(name: String, initialRoomId: String = "") async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let resp = await bridge.dispatch(
+            type: "rooms.section.create",
+            payload: .object([
+                "name": .string(trimmed),
+                "initial_room_id": .string(initialRoomId),
+            ])
+        )
+        if resp.ok {
+            showToast(TownL10n.format("room_admin_toast_section_created", language: languagePreference, trimmed))
+        }
+        await refreshAllScopes(scopes: ["rooms"])
+    }
+
+    public func deleteCustomSection(_ section: RoomCustomSectionDTO) async {
+        let resp = await bridge.dispatch(
+            type: "rooms.section.delete",
+            payload: .object(["section_id": .string(section.id)])
+        )
+        if resp.ok {
+            showToast(TownL10n.format("room_admin_toast_section_deleted", language: languagePreference, section.name))
+        }
+        await refreshAllScopes(scopes: ["rooms"])
+    }
+
+    public func assignRoomToSection(roomId: String, sectionId: String, sectionName: String?) async {
+        let resp = await bridge.dispatch(
+            type: "rooms.section.assign",
+            payload: .object([
+                "room_id": .string(roomId),
+                "section_id": .string(sectionId),
+            ])
+        )
+        if resp.ok {
+            if let sectionName, !sectionName.isEmpty {
+                showToast(TownL10n.format("room_admin_toast_moved_to_section", language: languagePreference, sectionName))
+            } else {
+                showToast(TownL10n.string("room_admin_toast_removed_from_section", language: languagePreference))
+            }
+        }
+        await refreshAllScopes(scopes: ["rooms"])
+    }
+
+    public func toggleSectionCollapse(_ sectionId: String) async {
+        _ = await bridge.dispatch(
+            type: "rooms.section.toggleCollapse",
+            payload: .object(["section_id": .string(sectionId)])
+        )
+        let current = roomsScope.organization.collapsedSections[sectionId] == true
+        roomsScope.organization.collapsedSections[sectionId] = !current
+        await refreshAllScopes(scopes: ["rooms"])
+    }
+
+    // MARK: - Room Inspector
+
+    public func loadRoomInspector(roomId: String) async {
+        if core.demoMode && roomId == Wave3DemoFixtures.weeklyRoomId {
+            let detail = roomDetail(for: roomId)
+            let room = detail.room
+            let members = (room?.memberPreview ?? []).map {
+                RoomMemberDTO(roomId: roomId, actor: $0, role: "member")
+            }
+            let pinnedIds = pinnedMessageIdsByRoom[roomId] ?? [Wave3DemoFixtures.weeklyPinnedMessageId]
+            let pins = detail.messages.filter { pinnedIds.contains($0.id) }
+            roomInspectById[roomId] = RoomInspectDTO(
+                roomId: roomId,
+                room: room,
+                members: members,
+                pins: pins,
+                documents: [
+                    RoomDocumentSummaryDTO(
+                        id: "doc_demo_report_pdf",
+                        title: TownL10n.string("ios_demo_weekly_att_pdf", language: languagePreference),
+                        filename: TownL10n.string("ios_demo_weekly_att_pdf", language: languagePreference),
+                        mediaType: "application/pdf",
+                        sizeBytes: 428_910
+                    ),
+                ],
+                teamMd: TeamMdDocumentDTO(
+                    collaboratePattern: "hub-and-spoke",
+                    taskGoal: room?.description ?? "",
+                    rawMarkdown: "## Charter\n\nKeep weekly updates concise, metric-backed, and easy to review.",
+                    revision: 1
+                ),
+                shares: [],
+                actorAvatars: roomsScope.actorAvatars
+            )
+            return
+        }
+        let resp = await bridge.dispatch(
+            type: "rooms.inspect",
+            payload: .object(["room_id": .string(roomId)])
+        )
+        if resp.ok, let inspect = try? resp.data?.decode(RoomInspectDTO.self) {
+            roomInspectById[roomId] = inspect
+        }
+    }
+
+    public func updateRoomMetadata(roomId: String, name: String, description: String) async {
+        let resp = await bridge.dispatch(
+            type: "rooms.update",
+            payload: .object([
+                "room_id": .string(roomId),
+                "name": .string(name.trimmingCharacters(in: .whitespacesAndNewlines)),
+                "description": .string(description.trimmingCharacters(in: .whitespacesAndNewlines)),
+            ])
+        )
+        if resp.ok || core.demoMode {
+            if let idx = roomsScope.rooms.firstIndex(where: { $0.id == roomId }) {
+                roomsScope.rooms[idx].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                roomsScope.rooms[idx].description = description.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            showToast(TownL10n.string("room_admin_toast_saved", language: languagePreference))
+        }
+        await loadRoomInspector(roomId: roomId)
+        await refreshAllScopes(scopes: ["rooms"])
+    }
+
+    public func createRoomShare(roomId: String) async -> String? {
+        let resp = await bridge.dispatch(
+            type: "rooms.createShare",
+            payload: .object(["room_id": .string(roomId)])
+        )
+        if resp.ok {
+            showToast(TownL10n.string("room_admin_toast_share_created", language: languagePreference))
+            await loadRoomInspector(roomId: roomId)
+            return resp.data?.objectValue?["share_url"]?.stringValue
+        }
+        return nil
+    }
+
+    public func revokeRoomShare(roomId: String, shareId: String) async {
+        let resp = await bridge.dispatch(
+            type: "rooms.revokeShare",
+            payload: .object(["room_id": .string(roomId), "share_id": .string(shareId)])
+        )
+        if resp.ok {
+            showToast(TownL10n.string("room_admin_toast_share_revoked", language: languagePreference))
+            await loadRoomInspector(roomId: roomId)
+        }
+    }
+}

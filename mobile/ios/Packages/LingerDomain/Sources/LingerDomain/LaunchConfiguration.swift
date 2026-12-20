@@ -22,6 +22,19 @@ public enum Wave2DebugDestination: String, Equatable, Sendable {
     case pairConfirm
 }
 
+public enum Wave3DebugDestination: Equatable, Sendable {
+    case none
+    case roomsSearch(String)
+    case roomsCreate
+    case roomsOrganize
+    case chat(roomId: String, focusMessageId: String? = nil)
+    case chatLightbox(roomId: String)
+    case chatActions(roomId: String, messageId: String)
+    case chatRoutine(roomId: String, messageId: String)
+    case chatInspector(roomId: String)
+    case chatScrolledUp(roomId: String)
+}
+
 public struct LaunchConfiguration: Equatable, Sendable {
     public let demoMode: Bool
     public let initialTheme: AppThemePreference?
@@ -30,11 +43,14 @@ public struct LaunchConfiguration: Equatable, Sendable {
     public let initialMode: InterfaceMode?
     public let showcase: Wave1ShowcaseSection
     public let wave2Destination: Wave2DebugDestination
+    public let wave3Destination: Wave3DebugDestination
+    public let initialDraft: String?
     public let simulateOffline: Bool
     public let simulateMultiHost: Bool
     public let startBiometricLocked: Bool
     public let autoplayDemo: Bool
     public let autoplayWave2: Bool
+    public let autoplayWave3: Bool
 
     public init(
         demoMode: Bool = false,
@@ -44,11 +60,14 @@ public struct LaunchConfiguration: Equatable, Sendable {
         initialMode: InterfaceMode? = nil,
         showcase: Wave1ShowcaseSection = .none,
         wave2Destination: Wave2DebugDestination = .none,
+        wave3Destination: Wave3DebugDestination = .none,
+        initialDraft: String? = nil,
         simulateOffline: Bool = false,
         simulateMultiHost: Bool = false,
         startBiometricLocked: Bool = false,
         autoplayDemo: Bool = false,
-        autoplayWave2: Bool = false
+        autoplayWave2: Bool = false,
+        autoplayWave3: Bool = false
     ) {
         self.demoMode = demoMode
         self.initialTheme = initialTheme
@@ -57,11 +76,14 @@ public struct LaunchConfiguration: Equatable, Sendable {
         self.initialMode = initialMode
         self.showcase = showcase
         self.wave2Destination = wave2Destination
+        self.wave3Destination = wave3Destination
+        self.initialDraft = initialDraft
         self.simulateOffline = simulateOffline
         self.simulateMultiHost = simulateMultiHost
         self.startBiometricLocked = startBiometricLocked
         self.autoplayDemo = autoplayDemo
         self.autoplayWave2 = autoplayWave2
+        self.autoplayWave3 = autoplayWave3
     }
 
     public static func parse(arguments: [String] = ProcessInfo.processInfo.arguments) -> LaunchConfiguration {
@@ -95,8 +117,9 @@ public struct LaunchConfiguration: Equatable, Sendable {
         default: showcase = .none
         }
 
+        let rawRoute = value(after: "--route") ?? ""
         let wave2Destination: Wave2DebugDestination
-        switch value(after: "--route")?.lowercased() {
+        switch rawRoute.lowercased() {
         case "connect": wave2Destination = .connect
         case "connect:pin": wave2Destination = .connectPin
         case "connect:manual": wave2Destination = .connectManual
@@ -110,6 +133,37 @@ public struct LaunchConfiguration: Equatable, Sendable {
         default: wave2Destination = .none
         }
 
+        let wave3Destination: Wave3DebugDestination
+        let routeParts = rawRoute.split(separator: ":").map(String.init)
+        switch routeParts.first?.lowercased() {
+        case "rooms":
+            switch routeParts.dropFirst().first?.lowercased() {
+            case "create": wave3Destination = .roomsCreate
+            case "organize": wave3Destination = .roomsOrganize
+            case "search": wave3Destination = .roomsSearch(routeParts.dropFirst(2).joined(separator: ":"))
+            default: wave3Destination = .none
+            }
+        case "chat":
+            let roomId = routeParts.count >= 2 ? routeParts[1] : "room_acme"
+            if routeParts.count >= 4 && routeParts[2].lowercased() == "focus" {
+                wave3Destination = .chat(roomId: roomId, focusMessageId: routeParts[3])
+            } else if routeParts.count >= 3 && routeParts[2].lowercased() == "lightbox" {
+                wave3Destination = .chatLightbox(roomId: roomId)
+            } else if routeParts.count >= 4 && routeParts[2].lowercased() == "actions" {
+                wave3Destination = .chatActions(roomId: roomId, messageId: routeParts[3])
+            } else if routeParts.count >= 4 && routeParts[2].lowercased() == "routine" {
+                wave3Destination = .chatRoutine(roomId: roomId, messageId: routeParts[3])
+            } else if routeParts.count >= 3 && routeParts[2].lowercased() == "inspector" {
+                wave3Destination = .chatInspector(roomId: roomId)
+            } else if routeParts.count >= 3 && routeParts[2].lowercased() == "scrolled" {
+                wave3Destination = .chatScrolledUp(roomId: roomId)
+            } else {
+                wave3Destination = .chat(roomId: roomId, focusMessageId: nil)
+            }
+        default:
+            wave3Destination = .none
+        }
+
         return LaunchConfiguration(
             demoMode: demoMode,
             initialTheme: theme,
@@ -118,11 +172,14 @@ public struct LaunchConfiguration: Equatable, Sendable {
             initialMode: mode,
             showcase: showcase,
             wave2Destination: wave2Destination,
+            wave3Destination: wave3Destination,
+            initialDraft: value(after: "--draft"),
             simulateOffline: arguments.contains("--offline"),
             simulateMultiHost: arguments.contains("--multi-host-demo"),
             startBiometricLocked: arguments.contains("--biometric-locked") || wave2Destination == .lockOverlay,
             autoplayDemo: arguments.contains("--autoplay-demo"),
-            autoplayWave2: arguments.contains("--autoplay-wave2")
+            autoplayWave2: arguments.contains("--autoplay-wave2"),
+            autoplayWave3: arguments.contains("--autoplay-wave3")
         )
     }
 }
