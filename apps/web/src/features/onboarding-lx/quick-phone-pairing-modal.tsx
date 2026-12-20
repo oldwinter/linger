@@ -224,18 +224,6 @@ export function OnboardingLxQuickPhonePairingModal() {
     };
   }, []);
 
-  const { closePhonePairing } = onboarding;
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        closePhonePairing();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [closePhonePairing]);
-
   const approveMutation = useMutation({
     mutationFn: (phoneId: string) => approvePairedPhone(client, phoneId),
     onSettled: () =>
