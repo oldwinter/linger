@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -469,5 +470,68 @@ func TestParseConfiguredBaseURLRejectsInsecurePublicAndMetadataHosts(t *testing.
 	}
 	if u, isLoopback, err := parseConfiguredBaseURL("http://127.0.0.1:18080/"); err != nil || !isLoopback || u.String() != "http://127.0.0.1:18080" {
 		t.Fatalf("expected valid loopback dev override, got u=%v loopback=%v err=%v", u, isLoopback, err)
+	}
+}
+
+type stubFaviconHandler struct {
+	airGapped bool
+	closed    bool
+	calls     int
+}
+
+func (s *stubFaviconHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	s.calls++
+	w.Header().Set("X-Citation-Favicon-Status", "hit")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *stubFaviconHandler) SetAirGapped(enabled bool) { s.airGapped = enabled }
+func (s *stubFaviconHandler) Close()                    { s.closed = true }
+
+func TestGatewayRoutesCitationFaviconsBehindBearerAuthAndForwardsAirGap(t *testing.T) {
+	stub := &stubFaviconHandler{}
+	gw, err := NewGateway(GatewayOptions{
+		StateDirectory: t.TempDir(),
+		BearerToken:    "fav-token",
+		Manifest:       testManifestWithHashes([]byte("v"), []byte("p")),
+		FaviconHandler: stub,
+		Recorder:       &networkactivity.Ledger{},
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewGateway failed: %v", err)
+	}
+	handler := gw.Handler()
+
+	// Query token must NOT authorize /v0/citation-favicons.
+	queryReq := httptest.NewRequest(http.MethodGet, "/v0/citation-favicons?host=vite.dev&token=fav-token", nil)
+	queryReq.Host = "127.0.0.1:9999"
+	queryRec := httptest.NewRecorder()
+	handler.ServeHTTP(queryRec, queryReq)
+	if queryRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when passing query token to citation-favicons, got %d", queryRec.Code)
+	}
+
+	// Bearer header succeeds and exposes favicon diagnostic CORS headers.
+	authReq := httptest.NewRequest(http.MethodGet, "/v0/citation-favicons?host=vite.dev", nil)
+	authReq.Host = "127.0.0.1:9999"
+	authReq.Header.Set("Authorization", "Bearer fav-token")
+	authReq.Header.Set("Origin", "http://127.0.0.1:5173")
+	authRec := httptest.NewRecorder()
+	handler.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusNoContent || stub.calls != 1 {
+		t.Fatalf("expected 204 and 1 stub call, got %d (calls=%d)", authRec.Code, stub.calls)
+	}
+	if !strings.Contains(authRec.Header().Get("Access-Control-Expose-Headers"), "X-Citation-Favicon-Status") {
+		t.Fatalf("expected X-Citation-Favicon-Status exposed in CORS headers, got %q", authRec.Header().Get("Access-Control-Expose-Headers"))
+	}
+
+	gw.SetAirGapped(true)
+	if !stub.airGapped {
+		t.Fatal("expected SetAirGapped to propagate to favicon handler")
+	}
+	_ = gw.Close(context.Background())
+	if !stub.closed {
+		t.Fatal("expected Close to propagate to favicon handler")
 	}
 }

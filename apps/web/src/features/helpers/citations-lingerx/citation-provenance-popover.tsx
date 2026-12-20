@@ -5,8 +5,6 @@ import {
   BookOpen01Icon,
   Cancel01Icon,
   Copy01Icon,
-  File01Icon,
-  Globe02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
@@ -20,10 +18,13 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
+  deriveCitationChipLabels,
   extractMessageCitations,
+  formatCitationChipTooltip,
   formatSanitizedUrlDisplay,
   type ReferenceCitation,
 } from "./citation-extractor";
+import { CitationSourceBadge } from "./citation-favicon-badge";
 import { citationsLingerxMessages as m } from "./citations-lingerx.messages";
 
 const COPIED_FEEDBACK_MS = 1_500;
@@ -39,54 +40,12 @@ export interface CitationProvenancePopoverProps {
   readonly onOpenUrl?: (url: string) => void;
 }
 
-function deriveDomainInitial(host: string | undefined): string | null {
-  if (!host) return null;
-  const match = /[a-z0-9]/i.exec(host);
-  return match ? match[0].toUpperCase() : null;
-}
-
-function CitationSourceBadge({
-  citation,
-  compact = false,
-}: {
-  readonly citation: ReferenceCitation;
-  readonly compact?: boolean;
-}) {
-  if (citation.kind === "document") {
-    return (
-      <span
-        aria-hidden="true"
-        className={cn(
-          "inline-flex shrink-0 items-center justify-center rounded border border-app-border/60 bg-muted text-app-muted",
-          compact ? "size-3.5" : "mt-0.5 size-5 rounded-md",
-        )}
-      >
-        <Icon icon={File01Icon} size={compact ? 10 : 12} />
-      </span>
-    );
-  }
-
-  const initial = deriveDomainInitial(citation.host);
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "inline-flex shrink-0 items-center justify-center rounded border border-app-border/60 bg-muted font-semibold uppercase text-foreground",
-        compact
-          ? "size-3.5 text-[9px] leading-none"
-          : "mt-0.5 size-5 rounded-md text-[10px] leading-none",
-      )}
-    >
-      {initial ?? <Icon icon={Globe02Icon} size={compact ? 10 : 12} />}
-    </span>
-  );
-}
-
 /**
  * Unified inline citations pill and expandable source provenance card for
  * Agent replies. Combines Room document references and validated external web
- * links without remote favicon fetches or network prefetching, and respects
- * Flight Mode (Airgap) and Simple / Expert interface modes.
+ * links with 3-tier icons (built-in SVGs, domain-only local-daemon cached
+ * favicons, and soft monogram fallbacks), distinctive same-domain chip labels,
+ * and strict Flight Mode (Airgap) and Simple / Expert interface mode support.
  */
 export function CitationProvenancePopover({
   message,
@@ -99,6 +58,10 @@ export function CitationProvenancePopover({
   const { enabled: airgapEnabled } = useAirgap();
 
   const citations = useMemo(() => extractMessageCitations(message), [message]);
+  const chipLabels = useMemo(
+    () => deriveCitationChipLabels(citations),
+    [citations],
+  );
   const citationScopeKey = useMemo(
     () => `${message.id}:${citations.map((item) => item.id).join("|")}`,
     [citations, message.id],
@@ -168,9 +131,10 @@ export function CitationProvenancePopover({
 
   const primaryCitation = citations[0]!;
   const primaryPillLabel =
-    primaryCitation.kind === "web"
+    chipLabels.get(primaryCitation.id) ??
+    (primaryCitation.kind === "web"
       ? (primaryCitation.host ?? primaryCitation.title)
-      : primaryCitation.title;
+      : primaryCitation.title);
   const quickChips = isSimple
     ? []
     : citations.slice(0, EXPERT_INLINE_CHIP_LIMIT);
@@ -276,6 +240,11 @@ export function CitationProvenancePopover({
               <span aria-hidden="true" className="shrink-0 opacity-45">
                 ·
               </span>
+              <CitationSourceBadge
+                airgapEnabled={airgapEnabled}
+                citation={primaryCitation}
+                compact
+              />
               <span className="min-w-0 max-w-[160px] truncate text-app-subtle">
                 {primaryPillLabel}
               </span>
@@ -293,9 +262,10 @@ export function CitationProvenancePopover({
 
         {quickChips.map((citation) => {
           const chipLabel =
-            citation.kind === "web"
+            chipLabels.get(citation.id) ??
+            (citation.kind === "web"
               ? (citation.host ?? citation.title)
-              : citation.title;
+              : citation.title);
           return (
             <button
               className="inline-flex min-h-7 max-w-[180px] items-center gap-1.5 rounded-lg border border-app-border/55 bg-app-surface-soft/35 px-2 py-0.5 text-[11px] leading-4 text-app-body transition-colors duration-150 hover:border-app-border hover:bg-app-surface-soft/80 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-[24px] sm:max-w-[200px] motion-reduce:transition-none"
@@ -307,10 +277,14 @@ export function CitationProvenancePopover({
               }
               key={citation.id}
               onClick={() => handleQuickChipClick(citation)}
-              title={citation.title}
+              title={formatCitationChipTooltip(citation)}
               type="button"
             >
-              <CitationSourceBadge citation={citation} compact />
+              <CitationSourceBadge
+                airgapEnabled={airgapEnabled}
+                citation={citation}
+                compact
+              />
               <span className="min-w-0 truncate">{chipLabel}</span>
             </button>
           );
@@ -417,7 +391,10 @@ export function CitationProvenancePopover({
                       onClick={() => setActiveCitationId(citation.id)}
                       type="button"
                     >
-                      <CitationSourceBadge citation={citation} />
+                      <CitationSourceBadge
+                        airgapEnabled={airgapEnabled}
+                        citation={citation}
+                      />
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-xs font-medium text-app-ink">
                           {citation.title}

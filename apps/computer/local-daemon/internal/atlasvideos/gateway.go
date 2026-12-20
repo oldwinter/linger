@@ -82,6 +82,14 @@ type AirGapChecker interface {
 	IsAirGapped() bool
 }
 
+// CitationFaviconHandler serves domain-only proxied citation favicons over the
+// authenticated loopback gateway.
+type CitationFaviconHandler interface {
+	http.Handler
+	SetAirGapped(enabled bool)
+	Close()
+}
+
 // GatewayOptions configures the loopback Atlas Videos caching & streaming gateway.
 type GatewayOptions struct {
 	StateDirectory  string
@@ -93,6 +101,7 @@ type GatewayOptions struct {
 	Manifest        *Manifest
 	AirGapChecker   AirGapChecker
 	Recorder        NetworkRecorder
+	FaviconHandler  CitationFaviconHandler
 	HTTPClient      *http.Client
 	MaxVideoBytes   int64
 	MaxPosterBytes  int64
@@ -176,6 +185,7 @@ type Gateway struct {
 	airGapChecker   AirGapChecker
 	runtimeAirGap   atomic.Bool
 	recorder        NetworkRecorder
+	faviconHandler  CitationFaviconHandler
 	httpClient      *http.Client
 	ownHTTPClient   bool
 	maxVideoBytes   int64
@@ -298,6 +308,7 @@ func NewGateway(opts GatewayOptions) (*Gateway, error) {
 		allowLoopback:   allowLoopback,
 		airGapChecker:   opts.AirGapChecker,
 		recorder:        recorder,
+		faviconHandler:  opts.FaviconHandler,
 		maxVideoBytes:   maxVideo,
 		maxPosterBytes:  maxPoster,
 		downloadTimeout: downloadTimeout,
@@ -390,6 +401,9 @@ func (g *Gateway) SetAirGapped(enabled bool) {
 		return
 	}
 	g.runtimeAirGap.Store(enabled)
+	if g.faviconHandler != nil {
+		g.faviconHandler.SetAirGapped(enabled)
+	}
 }
 
 // IsAirGapped reports whether Air-Gapped zero-egress enforcement is active.
@@ -440,6 +454,9 @@ func (g *Gateway) Close(ctx context.Context) error {
 	if g.ownHTTPClient && g.httpClient != nil {
 		g.httpClient.CloseIdleConnections()
 	}
+	if g.faviconHandler != nil {
+		g.faviconHandler.Close()
+	}
 	if descPath != "" {
 		_ = os.Remove(descPath)
 	}
@@ -479,6 +496,8 @@ func (g *Gateway) Handler() http.Handler {
 			g.handleStatus(w, r)
 		case r.URL.Path == "/v0/atlas-videos/cache":
 			g.handleCacheDelete(w, r)
+		case r.URL.Path == "/v0/citation-favicons" && g.faviconHandler != nil:
+			g.faviconHandler.ServeHTTP(w, r)
 		case isMediaRoute:
 			g.handleMedia(w, r)
 		default:
@@ -1198,7 +1217,7 @@ func setCORSHeaders(w http.ResponseWriter, origin string) {
 	h.Add("Vary", "Origin")
 	h.Set("Access-Control-Allow-Methods", "GET, HEAD, DELETE, OPTIONS")
 	h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Range")
-	h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, Content-Type, X-Atlas-Video-Cache")
+	h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, Content-Type, X-Atlas-Video-Cache, X-Citation-Favicon-Cache, X-Citation-Favicon-Status")
 }
 
 func normalizeAllowedOrigin(raw string) (string, bool) {

@@ -3,8 +3,11 @@ import { describe, expect, it } from "vitest";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
 import {
+  deriveCitationChipLabels,
   extractMessageCitations,
+  formatCitationChipTooltip,
   formatSanitizedUrlDisplay,
+  hasDistinctWebTitle,
   MAX_CITATIONS,
 } from "./citation-extractor";
 
@@ -296,5 +299,77 @@ describe("citation-extractor", () => {
     expect(excerpt.endsWith("\u2026")).toBe(true);
     const beforeEllipsis = excerpt.charCodeAt(excerpt.length - 2);
     expect(beforeEllipsis >= 0xd800 && beforeEllipsis <= 0xdbff).toBe(false);
+  });
+
+  it("derives distinct short chip labels for same-domain Markdown links, bare URLs, and colliding titles", () => {
+    const prMessage = makeMessage({
+      raw_message:
+        "Compare [PR #1865](https://github.com/oldwinter/linger/pull/1865) and [PR #532](https://github.com/oldwinter/linger/pull/532).",
+    });
+    const prCitations = extractMessageCitations(prMessage, { page: PAGE });
+    const prLabels = deriveCitationChipLabels(prCitations);
+    expect(prCitations.map((c) => prLabels.get(c.id))).toEqual([
+      "PR #1865",
+      "PR #532",
+    ]);
+    expect(hasDistinctWebTitle(prCitations[0]!)).toBe(true);
+    expect(formatCitationChipTooltip(prCitations[0]!)).toBe(
+      "PR #1865 · github.com/oldwinter/linger/pull/1865",
+    );
+
+    const bareSameHost = makeMessage({
+      raw_message:
+        "See https://github.com/oldwinter/linger/pull/1865 and https://github.com/oldwinter/linger/pull/532 and https://vite.dev/guide/migration.",
+    });
+    const bareCitations = extractMessageCitations(bareSameHost, { page: PAGE });
+    const bareLabels = deriveCitationChipLabels(bareCitations);
+    expect(bareCitations.map((c) => bareLabels.get(c.id))).toEqual([
+      "/pull/1865",
+      "/pull/532",
+      "vite.dev",
+    ]);
+    expect(hasDistinctWebTitle(bareCitations[0]!)).toBe(false);
+    expect(formatCitationChipTooltip(bareCitations[0]!)).toBe(
+      "github.com/oldwinter/linger/pull/1865",
+    );
+
+    const bareDocs = makeMessage({
+      raw_message:
+        "Docs https://docs.example.org/v2/auth/oauth and https://docs.example.org/v2/auth/tokens plus https://api.example.net/v1/guide and https://api.example.net/v2/guide.",
+    });
+    const docCitations = extractMessageCitations(bareDocs, { page: PAGE });
+    const docLabels = deriveCitationChipLabels(docCitations);
+    expect(docCitations.map((c) => docLabels.get(c.id))).toEqual([
+      "…/oauth",
+      "…/tokens",
+      "/v1/guide",
+      "/v2/guide",
+    ]);
+
+    const duplicateLabelMessage = makeMessage({
+      raw_message:
+        "Open [View PR](https://github.com/oldwinter/linger/pull/1865) or [View PR](https://github.com/oldwinter/linger/pull/532).",
+    });
+    const dupCitations = extractMessageCitations(duplicateLabelMessage, {
+      page: PAGE,
+    });
+    const dupLabels = deriveCitationChipLabels(dupCitations);
+    expect(dupCitations.map((c) => dupLabels.get(c.id))).toEqual([
+      "View PR · /pull/1865",
+      "View PR · /pull/532",
+    ]);
+
+    const queryOnlyDiff = makeMessage({
+      raw_message:
+        "Compare https://console.example.org/settings?tab=network and https://console.example.org/settings?tab=models.",
+    });
+    const queryCitations = extractMessageCitations(queryOnlyDiff, {
+      page: PAGE,
+    });
+    const queryLabels = deriveCitationChipLabels(queryCitations);
+    expect(queryCitations.map((c) => queryLabels.get(c.id))).toEqual([
+      "/settings?tab=network",
+      "/settings?tab=models",
+    ]);
   });
 });

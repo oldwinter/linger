@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import { Button } from "@/components/ui/button";
+import { citationsLingerxMessages } from "@/features/helpers/citations-lingerx/citations-lingerx.messages";
 import type { ActivityEvent } from "@/features/teamhub/network-observation";
 import { useT } from "@/i18n/use-translation";
 import { byteLabel, type Activity } from "./network-activity";
@@ -33,6 +34,7 @@ const names = {
   media: m.media,
   world_radio: m.worldRadio,
   atlas_video: m.atlasVideo,
+  citation_favicon: citationsLingerxMessages.networkActivitySource,
   query: m.query,
   url: m.url,
   prompt: m.prompt,
