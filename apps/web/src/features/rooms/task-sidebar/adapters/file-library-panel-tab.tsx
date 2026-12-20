@@ -116,7 +116,7 @@ export function FileLibraryPanelTab({
       />
       <nav
         aria-label={t(m.roomFiles)}
-        className="room-file-library workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-app-surface px-1.5 py-2"
+        className="room-file-library workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-app-surface px-2 py-2.5"
       >
         {actionError ? (
           <p className="px-2 py-1 text-xs text-app-danger" role="alert">

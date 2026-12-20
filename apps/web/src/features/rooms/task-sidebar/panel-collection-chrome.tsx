@@ -14,7 +14,7 @@ export function PanelCollectionChrome({
   title: string;
 }) {
   return (
-    <header className="shrink-0 bg-app-surface px-3 py-2.5">
+    <header className="shrink-0 bg-app-surface px-3.5 pt-3 pb-2">
       <div className="flex items-center justify-between gap-2">
         <p className="flex min-w-0 items-center gap-2 text-sm font-semibold text-app-ink">
           <Icon className="shrink-0 text-app-muted" icon={icon} size={14} />

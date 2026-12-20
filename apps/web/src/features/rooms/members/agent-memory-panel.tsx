@@ -22,6 +22,10 @@ import { useTranslation } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
 import { teamHubQueryRoot } from "../room-queries";
+import {
+  AGENT_INFO_CARD_SURFACE_CLASS,
+  AGENT_INFO_SECTION_INSET_CLASS,
+} from "../task-sidebar/right-sidebar-layout";
 import { MemoryReviewPanel } from "./agent-memory-review-panel";
 import { memoryReviewMessages } from "./agent-memory-review.messages";
 import type { Review } from "./agent-memory-review";
@@ -487,27 +491,27 @@ export function AgentMemoryPanel({
   }
 
   return (
-    <div className="space-y-3 px-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className={`space-y-4 ${AGENT_INFO_SECTION_INSET_CLASS}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-1.5">
         <div>
           <div className="flex items-center gap-2">
             <h3 className="text-xs font-semibold text-foreground">
               {t(agentMemoryMessages.title)}
             </h3>
-            <span className="rounded-full border border-border bg-muted/60 px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+            <span className="rounded-full bg-sidebar-muted px-2 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
               {t(agentMemoryMessages.revisionBadge, {
                 revision: serverState.revision,
               })}
             </span>
           </div>
-          <p className="mt-0.5 text-[11px] text-muted-foreground">
+          <p className="mt-0.5 text-[11px] leading-4 text-muted-foreground">
             {t(agentMemoryMessages.subtitle)}
           </p>
         </div>
 
         <div
           aria-label={t(agentMemoryMessages.title)}
-          className="flex items-center gap-1 rounded-full bg-muted/60 p-0.5"
+          className="flex items-center gap-1 rounded-full bg-sidebar-muted/80 p-0.5"
           role="tablist"
         >
           {MEMORY_SUBTABS.map(([id, label], index) => (
@@ -515,7 +519,7 @@ export function AgentMemoryPanel({
               aria-selected={subTab === id}
               className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 subTab === id
-                  ? "bg-background text-foreground shadow-xs"
+                  ? "bg-app-surface text-foreground shadow-xs"
                   : "text-muted-foreground hover:text-foreground"
               }`}
               key={id}
@@ -609,15 +613,15 @@ export function AgentMemoryPanel({
               }}
             />
           ) : null}
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <label
-              className="block text-[11px] font-medium text-foreground"
+              className="block px-1 text-xs font-medium text-app-muted"
               htmlFor={`agent-memory-summary-${agentActorId}`}
             >
               {t(agentMemoryMessages.summaryLabel)}
             </label>
             <input
-              className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="h-8 w-full rounded-lg border border-app-border bg-app-surface px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               id={`agent-memory-summary-${agentActorId}`}
               maxLength={8000}
               onChange={(event) => updateDraft({ summary: event.target.value })}
@@ -627,16 +631,16 @@ export function AgentMemoryPanel({
             />
           </div>
 
-          <div className="space-y-1">
-            <div className="flex items-center justify-between gap-2">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2 px-1">
               <label
-                className="block text-[11px] font-medium text-foreground"
+                className="block text-xs font-medium text-app-muted"
                 htmlFor={`agent-memory-body-${agentActorId}`}
               >
                 {t(agentMemoryMessages.memoryLabel)}
               </label>
               <button
-                className="rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="rounded-md px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onClick={() => setShowDiffPreview((open) => !open)}
                 type="button"
               >
@@ -648,7 +652,7 @@ export function AgentMemoryPanel({
               </button>
             </div>
             <textarea
-              className="min-h-48 w-full resize-y rounded-lg border border-border bg-background p-2.5 font-mono text-xs leading-5 text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-h-48 w-full resize-y rounded-xl border border-app-border bg-app-surface p-3 font-mono text-xs leading-5 text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               id={`agent-memory-body-${agentActorId}`}
               onChange={(event) => updateDraft({ memory: event.target.value })}
               placeholder={t(agentMemoryMessages.memoryPlaceholder)}
@@ -658,7 +662,7 @@ export function AgentMemoryPanel({
           </div>
 
           {showDiffPreview ? (
-            <div className="rounded-lg border border-border bg-muted/30 p-2.5">
+            <div className={`p-3 ${AGENT_INFO_CARD_SURFACE_CLASS}`}>
               <div className="mb-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
                 <span>{t(agentMemoryMessages.previewDiffToggle)}</span>
                 <span className="font-mono">
@@ -676,15 +680,15 @@ export function AgentMemoryPanel({
             </div>
           ) : null}
 
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <label
-              className="block text-[11px] font-medium text-foreground"
+              className="block px-1 text-xs font-medium text-app-muted"
               htmlFor={`agent-memory-note-${agentActorId}`}
             >
               {t(agentMemoryMessages.noteLabel)}
             </label>
             <input
-              className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="h-8 w-full rounded-lg border border-app-border bg-app-surface px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               id={`agent-memory-note-${agentActorId}`}
               maxLength={500}
               onChange={(event) => updateDraft({ note: event.target.value })}
@@ -774,7 +778,7 @@ export function AgentMemoryPanel({
                 const sourceLabel = formatRevisionSourceLabel(rev.source, t);
                 return (
                   <li
-                    className="rounded-xl border border-border bg-background p-2.5 text-xs"
+                    className={`p-3 text-xs ${AGENT_INFO_CARD_SURFACE_CLASS}`}
                     key={rev.id}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">

@@ -575,14 +575,19 @@ describe("LiveCenterAutomationsSection", () => {
       </QueryClientProvider>,
     );
 
-    // Wait for work items to load and verify header subtitle shows 2 (not 3).
+    // Wait for work items to load and verify Live tab shows 2 (deduplicated, not 3)
+    // while the header subtitle summarizes active live execution count without repeating the tab.
     expect(
-      await screen.findByText("2 active across your Agents"),
+      await screen.findByTestId("live-center-work-item-wi-plain-2"),
     ).toBeVisible();
+    expect(screen.getByText("1 running now")).toBeVisible();
 
-    // Live tab badge shows 2.
+    // Live tab badge shows 2; All tab omits redundant duplicate 2.
     const liveTab = screen.getByTestId("live-center-tab-live");
     expect(liveTab).toHaveTextContent("Live2");
+    expect(screen.getByTestId("live-center-tab-all")).toHaveTextContent(
+      /^All$/,
+    );
 
     // Filter popover "In progress" row also shows 2 (1:1 match).
     fireEvent.click(screen.getByTestId("live-center-filter-button"));

@@ -1490,4 +1490,25 @@ describe("minute-interval routines", () => {
       }
     }
   });
+
+  it("keeps top breathing room above the first routine group and distinguishes the history icon from the cadence clock", async () => {
+    const reminder = createReminder();
+    renderPanel({
+      listRoomRoutines: list([reminder]),
+    });
+
+    const recurringSection = await screen.findByRole("region", {
+      name: "Recurring",
+    });
+    expect(screen.getByTestId("panel-routines").firstElementChild).toHaveClass(
+      "pt-4",
+      "pb-6",
+    );
+
+    const historyButton = within(recurringSection).getByTestId(
+      `room-routine-history-${reminder.id}`,
+    );
+    expect(historyButton).toHaveAttribute("data-icon", "logs");
+    expect(historyButton.getAttribute("aria-label")).toBeTruthy();
+  });
 });

@@ -35,6 +35,11 @@ import { tenantUsageSummaryQueryOptions as agentUsageSummaryQuery } from "@/feat
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  AGENT_INFO_CARD_SURFACE_CLASS,
+  AGENT_INFO_INTERACTIVE_CARD_CLASS,
+  AGENT_INFO_SECTION_INSET_CLASS,
+} from "../task-sidebar/right-sidebar-layout";
 import { EstimatedContextSourcesSection } from "../chat/estimated-context-sources";
 import { roomContextTelemetryQueryOptions } from "../room-queries";
 import { agentInfoMessages as m } from "./agent-info.messages";
@@ -246,12 +251,12 @@ export function AgentRuntimeContextCard({
   return (
     <section
       aria-label={t(m.runtimeAndContext)}
-      className="px-1.5"
+      className={AGENT_INFO_SECTION_INSET_CLASS}
       data-testid="agent-runtime-context-card"
     >
       <button
         aria-expanded={open}
-        className="flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border border-border bg-app-surface px-4 py-3 text-left text-xs font-medium text-app-ink transition-colors duration-150 hover:bg-app-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-app-focus"
+        className={`flex min-h-11 w-full items-center justify-between gap-3 px-4 py-3 text-left text-xs font-medium text-app-ink ${AGENT_INFO_INTERACTIVE_CARD_CLASS}`}
         data-testid="agent-runtime-context-toggle"
         onClick={() => setOpen((prev) => !prev)}
         type="button"
@@ -277,7 +282,9 @@ export function AgentRuntimeContextCard({
       </button>
 
       {open ? (
-        <div className="mt-2 space-y-3 rounded-xl border border-border bg-card p-3.5 text-xs">
+        <div
+          className={`mt-2 space-y-3 p-3.5 text-xs ${AGENT_INFO_CARD_SURFACE_CLASS}`}
+        >
           {/* Active Room Context Occupancy */}
           <div className="flex items-center gap-3">
             <ContextRingGauge

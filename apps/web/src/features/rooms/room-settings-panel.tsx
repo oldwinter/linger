@@ -29,6 +29,10 @@ import { roomDialogMessages } from "./room-dialogs.messages";
 import { useRoomRename } from "./room-nav-actions";
 import { roomSettingsMessages as m } from "./room-settings.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
+import {
+  AGENT_INFO_CARD_SURFACE_CLASS,
+  AGENT_INFO_SECTION_INSET_CLASS,
+} from "./task-sidebar/right-sidebar-layout";
 import { routinesMessages } from "./task-sidebar/routines.messages";
 import {
   roomQueryOptions,
@@ -163,7 +167,7 @@ function RoomSettingsContent({
     (room.participation !== "left" || Boolean(onOpenRoutines) || insideRouter);
   return (
     <div
-      className={`agent-settings-column workspace-scrollbar flex h-full min-h-0 flex-col gap-8 overflow-y-auto bg-sidebar/50 [scrollbar-gutter:stable_both-edges] ${hasFooterActions ? "" : "pb-4"}`}
+      className={`agent-settings-column workspace-scrollbar flex h-full min-h-0 flex-col gap-5 overflow-y-auto bg-sidebar/50 [scrollbar-gutter:stable_both-edges] ${hasFooterActions ? "" : "pb-6"}`}
       data-testid="panel-room-settings"
     >
       <RoomHeader
@@ -189,7 +193,7 @@ function RoomSettingsContent({
             />
           </Suspense>
           {room.participation === "left" ? (
-            <div className="px-3">
+            <div className={AGENT_INFO_SECTION_INSET_CLASS}>
               <RoomRejoinBanner room={room} />
             </div>
           ) : null}
@@ -198,10 +202,12 @@ function RoomSettingsContent({
       {canManageLifecycle ? (
         <section
           aria-label={t(isArchived ? m.archivedRoomTitle : m.archiveRoomTitle)}
-          className="mx-auto w-full max-w-[780px] px-5"
+          className={`mx-auto w-full max-w-[780px] ${AGENT_INFO_SECTION_INSET_CLASS}`}
           data-testid="room-archive-section"
         >
-          <div className="flex flex-col gap-3 rounded-xl border border-border/80 bg-card p-4">
+          <div
+            className={`flex flex-col gap-3 p-4 ${AGENT_INFO_CARD_SURFACE_CLASS}`}
+          >
             <div className="min-w-0">
               <h3 className="text-sm font-medium text-foreground">
                 {t(isArchived ? m.archivedRoomTitle : m.archiveRoomTitle)}
@@ -263,11 +269,11 @@ function RoomSettingsContent({
       {canManageLifecycle ? (
         <section
           aria-label={t(m.dangerZone)}
-          className={`mx-auto w-full max-w-[780px] px-5 pt-2 ${hasFooterActions ? "" : "mt-auto"}`}
+          className={`mx-auto w-full max-w-[780px] ${AGENT_INFO_SECTION_INSET_CLASS} ${hasFooterActions ? "pb-3" : "mt-auto"}`}
           data-testid="room-danger-zone"
         >
-          <div className="flex flex-col gap-2 border-t border-border/60 pt-4">
-            <h3 className="text-2xs font-medium tracking-wide text-muted-foreground uppercase">
+          <div className="flex flex-col gap-2 border-t border-app-border/70 px-1.5 pt-4">
+            <h3 className="text-xs font-medium text-app-muted">
               {t(m.dangerZone)}
             </h3>
             <p className="text-xs leading-5 text-muted-foreground">
@@ -425,7 +431,7 @@ function RoomHeader({
       : t(m.saveUnconfirmed)
     : undefined;
   return (
-    <header className="relative mx-auto flex w-full max-w-[780px] flex-col items-center px-5 pt-8 text-center">
+    <header className="relative mx-auto flex w-full max-w-[780px] flex-col items-center px-5 pt-6 pb-1 text-center">
       {onShare ? (
         <div className="absolute right-3 top-3">
           <button

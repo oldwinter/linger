@@ -135,7 +135,7 @@ export function AgentConnectors({
       <SettingsGroup>
         <Link
           to={appsPath}
-          className="block transition-colors duration-150 hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none"
+          className="block transition-colors duration-150 hover:bg-app-hover focus-visible:bg-app-hover focus-visible:outline-none"
         >
           <SettingsRow icon={<Icon icon={PlusSignIcon} size={16} />}>
             <span className="flex-1 text-[14px] font-medium text-foreground">

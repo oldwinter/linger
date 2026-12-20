@@ -848,7 +848,7 @@ function MountedPanelTab({
         <Suspense
           fallback={<PanelLoading label={t(routinesMessages.loading)} />}
         >
-          <div className="flex h-full min-h-0 flex-col bg-sidebar/50 px-2 pt-4">
+          <div className="flex h-full min-h-0 flex-col bg-sidebar/50">
             <RemindersPanel
               hidden={hidden || !sidebarOpen}
               mentionOptions={mentionOptions}

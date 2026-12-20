@@ -12,10 +12,12 @@
   - 在消费级 NVIDIA 显卡与 Apple Silicon Mac 上，**PolyStrata** 支持 MoE 专家分层缓存（高频专家常驻显存，其余位于系统内存或 SSD）与 **BasinKV** 稀疏长上下文 KV 卸载，支持 **Qwen4-35B-A3B**（原生视觉 `mmproj-BF16`、内嵌 MTP 推测解码与零思考 `none` 模式）、**Inkling 2 Mini**、**Qwen3.8-Flash-Next** 等模型在消费级设备上稳定运行 64K–256K 上下文。
   - 在 Apple Silicon Mac 上同时支持 **oMLX** 本地原生引擎（具备 Hot RAM Cache、Paged SSD Cache、ANE Prefill 与 Memory Guard 内存保护）。
 - **Model Autopilot 与模型市场**：
-  - **My Models / Model Market** 会自动识别当前电脑的统一内存或独立显存、系统内存与剩余磁盘空间，标注 **Recommended / Fits right now / Best for this Mac (computer)**，并将超出硬件承载能力的模型归入 **Not available on this computer**。
+  - **My Models / Model Market** 会自动识别当前电脑的统一内存或独立显存、系统内存与剩余磁盘空间，标注 **Recommended / Fits right now / Best for this Mac (computer)**，并将超出硬件承载能力的模型归入 **Not available on this computer**。资格判断现会合理估算系统保留内存与可回收统一内存上限，避免误报 64 GB 内存需求或按静态总内存误拒可用设备；当硬件确不满足条件时会直接禁用选择器。
   - 每个模型卡片清晰展示参数量、内存占用、磁盘占用、下载体积与上下文长度，并支持 **Download / Pause / Resume / Start / Stop / Remove**；磁盘紧张时可使用 **Clean up unused models** 一键清理空闲或加载失败的模型文件。
   - 内存不足时，点击启动会弹窗提示 **Free up memory（停止已占用的其他模型再启动）** 或在低内存模式下自动降级并发槽位与上下文窗口（界面会显示 `Tight memory` 或低内存运行提示）。
   - 所有支持本地推理的模型均可查看并一键复制本地 OpenAI 兼容 **API address**。
+  - **统一引擎热更新与详情页精简**：桌面端已通过统一 Schema 3 清单实现 `localmodels` / `localmodels-python` 双轨后台静默热切换（零弹窗、零重启，失败隔离不影响主应用），因此 **Settings › Models** 详情页已移除独立的本地模型运行时更新入口。
+- **Layer-2 冷房间输入意图前缀预热**：当你打开一个单助手冷房间并在聊天输入框开始输入时，Web 端会发送带独立节流的 `compose` 意图心跳，由本机守护进程提前预热该房间的模型上下文前缀（多助手群聊自动降级为普通浏览心跳），在你按下发送前缩短首字延迟（TTFT）。
 
 ### 下载源切换（Hugging Face / ModelScope）
 
@@ -50,15 +52,19 @@ LingerX 支持在同一台电脑上同时使用多种模型来源，并可按每
 - **离线故障保护（Offline policy）**：当 Magpie 不可达时默认立即暂停请求（`Pause requests immediately`），绝不静默降级到未走代理的云端直连；也可显式选择允许回退到本地 oMLX 或直连。
 - **按助手归因（Agent attribution IDs）**：仅传递脱敏后的调用者标识供 Magpie 分账统计，不暴露真实端口或密钥。
 
-### Bot 模型并发与队列
+### 模型并发、零排队直通与多 Bot 重启恢复
 
-每个 Bot 的模型队列默认允许 **3 个期望并发工作者**。在自托管或高级部署中，可通过环境变量设置正整数目标值：
+- **云端与代理通道零排队直通**：云端 API 与外部代理模型通道现采用**零排队直通（Zero-queue passthrough）**模式，不再被本地串行槽位阻塞；同时完整保留本机托管 Pi 本地模型的队列调度与 Resource Manager 内存压力安全闸门。
+- **本机队列与并行任务默认上限**：
+  - 本机受队列保护的每个 Bot 默认允许 **3 个期望并发工作者**，在自托管或高级部署中可通过 `LINGER_AGENT_MODEL_QUEUE_CONCURRENCY=<正整数>` 调节；健康状态会展示期望并发、活跃租约、等待项、阻塞原因和恢复条件。已登录的订阅运行时和已测得的本地模型会继续使用各自协商出的并发上限。
+  - 单个执行助手允许同时运行的并发委派后台任务上限（`MaxRunningTasks`）默认已提升至 **30**（可通过 `TEAMHUB_MAX_RUNNING_TASKS` 在 `1..100` 间配置），Agent 唤醒流分发并发（`CONTEXT_DISPATCH_CONCURRENCY`）已提升至 **20**（仍严格保证同一对话上下文内按 FIFO 串行处理）。
 
 ```bash
 LINGER_AGENT_MODEL_QUEUE_CONCURRENCY=4
+TEAMHUB_MAX_RUNNING_TASKS=30
 ```
 
-健康状态会展示期望并发、活跃租约、等待项、阻塞原因和恢复条件。主机内存压力仍由 Resource Manager 的显式安全闸门决定，压力升高时可能暂缓更多工作。已登录的订阅运行时和已测得的本地模型会继续使用各自协商出的并发上限。
+- **多 Bot 重启恢复加固**：当电脑离线、升级重启或主动执行更新切换（写入 `force_switch_update` 提示）时，TeamHub 与桌面端会重置在线锚点并分波次平滑恢复中断任务——多波次排队恢复以电脑持续在线时间（受 24 小时手动操作保留期约束）计算过期窗口，防止排在后序波次的助手被误判过期，同时准确保留手动退出时的恢复抑制提示。
 
 ## 后台任务模型路由与省流预设
 
@@ -191,7 +197,12 @@ LINGER_AGENT_MODEL_QUEUE_CONCURRENCY=4
   3. **Desktop**：更新检查、组件下载与外部通道同步。
   4. **Local Computer**：托管 Pi、模型代理、媒体处理、下载与 Runner Gateway。
 - **筛选与回看**。选择「全部活动」或「本轮对话」，均可再勾选「机外及未知」。图、明细和最近一秒的机外速率随筛选变化，全部机外总量始终按当前时间窗内所有已知机外活动统计。点击「暂停回看」并拖动时间轴查看过去 60 秒内某一时刻的记录，再选「返回实时」。回看不会重发请求。清空记录不会中止正在进行的传输。
-- **安装与按需组件透明审计**：同一页面下方完整展示首次在线安装审计记录（来自 `~/.lingerx/installer/install-audit.json`）以及按需可选能力包（`voice` / `computer-use` / `windows-shell`）的域名、URL、Ed25519 验签状态与 SHA-256 历史记录。
+- **来源网站图标（Citation Favicon）隐私开关与本机代理缓存**：同一页面内提供 **Auto-load source website icons** 开关（默认开启，偏好保存在本机浏览器）：
+  - **开启时**：内置常见站点品牌图标完全离线渲染；其余域名仅通过本机 `local-daemon`（`citationfavicons` 代理）按**公开域名**直连拉取并强制光栅魔数校验（**绝不发送完整页面路径、查询参数或锚点，拒绝远程 SVG**），成功结果在本地持久缓存（14 天 TTL、上限 512 项与 16 MiB），每次出站请求均如实记入 Network Activity 账本；
+  - **关闭时**：仅显示离线内置品牌图标与柔和字母徽章，零图标请求发出；
+  - **开启 Air-Gapped Mode 时**：已缓存图标继续离线加载，未缓存域名直接回落为字母徽章，严格保持 `0 B` 出站。
+- **消息动作回执可见度设置**：也可在此页随时调整聊天区多步骤回复下方 **Message action receipts** 的显示策略（`Always show` / `Off-device only` / `Hidden`），无论是否隐藏，后台网络监控始终保持记录。
+- **安装与按需组件透明审计**：同一页面下方完整展示首次在线安装审计记录（来自 `~/.lingerx/installer/install-audit.json`）以及已安装组件的历史域名、URL、Ed25519 验签状态与 SHA-256 记录。
 
 ### 内置联网搜索逐次审批与诚实盲区说明
 

@@ -178,8 +178,10 @@ describe("LiveCenterInProgressGroup parity (#1182)", () => {
     // Wait for tenant work items query to settle.
     expect(await screen.findByText("Waiting work item")).toBeVisible();
 
-    // Header subtitle, Live tab badge, filter popover, inline heading, and rendered cards all equal 2.
-    expect(screen.getByText("2 active across your Agents")).toBeVisible();
+    // Header subtitle reports live execution count without repeating the In progress group;
+    // All tab keeps its distinct multi-group count (3), Live tab shows 2, and both section headers stay visible.
+    expect(screen.getByText("2 running now")).toBeVisible();
+    expect(screen.getByTestId("live-center-tab-all")).toHaveTextContent("All3");
     expect(screen.getByTestId("live-center-tab-live")).toHaveTextContent(
       "Live2",
     );
@@ -205,7 +207,7 @@ describe("LiveCenterInProgressGroup parity (#1182)", () => {
     ).toHaveTextContent("In progress2");
   });
 
-  it("deduplicates a running task linked to an in_progress Work Item across header, tab, filter, inline heading, and rendered cards (all 1)", async () => {
+  it("deduplicates a running task linked to an in_progress Work Item and omits redundant single-group echoes", async () => {
     renderLiveCenterWithInProgressState({
       runningRoomIds: ["room-codex"],
       runningTasks: [
@@ -235,15 +237,20 @@ describe("LiveCenterInProgressGroup parity (#1182)", () => {
       await screen.findByTestId("live-center-work-item-wi-live-1"),
     ).toBeVisible();
 
-    expect(screen.getByText("1 active across your Agents")).toBeVisible();
+    // Subtitle reports active execution count; All tab omits duplicate count when equal to Live;
+    // sole In progress group omits the redundant visual section header while retaining its region landmark.
+    expect(screen.getByText("1 running now")).toBeVisible();
+    expect(screen.getByTestId("live-center-tab-all")).toHaveTextContent(
+      /^All$/,
+    );
     expect(screen.getByTestId("live-center-tab-live")).toHaveTextContent(
       "Live1",
     );
 
     const inProgressGroup = screen.getByTestId("live-center-group-in-progress");
     expect(
-      within(inProgressGroup).getByRole("button", { name: /In progress/ }),
-    ).toHaveTextContent("In progress1");
+      within(inProgressGroup).queryByRole("button", { name: /In progress/ }),
+    ).toBeNull();
     expect(within(inProgressGroup).getAllByRole("listitem")).toHaveLength(1);
     expect(
       within(inProgressGroup).getByTestId("live-center-work-item-wi-live-1"),
@@ -251,6 +258,15 @@ describe("LiveCenterInProgressGroup parity (#1182)", () => {
     expect(
       within(inProgressGroup).queryByTestId(
         "live-center-running-task-rt-overlap",
+      ),
+    ).toBeNull();
+
+    // Switching to the Live tab also omits the redundant In progress section header.
+    fireEvent.click(screen.getByTestId("live-center-tab-live"));
+    expect(
+      within(screen.getByTestId("live-center-group-in-progress")).queryByRole(
+        "button",
+        { name: /In progress/ },
       ),
     ).toBeNull();
 

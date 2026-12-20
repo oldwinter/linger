@@ -165,6 +165,24 @@ third_party/licenses/.
      Upstream LICENSE and NOTICE are shipped alongside the RustXNG binary and
      container image.
 
+11. Day Planner calendar dependencies
+    The Web Day Planner bundles these npm packages in its ICS worker. The
+    Desktop Native runtime copies the same Web `dist` tree, including these
+    files. Source acquisition links and the exact package-license provenance
+    are in `third_party/licenses/calendar-planner-dependencies.md`.
+    - ical.js 2.2.1 (MPL-2.0), source:
+      https://github.com/kewisch/ical.js/tree/v2.2.1
+    - @js-temporal/polyfill 0.5.1 (ISC), source:
+      https://github.com/js-temporal/temporal-polyfill/tree/v0.5.1
+    - jsbi 4.3.2 (Apache-2.0), transitive runtime dependency of
+      @js-temporal/polyfill, source:
+      https://github.com/GoogleChromeLabs/jsbi/tree/v4.3.2
+    The unmodified package LICENSE texts are recorded at
+    `third_party/licenses/ical.js-LICENSE.txt`,
+    `third_party/licenses/js-temporal-polyfill-LICENSE.txt`, and
+    `third_party/licenses/jsbi-LICENSE.txt`. The same paths are included in
+    Web and Desktop distributions.
+
 README demo materials
    Files: assets/linger-story.webp, assets/linger-story.mp4
    Metal 011 by ambientCG, released under CC0 1.0 Universal.

@@ -42,6 +42,67 @@ describe("local field extraction", () => {
     expect(selectedValue(cells[2]!)).toBeUndefined();
   });
 
+  it("skips Markdown table headers while preserving headerless rows, real conflicts, and source line numbers", () => {
+    const result = extract(
+      [
+        [
+          "Report",
+          "| Supplier | Total |",
+          "| :--- | ---: |",
+          "| Supplier | North |",
+          "| Supplier | South |",
+          "| Total | 10 |",
+          "| Total | 20 |",
+        ].join("\n"),
+      ],
+      [
+        { name: "Supplier", type: "text" },
+        { name: "Total", type: "number" },
+      ],
+    );
+
+    expect(result.lines.map((line) => line.line)).toEqual([
+      1, 2, 3, 4, 5, 6, 7,
+    ]);
+    expect(result.cells.map((cell) => cell.state)).toEqual([
+      "conflict",
+      "conflict",
+    ]);
+    expect(result.cells[0]?.matches).toEqual([
+      {
+        value: "North",
+        source: { line: 4, text: "| Supplier | North |" },
+      },
+      {
+        value: "South",
+        source: { line: 5, text: "| Supplier | South |" },
+      },
+    ]);
+    expect(result.cells[1]?.matches).toEqual([
+      { value: "10", source: { line: 6, text: "| Total | 10 |" } },
+      { value: "20", source: { line: 7, text: "| Total | 20 |" } },
+    ]);
+  });
+
+  it("keeps the first row of a headerless Markdown table as real evidence", () => {
+    const result = extract(
+      [["| Supplier | North |", "| Supplier | South |"].join("\n")],
+      [{ name: "Supplier", type: "text" }],
+    );
+
+    expect(result.cells[0]?.state).toBe("conflict");
+    expect(
+      result.cells[0]?.matches.map(({ value, source: { line, text } }) => ({
+        value,
+        line,
+        text,
+      })),
+    ).toEqual([
+      { value: "North", line: 1, text: "| Supplier | North |" },
+      { value: "South", line: 2, text: "| Supplier | South |" },
+    ]);
+  });
+
   it("matches only literal labels and leaves absent and blank values unresolved", () => {
     const { cells } = extract(
       ["Subtotal: 9\n- **SUPPLIER**: \nQuoted: Date: 2025-11-01\nA.*\uff1a0"],

@@ -313,9 +313,9 @@ export function MemoryReviewPanel({
   );
   const saved = state.reviews ?? [];
   return (
-    <div className="min-w-0 rounded-xl border border-border bg-muted/20 text-xs text-foreground">
+    <div className="min-w-0 rounded-xl bg-app-surface text-xs text-foreground shadow-outline">
       <button
-        className="flex w-full flex-wrap items-center justify-between gap-1 rounded-xl px-3 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex w-full flex-wrap items-center justify-between gap-1 rounded-xl px-3.5 py-2.5 text-left transition-colors duration-150 hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         aria-expanded={open}
         aria-controls={panelId}
         type="button"

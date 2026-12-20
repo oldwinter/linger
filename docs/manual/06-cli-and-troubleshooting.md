@@ -25,7 +25,10 @@
 | `linger-computer doctor [--json] [--prune]`                                     | 全面检查安装完整性、配置、网络连通性、Herdr / Herdr Core 与运行时状态；加 `--prune` 可清理本机设备注册信息                                                                                                                                                                                                                                             |
 | `linger-computer version`                                                       | 查看 CLI 版本号                                                                                                                                                                                                                                                                                                                                        |
 
-### 2. 在线安装器：`lingerx-installer`
+### 2. 在线安装器：`lingerx-installer`（源码保留）
+
+> [!NOTE]
+> 自统一单包发布策略起，GitHub Releases 不再附带独立 `LingerX-Installer` 产物；该工具源码仍保留在 `apps/web-installer/`，供自建部署、镜像测试或维护旧版安装环境时使用。
 
 用于桌面端签名在线安装、无头自动化部署、镜像测试与卸载（保留用户数据）：
 
@@ -62,11 +65,11 @@ lingerx-installer --uninstall
 
 `teamhub`（`apps/teamhub-cli`）是面向智能体与高级用户的工作区命令行接口，所有子命令均支持 `--help`（离线帮助）、`--schema`（离线 JSON Schema 输入输出定义）、`--json`（机器可读输出）以及写操作幂等恢复参数 `--operation-id <value>`。主要命令族包括：
 
-- **助手与工作区**：`agent`（`list / get / create / update / dispatch / templates / avatar / look-around / package export|import`）、`room`（`create / invite / members / collaborate / handoff / protocol`）、`message`（`send / read / search / direct / ask-user / card / emoji`）、`task`（`create / check / send / stop / update`）、`work-item`（`list / get / create / update / close`）、`automation`（`list / create / update / enable / pause / run / runs / cancel-run / delete / watch-pr`，`routine` 仍为兼容别名）。
+- **助手与工作区**：`agent`（`list / get / create / update / dispatch / templates / avatar / look-around / package export|import`）、`room`（`create / invite / members / collaborate / handoff / protocol`）、`side-chat`（`list / create / update / recap / compare / delete`，用于管理私聊与群聊侧聊线程；写操作仅限 Meta 聊天上下文，不支持在委派 Task 中修改）、`message`（`send / read / search / direct / ask-user / card / emoji`）、`task`（`create / check / send / stop / update`）、`work-item`（`list / get / create / update / close`）、`automation`（`list / create / update / enable / pause / run / runs / cancel-run / delete / watch-pr`，`routine` 仍为兼容别名）。
 - **本地模型与隐私**：`models`（`list / status / download / load / unload / switch / remove / byok / mirror / magpie / kit`）、`privacy`（`status / policy set / glossary / vault clear / savings`）、`system status`。
 - **终端与电脑控制**：`computer hc ...`（`status / machines / ls / run / exec / send / read / ask / keys / interrupt / kill / rm / file-read / file-write / file-edit / templates`）、`computer permissions status|request`、`browser connect`。
 - **知识、文档与记忆**：`docs`（文档读写、文件与图片存取、评论）、`wiki`（`sync / propose / export-garden`）、`knowledge`（`search / read`）、`memory forget`、`personal-profile`、`account-profile`、`tracking-items`。
-- **连接器与外设**：`apps`、`channel`、`webhook`、`web`、`mcp list`、`github`、`gmail`、`outlook`、`feishu-mail`、`gcal`、`outlook-calendar`、`gdrive`、`slack`、`notion`、`figma`、`image-gen`、`video-gen`、`jury`（Labs）。
+- **连接器与外设**：`apps`（含 `connect / search / execute / auto-reminders list|set` 以及 **`cancel-confirmation <interaction-id>`**，用于撤回已不再需要审批的待决 `connector_write` 或 `connection_auth` 卡片并标记为 `withdrawn_by_agent`）、`channel`、`webhook`、`web`、`mcp list`、`github`、`gmail`、`outlook`、`feishu-mail`、`gcal`、`outlook-calendar`、`gdrive`、`slack`、`notion`、`figma`、`image-gen`、`video-gen`、`jury`（Labs）。
 
 自动化相关命令支持 `daily`、`weekly`、`every_n_minutes`、`once`、`cron`、`rrule`、`once_wait` 和 `event_listener` 类型。创建或更新时，`--on` 可以重复传入持久事件规则，单次等待可用 `--wait-source`、`--wait-key`、`--wait-run`、`--wait-kind` 和 `--wait-conclusion` 限定事件，`--work-item` 可关联工作项，`--runs-in` 选择原房间、新线程或全新会话，`--results-to` 选择房间、线程、无投递或受支持的外部目标。`--precheck` 返回非零时会跳过唤醒，默认 `--quiet` 只发布有变化的更新，必要时可使用 `--no-quiet` 或 `--fail-loud`。写入命令仍需遵守权限审核，尤其是 `--precheck` 和 Webhook 写入。
 
@@ -148,10 +151,11 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 - 前往 **Settings › Shortcuts › Desktop global shortcuts** 检查是否显示冲突提示（说明该热键已被其他应用占用），点击 **Change shortcut** 重新录制组合键（需包含 `Cmd`/`Ctrl` 或 `Alt`），或先通过托盘菜单直接打开 **Quick Ask / New Note**。
 - 在浏览器中使用 Web 版时，全局热键（`⌘⌥Space`、`⌘⌥⇧N`）与恢复关闭侧栏标签（`⌘⇧T`）受浏览器限制不可用，需使用 LingerX Desktop。
 
-### 5. 更新卡住、等待空闲或需要回退
+### 5. 更新卡住、等待空闲、3+1 热更新或需要回退
 
-- 当有正在运行的任务或语音会话时，自动更新会进入 `Waiting for Idle` 状态以防打断工作（LingerX 桌面端与本地守护进程已支持在 macOS、Linux 与 Windows 桌面壳更新期间保持后台运行时存活，待空闲后平滑切换）。你也可在托盘或 **Settings › About** 中选择等待自然空闲、点击 **Stop Tasks & Update Now**（会通过更新恢复机制暂停活跃任务后立即切换），或点击 **Cancel Waiting** 暂缓更新。
-- 若更新后启动异常，LingerX 桌面端具备自动回滚机制，并在 **Settings › About** 中展示回滚提示与原因。
+- 当有正在运行的任务或语音会话时，自动更新会进入 `Waiting for Idle` 状态以防打断工作（LingerX 桌面端与本地守护进程已支持在 macOS、Linux 与 Windows 桌面壳更新期间保持后台运行时存活，待空闲后平滑切换）。你也可在托盘或 **Settings › About** 中选择等待自然空闲、点击 **Stop Tasks & Update Now**（桌面端会记录 `force_switch_update` 提示并通过多 Bot 重启恢复机制平滑暂挂活跃任务后再切换，多波次排队恢复按电脑持续在线时间计时，避免后序助手被误判过期），或点击 **Cancel Waiting** 暂缓更新。
+- 仅涉及本地模型引擎或 Python 运行时（`localmodels`）的增量更新采用 **3+1 双轨后台静默热切换**，不会弹窗也不重启主服务；若某版引擎包切换失败，桌面端会自动写入本地 `localmodels-denylist.json` 并独立回退，不会连带回滚 Web 或后端。
+- 若主应用更新后启动异常，LingerX 桌面端具备自动回滚机制，并在 **Settings › About** 中展示回滚提示与原因。
 - 若身处代理计费或限流网络，可在 **Settings › About** 关闭 **Download updates automatically**，并按需配置 **GitHub download mirror**（如 `https://gh-proxy.org`，Ed25519 签名与 SHA-256 校验仍强制生效）。
 
 ### 6. Herdr Core 集成终端提示未安装或未运行
@@ -162,14 +166,17 @@ curl --fail http://localhost:4321/readyz    # 辅助运行时服务
 
 ### 7. 模型队列拥堵或并发不足
 
-- Bot 模型队列默认目标并发为 3。自托管环境可在 Agent Service 启动前设置 `LINGER_AGENT_MODEL_QUEUE_CONCURRENCY=<正整数>`，例如 `4`，然后重启对应服务。
+- 云端与外部代理模型通道现已切换为**零排队直通**；本机受保护的 Bot 模型队列默认目标并发为 3，自托管环境可在 Agent Service 启动前设置 `LINGER_AGENT_MODEL_QUEUE_CONCURRENCY=<正整数>`（例如 `4`）并重启服务。
+- 单个执行助手同时运行的并发委派任务上限默认已提升至 **30**，如需调低或进一步放宽，可在 TeamHub 环境变量中设置 `TEAMHUB_MAX_RUNNING_TASKS`（有效范围 `1..100`）。
 - 若状态仍显示等待，先查看健康摘要中的活跃租约、等待项、阻塞原因和恢复条件。主机内存压力闸门可能主动减少可接纳的工作者，调高目标值不会绕过该安全闸门。登录订阅运行时和本地模型也可能受各自的协商上限影响。
 
-### 8. 微信 / iMessage 通道或移动端配对失败
+### 8. 外部 IM 通道或移动端配对失败
 
 - **Android 配对提示 `PAIRING_LOCKED`**：5 分钟窗口内连续输错 5 次 PIN 码会触发保护锁定，请在桌面端 **Mobile Companion…** 重新发起一次新的配对会话；确保手机与电脑在同一局域网（或已配置 Relay / Tailscale）。
 - **macOS iMessage 收不到消息或提示发给自己**：请确认 Mac 的「信息」App 登录的是**专门给 Another Me 使用的独立 Apple ID**（而非你自己 iPhone 上的主 Apple ID），并已授予 LingerX **Full Disk Access** 与 **Automation（控制信息）** 权限，且发件号码已加入白名单。
 - **WeChat 提示冷却限流（Rate limited）**：微信服务端暂停会话约 1 小时后会自动恢复；若提示 `Conflict` 表示另有客户端占用了该微信会话，请停止冲突端后点击 **Reconnect**。
+- **Feishu / Lark 无法连通或收不到卡片点击**：请核对区域是否选对了 **Feishu China（`feishu.cn`）** 与 **Lark Global（`larksuite.com`）**，并在开放平台的「事件与回调」中确认已选择**长连接**并订阅 `im.message.receive_v1` 与 `card.action.trigger` 事件且已发布应用版本。
+- **Slack 提示 Token 类型不匹配、缺少权限或配对锁定**：确认在应用设置中已启用 **Socket Mode**、**App-Level Token** 以 `xapp-` 开头（含 `connections:write` 权限）、**Bot Token** 以 `xoxb-` 开头（含必需的 IM / chat / files 权限）；若 6 位配对码因输错次数过多被锁定，点击 **Generate new code** 重新生成即可。
 - **浏览器中麦克风被拦截**：现代浏览器仅在 `localhost` 或 `HTTPS` 环境下允许麦克风权限；局域网自托管使用语音功能时，请为端口 `3000` 前置 HTTPS 反向代理。
 
 ### 9. 飞行模式阻断、本地模型调优回退与 Companion 同步/远程排障

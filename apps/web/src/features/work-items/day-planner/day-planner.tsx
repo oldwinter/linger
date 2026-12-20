@@ -4,10 +4,12 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import * as artifacts from "@/features/rooms/files/artifact-preview-loader";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { fileBusy, googleBusy } from "./availability";
 import { CalendarPicker, type Source } from "./calendar-picker";
 import { dayPlannerMessages as m } from "./day-planner.messages";
+import { formatPlanDate } from "./day-planner-date";
 import {
   exportCalendar,
   readPlan,
@@ -94,6 +96,7 @@ export default function DayPlanner({
   }, [previewTime]);
 
   const hours = workingHours(day);
+  const locale = formatLocale();
   const locked = tasks.some((task) => task.locked);
   const placed = tasks.filter((task) => task.start !== undefined);
   const missing = tasks.some((task) => !titles.has(task.id));
@@ -294,7 +297,7 @@ export default function DayPlanner({
                 {pending
                   ? t(m.pending)
                   : confirmed
-                    ? t(m.saved, { date: day.date })
+                    ? t(m.saved, { date: formatPlanDate(day.date, locale) })
                     : t(saved ? m.replacePlan : m.privacy)}
               </p>
             )}
@@ -342,7 +345,7 @@ export default function DayPlanner({
           {saved && !confirmed ? (
             <div className="flex flex-wrap items-center gap-1">
               <Button size="compact" onClick={() => restore(saved)}>
-                {t(m.load, { date: saved.day.date })}
+                {t(m.load, { date: formatPlanDate(saved.day.date, locale) })}
               </Button>
               <Button
                 size="compact"

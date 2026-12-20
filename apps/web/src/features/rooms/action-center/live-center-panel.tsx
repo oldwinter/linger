@@ -101,6 +101,7 @@ import {
   LiveCenterSnoozedExtrasGroup,
   LiveCenterWorkGroup,
 } from "./live-center-feed-groups";
+import { liveCenterLayoutMessages as lm } from "./live-center-layout.messages";
 import {
   buildLiveCenterModel,
   DEFAULT_LIVE_CENTER_FILTER,
@@ -113,6 +114,10 @@ import {
 } from "./live-center-model";
 import { LiveCenterNetworkStrip } from "./live-center-network-strip";
 import { LiveCenterScheduleView } from "./live-center-panel-schedule";
+import {
+  resolveAllTabCount,
+  resolveLiveCenterHeaderVisibility,
+} from "./live-center-row-meta";
 import {
   LiveCenterFilterChip,
   LiveCenterWorkItemRow,
@@ -621,11 +626,43 @@ export function LiveCenterPanel({
     });
   }, []);
 
+  const hasNeedsYouContent =
+    model.unattachedDecisions.length > 0 ||
+    model.groups.needs_you.length > 0 ||
+    model.blockedTerminals.length > 0 ||
+    model.dueTrackingItems.length > 0 ||
+    model.attentionEntries.length > 0;
+  const hasSnoozedExtras =
+    (view === "all" || view === "needs-you" || filter.snoozedOnly) &&
+    (model.snoozedDecisions.length > 0 ||
+      model.snoozedTerminals.length > 0 ||
+      model.snoozedTrackingItems.length > 0);
+  const hasInProgressContent =
+    model.runningTasks.length > 0 ||
+    model.activeRoomRuns.length > 0 ||
+    model.groups.in_progress.length > 0;
+  const actionHomeActive = canFetch && !filterActive && hasActionHomeContent;
+
+  const { hideInProgressHeader, hideNeedsYouHeader } =
+    resolveLiveCenterHeaderVisibility({
+      actionHomeActive,
+      filterActive,
+      hasInProgressContent,
+      hasNeedsYouContent,
+      hasPlannedContent: model.groups.planned.length > 0,
+      hasRecentlyCompleted: effectiveRecentlyCompleted.length > 0,
+      hasSnoozedExtras,
+      hasWaitingContent: model.groups.waiting.length > 0,
+      view,
+    });
+
   const visibleRowOrder = useMemo(() => {
     const ids: string[] = [];
     for (const groupId of AGENT_SIDEBAR_GROUP_ORDER) {
       const effectiveCollapsed =
-        groupId === "closed" && filter.status === "closed"
+        (groupId === "closed" && filter.status === "closed") ||
+        (groupId === "in_progress" && hideInProgressHeader) ||
+        (groupId === "needs_you" && hideNeedsYouHeader)
           ? false
           : collapsedGroups.has(groupId);
       if (effectiveCollapsed) continue;
@@ -637,7 +674,14 @@ export function LiveCenterPanel({
       }
     }
     return ids;
-  }, [closedLimit, collapsedGroups, filter.status, model.groups]);
+  }, [
+    closedLimit,
+    collapsedGroups,
+    filter.status,
+    hideInProgressHeader,
+    hideNeedsYouHeader,
+    model.groups,
+  ]);
 
   const handleRowKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLButtonElement>, itemId: string) => {
@@ -671,28 +715,61 @@ export function LiveCenterPanel({
   );
 
   const tabs: readonly LiveCenterTabItem[] = [
-    { count: model.counts.totalOpen, id: "all", label: t(m.viewAll) },
+    {
+      count: resolveAllTabCount({
+        live: model.counts.live,
+        needsYou: model.counts.needsYou,
+        totalOpen: model.counts.totalOpen,
+      }),
+      id: "all",
+      label: t(m.viewAll),
+    },
     { count: model.counts.needsYou, id: "needs-you", label: t(m.viewNeedsYou) },
     {
       count: model.counts.live,
       id: "live",
       label: t(m.viewLive),
-      liveDot: model.summary.runningCount > 0,
+      liveDot: model.counts.executing > 0 || model.summary.runningCount > 0,
     },
     { count: automationsCount, id: "schedule", label: t(m.viewSchedule) },
   ];
 
+  const activeAgentCount = model.agentOptions.filter(
+    (agent) => agent.count > 0,
+  ).length;
   const subtitleText =
-    model.counts.needsYou > 0 && model.counts.live > 0
-      ? t(m.liveSummarySubtitle, {
+    model.counts.needsYou > 0 && model.counts.executing > 0
+      ? t(lm.subtitleNeedsYouAndRunning, {
           needsYou: model.counts.needsYou,
-          running: model.counts.live,
+          running: model.counts.executing,
         })
-      : model.counts.needsYou > 0
-        ? t(m.liveNeedsYouOnlySubtitle, { needsYou: model.counts.needsYou })
-        : model.counts.live > 0
-          ? t(m.liveRunningOnlySubtitle, { running: model.counts.live })
-          : t(m.allClearSubtitle);
+      : model.counts.needsYou > 0 && model.counts.live > 0
+        ? t(m.liveSummarySubtitle, {
+            needsYou: model.counts.needsYou,
+            running: model.counts.live,
+          })
+        : model.counts.needsYou > 0
+          ? activeAgentCount > 0
+            ? t(lm.subtitleNeedsYouWithAgents, { count: activeAgentCount })
+            : t(lm.subtitleNeedsYouQuiet)
+          : model.counts.executing > 0
+            ? activeAgentCount >= 2
+              ? t(lm.subtitleRunningWithAgents, {
+                  agents: activeAgentCount,
+                  running: model.counts.executing,
+                })
+              : t(lm.subtitleRunningOnly, { running: model.counts.executing })
+            : model.counts.live > 0
+              ? activeAgentCount > 0
+                ? t(lm.subtitleActiveAgents, { count: activeAgentCount })
+                : t(lm.subtitleNoLiveRuns)
+              : model.counts.totalOpen > 0
+                ? activeAgentCount > 0
+                  ? t(lm.subtitleNoLiveRunsWithAgents, {
+                      count: activeAgentCount,
+                    })
+                  : t(lm.subtitleNoLiveRuns)
+                : t(m.allClearSubtitle);
 
   const moreMenuItems: ActionMenuItem[] = [
     ...(canFetch
@@ -725,12 +802,6 @@ export function LiveCenterPanel({
     },
   ];
 
-  const hasNeedsYouContent =
-    model.unattachedDecisions.length > 0 ||
-    model.groups.needs_you.length > 0 ||
-    model.blockedTerminals.length > 0 ||
-    model.dueTrackingItems.length > 0 ||
-    model.attentionEntries.length > 0;
   const hasFailedAttention = model.attentionEntries.some(
     (entry) => entry.failed || entry.threads.some((child) => child.failed),
   );
@@ -744,15 +815,6 @@ export function LiveCenterPanel({
         tenantId={tenantId}
       />
     ) : null;
-  const hasSnoozedExtras =
-    (view === "all" || view === "needs-you" || filter.snoozedOnly) &&
-    (model.snoozedDecisions.length > 0 ||
-      model.snoozedTerminals.length > 0 ||
-      model.snoozedTrackingItems.length > 0);
-  const hasInProgressContent =
-    model.runningTasks.length > 0 ||
-    model.activeRoomRuns.length > 0 ||
-    model.groups.in_progress.length > 0;
   const hasOpenAllViewContent =
     hasNeedsYouContent ||
     hasSnoozedExtras ||
@@ -763,7 +825,6 @@ export function LiveCenterPanel({
     hasOpenAllViewContent || model.groups.closed.length > 0;
   const hasLiveViewContent =
     hasInProgressContent || effectiveRecentlyCompleted.length > 0;
-  const actionHomeActive = canFetch && !filterActive && hasActionHomeContent;
   const actionHomeStrip =
     canFetch && !filterActive ? (
       <Suspense fallback={null}>
@@ -930,6 +991,7 @@ export function LiveCenterPanel({
       collapsed={collapsedGroups.has("needs_you")}
       currentActorId={currentActorId}
       desktopComputerId={desktopComputer?.status?.computerId}
+      hideHeader={hideNeedsYouHeader}
       inbox={inbox}
       locale={locale}
       model={model}
@@ -968,6 +1030,7 @@ export function LiveCenterPanel({
       <LiveCenterInProgressGroup
         canFetch={canFetch}
         collapsed={collapsedGroups.has("in_progress")}
+        hideHeader={hideInProgressHeader}
         model={model}
         now={workingClock.now}
         onExplicitJump={handleExplicitJump}

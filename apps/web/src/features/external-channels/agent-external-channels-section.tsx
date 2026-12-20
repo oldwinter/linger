@@ -428,10 +428,10 @@ export function AgentExternalChannelsSection({
   return (
     <section
       aria-label={t(m.sectionTitle)}
-      className="mt-6 space-y-4 px-1.5"
+      className="@container/ext-channels space-y-4"
       ref={sectionRef}
     >
-      <div className="space-y-1 px-1.5">
+      <div className="space-y-1 px-3">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-app-ink">
           <Icon icon={Shield01Icon} size={14} />
           <h3>{t(m.sectionTitle)}</h3>
@@ -478,7 +478,7 @@ export function AgentExternalChannelsSection({
             className="space-y-2.5 border-t border-border/60 p-3"
             onSubmit={(event) => void handleAllowAskerSubmit(event)}
           >
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2 @min-[340px]/ext-channels:grid-cols-2">
               <div className="space-y-1 text-xs">
                 <label
                   className="block font-medium text-app-body"
@@ -630,7 +630,7 @@ export function AgentExternalChannelsSection({
             className="space-y-2.5 border-t border-border/60 p-3"
             onSubmit={(event) => void handleCreateBindingSubmit(event)}
           >
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2 @min-[340px]/ext-channels:grid-cols-2">
               <div className="space-y-1 text-xs">
                 <label
                   className="block font-medium text-app-body"

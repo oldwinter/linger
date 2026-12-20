@@ -58,6 +58,7 @@ export function LiveCenterNeedsYouGroup({
   collapsed,
   currentActorId,
   desktopComputerId,
+  hideHeader = false,
   inbox,
   locale,
   model,
@@ -77,6 +78,7 @@ export function LiveCenterNeedsYouGroup({
   collapsed: boolean;
   currentActorId?: string;
   desktopComputerId?: string;
+  hideHeader?: boolean;
   inbox: NeedsYouInboxController;
   locale: string;
   model: LiveCenterModel;
@@ -104,6 +106,7 @@ export function LiveCenterNeedsYouGroup({
     model.attentionEntries.length;
   if (count === 0) return null;
 
+  const isCollapsed = hideHeader ? false : collapsed;
   const dismissibleFailedRunIds = collectDismissibleFailedRunIds(
     model.attentionEntries,
   );
@@ -115,14 +118,16 @@ export function LiveCenterNeedsYouGroup({
       data-group="needs_you"
       data-testid="live-center-group-needs-you"
     >
-      <LiveCenterSectionHeader
-        collapsed={collapsed}
-        count={count}
-        icon={<AgentTaskStatusIcon group="needs_you" />}
-        onToggle={onToggleCollapse}
-        title={t(tm.groupNeedsYou)}
-      />
-      {!collapsed ? (
+      {!hideHeader ? (
+        <LiveCenterSectionHeader
+          collapsed={collapsed}
+          count={count}
+          icon={<AgentTaskStatusIcon group="needs_you" />}
+          onToggle={onToggleCollapse}
+          title={t(tm.groupNeedsYou)}
+        />
+      ) : null}
+      {!isCollapsed ? (
         <div className="flex flex-col gap-1.5" role="list">
           {model.unattachedDecisions.map((decision) => (
             <LiveCenterDecisionCard
@@ -405,6 +410,7 @@ export function LiveCenterSnoozedExtrasGroup({
 export function LiveCenterInProgressGroup({
   canFetch,
   collapsed,
+  hideHeader = false,
   model,
   now,
   onExplicitJump,
@@ -421,6 +427,7 @@ export function LiveCenterInProgressGroup({
 }: {
   canFetch: boolean;
   collapsed: boolean;
+  hideHeader?: boolean;
   model: LiveCenterModel;
   now: number;
   onExplicitJump: () => void;
@@ -451,22 +458,33 @@ export function LiveCenterInProgressGroup({
     runningTasks.length + activeRunCount + model.groups.in_progress.length;
   if (count === 0) return null;
 
+  const isCollapsed = hideHeader ? false : collapsed;
+  const hasRichRunCards =
+    runningTasks.length > 0 || model.activeRoomRuns.length > 0;
+
   return (
     <section
       aria-label={t(tm.groupInProgress)}
-      className="flex flex-col gap-1.5"
+      className="flex flex-col gap-0.5"
       data-group="in_progress"
       data-testid="live-center-group-in-progress"
     >
-      <LiveCenterSectionHeader
-        collapsed={collapsed}
-        count={count}
-        icon={<AgentTaskStatusIcon group="in_progress" />}
-        onToggle={onToggleCollapse}
-        title={t(tm.groupInProgress)}
-      />
-      {!collapsed ? (
-        <div className="flex flex-col gap-1.5" role="list">
+      {!hideHeader ? (
+        <LiveCenterSectionHeader
+          collapsed={collapsed}
+          count={count}
+          icon={<AgentTaskStatusIcon group="in_progress" />}
+          onToggle={onToggleCollapse}
+          title={t(tm.groupInProgress)}
+        />
+      ) : null}
+      {!isCollapsed ? (
+        <div
+          className={
+            hasRichRunCards ? "flex flex-col gap-1.5" : "flex flex-col gap-0.5"
+          }
+          role="list"
+        >
           {runningTasks.map((task) => {
             const originRoom = roomsById.get(task.origin_room_id);
             return (

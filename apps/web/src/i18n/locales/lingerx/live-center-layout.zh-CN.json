@@ -1,0 +1,22 @@
+{
+  "liveCenterLayoutLingerx": {
+    "awaitingApprovalByAgentTooltip": "{agent} 正在等待审批",
+    "delegatedExecutionTooltip": "发起：{owner} · 执行 Agent：{executor}",
+    "runningByAgentDurationTooltip": "{agent} 正在运行 · {duration}",
+    "runningByAgentTooltip": "{agent} 正在运行",
+    "subtitleActiveAgents": {
+      "other": "{count} 个活跃 Agent · 暂无待你处理"
+    },
+    "subtitleNeedsYouAndRunning": "{needsYou} 项待你处理 · {running} 项运行中",
+    "subtitleNeedsYouQuiet": "等待你的确认或回复",
+    "subtitleNeedsYouWithAgents": {
+      "other": "等待你的确认或回复 · {count} 个活跃 Agent"
+    },
+    "subtitleNoLiveRuns": "当前无实时运行",
+    "subtitleNoLiveRunsWithAgents": {
+      "other": "{count} 个活跃 Agent · 当前无实时运行"
+    },
+    "subtitleRunningOnly": "{running} 项正在运行",
+    "subtitleRunningWithAgents": "{running} 项正在运行 · {agents} 个活跃 Agent"
+  }
+}

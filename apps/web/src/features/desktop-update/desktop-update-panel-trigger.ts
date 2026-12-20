@@ -26,7 +26,12 @@ export function registerDesktopUpdatePanelOpener(
   };
 }
 
-/** Opens the v12 software update sheet when the desktop update runtime is mounted. */
+/**
+ * Triggers the AccountMenu "Check for Updates" action on the mounted desktop
+ * update runtime: opens the update sheet when an update/rollback is active, or
+ * runs a silent update check while idle. Do not use for read-only changelog
+ * views such as Settings › About › What's new.
+ */
 export function openDesktopUpdatePanel(): boolean {
   if (typeof window === "undefined") return false;
   return !window.dispatchEvent(

@@ -7,14 +7,20 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   DesktopAboutInfo,
+  DesktopChangelogFeed,
   DesktopUpdatePreferencesPatch,
   DesktopUpdateState,
 } from "@/features/auth/desktop-update";
+import { DesktopUpdateEntry } from "@/features/desktop-update/desktop-update-entry";
+import { DESKTOP_UPDATE_PANEL_OPEN_EVENT } from "@/features/desktop-update/desktop-update-panel-trigger";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
@@ -89,9 +95,27 @@ function renderAboutPage() {
   );
 }
 
-afterEach(() => {
+let restoreShowModal: (() => void) | undefined;
+
+beforeEach(() => {
+  const originalShowModal = HTMLDialogElement.prototype.showModal;
+  HTMLDialogElement.prototype.showModal = function showModal(
+    this: HTMLDialogElement,
+  ) {
+    this.open = true;
+    this.querySelector<HTMLElement>("button:not(:disabled), input")?.focus();
+  };
+  restoreShowModal = () => {
+    HTMLDialogElement.prototype.showModal = originalShowModal;
+  };
+});
+
+afterEach(async () => {
+  restoreShowModal?.();
+  restoreShowModal = undefined;
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
   vi.restoreAllMocks();
+  await setLanguage("en");
 });
 
 describe("AboutSettingsPage", () => {
@@ -454,5 +478,278 @@ describe("AboutSettingsPage", () => {
       pushState?.(downloadFailedState);
     });
     expect(await screen.findByText("Update failed: HTTP 503")).toBeVisible();
+  });
+
+  it("opens the release changelog dialog directly on What's new without triggering checkForUpdates, while Check for updates still checks without opening the changelog", async () => {
+    const info = sampleAboutInfo({
+      shellVersion: "0.10.4",
+      appVersion: "0.10.4",
+      channel: "latest",
+    });
+    const changelogFeed: DesktopChangelogFeed = {
+      schema: 1,
+      generatedAt: "2026-12-21T00:00:00Z",
+      releases: [
+        {
+          version: "0.11.0",
+          publishedAt: "2026-12-21",
+          zh: {
+            headline: "v0.11.0 ZH headline",
+            highlights: [
+              { title: "v0.11.0 ZH feature", summary: "ZH feature details" },
+            ],
+            fixes: ["v0.11.0 ZH fix"],
+          },
+          en: {
+            headline: "v0.11.0 EN headline",
+            highlights: [
+              { title: "v0.11.0 EN feature", summary: "EN feature details" },
+            ],
+            fixes: ["v0.11.0 EN fix"],
+          },
+        },
+        {
+          version: "0.10.4",
+          publishedAt: "2026-12-20",
+          zh: {
+            headline: "v0.10.4 ZH maintenance",
+            highlights: [],
+            fixes: ["v0.10.4 ZH sandbox fix"],
+          },
+          en: {
+            headline: "v0.10.4 EN maintenance",
+            highlights: [],
+            fixes: ["v0.10.4 EN sandbox fix"],
+          },
+        },
+        {
+          version: "0.10.3",
+          publishedAt: "2026-12-19",
+          zh: {
+            headline: "v0.10.3 ZH older release",
+            highlights: [],
+            fixes: ["v0.10.3 ZH historical fix"],
+          },
+          en: {
+            headline: "v0.10.3 EN older release",
+            highlights: [],
+            fixes: ["v0.10.3 EN historical fix"],
+          },
+        },
+      ],
+    };
+
+    const listeners = new Set<(next: DesktopUpdateState) => void>();
+    const check = vi.fn(async () => {
+      for (const cb of listeners) cb({ kind: "checking" });
+      for (const cb of listeners) cb({ kind: "idle" });
+    });
+    const getChangelog = vi.fn(async () => changelogFeed);
+    const openExternal = vi.fn(async () => undefined);
+    const updatePanelEvents = vi.fn();
+    window.addEventListener(DESKTOP_UPDATE_PANEL_OPEN_EVENT, updatePanelEvents);
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.10.4",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal,
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.10.4",
+          appVersion: "0.10.4",
+          channel: "latest" as const,
+          lastSeenChangelogVersion: "0.10.4",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+        check,
+        install: vi.fn(async () => undefined),
+        getChangelog,
+        markChangelogSeen: vi.fn(async () => ({})),
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    const runtime = createTestTeamHubRuntime();
+    try {
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={["/t/tenant-1/settings/about"]}>
+              <Routes>
+                <Route
+                  element={
+                    <>
+                      <DesktopUpdateEntry />
+                      <AboutSettingsPage />
+                    </>
+                  }
+                  path="/t/:tenantId/settings/about"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      expect(await screen.findByText("v0.10.4")).toBeVisible();
+      expect(
+        screen.getByText("You are up to date on the Every version channel."),
+      ).toBeVisible();
+
+      const heroActions = screen.getByTestId("about-hero-actions");
+      const wrappedBtn = within(heroActions).getByTestId("about-open-wrapped");
+      const whatsNewBtn = within(heroActions).getByTestId(
+        "about-open-changelog",
+      );
+      // What's new uses a distinct document icon instead of colliding with Wrapped's SparklesIcon.
+      expect(whatsNewBtn.querySelector("svg")?.innerHTML).not.toBe(
+        wrappedBtn.querySelector("svg")?.innerHTML,
+      );
+
+      // Clicking What's new opens the changelog dialog and NEVER calls check() or triggers the update toast.
+      fireEvent.click(whatsNewBtn);
+      const changelogDialog = await screen.findByTestId(
+        "about-changelog-dialog",
+      );
+      expect(changelogDialog).toBeVisible();
+      expect(
+        await within(changelogDialog).findByText("v0.10.4 EN sandbox fix"),
+      ).toBeVisible();
+      expect(check).not.toHaveBeenCalled();
+      expect(updatePanelEvents).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("desktop-update-uptodate-toast")).toBeNull();
+      expect(getChangelog).toHaveBeenCalledOnce();
+
+      // Expanding a historical entry displays its details cleanly.
+      const olderEntry = within(changelogDialog).getByTestId(
+        "about-changelog-release-0.10.3",
+      );
+      fireEvent.click(within(olderEntry).getByRole("button"));
+      expect(
+        within(olderEntry).getByText("v0.10.3 EN historical fix"),
+      ).toBeVisible();
+
+      // Footer View all releases invokes host.about.openExternal("releases").
+      fireEvent.click(screen.getByTestId("about-changelog-view-all"));
+      await waitFor(() =>
+        expect(openExternal).toHaveBeenCalledWith("releases"),
+      );
+
+      // Close the changelog dialog.
+      fireEvent.click(screen.getByTestId("about-changelog-close"));
+      await waitFor(() =>
+        expect(screen.queryByTestId("about-changelog-dialog")).toBeNull(),
+      );
+
+      // Clicking Check for updates triggers check() and does NOT open the changelog dialog.
+      const checkBtn = within(heroActions).getByRole("button", {
+        name: "Check for updates",
+      });
+      fireEvent.click(checkBtn);
+      await waitFor(() => expect(check).toHaveBeenCalledOnce());
+      expect(screen.queryByTestId("about-changelog-dialog")).toBeNull();
+    } finally {
+      window.removeEventListener(
+        DESKTOP_UPDATE_PANEL_OPEN_EVENT,
+        updatePanelEvents,
+      );
+    }
+  });
+
+  it("gracefully displays latest available release notes with a fallback notice when the installed patch version is not listed separately", async () => {
+    await setLanguage("zh-CN");
+    const info = sampleAboutInfo({
+      shellVersion: "0.10.5",
+      appVersion: "0.10.5",
+      channel: "latest",
+    });
+    const check = vi.fn(async () => undefined);
+    const getChangelog = vi.fn(
+      async (): Promise<DesktopChangelogFeed> => ({
+        schema: 1,
+        generatedAt: "2026-12-20T00:00:00Z",
+        releases: [
+          {
+            version: "0.10.4",
+            publishedAt: "2026-12-20",
+            zh: {
+              headline: "v0.10.4 sandbox fix release",
+              highlights: [],
+              fixes: ["v0.10.4 fallback fix line"],
+            },
+            en: {
+              headline: "v0.10.4 sandbox fix release",
+              highlights: [],
+              fixes: ["v0.10.4 fallback fix line"],
+            },
+          },
+        ],
+      }),
+    );
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.10.5",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(async () => info),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check,
+        install: vi.fn(async () => undefined),
+        getChangelog,
+        setPreferences: vi.fn(async () => info),
+      },
+    };
+
+    renderAboutPage();
+    const whatsNewBtn = await screen.findByRole("button", {
+      name: zhCN.aboutSettings.whatsNew,
+    });
+    fireEvent.click(whatsNewBtn);
+
+    const dialog = await screen.findByTestId("about-changelog-dialog");
+    expect(
+      await within(dialog).findByTestId("about-changelog-fallback-notice"),
+    ).toHaveTextContent("v0.10.5");
+    expect(
+      within(dialog).getByTestId("about-changelog-fallback-notice"),
+    ).toHaveTextContent("v0.10.4");
+    expect(within(dialog).getByText("v0.10.4 fallback fix line")).toBeVisible();
+    expect(check).not.toHaveBeenCalled();
+  });
+
+  it("opens the bundled changelog dialog in Web browser mode without desktop bridges", async () => {
+    renderAboutPage();
+    const heroActions = screen.getByTestId("about-hero-actions");
+    const whatsNewBtn = within(heroActions).getByRole("button", {
+      name: "What's new",
+    });
+    fireEvent.click(whatsNewBtn);
+
+    const dialog = await screen.findByTestId("about-changelog-dialog");
+    expect(
+      await within(dialog).findByTestId("about-changelog-list"),
+    ).toBeVisible();
+    expect(
+      within(dialog).getByTestId("about-changelog-release-0.10.4"),
+    ).toBeVisible();
   });
 });

@@ -10,7 +10,8 @@ LingerX 以你的个人总协调者 **Another Me** 为核心，配合可按场�
 - **跨源记忆与个人 Wiki**：读取并整合你授权接入的邮件、日历、Slack、会议记录、文档与对话，每晚将重要事实、偏好与决策沉淀为个人 Wiki 实体图谱，让工作区中的其他助手都能检索到最新背景。
 - **主动感知与静默时段（Quiet Hours）**：主动跟进截止日期、日程变更与关键回复，在非紧急事务上保持克制，并在夜间静默时段只记录不打扰。
 - **团队编排与任务委派**：面对复杂任务时，Another Me 可以调动现有专职助手或新建缺失角色，编写共享的 `team.md` 协同方案，将耗时工作委派到后台子任务，同时保持前台与你的对话流畅响应。
-- **Side Chat（并行侧聊）**：在私聊中按下 `⌘⌥S`（Windows/Linux 为 `Ctrl+Alt+S`）即可开启独立的 **Side Chat**，把临时支线问题与主对话隔离，不污染主上下文。
+- **Side Chat（并行侧聊 / 群聊线程）**：在私聊或群聊中按下 `⌘⌥S`（Windows/Linux 为 `Ctrl+Alt+S`）即可开启独立的 **Side Chat**（群聊中作为房间线程呈现），把临时支线问题与主对话隔离，不污染主上下文。侧聊支持自动生成标题（自动脱敏敏感片段），收尾回传主房间前会在面板内预览建议摘要（**Preview for {target}**，点击 **Use as draft** 可编辑后发回主房间）。
+- **结构化后续建议芯片**：在专家模式或较详细的回复下方，聊天区会提供 `Continue with` 结构化后续追问芯片；点击芯片**仅将建议词填入输入框草稿**（绝不自动发送），方便你按需补充后发出。
 
 ## 主动规则与夜间自学习
 
@@ -32,6 +33,11 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
    - **Create a Work Item**：触发规则时自动创建工作项。
    - **Create and delegate**：自动创建工作项并委派给对应助手推进。
    - 规则详情页会完整记录每条规则下已执行过的授权动作，方便随时回溯或撤销授权。
+
+### 夜间策展透明度与每日自动记忆裁剪
+
+- **Wiki 首页夜间策展状态卡**：前往 **Wiki** 首页即可查看 **Nightly memory curation** 状态卡——极简模式用直观语句展示最近备份时间，专家模式展示生效规则数、观察中影子规则数、待消化线索数以及最近一次夜间快照的文件数，并支持一键跳转至 **Recovery 快照** 或 **My Rules** 管理。
+- **每日 Dream 裁剪与渐进容量上限**：后台 Dreaming 会按日执行自动记忆整理与渐进式容量上限裁剪，淘汰冗余过时条目并同步修正上下文占用面板中的提示词记忆体积遥测，避免工作记忆无限膨胀。
 
 ## 多助手管理
 
@@ -81,6 +87,13 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
   - **Archive helper**：当助手仍有运行中的任务时会阻止归档以防静默中断；归档后停止派发新任务并暂停全部活跃提醒，日后点击 **Restore** 恢复时**不会回补漏跑的定时任务**，且提醒保持关闭直到你再次确认；
   - **Delete helper permanently**：永久删除该助手。
 
+### SkillsHub与本地Skill一键导入
+
+前往 **Settings › Skills**（`/t/:tenantId/settings/skills`）或在任意助手右侧栏打开 **Skills** 子标签页，可集中管理平台内置 Skill（Platform library）、工作区 Skill 与本机导入的自定义 Skill：
+
+- **一键导入与独立清单生命周期**：支持直接编写新的 `SKILL.md`、上传 Skill 包或从本机目录一键导入独立 Skill 清单（支持 Preview 渲染视图与 Source 源码视图切换）；编辑共享 Skill 时会为你创建并绑定私有版本，不改动原共享版本。
+- **按助手绑定与聊天内 `/skill` 预览**：在助手 **Skills** 面板或 Skills Hub 中可逐个开关、绑定或移除（变更于下一次运行生效）；在聊天流中点击 `/skill` 芯片可打开只读详情弹窗预览版本与指令说明（本机继承的 Skill 可一键跳转至对应助手的 Skills 抽屉查看）。
+
 ## 本地知识库与ObsidianVault零拷贝挂载
 
 前往 **Settings › Knowledge Vaults**（`/t/:tenantId/settings/knowledge-vaults`），或在任意助手详情页的 **Local Knowledge Vaults** 区块中，可将本机现有的 **Obsidian Vault** 或普通 **Markdown 文件夹** 零拷贝挂载为资源型知识源：
@@ -116,9 +129,9 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 
 编辑自动化时展开 **Backtest changes**，选择最近 31 天内的时间范围并点击 **Compare triggers**，可在保存前比较已保存版本与当前草稿会新增、漏掉、重复或无法判定的事件。结果使用当前账号可见的已保留历史，显示时间、来源、事件类型与判断，不会运行助手、发起联网请求、创建消息或投递结果。修改触发器或时间范围会清空旧结果，点击 **Back to draft** 可回到编辑器。
 
-### 运行记录、安静策略与结果投递
+### 运行记录、安静巡检轨迹与结果投递
 
-自动化的 **Run history** 会区分 `succeeded`、`failed`、`canceled`、`skipped precheck`、`skipped overlap`、`skipped missed grace`、`skipped closed` 和 `quiet no change` 等结果，并显示折叠的后续事件数。默认采用安静更新策略，只有状态有变化时才发布；需要每次更新时可关闭 `Quiet`。结果可以回到原房间、线程，或通过受支持的外部目标（例如 `channel:<id>`、`linear:<issue>`）投递，Air-Gapped 或未授权的目标会明确标为阻断。
+自动化的 **Run history** 会区分 `succeeded`、`failed`、`canceled`、`skipped precheck`、`skipped overlap`、`skipped missed grace`、`skipped closed` 和 `quiet no change` 等结果，并显示折叠的后续事件数。默认采用安静更新策略，只有状态有变化时才发布；需要每次更新时可关闭 `Quiet`。无变化巡检后，界面会以低调的 **安静巡检轨迹胶囊（Quiet patrol trace pill）** 呈现最近一次核查时间（极简模式显示 `Quietly checked {time} · All clear`，专家模式附带自动化名称与总数；若外部事件源异常则提示 `Source needs check`），且极简模式的自动化详情抽屉已完整展示全部事件监听规则。结果可以回到原房间、线程，或通过受支持的外部目标（例如 `channel:<id>`、`linear:<issue>`）投递，Air-Gapped 或未授权的目标会明确标为阻断。
 
 ### 从示范到 Skill 与自动化
 
@@ -131,22 +144,28 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 
 ## 群聊协作、任务委派与知识沉淀
 
-### 群聊与多智能体团队（`team.md`）
+### 群聊、线程与多智能体团队（`team.md`）
 
-- 点击创建群聊即可邀请多位专职助手（以及团队成员）进入同一个 **Group Room**，通过 `@` 提及唤醒特定助手发言或接力处理。
+- 点击创建群聊即可邀请多位专职助手（以及团队成员）进入同一个 **Group Room**，通过 `@` 提及唤醒特定助手发言或接力处理；支持在群聊中使用 **`@everyone`** 路由提及，并可在群聊内开启独立的 **Side Chat 线程** 推进支线讨论。
 - 房间内的 **Collaboration（协同）** 面板与 `team.md` 协议文件，可让参与同一任务的多个助手共享同一份目标、分工与交接约定。
 - 重要结论可右键 **Pin（置顶消息）**，集中沉淀在房间顶部的置顶栏中，方便随时查阅；支持表情回应（Reactions）、消息转发以及只读分享历史链接（`/shared-room-history`）。
 
-### 后台任务委派与审批卡片（Decision Cards）
+### 后台任务委派、审批卡片与连接器权限边界
 
-- 当任务耗时较长时，助手可将工作委派为后台 **Task**（显示在右侧栏 **Tasks** 与全局 **Live Center** 中），主聊天区依然可以继续对话或随时通过 `⌘⇧↵` / `⌥↵`（Windows/Linux 为 `Ctrl+Shift+Enter` / `Alt+Enter`）实时纠偏（Steer）运行中的助手。
-- 涉及文件修改、外部写入、权限申请或关键分叉决策时，助手会在房间内发出结构化 **Decision Card（决策卡片）**，由你审批通过、拒绝或补充指示后继续推进。
-- 跨房间的大型工作可统一沉淀到 **Work Items 看板（`/t/:tenantId/dashboard`）**，追踪状态流转、关联 PR / Worktree / 终端以及外部唤醒源（如审批完成、Webhook、定时或配额恢复）。
+- **后台任务与默认 Steer 交互**：当任务耗时较长时，助手可将工作委派为后台 **Task**（显示在右侧栏 **Tasks** 与全局 **Live Center** 中），主聊天区依然可以继续对话——助手运行期间按 `Enter` 默认直接实时纠偏（**Steer**），按 `⌘↵` / `Ctrl+Enter` 则排队到本轮结束后发送（**Queue**，尚未被认领的排队消息可随时点击 **Withdraw to draft** 撤回至草稿）。
+- **结构化审批卡片与已连接应用三级权限边界**：涉及文件修改、外部写入、权限申请或关键分叉决策时，助手会在房间内发出结构化 **Decision Card（决策卡片）**。对于已连接的外部应用（Connected Apps），TeamHub 按三级边界管控：
+  1. **已知只读调用与纯只读 GraphQL 查询**（含显式白名单、`readOnlyHint` 以及只读 `LINEAR_RUN_QUERY_OR_MUTATION` / `GITHUB_RUN_GRAPH_QL_QUERY`）直接放行，安全准备性写入除连接设为 `always_ask` 外也自动放行；
+  2. **非破坏性工作区写入**遵循按助手配置的 `write_policy`（`auto` / `always_allow` / `always_ask`）；批准已激活账号的连接授权卡时，支持一步授予访问并记忆 `always_allow`；
+  3. **严格高危动作**（外发消息/邮件、删除、共享及未列明工具）始终暂停等待你的确认卡片且绝不提供“始终允许”（`can_remember=false`），待处理态标注 `Strict approval · confirm each time`，与渐进式自动放行严格隔离。
+- **过期重申与终态清晰化**：审批卡片过期后支持点击 **Request again**（仅向输入框填入脱敏后的重新申请草稿，绝不复用过期摘要锁或自动发送）；若助手自行绕开需求调用 `teamhub apps cancel-confirmation` 撤回卡片或你手动中止运行，卡片会立即呈现清晰终态（不再误导等待审批）。
+- **Computer Use 进度截图直推私聊**：当助手通过桌面 GUI 操控（`ui_exec`）执行任务时，本地守护进程会自动对截屏去重并按两阶段节流（前 3 帧每 12 秒、第 4–15 帧每 30 秒，单次运行上限 15 帧）将实时进展图直推至助手与拥有者的**私聊房间**；服务端严格拒绝群聊、线程与非拥有者房间，防止桌面画面外泄或误唤醒其他助手。
+- **Work Items 看板**：跨房间的大型工作可统一沉淀到 **Work Items 看板（`/t/:tenantId/dashboard`）**，追踪状态流转、关联 PR / Worktree / 终端以及外部唤醒源（如审批完成、Webhook、定时或配额恢复）。
 
-### 协作文档、个人 Wiki 与记忆
+### 协作文档、个人 Wiki、Personal Pulse 与记忆
 
 - **协作文档（Room Documents）**：房间内内置基于 BlockNote + Yjs 的实时富文本文档，支持你与多个助手协同编辑、查看版本历史与行内评论；全部文档统一归集在 **Library**（`/t/:tenantId/library`）。
-- **Living Wiki（`/t/:tenantId/library/wiki`）**：夜间自动将绑定的文档、对话与会议编译为实体化知识图谱，并支持 **Wiki nightly lint** 矛盾检测、**Evolution timeline** 版本差异对比（Inline / Side by side），以及在任意 Wiki 页面上直接点击 **Ask about this page**（向 Another Me 追问）或 **Dispatch to Agent**（附带页面上下文直接派发给专职助手）；在 **Public Garden** 导出弹窗中，除免费导出本地离线静态包或共享链接（`/s/garden/:token`）外，还可在通过本地密钥扫描后一键发布至 **LingerX Companion Hosted Public Garden**（详见 [05 · LingerXCompanion零知识同步与远程接入](./05-terminal-and-power-features.md#lingerxcompanion零知识同步与远程接入)）。
+- **Living Wiki 与置顶卡片（`/t/:tenantId/library/wiki`）**：夜间自动将绑定的文档、对话与会议编译为实体化知识图谱（Wiki 与 Pinned Live Cards 采用更清爽的扁平视觉层级），支持 **Wiki nightly lint** 矛盾检测、**Evolution timeline** 版本差异对比（Inline / Side by side），以及在任意 Wiki 页面上直接点击 **Ask about this page**（向 Another Me 追问）或 **Dispatch to Agent**（附带页面上下文直接派发给专职助手）；在 **Public Garden** 导出弹窗中，除免费导出本地离线静态包或共享链接（`/s/garden/:token`）外，还可在通过本地密钥扫描后一键发布至 **LingerX Companion Hosted Public Garden**（详见 [05 · LingerXCompanion零知识同步与远程接入](./05-terminal-and-power-features.md#lingerxcompanion零知识同步与远程接入)）。
+- **Personal Pulse（`/t/:tenantId/moments`、`ideas`、`goals`）**：基于本机多源信号（Personal Wiki、对话、文档、会议、Pocket Notes 与自动化）提供 **Moments（晨间/午间/晚间私密简报与关键要点）**、**Ideas（一键蒸馏本地信号火花）** 与 **Goals（目标契约版本、进度与信号匹配度推荐）**，现已完成中文停用词识别与全套简体中文本地化。
 - **语音会议与 Pocket Note**：支持实时录制会议并生成转录与摘要，可针对会议内容提问并转成后续待办；零散想法可随时记入当日 **Pocket Note**，再一键发给 Another Me 整理。
 - **记忆可控（Memory）**：你可以在 **Library** 查看每日/每周记忆总结，并通过工作区管理或 CLI（`teamhub memory forget`）移除不再希望保留的记忆条目。
 
@@ -156,12 +175,15 @@ Another Me 不是只会死板提醒的脚本——它会通过 **Dreaming（夜�
 - 在 Agent 的 **Memory › Check conflicting memories** 中，可比较同一字段的冲突事实，并选择保留一个、按 Room 使用不同值、输入替代值或延后。决定会记录在 Agent 文档和审计历史中，显式忘记操作优先级更高。
 - 在加入的群组 Room 中打开 **Room settings › Share › Redact & share offline**，选择要分享的消息后先检查姓名、联系方式、路径、链接和疑似凭证，统一脱敏或别名处理，再下载 `conversation.txt`。文件只包含确认后的预览文本，不包含未选消息、消息 ID、附件、HTML 或原始别名表。
 
-### Library 的表格抽取
+### Library 表格抽取与本地模型表格批处理
 
-在 **Library › New › Extract a table from files** 中可一次选择最多 24 个 TXT、Markdown、DOCX 或文本 PDF 文件，设置最多 12 组文字、数字或日期标签，逐项查看原文行或 PDF 页码并修正冲突。结果可导出为 UTF-8 CSV，未解决的值保持为空，表格公式前缀会被转义。文件只在对话框打开期间读取，不会调用模型或导入 Library。
+- **Library 表格抽取**：在 **Library › New › Extract a table from files** 中可一次选择最多 24 个 TXT、Markdown、DOCX 或文本 PDF 文件，设置最多 12 组文字、数字或日期标签，逐项查看原文行或 PDF 页码并修正冲突。结果可导出为 UTF-8 CSV，未解决的值保持为空，表格公式前缀会被转义。文件只在对话框打开期间读取，不会调用模型或导入 Library。
+- **本地模型表格批处理（Process a table）**：本机所有者可在自有活跃助手的详情页打开 **Process a table**，粘贴带表头的 CSV/TSV 或导入 UTF-8 CSV（最多 **100 行、24 列、256 KB**），编写引用列名的任务模板并指定一个已启动的**本地模型**。可先点 **Try first N** 试跑样例确认效果后再批量执行剩余行，支持暂停、继续、取消、重试失败项与导出 CSV；执行过程仅把助手指令与当前行输入发给所选本地模型，不调用工具、不读取聊天记录、不回退云端，结果仅保留在当前浏览器直到清空或登出。
 
-### Work Items 的规划、预算与交付验收
+### Work Items 生命周期、本地承诺审查、规划与交付验收
 
-- 在 **Tasks › List / Board › Plan my day** 中为任务填写估时和可选截止时间，选择工作时段、午休以及本地 ICS 或已连接的 Google Calendar。规划在本机生成，确认后只保存当前计划，可拖动时间块、锁定固定工作并重新规划，也可 **Export ICS**。原任务和日历不会被修改。
-- 在 Task 侧栏或 Work Items 详情中打开 **Usage budget**，可按 Token 或执行秒数设置总预算。系统在达到 80% 时提醒，耗尽后暂停待执行工作并保留输入，使用 **Add and resume** 增加预算后继续。已开始的单轮调用可能超过上限，单轮内部工具不会被中途打断。
-- 对需要人工验收的工作项，展开 **Acceptance checklist**，把文档、评论、结构化交付物或检查报告关联到每条标准。确认缺口后使用 **Request rework** 将缺口发回原助手，所有证据通过后再点 **Accept delivery**。
+- **Orca 级生命周期、等待依据与完成标准**：在 Work Items 详情或单聊工作项抽屉中，顶部展示清晰的 **Progress 阶段流转条**（进行中的托管任务会标注由运行中助手维护）；处于等待态时展示 **Waiting on（等待依据）** 卡片，集中呈现阻断原因（待审批 / 预算耗尽）、唤醒条件（`Wakes when`）、延后时间（`Snoozed until`）与关联监控的自动化数量（`Active watchers`）；**Done means** 卡片汇总明确的完成标准与通过进度（`{passed}/{total} passed`），下方时间线按 **Status change / Comment / Assignment / Update** 分类呈现。
+- **本地承诺审查（Commitments）**：在 Work Items 更多菜单中打开 **Commitments**，可跨聊天或会议记录勾选最多 **32 条**消息/转写摘录交给本机模型扫描潜在承诺（或任选单条原文手动添加，无需模型），并在 **Review / My commitments / Waiting for replies / Archive** 四个视图中确认、合并原话引用、忽略、标记已履约或转为任务。所有本地记录与原话仅保存在当前浏览器直到退出登录，不会自动建任务或发提醒。
+- **日计划排程（Plan my day）**：在 **Tasks › List / Board › Plan my day** 中为任务填写估时和可选截止时间，选择工作时段、午休以及本地 ICS 或已连接的 Google Calendar。规划在本机生成，确认后只保存当前计划，可拖动时间块、锁定固定工作并重新规划，也可 **Export ICS**。原任务和日历不会被修改。
+- **用量预算（Usage budget）**：在 Task 侧栏或 Work Items 详情中打开 **Usage budget**，可按 Token 或执行秒数设置总预算。系统在达到 80% 时提醒，耗尽后暂停待执行工作并保留输入，使用 **Add and resume** 增加预算后继续。已开始的单轮调用可能超过上限，单轮内部工具不会被中途打断。
+- **交付验收（Acceptance checklist）**：对需要人工验收的工作项，展开 **Acceptance checklist**，把文档、评论、结构化交付物或检查报告关联到每条标准。确认缺口后使用 **Request rework** 将缺口发回原助手，所有证据通过后再点 **Accept delivery**。

@@ -40,6 +40,7 @@ export interface DesktopChangelogHighlight {
 
 export interface DesktopChangelogLocaleBlock {
   readonly headline: string;
+  readonly summary?: string;
   readonly highlights: readonly DesktopChangelogHighlight[];
   readonly fixes: readonly string[];
 }
