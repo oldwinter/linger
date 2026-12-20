@@ -512,6 +512,52 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       mapped_cli: ["room", "delete"],
       server_action: "room_delete",
     });
+    // Side Chat list/create/update/delete/compare/recap ship through the Agent
+    // facade; the cross-Tenant sidebar collection remains a UI navigation view.
+    expect(byKey.get("GET /v0/rooms/{roomId}/side-chats")).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["side-chat", "list"],
+      server_action: "side_chat_list",
+    });
+    expect(byKey.get("POST /v0/rooms/{roomId}/side-chats")).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["side-chat", "create"],
+      server_action: "side_chat_create",
+    });
+    expect(
+      byKey.get("PATCH /v0/rooms/{roomId}/side-chats/{sideChatId}"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["side-chat", "update"],
+      server_action: "side_chat_update",
+    });
+    expect(
+      byKey.get("DELETE /v0/rooms/{roomId}/side-chats/{sideChatId}"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["side-chat", "delete"],
+      server_action: "side_chat_delete",
+    });
+    expect(
+      byKey.get("GET /v0/rooms/{roomId}/side-chats/{sideChatId}/comparison"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["side-chat", "compare"],
+      server_action: "side_chat_compare",
+    });
+    expect(
+      byKey.get("POST /v0/rooms/{roomId}/side-chats/{sideChatId}/recap"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["side-chat", "recap"],
+      server_action: "side_chat_recap",
+    });
     expect(byKey.get("GET /v0/rooms/{roomId}/pins")).toMatchObject({
       status: "mapped",
       tier: "A",

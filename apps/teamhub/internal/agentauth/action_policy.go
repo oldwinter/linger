@@ -89,7 +89,6 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
-
 	// Documents and Artifacts (pre-Wave-0 legacy).
 	"create_document": {
 		Tier:                    ActionTierLegacy,
@@ -178,7 +177,6 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
-
 	// Delegated Tasks and specialist dispatch (pre-Wave-0 legacy).
 	"create_task": {
 		Tier:                    ActionTierLegacy,
@@ -222,7 +220,6 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     true,
 		Stage1SensitiveWrite:    true,
 	},
-
 	// Routines (pre-Wave-0 legacy).
 	"list_routines": {
 		Tier:                    ActionTierLegacy,
@@ -1276,7 +1273,12 @@ var actionPolicyTable = map[string]ActionPolicy{
 		Stage1SensitiveWrite:     true,
 		RequiresConfirmationCard: true,
 	},
-
+	"side_chat_list":    {Tier: ActionTierA, ReadOnlySweepAllowed: true, TaskContextAllowed: true, GeneralAgentAllowed: true},
+	"side_chat_compare": {Tier: ActionTierA, ReadOnlySweepAllowed: true, TaskContextAllowed: true, GeneralAgentAllowed: true},
+	"side_chat_create":  {Tier: ActionTierB, Stage1SensitiveWrite: true},
+	"side_chat_update":  {Tier: ActionTierB, Stage1SensitiveWrite: true},
+	"side_chat_recap":   {Tier: ActionTierB, Stage1SensitiveWrite: true},
+	"side_chat_delete":  {Tier: ActionTierC, Stage1SensitiveWrite: true, RequiresConfirmationCard: true},
 	// Message pinning CLI parity (Wave 2).
 	"message_pins_list": {
 		Tier:                    ActionTierA,

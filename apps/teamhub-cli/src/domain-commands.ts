@@ -47,6 +47,7 @@ import { sidebarCommandDefinitions } from "./sidebar-commands.js";
 import { inboxCommandDefinitions } from "./inbox-commands.js";
 import { roomLifecycleCommandDefinitions } from "./room-lifecycle-commands.js";
 import { messagePinCommandDefinitions } from "./message-pin-commands.js";
+import { sideChatCommandDefinitions } from "./side-chat-commands.js";
 import { studioCommandDefinitions } from "./studio-commands.js";
 import { alchemyCommandDefinitions } from "./alchemy-commands.js";
 import { widgetsCommandDefinitions } from "./widgets-commands.js";
@@ -92,6 +93,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...inboxCommandDefinitions,
   ...roomLifecycleCommandDefinitions,
   ...messagePinCommandDefinitions,
+  ...sideChatCommandDefinitions,
   ...studioCommandDefinitions,
   ...alchemyCommandDefinitions,
   ...widgetsCommandDefinitions,

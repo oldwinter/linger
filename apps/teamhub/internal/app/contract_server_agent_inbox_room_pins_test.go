@@ -27,6 +27,8 @@ var roomInboxPinsReadOnlyAllowlistRoutes = []string{
 	http.MethodGet + " /api/agent/v1/inbox/needs-you",
 	http.MethodPost + " /api/agent/v1/rooms/get",
 	http.MethodPost + " /api/agent/v1/messages/pins/list",
+	http.MethodPost + " /api/agent/v1/side-chats/list",
+	http.MethodPost + " /api/agent/v1/side-chats/compare",
 }
 
 type fakeAgentInboxService struct {
@@ -880,6 +882,10 @@ func TestAgentInboxRoomPinsActionPolicyMatrix(t *testing.T) {
 		"/api/agent/v1/rooms/delete",
 		"/api/agent/v1/messages/pin",
 		"/api/agent/v1/messages/unpin",
+		"/api/agent/v1/side-chats/create",
+		"/api/agent/v1/side-chats/update",
+		"/api/agent/v1/side-chats/recap",
+		"/api/agent/v1/side-chats/delete",
 	} {
 		if readOnlySweepAllowedRoute(http.MethodPost, blocked, blocked) {
 			t.Errorf("expected readOnlySweepAllowedRoute(POST, %q) = false", blocked)

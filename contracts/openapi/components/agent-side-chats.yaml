@@ -1,0 +1,267 @@
+components:
+  schemas:
+    AgentSideChatKind:
+      type: string
+      enum: [standard, btw]
+      description: Side Chat variant.
+    AgentSideChatRunState:
+      type: string
+      enum: [running, idle]
+      description: Current execution state of the Side Chat.
+    AgentSideChatEphemeralFilter:
+      type: string
+      enum: [exclude, only, include]
+      default: exclude
+    AgentSideChatSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - side_chat_of_room_id
+        - title
+        - run_state
+        - unread_message_count
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        side_chat_of_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        side_chat_kind:
+          $ref: "#/components/schemas/AgentSideChatKind"
+        memory_excluded:
+          type: boolean
+        mute_notifications:
+          type: boolean
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        run_state:
+          $ref: "#/components/schemas/AgentSideChatRunState"
+        unread_message_count:
+          type: integer
+          format: int64
+          minimum: 0
+        forked_from_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        bound_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        archived_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        ephemeral:
+          type: boolean
+        reasoning_effort_override:
+          type: string
+          enum: [minimal, low, medium, high, max]
+    AgentSideChatList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentSideChatSummary"
+    AgentSideChatListRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        include_archived:
+          type: boolean
+        ephemeral:
+          $ref: "#/components/schemas/AgentSideChatEphemeralFilter"
+        kind:
+          $ref: "#/components/schemas/AgentSideChatKind"
+    AgentSideChatCreateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        kind:
+          $ref: "#/components/schemas/AgentSideChatKind"
+        target_agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        forked_from_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        branch_request_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        initial_prompt:
+          type: string
+          minLength: 1
+          maxLength: 50000
+        ephemeral:
+          type: boolean
+        reasoning_effort_override:
+          type: string
+          enum: [minimal, low, medium, high, max]
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentSideChatUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [side_chat_id]
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        side_chat_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        archived:
+          type: boolean
+        promote:
+          type: boolean
+        reasoning_effort_override:
+          type: string
+          enum: [minimal, low, medium, high, max]
+        clear_reasoning_effort_override:
+          type: boolean
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentSideChatDeleteRequest:
+      type: object
+      additionalProperties: false
+      required: [side_chat_id]
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        side_chat_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        rationale:
+          type: string
+          minLength: 1
+          maxLength: 240
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentSideChatRecapRequest:
+      type: object
+      additionalProperties: false
+      required: [side_chat_id]
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        side_chat_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        archive:
+          type: boolean
+        steer:
+          type: boolean
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+    AgentSideChatRecapMessage:
+      type: object
+      additionalProperties: false
+      required: [id, author_kind, body, created_at]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        author_kind:
+          type: string
+          enum: [human, agent]
+        body:
+          type: string
+          maxLength: 50000
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    AgentSideChatRecapResult:
+      type: object
+      additionalProperties: false
+      required: [side_chat, message]
+      properties:
+        side_chat:
+          $ref: "#/components/schemas/AgentSideChatSummary"
+        message:
+          $ref: "#/components/schemas/AgentSideChatRecapMessage"
+        steered:
+          type: boolean
+        downgraded_to_queue:
+          type: boolean
+        local_run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+    AgentSideChatCompareRequest:
+      type: object
+      additionalProperties: false
+      required: [side_chat_id]
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        side_chat_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        unredacted:
+          type: boolean
+          default: false
+          description: Only honored for an AnotherMe invocation outside restricted contexts.
+    AgentSideChatComparisonMessage:
+      type: object
+      additionalProperties: false
+      required: [id, author_kind, text, created_at]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        author_kind:
+          type: string
+          enum: [human, agent]
+        text:
+          type: string
+          maxLength: 50000
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    AgentSideChatComparison:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, title, context, main, branch]
+      properties:
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          maxLength: 200
+        context:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/AgentSideChatComparisonMessage"
+        main:
+          type: array
+          maxItems: 40
+          items:
+            $ref: "#/components/schemas/AgentSideChatComparisonMessage"
+        branch:
+          type: array
+          maxItems: 40
+          items:
+            $ref: "#/components/schemas/AgentSideChatComparisonMessage"
