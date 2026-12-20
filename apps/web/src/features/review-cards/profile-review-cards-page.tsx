@@ -14,6 +14,7 @@ import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -116,15 +117,15 @@ function ReviewCardEditor({
       <div className="grid gap-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
         <label className="flex flex-col gap-1.5 text-sm font-medium text-foreground">
           {t(m.cardType)}
-          <select
+          <Select
             aria-label={t(m.cardType)}
-            className="h-10 rounded-lg border border-border bg-card px-3 text-sm font-normal"
-            onChange={(event) => setKind(event.target.value as ReviewCardKind)}
+            className="h-10 w-full rounded-lg border border-border bg-card px-3 text-sm font-normal"
+            onValueChange={(value) => setKind(value as ReviewCardKind)}
             value={kind}
           >
-            <option value="qa">{t(m.questionAnswer)}</option>
-            <option value="cloze">{t(m.cloze)}</option>
-          </select>
+            <SelectItem value="qa">{t(m.questionAnswer)}</SelectItem>
+            <SelectItem value="cloze">{t(m.cloze)}</SelectItem>
+          </Select>
         </label>
         <label className="flex flex-col gap-1.5 text-sm font-medium text-foreground">
           {t(m.sourceTitle)}
@@ -261,6 +262,7 @@ function ReviewCardTile({
           </Button>
           <Button
             aria-label={t(m.hideCard)}
+            data-voice-close
             onClick={onHide}
             size="icon"
             title={t(m.hideCard)}
