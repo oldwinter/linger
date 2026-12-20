@@ -1,3 +1,11 @@
+import {
+  ACCOUNT_PREFERENCE_KEY_PREFIXES,
+  notifyPreferenceChange,
+  removePreferenceKeys,
+  storedPreferenceKeys,
+  subscribePreferenceChange,
+} from "@/lib/local-preference-keys";
+
 export type ReviewCardKind = "qa" | "cloze";
 export type ReviewCardStatus = "active" | "paused" | "hidden";
 export type ReviewRating = "again" | "hard" | "good" | "easy";
@@ -36,9 +44,11 @@ export interface ProfileReviewCardStore {
   lastRatingUndo?: ReviewRatingUndo;
 }
 
-export const REVIEW_CARDS_STORAGE_PREFIX = "linger.profile-review-cards.v1:";
+export const REVIEW_CARDS_STORAGE_PREFIX =
+  ACCOUNT_PREFERENCE_KEY_PREFIXES.profileReviewCards;
 export const REVIEW_SELECTION_STORAGE_PREFIX =
   "linger.profile-review-card-selection.v1:";
+const REVIEW_CARDS_CHANGED = "profile-review-cards-changed";
 
 export interface ReviewCardSelection {
   documentId: string;
@@ -89,6 +99,22 @@ export function saveReviewCardStore(
   storage: Pick<Storage, "setItem"> = window.localStorage,
 ): void {
   storage.setItem(reviewCardsStorageKey(tenantId), JSON.stringify(store));
+  notifyPreferenceChange(REVIEW_CARDS_CHANGED);
+}
+
+/** Whether this browser keeps profile review cards for any Tenant. */
+export function hasProfileReviewCards(): boolean {
+  return storedPreferenceKeys([REVIEW_CARDS_STORAGE_PREFIX]).length > 0;
+}
+
+/** Forgets every profile review card in this browser, for every Tenant. */
+export function clearProfileReviewCards(): void {
+  removePreferenceKeys([REVIEW_CARDS_STORAGE_PREFIX]);
+  notifyPreferenceChange(REVIEW_CARDS_CHANGED);
+}
+
+export function subscribeProfileReviewCards(listener: () => void): () => void {
+  return subscribePreferenceChange(REVIEW_CARDS_CHANGED, listener);
 }
 
 export function readReviewSelection(

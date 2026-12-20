@@ -1,11 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  clearProfileReviewCards,
   createReviewCard,
   dueReviewCards,
+  hasProfileReviewCards,
   hideReviewCard,
   markSourceChanged,
   rateReviewCard,
+  reviewCardsStorageKey,
   toggleReviewCardPaused,
   undoLastRating,
   updateReviewCard,
@@ -19,6 +22,10 @@ const source = {
   excerpt: "A redacted passage about a durable preference.",
   revision: "rev-1",
 };
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 function cardStore(): ProfileReviewCardStore {
   return createReviewCard(
@@ -97,5 +104,37 @@ describe("profile review card model", () => {
       status: "active",
       dueAt: now.toISOString(),
     });
+  });
+
+  it("clears browser-stored cards without touching other storage", () => {
+    const values = new Map<string, string>();
+    const localStorage = {
+      get length() {
+        return values.size;
+      },
+      key(index: number) {
+        return [...values.keys()][index] ?? null;
+      },
+      getItem(key: string) {
+        return values.get(key) ?? null;
+      },
+      removeItem(key: string) {
+        values.delete(key);
+      },
+      setItem(key: string, value: string) {
+        values.set(key, value);
+      },
+    };
+    vi.stubGlobal("window", { dispatchEvent: vi.fn(), localStorage });
+    const key = reviewCardsStorageKey("tenant-redacted");
+    window.localStorage.setItem(key, JSON.stringify(cardStore()));
+    window.localStorage.setItem("unrelated", "keep");
+
+    expect(hasProfileReviewCards()).toBe(true);
+    clearProfileReviewCards();
+
+    expect(window.localStorage.getItem(key)).toBeNull();
+    expect(window.localStorage.getItem("unrelated")).toBe("keep");
+    expect(hasProfileReviewCards()).toBe(false);
   });
 });
