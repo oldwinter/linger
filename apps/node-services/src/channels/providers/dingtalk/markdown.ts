@@ -129,7 +129,17 @@ function splitFence(
   const bodyEnd = block.closeStart ?? text.length;
   const body = text.slice(block.openingEnd, bodyEnd);
   const wrapper = block.openingLine.length + close.length + 2;
-  if (wrapper > limit) return { chunks: splitRaw(text, limit), rest: "" };
+  if (wrapper > limit) {
+    // A pair of fences cannot fit in one provider chunk. Remove only the
+    // syntax and preserve the code payload as ordinary text, so no chunk has
+    // an unclosed fence and the splitter still consumes the whole block.
+    const language = block.openingLine.replace(block.marker, "").trim();
+    const payload = language ? `${language}\n${body}` : body;
+    return {
+      chunks: splitRaw(payload, limit),
+      rest: text.slice(block.end).trimStart(),
+    };
+  }
   const bodyLimit = Math.max(1, limit - wrapper);
   const chunks: string[] = [];
   let remaining = body;

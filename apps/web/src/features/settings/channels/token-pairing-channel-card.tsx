@@ -117,6 +117,8 @@ export interface TokenPairingChannelCardProps {
   readonly configFields?: ReactNode;
   readonly credentialKey?: string;
   readonly credentials?: Record<string, unknown>;
+  /** Allows a configured provider to submit an empty secret, preserving it server-side. */
+  readonly allowEmptyCredentialOnEdit?: boolean;
 }
 
 function formatCountdown(remainingMs: number): {
@@ -160,6 +162,7 @@ export function TokenPairingChannelCard({
   configFields,
   credentialKey = "bot_token",
   credentials,
+  allowEmptyCredentialOnEdit = false,
 }: TokenPairingChannelCardProps) {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -421,6 +424,9 @@ export function TokenPairingChannelCard({
     disconnectMutation.isPending;
 
   const trimmedToken = botToken.trim();
+  const canSubmitCredentials = Boolean(
+    trimmedToken || (allowEmptyCredentialOnEdit && Boolean(binding)),
+  );
   const visibleActiveCode =
     !isPaired && activeCode && binding && activeCode.bindingId === binding.id
       ? activeCode
@@ -456,7 +462,7 @@ export function TokenPairingChannelCard({
 
   function handleConfigureSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!trimmedToken || busy) return;
+    if (!canSubmitCredentials || busy) return;
     pendingTokenRef.current = trimmedToken;
     configureMutation.mutate();
   }
@@ -579,7 +585,7 @@ export function TokenPairingChannelCard({
               </Button>
               <Button
                 className="px-3"
-                disabled={!available || !trimmedToken || busy}
+                disabled={!available || !canSubmitCredentials || busy}
                 loading={configureMutation.isPending}
                 size="compact"
                 tone="primary"

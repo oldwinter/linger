@@ -31,10 +31,12 @@ export function DingTalkChannelCard({
   const [cardTemplateId, setCardTemplateId] = useState("");
   useEffect(() => {
     if (binding?.id) {
-      setClientId("");
-      setCardTemplateId("");
+      // The public binding exposes the safe bot identifier, while the secret
+      // remains write-only. Keep the optional card template in local state so
+      // entering edit mode with a blank secret cannot clear it on save.
+      setClientId(binding.bot_username || "");
     }
-  }, [binding?.id]);
+  }, [binding?.bot_username, binding?.id]);
   const copy: TokenPairingCardCopy = {
     name: t(sm.name),
     switchLabel: t(sm.useDingTalk),
@@ -157,6 +159,7 @@ export function DingTalkChannelCard({
       mapErrorCode={(code) => dingtalkErrorMessage(code, t)}
       provider="dingtalk"
       setupSteps={setupSteps}
+      allowEmptyCredentialOnEdit
     />
   );
 }

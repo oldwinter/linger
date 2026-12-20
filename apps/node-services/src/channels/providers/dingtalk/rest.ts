@@ -28,6 +28,7 @@ import {
   dingTalkResponseError,
   dingTalkResponseOk,
   dingTalkResponseRejected,
+  sanitizeDingTalkMessage,
 } from "./protocol.js";
 
 const encoder = new TextEncoder();
@@ -48,6 +49,7 @@ export interface DingTalkRequestOptions {
   readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
   readonly disarmPhysicalSend?: OutboundDisarmPhysicalSendHook;
   readonly nonIdempotent?: boolean;
+  readonly knownSecrets?: readonly string[];
 }
 
 function mergedSignal(
@@ -71,9 +73,9 @@ async function readResponseBytes(
   if (Number.isFinite(declared) && declared > maxBytes)
     throw new DingTalkApiError({
       endpoint: "response",
-      httpStatus: 413,
+      httpStatus: response.status,
       message: "DingTalk response exceeded the size limit.",
-      ambiguousDelivery: response.status >= 500,
+      responseBodyLimitExceeded: true,
     });
   if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
@@ -92,9 +94,9 @@ async function readResponseBytes(
         await reader.cancel("DingTalk response exceeded the size limit");
         throw new DingTalkApiError({
           endpoint: "response",
-          httpStatus: 413,
+          httpStatus: response.status,
           message: "DingTalk response exceeded the size limit.",
-          ambiguousDelivery: response.status >= 500,
+          responseBodyLimitExceeded: true,
         });
       }
       chunks.push(chunk);
@@ -128,10 +130,53 @@ async function readJson<T>(
   }
 }
 
-function safeMessage(value: unknown, fallback: string): string {
-  return typeof value === "string" && value.trim()
-    ? value.trim().slice(0, 300)
-    : fallback;
+function safeMessage(
+  value: unknown,
+  fallback: string,
+  knownSecrets: readonly string[] = [],
+): string {
+  return sanitizeDingTalkMessage(
+    typeof value === "string" && value.trim() ? value.trim() : fallback,
+    knownSecrets,
+  );
+}
+
+function mapPermanentRequestError(
+  error: unknown,
+  phase: "oauth" | "gateway",
+  knownSecrets: readonly string[],
+): DingTalkPermanentError | undefined {
+  if (!(error instanceof DingTalkApiError)) return undefined;
+  const code = error.dingTalkCode ?? "";
+  if (
+    error.httpStatus === 401 ||
+    /auth|unauthor|invalid.?token|invalid.?credential/iu.test(code)
+  )
+    return new DingTalkPermanentError(
+      "DINGTALK_INVALID_CREDENTIALS",
+      "DingTalk rejected the Client ID or Client Secret.",
+      knownSecrets,
+    );
+  if (
+    error.httpStatus === 403 ||
+    /permission|scope|forbidden|not.?enabled/iu.test(code)
+  )
+    return new DingTalkPermanentError(
+      "DINGTALK_PERMISSION_DENIED",
+      "DingTalk denied Stream permission. Enable the bot and Stream mode in the Open Platform.",
+      knownSecrets,
+    );
+  if (
+    error.httpStatus === 400 ||
+    (phase === "gateway" &&
+      /config|invalid.?param|invalid.?request/iu.test(code))
+  )
+    return new DingTalkPermanentError(
+      "DINGTALK_CONFIG_INVALID",
+      "DingTalk rejected the Stream app configuration.",
+      knownSecrets,
+    );
+  return undefined;
 }
 
 export async function dingtalkApiRequest<T = Record<string, unknown>>(
@@ -170,7 +215,7 @@ export async function dingtalkApiRequest<T = Record<string, unknown>>(
   const body =
     options.body === undefined ? undefined : JSON.stringify(options.body);
   const sentBytes = body ? encoder.encode(body).byteLength : 0;
-  let physical = false;
+  let physicalFetchStarted = false;
   let received = 0;
   let state: "complete" | "failed" | "cancelled" = "failed";
   try {
@@ -194,6 +239,7 @@ export async function dingtalkApiRequest<T = Record<string, unknown>>(
       });
     if (signal.aborted)
       throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    physicalFetchStarted = true;
     const response = await (options.fetchImpl ?? fetch)(endpoint, {
       method: options.method ?? "POST",
       redirect: "error",
@@ -207,7 +253,6 @@ export async function dingtalkApiRequest<T = Record<string, unknown>>(
       ...(body ? { body } : {}),
       signal,
     });
-    physical = true;
     const parsed = await readJson<T & Record<string, unknown>>(response);
     received = parsed.received;
     const envelope = parsed.value;
@@ -236,7 +281,7 @@ export async function dingtalkApiRequest<T = Record<string, unknown>>(
       const rejected = dingTalkResponseRejected(envelope);
       const ambiguous =
         options.nonIdempotent === true &&
-        physical &&
+        physicalFetchStarted &&
         !rejected &&
         response.status >= 500;
       throw new DingTalkApiError({
@@ -247,6 +292,7 @@ export async function dingtalkApiRequest<T = Record<string, unknown>>(
         message: safeMessage(
           dingTalkResponseError(envelope),
           "DingTalk rejected the request.",
+          options.knownSecrets,
         ),
         ambiguousDelivery: ambiguous,
         confirmedNotSent:
@@ -258,27 +304,47 @@ export async function dingtalkApiRequest<T = Record<string, unknown>>(
     return envelope as T;
   } catch (error) {
     if (error instanceof DingTalkApiError) {
+      if (
+        options.nonIdempotent &&
+        error.responseBodyLimitExceeded &&
+        (error.httpStatus >= 500 ||
+          (error.httpStatus >= 200 && error.httpStatus < 300))
+      )
+        throw new DingTalkApiError({
+          endpoint: options.path,
+          httpStatus: error.httpStatus,
+          dingTalkCode: error.dingTalkCode,
+          ambiguousDelivery: true,
+          message: "DingTalk POST delivery status is ambiguous.",
+          knownSecrets: options.knownSecrets ?? [options.accessToken ?? ""],
+        });
       if (error.intentCasConflict || error.ambiguousDelivery) throw error;
-      if (options.nonIdempotent && physical && !error.confirmedNotSent)
+      if (
+        options.nonIdempotent &&
+        physicalFetchStarted &&
+        !error.confirmedNotSent
+      )
         throw new DingTalkApiError({
           endpoint: options.path,
           httpStatus: error.httpStatus || 502,
           dingTalkCode: error.dingTalkCode,
           ambiguousDelivery: true,
           message: "DingTalk POST delivery status is ambiguous.",
+          knownSecrets: options.knownSecrets ?? [options.accessToken ?? ""],
         });
       throw error;
     }
     if (
       error instanceof AirgapBlockedError &&
       options.nonIdempotent &&
-      physical
+      physicalFetchStarted
     )
       throw new DingTalkApiError({
         endpoint: options.path,
         httpStatus: 502,
         ambiguousDelivery: true,
         message: "DingTalk POST delivery status is ambiguous.",
+        knownSecrets: options.knownSecrets ?? [options.accessToken ?? ""],
       });
     if (error instanceof DingTalkPermanentError) throw error;
     throw new DingTalkApiError({
@@ -287,8 +353,9 @@ export async function dingtalkApiRequest<T = Record<string, unknown>>(
       message: signal.aborted
         ? "DingTalk request was cancelled."
         : "DingTalk request failed during transport.",
-      ambiguousDelivery: Boolean(options.nonIdempotent && physical),
-      confirmedNotSent: !physical,
+      ambiguousDelivery: Boolean(options.nonIdempotent && physicalFetchStarted),
+      confirmedNotSent: !physicalFetchStarted,
+      knownSecrets: [options.accessToken ?? ""],
     });
   } finally {
     offAirgap();
@@ -297,7 +364,7 @@ export async function dingtalkApiRequest<T = Record<string, unknown>>(
       source: "channel",
       kind: options.activityKind ?? "rest",
       targetUrlOrHost: host,
-      sent: physical ? sentBytes : 0,
+      sent: physicalFetchStarted ? sentBytes : 0,
       received,
       state,
     });
@@ -317,14 +384,23 @@ export async function fetchDingTalkStreamEndpoint(options: {
   readonly signal?: AbortSignal;
   readonly baseOriginOverride?: string;
 }): Promise<DingTalkStreamEndpoint> {
-  const tokenResponse = await dingtalkApiRequest<Record<string, unknown>>({
-    path: "/v1.0/oauth2/accessToken",
-    body: { clientId: options.clientId, clientSecret: options.clientSecret },
-    fetchImpl: options.fetchImpl,
-    signal: options.signal,
-    baseOriginOverride: options.baseOriginOverride,
-    activityKind: "oauth_token",
-  });
+  const knownSecrets = [options.clientSecret];
+  let tokenResponse: Record<string, unknown>;
+  try {
+    tokenResponse = await dingtalkApiRequest<Record<string, unknown>>({
+      path: "/v1.0/oauth2/accessToken",
+      body: { clientId: options.clientId, clientSecret: options.clientSecret },
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+      baseOriginOverride: options.baseOriginOverride,
+      activityKind: "oauth_token",
+      knownSecrets,
+    });
+  } catch (error) {
+    const permanent = mapPermanentRequestError(error, "oauth", knownSecrets);
+    if (permanent) throw permanent;
+    throw error;
+  }
   const accessToken = credential(
     tokenResponse.accessToken ?? tokenResponse.access_token,
   );
@@ -333,18 +409,31 @@ export async function fetchDingTalkStreamEndpoint(options: {
       "DINGTALK_UNAUTHORIZED",
       "DingTalk did not return an access token. Check the Client ID and Client Secret.",
     );
-  const gateway = await dingtalkApiRequest<Record<string, unknown>>({
-    path: "/v1.0/gateway/connections/open",
-    accessToken,
-    body: {
-      clientId: options.clientId,
-      subscriptions: [{ type: "CALLBACK", topic: "/v1.0/im/bot/messages/get" }],
-    },
-    fetchImpl: options.fetchImpl,
-    signal: options.signal,
-    baseOriginOverride: options.baseOriginOverride,
-    activityKind: "stream_open",
-  });
+  let gateway: Record<string, unknown>;
+  try {
+    gateway = await dingtalkApiRequest<Record<string, unknown>>({
+      path: "/v1.0/gateway/connections/open",
+      accessToken,
+      body: {
+        clientId: options.clientId,
+        subscriptions: [
+          { type: "CALLBACK", topic: "/v1.0/im/bot/messages/get" },
+        ],
+      },
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+      baseOriginOverride: options.baseOriginOverride,
+      activityKind: "stream_open",
+      knownSecrets: [...knownSecrets, accessToken],
+    });
+  } catch (error) {
+    const permanent = mapPermanentRequestError(error, "gateway", [
+      ...knownSecrets,
+      accessToken,
+    ]);
+    if (permanent) throw permanent;
+    throw error;
+  }
   const rawEndpoint = credential(gateway.endpoint);
   const ticket = credential(gateway.ticket);
   if (!rawEndpoint || !ticket)
@@ -526,6 +615,8 @@ export async function updateDingTalkCard(options: {
   readonly fetchImpl?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly baseOriginOverride?: string;
+  readonly beforeAttempt?: OutboundBeforeAttemptCheck;
+  readonly beforePhysicalSend?: OutboundBeforePhysicalSendHook;
 }): Promise<void> {
   await dingtalkApiRequest({
     path: "/v1.0/card/instances",
@@ -536,6 +627,8 @@ export async function updateDingTalkCard(options: {
     signal: options.signal,
     baseOriginOverride: options.baseOriginOverride,
     activityKind: "card_update",
+    beforeAttempt: options.beforeAttempt,
+    beforePhysicalSend: options.beforePhysicalSend,
     nonIdempotent: true,
   });
 }

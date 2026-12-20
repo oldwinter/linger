@@ -33,8 +33,12 @@ export const DINGTALK_CAPABILITIES: ChannelCapabilities = Object.freeze({
 
 export class DingTalkPermanentError extends Error {
   readonly errorCode: string;
-  constructor(errorCode: string, message: string) {
-    super(message);
+  constructor(
+    errorCode: string,
+    message: string,
+    knownSecrets: readonly string[] = [],
+  ) {
+    super(sanitizeDingTalkMessage(message, knownSecrets));
     this.name = "DingTalkPermanentError";
     this.errorCode = errorCode;
   }
@@ -48,6 +52,7 @@ export class DingTalkApiError extends Error {
   readonly confirmedNotSent: boolean;
   readonly ambiguousDelivery: boolean;
   readonly intentCasConflict: boolean;
+  readonly responseBodyLimitExceeded: boolean;
   constructor(options: {
     readonly endpoint: string;
     readonly httpStatus: number;
@@ -57,18 +62,24 @@ export class DingTalkApiError extends Error {
     readonly confirmedNotSent?: boolean;
     readonly ambiguousDelivery?: boolean;
     readonly intentCasConflict?: boolean;
+    readonly responseBodyLimitExceeded?: boolean;
+    readonly knownSecrets?: readonly string[];
   }) {
     super(
-      options.message?.trim() ||
-        `DingTalk request failed (HTTP ${String(options.httpStatus)})`,
+      sanitizeDingTalkMessage(
+        options.message?.trim() ||
+          `DingTalk request failed (HTTP ${String(options.httpStatus)})`,
+        options.knownSecrets ?? [],
+      ),
     );
     this.name = "DingTalkApiError";
-    this.endpoint = options.endpoint;
+    this.endpoint = redactDingTalkUrl(options.endpoint);
     this.httpStatus = options.httpStatus;
     this.dingTalkCode = options.dingTalkCode;
     this.retryAfterSec = options.retryAfterSec;
     this.ambiguousDelivery = options.ambiguousDelivery ?? false;
     this.intentCasConflict = options.intentCasConflict ?? false;
+    this.responseBodyLimitExceeded = options.responseBodyLimitExceeded ?? false;
     this.confirmedNotSent = this.ambiguousDelivery
       ? false
       : (options.confirmedNotSent ?? options.httpStatus >= 400);
@@ -143,6 +154,17 @@ export function redactDingTalkToken(
   for (const token of known)
     if (token.trim()) output = output.split(token.trim()).join("<redacted>");
   return output;
+}
+
+/** Redacts provider credentials from diagnostics before they reach logs or UI. */
+export function sanitizeDingTalkMessage(
+  value: string,
+  knownSecrets: readonly string[] = [],
+): string {
+  return redactDingTalkToken(redactDingTalkUrl(value), ...knownSecrets).slice(
+    0,
+    300,
+  );
 }
 
 export function assertSafeDingTalkApiUrl(value: string): string {
